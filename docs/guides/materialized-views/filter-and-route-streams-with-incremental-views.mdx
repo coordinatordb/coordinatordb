@@ -1,0 +1,137 @@
+---
+title: "Filter and Route Event Streams with Materialized Views"
+description: "Attach multiple incremental materialized views to one raw ingestion table to filter, reshape, and route rows into dedicated target tables on insert."
+language: en
+navigation:
+  label: "Filter & Route Streams"
+---
+
+# Filter and Route Event Streams with Materialized Views
+
+Many applications send every log line, click, and billing event into a single ingestion table. Instead of running a separate background ETL job to split that firehose, you can attach multiple incremental materialized views to the same source table — each one filters and reshapes incoming batches into its own clean target table on `INSERT`.
+
+## 1. Create the Raw Table and Target Tables
+
+Create one raw landing table and two target tables, each with its own `ORDER BY` key optimized for the team that queries it:
+
+```sql
+CREATE TABLE raw_events (
+    ts DateTime,
+    event_type String,
+    level String,
+    service String,
+    customer_id UInt64,
+    amount_cents Int64,
+    message String
+) ORDER BY ts;
+
+CREATE TABLE error_logs (
+    ts DateTime,
+    service String,
+    message String
+) ORDER BY (service, ts);
+
+CREATE TABLE billing_events (
+    ts DateTime,
+    customer_id UInt64,
+    amount_dollars Float64
+) ORDER BY (customer_id, ts);
+```
+
+Notice `error_logs` is sorted by `(service, ts)` for on-call debugging, while `billing_events` is sorted by `(customer_id, ts)` for invoice lookups.
+
+## 2. Attach Incremental Views for Each Route
+
+Point each materialized view at its target table with `TO target_table`. Every `INSERT` into `raw_events` triggers both views on the newly inserted batch only:
+
+```sql
+CREATE MATERIALIZED VIEW mv_error_logs
+TO error_logs
+AS
+SELECT
+    ts,
+    service,
+    message
+FROM raw_events
+WHERE level = 'error';
+
+CREATE MATERIALIZED VIEW mv_billing_events
+TO billing_events
+AS
+SELECT
+    ts,
+    customer_id,
+    amount_cents / 100.0 AS amount_dollars
+FROM raw_events
+WHERE event_type = 'payment' AND amount_cents > 0;
+```
+
+## 3. Insert Once and Query Both Targets
+
+Insert a mixed batch of raw events:
+
+```sql
+INSERT INTO raw_events VALUES
+    ('2026-06-10 09:00:00', 'page_view', 'info',  'web',     101,    0, 'Loaded pricing page'),
+    ('2026-06-10 09:01:12', 'payment',   'info',  'billing', 101, 4900, 'Charged monthly plan'),
+    ('2026-06-10 09:02:05', 'api_call',  'error', 'auth',    102,    0, 'Token signature expired'),
+    ('2026-06-10 09:03:40', 'payment',   'error', 'billing', 103,    0, 'Card declined by issuer');
+```
+
+Now read each target table — every row was filtered and routed automatically inside the same `INSERT`:
+
+```sql
+SELECT ts, service, message
+FROM error_logs
+ORDER BY ts;
+```
+
+::: sql-output
+| ts | service | message |
+| --- | --- | --- |
+| 2026-06-10 09:02:05 | auth | Token signature expired |
+| 2026-06-10 09:03:40 | billing | Card declined by issuer |
+:::
+
+```sql
+SELECT ts, customer_id, amount_dollars
+FROM billing_events
+ORDER BY ts;
+```
+
+::: sql-output
+| ts | customer_id | amount_dollars |
+| --- | ---: | ---: |
+| 2026-06-10 09:01:12 | 101 | 49 |
+:::
+
+## 4. Transactions, Dependencies, and Cleanup
+
+A few practical rules keep routing pipelines predictable:
+
+- **Atomic writes**: Incremental views run inside the caller's statement and transaction (`BEGIN`/`COMMIT`/`ROLLBACK`). If a target table rejects a row (for example, a `CHECK` constraint fails), the `INSERT` into `raw_events` rolls back too.
+- **Inspect attached routes**: Check which views listen to `raw_events` via `system.table_catalog`:
+
+```sql
+SELECT object_name, dependent_tables
+FROM system.table_catalog
+WHERE database_name = 'default'
+  AND object_name = 'raw_events';
+```
+
+::: sql-output
+| object_name | dependent_tables |
+| --- | --- |
+| raw_events | `['mv_billing_events','mv_error_logs']` |
+:::
+
+- **Safe removal**: You cannot drop a target table while a view writes `TO` it. Drop the materialized view first (`DROP MATERIALIZED VIEW mv_error_logs;`) — doing so stops routing while keeping all existing rows in `error_logs`.
+- **Keep raw retention short**: Pair this pattern with a short `TTL` on `raw_events` (for example, 7 days) while keeping compact target tables like `billing_events` for years.
+
+## See Also
+
+- [Build Live Rollups with Materialized Views](./live-rollups.mdx)
+- [Chain Materialized Views and Monitor Health](./chain-materialized-views-and-monitor-health.mdx)
+- [CREATE MATERIALIZED VIEW Statement](../../sql/statements/create-materialized-view.mdx)
+- [DROP Statement](../../sql/statements/drop.mdx)
+- [System Tables and Metadata](../../sql/meta/overview.mdx)

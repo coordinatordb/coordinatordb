@@ -155,6 +155,7 @@ impl FunctionRegistry {
         crate::datetime::register(&mut r);
         crate::json::register(&mut r);
         crate::geo::register(&mut r);
+        crate::bitmap::register(&mut r);
         r
     }
 

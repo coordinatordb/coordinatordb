@@ -1,0 +1,120 @@
+---
+title: "Install and Start Your First Server"
+description: "Install coordinator-db, start a local server, connect with the CLI client, and create your first table."
+language: en
+navigation:
+  label: "Install & Start Server"
+---
+
+# Install and Start Your First Server
+
+Get CoordinatorDB running on your machine in a few minutes. You will install the single `coordinator-db` binary, start a local database server, connect to it, and create your first table.
+
+## 1. Install `coordinator-db`
+
+Download the binary for macOS or Linux:
+
+```bash
+curl -fsSL https://coordinatordb.com/install | bash
+```
+
+Move it to a folder on your `PATH` so you can run `coordinator-db` from any directory:
+
+```bash
+sudo mkdir -p /usr/local/bin && sudo mv coordinator-db /usr/local/bin/
+```
+
+Check that the command works:
+
+```bash
+coordinator-db --version
+```
+
+```text
+coordinator-db 0.1.13
+```
+
+## 2. Start a Local Server
+
+Pick a folder where CoordinatorDB should store its files and start the server:
+
+```bash
+coordinator-db serve --path ./my-db
+```
+
+This creates the `./my-db` folder if it does not exist and listens on `127.0.0.1:24700` by default. Leave this terminal window open while you work.
+
+## 3. Connect with the CLI Client
+
+Open a second terminal window and connect to your running server:
+
+```bash
+coordinator-db client
+```
+
+You should see the `default>` prompt, meaning you are connected to the `default` database.
+
+Run a quick check to confirm the server responds:
+
+```sql
+SELECT 1;
+```
+
+::: sql-output
+| 1 |
+| ---: |
+| 1 |
+:::
+
+## 4. Create a Tiny Table and Query It
+
+Create a small table, insert a few rows, and read them back:
+
+```sql
+CREATE TABLE notes (
+    id UInt64,
+    title String,
+    done Bool
+) ORDER BY id;
+
+INSERT INTO notes VALUES
+    (1, 'Install CoordinatorDB', true),
+    (2, 'Start local server', true),
+    (3, 'Write first query', false);
+
+SELECT id, title, done
+FROM notes
+ORDER BY id;
+```
+
+::: sql-output
+| id | title | done |
+| ---: | --- | --- |
+| 1 | Install CoordinatorDB | true |
+| 2 | Start local server | true |
+| 3 | Write first query | false |
+:::
+
+Filter for the items that are still open:
+
+```sql
+SELECT id, title
+FROM notes
+WHERE done = false;
+```
+
+::: sql-output
+| id | title |
+| ---: | --- |
+| 3 | Write first query |
+:::
+
+Type `exit` to close the client. Your `notes` table stays saved on disk inside `./my-db` until you stop the server or remove that folder.
+
+## See Also
+
+- [Installation](../../installation.mdx)
+- [Quickstart](../../quickstart.mdx)
+- [List Tables](./list-tables.mdx)
+- [CLI Console Tips](./cli-console-tips.mdx)
+- [Try the Browser Playground](./browser-playground.mdx)

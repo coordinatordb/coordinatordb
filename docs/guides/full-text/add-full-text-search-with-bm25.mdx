@@ -1,0 +1,114 @@
+---
+title: "Add Full-Text Search with BM25"
+description: "Index text columns with full_text, rank keyword matches with bm25(), and backfill indexes on existing tables using CHANGE TABLE ... REALIZE INDEX."
+language: en
+navigation:
+  label: "Add Full-Text Search"
+---
+
+# Add Full-Text Search with BM25
+
+When users type keywords into a search box, `LIKE '%term%'` has to scan every row and treats every match as equal. A `full_text` index with `bm25()` scores matching documents by relevance and skips non-matching rows automatically.
+
+## 1. Create a Table with a `full_text` Index
+
+Add a `full_text('simple')` index to any stored `String` column on a `MergeColumns` table:
+
+```sql
+CREATE TABLE help_articles (
+    id UInt64,
+    title String,
+    body String,
+    INDEX idx_body body TYPE full_text('simple')
+) ORDER BY id;
+
+INSERT INTO help_articles VALUES
+    (1, 'Backup Basics',    'Create daily backups and restore your database after a failure'),
+    (2, 'Restore Checklist','Verify backup files before you restore a production database'),
+    (3, 'Query Tuning',     'Use primary keys and skipping indexes to speed up analytics queries'),
+    (4, 'Backup Retention', 'Rotate old backups automatically to save disk space');
+```
+
+Behind the scenes, `full_text('simple')` uses the default BM25 parameters (`k1 = 1.2`, `b = 0.75`). You can leave them out until you need custom relevance tuning.
+
+## 2. Rank Matches with `bm25()`
+
+Search the indexed column with `ORDER BY bm25(column, 'query') DESC LIMIT N`:
+
+```sql
+SELECT
+    id,
+    title,
+    round(bm25(body, 'backup restore'), 3) AS score
+FROM help_articles
+ORDER BY bm25(body, 'backup restore') DESC
+LIMIT 3;
+```
+
+::: sql-output
+| id | title | score |
+| ---: | --- | ---: |
+| 2 | Restore Checklist | 1.386 |
+| 1 | Backup Basics | 0.981 |
+| 4 | Backup Retention | 0.405 |
+:::
+
+Notice two things right away:
+
+- **Higher scores mean better matches**, so always sort `DESC`.
+- CoordinatorDB uses `idx_body` automatically when you write `ORDER BY bm25(...) DESC LIMIT N`, scoring only rows that contain at least one search term.
+
+## 3. Add Full-Text Search to an Existing Table
+
+If your table already has rows, add the index with `CREATE INDEX` (or `CHANGE TABLE ... ADD INDEX`) and then backfill existing data parts with `REALIZE INDEX`:
+
+```sql
+CREATE TABLE support_notes (
+    id UInt64,
+    note String
+) ORDER BY id;
+
+INSERT INTO support_notes VALUES
+    (101, 'Customer asked about TLS certificates and key rotation'),
+    (102, 'Billing invoice PDF download timed out'),
+    (103, 'TLS handshake failed after certificate renewal');
+
+CREATE INDEX idx_note ON support_notes (note) TYPE full_text('simple');
+
+CHANGE TABLE support_notes
+    REALIZE INDEX idx_note
+    SETTINGS wait_for_mutations = 2;
+```
+
+Adding the index covers all future inserts immediately. Running `REALIZE INDEX` builds the index for rows that were already on disk; `SETTINGS wait_for_mutations = 2` waits until the backfill finishes before returning.
+
+Now queries against older rows use the index right away:
+
+```sql
+SELECT id, note, round(bm25(note, 'TLS certificate'), 3) AS score
+FROM support_notes
+ORDER BY bm25(note, 'TLS certificate') DESC
+LIMIT 2;
+```
+
+::: sql-output
+| id | note | score |
+| ---: | --- | ---: |
+| 103 | TLS handshake failed after certificate renewal | 1.124 |
+| 101 | Customer asked about TLS certificates and key rotation | 0.693 |
+:::
+
+## 4. What to Keep in Mind
+
+- `full_text` indexes work on stored `String` columns in `MergeColumns` tables (not `Memory` tables or virtual `ALIAS` columns).
+- Always include a `LIMIT` with `ORDER BY bm25(...) DESC` so CoordinatorDB activates the index probe instead of scoring the whole table.
+- To remove an index you no longer need, run `DROP INDEX idx_note ON support_notes;`.
+
+## See Also
+
+- [Filter and Paginate Full-Text Search](./filter-and-paginate-text-search.mdx)
+- [Tune BM25 Relevance and Combine with Regex](./tune-bm25-relevance-and-regex.mdx)
+- [Search Across Multiple Columns](./search-across-multiple-columns.mdx)
+- [Indexes](../../sql/indexes.mdx)
+- [CREATE INDEX Statement](../../sql/statements/create-index.mdx)
+- [CHANGE TABLE Statement](../../sql/statements/change-table.mdx)

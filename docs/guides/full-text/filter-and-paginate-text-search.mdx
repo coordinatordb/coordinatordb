@@ -1,0 +1,117 @@
+---
+title: "Filter and Paginate Full-Text Search"
+description: "Combine bm25() keyword ranking with WHERE filters, paginate cleanly with LIMIT and OFFSET, and confirm full_text index usage with EXPLAIN."
+language: en
+navigation:
+  label: "Filter & Paginate"
+---
+
+# Filter and Paginate Full-Text Search
+
+Real search screens almost never search every row in a table. Users pick a category, set a price cap, filter by date, and click through pages of results. You can do all of that in one SQL query alongside `bm25()`.
+
+## 1. Create a Catalog Table with Search and Filter Columns
+
+Start with a `MergeColumns` table that has a `full_text` index on the description plus metadata columns you want to filter on:
+
+```sql
+CREATE TABLE products (
+    id UInt64,
+    category String,
+    price Decimal(10, 2),
+    listed_on Date,
+    description String,
+    INDEX idx_desc description TYPE full_text('simple')
+) ORDER BY id;
+
+INSERT INTO products VALUES
+    (1, 'audio',  79.00, '2026-04-10', 'Compact wireless studio headphones with active noise cancelling'),
+    (2, 'audio', 249.00, '2026-05-01', 'Pro wireless over-ear headphones with noise cancelling and travel case'),
+    (3, 'audio', 129.00, '2026-05-12', 'Open-back wired studio headphones for mixing'),
+    (4, 'audio',  59.00, '2026-05-18', 'Lightweight wireless earbuds with noise isolation'),
+    (5, 'office', 89.00, '2026-05-20', 'Ergonomic wireless keyboard with quiet mechanical switches');
+```
+
+## 2. Combine `bm25()` with `WHERE` Filters
+
+Put your category, price, and date rules in a normal `WHERE` clause while sorting by `bm25(...) DESC LIMIT N`:
+
+```sql
+SELECT
+    id,
+    price,
+    listed_on,
+    round(bm25(description, 'wireless noise'), 3) AS score
+FROM products
+WHERE category = 'audio'
+  AND price <= 150.00
+  AND listed_on >= '2026-04-01'
+ORDER BY bm25(description, 'wireless noise') DESC
+LIMIT 5;
+```
+
+::: sql-output
+| id | price | listed_on | score |
+| ---: | ---: | --- | ---: |
+| 1 | 79.00 | 2026-04-10 | 0.916 |
+| 4 | 59.00 | 2026-05-18 | 0.875 |
+:::
+
+CoordinatorDB pulls keyword candidates from `idx_desc` and applies your `WHERE` clause as a post-filter so only matching rows are returned.
+
+## 3. Paginate Results with `LIMIT` and `OFFSET`
+
+To serve pages of results (for example, 2 items per page), use `LIMIT` and `OFFSET`:
+
+```sql
+-- Page 1 (results 1–2)
+SELECT id, price, round(bm25(description, 'wireless'), 3) AS score
+FROM products
+WHERE category = 'audio'
+ORDER BY bm25(description, 'wireless') DESC
+LIMIT 2 OFFSET 0;
+
+-- Page 2 (results 3–4)
+SELECT id, price, round(bm25(description, 'wireless'), 3) AS score
+FROM products
+WHERE category = 'audio'
+ORDER BY bm25(description, 'wireless') DESC
+LIMIT 2 OFFSET 2;
+```
+
+Under the hood, CoordinatorDB retains `LIMIT + OFFSET` top candidates before slicing off the first `OFFSET` rows. Keep pagination shallow (for example, the first 5–10 pages) so each query only ranks a small candidate set.
+
+## 4. Verify Index Usage with `EXPLAIN`
+
+Always check your search query with `EXPLAIN` to make sure the `full_text` index is actually firing:
+
+```sql
+EXPLAIN
+SELECT id, price
+FROM products
+WHERE category = 'audio'
+  AND price <= 150.00
+ORDER BY bm25(description, 'wireless noise') DESC
+LIMIT 5;
+```
+
+```text
+Output: id, price
+
+Read from products
+Full-text index products.idx_desc: 2 rows after post-filter
+```
+
+If you do **not** see a `Full-text index ...` line in `EXPLAIN`, check these common causes:
+
+1. **Missing backfill**: If you added the index after inserting data, run `CHANGE TABLE products REALIZE INDEX idx_desc SETTINGS wait_for_mutations = 2;`.
+2. **Wrong `ORDER BY` shape**: The index probe requires a single `ORDER BY bm25(col, 'constant query') DESC LIMIT N` (without `NULLS FIRST`, `WITH TIES`, or `LIMIT 0`).
+3. **Dynamic query string**: The search query passed to `bm25()` must be a constant string literal (or query parameter), not another column.
+
+## See Also
+
+- [Add Full-Text Search with BM25](./add-full-text-search-with-bm25.mdx)
+- [Tune BM25 Relevance and Combine with Regex](./tune-bm25-relevance-and-regex.mdx)
+- [EXPLAIN Statement](../../sql/statements/explain.mdx)
+- [Indexing Performance](../../operations/performance/indexing.mdx)
+- [Search and Vector Functions](../../sql/functions/search-and-vector.mdx)

@@ -1,0 +1,153 @@
+---
+title: "Build Funnels and Retention Reports"
+description: "Measure conversion funnels, cohort retention, and user event sequences in plain SQL with window_funnel, retention, sequence_match, and QUALIFY."
+language: en
+navigation:
+  label: "Funnels & Retention"
+---
+
+# Build Funnels and Retention Reports
+
+Product analytics usually asks three questions about user events:
+
+1. How many users completed steps A → B → C within a time window? (**funnel**)
+2. How many users who signed up came back on day 1 and day 7? (**retention**)
+3. Did a user trigger a specific sequence of events? (**sequence matching**)
+
+CoordinatorDB ships with built-in aggregate functions for all three so you do not have to write complex self-joins.
+
+Start with a small event log:
+
+```sql
+CREATE TABLE app_events (
+    user_id UInt64,
+    ts DateTime,
+    event String
+) ORDER BY (user_id, ts);
+
+INSERT INTO app_events VALUES
+    (1, '2026-06-01 10:00:00', 'view'),
+    (1, '2026-06-01 10:05:00', 'cart'),
+    (1, '2026-06-01 10:12:00', 'buy'),
+    (1, '2026-06-02 09:00:00', 'view'),
+    (2, '2026-06-01 11:00:00', 'view'),
+    (2, '2026-06-01 11:10:00', 'cart'),
+    (3, '2026-06-01 12:00:00', 'view'),
+    (3, '2026-06-01 15:00:00', 'cart');
+```
+
+## 1. Conversion Funnel with `window_funnel`
+
+`window_funnel(window)(ts, step1, step2, ...)` returns the furthest step a user reached in order within `window` seconds.
+
+Here we use a 1-hour window (`3600` seconds) for `view` → `cart` → `buy`:
+
+```sql
+WITH per_user AS (
+    SELECT
+        user_id,
+        window_funnel(3600)(
+            ts,
+            event = 'view',
+            event = 'cart',
+            event = 'buy'
+        ) AS step
+    FROM app_events
+    GROUP BY user_id
+)
+SELECT
+    countIf(step >= 1) AS viewed,
+    countIf(step >= 2) AS added_to_cart,
+    countIf(step >= 3) AS bought
+FROM per_user;
+```
+
+::: sql-output
+| viewed | added_to_cart | bought |
+| ---: | ---: | ---: |
+| 3 | 2 | 1 |
+:::
+
+User `3` added to cart 3 hours after viewing, which is outside the 1-hour window, so they only counted at step `1`.
+
+## 2. Cohort Retention with `retention`
+
+`retention(cond1, cond2, ...)` returns an array of `1`s and `0`s per user. Each entry after the first is `1` only if **both** the first condition and that condition were true for the user.
+
+Check how many users active on June 1 came back on June 2:
+
+```sql
+WITH user_ret AS (
+    SELECT
+        user_id,
+        retention(
+            to_date(ts) = to_date('2026-06-01'),
+            to_date(ts) = to_date('2026-06-02')
+        ) AS r
+    FROM app_events
+    GROUP BY user_id
+)
+SELECT
+    sum(r[1]) AS day_0_users,
+    sum(r[2]) AS day_1_returned
+FROM user_ret;
+```
+
+::: sql-output
+| day_0_users | day_1_returned |
+| ---: | ---: |
+| 3 | 1 |
+:::
+
+Array indexes in CoordinatorDB start at `1`, so `r[1]` is Day 0 and `r[2]` is Day 1.
+
+## 3. Match Specific Event Patterns with `sequence_match`
+
+Use `sequence_match(pattern)(ts, c1, c2, ...)` when you want pattern rules like "event 1 happened, then later event 2 happened" (`'(?1).*(?2)'`) or "directly followed by" (`'(?1)(?2)'`):
+
+```sql
+SELECT
+    user_id,
+    sequence_match('(?1)(?2)')(
+        ts,
+        event = 'cart',
+        event = 'buy'
+    ) AS bought_right_after_cart
+FROM app_events
+GROUP BY user_id
+ORDER BY user_id;
+```
+
+::: sql-output
+| user_id | bought_right_after_cart |
+| ---: | ---: |
+| 1 | 1 |
+| 2 | 0 |
+| 3 | 0 |
+:::
+
+## 4. Pick Each User's Latest Event with `QUALIFY`
+
+When you want the most recent (or first) event per user without nesting a subquery, combine `row_number()` with `QUALIFY`:
+
+```sql
+SELECT user_id, ts, event
+FROM app_events
+QUALIFY row_number() OVER (PARTITION BY user_id ORDER BY ts DESC) = 1
+ORDER BY user_id;
+```
+
+::: sql-output
+| user_id | ts | event |
+| ---: | --- | --- |
+| 1 | 2026-06-02 09:00:00 | view |
+| 2 | 2026-06-01 11:10:00 | cart |
+| 3 | 2026-06-01 15:00:00 | cart |
+:::
+
+## See Also
+
+- [Aggregate Functions](../../sql/functions/aggregates.mdx)
+- [QUALIFY Clause](../../sql/query-syntax/qualify.mdx)
+- [Window Functions](../../sql/functions/window-functions.mdx)
+- [WITH (CTEs)](../../sql/query-syntax/with.mdx)

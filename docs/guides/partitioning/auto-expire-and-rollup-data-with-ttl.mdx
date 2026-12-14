@@ -1,0 +1,139 @@
+---
+title: "Auto-Expire, Roll Up, and Recompress Data with TTL"
+description: "Automate data lifecycle in MergeColumns tables with column TTL, conditional DELETE, GROUP BY rollups, RECOMPRESS codecs, and immediate REALIZE TTL execution."
+language: en
+navigation:
+  label: "Expire & Roll Up with TTL"
+---
+
+# Auto-Expire, Roll Up, and Recompress Data with TTL
+
+Instead of running nightly cron jobs to prune or summarize old rows, define **TTL (Time-to-Live)** rules directly on your `MergeColumns` table. CoordinatorDB automatically clears heavy columns, rolls up old metrics, tightens compression, and deletes expired rows during background merges.
+
+## 1. Combine Column TTL, Conditional Delete, and Recompression
+
+A single table can stack multiple TTL rules at different ages. Here is a practical logs table:
+
+```sql
+CREATE TABLE app_logs (
+    ts DateTime CODEC(DoubleDelta, LZ4),
+    service LowCardinality(String),
+    level LowCardinality(String),
+    message String,
+    debug_payload String TTL ts + INTERVAL 7 DAY
+)
+ENGINE = MergeColumns
+PARTITION BY to_yyyymm(ts)
+ORDER BY (service, level, ts)
+TTL
+    ts + INTERVAL 14 DAY DELETE WHERE level = 'debug',
+    ts + INTERVAL 60 DAY RECOMPRESS CODEC(ZSTD(6)),
+    ts + INTERVAL 180 DAY DELETE;
+```
+
+What each rule does automatically once rows cross its age threshold:
+
+- **Column TTL (`debug_payload`)**: after 7 days, CoordinatorDB resets `debug_payload` to the column's type default (`''` for `String`, `0` for numbers, `NULL` for `Nullable`), keeping the rest of the row intact.
+- **Conditional row delete (`DELETE WHERE`)**: after 14 days, noisy `debug` rows disappear while `info`, `warn`, and `error` logs stay.
+- **Part recompression (`RECOMPRESS CODEC`)**: after 60 days, fully expired parts rewrite with stronger `ZSTD(6)` compression to save disk space.
+- **Full row delete (`DELETE`)**: after 180 days, all remaining old rows are removed.
+
+## 2. Roll Up High-Resolution Metrics with `TTL ... GROUP BY`
+
+For metrics tables, you often want 1-second resolution for the last month and rolled-up summaries after that. Use `TTL ... GROUP BY` with a **leading prefix of your `PRIMARY KEY` / `ORDER BY`**:
+
+```sql
+CREATE TABLE host_metrics (
+    host LowCardinality(String),
+    day Date,
+    ts DateTime,
+    cpu_avg Float64,
+    cpu_max Float64,
+    samples UInt64
+)
+ENGINE = MergeColumns
+PARTITION BY to_yyyymm(day)
+ORDER BY (host, day, ts)
+TTL
+    ts + INTERVAL 30 DAY
+        GROUP BY host, day
+        SET cpu_avg = avg(cpu_avg),
+            cpu_max = max(cpu_max),
+            samples = sum(samples),
+    ts + INTERVAL 365 DAY DELETE;
+```
+
+Once rows are older than 30 days, CoordinatorDB collapses every `(host, day)` group into a single rolled-up row during merges — shrinking storage dramatically while keeping daily history queryable in the same table.
+
+## 3. Update or Remove TTL Rules Later
+
+You can add, replace, or remove TTL rules on an existing table anytime with `CHANGE TABLE`:
+
+```sql
+-- Replace the table-level TTL rules
+CHANGE TABLE app_logs
+MODIFY TTL
+    ts + INTERVAL 7 DAY DELETE WHERE level = 'debug',
+    ts + INTERVAL 90 DAY DELETE;
+
+-- Remove a column-level TTL rule
+CHANGE TABLE app_logs
+MODIFY COLUMN IF EXISTS debug_payload REMOVE TTL;
+
+-- Remove all table-level TTL rules
+CHANGE TABLE app_logs REMOVE TTL;
+```
+
+## 4. Run TTL Immediately with `REALIZE TTL`
+
+Normally, TTL rules run lazily during background merges (throttled by `merge_ttl_delay` and `merge_recompress_delay`, both `14400` seconds / 4 hours by default) so old parts are not rewritten over and over.
+
+When you just added a new TTL rule — or want to reclaim disk space right away — force immediate execution with `REALIZE TTL`:
+
+```sql
+CHANGE TABLE app_logs REALIZE TTL SETTINGS wait_for_mutations = 2;
+```
+
+Setting `wait_for_mutations = 2` waits until the rewrite finishes instead of returning immediately in the background. You can also check active or completed TTL mutations in `system.table_changes`:
+
+```sql
+SELECT table_name, mutation_id, pending_part_count, is_complete
+FROM system.table_changes
+WHERE database_name = 'default'
+  AND table_name = 'app_logs'
+ORDER BY mutation_id DESC
+LIMIT 5;
+```
+
+::: sql-output
+| table_name | mutation_id | pending_part_count | is_complete |
+| --- | --- | ---: | ---: |
+| app_logs | 0000000001 | 0 | 1 |
+:::
+
+## 5. Check Next Expiration Windows in `system.data_parts`
+
+Every active part tracks the earliest and latest delete-TTL timestamps of its rows, so you can verify when parts become eligible for cleanup:
+
+```sql
+SELECT
+    partition_id,
+    data_part_name,
+    row_count,
+    earliest_delete_at,
+    latest_delete_at
+FROM system.data_parts
+WHERE database_name = 'default'
+  AND table_name = 'app_logs'
+  AND is_active = 1
+ORDER BY partition_id, data_part_name;
+```
+
+Want to automatically move aging parts from NVMe to AWS S3 or Cloudflare R2 using `TTL ... TO DISK`? See [Scale Large Tables with Partitioning, TTL, and Tiered Storage](../cloud-storage/partitioning-ttl-s3-r2.mdx).
+
+## See Also
+
+- [Drop, Detach, and Attach Partitions](./drop-detach-and-attach-partitions.mdx)
+- [Scale Large Tables with Partitioning, TTL, and Tiered Storage](../cloud-storage/partitioning-ttl-s3-r2.mdx)
+- [Table Engines, TTL, Projections, and Codecs](../../sql/table-engines.mdx)
+- [CHANGE TABLE Statement](../../sql/statements/change-table.mdx)

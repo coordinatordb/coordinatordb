@@ -1,0 +1,140 @@
+---
+title: "Work with JSON, Arrays, and Maps"
+description: "Store flexible JSON objects, unpack arrays into rows with ARRAY JOIN, transform lists with lambdas, and query Map key-value columns."
+language: en
+navigation:
+  label: "JSON, Arrays & Maps"
+---
+
+# Work with JSON, Arrays, and Maps
+
+Not all data fits into flat rows of numbers and strings. CoordinatorDB gives you three built-in ways to store structured values cleanly without messy string splitting:
+
+- **`JSON`** — flexible objects where fields can differ from row to row.
+- **`Array(T)`** — ordered lists of items of the same type.
+- **`Map(K, V)`** — typed key-value pairs (like tags or labels).
+
+## 1. Store and Query Native `JSON`
+
+You can query fields inside a `JSON` column directly with dot notation (`payload.user.name`). Give type hints for fields you query often, and `SKIP` noisy subtrees you do not need:
+
+```sql
+CREATE TABLE events (
+    id UInt64,
+    payload JSON(user.id UInt64, SKIP debug)
+) ORDER BY id;
+
+INSERT INTO events VALUES
+    (1, '{"user":{"id":101,"plan":"pro"},"amount":49.5,"debug":{"raw":"ignored"}}'),
+    (2, '{"user":{"id":102},"amount":19.0}');
+
+SELECT
+    id,
+    payload.user.id AS user_id,
+    payload.user.plan AS plan,
+    payload.amount.:Float64 AS amount
+FROM events
+ORDER BY id;
+```
+
+::: sql-output
+| id | user_id | plan | amount |
+| ---: | ---: | --- | ---: |
+| 1 | 101 | pro | 49.5 |
+| 2 | 102 | NULL | 19 |
+:::
+
+Need to sort or index on a JSON field? Extract it into a stored `REALIZED` column (for example, `user_id UInt64 REALIZED payload.user.id`) and put that column in `ORDER BY`.
+
+## 2. Transform Arrays Inline with Lambdas
+
+Instead of unpacking an array just to filter or double its items, pass an arrow lambda (`x -> ...`) to `array_map` or `array_filter`:
+
+```sql
+CREATE TABLE posts (
+    id UInt64,
+    tags Array(String),
+    scores Array(Int64)
+) ORDER BY id;
+
+INSERT INTO posts VALUES
+    (1, ['sql', 'fast', 'guide'], [10, 4, 25]),
+    (2, ['tips'], [8, 12]),
+    (3, [], []);
+
+SELECT
+    id,
+    array_map(t -> upper(t), tags) AS upper_tags,
+    array_filter(s -> s >= 10, scores) AS high_scores
+FROM posts
+ORDER BY id;
+```
+
+::: sql-output
+| id | upper_tags | high_scores |
+| ---: | --- | --- |
+| 1 | `['SQL','FAST','GUIDE']` | `[10,25]` |
+| 2 | `['TIPS']` | `[12]` |
+| 3 | `[]` | `[]` |
+:::
+
+## 3. Turn Array Items into Rows with `ARRAY JOIN`
+
+When you want to count how many posts use each tag, unpack the array into one row per element with `ARRAY JOIN`:
+
+```sql
+SELECT tag, count() AS posts_count
+FROM posts
+ARRAY JOIN tags AS tag
+GROUP BY tag
+ORDER BY posts_count DESC, tag ASC;
+```
+
+::: sql-output
+| tag | posts_count |
+| --- | ---: |
+| fast | 1 |
+| guide | 1 |
+| sql | 1 |
+| tips | 1 |
+:::
+
+Use `LEFT ARRAY JOIN` instead of `ARRAY JOIN` when you want to keep rows whose array is empty (like post `3` above).
+
+## 4. Store Labels in a `Map`
+
+Use `Map(String, String)` when every row has a set of typed labels (like cloud tags or HTTP headers):
+
+```sql
+CREATE TABLE servers (
+    host String,
+    labels Map(String, String)
+) ORDER BY host;
+
+INSERT INTO servers VALUES
+    ('web-1', map('env', 'prod', 'region', 'eu')),
+    ('web-2', map('env', 'staging'));
+
+SELECT
+    host,
+    labels['env'] AS env,
+    map_contains_key(labels, 'region') AS has_region
+FROM servers
+ORDER BY host;
+```
+
+::: sql-output
+| host | env | has_region |
+| --- | --- | ---: |
+| web-1 | prod | 1 |
+| web-2 | staging | 0 |
+:::
+
+You can also transform maps inline with `map_filter((k, v) -> v = 'prod', labels)` or `map_apply(...)`.
+
+## See Also
+
+- [JSON Type](../../data/json/json-type.mdx)
+- [Array Type](../../sql/data-types/array.mdx)
+- [Map Type](../../sql/data-types/map.mdx)
+- [Lambda Functions](../../sql/functions/lambda.mdx)

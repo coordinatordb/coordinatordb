@@ -1,0 +1,134 @@
+---
+title: "Load Multiple CSV Files at Once"
+description: "Read whole folders of CSV files using globs, brace ranges, explicit path arrays, and automatic .gz or .zst decompression."
+language: en
+navigation:
+  label: "Load Multiple CSV Files"
+---
+
+# Load Multiple CSV Files at Once
+
+Real exports rarely arrive as one giant file. Usually you get one CSV per day, per region, or per shard — often compressed as `.csv.gz` or `.csv.zst`. Instead of looping in a shell script, let `file()` read all matching files in a single query.
+
+## 1. Check Which Files Are Available
+
+All paths in `file()` stay inside the server's `user_files` directory. Use `filesystem()` to inspect what is there before running a query:
+
+```sql
+SELECT name, size
+FROM filesystem('exports')
+WHERE type = 'regular'
+ORDER BY name;
+```
+
+::: sql-output
+| name | size |
+| --- | ---: |
+| exports/orders_2026_01.csv.zst | 48120 |
+| exports/orders_2026_02.csv.zst | 51404 |
+| exports/orders_2026_03.csv.zst | 49880 |
+:::
+
+## 2. Match Files with Glob Patterns
+
+`file()` supports standard glob patterns and reads matching files in alphabetical path order:
+
+| Pattern | What It Matches | Example |
+| --- | --- | --- |
+| `*` | Any characters inside one folder | `'exports/orders_*.csv'` |
+| `**` | Any number of nested subfolders | `'exports/**/*.csv.gz'` |
+| `?` | Any single character (except `/`) | `'exports/shard_?.csv'` |
+| `{a,b}` | Any listed option | `'exports/orders_2026_{01,02,03}.csv'` |
+| `{start..end}` | Integer range (up to 100,000 values, unpadded) | `'exports/part_{1..12}.csv'` |
+
+Query every monthly CSV in a folder:
+
+```sql
+SELECT count(*) AS total_rows, sum(amount) AS total_amount
+FROM file('exports/orders_2026_*.csv', 'csv_with_column_names');
+```
+
+Walk nested subfolders recursively with `**`:
+
+```sql
+SELECT count(*)
+FROM file('exports/2026/**/*.csv', 'csv_with_column_names');
+```
+
+### Watch Out for Zero-Padded Ranges
+
+Numeric brace ranges like `{01..12}` strip leading zeros and expand to `1`, `2`, ..., `12`.
+
+- If your files are named `part_1.csv` through `part_12.csv`, use `'exports/part_{1..12}.csv'`.
+- If your files are zero-padded (`orders_01.csv`, `orders_02.csv`, `orders_03.csv`), list the values with `{01,02,03}` or use a wildcard like `'exports/orders_??.csv'`.
+
+## 3. Read Compressed `.gz` and `.zst` Files Automatically
+
+You do not need to decompress files before querying or loading them. `file()` inspects the filename extension and transparently decompresses:
+
+- `.gz` and `.gzip` (gzip)
+- `.zst` and `.zstd` (Zstandard)
+
+```sql
+SELECT count(*) AS rows, sum(amount) AS total
+FROM file('exports/orders_2026_{01,02,03}.csv.zst', 'csv_with_column_names');
+```
+
+Zstandard (`.zst`) usually decompresses much faster than gzip while keeping files small.
+
+If a compressed file does not have a standard extension, pass the fourth argument (`compression`) explicitly — `'auto'` (default), `'none'`, `'gzip'`, or `'zstd'`:
+
+```sql
+SELECT *
+FROM file(
+    'exports/raw_dump.dat',
+    'csv_with_column_names',
+    'id UInt64, customer String, amount Float64',
+    'zstd'
+)
+LIMIT 10;
+```
+
+## 4. Load an Explicit List of Files
+
+When your target files do not share a neat glob pattern, pass an `Array(String)` of paths:
+
+```sql
+SELECT *
+FROM file(
+    ['exports/jan_final.csv', 'exports/feb_backfill.csv.gz'],
+    'csv_with_column_names'
+)
+ORDER BY id;
+```
+
+## 5. Pass an Explicit Schema When Loading Many Files
+
+When you omit the schema string, CoordinatorDB infers column types from the **first** matching file and reuses that schema for the rest. If file 1 has no `NULL` values in a column or only whole numbers like `10`, while file 5 has `NULL` or `10.5`, inference from file 1 can be too narrow.
+
+Pass an explicit schema string when loading a batch of files into a table:
+
+```sql
+CREATE TABLE orders (
+    id UInt64,
+    customer String,
+    amount Float64,
+    note Nullable(String)
+) ORDER BY id;
+
+INSERT INTO orders
+SELECT id, customer, amount, note
+FROM file(
+    'exports/orders_2026_*.csv.zst',
+    'csv_with_column_names',
+    'id UInt64, customer String, amount Float64, note Nullable(String)'
+);
+```
+
+## See Also
+
+- [Read and Load CSV and TSV Files](./read-and-load-csv.mdx)
+- [Clean Messy CSV Data](./clean-messy-csv-data.mdx)
+- [Multiple Files](../../data/multiple-files.mdx)
+- [Data Sources](../../data/data-sources.mdx)
+- [CSV Tips](../../data/csv/tips.mdx)

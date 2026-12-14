@@ -1,0 +1,149 @@
+---
+title: "Match Nearest Timestamps with ASOF JOIN"
+description: "Pair each event or trade with the closest timestamp from another table using ASOF JOIN and ASOF LEFT JOIN."
+language: en
+navigation:
+  label: "Nearest Timestamps (ASOF JOIN)"
+---
+
+# Match Nearest Timestamps with ASOF JOIN
+
+In time-series data, two tables rarely share the exact same timestamp. A stock trade happens at `10:02:00`, while the last price quote arrived at `10:00:00`. A regular `=` join finds nothing.
+
+`ASOF JOIN` solves this by matching each row on the left to the **single closest** row on the right using one inequality (`>=`, `>`, `<=`, or `<`) plus any equality keys (like symbol or sensor ID).
+
+Start with market `quotes` and executed `trades`:
+
+```sql
+CREATE TABLE quotes (
+    sym String,
+    ts DateTime,
+    price Float64
+) ORDER BY (sym, ts);
+
+CREATE TABLE trades (
+    trade_id UInt64,
+    sym String,
+    ts DateTime,
+    qty UInt32
+) ORDER BY (sym, ts);
+
+INSERT INTO quotes VALUES
+    ('ACME', '2026-06-01 10:00:00', 100.0),
+    ('ACME', '2026-06-01 10:05:00', 102.5),
+    ('BETA', '2026-06-01 10:10:00', 50.0);
+
+INSERT INTO trades VALUES
+    (1, 'ACME', '2026-06-01 10:02:00', 10),
+    (2, 'ACME', '2026-06-01 10:05:00', 5),
+    (3, 'BETA', '2026-06-01 10:04:00', 20);
+```
+
+## 1. Latest Quote at or Before Each Trade (`ASOF LEFT JOIN`)
+
+Use `t.ts >= q.ts` to find the most recent quote whose timestamp is less than or equal to the trade's timestamp:
+
+```sql
+SELECT
+    t.trade_id,
+    t.sym,
+    t.ts AS trade_ts,
+    q.ts AS quote_ts,
+    q.price
+FROM trades AS t
+ASOF LEFT JOIN quotes AS q
+    ON t.sym = q.sym AND t.ts >= q.ts
+ORDER BY t.trade_id;
+```
+
+::: sql-output
+| trade_id | sym | trade_ts | quote_ts | price |
+| ---: | --- | --- | --- | ---: |
+| 1 | ACME | 2026-06-01 10:02:00 | 2026-06-01 10:00:00 | 100 |
+| 2 | ACME | 2026-06-01 10:05:00 | 2026-06-01 10:05:00 | 102.5 |
+| 3 | BETA | 2026-06-01 10:04:00 | NULL | NULL |
+:::
+
+Trade `3` happened before BETA's first quote at `10:10:00`, so `ASOF LEFT JOIN` keeps the trade with `NULL` quote columns.
+
+## 2. Drop Unmatched Rows (`ASOF JOIN`)
+
+Swap `ASOF LEFT JOIN` for `ASOF JOIN` when you only want trades that have a valid prior quote:
+
+```sql
+SELECT t.trade_id, t.sym, q.price
+FROM trades AS t
+ASOF JOIN quotes AS q
+    ON t.sym = q.sym AND t.ts >= q.ts
+ORDER BY t.trade_id;
+```
+
+::: sql-output
+| trade_id | sym | price |
+| ---: | --- | ---: |
+| 1 | ACME | 100 |
+| 2 | ACME | 102.5 |
+:::
+
+## 3. Pick the Right Inequality Operator
+
+The inequality in `ON` decides both the direction (past vs future) and whether exact timestamp ties are allowed:
+
+| Condition | Match Chosen |
+| --- | --- |
+| `t.ts >= q.ts` | Latest right row at or before `t.ts` |
+| `t.ts > q.ts` | Latest right row strictly before `t.ts` |
+| `t.ts <= q.ts` | Earliest right row at or after `t.ts` |
+| `t.ts < q.ts` | Earliest right row strictly after `t.ts` |
+
+For example, switching to `t.ts > q.ts` forces trade `2` (at `10:05:00`) to pick the earlier `10:00:00` quote instead of the same-second quote:
+
+```sql
+SELECT t.trade_id, t.ts AS trade_ts, q.ts AS quote_ts, q.price
+FROM trades AS t
+ASOF JOIN quotes AS q
+    ON t.sym = q.sym AND t.ts > q.ts
+ORDER BY t.trade_id;
+```
+
+::: sql-output
+| trade_id | trade_ts | quote_ts | price |
+| ---: | --- | --- | ---: |
+| 1 | 2026-06-01 10:02:00 | 2026-06-01 10:00:00 | 100 |
+| 2 | 2026-06-01 10:05:00 | 2026-06-01 10:00:00 | 100 |
+:::
+
+And switching to `t.ts <= q.ts` looks **forward** to the next quote — now trade `3` (`10:04:00`) matches BETA's `10:10:00` quote (`50`).
+
+## 4. Reject Stale Matches by Age
+
+`ASOF JOIN` matches the closest row even if it is hours old. To ignore stale quotes older than 3 minutes (`180` seconds), check `time_diff_seconds(q.ts, t.ts)` right after the join:
+
+```sql
+SELECT
+    t.trade_id,
+    t.sym,
+    CASE
+        WHEN q.ts IS NOT NULL AND time_diff_seconds(q.ts, t.ts) <= 180
+        THEN q.price
+        ELSE NULL
+    END AS fresh_price
+FROM trades AS t
+ASOF LEFT JOIN quotes AS q
+    ON t.sym = q.sym AND t.ts >= q.ts
+ORDER BY t.trade_id;
+```
+
+::: sql-output
+| trade_id | sym | fresh_price |
+| ---: | --- | ---: |
+| 1 | ACME | 100 |
+| 2 | ACME | 102.5 |
+| 3 | BETA | NULL |
+:::
+
+## See Also
+
+- [FROM and JOIN Clauses](../../sql/query-syntax/from.mdx)
+- [Analyze Time-Series Data](../time-series/time-series.mdx)
+- [Date and Time Functions](../../sql/functions/date-and-time.mdx)

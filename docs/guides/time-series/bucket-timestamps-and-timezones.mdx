@@ -1,0 +1,172 @@
+---
+title: "Bucket Timestamps and Time Zones"
+description: "Group events into fixed or shifted intervals with time_bucket, align tumbling and hopping windows, handle time zones, and format timestamps."
+language: en
+navigation:
+  label: "Buckets & Time Zones"
+---
+
+# Bucket Timestamps and Time Zones
+
+Raw event logs record exact timestamps down to the second, which is too noisy for charts and reports. Usually you want to snap timestamps onto clean 5-minute, hourly, or daily buckets — often in a customer's local time zone rather than UTC.
+
+Start with a few UTC metric samples near midnight in New York (`America/New_York` is UTC-4 in June):
+
+```sql
+CREATE TABLE events (
+    ts DateTime,
+    metric String,
+    value Float64
+) ORDER BY ts;
+
+INSERT INTO events VALUES
+    ('2026-06-01 03:02:00', 'cpu', 40.0),
+    ('2026-06-01 03:07:00', 'cpu', 50.0),
+    ('2026-06-01 03:12:00', 'cpu', 60.0),
+    ('2026-06-01 04:05:00', 'cpu', 70.0);
+```
+
+## 1. Group into Fixed Buckets with `time_bucket`
+
+`time_bucket(interval, ts)` rounds each timestamp down to the start of its bucket. You can pass an `INTERVAL` expression (such as `INTERVAL 5 MINUTE`) or a string shorthand (such as `'5 minutes'`):
+
+```sql
+SELECT
+    time_bucket(INTERVAL 5 MINUTE, ts) AS bucket,
+    avg(value) AS avg_cpu
+FROM events
+GROUP BY bucket
+ORDER BY bucket;
+```
+
+::: sql-output
+| bucket | avg_cpu |
+| --- | ---: |
+| 2026-06-01 03:00:00 | 40 |
+| 2026-06-01 03:05:00 | 50 |
+| 2026-06-01 03:10:00 | 60 |
+| 2026-06-01 04:05:00 | 70 |
+:::
+
+Need buckets that do not start on `:00` — for example, 10-minute windows anchored at `:05` (`02:55`, `03:05`, `03:15`)? Pass an `origin` timestamp as the third argument:
+
+```sql
+SELECT
+    time_bucket(
+        INTERVAL 10 MINUTE,
+        ts,
+        to_datetime('2026-06-01 03:05:00', 'UTC')
+    ) AS shifted_bucket,
+    avg(value) AS avg_cpu
+FROM events
+GROUP BY shifted_bucket
+ORDER BY shifted_bucket;
+```
+
+::: sql-output
+| shifted_bucket | avg_cpu |
+| --- | ---: |
+| 2026-06-01 02:55:00 | 40 |
+| 2026-06-01 03:05:00 | 55 |
+| 2026-06-01 04:05:00 | 70 |
+:::
+
+## 2. Bucket by Local Day in a Time Zone
+
+In UTC, all four rows belong to `2026-06-01`. In `America/New_York`, the first three rows happened between `23:02` and `23:12` on **May 31**, and only the fourth row happened on **June 1**.
+
+Pass an IANA time zone string to `time_bucket` so day boundaries follow local midnight:
+
+```sql
+SELECT
+    time_bucket(INTERVAL 1 DAY, ts, 'America/New_York') AS ny_day,
+    count() AS samples,
+    avg(value) AS avg_cpu
+FROM events
+GROUP BY ny_day
+ORDER BY ny_day;
+```
+
+::: sql-output
+| ny_day | samples | avg_cpu |
+| --- | ---: | ---: |
+| 2026-05-31 00:00:00 | 3 | 50 |
+| 2026-06-01 00:00:00 | 1 | 70 |
+:::
+
+You can pass both an `origin` and a time zone together: `time_bucket(INTERVAL 1 HOUR, ts, origin_ts, 'America/New_York')`.
+
+## 3. Tumbling and Hopping Windows
+
+When you want both the start and end bounds of a window, use `tumble_start`/`tumble_end` for non-overlapping tumbling windows, or `hop_start`/`hop_end` for sliding (overlapping) windows.
+
+Notice the argument order: unlike `time_bucket(interval, ts)`, tumbling and hopping functions take the **timestamp first**:
+
+```sql
+SELECT
+    tumble_start(ts, INTERVAL 10 MINUTE) AS win_start,
+    tumble_end(ts, INTERVAL 10 MINUTE) AS win_end,
+    count() AS samples,
+    avg(value) AS avg_cpu
+FROM events
+WHERE ts < '2026-06-01 04:00:00'
+GROUP BY win_start, win_end
+ORDER BY win_start;
+```
+
+::: sql-output
+| win_start | win_end | samples | avg_cpu |
+| --- | --- | ---: | ---: |
+| 2026-06-01 03:00:00 | 2026-06-01 03:10:00 | 2 | 45 |
+| 2026-06-01 03:10:00 | 2026-06-01 03:20:00 | 1 | 60 |
+:::
+
+For overlapping windows — say a 10-minute window that slides every 5 minutes — `hop_start(ts, hop, window)` and `hop_end(ts, hop, window)` return the earliest window containing `ts`:
+
+```sql
+SELECT
+    hop_start(
+        to_datetime('2026-06-01 03:12:00', 'UTC'),
+        INTERVAL 5 MINUTE,
+        INTERVAL 10 MINUTE
+    ) AS h_start,
+    hop_end(
+        to_datetime('2026-06-01 03:12:00', 'UTC'),
+        INTERVAL 5 MINUTE,
+        INTERVAL 10 MINUTE
+    ) AS h_end;
+```
+
+::: sql-output
+| h_start | h_end |
+| --- | --- |
+| 2026-06-01 03:05:00 | 2026-06-01 03:15:00 |
+:::
+
+## 4. Convert and Format Timestamps for Display
+
+Use `to_timezone(ts, tz)` to display the same instant in another time zone, or `format_datetime(ts, fmt[, tz])` to turn it into a custom label. Remember that minutes use `%i` (not `%M`, which is the month name):
+
+```sql
+SELECT
+    ts AS utc_ts,
+    to_timezone(ts, 'America/New_York') AS ny_ts,
+    format_datetime(ts, '%Y-%m-%d %H:%i', 'America/New_York') AS ny_label
+FROM events
+WHERE ts IN ('2026-06-01 03:02:00', '2026-06-01 04:05:00')
+ORDER BY ts;
+```
+
+::: sql-output
+| utc_ts | ny_ts | ny_label |
+| --- | --- | --- |
+| 2026-06-01 03:02:00 | 2026-05-31 23:02:00 | 2026-05-31 23:02 |
+| 2026-06-01 04:05:00 | 2026-06-01 00:05:00 | 2026-06-01 00:05 |
+:::
+
+## See Also
+
+- [Date and Time Functions](../../sql/functions/date-and-time.mdx)
+- [Analyze Time-Series Data](./time-series.mdx)
+- [Fill Missing Gaps with WITH FILL and STALENESS](./fill-missing-gaps-with-staleness.mdx)
+- [DateTime Data Type](../../sql/data-types/datetime.mdx)

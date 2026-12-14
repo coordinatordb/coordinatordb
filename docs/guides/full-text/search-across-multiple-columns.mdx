@@ -1,0 +1,132 @@
+---
+title: "Search Across Multiple Columns"
+description: "Boost title hits over body hits by combining two full_text indexes, or index a single REALIZED search column when you want simpler queries."
+language: en
+navigation:
+  label: "Multi-Column Search"
+---
+
+# Search Across Multiple Columns
+
+Most documents have at least two text fields — like a `title` and a `body`. A match in the title is usually a stronger signal than a passing mention in the body, while sometimes you just want one simple search across both fields.
+
+CoordinatorDB gives you two clean patterns for multi-column full-text search.
+
+## 1. Boost Title Hits Over Body Hits (Two `full_text` Indexes)
+
+Create a separate `full_text` index on each column you want to weight differently:
+
+```sql
+CREATE TABLE docs (
+    id UInt64,
+    title String,
+    body String,
+    INDEX idx_title title TYPE full_text('simple', 1.2, 0.3),
+    INDEX idx_body body TYPE full_text('simple', 1.2, 0.75)
+) ORDER BY id;
+
+INSERT INTO docs VALUES
+    (1, 'Backup Guide',      'Step-by-step instructions to create snapshots and restore tables'),
+    (2, 'Storage Internals', 'Covers parts, granules, and how backup files stay consistent'),
+    (3, 'Restore Playbook',  'Recover a node quickly using your latest verified backup');
+```
+
+To make sure **both** `full_text` indexes accelerate the query, run each `ORDER BY bm25(...) DESC LIMIT N` in its own CTE branch, then combine the scores with a weight (for example, `2.0` for title hits and `1.0` for body hits):
+
+```sql
+WITH
+    title_hits AS (
+        SELECT id, bm25(title, 'backup') * 2.0 AS score
+        FROM docs
+        ORDER BY bm25(title, 'backup') DESC
+        LIMIT 50
+    ),
+    body_hits AS (
+        SELECT id, bm25(body, 'backup') AS score
+        FROM docs
+        ORDER BY bm25(body, 'backup') DESC
+        LIMIT 50
+    ),
+    combined AS (
+        SELECT id, score FROM title_hits
+        UNION ALL
+        SELECT id, score FROM body_hits
+    )
+SELECT
+    d.id,
+    d.title,
+    round(sum(c.score), 3) AS total_score
+FROM combined AS c
+JOIN docs AS d ON d.id = c.id
+GROUP BY d.id, d.title
+ORDER BY total_score DESC
+LIMIT 3;
+```
+
+::: sql-output
+| id | title | total_score |
+| ---: | --- | ---: |
+| 1 | Backup Guide | 1.982 |
+| 3 | Restore Playbook | 0.562 |
+| 2 | Storage Internals | 0.449 |
+:::
+
+Why two CTEs instead of `ORDER BY bm25(title, 'backup') * 2 + bm25(body, 'backup')`? Because the planner only pushes a `full_text` index scan down when `ORDER BY` sorts directly by a single `bm25(column, 'query') DESC LIMIT N`. Splitting into two CTEs lets CoordinatorDB use both `idx_title` and `idx_body` at full index speed.
+
+If your title and body columns have very different score scales, you can also rank each CTE with `row_number() OVER ()` and combine them with `rrf_score(rnk)` (see [Hybrid Search](../vector-search/hybrid-search.mdx)).
+
+## 2. Use One `REALIZED` Column for Simple Multi-Column Search
+
+If you do not need separate per-field weights and want one index and one short query, combine the columns into a `REALIZED` column and index that instead:
+
+```sql
+CREATE TABLE knowledge_base (
+    id UInt64,
+    title String,
+    body String,
+    search_text String REALIZED concat_with_separator(' ', title, body),
+    INDEX idx_search search_text TYPE full_text('simple')
+) ORDER BY id;
+
+INSERT INTO knowledge_base (id, title, body) VALUES
+    (1, 'Backup Guide',      'Step-by-step instructions to create snapshots and restore tables'),
+    (2, 'Storage Internals', 'Covers parts, granules, and how backup files stay consistent'),
+    (3, 'Restore Playbook',  'Recover a node quickly using your latest verified backup');
+```
+
+Because `search_text` is `REALIZED`, CoordinatorDB computes and stores it automatically on `INSERT` — so `full_text` can index it just like any normal `String` column (unlike virtual `ALIAS` columns, which are not stored). `REALIZED` columns are also omitted from `SELECT *` automatically.
+
+Now search across both fields in one simple query:
+
+```sql
+SELECT
+    id,
+    title,
+    round(bm25(search_text, 'backup restore'), 3) AS score
+FROM knowledge_base
+ORDER BY bm25(search_text, 'backup restore') DESC
+LIMIT 3;
+```
+
+::: sql-output
+| id | title | score |
+| ---: | --- | ---: |
+| 3 | Restore Playbook | 1.318 |
+| 1 | Backup Guide | 1.194 |
+| 2 | Storage Internals | 0.347 |
+:::
+
+## 3. Which Approach Should You Pick?
+
+| Approach | Disk & Insert Cost | Best For |
+| --- | --- | --- |
+| Two `full_text` indexes + weighted CTEs | Two indexes, no duplicated text column | Boosting titles, tags, or names above long body text |
+| One `REALIZED` column + one `full_text` index | Extra stored text column, single index | Simple "search everything" boxes with short queries |
+
+## See Also
+
+- [Add Full-Text Search with BM25](./add-full-text-search-with-bm25.mdx)
+- [Tune BM25 Relevance and Combine with Regex](./tune-bm25-relevance-and-regex.mdx)
+- [Search Text and Embeddings (Hybrid Search)](../vector-search/hybrid-search.mdx)
+- [CREATE TABLE Statement](../../sql/statements/create-table.mdx)
+- [String Functions](../../sql/functions/string.mdx)

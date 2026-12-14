@@ -1,0 +1,165 @@
+---
+title: "Run CoordinatorDB in Production"
+description: "Production deployment checklist: bootstrap config.xml with coordinator-db init, tune thread and connection limits, configure rotating logs and systemd, and monitor system.errors."
+language: en
+navigation:
+  label: "Production Deployment"
+---
+
+# Run CoordinatorDB in Production
+
+Once you have locked down users and TLS (see [Secure Your Server](./secure-your-server.mdx)) and configured backups (see [Back Up Data and Recover to Any Point in Time](./backup-and-pitr.mdx)), use this checklist to deploy CoordinatorDB reliably on a Linux production host.
+
+## 1. Bootstrap Config Files with `coordinator-db init`
+
+Generate starter `config.xml` and `users.xml.example` files in `/etc/coordinatordb`:
+
+```bash
+sudo mkdir -p /etc/coordinatordb /var/lib/coordinatordb/data /var/log/coordinatordb
+sudo coordinator-db init --path /etc/coordinatordb
+```
+
+Relative paths inside `config.xml` resolve against the directory containing `config.xml`. Use absolute paths in production so nothing depends on the shell's working directory.
+
+## 2. Set Production Limits and Logging (`config.xml`)
+
+Configure explicit memory, query, connection, and worker limits so a traffic spike degrades cleanly instead of exhausting RAM or file descriptors:
+
+```xml
+<coordinator>
+  <storage>
+    <data_dir>/var/lib/coordinatordb/data</data_dir>
+    <recovery_journal>/var/lib/coordinatordb/recovery_journal</recovery_journal>
+  </storage>
+
+  <native>
+    <host>0.0.0.0</host>
+    <port>24700</port>
+    <tls>
+      <enabled>true</enabled>
+      <certificate>/etc/coordinatordb/certs/server-cert.pem</certificate>
+      <private_key>/etc/coordinatordb/certs/server-key.pem</private_key>
+    </tls>
+  </native>
+
+  <http>
+    <enabled>true</enabled>
+    <host>127.0.0.1</host>
+    <port>24702</port>
+    <playground>
+      <enabled>false</enabled>
+    </playground>
+  </http>
+
+  <security>
+    <users_file>/etc/coordinatordb/users.xml</users_file>
+    <audit_log>/var/log/coordinatordb/audit.jsonl</audit_log>
+  </security>
+
+  <limits>
+    <max_server_memory>24G</max_server_memory>
+    <max_clients>4096</max_clients>
+    <max_running_queries>64</max_running_queries>
+    <max_query_time_sec>300</max_query_time_sec>
+    <max_sort_memory>1G</max_sort_memory>
+    <max_group_by_memory>1G</max_group_by_memory>
+    <io_threads>0</io_threads>
+    <query_workers>0</query_workers>
+  </limits>
+
+  <background>
+    <threads>16</threads>
+    <tasks_per_thread>2</tasks_per_thread>
+  </background>
+
+  <metrics>
+    <collect_connections>true</collect_connections>
+  </metrics>
+
+  <logger>
+    <level>information</level>
+    <log>/var/log/coordinatordb/coordinator-server.log</log>
+    <errorlog>/var/log/coordinatordb/coordinator-server.err.log</errorlog>
+    <size>500M</size>
+    <count>10</count>
+  </logger>
+</coordinator>
+```
+
+Key limits to understand:
+
+- **`<max_server_memory>`**: set to 70%–80% of host RAM.
+- **`<max_clients>`** (default `4096`): caps total TCP + HTTP connections.
+- **`<max_running_queries>`** (default `0`, unlimited): cap concurrent queries so bursts return `TOO_MANY_QUERIES` (`6003`) instead of causing OOMs.
+- **`<io_threads>`** and **`<query_workers>`**: leave at `0` (auto) unless you are pinning CoordinatorDB to a subset of CPU cores (`io_threads` defaults to `min(cpus, 8).max(2)`; `query_workers` defaults to `(cpus * 2).clamp(8, 128)`).
+- **`<logger>`**: `<level>information</level>` avoids logging every SQL query body to disk while `<errorlog>` captures errors separately and rotates automatically (`<size>` / `<count>`). Remember `<audit_log>` is append-only — rotate it with `logrotate`.
+
+## 3. Run Under `systemd` and Wire Health Checks
+
+Create a dedicated `coordinatordb` service account, lock down permissions on `/etc/coordinatordb/users.xml` and private keys (`chmod 600`), and install `/etc/systemd/system/coordinatordb.service`:
+
+```ini
+[Unit]
+Description=CoordinatorDB Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=coordinatordb
+Group=coordinatordb
+Environment=TMPDIR=/mnt/nvme/tmp
+ExecStart=/usr/local/bin/coordinator-db serve --config /etc/coordinatordb/config.xml
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Enable and start the service, then verify health via `/ping` (returns HTTP `200 OK` with `Ok.` and requires no login):
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now coordinatordb
+curl -s http://127.0.0.1:24702/ping
+```
+
+## 4. Monitor Errors, Connections, and Live Queries
+
+Check recorded server errors since startup via `system.errors` (pass `SETTINGS system_events_show_zero_values = 1` if you want all registered codes including zero-count ones):
+
+```sql
+SELECT error_code, error_name, occurrences, last_seen_at, last_message
+FROM system.errors
+WHERE occurrences > 0
+ORDER BY occurrences DESC, error_code;
+```
+
+::: sql-output
+| error_code | error_name | occurrences | last_seen_at | last_message |
+| ---: | --- | ---: | --- | --- |
+| 1002 | UNKNOWN_TABLE | 3 | 2026-06-14 09:42:11 | Unknown table old_events |
+| 6003 | TOO_MANY_QUERIES | 1 | 2026-06-14 10:05:03 | Maximum running queries exceeded |
+:::
+
+Check open client sessions and currently executing queries anytime:
+
+```sql
+SELECT connection_protocol, user_name, connection_state, count() AS conns
+FROM system.client_connections
+GROUP BY connection_protocol, user_name, connection_state;
+
+SELECT query_id, user_name, round(elapsed_seconds, 2) AS elapsed_s, memory_bytes
+FROM system.running_queries
+ORDER BY elapsed_seconds DESC;
+```
+
+## See Also
+
+- [Secure Your Server (Users, RBAC, and TLS)](./secure-your-server.mdx)
+- [Back Up Data and Recover to Any Point in Time](./backup-and-pitr.mdx)
+- [Server Setup Reference](../../server/setup.mdx)
+- [Logging](../../operations/logging.mdx)
+- [System Limits](../../operations/limits.mdx)

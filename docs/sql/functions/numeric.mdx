@@ -96,32 +96,92 @@ All rounding functions keep the input type and take an optional integer `N` (def
 
 `exp`, `ln`, and `tanh` preserve `Float32` and `BFloat16`; all other functions below return `Float64`.
 
-<ParamField name="pow(x, y) / sqrt(x)" type="Float64" post={["case-insensitive"]}>
-  Power `x^y` and square root.
+<ParamField name="pow(x, y)" type="Float64" post={["case-insensitive"]}>
+  Raises `x` to the power `y` (`x^y`). Example: `pow(2, 10)` → `1024`.
 </ParamField>
 
-<ParamField name="exp(x) / ln(x) / log2(x) / log10(x)" type="Float64 | Float32 | BFloat16" post={["case-insensitive"]}>
-  Exponential `e^x` and base-`e`, base-2, base-10 logarithms.
+<ParamField name="sqrt(x)" type="Float64" post={["case-insensitive"]}>
+  Square root of `x`. Example: `sqrt(81)` → `9`.
+</ParamField>
+
+<ParamField name="exp(x)" type="Float64 | Float32 | BFloat16" post={["case-insensitive"]}>
+  Exponential `e^x`. Example: `exp(0)` → `1`.
+</ParamField>
+
+<ParamField name="ln(x)" type="Float64 | Float32 | BFloat16" post={["case-insensitive"]}>
+  Natural (base-`e`) logarithm of `x`. Example: `ln(1)` → `0`.
+</ParamField>
+
+<ParamField name="log2(x)" type="Float64" post={["case-insensitive"]}>
+  Base-2 logarithm of `x`. Example: `log2(8)` → `3`.
+</ParamField>
+
+<ParamField name="log10(x)" type="Float64" post={["case-insensitive"]}>
+  Base-10 logarithm of `x`. Example: `log10(1000)` → `3`.
 </ParamField>
 
 <ParamField name="pi()" type="Float64" post={["case-insensitive"]}>
-  Constant `pi` (`3.141592653589793`). Use `exp(1)` for Euler's `e`.
+  Constant `pi` (use `exp(1)` for Euler's `e`). Example: `pi()` → `3.141592653589793`.
 </ParamField>
 
-<ParamField name="degrees(x) / radians(x)" type="Float64" post={["case-insensitive"]}>
-  Convert between radians and degrees.
+<ParamField name="degrees(x)" type="Float64" post={["case-insensitive"]}>
+  Converts radians to degrees. Example: `degrees(pi())` → `180`.
 </ParamField>
 
-<ParamField name="sin(x) / cos(x) / tan(x)" type="Float64" post={["case-insensitive"]}>
-  Standard trigonometric functions (radians).
+<ParamField name="radians(x)" type="Float64" post={["case-insensitive"]}>
+  Converts degrees to radians. Example: `radians(180)` → `3.141592653589793`.
 </ParamField>
 
-<ParamField name="asin(x) / acos(x) / atan(x) / atan2(y, x)" type="Float64" post={["case-insensitive"]}>
-  Inverse trigonometric functions (radians).
+<ParamField name="sin(x)" type="Float64" post={["case-insensitive"]}>
+  Sine of `x` (in radians). Example: `sin(0)` → `0`.
 </ParamField>
 
-<ParamField name="sinh(x) / cosh(x) / tanh(x) / asinh(x) / acosh(x) / atanh(x)" type="Float64 | Float32 | BFloat16" post={["tanh: case-insensitive"]}>
-  Hyperbolic and inverse hyperbolic functions.
+<ParamField name="cos(x)" type="Float64" post={["case-insensitive"]}>
+  Cosine of `x` (in radians). Example: `cos(0)` → `1`.
+</ParamField>
+
+<ParamField name="tan(x)" type="Float64" post={["case-insensitive"]}>
+  Tangent of `x` (in radians). Example: `tan(0)` → `0`.
+</ParamField>
+
+<ParamField name="asin(x)" type="Float64" post={["case-insensitive"]}>
+  Arcsine of `x` (in radians). Example: `asin(0)` → `0`.
+</ParamField>
+
+<ParamField name="acos(x)" type="Float64" post={["case-insensitive"]}>
+  Arccosine of `x` (in radians). Example: `acos(1)` → `0`.
+</ParamField>
+
+<ParamField name="atan(x)" type="Float64" post={["case-insensitive"]}>
+  Arctangent of `x` (in radians). Example: `atan(0)` → `0`.
+</ParamField>
+
+<ParamField name="atan2(y, x)" type="Float64" post={["case-insensitive"]}>
+  Two-argument arctangent of `y / x` (in radians). Example: `atan2(0, 1)` → `0`.
+</ParamField>
+
+<ParamField name="sinh(x)" type="Float64">
+  Hyperbolic sine of `x`. Example: `sinh(0)` → `0`.
+</ParamField>
+
+<ParamField name="cosh(x)" type="Float64">
+  Hyperbolic cosine of `x`. Example: `cosh(0)` → `1`.
+</ParamField>
+
+<ParamField name="tanh(x)" type="Float64 | Float32 | BFloat16" post={["case-insensitive"]}>
+  Hyperbolic tangent of `x`. Example: `tanh(0)` → `0`.
+</ParamField>
+
+<ParamField name="asinh(x)" type="Float64">
+  Inverse hyperbolic sine of `x`. Example: `asinh(0)` → `0`.
+</ParamField>
+
+<ParamField name="acosh(x)" type="Float64">
+  Inverse hyperbolic cosine of `x`. Example: `acosh(1)` → `0`.
+</ParamField>
+
+<ParamField name="atanh(x)" type="Float64">
+  Inverse hyperbolic tangent of `x`. Example: `atanh(0)` → `0`.
 </ParamField>
 
 ## Random Generators
@@ -129,23 +189,23 @@ All rounding functions keep the input type and take an optional integer `N` (def
 Random generators are non-deterministic. Pass an optional dummy argument `x` (such as a row ID) to prevent two calls in the same query from sharing one value.
 
 <ParamField name="random_uint32([x])" type="UInt32" post={["case-insensitive"]}>
-  Random `UInt32`.
+  Random `UInt32`. Example: `random_uint32()` → `2841930512`.
 </ParamField>
 
 <ParamField name="random_uint64([x])" type="UInt64">
-  Random `UInt64`.
+  Random `UInt64`. Example: `random_uint64()` → `14820935184291047311`.
 </ParamField>
 
 <ParamField name="random_string(len[, x])" type="String">
-  `String` of `len` random bytes.
+  `String` of `len` random bytes. Example: `length(random_string(16))` → `16`.
 </ParamField>
 
 <ParamField name="random_fixed_string(len)" type="FixedString(len)">
-  `FixedString(len)` of random bytes (`len` must be constant).
+  `FixedString(len)` of random bytes (`len` must be constant). Example: `length(random_fixed_string(8))` → `8`.
 </ParamField>
 
 <ParamField name="random_printable_ascii(len[, x])" type="String">
-  `String` of `len` printable ASCII characters.
+  `String` of `len` printable ASCII characters. Example: `random_printable_ascii(6)` → `'k9#Qp2'`.
 </ParamField>
 
 ## See Also

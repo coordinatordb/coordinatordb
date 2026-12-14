@@ -1,0 +1,89 @@
+---
+title: "Choose a Binary Format"
+description: "Compare binary_column_blocks, binary_rows, message_pack, protobuf, and numpy to pick the fastest format for your pipeline."
+language: en
+navigation:
+  label: "Choose a Binary Format"
+---
+
+# Choose a Binary Format
+
+Text formats like CSV and JSON Lines are easy to read by eye, but turning millions of numbers into text and back again burns CPU and bandwidth. Binary formats skip text parsing so transfers stay smaller and much faster.
+
+CoordinatorDB ships with several built-in binary formats. Each one is built for a different job.
+
+## Quick Comparison
+
+| Format | Direction | Auto-Detected Extension | Schema Included? | Best For |
+| --- | --- | --- | --- | --- |
+| `binary_column_blocks` | Input & Output | `.native` | Yes | Fastest lossless transfer between CoordinatorDB servers |
+| `binary_rows` | Input only | `.bin`, `.rowbinary` | No (must pass schema) | Custom low-overhead row emitters |
+| `binary_rows_with_column_names` | Input & Output | — | Column names only | Compact row streams with known column types |
+| `binary_rows_with_column_names_and_types` | Input & Output | — | Names + SQL types | Self-describing row-by-row binary dumps |
+| `message_pack` | Input & Output | `.msgpk`, `.msgpack` | Inferred from arrays | Microservices and scripts already using MessagePack |
+| `protobuf` | Input & Output | `.pb`, `.protobuf` | External `.proto` or auto-generated | Strictly typed event pipelines and gRPC/Kafka services |
+| `numpy` | Input & Output | `.npy` | Yes (dtype + shape) | Python/NumPy vectors, embeddings, and ML arrays |
+
+> Looking for analytical files to share with Spark, DuckDB, or Pandas? Check out [Parquet](../parquet/query-and-export-parquet.mdx) (`parquet`) for compressed storage or [Arrow IPC](../parquet/stream-arrow-ipc-files.mdx) (`arrow_file`, `arrow_stream`) for fast columnar streams.
+
+## Inspect Supported Formats in SQL
+
+You can check every built-in format and its input/output support directly from `system.data_formats`:
+
+```sql
+SELECT format_name, supports_input, supports_output
+FROM system.data_formats
+WHERE format_name IN (
+    'binary_column_blocks',
+    'binary_rows',
+    'binary_rows_with_column_names',
+    'binary_rows_with_column_names_and_types',
+    'message_pack',
+    'numpy',
+    'protobuf'
+)
+ORDER BY format_name;
+```
+
+::: sql-output
+| format_name | supports_input | supports_output |
+| --- | ---: | ---: |
+| binary_column_blocks | 1 | 1 |
+| binary_rows | 1 | 0 |
+| binary_rows_with_column_names | 1 | 1 |
+| binary_rows_with_column_names_and_types | 1 | 1 |
+| message_pack | 1 | 1 |
+| numpy | 1 | 1 |
+| protobuf | 1 | 1 |
+:::
+
+## Which One Should You Pick?
+
+### Moving Data Between Two CoordinatorDB Servers
+
+Use **`binary_column_blocks`** (`.native`). It writes self-describing uncompressed columnar blocks that match CoordinatorDB's internal execution layout, so there is almost zero serialization overhead. Pipe it through `zstd` when sending over a slow network.
+
+### Streaming Events from Microservices
+
+- Use **`protobuf`** when your services already define `.proto` schemas (for example, Kafka topics or gRPC logs). Messages are length-delimited and strictly typed.
+- Use **`message_pack`** when you want a smaller, faster alternative to JSON Lines without maintaining `.proto` schema files. Each row is encoded as a compact MessagePack array.
+
+### Exchanging Numeric Arrays with Python and ML Tools
+
+Use **`numpy`** (`.npy`). A 1D NumPy array maps to a single scalar column, and a 2D array (like a matrix of `float32` embeddings) maps directly to an `Array(Float32)` column.
+
+### Writing a Custom High-Speed Row Producer
+
+Use **`binary_rows`** (input-only) or **`binary_rows_with_column_names_and_types`** (input and output) when your application writes rows one at a time in a tight loop and cannot buffer columnar blocks.
+
+## Terminal Safety Reminder
+
+All binary output formats are marked non-TTY-friendly. Always redirect stdout to a file (`> data.native`) or pipe it into another command (`| zstd > data.native.zst`) instead of printing binary bytes straight to an interactive terminal.
+
+## See Also
+
+- [Import and Export MessagePack](./import-and-export-messagepack.mdx)
+- [Exchange ML Data with NumPy](./exchange-ml-data-with-numpy.mdx)
+- [Load Protobuf and Binary Column Blocks](./load-protobuf-and-column-blocks.mdx)
+- [Other File Formats](../../data/other-formats.mdx)
+- [CLI Output Formats](../../clients/cli/output-formats.mdx)

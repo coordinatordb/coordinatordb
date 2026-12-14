@@ -479,6 +479,7 @@ fn format_eval_expr_sql(def: &TableDef, expr: &EvalExpr) -> Option<String> {
                     | DataType::Dynamic { .. }
                     | DataType::Json(_)
                     | DataType::AggregateFunction { .. }
+                    | DataType::Bitmap
             ) {
                 return None;
             }

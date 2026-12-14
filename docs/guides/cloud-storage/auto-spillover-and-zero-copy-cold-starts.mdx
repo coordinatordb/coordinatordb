@@ -1,0 +1,156 @@
+---
+title: "Auto-Spillover, Cold Starts, and Zero-Copy Replication"
+description: "Automatically drain full NVMe volumes to S3 or Cloudflare R2, hydrate new or read-only compute nodes in seconds via remote_metadata_sync, and replicate zero-copy over a shared bucket."
+language: en
+navigation:
+  label: "Spillover & Zero-Copy Cloud"
+---
+
+# Auto-Spillover, Cold Starts, and Zero-Copy Replication
+
+Storing data on AWS S3 or Cloudflare R2 unlocks three powerful cloud-native patterns in CoordinatorDB: automatic NVMe spillover when local disks fill up, instant cold starts for replacement or read-only compute nodes, and zero-copy replication where replicas never copy gigabytes of part bytes over the network.
+
+## 1. Automatic Hot NVMe -> Cold S3/R2 Spillover
+
+Attach `<max_disk_usage_percent>` (`1`–`100`) to your local NVMe `<volume>` and list a remote object-storage volume right after it inside `<policies>`:
+
+```xml
+<coordinator>
+  <storage>
+    <data_dir>/mnt/nvme/coordinatordb</data_dir>
+    <default_policy>hot_to_r2</default_policy>
+
+    <disks>
+      <disk>
+        <name>r2_shared</name>
+        <type>r2</type>
+        <account_id>0123456789abcdef0123456789abcdef</account_id>
+        <bucket>coordinatordb-prod</bucket>
+        <prefix>cluster-a/shard-1</prefix>
+        <credentials_from_env>true</credentials_from_env>
+        <metadata_path>meta-r2-shared</metadata_path>
+        <remote_metadata_sync>true</remote_metadata_sync>
+        <shared_bucket>true</shared_bucket>
+        <gc_grace_period_sec>3600</gc_grace_period_sec>
+        <cache>
+          <path>/mnt/nvme/cache-r2</path>
+          <max_size>50G</max_size>
+          <block_size>1M</block_size>
+          <write_through>true</write_through>
+        </cache>
+      </disk>
+    </disks>
+
+    <volumes>
+      <volume>
+        <name>hot_nvme</name>
+        <disk>default</disk>
+        <max_disk_usage_percent>85</max_disk_usage_percent>
+      </volume>
+      <volume>
+        <name>cold_r2</name>
+        <disk>r2_shared</disk>
+      </volume>
+    </volumes>
+
+    <policies>
+      <policy>
+        <name>hot_to_r2</name>
+        <volume>hot_nvme</volume>
+        <volume>cold_r2</volume>
+      </policy>
+    </policies>
+  </storage>
+</coordinator>
+```
+
+Once `hot_nvme` passes `85%` full:
+
+- New inserts automatically route straight to `cold_r2` so writes never fail with disk-full errors.
+- Background maintenance drains the oldest active parts from `default` onto `r2_shared` until local usage drops safely back under the threshold.
+
+You can also move any partition manually without waiting for spillover or TTL:
+
+```sql
+CHANGE TABLE events MOVE PARTITION 202604 TO DISK 'r2_shared';
+-- Or target a volume name:
+CHANGE TABLE events MOVE PARTITION 202604 TO VOLUME 'cold_r2';
+```
+
+Every move is crash-safe: CoordinatorDB copies the part first, records a durable move intent, publishes the new copy, and only then removes the original.
+
+## 2. Instant Cold Starts with `remote_metadata_sync`
+
+Object storage disks keep a fast local metadata index at `<metadata_path>` (`meta.ckpt` + `meta.wal`). Enabling `<remote_metadata_sync>true</remote_metadata_sync>` automatically uploads compact, CRC32C-verified snapshots of that metadata index to `<prefix>/_meta/latest.json` in your bucket.
+
+When you want to force an immediate metadata upload (for example, right before snapshotting a node or launching a fresh reader), run:
+
+```sql
+SYSTEM SYNC STORAGE METADATA 'r2_shared';
+-- Or omit the disk name to sync all object-storage disks:
+SYSTEM SYNC STORAGE METADATA;
+```
+
+If a machine dies and a replacement starts with an **empty** `<metadata_path>`, CoordinatorDB downloads `_meta/latest.json` and hydrates its full disk layout in seconds — without copying a single data blob out of S3 or R2.
+
+## 3. Attach Stateless Read-Only Compute Nodes (`<read_only>true</read_only>`)
+
+Because metadata hydrates from `_meta/`, you can spin up extra read-only nodes pointing at the same bucket and prefix for burst reporting or isolated BI queries:
+
+```xml
+<disk>
+  <name>r2_shared</name>
+  <type>r2</type>
+  <account_id>0123456789abcdef0123456789abcdef</account_id>
+  <bucket>coordinatordb-prod</bucket>
+  <prefix>cluster-a/shard-1</prefix>
+  <credentials_from_env>true</credentials_from_env>
+  <metadata_path>meta-r2-ro</metadata_path>
+  <remote_metadata_sync>true</remote_metadata_sync>
+  <read_only>true</read_only>
+  <cache>
+    <path>/mnt/nvme/cache-r2-ro</path>
+    <max_size>50G</max_size>
+  </cache>
+</disk>
+```
+
+Verify the read-only flag in `system.storage_targets`:
+
+```sql
+SELECT disk_name, disk_type, object_store_kind, read_only, uses_network
+FROM system.storage_targets
+WHERE disk_name = 'r2_shared';
+```
+
+::: sql-output
+| disk_name | disk_type | object_store_kind | read_only | uses_network |
+| --- | --- | --- | ---: | ---: |
+| r2_shared | object_storage | r2 | 1 | 1 |
+:::
+
+## 4. Zero-Copy Shared-Bucket Replication
+
+In a replicated shard, you normally stream every new part's bytes from primary to replica. When both the primary and its replicas point to the **same** S3/R2 `<bucket>` and `<prefix>` and set `<shared_bucket>true</shared_bucket>`:
+
+- Live replication and new-replica bootstrap send tiny ~80-byte blob pointers instead of gigabytes of part bytes — replicas catch up almost instantaneously and cost zero cross-AZ data transfer.
+- **Safe remote garbage collection**: replicas never delete objects from the shared bucket. Only the shard primary runs remote batch GC, and it waits `<gc_grace_period_sec>` (for example, `3600` seconds) after parts become inactive so active queries on replicas finish cleanly.
+
+Check where each partition currently lives across local NVMe and shared object storage:
+
+```sql
+SELECT partition_id, storage_disk, count() AS parts, sum(compressed_bytes) AS bytes
+FROM system.data_parts
+WHERE database_name = 'default'
+  AND table_name = 'events'
+  AND is_active = 1
+GROUP BY partition_id, storage_disk
+ORDER BY partition_id, storage_disk;
+```
+
+## See Also
+
+- [Scale Large Tables with Partitioning, TTL, and Tiered Storage](./partitioning-ttl-s3-r2.mdx)
+- [Set Up Primary-Replica Replication](../cluster/set-up-primary-replica-replication.mdx)
+- [Disks, S3 / Cloudflare R2, and Storage Policies](../../operations/storage/disks-and-policies.mdx)
+- [SYSTEM Statements](../../sql/statements/system.mdx)

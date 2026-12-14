@@ -1,0 +1,172 @@
+---
+title: "Use MVCC Transactions and Savepoints"
+description: "Run consistent read-only reports with Snapshot Isolation, undo partial work with SAVEPOINT, retry TRANSACTION_CONFLICT errors, and monitor system.transactions."
+language: en
+navigation:
+  label: "MVCC Transactions & Savepoints"
+---
+
+# Use MVCC Transactions and Savepoints
+
+CoordinatorDB runs transactions under **MVCC Snapshot Isolation** across `MergeColumns` tables, `Memory` tables, single-node DDL, and multi-shard clusters. When you start a transaction with `BEGIN`, CoordinatorDB pins a point-in-time snapshot:
+
+- Readers never block writers, and writers never block readers.
+- Your own uncommitted changes are visible to later queries inside the same transaction, and invisible to everyone else until `COMMIT`.
+- If a client disconnects before `COMMIT`, the transaction rolls back automatically.
+
+## 1. Set Up Sample Tables
+
+```sql
+CREATE TABLE invoices (
+    id UInt64,
+    customer String,
+    status String,
+    amount Int64
+) ENGINE = Memory;
+
+CREATE TABLE ledger_entries (
+    invoice_id UInt64,
+    kind String,
+    amount Int64
+) ORDER BY invoice_id;
+
+INSERT INTO invoices VALUES
+    (1, 'Acme', 'open', 300),
+    (2, 'Beta', 'open', 150);
+```
+
+## 2. Run Consistent Reports with `BEGIN TRANSACTION READ ONLY`
+
+Suppose you want to print both a summary total and a per-customer breakdown that add up to the exact same number, even while other sessions are adding or updating invoices. Start a `READ ONLY` transaction so every `SELECT` reads the exact same snapshot:
+
+```sql
+BEGIN TRANSACTION READ ONLY;
+
+SELECT count() AS open_count, sum(amount) AS open_total
+FROM invoices
+WHERE status = 'open';
+
+SELECT customer, amount
+FROM invoices
+WHERE status = 'open'
+ORDER BY customer;
+
+COMMIT;
+```
+
+::: sql-output
+| customer | amount |
+| --- | ---: |
+| Acme | 300 |
+| Beta | 150 |
+:::
+
+`READ ONLY` is also a safety rail for reporting jobs: any accidental `INSERT`, `UPDATE`, `DELETE`, or DDL fails immediately with `READ_ONLY` (`1017`). You can also switch an active transaction before its first write using `SET TRANSACTION READ ONLY`.
+
+## 3. Undo Part of a Transaction with `SAVEPOINT`
+
+Sometimes an optional step fails or changes its mind midway through a multi-step update. Use `SAVEPOINT` to mark a checkpoint, `ROLLBACK TO SAVEPOINT` to undo only the work after that mark, and `RELEASE SAVEPOINT` when you no longer need it:
+
+```sql
+BEGIN;
+
+UPDATE invoices SET status = 'paid' WHERE id = 1;
+INSERT INTO ledger_entries VALUES (1, 'payment', 300);
+
+SAVEPOINT optional_fee;
+INSERT INTO ledger_entries VALUES (1, 'late_fee', 25);
+
+-- Fee was waived: undo only the fee insert
+ROLLBACK TO SAVEPOINT optional_fee;
+RELEASE SAVEPOINT optional_fee;
+
+COMMIT;
+
+SELECT invoice_id, kind, amount FROM ledger_entries ORDER BY invoice_id, kind;
+```
+
+::: sql-output
+| invoice_id | kind | amount |
+| ---: | --- | ---: |
+| 1 | payment | 300 |
+:::
+
+If a statement fails inside an explicit transaction (for example, a constraint error), the transaction enters the `aborted` state and rejects further SQL until you run `ROLLBACK` or `ROLLBACK TO SAVEPOINT <name>` to recover to an earlier checkpoint.
+
+## 4. Handle `TRANSACTION_CONFLICT` with a Retry Loop
+
+CoordinatorDB uses **First-Committer-Wins** conflict detection. If two concurrent transactions modify the same row (or collide on DDL):
+
+1. The first transaction to reach `COMMIT` succeeds.
+2. The second fails with `TRANSACTION_CONFLICT` (code `1110`, HTTP `409 Conflict`) and rolls back automatically.
+
+Treat `TRANSACTION_CONFLICT` as a normal, retryable error in application code — re-run the whole transaction from `BEGIN` with fresh reads and a short backoff:
+
+```rust
+use coordinator::{Connection, ErrorCode};
+
+fn mark_invoice_paid(db: &mut Connection, invoice_id: u64) -> coordinator::Result<()> {
+    for attempt in 0..3 {
+        db.execute("BEGIN")?;
+        let step = (|| -> coordinator::Result<()> {
+            db.execute(&format!(
+                "UPDATE invoices SET status = 'paid' WHERE id = {invoice_id}"
+            ))?;
+            db.execute(&format!(
+                "INSERT INTO ledger_entries VALUES ({invoice_id}, 'payment', 150)"
+            ))?;
+            db.execute("COMMIT")
+        })();
+
+        match step {
+            Ok(()) => return Ok(()),
+            Err(err) if err.error_code() == ErrorCode::TransactionConflict && attempt < 2 => {
+                // Transaction already rolled back on conflict; retry with a fresh snapshot
+                continue;
+            }
+            Err(err) => {
+                let _ = db.execute("ROLLBACK");
+                return Err(err);
+            }
+        }
+    }
+    unreachable!()
+}
+```
+
+## 5. Inspect Open Transactions in `system.transactions`
+
+While a transaction is open, query `system.transactions` from another session (or the same session) to see active transactions, access modes, snapshot LSNs, savepoint counts, and how long each transaction has been open:
+
+```sql
+SELECT
+    tx_id,
+    user,
+    database,
+    state,
+    mode,
+    savepoints,
+    tables_modified,
+    round(elapsed_seconds, 2) AS elapsed_s
+FROM system.transactions
+ORDER BY tx_id;
+```
+
+::: sql-output
+| tx_id | user | database | state | mode | savepoints | tables_modified | elapsed_s |
+| ---: | --- | --- | --- | --- | ---: | ---: | ---: |
+| 14 | default | default | active | READ WRITE | 1 | 2 | 0.42 |
+:::
+
+A few practical limits to keep in mind:
+
+- Keep transactions short so old MVCC snapshots do not hold back background cleanup.
+- Maintenance commands (`OPTIMIZE TABLE`, `SYSTEM ...`, `KILL MUTATION`, and `CHANGE TABLE` partition or `REALIZE`/`CLEAR INDEX` commands) cannot run inside an open transaction.
+- In a multi-shard cluster, inspect cluster-wide 2PC transactions in `system.distributed_transactions`. Over stateless HTTP, an entire `BEGIN; ...; COMMIT;` must finish inside one `POST` request.
+
+## See Also
+
+- [Transactions, Triggers, and Stored Procedures](./transactions-triggers-procedures.mdx)
+- [Transaction Management](../../sql/statements/transactions.mdx)
+- [System Tables and Metadata](../../sql/meta/overview.mdx)
+- [Error Codes Reference](../../operations/error-codes.mdx)

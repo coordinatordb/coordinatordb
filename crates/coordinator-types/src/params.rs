@@ -327,6 +327,7 @@ pub fn infer_value_type(value: &Value) -> DataType {
         }
         Value::Dynamic(inner) => inner.0.clone(),
         Value::Json(_) => DataType::Json(Arc::new(JsonDef::default())),
+        Value::Bitmap(_) => DataType::Bitmap,
         Value::Variant(_) | Value::AggState(_) => DataType::String,
     }
 }

@@ -1,0 +1,141 @@
+---
+title: "Upsert and Sync Tables"
+description: "Insert new rows or update existing ones cleanly with ON CONFLICT, REPLACE INTO, MERGE INTO, and RETURNING."
+language: en
+navigation:
+  label: "Upsert & Sync Tables"
+---
+
+# Upsert and Sync Tables
+
+When fresh data arrives from an app or a daily sync job, some rows are brand new and some already exist. Instead of checking every row manually, use `ON CONFLICT`, `REPLACE INTO`, or `MERGE INTO`.
+
+Start with a small inventory table:
+
+```sql
+CREATE TABLE inventory (
+    sku String,
+    name String,
+    qty Int64
+) ORDER BY sku;
+
+INSERT INTO inventory VALUES
+    ('A-100', 'USB Cable', 10),
+    ('B-200', 'Desk Lamp', 4);
+```
+
+## Insert or Update with `ON CONFLICT`
+
+Use `ON CONFLICT (key) DO UPDATE` to add new items and update matching ones in one statement. Inside `SET`, `excluded.<col>` refers to the incoming value, while `inventory.<col>` refers to the existing row:
+
+```sql
+INSERT INTO inventory (sku, name, qty) VALUES
+    ('A-100', 'USB Cable', 5),
+    ('C-300', 'Mouse Pad', 20)
+ON CONFLICT (sku) DO UPDATE SET
+    qty = inventory.qty + excluded.qty
+RETURNING sku, name, qty;
+```
+
+::: sql-output
+| sku | name | qty |
+| --- | --- | ---: |
+| A-100 | USB Cable | 15 |
+| C-300 | Mouse Pad | 20 |
+:::
+
+Adding `RETURNING` hands back the exact rows that were inserted or updated — no second `SELECT` needed.
+
+## Skip Existing Rows with `ON CONFLICT DO NOTHING`
+
+If you only want to add missing items and leave existing ones untouched:
+
+```sql
+INSERT INTO inventory (sku, name, qty) VALUES
+    ('A-100', 'USB Cable', 99),
+    ('D-400', 'Notebook', 12)
+ON CONFLICT (sku) DO NOTHING
+RETURNING sku, name, qty;
+```
+
+::: sql-output
+| sku | name | qty |
+| --- | --- | ---: |
+| D-400 | Notebook | 12 |
+:::
+
+`A-100` already existed, so it was skipped and left out of the `RETURNING` output.
+
+## Overwrite Whole Rows with `REPLACE INTO`
+
+When you want to replace matching rows completely instead of writing out every column in `DO UPDATE`:
+
+```sql
+REPLACE INTO inventory (sku, name, qty) VALUES
+    ('B-200', 'LED Desk Lamp', 8)
+RETURNING sku, name, qty;
+```
+
+::: sql-output
+| sku | name | qty |
+| --- | --- | ---: |
+| B-200 | LED Desk Lamp | 8 |
+:::
+
+On `MergeColumns` tables, `ON CONFLICT` and `REPLACE INTO` match conflicts using explicit `(col, ...)` columns or the table's `PRIMARY KEY`. On `Memory` tables, they match on `UNIQUE` constraints.
+
+## Sync Inserts, Updates, and Deletes with `MERGE INTO`
+
+When an incoming batch can add, update, **and** delete rows at the same time, use `MERGE INTO`.
+
+Suppose a staging batch arrives from your warehouse:
+
+```sql
+CREATE TEMPORARY TABLE incoming (
+    sku String,
+    name String,
+    delta Int64,
+    op String
+);
+
+INSERT INTO incoming VALUES
+    ('A-100', 'USB Cable', -5, 'adjust'),
+    ('B-200', 'LED Desk Lamp', 0, 'delete'),
+    ('E-500', 'Keyboard', 7, 'adjust');
+```
+
+Apply all three changes atomically in one statement:
+
+```sql
+MERGE INTO inventory AS t
+USING incoming AS s
+ON t.sku = s.sku
+WHEN MATCHED AND s.op = 'delete' THEN
+    DELETE
+WHEN MATCHED THEN
+    UPDATE SET qty = t.qty + s.delta
+WHEN NOT MATCHED THEN
+    INSERT (sku, name, qty) VALUES (s.sku, s.name, s.delta);
+
+SELECT sku, name, qty
+FROM inventory
+ORDER BY sku;
+```
+
+::: sql-output
+| sku | name | qty |
+| --- | --- | ---: |
+| A-100 | USB Cable | 10 |
+| C-300 | Mouse Pad | 20 |
+| D-400 | Notebook | 12 |
+| E-500 | Keyboard | 7 |
+:::
+
+You can also add a `WHEN NOT MATCHED BY SOURCE` branch if you want to clean up target rows that are missing from the source table.
+
+## See Also
+
+- [INSERT Statement](../../sql/statements/insert.mdx)
+- [MERGE Statement](../../sql/statements/merge.mdx)
+- [UPDATE Statement](../../sql/statements/update.mdx)
+- [DELETE Statement](../../sql/statements/delete.mdx)

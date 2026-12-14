@@ -63,111 +63,139 @@ SELECT
 Functions below are case-sensitive unless marked `case-insensitive`.
 
 <ParamField name="if(cond, then_val, else_val)" type="supertype" post={["case-insensitive"]}>
-  Returns `then_val` when `cond` is true, else `else_val`.
+  Returns `then_val` when `cond` is true, else `else_val`. Example: `if(10 > 5, 'high', 'low')` → `'high'`.
 </ParamField>
 
 <ParamField name="multiIf(c1, t1, ..., else_val)" type="supertype">
-  Returns the first `t_i` whose condition `c_i` is true, else `else_val`.
+  Returns the first `t_i` whose condition `c_i` is true, else `else_val`. Example: `multiIf(82 >= 90, 'A', 82 >= 80, 'B', 'C')` → `'B'`.
 </ParamField>
 
 <ParamField name="caseWithExpression(expr, v1, r1, ..., else_val)" type="supertype">
-  Functional form of `CASE expr WHEN v1 THEN r1 ... ELSE else_val END`.
+  Functional form of `CASE expr WHEN v1 THEN r1 ... ELSE else_val END`. Example: `caseWithExpression(2, 1, 'a', 2, 'b', 'c')` → `'b'`.
 </ParamField>
 
-<ParamField name="greatest(x1, x2, ...) / least(x1, x2, ...)" type="supertype" post={["case-insensitive"]}>
-  Largest / smallest value among two or more arguments.
+<ParamField name="greatest(x1, x2, ...)" type="supertype" post={["case-insensitive"]}>
+  Largest value among two or more arguments. Example: `greatest(3, 10, 7)` → `10`.
 </ParamField>
 
-<ParamField name="is_in(x, set) / is_not_in(x, set)" type="UInt8">
-  Functional forms of `x IN set` and `x NOT IN set` returning `1` or `0`.
+<ParamField name="least(x1, x2, ...)" type="supertype" post={["case-insensitive"]}>
+  Smallest value among two or more arguments. Example: `least(3, 10, 7)` → `3`.
+</ParamField>
+
+<ParamField name="is_in(x, set)" type="UInt8">
+  Functional form of `x IN set` returning `1` if `x` is in `set`, else `0`. Example: `is_in(1, (1, 2, 3))` → `1`.
+</ParamField>
+
+<ParamField name="is_not_in(x, set)" type="UInt8">
+  Functional form of `x NOT IN set` returning `1` if `x` is not in `set`, else `0`. Example: `is_not_in(4, (1, 2, 3))` → `1`.
 </ParamField>
 
 ## NULL Helpers
 
 <ParamField name="coalesce(x1, x2, ...)" type="supertype" post={["case-insensitive"]}>
-  First non-`NULL` argument, or `NULL`.
+  First non-`NULL` argument, or `NULL`. Example: `coalesce(NULL, 'fallback')` → `'fallback'`.
 </ParamField>
 
 <ParamField name="ifNull(x, alt)" type="supertype" post={["case-insensitive"]}>
-  Returns `x` if non-`NULL`, else `alt`.
+  Returns `x` if non-`NULL`, else `alt`. Example: `ifNull(NULL, 0)` → `0`.
 </ParamField>
 
 <ParamField name="nullIf(x, y)" type="Nullable(T)" post={["case-insensitive"]}>
-  Returns `NULL` if `x = y`, else `x`.
+  Returns `NULL` if `x = y`, else `x`. Example: `nullIf(5, 5)` → `NULL`.
 </ParamField>
 
-<ParamField name="is_null(x) / is_not_null(x)" type="UInt8" post={["is_null: case-insensitive"]}>
-  Returns `1` if `x` is `NULL` / non-`NULL`.
+<ParamField name="is_null(x)" type="UInt8" post={["case-insensitive"]}>
+  Returns `1` if `x` is `NULL`, else `0`. Example: `is_null(NULL)` → `1`.
+</ParamField>
+
+<ParamField name="is_not_null(x)" type="UInt8">
+  Returns `1` if `x` is non-`NULL`, else `0`. Example: `is_not_null('x')` → `1`.
 </ParamField>
 
 <ParamField name="is_nullable(x)" type="UInt8">
-  Returns `1` if the static type of `x` is `Nullable(...)`.
+  Returns `1` if the static type of `x` is `Nullable(...)`, else `0`. Example: `is_nullable(to_nullable(1))` → `1`.
 </ParamField>
 
 <ParamField name="is_zero_or_null(x)" type="UInt8">
-  Returns `1` if numeric `x` is `0` or `NULL`.
+  Returns `1` if numeric `x` is `0` or `NULL`, else `0`. Example: `is_zero_or_null(0)` → `1`.
 </ParamField>
 
 <ParamField name="to_nullable(x)" type="Nullable(T)">
-  Wraps `x` in `Nullable(...)`.
+  Wraps `x` in `Nullable(...)`. Example: `toTypeName(to_nullable(1))` → `'Nullable(UInt8)'`.
 </ParamField>
 
 <ParamField name="assume_not_null(x)" type="T">
-  Unwraps `Nullable(T)` to `T` (replaces `NULL` with `T`'s default).
+  Unwraps `Nullable(T)` to `T` (replaces `NULL` with `T`'s default). Example: `assume_not_null(CAST(NULL AS Nullable(Int32)))` → `0`.
 </ParamField>
 
 ## Type, Variant, Sequence, and Session Helpers
 
 <ParamField name="toTypeName(x)" type="String">
-  Static CoordinatorDB type name of `x`.
+  Static CoordinatorDB type name of `x`. Example: `toTypeName(1 + 300)` → `'UInt32'`.
 </ParamField>
 
 <ParamField name="default_value_for_type('T')" type="T">
-  Default zero/empty value for type `'T'`.
+  Default zero/empty value for type `'T'`. Example: `default_value_for_type('Date')` → `1970-01-01`.
 </ParamField>
 
 <ParamField name="variant_type(v)" type="String">
-  Active member type name of each row in a [`Variant`](../data-types/variant.mdx) column.
+  Active member type name of each row in a [`Variant`](../data-types/variant.mdx) column. Example: `variant_type(CAST(to_int64(42) AS Variant(String, Int64)))` → `'Int64'`.
 </ParamField>
 
 <ParamField name="variant_element(v, 'T'[, default])" type="T">
-  Extracts member `'T'` from a `Variant` (or array of variants).
+  Extracts member `'T'` from a `Variant` (or array of variants). Example: `variant_element(CAST(to_int64(42) AS Variant(String, Int64)), 'Int64')` → `42`.
 </ParamField>
 
 <ParamField name="dynamic_type(x)" type="String">
-  Active runtime type name of each row in a [`Dynamic`](../data-types/dynamic.mdx) column (`'None'` for `NULL`).
+  Active runtime type name of each row in a [`Dynamic`](../data-types/dynamic.mdx) column (`'None'` for `NULL`). Example: `dynamic_type(CAST('hello' AS Dynamic))` → `'String'`.
 </ParamField>
 
 <ParamField name="nested(names, arr1, ...)" type="Array(Tuple(...))">
-  Combines parallel equal-length arrays into a [`Nested`](../data-types/nested.mdx) array of named tuples.
+  Combines parallel equal-length arrays into a [`Nested`](../data-types/nested.mdx) array of named tuples. Example: `nested(['k', 'v'], ['a', 'b'], [1, 2])` → `[('a',1),('b',2)]`.
 </ParamField>
 
-<ParamField name="nextval(name) / currval(name) / lastval() / setval(name, val[, is_called])" type="integer" post={["case-insensitive"]}>
-  Advance, read, or reset sequences (see [CREATE SEQUENCE](../statements/create-sequence.mdx)).
+<ParamField name="nextval(name)" type="integer" post={["case-insensitive"]}>
+  Advances the named sequence and returns its next value (see [CREATE SEQUENCE](../statements/create-sequence.mdx)). Example: `nextval('order_seq')` → `100`.
+</ParamField>
+
+<ParamField name="currval(name)" type="integer" post={["case-insensitive"]}>
+  Returns the last value generated by `nextval(name)` in the current session. Example: `currval('order_seq')` → `100`.
+</ParamField>
+
+<ParamField name="lastval()" type="integer" post={["case-insensitive"]}>
+  Returns the last value generated by any sequence in the current session. Example: `lastval()` → `100`.
+</ParamField>
+
+<ParamField name="setval(name, val[, is_called])" type="integer" post={["case-insensitive"]}>
+  Resets the sequence counter to `val` and returns `val`. Example: `setval('order_seq', 200)` → `200`.
 </ParamField>
 
 <ParamField name="current_database()" type="String">
-  Active database name for the current session.
+  Active database name for the current session. Example: `current_database()` → `'default'`.
 </ParamField>
 
 <ParamField name="finalize_aggregation(state)" type="result type">
-  Computes the scalar result of a single `-State` value without `GROUP BY`.
+  Computes the scalar result of a single `-State` value without `GROUP BY`. Example: `finalize_aggregation(hex_decode('0500000000000000')::AggregateFunction(sum, UInt64))` → `5`.
 </ParamField>
 
 <ParamField name="is_constant(x)" type="UInt8">
-  Returns `1` if `x` is a compile-time constant.
+  Returns `1` if `x` is a compile-time constant, else `0`. Example: `is_constant(1 + 2)` → `1`.
 </ParamField>
 
-<ParamField name="identity(x) / materialize(x)" type="same as x">
-  Disables constant folding / turns a constant into a full column (useful for benchmarks and testing).
+<ParamField name="identity(x)" type="same as x">
+  Returns `x` unchanged while disabling constant folding (useful for benchmarks and testing). Example: `identity(42)` → `42`.
+</ParamField>
+
+<ParamField name="materialize(x)" type="same as x">
+  Turns a constant `x` into a full column while preserving its value (useful for benchmarks and testing). Example: `materialize(42)` → `42`.
 </ParamField>
 
 <ParamField name="ignore(x1, ...)" type="UInt8">
-  Evaluates arguments and always returns `0`.
+  Evaluates arguments and always returns `0`. Example: `ignore(1, 'abc')` → `0`.
 </ParamField>
 
 <ParamField name="throw_if(cond[, msg])" type="UInt8">
-  Raises `FUNCTION_THROW_IF_VALUE_IS_NON_ZERO` if numeric `cond` is non-zero; otherwise returns `0`.
+  Raises `FUNCTION_THROW_IF_VALUE_IS_NON_ZERO` if numeric `cond` is non-zero; otherwise returns `0`. Example: `throw_if(0, 'failed')` → `0`.
 </ParamField>
 
 ## See Also

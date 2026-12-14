@@ -22,89 +22,173 @@ SELECT
 ## Error-Handling Suffixes
 
 <ParamField name="to_<type>(x)" type="Target">
-  Converts `x` to `Target`, raising an error on failure (`CANNOT_PARSE_TEXT` / type-specific parse errors, `CANNOT_CONVERT_TYPE` on overflow, or `TOO_LARGE_STRING_SIZE` for `to_fixed_string`).
+  Converts `x` to `Target`, raising an error on failure (`CANNOT_PARSE_TEXT` / type-specific parse errors, `CANNOT_CONVERT_TYPE` on overflow, or `TOO_LARGE_STRING_SIZE` for `to_fixed_string`). Example: `to_int64('42')` → `42`.
 </ParamField>
 
 <ParamField name="to_<type>_or_null(x)" type="Nullable(Target)">
-  Returns `NULL` if `x` cannot be parsed or converted.
+  Returns `NULL` if `x` cannot be parsed or converted. Example: `to_int64_or_null('not-a-number')` → `NULL`.
 </ParamField>
 
 <ParamField name="to_<type>_or_zero(x)" type="Target">
-  Returns the target type's zero or epoch default (`0`, `1970-01-01`, `0.0.0.0`, etc.) on failure.
+  Returns the target type's zero or epoch default (`0`, `1970-01-01`, `0.0.0.0`, etc.) on failure. Example: `to_int64_or_zero('bad')` → `0`.
 </ParamField>
 
 <ParamField name="to_<type>_or_default(x[, default])" type="Target">
-  Returns `default` if supplied, otherwise the target type's default value on failure.
+  Returns `default` if supplied, otherwise the target type's default value on failure. Example: `to_ipv4_or_default('bad', to_ipv4('127.0.0.1'))` → `127.0.0.1`.
 </ParamField>
 
 ## Full-Family Conversion Functions (`base`, `_or_null`, `_or_zero`, `_or_default`)
 
-<ParamField name="to_int8..to_int256(x)" type="Int8 | Int16 | Int32 | Int64 | Int128 | Int256">
-  Signed integer conversions (`to_int8`, `to_int16`, `to_int32`, `to_int64`, `to_int128`, `to_int256`) — each supports base, `_or_null`, `_or_zero`, and `_or_default`.
+<ParamField name="to_int8(x)" type="Int8">
+  Converts `x` to signed `Int8` (also `_or_null`, `_or_zero`, `_or_default`). Example: `to_int8('-8')` → `-8`.
 </ParamField>
 
-<ParamField name="to_uint8..to_uint256(x)" type="UInt8 | UInt16 | UInt32 | UInt64 | UInt128 | UInt256">
-  Unsigned integer conversions (`to_uint8`, `to_uint16`, `to_uint32`, `to_uint64`, `to_uint128`, `to_uint256`) — each supports base, `_or_null`, `_or_zero`, and `_or_default`.
+<ParamField name="to_int16(x)" type="Int16">
+  Converts `x` to signed `Int16` (also `_or_null`, `_or_zero`, `_or_default`). Example: `to_int16('-16')` → `-16`.
 </ParamField>
 
-<ParamField name="to_float16 / to_float32 / to_float64(x)" type="Float16 | Float32 | Float64">
-  IEEE floating-point conversions — each supports base, `_or_null`, `_or_zero`, and `_or_default`.
+<ParamField name="to_int32(x)" type="Int32">
+  Converts `x` to signed `Int32` (also `_or_null`, `_or_zero`, `_or_default`). Example: `to_int32('-32')` → `-32`.
 </ParamField>
 
-<ParamField name="to_decimal32..to_decimal256(x, scale)" type="Decimal32 | Decimal64 | Decimal128 | Decimal256">
-  Fixed-point decimal conversions (`to_decimal32`, `to_decimal64`, `to_decimal128`, `to_decimal256`) with explicit `scale` — each supports base, `_or_null`, `_or_zero`, and `_or_default`.
+<ParamField name="to_int64(x)" type="Int64">
+  Converts `x` to signed `Int64` (also `_or_null`, `_or_zero`, `_or_default`). Example: `to_int64('-64')` → `-64`.
 </ParamField>
 
-<ParamField name="to_date / to_date32 / to_datetime / to_datetime64" type="Date | Date32 | DateTime | DateTime64">
-  Calendar and timestamp conversions (`to_date(x[, tz])`, `to_date32(x[, tz])`, `to_datetime(x[, tz])`, `to_datetime64(x, scale[, tz])`) — each supports base, `_or_null`, `_or_zero`, and `_or_default`.
+<ParamField name="to_int128(x)" type="Int128">
+  Converts `x` to signed `Int128` (also `_or_null`, `_or_zero`, `_or_default`). Example: `to_int128('-128')` → `-128`.
 </ParamField>
 
-<ParamField name="to_uuid / to_ipv4 / to_ipv6(x)" type="UUID | IPv4 | IPv6">
-  Identifier and IP address conversions — each supports base, `_or_null`, `_or_zero`, and `_or_default`.
+<ParamField name="to_int256(x)" type="Int256">
+  Converts `x` to signed `Int256` (also `_or_null`, `_or_zero`, `_or_default`). Example: `to_int256('-256')` → `-256`.
+</ParamField>
+
+<ParamField name="to_uint8(x)" type="UInt8">
+  Converts `x` to unsigned `UInt8` (also `_or_null`, `_or_zero`, `_or_default`). Example: `to_uint8('8')` → `8`.
+</ParamField>
+
+<ParamField name="to_uint16(x)" type="UInt16">
+  Converts `x` to unsigned `UInt16` (also `_or_null`, `_or_zero`, `_or_default`). Example: `to_uint16('16')` → `16`.
+</ParamField>
+
+<ParamField name="to_uint32(x)" type="UInt32">
+  Converts `x` to unsigned `UInt32` (also `_or_null`, `_or_zero`, `_or_default`). Example: `to_uint32('32')` → `32`.
+</ParamField>
+
+<ParamField name="to_uint64(x)" type="UInt64">
+  Converts `x` to unsigned `UInt64` (also `_or_null`, `_or_zero`, `_or_default`). Example: `to_uint64('64')` → `64`.
+</ParamField>
+
+<ParamField name="to_uint128(x)" type="UInt128">
+  Converts `x` to unsigned `UInt128` (also `_or_null`, `_or_zero`, `_or_default`). Example: `to_uint128('128')` → `128`.
+</ParamField>
+
+<ParamField name="to_uint256(x)" type="UInt256">
+  Converts `x` to unsigned `UInt256` (also `_or_null`, `_or_zero`, `_or_default`). Example: `to_uint256('256')` → `256`.
+</ParamField>
+
+<ParamField name="to_float16(x)" type="Float16">
+  Converts `x` to IEEE 754 `Float16` (also `_or_null`, `_or_zero`, `_or_default`). Example: `to_float16('1.5')` → `1.5`.
+</ParamField>
+
+<ParamField name="to_float32(x)" type="Float32">
+  Converts `x` to IEEE 754 `Float32` (also `_or_null`, `_or_zero`, `_or_default`). Example: `to_float32('1.5')` → `1.5`.
+</ParamField>
+
+<ParamField name="to_float64(x)" type="Float64">
+  Converts `x` to IEEE 754 `Float64` (also `_or_null`, `_or_zero`, `_or_default`). Example: `to_float64('2.5')` → `2.5`.
+</ParamField>
+
+<ParamField name="to_decimal32(x, scale)" type="Decimal32(scale)">
+  Converts `x` to fixed-point `Decimal32(scale)` (also `_or_null`, `_or_zero`, `_or_default`). Example: `to_decimal32('12.34', 2)` → `12.34`.
+</ParamField>
+
+<ParamField name="to_decimal64(x, scale)" type="Decimal64(scale)">
+  Converts `x` to fixed-point `Decimal64(scale)` (also `_or_null`, `_or_zero`, `_or_default`). Example: `to_decimal64('12345.67', 2)` → `12345.67`.
+</ParamField>
+
+<ParamField name="to_decimal128(x, scale)" type="Decimal128(scale)">
+  Converts `x` to fixed-point `Decimal128(scale)` (also `_or_null`, `_or_zero`, `_or_default`). Example: `to_decimal128('99.95', 2)` → `99.95`.
+</ParamField>
+
+<ParamField name="to_decimal256(x, scale)" type="Decimal256(scale)">
+  Converts `x` to fixed-point `Decimal256(scale)` (also `_or_null`, `_or_zero`, `_or_default`). Example: `to_decimal256('99.95', 2)` → `99.95`.
+</ParamField>
+
+<ParamField name="to_date(x[, tz])" type="Date">
+  Converts `x` to `Date` (also `_or_null`, `_or_zero`, `_or_default`). Example: `to_date('2026-05-01')` → `2026-05-01`.
+</ParamField>
+
+<ParamField name="to_date32(x[, tz])" type="Date32">
+  Converts `x` to extended-range `Date32` (also `_or_null`, `_or_zero`, `_or_default`). Example: `to_date32('1955-08-12')` → `1955-08-12`.
+</ParamField>
+
+<ParamField name="to_datetime(x[, tz])" type="DateTime">
+  Converts `x` to `DateTime` (also `_or_null`, `_or_zero`, `_or_default`). Example: `to_datetime('2026-05-01 10:11:12', 'UTC')` → `2026-05-01 10:11:12`.
+</ParamField>
+
+<ParamField name="to_datetime64(x, scale[, tz])" type="DateTime64(scale)">
+  Converts `x` to sub-second `DateTime64(scale)` (also `_or_null`, `_or_zero`, `_or_default`). Example: `to_datetime64('2026-05-01 10:11:12.345', 3, 'UTC')` → `2026-05-01 10:11:12.345`.
+</ParamField>
+
+<ParamField name="to_uuid(x)" type="UUID">
+  Converts `x` to `UUID` (also `_or_null`, `_or_zero`, `_or_default`). Example: `to_uuid('550e8400-e29b-41d4-a716-446655440000')` → `550e8400-e29b-41d4-a716-446655440000`.
+</ParamField>
+
+<ParamField name="to_ipv4(x)" type="IPv4">
+  Converts `x` to `IPv4` (also `_or_null`, `_or_zero`, `_or_default`). Example: `to_ipv4('127.0.0.1')` → `127.0.0.1`.
+</ParamField>
+
+<ParamField name="to_ipv6(x)" type="IPv6">
+  Converts `x` to `IPv6` (also `_or_null`, `_or_zero`, `_or_default`). Example: `to_ipv6('::1')` → `::1`.
 </ParamField>
 
 ## Three-Form Functions (`base`, `_or_null`, `_or_zero`)
 
 <ParamField name="to_bfloat16(x)" type="BFloat16">
-  Brain-float conversion (`to_bfloat16`, `to_bfloat16_or_null`, `to_bfloat16_or_zero`).
+  Brain-float conversion (`to_bfloat16`, `to_bfloat16_or_null`, `to_bfloat16_or_zero`). Example: `to_bfloat16(0.5)` → `0.5`.
 </ParamField>
 
-<ParamField name="to_time(x) / to_time64(x, scale)" type="Time | Time64">
-  Time-of-day conversions (`to_time`, `to_time_or_null`, `to_time_or_zero`, `to_time64`, `to_time64_or_null`, `to_time64_or_zero`).
+<ParamField name="to_time(x)" type="Time">
+  Time-of-day conversion (`to_time`, `to_time_or_null`, `to_time_or_zero`). Example: `to_time('10:11:12')` → `10:11:12`.
+</ParamField>
+
+<ParamField name="to_time64(x, scale)" type="Time64(scale)">
+  Sub-second time-of-day conversion with `scale` fractional digits (`to_time64`, `to_time64_or_null`, `to_time64_or_zero`). Example: `to_time64('10:11:12.500', 3)` → `10:11:12.500`.
 </ParamField>
 
 ## Single-Form, Interval, and Checked Cast Functions
 
 <ParamField name="to_bool(x)" type="Bool">
-  Converts numbers or strings (`'true'`/`'false'`, `'1'`/`'0'`) to `Bool`.
+  Converts numbers or strings (`'true'`/`'false'`, `'1'`/`'0'`) to `Bool`. Example: `to_bool(1)` → `true`.
 </ParamField>
 
 <ParamField name="to_string(x)" type="String">
-  Formats any value as `String`.
+  Formats any value as `String`. Example: `to_string(42)` → `'42'`.
 </ParamField>
 
 <ParamField name="to_fixed_string(x, N)" type="FixedString(N)">
-  Converts a string to `FixedString(N)` (zero-padded; raises `TOO_LARGE_STRING_SIZE` if longer than `N`).
+  Converts a string to `FixedString(N)` (zero-padded; raises `TOO_LARGE_STRING_SIZE` if longer than `N`). Example: `to_fixed_string('abc', 3)` → `'abc'`.
 </ParamField>
 
 <ParamField name="to_datetime32(x[, tz])" type="DateTime">
-  Alias for `to_datetime(x[, tz])`.
+  Alias for `to_datetime(x[, tz])`. Example: `to_datetime32('2026-05-01 10:11:12', 'UTC')` → `2026-05-01 10:11:12`.
 </ParamField>
 
 <ParamField name="to_interval(n, 'unit')" type="Interval">
-  Constructs an `Interval` from count `n` and unit name. Unit-specific shorthands are also available: `to_interval_nanosecond`, `to_interval_microsecond`, `to_interval_millisecond`, `to_interval_second`, `to_interval_minute`, `to_interval_hour`, `to_interval_day`, `to_interval_week`, `to_interval_month`, `to_interval_quarter`, and `to_interval_year`.
+  Constructs an `Interval` from count `n` and unit name. Unit-specific shorthands are also available: `to_interval_nanosecond`, `to_interval_microsecond`, `to_interval_millisecond`, `to_interval_second`, `to_interval_minute`, `to_interval_hour`, `to_interval_day`, `to_interval_week`, `to_interval_month`, `to_interval_quarter`, and `to_interval_year`. Example: `to_date('2026-03-15') + to_interval(7, 'day')` → `2026-03-22`.
 </ParamField>
 
 <ParamField name="checked_cast(x, 'Type')" type="Type">
-  Strict cast to `'Type'` that fails on overflow or parse errors.
+  Strict cast to `'Type'` that fails on overflow or parse errors. Example: `checked_cast('42', 'Int32')` → `42`.
 </ParamField>
 
 <ParamField name="checked_cast_or_null(x, 'Type')" type="Nullable(Type)">
-  Strict cast returning `NULL` on failure.
+  Strict cast returning `NULL` on failure. Example: `checked_cast_or_null(300, 'UInt8')` → `NULL`.
 </ParamField>
 
 <ParamField name="checked_cast_or_default(x, 'Type'[, default])" type="Type">
-  Strict cast returning `default` (or `'Type'`'s default) on failure.
+  Strict cast returning `default` (or `'Type'`'s default) on failure. Example: `checked_cast_or_default('abc', 'UInt32', 0::UInt32)` → `0`.
 </ParamField>
 
 ## See Also

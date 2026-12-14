@@ -1,0 +1,130 @@
+---
+title: "Evolve a Live Table Schema Safely"
+description: "Add, modify, rename, and drop columns with CHANGE TABLE, rename tables with RENAME TABLE, and track mutations in system.table_changes."
+language: en
+navigation:
+  label: "Evolve Table Schema"
+---
+
+# Evolve a Live Table Schema Safely
+
+Requirements change after a table already holds data. CoordinatorDB lets you add, rename, modify, and drop columns with `CHANGE TABLE`, rename tables instantly with `RENAME TABLE`, and monitor background rewrites in `system.table_changes`.
+
+> Every column operation in `CHANGE TABLE` includes the `COLUMN` keyword (`ADD COLUMN`, `MODIFY COLUMN`, `RENAME COLUMN`, `DROP COLUMN`).
+
+Start with a small table:
+
+```sql
+CREATE TABLE customers (
+    id UInt64,
+    name String,
+    plan String,
+    legacy_flag UInt8
+) ORDER BY id;
+
+INSERT INTO customers VALUES
+    (1, 'Alice', 'pro', 0),
+    (2, 'Bob', 'free', 1);
+```
+
+## Add, Rename, Modify, and Drop Columns
+
+You can apply several schema edits in a single comma-separated `CHANGE TABLE` statement. Use `IF NOT EXISTS` and `IF EXISTS` so migration scripts can be safely re-run:
+
+```sql
+CHANGE TABLE customers
+    ADD COLUMN IF NOT EXISTS country String DEFAULT 'US' AFTER name,
+    RENAME COLUMN IF EXISTS name TO full_name,
+    MODIFY COLUMN IF EXISTS plan LowCardinality(String) DEFAULT 'free',
+    DROP COLUMN IF EXISTS legacy_flag;
+```
+
+Verify the new schema and data:
+
+```sql
+SELECT id, full_name, country, plan
+FROM customers
+ORDER BY id;
+```
+
+::: sql-output
+| id | full_name | country | plan |
+| ---: | --- | --- | --- |
+| 1 | Alice | US | pro |
+| 2 | Bob | US | free |
+:::
+
+Existing rows automatically pick up the new `DEFAULT` value (`'US'`) for `country`. You can place a new column anywhere with `FIRST` or `AFTER existing_col`.
+
+## Rename or Move a Table with `RENAME TABLE`
+
+To rename a table — or move it into another database — use `RENAME TABLE`. It only updates catalog metadata, so it finishes instantly without copying any data:
+
+```sql
+RENAME TABLE customers TO active_customers;
+```
+
+Move a table into another database the same way:
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics;
+RENAME TABLE default.active_customers TO analytics.customers;
+```
+
+Always use `RENAME TABLE` for table renames (`CHANGE TABLE ... RENAME TO ...` is not supported). Attached triggers and dictionaries keep working after the rename.
+
+## Track Progress in `system.table_changes`
+
+By default, column schema changes wait until they finish (`wait_for_alter = 1`), whereas background work like `CHANGE TABLE ... REALIZE INDEX`, `REALIZE PROJECTION`, `REALIZE TTL`, or asynchronous `CHANGE TABLE ... UPDATE / DELETE` runs in the background (`wait_for_mutations = 0`).
+
+To wait for a background mutation to finish before moving to the next migration step, append `SETTINGS wait_for_mutations = 2`:
+
+```sql
+CHANGE TABLE analytics.customers
+    ADD INDEX IF NOT EXISTS idx_plan plan TYPE set(16);
+
+CHANGE TABLE analytics.customers
+    REALIZE INDEX idx_plan
+SETTINGS wait_for_mutations = 2;
+```
+
+Check running, completed, or failed `MergeColumns` mutations at any time in `system.table_changes`:
+
+```sql
+SELECT
+    database_name,
+    table_name,
+    mutation_id,
+    change_command,
+    is_complete,
+    pending_part_count,
+    last_error_name
+FROM system.table_changes
+WHERE database_name = 'analytics'
+  AND table_name = 'customers'
+ORDER BY mutation_id;
+```
+
+::: sql-output
+| database_name | table_name | mutation_id | change_command | is_complete | pending_part_count | last_error_name |
+| --- | --- | --- | --- | ---: | ---: | --- |
+| analytics | customers | mutation_1.txt | REALIZE INDEX idx_plan | 1 | 0 | |
+:::
+
+Look for rows with `is_complete = 0` to see active work, or check `last_failed_part_name`, `last_error_name`, and `last_error_message` if a background mutation gets stuck. If you need to cancel a stuck mutation, preview it first with `KILL MUTATION WHERE ... TEST`, then stop it with `SYNC`:
+
+```sql
+KILL MUTATION
+WHERE database_name = 'analytics'
+  AND table_name = 'customers'
+  AND mutation_id = 'mutation_1.txt'
+TEST;
+```
+
+## See Also
+
+- [CHANGE TABLE Statement](../../sql/statements/change-table.mdx)
+- [RENAME TABLE Statement](../../sql/statements/rename.mdx)
+- [KILL MUTATION Statement](../../sql/statements/kill-mutation.mdx)
+- [System Tables and Metadata](../../sql/meta/overview.mdx)
+- [Inspect a Table's Schema](./inspect-table-schema.mdx)

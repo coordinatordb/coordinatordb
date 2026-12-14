@@ -1,0 +1,156 @@
+---
+title: "Generate Sequences and Date Calendars"
+description: "Create number ranges and continuous date calendars with numbers(), generate_series(), and WITH RECURSIVE, then LEFT JOIN your data to fill missing days."
+language: en
+navigation:
+  label: "Sequences & Date Calendars"
+---
+
+# Generate Sequences and Date Calendars
+
+Real datasets often have gaps: days with zero orders, hours with no traffic, or months with no signups. If you chart raw rows directly, missing dates simply vanish.
+
+Instead of maintaining a manual calendar table, CoordinatorDB lets you generate sequences and calendars on the fly with `numbers()`, `generate_series()`, or `WITH RECURSIVE`, then `LEFT JOIN` your real data onto them.
+
+## 1. Generate Number Sequences (`numbers` and `generate_series`)
+
+For plain integer sequences, built-in table functions are the fastest option and have no recursion depth limit:
+
+- `numbers(N)` generates `0` through `N - 1` in column `number`.
+- `numbers(start, length[, step])` starts at `start`, spans width `length`, and steps by `step` (use `numbers_mt(...)` for huge parallel ranges).
+- `generate_series(start, stop[, step])` generates an **inclusive** sequence from `start` through `stop` in column `generate_series`.
+
+```sql
+SELECT number
+FROM numbers(1, 5);
+```
+
+::: sql-output
+| number |
+| ---: |
+| 1 |
+| 2 |
+| 3 |
+| 4 |
+| 5 |
+:::
+
+```sql
+SELECT generate_series AS bucket
+FROM generate_series(10, 50, 10);
+```
+
+::: sql-output
+| bucket |
+| ---: |
+| 10 |
+| 20 |
+| 30 |
+| 40 |
+| 50 |
+:::
+
+## 2. Build a Continuous Date Calendar with `numbers()`
+
+Combine `numbers()` with `add_days()` (or `add_months()` / `add_weeks()`) to create a calendar of any length. Because `numbers()` is not recursive, it easily builds multi-year calendars without hitting the 1,000-round recursion cap:
+
+```sql
+WITH bounds AS (
+    SELECT
+        to_date('2026-06-01') AS start_day,
+        to_date('2026-06-05') AS end_day
+)
+SELECT add_days(b.start_day, n.number) AS day
+FROM bounds AS b
+CROSS JOIN numbers(date_diff('day', to_date('2026-06-01'), to_date('2026-06-05')) + 1) AS n
+ORDER BY day;
+```
+
+::: sql-output
+| day |
+| --- |
+| 2026-06-01 |
+| 2026-06-02 |
+| 2026-06-03 |
+| 2026-06-04 |
+| 2026-06-05 |
+:::
+
+## 3. Generate Custom Sequences with `WITH RECURSIVE`
+
+When the next value depends on the previous value (like doubling retry delays or stepping through irregular intervals), use `WITH RECURSIVE` with `UNION ALL` and a clear `WHERE` stop condition (or an outer `LIMIT`):
+
+```sql
+WITH RECURSIVE backoff(attempt, delay_sec) AS (
+    SELECT 1, 2
+    UNION ALL
+    SELECT attempt + 1, delay_sec * 2
+    FROM backoff
+    WHERE attempt < 5
+)
+SELECT attempt, delay_sec
+FROM backoff
+ORDER BY attempt;
+```
+
+::: sql-output
+| attempt | delay_sec |
+| ---: | ---: |
+| 1 | 2 |
+| 2 | 4 |
+| 3 | 8 |
+| 4 | 16 |
+| 5 | 32 |
+:::
+
+Keep in mind that `WITH RECURSIVE ... UNION ALL` stops after 1,000 rounds with `TOO_DEEP_RECURSION`. For sequences longer than 1,000 rows, prefer `numbers()` or `generate_series()`.
+
+## 4. Fill Missing Days with `LEFT JOIN`
+
+Suppose you track daily revenue, but June 2 and June 4 had no sales at all:
+
+```sql
+CREATE TABLE daily_sales (
+    day Date,
+    revenue Int64
+) ORDER BY day;
+
+INSERT INTO daily_sales VALUES
+    ('2026-06-01', 120),
+    ('2026-06-03', 250),
+    ('2026-06-05', 180);
+```
+
+Generate every day in the window, `LEFT JOIN` your sales table, and wrap the metric in `ifNull(..., 0)` so quiet days show `0` instead of `NULL`:
+
+```sql
+WITH calendar AS (
+    SELECT add_days(to_date('2026-06-01'), number) AS day
+    FROM numbers(5)
+)
+SELECT
+    c.day,
+    ifNull(s.revenue, 0) AS revenue
+FROM calendar AS c
+LEFT JOIN daily_sales AS s ON c.day = s.day
+ORDER BY c.day;
+```
+
+::: sql-output
+| day | revenue |
+| --- | ---: |
+| 2026-06-01 | 120 |
+| 2026-06-02 | 0 |
+| 2026-06-03 | 250 |
+| 2026-06-04 | 0 |
+| 2026-06-05 | 180 |
+:::
+
+Now moving averages, line charts, and day-over-day comparisons stay aligned on every date.
+
+## See Also
+
+- [Query Trees and Graphs with Recursive CTEs](./trees-and-graphs.mdx)
+- [Table Functions](../../sql/functions/table-functions.mdx)
+- [Date and Time Functions](../../sql/functions/date-and-time.mdx)
+- [WITH Clause (CTEs)](../../sql/query-syntax/with.mdx)

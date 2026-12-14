@@ -96,54 +96,94 @@ x -> expression
 
 All functions below are case-sensitive and accept one or more equal-length arrays.
 
-<ParamField name="array_map(fn, arr, ...)" type="(x, ...) -> val">
-  Applies `fn` to every element.
+<ParamField name="array_map(fn, arr, ...)" type="Array(R)">
+  Applies `(x, ...) -> val` to every element. Example: `array_map(x -> x * 2, [1, 2, 3])` → `[2,4,6]`.
 </ParamField>
 
-<ParamField name="array_filter(fn, arr, ...)" type="(x, ...) -> cond">
-  Keeps elements of the first array where `fn` is true.
+<ParamField name="array_filter(fn, arr, ...)" type="Array(T)">
+  Keeps elements of the first array where `(x, ...) -> cond` is true. Example: `array_filter(x -> x > 2, [1, 2, 3, 4])` → `[3,4]`.
 </ParamField>
 
-<ParamField name="array_fold(fn, arr, ..., init)" type="(acc, x, ...) -> acc">
-  Left-folds elements into `acc` starting at `init`.
+<ParamField name="array_fold(fn, arr, ..., init)" type="Acc">
+  Left-folds elements via `(acc, x, ...) -> acc` starting at `init`. Example: `array_fold((acc, x) -> acc + x, [1, 2, 3], to_int64(0))` → `6`.
 </ParamField>
 
-<ParamField name="array_count(fn, arr, ...)" type="(x, ...) -> cond">
-  Counts positions where `fn` is true.
+<ParamField name="array_count(fn, arr, ...)" type="UInt64">
+  Counts positions where `(x, ...) -> cond` is true. Example: `array_count(x -> x > 2, [1, 2, 3, 4])` → `2`.
 </ParamField>
 
-<ParamField name="array_any(fn, arr, ...) / array_all(fn, arr, ...)" type="(x, ...) -> cond">
-  Returns `1` if `fn` is true for any / every position.
+<ParamField name="array_any(fn, arr, ...)" type="UInt8">
+  Returns `1` if `(x, ...) -> cond` is true for any position, else `0`. Example: `array_any(x -> x > 2, [1, 2, 3])` → `1`.
 </ParamField>
 
-<ParamField name="array_first(fn, arr, ...) / array_last(fn, arr, ...)" type="(x, ...) -> cond">
-  First / last matching element (or the element type's default).
+<ParamField name="array_all(fn, arr, ...)" type="UInt8">
+  Returns `1` if `(x, ...) -> cond` is true for every position, else `0`. Example: `array_all(x -> x > 0, [1, 2, 3])` → `1`.
 </ParamField>
 
-<ParamField name="array_first_or_null / array_last_or_null" type="(x, ...) -> cond">
-  First / last matching element, or `NULL`.
+<ParamField name="array_first(fn, arr, ...)" type="T">
+  First element where `(x, ...) -> cond` is true, or the element type's default. Example: `array_first(x -> x > 2, [1, 2, 3, 4])` → `3`.
 </ParamField>
 
-<ParamField name="array_first_index / array_last_index" type="(x, ...) -> cond">
-  1-based index of the first / last match, or `0`.
+<ParamField name="array_first_or_null(fn, arr, ...)" type="Nullable(T)">
+  First element where `(x, ...) -> cond` is true, or `NULL`. Example: `array_first_or_null(x -> x > 9, [1, 2, 3])` → `NULL`.
 </ParamField>
 
-<ParamField name="array_sort([fn,] arr, ...) / array_sort_descending" type="(x, ...) -> key">
-  Sorts the first array by the key returned by `fn`.
+<ParamField name="array_first_index(fn, arr, ...)" type="UInt64">
+  1-based index of the first position where `(x, ...) -> cond` is true, or `0`. Example: `array_first_index(x -> x > 2, [1, 2, 3, 4])` → `3`.
 </ParamField>
 
-<ParamField name="array_min / array_max / array_sum / array_avg / array_product / array_cumulative_sum" type="(x, ...) -> num">
-  Computes the metric over values returned by `fn`.
+<ParamField name="array_last(fn, arr, ...)" type="T">
+  Last element where `(x, ...) -> cond` is true, or the element type's default. Example: `array_last(x -> x > 2, [1, 2, 3, 4])` → `4`.
+</ParamField>
+
+<ParamField name="array_last_or_null(fn, arr, ...)" type="Nullable(T)">
+  Last element where `(x, ...) -> cond` is true, or `NULL`. Example: `array_last_or_null(x -> x > 9, [1, 2, 3])` → `NULL`.
+</ParamField>
+
+<ParamField name="array_last_index(fn, arr, ...)" type="UInt64">
+  1-based index of the last position where `(x, ...) -> cond` is true, or `0`. Example: `array_last_index(x -> x > 2, [1, 2, 3, 4])` → `4`.
+</ParamField>
+
+<ParamField name="array_sort([fn,] arr, ...)" type="Array(T)">
+  Sorts the first array ascending by the key returned by `(x, ...) -> key`. Example: `array_sort(x -> length(x), ['ccc', 'a', 'bb'])` → `['a','bb','ccc']`.
+</ParamField>
+
+<ParamField name="array_sort_descending([fn,] arr, ...)" type="Array(T)">
+  Sorts the first array descending by the key returned by `(x, ...) -> key`. Example: `array_sort_descending(x -> length(x), ['a', 'ccc', 'bb'])` → `['ccc','bb','a']`.
+</ParamField>
+
+<ParamField name="array_min([fn,] arr, ...)" type="R">
+  Minimum value returned by `(x, ...) -> num`. Example: `array_min(x -> x * 2, [3, 1, 2])` → `2`.
+</ParamField>
+
+<ParamField name="array_max([fn,] arr, ...)" type="R">
+  Maximum value returned by `(x, ...) -> num`. Example: `array_max(x -> x * 2, [3, 1, 2])` → `6`.
+</ParamField>
+
+<ParamField name="array_sum([fn,] arr, ...)" type="numeric">
+  Sum of values returned by `(x, ...) -> num`. Example: `array_sum(x -> x * 2, [1, 2, 3])` → `12`.
+</ParamField>
+
+<ParamField name="array_avg([fn,] arr, ...)" type="Float64">
+  Average of values returned by `(x, ...) -> num`. Example: `array_avg(x -> x * 2, [1, 2, 3])` → `4`.
+</ParamField>
+
+<ParamField name="array_product([fn,] arr, ...)" type="Float64">
+  Product of values returned by `(x, ...) -> num`. Example: `array_product(x -> x + 1, [1, 2, 3])` → `24`.
+</ParamField>
+
+<ParamField name="array_cumulative_sum([fn,] arr, ...)" type="Array(numeric)">
+  Running total of values returned by `(x, ...) -> num`. Example: `array_cumulative_sum(x -> x * 2, [1, 2, 3])` → `[2,6,12]`.
 </ParamField>
 
 ## Higher-Order Map Functions
 
-<ParamField name="map_apply(fn, m)" type="(k, v) -> (k2, v2)">
-  Transforms every entry (must return a 2-tuple).
+<ParamField name="map_apply(fn, m)" type="Map(K2, V2)">
+  Transforms every entry via `(k, v) -> (k2, v2)` (must return a 2-tuple). Example: `map_apply((k, v) -> (upper(k), v * 10), map('a', 1, 'b', 2))` → `{'A':10,'B':20}`.
 </ParamField>
 
-<ParamField name="map_filter(fn, m)" type="(k, v) -> cond">
-  Keeps entries where `fn(k, v)` is true.
+<ParamField name="map_filter(fn, m)" type="Map(K, V)">
+  Keeps entries where `(k, v) -> cond` is true. Example: `map_filter((k, v) -> v > 1, map('a', 1, 'b', 2))` → `{'b':2}`.
 </ParamField>
 
 ## See Also

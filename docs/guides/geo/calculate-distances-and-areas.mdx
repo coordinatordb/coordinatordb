@@ -1,0 +1,143 @@
+---
+title: "Calculate Distances, Lengths, and Areas"
+description: "Compare WGS84 geodesic, Haversine, and planar distances, measure LineString route lengths with st_length, and compute polygon areas and perimeters."
+language: en
+navigation:
+  label: "Distances, Lengths & Areas"
+---
+
+# Calculate Distances, Lengths, and Areas
+
+CoordinatorDB gives you two families of spatial measurement functions — picking the right one depends on your coordinate system:
+
+- **Earth coordinates (longitude / latitude)**: `geo_distance`, `great_circle_distance`, and `great_circle_angle` work on the curved Earth and return **meters** (or **degrees**). They expect **longitude first, latitude second** — or two `Point` values.
+- **Flat 2D coordinates (local grids, floorplans, projected meters)**: `st_distance`, `st_length`, `st_area`, and `st_perimeter` use flat Euclidean math in whatever units your coordinates use.
+
+All geospatial function names are **case-insensitive**.
+
+## 1. Earth Distances: `geo_distance` vs `great_circle_distance`
+
+`geo_distance` models Earth as the WGS84 ellipsoid (most accurate). `great_circle_distance` uses a sphere (Haversine formula), which runs slightly faster and usually differs by less than 0.3%. `great_circle_angle` returns the central angle in degrees (`0`–`180`).
+
+You can pass either four numbers `(lon1, lat1, lon2, lat2)` or two `Point` values:
+
+```sql
+CREATE TABLE cities (
+    name String,
+    loc Point
+) ORDER BY name;
+
+INSERT INTO cities VALUES
+    ('Prague', (14.4378, 50.0755)),
+    ('Paris',  (2.3522,  48.8566)),
+    ('London', (-0.1276, 51.5072));
+
+-- Measure from Berlin (13.4050, 52.5200) to each city
+SELECT
+    name,
+    round(geo_distance((13.4050, 52.5200)::Point, loc) / 1000.0, 2) AS wgs84_km,
+    round(great_circle_distance((13.4050, 52.5200)::Point, loc) / 1000.0, 2) AS sphere_km,
+    round(great_circle_angle((13.4050, 52.5200)::Point, loc), 2) AS angle_deg
+FROM cities
+ORDER BY wgs84_km ASC;
+```
+
+::: sql-output
+| name | wgs84_km | sphere_km | angle_deg |
+| --- | ---: | ---: | ---: |
+| Prague | 281.33 | 281.13 | 2.53 |
+| Paris | 879.7 | 877.46 | 7.89 |
+| London | 934.51 | 931.56 | 8.38 |
+:::
+
+## 2. Planar Distances with `st_distance`
+
+Use `st_distance(g1, g2)` when your coordinates are on a flat 2D plane (such as a warehouse grid in meters or projected map coordinates). It works on any combination of `Point`, `LineString`, `Polygon`, and `Geometry` — returning `0` when two shapes touch or overlap:
+
+```sql
+SELECT
+    st_distance((0, 0)::Point, (3, 4)::Point) AS point_to_point,
+    st_distance((2, 3)::Point, [(0, 0), (4, 0)]::LineString) AS point_to_line,
+    st_distance(
+        (1, 1)::Point,
+        [[(0, 0), (4, 0), (4, 4), (0, 4), (0, 0)]]::Polygon
+    ) AS inside_poly;
+```
+
+::: sql-output
+| point_to_point | point_to_line | inside_poly |
+| ---: | ---: | ---: |
+| 5 | 3 | 0 |
+:::
+
+## 3. Measure Route Length with `st_length`
+
+`st_length(g)` sums the Euclidean length of every segment in a `LineString`, `MultiLineString`, or `Ring` (it returns `0` for points and polygons). Pair it with `st_num_points(g)` to inspect vertex counts:
+
+```sql
+CREATE TABLE robot_paths (
+    route_id String,
+    path LineString
+) ORDER BY route_id;
+
+INSERT INTO robot_paths VALUES
+    ('alpha', [(0, 0), (30, 40), (30, 90)]),
+    ('beta',  [(0, 0), (60, 0), (60, 80)]);
+
+SELECT
+    route_id,
+    st_num_points(path) AS waypoints,
+    st_length(path) AS total_meters
+FROM robot_paths
+ORDER BY route_id;
+```
+
+::: sql-output
+| route_id | waypoints | total_meters |
+| --- | ---: | ---: |
+| alpha | 3 | 100 |
+| beta | 3 | 140 |
+:::
+
+Because `st_length` is planar, pass projected coordinates (like meters) rather than raw `(lon, lat)` degrees if you want real-world distances.
+
+## 4. Measure Polygon Area and Perimeter (`st_area`, `st_perimeter`)
+
+A `Polygon` is an array of rings: the first ring is the outer boundary, and any extra rings are holes cut out of it. `st_area` subtracts hole areas, while `st_perimeter` adds the length of both the outer boundary and any inner hole boundaries:
+
+```sql
+CREATE TABLE plots (
+    name String,
+    shape Polygon
+) ORDER BY name;
+
+INSERT INTO plots VALUES
+    ('courtyard', [[(0, 0), (10, 0), (10, 8), (0, 8), (0, 0)]]),
+    ('courtyard_with_pond', [
+        [(0, 0), (10, 0), (10, 8), (0, 8), (0, 0)],
+        [(3, 3), (7, 3), (7, 5), (3, 5), (3, 3)]
+    ]);
+
+SELECT
+    name,
+    st_area(shape) AS area_sq_m,
+    st_perimeter(shape) AS perimeter_m
+FROM plots
+ORDER BY name;
+```
+
+::: sql-output
+| name | area_sq_m | perimeter_m |
+| --- | ---: | ---: |
+| courtyard | 80 | 36 |
+| courtyard_with_pond | 72 | 48 |
+:::
+
+For polygon columns you can also call `polygon_area(shape)` and `polygon_perimeter(shape)` for the same result.
+
+## See Also
+
+- [Run Location and Map Queries (Geo & H3)](./geo-and-h3.mdx)
+- [Work with WKT, GeoJSON, and Polygons](./work-with-wkt-geojson-and-polygons.mdx)
+- [Geospatial Functions](../../sql/functions/geospatial.mdx)
+- [Geometry Types](../../sql/data-types/geometry.mdx)

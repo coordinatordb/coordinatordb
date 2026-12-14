@@ -20,13 +20,14 @@ use arrow::datatypes::{
 use arrow::error::ArrowError;
 use coordinator_fileformat::input::{InputColumn, InputSchema};
 use coordinator_types::{
-    CastMode, Caster, DataType, DecimalWidth, Error, ErrorCode, I256, IntervalKind, MapDef, Result,
-    Row, TupleDef, U256, Value, time::TimeZone,
+    BitmapValue, CastMode, Caster, DataType, DecimalWidth, Error, ErrorCode, I256, IntervalKind,
+    MapDef, Result, Row, TupleDef, U256, Value, time::TimeZone,
 };
 use half::f16;
 
 const MAX_DEPTH: usize = 64;
 const UUID_EXTENSION: &str = "arrow.uuid";
+const BITMAP_EXTENSION: &str = "coordinatordb.bitmap";
 
 /** Convert one result column to its Arrow field without opaque fallback types. */
 pub fn to_arrow_field(column: &InputColumn) -> Result<FieldRef> {
@@ -78,6 +79,14 @@ fn field_named(name: &str, ty: &DataType, depth: usize) -> Result<FieldRef> {
             ("ARROW:extension:name".to_owned(), UUID_EXTENSION.to_owned()),
             ("ARROW:extension:metadata".to_owned(), String::new()),
         ]));
+    } else if matches!(ty.base(), DataType::Bitmap) {
+        field = field.with_metadata(HashMap::from([
+            (
+                "ARROW:extension:name".to_owned(),
+                BITMAP_EXTENSION.to_owned(),
+            ),
+            ("ARROW:extension:metadata".to_owned(), String::new()),
+        ]));
     }
     Ok(Arc::new(field))
 }
@@ -114,7 +123,7 @@ fn to_arrow_type(ty: &DataType, depth: usize) -> Result<ArrowType> {
             ArrowType::Decimal128(*precision, *scale as i8)
         }
         DataType::Decimal { precision, scale } => ArrowType::Decimal256(*precision, *scale as i8),
-        DataType::String => ArrowType::Binary,
+        DataType::String | DataType::Bitmap => ArrowType::Binary,
         DataType::FixedString(width) => {
             ArrowType::FixedSizeBinary(i32::try_from(*width).map_err(|_| {
                 unsupported("FixedString is too wide for an Arrow fixed-size binary field")
@@ -199,6 +208,7 @@ fn from_arrow_field(field: &FieldRef, depth: usize) -> Result<InputColumn> {
     }
     if let Some(extension) = field.metadata().get("ARROW:extension:name")
         && extension != UUID_EXTENSION
+        && extension != BITMAP_EXTENSION
     {
         return Err(unsupported(format!(
             "Arrow extension type {extension} is not supported"
@@ -251,8 +261,13 @@ fn from_arrow_type(ty: &ArrowType, field: &FieldRef, depth: usize) -> Result<Dat
                 scale: *scale as u8,
             }
         }
-        ArrowType::Utf8 | ArrowType::LargeUtf8 | ArrowType::Binary | ArrowType::LargeBinary => {
-            DataType::String
+        ArrowType::Utf8 | ArrowType::LargeUtf8 => DataType::String,
+        ArrowType::Binary | ArrowType::LargeBinary => {
+            if field.metadata().get("ARROW:extension:name") == Some(&BITMAP_EXTENSION.to_owned()) {
+                DataType::Bitmap
+            } else {
+                DataType::String
+            }
         }
         ArrowType::FixedSizeBinary(width) => {
             if field.metadata().get("ARROW:extension:name") == Some(&UUID_EXTENSION.to_owned()) {
@@ -610,8 +625,40 @@ fn decode_value(array: &ArrayRef, index: usize, ty: &DataType, depth: usize) -> 
         }
         ArrowType::Utf8 => primitive!(StringArray, Value::string),
         ArrowType::LargeUtf8 => primitive!(LargeStringArray, Value::string),
-        ArrowType::Binary => primitive!(BinaryArray, Value::string),
-        ArrowType::LargeBinary => primitive!(LargeBinaryArray, Value::string),
+        ArrowType::Binary => {
+            let values = array
+                .as_any()
+                .downcast_ref::<BinaryArray>()
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::IncorrectData,
+                        "Arrow physical array does not match its schema",
+                    )
+                })?;
+            let bytes = values.value(index);
+            if matches!(ty.base(), DataType::Bitmap) {
+                Ok(Value::Bitmap(BitmapValue::from_bytes(bytes)?))
+            } else {
+                Ok(Value::string(bytes))
+            }
+        }
+        ArrowType::LargeBinary => {
+            let values = array
+                .as_any()
+                .downcast_ref::<LargeBinaryArray>()
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::IncorrectData,
+                        "Arrow physical array does not match its schema",
+                    )
+                })?;
+            let bytes = values.value(index);
+            if matches!(ty.base(), DataType::Bitmap) {
+                Ok(Value::Bitmap(BitmapValue::from_bytes(bytes)?))
+            } else {
+                Ok(Value::string(bytes))
+            }
+        }
         ArrowType::FixedSizeBinary(_) => {
             let bytes = array
                 .as_any()
@@ -1023,18 +1070,25 @@ fn build_array(
             ))
         }
         ArrowType::Binary => {
-            let mut builder = arrow::array::BinaryBuilder::with_capacity(
-                values.len(),
-                values
-                    .iter()
-                    .filter_map(|value| value.as_bytes().map(<[u8]>::len))
-                    .sum(),
-            );
+            let capacity: usize = values
+                .iter()
+                .map(|value| match value {
+                    Value::String(bytes) => bytes.len(),
+                    Value::Bitmap(bm) => bm.encoded_len(),
+                    _ => 0,
+                })
+                .sum();
+            let mut builder = arrow::array::BinaryBuilder::with_capacity(values.len(), capacity);
+            let mut scratch = Vec::new();
             for value in values {
                 if value.is_null() {
                     builder.append_null();
                 } else if let Some(bytes) = value.as_bytes() {
                     builder.append_value(bytes);
+                } else if let Some(bm) = value.as_bitmap() {
+                    scratch.clear();
+                    bm.to_bytes(&mut scratch);
+                    builder.append_value(&scratch);
                 } else {
                     return Err(invalid_value(ty, value));
                 }
@@ -1363,6 +1417,40 @@ mod float16_tests {
             vec![Value::Float64(1.5), Value::Float64(-2.25)],
             vec![Value::Float64(65504.0), Value::Null],
             vec![Value::Float64(0.0), Value::Float64(f64::INFINITY)],
+        ];
+        let batch = to_record_batch(&columns, &rows).unwrap();
+        let binding = Binding::new(&arrow_schema, Some(columns.clone()), None).unwrap();
+        let decoded = binding.rows(&batch).unwrap();
+        assert_eq!(decoded, rows);
+    }
+
+    #[test]
+    fn bitmap_round_trips_through_arrow_schema_and_batch() {
+        let columns = vec![
+            InputColumn::new("b", DataType::Bitmap),
+            InputColumn::new("nb", DataType::Bitmap.make_nullable()),
+        ];
+        let arrow_schema = to_arrow_schema(&columns).unwrap();
+        assert_eq!(arrow_schema.field(0).data_type(), &ArrowType::Binary);
+        assert_eq!(
+            arrow_schema.field(0).metadata().get("ARROW:extension:name"),
+            Some(&BITMAP_EXTENSION.to_owned())
+        );
+        assert!(!arrow_schema.field(0).is_nullable());
+        assert!(arrow_schema.field(1).is_nullable());
+
+        let inferred = from_arrow_schema(&arrow_schema).unwrap();
+        assert_eq!(inferred, columns);
+
+        let rows = vec![
+            vec![
+                Value::Bitmap(BitmapValue::empty()),
+                Value::Bitmap(BitmapValue::from_iter([1, 2, 10_000_000_000])),
+            ],
+            vec![
+                Value::Bitmap(BitmapValue::from_iter([42, u64::MAX])),
+                Value::Null,
+            ],
         ];
         let batch = to_record_batch(&columns, &rows).unwrap();
         let binding = Binding::new(&arrow_schema, Some(columns.clone()), None).unwrap();

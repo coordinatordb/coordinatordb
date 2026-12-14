@@ -162,6 +162,7 @@ fn takes_hex(t: &DataType) -> bool {
                 | DataType::IPv4
                 | DataType::IPv6
                 | DataType::AggregateFunction(_)
+                | DataType::Bitmap
         )
 }
 
@@ -228,6 +229,11 @@ fn hex_bytes(t: &DataType, v: &Value) -> Vec<u8> {
         }
         (DataType::String | DataType::FixedString(_), Value::String(bytes)) => bytes.to_vec(),
         (DataType::AggregateFunction(_), Value::AggState(bytes)) => bytes.to_vec(),
+        (DataType::Bitmap, Value::Bitmap(bm)) => {
+            let mut out = Vec::with_capacity(bm.encoded_len());
+            bm.to_bytes(&mut out);
+            out
+        }
         _ => {
             // An integer: its two's complement in its width, big-endian, leading zero
             // bytes dropped.

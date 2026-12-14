@@ -89,6 +89,8 @@ enum Step {
     Size,
     /** The length of a string in bytes. */
     StringSize,
+    /** The number of distinct elements in a `Bitmap`. */
+    BitmapCardinality,
     /** The keys of a map, as an array. */
     Keys,
     /** The values of a map, as an array. */
@@ -237,6 +239,9 @@ fn resolve_in(
         }
         DataType::String if *first == Name("size") && rest.is_empty() => {
             Some((DataType::UInt64, vec![Step::StringSize]))
+        }
+        DataType::Bitmap if *first == Name("cardinality") && rest.is_empty() => {
+            Some((DataType::UInt64, vec![Step::BitmapCardinality]))
         }
         DataType::Variant(def) => {
             let Name(name) = first else { return None };
@@ -563,6 +568,10 @@ fn apply_step(step: &Step, value: Value) -> Value {
         },
         Step::StringSize => match value {
             Value::String(bytes) => Value::UInt64(bytes.len() as u64),
+            _ => Value::UInt64(0),
+        },
+        Step::BitmapCardinality => match value {
+            Value::Bitmap(bm) => Value::UInt64(bm.len()),
             _ => Value::UInt64(0),
         },
         Step::Keys => match value {

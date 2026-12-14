@@ -1,0 +1,129 @@
+---
+title: "Sample Large Tables for Fast Estimates"
+description: "Configure SAMPLE BY on MergeColumns tables and run fast, deterministic approximate queries with SAMPLE and OFFSET."
+language: en
+navigation:
+  label: "Sample Large Tables"
+---
+
+# Sample Large Tables for Fast Estimates
+
+When a table holds hundreds of millions of rows and you only need a rough trend, average, or sanity check, scanning every row wastes time. With `SAMPLE`, CoordinatorDB reads a deterministic slice of a `MergeColumns` table instead of the entire dataset.
+
+## 1. Create the Table with `SAMPLE BY`
+
+To query a table with `SAMPLE`, define a `SAMPLE BY` expression when creating it. The expression must produce an unsigned integer from stored columns.
+
+Put the `SAMPLE BY` column at the start of `ORDER BY` (or `PRIMARY KEY`) so CoordinatorDB can skip whole granules on disk instead of reading and filtering rows:
+
+```sql
+CREATE TABLE web_events (
+    event_id UInt64,
+    country String,
+    latency_ms UInt32
+)
+ENGINE = MergeColumns
+ORDER BY (event_id, country)
+SAMPLE BY event_id;
+```
+
+Load 100,000 synthetic rows using `numbers(...)`:
+
+```sql
+INSERT INTO web_events
+SELECT
+    number AS event_id,
+    if(number % 2 = 0, 'US', 'DE') AS country,
+    (number % 200) + 10 AS latency_ms
+FROM numbers(100000);
+```
+
+Calling `SAMPLE` on a table created without `SAMPLE BY` returns an `UNSUPPORTED_FEATURE` error.
+
+## 2. Sample a Fraction of the Table (`SAMPLE 0.1`)
+
+Pass a number between `0` and `1` (or a fraction such as `1/10`) to read that share of the table:
+
+```sql
+SELECT
+    count() AS sampled_rows,
+    round(avg(latency_ms), 1) AS avg_latency
+FROM web_events SAMPLE 0.1;
+```
+
+::: sql-output
+| sampled_rows | avg_latency |
+| ---: | ---: |
+| 10000 | 109.5 |
+:::
+
+Sampling is **deterministic**: running the same `SAMPLE 0.1` query again reads the exact same rows, which makes numbers reproducible when comparing dashboards or debugging.
+
+## 3. Scale Counts and Sums Back Up
+
+Averages (`avg`), rates, and percentiles already reflect the full table without scaling. Totals like `count()` and `sum(...)` only cover the sampled slice, so divide by the sample fraction (for `SAMPLE 0.1`, multiply by `10`):
+
+```sql
+SELECT
+    country,
+    count() * 10 AS est_events,
+    round(avg(latency_ms), 1) AS avg_latency
+FROM web_events SAMPLE 0.1
+GROUP BY country
+ORDER BY country;
+```
+
+::: sql-output
+| country | est_events | avg_latency |
+| --- | ---: | ---: |
+| DE | 50000 | 110.0 |
+| US | 50000 | 109.0 |
+:::
+
+## 4. Sample a Target Row Count (`SAMPLE 10000`)
+
+When you want roughly a fixed number of rows regardless of how big the table grows, pass an integer `>= 1`:
+
+```sql
+SELECT
+    count() AS sampled_rows,
+    round(avg(latency_ms), 1) AS avg_latency
+FROM web_events SAMPLE 10000;
+```
+
+::: sql-output
+| sampled_rows | avg_latency |
+| ---: | ---: |
+| 10000 | 109.5 |
+:::
+
+CoordinatorDB chooses a sampling threshold that reads roughly that many rows from the table.
+
+## 5. Read Non-Overlapping Slices with `OFFSET`
+
+Add `OFFSET m` (`0 <= m < 1`) to shift where the slice starts. This is useful for cross-checking estimates across independent chunks of the same table:
+
+```sql
+-- First 10% slice (0.0 to 0.1)
+SELECT count() AS slice_1, round(avg(latency_ms), 1) AS avg_latency
+FROM web_events SAMPLE 1/10 OFFSET 0;
+
+-- Second non-overlapping 10% slice (0.1 to 0.2)
+SELECT count() AS slice_2, round(avg(latency_ms), 1) AS avg_latency
+FROM web_events SAMPLE 1/10 OFFSET 1/10;
+```
+
+::: sql-output
+| slice_2 | avg_latency |
+| ---: | ---: |
+| 10000 | 109.5 |
+:::
+
+If two independent slices give nearly the same average, you can trust the estimate without paying for a full table scan.
+
+## See Also
+
+- [SAMPLE Clause](../../sql/query-syntax/sample.mdx)
+- [CREATE TABLE Statement](../../sql/statements/create-table.mdx)
+- [Schema Design for Performance](../../operations/performance/schema.mdx)
+- [Find and Fix Slow Queries](../performance/tune-slow-queries.mdx)

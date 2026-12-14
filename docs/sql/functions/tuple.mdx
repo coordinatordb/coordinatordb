@@ -59,11 +59,11 @@ SELECT tuple_element([('a', 1), ('b', 2)], 2) AS numbers;
 Both functions are case-sensitive.
 
 <ParamField name="tuple(t1, t2, ...)" type="Tuple">
-  Creates an unnamed `Tuple(T1, T2, ...)` (same as `(t1, t2, ...)` for two or more values).
+  Creates an unnamed `Tuple(T1, T2, ...)` (same as `(t1, t2, ...)` for two or more values). Example: `tuple(1, 'hello', 3.5)` → `(1,'hello',3.5)`.
 </ParamField>
 
 <ParamField name="tuple_element(val, key[, default])" type="element type">
-  Extracts element `key` (1-based integer, negative offset, or field name) from a `Tuple`, array of tuples, `JSON`, or `Dynamic` value. Returns `default` if supplied and the tuple key is missing.
+  Extracts element `key` (1-based integer, negative offset, or field name) from a `Tuple`, array of tuples, `JSON`, or `Dynamic` value. Returns `default` if supplied and the tuple key is missing. Example: `tuple_element(tuple(1, 'hello', 3.5), 2)` → `'hello'`.
 </ParamField>
 
 ## Notes

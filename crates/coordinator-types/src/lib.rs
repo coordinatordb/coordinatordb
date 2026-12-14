@@ -54,6 +54,7 @@
  * ```
  */
 
+mod bitmap;
 mod collation;
 mod convert;
 mod database_id;
@@ -73,6 +74,9 @@ pub mod time;
 mod value;
 mod vector;
 
+pub use bitmap::{
+    BitmapValue, MAX_BITMAP_BYTES, MAX_BITMAP_RANGE_LEN, MAX_BITMAP_TO_ARRAY, MAX_BITMAP_TO_STRING,
+};
 pub use database_id::{
     DatabaseId, DatabaseInfo, database_temp_dir, new_uuid, parse_uuid, playground_user_directory,
     table_data_path, uuid_text,

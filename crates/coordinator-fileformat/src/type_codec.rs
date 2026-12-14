@@ -90,6 +90,7 @@ mod index {
     pub const QBIT: u8 = 0x36;
     pub const QBIT_WITH_STRIDE: u8 = 0x37;
     pub const FLOAT16: u8 = 0x38;
+    pub const BITMAP: u8 = 0x39;
 }
 
 /** Binary index bytes for aggregate function parameters. */
@@ -277,6 +278,7 @@ pub fn write_type(ty: &DataType, out: &mut Vec<u8>) {
             out.push(index::CUSTOM);
             write_string(kind.name(), out);
         }
+        DataType::Bitmap => out.push(index::BITMAP),
     }
 }
 
@@ -394,6 +396,7 @@ fn read_other(byte: u8, input: &mut &[u8], depth: usize, eof: ErrorCode) -> Resu
         index::INT128 => DataType::Int128,
         index::INT256 => DataType::Int256,
         index::FLOAT16 => DataType::Float16,
+        index::BITMAP => DataType::Bitmap,
         index::BFLOAT16 => DataType::BFloat16,
         index::FLOAT32 => DataType::Float32,
         index::FLOAT64 => DataType::Float64,

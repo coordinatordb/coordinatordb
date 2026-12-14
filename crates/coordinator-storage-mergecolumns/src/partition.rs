@@ -512,6 +512,10 @@ fn hash_canonical_value(val: &Value, hasher: &mut SipHasher13) {
                 hash_canonical_value(inner, hasher);
             }
         }
+        Value::Bitmap(bm) => {
+            hasher.write_u8(16);
+            bm.hash_canonical(hasher);
+        }
     }
 }
 

@@ -1,0 +1,194 @@
+---
+template: guides
+title: "How-to Guides"
+description: "Code samples and walkthroughs for common tasks with CoordinatorDB."
+language: en
+navigation:
+  label: "Overview"
+---
+
+# How-to Guides
+
+Code samples and walkthroughs for common tasks with CoordinatorDB.
+
+## Getting started
+
+- [Install and Start Your First Server](./getting-started/install-and-start-server.mdx)
+- [Use the Browser Playground](./getting-started/browser-playground.mdx)
+- [List Tables](./getting-started/list-tables.mdx)
+- [CLI Console Tips and Shortcuts](./getting-started/cli-console-tips.mdx)
+
+## SQL basics
+
+- [Filter, Sort, and Page Through Data](./sql-basics/filter-and-sort-data.mdx)
+- [Work with NULL Values and Defaults](./sql-basics/work-with-nulls-and-defaults.mdx)
+- [Friendly SQL Shortcuts](./sql-basics/friendly-sql-shortcuts.mdx)
+- [Sample Large Tables for Fast Estimates](./sql-basics/sample-large-tables.mdx)
+
+## Tables & schemas
+
+- [Inspect a Table's Schema](./tables/inspect-table-schema.mdx)
+- [Choose the Right Table Engine and Data Types](./tables/choose-table-engine-and-types.mdx)
+- [Generated Columns and Collations](./tables/generated-columns-and-collations.mdx)
+- [Evolve a Live Table Schema Safely](./tables/evolve-table-schema.mdx)
+
+## CSV & TSV
+
+- [Read and Load CSV and TSV Files](./csv/read-and-load-csv.mdx)
+- [Export and Convert CSV and TSV](./csv/export-and-convert-csv.mdx)
+- [Load Multiple CSV Files at Once](./csv/load-multiple-csv-files.mdx)
+- [Clean Messy CSV Data on Import](./csv/clean-messy-csv-data.mdx)
+
+## JSON
+
+- [Load and Export JSON Lines (NDJSON)](./json/load-json-lines.mdx)
+- [Store Semi-Structured Data in Native JSON Columns](./json/store-native-json-columns.mdx)
+- [Extract Fields with JSON Functions](./json/extract-fields-with-json-functions.mdx)
+- [Optimize JSON Columns with Type Hints](./json/optimize-json-with-type-hints.mdx)
+
+## Parquet & Arrow
+
+- [Import and Export CSV, JSON, and Parquet](./parquet/import-and-export-files.mdx)
+- [Query and Export Parquet Files](./parquet/query-and-export-parquet.mdx)
+- [Tune Parquet Compression and Row Groups](./parquet/tune-parquet-compression-and-row-groups.mdx)
+- [Stream Data with Arrow IPC Files](./parquet/stream-arrow-ipc-files.mdx)
+
+## Binary formats
+
+- [Choose a Binary Format](./binary/choose-a-binary-format.mdx)
+- [Import and Export MessagePack](./binary/import-and-export-messagepack.mdx)
+- [Exchange ML Data with NumPy](./binary/exchange-ml-data-with-numpy.mdx)
+- [Load Protobuf and Binary Column Blocks](./binary/load-protobuf-and-column-blocks.mdx)
+
+## Upserts & sync
+
+- [Upsert and Sync Tables](./upserts/upsert-and-sync-tables.mdx)
+- [Update and Delete Rows Using Joins and CTEs](./upserts/update-and-delete-with-joins.mdx)
+- [Sync Staging Batches with MERGE](./upserts/sync-staging-batches-with-merge.mdx)
+- [Deduplicate Tables and Handle Conflicts](./upserts/deduplicate-tables-and-handle-conflicts.mdx)
+
+## Joins
+
+- [Combine Tables with Joins](./joins/combine-tables-with-joins.mdx)
+- [Filter Matches with SEMI and ANTI Joins](./joins/filter-matches-with-semi-and-anti-joins.mdx)
+- [Attach Top-N Rows per Parent with LATERAL Joins](./joins/top-n-per-parent-with-lateral-joins.mdx)
+- [Match Nearest Timestamps with ASOF JOIN](./joins/match-nearest-timestamps-with-asof-join.mdx)
+
+## Pivots & rollups
+
+- [Build Pivot Tables and Subtotals](./pivots/pivot-and-subtotals.mdx)
+- [Conditional Aggregates and Percentiles](./pivots/conditional-aggregates-and-percentiles.mdx)
+- [Multi-Level Subtotals with GROUPING SETS](./pivots/multi-level-grouping-sets.mdx)
+- [Approximate Distinct Counts and Top-K](./pivots/approximate-distinct-counts-and-top-k.mdx)
+
+## Time series
+
+- [Bucket Timestamps and Time Zones](./time-series/bucket-timestamps-and-timezones.mdx)
+- [Analyze Time-Series Data](./time-series/time-series.mdx)
+- [Fill Missing Gaps with WITH FILL and STALENESS](./time-series/fill-missing-gaps-with-staleness.mdx)
+- [Rolling Windows and Period Comparisons](./time-series/rolling-windows-and-period-comparisons.mdx)
+
+## Funnels & retention
+
+- [Build Funnels and Retention Reports](./funnels/funnels-and-retention.mdx)
+- [Build Strict Conversion Funnels](./funnels/strict-conversion-funnels.mdx)
+- [Weekly Cohort Retention Tables](./funnels/weekly-cohort-retention-tables.mdx)
+- [User Journey Paths with sequence_next_node](./funnels/user-journey-paths-with-sequence-next-node.mdx)
+
+## Arrays & maps
+
+- [Work with JSON, Arrays, and Maps](./arrays/json-arrays-and-maps.mdx)
+- [Transform Arrays with Lambda Functions](./arrays/transform-arrays-with-lambdas.mdx)
+- [Unfold Parallel Arrays with ARRAY JOIN](./arrays/unfold-parallel-arrays-with-array-join.mdx)
+- [Model Nested Records and Maps](./arrays/model-nested-records-and-maps.mdx)
+
+## Trees & graphs
+
+- [Generate Sequences and Date Calendars](./graphs/generate-sequences-and-calendars.mdx)
+- [Query Trees and Graphs with Recursive CTEs](./graphs/trees-and-graphs.mdx)
+- [Roll Up Totals Across a Hierarchy](./graphs/roll-up-totals-across-a-hierarchy.mdx)
+- [Find Shortest Paths and Avoid Cycles](./graphs/find-shortest-paths-and-cycles.mdx)
+
+## Geospatial & H3
+
+- [Calculate Distances, Lengths, and Areas](./geo/calculate-distances-and-areas.mdx)
+- [Work with WKT, GeoJSON, and Polygons](./geo/work-with-wkt-geojson-and-polygons.mdx)
+- [Run Location and Map Queries (Geo & H3)](./geo/geo-and-h3.mdx)
+- [Build H3 Heatmaps and Fast Proximity Search](./geo/build-h3-heatmaps-and-proximity-search.mdx)
+
+## Full-text search
+
+- [Add Full-Text Search with BM25](./full-text/add-full-text-search-with-bm25.mdx)
+- [Filter and Paginate Full-Text Search](./full-text/filter-and-paginate-text-search.mdx)
+- [Tune BM25 Relevance and Combine with Regex](./full-text/tune-bm25-relevance-and-regex.mdx)
+- [Search Across Multiple Columns](./full-text/search-across-multiple-columns.mdx)
+
+## Vector & hybrid search
+
+- [Nearest-Neighbor Vector Search with HNSW](./vector-search/nearest-neighbor-search-with-hnsw.mdx)
+- [Filter Vector Search and Tune HNSW Recall](./vector-search/filtered-vector-search-and-recall-tuning.mdx)
+- [Shrink Embeddings with Float16 and QBit](./vector-search/compact-embeddings-with-qbit-and-float16.mdx)
+- [Search Text and Embeddings (Hybrid Search)](./vector-search/hybrid-search.mdx)
+
+## Materialized views
+
+- [Filter and Route Event Streams with Materialized Views](./materialized-views/filter-and-route-streams-with-incremental-views.mdx)
+- [Build Live Rollups with Materialized Views](./materialized-views/live-rollups.mdx)
+- [Schedule Snapshots and Append History with Refreshable Views](./materialized-views/schedule-snapshots-and-append-history.mdx)
+- [Chain Materialized Views and Monitor Health](./materialized-views/chain-materialized-views-and-monitor-health.mdx)
+
+## Functions & procedures
+
+- [Create Custom SQL Functions and Prepared Queries](./functions/functions-and-prepared-queries.mdx)
+- [Write Reusable SQL Table Functions](./functions/write-reusable-table-functions.mdx)
+- [Create Custom Aggregate Functions](./functions/create-custom-aggregate-functions.mdx)
+- [Automate Workflows with Stored Procedures](./functions/automate-workflows-with-stored-procedures.mdx)
+
+## Transactions & triggers
+
+- [Use MVCC Transactions and Savepoints](./transactions/use-mvcc-transactions-and-savepoints.mdx)
+- [Enforce Data Quality with Constraints and Sequences](./transactions/enforce-data-quality-with-constraints-and-sequences.mdx)
+- [Audit and Validate Writes with Triggers](./transactions/audit-and-validate-writes-with-triggers.mdx)
+- [Transactions, Triggers, and Stored Procedures](./transactions/transactions-triggers-procedures.mdx)
+
+## Clients & HTTP API
+
+- [Connect from HTTP, CLI Scripts, and Rust](./clients/connect-http-cli-rust.mdx)
+- [Build Safe HTTP Integrations](./clients/build-safe-http-integrations.mdx)
+- [Automate Pipelines with the CLI](./clients/automate-pipelines-with-the-cli.mdx)
+- [Embed CoordinatorDB in a Rust Application](./clients/embed-coordinatordb-in-rust.mdx)
+
+## Performance & indexes
+
+- [Design Fast Sorting Keys and Column Codecs](./performance/design-fast-sorting-keys-and-codecs.mdx)
+- [Tune a Slow Query Step by Step](./performance/tune-slow-queries.mdx)
+- [Accelerate Lookups with Projections and Dictionaries](./performance/accelerate-lookups-with-projections-and-dictionaries.mdx)
+- [Prevent Out-of-Memory Errors and Spill to Disk](./performance/prevent-out-of-memory-and-spill-to-disk.mdx)
+
+## Partitioning & TTL
+
+- [Partition Tables by Month](./partitioning/partition-tables-by-month.mdx)
+- [Drop, Detach, and Attach Partitions](./partitioning/drop-detach-and-attach-partitions.mdx)
+- [Auto-Expire, Roll Up, and Recompress Data with TTL](./partitioning/auto-expire-and-rollup-data-with-ttl.mdx)
+- [Inspect and Compact MergeColumns Data Parts](./partitioning/inspect-and-compact-data-parts.mdx)
+
+## Cloud storage (S3 / R2)
+
+- [Store Tables Directly on Cloudflare R2](./cloud-storage/store-tables-on-cloudflare-r2.mdx)
+- [Connect AWS S3 or MinIO with a Local NVMe Cache](./cloud-storage/connect-aws-s3-or-minio.mdx)
+- [Scale Large Tables with Partitioning, TTL, and Tiered Storage](./cloud-storage/partitioning-ttl-s3-r2.mdx)
+- [Auto-Spillover, Cold Starts, and Zero-Copy Replication](./cloud-storage/auto-spillover-and-zero-copy-cold-starts.mdx)
+
+## Security & backups
+
+- [Secure Your Server (Users, RBAC, and TLS)](./security/secure-your-server.mdx)
+- [Expose HTTP SQL and Playground Behind nginx](./security/expose-http-and-playground-behind-nginx.mdx)
+- [Back Up Data and Recover to Any Point in Time](./security/backup-and-pitr.mdx)
+- [Run CoordinatorDB in Production](./security/run-coordinatordb-in-production.mdx)
+
+## Clustering & HA
+
+- [Set Up Primary-Replica Replication](./cluster/set-up-primary-replica-replication.mdx)
+- [Run a Multi-Shard Cluster with Replication and Failover](./cluster/highly-available-cluster.mdx)
+- [Scale and Fail Over with the Built-In Raft Metastore](./cluster/scale-and-failover-with-raft-metastore.mdx)
+- [Tune Distributed Queries and Multi-Shard Transactions](./cluster/tune-distributed-queries-and-transactions.mdx)

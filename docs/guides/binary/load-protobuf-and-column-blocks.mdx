@@ -1,0 +1,148 @@
+---
+title: "Load Protobuf and Binary Column Blocks"
+description: "Transfer tables at full speed between servers with binary_column_blocks and load length-delimited Protobuf messages with .proto schemas."
+language: en
+navigation:
+  label: "Protobuf & Column Blocks"
+---
+
+# Load Protobuf and Binary Column Blocks
+
+When you move large tables between CoordinatorDB servers or ingest strictly typed event streams from microservices, two binary formats stand out:
+
+- **`binary_column_blocks` (`.native`)** — fastest lossless columnar format for CoordinatorDB-to-CoordinatorDB transfers.
+- **`protobuf` (`.pb` / `.protobuf`)** — length-delimited Protocol Buffers messages backed by an external `.proto` schema or an auto-generated schema.
+
+## 1. Fast Server-to-Server Transfers with `binary_column_blocks`
+
+`binary_column_blocks` writes a self-describing sequence of uncompressed columnar blocks. Because each block already carries its column names, SQL types, and columnar buffers, reloading it takes almost no parsing CPU.
+
+### Export and Reload a Snapshot File
+
+```bash
+# Export from the source server
+coordinator-db --query \
+  "SELECT * FROM orders ORDER BY id FORMAT binary_column_blocks" \
+  > orders.native
+
+# Load into the target server
+cat orders.native | coordinator-db --host 10.0.0.20 --query \
+  "INSERT INTO orders FORMAT binary_column_blocks"
+```
+
+### Stream Directly Between Two Servers
+
+Over a network link, pipe `binary_column_blocks` through `zstd` so you get both columnar speed and low bandwidth without saving an intermediate file on disk:
+
+```bash
+coordinator-db --host 10.0.0.10 \
+  --query "SELECT * FROM orders WHERE order_date >= '2026-04-01' FORMAT binary_column_blocks" \
+  | zstd -3 \
+  | zstdcat \
+  | coordinator-db --host 10.0.0.20 \
+    --query "INSERT INTO orders FORMAT binary_column_blocks"
+```
+
+You can also place `.native` files (or `.native.zst`) inside `user_files` and query them directly with `file()` — no explicit schema needed:
+
+```sql
+SELECT count(*) AS rows, sum(amount) AS total
+FROM file('orders.native.zst');
+```
+
+> Need a row-by-row binary dump instead of columnar blocks? Use `binary_rows_with_column_names_and_types`, which also embeds column names and SQL types for lossless round-trips.
+
+## 2. Load Length-Delimited Protobuf with an External Schema
+
+CoordinatorDB reads and writes **length-delimited** Protocol Buffers streams — each row is a single Protobuf message prefixed by its varint byte length.
+
+### Step 1: Place Your `.proto` Schema Inside `user_files`
+
+For security, external `.proto` files must live inside the server's `<data_dir>/user_files/` folder (paths escaping `user_files/` are rejected).
+
+Suppose you save `<data_dir>/user_files/schemas/events.proto`:
+
+```protobuf
+syntax = "proto3";
+
+message Event {
+  uint64 id = 1;
+  string customer = 2;
+  double amount = 3;
+}
+```
+
+### Step 2: Query or Load `.pb` Files
+
+Point CoordinatorDB to the file and message name using `protobuf_schema` (`file.proto:MessageName`) and `protobuf_schema_directory` (subfolder inside `user_files`):
+
+```sql
+SELECT id, customer, amount
+FROM file('events.pb', 'protobuf')
+SETTINGS
+    protobuf_schema = 'events.proto:Event',
+    protobuf_schema_directory = 'schemas'
+LIMIT 5;
+```
+
+::: sql-output
+| id | customer | amount |
+| ---: | --- | ---: |
+| 1 | Alice | 42.5 |
+| 2 | Bob | 19 |
+| 3 | Carol | 85.25 |
+:::
+
+Load a Protobuf file into a table over CLI stdin or HTTP POST:
+
+```bash
+cat events.pb | coordinator-db --query \
+  "INSERT INTO orders
+   SETTINGS protobuf_schema = 'events.proto:Event',
+            protobuf_schema_directory = 'schemas'
+   FORMAT protobuf"
+```
+
+## 3. Export to Protobuf (External or Auto-Generated Schema)
+
+Export query results using your `.proto` schema so downstream Go, Rust, Java, or Python services can decode them directly:
+
+```bash
+coordinator-db --query \
+  "SELECT id, customer, amount
+   FROM orders
+   ORDER BY id
+   SETTINGS protobuf_schema = 'events.proto:Event',
+            protobuf_schema_directory = 'schemas'
+   FORMAT protobuf" \
+  > orders.pb
+```
+
+### Auto-Generated Schema Mode
+
+If you omit `protobuf_schema`, CoordinatorDB automatically generates a Protobuf message definition from your table or query columns (field numbers `1, 2, 3, ...` in column order) whenever `protobuf_generate_schema` is enabled (`1`, the default):
+
+```bash
+# Export using an auto-generated Protobuf schema
+coordinator-db --query "SELECT id, customer, amount FROM orders FORMAT protobuf" > orders_auto.pb
+
+# Reload into a table with matching columns
+cat orders_auto.pb | coordinator-db --query "INSERT INTO orders FORMAT protobuf"
+```
+
+Set `protobuf_generate_schema = 0` when you want queries to fail loudly if `protobuf_schema` was accidentally left empty.
+
+## Protobuf Settings Summary
+
+| Setting | Default | Description |
+| --- | --- | --- |
+| `protobuf_schema` | `''` | `file.proto:MessageName` pointing to the Protobuf message definition |
+| `protobuf_schema_directory` | `''` | Relative subfolder inside `<data_dir>/user_files/` containing `.proto` files |
+| `protobuf_generate_schema` | `1` | When `1`, generates a schema from columns if `protobuf_schema` is empty |
+
+## See Also
+
+- [Choose a Binary Format](./choose-a-binary-format.mdx)
+- [Import and Export MessagePack](./import-and-export-messagepack.mdx)
+- [Other File Formats](../../data/other-formats.mdx)
+- [INSERT Statements](../../data/insert.mdx)

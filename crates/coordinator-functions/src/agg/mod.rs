@@ -1,5 +1,6 @@
 /*! Typed native aggregate kernels and their combinators. */
 
+mod bitmap;
 mod collection;
 mod collection_extra;
 pub(crate) mod combinator;
@@ -68,6 +69,7 @@ pub(crate) fn register(reg: &mut FunctionRegistry) {
     topk::register(reg);
     concat::register(reg);
     event::register(reg);
+    bitmap::register(reg);
 }
 
 /**

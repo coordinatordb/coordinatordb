@@ -1,0 +1,154 @@
+---
+title: "Combine Tables with Joins"
+description: "Match rows across tables using INNER, LEFT, RIGHT, FULL, and CROSS joins, plus the USING shorthand."
+language: en
+navigation:
+  label: "Combine Tables with Joins"
+---
+
+# Combine Tables with Joins
+
+Real databases keep different things in separate tables — customers in one table, orders in another. A `JOIN` connects rows from two tables side by side so you can query them together.
+
+Start with a small `customers` table and an `orders` table (including one customer with no orders and one order whose customer ID is missing):
+
+```sql
+CREATE TABLE customers (
+    customer_id UInt64,
+    name String,
+    city String
+) ORDER BY customer_id;
+
+CREATE TABLE orders (
+    order_id UInt64,
+    customer_id UInt64,
+    total Int64
+) ORDER BY order_id;
+
+INSERT INTO customers VALUES
+    (1, 'Alice', 'Berlin'),
+    (2, 'Bob', 'Austin'),
+    (3, 'Carol', 'Tokyo');
+
+INSERT INTO orders VALUES
+    (101, 1, 120),
+    (102, 1, 80),
+    (103, 2, 250),
+    (104, 99, 45);
+```
+
+## 1. Keep Only Matching Rows (`INNER JOIN`)
+
+`INNER JOIN` (or just `JOIN`) returns pairs of rows that match on both sides. Unmatched customers and unmatched orders are left out:
+
+```sql
+SELECT c.name, o.order_id, o.total
+FROM customers AS c
+INNER JOIN orders AS o
+    ON c.customer_id = o.customer_id
+ORDER BY o.order_id;
+```
+
+::: sql-output
+| name | order_id | total |
+| --- | ---: | ---: |
+| Alice | 101 | 120 |
+| Alice | 102 | 80 |
+| Bob | 103 | 250 |
+:::
+
+Alice placed two orders, so she appears twice. Carol (no orders) and order `104` (unknown customer `99`) are excluded.
+
+## 2. Keep Every Left Row (`LEFT JOIN`)
+
+`LEFT JOIN` keeps every row from the left table (`customers`), even if there is no matching order. Missing columns on the right become `NULL`:
+
+```sql
+SELECT c.name, o.order_id, o.total
+FROM customers AS c
+LEFT JOIN orders AS o
+    ON c.customer_id = o.customer_id
+ORDER BY c.customer_id, o.order_id;
+```
+
+::: sql-output
+| name | order_id | total |
+| --- | ---: | ---: |
+| Alice | 101 | 120 |
+| Alice | 102 | 80 |
+| Bob | 103 | 250 |
+| Carol | NULL | NULL |
+:::
+
+## 3. Keep Right Rows or Both Sides (`RIGHT JOIN` and `FULL JOIN`)
+
+`RIGHT JOIN` is the mirror image of `LEFT JOIN`: it keeps every row from the right table (`orders`) and fills unmatched left columns with `NULL`.
+
+`FULL JOIN` keeps **every** row from both tables — useful when auditing two tables for missing IDs on either side:
+
+```sql
+SELECT c.name, o.order_id, o.total
+FROM customers AS c
+FULL JOIN orders AS o
+    ON c.customer_id = o.customer_id
+ORDER BY c.customer_id NULLS LAST, o.order_id NULLS LAST;
+```
+
+::: sql-output
+| name | order_id | total |
+| --- | ---: | ---: |
+| Alice | 101 | 120 |
+| Alice | 102 | 80 |
+| Bob | 103 | 250 |
+| Carol | NULL | NULL |
+| NULL | 104 | 45 |
+:::
+
+## 4. Shorten Equal Column Names with `USING`
+
+When both tables share the same key column name (`customer_id`), replace `ON c.customer_id = o.customer_id` with `USING (customer_id)`. The join key appears once without needing a table prefix:
+
+```sql
+SELECT customer_id, c.name, o.order_id, o.total
+FROM customers AS c
+INNER JOIN orders AS o
+    USING (customer_id)
+ORDER BY o.order_id;
+```
+
+::: sql-output
+| customer_id | name | order_id | total |
+| ---: | --- | ---: | ---: |
+| 1 | Alice | 101 | 120 |
+| 1 | Alice | 102 | 80 |
+| 2 | Bob | 103 | 250 |
+:::
+
+## 5. Build Every Combination (`CROSS JOIN`)
+
+`CROSS JOIN` pairs every row on the left with every row on the right. There is no `ON` condition — it is great for generating grids like product variants or date-by-region calendars:
+
+```sql
+SELECT s.size, c.color
+FROM VALUES('size String', 'S', 'M') AS s
+CROSS JOIN VALUES('color String', 'red', 'blue') AS c
+ORDER BY s.size, c.color;
+```
+
+::: sql-output
+| size | color |
+| --- | --- |
+| M | blue |
+| M | red |
+| S | blue |
+| S | red |
+:::
+
+Watch table sizes before using `CROSS JOIN`: a 1,000-row table crossed with a 1,000-row table produces 1,000,000 rows.
+
+## See Also
+
+- [FROM and JOIN Clauses](../../sql/query-syntax/from.mdx)
+- [Filter Matches with SEMI and ANTI Joins](./filter-matches-with-semi-and-anti-joins.mdx)
+- [Attach Top-N Rows per Parent with LATERAL Joins](./top-n-per-parent-with-lateral-joins.mdx)
+- [Match Nearest Timestamps with ASOF JOIN](./match-nearest-timestamps-with-asof-join.mdx)

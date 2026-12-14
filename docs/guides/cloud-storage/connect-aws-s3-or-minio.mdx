@@ -1,0 +1,166 @@
+---
+title: "Connect AWS S3 or MinIO with a Local NVMe Cache"
+description: "Configure AWS S3 or MinIO/Ceph object storage disks in config.xml, accelerate repeated reads with a local NVMe block cache, monitor hit rates in system.storage_cache, and drop the cache."
+language: en
+navigation:
+  label: "AWS S3, MinIO & NVMe Cache"
+---
+
+# Connect AWS S3 or MinIO with a Local NVMe Cache
+
+CoordinatorDB's `<type>s3</type>` disk works with AWS S3 as well as S3-compatible stores like MinIO, Ceph RGW, Wasabi, and Backblaze B2. Pairing an S3 disk with a local NVMe `<cache>` keeps object storage cheap while serving repeated analytical reads at local disk speed.
+
+## 1. Configure AWS S3 or MinIO (`config.xml`)
+
+### Option A: AWS S3
+
+```xml
+<coordinator>
+  <storage>
+    <data_dir>/var/lib/coordinatordb/data</data_dir>
+
+    <disks>
+      <disk>
+        <name>s3_store</name>
+        <type>s3</type>
+        <region>us-east-1</region>
+        <bucket>coordinatordb-prod</bucket>
+        <prefix>warehouse/node-1</prefix>
+        <credentials_from_env>true</credentials_from_env>
+        <metadata_path>meta-s3-store</metadata_path>
+        <multipart_chunk_size>8M</multipart_chunk_size>
+        <max_concurrency>8</max_concurrency>
+        <cache>
+          <path>/mnt/nvme/cache-s3-store</path>
+          <max_size>100G</max_size>
+          <block_size>1M</block_size>
+          <write_through>true</write_through>
+        </cache>
+      </disk>
+    </disks>
+
+    <volumes>
+      <volume>
+        <name>s3_vol</name>
+        <disk>s3_store</disk>
+      </volume>
+    </volumes>
+
+    <policies>
+      <policy>
+        <name>s3_only</name>
+        <volume>s3_vol</volume>
+      </policy>
+    </policies>
+  </storage>
+</coordinator>
+```
+
+### Option B: Self-Hosted MinIO, Ceph, or LocalStack
+
+Add `<endpoint>` and `<force_path_style>true</force_path_style>` inside `<disk>`. For local HTTP-only development servers (never production), also add `<allow_http>true</allow_http>`:
+
+```xml
+<disk>
+  <name>s3_store</name>
+  <type>s3</type>
+  <region>us-east-1</region>
+  <endpoint>http://127.0.0.1:9000</endpoint>
+  <force_path_style>true</force_path_style>
+  <allow_http>true</allow_http>
+  <bucket>coordinatordb-dev</bucket>
+  <prefix>local</prefix>
+  <credentials_from_env>true</credentials_from_env>
+  <metadata_path>meta-s3-store</metadata_path>
+  <cache>
+    <path>cache-s3-store</path>
+    <max_size>10G</max_size>
+    <block_size>1M</block_size>
+    <write_through>true</write_through>
+  </cache>
+</disk>
+```
+
+Export your credentials before starting `coordinator-db serve` (optional `AWS_SESSION_TOKEN` is also supported for temporary STS credentials):
+
+```bash
+export AWS_ACCESS_KEY_ID="your-access-key"
+export AWS_SECRET_ACCESS_KEY="your-secret-key"
+
+coordinator-db serve --config /etc/coordinatordb/config.xml
+```
+
+## 2. How the Local NVMe Block Cache Works
+
+When `<cache>` is configured on an S3 or R2 disk, CoordinatorDB manages a persistent 16-sharded NVMe block cache automatically:
+
+- Remote reads align to `<block_size>` (default `1M`) and coalesce nearby HTTP Range GETs.
+- Concurrent queries requesting the same cold block are deduplicated (**single-flight**) so CoordinatorDB only fetches that block from S3 once.
+- Every cached block is CRC32C-checked on read; if local disk corruption ever occurs, the block is self-healed cleanly from S3.
+- `<write_through>true</write_through>` caches newly written parts immediately so fresh inserts do not trigger cold S3 GETs.
+
+## 3. Create a Table and Monitor `system.storage_cache`
+
+Create a table on `s3_only`, insert data, and run a few analytical queries:
+
+```sql
+CREATE TABLE clicks (
+    ts DateTime CODEC(DoubleDelta, LZ4),
+    campaign LowCardinality(String),
+    user_id UInt64,
+    cost Float64
+)
+ENGINE = MergeColumns
+PARTITION BY to_yyyymm(ts)
+ORDER BY (campaign, ts)
+SETTINGS storage_policy = 's3_only';
+```
+
+Inspect your live cache hit rate, eviction count, and remote S3 traffic in `system.storage_cache`:
+
+```sql
+SELECT
+    disk_name,
+    used_bytes,
+    max_bytes,
+    entries,
+    hits,
+    misses,
+    round(100.0 * hits / greatest(hits + misses, 1), 1) AS hit_rate_pct,
+    evictions,
+    remote_get_requests,
+    remote_get_bytes,
+    remote_put_requests,
+    single_flight_dedups
+FROM system.storage_cache;
+```
+
+::: sql-output
+| disk_name | used_bytes | max_bytes | entries | hits | misses | hit_rate_pct | evictions | remote_get_requests | remote_get_bytes | remote_put_requests | single_flight_dedups |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| s3_store | 268435456 | 107374182400 | 256 | 1840 | 256 | 87.8 | 0 | 256 | 268435456 | 64 | 18 |
+:::
+
+What to watch for:
+
+- **High `evictions` + dropping `hit_rate_pct`**: your working set is larger than `<cache><max_size>` — grow `<max_size>` if NVMe space allows.
+- **High `single_flight_dedups`**: concurrent queries are sharing one remote fetch instead of multiplying S3 GET costs.
+
+## 4. Clear the Cache When Needed
+
+Before running a cold-read benchmark — or if you want to free cached NVMe space immediately — evict the local block cache over SQL (requires `<system>true</system>` or `<admin>true</admin>`):
+
+```sql
+-- Clear cache for one named object disk
+SYSTEM DROP FILESYSTEM CACHE 's3_store';
+
+-- Or clear caches for all configured object-storage disks
+SYSTEM DROP FILESYSTEM CACHE;
+```
+
+## See Also
+
+- [Store Tables Directly on Cloudflare R2](./store-tables-on-cloudflare-r2.mdx)
+- [Auto-Spillover, Cold Starts, and Zero-Copy Replication](./auto-spillover-and-zero-copy-cold-starts.mdx)
+- [Disks, S3 / Cloudflare R2, and Storage Policies](../../operations/storage/disks-and-policies.mdx)
+- [System Tables and Metadata](../../sql/meta/overview.mdx)

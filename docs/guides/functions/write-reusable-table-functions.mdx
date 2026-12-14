@@ -1,0 +1,154 @@
+---
+title: "Write Reusable SQL Table Functions"
+description: "Package parameterized SELECT queries as SQL table functions (UDTFs) with predicate pushdown, LATERAL joins, and session-scoped TEMPORARY functions."
+language: en
+navigation:
+  label: "Reusable Table Functions"
+---
+
+# Write Reusable SQL Table Functions
+
+When several dashboards or teammates run the same `SELECT` query with slightly different filter values, a regular `VIEW` is not enough because a view cannot take arguments. A **SQL table function (UDTF)** lets you save a parameterized query once and call it in `FROM` just like a table.
+
+## 1. Set Up Sample Data
+
+Create a `MergeColumns` orders table sorted by `id`:
+
+```sql
+CREATE TABLE orders (
+    id UInt64,
+    customer_id UInt64,
+    region String,
+    total Float64
+) ORDER BY id;
+
+INSERT INTO orders VALUES
+    (1, 10, 'US', 80.0),
+    (2, 10, 'US', 220.0),
+    (3, 20, 'EU', 150.0),
+    (4, 10, 'US', 340.0),
+    (5, 30, 'EU', 45.0);
+```
+
+## 2. Create a Parameterized Table Function
+
+Define the input parameters, the output columns inside `RETURNS TABLE (...)`, and the `SELECT` body wrapped in `$$ ... $$`:
+
+```sql
+CREATE OR REPLACE FUNCTION high_value_orders(target_region String, min_total Float64)
+RETURNS TABLE (id UInt64, customer_id UInt64, total Float64)
+AS $$
+    SELECT id, customer_id, total
+    FROM orders
+    WHERE region = target_region AND total >= min_total
+$$;
+
+SELECT id, customer_id, total
+FROM high_value_orders('US', 100.0)
+ORDER BY id;
+```
+
+::: sql-output
+| id | customer_id | total |
+| ---: | ---: | ---: |
+| 2 | 10 | 220 |
+| 4 | 10 | 340 |
+:::
+
+Unqualified table names inside a UDTF are automatically bound to the database active when the function was created. Calling `high_value_orders(...)` still reads the right `orders` table even after you run `USE` to switch databases.
+
+## 3. Filter Results with Full Predicate Pushdown
+
+CoordinatorDB inlines SQL table functions directly into the query plan instead of materializing an intermediate copy. That means outer `WHERE` filters and column pruning push straight down into the `MergeColumns` scan:
+
+```sql
+SELECT id, total
+FROM high_value_orders('US', 100.0)
+WHERE id = 4;
+```
+
+::: sql-output
+| id | total |
+| ---: | ---: |
+| 4 | 340 |
+:::
+
+Run `EXPLAIN` to confirm the query reads directly from `orders` using its sorting key without buffering the whole function output:
+
+```sql
+EXPLAIN SELECT id FROM high_value_orders('US', 100.0) WHERE id = 4;
+```
+
+## 4. Call a Table Function Per Row with `LATERAL`
+
+Need to pass column values from another table into your table function? Use `JOIN LATERAL`:
+
+```sql
+CREATE TABLE region_targets (
+    region String,
+    min_total Float64
+) ENGINE = Memory;
+
+INSERT INTO region_targets VALUES
+    ('US', 250.0),
+    ('EU', 100.0);
+
+SELECT t.region, o.id, o.total
+FROM region_targets AS t
+JOIN LATERAL high_value_orders(t.region, t.min_total) AS o ON true
+ORDER BY o.id;
+```
+
+::: sql-output
+| region | id | total |
+| --- | ---: | ---: |
+| EU | 3 | 150 |
+| US | 4 | 340 |
+:::
+
+For each row in `region_targets`, CoordinatorDB calls `high_value_orders` with that row's `region` and `min_total`. Switch to `LEFT JOIN LATERAL ... ON true` if you want to keep target rows that have no matching orders.
+
+## 5. Prototype Safely with `TEMPORARY` Functions
+
+When you are experimenting or writing a one-off script, add `TEMPORARY` so the function lives only in your current session:
+
+```sql
+CREATE OR REPLACE TEMPORARY FUNCTION region_totals()
+RETURNS TABLE (region String, revenue Float64)
+AS $$
+    SELECT region, sum(total)
+    FROM orders
+    GROUP BY region
+$$;
+
+SELECT region, revenue FROM region_totals() ORDER BY region;
+```
+
+::: sql-output
+| region | revenue |
+| --- | ---: |
+| EU | 195 |
+| US | 640 |
+:::
+
+A `TEMPORARY` function shadows any persistent function with the same name in your session, participates in `BEGIN` / `ROLLBACK` / `SAVEPOINT`, and disappears automatically when your session closes. Persistent functions cannot reference session-local `TEMPORARY` tables, views, or functions.
+
+## 6. Inspect and Clean Up
+
+Check existing table functions in `system.source_functions`, print a function's definition, or drop it when you no longer need it:
+
+```sql
+SHOW CREATE FUNCTION high_value_orders;
+SELECT function_name FROM system.source_functions WHERE function_name = 'high_value_orders';
+
+DROP TEMPORARY FUNCTION IF EXISTS region_totals;
+DROP FUNCTION IF EXISTS high_value_orders;
+```
+
+## See Also
+
+- [Create Custom SQL Functions and Prepared Queries](./functions-and-prepared-queries.mdx)
+- [Create Custom Aggregate Functions](./create-custom-aggregate-functions.mdx)
+- [CREATE FUNCTION](../../sql/statements/create-function.mdx)
+- [FROM and JOIN Clauses](../../sql/query-syntax/from.mdx)
+- [EXPLAIN Statement](../../sql/statements/explain.mdx)

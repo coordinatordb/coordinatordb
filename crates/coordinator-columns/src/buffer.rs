@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use coordinator_fileformat::leb128::{read_var_uint, write_var_uint};
 use coordinator_fileformat::value_codec::{fixed_size, read_value, write_value};
 use coordinator_types::{
-    Collation, DataType, Error, NullOrder, Result, Value, bf16_to_f32, compare_bytes,
+    BitmapValue, Collation, DataType, Error, NullOrder, Result, Value, bf16_to_f32, compare_bytes,
     compare_values, f16_to_f64,
 };
 
@@ -290,6 +290,11 @@ enum Data {
         ends: Offsets,
         bytes: Vec<u8>,
     },
+    /** Flat portable 64-bit Roaring payloads (empty bitmap = 0 bytes), copied verbatim on merge/wire. */
+    Bitmaps {
+        ends: Offsets,
+        bytes: Vec<u8>,
+    },
     Nullable {
         nulls: Vec<u8>,
         inner: Box<Data>,
@@ -367,6 +372,10 @@ pub enum ColumnView<'a> {
         bytes: &'a [u8],
     },
     Strings {
+        ends: OffsetsView<'a>,
+        bytes: &'a [u8],
+    },
+    Bitmaps {
         ends: OffsetsView<'a>,
         bytes: &'a [u8],
     },
@@ -456,7 +465,7 @@ impl<'a> ColumnView<'a> {
 
     pub fn as_bytes(&self, row: usize) -> Option<&'a [u8]> {
         match self {
-            Self::Strings { ends, bytes } => {
+            Self::Strings { ends, bytes } | Self::Bitmaps { ends, bytes } => {
                 let start = if row == 0 { 0 } else { ends.end(row - 1) };
                 Some(&bytes[start..ends.end(row)])
             }
@@ -606,6 +615,12 @@ impl Data {
                 bytes: Vec::new(),
             });
         }
+        if matches!(ty, DataType::Bitmap) {
+            return Some(Data::Bitmaps {
+                ends: Offsets::default(),
+                bytes: Vec::new(),
+            });
+        }
         // `fixed_size` also fixes the size of types that are not one run of `RowBinary`
         // values in a `Native` column: tuples and points split into a stream per element,
         // `LowCardinality` is a dictionary, and `Nothing` writes a placeholder byte.
@@ -684,7 +699,7 @@ impl Data {
             values.len(),
             match self {
                 Data::Fixed { width, bytes, .. } => bytes.len().checked_div(*width).unwrap_or(0),
-                Data::Strings { ends, .. } => ends.len(),
+                Data::Strings { ends, .. } | Data::Bitmaps { ends, .. } => ends.len(),
                 Data::Nullable { nulls, .. } => nulls.len(),
                 Data::Dictionary { codes, .. } => codes.len(),
                 Data::Values(values) => values.len(),
@@ -705,7 +720,7 @@ impl Data {
             Data::Fixed { width, bytes, .. } => {
                 pod_bytes((bytes.len() / width) as u64, *width as u64)
             }
-            Data::Strings { ends, bytes } => {
+            Data::Strings { ends, bytes } | Data::Bitmaps { ends, bytes } => {
                 pod_bytes(bytes.len() as u64, 1) + ends.allocated_bytes()
             }
             Data::Nullable { nulls, inner } => {
@@ -756,7 +771,7 @@ impl Data {
     fn shrink_to_fit(&mut self) {
         match self {
             Data::Fixed { bytes, .. } => bytes.shrink_to_fit(),
-            Data::Strings { ends, bytes } => {
+            Data::Strings { ends, bytes } | Data::Bitmaps { ends, bytes } => {
                 ends.shrink_to_fit();
                 bytes.shrink_to_fit();
             }
@@ -793,7 +808,7 @@ impl Data {
     fn reserve(&mut self, additional: usize) {
         match self {
             Data::Fixed { width, bytes, .. } => bytes.reserve(additional.saturating_mul(*width)),
-            Data::Strings { ends, .. } => ends.reserve(additional),
+            Data::Strings { ends, .. } | Data::Bitmaps { ends, .. } => ends.reserve(additional),
             Data::Nullable { nulls, inner } => {
                 nulls.reserve(additional);
                 inner.reserve(additional);
@@ -821,7 +836,7 @@ impl Data {
     fn truncate(&mut self, rows: usize) {
         match self {
             Data::Fixed { width, bytes, .. } => bytes.truncate(rows * *width),
-            Data::Strings { ends, bytes } => {
+            Data::Strings { ends, bytes } | Data::Bitmaps { ends, bytes } => {
                 ends.truncate(rows);
                 bytes.truncate(ends.last().unwrap_or(0));
             }
@@ -872,7 +887,7 @@ impl Data {
     fn bytes_of(&self, row: usize) -> &[u8] {
         match self {
             Data::Fixed { width, bytes, .. } => &bytes[row * width..(row + 1) * width],
-            Data::Strings { ends, bytes } => {
+            Data::Strings { ends, bytes } | Data::Bitmaps { ends, bytes } => {
                 &bytes[if row == 0 { 0 } else { ends.end(row - 1) }..ends.end(row)]
             }
             Data::Dictionary { keys, codes, .. } => keys.bytes_of(codes.get(row)),
@@ -1071,7 +1086,7 @@ impl Data {
     fn push_default(&mut self, ty: &DataType) {
         match self {
             Data::Fixed { default, bytes, .. } => bytes.extend_from_slice(default),
-            Data::Strings { ends, bytes } => ends.push(bytes.len()),
+            Data::Strings { ends, bytes } | Data::Bitmaps { ends, bytes } => ends.push(bytes.len()),
             Data::Nullable { nulls, inner } => {
                 nulls.push(1);
                 inner.push_default(nullable_inner(ty));
@@ -1121,6 +1136,7 @@ impl Data {
             self,
             Data::Fixed { .. }
                 | Data::Strings { .. }
+                | Data::Bitmaps { .. }
                 | Data::Nullable { .. }
                 | Data::Dictionary { .. }
                 | Data::Values(_)
@@ -1143,6 +1159,13 @@ impl Data {
                     return Err(mismatch(ty, &value));
                 };
                 bytes.extend_from_slice(&text);
+                ends.push(bytes.len());
+            }
+            Data::Bitmaps { ends, bytes } => {
+                let Value::Bitmap(bm) = value else {
+                    return Err(mismatch(ty, &value));
+                };
+                bm.to_bytes(bytes);
                 ends.push(bytes.len());
             }
             Data::Nullable { nulls, inner } => {
@@ -1292,7 +1315,8 @@ impl Data {
             ) if width == other_width => {
                 bytes.extend_from_slice(other.bytes_of(row));
             }
-            (Data::Strings { ends, bytes }, Data::Strings { .. }) => {
+            (Data::Strings { ends, bytes }, Data::Strings { .. })
+            | (Data::Bitmaps { ends, bytes }, Data::Bitmaps { .. }) => {
                 bytes.extend_from_slice(other.bytes_of(row));
                 ends.push(bytes.len());
             }
@@ -1360,6 +1384,7 @@ impl Data {
             self,
             Data::Fixed { .. }
                 | Data::Strings { .. }
+                | Data::Bitmaps { .. }
                 | Data::Nullable { .. }
                 | Data::Dictionary { .. }
                 | Data::Values(_)
@@ -1369,6 +1394,7 @@ impl Data {
         Ok(match self {
             Data::Fixed { ty, .. } => read_value(ty, &mut self.bytes_of(row))?,
             Data::Strings { .. } => Value::String(self.bytes_of(row).into()),
+            Data::Bitmaps { .. } => Value::Bitmap(BitmapValue::from_bytes(self.bytes_of(row))?),
             Data::Nullable { nulls, inner } => match nulls[row] {
                 0 => inner.value(nullable_inner(ty), row)?,
                 _ => Value::Null,
@@ -1458,6 +1484,7 @@ impl Data {
             self,
             Data::Fixed { .. }
                 | Data::Strings { .. }
+                | Data::Bitmaps { .. }
                 | Data::Nullable { .. }
                 | Data::Dictionary { .. }
                 | Data::Values(_)
@@ -1474,7 +1501,7 @@ impl Data {
                     out.extend_from_slice(self.bytes_of(row as usize));
                 }
             }
-            Data::Strings { .. } => {
+            Data::Strings { .. } | Data::Bitmaps { .. } => {
                 for &row in rows {
                     let bytes = self.bytes_of(row as usize);
                     write_var_uint(bytes.len() as u64, out);
@@ -1501,6 +1528,7 @@ impl Data {
             self,
             Data::Fixed { .. }
                 | Data::Strings { .. }
+                | Data::Bitmaps { .. }
                 | Data::Nullable { .. }
                 | Data::Dictionary { .. }
                 | Data::Values(_)
@@ -1570,6 +1598,25 @@ impl Data {
                         }
                     };
                     bytes.extend_from_slice(text);
+                    ends.push(bytes.len());
+                }
+            }
+            Data::Bitmaps { ends, bytes } => {
+                if rows > input.len() {
+                    return Err(corrupt(format!("{rows} bitmaps in {} bytes", input.len())));
+                }
+                ends.reserve(rows);
+                for _ in 0..rows {
+                    let len = read_var_uint(input)?;
+                    let payload = take(
+                        input,
+                        usize::try_from(len)
+                            .map_err(|_| corrupt(format!("a bitmap of {len} bytes")))?,
+                    )?;
+                    if !payload.is_empty() {
+                        BitmapValue::from_bytes(payload)?;
+                    }
+                    bytes.extend_from_slice(payload);
                     ends.push(bytes.len());
                 }
             }
@@ -2148,6 +2195,21 @@ impl ColumnBuffer {
                     }
                     return Ok(());
                 }
+                (
+                    Data::Bitmaps { ends, bytes },
+                    Data::Bitmaps {
+                        ends: src_ends,
+                        bytes: src,
+                    },
+                ) if !range.is_empty() => {
+                    let start = range.start.checked_sub(1).map_or(0, |r| src_ends.end(r));
+                    let base = bytes.len();
+                    bytes.extend_from_slice(&src[start..src_ends.end(range.end - 1)]);
+                    for r in range {
+                        ends.push(base + (src_ends.end(r) - start));
+                    }
+                    return Ok(());
+                }
                 _ => {}
             }
         }
@@ -2241,6 +2303,10 @@ impl ColumnBuffer {
                     bytes,
                 },
                 Data::Strings { ends, bytes } => ColumnView::Strings {
+                    ends: ends.view(),
+                    bytes,
+                },
+                Data::Bitmaps { ends, bytes } => ColumnView::Bitmaps {
                     ends: ends.view(),
                     bytes,
                 },

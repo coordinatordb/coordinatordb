@@ -1,0 +1,134 @@
+---
+title: "Nearest-Neighbor Vector Search with HNSW"
+description: "Store embeddings, create a vector_similarity HNSW index, and run top-K nearest-neighbor queries with cosine_distance, l2_distance, and dot_product."
+language: en
+navigation:
+  label: "Nearest-Neighbor Search"
+---
+
+# Nearest-Neighbor Vector Search with HNSW
+
+Vector search finds rows by meaning instead of exact words. You turn text, images, or products into numeric arrays (**embeddings**), store them in a `MergeColumns` table, and add an HNSW `vector_similarity` index so top-K nearest-neighbor queries run fast even across millions of rows.
+
+## 1. Create a Table with an HNSW Index
+
+Declare a `vector_similarity('hnsw', metric, dimensions)` index on an `Array(Float32)` (or `Float16`, `BFloat16`, `Float64`) column:
+
+```sql
+CREATE TABLE catalog_items (
+    id UInt64,
+    name String,
+    embedding Array(Float32),
+    INDEX idx_emb embedding TYPE vector_similarity('hnsw', 'cosine_distance', 3)
+) ORDER BY id;
+
+INSERT INTO catalog_items VALUES
+    (1, 'Trail Running Shoes',  [0.95, 0.25, 0.05]),
+    (2, 'Hiking Boots',         [0.85, 0.50, 0.10]),
+    (3, 'Canvas Sneakers',      [0.60, 0.75, 0.25]),
+    (4, 'Waterproof Rain Coat', [0.05, 0.20, 0.98]);
+```
+
+Production embedding models usually produce 384 to 1536 dimensions; we use 3 dimensions here so the numbers are easy to follow. Every inserted vector must have the exact length declared in the index (`3` here), or the `INSERT` is rejected immediately.
+
+## 2. Run a Top-K Nearest-Neighbor Query
+
+Sort by the same distance function declared in the index and add `LIMIT K`:
+
+```sql
+SELECT
+    id,
+    name,
+    round(cosine_distance(embedding, [0.90, 0.40, 0.05]), 4) AS dist
+FROM catalog_items
+ORDER BY cosine_distance(embedding, [0.90, 0.40, 0.05]) ASC
+LIMIT 3;
+```
+
+::: sql-output
+| id | name | dist |
+| ---: | --- | ---: |
+| 2 | Hiking Boots | 0.0077 |
+| 1 | Trail Running Shoes | 0.0129 |
+| 3 | Canvas Sneakers | 0.1290 |
+:::
+
+For `cosine_distance`, `0` means identical direction and smaller values are closer matches.
+
+## 3. Pick the Right Distance Metric
+
+CoordinatorDB supports three HNSW metrics. Always match the function and sort direction in `ORDER BY` to the metric you indexed:
+
+| Index Metric | Query Function | Sort Direction | Best For |
+| --- | --- | --- | --- |
+| `'cosine_distance'` | `cosine_distance(vec, q)` | `ASC` (smaller = closer) | Text and multimodal embeddings where direction matters most |
+| `'l2_distance'` | `l2_distance(vec, q)` | `ASC` (smaller = closer) | Image, audio, or spatial vectors where magnitude also matters |
+| `'dot_product'` | `dot_product(vec, q)` | `DESC` (larger = closer) | Pre-normalized unit embeddings and inner-product scoring models |
+
+Watch the sort direction for `dot_product` — higher inner products are better, so use `DESC`:
+
+```sql
+CREATE TABLE normalized_items (
+    id UInt64,
+    vec Array(Float32),
+    INDEX idx_dot vec TYPE vector_similarity('hnsw', 'dot_product', 2)
+) ORDER BY id;
+
+INSERT INTO normalized_items VALUES
+    (1, [1.0, 0.0]),
+    (2, [0.8, 0.6]),
+    (3, [0.0, 1.0]);
+
+SELECT id, round(dot_product(vec, [0.9, 0.4]), 3) AS score
+FROM normalized_items
+ORDER BY dot_product(vec, [0.9, 0.4]) DESC
+LIMIT 2;
+```
+
+::: sql-output
+| id | score |
+| ---: | ---: |
+| 2 | 0.960 |
+| 1 | 0.900 |
+:::
+
+## 4. Add an HNSW Index to an Existing Table
+
+If your table already has embeddings, attach the index with `CHANGE TABLE ... ADD INDEX` and build it across existing parts with `REALIZE INDEX`:
+
+```sql
+CHANGE TABLE catalog_items
+    ADD INDEX IF NOT EXISTS idx_emb_l2 embedding
+    TYPE vector_similarity('hnsw', 'l2_distance', 3);
+
+CHANGE TABLE catalog_items
+    REALIZE INDEX idx_emb_l2
+    SETTINGS wait_for_mutations = 2;
+```
+
+Confirm the query uses your index with `EXPLAIN`:
+
+```sql
+EXPLAIN
+SELECT id, name
+FROM catalog_items
+ORDER BY cosine_distance(embedding, [0.90, 0.40, 0.05]) ASC
+LIMIT 3;
+```
+
+```text
+Output: id, name
+
+Read from catalog_items
+Vector index catalog_items.idx_emb: candidates 3 (from 1 granules)
+```
+
+Keep in mind that by default HNSW accelerates queries up to `LIMIT 100` (`max_limit_for_vector_search_queries = 100`), and requires a constant query vector in `ORDER BY`.
+
+## See Also
+
+- [Filter Vector Search and Tune HNSW Recall](./filtered-vector-search-and-recall-tuning.mdx)
+- [Shrink Embeddings with Float16 and QBit](./compact-embeddings-with-qbit-and-float16.mdx)
+- [Search Text and Embeddings (Hybrid Search)](./hybrid-search.mdx)
+- [Indexes](../../sql/indexes.mdx)
+- [Search and Vector Functions](../../sql/functions/search-and-vector.mdx)

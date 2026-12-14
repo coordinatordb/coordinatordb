@@ -10,7 +10,8 @@
 use std::hash::{Hash, Hasher};
 
 use coordinator_types::{
-    Collation, DataType, Error, ErrorCode, Result, Value, bf16_to_f32, f16_to_f64, sort_key_bytes,
+    BitmapValue, Collation, DataType, Error, ErrorCode, Result, Value, bf16_to_f32, f16_to_f64,
+    sort_key_bytes,
 };
 use siphasher::sip::SipHasher13;
 
@@ -296,6 +297,21 @@ fn hash_view_cell(
             hash_string_bytes(&bytes[start..end], collation, hasher);
             Ok(false)
         }
+        ColumnView::Bitmaps { ends, bytes } => {
+            hasher.write_u8(1);
+            let start = if src == 0 {
+                0
+            } else {
+                match ends {
+                    OffsetsView::U32(e) => e[src - 1] as usize,
+                    OffsetsView::U64(e) => e[src - 1] as usize,
+                }
+            };
+            let end = ends.end(src);
+            let bm = BitmapValue::from_bytes(&bytes[start..end])?;
+            bm.hash_canonical(hasher);
+            Ok(false)
+        }
         ColumnView::Dictionary {
             keys,
             codes,
@@ -377,6 +393,7 @@ fn hash_value(val: &Value, collation: Collation, hasher: &mut SipHasher13) {
             hasher.write_u64(bytes.len() as u64);
             hasher.write(bytes);
         }
+        Value::Bitmap(bm) => bm.hash_canonical(hasher),
         Value::Array(items) | Value::Tuple(items) => {
             hasher.write_u64(items.len() as u64);
             for item in items {

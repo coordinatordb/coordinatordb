@@ -242,11 +242,12 @@ fn scalar(ty: &DataType, node: &Node, exact: bool) -> Result<Value> {
         | DataType::Json(_) => Err(Error::internal(format!(
             "the container type {ty} was read as a scalar"
         ))),
-        DataType::Nothing | DataType::Interval(_) | DataType::AggregateFunction(_) => {
-            Err(Error::internal(format!(
-                "a JSON path of type {ty} was not refused when the type was made"
-            )))
-        }
+        DataType::Nothing
+        | DataType::Interval(_)
+        | DataType::AggregateFunction(_)
+        | DataType::Bitmap => Err(Error::internal(format!(
+            "a JSON path of type {ty} was not refused when the type was made"
+        ))),
     }
 }
 

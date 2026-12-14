@@ -1,0 +1,170 @@
+---
+title: "Automate Workflows with Stored Procedures"
+description: "Build multi-step SQL stored procedures with IN/OUT/INOUT parameters, FOR row loops, one-off DO blocks, and MVCC BEGIN ... EXCEPTION error handling."
+language: en
+navigation:
+  label: "Stored Procedures & DO Blocks"
+---
+
+# Automate Workflows with Stored Procedures
+
+When a workflow needs branching, loops, validation, and multiple table updates, keeping all of that logic in client code means extra network round-trips and duplicated rules across apps. CoordinatorDB lets you run procedural SQL directly inside the engine with **stored procedures** (`CREATE PROCEDURE` / `CALL`) and one-off **`DO` blocks**.
+
+## 1. Set Up Sample Tables
+
+Create an inventory table (on `Memory` for strict `UNIQUE` keys), a restock queue, and an error log:
+
+```sql
+CREATE TABLE inventory (
+    sku String UNIQUE,
+    stock Int64,
+    reorder_level Int64
+) ENGINE = Memory;
+
+CREATE TABLE restock_orders (sku String, qty Int64) ORDER BY sku;
+CREATE TABLE job_errors (err_code Int64, err_state String, err_message String) ORDER BY err_code;
+
+INSERT INTO inventory VALUES ('KB-1', 5, 10), ('MN-3', 3, 5), ('MS-2', 20, 10);
+```
+
+## 2. Create a Procedure with `IN`, `INOUT`, and `OUT` Parameters
+
+A procedure can accept inputs (`IN`), modify an argument and return the updated value (`INOUT`), and return computed outputs (`OUT`).
+
+This procedure reserves as much stock as is available — capping `requested` to the current stock if needed — and reports how many units remain:
+
+```sql
+CREATE OR REPLACE PROCEDURE reserve_stock(
+    IN target_sku String,
+    INOUT requested Int64,
+    OUT remaining Int64
+) AS BEGIN
+    DECLARE current_stock Int64 = 0;
+
+    IF requested <= 0 THEN
+        RAISE EXCEPTION 'Requested quantity must be positive, got %', requested;
+    END IF;
+
+    SELECT stock INTO STRICT current_stock
+    FROM inventory
+    WHERE sku = target_sku;
+
+    IF current_stock < requested THEN
+        SET requested = current_stock;
+    END IF;
+
+    UPDATE inventory SET stock = stock - requested WHERE sku = target_sku;
+    SET remaining = current_stock - requested;
+END;
+```
+
+Call it from top-level SQL. You only need to pass `IN` and `INOUT` arguments (trailing `OUT` parameters can be omitted or passed as `NULL`). CoordinatorDB returns all `INOUT` and `OUT` values in declaration order:
+
+```sql
+CALL reserve_stock('KB-1', 8);
+```
+
+::: sql-output
+| requested | remaining |
+| ---: | ---: |
+| 5 | 0 |
+:::
+
+Every top-level `CALL` outside an explicit `BEGIN` runs inside an implicit MVCC transaction: if `SELECT ... INTO STRICT` fails with `NO_DATA_FOUND` or `RAISE EXCEPTION` fires, every write inside the procedure rolls back automatically.
+
+## 3. Loop Over Query Rows with `FOR rec IN (SELECT ...)`
+
+Use `FOR rec IN (SELECT ...)` to walk through query results row by row and read fields via `rec.<column>`:
+
+```sql
+CREATE OR REPLACE PROCEDURE queue_restocks(OUT queued Int64) AS BEGIN
+    SET queued = 0;
+
+    FOR rec IN (
+        SELECT sku, stock, reorder_level
+        FROM inventory
+        WHERE stock < reorder_level
+        ORDER BY sku
+    ) LOOP
+        DECLARE needed Int64 = rec.reorder_level * 2 - rec.stock;
+        INSERT INTO restock_orders VALUES (rec.sku, needed);
+        SET queued = queued + 1;
+    END LOOP;
+END;
+
+CALL queue_restocks();
+-- Returns queued = 2; restock_orders now holds ('KB-1', 20) and ('MN-3', 7)
+```
+
+You can also use integer range loops (`FOR i IN 1..10 LOOP ... END LOOP`), `WHILE`, `LOOP`, `CONTINUE [WHEN cond]`, and `EXIT [WHEN cond]`.
+
+## 4. Run One-Off Scripts with `DO $$ ... $$`
+
+If you only need procedural logic once — for a data backfill, migration, or maintenance batch — run an anonymous `DO` block instead of saving a permanent procedure in the catalog:
+
+```sql
+DO $$
+DECLARE
+    want Int64 := 4;
+    left_over Int64 := 0;
+BEGIN
+    CALL reserve_stock('MS-2', want, left_over);
+
+    IF left_over < 18 THEN
+        INSERT INTO restock_orders VALUES ('MS-2', 10);
+    END IF;
+END $$;
+```
+
+Inside a `DO` block or another procedure, passing local variables to a nested `CALL` writes the updated `INOUT` and `OUT` values straight back into those variables.
+
+## 5. Catch Errors Safely with `BEGIN ... EXCEPTION`
+
+Wrap risky statements in a `BEGIN ... EXCEPTION` block. CoordinatorDB automatically creates an MVCC `SAVEPOINT` before entering the block: if a matching error happens, only the writes inside that block roll back, and `SQLCODE`, `SQLSTATE`, and `SQLERRM` are populated for your handler:
+
+```sql
+CREATE OR REPLACE PROCEDURE add_sku_safely(
+    IN new_sku String,
+    IN initial_stock Int64,
+    IN min_level Int64,
+    OUT outcome String
+) AS BEGIN
+    BEGIN
+        INSERT INTO inventory VALUES (new_sku, initial_stock, min_level);
+        SET outcome = 'created';
+    EXCEPTION
+        WHEN UNIQUE_VIOLATION THEN
+            INSERT INTO job_errors VALUES (SQLCODE, SQLSTATE, SQLERRM);
+            SET outcome = 'duplicate_logged';
+    END;
+END;
+
+CALL add_sku_safely('KB-1', 15, 5);
+```
+
+::: sql-output
+| outcome |
+| --- |
+| duplicate_logged |
+:::
+
+`WHEN` clauses match `OTHERS`, any symbolic `ErrorCode` name (such as `UNIQUE_VIOLATION`, `CHECK_VIOLATION`, `FOREIGN_KEY_VIOLATION`, `NO_DATA_FOUND`, `TOO_MANY_ROWS`, `PROCEDURE_EXCEPTION`), or numeric codes. `QUERY_WAS_CANCELLED` and `TIMEOUT_EXCEEDED` can never be caught so runaway loops always stop cleanly.
+
+## 6. Inspect and Manage Procedures
+
+```sql
+SHOW CREATE PROCEDURE reserve_stock;
+SELECT database_name, procedure_name, parameters, parameter_count
+FROM system.procedures;
+
+DROP PROCEDURE IF EXISTS queue_restocks;
+```
+
+Keep two guardrails in mind for production: nested `CALL` depth is capped at `32` (`PROCEDURE_RECURSION_LIMIT`), and users need the `<execute>` privilege in `users.xml` to run `CALL` or `DO`.
+
+## See Also
+
+- [CREATE PROCEDURE, CALL, and DO](../../sql/statements/create-procedure.mdx)
+- [Transactions, Triggers, and Stored Procedures](../transactions/transactions-triggers-procedures.mdx)
+- [Use MVCC Transactions and Savepoints](../transactions/use-mvcc-transactions-and-savepoints.mdx)
+- [Error Codes Reference](../../operations/error-codes.mdx)

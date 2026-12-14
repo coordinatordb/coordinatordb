@@ -1,0 +1,169 @@
+---
+title: "Set Up Primary-Replica Replication"
+description: "Configure primary and read-only replica nodes, choose async vs semi_sync durability, route reads with read_preference, monitor lag in system.replication_status, and manage streams with SYSTEM."
+language: en
+navigation:
+  label: "Primary-Replica Replication"
+---
+
+# Set Up Primary-Replica Replication
+
+Adding read-only replicas to a shard gives you two immediate wins: analytical `SELECT` traffic can offload onto replicas, and a live copy is ready to take over if the primary goes down.
+
+CoordinatorDB streams committed inserts, updates, deletes, partition drops, truncates, and sequence advances automatically through a checksummed log under `<data_dir>/replication/`. If a brand-new replica joins (or an offline replica falls too far behind), the primary sends a verified snapshot automatically and switches back to live streaming.
+
+## 1. Configure the Primary and Replica (`config.xml`)
+
+Give each server a unique `<id>` and `<secret>`, list the replica under the primary's `<replicas>`, and set `<role>replica</role>` + `<replica_of>` on the replica.
+
+### Primary (`shard-1`)
+
+```xml
+<coordinator>
+  <storage>
+    <data_dir>/var/lib/coordinatordb/shard-1</data_dir>
+  </storage>
+
+  <native>
+    <host>0.0.0.0</host>
+    <port>24700</port>
+  </native>
+
+  <cluster>
+    <self>
+      <id>shard-1</id>
+      <address>10.0.0.11:24700</address>
+      <secret>secret-shard-1</secret>
+      <role>primary</role>
+      <replicas>
+        <replica>
+          <id>shard-1-rep-1</id>
+          <address>10.0.0.21:24700</address>
+          <secret>secret-shard-1-rep-1</secret>
+        </replica>
+      </replicas>
+    </self>
+
+    <defaults>
+      <replication>
+        <mode>semi_sync</mode>
+        <min_sync_replicas>1</min_sync_replicas>
+        <ack_level>durable</ack_level>
+        <sync_timeout_ms>2000</sync_timeout_ms>
+        <on_sync_timeout>fail</on_sync_timeout>
+        <read_preference>prefer_replica</read_preference>
+        <max_replication_lag_ms>5000</max_replication_lag_ms>
+        <allow_stale_fallback>true</allow_stale_fallback>
+      </replication>
+    </defaults>
+  </cluster>
+</coordinator>
+```
+
+### Replica (`shard-1-rep-1`)
+
+```xml
+<coordinator>
+  <storage>
+    <data_dir>/var/lib/coordinatordb/shard-1-rep-1</data_dir>
+  </storage>
+
+  <native>
+    <host>0.0.0.0</host>
+    <port>24700</port>
+  </native>
+
+  <cluster>
+    <self>
+      <id>shard-1-rep-1</id>
+      <address>10.0.0.21:24700</address>
+      <secret>secret-shard-1-rep-1</secret>
+      <role>replica</role>
+      <replica_of>shard-1</replica_of>
+    </self>
+
+    <nodes>
+      <node>
+        <id>shard-1</id>
+        <address>10.0.0.11:24700</address>
+        <secret>secret-shard-1</secret>
+      </node>
+    </nodes>
+  </cluster>
+</coordinator>
+```
+
+## 2. Choose `async` vs `semi_sync` Replication
+
+| Setting | `async` (default) | `semi_sync` |
+| --- | --- | --- |
+| Write latency | Lowest — returns as soon as the primary commits locally. | Slightly higher — waits for `<min_sync_replicas>` replicas to acknowledge. |
+| Data loss risk on primary crash | Recent unstreamed writes may be lost. | Protected — confirmed writes already reached at least one replica (`<ack_level>durable</ack_level>` saves to disk, `received` acknowledges in memory). |
+| If all replicas are unreachable | Primary keeps accepting writes normally. | Waits up to `<sync_timeout_ms>` (default `2000` ms), then either errors (`<on_sync_timeout>fail</on_sync_timeout>`) or falls back (`degrade_to_async`). |
+
+## 3. Route Reads with `read_preference`
+
+Control which node serves `SELECT` queries for a replicated shard inside `<cluster><defaults><replication>`:
+
+- **`primary_first`** *(default)*: reads hit the primary unless it is unreachable.
+- **`prefer_replica`**: routes reads to a healthy replica whose lag is within `<max_replication_lag_ms>` (default `5000` ms), offloading heavy dashboards from the primary.
+- **`round_robin`**: spreads reads evenly across the primary and fresh replicas.
+
+If every replica lags behind `<max_replication_lag_ms>` and the primary is down, `<allow_stale_fallback>true</allow_stale_fallback>` allows reading slightly stale data instead of failing the query.
+
+## 4. Monitor Replication Lag in SQL
+
+Inspect live stream progress, LSNs, lag, and errors in `system.replication_status`:
+
+```sql
+SELECT
+    shard_id,
+    peer_id,
+    role,
+    state,
+    epoch,
+    head_lsn,
+    applied_lsn,
+    lag_lsn,
+    lag_ms,
+    last_error
+FROM system.replication_status;
+```
+
+::: sql-output
+| shard_id | peer_id | role | state | epoch | head_lsn | applied_lsn | lag_lsn | lag_ms | last_error |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| shard-1 | shard-1-rep-1 | primary | streaming | 1 | 4820 | 4820 | 0 | 4 | |
+:::
+
+Check the cluster-wide view across every shard and replica in `system.nodes`:
+
+```sql
+SELECT shard_id, node_id, role, is_alive, epoch, applied_lsn, lag_ms, replication_state
+FROM system.nodes
+ORDER BY shard_id, node_id;
+```
+
+## 5. Control Replication Streams with `SYSTEM`
+
+All replication control commands require `<system>true</system>` or `<admin>true</admin>` in `users.xml`:
+
+```sql
+-- Block until connected replicas catch up to the primary's latest write
+SYSTEM SYNC REPLICA;
+
+-- Temporarily pause streaming from this primary (for example, during heavy maintenance)
+SYSTEM PAUSE REPLICATION;
+
+-- Resume streaming — replicas catch up automatically from the replication log
+SYSTEM RESUME REPLICATION;
+```
+
+To promote a replica in a Raft cluster, use `SYSTEM FAILOVER SHARD` (see [Scale and Fail Over with the Built-In Raft Metastore](./scale-and-failover-with-raft-metastore.mdx)). On a standalone primary-replica pair without Raft failover, run `SYSTEM PROMOTE REPLICA;` on the replica. Every promotion increments the shard's `epoch` so an old primary that restarts later steps down safely into a read-only replica with zero split-brain.
+
+## See Also
+
+- [Run a Multi-Shard Cluster with Replication and Failover](./highly-available-cluster.mdx)
+- [Scale and Fail Over with the Built-In Raft Metastore](./scale-and-failover-with-raft-metastore.mdx)
+- [Replication Reference](../../cluster/replication.mdx)
+- [SYSTEM Statements](../../sql/statements/system.mdx)

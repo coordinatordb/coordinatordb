@@ -1,0 +1,150 @@
+---
+title: "Conditional Aggregates and Percentiles"
+description: "Slice metrics with FILTER (WHERE ...) and -If combinators, and compute exact or approximate percentiles and modes."
+language: en
+navigation:
+  label: "Conditional Aggregates & Percentiles"
+---
+
+# Conditional Aggregates and Percentiles
+
+Averages alone hide a lot. An endpoint with a 50 ms average might have 95% fast requests and a few painful spikes, or a high error rate hidden inside the total count.
+
+CoordinatorDB lets you slice metrics inside a single scan using `FILTER (WHERE ...)` or `-If` combinators, and measure distributions with exact percentiles, t-digest sketches, and `mode()`.
+
+Start with a small request log:
+
+```sql
+CREATE TABLE requests (
+    endpoint String,
+    status UInt16,
+    latency_ms Float64
+) ORDER BY endpoint;
+
+INSERT INTO requests VALUES
+    ('/search', 200, 20.0),
+    ('/search', 200, 20.0),
+    ('/search', 200, 50.0),
+    ('/search', 500, 90.0),
+    ('/pay',    200, 40.0),
+    ('/pay',    200, 60.0),
+    ('/pay',    500, 140.0),
+    ('/pay',    500, 140.0);
+```
+
+## 1. Slice Metrics with `FILTER (WHERE ...)` and `-If`
+
+Instead of running separate queries for successful requests and failed requests, attach `FILTER (WHERE ...)` to any aggregate function — or use the shorter `-If` combinator (`countIf`, `sumIf`, `avgIf`):
+
+```sql
+SELECT
+    endpoint,
+    count() AS total_reqs,
+    count() FILTER (WHERE status = 500) AS error_reqs,
+    avgIf(latency_ms, status = 200) AS ok_avg_ms
+FROM requests
+GROUP BY endpoint
+ORDER BY endpoint;
+```
+
+::: sql-output
+| endpoint | total_reqs | error_reqs | ok_avg_ms |
+| --- | ---: | ---: | ---: |
+| /pay | 4 | 2 | 50 |
+| /search | 4 | 1 | 30 |
+:::
+
+`FILTER (WHERE ...)` and `-If` do the same thing:
+
+- `FILTER (WHERE condition)` is standard SQL and works on any aggregate, including `DISTINCT` (for example, `count(DISTINCT user_id) FILTER (WHERE status = 200)`).
+- `-If` is a compact shorthand where the condition is passed as the last argument (`countIf(status = 500)`, `avgIf(latency_ms, status = 200)`). Note that the `If` suffix is case-sensitive.
+
+## 2. Exact Percentiles and Most Common Value (`WITHIN GROUP`)
+
+Use the ordered-set aggregates when you want exact percentiles or the most frequent value (`mode()`):
+
+- **`percentile_cont(p)`** linearly interpolates between neighboring values when the percentile lands between two rows.
+- **`percentile_disc(p)`** always returns an actual value from the input rows.
+- **`mode()`** returns the value that appears most often.
+
+```sql
+SELECT
+    endpoint,
+    percentile_cont(0.5) WITHIN GROUP (ORDER BY latency_ms) AS p50_cont,
+    percentile_disc(0.5) WITHIN GROUP (ORDER BY latency_ms) AS p50_disc,
+    mode() WITHIN GROUP (ORDER BY latency_ms) AS most_common_ms
+FROM requests
+GROUP BY endpoint
+ORDER BY endpoint;
+```
+
+::: sql-output
+| endpoint | p50_cont | p50_disc | most_common_ms |
+| --- | ---: | ---: | ---: |
+| /pay | 100 | 60 | 140 |
+| /search | 35 | 20 | 20 |
+:::
+
+For `/search` (`[20, 20, 50, 90]`), `percentile_cont(0.5)` averages the middle two numbers (`(20 + 50) / 2 = 35`), while `percentile_disc(0.5)` returns the real input value `20`.
+
+You can also compute exact percentiles using the parametric syntax `quantileExact(0.5)(latency_ms)` or fetch several percentiles at once with `quantilesExact(0.5, 0.95)(latency_ms)`.
+
+## 3. Fast Approximate Percentiles at Scale (`quantileTDigest`)
+
+Exact percentiles must sort every value in a group, which uses a lot of memory when a group has millions of rows. For large latency tables and dashboards, switch to `quantileTDigest` or `quantilesTDigest` — they use a compact t-digest sketch that stays accurate at the tails (p95, p99) while using very little memory:
+
+```sql
+SELECT
+    quantileTDigest(0.5)(number) AS p50,
+    quantilesTDigest(0, 0.5, 1)(number) AS min_p50_max
+FROM numbers(10);
+```
+
+::: sql-output
+| p50 | min_p50_max |
+| ---: | --- |
+| 4 | `[0,4,9]` |
+:::
+
+For millisecond response times specifically, CoordinatorDB also provides `quantileTiming(0.95)(latency_ms)`, which is tuned for latency distributions.
+
+## 4. Combine `FILTER` with Percentiles
+
+You can attach `FILTER (WHERE ...)` directly to percentile functions to measure tail latency on only a slice of traffic (such as successful requests):
+
+```sql
+SELECT
+    endpoint,
+    percentile_cont(0.5) WITHIN GROUP (ORDER BY latency_ms)
+        FILTER (WHERE status = 200) AS ok_p50_ms,
+    quantileExact(0.95)(latency_ms)
+        FILTER (WHERE status = 200) AS ok_p95_ms
+FROM requests
+GROUP BY endpoint
+ORDER BY endpoint;
+```
+
+::: sql-output
+| endpoint | ok_p50_ms | ok_p95_ms |
+| --- | ---: | ---: |
+| /pay | 50 | 60 |
+| /search | 20 | 50 |
+:::
+
+## Which Percentile Function Should I Pick?
+
+| Need | Function |
+| --- | --- |
+| Exact interpolated median/percentile (standard SQL) | `percentile_cont(p) WITHIN GROUP (ORDER BY x)` |
+| Exact value from the dataset (no interpolation) | `percentile_disc(p) WITHIN GROUP (ORDER BY x)` |
+| Multiple exact percentiles in one pass | `quantilesExact(0.5, 0.9, 0.99)(x)` |
+| Fast tail-accurate percentiles over huge tables | `quantileTDigest(0.99)(x)` / `quantilesTDigest(...)` |
+| Latency-tuned approximate percentiles | `quantileTiming(0.95)(x)` |
+| Most frequent value | `mode() WITHIN GROUP (ORDER BY x)` |
+
+## See Also
+
+- [Aggregate Functions](../../sql/functions/aggregates.mdx)
+- [FILTER Clause](../../sql/query-syntax/filter.mdx)
+- [Build Pivot Tables and Subtotals](./pivot-and-subtotals.mdx)
+- [Approximate Distinct Counts and Top-K](./approximate-distinct-counts-and-top-k.mdx)

@@ -1,0 +1,121 @@
+---
+title: "Exchange ML Data with NumPy"
+description: "Read and write NumPy .npy binary arrays directly with FORMAT numpy for fast Python machine-learning and vector workflows."
+language: en
+navigation:
+  label: "NumPy (.npy)"
+---
+
+# Exchange ML Data with NumPy
+
+Machine-learning pipelines in Python produce and consume NumPy `.npy` arrays constantly — feature matrices, model scores, and embedding vectors. CoordinatorDB reads and writes `.npy` files natively with the `numpy` format, so you do not have to convert tensors to CSV or JSON first.
+
+## How `.npy` Shapes Map to Table Columns
+
+Every `.npy` file holds a single typed array. CoordinatorDB maps its **first dimension** to rows and any remaining dimensions to nested `Array(...)` columns:
+
+| NumPy Shape & Dtype | CoordinatorDB Column Type | Example Use Case |
+| --- | --- | --- |
+| `(1000,)` of `float64` | `Float64` (1,000 rows) | Prediction scores or timestamps |
+| `(1000,)` of `bool` | `Bool` (1,000 rows) | Binary classification labels |
+| `(1000, 384)` of `float32` | `Array(Float32)` (1,000 rows) | Text or image embeddings |
+| `(500, 8, 8)` of `uint8` | `Array(Array(UInt8))` (500 rows) | Small grids or patches |
+
+Supported scalar types: `Int8`, `Int16`, `Int32`, `Int64`, `UInt8`, `UInt16`, `UInt32`, `UInt64`, `Float16`, `Float32`, `Float64`, and `Bool`.
+
+## 1. Query a `.npy` File Directly
+
+Place a `.npy` file inside the server's `user_files` directory and query it with `file()`. CoordinatorDB detects the `numpy` format from the `.npy` extension and exposes the values under the column name `array`:
+
+```sql
+SELECT array
+FROM file('embeddings.npy')
+LIMIT 3;
+```
+
+::: sql-output
+| array |
+| --- |
+| `[0.12,0.85,-0.34]` |
+| `[-0.04,0.41,0.92]` |
+| `[0.77,-0.19,0.08]` |
+:::
+
+## 2. Load Embeddings from Python into a Table
+
+Create a table to hold your vectors:
+
+```sql
+CREATE TABLE item_vectors (
+    embedding Array(Float32)
+) ORDER BY tuple();
+```
+
+Generate a 2D `float32` NumPy matrix in Python and save it as `embeddings.npy`:
+
+```python
+import numpy as np
+
+vectors = np.array(
+    [
+        [0.12, 0.85, -0.34],
+        [-0.04, 0.41, 0.92],
+        [0.77, -0.19, 0.08],
+    ],
+    dtype=np.float32,
+)
+np.save("embeddings.npy", vectors)
+```
+
+Load the `.npy` file over CLI stdin (or from `user_files` with `INSERT INTO ... SELECT * FROM file('embeddings.npy')`):
+
+```bash
+cat embeddings.npy | coordinator-db --query \
+  "INSERT INTO item_vectors (embedding) FORMAT numpy"
+```
+
+Or upload it over HTTP POST:
+
+```bash
+curl -X POST --data-binary @embeddings.npy \
+  "http://127.0.0.1:24702/?query=INSERT%20INTO%20item_vectors%20FORMAT%20numpy"
+```
+
+## 3. Export a Column to `.npy` for Python
+
+`FORMAT numpy` exports **one column at a time**. Pick a single numeric, `Bool`, or uniform nested `Array(...)` column in your `SELECT` and redirect stdout to a `.npy` file:
+
+```bash
+# Export a 1D array of Float64 scores
+coordinator-db --query \
+  "SELECT score FROM model_predictions ORDER BY id FORMAT numpy" \
+  > scores.npy
+
+# Export a 2D matrix of Float32 embeddings
+coordinator-db --query \
+  "SELECT embedding FROM item_vectors FORMAT numpy" \
+  > exported_embeddings.npy
+```
+
+Load the file straight into Python with `np.load`:
+
+```python
+import numpy as np
+
+embeddings = np.load("exported_embeddings.npy")
+print(embeddings.shape, embeddings.dtype)
+# (3, 3) float32
+```
+
+## 4. Practical Notes and Limits
+
+- **One column per `.npy` file**: selecting two or more columns with `FORMAT numpy` fails because a standard `.npy` file stores a single homogeneous array. Export multi-column datasets with [Parquet](../parquet/query-and-export-parquet.mdx) or [Arrow IPC](../parquet/stream-arrow-ipc-files.mdx) instead.
+- **Uniform nested shapes on export**: when exporting an `Array(Float32)` column, every row must have the same inner length (for example, all 384-element vectors) so NumPy can build a rectangular tensor.
+- **Fortran-ordered files**: `.npy` files saved with `order='F'` are supported, but CoordinatorDB spools them to a temporary file bounded by `max_input_temp_file_bytes` (default `1 GiB`) to reorder them into rows. Prefer standard C-order (`order='C'`, NumPy's default) for streaming reads.
+
+## See Also
+
+- [Choose a Binary Format](./choose-a-binary-format.mdx)
+- [Stream Data with Arrow IPC Files](../parquet/stream-arrow-ipc-files.mdx)
+- [Hybrid Vector and Full-Text Search](../vector-search/hybrid-search.mdx)
+- [Other File Formats](../../data/other-formats.mdx)

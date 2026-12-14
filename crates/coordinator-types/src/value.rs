@@ -50,7 +50,7 @@
 use std::hash::{Hash, Hasher};
 
 use crate::num::{I256, U256, u128_from_limbs, u128_to_limbs};
-use crate::{DataType, DecimalWidth};
+use crate::{BitmapValue, DataType, DecimalWidth};
 
 /**
  * One value of a data type; see the module documentation for which variant each type
@@ -98,6 +98,8 @@ pub enum Value {
     Json(Box<JsonObject>),
     /** The serialized state of an aggregate function, in the function's own versioned format. */
     AggState(Box<[u8]>),
+    /** A 64-bit Roaring bitmap value, shared behind an `Arc` for O(1) clones and copy-on-write set ops. */
+    Bitmap(BitmapValue),
 }
 
 const _: () = assert!(std::mem::size_of::<Value>() == 24);
@@ -277,6 +279,14 @@ impl Value {
             _ => None,
         }
     }
+
+    /** The 64-bit Roaring bitmap of a `Bitmap` value. */
+    pub fn as_bitmap(&self) -> Option<&BitmapValue> {
+        match self {
+            Value::Bitmap(bm) => Some(bm),
+            _ => None,
+        }
+    }
 }
 
 impl PartialEq for Value {
@@ -297,6 +307,7 @@ impl PartialEq for Value {
             (Value::Variant(a), Value::Variant(b)) => a == b,
             (Value::Dynamic(a), Value::Dynamic(b)) => a == b,
             (Value::Json(a), Value::Json(b)) => a == b,
+            (Value::Bitmap(a), Value::Bitmap(b)) => a == b,
             _ => false,
         }
     }
@@ -321,6 +332,7 @@ impl Hash for Value {
             Value::Variant(v) => v.hash(state),
             Value::Dynamic(v) => v.hash(state),
             Value::Json(v) => v.hash(state),
+            Value::Bitmap(v) => v.hash(state),
         }
     }
 }
@@ -360,6 +372,7 @@ pub fn value_bytes(value: &Value) -> usize {
                 .iter()
                 .map(|(path, v)| path.len() + value_bytes(v))
                 .sum(),
+            Value::Bitmap(bm) => bm.memory_bytes(),
             _ => 0,
         }
 }

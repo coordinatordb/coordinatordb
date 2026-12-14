@@ -183,6 +183,8 @@ pub enum DataType {
     /** `Nested(name T, ...)`: an array of tuples, flattened into columns in a table. */
     Nested(Arc<TupleDef>),
     Geo(GeoKind),
+    /** 64-bit Roaring bitmap set of unsigned 64-bit integers. */
+    Bitmap,
 }
 
 const _: () = assert!(std::mem::size_of::<DataType>() == 16);
@@ -1381,6 +1383,7 @@ impl DataType {
             DataType::QBit(_) => "QBit",
             DataType::Nested(_) => "Nested",
             DataType::Geo(kind) => kind.name(),
+            DataType::Bitmap => "Bitmap",
         }
     }
 

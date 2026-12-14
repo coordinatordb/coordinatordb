@@ -1,0 +1,139 @@
+---
+title: "Sync Staging Batches with MERGE"
+description: "Keep target tables in sync with daily staging loads using multi-branch MERGE INTO, WHEN NOT MATCHED BY SOURCE, and idempotent guards."
+language: en
+navigation:
+  label: "Sync Batches with MERGE"
+---
+
+# Sync Staging Batches with MERGE
+
+A daily sync feed rarely does just one thing: some rows are new, some changed, some are flagged for deletion, and some old rows disappeared from the upstream export. `MERGE INTO` handles all four cases in a single atomic statement.
+
+## 1. Set Up Target and Staging Tables
+
+Create a live `catalog` table and a session-local `TEMPORARY` staging table that receives today's snapshot:
+
+```sql
+CREATE TABLE catalog (
+    sku String,
+    name String,
+    price Decimal(10, 2),
+    active Bool DEFAULT true
+) ORDER BY sku;
+
+INSERT INTO catalog VALUES
+    ('A-100', 'USB Cable', 12.00, true),
+    ('B-200', 'Desk Lamp', 45.00, true),
+    ('C-300', 'Old Adapter', 18.00, true),
+    ('D-400', 'Mouse Pad', 15.00, true);
+
+CREATE TEMPORARY TABLE staging_catalog (
+    sku String,
+    name String,
+    price Decimal(10, 2),
+    is_deleted Bool
+);
+
+INSERT INTO staging_catalog VALUES
+    ('A-100', 'USB Cable',   12.00, false), -- unchanged
+    ('B-200', 'LED Lamp',    49.00, false), -- updated
+    ('C-300', 'Old Adapter', 18.00, true),  -- explicitly deleted
+    ('E-500', 'Keyboard',    79.00, false); -- brand new
+```
+
+Notice that `D-400` is in `catalog` but missing from `staging_catalog`.
+
+## 2. Run a Multi-Branch `MERGE INTO`
+
+`WHEN` clauses are evaluated **from top to bottom** for each candidate match, and only the **first** matching branch runs. Put specific guards (like deletes or no-op checks) before general fallbacks:
+
+```sql
+MERGE INTO catalog AS t
+USING staging_catalog AS s
+ON t.sku = s.sku
+WHEN MATCHED AND s.is_deleted THEN
+    DELETE
+WHEN MATCHED AND t.name = s.name AND t.price = s.price AND t.active = true THEN
+    DO NOTHING
+WHEN MATCHED THEN
+    UPDATE SET
+        name = s.name,
+        price = s.price,
+        active = true
+WHEN NOT MATCHED BY TARGET AND NOT s.is_deleted THEN
+    INSERT (sku, name, price, active)
+    VALUES (s.sku, s.name, s.price, true)
+WHEN NOT MATCHED BY SOURCE AND t.active = true THEN
+    UPDATE SET active = false
+RETURNING t.sku, t.name, t.price, t.active;
+```
+
+::: sql-output
+| sku | name | price | active |
+| --- | --- | ---: | --- |
+| B-200 | LED Lamp | 49.00 | true |
+| C-300 | Old Adapter | 18.00 | true |
+| D-400 | Mouse Pad | 15.00 | false |
+| E-500 | Keyboard | 79.00 | true |
+:::
+
+Check the final table state:
+
+```sql
+SELECT sku, name, price, active
+FROM catalog
+ORDER BY sku;
+```
+
+::: sql-output
+| sku | name | price | active |
+| --- | --- | ---: | --- |
+| A-100 | USB Cable | 12.00 | true |
+| B-200 | LED Lamp | 49.00 | true |
+| D-400 | Mouse Pad | 15.00 | false |
+| E-500 | Keyboard | 79.00 | true |
+:::
+
+Here is what each branch did in one pass:
+- **`WHEN MATCHED AND s.is_deleted THEN DELETE`** removed `C-300`.
+- **`WHEN MATCHED AND ... THEN DO NOTHING`** skipped `A-100` because nothing changed (saving a rewrite).
+- **`WHEN MATCHED THEN UPDATE`** updated `B-200`'s name and price.
+- **`WHEN NOT MATCHED BY TARGET ... THEN INSERT`** inserted `E-500` (and skipped any row already flagged `is_deleted`).
+- **`WHEN NOT MATCHED BY SOURCE ... THEN UPDATE`** softly deactivated `D-400` instead of hard-deleting it (you can use `DELETE` here instead if you want full mirror cleanup).
+
+## 3. Keep Daily Syncs Idempotent
+
+A reliable batch job should produce the exact same result if a retry runs the same staging file twice. Three practices make `MERGE INTO` safe to re-run:
+
+1. **Assign absolute values instead of deltas** (`price = s.price`, not `price = t.price + s.delta`) whenever your feed provides current state.
+2. **Guard no-op updates** with `DO NOTHING` (or a `WHEN ... AND t.col <> s.col` condition) so a retry touches zero rows.
+3. **Deduplicate the staging source first** inside a `WITH` CTE. If two rows in `USING` try to `UPDATE` or `DELETE` the same target row in one `MERGE`, CoordinatorDB aborts the statement with `INCORRECT_DATA` and leaves the target unchanged:
+
+```sql
+WITH clean_stage AS (
+    SELECT DISTINCT ON (sku) sku, name, price, is_deleted
+    FROM staging_catalog
+    ORDER BY sku, is_deleted DESC
+)
+MERGE INTO catalog AS t
+USING clean_stage AS s
+ON t.sku = s.sku
+WHEN MATCHED AND s.is_deleted THEN
+    DELETE
+WHEN MATCHED AND t.name = s.name AND t.price = s.price AND t.active = true THEN
+    DO NOTHING
+WHEN MATCHED THEN
+    UPDATE SET name = s.name, price = s.price, active = true
+WHEN NOT MATCHED AND NOT s.is_deleted THEN
+    INSERT (sku, name, price, active) VALUES (s.sku, s.name, s.price, true);
+```
+
+Re-running this statement on the same batch now leaves `catalog` untouched and returns zero changed rows.
+
+## See Also
+
+- [MERGE Statement](../../sql/statements/merge.mdx)
+- [Upsert and Sync Tables](./upsert-and-sync-tables.mdx)
+- [Deduplicate Tables and Handle Conflicts](./deduplicate-tables-and-handle-conflicts.mdx)
+- [Transactions, Triggers, and Procedures](../transactions/transactions-triggers-procedures.mdx)

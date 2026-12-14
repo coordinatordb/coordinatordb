@@ -1,0 +1,95 @@
+---
+title: "Back Up Data and Recover to Any Point in Time"
+description: "Create clean offline backups, enable the recovery journal, and restore a database to the exact second before an accidental mistake."
+language: en
+navigation:
+  label: "Backups & Point-in-Time Recovery"
+---
+
+# Back Up Data and Recover to Any Point in Time
+
+Regular backups protect you from disk failure. Turning on the **recovery journal** goes one step further: if someone accidentally drops a table at `10:15:30`, you can rewind the whole database back to `10:15:00`.
+
+## 1. Turn On the Recovery Journal (`config.xml`)
+
+Add `<recovery_journal>` inside `<storage>` so CoordinatorDB saves every committed storage change to a separate directory (ideally on another disk):
+
+```xml
+<coordinator>
+  <storage>
+    <data_dir>/var/lib/coordinatordb/data</data_dir>
+    <recovery_journal>/var/lib/coordinatordb/recovery_journal</recovery_journal>
+  </storage>
+</coordinator>
+```
+
+Restart the server once after editing `config.xml`.
+
+## 2. Take a Base Backup
+
+Stop `coordinator-db serve` briefly so the backup captures a clean checkpointed copy, then run `coordinator-db backup` into a new folder:
+
+```bash
+# Simple single-disk server
+coordinator-db backup \
+  --path /var/lib/coordinatordb/data \
+  --to /backups/2026-12-14
+
+# Multi-disk or S3/R2 server (pass --config so extra disks are included)
+coordinator-db backup \
+  --config /etc/coordinatordb/config.xml \
+  --to /backups/2026-12-14
+```
+
+Start `coordinator-db serve` again right after the backup finishes.
+
+## 3. Restore from a Backup
+
+To restore a backup onto a fresh directory (or a brand-new machine):
+
+```bash
+coordinator-db restore \
+  --from /backups/2026-12-14 \
+  --path /var/lib/coordinatordb/restored
+```
+
+If the backup came from a multi-disk config, pass `--config /etc/coordinatordb/config.xml` too.
+
+## 4. Rewind to an Exact Timestamp (PITR)
+
+Suppose a bad script ran `DROP TABLE orders;` at `10:15:30 UTC` on December 14.
+
+Restore your base backup and replay the recovery journal up to `10:15:00 UTC` — 30 seconds before the accident:
+
+```bash
+coordinator-db restore \
+  --from /backups/2026-12-14 \
+  --path /var/lib/coordinatordb/restored \
+  --journal /var/lib/coordinatordb/recovery_journal/recovery \
+  --at 2026-12-14T10:15:00Z
+```
+
+`restore` copies the base backup, replays every committed change up to `--at`, and opens the database once to verify that everything recovered cleanly.
+
+## 5. Verify the Restored Data Before Switching Over
+
+Start a temporary server on a different port to check that `orders` is back and complete:
+
+```bash
+coordinator-db serve --path /var/lib/coordinatordb/restored --addr 127.0.0.1:24799
+```
+
+In a second terminal:
+
+```bash
+coordinator-db client 'coordinatordb://default@127.0.0.1:24799/default' \
+  --query "SELECT count() FROM orders"
+```
+
+Once verified, stop the temporary server and point your production config at the restored directory.
+
+## See Also
+
+- [Backup and Restore Reference](../../operations/storage/backup-and-restore.mdx)
+- [Files on Disk](../../operations/storage/files.mdx)
+- [Disks, S3 / Cloudflare R2, and Storage Policies](../../operations/storage/disks-and-policies.mdx)

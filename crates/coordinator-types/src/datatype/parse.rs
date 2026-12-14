@@ -820,6 +820,7 @@ enum Family {
     QBit,
     Nested,
     Geo(GeoKind),
+    Bitmap,
 }
 
 /** An integer family, and whether it is one of the wide ones that take no display width. */
@@ -942,6 +943,7 @@ const INSENSITIVE_NAMES: &[(&str, Family)] = &[
     ("Array", Family::Array),
     ("Map", Family::Map),
     ("JSON", Family::Json),
+    ("Bitmap", Family::Bitmap),
     ("Time", Family::Time),
     ("Time64", Family::Time64),
     ("BIGINT", I64),
@@ -1116,6 +1118,7 @@ fn build(ast: &TypeAst, depth: usize) -> Result<DataType> {
         Family::Date32 => no_args(args, name).map(|_| DataType::Date32),
         Family::Interval(kind) => no_args(args, name).map(|_| DataType::Interval(kind)),
         Family::Geo(kind) => no_args(args, name).map(|_| DataType::Geo(kind)),
+        Family::Bitmap => no_args(args, name).map(|_| DataType::Bitmap),
         Family::Int(i) => {
             let t = INTEGERS[i.index as usize].clone();
             // The 128- and 256-bit families take no arguments; the others take one,
@@ -1623,6 +1626,7 @@ fn check_typed_path_type(t: &DataType) -> Result<()> {
         | DataType::BFloat16
         | DataType::Interval(_)
         | DataType::QBit(_)
+        | DataType::Bitmap
         | DataType::AggregateFunction(_) => return refuse(t.to_string()),
         DataType::Map(def) if !matches!(def.key.remove_low_cardinality(), DataType::String) => {
             return refuse(format!("{t} with key type not String"));
@@ -1654,6 +1658,12 @@ pub const AGGREGATE_SPELLINGS: &[(&str, &str)] = &[
     ("last_value", "anyLast"),
     ("avg", "avg"),
     ("avgWeighted", "avgWeighted"),
+    ("bitmap_agg", "bitmap_agg"),
+    ("bitmap_intersect_agg", "bitmap_intersect_agg"),
+    ("bitmap_union", "bitmap_union_agg"),
+    ("bitmap_union_agg", "bitmap_union_agg"),
+    ("bitmap_union_count", "bitmap_union_count"),
+    ("bitmap_xor_agg", "bitmap_xor_agg"),
     ("corr", "corr"),
     ("count", "count"),
     ("covarPop", "covarPop"),
@@ -1776,6 +1786,7 @@ pub(crate) const SIMPLE_AGGREGATE_FUNCTIONS: &[&str] = &[
     "sumMappedArrays",
     "minMappedArrays",
     "maxMappedArrays",
+    "bitmap_union_agg",
 ];
 
 fn build_aggregate(family: Family, args: &[Arg], depth: usize) -> Result<DataType> {

@@ -1,0 +1,129 @@
+---
+title: "Build H3 Heatmaps and Fast Proximity Search"
+description: "Store precomputed H3 cells in ORDER BY, roll up multi-zoom map heatmaps with parent and child cells, and run fast two-step nearby searches."
+language: en
+navigation:
+  label: "H3 Heatmaps & Proximity Search"
+---
+
+# Build H3 Heatmaps and Fast Proximity Search
+
+Running `geo_distance()` against millions of rows forces a full table scan. **H3** solves this by mapping every coordinate onto a `UInt64` hexagonal cell ID at resolutions `0` (continent-sized) through `15` (sub-meter).
+
+When you store an H3 cell in your table's `ORDER BY`, both map heatmaps and nearby searches become fast integer index lookups.
+
+> **Watch argument order:** `h3_lat_lng_to_cell(lat, lng, res)` takes **latitude first**, while `geo_distance(lon1, lat1, lon2, lat2)` takes **longitude first**.
+
+## 1. Store a Precomputed `h3_cell` in `ORDER BY`
+
+Use a stored `REALIZED` column so CoordinatorDB computes the H3 cell automatically on every `INSERT` (remember that `REALIZED` columns are stored on disk, work in `ORDER BY`, and stay hidden from `SELECT *`):
+
+```sql
+CREATE TABLE rides (
+    ride_id UInt64,
+    lon Float64,
+    lat Float64,
+    fare Float64,
+    h3_res7 UInt64 REALIZED h3_lat_lng_to_cell(lat, lon, 7),
+    h3_res9 UInt64 REALIZED h3_lat_lng_to_cell(lat, lon, 9)
+) ORDER BY (h3_res7, ride_id);
+
+INSERT INTO rides (ride_id, lon, lat, fare) VALUES
+    (1, 13.4050, 52.5200, 14.50),
+    (2, 13.4090, 52.5230, 18.00),
+    (3, 13.3280, 52.5070, 22.00),
+    (4, 13.5033, 52.3667, 45.00);
+```
+
+Picking a practical base resolution makes queries simpler:
+
+| Resolution | Typical Size | Good For |
+| ---: | --- | --- |
+| `5` | ~250 km² | Metro / region summaries |
+| `7` | ~5 km² | City neighborhoods & nearby search |
+| `9` | ~0.1 km² | Street-block heatmaps |
+
+## 2. Roll Up Heatmaps Across Zoom Levels
+
+Store fine cells (like `h3_res9`), then roll them up on the fly to any coarser map zoom level with `h3_cell_to_parent(cell, parent_res)`. Pair it with `h3_cell_to_lat_lng(cell)` — which returns a `(lat, lng)` tuple — so your frontend can plot every hexagon center directly:
+
+```sql
+SELECT
+    h3_cell_to_parent(h3_res9, 6) AS district_cell,
+    count() AS rides,
+    round(avg(fare), 2) AS avg_fare,
+    round(h3_cell_to_lat_lng(district_cell).1, 4) AS center_lat,
+    round(h3_cell_to_lat_lng(district_cell).2, 4) AS center_lon
+FROM rides
+GROUP BY district_cell
+ORDER BY rides DESC;
+```
+
+You can inspect any cell's parent, child count, center coordinates, and grid hop distance directly:
+
+```sql
+SELECT
+    h3_cell_to_parent(608533319822344191, 6) AS parent_res6,
+    length(h3_cell_to_children(608533319822344191, 8)) AS children_res8,
+    round(h3_cell_to_lat_lng(608533319822344191).1, 4) AS center_lat,
+    round(h3_cell_to_lat_lng(608533319822344191).2, 4) AS center_lon,
+    h3_grid_distance(608533319822344191, 608533319805566975) AS neighbor_hops;
+```
+
+::: sql-output
+| parent_res6 | children_res8 | center_lat | center_lon | neighbor_hops |
+| ---: | ---: | ---: | ---: | ---: |
+| 604029720295636991 | 7 | 52.5257 | 13.4091 | 1 |
+:::
+
+## 3. Fast Two-Step Proximity Search
+
+To find all rides within 5 km of a customer at `(lon = 13.3900, lat = 52.5150)` without scanning the entire table:
+
+1. **Coarse index filter:** Expand the customer's resolution-7 cell into a `k = 2` ring with `h3_grid_disk(center, 2)` and filter on `h3_res7 IN (...)`. Because `h3_res7` leads `ORDER BY`, `MergeColumns` skips non-matching granules automatically.
+2. **Exact radius & sort:** Run `geo_distance` only on the few rows inside those hexagons, cut off anything beyond 5,000 meters, and sort by exact distance.
+
+```sql
+SELECT
+    ride_id,
+    fare,
+    round(geo_distance(13.3900, 52.5150, lon, lat)) AS meters_away
+FROM rides
+WHERE h3_res7 IN (
+    SELECT array_expand_rows(
+        h3_grid_disk(h3_lat_lng_to_cell(52.5150, 13.3900, 7), 2)
+    )
+)
+  AND geo_distance(13.3900, 52.5150, lon, lat) <= 5000
+ORDER BY meters_away ASC;
+```
+
+::: sql-output
+| ride_id | fare | meters_away |
+| ---: | ---: | ---: |
+| 1 | 14.5 | 1160 |
+| 2 | 18 | 1567 |
+| 3 | 22 | 4302 |
+:::
+
+Pick `k` large enough that the `k`-ring fully covers your target radius (at resolution `7`, hexagons are ~2.4 km across, so `k = 2` safely covers 5 km). You can also filter an array of cells inline with `array_contains(h3_grid_disk(center, 2), h3_res7)`.
+
+## 4. Add H3 Indexing to an Existing Table
+
+Already have a table sorted by timestamp instead of location? Add an H3 column and a `bloom_filter` skipping index with `CHANGE TABLE`, then build the index for existing rows:
+
+```sql
+CHANGE TABLE rides
+    ADD COLUMN IF NOT EXISTS h3_res6 UInt64 DEFAULT h3_lat_lng_to_cell(lat, lon, 6),
+    ADD INDEX IF NOT EXISTS idx_h3_res6 h3_res6 TYPE bloom_filter;
+
+CHANGE TABLE rides REALIZE INDEX idx_h3_res6 SETTINGS wait_for_mutations = 2;
+```
+
+## See Also
+
+- [Run Location and Map Queries (Geo & H3)](./geo-and-h3.mdx)
+- [Calculate Distances, Lengths, and Areas](./calculate-distances-and-areas.mdx)
+- [Geospatial Functions](../../sql/functions/geospatial.mdx)
+- [Indexes](../../sql/indexes.mdx)
+- [CHANGE TABLE Statement](../../sql/statements/change-table.mdx)

@@ -1,0 +1,171 @@
+---
+title: "Roll Up Totals Across a Hierarchy"
+description: "Sum leaf budgets, headcounts, or expenses up an org chart or category tree using a recursive ancestor-descendant CTE and GROUP BY."
+language: en
+navigation:
+  label: "Roll Up Hierarchy Totals"
+---
+
+# Roll Up Totals Across a Hierarchy
+
+Walking a tree to list each node is only the first step. Most reporting questions ask for **rolled-up totals**: total budget per department including all sub-teams, total headcount under each VP, or total revenue per top-level product category.
+
+The cleanest SQL pattern is a two-step query:
+
+1. Use `WITH RECURSIVE` to build every `(ancestor_id, descendant_id)` pair in the tree (including each node with itself).
+2. Join your numbers to `descendant_id` and `GROUP BY ancestor_id`.
+
+## Sample Data
+
+Here is a small company hierarchy where every department has its own direct budget and headcount:
+
+```sql
+CREATE TABLE departments (
+    id UInt64,
+    name String,
+    parent_id Nullable(UInt64),
+    direct_budget Int64,
+    direct_headcount UInt32
+) ORDER BY id;
+
+INSERT INTO departments VALUES
+    (1, 'Company',     NULL, 100, 2),
+    (2, 'Engineering', 1,    200, 3),
+    (3, 'Sales',       1,    150, 4),
+    (4, 'Backend',     2,    400, 8),
+    (5, 'Data',        2,    300, 5),
+    (6, 'Enterprise',  3,    250, 6);
+```
+
+## 1. Build the Ancestor-Descendant Closure
+
+Start every node as its own ancestor at `depth = 0`, then repeatedly attach direct children while keeping the original `ancestor_id`:
+
+```sql
+WITH RECURSIVE hierarchy(ancestor_id, descendant_id, depth) AS (
+    SELECT id, id, 0
+    FROM departments
+
+    UNION ALL
+
+    SELECT h.ancestor_id, d.id, h.depth + 1
+    FROM hierarchy AS h
+    INNER JOIN departments AS d ON d.parent_id = h.descendant_id
+)
+SELECT ancestor_id, descendant_id, depth
+FROM hierarchy
+WHERE ancestor_id = 2
+ORDER BY depth, descendant_id;
+```
+
+::: sql-output
+| ancestor_id | descendant_id | depth |
+| ---: | ---: | ---: |
+| 2 | 2 | 0 |
+| 2 | 4 | 1 |
+| 2 | 5 | 1 |
+:::
+
+Now department `2` (`Engineering`) is paired with itself (`2`) and both sub-teams underneath it (`4` Backend and `5` Data).
+
+## 2. Sum Budgets and Headcounts Up the Tree
+
+Join the `hierarchy` CTE back to `departments` twice — once for the ancestor's name (`a`) and once for each descendant's metrics (`d`) — then aggregate by ancestor:
+
+```sql
+WITH RECURSIVE hierarchy(ancestor_id, descendant_id) AS (
+    SELECT id, id
+    FROM departments
+
+    UNION ALL
+
+    SELECT h.ancestor_id, d.id
+    FROM hierarchy AS h
+    INNER JOIN departments AS d ON d.parent_id = h.descendant_id
+)
+SELECT
+    a.id,
+    a.name,
+    count() - 1 AS sub_teams,
+    a.direct_budget,
+    sum(d.direct_budget) AS total_budget,
+    sum(d.direct_headcount) AS total_headcount
+FROM hierarchy AS h
+INNER JOIN departments AS a ON a.id = h.ancestor_id
+INNER JOIN departments AS d ON d.id = h.descendant_id
+GROUP BY a.id, a.name, a.direct_budget
+ORDER BY a.id;
+```
+
+::: sql-output
+| id | name | sub_teams | direct_budget | total_budget | total_headcount |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | Company | 5 | 100 | 1400 | 28 |
+| 2 | Engineering | 2 | 200 | 900 | 16 |
+| 3 | Sales | 1 | 150 | 400 | 10 |
+| 4 | Backend | 0 | 400 | 400 | 8 |
+| 5 | Data | 0 | 300 | 300 | 5 |
+| 6 | Enterprise | 0 | 250 | 250 | 6 |
+:::
+
+Each leaf shows its own values, while `Engineering` rolls up `Backend` + `Data` + itself (`200 + 400 + 300 = 900`), and `Company` rolls up all six departments (`1400`).
+
+## 3. Roll Up Separate Fact Rows (Expenses or Orders)
+
+Often the numbers live in another table — like individual expense receipts or order line items tagged only with a leaf `dept_id`. Join that fact table to `h.descendant_id` so every parent automatically gets credit for its children's spend:
+
+```sql
+CREATE TABLE expenses (
+    expense_id UInt64,
+    dept_id UInt64,
+    amount Int64
+) ORDER BY expense_id;
+
+INSERT INTO expenses VALUES
+    (1, 4, 50),
+    (2, 4, 30),
+    (3, 5, 40),
+    (4, 6, 75);
+
+WITH RECURSIVE hierarchy(ancestor_id, descendant_id) AS (
+    SELECT id, id
+    FROM departments
+
+    UNION ALL
+
+    SELECT h.ancestor_id, d.id
+    FROM hierarchy AS h
+    INNER JOIN departments AS d ON d.parent_id = h.descendant_id
+)
+SELECT
+    a.id,
+    a.name,
+    ifNull(sum(e.amount), 0) AS total_spend
+FROM hierarchy AS h
+INNER JOIN departments AS a ON a.id = h.ancestor_id
+LEFT JOIN expenses AS e ON e.dept_id = h.descendant_id
+GROUP BY a.id, a.name
+ORDER BY total_spend DESC, a.id ASC;
+```
+
+::: sql-output
+| id | name | total_spend |
+| ---: | --- | ---: |
+| 1 | Company | 195 |
+| 2 | Engineering | 120 |
+| 4 | Backend | 80 |
+| 3 | Sales | 75 |
+| 6 | Enterprise | 75 |
+| 5 | Data | 40 |
+:::
+
+## 4. Keep Large Trees Fast by Filtering the Base Query
+
+If you only care about totals for one branch (for example, `Engineering` and everything under it), filter the **base query** of `WITH RECURSIVE` with `WHERE id = 2` (or `WHERE parent_id IS NULL` for top-level divisions only). That avoids building ancestor pairs for unrelated branches.
+
+## See Also
+
+- [Query Trees and Graphs with Recursive CTEs](./trees-and-graphs.mdx)
+- [Find Shortest Paths and Avoid Cycles](./find-shortest-paths-and-cycles.mdx)
+- [WITH Clause (CTEs)](../../sql/query-syntax/with.mdx)
+- [GROUP BY Clause](../../sql/query-syntax/groupby.mdx)

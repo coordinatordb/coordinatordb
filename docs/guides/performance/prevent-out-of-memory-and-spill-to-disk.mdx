@@ -1,0 +1,111 @@
+---
+title: "Prevent Out-of-Memory Errors and Spill to Disk"
+description: "Configure server and per-query memory caps, enable external disk spilling for large ORDER BY and GROUP BY queries, tune caches, and inspect live RAM usage."
+language: en
+navigation:
+  label: "Memory Limits & Disk Spill"
+---
+
+# Prevent Out-of-Memory Errors and Spill to Disk
+
+Large analytical queries — especially high-cardinality `GROUP BY` or full-table `ORDER BY` — can ask for gigabytes of RAM at once. Instead of letting the operating system's OOM killer terminate the database process, configure explicit memory caps and external disk spilling so heavy queries stay predictable.
+
+## 1. Set Safe Server-Wide Limits (`config.xml`)
+
+CoordinatorDB tracks query buffers, hash tables, sort runs, and caches under two nested limits:
+
+- **`<limits><max_server_memory>`**: process-wide ceiling across all queries, caches, and background merges. Exceeding it returns `SERVER_MEMORY_LIMIT_EXCEEDED` (`6002`).
+- **`max_query_memory`**: per-query ceiling (`SET` or `SETTINGS`). Exceeding it returns `QUERY_MEMORY_LIMIT_EXCEEDED` (`6001`).
+
+Set `<max_server_memory>` to **70%–80% of physical RAM** (for example, `24G` on a 32 GiB host) so the OS page cache and allocator overhead keep comfortable headroom. Turn on default spill thresholds at the same time:
+
+```xml
+<coordinator>
+  <limits>
+    <max_server_memory>24G</max_server_memory>
+    <max_running_queries>32</max_running_queries>
+    <max_sort_memory>1G</max_sort_memory>
+    <max_group_by_memory>1G</max_group_by_memory>
+  </limits>
+
+  <cache>
+    <part_cache_size>256M</part_cache_size>
+    <uncompressed_cache_size>0</uncompressed_cache_size>
+  </cache>
+</coordinator>
+```
+
+Restart `coordinator-db serve` after editing `config.xml`.
+
+## 2. Enable External Disk Spilling per Session or Query
+
+By default, `max_sort_memory` and `max_group_by_memory` are `0` (keep sorts and hash aggregations completely in RAM). Setting them to a positive byte value lets CoordinatorDB flush sorted runs and hash partitions to temporary files under `$TMPDIR/coordinatordb-tmp-<hash>/` and merge them cleanly instead of aborting:
+
+```sql
+SET max_query_memory = 2147483648;    -- 2 GiB cap for this query
+SET max_sort_memory = 536870912;      -- spill ORDER BY above 512 MiB
+SET max_group_by_memory = 536870912;  -- spill GROUP BY above 512 MiB
+SET max_workers = 4;                  -- bound per-query thread buffers
+```
+
+Or override them for one heavy query with `SETTINGS`:
+
+```sql
+SELECT user_id, count() AS events, sum(amount) AS total
+FROM events
+GROUP BY user_id
+ORDER BY total DESC
+SETTINGS max_query_memory = 2147483648,
+         max_group_by_memory = 536870912,
+         max_sort_memory = 536870912,
+         max_workers = 4;
+```
+
+How spilling behaves:
+
+- When both a spill threshold and `max_query_memory` are set, each spilling operator caps its in-RAM buffer at `min(threshold, max_query_memory / 2)`.
+- Spill files are removed automatically when the query finishes, fails, or is cancelled.
+- Point `TMPDIR` to a fast local SSD/NVMe volume with plenty of free space (`export TMPDIR=/mnt/nvme/tmp` before starting `coordinator-db serve`).
+
+## 3. Right-Size Caches and Concurrency
+
+Memory pressure often comes from cache settings or too many simultaneous queries rather than one bad `SELECT`:
+
+- **`<cache><uncompressed_cache_size>`** (default `0`, disabled): leave at `0` for analytical workloads with large scans — caching uncompressed blocks wastes RAM on data read once. Enable it (for example, `512M`–`4G`) only for high-QPS point-lookup workloads hitting the same hot granules repeatedly.
+- **`<cache><part_cache_size>`** (default `64M`): holds part metadata and search indexes in two LRU partitions per database, so actual usage can reach up to `2 * part_cache_size` per database.
+- **`<limits><max_running_queries>`**: caps concurrent queries across TCP and HTTP so bursts fail fast with `TOO_MANY_QUERIES` (`6003`) instead of starving every active query of RAM.
+- **`max_workers`**: defaults to `0` (all CPU cores). Lowering `max_workers` on memory-heavy queries reduces per-thread hash table overhead.
+- **Always add `LIMIT` to top-N queries**: `ORDER BY total DESC LIMIT 100` uses a bounded top-N heap instead of sorting the entire result set.
+
+## 4. Spot Heavy Queries Live in `system.running_queries`
+
+When memory spikes, check which queries hold the most RAM and how much of it can be reclaimed by spilling operators:
+
+```sql
+SELECT
+    query_id,
+    user_name,
+    round(elapsed_seconds, 2) AS elapsed_s,
+    memory_bytes,
+    peak_memory_bytes,
+    reclaimable_memory_bytes,
+    statement_kind
+FROM system.running_queries
+ORDER BY memory_bytes DESC;
+```
+
+::: sql-output
+| query_id | user_name | elapsed_s | memory_bytes | peak_memory_bytes | reclaimable_memory_bytes | statement_kind |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| 9a1f2c40-8b3d-4e71-9c2a-11b40e7a1001 | analyst | 14.32 | 1648361472 | 1712340992 | 536870912 | Select |
+| 3b7e1d09-44a2-41c8-a011-88c12f3b9044 | app | 0.18 | 12582912 | 16777216 | 0 | Select |
+:::
+
+If `reclaimable_memory_bytes` is `0` on a huge `GROUP BY` or `ORDER BY`, external spilling is disabled for that session — set `<max_sort_memory>` and `<max_group_by_memory>` in `config.xml` so every session spills safely by default.
+
+## See Also
+
+- [Tune a Slow Query Step by Step](./tune-slow-queries.mdx)
+- [Out-of-Memory Issues](../../operations/performance/out-of-memory.mdx)
+- [Configuration Overview](../../operations/configuration/overview.mdx)
+- [System Limits](../../operations/limits.mdx)

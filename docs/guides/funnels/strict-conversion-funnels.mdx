@@ -1,0 +1,156 @@
+---
+title: "Build Strict Conversion Funnels"
+description: "Control exact step order, duplicate events, and timestamp ties with window_funnel strict modes, and break conversion rates down by channel."
+language: en
+navigation:
+  label: "Strict Conversion Funnels"
+---
+
+# Build Strict Conversion Funnels
+
+By default, `window_funnel` is forgiving: it ignores out-of-order jumps, allows repeated steps, and accepts two steps that happen at the exact same second. That is fine for rough exploration, but strict product funnels often need tighter rules so noisy logs do not inflate conversion numbers.
+
+`window_funnel` supports four strict modes you can pass right after the time window: `'strict_order'`, `'strict_deduplication'`, `'strict_increase'`, and `'strict_once'`.
+
+Start with four users walking through a `view` → `cart` → `buy` funnel:
+
+```sql
+CREATE TABLE funnel_events (
+    user_id UInt64,
+    channel String,
+    ts DateTime,
+    event String
+) ORDER BY (user_id, ts);
+
+INSERT INTO funnel_events VALUES
+    -- User 1: clean path
+    (1, 'organic', '2026-06-01 10:00:00', 'view'),
+    (1, 'organic', '2026-06-01 10:05:00', 'cart'),
+    (1, 'organic', '2026-06-01 10:10:00', 'buy'),
+    -- User 2: out-of-order 'buy' before 'cart'
+    (2, 'organic', '2026-06-01 10:00:00', 'view'),
+    (2, 'organic', '2026-06-01 10:02:00', 'buy'),
+    (2, 'organic', '2026-06-01 10:05:00', 'cart'),
+    (2, 'organic', '2026-06-01 10:08:00', 'buy'),
+    -- User 3: repeated 'view' before 'cart'
+    (3, 'ads',     '2026-06-01 10:00:00', 'view'),
+    (3, 'ads',     '2026-06-01 10:02:00', 'view'),
+    (3, 'ads',     '2026-06-01 10:05:00', 'cart'),
+    (3, 'ads',     '2026-06-01 10:10:00', 'buy'),
+    -- User 4: 'view' and 'cart' at the exact same second
+    (4, 'ads',     '2026-06-01 10:00:00', 'view'),
+    (4, 'ads',     '2026-06-01 10:00:00', 'cart'),
+    (4, 'ads',     '2026-06-01 10:05:00', 'buy');
+```
+
+## 1. Compare Default vs Strict Modes
+
+Pass one or more mode strings inside the first set of parentheses, right after the window size (`3600` seconds = 1 hour):
+
+```sql
+SELECT
+    user_id,
+    window_funnel(3600)(
+        ts, event = 'view', event = 'cart', event = 'buy'
+    ) AS default_step,
+    window_funnel(3600, 'strict_order')(
+        ts, event = 'view', event = 'cart', event = 'buy'
+    ) AS order_step,
+    window_funnel(3600, 'strict_deduplication')(
+        ts, event = 'view', event = 'cart', event = 'buy'
+    ) AS dedup_step,
+    window_funnel(3600, 'strict_increase')(
+        ts, event = 'view', event = 'cart', event = 'buy'
+    ) AS inc_step
+FROM funnel_events
+GROUP BY user_id
+ORDER BY user_id;
+```
+
+::: sql-output
+| user_id | default_step | order_step | dedup_step | inc_step |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 3 | 3 | 3 | 3 |
+| 2 | 3 | 1 | 3 | 3 |
+| 3 | 3 | 3 | 1 | 3 |
+| 4 | 3 | 3 | 3 | 1 |
+:::
+
+Here is why each user stopped at step `1` under its strict mode:
+
+- **`'strict_order'`** — stops the funnel if a later step fires out of order while the chain is active. User `2` triggered `buy` before `cart`, so the chain stopped at step `1`.
+- **`'strict_deduplication'`** — stops the funnel if any already-reached step repeats. User `3` fired `view` twice, so the chain stopped at step `1`.
+- **`'strict_increase'`** — requires every step to have a strictly newer timestamp (`ts > prev_ts`). User `4` had `view` and `cart` at `10:00:00`, so `cart` did not advance the funnel.
+- **`'strict_once'`** — prevents a single row from advancing more than one step when two step conditions could both be true on the same row (for example, overlapping `event IN (...)` rules).
+
+## 2. Combine Multiple Strict Modes
+
+You can pass several modes in the same call when you want all of them enforced at once:
+
+```sql
+SELECT
+    user_id,
+    window_funnel(3600, 'strict_order', 'strict_deduplication', 'strict_increase')(
+        ts,
+        event = 'view',
+        event = 'cart',
+        event = 'buy'
+    ) AS strict_step
+FROM funnel_events
+GROUP BY user_id
+ORDER BY user_id;
+```
+
+::: sql-output
+| user_id | strict_step |
+| ---: | ---: |
+| 1 | 3 |
+| 2 | 1 |
+| 3 | 1 |
+| 4 | 1 |
+:::
+
+Only User `1` followed a completely clean, strictly ordered, non-duplicated path with increasing timestamps.
+
+## 3. Break Conversion Rates Down by Channel
+
+In real reporting, you usually want to compare funnels across segments like marketing channel, country, or device. Group by `(channel, user_id)` in a CTE first, then aggregate counts and conversion percentages per channel:
+
+```sql
+WITH per_user AS (
+    SELECT
+        channel,
+        user_id,
+        window_funnel(3600, 'strict_order')(
+            ts,
+            event = 'view',
+            event = 'cart',
+            event = 'buy'
+        ) AS step
+    FROM funnel_events
+    GROUP BY channel, user_id
+)
+SELECT
+    channel,
+    countIf(step >= 1) AS viewed,
+    countIf(step >= 2) AS cart,
+    countIf(step >= 3) AS bought,
+    round(100.0 * countIf(step >= 3) / countIf(step >= 1), 1) AS conversion_pct
+FROM per_user
+GROUP BY channel
+ORDER BY channel;
+```
+
+::: sql-output
+| channel | viewed | cart | bought | conversion_pct |
+| --- | ---: | ---: | ---: | ---: |
+| ads | 2 | 2 | 2 | 100 |
+| organic | 2 | 1 | 1 | 50 |
+:::
+
+## See Also
+
+- [Build Funnels and Retention Reports](./funnels-and-retention.mdx)
+- [Weekly Cohort Retention Tables](./weekly-cohort-retention-tables.mdx)
+- [User Journey Paths with sequence_next_node](./user-journey-paths-with-sequence-next-node.mdx)
+- [Aggregate Functions](../../sql/functions/aggregates.mdx)

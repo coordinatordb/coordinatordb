@@ -767,6 +767,7 @@ impl Planner {
             DataType::QBit(_) => composite::qbit(self, from, to),
             DataType::Json(_) => composite::json(from, to),
             DataType::AggregateFunction(_) => composite::aggregate_function(self, from, to),
+            DataType::Bitmap => composite::bitmap(self, from, to),
             _ if self.kind.or_null() => Ok(Kernel::fail()),
             _ => Err(no_conversion(from, to)),
         }

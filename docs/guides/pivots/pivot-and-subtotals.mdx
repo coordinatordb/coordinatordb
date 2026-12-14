@@ -1,0 +1,158 @@
+---
+title: "Build Pivot Tables and Subtotals"
+description: "Reshape tables with PIVOT and UNPIVOT, and calculate multi-level subtotals and grand totals in one scan using ROLLUP, CUBE, and WITH TOTALS."
+language: en
+navigation:
+  label: "Pivot Tables & Subtotals"
+---
+
+# Build Pivot Tables and Subtotals
+
+Spreadsheet-style reports usually need two things: turning row values into side-by-side columns, and adding subtotals plus a grand total at the bottom. CoordinatorDB lets you build both in one clean SQL query.
+
+Start with a small sales table:
+
+```sql
+CREATE TABLE quarterly_sales (
+    region String,
+    category String,
+    quarter String,
+    revenue Int64
+) ORDER BY (region, category, quarter);
+
+INSERT INTO quarterly_sales VALUES
+    ('US', 'Books', 'Q1', 120),
+    ('US', 'Books', 'Q2', 150),
+    ('US', 'Games', 'Q1', 80),
+    ('US', 'Games', 'Q2', 90),
+    ('DE', 'Books', 'Q1', 200),
+    ('DE', 'Books', 'Q2', 180),
+    ('DE', 'Games', 'Q1', 100),
+    ('DE', 'Games', 'Q2', 110);
+```
+
+## 1. Turn Rows into Columns with `PIVOT`
+
+Show Q1 and Q2 side by side for each region and category:
+
+```sql
+SELECT *
+FROM quarterly_sales
+PIVOT (
+    sum(revenue) FOR quarter IN ('Q1' AS q1, 'Q2' AS q2)
+)
+ORDER BY region, category;
+```
+
+::: sql-output
+| region | category | q1 | q2 |
+| --- | --- | ---: | ---: |
+| DE | Books | 200 | 180 |
+| DE | Games | 100 | 110 |
+| US | Books | 120 | 150 |
+| US | Games | 80 | 90 |
+:::
+
+## 2. Turn Columns Back into Rows with `UNPIVOT`
+
+If you have a wide table with separate `q1` and `q2` columns and want tall rows for charting or joining, use `UNPIVOT`:
+
+```sql
+WITH wide AS (
+    SELECT *
+    FROM quarterly_sales
+    PIVOT (sum(revenue) FOR quarter IN ('Q1' AS q1, 'Q2' AS q2))
+)
+SELECT region, category, quarter, revenue
+FROM wide
+UNPIVOT (
+    revenue FOR quarter IN (q1 AS Q1, q2 AS Q2)
+)
+WHERE region = 'US'
+ORDER BY category, quarter;
+```
+
+::: sql-output
+| region | category | quarter | revenue |
+| --- | --- | --- | ---: |
+| US | Books | Q1 | 120 |
+| US | Books | Q2 | 150 |
+| US | Games | Q1 | 80 |
+| US | Games | Q2 | 90 |
+:::
+
+## 3. Add Subtotals and Grand Totals with `ROLLUP`
+
+Instead of running three separate `GROUP BY` queries and gluing them together with `UNION ALL`, use `GROUP BY ROLLUP (region, category)` to get per-category rows, per-region subtotals, and the grand total in one pass.
+
+Use `grouping(...)` to label subtotal rows cleanly instead of showing `NULL`:
+
+```sql
+SELECT
+    CASE WHEN grouping(region) = 1 THEN 'ALL REGIONS' ELSE region END AS region,
+    CASE WHEN grouping(category) = 1 THEN 'ALL CATEGORIES' ELSE category END AS category,
+    sum(revenue) AS total
+FROM quarterly_sales
+GROUP BY ROLLUP (region, category)
+ORDER BY grouping(region), region, grouping(category), category;
+```
+
+::: sql-output
+| region | category | total |
+| --- | --- | ---: |
+| DE | Books | 380 |
+| DE | Games | 210 |
+| DE | ALL CATEGORIES | 590 |
+| US | Books | 270 |
+| US | Games | 170 |
+| US | ALL CATEGORIES | 440 |
+| ALL REGIONS | ALL CATEGORIES | 1030 |
+:::
+
+Need totals by category across all regions too? Swap `ROLLUP` for `CUBE`, or list exact combinations with `GROUPING SETS ((region, category), (region), (category), ())`.
+
+## 4. Keep a Grand Total Even After `HAVING`
+
+If you filter out small regions with `HAVING` but still want the grand total of **everything** at the bottom, add `WITH TOTALS`:
+
+```sql
+SELECT region, sum(revenue) AS total
+FROM quarterly_sales
+GROUP BY region WITH TOTALS
+HAVING sum(revenue) >= 500;
+```
+
+::: sql-output
+| region | total |
+| --- | ---: |
+| DE | 590 |
+| NULL | 1030 |
+:::
+
+## 5. Conditional Columns with `FILTER` or `-If`
+
+For quick side-by-side totals without `PIVOT`, attach `FILTER (WHERE ...)` (or the shorter `sumIf`) directly to any aggregate:
+
+```sql
+SELECT
+    region,
+    sum(revenue) FILTER (WHERE category = 'Books') AS books_rev,
+    sumIf(revenue, category = 'Games') AS games_rev
+FROM quarterly_sales
+GROUP BY region
+ORDER BY region;
+```
+
+::: sql-output
+| region | books_rev | games_rev |
+| --- | ---: | ---: |
+| DE | 380 | 210 |
+| US | 270 | 170 |
+:::
+
+## See Also
+
+- [PIVOT Statement](../../sql/statements/pivot.mdx)
+- [UNPIVOT Statement](../../sql/statements/unpivot.mdx)
+- [GROUPING SETS, ROLLUP, CUBE, and WITH TOTALS](../../sql/query-syntax/grouping-sets.mdx)
+- [FILTER Clause](../../sql/query-syntax/filter.mdx)

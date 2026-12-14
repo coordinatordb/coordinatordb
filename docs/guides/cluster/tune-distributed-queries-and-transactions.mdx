@@ -1,0 +1,128 @@
+---
+title: "Tune Distributed Queries and Multi-Shard Transactions"
+description: "Read distributed EXPLAIN plans, tune broadcast vs hash-shuffle joins and aggregations, control cluster compression, and monitor two-phase commit transactions in system.distributed_transactions."
+language: en
+navigation:
+  label: "Distributed Queries & 2PC"
+---
+
+# Tune Distributed Queries and Multi-Shard Transactions
+
+In a CoordinatorDB cluster, you write standard SQL against any node and the engine spreads the work across every shard automatically. Understanding how CoordinatorDB chooses distributed plans — and how multi-shard ACID transactions commit — helps you keep cross-shard joins and aggregations fast.
+
+## 1. Read a Distributed `EXPLAIN` Plan
+
+CoordinatorDB picks between three execution strategies automatically:
+
+- **Direct shard scatter**: simple filters, `ORDER BY ... LIMIT`, `DISTINCT`, `UNION ALL`, `bm25()` search, and simple `GROUP BY` run directly on each shard and stream back immediately.
+- **Multi-stage DAG execution**: joins, CTEs, subqueries, `COUNT(DISTINCT)`, `ROLLUP`/`CUBE`, and window functions split into parallel stages with **broadcast** (small table copied to every shard) or **hash-shuffle** (rows repartitioned between shards by join/group key).
+- **Coordinator fallback**: streams matching rows from each shard to the node you connected to.
+
+Always inspect a slow multi-shard query with `EXPLAIN` first:
+
+```sql
+EXPLAIN
+SELECT u.country, count() AS orders, sum(o.amount) AS revenue
+FROM orders AS o
+JOIN users AS u ON o.user_id = u.id
+GROUP BY u.country
+ORDER BY revenue DESC
+LIMIT 10;
+```
+
+Check whether the smaller side (`users`) is **broadcast** (so the huge `orders` table stays local to each shard) or **hash-shuffled** across the network.
+
+## 2. Tune Distributed Execution Settings
+
+Override any distributed execution choice for a session with `SET` or for a single query with `SETTINGS`:
+
+```sql
+SELECT u.country, count() AS orders, sum(o.amount) AS revenue
+FROM orders AS o
+JOIN users AS u ON o.user_id = u.id
+GROUP BY u.country
+ORDER BY revenue DESC
+LIMIT 10
+SETTINGS
+    distributed_execution_mode = 'auto',
+    distributed_join_mode = 'broadcast',
+    distributed_group_by_mode = 'scatter',
+    cluster_compression = 'lz4',
+    shuffle_broadcast_threshold_bytes = 33554432;
+```
+
+| Setting | Default | Options & When to Change It |
+| --- | --- | --- |
+| `distributed_execution_mode` | `'auto'` | `'auto'` (DAG with fallback), `'dag'` (require multi-stage DAG), or `'coordinator'` (stream scans to one node for debugging or small partial tables). |
+| `distributed_join_mode` | `'auto'` | `'auto'`, `'broadcast'` (force copying the smaller build table to all shards), `'shuffle'` (force hash-partitioned join when both sides are huge), or `'coordinator'`. |
+| `distributed_group_by_mode` | `'auto'` | `'auto'`, `'scatter'` (partial aggregation on each shard — great for low-cardinality keys like `country`), `'shuffle'` (hash-repartition — better for millions of unique groups like `user_id`), or `'coordinator'`. |
+| `cluster_compression` | `'lz4'` | `'lz4'` (fast default), `'zstd'` (smaller wire payload over slower networks), or `'none'` (lowest CPU on fast local networks). |
+| `shuffle_broadcast_threshold_bytes` | `16777216` (16 MiB) | Raise (for example, `33554432` = 32 MiB) so medium dimension tables broadcast instead of shuffling a huge fact table; set `0` to disable broadcast selection. |
+
+## 3. Set Cluster-Wide Shuffle Defaults (`config.xml`)
+
+You can configure permanent defaults for every node under `<cluster><defaults>`:
+
+```xml
+<cluster>
+  <defaults>
+    <on_node_error>fail</on_node_error>
+    <compression>lz4</compression>
+    <shuffle_broadcast_threshold_bytes>16777216</shuffle_broadcast_threshold_bytes>
+    <shuffle_buffer_bytes>33554432</shuffle_buffer_bytes>
+    <shuffle_timeout_ms>30000</shuffle_timeout_ms>
+  </defaults>
+</cluster>
+```
+
+If an incoming hash-shuffle stream exceeds `<shuffle_buffer_bytes>` (default `32 MiB`), CoordinatorDB automatically spills overflow blocks to `$TMPDIR/cdb-shuffle-*.spill` and cleans them up when the exchange finishes. Point `TMPDIR` to fast local NVMe on every node.
+
+## 4. Run and Monitor Multi-Shard 2PC Transactions
+
+`BEGIN`, `COMMIT`, `ROLLBACK`, and `SAVEPOINT` work across multiple shards with full snapshot isolation:
+
+- **Lazy enlistment**: `BEGIN` starts locally with zero network round trips and enlists remote shards only when a statement touches them.
+- **Fast single-shard path**: read-only transactions and writes touching only one shard finish directly without Raft overhead.
+- **Atomic two-phase commit (2PC)**: when a transaction writes to two or more shards, CoordinatorDB runs 2PC and records the final commit/abort decision in the built-in Raft metastore. Setting `<on_node_error>fail</on_node_error>` also wraps standalone autocommit `UPDATE`, `DELETE`, and `TRUNCATE` across shards in an atomic 2PC transaction.
+
+```sql
+BEGIN;
+UPDATE accounts SET balance = balance - 250 WHERE id = 10;
+UPDATE accounts SET balance = balance + 250 WHERE id = 9001;
+SAVEPOINT after_transfer;
+INSERT INTO ledger VALUES (10, 9001, 250);
+COMMIT;
+```
+
+> Permanent DDL (`CREATE`, `CHANGE`, `DROP`, `RENAME`) cannot run inside `BEGIN ... COMMIT` on a cluster — run schema changes as standalone statements.
+
+Inspect active distributed transactions anytime via `system.distributed_transactions`:
+
+```sql
+SELECT
+    gtx_id,
+    coordinator_node,
+    state,
+    mode,
+    round(elapsed_seconds, 2) AS elapsed_s,
+    participants,
+    dirty_participants,
+    savepoints
+FROM system.distributed_transactions
+ORDER BY elapsed_seconds DESC;
+```
+
+::: sql-output
+| gtx_id | coordinator_node | state | mode | elapsed_s | participants | dirty_participants | savepoints |
+| --- | --- | --- | --- | ---: | --- | --- | --- |
+| 8f4c12a0-6e31-4b90-81c4-22d9100a44b1 | shard-1 | active | read_write | 1.45 | ['shard-1', 'shard-2'] | ['shard-1', 'shard-2'] | ['after_transfer'] |
+:::
+
+If Raft quorum is lost during Phase 2 of `COMMIT`, the client receives `DISTRIBUTED_TX_OUTCOME_UNKNOWN` (`5012`). Do not assume the transaction rolled back — once quorum returns, participants automatically reconcile in-doubt writes from the Raft metastore.
+
+## See Also
+
+- [Run a Multi-Shard Cluster with Replication and Failover](./highly-available-cluster.mdx)
+- [Distributed Queries Reference](../../cluster/distributed-queries.mdx)
+- [Transaction Management](../../sql/statements/transactions.mdx)
+- [Configuration Overview](../../operations/configuration/overview.mdx)

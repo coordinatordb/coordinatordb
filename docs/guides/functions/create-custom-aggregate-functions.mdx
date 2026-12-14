@@ -1,0 +1,179 @@
+---
+title: "Create Custom Aggregate Functions"
+description: "Build native SQL user-defined aggregate functions (UDAFs) with INIT, STEP, MERGE, and FINALIZE, Tuple states, NULL handling, and OVER windows."
+language: en
+navigation:
+  label: "Custom Aggregate Functions"
+---
+
+# Create Custom Aggregate Functions
+
+Built-in aggregates like `sum` and `avg` cover most reporting, but sometimes you need a domain-specific rollup — like a weighted score, a missing-value counter, or a custom bounded metric. CoordinatorDB lets you write **SQL aggregate functions (UDAFs)** directly in SQL with no external runtime.
+
+Every custom aggregate is built from four small pieces:
+
+- **`INIT`** — the starting accumulator value for an empty group (must be a constant).
+- **`STEP`** — how to fold one input row into the accumulator.
+- **`MERGE`** — how to combine two accumulators (used when running in parallel across worker threads or spilling to disk).
+- **`FINALIZE`** (optional) — how to turn the final accumulator into the return value.
+
+## 1. Set Up Sample Data
+
+Create a small product reviews table with one missing (`NULL`) rating:
+
+```sql
+CREATE TABLE reviews (
+    product String,
+    day UInt64,
+    rating Nullable(Float64),
+    votes Float64
+) ORDER BY (product, day);
+
+INSERT INTO reviews VALUES
+    ('Laptop', 1, 4.0, 2.0),
+    ('Laptop', 2, 5.0, 6.0),
+    ('Laptop', 3, NULL, 4.0),
+    ('Mouse',  1, 3.0, 1.0),
+    ('Mouse',  2, 5.0, 3.0);
+```
+
+## 2. Write a Simple Aggregate Using Direct Expressions
+
+For a single-value accumulator, you can use the built-in names `state`, `state1`, `state2`, and your parameter name directly. If `FINALIZE` just returns `state`, you can leave it out:
+
+```sql
+CREATE OR REPLACE FUNCTION total_votes(x Float64)
+RETURNS Float64
+AGGREGATE (
+    INIT = 0.0,
+    STEP = state + x,
+    MERGE = state1 + state2
+);
+
+SELECT product, total_votes(votes) AS all_votes
+FROM reviews
+GROUP BY product
+ORDER BY product;
+```
+
+::: sql-output
+| product | all_votes |
+| --- | ---: |
+| Laptop | 12 |
+| Mouse | 4 |
+:::
+
+## 3. Track Multiple Values with a `Tuple` State
+
+When an aggregate needs more than one running number — such as a weighted average that tracks both `sum(value * weight)` and `sum(weight)` — store a `Tuple` as the state and use lambda syntax (`acc.1`, `acc.2`):
+
+```sql
+CREATE OR REPLACE FUNCTION weighted_rating(val Float64, wt Float64)
+RETURNS Float64
+AGGREGATE (
+    INIT = (0.0, 0.0),
+    STEP = (acc, v, w) -> (acc.1 + v * w, acc.2 + w),
+    MERGE = (a, b) -> (a.1 + b.1, a.2 + b.2),
+    FINALIZE = (acc) -> if(acc.2 = 0.0, 0.0, acc.1 / acc.2)
+);
+
+SELECT product, weighted_rating(rating, votes) AS score
+FROM reviews
+GROUP BY product
+ORDER BY product;
+```
+
+::: sql-output
+| product | score |
+| --- | ---: |
+| Laptop | 4.75 |
+| Mouse | 4.5 |
+:::
+
+Notice that Laptop's `NULL` rating on day 3 was ignored automatically (`(4.0 * 2 + 5.0 * 6) / (2 + 6) = 4.75`), without breaking the calculation.
+
+## 4. Control `NULL` Handling with `Nullable` Parameters
+
+How a UDAF reacts to `NULL` inputs depends on its parameter types:
+
+- **Non-`Nullable` parameter (like `val Float64`)**: rows where that argument is `NULL` are skipped before `STEP` runs, matching standard SQL aggregates.
+- **`Nullable(T)` parameter**: `STEP` is called for every row, including `NULL`s, so you can count or handle them yourself.
+
+Here is a session-temporary aggregate that explicitly counts missing ratings:
+
+```sql
+CREATE OR REPLACE TEMPORARY FUNCTION count_missing(x Nullable(Float64))
+RETURNS UInt64
+AGGREGATE (
+    INIT = 0,
+    STEP = state + if(is_null(x), 1, 0),
+    MERGE = state1 + state2,
+    FINALIZE = state
+);
+
+SELECT product, count_missing(rating) AS missing_ratings
+FROM reviews
+GROUP BY product
+ORDER BY product;
+```
+
+::: sql-output
+| product | missing_ratings |
+| --- | ---: |
+| Laptop | 1 |
+| Mouse | 0 |
+:::
+
+If an empty group should return `NULL` instead of `0`, declare `RETURNS Nullable(T)` and start with `INIT = NULL`, then guard `is_null(state)` inside `STEP` and `MERGE`.
+
+## 5. Use Custom Aggregates with `FILTER` and `OVER (...)` Windows
+
+Custom aggregates work everywhere built-in aggregates work — including `FILTER (WHERE ...)`, `DISTINCT`, `ROLLUP`, parallel workers, external spill, and window `OVER (...)` frames:
+
+```sql
+SELECT
+    product,
+    day,
+    rating,
+    weighted_rating(rating, votes) OVER (
+        PARTITION BY product
+        ORDER BY day
+        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+    ) AS running_score
+FROM reviews
+WHERE rating IS NOT NULL
+ORDER BY product, day;
+```
+
+::: sql-output
+| product | day | rating | running_score |
+| --- | ---: | ---: | ---: |
+| Laptop | 1 | 4 | 4 |
+| Laptop | 2 | 5 | 4.75 |
+| Mouse | 1 | 3 | 3 |
+| Mouse | 2 | 5 | 4.5 |
+:::
+
+You can also attach `FILTER (WHERE votes >= 2.0)` to narrow which rows feed into the aggregate.
+
+## 6. Inspect and Manage Your Aggregates
+
+SQL UDAFs appear in `system.sql_functions` with `function_origin = 'SQLUserDefined'` and `is_aggregate_or_window = 1`:
+
+```sql
+SELECT function_name, is_aggregate_or_window, function_origin
+FROM system.sql_functions
+WHERE function_name IN ('total_votes', 'weighted_rating')
+ORDER BY function_name;
+
+SHOW CREATE FUNCTION weighted_rating;
+DROP FUNCTION IF EXISTS total_votes;
+```
+
+## See Also
+
+- [Create Custom SQL Functions and Prepared Queries](./functions-and-prepared-queries.mdx)
+- [Write Reusable SQL Table Functions](./write-reusable-table-functions.mdx)
+- [CREATE FUNCTION](../../sql/statements/create-function.mdx)
+- [WINDOW Clause](../../sql/query-syntax/window.mdx)
+- [FILTER Clause](../../sql/query-syntax/filter.mdx)

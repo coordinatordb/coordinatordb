@@ -69,16 +69,28 @@ Functions below are case-sensitive unless marked `case-insensitive`.
   Number of Unicode characters in `s`. Example: `length_utf8('café')` → `4`.
 </ParamField>
 
-<ParamField name="is_empty(s) / is_not_empty(s)" type="UInt8">
-  Returns `1` if `s` is empty / non-empty, else `0`. Example: `is_empty('')` → `1`.
+<ParamField name="is_empty(s)" type="UInt8">
+  Returns `1` if `s` is empty, else `0`. Example: `is_empty('')` → `1`.
 </ParamField>
 
-<ParamField name="lower(s) / upper(s)" type="String" post={["case-insensitive"]}>
-  ASCII lowercase / uppercase. Example: `upper('abc')` → `'ABC'`.
+<ParamField name="is_not_empty(s)" type="UInt8">
+  Returns `1` if `s` is non-empty, else `0`. Example: `is_not_empty('a')` → `1`.
 </ParamField>
 
-<ParamField name="lower_utf8(s) / upper_utf8(s)" type="String">
-  Full Unicode lowercase / uppercase. Example: `lower_utf8('CAFÉ')` → `'café'`.
+<ParamField name="lower(s)" type="String" post={["case-insensitive"]}>
+  Converts ASCII characters to lowercase. Example: `lower('HELLO')` → `'hello'`.
+</ParamField>
+
+<ParamField name="upper(s)" type="String" post={["case-insensitive"]}>
+  Converts ASCII characters to uppercase. Example: `upper('hello')` → `'HELLO'`.
+</ParamField>
+
+<ParamField name="lower_utf8(s)" type="String">
+  Converts full Unicode text to lowercase. Example: `lower_utf8('CAFÉ')` → `'café'`.
+</ParamField>
+
+<ParamField name="upper_utf8(s)" type="String">
+  Converts full Unicode text to uppercase. Example: `upper_utf8('café')` → `'CAFÉ'`.
 </ParamField>
 
 ## Concatenation and Formatting
@@ -117,20 +129,40 @@ Functions below are case-sensitive unless marked `case-insensitive`.
   1-based byte slice (negative offsets count from the end). Example: `substring('hello', 2, 3)` → `'ell'`.
 </ParamField>
 
-<ParamField name="left(s, n) / right(s, n)" type="String" post={["case-insensitive"]}>
-  First or last `n` bytes. Example: `left('hello', 2)` → `'he'`.
+<ParamField name="left(s, n)" type="String" post={["case-insensitive"]}>
+  Returns the first `n` bytes. Example: `left('hello', 2)` → `'he'`.
 </ParamField>
 
-<ParamField name="left_pad(s, len[, pad]) / right_pad(s, len[, pad])" type="String">
-  Pads (or truncates) to `len` bytes. Example: `left_pad('7', 3, '0')` → `'007'`.
+<ParamField name="right(s, n)" type="String" post={["case-insensitive"]}>
+  Returns the last `n` bytes. Example: `right('hello', 2)` → `'lo'`.
 </ParamField>
 
-<ParamField name="trim(s[, chars]) / trim_left / trim_right" type="String">
-  Strips ASCII spaces `' '` (or bytes in `chars`). Example: `trim('  hi  ')` → `'hi'`.
+<ParamField name="left_pad(s, len[, pad])" type="String">
+  Pads on the left (or truncates) to `len` bytes. Example: `left_pad('7', 3, '0')` → `'007'`.
 </ParamField>
 
-<ParamField name="reverse(s) / reverse_utf8(s)" type="String" post={["reverse: case-insensitive"]}>
-  Reverses bytes or UTF-8 characters. Example: `reverse('abc')` → `'cba'`.
+<ParamField name="right_pad(s, len[, pad])" type="String">
+  Pads on the right (or truncates) to `len` bytes. Example: `right_pad('7', 3, '0')` → `'700'`.
+</ParamField>
+
+<ParamField name="trim(s[, chars])" type="String">
+  Strips ASCII spaces `' '` (or bytes in `chars`) from both ends. Example: `trim('  hi  ')` → `'hi'`.
+</ParamField>
+
+<ParamField name="trim_left(s[, chars])" type="String">
+  Strips ASCII spaces `' '` (or bytes in `chars`) from the start. Example: `trim_left('  hi  ')` → `'hi  '`.
+</ParamField>
+
+<ParamField name="trim_right(s[, chars])" type="String">
+  Strips ASCII spaces `' '` (or bytes in `chars`) from the end. Example: `trim_right('  hi  ')` → `'  hi'`.
+</ParamField>
+
+<ParamField name="reverse(s)" type="String" post={["case-insensitive"]}>
+  Reverses raw bytes of `s`. Example: `reverse('abc')` → `'cba'`.
+</ParamField>
+
+<ParamField name="reverse_utf8(s)" type="String">
+  Reverses Unicode characters of `s`. Example: `reverse_utf8('café')` → `'éfac'`.
 </ParamField>
 
 ## Searching, Replacing, Splitting, and Base64
@@ -139,16 +171,24 @@ Functions below are case-sensitive unless marked `case-insensitive`.
   1-based byte position, or `0` if not found. Example: `position('hello', 'll')` → `3`.
 </ParamField>
 
-<ParamField name="position_case_insensitive(...) / instr(s, needle)" type="UInt64" post={["instr: case-insensitive"]}>
-  Case-insensitive ASCII search. Example: `instr('Hello', 'EL')` → `2`.
+<ParamField name="position_case_insensitive(s, needle[, start])" type="UInt64">
+  1-based case-insensitive ASCII byte position, or `0` if not found. Example: `position_case_insensitive('Hello', 'EL')` → `2`.
+</ParamField>
+
+<ParamField name="instr(s, needle)" type="UInt64" post={["case-insensitive"]}>
+  1-based case-insensitive ASCII byte position, or `0` if not found. Example: `instr('Hello', 'EL')` → `2`.
 </ParamField>
 
 <ParamField name="position_utf8(s, needle[, start])" type="UInt64">
   1-based Unicode character position. Example: `position_utf8('café!', '!')` → `5`.
 </ParamField>
 
-<ParamField name="starts_with(s, pre) / ends_with(s, suf)" type="UInt8">
-  Returns `1` if `s` starts / ends with the substring. Example: `starts_with('hello', 'he')` → `1`.
+<ParamField name="starts_with(s, pre)" type="UInt8">
+  Returns `1` if `s` starts with `pre`, else `0`. Example: `starts_with('hello', 'he')` → `1`.
+</ParamField>
+
+<ParamField name="ends_with(s, suf)" type="UInt8">
+  Returns `1` if `s` ends with `suf`, else `0`. Example: `ends_with('hello', 'lo')` → `1`.
 </ParamField>
 
 <ParamField name="replace_all(s, old, new)" type="String" post={["case-insensitive"]}>
@@ -175,8 +215,16 @@ Functions below are case-sensitive unless marked `case-insensitive`.
   Joins array elements into a string. Example: `array_join_to_string(['a', 'b'], ',')` → `'a,b'`.
 </ParamField>
 
-<ParamField name="base64_encode(s) / base64_decode(s)" type="String">
-  RFC 4648 Base64 encode / decode (also `base64_decode_or_empty`). Example: `base64_encode('hi')` → `'aGk='`.
+<ParamField name="base64_encode(s)" type="String">
+  Encodes `s` using RFC 4648 Base64. Example: `base64_encode('hi')` → `'aGk='`.
+</ParamField>
+
+<ParamField name="base64_decode(s)" type="String">
+  Decodes an RFC 4648 Base64 string (errors on invalid input). Example: `base64_decode('aGk=')` → `'hi'`.
+</ParamField>
+
+<ParamField name="base64_decode_or_empty(s)" type="String">
+  Decodes an RFC 4648 Base64 string, returning `''` on invalid input. Example: `base64_decode_or_empty('!!!')` → `''`.
 </ParamField>
 
 ## Notes

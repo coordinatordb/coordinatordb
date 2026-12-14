@@ -44,8 +44,8 @@ pub use coordinator_fileformat::options::{
     ArrowCompression, FormatOptions, MessagePackUuidFormat, ParquetCompression, RegexpValueFormat,
 };
 pub use coordinator_types::{
-    DataType, Error, ErrorCategory, ErrorCode, ErrorQueryContext, ParamValue, QueryParams,
-    QueryResult, Result, Row, Value,
+    BitmapValue, DataType, Error, ErrorCategory, ErrorCode, ErrorQueryContext, ParamValue,
+    QueryParams, QueryResult, Result, Row, Value,
 };
 
 use coordinator_engine::Engine;

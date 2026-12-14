@@ -1,0 +1,112 @@
+---
+title: "Inspect a Table's Schema"
+description: "Check a table's columns, data types, defaults, and full CREATE TABLE definition."
+language: en
+navigation:
+  label: "Inspect a Table's Schema"
+---
+
+# Inspect a Table's Schema
+
+Before querying an unfamiliar table, check what columns it has, what types they store, and how the table is sorted.
+
+Start with a small sample table:
+
+```sql
+CREATE TABLE orders (
+    id UInt64,
+    customer String,
+    status String DEFAULT 'pending',
+    price Float64,
+    qty UInt32 DEFAULT 1,
+    total Float64 REALIZED price * qty
+) ORDER BY (customer, id);
+```
+
+## List Columns and Types
+
+Use `DESCRIBE` (or the shorter `DESC`) to see every column in order:
+
+```sql
+DESCRIBE orders;
+```
+
+::: sql-output
+| name | type | default_type | default_expression | comment | codec_expression | ttl_expression |
+| --- | --- | --- | --- | --- | --- | --- |
+| id | UInt64 | | | | | |
+| customer | String | | | | | |
+| status | String | DEFAULT | 'pending' | | | |
+| price | Float64 | | | | | |
+| qty | UInt32 | DEFAULT | 1 | | | |
+| total | Float64 | REALIZED | price * qty | | | |
+:::
+
+This shows you right away which columns have default values and which ones are calculated automatically (`REALIZED`).
+
+## See the Full `CREATE TABLE` Statement
+
+When you also want to see the engine, `ORDER BY` key, partitions, indexes, or settings, run `SHOW CREATE TABLE`:
+
+```sql
+SHOW CREATE TABLE orders;
+```
+
+This prints the exact `CREATE TABLE` SQL that defines `orders`, which you can copy and reuse to create a similar table.
+
+## Check Sorting Keys and Storage Details
+
+For filtering across many tables — or when you want to see which columns belong to the sorting or partition key — query the built-in `system.column_catalog` and `system.table_catalog` tables:
+
+```sql
+SELECT column_name, data_type, used_in_sort_key, used_in_partition_key
+FROM system.column_catalog
+WHERE database_name = 'default' AND table_name = 'orders'
+ORDER BY ordinal;
+```
+
+::: sql-output
+| column_name | data_type | used_in_sort_key | used_in_partition_key |
+| --- | --- | ---: | ---: |
+| id | UInt64 | 1 | 0 |
+| customer | String | 1 | 0 |
+| status | String | 0 | 0 |
+| price | Float64 | 0 | 0 |
+| qty | UInt32 | 0 | 0 |
+| total | Float64 | 0 | 0 |
+:::
+
+To check a table's engine and key expressions in one row:
+
+```sql
+SELECT object_name, engine_name, sort_expression, partition_expression
+FROM system.table_catalog
+WHERE database_name = 'default' AND object_name = 'orders';
+```
+
+::: sql-output
+| object_name | engine_name | sort_expression | partition_expression |
+| --- | --- | --- | --- |
+| orders | MergeColumns | customer, id | |
+:::
+
+## Check If a Table Exists
+
+In scripts, check whether a table already exists before creating or querying it (`1` means yes, `0` means no):
+
+```sql
+EXISTS TABLE orders;
+```
+
+::: sql-output
+| result |
+| ---: |
+| 1 |
+:::
+
+## See Also
+
+- [List Tables](../getting-started/list-tables.mdx)
+- [DESCRIBE Statement](../../sql/statements/describe.mdx)
+- [SHOW Statements](../../sql/statements/show.mdx)
+- [System Tables and Metadata](../../sql/meta/overview.mdx)

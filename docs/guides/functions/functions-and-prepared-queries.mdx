@@ -1,0 +1,131 @@
+---
+title: "Create Custom SQL Functions and Prepared Queries"
+description: "Reuse calculations with scalar UDFs, parameterized table functions, and custom aggregates, and run safe parameterized queries with PREPARE and EXECUTE."
+language: en
+navigation:
+  label: "Custom Functions & Prepared Queries"
+---
+
+# Create Custom SQL Functions and Prepared Queries
+
+If you find yourself copy-pasting the same formula, filter query, or aggregate across reports, turn it into a reusable SQL function. And when your app runs the same query over and over with different inputs, use `PREPARE` and `EXECUTE` (or bind parameters) so it stays fast and safe from SQL injection.
+
+## 1. Reuse a Formula with a Scalar Function (UDF)
+
+Create a named formula once and call it like any built-in function:
+
+```sql
+CREATE OR REPLACE FUNCTION add_tax AS (price, rate_pct) ->
+    round(price * (1.0 + rate_pct / 100.0), 2);
+
+SELECT add_tax(49.0, 20.0) AS final_price;
+```
+
+::: sql-output
+| final_price |
+| ---: |
+| 58.8 |
+:::
+
+Add `TEMPORARY` (`CREATE TEMPORARY FUNCTION ...`) if you only want the helper for your current session.
+
+## 2. Parameterize a Reusable Query with a Table Function (UDTF)
+
+A table-valued function returns a typed table from a parameterized `SELECT` — and CoordinatorDB still pushes outer `WHERE` filters down into the underlying table scan:
+
+```sql
+CREATE TABLE sales (
+    id UInt64,
+    region String,
+    amount Float64,
+    weight Float64
+) ORDER BY id;
+
+INSERT INTO sales VALUES
+    (1, 'US', 100.0, 2.0),
+    (2, 'US', 250.0, 1.0),
+    (3, 'DE', 180.0, 3.0);
+
+CREATE OR REPLACE FUNCTION big_sales(target_region String, min_amount Float64)
+RETURNS TABLE (id UInt64, amount Float64)
+AS $$
+    SELECT id, amount
+    FROM sales
+    WHERE region = target_region AND amount >= min_amount
+$$;
+
+SELECT * FROM big_sales('US', 150.0);
+```
+
+::: sql-output
+| id | amount |
+| ---: | ---: |
+| 2 | 250 |
+:::
+
+## 3. Build Your Own Aggregate Function (UDAF)
+
+Need a custom aggregate that works with `GROUP BY`, `FILTER`, parallel workers, and window `OVER`? Define `INIT`, `STEP`, `MERGE`, and `FINALIZE`:
+
+```sql
+CREATE OR REPLACE FUNCTION weighted_mean(val Float64, wt Float64)
+RETURNS Float64
+AGGREGATE (
+    INIT = (0.0, 0.0),
+    STEP = (acc, v, w) -> (acc.1 + v * w, acc.2 + w),
+    MERGE = (a, b) -> (a.1 + b.1, a.2 + b.2),
+    FINALIZE = (acc) -> if(acc.2 = 0.0, 0.0, acc.1 / acc.2)
+);
+
+SELECT region, weighted_mean(amount, weight) AS w_avg
+FROM sales
+GROUP BY region
+ORDER BY region;
+```
+
+::: sql-output
+| region | w_avg |
+| --- | ---: |
+| DE | 180 |
+| US | 150 |
+:::
+
+Inspect your custom functions anytime in `system.sql_functions` (UDFs and UDAFs) and `system.source_functions` (UDTFs).
+
+## 4. Run Safe, Repeatable Queries with `PREPARE` and `EXECUTE`
+
+Never glue user input directly into SQL text. Instead, use placeholders (`$1`, `?`, or named `:name` / `{name:Type}`) with `PREPARE`:
+
+```sql
+PREPARE find_sales (String, Float64) AS
+    SELECT id, amount
+    FROM sales
+    WHERE region = $1 AND amount >= $2
+    ORDER BY id;
+
+EXECUTE find_sales('US', 100.0);
+```
+
+::: sql-output
+| id | amount |
+| ---: | ---: |
+| 1 | 100 |
+| 2 | 250 |
+:::
+
+Values are bound directly as typed literals — never pasted as text — so SQL injection is impossible and primary-key pruning still works at full speed.
+
+Clean up when you are done:
+
+```sql
+DEALLOCATE find_sales;
+```
+
+Over stateless HTTP, use `param_<name>` query parameters instead of `PREPARE` (see [Connect from Apps](../clients/connect-http-cli-rust.mdx)).
+
+## See Also
+
+- [CREATE FUNCTION](../../sql/statements/create-function.mdx)
+- [PREPARE and EXECUTE](../../sql/statements/prepare.mdx)
+- [Bind Parameters](../../sql/query-syntax/parameters.mdx)
+- [Connect from HTTP, CLI, and Rust](../clients/connect-http-cli-rust.mdx)

@@ -1,0 +1,155 @@
+---
+title: "Analyze Time-Series Data"
+description: "Group timestamps into buckets, fill missing intervals with WITH FILL and LOCF, compute rolling averages, and match nearest events with ASOF JOIN."
+language: en
+navigation:
+  label: "Time-Series Analytics"
+---
+
+# Analyze Time-Series Data
+
+Sensor readings, server metrics, and price ticks rarely arrive on a clean clock grid — measurements show up at uneven times, gaps happen when devices go quiet, and related events never share the exact same second.
+
+CoordinatorDB has built-in SQL tools for all of these without messy self-joins.
+
+Start with a few temperature readings from a sensor:
+
+```sql
+CREATE TABLE readings (
+    sensor_id String,
+    ts DateTime,
+    temp Float64
+) ORDER BY (sensor_id, ts);
+
+INSERT INTO readings VALUES
+    ('s1', '2026-06-01 10:02:00', 21.0),
+    ('s1', '2026-06-01 10:07:00', 22.0),
+    ('s1', '2026-06-01 10:12:00', 23.0),
+    ('s1', '2026-06-01 10:31:00', 25.0);
+```
+
+## 1. Group Timestamps into Fixed Buckets
+
+Use `time_bucket()` to round every timestamp down to a 10-minute bucket and compute averages:
+
+```sql
+SELECT
+    time_bucket(INTERVAL 10 MINUTE, ts) AS bucket,
+    avg(temp) AS avg_temp
+FROM readings
+WHERE sensor_id = 's1'
+GROUP BY bucket
+ORDER BY bucket;
+```
+
+::: sql-output
+| bucket | avg_temp |
+| --- | ---: |
+| 2026-06-01 10:00:00 | 21.5 |
+| 2026-06-01 10:10:00 | 23 |
+| 2026-06-01 10:30:00 | 25 |
+:::
+
+Notice the missing `10:20:00` bucket — no reading arrived during those 10 minutes.
+
+## 2. Fill Missing Gaps with `WITH FILL` and `LOCF`
+
+Charts and dashboards usually need every time slot present. Add `WITH FILL STEP` to `ORDER BY` to insert the missing bucket automatically, and `INTERPOLATE (... AS LOCF)` to carry forward the last real reading:
+
+```sql
+SELECT
+    time_bucket(INTERVAL 10 MINUTE, ts) AS bucket,
+    avg(temp) AS avg_temp
+FROM readings
+WHERE sensor_id = 's1'
+GROUP BY bucket
+ORDER BY bucket ASC WITH FILL STEP INTERVAL 10 MINUTE
+INTERPOLATE (avg_temp AS LOCF);
+```
+
+::: sql-output
+| bucket | avg_temp |
+| --- | ---: |
+| 2026-06-01 10:00:00 | 21.5 |
+| 2026-06-01 10:10:00 | 23 |
+| 2026-06-01 10:20:00 | 23 |
+| 2026-06-01 10:30:00 | 25 |
+:::
+
+If a sensor can go offline for hours and you do not want to carry forward stale values forever, add `STALENESS INTERVAL 20 MINUTE` right after `STEP` to stop filling once a gap gets too long.
+
+## 3. Compute a Rolling Average
+
+Use a window function (`OVER`) to smooth noisy readings across the current row and the previous row:
+
+```sql
+SELECT
+    ts,
+    temp,
+    avg(temp) OVER (
+        PARTITION BY sensor_id
+        ORDER BY ts
+        ROWS BETWEEN 1 PRECEDING AND CURRENT ROW
+    ) AS rolling_avg
+FROM readings
+ORDER BY ts;
+```
+
+::: sql-output
+| ts | temp | rolling_avg |
+| --- | ---: | ---: |
+| 2026-06-01 10:02:00 | 21 | 21 |
+| 2026-06-01 10:07:00 | 22 | 21.5 |
+| 2026-06-01 10:12:00 | 23 | 22.5 |
+| 2026-06-01 10:31:00 | 25 | 24 |
+:::
+
+## 4. Match Nearest Timestamps with `ASOF JOIN`
+
+Often you want to enrich one stream of events with the latest known value from another table — like matching each trade with the most recent quote before it.
+
+```sql
+CREATE TABLE quotes (
+    sym String,
+    ts DateTime,
+    price Float64
+) ORDER BY (sym, ts);
+
+CREATE TABLE trades (
+    sym String,
+    ts DateTime,
+    qty UInt32
+) ORDER BY (sym, ts);
+
+INSERT INTO quotes VALUES
+    ('ACME', '2026-06-01 10:00:00', 100.0),
+    ('ACME', '2026-06-01 10:05:00', 102.5);
+
+INSERT INTO trades VALUES
+    ('ACME', '2026-06-01 10:02:00', 10),
+    ('ACME', '2026-06-01 10:06:00', 5);
+```
+
+`ASOF LEFT JOIN` finds the single closest quote at or before each trade's timestamp (`t.ts >= q.ts`):
+
+```sql
+SELECT t.sym, t.ts, t.qty, q.price AS latest_quote
+FROM trades AS t
+ASOF LEFT JOIN quotes AS q
+    ON t.sym = q.sym AND t.ts >= q.ts
+ORDER BY t.ts;
+```
+
+::: sql-output
+| sym | ts | qty | latest_quote |
+| --- | --- | ---: | ---: |
+| ACME | 2026-06-01 10:02:00 | 10 | 100 |
+| ACME | 2026-06-01 10:06:00 | 5 | 102.5 |
+:::
+
+## See Also
+
+- [Date and Time Functions](../../sql/functions/date-and-time.mdx)
+- [ORDER BY and WITH FILL](../../sql/query-syntax/orderby.mdx)
+- [Window Functions](../../sql/functions/window-functions.mdx)
+- [FROM and ASOF JOIN](../../sql/query-syntax/from.mdx)

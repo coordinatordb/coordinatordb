@@ -290,6 +290,12 @@ pub(crate) fn random_value(rng: &mut Rng, ty: &DataType) -> Value {
             let len = rng.below(4);
             Value::AggState(random_bytes(rng, len))
         }
+        DataType::Bitmap => {
+            let len = rng.below(6);
+            Value::Bitmap(coordinator_types::BitmapValue::from_iter(
+                (0..len).map(|_| rng.next() % 10_000),
+            ))
+        }
         DataType::Array(element) => Value::Array(random_items(rng, element)),
         DataType::QBit(def) => Value::Array(
             (0..def.dimension)

@@ -1,0 +1,146 @@
+---
+title: "Multi-Level Subtotals with GROUPING SETS"
+description: "Build custom subtotal layouts in a single query with GROUPING SETS and tell real NULL values apart from subtotal rows using grouping()."
+language: en
+navigation:
+  label: "Multi-Level GROUPING SETS"
+---
+
+# Multi-Level Subtotals with GROUPING SETS
+
+`ROLLUP` and `CUBE` are convenient when you want standard hierarchies, but real reports often need a custom set of totals — for instance, totals by region and totals by channel without every detailed pair in between.
+
+`GROUPING SETS` lets you list the exact groupings you want in one scan, and `grouping()` tells you which `NULL` values are rolled-up subtotals versus real missing values in your data.
+
+Start with a sales table where `channel` can be `NULL` (an order with no tracked channel):
+
+```sql
+CREATE TABLE sales (
+    region Nullable(String),
+    channel Nullable(String),
+    revenue Int64
+) ORDER BY (region, channel);
+
+INSERT INTO sales VALUES
+    ('US', 'web',    120),
+    ('US', 'mobile',  80),
+    ('US', NULL,      40),
+    ('DE', 'web',    200),
+    ('DE', 'mobile', 100);
+```
+
+## 1. Choose Exact Subtotal Combinations
+
+Pass a comma-separated list of grouping tuples inside `GROUP BY GROUPING SETS (...)`. An empty tuple `()` adds the grand total across the whole table.
+
+Here we compute region totals, channel totals, and the grand total — without computing the `(region, channel)` detail rows:
+
+```sql
+SELECT
+    region,
+    channel,
+    sum(revenue) AS total
+FROM sales
+GROUP BY GROUPING SETS ((region), (channel), ())
+ORDER BY region NULLS LAST, channel NULLS LAST;
+```
+
+::: sql-output
+| region | channel | total |
+| --- | --- | ---: |
+| DE | NULL | 300 |
+| US | NULL | 240 |
+| NULL | mobile | 180 |
+| NULL | web | 320 |
+| NULL | NULL | 40 |
+| NULL | NULL | 540 |
+:::
+
+Look closely at the last two rows: both show `NULL | NULL`, yet one is `40` (the real missing channel across all regions) and the other is `540` (the grand total).
+
+## 2. Tell Real `NULL`s Apart from Subtotals with `grouping()`
+
+Whenever a column is rolled up in a subtotal row, CoordinatorDB outputs `NULL` for it. If the column itself can hold real `NULL` values, `coalesce(channel, 'ALL')` would mislabel missing data as a subtotal.
+
+Use `grouping(col1, col2, ...)` instead. It returns a bitmask where each bit is:
+
+- **`0`** when that column is actively grouped (even if its value is a real `NULL`),
+- **`1`** when that column is rolled up into a subtotal.
+
+With two arguments `grouping(region, channel)`:
+
+| `grouping(region, channel)` | Binary | Meaning |
+| ---: | --- | --- |
+| `0` | `00` | Detail row (`region` and `channel` both active) |
+| `1` | `01` | Region subtotal (`channel` rolled up) |
+| `2` | `10` | Channel subtotal (`region` rolled up) |
+| `3` | `11` | Grand total (both rolled up) |
+
+Now label both rolled-up rows and real missing channels cleanly:
+
+```sql
+SELECT
+    CASE
+        WHEN grouping(region) = 1 THEN 'ALL REGIONS'
+        ELSE coalesce(region, '(unknown)')
+    END AS region_label,
+    CASE
+        WHEN grouping(channel) = 1 THEN 'ALL CHANNELS'
+        ELSE coalesce(channel, '(unknown)')
+    END AS channel_label,
+    grouping(region, channel) AS gid,
+    sum(revenue) AS total
+FROM sales
+GROUP BY GROUPING SETS ((region, channel), (region), ())
+ORDER BY grouping(region), region_label, grouping(channel), channel_label;
+```
+
+::: sql-output
+| region_label | channel_label | gid | total |
+| --- | --- | ---: | ---: |
+| DE | mobile | 0 | 100 |
+| DE | web | 0 | 200 |
+| DE | ALL CHANNELS | 1 | 300 |
+| US | (unknown) | 0 | 40 |
+| US | mobile | 0 | 80 |
+| US | web | 0 | 120 |
+| US | ALL CHANNELS | 1 | 240 |
+| ALL REGIONS | ALL CHANNELS | 3 | 540 |
+:::
+
+Notice how `US | (unknown)` (`gid = 0`, total `40`) stays cleanly separated from `US | ALL CHANNELS` (`gid = 1`, total `240`).
+
+## 3. Filter Specific Levels with `HAVING`
+
+You can use `grouping()` inside `HAVING` or `ORDER BY`. For example, return only the summary rows (region subtotals and the grand total) while keeping `grouping(region, channel)` as a clear level code:
+
+```sql
+SELECT
+    CASE WHEN grouping(region) = 1 THEN 'ALL REGIONS' ELSE region END AS region_label,
+    grouping(region, channel) AS gid,
+    sum(revenue) AS total
+FROM sales
+GROUP BY GROUPING SETS ((region, channel), (region), ())
+HAVING grouping(region, channel) > 0
+ORDER BY gid, region_label;
+```
+
+::: sql-output
+| region_label | gid | total |
+| --- | ---: | ---: |
+| DE | 1 | 300 |
+| US | 1 | 240 |
+| ALL REGIONS | 3 | 540 |
+:::
+
+## Notes
+
+- A single `GROUP BY` clause can expand to at most 64 grouping sets.
+- `ROLLUP(a, b)` is shorthand for `GROUPING SETS ((a, b), (a), ())`, and `CUBE(a, b)` is shorthand for `GROUPING SETS ((a, b), (a), (b), ())`.
+
+## See Also
+
+- [GROUPING SETS](../../sql/query-syntax/grouping-sets.mdx)
+- [GROUP BY Clause](../../sql/query-syntax/groupby.mdx)
+- [Build Pivot Tables and Subtotals](./pivot-and-subtotals.mdx)
+- [Working with NULL](../../sql/data-types/nulls.mdx)

@@ -1,0 +1,138 @@
+---
+title: "Query Trees and Graphs with Recursive CTEs"
+description: "Walk org charts, category trees, and cyclic dependency graphs safely using WITH RECURSIVE and UNION DISTINCT."
+language: en
+navigation:
+  label: "Trees & Graphs (Recursive CTEs)"
+---
+
+# Query Trees and Graphs with Recursive CTEs
+
+Tables store flat rows, yet real data is often nested: org charts, product categories, folder trees, or service dependencies.
+
+With `WITH RECURSIVE`, a query can start at a root row and step down level by level until it reaches the leaves — no application loops needed.
+
+## 1. Walk an Org Chart (Tree)
+
+Start with a small team table where each person points to their manager:
+
+```sql
+CREATE TABLE employees (
+    id UInt64,
+    name String,
+    manager_id Nullable(UInt64)
+) ORDER BY id;
+
+INSERT INTO employees VALUES
+    (1, 'Alice', NULL),
+    (2, 'Bob', 1),
+    (3, 'Carol', 1),
+    (4, 'Dan', 2),
+    (5, 'Eve', 4);
+```
+
+A recursive CTE has two parts joined by `UNION ALL`:
+
+1. **Base query**: picks the starting row (`manager_id IS NULL`).
+2. **Recursive step**: joins `employees` back to the CTE to find the next level of reports.
+
+```sql
+WITH RECURSIVE org(id, name, depth, path) AS (
+    SELECT id, name, 0, name
+    FROM employees
+    WHERE manager_id IS NULL
+
+    UNION ALL
+
+    SELECT e.id, e.name, o.depth + 1, concat(o.path, ' > ', e.name)
+    FROM employees AS e
+    INNER JOIN org AS o ON e.manager_id = o.id
+)
+SELECT id, name, depth, path
+FROM org
+ORDER BY depth, id;
+```
+
+::: sql-output
+| id | name | depth | path |
+| ---: | --- | ---: | --- |
+| 1 | Alice | 0 | Alice |
+| 2 | Bob | 1 | Alice > Bob |
+| 3 | Carol | 1 | Alice > Carol |
+| 4 | Dan | 2 | Alice > Bob > Dan |
+| 5 | Eve | 3 | Alice > Bob > Dan > Eve |
+:::
+
+## 2. Walk a Graph with Cycles Safely (`UNION DISTINCT`)
+
+Real graphs (like road networks, friend graphs, or package dependencies) often contain loops (`A -> B -> C -> A`). If you use `UNION ALL`, the query loops forever until it hits the 1,000-round recursion limit (`TOO_DEEP_RECURSION`).
+
+Use `UNION DISTINCT` instead. CoordinatorDB remembers every row it has already visited and stops automatically once no new nodes appear:
+
+```sql
+CREATE TABLE links (
+    src String,
+    dst String
+) ORDER BY (src, dst);
+
+INSERT INTO links VALUES
+    ('api', 'auth'),
+    ('auth', 'cache'),
+    ('cache', 'api'),   -- cycle back to api!
+    ('api', 'billing'),
+    ('billing', 'db');
+
+WITH RECURSIVE reachable(node) AS (
+    SELECT 'api'
+    UNION DISTINCT
+    SELECT l.dst
+    FROM links AS l
+    INNER JOIN reachable AS r ON l.src = r.node
+)
+SELECT node
+FROM reachable
+ORDER BY node;
+```
+
+::: sql-output
+| node |
+| --- |
+| api |
+| auth |
+| billing |
+| cache |
+| db |
+:::
+
+Note: do **not** put `depth` or `path` inside a `UNION DISTINCT` CTE over a cyclic graph — since `depth` keeps increasing every round, each row would look "new" and never deduplicate. Keep the `UNION DISTINCT` columns to the node key itself (or add a `WHERE depth < 10` guard with `UNION ALL`).
+
+## 3. Generate a Quick Sequence of Dates
+
+You can also use `WITH RECURSIVE` without any table to generate a calendar range (for example, to `LEFT JOIN` against daily metrics):
+
+```sql
+WITH RECURSIVE days(d) AS (
+    SELECT to_date('2026-06-01')
+    UNION ALL
+    SELECT add_days(d, 1)
+    FROM days
+    WHERE d < to_date('2026-06-05')
+)
+SELECT d FROM days;
+```
+
+::: sql-output
+| d |
+| --- |
+| 2026-06-01 |
+| 2026-06-02 |
+| 2026-06-03 |
+| 2026-06-04 |
+| 2026-06-05 |
+:::
+
+## See Also
+
+- [WITH Clause (CTEs)](../../sql/query-syntax/with.mdx)
+- [FROM and JOIN](../../sql/query-syntax/from.mdx)
+- [Set Operations](../../sql/query-syntax/setops.mdx)

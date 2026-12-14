@@ -1,0 +1,149 @@
+---
+title: "Update and Delete Rows Using Joins and CTEs"
+description: "Run targeted UPDATE ... FROM and DELETE ... USING statements with CTEs, RETURNING, and the allow_unfiltered_mutations safety guard."
+language: en
+navigation:
+  label: "Update & Delete with Joins"
+---
+
+# Update and Delete Rows Using Joins and CTEs
+
+When changes depend on another table — such as applying discounts from a promo list or removing cancelled accounts — you do not have to pull IDs into your app and loop one row at a time. Join the helper table directly inside `UPDATE ... FROM` or `DELETE ... USING`.
+
+Start with a small `products` table and two helper tables:
+
+```sql
+CREATE TABLE products (
+    id UInt64,
+    name String,
+    status String DEFAULT 'active',
+    price Int64
+) ORDER BY id;
+
+INSERT INTO products VALUES
+    (1, 'USB Cable', 'active', 20),
+    (2, 'Desk Lamp', 'promo',  50),
+    (3, 'Mouse Pad', 'active', 15),
+    (4, 'Old Hub',   'legacy', 35);
+
+CREATE TABLE price_drops (
+    product_id UInt64,
+    discount Int64
+) ORDER BY product_id;
+
+INSERT INTO price_drops VALUES
+    (1, 5),
+    (2, 10);
+
+CREATE TABLE retired_skus (
+    product_id UInt64
+) ORDER BY product_id;
+
+INSERT INTO retired_skus VALUES (4);
+```
+
+## Update Matching Rows with `UPDATE ... FROM`
+
+Join `price_drops` in `FROM`, update matching rows, reset `status` to its column `DEFAULT`, and inspect the new values immediately with `RETURNING`:
+
+```sql
+UPDATE products AS p
+SET
+    price = p.price - d.discount,
+    status = DEFAULT
+FROM price_drops AS d
+WHERE p.id = d.product_id
+RETURNING p.id, p.name, p.status, p.price;
+```
+
+::: sql-output
+| id | name | status | price |
+| ---: | --- | --- | ---: |
+| 1 | USB Cable | active | 15 |
+| 2 | Desk Lamp | active | 40 |
+:::
+
+All `SET` expressions read the pre-update values of the row, so even multi-column swaps like `SET a = b, b = a` work cleanly.
+
+## Delete Matching Rows with `DELETE ... USING`
+
+Join another table with `USING` to remove only matching rows, and add `RETURNING` to confirm exactly what was deleted:
+
+```sql
+DELETE FROM products AS p
+USING retired_skus AS r
+WHERE p.id = r.product_id
+RETURNING p.id, p.name, p.status;
+```
+
+::: sql-output
+| id | name | status |
+| ---: | --- | --- |
+| 4 | Old Hub | legacy |
+:::
+
+Each matching target row is deleted at most once, even if the `USING` table contains duplicate keys.
+
+## Shape the Source Set First with a `WITH` CTE
+
+You can put a `WITH` CTE in front of `UPDATE` or `DELETE` to filter or aggregate the incoming rows before applying changes:
+
+```sql
+WITH steep_discounts AS (
+    SELECT product_id, discount
+    FROM price_drops
+    WHERE discount >= 10
+)
+UPDATE products AS p
+SET status = 'clearance'
+FROM steep_discounts AS s
+WHERE p.id = s.product_id
+RETURNING p.id, p.name, p.status;
+```
+
+::: sql-output
+| id | name | status |
+| ---: | --- | --- |
+| 2 | Desk Lamp | clearance |
+:::
+
+## Safety Guard: `allow_unfiltered_mutations`
+
+By default, CoordinatorDB **requires a `WHERE` clause** on every `UPDATE` and `DELETE` so a stray statement cannot overwrite or wipe a whole table by mistake.
+
+If you genuinely intend to touch every row in a table, you have three clear options:
+
+1. **Be explicit with `WHERE true`** (works without changing any setting):
+
+```sql
+UPDATE products
+SET status = 'reviewed'
+WHERE true;
+```
+
+2. **Opt in for one statement (or session) with `allow_unfiltered_mutations = 1`**:
+
+```sql
+UPDATE products
+SET status = 'active'
+SETTINGS allow_unfiltered_mutations = 1;
+```
+
+3. **Use `TRUNCATE TABLE`** when you want to delete every row from a table — it clears the table immediately without scanning rows:
+
+```sql
+TRUNCATE TABLE retired_skus;
+```
+
+## Tips for Large `MergeColumns` Tables
+
+- For big deletes where you do not want the client to wait, append `SETTINGS wait_for_deletes = 0` so removal finishes in the background.
+- `DELETE` marks rows as deleted and hides them right away; disk space is reclaimed during background merges (or right away with `OPTIMIZE TABLE products FINAL;`).
+- `UPDATE ... FROM`, `DELETE ... USING`, `WITH`, and `RETURNING` work on standalone, replicated, and `TEMPORARY` tables (cross-shard distributed tables do not support joined mutations).
+
+## See Also
+
+- [UPDATE Statement](../../sql/statements/update.mdx)
+- [DELETE Statement](../../sql/statements/delete.mdx)
+- [Upsert and Sync Tables](./upsert-and-sync-tables.mdx)
+- [Sync Staging Batches with MERGE](./sync-staging-batches-with-merge.mdx)

@@ -1,0 +1,159 @@
+---
+title: "Friendly SQL Shortcuts"
+description: "Write shorter, clearer queries using * EXCLUDE / REPLACE, reusable SELECT aliases, DISTINCT ON, LIMIT WITH TIES, and count()."
+language: en
+navigation:
+  label: "Friendly SQL Shortcuts"
+---
+
+# Friendly SQL Shortcuts
+
+Standard SQL often makes you repeat long column lists or wrap simple queries in subqueries. CoordinatorDB includes practical shortcuts that cut out that boilerplate.
+
+Start with a small orders table:
+
+```sql
+CREATE TABLE orders (
+    id UInt64,
+    customer String,
+    region String,
+    amount Float64,
+    internal_note String
+) ORDER BY id;
+
+INSERT INTO orders VALUES
+    (1, 'Alice', 'us', 100.0, 'ok'),
+    (2, 'Alice', 'us', 250.0, 'vip'),
+    (3, 'Bob',   'eu', 250.0, 'ok'),
+    (4, 'Carol', 'eu', 180.0, 'promo');
+```
+
+## Drop or Transform Columns Inline with `* EXCLUDE` and `* REPLACE`
+
+When you want almost every column from a table, skip listing them all by hand. Use `EXCLUDE` to drop columns and `REPLACE` to transform values in place:
+
+```sql
+SELECT * EXCLUDE (internal_note) REPLACE (upper(region) AS region)
+FROM orders
+ORDER BY id;
+```
+
+::: sql-output
+| id | customer | region | amount |
+| ---: | --- | --- | ---: |
+| 1 | Alice | US | 100 |
+| 2 | Alice | US | 250 |
+| 3 | Bob | EU | 250 |
+| 4 | Carol | EU | 180 |
+:::
+
+Use `EXCLUDE`, not `EXCEPT`. On wide tables with dozens of columns you do not need, listing explicit columns is still faster than `*` because `MergeColumns` only reads the columns you ask for.
+
+## Reuse `SELECT` Aliases Across the Query
+
+You do not need a subquery just to build on an expression you already named. You can reference an earlier alias right inside the same `SELECT` list:
+
+```sql
+SELECT
+    id,
+    amount * 0.1 AS tax,
+    amount + tax AS total
+FROM orders
+ORDER BY id;
+```
+
+::: sql-output
+| id | tax | total |
+| ---: | ---: | ---: |
+| 1 | 10 | 110 |
+| 2 | 25 | 275 |
+| 3 | 25 | 275 |
+| 4 | 18 | 198 |
+:::
+
+You can also reuse `SELECT` aliases directly in `GROUP BY`, `HAVING`, `QUALIFY`, and `ORDER BY`:
+
+```sql
+SELECT
+    if(amount >= 200, 'large', 'standard') AS tier,
+    count() AS order_count,
+    sum(amount) AS revenue
+FROM orders
+GROUP BY tier
+HAVING revenue >= 200
+ORDER BY revenue DESC;
+```
+
+::: sql-output
+| tier | order_count | revenue |
+| --- | ---: | ---: |
+| large | 2 | 500 |
+| standard | 2 | 280 |
+:::
+
+Keep two rules in mind:
+- `WHERE` runs before `SELECT`, so write the underlying table column or expression in `WHERE` rather than a `SELECT` alias.
+- If an alias shares a name with a real column in the table, the real column wins in `GROUP BY`.
+
+## Keep One Row per Group with `DISTINCT ON`
+
+Instead of writing a window subquery just to pick the latest or largest row per customer, use `SELECT DISTINCT ON (...)` paired with `ORDER BY`:
+
+```sql
+SELECT DISTINCT ON (customer) customer, id, amount
+FROM orders
+ORDER BY customer ASC, amount DESC;
+```
+
+::: sql-output
+| customer | id | amount |
+| --- | ---: | ---: |
+| Alice | 2 | 250 |
+| Bob | 3 | 250 |
+| Carol | 4 | 180 |
+:::
+
+`ORDER BY` must start with the same columns listed in `DISTINCT ON`; the trailing sort keys decide which row wins for each group.
+
+## Keep Tied Winners with `LIMIT ... WITH TIES`
+
+A plain `LIMIT 1` drops ties arbitrarily. Add `WITH TIES` to include every row that ties with the cutoff on the `ORDER BY` key:
+
+```sql
+SELECT id, customer, amount
+FROM orders
+ORDER BY amount DESC
+LIMIT 1 WITH TIES;
+```
+
+::: sql-output
+| id | customer | amount |
+| ---: | --- | ---: |
+| 2 | Alice | 250 |
+| 3 | Bob | 250 |
+:::
+
+## Shorter Row Counts with `count()`
+
+You can write `count()` instead of `count(*)` whenever you want the number of rows in a table or group, and combine it with `FILTER (WHERE ...)` or `-If` combinators to avoid `CASE WHEN` inside sums:
+
+```sql
+SELECT
+    count() AS total_orders,
+    sumIf(amount, region = 'eu') AS eu_revenue
+FROM orders;
+```
+
+::: sql-output
+| total_orders | eu_revenue |
+| ---: | ---: |
+| 4 | 430 |
+:::
+
+## See Also
+
+- [Friendly SQL](../../sql/friendly-sql.mdx)
+- [Star Expression](../../sql/expressions/star.mdx)
+- [SELECT Clause](../../sql/query-syntax/select.mdx)
+- [LIMIT and OFFSET Clauses](../../sql/query-syntax/limit.mdx)
+- [GROUP BY Clause](../../sql/query-syntax/groupby.mdx)

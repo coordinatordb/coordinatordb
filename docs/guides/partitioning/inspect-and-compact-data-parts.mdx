@@ -1,0 +1,127 @@
+---
+title: "Inspect and Compact MergeColumns Data Parts"
+description: "Read MergeColumns part names in system.data_parts, prevent TOO_MANY_PARTS by batching inserts, tune merge settings, and know when to run OPTIMIZE TABLE FINAL."
+language: en
+navigation:
+  label: "Inspect & Compact Parts"
+---
+
+# Inspect and Compact MergeColumns Data Parts
+
+Every `INSERT` into a `MergeColumns` table writes one or more immutable, sorted **data parts** on disk. In the background, CoordinatorDB continuously merges small parts into larger ones so queries scan fewer files and stay fast. Knowing how to inspect parts helps you spot ingestion problems before they slow down reads or block writes.
+
+## 1. Read Part Names and Health in `system.data_parts`
+
+Each part name follows a simple pattern:
+
+`<partition_id>_<min_block>_<max_block>_<level>[_<mutation>]`
+
+- **`partition_id`**: the partition bucket (such as `202606`, or `all` on an unpartitioned table).
+- **`min_block` / `max_block`**: range of source insert block numbers merged into this part.
+- **`level`**: `0` for a freshly inserted part; increases each time parts merge (`1`, `2`, ...).
+- **`mutation`** *(optional)*: last mutation version applied to this part.
+
+Inspect active parts for a table with `system.data_parts`:
+
+```sql
+SELECT
+    partition_id,
+    data_part_name,
+    row_count,
+    mark_count,
+    merge_depth,
+    compressed_bytes,
+    uncompressed_bytes,
+    storage_disk
+FROM system.data_parts
+WHERE database_name = 'default'
+  AND table_name = 'events'
+  AND is_active = 1
+ORDER BY partition_id, data_part_name;
+```
+
+::: sql-output
+| partition_id | data_part_name | row_count | mark_count | merge_depth | compressed_bytes | uncompressed_bytes | storage_disk |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| 202605 | 202605_1_12_2 | 4820000 | 589 | 2 | 162410800 | 512904000 | default |
+| 202606 | 202606_13_13_0 | 250000 | 31 | 0 | 9180400 | 28412000 | default |
+| 202606 | 202606_14_14_0 | 250000 | 31 | 0 | 9145200 | 28390000 | default |
+:::
+
+To get a quick fleet-wide health check across all tables, count active parts per partition:
+
+```sql
+SELECT
+    table_name,
+    partition_id,
+    count() AS active_parts,
+    sum(row_count) AS rows
+FROM system.data_parts
+WHERE database_name = 'default'
+  AND is_active = 1
+GROUP BY table_name, partition_id
+ORDER BY active_parts DESC
+LIMIT 10;
+```
+
+## 2. Batch Inserts to Avoid `TOO_MANY_PARTS`
+
+Sending one `INSERT` per row is the fastest way to hurt `MergeColumns` performance:
+
+- Each single-row `INSERT` writes a brand-new level-0 part with its own header, mark file, and primary index.
+- Background merges fall behind if parts arrive faster than they can be combined.
+- Once a partition hits `part_limit` active parts (default `3000`), new writes fail safely with `TOO_MANY_PARTS` (`1091`).
+
+Follow these ingestion habits instead:
+
+- **Buffer 10,000 to 1,000,000 rows per `INSERT`** (CoordinatorDB automatically splits huge streams into parts up to `max_insert_batch_rows`, default `1,048,449` rows).
+- **Use Parquet, Arrow, or `binary_column_blocks`** for bulk loads instead of row-by-row SQL `VALUES`.
+- **Keep input roughly ordered by your `ORDER BY` key** when possible so each batch sorts faster.
+
+## 3. Understand Background Merge Controls
+
+Background merges run automatically on the `<background><threads>` pool (default `16` threads in `config.xml`). Key per-table merge settings you can adjust with `CHANGE TABLE ... MODIFY SETTING`:
+
+| Setting | Default | What It Controls |
+| --- | --- | --- |
+| `part_limit` | `3000` | Active parts per partition before `INSERT` raises `TOO_MANY_PARTS`. |
+| `max_merge_parts` | `100` | Maximum parts combined in one background merge. |
+| `max_merge_bytes` | `150 GiB` | Largest merge input size when background slots are free. |
+| `max_merge_bytes_when_busy` | `1 MiB` | Smaller merge input cap when the background pool is busy. |
+| `old_parts_retention` | `480` s | How long replaced (`is_active = 0`) parts wait after readers finish before disk removal. |
+
+During a heavy maintenance window or benchmark, you can pause and resume background merges with SQL (requires `<system>true</system>` or `<admin>true</admin>`):
+
+```sql
+-- Pause merges on one table (or omit the table name to pause globally)
+SYSTEM STOP MERGES default.events;
+
+-- Resume merges
+SYSTEM START MERGES default.events;
+```
+
+> If `OPTIMIZE TABLE` fails with `MERGES_STOPPED` (`1095`), run `SYSTEM START MERGES;` first.
+
+## 4. When to Use `OPTIMIZE TABLE ... FINAL`
+
+Most of the time, let background merges handle compaction on their own. Run `OPTIMIZE TABLE` manually only when you actually need it:
+
+```sql
+-- Gentle merge within max_merge_bytes and max_merge_parts
+OPTIMIZE TABLE events;
+
+-- Compact just one finished month down to a single part (recommended)
+OPTIMIZE TABLE events PARTITION 202605 FINAL;
+
+-- Force every partition in the table down to one part each
+OPTIMIZE TABLE events FINAL;
+```
+
+Use `FINAL` sparingly on multi-terabyte tables — merging a huge partition rewrites all of its column files. Running `OPTIMIZE TABLE ... PARTITION <month> FINAL` once after a bulk backfill or at the end of a month gives you a single tightly merged part without rewriting the rest of the table.
+
+## See Also
+
+- [Partition Tables by Month](./partition-tables-by-month.mdx)
+- [Tune a Slow Query Step by Step](../performance/tune-slow-queries.mdx)
+- [OPTIMIZE TABLE Statement](../../sql/statements/optimize.mdx)
+- [Import Performance](../../operations/performance/import.mdx)

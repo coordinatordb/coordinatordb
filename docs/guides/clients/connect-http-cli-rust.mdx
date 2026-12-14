@@ -1,0 +1,108 @@
+---
+title: "Connect from HTTP, CLI Scripts, and Rust"
+description: "Query CoordinatorDB from any language over HTTP, automate batch jobs with the CLI, or embed the engine directly inside a Rust app."
+language: en
+navigation:
+  label: "Connect from Apps & Rust"
+---
+
+# Connect from HTTP, CLI Scripts, and Rust
+
+You can talk to CoordinatorDB in three simple ways depending on what you are building:
+
+- **HTTP API** — works from Python, Node.js, Go, `curl`, or any HTTP client without installing a driver.
+- **CLI (`coordinator-db`)** — great for cron jobs, shell scripts, and quick CSV/Parquet pipelines.
+- **Embedded Rust (`coordinator` crate)** — run the full SQL engine right inside your Rust binary with zero network overhead.
+
+## 1. Query from Any Language Over HTTP
+
+By default, `coordinator-db serve` listens on `http://127.0.0.1:24702`.
+
+Check that the server is alive:
+
+```bash
+curl -s http://127.0.0.1:24702/ping
+# Ok.
+```
+
+Run a safe parameterized `SELECT` returning JSON Lines (pass named parameters as `param_<name>`):
+
+```bash
+curl -s --get "http://127.0.0.1:24702/" \
+  --data-urlencode "database=default" \
+  --data-urlencode "param_min_price=10" \
+  --data-urlencode "query=SELECT id, name FROM products WHERE price >= {min_price:Float64} ORDER BY id FORMAT json_lines"
+```
+
+Write data or run a complete single-request transaction with `POST`:
+
+```bash
+curl -s -X POST "http://127.0.0.1:24702/?database=default" \
+  -d "BEGIN; INSERT INTO events VALUES (1, 'signup'); COMMIT;"
+```
+
+If `users.xml` is enabled, add `-u username:password` (HTTP Basic Auth) to every request except `/ping`.
+
+## 2. Automate Tasks in Shell Scripts with the CLI
+
+Run a single query and print JSON Lines or CSV:
+
+```bash
+coordinator-db --query "SELECT count() AS total FROM events" --format json_lines
+```
+
+Run a `.sql` script file with multiple statements (`-n` / `--multiquery`):
+
+```bash
+coordinator-db -n --queries-file ./migrations/001_init.sql
+```
+
+Connect to a remote server over encrypted native TCP using a connection string:
+
+```bash
+coordinator-db client \
+  'coordinatordb://analyst@db.example.com:24700/analytics?tls=true' \
+  --ask-password \
+  --query "SELECT count() FROM events"
+```
+
+## 3. Embed CoordinatorDB Directly in Rust
+
+If you are writing a Rust service or desktop tool, you can skip the network server altogether and open the database directory directly using the `coordinator` crate:
+
+```rust
+use std::path::Path;
+use coordinator::{Connection, ErrorCode, Value};
+
+fn main() -> coordinator::Result<()> {
+    let mut db = Connection::open(Path::new("./app-data"))?;
+
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS users (id Int64, name String) ORDER BY id;
+         INSERT INTO users VALUES (1, 'Ada'), (2, 'Grace');",
+    )?;
+
+    // Safe parameterized query
+    let res = db.query_with_params(
+        "SELECT name FROM users WHERE id = $1",
+        &[Value::Int64(1)],
+    )?;
+    println!("First user: {:?}", res.rows[0][0]);
+
+    // Handle errors cleanly by stable ErrorCode
+    if let Err(err) = db.query("SELECT * FROM no_such_table") {
+        assert_eq!(err.error_code(), ErrorCode::UnknownTable);
+    }
+
+    Ok(())
+}
+```
+
+Need multiple threads sharing the same embedded database? Grab a `ServerContext` once with `db.server_context()?` and open lightweight per-thread sessions with `Connection::open_with_context(&ctx)?`.
+
+## See Also
+
+- [HTTP SQL API](../../server/http-api.mdx)
+- [Embedded Rust API](../../clients/rust.mdx)
+- [Connection Strings](../../clients/connecting.mdx)
+- [CLI Arguments](../../clients/cli/arguments.mdx)

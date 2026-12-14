@@ -21,57 +21,57 @@ SELECT * FROM generateRandom('id UInt64, name String', 42, 8, 4) LIMIT 3;
 ## Row and Series Generators
 
 <ParamField name="numbers([start,] [length[, step]])" type="table function">
-  Generates `UInt64` rows in column `number`. With 0 arguments, produces an unbounded stream starting at `0`; with 1 argument `numbers(N)`, produces `0..N-1`; with `numbers(start, length[, step])`, starts at `start` across range width `length` stepping by `step` (`ceil(length / step)` rows).
+  Generates `UInt64` rows in column `number`. With 0 arguments, produces an unbounded stream starting at `0`; with 1 argument `numbers(N)`, produces `0..N-1`; with `numbers(start, length[, step])`, starts at `start` across range width `length` stepping by `step` (`ceil(length / step)` rows). Example: `SELECT number FROM numbers(3)` → `0, 1, 2`.
 </ParamField>
 
 <ParamField name="numbers_mt([start,] [length[, step]])" type="table function">
-  Multi-threaded variant of `numbers(...)` for large parallel row generation.
+  Multi-threaded variant of `numbers(...)` for large parallel row generation. Example: `SELECT number FROM numbers_mt(4) ORDER BY number` → `0, 1, 2, 3`.
 </ParamField>
 
 <ParamField name="generate_series(start, stop[, step])" type="table function">
-  Generates inclusive integers from `start` through `stop` in column `generate_series` (alias `generateSeries`).
+  Generates inclusive integers from `start` through `stop` in column `generate_series` (alias `generateSeries`). Example: `SELECT generate_series FROM generate_series(10, 30, 10)` → `10, 20, 30`.
 </ParamField>
 
 <ParamField name="zeros(N)" type="table function">
-  Generates `N` rows of `0` (`UInt8`) in column `zero`.
+  Generates `N` rows of `0` (`UInt8`) in column `zero`. Example: `SELECT zero FROM zeros(3)` → `0, 0, 0`.
 </ParamField>
 
 <ParamField name="zeros_mt(N)" type="table function">
-  Multi-threaded variant of `zeros(N)`.
+  Multi-threaded variant of `zeros(N)`. Example: `SELECT zero FROM zeros_mt(3)` → `0, 0, 0`.
 </ParamField>
 
 <ParamField name="generateRandom([structure[, seed[, max_str_len[, max_arr_len]]]])" type="table function">
-  Generates random typed rows matching `structure` (combine with `LIMIT`).
+  Generates random typed rows matching `structure` (combine with `LIMIT`). Example: `SELECT * FROM generateRandom('a UInt8', 1, 2, 3) LIMIT 3` → `168, 204, 213`.
 </ParamField>
 
 ## Inline, Empty, Dictionary, and Wrapper Relations
 
 <ParamField name="values(['structure',] row1, row2, ...)" type="table function">
-  Builds an inline table with an optional explicit column schema string (`VALUES('a Int64, b String', (1, 'x'), (2, 'y'))`).
+  Builds an inline table with an optional explicit column schema string (`VALUES('a Int64, b String', (1, 'x'), (2, 'y'))`). Example: `SELECT * FROM values('a Int64, b String', (1, 'x'), (2, 'y'))` → `(1, 'x'), (2, 'y')`.
 </ParamField>
 
 <ParamField name="null('structure')" type="table function">
-  Produces an empty (0-row) table with the specified column schema.
+  Produces an empty (0-row) table with the specified column schema. Example: `SELECT * FROM null('x UInt8')` → `0 rows`.
 </ParamField>
 
 <ParamField name="dictionary('[database.]name')" type="table function">
-  Reads a persistent dictionary defined with [`CREATE DICTIONARY`](../statements/create-dictionary.mdx).
+  Reads a persistent dictionary defined with [`CREATE DICTIONARY`](../statements/create-dictionary.mdx). Example: `SELECT * FROM dictionary('country_codes') LIMIT 2` → `rows from country_codes`.
 </ParamField>
 
 <ParamField name="view(SELECT ...)" type="table function">
-  Wraps a `SELECT` query as an inline view table function.
+  Wraps a `SELECT` query as an inline view table function. Example: `SELECT x FROM view(SELECT 3 AS x)` → `3`.
 </ParamField>
 
 <ParamField name="viewExplain('EXPLAIN'[, ''], (SELECT ...))" type="table function">
-  Returns the physical [`EXPLAIN`](../statements/explain.mdx) output of a query as rows (commonly written via shorthand `FROM (EXPLAIN SELECT ...)`).
+  Returns the physical [`EXPLAIN`](../statements/explain.mdx) output of a query as rows (commonly written via shorthand `FROM (EXPLAIN SELECT ...)`). Example: `SELECT * FROM (EXPLAIN SELECT 1)` → `'Output: 1', '', 'ReadFromSystemOne'`.
 </ParamField>
 
 <ParamField name="viewIfPermitted(SELECT ... ELSE fallback_table_func)" type="table function">
-  Evaluates the primary `SELECT` if the caller has privileges, falling back to the `ELSE` table function (such as `null('...')` or `view(SELECT ...)`) strictly on `ACCESS_DENIED`.
+  Evaluates the primary `SELECT` if the caller has privileges, falling back to the `ELSE` table function (such as `null('...')` or `view(SELECT ...)`) strictly on `ACCESS_DENIED`. Example: `SELECT number FROM viewIfPermitted(SELECT * FROM secret ELSE numbers(1))` → `0 (on ACCESS_DENIED)`.
 </ParamField>
 
 <ParamField name="loop([database,] table | table_func)" type="table function">
-  Repeats reading rows from the given table or table function (combine with `LIMIT`).
+  Repeats reading rows from the given table or table function (combine with `LIMIT`). Example: `SELECT number FROM loop(numbers(3)) LIMIT 5` → `0, 1, 2, 0, 1`.
 </ParamField>
 
 ## External Files, URLs, and Streams
@@ -79,31 +79,31 @@ SELECT * FROM generateRandom('id UInt64, name String', 42, 8, 4) LIMIT 3;
 External I/O table functions are documented in detail in [Data Sources](../../data/data-sources.mdx):
 
 <ParamField name="file(path[, format[, structure[, compression]]])" type="table function">
-  Reads files (and globs) inside `<data_dir>/user_files/`.
+  Reads files (and globs) inside `<data_dir>/user_files/`. Example: `SELECT id, name FROM file('users.csv', 'csv_with_column_names')` → `rows from users.csv`.
 </ParamField>
 
 <ParamField name="filesystem([path])" type="table function">
-  Lists directory entries and file metadata inside `<data_dir>/user_files/` (or the Playground workspace). Accepts 0 or 1 path argument.
+  Lists directory entries and file metadata inside `<data_dir>/user_files/` (or the Playground workspace). Accepts 0 or 1 path argument. Example: `SELECT name, type, size FROM filesystem()` → `directory entries in user_files/`.
 </ParamField>
 
 <ParamField name="fileCluster('default', path, format, structure[, compression])" type="table function">
-  Reads matching files on the current server with explicit `format` and `structure` (`'default'` is the only accepted cluster name).
+  Reads matching files on the current server with explicit `format` and `structure` (`'default'` is the only accepted cluster name). Example: `SELECT * FROM fileCluster('default', 'a.csv', 'csv', 'a Int64, b String')` → `rows from a.csv`.
 </ParamField>
 
 <ParamField name="url(uri[, format[, structure]])" type="table function">
-  Streams remote HTTP/HTTPS resources with automatic compression detection (private/loopback/cloud metadata networks are blocked in server mode).
+  Streams remote HTTP/HTTPS resources with automatic compression detection (private/loopback/cloud metadata networks are blocked in server mode). Example: `SELECT id, amount FROM url('https://example.com/orders.jsonl.gz', 'json_lines', 'id UInt64, amount Float64') LIMIT 10` → `rows from remote URL`.
 </ParamField>
 
 <ParamField name="input('structure')" type="table function">
-  Reads streamed client `FORMAT` payload inside `INSERT INTO ... SELECT ... FROM input(...) FORMAT ...`.
+  Reads streamed client `FORMAT` payload inside `INSERT INTO ... SELECT ... FROM input(...) FORMAT ...`. Example: `INSERT INTO orders SELECT * FROM input('id UInt64, amount Int64') FORMAT csv` → `inserts streamed CSV rows`.
 </ParamField>
 
 <ParamField name="merge([database_regex,] table_regex)" type="table function">
-  Reads all tables matching a regex pattern as one combined stream.
+  Reads all tables matching a regex pattern as one combined stream. Example: `SELECT _table, count(*) FROM merge('^events_.*') GROUP BY _table` → `rows from matching tables`.
 </ParamField>
 
 <ParamField name="format(format_name[, structure], data)" type="table function">
-  Parses an inline string literal using any supported input format.
+  Parses an inline string literal using any supported input format. Example: `SELECT * FROM format('csv', 'a UInt32, b String', '1,hi')` → `(1, 'hi')`.
 </ParamField>
 
 ## See Also

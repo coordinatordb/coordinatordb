@@ -219,6 +219,9 @@ pub fn write_text(ty: &DataType, value: &Value, style: TextStyle, out: &mut Vec<
             }
         }
         (DataType::Geo(kind), _) => write_geo(*kind, value, style, out),
+        (DataType::Bitmap, Value::Bitmap(bm)) => {
+            quoted_scalar(style, out, |out| bm.write_base64(out))
+        }
         _ => mismatch(ty, value, style, out),
     }
 }
@@ -288,6 +291,7 @@ fn write_untyped(value: &Value, style: TextStyle, out: &mut Vec<u8>) {
         Value::Variant(member) => write_untyped(&member.1, style, out),
         Value::Dynamic(typed) => write_text(&typed.0, &typed.1, style, out),
         Value::Json(object) => write_json_object(&JsonDef::default(), object, out),
+        Value::Bitmap(bm) => quoted_scalar(style, out, |out| bm.write_base64(out)),
     }
 }
 

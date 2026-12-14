@@ -1,0 +1,148 @@
+---
+title: "Extract Fields with JSON Functions"
+description: "Validate JSON strings, extract typed values and array items, list keys, merge objects, and encode SQL values to JSON text."
+language: en
+navigation:
+  label: "JSON Functions"
+---
+
+# Extract Fields with JSON Functions
+
+When JSON arrives inside a `String` column — for example from a raw log table or a CSV field — CoordinatorDB's JSON functions let you validate, inspect, extract, merge, and serialize JSON right inside SQL.
+
+Start with a small raw-payload table:
+
+```sql
+CREATE TABLE webhooks (
+    id UInt64,
+    body String
+) ORDER BY id;
+
+INSERT INTO webhooks VALUES
+    (1, '{"user":{"name":"Ada","age":36},"price":49.5,"active":true,"tags":["vip","eu"]}'),
+    (2, '{"user":{"name":"Bob","age":28},"price":19.0,"active":false,"tags":["new"]}'),
+    (3, 'not-valid-json');
+```
+
+## 1. Validate JSON and Check Paths
+
+Check whether a string is valid JSON with `is_valid_json()`, check whether a nested key exists with `json_has_path()`, and inspect the JSON value kind with `json_type()`:
+
+```sql
+SELECT
+    id,
+    is_valid_json(body) AS valid,
+    json_has_path(body, 'user', 'name') AS has_name,
+    json_type(body, 'price') AS price_type
+FROM webhooks
+ORDER BY id;
+```
+
+::: sql-output
+| id | valid | has_name | price_type |
+| ---: | ---: | ---: | --- |
+| 1 | 1 | 1 | Double |
+| 2 | 1 | 1 | Double |
+| 3 | 0 | 0 | |
+:::
+
+## 2. Extract Typed Scalar Values
+
+Pass the JSON string first, followed by each nested key as a separate argument:
+
+- `json_extract_string(s, ...)` — returns `String` (`''` if missing or not a string)
+- `json_extract_int(s, ...)` — returns `Int64` (`0` if missing or incompatible)
+- `json_extract_float(s, ...)` — returns `Float64` (`0` if missing or incompatible)
+- `json_extract_bool(s, ...)` — returns `UInt8` (`1` or `0`)
+
+```sql
+SELECT
+    id,
+    json_extract_string(body, 'user', 'name') AS name,
+    json_extract_int(body, 'user', 'age') AS age,
+    json_extract_float(body, 'price') AS price,
+    json_extract_bool(body, 'active') AS active
+FROM webhooks
+WHERE is_valid_json(body) = 1
+ORDER BY id;
+```
+
+::: sql-output
+| id | name | age | price | active |
+| ---: | --- | ---: | ---: | ---: |
+| 1 | Ada | 36 | 49.5 | 1 |
+| 2 | Bob | 28 | 19 | 0 |
+:::
+
+Because missing or incompatible fields return the type's default instead of raising an error, a single unusual payload will not fail your query.
+
+## 3. Extract Arrays and Navigate by Index
+
+Use `json_extract(s, ..., 'Type')` to extract directly into any CoordinatorDB type — including `Array(String)`, `Nullable(Int64)`, or tuples.
+
+Array indexes in path arguments are **1-based**, and negative indexes count from the end (`-1` is the last element):
+
+```sql
+SELECT
+    json_extract(body, 'tags', 'Array(String)') AS tags,
+    json_length(body, 'tags') AS tag_count,
+    json_extract_string(body, 'tags', 1) AS first_tag,
+    json_extract_string(body, 'tags', -1) AS last_tag
+FROM webhooks
+WHERE id = 1;
+```
+
+::: sql-output
+| tags | tag_count | first_tag | last_tag |
+| --- | ---: | --- | --- |
+| `['vip','eu']` | 2 | vip | eu |
+:::
+
+You also have raw and top-level array helpers:
+
+- `json_array_length('[10, 20, 30]')` → `3` (returns `NULL` if the input is not a top-level array).
+- `json_extract_raw(s, ...)` → raw JSON substring (for example, `'["vip","eu"]'`).
+- `json_extract_array_raw(s, ...)` → `Array(String)` where each item is kept as raw JSON text.
+
+## 4. List Object Keys and Key-Value Pairs
+
+Inspect keys dynamically when you do not know every field name up front:
+
+```sql
+SELECT
+    json_extract_keys('{"a": 1, "b": 2}') AS keys,
+    json_extract_keys_and_values('{"metrics": {"cpu": 42, "mem": 68}}', 'metrics', 'Int64') AS pairs;
+```
+
+::: sql-output
+| keys | pairs |
+| --- | --- |
+| `['a','b']` | `[('cpu',42),('mem',68)]` |
+:::
+
+## 5. Merge JSON Objects and Encode SQL Values
+
+Combine two or more JSON objects with RFC 7396 merge patch using `json_merge_patch()`, and turn any CoordinatorDB value into JSON text with `to_json_string()`:
+
+```sql
+SELECT
+    json_merge_patch('{"plan": "free", "seats": 1}', '{"plan": "pro", "region": "eu"}') AS merged,
+    to_json_string(map('service', 'api', 'status', 'ok')) AS encoded;
+```
+
+::: sql-output
+| merged | encoded |
+| --- | --- |
+| `{"plan":"pro","region":"eu","seats":1}` | `{"service":"api","status":"ok"}` |
+:::
+
+## When to Switch to Native `JSON` Columns
+
+JSON functions re-parse the JSON text on every query. If you query the same fields repeatedly on a large table, store the column as the native `JSON` type instead — see [Store Semi-Structured Data in Native JSON Columns](./store-native-json-columns.mdx).
+
+## See Also
+
+- [Store Semi-Structured Data in Native JSON Columns](./store-native-json-columns.mdx)
+- [Load and Export JSON Lines (NDJSON)](./load-json-lines.mdx)
+- [JSON Functions Reference](../../data/json/json-functions.mdx)
+- [JSON Type Reference](../../data/json/json-type.mdx)

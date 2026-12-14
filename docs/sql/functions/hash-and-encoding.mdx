@@ -27,15 +27,15 @@ SELECT
 All three hash functions accept zero or more arguments of any supported type (0 arguments returns `0`) and return `UInt64`:
 
 <ParamField name="cityhash64([x1, ...])" type="UInt64">
-  Fast 64-bit CityHash over zero or more arguments.
+  Fast 64-bit CityHash over zero or more arguments. Example: `cityhash64('hello', 42)` → `4450044188061605881`.
 </ParamField>
 
 <ParamField name="siphash64([x1, ...])" type="UInt64">
-  64-bit SipHash over zero or more arguments.
+  64-bit SipHash over zero or more arguments. Example: `siphash64('hello', 42)` → `13680470403532141920`.
 </ParamField>
 
 <ParamField name="xxhash64([x1, ...])" type="UInt64">
-  64-bit xxHash64 over zero or more arguments.
+  64-bit xxHash64 over zero or more arguments. Example: `xxhash64('hello', 42)` → `9619696365081393420`.
 </ParamField>
 
 ## Cryptographic Digests
@@ -43,19 +43,19 @@ All three hash functions accept zero or more arguments of any supported type (0 
 Each digest accepts one `String`, `FixedString`, or `IPv6` argument and returns raw digest bytes as `FixedString(N)`. Wrap with `hex_encode(...)` to display as printable hexadecimal:
 
 <ParamField name="md5(x)" type="FixedString(16)">
-  128-bit MD5 digest.
+  128-bit MD5 digest. Example: `hex_encode(md5('hello'))` → `'5D41402ABC4B2A76B9719D911017C592'`.
 </ParamField>
 
 <ParamField name="sha1(x)" type="FixedString(20)">
-  160-bit SHA-1 digest.
+  160-bit SHA-1 digest. Example: `hex_encode(sha1('hello'))` → `'AAF4C61DDCC5E8A2DABEDE0F3B482CD9AEA9434D'`.
 </ParamField>
 
 <ParamField name="sha256(x)" type="FixedString(32)">
-  256-bit SHA-256 digest.
+  256-bit SHA-256 digest. Example: `hex_encode(sha256('hello'))` → `'2CF24DBA5FB0A30E26E83B2AC5B9E29E1B161E5C1FA7425E73043362938B9824'`.
 </ParamField>
 
 <ParamField name="sha512(x)" type="FixedString(64)">
-  512-bit SHA-512 digest.
+  512-bit SHA-512 digest. Example: `hex_encode(sha512('hello'))` → `'9B71D224BD62F3785D96D46AD3EA3D73319BFBC2890CAADAE2DFF72519673CA72323C3D99BA5C11D7C7ACC6E14B8C5DA0C4663475C2E5C3ADEF46F73BCDEC043'`.
 </ParamField>
 
 ## Hex Encoding and UUID Generation
@@ -69,7 +69,7 @@ Each digest accepts one `String`, `FixedString`, or `IPv6` argument and returns 
 </ParamField>
 
 <ParamField name="generate_uuid_v4([x])" type="UUID">
-  Generates a random RFC 4122 version 4 UUID per row (optional argument prevents constant folding).
+  Generates a random RFC 4122 version 4 UUID per row (optional argument prevents constant folding). Example: `generate_uuid_v4()` → `'9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d'`.
 </ParamField>
 
 ## See Also

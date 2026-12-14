@@ -61,110 +61,126 @@ FROM numbers(1, 9);
 
 Functions are case-sensitive unless marked `case-insensitive`.
 
-<ParamField name="count([expr]) / count(*)" type="UInt64" post={["case-insensitive"]}>
-  Counts all rows (`count()` / `count(*)`) or non-`NULL` values. Supports `COUNT(DISTINCT expr)`.
+<ParamField name="count([expr])" type="UInt64" post={["case-insensitive"]}>
+  Counts all rows (`count()` or `count(*)`) or non-`NULL` values; supports `COUNT(DISTINCT expr)`. Example: `SELECT count() FROM numbers(5)` → `5`.
 </ParamField>
 
 <ParamField name="sum(x)" type="numeric" post={["case-insensitive"]}>
-  Sum of numbers (widens integer types to avoid overflow).
+  Sum of numbers (widens integer types to avoid overflow). Example: `SELECT sum(number) FROM numbers(1, 4)` → `10`.
 </ParamField>
 
 <ParamField name="sumWithOverflow(x)" type="same as x">
-  Sum keeping the input's exact integer width (wraps on overflow).
+  Sum keeping the input's exact integer width (wraps on overflow). Example: `SELECT sumWithOverflow(to_uint8(200)) FROM numbers(2)` → `144`.
 </ParamField>
 
 <ParamField name="sumCount(x)" type="Tuple(sum, UInt64)">
-  Returns a `(sum, count)` tuple of non-`NULL` values.
+  Returns a `(sum, count)` tuple of non-`NULL` values. Example: `SELECT sumCount(number) FROM numbers(1, 4)` → `(10,4)`.
 </ParamField>
 
 <ParamField name="avg(x)" type="Float64" post={["case-insensitive"]}>
-  Arithmetic mean.
+  Arithmetic mean. Example: `SELECT avg(number) FROM numbers(1, 4)` → `2.5`.
 </ParamField>
 
 <ParamField name="avgWeighted(x, w)" type="Float64">
-  Weighted mean `sum(x * w) / sum(w)`.
+  Weighted mean `sum(x * w) / sum(w)`. Example: `SELECT avgWeighted(x, w) FROM VALUES('x Float64, w Float64', (10, 1), (20, 3))` → `17.5`.
 </ParamField>
 
-<ParamField name="min(x) / max(x)" type="same as x" post={["case-insensitive"]}>
-  Smallest / largest value in the group.
+<ParamField name="min(x)" type="same as x" post={["case-insensitive"]}>
+  Smallest value in the group. Example: `SELECT min(number) FROM numbers(1, 5)` → `1`.
 </ParamField>
 
-<ParamField name="any(x) / first_value(x)" type="same as x" post={["first_value: case-insensitive"]}>
-  First non-`NULL` value seen in the group.
+<ParamField name="max(x)" type="same as x" post={["case-insensitive"]}>
+  Largest value in the group. Example: `SELECT max(number) FROM numbers(1, 5)` → `5`.
 </ParamField>
 
-<ParamField name="anyLast(x) / last_value(x)" type="same as x" post={["last_value: case-insensitive"]}>
-  Last non-`NULL` value seen in the group.
+<ParamField name="any(x)" type="same as x" post={["first_value: case-insensitive"]}>
+  First non-`NULL` value seen in the group (alias `first_value`). Example: `SELECT any(number) FROM numbers(1, 4)` → `1`.
+</ParamField>
+
+<ParamField name="anyLast(x)" type="same as x" post={["last_value: case-insensitive"]}>
+  Last non-`NULL` value seen in the group (alias `last_value`). Example: `SELECT anyLast(number) FROM numbers(1, 4)` → `4`.
 </ParamField>
 
 <ParamField name="anyHeavy(x)" type="same as x">
-  Picks a frequent value using a heavy-hitters sketch.
+  Picks a frequent value using a heavy-hitters sketch. Example: `SELECT anyHeavy(x) FROM VALUES('x String', 'a', 'a', 'b')` → `'a'`.
 </ParamField>
 
 <ParamField name="argMin(arg, val)" type="same as arg">
-  Returns `arg` from a row where `val` is smallest.
+  Returns `arg` from a row where `val` is smallest. Example: `SELECT argMin(name, score) FROM VALUES('name String, score Int32', ('Ada', 90), ('Lin', 70))` → `'Lin'`.
 </ParamField>
 
 <ParamField name="argMax(arg, val)" type="same as arg">
-  Returns `arg` from a row where `val` is largest.
+  Returns `arg` from a row where `val` is largest. Example: `SELECT argMax(name, score) FROM VALUES('name String, score Int32', ('Ada', 90), ('Lin', 70))` → `'Ada'`.
 </ParamField>
 
-<ParamField name="varPop(x) / varSamp(x)" type="Float64">
-  Population / sample variance.
+<ParamField name="varPop(x)" type="Float64">
+  Population variance. Example: `SELECT varPop(x) FROM VALUES('x Float64', 1, 3)` → `1`.
 </ParamField>
 
-<ParamField name="stddevPop(x) / stddevSamp(x)" type="Float64">
-  Population / sample standard deviation.
+<ParamField name="varSamp(x)" type="Float64">
+  Sample variance. Example: `SELECT varSamp(x) FROM VALUES('x Float64', 2, 4, 6)` → `4`.
 </ParamField>
 
-<ParamField name="covarPop(x, y) / covarSamp(x, y)" type="Float64">
-  Population / sample covariance.
+<ParamField name="stddevPop(x)" type="Float64">
+  Population standard deviation. Example: `SELECT stddevPop(x) FROM VALUES('x Float64', 1, 3)` → `1`.
+</ParamField>
+
+<ParamField name="stddevSamp(x)" type="Float64">
+  Sample standard deviation. Example: `SELECT stddevSamp(x) FROM VALUES('x Float64', 2, 4, 6)` → `2`.
+</ParamField>
+
+<ParamField name="covarPop(x, y)" type="Float64">
+  Population covariance. Example: `SELECT covarPop(x, y) FROM VALUES('x Float64, y Float64', (1, 2), (3, 6))` → `2`.
+</ParamField>
+
+<ParamField name="covarSamp(x, y)" type="Float64">
+  Sample covariance. Example: `SELECT covarSamp(x, y) FROM VALUES('x Float64, y Float64', (1, 2), (2, 4), (3, 6))` → `2`.
 </ParamField>
 
 <ParamField name="corr(x, y)" type="Float64" post={["case-insensitive"]}>
-  Pearson correlation coefficient.
+  Pearson correlation coefficient. Example: `SELECT corr(x, y) FROM VALUES('x Float64, y Float64', (1, 2), (2, 4), (3, 6))` → `1`.
 </ParamField>
 
 <ParamField name="grouping(e1, ...)" type="UInt64" post={["case-insensitive"]}>
-  Bitmask (`0` = grouped, `1` = rolled up) for [`GROUPING SETS`](../query-syntax/grouping-sets.mdx).
+  Bitmask (`0` = grouped, `1` = rolled up) for [`GROUPING SETS`](../query-syntax/grouping-sets.mdx). Example: `SELECT grouping(k) FROM VALUES('k String', 'a') GROUP BY GROUPING SETS ((k), ()) HAVING grouping(k) = 1` → `1`.
 </ParamField>
 
 ## Collections and Strings
 
 <ParamField name="groupArray([max_size])(x)" type="Array(T)">
-  Collects non-`NULL` values into an `Array`.
+  Collects non-`NULL` values into an `Array`. Example: `SELECT groupArray(number) FROM numbers(1, 3)` → `[1,2,3]`.
 </ParamField>
 
 <ParamField name="groupUniqArray([max_size])(x)" type="Array(T)">
-  Collects unique non-`NULL` values into an `Array`.
+  Collects unique non-`NULL` values into an `Array`. Example: `SELECT groupUniqArray(x) FROM VALUES('x UInt8', 1, 2, 1, 3)` → `[1,2,3]`.
 </ParamField>
 
 <ParamField name="groupArrayLast(max_size)(x)" type="Array(T)">
-  Keeps up to the last `max_size` non-`NULL` values.
+  Keeps up to the last `max_size` non-`NULL` values. Example: `SELECT groupArrayLast(2)(number) FROM numbers(1, 4)` → `[3,4]`.
 </ParamField>
 
 <ParamField name="groupArraySample(max_size[, seed])(x)" type="Array(T)">
-  Reservoir sample of up to `max_size` values.
+  Reservoir sample of up to `max_size` values. Example: `SELECT groupArraySample(2, 42)(number) FROM numbers(1, 5)` → `[4,2]`.
 </ParamField>
 
 <ParamField name="groupArraySorted(N)(x)" type="Array(T)">
-  Smallest `N` values sorted ascending.
+  Smallest `N` values sorted ascending. Example: `SELECT groupArraySorted(3)(x) FROM VALUES('x UInt8', 4, 1, 3, 2)` → `[1,2,3]`.
 </ParamField>
 
 <ParamField name="groupArrayInsertAt([default[, size]])(x, pos)" type="Array(T)">
-  Places each `x` at 0-based index `pos`.
+  Places each `x` at 0-based index `pos`. Example: `SELECT groupArrayInsertAt(0, 3)(x, pos) FROM VALUES('x Int32, pos UInt32', (10, 0), (30, 2))` → `[10,0,30]`.
 </ParamField>
 
 <ParamField name="groupArrayIntersect(arr)" type="Array(T)">
-  Elements present in every array in the group.
+  Elements present in every array in the group. Example: `SELECT groupArrayIntersect(a) FROM VALUES('a Array(Int32)', [1, 2, 3], [2, 3, 4])` → `[2,3]`.
 </ParamField>
 
-<ParamField name="groupConcat(x[, sep]) / group_concat / string_agg" type="String" post={["group_concat, string_agg: case-insensitive"]}>
-  Joins non-`NULL` values into a `String`.
+<ParamField name="groupConcat(x[, sep])" type="String" post={["group_concat, string_agg: case-insensitive"]}>
+  Joins non-`NULL` values into a `String` (aliases `group_concat`, `string_agg`). Example: `SELECT groupConcat(name, ', ') FROM VALUES('name String', 'Ada', 'Lin', 'Sam')` → `'Ada, Lin, Sam'`.
 </ParamField>
 
 <ParamField name="sumMapWithOverflow(keys, vals, ...)" type="Tuple(Array, Array, ...)">
-  Sums parallel value arrays by key across rows.
+  Sums parallel value arrays by key across rows. Example: `SELECT sumMapWithOverflow(k, v) FROM VALUES('k Array(String), v Array(Int64)', (['a', 'b'], [1, 2]), (['b', 'c'], [3, 4]))` → `(['a','b','c'],[1,5,4])`.
 </ParamField>
 
 ## Ordered-Set Aggregates (`WITHIN GROUP`)
@@ -172,15 +188,15 @@ Functions are case-sensitive unless marked `case-insensitive`.
 Any aggregate accepts `ORDER BY` inside its arguments or `WITHIN GROUP (ORDER BY ...)` (and `FILTER (WHERE ...)`). These functions require `WITHIN GROUP`:
 
 <ParamField name="percentile_cont(p) WITHIN GROUP (ORDER BY x)" type="Float64" post={["case-insensitive"]}>
-  Linearly interpolated percentile (`0.0 <= p <= 1.0`).
+  Linearly interpolated percentile (`0.0 <= p <= 1.0`). Example: `SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY number) FROM numbers(1, 4)` → `2.5`.
 </ParamField>
 
 <ParamField name="percentile_disc(p) WITHIN GROUP (ORDER BY x)" type="same as x" post={["case-insensitive"]}>
-  Discrete percentile returning an actual input value.
+  Discrete percentile returning an actual input value. Example: `SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY number) FROM numbers(1, 4)` → `2`.
 </ParamField>
 
 <ParamField name="mode() WITHIN GROUP (ORDER BY x)" type="same as x" post={["case-insensitive"]}>
-  Most frequent non-`NULL` value.
+  Most frequent non-`NULL` value. Example: `SELECT mode() WITHIN GROUP (ORDER BY x) FROM VALUES('x String', 'a', 'b', 'a')` → `'a'`.
 </ParamField>
 
 ```sql
@@ -199,55 +215,75 @@ FROM numbers(1, 5);
 ## Quantiles, Distinct Counts, and Top-K
 
 <ParamField name="uniq(x, ...)" type="UInt64">
-  Fast approximate distinct count.
+  Fast approximate distinct count. Example: `SELECT uniq(x) FROM VALUES('x UInt8', 1, 1, 2, 3)` → `3`.
 </ParamField>
 
 <ParamField name="uniqExact(x, ...)" type="UInt64">
-  Exact distinct count.
+  Exact distinct count. Example: `SELECT uniqExact(x) FROM VALUES('x UInt8', 1, 1, 2, 3)` → `3`.
 </ParamField>
 
-<ParamField name="uniqCombined([p])(x, ...) / uniqCombined64([p])(x, ...)" type="UInt64">
-  Hybrid HyperLogLog distinct count (`p` `12`–`20`, default `17`).
+<ParamField name="uniqCombined([p])(x, ...)" type="UInt64">
+  Hybrid HyperLogLog distinct count (`p` `12`–`20`, default `17`). Example: `SELECT uniqCombined(x) FROM VALUES('x UInt8', 1, 1, 2, 3)` → `3`.
 </ParamField>
 
-<ParamField name="uniqHLL12(x, ...) / uniqTheta(x, ...)" type="UInt64">
-  12-bit HyperLogLog / Theta Sketch distinct count.
+<ParamField name="uniqCombined64([p])(x, ...)" type="UInt64">
+  64-bit hash hybrid HyperLogLog distinct count (`p` `12`–`20`, default `17`). Example: `SELECT uniqCombined64(x) FROM VALUES('x UInt8', 1, 1, 2, 3)` → `3`.
+</ParamField>
+
+<ParamField name="uniqHLL12(x, ...)" type="UInt64">
+  12-bit HyperLogLog distinct count. Example: `SELECT uniqHLL12(x) FROM VALUES('x UInt8', 1, 1, 2, 3)` → `3`.
+</ParamField>
+
+<ParamField name="uniqTheta(x, ...)" type="UInt64">
+  Theta Sketch distinct count. Example: `SELECT uniqTheta(x) FROM VALUES('x UInt8', 1, 1, 2, 3)` → `3`.
 </ParamField>
 
 <ParamField name="uniqUpTo([N])(x, ...)" type="UInt64">
-  Exact distinct count up to `N` (returns `N + 1` if exceeded).
+  Exact distinct count up to `N` (returns `N + 1` if exceeded). Example: `SELECT uniqUpTo(2)(x) FROM VALUES('x UInt8', 1, 2, 3, 4)` → `3`.
 </ParamField>
 
 <ParamField name="topK([N[, load[, 'counts']]])(x)" type="Array">
-  Top `N` (default `10`) most frequent values.
+  Top `N` (default `10`) most frequent values. Example: `SELECT topK(2)(x) FROM VALUES('x String', 'a', 'b', 'a', 'c', 'b', 'a')` → `['a','b']`.
 </ParamField>
 
 <ParamField name="topKWeighted([N[, ...]])(x, weight)" type="Array">
-  Weighted version of `topK`.
+  Weighted version of `topK`. Example: `SELECT topKWeighted(1)(x, w) FROM VALUES('x String, w UInt64', ('a', 1), ('b', 10))` → `['b']`.
 </ParamField>
 
-<ParamField name="quantile([p])(x) / quantiles(p1, ...)(x)" type="Float64 | Array">
-  Approximate quantile(s) via reservoir sampling (alias `median`).
+<ParamField name="quantile([p])(x)" type="Float64">
+  Approximate quantile via reservoir sampling (alias `median`). Example: `SELECT quantile(0.5)(number) FROM numbers(1, 5)` → `3`.
 </ParamField>
 
-<ParamField name="quantileDeterministic([p])(x, det) / quantilesDeterministic(p1, ...)(x, det) / medianDeterministic(x, det)" type="Float64 | Array">
-  Deterministic reservoir-sampled quantile(s) keyed by `det`.
+<ParamField name="quantiles(p1, ...)(x)" type="Array(Float64)">
+  Multiple approximate quantiles via reservoir sampling. Example: `SELECT quantiles(0.25, 0.75)(number) FROM numbers(1, 5)` → `[2,4]`.
 </ParamField>
 
-<ParamField name="quantileExact([p])(x) / quantilesExact(p1, ...)(x)" type="same as x | Array">
-  Exact quantile(s).
+<ParamField name="quantileDeterministic([p])(x, det)" type="Float64">
+  Deterministic reservoir-sampled quantile keyed by `det` (alias `medianDeterministic`). Example: `SELECT quantileDeterministic(0.5)(number, number) FROM numbers(1, 5)` → `3`.
 </ParamField>
 
-<ParamField name="quantileExactWeighted([p])(x, w)" type="same as x | Array">
-  Exact weighted quantile (`medianExactWeighted`, `quantilesExactWeighted`).
+<ParamField name="quantilesDeterministic(p1, ...)(x, det)" type="Array(Float64)">
+  Multiple deterministic reservoir-sampled quantiles keyed by `det`. Example: `SELECT quantilesDeterministic(0.25, 0.75)(number, number) FROM numbers(1, 5)` → `[2,4]`.
 </ParamField>
 
-<ParamField name="quantileTDigest([p])(x)" type="Float32 | Float64 | Array">
-  Fast tail-accurate t-digest quantile (`medianTDigest`, `quantilesTDigest`, `quantileTDigestWeighted`, `quantilesTDigestWeighted`, `medianTDigestWeighted`).
+<ParamField name="quantileExact([p])(x)" type="same as x">
+  Exact quantile. Example: `SELECT quantileExact(0.5)(number) FROM numbers(1, 9)` → `5`.
 </ParamField>
 
-<ParamField name="quantileTiming([p])(x)" type="Float32 | Array">
-  Latency-tuned quantile (`medianTiming`, `quantilesTiming`, `quantileTimingWeighted`, `quantilesTimingWeighted`, `medianTimingWeighted`).
+<ParamField name="quantilesExact(p1, ...)(x)" type="Array(T)">
+  Multiple exact quantiles. Example: `SELECT quantilesExact(0.25, 0.75)(number) FROM numbers(1, 9)` → `[3,7]`.
+</ParamField>
+
+<ParamField name="quantileExactWeighted([p])(x, w)" type="same as x">
+  Exact weighted quantile (also `medianExactWeighted` and `quantilesExactWeighted`). Example: `SELECT quantileExactWeighted(0.5)(x, w) FROM VALUES('x UInt64, w UInt64', (10, 1), (20, 3))` → `20`.
+</ParamField>
+
+<ParamField name="quantileTDigest([p])(x)" type="Float32 | Float64">
+  Fast tail-accurate t-digest quantile (also `medianTDigest`, `quantilesTDigest`, `quantileTDigestWeighted`, `quantilesTDigestWeighted`, `medianTDigestWeighted`). Example: `SELECT quantileTDigest(0.5)(number) FROM numbers(1, 5)` → `3`.
+</ParamField>
+
+<ParamField name="quantileTiming([p])(x)" type="Float32">
+  Latency-tuned quantile (also `medianTiming`, `quantilesTiming`, `quantileTimingWeighted`, `quantilesTimingWeighted`, `medianTimingWeighted`). Example: `SELECT quantileTiming(0.5)(number) FROM numbers(1, 5)` → `3`.
 </ParamField>
 
 ## Event and Funnel Analytics
@@ -255,23 +291,23 @@ FROM numbers(1, 5);
 All event-analysis aggregates are case-insensitive:
 
 <ParamField name="retention(c1, c2, ...)" type="Array(UInt8)" post={["case-insensitive"]}>
-  Cohort retention array over 1–32 boolean conditions.
+  Cohort retention array over 1–32 boolean conditions. Example: `SELECT retention(e = 'signup', e = 'buy') FROM VALUES('e String', 'signup', 'buy')` → `[1,1]`.
 </ParamField>
 
 <ParamField name="window_funnel(window[, mode...])(ts, c1, ...)" type="UInt8" post={["case-insensitive"]}>
-  Longest sequential step chain completed within `window` units of `ts`.
+  Longest sequential step chain completed within `window` units of `ts`. Example: `SELECT window_funnel(10)(t, e = 'view', e = 'buy') FROM VALUES('t UInt64, e String', (1, 'view'), (5, 'buy'))` → `2`.
 </ParamField>
 
 <ParamField name="sequence_match(pattern)(ts, c1, ...)" type="UInt8" post={["case-insensitive"]}>
-  Returns `1` if timestamp-ordered events match `pattern` (for example, `'(?1).*(?2)'`).
+  Returns `1` if timestamp-ordered events match `pattern` (for example, `'(?1).*(?2)'`). Example: `SELECT sequence_match('(?1).*(?2)')(t, e = 'a', e = 'b') FROM VALUES('t UInt64, e String', (1, 'a'), (2, 'b'))` → `1`.
 </ParamField>
 
 <ParamField name="sequence_count(pattern)(ts, c1, ...)" type="UInt64" post={["case-insensitive"]}>
-  Counts non-overlapping matches of `pattern`.
+  Counts non-overlapping matches of `pattern`. Example: `SELECT sequence_count('(?1)(?2)')(t, e = 'a', e = 'b') FROM VALUES('t UInt64, e String', (1, 'a'), (2, 'b'), (3, 'a'), (4, 'b'))` → `2`.
 </ParamField>
 
 <ParamField name="sequence_next_node(dir, base)(ts, ev[, c1, ...])" type="Nullable(T)" post={["case-insensitive"]}>
-  Event immediately following a matching chain (`'forward'` or `'backward'`).
+  Event immediately following a matching chain (`'forward'` or `'backward'`). Example: `SELECT sequence_next_node('forward', 'first_match')(t, e, e = 'a') FROM VALUES('t UInt64, e String', (1, 'a'), (2, 'b'))` → `'b'`.
 </ParamField>
 
 ## Combinators (`-If`, `-Distinct`, `-State`, `-Merge`)
@@ -279,23 +315,23 @@ All event-analysis aggregates are case-insensitive:
 Append an exact-case suffix to modify how an aggregate runs:
 
 <ParamField name="-If" type="combinator">
-  Only include rows where `cond` is true (example: `sumIf(x, cond)`; same as [`FILTER (WHERE cond)`](../query-syntax/filter.mdx)).
+  Only includes rows where `cond` is true (same as [`FILTER (WHERE cond)`](../query-syntax/filter.mdx)). Example: `SELECT sumIf(number, number % 2 = 0) FROM numbers(10)` → `20`.
 </ParamField>
 
 <ParamField name="-Distinct" type="combinator">
-  Deduplicate values before aggregating (example: `sumDistinct(x)`; same as `sum(DISTINCT x)`).
+  Deduplicates values before aggregating (same as `sum(DISTINCT x)`). Example: `SELECT sumDistinct(x) FROM VALUES('x UInt8', 1, 2, 2, 3)` → `6`.
 </ParamField>
 
 <ParamField name="-State" type="combinator">
-  Return the intermediate `AggregateFunction` state for later merging (example: `sumState(x)`).
+  Returns the intermediate `AggregateFunction` state for later merging. Example: `SELECT toTypeName(sumState(number)) FROM numbers(5)` → `'AggregateFunction(sum, UInt64)'`.
 </ParamField>
 
 <ParamField name="-Merge" type="combinator">
-  Combine intermediate states into the final result (example: `sumMerge(state)`).
+  Combines intermediate states into the final result. Example: `SELECT sumMerge(s) FROM (SELECT sumState(number) AS s FROM numbers(1, 4))` → `10`.
 </ParamField>
 
 <ParamField name="-MergeState" type="combinator">
-  Combine intermediate states and return a merged state (example: `sumMergeState(state)`).
+  Combines intermediate states and returns a merged state. Example: `SELECT toTypeName(sumMergeState(s)) FROM (SELECT sumState(number) AS s FROM numbers(5))` → `'AggregateFunction(sum, UInt64)'`.
 </ParamField>
 
 ```sql

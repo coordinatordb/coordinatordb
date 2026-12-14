@@ -1,0 +1,66 @@
+---
+title: "Use the Browser Playground"
+description: "Run SQL in your browser at /play, drag and drop files into tables, and keep your session across page refreshes."
+language: en
+navigation:
+  label: "Browser Playground"
+---
+
+# Use the Browser Playground
+
+You do not even need a separate SQL client to explore your data. Every `coordinator-db serve` instance comes with a built-in web console called **Playground**.
+
+## 1. Open Playground
+
+Start the server if it is not running yet:
+
+```bash
+coordinator-db serve --path ./my-db
+```
+
+Now open `http://127.0.0.1:24702/play` in your browser. You get a real interactive CoordinatorDB console with syntax highlighting, autocomplete, and command history.
+
+Each browser tab has its own **Playground session**:
+
+- `USE my_db`, `SET ...`, and `TEMPORARY` tables stay alive between queries in that tab.
+- Refreshing the tab reconnects to your session (sessions stay open for 30 minutes of inactivity).
+
+## 2. Drag and Drop a File into a Table
+
+Want to query a CSV, JSON Lines, or Parquet file from your laptop right away?
+
+1. Drag the file into Playground (or click the upload button).
+2. CoordinatorDB saves the file and runs an `import` command to turn it into a regular table automatically.
+3. Run `SHOW TABLES;` and start querying it with `SELECT`.
+
+Playground supports `.csv`, `.tsv`, `.jsonl` / `.ndjson`, `.parquet`, `.arrow`, `.msgpack`, and `.npy` files up to `1G` by default.
+
+## 3. Change Upload Limits or Turn Playground Off
+
+Playground is enabled automatically whenever HTTP is on. You can change the file size limit — or disable Playground completely on locked-down production servers — in `config.xml`:
+
+```xml
+<coordinator>
+  <http>
+    <enabled>true</enabled>
+    <host>127.0.0.1</host>
+    <port>24702</port>
+    <playground>
+      <enabled>true</enabled>
+      <max_upload_size>2G</max_upload_size>
+    </playground>
+  </http>
+</coordinator>
+```
+
+## 4. Access Playground Safely
+
+- When `users.xml` has users configured, opening `/play` prompts for your username and password (HTTP Basic Auth) and uses your user's normal role permissions.
+- The HTTP listener binds only to `127.0.0.1` on purpose. To share Playground over a network, put it behind HTTPS using a reverse proxy like nginx.
+
+## See Also
+
+- [Browser Playground Reference](../../server/playground.mdx)
+- [HTTPS Reverse Proxy](../../server/reverse-proxy.mdx)
+- [Import and Export Files](../parquet/import-and-export-files.mdx)
+- [Secure Your Server](../security/secure-your-server.mdx)

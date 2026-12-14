@@ -1,0 +1,142 @@
+---
+title: "Work with NULL Values and Defaults"
+description: "Store missing values with Nullable(T), set column DEFAULT values, replace NULLs with coalesce/ifNull/nullIf, and control NULL sort order."
+language: en
+navigation:
+  label: "NULLs & Defaults"
+---
+
+# Work with NULL Values and Defaults
+
+In CoordinatorDB, columns are **non-nullable by default**. If a value can genuinely be missing, opt in with `Nullable(T)` — otherwise use a `DEFAULT` value to keep tables smaller and queries simpler.
+
+Create a small contacts table that uses both `Nullable(T)` and `DEFAULT`:
+
+```sql
+CREATE TABLE contacts (
+    id UInt64,
+    name String,
+    status String DEFAULT 'active',
+    phone Nullable(String),
+    score Nullable(Int32)
+) ORDER BY id;
+
+INSERT INTO contacts (id, name, phone, score) VALUES
+    (1, 'Alice', '555-0100', 95),
+    (2, 'Bob', NULL, 80),
+    (3, 'Carol', '', NULL);
+
+INSERT INTO contacts (id, name, status, phone, score) VALUES
+    (4, 'Dan', 'paused', '555-0144', 95);
+```
+
+Because `status` was omitted in the first `INSERT`, rows `1`–`3` automatically got `'active'`.
+
+## Non-Nullable vs `Nullable(T)`
+
+- **Non-nullable columns** store no null mask, use less space, and fall back to the type's zero value (`0`, `''`, `false`) if omitted without a `DEFAULT`.
+- **`Nullable(T)` columns** (or writing `NULL` after the type, like `phone String NULL`) store a separate null flag and default to `NULL`.
+- `PRIMARY KEY` columns cannot be `Nullable`, and composite columns (`Array`, `Map`, `Tuple`) cannot be wrapped in `Nullable(...)` directly.
+
+You can also inspect any type's built-in fallback value with `default_value_for_type`:
+
+```sql
+SELECT
+    default_value_for_type('UInt64') AS default_num,
+    default_value_for_type('Date') AS default_date;
+```
+
+::: sql-output
+| default_num | default_date |
+| ---: | --- |
+| 0 | 1970-01-01 |
+:::
+
+## Filter Missing Values Safely
+
+Comparing anything to `NULL` with `=` or `!=` yields `NULL` (not true), so rows vanish silently if you write `WHERE phone = NULL`. Always use `IS NULL` or `IS NOT NULL`:
+
+```sql
+SELECT id, name
+FROM contacts
+WHERE phone IS NULL
+ORDER BY id;
+```
+
+::: sql-output
+| id | name |
+| ---: | --- |
+| 2 | Bob |
+:::
+
+When comparing two nullable values where `NULL` should match `NULL`, use the null-safe equality operator `<=>` (`IS NOT DISTINCT FROM`):
+
+```sql
+SELECT
+    NULL = NULL AS regular_eq,
+    NULL <=> NULL AS null_safe_eq;
+```
+
+::: sql-output
+| regular_eq | null_safe_eq |
+| ---: | ---: |
+| NULL | 1 |
+:::
+
+## Replace or Create `NULL` with `coalesce`, `ifNull`, and `nullIf`
+
+Three built-in helpers handle almost every `NULL` cleanup pattern:
+
+- **`ifNull(x, fallback)`** — returns `fallback` when `x` is `NULL`.
+- **`coalesce(a, b, ...)`** — returns the first non-`NULL` argument from a list.
+- **`nullIf(x, y)`** — turns `x` into `NULL` when `x = y` (handy for turning empty strings `''` into `NULL` or preventing division by zero).
+
+Combine `nullIf` and `coalesce` to treat both `NULL` and `''` as missing phone numbers:
+
+```sql
+SELECT
+    name,
+    coalesce(nullIf(phone, ''), 'no phone') AS contact_phone,
+    ifNull(score, 0) AS effective_score
+FROM contacts
+ORDER BY id;
+```
+
+::: sql-output
+| name | contact_phone | effective_score |
+| --- | --- | ---: |
+| Alice | 555-0100 | 95 |
+| Bob | no phone | 80 |
+| Carol | no phone | 0 |
+| Dan | 555-0144 | 95 |
+:::
+
+Aggregate functions like `sum`, `avg`, `min`, and `max` skip `NULL` rows automatically, while `count()` counts every row including `NULL`s.
+
+## Control `NULL` Order with `NULLS FIRST` and `NULLS LAST`
+
+In `ORDER BY`, `NULL` values sort **last** by default for both `ASC` and `DESC`. Add `NULLS FIRST` when you want missing values at the top (for example, to review unscored rows first):
+
+```sql
+SELECT id, name, score
+FROM contacts
+ORDER BY score DESC NULLS FIRST, id ASC;
+```
+
+::: sql-output
+| id | name | score |
+| ---: | --- | ---: |
+| 3 | Carol | NULL |
+| 1 | Alice | 95 |
+| 4 | Dan | 95 |
+| 2 | Bob | 80 |
+:::
+
+Use `NULLS LAST` whenever you want to make the default behavior explicit for readers.
+
+## See Also
+
+- [NULL Values](../../sql/data-types/nulls.mdx)
+- [Utility Functions](../../sql/functions/utility.mdx)
+- [Filter, Sort, and Page Through Data](./filter-and-sort-data.mdx)
+- [ORDER BY Clause](../../sql/query-syntax/orderby.mdx)

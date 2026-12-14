@@ -1,0 +1,149 @@
+---
+title: "Filter Matches with SEMI and ANTI Joins"
+description: "Find rows that have at least one match or zero matches in another table using SEMI JOIN and ANTI JOIN without duplicating rows."
+language: en
+navigation:
+  label: "SEMI & ANTI Joins"
+---
+
+# Filter Matches with SEMI and ANTI Joins
+
+Sometimes you do not want columns from a second table — you only want to ask: "Does a matching row exist, or not?"
+
+If you use a regular `INNER JOIN` for that, every extra match in the second table duplicates the row from the first table. `SEMI JOIN` and `ANTI JOIN` solve this cleanly in one step.
+
+Start with a `customers` table and an `orders` table:
+
+```sql
+CREATE TABLE customers (
+    customer_id UInt64,
+    name String
+) ORDER BY customer_id;
+
+CREATE TABLE orders (
+    order_id UInt64,
+    customer_id UInt64,
+    status String,
+    total Int64
+) ORDER BY order_id;
+
+INSERT INTO customers VALUES
+    (1, 'Alice'),
+    (2, 'Bob'),
+    (3, 'Carol');
+
+INSERT INTO orders VALUES
+    (101, 1, 'paid', 120),
+    (102, 1, 'paid', 80),
+    (103, 2, 'refunded', 50),
+    (104, 99, 'paid', 40);
+```
+
+## 1. Keep Rows That Have a Match (`LEFT SEMI JOIN`)
+
+A `LEFT SEMI JOIN` (or simply `SEMI JOIN`) returns each row from the left table **at most once** if at least one matching row exists on the right.
+
+Find all customers who have at least one paid order:
+
+```sql
+SELECT c.customer_id, c.name
+FROM customers AS c
+LEFT SEMI JOIN orders AS o
+    ON c.customer_id = o.customer_id AND o.status = 'paid'
+ORDER BY c.customer_id;
+```
+
+::: sql-output
+| customer_id | name |
+| ---: | --- |
+| 1 | Alice |
+:::
+
+Even though Alice has two paid orders (`101` and `102`), she appears only once — no `SELECT DISTINCT` needed.
+
+## 2. Keep Rows with No Match (`LEFT ANTI JOIN`)
+
+A `LEFT ANTI JOIN` (or simply `ANTI JOIN`) does the exact opposite: it returns each left row that has **zero** matching rows on the right.
+
+Find customers who have never placed an order:
+
+```sql
+SELECT c.customer_id, c.name
+FROM customers AS c
+LEFT ANTI JOIN orders AS o
+    ON c.customer_id = o.customer_id
+ORDER BY c.customer_id;
+```
+
+::: sql-output
+| customer_id | name |
+| ---: | --- |
+| 3 | Carol |
+:::
+
+You can also add a condition inside `ON` to narrow what counts as a match. For example, find customers who have **no paid orders** (this includes both Carol with no orders and Bob whose only order was refunded):
+
+```sql
+SELECT c.customer_id, c.name
+FROM customers AS c
+LEFT ANTI JOIN orders AS o
+    ON c.customer_id = o.customer_id AND o.status = 'paid'
+ORDER BY c.customer_id;
+```
+
+::: sql-output
+| customer_id | name |
+| ---: | --- |
+| 2 | Bob |
+| 3 | Carol |
+:::
+
+## 3. Flip the Direction (`RIGHT SEMI JOIN` and `RIGHT ANTI JOIN`)
+
+`RIGHT SEMI JOIN` and `RIGHT ANTI JOIN` work the same way, except they keep rows from the **right** table instead of the left table.
+
+For example, find orphan orders whose `customer_id` does not exist in `customers`:
+
+```sql
+SELECT o.order_id, o.customer_id, o.total
+FROM customers AS c
+RIGHT ANTI JOIN orders AS o
+    ON c.customer_id = o.customer_id
+ORDER BY o.order_id;
+```
+
+::: sql-output
+| order_id | customer_id | total |
+| ---: | ---: | ---: |
+| 104 | 99 | 40 |
+:::
+
+And use `RIGHT SEMI JOIN` to keep only orders that belong to a known customer:
+
+```sql
+SELECT o.order_id, o.customer_id, o.total
+FROM customers AS c
+RIGHT SEMI JOIN orders AS o
+    ON c.customer_id = o.customer_id
+ORDER BY o.order_id;
+```
+
+::: sql-output
+| order_id | customer_id | total |
+| ---: | ---: | ---: |
+| 101 | 1 | 120 |
+| 102 | 1 | 80 |
+| 103 | 2 | 50 |
+:::
+
+## Quick Rule of Thumb
+
+- Use `LEFT SEMI JOIN` when you want left rows that **match** something on the right, without duplicates.
+- Use `LEFT ANTI JOIN` when you want left rows that are **missing** from the right (cleaner and safer with `NULL` values than `NOT IN`).
+- Remember that `SEMI` and `ANTI` joins only expose columns from the side being kept.
+
+## See Also
+
+- [FROM and JOIN Clauses](../../sql/query-syntax/from.mdx)
+- [Combine Tables with Joins](./combine-tables-with-joins.mdx)
+- [WHERE Clause](../../sql/query-syntax/where.mdx)

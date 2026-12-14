@@ -442,6 +442,7 @@ fn string_operand(other: &DataType, operand: &Bound) -> Result<Option<StringOper
             | DataType::Dynamic { .. }
             | DataType::Json(_)
             | DataType::AggregateFunction(_)
+            | DataType::Bitmap
     ) {
         return Ok(None);
     }

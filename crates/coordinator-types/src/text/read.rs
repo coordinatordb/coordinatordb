@@ -76,8 +76,8 @@ use crate::time::{
     read_date_time64, read_time, read_time64,
 };
 use crate::{
-    DataType, DecimalWidth, EnumDef, Error, ErrorCode, GeoKind, MAX_VARIANT_MEMBERS, MapDef,
-    Result, TupleDef, Value,
+    BitmapValue, DataType, DecimalWidth, EnumDef, Error, ErrorCode, GeoKind, MAX_VARIANT_MEMBERS,
+    MapDef, Result, TupleDef, Value,
 };
 
 /**
@@ -412,6 +412,7 @@ fn read_whole(ty: &DataType, text: &[u8], mode: Mode) -> Result<Value> {
         )))),
         DataType::Json(def) => read_json(def, text).map(|object| Value::Json(Box::new(object))),
         DataType::AggregateFunction(_) => Ok(Value::AggState(text.into())),
+        DataType::Bitmap => BitmapValue::parse_text(text).map(Value::Bitmap),
     }
 }
 
@@ -672,6 +673,10 @@ fn read_value(ty: &DataType, r: &mut Reader<'_>, mode: Mode) -> Result<Value> {
         DataType::Json(def) => Ok(Value::Json(Box::new(read_json(def, &r.quoted_string()?)?))),
         DataType::AggregateFunction(_) => {
             Ok(Value::AggState(r.quoted_string()?.into_boxed_slice()))
+        }
+        DataType::Bitmap => {
+            let text = r.quoted_string()?;
+            BitmapValue::parse_text(&text).map(Value::Bitmap)
         }
     }
 }

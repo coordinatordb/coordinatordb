@@ -1,0 +1,105 @@
+---
+title: "Choose the Right Table Engine and Data Types"
+description: "Decide between MergeColumns and Memory tables, and pick compact integers, LowCardinality, Enum, UUID, and IPv4/IPv6 types for faster queries."
+language: en
+navigation:
+  label: "Engines & Data Types"
+---
+
+# Choose the Right Table Engine and Data Types
+
+Two choices you make in `CREATE TABLE` shape your database's speed and disk footprint more than anything else: the **table engine** and the **column data types**.
+
+## Pick `MergeColumns` vs `Memory`
+
+CoordinatorDB gives you two table engines:
+
+| Need | `MergeColumns` (default) | `Memory` |
+| --- | --- | --- |
+| Best for | Analytics, logs, events, large persistent tables | Small hot lookup tables, `TEMPORARY` scratch tables |
+| Storage | Sorted, compressed columnar parts on disk | Column blocks in RAM (+ `memory.bin` if persistent) |
+| `ORDER BY` / `PRIMARY KEY` sparse index | Yes | No |
+| `PARTITION BY`, `SAMPLE BY`, `TTL`, `PROJECTION`, `CODEC` | Yes | No |
+| `UNIQUE` and `FOREIGN KEY` constraints | No | Yes |
+| Dictionary source (`CREATE DICTIONARY`) | No | Yes (persistent `Memory` with `UNIQUE`) |
+
+**Rule of thumb:** use `MergeColumns` for almost every persistent table. Reach for `Memory` only when a small table needs `UNIQUE` / `FOREIGN KEY` checks, acts as a dictionary source, or is a session-local `TEMPORARY` table (which uses `Memory` automatically).
+
+## Why Smaller Types Make Queries Faster
+
+`MergeColumns` stores each column separately on disk and reads them in blocks. Narrower column types mean:
+
+- **Fewer bytes read from disk** on every scan.
+- **More values fit in CPU cache** while filtering, grouping, and aggregating.
+- **Better compression** because fixed-width binary values compress far more tightly than long strings.
+
+## Pick Compact Column Types
+
+### 1. Right-Sized Integers and Dates
+
+Do not default every number to `Int64` or `String`:
+
+- Use `UInt8` (`0`–`255`), `UInt16` (`0`–`65,535`), or `UInt32` (`0`–`4.29B`) for non-negative IDs, status codes, and counters that fit.
+- Use `Date` (calendar day) instead of `DateTime` when you do not need time of day.
+- Use `Decimal(10, 2)` (or `Decimal64(2)`) for exact money amounts instead of `Float64`.
+- Skip `Nullable(T)` unless missing values are genuinely meaningful — non-nullable columns skip storing and checking a null-mask byte on every row.
+
+### 2. Repeating Text: `LowCardinality(String)` vs `Enum`
+
+When a text column repeats a small set of values, avoid storing the full string on every row:
+
+- **`LowCardinality(String)`** — builds a compact dictionary automatically. Ideal when a column has fewer than ~10,000 distinct values (like `country`, `event_type`, or `service_name`) and new values may appear over time. Avoid it on high-cardinality columns like random URLs.
+- **`Enum8` / `Enum16`** — stores `1` or `2` bytes per row for a **fixed, strict** set of states (like order statuses). CoordinatorDB rejects unknown values on insert (`UNKNOWN_ELEMENT_OF_ENUM`), and `Enum` values sort by their integer code rather than alphabetically.
+
+### 3. Structured Identifiers: `UUID`, `IPv4`, and `IPv6`
+
+Never store UUIDs or IP addresses as `String`:
+
+- **`UUID`** takes `16` bytes instead of a 36-character string, validates format on insert, and generates random values with `generate_uuid_v4()`.
+- **`IPv4`** (alias `INET4`) takes `4` bytes and **`IPv6`** (alias `INET6`) takes `16` bytes, with direct range comparisons (`>= to_ipv4(...)`).
+
+## Putting It Together
+
+Compare a loose schema against a compact `MergeColumns` schema for an access log:
+
+```sql
+CREATE TABLE request_logs (
+    request_id UUID DEFAULT generate_uuid_v4(),
+    ts DateTime,
+    day Date REALIZED to_date(ts),
+    service LowCardinality(String),
+    method Enum8('GET' = 1, 'POST' = 2, 'PUT' = 3, 'DELETE' = 4),
+    status_code UInt16,
+    latency_ms UInt32,
+    client_ip IPv4
+)
+ENGINE = MergeColumns
+ORDER BY (service, day, ts);
+
+INSERT INTO request_logs (ts, service, method, status_code, latency_ms, client_ip) VALUES
+    ('2026-03-10 10:00:00', 'api', 'GET', 200, 14, '192.0.2.15'),
+    ('2026-03-10 10:00:01', 'api', 'POST', 201, 42, '192.0.2.20'),
+    ('2026-03-10 10:00:02', 'auth', 'POST', 401, 8, '198.51.100.7');
+
+SELECT service, method, status_code, client_ip
+FROM request_logs
+WHERE client_ip >= to_ipv4('192.0.2.0') AND client_ip <= to_ipv4('192.0.2.255')
+ORDER BY ts;
+```
+
+::: sql-output
+| service | method | status_code | client_ip |
+| --- | --- | ---: | --- |
+| api | GET | 200 | 192.0.2.15 |
+| api | POST | 201 | 192.0.2.20 |
+:::
+
+Every column is as narrow as the data allows, validated on insert, and ordered around how queries filter it.
+
+## See Also
+
+- [Table Engines, TTL, Projections, and Codecs](../../sql/table-engines.mdx)
+- [Data Types Overview](../../sql/data-types/overview.mdx)
+- [LowCardinality Data Type](../../sql/data-types/low-cardinality.mdx)
+- [Enum Types](../../sql/data-types/enum.mdx)
+- [Schema Design for Performance](../../operations/performance/schema.mdx)

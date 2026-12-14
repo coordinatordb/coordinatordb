@@ -1,0 +1,148 @@
+---
+title: "Weekly Cohort Retention Tables"
+description: "Group users by signup week and turn retention() arrays into Week-0, Week-1, and Week-2 retention counts and percentages."
+language: en
+navigation:
+  label: "Weekly Cohort Retention"
+---
+
+# Weekly Cohort Retention Tables
+
+A cohort retention table answers a simple question: of the users who signed up during a given week, what share came back 1 week later, 2 weeks later, and so on?
+
+CoordinatorDB's `retention(c1, c2, ...)` aggregate makes this easy. For each user, it returns an array of `1`s and `0`s — where every slot after the first is `1` only if **both** the first condition (cohort entry) and that week's condition were true.
+
+Start with a small event log spanning two signup weeks (June 1 and June 8, 2026 are both Mondays):
+
+```sql
+CREATE TABLE user_events (
+    user_id UInt64,
+    ts DateTime,
+    event String
+) ORDER BY (user_id, ts);
+
+INSERT INTO user_events VALUES
+    -- Cohort 2026-06-01 (4 users)
+    (1, '2026-06-01 10:00:00', 'signup'),
+    (1, '2026-06-09 11:00:00', 'active'),
+    (1, '2026-06-16 09:00:00', 'active'),
+    (2, '2026-06-02 14:00:00', 'signup'),
+    (2, '2026-06-10 15:00:00', 'active'),
+    (3, '2026-06-03 12:00:00', 'signup'),
+    (4, '2026-06-04 08:00:00', 'signup'),
+    (4, '2026-06-18 17:00:00', 'active'),
+    -- Cohort 2026-06-08 (2 users)
+    (5, '2026-06-08 09:00:00', 'signup'),
+    (5, '2026-06-15 10:00:00', 'active'),
+    (6, '2026-06-10 16:00:00', 'signup');
+```
+
+## 1. Find Each User's Signup Week
+
+Use `start_of_week(ts, 1)` (mode `1` starts weeks on Monday) to snap every timestamp to its Monday date, and `add_weeks(cohort_week, n)` to target Week +1 and Week +2.
+
+First inspect the `retention(...)` array returned per user:
+
+```sql
+WITH cohorts AS (
+    SELECT
+        user_id,
+        min(start_of_week(ts, 1)) AS cohort_week
+    FROM user_events
+    WHERE event = 'signup'
+    GROUP BY user_id
+)
+SELECT
+    c.cohort_week,
+    e.user_id,
+    retention(
+        start_of_week(e.ts, 1) = c.cohort_week,
+        start_of_week(e.ts, 1) = add_weeks(c.cohort_week, 1),
+        start_of_week(e.ts, 1) = add_weeks(c.cohort_week, 2)
+    ) AS r
+FROM cohorts AS c
+INNER JOIN user_events AS e
+    ON e.user_id = c.user_id
+GROUP BY c.cohort_week, e.user_id
+ORDER BY c.cohort_week, e.user_id;
+```
+
+::: sql-output
+| cohort_week | user_id | r |
+| --- | ---: | --- |
+| 2026-06-01 | 1 | `[1,1,1]` |
+| 2026-06-01 | 2 | `[1,1,0]` |
+| 2026-06-01 | 3 | `[1,0,0]` |
+| 2026-06-01 | 4 | `[1,0,1]` |
+| 2026-06-08 | 5 | `[1,1,0]` |
+| 2026-06-08 | 6 | `[1,0,0]` |
+:::
+
+Notice User `4`: they skipped Week +1 and returned in Week +2, so their array is `[1,0,1]`.
+
+## 2. Roll Up into a Cohort Retention Table with Percentages
+
+Array indexes in CoordinatorDB start at `1`, so `r[1]` is Week 0 (cohort size), `r[2]` is Week 1, and `r[3]` is Week 2. Sum each slot per cohort week and divide by `sum(r[1])` for clean retention percentages:
+
+```sql
+WITH cohorts AS (
+    SELECT
+        user_id,
+        min(start_of_week(ts, 1)) AS cohort_week
+    FROM user_events
+    WHERE event = 'signup'
+    GROUP BY user_id
+),
+user_ret AS (
+    SELECT
+        c.cohort_week,
+        e.user_id,
+        retention(
+            start_of_week(e.ts, 1) = c.cohort_week,
+            start_of_week(e.ts, 1) = add_weeks(c.cohort_week, 1),
+            start_of_week(e.ts, 1) = add_weeks(c.cohort_week, 2)
+        ) AS r
+    FROM cohorts AS c
+    INNER JOIN user_events AS e
+        ON e.user_id = c.user_id
+    GROUP BY c.cohort_week, e.user_id
+)
+SELECT
+    cohort_week,
+    sum(r[1]) AS users,
+    sum(r[2]) AS w1_users,
+    round(100.0 * sum(r[2]) / sum(r[1]), 1) AS w1_pct,
+    sum(r[3]) AS w2_users,
+    round(100.0 * sum(r[3]) / sum(r[1]), 1) AS w2_pct
+FROM user_ret
+GROUP BY cohort_week
+ORDER BY cohort_week;
+```
+
+::: sql-output
+| cohort_week | users | w1_users | w1_pct | w2_users | w2_pct |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 2026-06-01 | 4 | 2 | 50 | 2 | 50 |
+| 2026-06-08 | 2 | 1 | 50 | 0 | 0 |
+:::
+
+## 3. Require a Specific Return Action
+
+Each condition in `retention(...)` can check both the date and the event type. For example, require `event = 'signup'` in Week 0 and `event = 'active'` in later weeks so duplicate signup logs do not count as retention:
+
+```sql
+retention(
+    e.event = 'signup' AND start_of_week(e.ts, 1) = c.cohort_week,
+    e.event = 'active' AND start_of_week(e.ts, 1) = add_weeks(c.cohort_week, 1),
+    e.event = 'active' AND start_of_week(e.ts, 1) = add_weeks(c.cohort_week, 2)
+)
+```
+
+`retention()` supports up to 32 conditions in a single call — enough for 31 weeks (or 31 days with `add_days`) in one scan.
+
+## See Also
+
+- [Build Funnels and Retention Reports](./funnels-and-retention.mdx)
+- [Build Strict Conversion Funnels](./strict-conversion-funnels.mdx)
+- [Date and Time Functions](../../sql/functions/date-and-time.mdx)
+- [Aggregate Functions](../../sql/functions/aggregates.mdx)

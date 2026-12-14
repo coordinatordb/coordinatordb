@@ -27,8 +27,9 @@
  */
 
 use coordinator_types::{
-    DataType, DecimalWidth, Error, ErrorCode, GeoKind, I256, JsonDef, JsonObject, Result, U256,
-    Value, bf16_from_f64, bf16_to_f32, f16_from_f64, f16_to_f64, u128_from_limbs, u128_to_limbs,
+    BitmapValue, DataType, DecimalWidth, Error, ErrorCode, GeoKind, I256, JsonDef, JsonObject,
+    Result, U256, Value, bf16_from_f64, bf16_to_f32, f16_from_f64, f16_to_f64, u128_from_limbs,
+    u128_to_limbs,
 };
 
 use crate::leb128::write_var_uint;
@@ -191,6 +192,10 @@ pub fn write_value(ty: &DataType, value: &Value, out: &mut Vec<u8>) -> Result<()
         | (DataType::AggregateFunction(_), Value::AggState(bytes)) => {
             write_var_uint(bytes.len() as u64, out);
             out.extend_from_slice(bytes);
+        }
+        (DataType::Bitmap, Value::Bitmap(bm)) => {
+            write_var_uint(bm.encoded_len() as u64, out);
+            bm.to_bytes(out);
         }
         (DataType::FixedString(n), Value::String(bytes)) if bytes.len() == *n as usize => {
             out.extend_from_slice(bytes)
@@ -529,6 +534,7 @@ fn read_scalar(ty: &DataType, input: &mut &[u8], eof: ErrorCode) -> Result<Value
         DataType::Int256 => Value::Int256(Box::new(I256(read_limbs(input, eof)?))),
         DataType::String => Value::String(read_bytes(input, eof)?.into()),
         DataType::AggregateFunction(_) => Value::AggState(read_bytes(input, eof)?.into()),
+        DataType::Bitmap => Value::Bitmap(BitmapValue::from_bytes(read_bytes(input, eof)?)?),
         DataType::FixedString(n) => Value::String(take(input, *n as usize, eof)?.into()),
         DataType::Nothing => return Err(corrupt("Nothing has no values")),
         DataType::Nullable(_)

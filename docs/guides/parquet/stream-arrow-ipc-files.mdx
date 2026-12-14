@@ -1,0 +1,132 @@
+---
+title: "Stream Data with Arrow IPC Files"
+description: "Read and write Apache Arrow IPC files (arrow_file) and streams (arrow_stream), tune Arrow compression, and exchange batches with Python PyArrow."
+language: en
+navigation:
+  label: "Arrow IPC Files & Streams"
+---
+
+# Stream Data with Arrow IPC Files
+
+Apache Arrow IPC is designed for zero-hassle columnar data exchange between databases, Python (`pyarrow`, `polars`, `pandas`), and data-processing pipelines. Unlike Parquet, Arrow keeps data in an in-memory columnar layout with lightweight compression, so encoding and decoding are extremely fast.
+
+CoordinatorDB supports both Arrow IPC formats out of the box:
+
+| Format | Auto-Detected Extension | Access Pattern | Best For |
+| --- | --- | --- | --- |
+| `arrow_file` | `.arrow` | Random access (footer at end) | Files stored on disk in `user_files` |
+| `arrow_stream` | `.arrowstream` | Sequential stream (appendable) | CLI pipes, HTTP streams, and live Python pipelines |
+
+## 1. Query and Load Arrow Files from Disk
+
+Files inside the server's `user_files` directory are auto-detected by extension — `.arrow` uses `arrow_file` and `.arrowstream` uses `arrow_stream` (`.gz` and `.zst` outer compression also work automatically):
+
+```sql
+-- Query an Arrow IPC file directly
+SELECT customer, sum(amount) AS total
+FROM file('orders.arrow')
+GROUP BY customer
+ORDER BY total DESC
+LIMIT 5;
+
+-- Load an Arrow stream file into a table
+INSERT INTO orders
+SELECT id, customer, amount
+FROM file('orders.arrowstream');
+```
+
+Both `arrow_file` and `arrow_stream` infer the schema directly from the Arrow metadata and support column pruning when you select a subset of columns.
+
+> `url()` does not support `arrow_file` or `arrow_stream`. Place Arrow files in `user_files` for `file()`, or stream them into `INSERT INTO ... FORMAT arrow_stream`.
+
+## 2. Export to Arrow IPC and Tune Compression
+
+Export any query result to an Arrow file or stream and redirect stdout:
+
+```bash
+# Export a seekable Arrow file (lz4_frame compression by default)
+coordinator-db --query "SELECT * FROM orders ORDER BY id FORMAT arrow_file" \
+  > orders.arrow
+
+# Export an Arrow stream with Zstandard compression
+coordinator-db --arrow_compression zstd \
+  --query "SELECT * FROM orders ORDER BY id FORMAT arrow_stream" \
+  > orders.arrowstream
+```
+
+You can set `arrow_compression` either as a CLI flag (`--arrow_compression`) or inside SQL `SETTINGS`:
+
+| Value | Description |
+| --- | --- |
+| `'lz4_frame'` (default) | Very fast compression and decompression; great default for pipelines |
+| `'zstd'` | Smaller files with slightly higher CPU cost |
+| `'none'` | Raw uncompressed Arrow buffers for lowest latency over fast local links |
+
+```sql
+SELECT id, customer, amount
+FROM orders
+SETTINGS arrow_compression = 'none'
+FORMAT arrow_stream;
+```
+
+## 3. Stream Arrow Between CoordinatorDB and Python (`pyarrow`)
+
+Because `arrow_stream` needs no footer, you can pipe batches directly between `coordinator-db` and Python without touching disk.
+
+### Read CoordinatorDB Results Straight into PyArrow
+
+```bash
+coordinator-db --query "SELECT id, customer, amount FROM orders FORMAT arrow_stream" \
+  | python3 -c "
+import sys, pyarrow.ipc as ipc
+reader = ipc.open_stream(sys.stdin.buffer)
+table = reader.read_all()
+print(table.to_pandas().head())
+"
+```
+
+### Send a PyArrow Table into CoordinatorDB
+
+```python
+import io
+import subprocess
+import pyarrow as pa
+import pyarrow.ipc as ipc
+
+table = pa.table({
+    "id": pa.array([1, 2, 3], type=pa.uint64()),
+    "customer": ["Alice", "Bob", "Carol"],
+    "amount": pa.array([42.5, 19.0, 85.25], type=pa.float64()),
+})
+
+buf = io.BytesIO()
+with ipc.new_stream(buf, table.schema) as writer:
+    writer.write_table(table)
+
+subprocess.run(
+    ["coordinator-db", "--query", "INSERT INTO orders FORMAT arrow_stream"],
+    input=buf.getvalue(),
+    check=True,
+)
+```
+
+You can also upload an Arrow stream over HTTP POST:
+
+```bash
+curl -X POST --data-binary @orders.arrowstream \
+  "http://127.0.0.1:24702/?query=INSERT%20INTO%20orders%20FORMAT%20arrow_stream"
+```
+
+## 4. Spool Limits for Streamed Arrow Files
+
+When streaming a seekable `arrow_file` over CLI stdin or HTTP POST, CoordinatorDB spools the stream to a temporary file bounded by `max_input_temp_file_bytes` (default `1 GiB`).
+
+For multi-gigabyte pipes, either prefer `arrow_stream` (which reads sequentially without needing random access) or raise `max_input_temp_file_bytes` on the `INSERT` statement.
+
+## See Also
+
+- [Query and Export Parquet Files](./query-and-export-parquet.mdx)
+- [Tune Parquet Compression and Row Groups](./tune-parquet-compression-and-row-groups.mdx)
+- [Choose a Binary Format](../binary/choose-a-binary-format.mdx)
+- [Other File Formats](../../data/other-formats.mdx)
+- [INSERT Statements](../../data/insert.mdx)

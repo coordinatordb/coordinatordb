@@ -1,0 +1,80 @@
+---
+title: "Bitmap Functions"
+description: "Scalar and aggregate SQL functions for creating, combining, and querying 64-bit Roaring Bitmap values."
+language: en
+navigation:
+  label: "Bitmap"
+---
+
+# Bitmap Functions
+
+CoordinatorDB provides 27 scalar functions and 5 aggregate functions for working with [`Bitmap`](../data-types/bitmap.mdx) columns. All function names are case-insensitive.
+
+## Construction and Conversion
+
+| Function | Return Type | Description |
+| --- | --- | --- |
+| `bitmap_empty()` | `Bitmap` | Creates an empty bitmap. |
+| `bitmap_build(arr)` | `Bitmap` | Builds a bitmap from an `Array` of non-negative 8..64-bit integers (`NULL` elements are skipped). |
+| `bitmap_from_range(start, end)` | `Bitmap` | Builds a bitmap containing all integers in `[start, end)` (capped at 100,000,000 elements per call). |
+| `bitmap_to_array(b)` | `Array(UInt64)` | Expands `b` into a sorted array (capped at 10,000,000 elements). |
+| `bitmap_to_string(b)` | `String` | Formats `b` as comma-separated sorted integers (`'1,2,3'`, capped at 1,000,000 elements). |
+| `bitmap_to_bytes(b)` | `String` | Returns the raw portable 64-bit Roaring binary payload (`''` when empty). |
+| `bitmap_from_bytes(s)` | `Bitmap` | Decodes a raw portable 64-bit Roaring binary payload. |
+
+## Set Operations
+
+| Function | Return Type | Description |
+| --- | --- | --- |
+| `bitmap_and(a, b)` | `Bitmap` | Intersection ($a \cap b$). |
+| `bitmap_or(a, b)` | `Bitmap` | Union ($a \cup b$). |
+| `bitmap_xor(a, b)` | `Bitmap` | Symmetric difference ($a \oplus b$). |
+| `bitmap_andnot(a, b)` | `Bitmap` | Difference ($a \setminus b$). |
+| `bitmap_and_cardinality(a, b)` | `UInt64` | Exact cardinality of $a \cap b$ without allocating an intermediate bitmap. |
+| `bitmap_or_cardinality(a, b)` | `UInt64` | Exact cardinality of $a \cup b$ without allocating an intermediate bitmap. |
+| `bitmap_xor_cardinality(a, b)` | `UInt64` | Exact cardinality of $a \oplus b$ without allocating an intermediate bitmap. |
+| `bitmap_andnot_cardinality(a, b)` | `UInt64` | Exact cardinality of $a \setminus b$ without allocating an intermediate bitmap. |
+
+## Inspection, Mutation, and Slicing
+
+| Function | Return Type | Description |
+| --- | --- | --- |
+| `bitmap_cardinality(b)` | `UInt64` | Number of distinct elements (also accessible as `b.cardinality`). |
+| `bitmap_is_empty(b)` | `Bool` | `true` when `b` has zero elements. |
+| `bitmap_contains(b, x)` | `Bool` | `true` if integer `x` is in `b` (negative integers return `false`). |
+| `bitmap_has_all(a, b)` | `Bool` | `true` if every element of `b` is in `a` ($b \subseteq a$). |
+| `bitmap_has_any(a, b)` | `Bool` | `true` if `a` and `b` share at least one element. |
+| `bitmap_min(b)` | `Nullable(UInt64)` | Smallest element, or `NULL` if empty. |
+| `bitmap_max(b)` | `Nullable(UInt64)` | Largest element, or `NULL` if empty. |
+| `bitmap_rank(b, x)` | `UInt64` | Count of elements in `b` that are `<= x`. |
+| `bitmap_add(b, x)` | `Bitmap` | Returns `b` with non-negative integer `x` inserted. |
+| `bitmap_remove(b, x)` | `Bitmap` | Returns `b` with integer `x` removed if present. |
+| `bitmap_subset_in_range(b, start, end)` | `Bitmap` | Elements of `b` inside `[start, end)`. |
+| `bitmap_subset_limit(b, offset, limit)` | `Bitmap` | Skips `offset` smallest elements and keeps at most `limit` elements. |
+
+## Aggregate Functions
+
+All bitmap aggregates skip `NULL` inputs, support `-State`, `-Merge`, `-MergeState`, `-If`, `-Distinct`, `FILTER (WHERE ...)`, window frames, disk spill, and 2-phase distributed DAG execution.
+
+| Function | Return Type | Description |
+| --- | --- | --- |
+| `bitmap_agg(x)` | `Bitmap` | Collects non-negative 8..64-bit integers in a group into a `Bitmap`. |
+| `bitmap_union_agg(b)` *(alias `bitmap_union`)* | `Bitmap` | Unions all `Bitmap` values in a group. Also supported in `SimpleAggregateFunction(bitmap_union, Bitmap)`. |
+| `bitmap_union_count(b)` | `UInt64` | Returns the exact distinct count across the union of all `Bitmap` values in a group. |
+| `bitmap_intersect_agg(b)` | `Bitmap` | Intersects all non-NULL `Bitmap` values in a group. |
+| `bitmap_xor_agg(b)` | `Bitmap` | Computes the symmetric difference across all non-NULL `Bitmap` values in a group. |
+
+### Example
+
+```sql
+SELECT
+    bitmap_to_array(bitmap_and(bitmap_build([1, 2, 3]), bitmap_build([2, 3, 4]))) AS common,
+    bitmap_andnot_cardinality(bitmap_build([1, 2, 3]), bitmap_build([2]))         AS only_left,
+    bitmap_to_array(bitmap_subset_limit(bitmap_from_range(10, 20), 2, 3))         AS page;
+```
+
+::: sql-output
+| common | only_left | page |
+| --- | ---: | --- |
+| `[2,3]` | 2 | `[12,13,14]` |
+:::

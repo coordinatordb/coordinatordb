@@ -230,7 +230,8 @@ pub(crate) fn native_bytes(ty: &DataType, value: &Value) -> Result<Vec<u8>> {
         | DataType::Variant(_)
         | DataType::Dynamic { .. }
         | DataType::Json(_)
-        | DataType::AggregateFunction(_) => {
+        | DataType::AggregateFunction(_)
+        | DataType::Bitmap => {
             coordinator_fileformat::value_codec::write_value(ty, value, &mut out)?;
         }
         _ => {

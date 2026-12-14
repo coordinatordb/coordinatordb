@@ -1,0 +1,122 @@
+---
+title: "Search Text and Embeddings (Hybrid Search)"
+description: "Index documents for BM25 full-text search and HNSW vector similarity, then combine both rankings with Reciprocal Rank Fusion."
+language: en
+navigation:
+  label: "Text & Vector Search"
+---
+
+# Search Text and Embeddings (Hybrid Search)
+
+Keyword search is great when users type exact terms or error codes. Vector search is great when users search by meaning with embeddings. Combining both — **hybrid search** — gives you the best of both worlds in a single SQL query.
+
+## 1. Create a Table with Both Search Indexes
+
+Add a `full_text` index on your text column and a `vector_similarity` (HNSW) index on your embedding array:
+
+```sql
+CREATE TABLE docs (
+    id UInt64,
+    title String,
+    body String,
+    embedding Array(Float32),
+    INDEX idx_body body TYPE full_text('simple', 1.2, 0.75),
+    INDEX idx_vec embedding TYPE vector_similarity('hnsw', 'cosine_distance', 3)
+) ORDER BY id;
+
+INSERT INTO docs VALUES
+    (1, 'Columnar Storage', 'Store columns separately for fast analytics', [0.95, 0.05, 0.00]),
+    (2, 'Vector Search',    'Find similar embeddings using HNSW graphs',  [0.10, 0.90, 0.00]),
+    (3, 'Hybrid Search',    'Combine BM25 text search with embeddings',   [0.60, 0.60, 0.10]),
+    (4, 'Backup Guide',     'Create offline backups and restore point in time', [0.00, 0.05, 0.95]);
+```
+
+In real apps, `embedding` usually has 384 to 1536 dimensions from an embedding model; we use 3 dimensions here so the example stays easy to read.
+
+## 2. Full-Text Search with `bm25()`
+
+Rank matching documents by text relevance using `ORDER BY bm25(...) DESC LIMIT N`:
+
+```sql
+SELECT id, title, round(bm25(body, 'embeddings search'), 3) AS score
+FROM docs
+ORDER BY bm25(body, 'embeddings search') DESC
+LIMIT 3;
+```
+
+CoordinatorDB uses `idx_body` automatically to score only documents containing the search terms.
+
+## 3. Vector Nearest-Neighbor Search
+
+Find the closest embeddings using `ORDER BY cosine_distance(...) ASC LIMIT N` (the distance function must match the metric declared in `idx_vec`):
+
+```sql
+SELECT id, title, round(cosine_distance(embedding, [0.5, 0.7, 0.0]), 4) AS dist
+FROM docs
+ORDER BY cosine_distance(embedding, [0.5, 0.7, 0.0]) ASC
+LIMIT 3;
+```
+
+::: sql-output
+| id | title | dist |
+| ---: | --- | ---: |
+| 3 | Hybrid Search | 0.0299 |
+| 2 | Vector Search | 0.1235 |
+| 1 | Columnar Storage | 0.3712 |
+:::
+
+You can add a regular `WHERE` clause (such as `WHERE category = 'guides'`) alongside vector search. By default (`vector_search_filter_strategy = 'auto'`), CoordinatorDB checks how selective your filter is and expands HNSW candidates automatically so you still get a full `LIMIT` of matches.
+
+## 4. Combine Both with Hybrid Search (`rrf_score`)
+
+BM25 scores and cosine distances are on completely different scales, so adding them directly rarely works well. Instead, rank each branch (`1, 2, 3, ...`) and combine the ranks with **Reciprocal Rank Fusion** using `rrf_score(rank)`:
+
+```sql
+WITH
+    text_hits AS (
+        SELECT id, row_number() OVER () AS rnk
+        FROM docs
+        ORDER BY bm25(body, 'embeddings search') DESC
+        LIMIT 20
+    ),
+    vec_hits AS (
+        SELECT id, row_number() OVER () AS rnk
+        FROM docs
+        ORDER BY cosine_distance(embedding, [0.5, 0.7, 0.0]) ASC
+        LIMIT 20
+    ),
+    fused AS (
+        SELECT id, rrf_score(rnk) AS score FROM text_hits
+        UNION ALL
+        SELECT id, rrf_score(rnk) AS score FROM vec_hits
+    )
+SELECT d.id, d.title, round(sum(f.score), 4) AS hybrid_score
+FROM fused AS f
+JOIN docs AS d ON d.id = f.id
+GROUP BY d.id, d.title
+ORDER BY hybrid_score DESC
+LIMIT 3;
+```
+
+Documents that rank near the top of **both** keyword search and vector search float cleanly to the #1 spot.
+
+## 5. Tuning Recall and Speed
+
+If you want higher vector recall on large datasets (or faster searches when a slightly lower recall is fine), adjust HNSW query settings per session or per query:
+
+```sql
+SELECT id, title
+FROM docs
+ORDER BY cosine_distance(embedding, [0.5, 0.7, 0.0]) ASC
+LIMIT 10
+SETTINGS
+    hnsw_candidate_list_size_for_search = 512,
+    vector_search_index_fetch_multiplier = 2.0;
+```
+
+## See Also
+
+- [Indexes (Full-Text, Vector, and Hybrid)](../../sql/indexes.mdx)
+- [Search and Vector Functions](../../sql/functions/search-and-vector.mdx)
+- [QBit Data Type](../../sql/data-types/qbit.mdx)
+- [Configuration Overview](../../operations/configuration/overview.mdx)

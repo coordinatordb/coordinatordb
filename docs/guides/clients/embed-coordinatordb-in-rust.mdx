@@ -1,0 +1,163 @@
+---
+title: "Embed CoordinatorDB in a Rust Application"
+description: "Run CoordinatorDB in-process using Connection::open, open_in_memory, ServerContext for multi-threading, parameterized and prepared queries, query_stream, and ErrorCode."
+language: en
+navigation:
+  label: "Embed in Rust"
+---
+
+# Embed CoordinatorDB in a Rust Application
+
+When you are building a Rust service, CLI tool, or desktop app, you do not need to manage a separate database daemon. Add the `coordinator` crate and run the full SQL engine and `.cdb` storage engine directly inside your own binary with zero network overhead.
+
+## 1. Open an In-Memory or Persistent Database
+
+Use `Connection::open_in_memory()` for fast unit tests or temporary scratch analytics, and `Connection::open(...)` (or `Connection::open_with_config(...)`) for durable storage on disk:
+
+```rust
+use std::path::Path;
+use coordinator::{Connection, DataType, EngineConfig, Value};
+
+fn main() -> coordinator::Result<()> {
+    // Ephemeral in-memory catalog (discarded when dropped)
+    let mut mem = Connection::open_in_memory()?;
+    mem.execute("CREATE TABLE scratch (n Int64); INSERT INTO scratch VALUES (42);")?;
+
+    // Persistent directory on disk (holds an exclusive lock on system-head.cdb)
+    let mut db = Connection::open_with_config(
+        Path::new("./app-data"),
+        EngineConfig::default(),
+    )?;
+
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS products (id Int64, name String, price Float64) ORDER BY id;
+         INSERT INTO products VALUES (1, 'Keyboard', 120.0), (2, 'Mouse', 45.0);",
+    )?;
+
+    let res = db.query("SELECT id, name FROM products ORDER BY id")?;
+    assert_eq!(res.columns, ["id", "name"]);
+    assert_eq!(res.types, [DataType::Int64, DataType::String]);
+    assert_eq!(res.rows[0], [Value::Int64(1), Value::string("Keyboard")]);
+    Ok(())
+}
+```
+
+## 2. Share One Database Across Threads with `ServerContext`
+
+Each `Connection` is `Send` and owns its own session state (active database, `SET` settings, `TEMPORARY` tables, prepared statements, and open transactions), so one `Connection` executes one statement at a time.
+
+To run queries concurrently across worker threads without reopening files, open the directory once, grab its `ServerContext`, and create lightweight sessions with `Connection::open_with_context`:
+
+```rust
+use std::path::Path;
+use std::thread;
+use coordinator::Connection;
+
+fn run_workers(path: &Path) -> coordinator::Result<()> {
+    let primary = Connection::open(path)?;
+    let ctx = primary.server_context()?;
+
+    let handles: Vec<_> = (0..4)
+        .map(|worker_id| {
+            let ctx = ctx.clone();
+            thread::spawn(move || -> coordinator::Result<usize> {
+                let mut conn = Connection::open_with_context(&ctx)?;
+                let res = conn.query("SELECT count() FROM products")?;
+                println!("worker {worker_id}: {:?}", res.rows[0][0]);
+                Ok(res.rows.len())
+            })
+        })
+        .collect();
+
+    for handle in handles {
+        handle.join().expect("worker thread panicked")?;
+    }
+    Ok(())
+}
+```
+
+If you want a new session to inherit the current connection's selected database and access policy, call `primary.open_sibling()?`.
+
+## 3. Run Parameterized and Prepared Queries
+
+Always bind dynamic values instead of formatting them into SQL strings. Use `query_with_params` for positional placeholders (`$1`, `?`), `query_with_named_params` for named placeholders (`:name`, `@name`, `{name:Type}`), and `prepare` + `execute_prepared` for hot loops:
+
+```rust
+use coordinator::{Connection, Value};
+
+fn lookup_products(db: &mut Connection) -> coordinator::Result<()> {
+    // One-off positional parameters
+    let cheap = db.query_with_params(
+        "SELECT name FROM products WHERE price <= $1 ORDER BY id",
+        &[Value::Float64(50.0)],
+    )?;
+    assert_eq!(cheap.rows[0][0], Value::string("Mouse"));
+
+    // One-off named parameters
+    let exact = db.query_with_named_params(
+        "SELECT id FROM products WHERE name = :target",
+        &[("target", Value::string("Keyboard"))],
+    )?;
+    assert_eq!(exact.rows[0][0], Value::Int64(1));
+
+    // Prepared statement for repeated calls
+    db.prepare("by_id", "SELECT name, price FROM products WHERE id = $1")?;
+    for id in [1_i64, 2_i64] {
+        let row = db.execute_prepared("by_id", &[Value::Int64(id)])?;
+        println!("id={id}: {:?}", row.rows[0]);
+    }
+    db.deallocate("by_id")?;
+    Ok(())
+}
+```
+
+Use `prepare_typed` when you want to lock down parameter `DataType`s upfront, or `deallocate_all()` to clear every prepared statement on the session.
+
+## 4. Stream Large Results with `query_stream`
+
+`db.query(...)` collects all rows into memory. When scanning millions of rows, use `query_stream` (or `query_stream_readonly`, `query_stream_with_params`, `query_stream_with_named_params`) to pull bounded batches one at a time:
+
+```rust
+use coordinator::Connection;
+
+fn count_rows_streaming(db: &mut Connection) -> coordinator::Result<usize> {
+    let mut stream = db.query_stream("SELECT id, name FROM products ORDER BY id")?;
+    println!("Columns: {:?}", stream.metadata().columns);
+
+    let mut total = 0;
+    while let Some(batch) = stream.next_batch()? {
+        total += batch.rows.len();
+    }
+    Ok(total)
+}
+```
+
+For zero-row-materialization columnar processing, call `stream.next_block_batch()?` instead of `next_batch()`. Dropping a `QueryStream` early automatically cleans up statement state. For large streaming writes, push chunks with `query_batch_bytes_with_settings` or `query_batch_records_with_settings` and finalize with `finish_batch()` (or discard with `abort_batch()`).
+
+## 5. Handle Errors Cleanly with `ErrorCode`
+
+Never match on free-form error text. Every `coordinator::Error` carries a stable `ErrorCode` enum value:
+
+```rust
+use coordinator::{Connection, ErrorCode};
+
+fn handle_errors(db: &mut Connection) {
+    match db.query("SELECT * FROM missing_table") {
+        Ok(_) => {}
+        Err(err) => match err.error_code() {
+            ErrorCode::UnknownTable => eprintln!("table does not exist yet"),
+            ErrorCode::TransactionConflict => eprintln!("retry the transaction"),
+            ErrorCode::UniqueViolation => eprintln!("duplicate key rejected"),
+            ErrorCode::TimeoutExceeded => eprintln!("query hit max_query_time"),
+            other => eprintln!("SQL error {other:?}: {}", err.message()),
+        },
+    }
+}
+```
+
+## See Also
+
+- [Connect from HTTP, CLI Scripts, and Rust](./connect-http-cli-rust.mdx)
+- [Embedded Rust API](../../clients/rust.mdx)
+- [Error Codes Reference](../../operations/error-codes.mdx)
+- [Use MVCC Transactions and Savepoints](../transactions/use-mvcc-transactions-and-savepoints.mdx)

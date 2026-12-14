@@ -7,47 +7,248 @@
         "overview",
         "installation",
         "quickstart",
-        {
-          "group": "Guides",
-          "page": "guides/overview",
-          "pages": [
-            "guides/list-tables"
-          ]
-        },
         "changelog",
         "glossary"
       ]
     },
     {
-      "group": "Import & Export",
+      "group": "Guides",
       "pages": [
-        "data/overview",
-        "data/data-sources",
-        "data/multiple-files",
-        "data/insert",
+        "guides/index",
         {
-          "group": "CSV Files",
-          "page": "data/csv/overview",
+          "group": "Getting started",
           "pages": [
-            "data/csv/tips"
+            "guides/getting-started/install-and-start-server",
+            "guides/getting-started/browser-playground",
+            "guides/getting-started/list-tables",
+            "guides/getting-started/cli-console-tips"
           ]
         },
         {
-          "group": "JSON Files",
-          "page": "data/json/overview",
+          "group": "SQL basics",
           "pages": [
-            "data/json/json-type",
-            "data/json/json-functions"
+            "guides/sql-basics/filter-and-sort-data",
+            "guides/sql-basics/work-with-nulls-and-defaults",
+            "guides/sql-basics/friendly-sql-shortcuts",
+            "guides/sql-basics/sample-large-tables"
           ]
         },
         {
-          "group": "Parquet Files",
-          "page": "data/parquet/overview",
+          "group": "Tables & schemas",
           "pages": [
-            "data/parquet/tips"
+            "guides/tables/inspect-table-schema",
+            "guides/tables/choose-table-engine-and-types",
+            "guides/tables/generated-columns-and-collations",
+            "guides/tables/evolve-table-schema"
           ]
         },
-        "data/other-formats"
+        {
+          "group": "CSV & TSV",
+          "pages": [
+            "guides/csv/read-and-load-csv",
+            "guides/csv/export-and-convert-csv",
+            "guides/csv/load-multiple-csv-files",
+            "guides/csv/clean-messy-csv-data"
+          ]
+        },
+        {
+          "group": "JSON",
+          "pages": [
+            "guides/json/load-json-lines",
+            "guides/json/store-native-json-columns",
+            "guides/json/extract-fields-with-json-functions",
+            "guides/json/optimize-json-with-type-hints"
+          ]
+        },
+        {
+          "group": "Parquet & Arrow",
+          "pages": [
+            "guides/parquet/import-and-export-files",
+            "guides/parquet/query-and-export-parquet",
+            "guides/parquet/tune-parquet-compression-and-row-groups",
+            "guides/parquet/stream-arrow-ipc-files"
+          ]
+        },
+        {
+          "group": "Binary formats",
+          "pages": [
+            "guides/binary/choose-a-binary-format",
+            "guides/binary/import-and-export-messagepack",
+            "guides/binary/exchange-ml-data-with-numpy",
+            "guides/binary/load-protobuf-and-column-blocks"
+          ]
+        },
+        {
+          "group": "Upserts & sync",
+          "pages": [
+            "guides/upserts/upsert-and-sync-tables",
+            "guides/upserts/update-and-delete-with-joins",
+            "guides/upserts/sync-staging-batches-with-merge",
+            "guides/upserts/deduplicate-tables-and-handle-conflicts"
+          ]
+        },
+        {
+          "group": "Joins",
+          "pages": [
+            "guides/joins/combine-tables-with-joins",
+            "guides/joins/filter-matches-with-semi-and-anti-joins",
+            "guides/joins/top-n-per-parent-with-lateral-joins",
+            "guides/joins/match-nearest-timestamps-with-asof-join"
+          ]
+        },
+        {
+          "group": "Pivots & rollups",
+          "pages": [
+            "guides/pivots/pivot-and-subtotals",
+            "guides/pivots/conditional-aggregates-and-percentiles",
+            "guides/pivots/multi-level-grouping-sets",
+            "guides/pivots/approximate-distinct-counts-and-top-k"
+          ]
+        },
+        {
+          "group": "Time series",
+          "pages": [
+            "guides/time-series/bucket-timestamps-and-timezones",
+            "guides/time-series/time-series",
+            "guides/time-series/fill-missing-gaps-with-staleness",
+            "guides/time-series/rolling-windows-and-period-comparisons"
+          ]
+        },
+        {
+          "group": "Funnels & retention",
+          "pages": [
+            "guides/funnels/funnels-and-retention",
+            "guides/funnels/strict-conversion-funnels",
+            "guides/funnels/weekly-cohort-retention-tables",
+            "guides/funnels/user-journey-paths-with-sequence-next-node"
+          ]
+        },
+        {
+          "group": "Arrays & maps",
+          "pages": [
+            "guides/arrays/json-arrays-and-maps",
+            "guides/arrays/transform-arrays-with-lambdas",
+            "guides/arrays/unfold-parallel-arrays-with-array-join",
+            "guides/arrays/model-nested-records-and-maps"
+          ]
+        },
+        {
+          "group": "Trees & graphs",
+          "pages": [
+            "guides/graphs/generate-sequences-and-calendars",
+            "guides/graphs/trees-and-graphs",
+            "guides/graphs/roll-up-totals-across-a-hierarchy",
+            "guides/graphs/find-shortest-paths-and-cycles"
+          ]
+        },
+        {
+          "group": "Geospatial & H3",
+          "pages": [
+            "guides/geo/calculate-distances-and-areas",
+            "guides/geo/work-with-wkt-geojson-and-polygons",
+            "guides/geo/geo-and-h3",
+            "guides/geo/build-h3-heatmaps-and-proximity-search"
+          ]
+        },
+        {
+          "group": "Full-text search",
+          "pages": [
+            "guides/full-text/add-full-text-search-with-bm25",
+            "guides/full-text/filter-and-paginate-text-search",
+            "guides/full-text/tune-bm25-relevance-and-regex",
+            "guides/full-text/search-across-multiple-columns"
+          ]
+        },
+        {
+          "group": "Vector & hybrid search",
+          "pages": [
+            "guides/vector-search/nearest-neighbor-search-with-hnsw",
+            "guides/vector-search/filtered-vector-search-and-recall-tuning",
+            "guides/vector-search/compact-embeddings-with-qbit-and-float16",
+            "guides/vector-search/hybrid-search"
+          ]
+        },
+        {
+          "group": "Materialized views",
+          "pages": [
+            "guides/materialized-views/filter-and-route-streams-with-incremental-views",
+            "guides/materialized-views/live-rollups",
+            "guides/materialized-views/schedule-snapshots-and-append-history",
+            "guides/materialized-views/chain-materialized-views-and-monitor-health"
+          ]
+        },
+        {
+          "group": "Functions & procedures",
+          "pages": [
+            "guides/functions/functions-and-prepared-queries",
+            "guides/functions/write-reusable-table-functions",
+            "guides/functions/create-custom-aggregate-functions",
+            "guides/functions/automate-workflows-with-stored-procedures"
+          ]
+        },
+        {
+          "group": "Transactions & triggers",
+          "pages": [
+            "guides/transactions/use-mvcc-transactions-and-savepoints",
+            "guides/transactions/enforce-data-quality-with-constraints-and-sequences",
+            "guides/transactions/audit-and-validate-writes-with-triggers",
+            "guides/transactions/transactions-triggers-procedures"
+          ]
+        },
+        {
+          "group": "Clients & HTTP API",
+          "pages": [
+            "guides/clients/connect-http-cli-rust",
+            "guides/clients/build-safe-http-integrations",
+            "guides/clients/automate-pipelines-with-the-cli",
+            "guides/clients/embed-coordinatordb-in-rust"
+          ]
+        },
+        {
+          "group": "Performance & indexes",
+          "pages": [
+            "guides/performance/design-fast-sorting-keys-and-codecs",
+            "guides/performance/tune-slow-queries",
+            "guides/performance/accelerate-lookups-with-projections-and-dictionaries",
+            "guides/performance/prevent-out-of-memory-and-spill-to-disk"
+          ]
+        },
+        {
+          "group": "Partitioning & TTL",
+          "pages": [
+            "guides/partitioning/partition-tables-by-month",
+            "guides/partitioning/drop-detach-and-attach-partitions",
+            "guides/partitioning/auto-expire-and-rollup-data-with-ttl",
+            "guides/partitioning/inspect-and-compact-data-parts"
+          ]
+        },
+        {
+          "group": "Cloud storage (S3 / R2)",
+          "pages": [
+            "guides/cloud-storage/store-tables-on-cloudflare-r2",
+            "guides/cloud-storage/connect-aws-s3-or-minio",
+            "guides/cloud-storage/partitioning-ttl-s3-r2",
+            "guides/cloud-storage/auto-spillover-and-zero-copy-cold-starts"
+          ]
+        },
+        {
+          "group": "Security & backups",
+          "pages": [
+            "guides/security/secure-your-server",
+            "guides/security/expose-http-and-playground-behind-nginx",
+            "guides/security/backup-and-pitr",
+            "guides/security/run-coordinatordb-in-production"
+          ]
+        },
+        {
+          "group": "Clustering & HA",
+          "pages": [
+            "guides/cluster/set-up-primary-replica-replication",
+            "guides/cluster/highly-available-cluster",
+            "guides/cluster/scale-and-failover-with-raft-metastore",
+            "guides/cluster/tune-distributed-queries-and-transactions"
+          ]
+        }
       ]
     },
     {
@@ -120,6 +321,7 @@
           "pages": [
             "sql/data-types/aggregate-function",
             "sql/data-types/array",
+            "sql/data-types/bitmap",
             "sql/data-types/boolean",
             "sql/data-types/date",
             "sql/data-types/datetime",
@@ -149,6 +351,7 @@
             "sql/functions/aggregates",
             "sql/functions/array",
             "sql/functions/bit",
+            "sql/functions/bitmap",
             "sql/functions/date-and-time",
             "sql/functions/geospatial",
             "sql/functions/hash-and-encoding",
@@ -195,6 +398,38 @@
       ]
     },
     {
+      "group": "Import & Export",
+      "pages": [
+        "data/overview",
+        "data/data-sources",
+        "data/multiple-files",
+        "data/insert",
+        {
+          "group": "CSV Files",
+          "page": "data/csv/overview",
+          "pages": [
+            "data/csv/tips"
+          ]
+        },
+        {
+          "group": "JSON Files",
+          "page": "data/json/overview",
+          "pages": [
+            "data/json/json-type",
+            "data/json/json-functions"
+          ]
+        },
+        {
+          "group": "Parquet Files",
+          "page": "data/parquet/overview",
+          "pages": [
+            "data/parquet/tips"
+          ]
+        },
+        "data/other-formats"
+      ]
+    },
+    {
       "group": "Client APIs",
       "pages": [
         "clients/overview",
@@ -213,9 +448,29 @@
       ]
     },
     {
-      "group": "Performance & Operations",
+      "group": "Operations",
       "pages": [
         "operations/overview",
+        {
+          "group": "Server & Remote",
+          "page": "server/overview",
+          "pages": [
+            "server/setup",
+            "server/http-api",
+            "server/playground",
+            "server/protocol",
+            "server/reverse-proxy"
+          ]
+        },
+        {
+          "group": "Cluster & High Availability",
+          "page": "cluster/overview",
+          "pages": [
+            "cluster/replication",
+            "cluster/metastore",
+            "cluster/distributed-queries"
+          ]
+        },
         {
           "group": "Performance",
           "page": "operations/performance/overview",
@@ -246,26 +501,6 @@
         },
         "operations/logging",
         "operations/error-codes"
-      ]
-    },
-    {
-      "group": "Server & Remote",
-      "pages": [
-        "server/overview",
-        "server/setup",
-        "server/http-api",
-        "server/playground",
-        "server/protocol",
-        "server/reverse-proxy"
-      ]
-    },
-    {
-      "group": "Cluster & High Availability",
-      "pages": [
-        "cluster/overview",
-        "cluster/replication",
-        "cluster/metastore",
-        "cluster/distributed-queries"
       ]
     },
     {

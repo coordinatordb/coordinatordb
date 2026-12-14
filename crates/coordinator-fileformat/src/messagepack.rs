@@ -581,6 +581,15 @@ fn convert(ty: &DataType, pack: &Pack) -> Result<Value> {
             Pack::Str(bytes) | Pack::Bin(bytes) => Ok(Value::String(bytes.clone().into())),
             _ => Err(conversion(ty, "non-string value")),
         },
+        DataType::Bitmap => match pack {
+            Pack::Bin(bytes) => Ok(Value::Bitmap(coordinator_types::BitmapValue::from_bytes(
+                bytes,
+            )?)),
+            Pack::Str(bytes) => Ok(Value::Bitmap(coordinator_types::BitmapValue::parse_text(
+                bytes,
+            )?)),
+            _ => Err(conversion(ty, "non-bitmap value")),
+        },
         DataType::FixedString(length) => match pack {
             Pack::Str(bytes) | Pack::Bin(bytes) => {
                 if bytes.len() > *length as usize {
@@ -1285,6 +1294,14 @@ fn write_value(
         }
         DataType::String | DataType::FixedString(_) => match value {
             Value::String(bytes) => write_bin(bytes, out),
+            _ => Err(mismatch(ty, value)),
+        },
+        DataType::Bitmap => match value {
+            Value::Bitmap(bm) => {
+                let mut raw = Vec::with_capacity(bm.encoded_len());
+                bm.to_bytes(&mut raw);
+                write_bin(&raw, out)
+            }
             _ => Err(mismatch(ty, value)),
         },
         DataType::IPv6 => match value {

@@ -1,0 +1,125 @@
+---
+title: "Drop, Detach, and Attach Partitions"
+description: "Remove old months instantly with DROP PARTITION, hide and restore partitions safely with DETACH and ATTACH, attach individual parts, and compact one partition with OPTIMIZE TABLE."
+language: en
+navigation:
+  label: "Drop, Detach & Attach"
+---
+
+# Drop, Detach, and Attach Partitions
+
+Deleting millions of old rows with `DELETE FROM ... WHERE ts < ...` rewrites masks across parts. On a partitioned `MergeColumns` table, `CHANGE TABLE` partition commands act on whole partitions at once — finishing almost instantly while active queries keep reading safely on their pinned snapshot.
+
+## 1. Check Exact Partition IDs First
+
+Before dropping or detaching anything, inspect the active partitions and part names in `system.data_parts`:
+
+```sql
+SELECT
+    partition_id,
+    partition_value,
+    data_part_name,
+    row_count,
+    compressed_bytes
+FROM system.data_parts
+WHERE database_name = 'default'
+  AND table_name = 'events'
+  AND is_active = 1
+ORDER BY partition_id, data_part_name;
+```
+
+::: sql-output
+| partition_id | partition_value | data_part_name | row_count | compressed_bytes |
+| --- | --- | --- | ---: | ---: |
+| 202601 | 202601 | 202601_1_4_1 | 1250000 | 48120300 |
+| 202602 | 202602 | 202602_5_8_1 | 1310000 | 50410900 |
+| 202603 | 202603 | 202603_9_9_0 | 420000 | 16204100 |
+| 202603 | 202603 | 202603_10_10_0 | 395000 | 15380200 |
+:::
+
+Every partition command accepts either:
+
+- **A partition value**: `PARTITION 202601` (great for single-column integer keys like `to_yyyymm(ts)`).
+- **An exact `partition_id` string**: `PARTITION ID '202601'` (especially handy for composite tuple partitions).
+
+Targeting a partition that does not exist raises `UNKNOWN_PARTITION` (`1128`).
+
+## 2. Hide a Partition Safely with `DETACH PARTITION`
+
+When you want to retire a month without permanently deleting its files yet, **detach** it. CoordinatorDB moves the partition's parts into the table's virtual `detached/` folder inside its container storage:
+
+```sql
+CHANGE TABLE events DETACH PARTITION 202602;
+```
+
+Right away:
+
+- `SELECT` queries no longer see any rows from `202602`.
+- The files remain intact in `detached/` in case someone asks for them back.
+
+## 3. Bring Back a Partition or a Single Part with `ATTACH`
+
+Changed your mind? Re-attach the entire month with one command:
+
+```sql
+CHANGE TABLE events ATTACH PARTITION 202602;
+```
+
+You can also re-attach a single named part from `detached/` using `ATTACH PART`:
+
+```sql
+CHANGE TABLE events ATTACH PART '202602_5_8_1';
+```
+
+Verify the restored partition is active again:
+
+```sql
+SELECT partition_id, count() AS parts, sum(row_count) AS rows
+FROM system.data_parts
+WHERE database_name = 'default'
+  AND table_name = 'events'
+  AND is_active = 1
+GROUP BY partition_id
+ORDER BY partition_id;
+```
+
+::: sql-output
+| partition_id | parts | rows |
+| --- | ---: | ---: |
+| 202601 | 1 | 1250000 |
+| 202602 | 1 | 1310000 |
+| 202603 | 2 | 815000 |
+:::
+
+## 4. Permanently Delete an Old Month with `DROP PARTITION`
+
+Once a month is past its retention window, drop it completely:
+
+```sql
+CHANGE TABLE events DROP PARTITION 202601;
+
+-- Equivalent using the exact partition ID string:
+CHANGE TABLE events DROP PARTITION ID '202601';
+```
+
+Running `DROP PARTITION` marks all parts in `202601` inactive immediately. Any in-flight queries that started before the drop finish cleanly on their snapshot, and CoordinatorDB reclaims the disk space once readers release those parts.
+
+## 5. Compact Only One Busy Partition
+
+If the current month (`202603`) received lots of small inserts or row deletes, compact just that month without rewriting older, already-merged partitions:
+
+```sql
+OPTIMIZE TABLE events PARTITION 202603 FINAL;
+
+-- Or by exact partition ID:
+OPTIMIZE TABLE events PARTITION ID '202603' FINAL;
+```
+
+> Partition management commands (`DROP`, `DETACH`, `ATTACH`, `MOVE`) and `OPTIMIZE TABLE` are maintenance operations — they cannot run inside an open `BEGIN ... COMMIT` transaction.
+
+## See Also
+
+- [Partition Tables by Month](./partition-tables-by-month.mdx)
+- [Auto-Expire, Roll Up, and Recompress Data with TTL](./auto-expire-and-rollup-data-with-ttl.mdx)
+- [CHANGE TABLE Statement](../../sql/statements/change-table.mdx)
+- [OPTIMIZE TABLE Statement](../../sql/statements/optimize.mdx)

@@ -19428,3 +19428,428 @@ pub static DOC_SEQUENCE_NEXT_NODE: FunctionDocumentation = FunctionDocumentation
     deterministic: Some(true),
     higher_order: Some(false),
 };
+
+pub static DOC_BITMAP_EMPTY: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Creates an empty 64-bit Roaring `Bitmap`."#,
+    syntax: r#"bitmap_empty()"#,
+    arguments: r#"None."#,
+    parameters: r#""#,
+    returned_value: r#"An empty `Bitmap`."#,
+    examples: r#"SELECT bitmap_cardinality(bitmap_empty());"#,
+    introduced_in: r#"0.1.17"#,
+    categories: r#"Bitmap"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_BITMAP_BUILD: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Builds a 64-bit Roaring `Bitmap` from an array of non-negative 8..64-bit integers."#,
+    syntax: r#"bitmap_build(arr)"#,
+    arguments: r#"- `arr` — `Array` of 8..64-bit integers (`NULL` elements are ignored; negative values fail)."#,
+    parameters: r#""#,
+    returned_value: r#"A `Bitmap` containing the distinct elements of `arr`."#,
+    examples: r#"SELECT bitmap_to_array(bitmap_build([3, 1, 3, 2]));"#,
+    introduced_in: r#"0.1.17"#,
+    categories: r#"Bitmap"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_BITMAP_FROM_RANGE: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Creates a `Bitmap` containing all integers in the half-open interval `[start, end)`."#,
+    syntax: r#"bitmap_from_range(start, end)"#,
+    arguments: r#"- `start` — Inclusive lower bound (non-negative integer).
+- `end` — Exclusive upper bound (non-negative integer)."#,
+    parameters: r#""#,
+    returned_value: r#"A `Bitmap` containing `[start, end)`, or empty if `start >= end`."#,
+    examples: r#"SELECT bitmap_cardinality(bitmap_from_range(10, 20));"#,
+    introduced_in: r#"0.1.17"#,
+    categories: r#"Bitmap"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_BITMAP_TO_ARRAY: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Materializes the sorted elements of a `Bitmap` as `Array(UInt64)`."#,
+    syntax: r#"bitmap_to_array(b)"#,
+    arguments: r#"- `b` — `Bitmap` value."#,
+    parameters: r#""#,
+    returned_value: r#"Sorted `Array(UInt64)` of all elements in `b`."#,
+    examples: r#"SELECT bitmap_to_array(bitmap_build([10, 2, 5]));"#,
+    introduced_in: r#"0.1.17"#,
+    categories: r#"Bitmap"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_BITMAP_TO_STRING: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Formats the sorted elements of a `Bitmap` as a comma-separated string (`'1,2,3'`)."#,
+    syntax: r#"bitmap_to_string(b)"#,
+    arguments: r#"- `b` — `Bitmap` value."#,
+    parameters: r#""#,
+    returned_value: r#"`String` listing elements in ascending order."#,
+    examples: r#"SELECT bitmap_to_string(bitmap_build([3, 1, 2]));"#,
+    introduced_in: r#"0.1.17"#,
+    categories: r#"Bitmap"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_BITMAP_TO_BYTES: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Serializes a `Bitmap` into its portable 64-bit Roaring binary representation (empty bitmap = empty byte string)."#,
+    syntax: r#"bitmap_to_bytes(b)"#,
+    arguments: r#"- `b` — `Bitmap` value."#,
+    parameters: r#""#,
+    returned_value: r#"Raw portable 64-bit Roaring bytes as `String`."#,
+    examples: r#"SELECT length(bitmap_to_bytes(bitmap_build([1, 2, 3])));"#,
+    introduced_in: r#"0.1.17"#,
+    categories: r#"Bitmap"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_BITMAP_FROM_BYTES: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Deserializes a `Bitmap` from its portable 64-bit Roaring binary representation."#,
+    syntax: r#"bitmap_from_bytes(bytes)"#,
+    arguments: r#"- `bytes` — `String` or `FixedString` holding portable 64-bit Roaring bytes."#,
+    parameters: r#""#,
+    returned_value: r#"Decoded `Bitmap`."#,
+    examples: r#"SELECT bitmap_cardinality(bitmap_from_bytes(bitmap_to_bytes(bitmap_build([1, 2]))));"#,
+    introduced_in: r#"0.1.17"#,
+    categories: r#"Bitmap"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_BITMAP_AND: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Computes the set intersection of two `Bitmap` values."#,
+    syntax: r#"bitmap_and(a, b)"#,
+    arguments: r#"- `a`, `b` — `Bitmap` values."#,
+    parameters: r#""#,
+    returned_value: r#"`Bitmap` containing elements present in both `a` and `b`."#,
+    examples: r#"SELECT bitmap_to_array(bitmap_and(bitmap_build([1, 2, 3]), bitmap_build([2, 3, 4])));"#,
+    introduced_in: r#"0.1.17"#,
+    categories: r#"Bitmap"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_BITMAP_OR: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Computes the set union of two `Bitmap` values."#,
+    syntax: r#"bitmap_or(a, b)"#,
+    arguments: r#"- `a`, `b` — `Bitmap` values."#,
+    parameters: r#""#,
+    returned_value: r#"`Bitmap` containing elements present in `a` or `b`."#,
+    examples: r#"SELECT bitmap_to_array(bitmap_or(bitmap_build([1, 2]), bitmap_build([2, 3])));"#,
+    introduced_in: r#"0.1.17"#,
+    categories: r#"Bitmap"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_BITMAP_XOR: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Computes the symmetric difference of two `Bitmap` values."#,
+    syntax: r#"bitmap_xor(a, b)"#,
+    arguments: r#"- `a`, `b` — `Bitmap` values."#,
+    parameters: r#""#,
+    returned_value: r#"`Bitmap` containing elements present in exactly one of `a` or `b`."#,
+    examples: r#"SELECT bitmap_to_array(bitmap_xor(bitmap_build([1, 2]), bitmap_build([2, 3])));"#,
+    introduced_in: r#"0.1.17"#,
+    categories: r#"Bitmap"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_BITMAP_ANDNOT: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Computes the set difference `a \ b` of two `Bitmap` values."#,
+    syntax: r#"bitmap_andnot(a, b)"#,
+    arguments: r#"- `a`, `b` — `Bitmap` values."#,
+    parameters: r#""#,
+    returned_value: r#"`Bitmap` containing elements in `a` that are not in `b`."#,
+    examples: r#"SELECT bitmap_to_array(bitmap_andnot(bitmap_build([1, 2, 3]), bitmap_build([2])));"#,
+    introduced_in: r#"0.1.17"#,
+    categories: r#"Bitmap"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_BITMAP_AND_CARDINALITY: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Returns the exact cardinality of the intersection of two `Bitmap` values without allocating an intermediate bitmap."#,
+    syntax: r#"bitmap_and_cardinality(a, b)"#,
+    arguments: r#"- `a`, `b` — `Bitmap` values."#,
+    parameters: r#""#,
+    returned_value: r#"`UInt64` count of elements in both `a` and `b`."#,
+    examples: r#"SELECT bitmap_and_cardinality(bitmap_build([1, 2, 3]), bitmap_build([2, 3, 4]));"#,
+    introduced_in: r#"0.1.17"#,
+    categories: r#"Bitmap"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_BITMAP_OR_CARDINALITY: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Returns the exact cardinality of the union of two `Bitmap` values without allocating an intermediate bitmap."#,
+    syntax: r#"bitmap_or_cardinality(a, b)"#,
+    arguments: r#"- `a`, `b` — `Bitmap` values."#,
+    parameters: r#""#,
+    returned_value: r#"`UInt64` count of distinct elements across `a` and `b`."#,
+    examples: r#"SELECT bitmap_or_cardinality(bitmap_build([1, 2]), bitmap_build([2, 3]));"#,
+    introduced_in: r#"0.1.17"#,
+    categories: r#"Bitmap"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_BITMAP_XOR_CARDINALITY: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Returns the exact cardinality of the symmetric difference of two `Bitmap` values without allocating an intermediate bitmap."#,
+    syntax: r#"bitmap_xor_cardinality(a, b)"#,
+    arguments: r#"- `a`, `b` — `Bitmap` values."#,
+    parameters: r#""#,
+    returned_value: r#"`UInt64` count of elements in exactly one of `a` or `b`."#,
+    examples: r#"SELECT bitmap_xor_cardinality(bitmap_build([1, 2]), bitmap_build([2, 3]));"#,
+    introduced_in: r#"0.1.17"#,
+    categories: r#"Bitmap"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_BITMAP_ANDNOT_CARDINALITY: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Returns the exact cardinality of the set difference `a \ b` without allocating an intermediate bitmap."#,
+    syntax: r#"bitmap_andnot_cardinality(a, b)"#,
+    arguments: r#"- `a`, `b` — `Bitmap` values."#,
+    parameters: r#""#,
+    returned_value: r#"`UInt64` count of elements in `a` not in `b`."#,
+    examples: r#"SELECT bitmap_andnot_cardinality(bitmap_build([1, 2, 3]), bitmap_build([2]));"#,
+    introduced_in: r#"0.1.17"#,
+    categories: r#"Bitmap"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_BITMAP_CARDINALITY: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Returns the number of distinct elements stored in a `Bitmap`."#,
+    syntax: r#"bitmap_cardinality(b)"#,
+    arguments: r#"- `b` — `Bitmap` value."#,
+    parameters: r#""#,
+    returned_value: r#"`UInt64` element count."#,
+    examples: r#"SELECT bitmap_cardinality(bitmap_build([1, 2, 2, 3]));"#,
+    introduced_in: r#"0.1.17"#,
+    categories: r#"Bitmap"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_BITMAP_IS_EMPTY: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Returns `true` if the `Bitmap` contains no elements."#,
+    syntax: r#"bitmap_is_empty(b)"#,
+    arguments: r#"- `b` — `Bitmap` value."#,
+    parameters: r#""#,
+    returned_value: r#"`Bool` (`true` when empty, `false` otherwise)."#,
+    examples: r#"SELECT bitmap_is_empty(bitmap_empty());"#,
+    introduced_in: r#"0.1.17"#,
+    categories: r#"Bitmap"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_BITMAP_CONTAINS: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Checks whether a `Bitmap` contains the given integer element."#,
+    syntax: r#"bitmap_contains(b, x)"#,
+    arguments: r#"- `b` — `Bitmap` value.
+- `x` — 8..64-bit integer to test (negative values always return `false`)."#,
+    parameters: r#""#,
+    returned_value: r#"`Bool`."#,
+    examples: r#"SELECT bitmap_contains(bitmap_build([1, 5, 9]), 5);"#,
+    introduced_in: r#"0.1.17"#,
+    categories: r#"Bitmap"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_BITMAP_HAS_ALL: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Checks whether `a` is a superset of `b` (every element of `b` is present in `a`)."#,
+    syntax: r#"bitmap_has_all(a, b)"#,
+    arguments: r#"- `a`, `b` — `Bitmap` values."#,
+    parameters: r#""#,
+    returned_value: r#"`Bool`."#,
+    examples: r#"SELECT bitmap_has_all(bitmap_build([1, 2, 3]), bitmap_build([1, 3]));"#,
+    introduced_in: r#"0.1.17"#,
+    categories: r#"Bitmap"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_BITMAP_HAS_ANY: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Checks whether two `Bitmap` values share at least one element."#,
+    syntax: r#"bitmap_has_any(a, b)"#,
+    arguments: r#"- `a`, `b` — `Bitmap` values."#,
+    parameters: r#""#,
+    returned_value: r#"`Bool`."#,
+    examples: r#"SELECT bitmap_has_any(bitmap_build([1, 2]), bitmap_build([2, 3]));"#,
+    introduced_in: r#"0.1.17"#,
+    categories: r#"Bitmap"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_BITMAP_MIN: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Returns the smallest element in a `Bitmap`, or `NULL` if it is empty."#,
+    syntax: r#"bitmap_min(b)"#,
+    arguments: r#"- `b` — `Bitmap` value."#,
+    parameters: r#""#,
+    returned_value: r#"`Nullable(UInt64)`."#,
+    examples: r#"SELECT bitmap_min(bitmap_build([10, 3, 7]));"#,
+    introduced_in: r#"0.1.17"#,
+    categories: r#"Bitmap"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_BITMAP_MAX: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Returns the largest element in a `Bitmap`, or `NULL` if it is empty."#,
+    syntax: r#"bitmap_max(b)"#,
+    arguments: r#"- `b` — `Bitmap` value."#,
+    parameters: r#""#,
+    returned_value: r#"`Nullable(UInt64)`."#,
+    examples: r#"SELECT bitmap_max(bitmap_build([10, 3, 7]));"#,
+    introduced_in: r#"0.1.17"#,
+    categories: r#"Bitmap"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_BITMAP_RANK: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Returns the number of elements in `b` that are less than or equal to `x`."#,
+    syntax: r#"bitmap_rank(b, x)"#,
+    arguments: r#"- `b` — `Bitmap` value.
+- `x` — 8..64-bit integer threshold."#,
+    parameters: r#""#,
+    returned_value: r#"`UInt64` count of elements `<= x`."#,
+    examples: r#"SELECT bitmap_rank(bitmap_build([1, 5, 10]), 5);"#,
+    introduced_in: r#"0.1.17"#,
+    categories: r#"Bitmap"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_BITMAP_ADD: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Returns a `Bitmap` with the non-negative integer `x` added."#,
+    syntax: r#"bitmap_add(b, x)"#,
+    arguments: r#"- `b` — `Bitmap` value.
+- `x` — Non-negative 8..64-bit integer."#,
+    parameters: r#""#,
+    returned_value: r#"Updated `Bitmap`."#,
+    examples: r#"SELECT bitmap_to_array(bitmap_add(bitmap_build([1, 2]), 5));"#,
+    introduced_in: r#"0.1.17"#,
+    categories: r#"Bitmap"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_BITMAP_REMOVE: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Returns a `Bitmap` with the integer `x` removed if present."#,
+    syntax: r#"bitmap_remove(b, x)"#,
+    arguments: r#"- `b` — `Bitmap` value.
+- `x` — 8..64-bit integer."#,
+    parameters: r#""#,
+    returned_value: r#"Updated `Bitmap`."#,
+    examples: r#"SELECT bitmap_to_array(bitmap_remove(bitmap_build([1, 2, 3]), 2));"#,
+    introduced_in: r#"0.1.17"#,
+    categories: r#"Bitmap"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_BITMAP_SUBSET_IN_RANGE: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Returns a `Bitmap` containing only the elements of `b` within the half-open interval `[start, end)`."#,
+    syntax: r#"bitmap_subset_in_range(b, start, end)"#,
+    arguments: r#"- `b` — `Bitmap` value.
+- `start` — Inclusive lower bound.
+- `end` — Exclusive upper bound."#,
+    parameters: r#""#,
+    returned_value: r#"Filtered `Bitmap`."#,
+    examples: r#"SELECT bitmap_to_array(bitmap_subset_in_range(bitmap_build([1, 5, 10, 15]), 5, 15));"#,
+    introduced_in: r#"0.1.17"#,
+    categories: r#"Bitmap"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_BITMAP_SUBSET_LIMIT: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Returns a paginated slice of `b`: skips the first `offset` sorted elements and keeps at most `limit` elements."#,
+    syntax: r#"bitmap_subset_limit(b, offset, limit)"#,
+    arguments: r#"- `b` — `Bitmap` value.
+- `offset` — Number of smallest elements to skip.
+- `limit` — Maximum number of elements to keep."#,
+    parameters: r#""#,
+    returned_value: r#"Paginated `Bitmap`."#,
+    examples: r#"SELECT bitmap_to_array(bitmap_subset_limit(bitmap_build([10, 20, 30, 40]), 1, 2));"#,
+    introduced_in: r#"0.1.17"#,
+    categories: r#"Bitmap"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_BITMAP_AGG: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Aggregates non-negative 8..64-bit integers in each group into a single 64-bit Roaring `Bitmap`."#,
+    syntax: r#"bitmap_agg(x)"#,
+    arguments: r#"- `x` — 8..64-bit integer expression (`NULL` values are skipped)."#,
+    parameters: r#""#,
+    returned_value: r#"`Bitmap` of all distinct values in the group."#,
+    examples: r#"SELECT day, bitmap_cardinality(bitmap_agg(user_id)) FROM events GROUP BY day;"#,
+    introduced_in: r#"0.1.17"#,
+    categories: r#"Aggregate Functions"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_BITMAP_UNION_AGG: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Computes the set union of all `Bitmap` values in a group (also callable via alias `bitmap_union` and supported in `SimpleAggregateFunction`)."#,
+    syntax: r#"bitmap_union_agg(b)"#,
+    arguments: r#"- `b` — `Bitmap` expression (`NULL` values are skipped)."#,
+    parameters: r#""#,
+    returned_value: r#"Combined `Bitmap`."#,
+    examples: r#"SELECT bitmap_cardinality(bitmap_union_agg(users)) FROM daily_users;"#,
+    introduced_in: r#"0.1.17"#,
+    categories: r#"Aggregate Functions"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_BITMAP_UNION_COUNT: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Returns the exact distinct count across the union of all `Bitmap` values in a group."#,
+    syntax: r#"bitmap_union_count(b)"#,
+    arguments: r#"- `b` — `Bitmap` expression (`NULL` values are skipped)."#,
+    parameters: r#""#,
+    returned_value: r#"`UInt64` exact cardinality of the union."#,
+    examples: r#"SELECT bitmap_union_count(users) AS total_dau FROM daily_users;"#,
+    introduced_in: r#"0.1.17"#,
+    categories: r#"Aggregate Functions"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_BITMAP_INTERSECT_AGG: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Computes the set intersection of all non-NULL `Bitmap` values in a group."#,
+    syntax: r#"bitmap_intersect_agg(b)"#,
+    arguments: r#"- `b` — `Bitmap` expression (`NULL` values are skipped)."#,
+    parameters: r#""#,
+    returned_value: r#"`Bitmap` of elements common to every row in the group."#,
+    examples: r#"SELECT bitmap_cardinality(bitmap_intersect_agg(users)) FROM daily_users;"#,
+    introduced_in: r#"0.1.17"#,
+    categories: r#"Aggregate Functions"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_BITMAP_XOR_AGG: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Computes the symmetric difference (XOR) across all non-NULL `Bitmap` values in a group."#,
+    syntax: r#"bitmap_xor_agg(b)"#,
+    arguments: r#"- `b` — `Bitmap` expression (`NULL` values are skipped)."#,
+    parameters: r#""#,
+    returned_value: r#"`Bitmap` of elements occurring an odd number of times in the group."#,
+    examples: r#"SELECT bitmap_to_array(bitmap_xor_agg(users)) FROM daily_users;"#,
+    introduced_in: r#"0.1.17"#,
+    categories: r#"Aggregate Functions"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};

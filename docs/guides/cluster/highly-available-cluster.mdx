@@ -1,0 +1,203 @@
+---
+title: "Run a Multi-Shard Cluster with Replication and Failover"
+description: "Set up an equal-peer CoordinatorDB cluster with built-in Raft coordination, shard replicas, parallel queries, multi-shard transactions, and online failover."
+language: en
+navigation:
+  label: "Highly Available Cluster"
+---
+
+# Run a Multi-Shard Cluster with Replication and Failover
+
+When your dataset outgrows a single server — or when you need the database to stay online if a machine goes down — connect multiple CoordinatorDB servers into a cluster.
+
+Every server runs the same `coordinator-db` binary with built-in Raft coordination, so there is no separate coordinator service, ZooKeeper, or etcd to manage.
+
+## 1. Plan the Topology
+
+In this guide we connect three servers:
+
+- **`shard-1`** (`10.0.0.11:24700`) — primary for shard 1
+- **`shard-1-rep-1`** (`10.0.0.21:24700`) — read-only replica of `shard-1`
+- **`shard-2`** (`10.0.0.12:24700`) — primary for shard 2
+
+Three nodes also give the built-in Raft metastore a healthy odd-sized quorum (survives 1 node going down).
+
+## 2. Configure Each Node (`config.xml`)
+
+### `shard-1` (Primary)
+
+```xml
+<coordinator>
+  <storage>
+    <data_dir>/var/lib/coordinatordb/shard-1</data_dir>
+  </storage>
+
+  <native>
+    <host>0.0.0.0</host>
+    <port>24700</port>
+  </native>
+
+  <cluster>
+    <self>
+      <id>shard-1</id>
+      <address>10.0.0.11:24700</address>
+      <secret>secret-shard-1</secret>
+      <role>primary</role>
+      <replicas>
+        <replica>
+          <id>shard-1-rep-1</id>
+          <address>10.0.0.21:24700</address>
+          <secret>secret-shard-1-rep-1</secret>
+        </replica>
+      </replicas>
+    </self>
+
+    <defaults>
+      <placement>most_free</placement>
+      <on_node_error>fail</on_node_error>
+      <compression>lz4</compression>
+      <replication>
+        <mode>semi_sync</mode>
+        <min_sync_replicas>1</min_sync_replicas>
+        <ack_level>durable</ack_level>
+        <read_preference>prefer_replica</read_preference>
+      </replication>
+    </defaults>
+
+    <consensus>
+      <max_voters>5</max_voters>
+      <auto_failover>true</auto_failover>
+      <failover_timeout_ms>5000</failover_timeout_ms>
+    </consensus>
+
+    <nodes>
+      <node>
+        <id>shard-2</id>
+        <address>10.0.0.12:24700</address>
+        <secret>secret-shard-2</secret>
+      </node>
+    </nodes>
+  </cluster>
+</coordinator>
+```
+
+### `shard-1-rep-1` (Replica of `shard-1`)
+
+Set `<role>replica</role>` and `<replica_of>shard-1</replica_of>`, and list the primaries under `<nodes>`:
+
+```xml
+<cluster>
+  <self>
+    <id>shard-1-rep-1</id>
+    <address>10.0.0.21:24700</address>
+    <secret>secret-shard-1-rep-1</secret>
+    <role>replica</role>
+    <replica_of>shard-1</replica_of>
+  </self>
+  <!-- Include the same <defaults>, <consensus>, and <nodes> listing shard-1 and shard-2 -->
+</cluster>
+```
+
+### `shard-2` (Second Primary)
+
+Mirror `shard-1`'s config with `<self><id>shard-2</id>` and `<nodes>` listing `shard-1` (including its nested `<replicas>`).
+
+Start all three servers:
+
+```bash
+coordinator-db serve --config /etc/coordinatordb/config.xml
+```
+
+## 3. Verify Cluster Health and Raft Quorum
+
+Connect to **any** node with `coordinator-db client` and inspect the cluster:
+
+```sql
+SELECT shard_id, node_id, role, is_alive, used_percent, metastore_role, catalog_version
+FROM system.nodes
+ORDER BY shard_id, node_id;
+```
+
+Check the built-in Raft metastore and live replication lag:
+
+```sql
+SELECT node_id, role, leader_id, current_term, voters_count, quorum_healthy
+FROM system.metastore;
+
+SELECT * FROM system.replication_status;
+```
+
+Once `quorum_healthy = 1` and every node shows `is_alive = 1`, the cluster is ready.
+
+## 4. Create Tables and Run Distributed Queries
+
+Run normal SQL on any node — Raft automatically syncs `CREATE TABLE` across every node with matching table IDs:
+
+```sql
+CREATE TABLE events (
+    ts DateTime,
+    user_id UInt64,
+    country String,
+    amount Float64
+) ORDER BY (country, ts);
+
+INSERT INTO events VALUES
+    ('2026-06-01 10:00:00', 1, 'US', 49.0),
+    ('2026-06-01 10:05:00', 2, 'DE', 29.0);
+```
+
+Run `EXPLAIN` on a multi-shard `SELECT` to see how CoordinatorDB splits the query into parallel stages across shards:
+
+```sql
+EXPLAIN
+SELECT country, count() AS orders, sum(amount) AS revenue
+FROM events
+GROUP BY country
+ORDER BY revenue DESC
+LIMIT 10;
+```
+
+## 5. Run Multi-Shard ACID Transactions
+
+`BEGIN`, `COMMIT`, `ROLLBACK`, and `SAVEPOINT` work across shards too. `BEGIN` starts locally with zero network round trips and enlists remote shards only when your statements touch them:
+
+```sql
+BEGIN;
+UPDATE events SET amount = amount * 1.1 WHERE country = 'US';
+INSERT INTO events VALUES ('2026-06-01 11:00:00', 3, 'US', 99.0);
+COMMIT;
+```
+
+If a transaction writes to more than one shard, CoordinatorDB commits atomically using two-phase commit backed by the Raft metastore. Inspect any in-flight distributed transactions with:
+
+```sql
+SELECT gtx_id, state, mode, participants, dirty_participants
+FROM system.distributed_transactions;
+```
+
+Remember: permanent schema changes (`CREATE`, `CHANGE`, `DROP`) cannot run inside `BEGIN ... COMMIT` on a cluster — run DDL as standalone statements.
+
+## 6. Grow the Cluster and Perform Planned Failover
+
+All cluster admin commands run directly over SQL (requires `<system>true</system>` or `<admin>true</admin>` in `users.xml`):
+
+```sql
+-- Add a third primary shard online without restarting existing nodes
+SYSTEM ADD NODE 'shard-3' ADDRESS '10.0.0.13:24700' WEIGHT 1 MAX_DISK_USAGE_PERCENT 80;
+
+-- Promote shard-1-rep-1 before taking shard-1 offline for maintenance
+SYSTEM FAILOVER SHARD 'shard-1' TO 'shard-1-rep-1';
+
+-- Hand off Raft leadership cleanly if this node is the metastore leader
+SYSTEM STEP DOWN METASTORE;
+```
+
+When `shard-1` restarts after maintenance, it automatically detects the newer epoch and rejoins as a read-only replica without split-brain.
+
+## See Also
+
+- [Cluster Overview](../../cluster/overview.mdx)
+- [Replication](../../cluster/replication.mdx)
+- [Embedded Raft Metastore](../../cluster/metastore.mdx)
+- [Distributed Queries](../../cluster/distributed-queries.mdx)
+- [Transaction Management](../../sql/statements/transactions.mdx)

@@ -7,7 +7,7 @@
 use super::{DataType, GeoKind};
 use crate::num::{I256, U256};
 use crate::time::DATE32_DEFAULT_DAY;
-use crate::{JsonObject, Value};
+use crate::{BitmapValue, JsonObject, Value};
 
 impl DataType {
     /**
@@ -92,6 +92,7 @@ impl DataType {
                 Value::Array(vec![zero; def.dimension as usize].into())
             }
             DataType::Geo(kind) => kind.storage_type().default_value(),
+            DataType::Bitmap => Value::Bitmap(BitmapValue::empty()),
         }
     }
 }

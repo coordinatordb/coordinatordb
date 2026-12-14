@@ -1,0 +1,178 @@
+---
+title: "User Journey Paths with sequence_next_node"
+description: "Discover what users do right before or after key events using sequence_next_node, sequence_match, and sequence_count."
+language: en
+navigation:
+  label: "User Journey Paths"
+---
+
+# User Journey Paths with sequence_next_node
+
+Funnels tell you **where** users drop off, but not **why**. To see what actually happens next — where users go after visiting pricing, or what happened right before they cancelled — CoordinatorDB gives you `sequence_next_node`, `sequence_match`, and `sequence_count`.
+
+Start with a small clickstream table for four users:
+
+```sql
+CREATE TABLE clickstream (
+    user_id UInt64,
+    ts DateTime,
+    page String
+) ORDER BY (user_id, ts);
+
+INSERT INTO clickstream VALUES
+    -- User 1: smooth checkout
+    (1, '2026-06-01 10:00:00', 'home'),
+    (1, '2026-06-01 10:01:00', 'pricing'),
+    (1, '2026-06-01 10:02:00', 'checkout'),
+    (1, '2026-06-01 10:03:00', 'buy'),
+    -- User 2: visits pricing twice, hits an error, cancels
+    (2, '2026-06-01 10:00:00', 'home'),
+    (2, '2026-06-01 10:01:00', 'pricing'),
+    (2, '2026-06-01 10:02:00', 'docs'),
+    (2, '2026-06-01 10:05:00', 'pricing'),
+    (2, '2026-06-01 10:06:00', 'checkout'),
+    (2, '2026-06-01 10:07:00', 'error'),
+    (2, '2026-06-01 10:08:00', 'cancel'),
+    -- User 3: hits an error and cancels, then keeps reading docs
+    (3, '2026-06-01 10:00:00', 'home'),
+    (3, '2026-06-01 10:01:00', 'pricing'),
+    (3, '2026-06-01 10:02:00', 'error'),
+    (3, '2026-06-01 10:03:00', 'cancel'),
+    (3, '2026-06-01 10:10:00', 'pricing'),
+    (3, '2026-06-01 10:15:00', 'docs'),
+    -- User 4: smooth checkout
+    (4, '2026-06-01 10:00:00', 'home'),
+    (4, '2026-06-01 10:01:00', 'pricing'),
+    (4, '2026-06-01 10:02:00', 'checkout'),
+    (4, '2026-06-01 10:04:00', 'buy');
+```
+
+## 1. Find What Happens Next (`'forward'`)
+
+`sequence_next_node(direction, base)(ts, event, c1, c2, ...)` sorts a user's events by `ts`, finds where the consecutive condition chain `c1, c2, ...` matches, and returns the very next `event` (or `NULL` if none exists).
+
+Compare `'first_match'` and `'last_match'` after each user visits `'pricing'`:
+
+```sql
+SELECT
+    user_id,
+    sequence_next_node('forward', 'first_match')(
+        ts, page, page = 'pricing'
+    ) AS after_first_pricing,
+    sequence_next_node('forward', 'last_match')(
+        ts, page, page = 'pricing'
+    ) AS after_last_pricing
+FROM clickstream
+GROUP BY user_id
+ORDER BY user_id;
+```
+
+::: sql-output
+| user_id | after_first_pricing | after_last_pricing |
+| ---: | --- | --- |
+| 1 | checkout | checkout |
+| 2 | docs | checkout |
+| 3 | error | docs |
+| 4 | checkout | checkout |
+:::
+
+To build a path-summary chart, wrap the per-user query in a CTE and count how many users went to each next page:
+
+```sql
+WITH next_step AS (
+    SELECT
+        user_id,
+        sequence_next_node('forward', 'first_match')(
+            ts, page, page = 'pricing'
+        ) AS next_page
+    FROM clickstream
+    GROUP BY user_id
+)
+SELECT next_page, count() AS users
+FROM next_step
+WHERE next_page IS NOT NULL
+GROUP BY next_page
+ORDER BY users DESC, next_page ASC;
+```
+
+::: sql-output
+| next_page | users |
+| --- | ---: |
+| checkout | 2 |
+| docs | 1 |
+| error | 1 |
+:::
+
+You can also pass multiple consecutive conditions — for example, `sequence_next_node('forward', 'first_match')(ts, page, page = 'home', page = 'pricing')` matches users who went directly `home` → `pricing` and returns what they opened third.
+
+## 2. Look Backward Before an Event (`'backward'`)
+
+Switch `direction` to `'backward'` to scan events in reverse time order and see what happened **immediately before** a target event like `'cancel'`.
+
+- **`'first_match'`** with `'backward'` finds the most recent `'cancel'` and returns the page right before it.
+- **`'tail'`** only matches when `'cancel'` is the user's **very last** event (similarly, `'head'` only works with `'forward'` and requires the chain to start at the user's very first event).
+
+```sql
+SELECT
+    user_id,
+    sequence_next_node('backward', 'first_match')(
+        ts, page, page = 'cancel'
+    ) AS before_cancel,
+    sequence_next_node('backward', 'tail')(
+        ts, page, page = 'cancel'
+    ) AS before_final_cancel
+FROM clickstream
+GROUP BY user_id
+ORDER BY user_id;
+```
+
+::: sql-output
+| user_id | before_cancel | before_final_cancel |
+| ---: | --- | --- |
+| 1 | NULL | NULL |
+| 2 | error | error |
+| 3 | error | NULL |
+| 4 | NULL | NULL |
+:::
+
+Both Users `2` and `3` hit `'error'` right before cancelling. User `3` kept browsing afterwards, so `'tail'` returns `NULL` for them while `'first_match'` still catches it.
+
+## 3. Match Timed Patterns and Count Repeats (`sequence_match`, `sequence_count`)
+
+When you want flexible pattern rules — wildcards (`.*`), single-event skips (`.`), or time-gap checks (`(?t<=120)` in seconds) — use `sequence_match` (returns `1` or `0`) and `sequence_count` (counts non-overlapping matches):
+
+```sql
+SELECT
+    user_id,
+    sequence_match('(?1)(?t<=120)(?2)')(
+        ts,
+        page = 'pricing',
+        page = 'checkout'
+    ) AS fast_pricing_to_checkout,
+    sequence_count('(?1)(?2)')(
+        ts,
+        page = 'pricing',
+        page != 'pricing'
+    ) AS pricing_exits
+FROM clickstream
+GROUP BY user_id
+ORDER BY user_id;
+```
+
+::: sql-output
+| user_id | fast_pricing_to_checkout | pricing_exits |
+| ---: | ---: | ---: |
+| 1 | 1 | 1 |
+| 2 | 1 | 2 |
+| 3 | 0 | 2 |
+| 4 | 1 | 1 |
+:::
+
+Users `1`, `2`, and `4` moved directly from `pricing` to `checkout` within 120 seconds, while Users `2` and `3` entered and left the pricing page twice.
+
+## See Also
+
+- [Build Funnels and Retention Reports](./funnels-and-retention.mdx)
+- [Build Strict Conversion Funnels](./strict-conversion-funnels.mdx)
+- [Weekly Cohort Retention Tables](./weekly-cohort-retention-tables.mdx)
+- [Aggregate Functions](../../sql/functions/aggregates.mdx)

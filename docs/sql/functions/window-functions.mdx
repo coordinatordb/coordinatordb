@@ -103,51 +103,59 @@ FROM VALUES(
 Functions below are case-sensitive unless marked `case-insensitive`.
 
 <ParamField name="row_number()" type="UInt64" post={["case-insensitive"]}>
-  Sequential `UInt64` starting at `1` per partition.
+  Sequential `UInt64` starting at `1` per partition. Example: `row_number() OVER (ORDER BY score DESC)` → `1, 2, 3`.
 </ParamField>
 
 <ParamField name="rank()" type="UInt64" post={["case-insensitive"]}>
-  Rank with gaps after ties (`1, 1, 3`).
+  Rank with gaps after ties (`1, 1, 3`). Example: `rank() OVER (ORDER BY score DESC)` → `1, 1, 3`.
 </ParamField>
 
-<ParamField name="dense_rank() / denseRank()" type="UInt64" post={["dense_rank: case-insensitive"]}>
-  Rank without gaps after ties (`1, 1, 2`).
+<ParamField name="dense_rank()" type="UInt64" post={["case-insensitive"]}>
+  Rank without gaps after ties (`1, 1, 2`; alias: `denseRank()`). Example: `dense_rank() OVER (ORDER BY score DESC)` → `1, 1, 2`.
 </ParamField>
 
-<ParamField name="percent_rank() / percentRank()" type="Float64" post={["percent_rank: case-insensitive"]}>
-  Relative rank `(rank - 1) / (rows - 1)` in `[0, 1]`.
+<ParamField name="percent_rank()" type="Float64" post={["case-insensitive"]}>
+  Relative rank `(rank - 1) / (rows - 1)` in `[0, 1]` (alias: `percentRank()`). Example: `percent_rank() OVER (ORDER BY score DESC)` → `0, 0, 1`.
 </ParamField>
 
 <ParamField name="cume_dist()" type="Float64">
-  Cumulative share of rows `<=` the current row.
+  Cumulative share of rows `<=` the current row. Example: `cume_dist() OVER (ORDER BY number)` → `0.25, 0.5, 0.75, 1`.
 </ParamField>
 
 <ParamField name="ntile(n)" type="UInt64" post={["case-insensitive"]}>
-  Splits ordered rows into `n` even buckets (`1..n`).
+  Splits ordered rows into `n` even buckets (`1..n`). Example: `ntile(2) OVER (ORDER BY number)` → `1, 1, 2, 2`.
 </ParamField>
 
 <ParamField name="lag(expr[, offset[, default]])" type="same as expr" post={["case-insensitive"]}>
-  Value from `offset` rows earlier (default `1`) in the partition. Negative offsets shift forward instead of backward. Supports `IGNORE NULLS` / `RESPECT NULLS`.
+  Value from `offset` rows earlier (default `1`) in the partition. Negative offsets shift forward instead of backward. Supports `IGNORE NULLS` / `RESPECT NULLS`. Example: `lag(number, 1, 0) OVER (ORDER BY number)` → `0, 1, 2, 3`.
 </ParamField>
 
 <ParamField name="lead(expr[, offset[, default]])" type="same as expr" post={["case-insensitive"]}>
-  Value from `offset` rows later (default `1`) in the partition. Negative offsets shift backward instead of forward. Supports `IGNORE NULLS` / `RESPECT NULLS`.
+  Value from `offset` rows later (default `1`) in the partition. Negative offsets shift backward instead of forward. Supports `IGNORE NULLS` / `RESPECT NULLS`. Example: `lead(number, 1, 0) OVER (ORDER BY number)` → `2, 3, 4, 0`.
 </ParamField>
 
-<ParamField name="lagInFrame(...) / leadInFrame(...)" type="same as expr">
-  Same as `lag` / `lead`, limited to the active window frame. Supports `IGNORE NULLS` / `RESPECT NULLS`.
+<ParamField name="lagInFrame(expr[, offset[, default]])" type="same as expr">
+  Same as `lag`, limited to the active window frame. Supports `IGNORE NULLS` / `RESPECT NULLS`. Example: `lagInFrame(number, 1, 0) OVER (ORDER BY number ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING)` → `0, 1, 2, 3`.
 </ParamField>
 
-<ParamField name="first_value(expr) / last_value(expr)" type="same as expr" post={["case-insensitive"]}>
-  First / last value of the window frame. Supports `IGNORE NULLS` / `RESPECT NULLS`.
+<ParamField name="leadInFrame(expr[, offset[, default]])" type="same as expr">
+  Same as `lead`, limited to the active window frame. Supports `IGNORE NULLS` / `RESPECT NULLS`. Example: `leadInFrame(number, 1, 0) OVER (ORDER BY number ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING)` → `2, 3, 4, 0`.
+</ParamField>
+
+<ParamField name="first_value(expr)" type="same as expr" post={["case-insensitive"]}>
+  First value of the window frame. Supports `IGNORE NULLS` / `RESPECT NULLS`. Example: `first_value(number) OVER (ORDER BY number)` → `1, 1, 1, 1`.
+</ParamField>
+
+<ParamField name="last_value(expr)" type="same as expr" post={["case-insensitive"]}>
+  Last value of the window frame. Supports `IGNORE NULLS` / `RESPECT NULLS`. Example: `last_value(number) OVER (ORDER BY number ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)` → `1, 2, 3, 4`.
 </ParamField>
 
 <ParamField name="nth_value(expr, n)" type="same as expr" post={["case-insensitive"]}>
-  Value at the 1-based `n`-th row of the window frame. Supports `IGNORE NULLS` / `RESPECT NULLS`.
+  Value at the 1-based `n`-th row of the window frame. Supports `IGNORE NULLS` / `RESPECT NULLS`. Example: `nth_value(number, 2) OVER (ORDER BY number ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)` → `2, 2, 2, 2`.
 </ParamField>
 
 <ParamField name="nonNegativeDerivative(val, ts[, interval])" type="Float64">
-  `max(0, (val - prev_val) / elapsed)` over a counter and timestamp (default `interval` is 1 second).
+  `max(0, (val - prev_val) / elapsed)` over a counter and timestamp (default `interval` is 1 second). Example: `nonNegativeDerivative(counter, ts) OVER (ORDER BY ts)` → `0, 2.5, 0`.
 </ParamField>
 
 ## `IGNORE NULLS` / `RESPECT NULLS` and Frame Exclusions

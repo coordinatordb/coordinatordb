@@ -1,0 +1,156 @@
+---
+title: "Shrink Embeddings with Float16 and QBit"
+description: "Cut embedding storage and memory bandwidth with Float16 arrays and bit-sliced QBit columns using tunable-precision transposed distance queries."
+language: en
+navigation:
+  label: "Float16 & QBit Vectors"
+---
+
+# Shrink Embeddings with Float16 and QBit
+
+Storing 1536-dimensional `Float32` embeddings takes 6 KB per row before indexing — that adds up fast at tens of millions of rows. CoordinatorDB gives you two ways to shrink embeddings without losing search quality:
+
+1. Store half-precision `Array(Float16)` (or `Array(BFloat16)`) vectors to cut storage in half while keeping normal HNSW indexing.
+2. Store bit-sliced [`QBit`](../../sql/data-types/qbit.mdx) vectors so queries read only as many bits as they need, with **no** separate graph index to build or store.
+
+## 1. Cut Vector Size in Half with `Float16` or `BFloat16`
+
+Switch your column type from `Array(Float32)` (4 bytes per number) to `Array(Float16)` or `Array(BFloat16)` (2 bytes per number). Everything else — inserts, HNSW indexes, and distance functions — works the exact same way:
+
+```sql
+CREATE TABLE docs_f16 (
+    id UInt64,
+    title String,
+    embedding Array(Float16),
+    INDEX idx_emb embedding TYPE vector_similarity('hnsw', 'cosine_distance', 4)
+) ORDER BY id;
+
+INSERT INTO docs_f16 VALUES
+    (1, 'Columnar Layout',  [1.0, 0.0, 0.0, 0.0]),
+    (2, 'Vector Compression',[0.8, 0.6, 0.0, 0.0]),
+    (3, 'Backup Schedules', [0.0, 0.0, 1.0, 0.0]);
+
+SELECT
+    id,
+    title,
+    round(cosine_distance(embedding, [0.9, 0.4, 0.0, 0.0]), 4) AS dist
+FROM docs_f16
+ORDER BY cosine_distance(embedding, [0.9, 0.4, 0.0, 0.0]) ASC
+LIMIT 2;
+```
+
+::: sql-output
+| id | title | dist |
+| ---: | --- | ---: |
+| 2 | Vector Compression | 0.0253 |
+| 1 | Columnar Layout | 0.0862 |
+:::
+
+- Pick `Float16` for slightly better fractional precision on normalized embeddings (values between `-1` and `1`).
+- Pick `BFloat16` when your vectors contain very large or very small magnitudes (it keeps the full `Float32` exponent range).
+
+## 2. Store Bit-Sliced Vectors with `QBit`
+
+A normal vector column stores all bits of every float together, so even a rough distance check has to read the whole vector from disk.
+
+`QBit(element_type, dimension[, stride])` transposes each vector by bit position: bit 1 of all elements is stored together, then bit 2, and so on (`element_type` can be `Int8`, `Float16`, `BFloat16`, `Float32`, or `Float64`).
+
+```sql
+CREATE TABLE docs_qbit (
+    id UInt64,
+    title String,
+    vec QBit(Float16, 4)
+) ORDER BY id;
+
+INSERT INTO docs_qbit VALUES
+    (1, 'Columnar Layout',   [1.0, 0.0, 0.0, 0.0]),
+    (2, 'Vector Compression',[0.8, 0.6, 0.0, 0.0]),
+    (3, 'Backup Schedules',  [0.0, 0.0, 1.0, 0.0]),
+    (4, 'Partition Pruning', [0.7, 0.7, 0.1, 0.0]);
+```
+
+Notice there is **no** `vector_similarity` index to build on `INSERT`, which keeps ingest fast and disk usage lean.
+
+## 3. Choose Precision Per Query with `*_distance_transposed`
+
+Query a `QBit` column with `cosine_distance_transposed`, `l2_distance_transposed`, or `dot_product_transposed`. The third argument is `precision` — how many leading bit planes to read (`1` to `16` for `Float16`/`BFloat16`, `1` to `32` for `Float32`):
+
+```sql
+-- Fast approximate search reading only the top 6 bits of each Float16 value
+SELECT
+    id,
+    title,
+    round(cosine_distance_transposed(vec, [0.9, 0.4, 0.0, 0.0], 6), 4) AS approx_dist
+FROM docs_qbit
+ORDER BY approx_dist ASC
+LIMIT 2;
+```
+
+::: sql-output
+| id | title | approx_dist |
+| ---: | --- | ---: |
+| 2 | Vector Compression | 0.0253 |
+| 4 | Partition Pruning | 0.0714 |
+:::
+
+Verify with `EXPLAIN` that CoordinatorDB reads only those 6 bit planes:
+
+```sql
+EXPLAIN
+SELECT id
+FROM docs_qbit
+ORDER BY cosine_distance_transposed(vec, [0.9, 0.4, 0.0, 0.0], 6) ASC
+LIMIT 2;
+```
+
+```text
+Output: id
+
+Read from docs_qbit
+Vector index docs_qbit.QBit.6: candidates 2 (from 1 granules)
+```
+
+Using Matryoshka embeddings (where the leading dimensions carry most of the signal)? Pass an optional fourth argument `used_dims` (a multiple of the column's `stride`) to score only a prefix of each vector — for example, `cosine_distance_transposed(vec, q_vec, 8, 256)`.
+
+## 4. Two-Stage Reranking with `QBit`
+
+When you want both minimal I/O and full-precision ranking without an HNSW graph, fetch a coarse top-50 with 6 bits in a CTE, then rerank those 50 rows at full 16-bit precision:
+
+```sql
+WITH candidates AS (
+    SELECT id
+    FROM docs_qbit
+    ORDER BY l2_distance_transposed(vec, [0.9, 0.4, 0.0, 0.0], 6) ASC
+    LIMIT 50
+)
+SELECT
+    d.id,
+    d.title,
+    round(l2_distance_transposed(d.vec, [0.9, 0.4, 0.0, 0.0], 16), 4) AS exact_dist
+FROM docs_qbit AS d
+JOIN candidates AS c ON d.id = c.id
+ORDER BY exact_dist ASC
+LIMIT 2;
+```
+
+::: sql-output
+| id | title | exact_dist |
+| ---: | --- | ---: |
+| 2 | Vector Compression | 0.2236 |
+| 4 | Partition Pruning | 0.3742 |
+:::
+
+## 5. When to Pick `Array(Float16)` + HNSW vs. `QBit`
+
+| Choice | Disk & RAM Overhead | Best For |
+| --- | --- | --- |
+| `Array(Float16)` + HNSW (`'bf16'` or `'i8'`) | 2 bytes/dim + HNSW graph | Lowest query latency at very large scale (millions+ rows) |
+| `QBit(Float16, D)` (or `QBit(Float32, D)`) | 2 bytes/dim (or 4), **no** graph index | Fast inserts, frequent updates/deletes, or per-query precision control |
+
+## See Also
+
+- [Nearest-Neighbor Vector Search with HNSW](./nearest-neighbor-search-with-hnsw.mdx)
+- [Filter Vector Search and Tune HNSW Recall](./filtered-vector-search-and-recall-tuning.mdx)
+- [QBit Data Type](../../sql/data-types/qbit.mdx)
+- [Numeric Types](../../sql/data-types/numeric.mdx)
+- [Search and Vector Functions](../../sql/functions/search-and-vector.mdx)

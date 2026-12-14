@@ -1,0 +1,143 @@
+---
+title: "Optimize JSON Columns with Type Hints"
+description: "Keep native JSON columns fast and compact at scale using typed path hints, SKIP rules, dynamic limits, and REALIZED sort columns."
+language: en
+navigation:
+  label: "Optimize JSON Columns"
+---
+
+# Optimize JSON Columns with Type Hints
+
+A plain `JSON` column is effortless to start with, because every new field is discovered automatically. On large tables, though, leaving everything dynamic costs extra CPU and disk space — especially when payloads contain noisy debug blobs or random keys.
+
+CoordinatorDB lets you tune a `JSON` column right in `CREATE TABLE` so hot paths stay typed, fast, and compact.
+
+## 1. Pin Types on Frequently Queried Fields
+
+When you declare a path with a concrete type inside `JSON(...)`, CoordinatorDB stores that path in a fixed-type subcolumn instead of a `Dynamic` column. Reads skip runtime type checks and return the exact SQL type you asked for:
+
+```sql
+CREATE TABLE events (
+    id UInt64,
+    data JSON(
+        user.id UInt64,
+        event.name String,
+        event.amount Float64
+    )
+) ORDER BY id;
+
+INSERT INTO events VALUES
+    (1, '{"user":{"id":101,"plan":"pro"},"event":{"name":"purchase","amount":49.5}}'),
+    (2, '{"user":{"id":102},"event":{"name":"signup","amount":0}}');
+
+SELECT
+    data.user.id AS user_id,
+    data.event.name AS event_name,
+    data.event.amount AS amount
+FROM events
+ORDER BY id;
+```
+
+::: sql-output
+| user_id | event_name | amount |
+| ---: | --- | ---: |
+| 101 | purchase | 49.5 |
+| 102 | signup | 0 |
+:::
+
+Fields you do not list (like `user.plan`) still work automatically as dynamic paths.
+
+## 2. Drop Noisy Subtrees on Ingest with `SKIP`
+
+Webhook and telemetry payloads often include giant `debug`, `trace`, or temporary keys you never query. Tell CoordinatorDB to discard them on write with `SKIP` or `SKIP REGEXP`:
+
+```sql
+CREATE TABLE api_logs (
+    id UInt64,
+    payload JSON(
+        request.status UInt16,
+        request.latency_ms Float64,
+        SKIP debug,
+        SKIP raw_headers,
+        SKIP REGEXP '^tmp_'
+    )
+) ORDER BY id;
+```
+
+Skipped paths are dropped during `INSERT`, saving both storage space and background merge work.
+
+## 3. Cap Dynamic Paths and Types
+
+If upstream producers accidentally put UUIDs or timestamps as JSON keys (creating thousands of unique paths), cap dynamic subcolumns directly in the `JSON(...)` definition:
+
+```sql
+CREATE TABLE telemetry (
+    id UInt64,
+    payload JSON(
+        max_dynamic_paths = 256,
+        max_dynamic_types = 8,
+        service String,
+        level String,
+        SKIP debug
+    )
+) ORDER BY id;
+```
+
+| Option | Default | Allowed Range | What It Controls |
+| --- | ---: | --- | --- |
+| `max_dynamic_paths` | `1024` | `0`–`10000` | Maximum number of dynamic subcolumns stored separately |
+| `max_dynamic_types` | `32` | `0`–`254` | Maximum distinct data types tracked per dynamic path |
+
+Lowering `max_dynamic_paths` prevents unbounded subcolumn growth when keys are high-cardinality or unpredictable.
+
+## 4. Promote Hot Paths to `REALIZED` Columns for `ORDER BY`
+
+A `JSON` column cannot be placed directly in `ORDER BY`, `PRIMARY KEY`, `UNIQUE`, or an index. When you filter by `user_id` or `event_time` in almost every query, extract those paths into `REALIZED` generated columns and put them in `ORDER BY`:
+
+```sql
+CREATE TABLE fast_events (
+    id UInt64,
+    payload JSON(
+        user.id UInt64,
+        event.type String,
+        SKIP debug
+    ),
+    user_id UInt64 REALIZED payload.user.id,
+    event_type String REALIZED payload.event.type
+) ORDER BY (event_type, user_id, id);
+
+INSERT INTO fast_events (id, payload) VALUES
+    (1, '{"user":{"id":101},"event":{"type":"purchase"},"amount":49.5}'),
+    (2, '{"user":{"id":102},"event":{"type":"signup"}}'),
+    (3, '{"user":{"id":101},"event":{"type":"purchase"},"amount":19.0}');
+```
+
+Notice you only pass `(id, payload)` in `INSERT` — CoordinatorDB computes and stores `user_id` and `event_type` automatically on write. Queries filtering on `event_type` and `user_id` now use the table's primary sort key:
+
+```sql
+SELECT id, user_id, payload.amount.:Float64 AS amount
+FROM fast_events
+WHERE event_type = 'purchase' AND user_id = 101
+ORDER BY id;
+```
+
+::: sql-output
+| id | user_id | amount |
+| ---: | ---: | ---: |
+| 1 | 101 | 49.5 |
+| 3 | 101 | 19 |
+:::
+
+If you already have a table and discover a new hot JSON path later, you can add a `REALIZED` column with `CHANGE TABLE`:
+
+```sql
+CHANGE TABLE events
+    ADD COLUMN IF NOT EXISTS user_id UInt64 REALIZED data.user.id;
+```
+
+## See Also
+
+- [Store Semi-Structured Data in Native JSON Columns](./store-native-json-columns.mdx)
+- [JSON Type Reference](../../data/json/json-type.mdx)
+- [CREATE TABLE Statement](../../sql/statements/create-table.mdx)
+- [CHANGE TABLE Statement](../../sql/statements/change-table.mdx)

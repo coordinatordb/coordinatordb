@@ -1,0 +1,128 @@
+---
+title: "Query and Export Parquet Files"
+description: "Query local Parquet files and multi-file globs with file(), speed up scans with projection pushdown, and export query results to Parquet."
+language: en
+navigation:
+  label: "Query & Export Parquet"
+---
+
+# Query and Export Parquet Files
+
+Apache Parquet is the standard format for sharing analytical datasets between databases, Python, Spark, and data lakes. Unlike CSV or JSON, Parquet stores data by column and embeds column names and types right inside the file footer.
+
+CoordinatorDB reads and writes Parquet natively, so you can query `.parquet` files directly without importing them first.
+
+## 1. Query a Local Parquet File
+
+Place your `.parquet` files in the server's `user_files` directory. CoordinatorDB detects the format and schema automatically from the file extension and footer:
+
+```sql
+SELECT customer, count(*) AS orders, sum(amount) AS total
+FROM file('orders.parquet')
+GROUP BY customer
+ORDER BY total DESC
+LIMIT 5;
+```
+
+::: sql-output
+| customer | orders | total |
+| --- | ---: | ---: |
+| Alice | 14 | 1840.5 |
+| Carol | 9 | 1120 |
+| Bob | 6 | 645.25 |
+:::
+
+## 2. Query Multiple Parquet Files with Globs
+
+Read a whole directory of Parquet partitions in a single query using wildcards or brace lists:
+
+```sql
+-- All matching files in one directory
+SELECT count(*) AS rows, sum(amount) AS revenue
+FROM file('exports/orders_2026_*.parquet');
+
+-- Selected monthly folders recursively
+SELECT count(*)
+FROM file('exports/2026/{01,02,03}/**/*.parquet');
+```
+
+You can also pass an explicit `Array(String)` of file paths:
+
+```sql
+SELECT count(*)
+FROM file(['exports/jan.parquet', 'exports/feb.parquet']);
+```
+
+Matched files are read in alphabetical path order.
+
+## 3. Speed Up Reads with Column Pruning
+
+Parquet stores each column in its own compressed chunks inside each row group. When you query a Parquet file, CoordinatorDB pushes your `SELECT` column list down to the reader (**projection pushdown**) so unselected columns are never read from disk or decompressed.
+
+If your file has 60 columns and you only need 2, always name them instead of running `SELECT *`:
+
+```sql
+-- Fast: reads and decompresses only customer and amount
+SELECT customer, sum(amount) AS total
+FROM file('orders_wide.parquet')
+GROUP BY customer;
+```
+
+To keep random-access seeking fast, leave `.parquet` files uncompressed on the outside — do not wrap them in `.parquet.gz` or `.parquet.zst`. Parquet already compresses its column pages internally (`zstd` by default). Wrapping the whole file forces CoordinatorDB to decompress and spool the entire file into a temporary file before it can seek to the footer.
+
+## 4. Load Parquet into a CoordinatorDB Table
+
+Turn a Parquet file into a sorted `MergeColumns` table with `CREATE TABLE ... AS SELECT`:
+
+```sql
+CREATE TABLE orders
+ORDER BY id
+AS
+SELECT *
+FROM file('orders.parquet');
+```
+
+Or load into an existing table from `user_files` or CLI stdin:
+
+```sql
+INSERT INTO orders
+SELECT id, customer, amount
+FROM file('exports/orders_*.parquet');
+```
+
+```bash
+# Stream a local file from your terminal
+cat orders.parquet | coordinator-db --query "INSERT INTO orders FORMAT parquet"
+```
+
+> `url()` does not support `parquet`. Download remote Parquet files into `user_files` for `file()`, or stream them into `INSERT INTO ... FORMAT parquet`.
+
+## 5. Export Query Results to Parquet
+
+Add `FORMAT parquet` to any `SELECT` and redirect stdout to a `.parquet` file:
+
+```bash
+coordinator-db --query \
+  "SELECT id, customer, amount FROM orders ORDER BY id FORMAT parquet" \
+  > orders.parquet
+```
+
+You can also convert CSV or JSON Lines straight into Parquet in one command without creating a table:
+
+```bash
+coordinator-db --query \
+  "SELECT * FROM file('events.jsonl.zst') FORMAT parquet" \
+  > events.parquet
+```
+
+## 6. Supported Page Compression Codecs
+
+On both read and write, CoordinatorDB supports **uncompressed (`none`)**, **`gzip`**, and **`zstd`** Parquet pages. Files encoded with Snappy, LZ4, LZO, or Brotli return `UNSUPPORTED_FEATURE` on read. When generating Parquet files from Python, DuckDB, or Spark for CoordinatorDB, choose `zstd`.
+
+## See Also
+
+- [Import and Export CSV, JSON, and Parquet](./import-and-export-files.mdx)
+- [Tune Parquet Compression and Row Groups](./tune-parquet-compression-and-row-groups.mdx)
+- [Stream Data with Arrow IPC Files](./stream-arrow-ipc-files.mdx)
+- [Parquet Files Overview](../../data/parquet/overview.mdx)
+- [Parquet Tips](../../data/parquet/tips.mdx)

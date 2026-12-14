@@ -1,0 +1,142 @@
+---
+title: "Attach Top-N Rows per Parent with LATERAL Joins"
+description: "Use LEFT JOIN LATERAL and INNER JOIN LATERAL to attach the latest or highest-value N child rows to each parent row."
+language: en
+navigation:
+  label: "Top-N with LATERAL Joins"
+---
+
+# Attach Top-N Rows per Parent with LATERAL Joins
+
+A normal subquery in `FROM` cannot read columns from another table in the same `FROM` clause. Adding `LATERAL` lifts that restriction: the subquery runs with access to each row from the table before it.
+
+This makes `LATERAL` ideal for a common task: "For every customer, attach their 2 most recent orders — and still keep customers who have none."
+
+Start with `customers` and `orders`:
+
+```sql
+CREATE TABLE customers (
+    customer_id UInt64,
+    name String
+) ORDER BY customer_id;
+
+CREATE TABLE orders (
+    order_id UInt64,
+    customer_id UInt64,
+    placed_at DateTime,
+    total Int64
+) ORDER BY (customer_id, placed_at);
+
+INSERT INTO customers VALUES
+    (1, 'Alice'),
+    (2, 'Bob'),
+    (3, 'Carol');
+
+INSERT INTO orders VALUES
+    (101, 1, '2026-06-01 09:00:00', 40),
+    (102, 1, '2026-06-03 14:00:00', 120),
+    (103, 1, '2026-06-05 11:00:00', 75),
+    (104, 2, '2026-06-02 16:00:00', 200);
+```
+
+## 1. Latest 2 Orders per Customer (`LEFT JOIN LATERAL`)
+
+Write a subquery that filters `orders` using `c.customer_id`, sorts newest first, and takes `LIMIT 2`. Because the filtering already happens inside the subquery, finish the join with `ON true`:
+
+```sql
+SELECT
+    c.name,
+    recent.order_id,
+    recent.placed_at,
+    recent.total
+FROM customers AS c
+LEFT JOIN LATERAL (
+    SELECT o.order_id, o.placed_at, o.total
+    FROM orders AS o
+    WHERE o.customer_id = c.customer_id
+    ORDER BY o.placed_at DESC
+    LIMIT 2
+) AS recent ON true
+ORDER BY c.customer_id, recent.placed_at DESC NULLS LAST;
+```
+
+::: sql-output
+| name | order_id | placed_at | total |
+| --- | ---: | --- | ---: |
+| Alice | 103 | 2026-06-05 11:00:00 | 75 |
+| Alice | 102 | 2026-06-03 14:00:00 | 120 |
+| Bob | 104 | 2026-06-02 16:00:00 | 200 |
+| Carol | NULL | NULL | NULL |
+:::
+
+Alice has three orders, so only her two newest (`103` and `102`) are attached. Carol has zero orders, and `LEFT JOIN LATERAL` still keeps her in the output with `NULL`s.
+
+## 2. Drop Parents with No Matches (`INNER JOIN LATERAL`)
+
+If you only want customers who actually have at least one matching order, switch `LEFT JOIN LATERAL` to `INNER JOIN LATERAL` (or `CROSS JOIN LATERAL` without `ON true`):
+
+```sql
+SELECT
+    c.name,
+    recent.order_id,
+    recent.total
+FROM customers AS c
+INNER JOIN LATERAL (
+    SELECT o.order_id, o.total
+    FROM orders AS o
+    WHERE o.customer_id = c.customer_id
+    ORDER BY o.placed_at DESC
+    LIMIT 2
+) AS recent ON true
+ORDER BY c.customer_id, recent.order_id DESC;
+```
+
+::: sql-output
+| name | order_id | total |
+| --- | ---: | ---: |
+| Alice | 103 | 75 |
+| Alice | 102 | 120 |
+| Bob | 104 | 200 |
+:::
+
+## 3. Aggregate Each Parent's Top-N Slice
+
+Because a `LATERAL` subquery is a full `SELECT`, you can also summarize the top-N rows into one number per parent — for instance, each customer's average spend across their 2 most recent orders:
+
+```sql
+SELECT
+    c.name,
+    stats.avg_last_2
+FROM customers AS c
+LEFT JOIN LATERAL (
+    SELECT avg(total) AS avg_last_2
+    FROM (
+        SELECT o.total
+        FROM orders AS o
+        WHERE o.customer_id = c.customer_id
+        ORDER BY o.placed_at DESC
+        LIMIT 2
+    )
+) AS stats ON true
+ORDER BY c.customer_id;
+```
+
+::: sql-output
+| name | avg_last_2 |
+| --- | ---: |
+| Alice | 97.5 |
+| Bob | 200 |
+| Carol | NULL |
+:::
+
+## When to Use `LATERAL` vs `LIMIT n BY`
+
+- Use **`LIMIT n BY`** (or `QUALIFY row_number() ... <= n`) when you are querying a single table and want the top rows per group.
+- Use **`LEFT JOIN LATERAL`** when you start from a parent table, want to keep parents with zero child rows, or need a custom per-parent subquery.
+
+## See Also
+
+- [FROM and JOIN Clauses](../../sql/query-syntax/from.mdx)
+- [Combine Tables with Joins](./combine-tables-with-joins.mdx)
+- [LIMIT and OFFSET](../../sql/query-syntax/limit.mdx)
+- [QUALIFY Clause](../../sql/query-syntax/qualify.mdx)

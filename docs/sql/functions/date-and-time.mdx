@@ -62,125 +62,205 @@ SELECT
 Clock functions capture one timestamp per statement. Functions below are case-sensitive unless marked `case-insensitive`.
 
 <ParamField name="now([tz])" type="DateTime" post={["case-insensitive"]}>
-  Current `DateTime`, optionally in IANA time zone `tz`.
+  Current `DateTime`, optionally in IANA time zone `tz`. Example: `now('UTC')` → `2026-07-19 14:23:45`.
 </ParamField>
 
 <ParamField name="now64([scale[, tz]])" type="DateTime64(scale)" post={["case-insensitive"]}>
-  Current `DateTime64(scale)` (`scale` `0`–`9`, default `3`).
+  Current `DateTime64(scale)` (`scale` `0`–`9`, default `3`). Example: `now64(3, 'UTC')` → `2026-07-19 14:23:45.123`.
 </ParamField>
 
 <ParamField name="today([tz])" type="Date" post={["case-insensitive"]}>
-  Current `Date`.
+  Current `Date`. Example: `today('UTC')` → `2026-07-19`.
 </ParamField>
 
 <ParamField name="yesterday([tz])" type="Date">
-  Yesterday's `Date`.
+  Yesterday's `Date`. Example: `yesterday('UTC')` → `2026-07-18`.
 </ParamField>
 
 <ParamField name="timezone()" type="String" post={["case-insensitive"]}>
-  Active session time zone name (`'UTC'`).
+  Active session time zone name (`'UTC'`). Example: `timezone()` → `'UTC'`.
 </ParamField>
 
 ## Extracting Calendar Parts
 
 Most extraction functions accept an optional constant IANA `tz` string as their last argument.
 
-<ParamField name="year(dt[, tz]) / quarter(dt[, tz]) / month(dt[, tz])" type="UInt16 | UInt8">
-  Year, quarter (`1`–`4`), or month (`1`–`12`).
+<ParamField name="year(dt[, tz])" type="UInt16">
+  Calendar year. Example: `year(to_date('2026-07-19'))` → `2026`.
 </ParamField>
 
-<ParamField name="day_of_month(dt[, tz]) / day_of_year(dt[, tz])" type="UInt8 | UInt16">
-  Day of month (`1`–`31`) or day of year (`1`–`366`).
+<ParamField name="quarter(dt[, tz])" type="UInt8">
+  Calendar quarter (`1`–`4`). Example: `quarter(to_date('2026-07-19'))` → `3`.
+</ParamField>
+
+<ParamField name="month(dt[, tz])" type="UInt8">
+  Calendar month (`1`–`12`). Example: `month(to_date('2026-07-19'))` → `7`.
+</ParamField>
+
+<ParamField name="day_of_month(dt[, tz])" type="UInt8">
+  Day of month (`1`–`31`). Example: `day_of_month(to_date('2026-07-19'))` → `19`.
+</ParamField>
+
+<ParamField name="day_of_year(dt[, tz])" type="UInt16">
+  Day of year (`1`–`366`). Example: `day_of_year(to_date('2026-07-19'))` → `200`.
 </ParamField>
 
 <ParamField name="day_of_week(dt[, mode[, tz]])" type="UInt8">
-  Day of week (`mode` `0`: Mon=1..Sun=7; `1`: Mon=0..Sun=6; `2`: Sun=0..Sat=6; `3`: Sun=1..Sat=7).
+  Day of week (`mode` `0`: Mon=1..Sun=7; `1`: Mon=0..Sun=6; `2`: Sun=0..Sat=6; `3`: Sun=1..Sat=7). Example: `day_of_week(to_date('2026-07-19'))` → `7`.
 </ParamField>
 
-<ParamField name="hour(dt[, tz]) / minute(dt[, tz]) / second(dt[, tz])" type="UInt8">
-  Time-of-day parts (`0`–`23`, `0`–`59`, `0`–`59`).
+<ParamField name="hour(dt[, tz])" type="UInt8">
+  Hour of day (`0`–`23`). Example: `hour(to_datetime('2026-07-19 14:23:45', 'UTC'))` → `14`.
 </ParamField>
 
-<ParamField name="to_yyyymm(dt[, tz]) / to_yyyymmdd(dt[, tz]) / to_yyyymmdd_hhmmss(dt[, tz])" type="UInt32 | UInt64">
-  Compact integer encodings (`202607`, `20260704`, `20260704183000`).
+<ParamField name="minute(dt[, tz])" type="UInt8">
+  Minute of hour (`0`–`59`). Example: `minute(to_datetime('2026-07-19 14:23:45', 'UTC'))` → `23`.
+</ParamField>
+
+<ParamField name="second(dt[, tz])" type="UInt8">
+  Second of minute (`0`–`59`). Example: `second(to_datetime('2026-07-19 14:23:45', 'UTC'))` → `45`.
+</ParamField>
+
+<ParamField name="to_yyyymm(dt[, tz])" type="UInt32">
+  Compact `YYYYMM` integer encoding. Example: `to_yyyymm(to_date('2026-07-04'))` → `202607`.
+</ParamField>
+
+<ParamField name="to_yyyymmdd(dt[, tz])" type="UInt32">
+  Compact `YYYYMMDD` integer encoding. Example: `to_yyyymmdd(to_date('2026-07-04'))` → `20260704`.
+</ParamField>
+
+<ParamField name="to_yyyymmdd_hhmmss(dt[, tz])" type="UInt64">
+  Compact `YYYYMMDDHHMMSS` integer encoding. Example: `to_yyyymmdd_hhmmss(to_datetime('2026-07-04 18:30:00', 'UTC'))` → `20260704183000`.
 </ParamField>
 
 ## Truncating and Time Buckets
 
-<ParamField name="start_of_day(dt[, tz]) / start_of_week(dt[, mode[, tz]])" type="Date | DateTime">
-  Round down to start of day or week.
+<ParamField name="start_of_day(dt[, tz])" type="DateTime">
+  Round down to `00:00:00` of the same day. Example: `start_of_day(to_datetime('2026-07-19 14:23:45', 'UTC'))` → `2026-07-19 00:00:00`.
 </ParamField>
 
-<ParamField name="start_of_month(dt[, tz]) / start_of_quarter(dt[, tz]) / start_of_year(dt[, tz])" type="Date">
-  Round down to the first day of month, quarter, or year.
+<ParamField name="start_of_week(dt[, mode[, tz]])" type="Date">
+  Round down to the start of the week (`mode` `0`: Sunday, `1`: Monday). Example: `start_of_week(to_date('2026-07-15'), 1)` → `2026-07-13`.
+</ParamField>
+
+<ParamField name="start_of_month(dt[, tz])" type="Date">
+  Round down to the first day of the month. Example: `start_of_month(to_date('2026-07-19'))` → `2026-07-01`.
+</ParamField>
+
+<ParamField name="start_of_quarter(dt[, tz])" type="Date">
+  Round down to the first day of the quarter. Example: `start_of_quarter(to_date('2026-08-19'))` → `2026-07-01`.
+</ParamField>
+
+<ParamField name="start_of_year(dt[, tz])" type="Date">
+  Round down to the first day of the year. Example: `start_of_year(to_date('2026-07-19'))` → `2026-01-01`.
 </ParamField>
 
 <ParamField name="start_of_interval(val, INTERVAL n unit[, origin][, tz])" type="Date | DateTime | integer">
-  Align a date, datetime, or integer down to an interval bucket.
+  Align a date, datetime, or integer down to an interval bucket. Example: `start_of_interval(to_datetime('2026-07-19 14:23:45', 'UTC'), INTERVAL 15 MINUTE)` → `2026-07-19 14:15:00`.
 </ParamField>
 
 <ParamField name="time_bucket(interval, ts[, origin][, tz])" type="Date | DateTime | DateTime64" post={["case-insensitive"]}>
-  Align `ts` to a fixed or calendar bucket (`INTERVAL` or string like `'15 minutes'`).
+  Align `ts` to a fixed or calendar bucket (`INTERVAL` or string like `'15 minutes'`). Example: `time_bucket(INTERVAL 15 MINUTE, to_datetime('2026-07-19 14:23:45', 'UTC'))` → `2026-07-19 14:15:00`.
 </ParamField>
 
-<ParamField name="tumble_start(ts, interval[, tz]) / tumble_end(ts, interval[, tz])" type="DateTime | DateTime64" post={["case-insensitive"]}>
-  Start / exclusive end of the tumbling window containing `ts`.
+<ParamField name="tumble_start(ts, interval[, tz])" type="DateTime | DateTime64" post={["case-insensitive"]}>
+  Inclusive start of the tumbling window containing `ts`. Example: `tumble_start(to_datetime('2026-07-19 14:23:45', 'UTC'), INTERVAL 10 MINUTE)` → `2026-07-19 14:20:00`.
 </ParamField>
 
-<ParamField name="hop_start(ts, hop, window[, tz]) / hop_end(ts, hop, window[, tz])" type="DateTime | DateTime64" post={["case-insensitive"]}>
-  Start / exclusive end of the earliest hopping window containing `ts`.
+<ParamField name="tumble_end(ts, interval[, tz])" type="DateTime | DateTime64" post={["case-insensitive"]}>
+  Exclusive end of the tumbling window containing `ts`. Example: `tumble_end(to_datetime('2026-07-19 14:23:45', 'UTC'), INTERVAL 10 MINUTE)` → `2026-07-19 14:30:00`.
+</ParamField>
+
+<ParamField name="hop_start(ts, hop, window[, tz])" type="DateTime | DateTime64" post={["case-insensitive"]}>
+  Inclusive start of the earliest hopping window containing `ts`. Example: `hop_start(to_datetime('2026-07-19 12:12:00', 'UTC'), INTERVAL 5 MINUTE, INTERVAL 10 MINUTE)` → `2026-07-19 12:05:00`.
+</ParamField>
+
+<ParamField name="hop_end(ts, hop, window[, tz])" type="DateTime | DateTime64" post={["case-insensitive"]}>
+  Exclusive end of the earliest hopping window containing `ts`. Example: `hop_end(to_datetime('2026-07-19 12:12:00', 'UTC'), INTERVAL 5 MINUTE, INTERVAL 10 MINUTE)` → `2026-07-19 12:15:00`.
 </ParamField>
 
 ## Arithmetic and Differences
 
-<ParamField name="add_days / add_weeks / add_months / add_quarters / add_years" type="Date | DateTime | DateTime64">
-  Add `n` calendar units to a date or datetime (for example, `add_days(dt, 7)`).
+<ParamField name="add_days(dt, n)" type="Date | DateTime | DateTime64">
+  Add `n` days to a date or datetime. Example: `add_days(to_date('2026-07-01'), 10)` → `2026-07-11`.
 </ParamField>
 
-<ParamField name="subtract_days / subtract_weeks / subtract_months / subtract_quarters / subtract_years" type="Date | DateTime | DateTime64">
-  Subtract `n` calendar units (for example, `subtract_months(dt, 1)`).
+<ParamField name="add_weeks(dt, n)" type="Date | DateTime | DateTime64">
+  Add `n` weeks to a date or datetime. Example: `add_weeks(to_date('2026-07-01'), 2)` → `2026-07-15`.
+</ParamField>
+
+<ParamField name="add_months(dt, n)" type="Date | DateTime | DateTime64">
+  Add `n` calendar months to a date or datetime. Example: `add_months(to_date('2026-07-01'), 2)` → `2026-09-01`.
+</ParamField>
+
+<ParamField name="add_quarters(dt, n)" type="Date | DateTime | DateTime64">
+  Add `n` calendar quarters to a date or datetime. Example: `add_quarters(to_date('2026-01-15'), 2)` → `2026-07-15`.
+</ParamField>
+
+<ParamField name="add_years(dt, n)" type="Date | DateTime | DateTime64">
+  Add `n` calendar years to a date or datetime. Example: `add_years(to_date('2026-07-01'), 3)` → `2029-07-01`.
+</ParamField>
+
+<ParamField name="subtract_days(dt, n)" type="Date | DateTime | DateTime64">
+  Subtract `n` days from a date or datetime. Example: `subtract_days(to_date('2026-07-15'), 10)` → `2026-07-05`.
+</ParamField>
+
+<ParamField name="subtract_weeks(dt, n)" type="Date | DateTime | DateTime64">
+  Subtract `n` weeks from a date or datetime. Example: `subtract_weeks(to_date('2026-07-15'), 2)` → `2026-07-01`.
+</ParamField>
+
+<ParamField name="subtract_months(dt, n)" type="Date | DateTime | DateTime64">
+  Subtract `n` calendar months from a date or datetime. Example: `subtract_months(to_date('2026-07-01'), 2)` → `2026-05-01`.
+</ParamField>
+
+<ParamField name="subtract_quarters(dt, n)" type="Date | DateTime | DateTime64">
+  Subtract `n` calendar quarters from a date or datetime. Example: `subtract_quarters(to_date('2026-07-15'), 1)` → `2026-04-15`.
+</ParamField>
+
+<ParamField name="subtract_years(dt, n)" type="Date | DateTime | DateTime64">
+  Subtract `n` calendar years from a date or datetime. Example: `subtract_years(to_date('2026-07-01'), 2)` → `2024-07-01`.
 </ParamField>
 
 <ParamField name="date_diff('unit', start, end[, tz])" type="Int64" post={["case-insensitive"]}>
-  Count `'unit'` boundaries crossed between `start` and `end`.
+  Count `'unit'` boundaries crossed between `start` and `end`. Example: `date_diff('day', to_date('2026-07-01'), to_date('2026-07-15'))` → `14`.
 </ParamField>
 
 <ParamField name="age('unit', start, end[, tz])" type="Int64" post={["case-insensitive"]}>
-  Completed `'unit'` difference between `start` and `end`.
+  Completed `'unit'` difference between `start` and `end`. Example: `age('year', to_date('2020-07-15'), to_date('2026-07-10'))` → `5`.
 </ParamField>
 
 <ParamField name="time_diff_seconds(start, end)" type="Int64" post={["case-insensitive"]}>
-  `end - start` in whole seconds.
+  `end - start` in whole seconds. Example: `time_diff_seconds(to_datetime('2026-07-19 14:00:00', 'UTC'), to_datetime('2026-07-19 14:05:30', 'UTC'))` → `330`.
 </ParamField>
 
 ## Formatting, Time Zones, and Parsing
 
 <ParamField name="format_datetime(dt, fmt[, tz])" type="String">
-  Format with `%`-specifiers (`%Y`, `%m`, `%M`, `%d`, `%H`, `%i`, `%S`, etc.).
+  Format with `%`-specifiers (`%Y`, `%m`, `%M`, `%d`, `%H`, `%i`, `%S`, etc.). Example: `format_datetime(to_datetime('2026-07-04 18:30:00', 'UTC'), '%Y/%m/%d %H:%i')` → `'2026/07/04 18:30'`.
 </ParamField>
 
 <ParamField name="to_timezone(dt, tz)" type="DateTime | DateTime64">
-  Display the same instant in constant IANA time zone `tz`.
+  Display the same instant in constant IANA time zone `tz`. Example: `to_timezone(to_datetime('2026-07-04 18:30:00', 'UTC'), 'America/New_York')` → `2026-07-04 14:30:00`.
 </ParamField>
 
 <ParamField name="timezone_offset(dt_or_tz)" type="Int32">
-  UTC offset in seconds for a `DateTime` or IANA zone name.
+  UTC offset in seconds for a `DateTime` or IANA zone name. Example: `timezone_offset(to_datetime('2026-07-04 18:30:00', 'America/New_York'))` → `-14400`.
 </ParamField>
 
 <ParamField name="to_unix_timestamp(val[, tz])" type="UInt32">
-  Convert string, `Date`, or `DateTime` to Unix epoch seconds.
+  Convert string, `Date`, or `DateTime` to Unix epoch seconds. Example: `to_unix_timestamp(to_datetime('1970-01-01 00:01:00', 'UTC'))` → `60`.
 </ParamField>
 
 <ParamField name="date(x[, tz])" type="Date" post={["case-insensitive"]}>
-  Shorthand alias for `to_date(x[, tz])`.
+  Shorthand alias for `to_date(x[, tz])`. Example: `date('2026-07-19')` → `2026-07-19`.
 </ParamField>
 
 <ParamField name="from_unix_timestamp(ts[, fmt[, tz]])" type="DateTime | String">
-  Convert Unix epoch seconds to `DateTime` (or formatted `String` if `fmt` is given).
+  Convert Unix epoch seconds to `DateTime` (or formatted `String` if `fmt` is given). Example: `from_unix_timestamp(60)` → `1970-01-01 00:01:00`.
 </ParamField>
 
 <ParamField name="parse_datetime_auto(s[, tz])" type="DateTime | DateTime64">
-  Best-effort date/time string parser; also `parse_datetime_auto_or_null`, `parse_datetime_auto_or_zero`, `parse_datetime_auto_us`, `parse_datetime_auto_us_or_null`, and `parse_datetime_auto_us_or_zero` (for `MM/DD/YYYY`).
+  Best-effort date/time string parser; also `parse_datetime_auto_or_null`, `parse_datetime_auto_or_zero`, `parse_datetime_auto_us`, `parse_datetime_auto_us_or_null`, and `parse_datetime_auto_us_or_zero` (for `MM/DD/YYYY`). Example: `parse_datetime_auto('2026-07-04T18:30:00Z')` → `2026-07-04 18:30:00`.
 </ParamField>
 
 ## See Also

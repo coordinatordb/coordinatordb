@@ -1,0 +1,135 @@
+---
+title: "Generated Columns and Collations"
+description: "Compute columns automatically with DEFAULT, REALIZED, and ALIAS, and enable case-insensitive or locale-aware text sorting with COLLATE."
+language: en
+navigation:
+  label: "Generated Columns & Collations"
+---
+
+# Generated Columns and Collations
+
+Instead of repeating the same formulas and `lower(...)` calls in every query, you can bake both computed values and language-aware text rules straight into your table schema.
+
+## `DEFAULT`, `REALIZED`, and `ALIAS` Columns
+
+CoordinatorDB supports three kinds of column expressions in `CREATE TABLE`:
+
+| Kind | When It Computes | Stored on Disk? | Included in `SELECT *`? | Can You Pass a Value in `INSERT`? |
+| --- | --- | --- | --- | --- |
+| `DEFAULT expr` | On insert, only if omitted | Yes | Yes | Yes |
+| `REALIZED expr` | On insert / update | Yes | No (select by name) | No |
+| `ALIAS expr` | On every read | No (0 bytes) | No (select by name) | No |
+
+Create an orders table using all three:
+
+```sql
+CREATE TABLE orders (
+    id UInt64,
+    created_at DateTime,
+    order_day Date REALIZED to_date(created_at),
+    price Decimal(10, 2),
+    qty UInt32 DEFAULT 1,
+    total Decimal(10, 2) REALIZED price * qty,
+    order_code String ALIAS concat('ORD-', to_string(id))
+) ORDER BY (order_day, id);
+```
+
+Notice two practical perks of `REALIZED`:
+- Because `order_day` is stored on disk, you can put it in `ORDER BY` (unlike `ALIAS` or raw expressions).
+- When `price` or `qty` is updated later with `UPDATE`, CoordinatorDB recomputes `total` automatically.
+
+Insert rows supplying only the base columns:
+
+```sql
+INSERT INTO orders (id, created_at, price) VALUES
+    (1, '2026-03-10 09:15:00', 19.50);
+
+INSERT INTO orders (id, created_at, price, qty) VALUES
+    (2, '2026-03-10 11:30:00', 12.00, 3);
+```
+
+`SELECT *` returns only regular and `DEFAULT` columns. Name `REALIZED` and `ALIAS` columns explicitly when you want them:
+
+```sql
+SELECT id, order_day, qty, total, order_code
+FROM orders
+ORDER BY id;
+```
+
+::: sql-output
+| id | order_day | qty | total | order_code |
+| ---: | --- | ---: | ---: | --- |
+| 1 | 2026-03-10 | 1 | 19.50 | ORD-1 |
+| 2 | 2026-03-10 | 3 | 36.00 | ORD-2 |
+:::
+
+**When to pick which:**
+- Use **`DEFAULT`** when callers usually omit a column but should still be able to override it.
+- Use **`REALIZED`** when a calculation is queried often, filtered heavily, or needed in `ORDER BY`.
+- Use **`ALIAS`** for cheap display helpers or short names that should not take any extra disk space.
+
+## Case-Insensitive and Locale-Aware Text with `COLLATE`
+
+By default, CoordinatorDB compares and sorts strings in raw UTF-8 byte order (`'Alice'` comes before `'bob'`, and `'alice' = 'Alice'` is false).
+
+Attach `COLLATE 'locale'` to a `String`, `Nullable(String)`, or `LowCardinality(String)` column so `WHERE`, `GROUP BY`, `DISTINCT`, `JOIN`, and `ORDER BY` all follow that locale automatically. CoordinatorDB bundles ICU 78.1 with 145 built-in locales.
+
+Use `'en-u-ks-level1'` for case-insensitive (and accent-insensitive) matching and sorting:
+
+```sql
+CREATE TABLE accounts (
+    id UInt64,
+    username String COLLATE 'en-u-ks-level1',
+    sku String COLLATE 'en-u-kn'
+) ORDER BY id;
+
+INSERT INTO accounts VALUES
+    (1, 'Alice', 'item-10'),
+    (2, 'bob',   'item-2'),
+    (3, 'ALICE', 'item-1');
+```
+
+Now equality checks and `GROUP BY` treat `'Alice'` and `'ALICE'` as equal without wrapping them in `lower(...)`:
+
+```sql
+SELECT id, username
+FROM accounts
+WHERE username = 'alice'
+ORDER BY id;
+```
+
+::: sql-output
+| id | username |
+| ---: | --- |
+| 1 | Alice |
+| 3 | ALICE |
+:::
+
+And `'en-u-kn'` enables natural numeric sorting so `'item-2'` sorts before `'item-10'`:
+
+```sql
+SELECT sku
+FROM accounts
+ORDER BY sku;
+```
+
+::: sql-output
+| sku |
+| --- |
+| item-1 |
+| item-2 |
+| item-10 |
+:::
+
+You can also override a column's collation on a single query by putting `COLLATE` at the end of an `ORDER BY` term (for example, `ORDER BY city ASC COLLATE 'de'`).
+
+Keep two collation rules in mind:
+- Put `COLLATE` on the column definition or in `ORDER BY` — infix expression `COLLATE` (such as `'a' = 'A' COLLATE 'en-u-ks-level1'`) is not supported.
+- Comparing two columns that have different non-binary collations fails with `BAD_COLLATION`.
+
+## See Also
+
+- [CREATE TABLE Statement](../../sql/statements/create-table.mdx)
+- [Collations](../../sql/expressions/collations.mdx)
+- [Star Expression](../../sql/expressions/star.mdx)
+- [Inspect a Table's Schema](./inspect-table-schema.mdx)

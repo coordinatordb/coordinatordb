@@ -31,15 +31,15 @@ LIMIT 10;
 Accept equal-length numeric `Array(T)` or `Tuple(...)` operands (when a `vector_similarity` HNSW index matches the column and metric in `ORDER BY ... ASC LIMIT k`, the planner accelerates the query automatically):
 
 <ParamField name="l2_distance(a, b)" type="Float64">
-  Euclidean (L2) distance between equal-length vectors `a` and `b`.
+  Euclidean (L2) distance between equal-length vectors `a` and `b`. Example: `l2_distance([0.0, 0.0], [3.0, 4.0])` → `5`.
 </ParamField>
 
 <ParamField name="cosine_distance(a, b)" type="Float64">
-  Cosine distance `1 - cos(a, b)` between equal-length vectors `a` and `b`.
+  Cosine distance `1 - cos(a, b)` between equal-length vectors `a` and `b`. Example: `cosine_distance([1.0, 0.0], [1.0, 0.0])` → `0`.
 </ParamField>
 
 <ParamField name="dot_product(a, b)" type="Float64">
-  Inner (dot) product `sum(a_i * b_i)` of equal-length vectors `a` and `b`.
+  Inner (dot) product `sum(a_i * b_i)` of equal-length vectors `a` and `b`. Example: `dot_product([1.0, 2.0], [3.0, 4.0])` → `11`.
 </ParamField>
 
 ## `QBit` Transposed Vector Distance Functions
@@ -47,25 +47,25 @@ Accept equal-length numeric `Array(T)` or `Tuple(...)` operands (when a `vector_
 Operate directly on [`QBit(element_type, dimension[, stride])`](../data-types/qbit.mdx) columns by reading only the top `precision` bit planes of each element:
 
 <ParamField name="l2_distance_transposed(qbit_col, ref_vec, precision[, used_dims])" type="Float64">
-  Bit-plane approximate L2 distance on a `QBit` column.
+  Bit-plane approximate L2 distance on a `QBit` column. Example: `l2_distance_transposed(vec, [1.0, 0.0], 16)` → `0`.
 </ParamField>
 
 <ParamField name="cosine_distance_transposed(qbit_col, ref_vec, precision[, used_dims])" type="Float64">
-  Bit-plane approximate cosine distance on a `QBit` column.
+  Bit-plane approximate cosine distance on a `QBit` column. Example: `cosine_distance_transposed(vec, [1.0, 0.0], 16)` → `0`.
 </ParamField>
 
 <ParamField name="dot_product_transposed(qbit_col, ref_vec, precision[, used_dims])" type="Float64">
-  Bit-plane approximate dot product on a `QBit` column.
+  Bit-plane approximate dot product on a `QBit` column. Example: `dot_product_transposed(vec, [1.0, 0.0], 16)` → `1`.
 </ParamField>
 
 ## Full-Text Search and Hybrid Rank Fusion
 
 <ParamField name="bm25(column, query)" type="Float64">
-  BM25 relevance score over a `String` column with a `full_text` index. Recognized by the planner in `ORDER BY bm25(...) DESC LIMIT N`.
+  BM25 relevance score over a `String` column with a `full_text` index. Recognized by the planner in `ORDER BY bm25(...) DESC LIMIT N`. Example: `bm25(body, 'vector search')` → `1.84`.
 </ParamField>
 
 <ParamField name="rrf_score(rank[, rank_constant])" type="Float64" default={60}>
-  Reciprocal Rank Fusion contribution `1.0 / (rank_constant + rank)` (`rank_constant` defaults to `60`). Combine independent full-text and vector CTE branches via `UNION ALL` and `sum(rrf_score(...))`.
+  Reciprocal Rank Fusion contribution `1.0 / (rank_constant + rank)` (`rank_constant` defaults to `60`). Combine independent full-text and vector CTE branches via `UNION ALL` and `sum(rrf_score(...))`. Example: `rrf_score(1, 39)` → `0.025`.
 </ParamField>
 
 ## See Also

@@ -73,32 +73,40 @@ FROM cell_row;
 
 ## Distances and Metrics
 
-<ParamField name="geo_distance(lon1, lat1, lon2, lat2) / geo_distance(p1, p2)" type="Float64" post={["case-insensitive"]}>
-  WGS84 ellipsoidal distance in meters.
+<ParamField name="geo_distance(lon1, lat1, lon2, lat2)" type="Float64" post={["case-insensitive"]}>
+  WGS84 ellipsoidal distance in meters (also accepts two `Point` values: `geo_distance(p1, p2)`). Example: `round(geo_distance(37.6173, 55.7558, 30.3351, 59.9343), 1)` → `634601.9`.
 </ParamField>
 
-<ParamField name="great_circle_distance(...)" type="Float64" post={["case-insensitive"]}>
-  Spherical Haversine distance in meters.
+<ParamField name="great_circle_distance(lon1, lat1, lon2, lat2)" type="Float64" post={["case-insensitive"]}>
+  Spherical Haversine distance in meters (also accepts two `Point` values). Example: `round(great_circle_distance(37.6173, 55.7558, 30.3351, 59.9343), 1)` → `633021.1`.
 </ParamField>
 
-<ParamField name="great_circle_angle(...)" type="Float64" post={["case-insensitive"]}>
-  Central angle in degrees (`0`–`180`).
+<ParamField name="great_circle_angle(lon1, lat1, lon2, lat2)" type="Float64" post={["case-insensitive"]}>
+  Central angle in degrees (`0`–`180`; also accepts two `Point` values). Example: `round(great_circle_angle(0, 0, 90, 0), 1)` → `90`.
 </ParamField>
 
 <ParamField name="st_distance(g1, g2)" type="Float64" post={["case-insensitive"]}>
-  Minimum planar Euclidean distance (`NaN` if empty).
+  Minimum planar Euclidean distance (`NaN` if empty). Example: `st_distance((0, 0)::Point, (3, 4)::Point)` → `5`.
 </ParamField>
 
-<ParamField name="st_area(g) / polygon_area(p)" type="Float64" post={["case-insensitive"]}>
-  Unsigned planar area.
+<ParamField name="st_area(g)" type="Float64" post={["case-insensitive"]}>
+  Unsigned planar area of a geometry. Example: `st_area([[(0, 0), (4, 0), (4, 3), (0, 3), (0, 0)]]::Polygon)` → `12`.
 </ParamField>
 
-<ParamField name="st_perimeter(g) / polygon_perimeter(p)" type="Float64" post={["case-insensitive"]}>
-  Planar perimeter of polygonal geometries.
+<ParamField name="polygon_area(p)" type="Float64" post={["case-insensitive"]}>
+  Unsigned planar area of a `Polygon`. Example: `polygon_area([[(0, 0), (4, 0), (4, 3), (0, 3), (0, 0)]]::Polygon)` → `12`.
+</ParamField>
+
+<ParamField name="st_perimeter(g)" type="Float64" post={["case-insensitive"]}>
+  Planar perimeter of polygonal geometries. Example: `st_perimeter([[(0, 0), (4, 0), (4, 3), (0, 3), (0, 0)]]::Polygon)` → `14`.
+</ParamField>
+
+<ParamField name="polygon_perimeter(p)" type="Float64" post={["case-insensitive"]}>
+  Planar perimeter of a `Polygon`. Example: `polygon_perimeter([[(0, 0), (4, 0), (4, 3), (0, 3), (0, 0)]]::Polygon)` → `14`.
 </ParamField>
 
 <ParamField name="st_length(g)" type="Float64" post={["case-insensitive"]}>
-  Planar length of `LineString`, `MultiLineString`, or `Ring`.
+  Planar length of `LineString`, `MultiLineString`, or `Ring`. Example: `st_length([(0, 0), (3, 4)]::LineString)` → `5`.
 </ParamField>
 
 ## Spatial Predicates
@@ -106,95 +114,147 @@ FROM cell_row;
 All predicates return `UInt8` (`1` or `0`):
 
 <ParamField name="point_in_polygon(pt, poly[, hole...])" type="UInt8" post={["case-insensitive"]}>
-  `1` if `pt` is inside or on the boundary of the polygon.
+  Returns `1` if `pt` is inside or on the boundary of the polygon. Example: `point_in_polygon((1, 1), [(0, 0), (2, 0), (2, 2), (0, 2)])` → `1`.
 </ParamField>
 
 <ParamField name="point_in_ellipses(x, y, x0, y0, a0, b0[, ...])" type="UInt8" post={["case-insensitive"]}>
-  `1` if `(x, y)` lies inside at least one axis-aligned ellipse.
+  Returns `1` if `(x, y)` lies inside at least one axis-aligned ellipse. Example: `point_in_ellipses(1, 0, 0, 0, 2, 1)` → `1`.
 </ParamField>
 
-<ParamField name="st_contains(g1, g2) / st_within(g1, g2)" type="UInt8" post={["case-insensitive"]}>
-  OGC `Contains` / `Within` relationship.
+<ParamField name="st_contains(g1, g2)" type="UInt8" post={["case-insensitive"]}>
+  OGC `Contains` relationship (`1` if `g1` contains `g2`). Example: `st_contains([[(0, 0), (4, 0), (4, 4), (0, 4), (0, 0)]]::Polygon, (2, 2)::Point)` → `1`.
 </ParamField>
 
-<ParamField name="st_intersects(g1, g2) / st_disjoint(g1, g2)" type="UInt8" post={["case-insensitive"]}>
-  Whether two geometries share any point (or none).
+<ParamField name="st_within(g1, g2)" type="UInt8" post={["case-insensitive"]}>
+  OGC `Within` relationship (`1` if `g1` lies within `g2`). Example: `st_within((2, 2)::Point, [[(0, 0), (4, 0), (4, 4), (0, 4), (0, 0)]]::Polygon)` → `1`.
+</ParamField>
+
+<ParamField name="st_intersects(g1, g2)" type="UInt8" post={["case-insensitive"]}>
+  Returns `1` if two geometries share at least one point. Example: `st_intersects([(0, 0), (2, 2)]::LineString, [(0, 2), (2, 0)]::LineString)` → `1`.
+</ParamField>
+
+<ParamField name="st_disjoint(g1, g2)" type="UInt8" post={["case-insensitive"]}>
+  Returns `1` if two geometries share no points. Example: `st_disjoint((0, 0)::Point, (5, 5)::Point)` → `1`.
 </ParamField>
 
 <ParamField name="st_touches(g1, g2)" type="UInt8" post={["case-insensitive"]}>
-  Shared boundary with disjoint interiors.
+  Returns `1` if geometries share a boundary with disjoint interiors. Example: `st_touches([[(0, 0), (2, 0), (2, 2), (0, 2), (0, 0)]]::Polygon, (2, 1)::Point)` → `1`.
 </ParamField>
 
-<ParamField name="st_is_valid(g) / st_is_empty(g)" type="UInt8" post={["case-insensitive"]}>
-  Topological validity and emptiness checks.
+<ParamField name="st_is_valid(g)" type="UInt8" post={["case-insensitive"]}>
+  Returns `1` if the geometry is topologically valid. Example: `st_is_valid(st_geom_from_wkt('POLYGON((0 0, 2 0, 2 2, 0 2, 0 0))'))` → `1`.
+</ParamField>
+
+<ParamField name="st_is_empty(g)" type="UInt8" post={["case-insensitive"]}>
+  Returns `1` if the geometry has no points. Example: `st_is_empty(st_geom_from_wkt('POINT EMPTY'))` → `1`.
 </ParamField>
 
 ## Construction, Accessors, and Formats
 
-<ParamField name="st_x(pt) / st_y(pt)" type="Float64" post={["case-insensitive"]}>
-  X (longitude) and Y (latitude) coordinates of a `Point`.
+<ParamField name="st_x(pt)" type="Float64" post={["case-insensitive"]}>
+  X (longitude) coordinate of a `Point`. Example: `st_x((13.405, 52.52)::Point)` → `13.405`.
 </ParamField>
 
-<ParamField name="st_centroid(g) / st_envelope(g)" type="Nullable(Point) | Geometry" post={["case-insensitive"]}>
-  Geometric center (`Nullable(Point)`) and bounding box (`Geometry`).
+<ParamField name="st_y(pt)" type="Float64" post={["case-insensitive"]}>
+  Y (latitude) coordinate of a `Point`. Example: `st_y((13.405, 52.52)::Point)` → `52.52`.
 </ParamField>
 
-<ParamField name="st_convex_hull(g) / polygon_convex_hull(g)" type="Geometry | Polygon" post={["case-insensitive"]}>
-  Convex hull as `Geometry` or `Polygon`.
+<ParamField name="st_centroid(g)" type="Nullable(Point)" post={["case-insensitive"]}>
+  Geometric center of `g`, or `NULL` if empty. Example: `st_centroid(st_geom_from_wkt('POLYGON((0 0, 2 0, 2 2, 0 2, 0 0))'))` → `(1,1)`.
 </ParamField>
 
-<ParamField name="st_intersection(g1, g2) / polygons_intersection(p1, p2)" type="Geometry | MultiPolygon" post={["case-insensitive"]}>
-  Geometric intersection.
+<ParamField name="st_envelope(g)" type="Geometry" post={["case-insensitive"]}>
+  Minimum axis-aligned bounding box of `g`. Example: `st_as_wkt(st_envelope(st_geom_from_wkt('LINESTRING(0 0, 2 3)')))` → `'POLYGON((2 0,2 3,0 3,0 0,2 0))'`.
 </ParamField>
 
-<ParamField name="st_union(g1, g2) / polygons_union(p1, p2)" type="Geometry | MultiPolygon" post={["case-insensitive"]}>
-  Geometric union.
+<ParamField name="st_convex_hull(g)" type="Geometry" post={["case-insensitive"]}>
+  Convex hull of `g` as a `Geometry`. Example: `st_as_wkt(st_convex_hull(st_geom_from_wkt('MULTIPOINT((0 0), (2 0), (1 1), (0 2))')))` → `'POLYGON((2 0,0 2,0 0,2 0))'`.
+</ParamField>
+
+<ParamField name="polygon_convex_hull(g)" type="Polygon" post={["case-insensitive"]}>
+  Convex hull of `g` as a `Polygon`. Example: `polygon_area(polygon_convex_hull([[(0, 0), (2, 0), (1, 1), (2, 2), (0, 2), (0, 0)]]::Polygon))` → `4`.
+</ParamField>
+
+<ParamField name="st_intersection(g1, g2)" type="Geometry" post={["case-insensitive"]}>
+  Geometric intersection of `g1` and `g2`. Example: `st_area(st_intersection(st_geom_from_wkt('POLYGON((0 0, 2 0, 2 2, 0 2, 0 0))'), st_geom_from_wkt('POLYGON((1 0, 3 0, 3 2, 1 2, 1 0))')))` → `2`.
+</ParamField>
+
+<ParamField name="polygons_intersection(p1, p2)" type="MultiPolygon" post={["case-insensitive"]}>
+  Intersection of two polygons as a `MultiPolygon`. Example: `st_area(polygons_intersection([[(0, 0), (2, 0), (2, 2), (0, 2), (0, 0)]]::Polygon, [[(1, 0), (3, 0), (3, 2), (1, 2), (1, 0)]]::Polygon))` → `2`.
+</ParamField>
+
+<ParamField name="st_union(g1, g2)" type="Geometry" post={["case-insensitive"]}>
+  Geometric union of `g1` and `g2`. Example: `st_area(st_union(st_geom_from_wkt('POLYGON((0 0, 2 0, 2 2, 0 2, 0 0))'), st_geom_from_wkt('POLYGON((1 0, 3 0, 3 2, 1 2, 1 0))')))` → `6`.
+</ParamField>
+
+<ParamField name="polygons_union(p1, p2)" type="MultiPolygon" post={["case-insensitive"]}>
+  Union of two polygons as a `MultiPolygon`. Example: `st_area(polygons_union([[(0, 0), (2, 0), (2, 2), (0, 2), (0, 0)]]::Polygon, [[(1, 0), (3, 0), (3, 2), (1, 2), (1, 0)]]::Polygon))` → `6`.
 </ParamField>
 
 <ParamField name="st_difference(g1, g2)" type="Geometry" post={["case-insensitive"]}>
-  Geometric difference `g1 \ g2`.
+  Geometric difference `g1 \ g2`. Example: `st_area(st_difference(st_geom_from_wkt('POLYGON((0 0, 2 0, 2 2, 0 2, 0 0))'), st_geom_from_wkt('POLYGON((1 0, 3 0, 3 2, 1 2, 1 0))')))` → `2`.
 </ParamField>
 
 <ParamField name="st_simplify(g, tolerance)" type="Geometry" post={["case-insensitive"]}>
-  Ramer-Douglas-Peucker simplification.
+  Ramer-Douglas-Peucker simplification with distance `tolerance`. Example: `st_as_wkt(st_simplify(st_geom_from_wkt('LINESTRING(0 0, 1 0.1, 2 0)'), 0.5))` → `'LINESTRING(0 0,2 0)'`.
 </ParamField>
 
-<ParamField name="st_num_points(g) / st_geometry_type(g)" type="UInt64 | String" post={["case-insensitive"]}>
-  Vertex count (`UInt64`) and type name (`String`).
+<ParamField name="st_num_points(g)" type="UInt64" post={["case-insensitive"]}>
+  Total vertex count of `g`. Example: `st_num_points([(0, 0), (1, 1), (2, 0)]::LineString)` → `3`.
 </ParamField>
 
-<ParamField name="st_geom_from_wkt(s) / st_as_wkt(g)" type="Geometry | String" post={["case-insensitive"]}>
-  Parse / format Well-Known Text (WKT).
+<ParamField name="st_geometry_type(g)" type="String" post={["case-insensitive"]}>
+  OGC geometry type name (for example, `'Point'`, `'Polygon'`). Example: `st_geometry_type((1, 2)::Point)` → `'Point'`.
 </ParamField>
 
-<ParamField name="st_geom_from_geojson(s) / st_as_geojson(g)" type="Geometry | String" post={["case-insensitive"]}>
-  Parse / format RFC 7946 GeoJSON.
+<ParamField name="st_geom_from_wkt(s)" type="Geometry" post={["case-insensitive"]}>
+  Parses Well-Known Text (WKT) into a `Geometry`. Example: `st_geometry_type(st_geom_from_wkt('POINT(1 2)'))` → `'Point'`.
+</ParamField>
+
+<ParamField name="st_as_wkt(g)" type="String" post={["case-insensitive"]}>
+  Formats a `Geometry` as Well-Known Text (WKT). Example: `st_as_wkt((1, 2)::Point)` → `'POINT(1 2)'`.
+</ParamField>
+
+<ParamField name="st_geom_from_geojson(s)" type="Geometry" post={["case-insensitive"]}>
+  Parses an RFC 7946 GeoJSON string into a `Geometry`. Example: `st_as_wkt(st_geom_from_geojson('{"type":"Point","coordinates":[1,2]}'))` → `'POINT(1 2)'`.
+</ParamField>
+
+<ParamField name="st_as_geojson(g)" type="String" post={["case-insensitive"]}>
+  Formats a `Geometry` as an RFC 7946 GeoJSON string. Example: `st_as_geojson((1, 2)::Point)` → `'{"type":"Point","coordinates":[1.0,2.0]}'`.
 </ParamField>
 
 ## H3 Hexagonal Indexing
 
 <ParamField name="h3_lat_lng_to_cell(lat, lng, res)" type="UInt64" post={["case-insensitive"]}>
-  Convert `(lat, lng)` at resolution `0`–`15` to an H3 `UInt64` cell.
+  Converts `(lat, lng)` at resolution `0`–`15` to an H3 `UInt64` cell. Example: `h3_lat_lng_to_cell(52.52, 13.405, 7)` → `608533319822344191`.
 </ParamField>
 
 <ParamField name="h3_cell_to_lat_lng(cell)" type="Tuple(Float64, Float64)" post={["case-insensitive"]}>
-  Center `(lat, lng)` tuple of an H3 cell.
+  Center `(lat, lng)` tuple of an H3 cell. Example: `h3_cell_to_lat_lng(608533319822344191)` → `(52.52574846527658,13.40906181434824)`.
 </ParamField>
 
-<ParamField name="h3_cell_to_parent(cell, res) / h3_cell_to_children(cell, res)" type="UInt64 | Array(UInt64)" post={["case-insensitive"]}>
-  Parent cell or array of child cells (capped at 1,000,000 cells).
+<ParamField name="h3_cell_to_parent(cell, res)" type="UInt64" post={["case-insensitive"]}>
+  Parent H3 cell at coarser resolution `res`. Example: `h3_cell_to_parent(608533319822344191, 6)` → `604029720295636991`.
+</ParamField>
+
+<ParamField name="h3_cell_to_children(cell, res)" type="Array(UInt64)" post={["case-insensitive"]}>
+  Array of child H3 cells at finer resolution `res` (capped at 1,000,000 cells). Example: `length(h3_cell_to_children(608533319822344191, 8))` → `7`.
 </ParamField>
 
 <ParamField name="h3_grid_disk(cell, k)" type="Array(UInt64)" post={["case-insensitive"]}>
-  Array of cells within `k` grid hops (capped at 1,000,000 cells).
+  Array of cells within `k` grid hops (capped at 1,000,000 cells). Example: `length(h3_grid_disk(608533319822344191, 1))` → `7`.
 </ParamField>
 
 <ParamField name="h3_grid_distance(a, b)" type="Int64" post={["case-insensitive"]}>
-  Minimum grid hop distance between two same-resolution cells.
+  Minimum grid hop distance between two same-resolution cells. Example: `h3_grid_distance(608533319822344191, 608533319805566975)` → `1`.
 </ParamField>
 
-<ParamField name="h3_resolution(cell) / h3_is_valid(cell)" type="UInt8" post={["case-insensitive"]}>
-  Cell resolution (`0`–`15`) and validity check (`1` or `0`).
+<ParamField name="h3_resolution(cell)" type="UInt8" post={["case-insensitive"]}>
+  Resolution (`0`–`15`) of an H3 cell. Example: `h3_resolution(608533319822344191)` → `7`.
+</ParamField>
+
+<ParamField name="h3_is_valid(cell)" type="UInt8" post={["case-insensitive"]}>
+  Returns `1` if `cell` is a valid H3 index, else `0`. Example: `h3_is_valid(608533319822344191)` → `1`.
 </ParamField>
 
 ## See Also

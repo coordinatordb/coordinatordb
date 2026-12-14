@@ -109,6 +109,19 @@ pub(crate) fn values_bytes(ty: &DataType, values: &[&Value]) -> u64 {
                 .sum();
             pod_bytes(chars, 1) + pod_bytes(n, 8)
         }
+        DataType::Bitmap => {
+            let bytes = values
+                .iter()
+                .map(|v| {
+                    if let Value::Bitmap(bm) = v {
+                        bm.encoded_len() as u64
+                    } else {
+                        0
+                    }
+                })
+                .sum();
+            pod_bytes(bytes, 1) + pod_bytes(n, 8)
+        }
         DataType::FixedString(width) => pod_bytes(n * u64::from(width), 1),
         DataType::Array(element) => {
             if let Some(bytes) = primitive_array_bytes(&element, values.iter().copied(), n) {

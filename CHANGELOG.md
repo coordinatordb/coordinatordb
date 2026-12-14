@@ -1,4 +1,12 @@
 # Changelog
+## 0.1.17 (2026-12-14)
+
+### Features
+
+#### Add native 64-bit Roaring `Bitmap` data type
+
+Added the first-class `Bitmap` (`BITMAP`) data type backed by 64-bit Roaring bitmaps (`roaring::RoaringTreemap`), including copy-on-write `BitmapValue`, flat columnar `Data::Bitmaps` storage with zero-deserialization merges and wire transfers, `.cardinality` subcolumn, `Nullable(Bitmap)`, lossless Arrow IPC and Parquet support (`ARROW:extension:name = "coordinatordb.bitmap"`), MessagePack and text/array codecs, 27 scalar functions, and 5 aggregate functions (`bitmap_agg`, `bitmap_union_agg`/`bitmap_union`, `bitmap_union_count`, `bitmap_intersect_agg`, `bitmap_xor_agg`) with `-State`/`-Merge`/`-If`/`-Distinct`, `SimpleAggregateFunction`, disk spill, and 2-phase distributed DAG execution.
+
 ## 0.1.16 (2026-12-14)
 
 ### Features

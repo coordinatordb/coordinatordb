@@ -277,7 +277,7 @@ impl DataType {
 fn compares(t: &DataType, equality: bool) -> bool {
     let refused = |t: &DataType| match t {
         DataType::AggregateFunction(_) => true,
-        DataType::QBit(_) => !equality,
+        DataType::QBit(_) | DataType::Bitmap => !equality,
         _ => false,
     };
     let mut ok = !refused(t);

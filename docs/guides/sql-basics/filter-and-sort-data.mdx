@@ -1,0 +1,172 @@
+---
+title: "Filter, Sort, and Page Through Data"
+description: "Find matching rows, handle NULL values safely, paginate results, and pick the top items per group."
+language: en
+navigation:
+  label: "Filter, Sort, and Page"
+---
+
+# Filter, Sort, and Page Through Data
+
+Most day-to-day queries ask for a slice of a table: matching rows, sorted cleanly, one page at a time.
+
+Start with a small product catalog:
+
+```sql
+CREATE TABLE products (
+    id UInt64,
+    category String,
+    name String,
+    price Float64,
+    rating Nullable(Float64)
+) ORDER BY (category, id);
+
+INSERT INTO products VALUES
+    (1, 'books', 'Rust in Action', 39.0, 4.8),
+    (2, 'books', 'SQL Pocket Guide', 24.0, 4.5),
+    (3, 'books', 'Old Manual', 12.0, NULL),
+    (4, 'games', 'Hollow Knight', 15.0, 4.9),
+    (5, 'games', 'Celeste', 20.0, 4.9),
+    (6, 'games', 'Puzzle Box', 8.0, 4.1);
+```
+
+## Filter Rows with `WHERE`
+
+Combine comparisons with `AND`, `OR`, `BETWEEN`, and `IN`:
+
+```sql
+SELECT id, name, price
+FROM products
+WHERE category IN ('books', 'games')
+  AND price BETWEEN 15 AND 30
+ORDER BY price;
+```
+
+::: sql-output
+| id | name | price |
+| ---: | --- | ---: |
+| 4 | Hollow Knight | 15 |
+| 5 | Celeste | 20 |
+| 2 | SQL Pocket Guide | 24 |
+:::
+
+For text matching, use `LIKE` (case-sensitive) or `ILIKE` (case-insensitive). `%` matches any characters:
+
+```sql
+SELECT id, name
+FROM products
+WHERE name ILIKE '%guide%' OR name ILIKE '%knight%'
+ORDER BY id;
+```
+
+::: sql-output
+| id | name |
+| ---: | --- |
+| 2 | SQL Pocket Guide |
+| 4 | Hollow Knight |
+:::
+
+## Check for Missing Values (`NULL`)
+
+You cannot compare `NULL` with `=` or `!=`. Use `IS NULL` or `IS NOT NULL` instead:
+
+```sql
+SELECT id, name
+FROM products
+WHERE rating IS NULL;
+```
+
+::: sql-output
+| id | name |
+| ---: | --- |
+| 3 | Old Manual |
+:::
+
+When sorting nullable columns, `NULL` values go last by default. Use `NULLS FIRST` or `NULLS LAST` to be explicit:
+
+```sql
+SELECT name, rating
+FROM products
+WHERE category = 'books'
+ORDER BY rating DESC NULLS LAST, name ASC;
+```
+
+::: sql-output
+| name | rating |
+| --- | ---: |
+| Rust in Action | 4.8 |
+| SQL Pocket Guide | 4.5 |
+| Old Manual | NULL |
+:::
+
+## Page Through Results
+
+Always add `ORDER BY` when using `LIMIT` and `OFFSET`, otherwise page order can change between runs.
+
+Get page 1 (first 2 rows):
+
+```sql
+SELECT id, name, price
+FROM products
+ORDER BY id
+LIMIT 2 OFFSET 0;
+```
+
+Get page 2 (skip 2 rows, take the next 2):
+
+```sql
+SELECT id, name, price
+FROM products
+ORDER BY id
+LIMIT 2 OFFSET 2;
+```
+
+::: sql-output
+| id | name | price |
+| ---: | --- | ---: |
+| 3 | Old Manual | 12 |
+| 4 | Hollow Knight | 15 |
+:::
+
+If two rows tie at the cutoff and you want to keep all tied winners, add `WITH TIES`:
+
+```sql
+SELECT name, rating
+FROM products
+ORDER BY rating DESC NULLS LAST
+LIMIT 1 WITH TIES;
+```
+
+::: sql-output
+| name | rating |
+| --- | ---: |
+| Hollow Knight | 4.9 |
+| Celeste | 4.9 |
+:::
+
+## Pick the Top Items per Group
+
+Instead of writing a subquery just to get the top item in each category, use `LIMIT n BY`:
+
+```sql
+SELECT category, name, price
+FROM products
+ORDER BY category ASC, price DESC
+LIMIT 2 BY category;
+```
+
+::: sql-output
+| category | name | price |
+| --- | --- | ---: |
+| books | Rust in Action | 39 |
+| books | SQL Pocket Guide | 24 |
+| games | Celeste | 20 |
+| games | Hollow Knight | 15 |
+:::
+
+## See Also
+
+- [WHERE Clause](../../sql/query-syntax/where.mdx)
+- [ORDER BY Clause](../../sql/query-syntax/orderby.mdx)
+- [LIMIT and OFFSET](../../sql/query-syntax/limit.mdx)
+- [Working with NULL](../../sql/data-types/nulls.mdx)

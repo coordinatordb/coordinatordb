@@ -14,7 +14,8 @@ use std::sync::{Arc, Mutex};
 use super::number::{padded, read_kernel_for};
 use super::{Kernel, Planner, no_conversion, trim_padding};
 use crate::{
-    DataType, Error, ErrorCode, Result, TextStyle, TupleDef, Value, read_text, write_text,
+    BitmapValue, DataType, Error, ErrorCode, MAX_BITMAP_TO_ARRAY, Result, TextStyle, TupleDef,
+    Value, read_text, write_text,
 };
 
 /** The `CANNOT_CONVERT_TYPE` error of a composite pair whose shapes do not match. */
@@ -143,6 +144,31 @@ pub(super) fn array(planner: &Planner, from: &DataType, to: &DataType) -> Result
             }))
         }
         DataType::QBit(def) => Ok(each_element(planner.plan(&def.element, to_element)?)),
+        DataType::Bitmap => {
+            let elem_step = planner.plan(&DataType::UInt64, to_element)?;
+            Ok(Kernel::new(move |v| {
+                let Value::Bitmap(bm) = v else {
+                    return Ok(Some(v));
+                };
+                if bm.len() > MAX_BITMAP_TO_ARRAY as u64 {
+                    return Err(Error::new(
+                        ErrorCode::TooLargeArraySize,
+                        format!(
+                            "Bitmap cardinality {} exceeds array conversion limit ({MAX_BITMAP_TO_ARRAY})",
+                            bm.len()
+                        ),
+                    ));
+                }
+                let mut out = Vec::with_capacity(bm.len() as usize);
+                for id in bm.as_treemap().iter() {
+                    match elem_step.run(Value::UInt64(id))? {
+                        Some(converted) => out.push(converted),
+                        None => return Ok(None),
+                    }
+                }
+                Ok(Some(Value::Array(out.into())))
+            }))
+        }
         DataType::Array(from_element) => {
             // `[]` is an `Array(Nothing)`, which converts to an array of any depth.
             if **from_element == DataType::Nothing {
@@ -157,7 +183,7 @@ pub(super) fn array(planner: &Planner, from: &DataType, to: &DataType) -> Result
         _ => Err(shape_mismatch(
             from,
             to,
-            "only an Array, a Map, a QBit, or a String converts to an Array",
+            "only an Array, a Map, a QBit, a Bitmap, or a String converts to an Array",
         )),
     }
 }
@@ -462,6 +488,74 @@ pub(super) fn json(from: &DataType, to: &DataType) -> Result<Kernel> {
             from,
             to,
             "only a String, a Tuple, a Map, or a JSON converts to JSON",
+        )),
+    }
+}
+
+/**
+ * The conversion into `Bitmap`: from text (`read_text`), from another `Bitmap`, or from an
+ * `Array` of 8..64-bit integers (or `Array(Nothing)` for `[]`). Negative signed elements
+ * are rejected (`ARGUMENT_OUT_OF_BOUND`, or `NULL` in `OrNull` modes).
+ *
+ * # Errors
+ *
+ * `CANNOT_CONVERT_TYPE` for any other source type.
+ */
+pub(super) fn bitmap(planner: &Planner, from: &DataType, to: &DataType) -> Result<Kernel> {
+    match from {
+        DataType::Bitmap => Ok(Kernel::IDENTITY),
+        DataType::String => Ok(read_kernel_for(from, to)),
+        DataType::Array(elem) => {
+            let base = elem.base();
+            if *base == DataType::Nothing {
+                return Ok(Kernel::constant(Value::Bitmap(BitmapValue::empty())));
+            }
+            let signed = match base {
+                DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64 => false,
+                DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 => true,
+                _ if planner.kind.or_null() => return Ok(Kernel::fail()),
+                _ => {
+                    return Err(shape_mismatch(
+                        from,
+                        to,
+                        "only an Array of 8..64-bit integers, a String, or a Bitmap converts to Bitmap",
+                    ));
+                }
+            };
+            let or_null = planner.kind.or_null();
+            Ok(Kernel::new(move |v| {
+                let Value::Array(items) = v else {
+                    return Ok(Some(v));
+                };
+                let mut map = roaring::RoaringTreemap::new();
+                for item in items.iter() {
+                    if item.is_null() {
+                        continue;
+                    }
+                    if signed {
+                        let n = item.as_i64().unwrap_or(0);
+                        if n < 0 {
+                            if or_null {
+                                return Ok(None);
+                            }
+                            return Err(Error::new(
+                                ErrorCode::ArgumentOutOfBound,
+                                format!("Bitmap cannot contain negative integer {n}"),
+                            ));
+                        }
+                        map.insert(n as u64);
+                    } else {
+                        map.insert(item.as_u64().unwrap_or(0));
+                    }
+                }
+                Ok(Some(Value::Bitmap(BitmapValue::from_treemap(map))))
+            }))
+        }
+        _ if planner.kind.or_null() => Ok(Kernel::fail()),
+        _ => Err(shape_mismatch(
+            from,
+            to,
+            "only an Array of integers, a String, or a Bitmap converts to Bitmap",
         )),
     }
 }

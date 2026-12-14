@@ -36,6 +36,7 @@ Every column and value in CoordinatorDB has a fixed data type. Columns do not al
 | [`Enum8`, `Enum16`](./enum.mdx) | `Enum` | Fixed set of named values |
 | [`Geometry`](./geometry.mdx) | | Points, lines, rings, and polygons |
 | [`QBit(T, dim[, stride])`](./qbit.mdx) | | Bit-plane transposed vector column for fast approximate distance search |
+| [`Bitmap`](./bitmap.mdx) | `BITMAP` | Compressed 64-bit Roaring bitmap set of unsigned integers for fast set ops and exact distinct counts |
 | [`AggregateFunction`, `SimpleAggregateFunction`](./aggregate-function.mdx) | | Stored intermediate aggregate states for `-State`/`-Merge` rollups |
 | `Nothing` | | Empty sentinel type for untyped `NULL` literals (default `NULL`) |
 
@@ -112,6 +113,7 @@ Choosing smaller types (for example, `UInt16` instead of `Int64`) and skipping `
 - [IPv4 / IPv6](./ip-addresses.mdx)
 - [LowCardinality](./low-cardinality.mdx)
 - [Array](./array.mdx)
+- [Bitmap](./bitmap.mdx)
 - [Map](./map.mdx)
 - [Tuple](./tuple.mdx)
 - [Nested](./nested.mdx)

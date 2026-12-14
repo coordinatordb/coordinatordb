@@ -503,6 +503,7 @@ impl GroupTable {
                         | DataType::Variant(_)
                         | DataType::Dynamic { .. }
                         | DataType::Json(_)
+                        | DataType::Bitmap
                 )
         }) {
             return None;

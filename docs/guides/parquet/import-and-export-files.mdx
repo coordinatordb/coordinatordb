@@ -1,0 +1,136 @@
+---
+title: "Import and Export CSV, JSON, and Parquet"
+description: "Query files directly, load them into tables, stream from the terminal, and convert between formats."
+language: en
+navigation:
+  label: "Import & Export Files"
+---
+
+# Import and Export CSV, JSON, and Parquet
+
+CoordinatorDB reads and writes CSV, JSON Lines, and Parquet out of the box. You can query files directly without loading them first, or pull them straight into a table.
+
+Files referenced by `file(...)` live in the server's `user_files` directory. Compressed `.gz` and `.zst` files are decompressed automatically.
+
+## 1. Peek at a File Without Creating a Table
+
+Use `file()` right inside `SELECT` to explore a file before importing it:
+
+```sql
+SELECT *
+FROM file('orders.csv', 'csv_with_column_names')
+LIMIT 5;
+```
+
+For Parquet and JSON Lines (`.jsonl` / `.ndjson`), CoordinatorDB detects the format from the file extension automatically:
+
+```sql
+SELECT customer, sum(amount) AS total
+FROM file('orders.parquet')
+GROUP BY customer
+ORDER BY total DESC
+LIMIT 5;
+```
+
+You can also test file parsing inline with `format()` — handy when trying out a query in the client:
+
+```sql
+SELECT *
+FROM format('csv_with_column_names', 'id,customer,amount\n1,"Alice",42.5\n2,"Bob",19.0\n');
+```
+
+::: sql-output
+| id | customer | amount |
+| ---: | --- | ---: |
+| 1 | Alice | 42.5 |
+| 2 | Bob | 19 |
+:::
+
+## 2. Create a Table Directly from a File
+
+Turn a CSV, JSON Lines, or Parquet file into a sorted `MergeColumns` table in one statement with `CREATE TABLE ... AS SELECT`:
+
+```sql
+CREATE TABLE orders
+ORDER BY id
+AS
+SELECT *
+FROM file('orders.csv', 'csv_with_column_names');
+```
+
+If you want strict control over column types (for example, `UInt64` instead of `Int64`), create the table first and run `INSERT INTO ... SELECT`:
+
+```sql
+CREATE TABLE orders (
+    id UInt64,
+    customer String,
+    amount Float64
+) ORDER BY id;
+
+INSERT INTO orders
+SELECT id, customer, amount
+FROM file('orders.csv', 'csv_with_column_names');
+```
+
+## 3. Load Many Files at Once
+
+Use a wildcard glob to load a whole folder of files in one query:
+
+```sql
+INSERT INTO orders
+SELECT id, customer, amount
+FROM file('exports/orders_2026_*.parquet');
+```
+
+## 4. Stream Data from the Terminal
+
+When files are on your local machine rather than the server's `user_files` folder, pipe them straight into `coordinator-db`:
+
+```bash
+# Load a CSV with a header row
+cat orders.csv | coordinator-db --query "INSERT INTO orders FORMAT csv_with_column_names"
+
+# Load newline-delimited JSON
+cat orders.jsonl | coordinator-db --query "INSERT INTO orders FORMAT json_lines"
+
+# Load a Parquet file
+cat orders.parquet | coordinator-db --query "INSERT INTO orders FORMAT parquet"
+```
+
+You can also upload over HTTP with `curl`:
+
+```bash
+curl -X POST --data-binary @orders.jsonl \
+  "http://127.0.0.1:24702/?query=INSERT%20INTO%20orders%20FORMAT%20json_lines"
+```
+
+## 5. Export Query Results to Files
+
+Add `FORMAT` at the end of any `SELECT` and redirect the output:
+
+```bash
+# Export to CSV with column names
+coordinator-db --query "SELECT * FROM orders ORDER BY id FORMAT csv_with_column_names" > orders.csv
+
+# Export to JSON Lines
+coordinator-db --query "SELECT * FROM orders ORDER BY id FORMAT json_lines" > orders.jsonl
+
+# Export to zstd-compressed Parquet
+coordinator-db --query "SELECT * FROM orders ORDER BY id FORMAT parquet" > orders.parquet
+```
+
+## 6. Convert Between Formats in One Command
+
+You don't even need a table to convert a CSV file into a smaller, faster Parquet file:
+
+```bash
+coordinator-db --query "SELECT * FROM file('orders.csv', 'csv_with_column_names') FORMAT parquet" > orders.parquet
+```
+
+## See Also
+
+- [Import & Export Overview](../../data/overview.mdx)
+- [CSV Files](../../data/csv/overview.mdx)
+- [JSON Files](../../data/json/overview.mdx)
+- [Parquet Files](../../data/parquet/overview.mdx)
+- [Query Multiple Files](../../data/multiple-files.mdx)

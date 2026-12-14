@@ -1,0 +1,171 @@
+---
+title: "Chain Materialized Views and Monitor Health"
+description: "Build multi-stage incremental rollup chains, backfill existing data safely, understand cycle protection, and monitor views via system tables."
+language: en
+navigation:
+  label: "Chaining & Monitoring"
+---
+
+# Chain Materialized Views and Monitor Health
+
+As event tables grow, you often want both an hourly rollup for operational charts and a tiny daily rollup for executive dashboards. You can chain incremental materialized views (`raw -> hourly -> daily`) so each layer feeds the next automatically, then watch every view's dependencies, latency, and errors through system tables.
+
+## 1. Chain Incremental Views (`raw -> hourly -> daily`)
+
+Each incremental materialized view triggers on inserts into its source table — including inserts written by an upstream materialized view.
+
+Set up three tables (`raw_orders`, `hourly_orders`, `daily_orders`) and link them with two incremental views. Use `uniqState` on the first hop and `uniqMergeState` on the second hop to carry distinct-customer states forward:
+
+```sql
+CREATE TABLE raw_orders (
+    ts DateTime,
+    customer_id UInt64,
+    amount Float64
+) ORDER BY ts;
+
+CREATE TABLE hourly_orders (
+    hour DateTime,
+    order_count UInt64,
+    revenue Float64,
+    unique_customers AggregateFunction(uniq, UInt64)
+) ORDER BY hour;
+
+CREATE TABLE daily_orders (
+    day Date,
+    order_count UInt64,
+    revenue Float64,
+    unique_customers AggregateFunction(uniq, UInt64)
+) ORDER BY day;
+
+CREATE MATERIALIZED VIEW mv_hourly_orders
+TO hourly_orders
+AS
+SELECT
+    time_bucket(INTERVAL 1 HOUR, ts) AS hour,
+    count() AS order_count,
+    sum(amount) AS revenue,
+    uniqState(customer_id) AS unique_customers
+FROM raw_orders
+GROUP BY hour;
+
+CREATE MATERIALIZED VIEW mv_daily_orders
+TO daily_orders
+AS
+SELECT
+    to_date(hour) AS day,
+    sum(order_count) AS order_count,
+    sum(revenue) AS revenue,
+    uniqMergeState(unique_customers) AS unique_customers
+FROM hourly_orders
+GROUP BY day;
+```
+
+Insert into `raw_orders` — both `hourly_orders` and `daily_orders` update inside the same transaction:
+
+```sql
+INSERT INTO raw_orders VALUES
+    ('2026-06-15 09:10:00', 10, 40.0),
+    ('2026-06-15 09:45:00', 11, 60.0),
+    ('2026-06-15 10:15:00', 10, 50.0),
+    ('2026-06-16 08:00:00', 12, 90.0);
+
+SELECT
+    day,
+    sum(order_count) AS orders,
+    sum(revenue) AS revenue,
+    uniqMerge(unique_customers) AS customers
+FROM daily_orders
+GROUP BY day
+ORDER BY day;
+```
+
+::: sql-output
+| day | orders | revenue | customers |
+| --- | ---: | ---: | ---: |
+| 2026-06-15 | 3 | 150 | 2 |
+| 2026-06-16 | 1 | 90 | 1 |
+:::
+
+Customer `10` placed orders in two different hours on June 15 and is still counted once in `daily_orders`.
+
+### Built-in Cycle and Depth Protection
+
+CoordinatorDB guards against infinite trigger loops automatically:
+
+- Direct cycles (`a -> a`) and transitive cycles (`a -> b -> a`) are rejected at `CREATE MATERIALIZED VIEW` time with `MATERIALIZED_VIEW_CYCLE` (`1120`).
+- Chains deeper than **16 levels** are rejected with the same error.
+
+## 2. Backfill Existing Data Safely: `POPULATE` vs. Manual `INSERT`
+
+When attaching a new incremental view to a table that already has data, choose the backfill method based on whether writes are still arriving:
+
+- **Quiet or new table (`POPULATE`)**: Add `POPULATE` before `AS` to run the initial backfill automatically when creating the view.
+- **Busy live table (manual `INSERT`)**: Create the view **without** `POPULATE` first so new inserts start flowing immediately, pick a clean cutoff timestamp right after the view is created, and backfill older history into the target table manually:
+
+```sql
+-- Backfill historical rows from before the view was attached
+INSERT INTO hourly_orders
+SELECT
+    time_bucket(INTERVAL 1 HOUR, ts) AS hour,
+    count() AS order_count,
+    sum(amount) AS revenue,
+    uniqState(customer_id) AS unique_customers
+FROM raw_orders
+WHERE ts < '2026-06-15 00:00:00'
+GROUP BY hour;
+```
+
+Because `mv_daily_orders` listens to `hourly_orders`, that manual `INSERT INTO hourly_orders` also feeds `daily_orders` automatically — you do not need to backfill `daily_orders` separately!
+
+## 3. Trace Dependencies with `system.table_catalog`
+
+Inspect every materialized view's target table and reverse dependencies using `system.table_catalog` (remember the table name column is `object_name`):
+
+```sql
+SELECT object_name, engine_name, destination_database, destination_table, dependent_tables
+FROM system.table_catalog
+WHERE database_name = 'default'
+  AND (engine_name = 'MaterializedView' OR length(dependent_tables) > 0)
+ORDER BY object_name;
+```
+
+::: sql-output
+| object_name | engine_name | destination_database | destination_table | dependent_tables |
+| --- | --- | --- | --- | --- |
+| hourly_orders | MergeColumns |  |  | `['mv_daily_orders']` |
+| mv_daily_orders | MaterializedView | default | daily_orders | `[]` |
+| mv_hourly_orders | MaterializedView | default | hourly_orders | `[]` |
+| raw_orders | MergeColumns |  |  | `['mv_hourly_orders']` |
+:::
+
+## 4. Monitor Refresh Latency and Errors
+
+For scheduled and manual refreshable views, monitor health with `system.materialized_view_refreshes`:
+
+```sql
+SELECT
+    database, view, status, mode,
+    refresh_period_ms, last_refresh_time, last_refresh_duration_ms,
+    refresh_count, written_rows, exception
+FROM system.materialized_view_refreshes
+ORDER BY last_refresh_duration_ms DESC;
+```
+
+Set up a simple health check query to catch broken views right away:
+
+```sql
+SELECT database, view, status, last_refresh_time, exception
+FROM system.materialized_view_refreshes
+WHERE status = 'Failed' OR exception != '';
+```
+
+If a view's `last_refresh_duration_ms` approaches its `refresh_period_ms`, consider switching from `REFRESH EVERY` to `REFRESH AFTER` or indexing the source table's filter columns so refreshes keep up comfortably.
+
+## See Also
+
+- [Build Live Rollups with Materialized Views](./live-rollups.mdx)
+- [Filter and Route Event Streams with Materialized Views](./filter-and-route-streams-with-incremental-views.mdx)
+- [Schedule Snapshots and Append History with Refreshable Views](./schedule-snapshots-and-append-history.mdx)
+- [CREATE MATERIALIZED VIEW Statement](../../sql/statements/create-materialized-view.mdx)
+- [AggregateFunction and SimpleAggregateFunction](../../sql/data-types/aggregate-function.mdx)
+- [System Tables and Metadata](../../sql/meta/overview.mdx)

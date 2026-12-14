@@ -415,6 +415,7 @@ fn compare_untyped(a: &Value, b: &Value, nulls: NullOrder) -> Ordering {
         (Value::Json(x), Value::Json(y)) => compare_lists(&x.paths, &y.paths, |(p, v), (q, w)| {
             p.cmp(q).then_with(|| compare_untyped(v, w, nulls))
         }),
+        (Value::Bitmap(x), Value::Bitmap(y)) => x.cmp(y),
         _ => variant_rank(a).cmp(&variant_rank(b)),
     }
 }
@@ -438,6 +439,7 @@ fn variant_rank(d: &Value) -> u8 {
         Value::Dynamic(_) => 13,
         Value::Json(_) => 14,
         Value::AggState(_) => 15,
+        Value::Bitmap(_) => 16,
     }
 }
 

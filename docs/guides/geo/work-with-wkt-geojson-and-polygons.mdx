@@ -1,0 +1,142 @@
+---
+title: "Work with WKT, GeoJSON, and Polygons"
+description: "Parse and export WKT and GeoJSON geometries, test spatial relationships, combine or subtract polygons, and simplify dense tracks."
+language: en
+navigation:
+  label: "WKT, GeoJSON & Polygons"
+---
+
+# Work with WKT, GeoJSON, and Polygons
+
+Map libraries and GIS tools usually exchange shapes as **Well-Known Text (WKT)** or **GeoJSON**. CoordinatorDB parses and exports both formats natively into its `Geometry` type (which can hold any point, line, ring, polygon, or multi-shape, or `NULL`), and lets you run spatial predicates and shape math directly in SQL.
+
+## 1. Load and Export WKT and GeoJSON
+
+Parse incoming strings with `st_geom_from_wkt` or `st_geom_from_geojson`, validate them with `st_is_valid`, and format them back out with `st_as_wkt` or `st_as_geojson`:
+
+```sql
+CREATE TABLE zones (
+    name String,
+    shape Geometry
+) ORDER BY name;
+
+INSERT INTO zones VALUES
+    ('north',   st_geom_from_wkt('POLYGON((0 0, 2 0, 2 2, 0 2, 0 0))')),
+    ('central', st_geom_from_geojson(
+        '{"type":"Polygon","coordinates":[[[1,0],[3,0],[3,2],[1,2],[1,0]]]}'
+    )),
+    ('depot',   st_geom_from_wkt('POINT(2 1)'));
+
+SELECT
+    name,
+    st_geometry_type(shape) AS geom_type,
+    st_is_valid(shape) AS valid,
+    st_as_wkt(st_centroid(shape)) AS center_wkt,
+    st_as_geojson(st_centroid(shape)) AS center_geojson
+FROM zones
+ORDER BY name;
+```
+
+::: sql-output
+| name | geom_type | valid | center_wkt | center_geojson |
+| --- | --- | ---: | --- | --- |
+| central | Polygon | 1 | `POINT(2 1)` | `{"type":"Point","coordinates":[2.0,1.0]}` |
+| depot | Point | 1 | `POINT(2 1)` | `{"type":"Point","coordinates":[2.0,1.0]}` |
+| north | Polygon | 1 | `POINT(1 1)` | `{"type":"Point","coordinates":[1.0,1.0]}` |
+:::
+
+## 2. Check Spatial Relationships
+
+CoordinatorDB provides OGC predicates returning `1` (true) or `0` (false):
+
+- `st_intersects(a, b)` — shapes share at least one point (interior or boundary).
+- `st_contains(a, b)` / `st_within(b, a)` — one shape lies strictly inside the other.
+- `st_touches(a, b)` — shapes touch on their boundary without overlapping interiors.
+- `st_disjoint(a, b)` — shapes share no points at all.
+
+Watch how `depot` at `(2, 1)` sits right on the outer edge of `north` (`x = 2`) while lying strictly inside `central`:
+
+```sql
+WITH
+    n AS (SELECT shape FROM zones WHERE name = 'north'),
+    c AS (SELECT shape FROM zones WHERE name = 'central'),
+    d AS (SELECT shape FROM zones WHERE name = 'depot')
+SELECT
+    st_intersects(n.shape, c.shape) AS zones_overlap,
+    st_touches(n.shape, d.shape) AS depot_touches_north,
+    st_contains(n.shape, d.shape) AS north_contains_depot,
+    st_within(d.shape, c.shape) AS depot_within_central,
+    st_disjoint(n.shape, c.shape) AS zones_disjoint
+FROM n
+CROSS JOIN c
+CROSS JOIN d;
+```
+
+::: sql-output
+| zones_overlap | depot_touches_north | north_contains_depot | depot_within_central | zones_disjoint |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 1 | 0 | 1 | 0 |
+:::
+
+Notice the difference: a boundary point **touches** a polygon (`st_touches = 1`) and **intersects** it, while `st_contains` requires the point to lie in the interior. If you want points on the boundary to count as "inside", use `point_in_polygon` or `st_intersects`.
+
+## 3. Combine and Subtract Polygons
+
+Use boolean set operations to inspect overlapping territories:
+
+- `st_intersection(a, b)` — only the shared overlap.
+- `st_union(a, b)` — total combined coverage.
+- `st_difference(a, b)` — parts of `a` not covered by `b`.
+
+```sql
+WITH
+    n AS (SELECT shape FROM zones WHERE name = 'north'),
+    c AS (SELECT shape FROM zones WHERE name = 'central')
+SELECT
+    st_area(st_intersection(n.shape, c.shape)) AS overlap_area,
+    st_area(st_union(n.shape, c.shape)) AS combined_area,
+    st_area(st_difference(n.shape, c.shape)) AS north_only_area,
+    st_as_wkt(st_envelope(st_union(n.shape, c.shape))) AS bounding_box
+FROM n
+CROSS JOIN c;
+```
+
+::: sql-output
+| overlap_area | combined_area | north_only_area | bounding_box |
+| ---: | ---: | ---: | --- |
+| 2 | 6 | 2 | `POLYGON((3 0,3 2,0 2,0 0,3 0))` |
+:::
+
+Need a tighter outline than a bounding box? Call `st_convex_hull(g)` (or `polygon_convex_hull(g)`).
+
+## 4. Simplify Dense Tracks with `st_simplify`
+
+Raw GPS tracks often contain tiny zig-zags that bloat GeoJSON responses. `st_simplify(g, tolerance)` applies Ramer-Douglas-Peucker simplification to drop points within `tolerance` of the straight line:
+
+```sql
+WITH track AS (
+    SELECT st_geom_from_wkt(
+        'LINESTRING(0 0, 1 0.1, 2 -0.05, 3 0.08, 4 0)'
+    ) AS raw_line
+)
+SELECT
+    st_num_points(raw_line) AS before_pts,
+    st_num_points(st_simplify(raw_line, 0.2)) AS after_pts,
+    st_as_wkt(st_simplify(raw_line, 0.2)) AS simplified_wkt
+FROM track;
+```
+
+::: sql-output
+| before_pts | after_pts | simplified_wkt |
+| ---: | ---: | --- |
+| 5 | 2 | `LINESTRING(0 0,4 0)` |
+:::
+
+Pick `tolerance` in the same units as your geometry coordinates, and export the simplified shape directly with `st_as_geojson(...)` for lighter map payloads.
+
+## See Also
+
+- [Run Location and Map Queries (Geo & H3)](./geo-and-h3.mdx)
+- [Calculate Distances, Lengths, and Areas](./calculate-distances-and-areas.mdx)
+- [Geospatial Functions](../../sql/functions/geospatial.mdx)
+- [Geometry Types](../../sql/data-types/geometry.mdx)

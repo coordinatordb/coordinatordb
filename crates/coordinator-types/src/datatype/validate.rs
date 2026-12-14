@@ -205,6 +205,7 @@ fn is_comparable_level(t: &DataType) -> bool {
             | DataType::AggregateFunction(_)
             | DataType::SimpleAggregateFunction(_)
             | DataType::QBit(_)
+            | DataType::Bitmap
     )
 }
 

@@ -1,0 +1,117 @@
+---
+title: "CLI Console Tips and Shortcuts"
+description: "Work faster in coordinator-db client with multiline mode, vertical output, file imports, output formats, and SQL command history."
+language: en
+navigation:
+  label: "CLI Console Tips"
+---
+
+# CLI Console Tips and Shortcuts
+
+Once you spend more than a few minutes in `coordinator-db client`, a handful of flags and console commands make everyday exploration much faster.
+
+## Write Clean Multiline Queries (`-m`)
+
+By default, pressing `Enter` submits your line immediately (you can still wrap a line by ending it with `\`). When you write longer queries, start the client in multiline mode instead:
+
+```bash
+coordinator-db client -m
+```
+
+In `-m` (or `--multiline`) mode, `Enter` inserts a new line and waits until you end the query with `;`, `\G`, or `\G;`:
+
+```text
+default> SELECT
+    ...>     status,
+    ...>     count() AS orders
+    ...> FROM orders
+    ...> GROUP BY status
+    ...> ORDER BY orders DESC;
+```
+
+You can also press `Tab` for server-backed autocomplete, `Ctrl+R` to search past commands, and `help <topic>` (for example, `help CREATE TABLE`) to read built-in docs without leaving the prompt.
+
+## Read Wide Rows Vertically (`\G`)
+
+Tables with many columns wrap awkwardly in a horizontal grid. End any interactive query with `\G` (or `\G;`) to print one column per line:
+
+```text
+default> SELECT id, email, plan, created_at FROM users ORDER BY id LIMIT 2\G
+Row 1:
+──────
+id        : 1
+email     : alice@example.com
+plan      : pro
+created_at: 2026-03-01 09:15:00
+Row 2:
+──────
+id        : 2
+email     : bob@example.com
+plan      : free
+created_at: 2026-03-02 14:40:00
+
+2 rows in set. Elapsed: 0.001 sec.
+```
+
+In batch mode, pass `--vertical` (short for `--format one_field_per_line`) for the same layout. Note that `\G` cannot be combined with a SQL `FORMAT` clause in the same query.
+
+## Import Uploaded Files with `import`
+
+If you uploaded a CSV, JSON, or Parquet file through the browser Playground (`POST /play/files?name=...`), you can turn that upload into a table straight from the CLI console using its upload ID:
+
+```text
+default> import 4ca8d4f30b304f6ea5b20d43fd2e49d8
+Created table sales.
+```
+
+CoordinatorDB names the new table after the uploaded file (appending `_1`, `_2`, and so on if that name is already taken). If the import fails, no half-built table is left behind.
+
+## Pick Output Formats with `--format`
+
+Interactive sessions default to `table`, while batch mode (`--query`, `--queries-file`, or piped stdin) defaults to `tsv`. Override the default with `--format`:
+
+```bash
+# Stream JSON Lines into jq
+coordinator-db --format json_lines --query "SELECT id, email FROM users ORDER BY id" | jq .
+
+# Export CSV with a header row to a file
+coordinator-db --format csv_with_column_names --query "SELECT * FROM users ORDER BY id" > users.csv
+
+# Export Parquet with zstd compression
+coordinator-db --parquet_compression zstd --format parquet --query "SELECT * FROM users" > users.parquet
+```
+
+Only four formats (`table`, `tsv`, `one_field_per_line`, and `json_lines`) can print directly to a terminal. Export formats like `csv_with_column_names` and `parquet` require redirecting `stdout` to a file or pipe so binary or raw export data does not garble your screen.
+
+## Search Your Past Queries in `system.client_history`
+
+CoordinatorDB saves interactive command history on the server in `system.client_history` (a `MergeColumns` table with a 30-day default TTL). Because it lives on the server, CLI sessions and browser Playground tabs share history for the same user, and you can search it with regular SQL.
+
+Flush any buffered entries first, then query recent commands:
+
+```sql
+SYSTEM FLUSH LOGS system.client_history;
+
+SELECT entry_id, database_name, recorded_at, command
+FROM system.client_history
+WHERE command ILIKE '%CREATE TABLE%'
+ORDER BY entry_id DESC
+LIMIT 5;
+```
+
+::: sql-output
+| entry_id | database_name | recorded_at | command |
+| ---: | --- | --- | --- |
+| 42 | default | 2026-03-10 11:20:04 | CREATE TABLE orders (id UInt64, status String) ORDER BY id; |
+| 19 | default | 2026-03-09 16:05:12 | CREATE TABLE users (id UInt64, email String) ORDER BY id; |
+:::
+
+Batch commands (`--query`, `--queries-file`, and piped stdin) never read from or write to `system.client_history`.
+
+## See Also
+
+- [CLI Client Overview](../../clients/cli/overview.mdx)
+- [CLI Arguments and Options](../../clients/cli/arguments.mdx)
+- [Console Commands](../../clients/cli/console-commands.mdx)
+- [Editing and History](../../clients/cli/editing.mdx)
+- [CLI Output Formats](../../clients/cli/output-formats.mdx)

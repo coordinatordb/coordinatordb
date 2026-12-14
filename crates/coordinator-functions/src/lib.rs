@@ -20,6 +20,7 @@
  */
 
 mod agg;
+mod bitmap;
 mod block;
 mod builtin;
 mod datetime;

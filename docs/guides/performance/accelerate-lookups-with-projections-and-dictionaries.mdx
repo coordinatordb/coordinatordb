@@ -1,0 +1,156 @@
+---
+title: "Accelerate Lookups with Projections and Dictionaries"
+description: "Speed up secondary query patterns with MergeColumns projections and avoid costly joins using fast in-memory CREATE DICTIONARY lookup tables."
+language: en
+navigation:
+  label: "Projections & Dictionaries"
+---
+
+# Accelerate Lookups with Projections and Dictionaries
+
+A `MergeColumns` table has only one `ORDER BY` sorting key. When a second dashboard filters by a different column — or when every query joins against the same small reference table — you do not have to duplicate your whole pipeline. Use **projections** for alternate sort orders and rollups, and **dictionaries** for fast in-memory key-value lookups.
+
+## 1. Add Projections for Secondary Access Patterns
+
+Suppose your `orders` table is sorted by `(created_at, id)` for time-series analytics, but your support team looks up orders by `customer_id`, and finance runs totals grouped by `country_code`.
+
+You can define both a **sort projection** and an **aggregate projection** right in `CREATE TABLE`:
+
+```sql
+CREATE TABLE orders (
+    id UInt64,
+    customer_id UInt64,
+    country_code LowCardinality(String),
+    created_at DateTime,
+    amount Float64,
+    PROJECTION by_customer (
+        SELECT * ORDER BY customer_id, id
+    ),
+    PROJECTION country_totals (
+        SELECT country_code, count(), sum(amount)
+        GROUP BY country_code
+    )
+)
+ENGINE = MergeColumns
+ORDER BY (created_at, id);
+
+INSERT INTO orders VALUES
+    (1, 501, 'US', '2026-06-01 10:00:00', 120.0),
+    (2, 502, 'DE', '2026-06-01 10:05:00', 85.5),
+    (3, 501, 'US', '2026-06-01 11:20:00', 45.0),
+    (4, 503, 'JP', '2026-06-01 12:00:00', 210.0);
+```
+
+CoordinatorDB stores each projection inside every data part and picks it automatically when a query matches:
+
+```sql
+-- Automatically reads the `by_customer` sort projection
+SELECT id, country_code, amount
+FROM orders
+WHERE customer_id = 501
+ORDER BY id;
+```
+
+::: sql-output
+| id | country_code | amount |
+| ---: | --- | ---: |
+| 1 | US | 120 |
+| 3 | US | 45 |
+:::
+
+Run `EXPLAIN` on an aggregate query to verify that CoordinatorDB uses `country_totals` instead of scanning every row:
+
+```sql
+EXPLAIN
+SELECT country_code, count() AS orders, sum(amount) AS revenue
+FROM orders
+GROUP BY country_code;
+```
+
+## 2. Add and Backfill Projections on an Existing Table
+
+You do not need to recreate a table to add a projection. Add it with `CHANGE TABLE`, then backfill existing parts with `REALIZE PROJECTION`:
+
+```sql
+CHANGE TABLE orders
+ADD PROJECTION IF NOT EXISTS by_country_time (
+    SELECT * ORDER BY country_code, created_at
+);
+
+CHANGE TABLE orders
+REALIZE PROJECTION by_country_time
+SETTINGS wait_for_mutations = 2;
+```
+
+Always run `REALIZE PROJECTION` after adding a projection to a table that already has data — otherwise older parts will not have the projection until they merge. If you later stop needing a projection, drop it cleanly:
+
+```sql
+CHANGE TABLE orders DROP PROJECTION IF EXISTS by_country_time;
+```
+
+## 3. Create an In-Memory Dictionary for Reference Lookups
+
+When analytical queries repeatedly enrich codes or IDs (countries, currencies, plans, feature flags), store the reference data in a persistent `Memory` table with a `UNIQUE` key and expose it via `CREATE DICTIONARY`:
+
+```sql
+CREATE TABLE countries_src (
+    code String UNIQUE,
+    country_name String,
+    region String
+) ENGINE = Memory;
+
+INSERT INTO countries_src VALUES
+    ('US', 'United States', 'North America'),
+    ('DE', 'Germany', 'Europe'),
+    ('JP', 'Japan', 'Asia-Pacific');
+
+CREATE DICTIONARY IF NOT EXISTS countries
+SOURCE countries_src
+KEY (code);
+```
+
+Now read the dictionary directly inside any query using `dictionary('countries')`:
+
+```sql
+SELECT
+    d.country_name,
+    d.region,
+    count() AS orders,
+    sum(o.amount) AS revenue
+FROM orders AS o
+JOIN dictionary('countries') AS d ON o.country_code = d.code
+GROUP BY d.country_name, d.region
+ORDER BY revenue DESC;
+```
+
+::: sql-output
+| country_name | region | orders | revenue |
+| --- | --- | ---: | ---: |
+| Japan | Asia-Pacific | 1 | 210 |
+| United States | North America | 2 | 165 |
+| Germany | Europe | 1 | 85.5 |
+:::
+
+Because `countries` stays in RAM and reads inside the same MVCC snapshot as the rest of your query:
+
+- Updates to `countries_src` are visible immediately with full transaction consistency.
+- Renaming `countries_src` does not break the dictionary because the dictionary links by internal table ID.
+- Inspect or remove dictionaries anytime with `SHOW CREATE DICTIONARY countries;`, `EXISTS DICTIONARY countries;`, and `DROP DICTIONARY IF EXISTS countries;`.
+
+> A dictionary source table must be a persistent `Memory` table with a `UNIQUE` constraint on the `KEY (...)` columns and no row/byte eviction caps.
+
+## 4. Which Acceleration Tool Should You Pick?
+
+| Goal | Best Tool | Trade-Off |
+| --- | --- | --- |
+| Rare exact lookup on a non-key column (`trace_id`, `email`) | Skipping index (`bloom_filter` / `minmax`) | Tiny disk overhead, keeps original row order. |
+| Frequent range scan or sort on a second key | Sort `PROJECTION` | Doubles storage for indexed columns, instant lookups. |
+| Repeated `GROUP BY` dashboard (`count`, `sum`, `min`, `max`) | Aggregate `PROJECTION` | Tiny extra disk footprint, near-instant summaries. |
+| Enriching codes/IDs from a small mutable lookup table | `CREATE DICTIONARY` | Lives in RAM, always consistent with `Memory` source. |
+
+## See Also
+
+- [Tune a Slow Query Step by Step](./tune-slow-queries.mdx)
+- [Indexing Performance](../../operations/performance/indexing.mdx)
+- [CREATE DICTIONARY Statement](../../sql/statements/create-dictionary.mdx)
+- [Table Engines, TTL, Projections, and Codecs](../../sql/table-engines.mdx)
