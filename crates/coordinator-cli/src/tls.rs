@@ -4,6 +4,7 @@ use crate::CliResult;
 use crate::config::TlsConfig;
 use crate::connection_string::ConnectionString;
 use coordinator::{Error, ErrorCode};
+use rustls::pki_types::pem::{self, PemObject};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConfig, StreamOwned};
 use std::collections::HashMap;
@@ -392,11 +393,15 @@ fn certificates(path: &Path) -> CliResult<Vec<CertificateDer<'static>>> {
     let file = std::fs::File::open(path).map_err(|error| {
         Error::from(error).with_context(format!("cannot read TLS certificates {}", path.display()))
     })?;
-    let certificates = rustls_pemfile::certs(&mut BufReader::new(file))
+    let certificates = CertificateDer::pem_reader_iter(&mut BufReader::new(file))
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| {
-            Error::from(error)
-                .with_context(format!("cannot parse TLS certificates {}", path.display()))
+        .map_err(|error| match error {
+            pem::Error::Io(io_error) => Error::from(io_error)
+                .with_context(format!("cannot parse TLS certificates {}", path.display())),
+            other => Error::new(
+                ErrorCode::ConfigurationError,
+                format!("cannot parse TLS certificates {}: {other}", path.display()),
+            ),
         })?;
     if certificates.is_empty() {
         return Err(Error::new(
@@ -415,18 +420,19 @@ fn private_key(path: &Path) -> CliResult<PrivateKeyDer<'static>> {
     let file = std::fs::File::open(path).map_err(|error| {
         Error::from(error).with_context(format!("cannot read TLS private key {}", path.display()))
     })?;
-    rustls_pemfile::private_key(&mut BufReader::new(file))
-        .map_err(|error| {
-            Error::from(error)
-                .with_context(format!("cannot parse TLS private key {}", path.display()))
-        })?
-        .ok_or_else(|| {
-            Error::new(
-                ErrorCode::ConfigurationError,
-                format!(
-                    "TLS private key file {} contains no private key",
-                    path.display()
-                ),
-            )
-        })
+    PrivateKeyDer::from_pem_reader(&mut BufReader::new(file)).map_err(|error| match error {
+        pem::Error::NoItemsFound => Error::new(
+            ErrorCode::ConfigurationError,
+            format!(
+                "TLS private key file {} contains no private key",
+                path.display()
+            ),
+        ),
+        pem::Error::Io(io_error) => Error::from(io_error)
+            .with_context(format!("cannot parse TLS private key {}", path.display())),
+        other => Error::new(
+            ErrorCode::ConfigurationError,
+            format!("cannot parse TLS private key {}: {other}", path.display()),
+        ),
+    })
 }

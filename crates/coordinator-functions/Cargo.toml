@@ -50,7 +50,7 @@ smallvec = "1"
 sha2 = { version = "0.10.9", default-features = false, features = ["asm"] }
 
 [dev-dependencies]
-arrow = { version = "=60.1.0", default-features = false, features = ["ipc", "ipc_compression"] }
+arrow = { version = "=60.2.0", default-features = false, features = ["ipc", "ipc_compression"] }
 rustls = "0.23"
 rcgen = "0.14"
 flate2 = "1"

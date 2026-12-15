@@ -399,7 +399,7 @@ fn missing_remote_blob_reports_object_storage_error() {
     let mem_clone = Arc::clone(&mem);
     rt.block_on(async move {
         use futures::StreamExt;
-        use object_store::ObjectStore;
+        use object_store::{ObjectStore, ObjectStoreExt};
         let mut list = mem_clone.list(None);
         while let Some(Ok(meta)) = list.next().await {
             let _ = mem_clone.delete(&meta.location).await;

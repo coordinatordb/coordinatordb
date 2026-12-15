@@ -59,7 +59,7 @@ enum Matcher {
     Equal(Vec<u8>),
     Prefix(Vec<u8>),
     Suffix(Vec<u8>),
-    Contains(memchr::memmem::Finder<'static>),
+    Contains(Box<memchr::memmem::Finder<'static>>),
     SuffixPattern(Vec<Token>),
     Wildcards(Vec<Token>),
 }
@@ -100,9 +100,9 @@ impl LikePattern {
                 (false, false) => Matcher::Equal(s.into_bytes()),
                 (true, false) => Matcher::Suffix(s.into_bytes()),
                 (false, true) => Matcher::Prefix(s.into_bytes()),
-                (true, true) => {
-                    Matcher::Contains(memchr::memmem::Finder::new(s.as_bytes()).into_owned())
-                }
+                (true, true) => Matcher::Contains(Box::new(
+                    memchr::memmem::Finder::new(s.as_bytes()).into_owned(),
+                )),
             },
         }))
     }

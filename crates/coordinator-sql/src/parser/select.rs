@@ -1702,22 +1702,6 @@ impl<'a> Parser<'a> {
      */
     fn parse_ordering_term(&mut self, allow_fill: bool) -> Result<OrderingTerm> {
         let expr = self.parse_expr()?;
-        let parse_collate = |parser: &mut Self| -> Result<Option<String>> {
-            if parser.eat_kw(Keyword::Collate) {
-                let TokenKind::Str(name) = parser.kind() else {
-                    return parser.error("expected a collation locale string after COLLATE");
-                };
-                let name = name.clone();
-                parser.bump();
-                if let Err(e) = coordinator_collation::check_name(&name) {
-                    parser.collation_error.get_or_insert(e);
-                }
-                Ok(Some(name))
-            } else {
-                Ok(None)
-            }
-        };
-        let mut locale = parse_collate(self)?;
         let order = if self.eat_kw(Keyword::Asc) {
             Some(SortOrder::Asc)
         } else if self.eat_kw(Keyword::Desc) {
@@ -1732,9 +1716,19 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        if locale.is_none() {
-            locale = parse_collate(self)?;
-        }
+        let locale = if self.eat_kw(Keyword::Collate) {
+            let TokenKind::Str(name) = self.kind() else {
+                return self.error("expected a collation locale string after COLLATE");
+            };
+            let name = name.clone();
+            self.bump();
+            if let Err(e) = coordinator_collation::check_name(&name) {
+                self.collation_error.get_or_insert(e);
+            }
+            Some(name)
+        } else {
+            None
+        };
         let with_fill = if allow_fill && self.eat_kw2(Keyword::With, Keyword::Fill) {
             let mut from = None;
             let mut to = None;

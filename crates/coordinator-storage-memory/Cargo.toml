@@ -31,7 +31,7 @@ roaring = "0.11.5"
 # In-memory HNSW graphs and SIMD distance kernels for vector_similarity indexes.
 usearch = { version = "=2.26.6", default-features = false, features = ["numkong"] }
 # In-memory inverted indexes and query parser for full_text BM25 indexes.
-tantivy = "=0.26.2"
+tantivy = "=0.27.0"
 
 [lints]
 workspace = true

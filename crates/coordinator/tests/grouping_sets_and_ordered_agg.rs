@@ -837,7 +837,7 @@ fn phase3a_edge_cases_qualified_alias_decimal_collation_and_types() {
         .unwrap();
     let collated = query_rows(
         &mut db,
-        "SELECT group_concat(w, ',' ORDER BY w COLLATE 'en-u-ks-level1' ASC) FROM words",
+        "SELECT group_concat(w, ',' ORDER BY w ASC COLLATE 'en-u-ks-level1') FROM words",
     );
     assert_eq!(collated, vec![vec![Value::string("A,b,c")]]);
 }

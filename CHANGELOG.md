@@ -1,4 +1,12 @@
 # Changelog
+## 0.1.20 (2026-12-15)
+
+### Fixes
+
+#### Fix CI Clippy warning, `ORDER BY ... COLLATE` grammar consistency, and dependency security advisories
+
+Boxed `Matcher::Contains` in `coordinator-expr` to eliminate the `clippy::large_enum_variant` warning, restored the documented `ORDER BY expr [ASC|DESC] [NULLS FIRST|LAST] [COLLATE 'locale']` grammar in `coordinator-sql`, enabled `allow-wildcard-paths` for local workspace path dependencies in `deny.toml`, replaced the unmaintained `rustls-pemfile` crate with `rustls::pki_types::pem::PemObject` in `coordinator-cli`, and upgraded `arrow`/`parquet` (`60.2.0`), `object_store` (`0.14.3`), `tantivy` (`0.27.0`), `url` (`2.5.9`), `serde_json` (`1.0.157`), `serde` (`1.0.230`), and `pin-project-lite` (`0.2.19`) to resolve all `cargo-deny` advisories.
+
 ## 0.1.19 (2026-12-15)
 
 ### Features

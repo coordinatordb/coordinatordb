@@ -35,7 +35,7 @@ siphasher = "1"
 # Immutable HNSW graphs and SIMD distance kernels for vector similarity indexes.
 usearch = { version = "=2.26.6", default-features = false, features = ["numkong"] }
 # Tokenization, query parsing, and immutable inverted-index segments for full-text search.
-tantivy = "=0.26.2"
+tantivy = "=0.27.0"
 
 [dev-dependencies]
 

@@ -41,8 +41,10 @@ allow = [
 [bans]
 # Warn on duplicate crate versions so they stay visible without blocking unrelated PRs.
 multiple-versions = "warn"
-# Require explicit version constraints rather than `*`.
+# Require explicit version constraints rather than `*`, while permitting
+# local workspace path dependencies without version fields.
 wildcards = "deny"
+allow-wildcard-paths = true
 highlight = "all"
 
 [sources]
