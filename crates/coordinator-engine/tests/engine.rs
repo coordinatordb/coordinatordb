@@ -577,3 +577,115 @@ fn statements_commit_durably_on_their_own() {
 
     cleanup(&path);
 }
+
+#[test]
+fn int_div_and_random_distributions_execute_end_to_end() {
+    let mut db = mem();
+
+    // int_div over integers, negatives, floats, and NULLs.
+    let r = db
+        .query("SELECT int_div(7, 2), int_div(-7, 2), INT_DIV(7.9, 2.0), int_div(NULL, 2)")
+        .unwrap();
+    assert_eq!(
+        r.rows,
+        [[
+            Value::UInt64(3),
+            Value::Int64(-3),
+            Value::Int64(3),
+            Value::Null,
+        ]]
+    );
+    assert!(db.query("SELECT int_div(1, 0)").is_err());
+
+    // Zero-argument non-deterministic functions must evaluate per row in block execution (not fold to 1 constant).
+    let r = db
+        .query(
+            "SELECT uniqExact(random_float64()), uniqExact(random_normal()), uniqExact(random_uint64()) \
+             FROM numbers(200)",
+        )
+        .unwrap();
+    for (col, val) in r.rows[0].iter().enumerate() {
+        let Value::UInt64(distinct) = *val else {
+            panic!("expected UInt64 distinct count in column {col}, got {val:?}");
+        };
+        assert!(
+            distinct > 180,
+            "zero-arg random column {col} produced only {distinct} distinct values across 200 rows"
+        );
+    }
+
+    // All new distribution functions work with constant and column parameters + optional CSE arg.
+    let r = db
+        .query(
+            "SELECT \
+                 min(random_uniform(10, 20, number)) >= 10, \
+                 max(random_uniform(10, 20, number)) < 20, \
+                 avg(random_normal(50, 2, number)) BETWEEN 45 AND 55, \
+                 min(random_exponential(1.5, number)) >= 0, \
+                 avg(random_poisson(12, number)) BETWEEN 8 AND 16, \
+                 max(random_bernoulli(0.5, number)) <= 1, \
+                 max(random_binomial(20, 0.4, number)) <= 20, \
+                 min(random_zipf(1.2, 50, number)) >= 1, \
+                 max(random_zipf(1.2, 50, number)) <= 50 \
+             FROM numbers(500)",
+        )
+        .unwrap();
+    for (i, val) in r.rows[0].iter().enumerate() {
+        assert_eq!(*val, Value::UInt64(1), "distribution check {i} failed");
+    }
+
+    // Skipped conditional branch must not fail on invalid constant parameters.
+    let r = db
+        .query("SELECT if(0, random_bernoulli(2.0), 0), if(0, random_zipf(0, 10), 1)")
+        .unwrap();
+    assert_eq!(r.rows, [[Value::UInt64(0), Value::UInt64(1)]]);
+
+    // Constant Dynamic/Variant/Decimal arguments and per-row column parameters.
+    let r = db
+        .query(
+            "SELECT \
+                 random_uniform(CAST(10.0 AS Dynamic), 10.0), \
+                 random_uniform(CAST(15.0 AS Variant(Float64, Int64)), 15.0), \
+                 random_uniform(CAST(2.50 AS Decimal(9, 2)), CAST(2.50 AS Decimal(9, 2))), \
+                 random_normal(CAST(7.0 AS Dynamic), 0.0)",
+        )
+        .unwrap();
+    assert_eq!(
+        r.rows,
+        [[
+            Value::Float64(10.0),
+            Value::Float64(15.0),
+            Value::Float64(2.5),
+            Value::Float64(7.0),
+        ]]
+    );
+
+    let r = db
+        .query(
+            "SELECT \
+                 min(random_uniform(number, number + 1) >= number), \
+                 min(random_normal(number, 0) = number), \
+                 min(random_exponential(number + 1) >= 0), \
+                 min(random_poisson(number) >= 0), \
+                 min(random_bernoulli(number / 100.0) <= 1), \
+                 min(random_binomial(number, 0.5) <= number), \
+                 min(random_zipf(1.1, number + 1) BETWEEN 1 AND number + 1) \
+             FROM numbers(100)",
+        )
+        .unwrap();
+    for (i, val) in r.rows[0].iter().enumerate() {
+        assert_eq!(*val, Value::UInt64(1), "column-param check {i} failed");
+    }
+
+    // All 9 new functions are visible in system.sql_functions.
+    let r = db
+        .query(
+            "SELECT count(*) FROM system.sql_functions WHERE function_name IN (\
+                 'int_div', 'random_float64', 'random_uniform', 'random_normal', \
+                 'random_exponential', 'random_poisson', 'random_bernoulli', \
+                 'random_binomial', 'random_zipf'\
+             )",
+        )
+        .unwrap();
+    assert_eq!(r.rows, [[Value::UInt64(9)]]);
+}

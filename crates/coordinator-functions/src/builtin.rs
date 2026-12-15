@@ -425,7 +425,7 @@ impl<F: Builtin> ScalarKernel for Bound<F> {
         {
             return Ok(column);
         }
-        if args.is_empty() {
+        if args.is_empty() && self.0.source().f.deterministic() {
             return Ok(Column::constant(ty.clone(), self.call(&[], ctx)?, rows));
         }
         let mut output = ColumnBuffer::new(ty);

@@ -123,6 +123,7 @@ pub(crate) fn register(reg: &mut FunctionRegistry) {
         scalar_with(float64_defaults, |c, a| two_floats(c, a, f64::atan2)),
     );
     reg.add_scalar("mod", Arity::Exact(2), standard_scalar(modulo));
+    reg.add_scalar("int_div", Arity::Exact(2), standard_scalar(int_div));
     reg.add_scalar("pi", Arity::Exact(0), scalar_with(float64_defaults, pi));
 }
 
@@ -334,7 +335,64 @@ fn modulo(_: &Call, args: &[DataType]) -> Result<(Body, DataType)> {
     Ok((body(move |v| kernel.apply(&v[0], &v[1])), result))
 }
 
+/**
+ * `int_div(X, Y)`: truncating integer division backed by `ArithmeticOp::IntDiv`.
+ * Supports integers, floats, and decimals; fails with `ILLEGAL_DIVISION` on zero
+ * divisor, `MIN / -1`, or out-of-range float quotients.
+ */
+fn int_div(_: &Call, args: &[DataType]) -> Result<(Body, DataType)> {
+    let (kernel, result) = ArithKernel::new(ArithmeticOp::IntDiv, &args[0], &args[1])?;
+    Ok((body(move |v| kernel.apply(&v[0], &v[1])), result))
+}
+
 /** `pi()`: the `Float64` closest to π. */
 fn pi(_: &Call, _: &[DataType]) -> Result<(Body, DataType)> {
     Ok((body(|_| Ok(Value::Float64(consts::PI))), DataType::Float64))
+}
+
+#[cfg(test)]
+mod tests {
+    use coordinator_types::{DataType, ErrorCode, Value};
+
+    use crate::testing::{call, column};
+
+    #[test]
+    fn int_div_handles_integers_floats_decimals_and_errors() {
+        let i64_col = |n| column("Int64", Value::Int64(n));
+        let u64_col = |n| column("UInt64", Value::UInt64(n));
+        let f64_col = |x| column("Float64", Value::Float64(x));
+
+        assert_eq!(
+            call("int_div", &[u64_col(7), u64_col(2)]).unwrap(),
+            (Value::UInt64(3), DataType::UInt64)
+        );
+        assert_eq!(
+            call("int_div", &[i64_col(-7), i64_col(2)]).unwrap(),
+            (Value::Int64(-3), DataType::Int64)
+        );
+        assert_eq!(
+            call("INT_DIV", &[f64_col(7.9), f64_col(2.0)]).unwrap(),
+            (Value::Int64(3), DataType::Int64)
+        );
+        assert_eq!(
+            call(
+                "int_div",
+                &[column("Nullable(Int64)", Value::Null), i64_col(2)]
+            )
+            .unwrap(),
+            (Value::Null, DataType::Nullable(DataType::Int64.into()))
+        );
+        assert_eq!(
+            call("int_div", &[i64_col(5), i64_col(0)])
+                .unwrap_err()
+                .error_code(),
+            ErrorCode::IllegalDivision
+        );
+        assert_eq!(
+            call("int_div", &[i64_col(i64::MIN), i64_col(-1)])
+                .unwrap_err()
+                .error_code(),
+            ErrorCode::IllegalDivision
+        );
+    }
 }

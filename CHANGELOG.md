@@ -1,4 +1,12 @@
 # Changelog
+## 0.1.19 (2026-12-15)
+
+### Features
+
+#### Add `int_div` and statistical random distribution SQL functions
+
+Added `int_div(a, b)` for truncating integer division backed by `ArithmeticOp::IntDiv` (raising `ILLEGAL_DIVISION` on zero divisors or overflow) and eight pure-Rust statistical random distribution functions (`random_float64`, `random_uniform`, `random_normal`, `random_exponential`, `random_poisson`, `random_bernoulli`, `random_binomial`, and `random_zipf`) supporting both constant and per-row parameters plus an optional argument to prevent CSE. Prevented block execution from constant-folding zero-argument non-deterministic scalar functions so each row samples independently, registered all nine functions in `system.sql_functions`, updated `docs/sql/functions/numeric.mdx`, and added statistical, signature, and end-to-end tests.
+
 ## 0.1.18 (2026-12-15)
 
 ### Features
