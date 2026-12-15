@@ -19853,3 +19853,132 @@ pub static DOC_BITMAP_XOR_AGG: FunctionDocumentation = FunctionDocumentation {
     deterministic: Some(true),
     higher_order: Some(false),
 };
+
+pub static DOC_INT_DIV: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Computes the integer quotient of `a / b`, truncating toward zero. Raises `ILLEGAL_DIVISION` when dividing by zero, on signed `MIN / -1`, or when a floating-point quotient falls outside the integer result range."#,
+    syntax: r#"int_div(a, b)"#,
+    arguments: r#"- `a` — Dividend (integer, float, or `Decimal`).
+- `b` — Divisor (integer, float, or `Decimal`)."#,
+    parameters: r#""#,
+    returned_value: r#"Integer quotient with the dividend's integer width and signedness if either operand is signed."#,
+    examples: r#"SELECT int_div(7, 2), int_div(-7, 2);"#,
+    introduced_in: r#"0.1.18"#,
+    categories: r#"Arithmetic"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_RANDOM_FLOAT64: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Returns a pseudo-random `Float64` value uniformly distributed in the half-open interval `[0.0, 1.0)` with 53 bits of precision."#,
+    syntax: r#"random_float64([x])"#,
+    arguments: r#"- `x` — Optional ignored argument used to prevent common subexpression elimination when called multiple times in one query."#,
+    parameters: r#""#,
+    returned_value: r#"A pseudo-random `Float64` in `[0.0, 1.0)`."#,
+    examples: r#"SELECT random_float64();"#,
+    introduced_in: r#"0.1.18"#,
+    categories: r#"Random Number"#,
+    deterministic: Some(false),
+    higher_order: Some(false),
+};
+
+pub static DOC_RANDOM_UNIFORM: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Returns a pseudo-random `Float64` uniformly distributed in `[min, max)` (or `min` when `min = max`)."#,
+    syntax: r#"random_uniform(min, max[, x])"#,
+    arguments: r#"- `min` — Finite lower bound (numeric).
+- `max` — Finite upper bound (numeric, must satisfy `min <= max`).
+- `x` — Optional ignored argument to prevent common subexpression elimination."#,
+    parameters: r#""#,
+    returned_value: r#"A pseudo-random `Float64` in `[min, max)`."#,
+    examples: r#"SELECT random_uniform(10, 20);"#,
+    introduced_in: r#"0.1.18"#,
+    categories: r#"Random Number"#,
+    deterministic: Some(false),
+    higher_order: Some(false),
+};
+
+pub static DOC_RANDOM_NORMAL: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Returns a pseudo-random `Float64` drawn from a normal (Gaussian) distribution with mean `mean` and standard deviation `stddev` (defaults to standard normal `mean = 0`, `stddev = 1`)."#,
+    syntax: r#"random_normal([mean, stddev[, x]])"#,
+    arguments: r#"- `mean` — Optional finite mean (default `0.0`).
+- `stddev` — Optional finite standard deviation `>= 0` (default `1.0`).
+- `x` — Optional ignored argument to prevent common subexpression elimination."#,
+    parameters: r#""#,
+    returned_value: r#"A normally distributed `Float64`."#,
+    examples: r#"SELECT random_normal(), random_normal(100, 15);"#,
+    introduced_in: r#"0.1.18"#,
+    categories: r#"Random Number"#,
+    deterministic: Some(false),
+    higher_order: Some(false),
+};
+
+pub static DOC_RANDOM_EXPONENTIAL: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Returns a pseudo-random `Float64` drawn from an exponential distribution with rate parameter `lambda > 0` (mean `1 / lambda`)."#,
+    syntax: r#"random_exponential(lambda[, x])"#,
+    arguments: r#"- `lambda` — Finite rate parameter `> 0`.
+- `x` — Optional ignored argument to prevent common subexpression elimination."#,
+    parameters: r#""#,
+    returned_value: r#"A non-negative exponentially distributed `Float64`."#,
+    examples: r#"SELECT random_exponential(0.5);"#,
+    introduced_in: r#"0.1.18"#,
+    categories: r#"Random Number"#,
+    deterministic: Some(false),
+    higher_order: Some(false),
+};
+
+pub static DOC_RANDOM_POISSON: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Returns a pseudo-random `UInt64` drawn from a Poisson distribution with mean/rate `lambda >= 0`."#,
+    syntax: r#"random_poisson(lambda[, x])"#,
+    arguments: r#"- `lambda` — Finite mean/rate parameter in `[0, 1e15]`.
+- `x` — Optional ignored argument to prevent common subexpression elimination."#,
+    parameters: r#""#,
+    returned_value: r#"A Poisson-distributed `UInt64` event count."#,
+    examples: r#"SELECT random_poisson(5.0);"#,
+    introduced_in: r#"0.1.18"#,
+    categories: r#"Random Number"#,
+    deterministic: Some(false),
+    higher_order: Some(false),
+};
+
+pub static DOC_RANDOM_BERNOULLI: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Returns `1` with probability `p` and `0` with probability `1 - p`."#,
+    syntax: r#"random_bernoulli(p[, x])"#,
+    arguments: r#"- `p` — Finite success probability in `[0, 1]`.
+- `x` — Optional ignored argument to prevent common subexpression elimination."#,
+    parameters: r#""#,
+    returned_value: r#"`UInt8` (`0` or `1`)."#,
+    examples: r#"SELECT random_bernoulli(0.25);"#,
+    introduced_in: r#"0.1.18"#,
+    categories: r#"Random Number"#,
+    deterministic: Some(false),
+    higher_order: Some(false),
+};
+
+pub static DOC_RANDOM_BINOMIAL: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Returns a pseudo-random `UInt64` drawn from a binomial distribution `Bin(n, p)` representing the number of successes in `n` independent trials with success probability `p`."#,
+    syntax: r#"random_binomial(n, p[, x])"#,
+    arguments: r#"- `n` — Non-negative integer number of trials in `[0, 1e15]`.
+- `p` — Finite success probability in `[0, 1]`.
+- `x` — Optional ignored argument to prevent common subexpression elimination."#,
+    parameters: r#""#,
+    returned_value: r#"A binomially distributed `UInt64` count in `[0, n]`."#,
+    examples: r#"SELECT random_binomial(100, 0.3);"#,
+    introduced_in: r#"0.1.18"#,
+    categories: r#"Random Number"#,
+    deterministic: Some(false),
+    higher_order: Some(false),
+};
+
+pub static DOC_RANDOM_ZIPF: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Returns a pseudo-random 1-based rank in `[1, n]` drawn from a Zipf distribution with skewness exponent `s > 0` (`P(k) ∝ k^(-s)`)."#,
+    syntax: r#"random_zipf(s, n[, x])"#,
+    arguments: r#"- `s` — Finite skewness exponent `> 0`.
+- `n` — Positive integer number of elements in `[1, 1e15]`.
+- `x` — Optional ignored argument to prevent common subexpression elimination."#,
+    parameters: r#""#,
+    returned_value: r#"A Zipf-distributed `UInt64` rank in `[1, n]`."#,
+    examples: r#"SELECT random_zipf(1.2, 1000);"#,
+    introduced_in: r#"0.1.18"#,
+    categories: r#"Random Number"#,
+    deterministic: Some(false),
+    higher_order: Some(false),
+};

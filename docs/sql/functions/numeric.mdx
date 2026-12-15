@@ -56,6 +56,10 @@ Functions below are case-sensitive unless marked `case-insensitive`.
   Remainder of `a / b` (same as `a % b`). Example: `mod(10, 3)` → `1`.
 </ParamField>
 
+<ParamField name="int_div(a, b)" type="integer" post={["case-insensitive"]}>
+  Truncating integer quotient of `a / b` (raises `ILLEGAL_DIVISION` on zero divisor or overflow). Example: `int_div(-7, 2)` → `-3`.
+</ParamField>
+
 <ParamField name="sign(x)" type="Int8" post={["case-insensitive"]}>
   `-1` if negative, `0` if zero, `1` if positive. Example: `sign(-7)` → `-1`.
 </ParamField>
@@ -194,6 +198,38 @@ Random generators are non-deterministic. Pass an optional dummy argument `x` (su
 
 <ParamField name="random_uint64([x])" type="UInt64">
   Random `UInt64`. Example: `random_uint64()` → `14820935184291047311`.
+</ParamField>
+
+<ParamField name="random_float64([x])" type="Float64" post={["case-insensitive"]}>
+  Uniform random `Float64` in `[0.0, 1.0)` with 53 bits of precision. Example: `random_float64()` → `0.63841295102`.
+</ParamField>
+
+<ParamField name="random_uniform(min, max[, x])" type="Float64" post={["case-insensitive"]}>
+  Uniform random `Float64` in `[min, max)` (requires finite `min <= max`). Example: `random_uniform(10, 20)` → `14.27391`.
+</ParamField>
+
+<ParamField name="random_normal([mean, stddev[, x]])" type="Float64" post={["case-insensitive"]}>
+  Normally distributed `Float64` with mean `mean` and standard deviation `stddev >= 0` (defaults to `mean = 0`, `stddev = 1`). Example: `random_normal(100, 15)` → `108.42`.
+</ParamField>
+
+<ParamField name="random_exponential(lambda[, x])" type="Float64" post={["case-insensitive"]}>
+  Exponentially distributed `Float64` with rate `lambda > 0` (mean `1 / lambda`). Example: `random_exponential(0.5)` → `1.73`.
+</ParamField>
+
+<ParamField name="random_poisson(lambda[, x])" type="UInt64" post={["case-insensitive"]}>
+  Poisson-distributed `UInt64` count with mean/rate `lambda` in `[0, 1e15]`. Example: `random_poisson(5.0)` → `4`.
+</ParamField>
+
+<ParamField name="random_bernoulli(p[, x])" type="UInt8" post={["case-insensitive"]}>
+  Returns `1` with probability `p` in `[0, 1]`, else `0`. Example: `random_bernoulli(0.25)` → `0`.
+</ParamField>
+
+<ParamField name="random_binomial(n, p[, x])" type="UInt64" post={["case-insensitive"]}>
+  Binomially distributed `UInt64` count of successes in `n` trials (`0 <= n <= 1e15`) with probability `p` in `[0, 1]`. Example: `random_binomial(100, 0.3)` → `29`.
+</ParamField>
+
+<ParamField name="random_zipf(s, n[, x])" type="UInt64" post={["case-insensitive"]}>
+  Zipf-distributed 1-based `UInt64` rank in `[1, n]` (`1 <= n <= 1e15`) with skewness exponent `s > 0` (`P(k) ∝ k^(-s)`). Example: `random_zipf(1.2, 1000)` → `3`.
 </ParamField>
 
 <ParamField name="random_string(len[, x])" type="String">
