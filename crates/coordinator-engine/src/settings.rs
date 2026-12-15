@@ -402,8 +402,14 @@ impl SqlEngine {
         let resources = Arc::new(coordinator_functions::TableFunctionBindResources {
             format_options: self.rt.query_settings().format_options.clone(),
             spool_root: self.rt.temporary_root(),
+            url: coordinator_functions::UrlConfig {
+                block_private_networks: self.block_private_url_networks,
+                ..Default::default()
+            },
             memory: self.rt.memory().clone(),
             check: Some(self.rt.statement_check()),
+            object_storage: Some(Arc::clone(&self.object_storage)
+                as Arc<dyn coordinator_functions::ObjectStorageProvider>),
             ..Default::default()
         });
         let previous_runtime_input = self

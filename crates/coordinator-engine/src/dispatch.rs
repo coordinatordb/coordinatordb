@@ -489,7 +489,7 @@ impl SqlEngine {
                     || (drop.kind != coordinator_sql::DropKind::Function
                         && is_temp_or_system(drop.table.as_ref().unwrap_or(&drop.name)))
             }
-            Statement::Insert(ins) => is_temp_or_system(&ins.table),
+            Statement::Insert(ins) => ins.target.as_table().is_some_and(is_temp_or_system),
             Statement::Update(u) => is_temp_or_system(&u.table),
             Statement::Delete(d) => is_temp_or_system(&d.table),
             Statement::Merge(m) => is_temp_or_system(&m.target),
@@ -533,14 +533,16 @@ impl SqlEngine {
         };
         match statement {
             Statement::Insert(insert) => {
-                check(Privilege::Insert, &insert.table)?;
-                if insert.replace {
-                    check(Privilege::Delete, &insert.table)?;
-                }
-                if let Some(oc) = &insert.on_conflict
-                    && matches!(oc.action, coordinator_sql::ConflictAction::DoUpdate { .. })
-                {
-                    check(Privilege::Update, &insert.table)?;
+                if let Some(table) = insert.target.as_table() {
+                    check(Privilege::Insert, table)?;
+                    if insert.replace {
+                        check(Privilege::Delete, table)?;
+                    }
+                    if let Some(oc) = &insert.on_conflict
+                        && matches!(oc.action, coordinator_sql::ConflictAction::DoUpdate { .. })
+                    {
+                        check(Privilege::Update, table)?;
+                    }
                 }
             }
             Statement::Update(update) => check(Privilege::Update, &update.table)?,
@@ -817,7 +819,7 @@ impl SqlEngine {
     /** Record DML target table revision (and any triggered incremental MV targets) in the active transaction overlay. */
     pub(crate) fn note_tx_dml_for_statement(&mut self, statement: &Statement) {
         let (target, triggers_mvs) = match statement {
-            Statement::Insert(ins) => (Some(&ins.table), true),
+            Statement::Insert(ins) => (ins.target.as_table(), true),
             Statement::Update(upd) => (Some(&upd.table), false),
             Statement::Delete(del) => (Some(&del.table), false),
             Statement::Merge(m) => (Some(&m.target), true),

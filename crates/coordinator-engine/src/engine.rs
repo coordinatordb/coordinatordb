@@ -48,7 +48,9 @@ pub struct SqlEngine {
     pub(crate) system_logs: Option<Arc<SystemLogService>>,
     /** Periodic background driver for refreshable materialized views (absent on internal sessions). */
     pub(crate) mv_scheduler: Option<Arc<crate::mv_refresh::MaterializedViewScheduler>>,
-    /** Whether `url()` rejects private/loopback networks (SSRF protection). */
+    /** External S3/R2 `<connections>` provider shared across statements and `system.storage_connections`. */
+    pub(crate) object_storage: Arc<crate::object_storage::EngineObjectStorage>,
+    /** Whether `url()` and inline object endpoints reject private/loopback networks (SSRF protection). */
     pub(crate) block_private_url_networks: bool,
     /** Late-bound server replication administration controller (absent on embedded connections). */
     pub(crate) replication_admin: Option<Arc<crate::context::SharedReplicationAdmin>>,
@@ -128,7 +130,13 @@ impl SqlEngine {
         config: crate::EngineConfig,
     ) -> Result<Self> {
         Self::configure(&config)?;
-        Self::open_files(files, root, Arc::new(crate::builtin_registry()), config)
+        let has_root = root.is_some();
+        let mut engine =
+            Self::open_files(files, root, Arc::new(crate::builtin_registry()), config)?;
+        if has_root {
+            engine.join_maintenance();
+        }
+        Ok(engine)
     }
     fn configure(config: &crate::EngineConfig) -> Result<()> {
         config.client_history.validate()?;
@@ -255,10 +263,23 @@ impl SqlEngine {
             max_group_by_memory: config.max_group_by_memory,
             ..coordinator_exec::QuerySettings::default()
         };
+        let object_registry = Arc::new(
+            coordinator_object_store::ObjectConnectionRegistry::from_configs(
+                &config.storage.connections,
+                None,
+                config.block_private_url_networks,
+            )?,
+        );
+        let object_storage = Arc::new(crate::object_storage::EngineObjectStorage::new(
+            object_registry,
+        ));
         let mut rt = Runtime::with_config(crate::memory::server_memory(), request_defaults.clone());
         rt.set_sequence_files(Arc::clone(&files));
         rt.set_transaction_source(Some(crate::tx::TxRegistrySource::of(&*files)));
         rt.set_mv_refresh_source(Some(crate::mv_refresh::MvRefreshRegistry::of(&*files)));
+        rt.set_storage_connection_source(Some(
+            Arc::clone(&object_storage) as Arc<dyn coordinator_system::StorageConnectionSource>
+        ));
         if let Some(root) = &root {
             rt.set_spill_root(&coordinator_types::database_temp_dir(root, "tmp"));
         }
@@ -282,6 +303,7 @@ impl SqlEngine {
             statement_input: None,
             system_logs: Some(system_logs),
             mv_scheduler: Some(mv_scheduler),
+            object_storage,
             block_private_url_networks: config.block_private_url_networks,
             replication_admin: None,
             metastore_admin: None,
@@ -329,6 +351,8 @@ impl SqlEngine {
         rt.set_mv_refresh_source(Some(crate::mv_refresh::MvRefreshRegistry::of(
             &*shared.files,
         )));
+        rt.set_storage_connection_source(Some(Arc::clone(&shared.object_storage)
+            as Arc<dyn coordinator_system::StorageConnectionSource>));
         Ok(Self {
             catalog: Arc::clone(&shared.catalog),
             snapshot,
@@ -355,6 +379,7 @@ impl SqlEngine {
                 .mv_scheduler
                 .as_ref()
                 .map(crate::mv_refresh::MaterializedViewScheduler::clone_owner),
+            object_storage: Arc::clone(&shared.object_storage),
             block_private_url_networks: shared.block_private_url_networks,
             replication_admin: Some(Arc::clone(&shared.replication_admin)),
             metastore_admin: Some(Arc::clone(&shared.metastore_admin)),
@@ -386,10 +411,16 @@ impl SqlEngine {
         let snapshot = snapshot.in_database(current, Arc::clone(&current_name));
         let session = StorageSession::new(Arc::clone(&registry), Arc::clone(&files));
         let request_defaults = coordinator_exec::QuerySettings::default();
+        let object_storage = Arc::new(crate::object_storage::EngineObjectStorage::new(Arc::new(
+            coordinator_object_store::ObjectConnectionRegistry::empty(None, true)?,
+        )));
         let mut rt = Runtime::with_config(crate::memory::server_memory(), request_defaults.clone());
         rt.set_sequence_files(Arc::clone(&files));
         rt.set_transaction_source(Some(crate::tx::TxRegistrySource::of(&*files)));
         rt.set_mv_refresh_source(Some(crate::mv_refresh::MvRefreshRegistry::of(&*files)));
+        rt.set_storage_connection_source(Some(
+            Arc::clone(&object_storage) as Arc<dyn coordinator_system::StorageConnectionSource>
+        ));
         let engine = Self {
             catalog,
             snapshot,
@@ -410,6 +441,7 @@ impl SqlEngine {
             statement_input: None,
             system_logs: None,
             mv_scheduler: None,
+            object_storage,
             block_private_url_networks: true,
             replication_admin: None,
             metastore_admin: None,
@@ -519,6 +551,8 @@ impl SqlEngine {
                 },
                 memory: self.rt.memory().clone(),
                 check: Some(self.rt.statement_check()),
+                object_storage: Some(Arc::clone(&self.object_storage)
+                    as Arc<dyn coordinator_functions::ObjectStorageProvider>),
                 ..Default::default()
             })
         })
@@ -782,7 +816,13 @@ impl SqlEngine {
                 "Formatted batches require an INSERT statement",
             ));
         };
-        let database = match &insert.table.schema {
+        let Some(insert_table) = insert.target.as_table() else {
+            return Err(Error::new(
+                ErrorCode::UnsupportedFeature,
+                "Streaming FORMAT batches with INSERT INTO FUNCTION require SELECT ... FROM input('...') FORMAT ...",
+            ));
+        };
+        let database = match &insert_table.schema {
             Some(name) => self.snapshot.resolve_database(name).ok_or_else(|| {
                 Error::new(
                     ErrorCode::UnknownDatabase,
@@ -793,11 +833,11 @@ impl SqlEngine {
         };
         let table = self
             .snapshot
-            .table_in(database, &insert.table.name)?
+            .table_in(database, &insert_table.name)?
             .ok_or_else(|| {
                 Error::new(
                     ErrorCode::UnknownTable,
-                    format!("Unknown table {}", insert.table.name),
+                    format!("Unknown table {}", insert_table.name),
                 )
             })?;
         let columns = if let Some(columns) = &insert.columns {
@@ -1001,10 +1041,11 @@ impl SqlEngine {
                 engine.session.finish_statement()?;
                 if engine.tx.is_active() {
                     if let coordinator_sql::Statement::Insert(ins) = statement
-                        && let Ok(db) = engine.alter_target_db(&ins.table)
+                        && let Some(target_table) = ins.target.as_table()
+                        && let Ok(db) = engine.alter_target_db(target_table)
                         && let Ok(Some(def)) = engine
                             .snapshot
-                            .table_in(db, &ins.table.name)
+                            .table_in(db, &target_table.name)
                             .map(|o| o.cloned())
                     {
                         engine.note_tx_dml(db, &def);
@@ -1764,5 +1805,26 @@ impl Engine for SqlEngine {
 
     fn detach_prepared_tx(&mut self) {
         SqlEngine::detach_prepared_tx(self);
+    }
+
+    fn object_connection_registry(
+        &self,
+    ) -> Option<Arc<coordinator_object_store::ObjectConnectionRegistry>> {
+        Some(Arc::clone(self.object_storage.registry()))
+    }
+
+    fn list_cluster_object_keys(
+        &self,
+        kind: coordinator_functions::ObjectStorageKind,
+        args: &[coordinator_sql::TableFunctionArg],
+    ) -> Result<Vec<(String, u64)>> {
+        coordinator_plan::list_cluster_object_keys(
+            self.planner.registry(),
+            &self.snapshot,
+            self.statement_input_resources(),
+            self.statement_access(),
+            kind,
+            args,
+        )
     }
 }

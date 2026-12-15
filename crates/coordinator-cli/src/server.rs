@@ -451,7 +451,7 @@ fn listen(
     } else {
         None
     };
-    let nodes = if nodes_config.has_cluster_nodes() || nodes_config.has_metastore() {
+    let nodes = if nodes_config.has_cluster_nodes() {
         let replica_count: usize = nodes_config.self_node.replicas.len()
             + nodes_config
                 .remote_shards

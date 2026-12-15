@@ -80,6 +80,11 @@ INSERT INTO [database.]table_name [(col1, col2, ...)]
 INSERT INTO [database.]table_name [(col1, col2, ...)]
     SELECT ... FROM input('col1 Type1, ...')
     FORMAT format_name data
+
+[WITH [RECURSIVE] ...]
+INSERT INTO FUNCTION { s3 | r2 | s3Cluster | r2Cluster }(args... [, SETTINGS key = value [, ...]])
+    [(col1, col2, ...)]
+    { VALUES (expr, ...) [, ...] | SELECT ... };
 ```
 
 ## Notes
@@ -92,4 +97,5 @@ INSERT INTO [database.]table_name [(col1, col2, ...)]
 - Inside `ON CONFLICT ... DO UPDATE`, reference the existing row via the table name and the proposed row via `excluded.<column>`. `CHECK`, `UNIQUE`, and `FOREIGN KEY` [constraints](../constraints.mdx) are enforced on both inserted and updated rows.
 - `RETURNING` streams the final inserted or updated rows (omitting rows skipped by `DO NOTHING`) and supports `*`, `table.*`, `* EXCLUDE (...) REPLACE (...)`, expressions, and `ALIAS` columns.
 - Cross-shard `ON CONFLICT`, `REPLACE INTO`, and `RETURNING` on distributed tables are rejected with `UNSUPPORTED_FEATURE`; temporary and standalone/replicated tables are fully supported.
-- See [INSERT Statements](../../data/insert.mdx) for loading files and streaming large imports.
+- `INSERT INTO FUNCTION s3(...)` / `r2(...)` / `s3Cluster(...)` / `r2Cluster(...)` streams query output directly into object storage (overwriting by default, or failing on collision with `SETTINGS if_not_exists = 1`). `REPLACE INTO FUNCTION`, `ON CONFLICT`, `RETURNING`, `DEFAULT VALUES`, and `OVERRIDING` are not supported on function sinks.
+- See [INSERT Statements](../../data/insert.mdx) and [Query and Export S3 and Cloudflare R2 with SQL](../../guides/cloud-storage/query-s3-and-r2-with-sql.mdx) for loading files and streaming object storage imports/exports.

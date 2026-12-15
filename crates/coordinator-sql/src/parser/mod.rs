@@ -517,7 +517,7 @@ impl<'a> Parser<'a> {
      * to `s`. Used for contextual words that remain ordinary identifiers.
      */
     pub(crate) fn at_ident_eq(&self, s: &str) -> bool {
-        let matched = matches!(self.kind(), TokenKind::Ident)
+        let matched = matches!(self.kind(), TokenKind::Ident | TokenKind::Keyword(_))
             && self.tokens[self.pos].text(self.src).eq_ignore_ascii_case(s);
         if matched {
             self.mark_keyword(self.pos);
@@ -786,8 +786,7 @@ impl<'a> Parser<'a> {
         };
 
         match kw {
-            Keyword::With | Keyword::Select => self.parse_dml_or_select_stmt(),
-            Keyword::Values => self.error("VALUES is only supported as INSERT input"),
+            Keyword::With | Keyword::Select | Keyword::Values => self.parse_dml_or_select_stmt(),
             Keyword::Rename => {
                 self.bump();
                 self.expect_kw(Keyword::Table)?;

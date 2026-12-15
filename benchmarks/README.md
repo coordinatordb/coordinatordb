@@ -2,7 +2,7 @@
 
 This directory runs identical SQL scenarios against CoordinatorDB and ClickHouse on the same deterministic CSV data. The command builds CoordinatorDB, starts an isolated CoordinatorDB server and ClickHouse Docker container, checks result equivalence, and prints time and memory comparison tables.
 
-Pass `--duckdb` to include a local persistent on-disk `duckdb` CLI adapter alongside CoordinatorDB and ClickHouse; scenarios and report formatting remain shared.
+Pass `--duckdb` to include a local persistent on-disk `duckdb` CLI adapter, `--postgres` to include a Dockerized PostgreSQL 17 adapter, and `--questdb` to include a Dockerized QuestDB 8.2 adapter alongside CoordinatorDB and ClickHouse; scenarios and report formatting remain shared. For `--scenario vector_search` and `--scenario hybrid_search`, pass `--qdrant` to run a comparative Dockerized Qdrant benchmark alongside CoordinatorDB using `ENGINE = Memory` (in-memory HNSW and BM25 indexes) over the same deterministic vectors, documents, and ground truth.
 
 ## Run
 
@@ -18,6 +18,9 @@ The default run loads 100,000 and then 1,000,000 events into each database. Ever
 ./benchmarks/run.sh --rows 100000 --runs 3
 ./benchmarks/run.sh --100m
 ./benchmarks/run.sh --100m --duckdb
+./benchmarks/run.sh --100m --duckdb --postgres --questdb
+./benchmarks/run.sh --scenario vector_search --qdrant --rows 100_000,1_000_000 --runs 3
+./benchmarks/run.sh --scenario hybrid_search --qdrant --rows 100_000,1_000_000 --runs 3
 ./benchmarks/run.sh --100m --scenario group_by --runs 3
 ./benchmarks/run.sh --scenario join_aggregate --scenario group_by
 ./benchmarks/run.sh --rows 100000,1000000 --warmups 2 --runs 10 --output benchmarks/results/custom.json
@@ -28,6 +31,9 @@ Options:
 - `--rows N[,N...]` changes the event counts (underscores such as `100_000_000` are accepted); the default is `100000,1000000`.
 - `--100m` runs the 100,000,000-row preset over the seven core scenarios unless `--scenario` is passed. Cannot be combined with `--rows`.
 - `--duckdb` includes a persistent on-disk local `duckdb` CLI session in the comparative run (requires `duckdb` on `PATH`).
+- `--postgres` includes an isolated Dockerized PostgreSQL (`postgres:17-alpine`) container loaded via streaming `COPY` with primary-key indexes on `id`.
+- `--questdb` includes an isolated Dockerized QuestDB (`questdb/questdb:8.2.3`) container loaded via chunked HTTP `/imp` CSV import and queried over `/exec`.
+- `--qdrant` includes an isolated Dockerized Qdrant (`qdrant/qdrant:v1.13.6`) container in `--scenario vector_search` or `--scenario hybrid_search` runs and switches CoordinatorDB's benchmark tables to `ENGINE = Memory` for an apples-to-apples in-memory search comparison.
 - `--warmups N` changes the unmeasured validation runs; at least one always runs to check results.
 - `--runs N` changes the measured repetitions; the default is five.
 - `--scenario NAME` selects a scenario and may be repeated.
@@ -259,18 +265,22 @@ The JSON report contains all measured attempts, observed-memory availability, op
 - `scenarios/*.sql`: shared logical queries. The first line is `-- ordered: true` or `-- ordered: false`.
 - `coordinator/`: CoordinatorDB lifecycle, DDL, loading, and memory-query implementation.
 - `clickhouse/`: ClickHouse Docker lifecycle, DDL, loading, and memory-query implementation.
+- `duckdb/`: Persistent local DuckDB CLI lifecycle, DDL, and chunked CSV loader.
+- `postgres/`: PostgreSQL Docker lifecycle, streaming `COPY` loader, and persistent `psql` session.
+- `questdb/`: QuestDB Docker lifecycle, HTTP multipart CSV `/imp` loader, and `/exec` SQL adapter.
+- `qdrant/`: Qdrant Docker lifecycle, columnar batch uploader, and dense/BM25/RRF query adapter for `vector_search` and `hybrid_search`.
 - `runner/`: transport, deterministic data generation, execution, statistics, cleanup, and reports.
 
 To add a database, create its directory, implement `Database` from `runner/model.rs`, and register the adapter in the `databases` vector in `runner/main.rs`. Database-specific DDL belongs in the adapter; measured SELECT SQL remains in the shared scenario files.
 
 ## Vector search
 
-`./benchmarks/run.sh --scenario vector_search --runs 5` runs the CoordinatorDB-only ANN suite and does not require Docker. It creates multiple parts and HNSW blocks, a merged single-block control, clustered and scattered candidates, and two filtered cases that exercise automatic post-filter and selective prefilter. Vectors use centered deterministic pseudo-random values; clustered vectors add bounded per-row offsets around their cluster centers, avoiding duplicate-distance artifacts. Four fixed reference queries per case are compared with exact prefilter ground truth cached independently for every predicate. Every attempt must return the exact expected cardinality, separately from its recall score. Cold measurements use a fresh isolated server process over the same prepared files for every attempt; warm measurements reuse a prepared process after validation runs.
+`./benchmarks/run.sh --scenario vector_search --runs 5` runs the CoordinatorDB-only ANN suite (`ENGINE = MergeColumns`) without Docker; pass `--qdrant` to include a Dockerized Qdrant baseline and run CoordinatorDB with `ENGINE = Memory` over the same collections, vectors, filters, and exact ground truth. It creates multiple parts and HNSW blocks, a merged single-block control, clustered and scattered candidates, and two filtered cases that exercise automatic post-filter and selective prefilter. Vectors use centered deterministic pseudo-random values; clustered vectors add bounded per-row offsets around their cluster centers, avoiding duplicate-distance artifacts. Four fixed reference queries per case are compared with exact prefilter ground truth cached independently for every predicate. Every attempt must return the exact expected cardinality, separately from its recall score. Cold measurements use a fresh isolated server process over the same prepared files for every attempt; warm measurements reuse a prepared process after validation runs.
 
 The table and JSON report separate `max_workers = 1, 2, 4` and cold/warm cache. They record the selected strategy, recall@16, p50/p95/p99 latency, single-client queries per second, observed query memory, process RSS, candidate and exact rescore counts, rows after filtering, final materialization granules, and adaptive search rounds. Data loading, index construction, ground-truth queries, process startup, and EXPLAIN diagnostics are excluded from measured query time. Baseline, parallel-search, and row-candidate revisions should be compared at equal recall; the single-block case is a control and is not expected to scale with workers.
 
 ## Full-text and hybrid search
 
-`./benchmarks/run.sh --scenario hybrid_search --runs 5` runs the CoordinatorDB-only full-text and reciprocal-rank fusion suite without Docker. Eight independently indexed parts contain identical deterministic documents, metadata, and eight-dimensional vectors. The scenarios cover common, Boolean, rare, and phrase BM25 queries, selective metadata post-filters, and hybrid RRF with and without the same post-filter.
+`./benchmarks/run.sh --scenario hybrid_search --runs 5` runs the CoordinatorDB-only full-text and reciprocal-rank fusion suite (`ENGINE = MergeColumns`) without Docker; pass `--qdrant` to include a Dockerized Qdrant baseline (dense cosine vectors, IDF-weighted BM25 sparse vectors, payload indexes, and native `fusion: "rrf"`) and run CoordinatorDB with `ENGINE = Memory`. Eight independently indexed parts contain identical deterministic documents, metadata, and eight-dimensional vectors. The scenarios cover common, Boolean, rare, and phrase BM25 queries, selective metadata post-filters, and hybrid RRF with and without the same post-filter.
 
 Each case has four fixed queries and separate cold-process and warm-process measurements with `max_workers = 4`. A cold measurement restarts the server over the same prepared files without rebuilding indexes; it does not purge operating-system caches. Text results must exactly match a sequential reference. Hybrid results use an exact-vector prefilter reference and report recall@16; measured hybrid branches use the default adaptive vector strategy without a manual fetch multiplier. The table and JSON report include result validity, p50/p95/p99 latency, QPS, observed query memory, process RSS, candidate counts, rows after post-filter, and materialization granules. For text, validity means an exact ordered match with the reference; for hybrid search, it means the expected result cardinality, while recall separately measures quality. EXPLAIN validation ensures that every text branch uses its full-text index and every hybrid branch uses both indexes and reciprocal-rank fusion.

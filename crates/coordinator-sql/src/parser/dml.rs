@@ -1,8 +1,8 @@
 /*! INSERT, REPLACE, UPDATE, DELETE, and MERGE parsing. */
 
 use crate::ast_dml::{
-    ConflictAction, Delete, Insert, InsertOverriding, InsertSource, Merge, MergeAction,
-    MergeClause, MergeMatchKind, OnConflict, Update,
+    ConflictAction, Delete, Insert, InsertOverriding, InsertSource, InsertTarget, Merge,
+    MergeAction, MergeClause, MergeMatchKind, OnConflict, Update,
 };
 use crate::ast_expr::Expr;
 use crate::ast_select::ResultColumn;
@@ -25,7 +25,31 @@ impl<'a> Parser<'a> {
             self.expect_kw(Keyword::Into)?;
             false
         };
-        let table = self.parse_qualified_name()?;
+        let target = if self.at_ident_eq("function")
+            && self.tokens.get(self.pos + 1).is_some_and(|tok| {
+                matches!(
+                    tok.kind,
+                    TokenKind::Ident | TokenKind::QuotedIdent { .. } | TokenKind::Keyword(_)
+                )
+            })
+            && self
+                .tokens
+                .get(self.pos + 2)
+                .is_some_and(|tok| matches!(tok.kind, TokenKind::LParen | TokenKind::Dot))
+        {
+            if replace {
+                return self.error("REPLACE INTO FUNCTION is not supported");
+            }
+            self.mark_keyword(self.pos);
+            self.bump();
+            let name = self.parse_qualified_name()?;
+            self.expect(&TokenKind::LParen, "(")?;
+            let (args, _) = self.parse_table_function_args()?;
+            self.expect(&TokenKind::RParen, ")")?;
+            InsertTarget::Function { name, args }
+        } else {
+            InsertTarget::Table(self.parse_qualified_name()?)
+        };
         if self.check_kw(Keyword::As) {
             return self.error("unexpected AS after the INSERT target");
         }
@@ -46,9 +70,23 @@ impl<'a> Parser<'a> {
             None
         };
         let returning = self.parse_opt_returning()?;
+        if target.is_function() {
+            if overriding.is_some() {
+                return self.error("OVERRIDING is not supported with INSERT INTO FUNCTION");
+            }
+            if on_conflict.is_some() {
+                return self.error("ON CONFLICT is not supported with INSERT INTO FUNCTION");
+            }
+            if returning.is_some() {
+                return self.error("RETURNING is not supported with INSERT INTO FUNCTION");
+            }
+            if matches!(source, InsertSource::DefaultValues) {
+                return self.error("DEFAULT VALUES is not supported with INSERT INTO FUNCTION");
+            }
+        }
         Ok(Insert {
             with,
-            table,
+            target,
             columns,
             overriding,
             source,

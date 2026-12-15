@@ -466,7 +466,7 @@ fn star_exclude_and_replace_projections_joins_and_errors() {
 
 #[test]
 fn pivot_and_unpivot_end_to_end_and_roundtrip() {
-    for engine in ["Memory", "MergeColumns ORDER BY (region, quarter)"] {
+    for engine in ["Memory", "MergeColumns ORDER BY region"] {
         let dir = TempDir::new("pivot_unpivot");
         let mut db = dir.open();
         db.execute(&format!(

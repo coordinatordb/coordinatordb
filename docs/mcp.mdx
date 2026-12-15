@@ -1,0 +1,144 @@
+---
+title: "MCP Server"
+description: "Give Claude Code, Cursor, VS Code, or Codex live access to CoordinatorDB documentation — free, read-only, and no sign-in required."
+language: en
+navigation:
+  label: "MCP Server"
+---
+
+# MCP Server
+
+AI coding assistants often guess SQL syntax from ClickHouse or PostgreSQL when writing CoordinatorDB queries, table definitions, or `config.xml` settings. Connecting the CoordinatorDB documentation MCP server lets your assistant look up exact syntax, functions, and configuration options straight from the current docs.
+
+It is free, read-only, and requires no account or API key.
+
+## Connect your client
+
+Pick your editor or CLI below to connect to `https://mcp.coordinatordb.com/mcp`.
+
+:::: tabs
+::: tab Claude Code
+
+Run this command in your terminal:
+
+```bash
+claude mcp add --transport http coordinatordb-docs https://mcp.coordinatordb.com/mcp
+```
+
+Then run `/mcp` inside Claude Code — you should see `coordinatordb-docs` listed as connected.
+
+:::
+::: tab Cursor
+
+Click [Add to Cursor](cursor://anysphere.cursor-deeplink/mcp/install?name=coordinatordb-docs&config=eyJ1cmwiOiJodHRwczovL21jcC5jb29yZGluYXRvcmRiLmNvbS9tY3AifQ%3D%3D) to install automatically.
+
+Or add it manually to `.cursor/mcp.json` (this project) or `~/.cursor/mcp.json` (all projects):
+
+```json
+{
+  "mcpServers": {
+    "coordinatordb-docs": {
+      "url": "https://mcp.coordinatordb.com/mcp"
+    }
+  }
+}
+```
+
+Open **Settings → Tools & MCP** in Cursor to confirm the server shows a green status indicator.
+
+:::
+::: tab VS Code
+
+Click [Install in VS Code](vscode:mcp/install?%7B%22name%22%3A%22coordinatordb-docs%22%2C%22type%22%3A%22http%22%2C%22url%22%3A%22https%3A%2F%2Fmcp.coordinatordb.com%2Fmcp%22%7D) to add the server automatically.
+
+Or add it to `.vscode/mcp.json` in your workspace:
+
+```json
+{
+  "servers": {
+    "coordinatordb-docs": {
+      "type": "http",
+      "url": "https://mcp.coordinatordb.com/mcp"
+    }
+  }
+}
+```
+
+Reload the window if Copilot Chat does not pick up the new server right away.
+
+:::
+::: tab Codex
+
+Run this command in your terminal:
+
+```bash
+codex mcp add coordinatordb-docs --url https://mcp.coordinatordb.com/mcp
+```
+
+Or add the server to `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.coordinatordb-docs]
+url = "https://mcp.coordinatordb.com/mcp"
+```
+
+:::
+::: tab Other
+
+In any MCP client that supports remote HTTP servers (such as Windsurf or Claude Desktop connectors), add `https://mcp.coordinatordb.com/mcp` as a remote server:
+
+```json
+{
+  "mcpServers": {
+    "coordinatordb-docs": {
+      "url": "https://mcp.coordinatordb.com/mcp"
+    }
+  }
+}
+```
+
+:::
+::::
+
+## Try it out
+
+Once connected, ask your assistant a CoordinatorDB-specific question to verify it pulls from the docs instead of guessing:
+
+- *"Check the CoordinatorDB docs and write a `CREATE MATERIALIZED VIEW` query that rolls up hourly revenue."*
+- *"Look up how to configure an external Cloudflare R2 connection in CoordinatorDB `config.xml`."*
+- *"Which compression codecs and skipping indexes does CoordinatorDB support on `MergeColumns` tables?"*
+
+## What your assistant can access
+
+When you ask a question about CoordinatorDB, your assistant can:
+
+- **Search across all docs** for exact SQL functions, error codes, CLI flags, and `config.xml` settings.
+- **Read full pages or specific sections** in clean Markdown with up-to-date examples.
+- **Browse the documentation structure** to find related guides and reference pages.
+
+::: tip Read-only documentation access
+This server only serves the public CoordinatorDB documentation. It cannot connect to your database, inspect your tables, or see your local files.
+:::
+
+## Troubleshooting
+
+- **Your editor doesn't show the new server:** after editing `mcp.json` or `config.toml` by hand, reload the editor window or restart the CLI session.
+- **Connection fails on an older client:** make sure your client supports remote HTTP MCP servers (Streamable HTTP) and update it to a recent release.
+- **The assistant still guesses instead of checking the docs:** mention *"check CoordinatorDB docs"* in your prompt once so the model invokes the documentation search tool.
+
+## Other ways to use the docs with AI
+
+If you don't want to set up MCP right now, you still have quick options built into the site:
+
+- **Ask AI** — click **Ask AI** in the top bar or right rail to chat with the docs directly in your browser.
+- **Copy page / View as Markdown** — grab any documentation page as clean Markdown from the right rail and paste it into any chat.
+- **[llms.txt](/llms.txt)** and **[llms-full.txt](/llms-full.txt)** — plain-text indexes of the entire documentation for tools that accept URLs or static files.
+- **[OpenAPI specification](/openapi/http-api.json)** — full schema for the [HTTP SQL API](./server/http-api.mdx).
+
+::: details Technical details
+- **Endpoint:** `https://mcp.coordinatordb.com/mcp`
+- **Transport:** Streamable HTTP (stateless, no authentication)
+- **Tools:** `search_docs(query, limit, path)`, `get_page(url, section)`, `list_pages(path)`
+- **Server Card:** [/.well-known/mcp/server-card.json](/.well-known/mcp/server-card.json)
+- **Agent Skills:** [/.well-known/agent-skills/index.json](/.well-known/agent-skills/index.json)
+:::

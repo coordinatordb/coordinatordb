@@ -1331,6 +1331,21 @@ pub trait LocalExecutor {
         tsv_bytes: &[u8],
         settings: &[Setting],
     ) -> Result<(), Error>;
+
+    /**
+     * List matched `(relative_key, size)` objects on the coordinator for `s3Cluster` / `r2Cluster`
+     * so keys can be size-balanced across cluster shards before dispatching.
+     */
+    fn list_cluster_object_keys(
+        &self,
+        _kind: coordinator_functions::ObjectStorageKind,
+        _args: &[coordinator_sql::TableFunctionArg],
+    ) -> Result<Vec<(String, u64)>, Error> {
+        Err(Error::new(
+            ErrorCode::UnsupportedFeature,
+            "object storage cluster listing is not supported by this executor",
+        ))
+    }
 }
 
 /** Callback that samples local filesystem free/total disk bytes for the server data dir. */

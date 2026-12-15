@@ -32,13 +32,13 @@ pub use coordinator_engine::{
     DistributedTransactionSource, EngineConfig, ExchangeRouting, ExchangeSource, GatherSortKey,
     INTERFACE_HTTP, INTERFACE_TCP, MAX_CLIENT_HISTORY_ENTRIES,
     MIN_CLIENT_HISTORY_FLUSH_INTERVAL_MS, MetastoreAdmin, MetastoreSource, NodeSource,
-    OutputChannel, Privilege, QUERY_SETTINGS, QueryCancellation, QueryId, QueryStream,
-    ReplicationAdmin, ReplicationBootstrapMode, ReplicationSource, ScheduledHandle, SelectAccess,
-    ServerContext, StageInput, StageOutput, StagePlacement, StatementPrefix, StreamBatch,
-    StreamBlock, StreamMetadata, SystemConnection, SystemDistributedTransaction, SystemMetastore,
-    SystemNode, SystemReplicationStatus, TableDef, TableStatsSnapshot, format_distributed_dag,
-    format_options_with_settings, is_query_setting, parse_query_setting, schedule_periodic,
-    thread_id,
+    ObjectConnectionRegistry, ObjectStorageKind, OutputChannel, Privilege, QUERY_SETTINGS,
+    QueryCancellation, QueryId, QueryStream, ReplicationAdmin, ReplicationBootstrapMode,
+    ReplicationSource, ScheduledHandle, SelectAccess, ServerContext, StageInput, StageOutput,
+    StagePlacement, StatementPrefix, StreamBatch, StreamBlock, StreamMetadata, SystemConnection,
+    SystemDistributedTransaction, SystemMetastore, SystemNode, SystemReplicationStatus, TableDef,
+    TableStatsSnapshot, format_distributed_dag, format_options_with_settings, is_query_setting,
+    parse_query_setting, schedule_periodic, thread_id,
 };
 pub use coordinator_fileformat::options::{
     ArrowCompression, FormatOptions, MessagePackUuidFormat, ParquetCompression, RegexpValueFormat,
@@ -844,5 +844,21 @@ impl Connection {
      */
     pub fn detach_prepared_tx(&mut self) {
         self.engine.detach_prepared_tx();
+    }
+
+    /** Shared external S3/R2 connection registry (`<connections>`). */
+    pub fn object_connection_registry(
+        &self,
+    ) -> Option<std::sync::Arc<coordinator_engine::ObjectConnectionRegistry>> {
+        self.engine.object_connection_registry()
+    }
+
+    /** List matched `(key, size)` objects for an `s3Cluster` / `r2Cluster` call. */
+    pub fn list_cluster_object_keys(
+        &self,
+        kind: coordinator_engine::ObjectStorageKind,
+        args: &[coordinator_engine::TableFunctionArg],
+    ) -> Result<Vec<(String, u64)>> {
+        self.engine.list_cluster_object_keys(kind, args)
     }
 }

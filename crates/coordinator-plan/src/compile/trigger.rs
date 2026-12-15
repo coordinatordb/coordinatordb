@@ -219,21 +219,15 @@ fn build_row_trigger_sources<'a>(
             .collect()
     };
 
+    // Keep source names `OLD`/`NEW` even when unavailable so qualified references like
+    // `OLD.id` in an INSERT trigger report `UNKNOWN_COLUMN` rather than `UNKNOWN_TABLE`.
     let old_src = Source::derived(
-        if allow_old {
-            "OLD".to_owned()
-        } else {
-            "\0__old_unavailable".to_owned()
-        },
+        "OLD".to_owned(),
         make_cols(allow_old, old_nullable, "old")?,
         0,
     );
     let new_src = Source::derived(
-        if allow_new {
-            "NEW".to_owned()
-        } else {
-            "\0__new_unavailable".to_owned()
-        },
+        "NEW".to_owned(),
         make_cols(allow_new, new_nullable, "new")?,
         n,
     );

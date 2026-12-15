@@ -277,10 +277,10 @@ fn incremental_mv_owned_inner_table_populate_and_introspection() {
     assert_eq!(desc, vec!["k", "v2"]);
 
     // `system.table_catalog` exposes destination_database, destination_table, dependent_databases,
-    // dependent_tables, definer_name, engine_name, and total_rows.
+    // dependent_tables, definer_name, engine_name, and row_count.
     let meta = db
         .query(
-            "SELECT engine_name, destination_database, destination_table, total_rows \
+            "SELECT engine_name, destination_database, destination_table, row_count \
              FROM system.table_catalog WHERE database_name = 'default' AND object_name = 'mv_doubled'",
         )
         .unwrap();

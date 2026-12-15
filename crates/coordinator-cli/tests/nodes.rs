@@ -2114,7 +2114,7 @@ fn distributed_multi_stage_dag_complex_queries_match_coordinator_across_3_shards
     let p2 = pick_free_port();
     let p3 = pick_free_port();
 
-    // Small 4 KiB shuffle buffer forces RAII spill-to-disk across multi-wave DAG exchanges.
+    // Small 64 KiB shuffle buffer (minimum valid config value) exercises spill-to-disk across DAG exchanges.
     let n1 = NodeProcess::start(
         temp_directory("dag_s1"),
         p1,
@@ -2124,7 +2124,7 @@ fn distributed_multi_stage_dag_complex_queries_match_coordinator_across_3_shards
             "dsec-1",
             &[("dag-2", p2, "dsec-2"), ("dag-3", p3, "dsec-3")],
             "lz4",
-            4_096,
+            65_536,
         ),
     );
     let n2 = NodeProcess::start(
@@ -2136,7 +2136,7 @@ fn distributed_multi_stage_dag_complex_queries_match_coordinator_across_3_shards
             "dsec-2",
             &[("dag-1", p1, "dsec-1"), ("dag-3", p3, "dsec-3")],
             "lz4",
-            4_096,
+            65_536,
         ),
     );
     let n3 = NodeProcess::start(
@@ -2148,7 +2148,7 @@ fn distributed_multi_stage_dag_complex_queries_match_coordinator_across_3_shards
             "dsec-3",
             &[("dag-1", p1, "dsec-1"), ("dag-2", p2, "dsec-2")],
             "lz4",
-            4_096,
+            65_536,
         ),
     );
 

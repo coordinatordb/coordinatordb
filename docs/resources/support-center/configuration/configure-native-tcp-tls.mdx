@@ -1,0 +1,44 @@
+---
+title: "How do I enable native TCP TLS encryption in config.xml?"
+description: "Configure server certificates under <native><tls> in config.xml and connect securely from coordinator-db client with tls=true."
+language: en
+kbCategory: configuration
+navigation:
+  label: "Enable native TCP TLS in config.xml"
+---
+
+# How do I enable native TCP TLS encryption in `config.xml`?
+
+CoordinatorDB supports native TLS encryption directly on the TCP listener (default port `24700`).
+
+## 1. Add `<tls>` under `<native>` in `config.xml`
+
+```xml
+<coordinator>
+  <native>
+    <host>0.0.0.0</host>
+    <port>24700</port>
+    <tls>
+      <enabled>true</enabled>
+      <certificate>/etc/coordinatordb/certs/server-cert.pem</certificate>
+      <private_key>/etc/coordinatordb/certs/server-key.pem</private_key>
+    </tls>
+  </native>
+</coordinator>
+```
+
+Relative paths inside `config.xml` resolve against the directory containing `config.xml`, not your current working directory. Remember that `config.xml` is strictly validated — XML attributes or unknown tags fail startup with `CONFIGURATION_ERROR` (`5002`).
+
+## 2. Connect with `tls=true`
+
+Pass `tls=true` (and `tls_ca=/path/to/ca.pem` for private CAs) in your connection string:
+
+```bash
+coordinator-db client 'coordinatordb://alice@db.example.com:24700/default?tls=true' --ask-password
+```
+
+## Related
+
+- [Security Overview](../../../operations/security/overview.mdx)
+- [Server Setup](../../../server/setup.mdx)
+- [Connecting](../../../clients/connecting.mdx)

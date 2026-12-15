@@ -34,6 +34,42 @@ SELECT id, customer, amount
 FROM url('https://example.com/orders.jsonl.gz', 'json_lines', 'id UInt64, customer String, amount Float64');
 ```
 
+Load directly from AWS S3 or Cloudflare R2 (including Parquet and glob patterns):
+
+```sql
+INSERT INTO orders
+SELECT id, customer, amount
+FROM r2('r2_lake', 'incoming/orders/*.parquet');
+```
+
+## Exporting to Object Storage with `INSERT INTO FUNCTION`
+
+Stream `SELECT` or `VALUES` output directly to AWS S3 or Cloudflare R2 in any supported output format (`parquet`, `arrow_file`, `arrow_stream`, `csv`, `csv_with_column_names`, `tsv`, `json_lines`, etc.) with optional `.gz` / `.zst` compression:
+
+```sql
+INSERT INTO FUNCTION r2('r2_lake', 'exports/orders.parquet', 'parquet')
+SELECT id, customer, amount
+FROM orders
+WHERE amount > 0;
+
+-- Fail instead of overwriting an existing object
+INSERT INTO FUNCTION s3(
+    'data_lake',
+    'snapshots/daily.jsonl.zst',
+    'json_lines',
+    '',
+    'zstd',
+    SETTINGS if_not_exists = 1
+)
+SELECT id, customer, amount FROM orders;
+```
+
+- Writes overwrite the target object by default; pass `SETTINGS if_not_exists = 1` inside the function call to fail if the object already exists.
+- Large exports stream via multipart upload and abort automatically on error or cancellation so partial objects are never published.
+- In a multi-node cluster, `INSERT INTO FUNCTION s3Cluster('default', ...)` and `r2Cluster('default', ...)` export in parallel from every live shard using `{shard}` (or an automatic `_<shard_id>` suffix before the file extension).
+
+See [Query and Export S3 and Cloudflare R2 with SQL](../guides/cloud-storage/query-s3-and-r2-with-sql.mdx) for details.
+
 ## Streaming with `INSERT INTO ... FORMAT`
 
 Stream data directly into a table without placing it in `user_files`.

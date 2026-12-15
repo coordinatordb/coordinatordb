@@ -33,3 +33,6 @@ coordinator-storage-memory = { path = "../coordinator-storage-memory" }
 coordinator-files = { path = "../coordinator-files" }
 coordinator-object-store = { path = "../coordinator-object-store" }
 coordinator-replication = { path = "../coordinator-replication" }
+
+[lints]
+workspace = true

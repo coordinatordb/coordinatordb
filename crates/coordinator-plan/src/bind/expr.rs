@@ -314,6 +314,12 @@ fn bind_grouped_node(
                 }
                 return Err(scope.unknown_column(name));
             }
+            Err(e) if table.is_some() && e.error_code() == ErrorCode::UnknownTable => {
+                if let Some(bound) = ctx.resolve_bare_param(table.as_deref(), name) {
+                    return Ok(Some(bound));
+                }
+                return Err(e);
+            }
             Err(e) => return Err(e),
         };
         if let Some(&gk) = g.col_to_group.get(&rc.reg) {
@@ -1188,6 +1194,17 @@ fn bind_expr_normal(scope: &Scope, ctx: &mut PlanCtx, e: &Expr) -> Result<Bound>
                     bound
                 } else {
                     return Err(scope.unknown_column(name));
+                }
+            }
+            Err(e)
+                if schema.is_none()
+                    && table.is_some()
+                    && e.error_code() == ErrorCode::UnknownTable =>
+            {
+                if let Some(bound) = ctx.resolve_bare_param(table.as_deref(), name) {
+                    bound
+                } else {
+                    return Err(e);
                 }
             }
             Err(e) => return Err(e),
@@ -2124,6 +2141,9 @@ mod tests {
             plan_error("SELECT (1, 2) = 1", &cat),
             ErrorCode::IllegalTypeOfArgument
         );
-        assert_eq!(plan_error("SELECT ?", &cat), ErrorCode::SyntaxError);
+        assert_eq!(
+            plan_error("SELECT ?", &cat),
+            ErrorCode::UnknownQueryParameter
+        );
     }
 }

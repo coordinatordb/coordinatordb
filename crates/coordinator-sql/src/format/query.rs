@@ -760,7 +760,7 @@ impl Writer {
         self.push("))");
     }
 
-    fn table_function_arg(&mut self, arg: &TableFunctionArg) {
+    pub(super) fn table_function_arg(&mut self, arg: &TableFunctionArg) {
         match arg {
             TableFunctionArg::Expr(expr) => self.expr(expr, false),
             TableFunctionArg::Select(select) => self.select(select),

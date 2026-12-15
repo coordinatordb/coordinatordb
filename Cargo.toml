@@ -4,7 +4,7 @@ resolver = "2"
 
 [workspace.package]
 edition = "2024"
-version = "0.1.17"
+version = "0.1.18"
 license = "Apache-2.0"
 repository = "https://github.com/coordinatordb/coordinatordb"
 homepage = "https://coordinatordb.com"
@@ -14,3 +14,19 @@ publish = false
 
 [profile.release]
 lto = "thin"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+unused_extern_crates = "warn"
+unused_import_braces = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+cloned_instead_of_copied = "warn"
+dbg_macro = "warn"
+flat_map_option = "warn"
+inefficient_to_string = "warn"
+mem_forget = "warn"
+mutex_atomic = "warn"
+rc_mutex = "warn"
+todo = "warn"

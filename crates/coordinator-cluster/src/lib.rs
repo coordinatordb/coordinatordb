@@ -15,6 +15,7 @@ pub mod dtx;
 pub mod exchange;
 pub(crate) mod gather;
 pub mod merge;
+pub mod object_cluster;
 pub mod placement;
 pub(crate) mod pushdown;
 pub mod router;

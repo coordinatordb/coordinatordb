@@ -224,16 +224,18 @@ fn star_expands_all_columns_in_schema_order() {
 }
 
 // ---------------------------------------------------------------------------
-// Query parameters: no API passes their values, so the planner rejects them.
+// Unbound query parameters are rejected with UnknownQueryParameter.
 // ---------------------------------------------------------------------------
 
 #[test]
 fn query_parameters_are_unsupported() {
     let cat = TestCatalog::single(coordinator_types::DatabaseId::DEFAULT, vec![]);
-    for sql in ["SELECT ?", "SELECT ?5", "SELECT :x"] {
+    for sql in ["SELECT ?", "SELECT $1", "SELECT :x"] {
         let err = plan_sql(sql, &cat).unwrap_err();
-        assert_eq!(err.error_code(), ErrorCode::SyntaxError, "{sql}");
+        assert_eq!(err.error_code(), ErrorCode::UnknownQueryParameter, "{sql}");
     }
+    let err = plan_sql("SELECT ?5", &cat).unwrap_err();
+    assert_eq!(err.error_code(), ErrorCode::SyntaxError, "SELECT ?5");
 }
 
 // ---------------------------------------------------------------------------
@@ -1541,6 +1543,7 @@ fn cte_scans(node: &PlanNode) -> usize {
         }
         PlanNode::SetOp(set) => cte_scans(&set.left) + cte_scans(&set.right),
         PlanNode::Insert(insert) => cte_scans(&insert.source),
+        PlanNode::InsertFunction(insert) => cte_scans(&insert.source),
         PlanNode::Update(update) => cte_scans(&update.input),
         PlanNode::Delete(delete) => cte_scans(&delete.input),
         PlanNode::Merge(merge) => cte_scans(&merge.input),
@@ -1587,6 +1590,7 @@ fn contains_node(node: &PlanNode, pred: &dyn Fn(&PlanNode) -> bool) -> bool {
         }
         PlanNode::SetOp(s) => contains_node(&s.left, pred) || contains_node(&s.right, pred),
         PlanNode::Insert(i) => contains_node(&i.source, pred),
+        PlanNode::InsertFunction(i) => contains_node(&i.source, pred),
         PlanNode::Update(u) => contains_node(&u.input, pred),
         PlanNode::Delete(d) => contains_node(&d.input, pred),
         PlanNode::Merge(m) => contains_node(&m.input, pred),

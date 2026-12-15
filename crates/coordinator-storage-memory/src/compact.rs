@@ -159,6 +159,9 @@ impl CompactTask {
         claim: CompactClaim,
         observer: Option<Arc<dyn Observer>>,
     ) -> Option<CompactTask> {
+        if table.has_locator_scans() {
+            return None;
+        }
         let version = table.current();
         if version.sparse == 0 {
             return None;
@@ -197,6 +200,10 @@ impl MaintenanceTask for CompactTask {
         let Some(_dml) = self.table.lock_dml_unless(|| cancel.is_cancelled()) else {
             return Ok(Ran::Cancelled);
         };
+        let _compact_guard = self.table.lock_compact_publish();
+        if self.table.has_locator_scans() {
+            return Ok(Ran::Done);
+        }
         let applied = publish(
             &self.table,
             &self.name,

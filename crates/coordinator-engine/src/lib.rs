@@ -15,6 +15,7 @@ mod dispatch;
 mod engine;
 mod memory;
 mod mv_refresh;
+mod object_storage;
 mod optimize;
 mod prepared;
 mod procedure;
@@ -32,10 +33,13 @@ pub use context::{
     BootstrapCatalogExport, BootstrapSequenceInfo, BootstrapTableInfo, MetastoreAdmin,
     ReplicationAdmin, ServerContext,
 };
+pub use coordinator_functions::ObjectStorageKind;
+pub use coordinator_object_store::ObjectConnectionRegistry;
 pub use coordinator_storage::{
     DistributedTableProvider, EngineRegistry, ExchangeSource, ReplicationBootstrapMode,
     TableStatsSnapshot,
 };
+pub use object_storage::EngineObjectStorage;
 pub use registry::{builtin_registry, builtin_registry_with_config};
 pub use scheduler::{ScheduledHandle, schedule_periodic};
 pub use settings::{
@@ -61,7 +65,7 @@ pub use coordinator_plan::{
     Privilege, SelectAccess, StageInput, StageOutput, StagePlacement, format_distributed_dag,
 };
 pub use coordinator_plan::{Plan, Planner};
-pub use coordinator_sql::{Expr, Setting, Statement, StatementPrefix, parse};
+pub use coordinator_sql::{Expr, Setting, Statement, StatementPrefix, TableFunctionArg, parse};
 pub use coordinator_system::{
     ClientInfo, ConnectionSource, DistributedTransactionSource, INTERFACE_HTTP, INTERFACE_TCP,
     MetastoreSource, NodeSource, QueryCancellation, QueryId, ReplicationSource, SystemConnection,
@@ -562,6 +566,26 @@ pub trait Engine: Send {
      * rolling back durable on-disk prepared artifacts.
      */
     fn detach_prepared_tx(&mut self) {}
+
+    /** Return the shared external S3/R2 connection registry for this engine. */
+    fn object_connection_registry(&self) -> Option<Arc<ObjectConnectionRegistry>> {
+        None
+    }
+
+    /**
+     * List matched `(relative_key, size)` objects for an `s3Cluster` / `r2Cluster` call
+     * using this session's authorization and `<connections>` registry.
+     */
+    fn list_cluster_object_keys(
+        &self,
+        _kind: coordinator_functions::ObjectStorageKind,
+        _args: &[coordinator_sql::TableFunctionArg],
+    ) -> Result<Vec<(String, u64)>> {
+        Err(coordinator_types::Error::new(
+            coordinator_types::ErrorCode::UnsupportedFeature,
+            "object storage cluster listing is not supported by this engine",
+        ))
+    }
 }
 
 pub fn open(path: &Path) -> Result<Box<dyn Engine>> {

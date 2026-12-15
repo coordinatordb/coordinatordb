@@ -239,6 +239,7 @@ impl SystemTable for Columns {
             | Object::MvRefresh(_)
             | Object::Disk(_)
             | Object::StorageCache(_)
+            | Object::StorageConnection(_)
             | Object::Error(_)
             | Object::Process(_)
             | Object::Format(_)

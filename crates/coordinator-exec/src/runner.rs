@@ -17,9 +17,9 @@ use coordinator_types::{Error, Result, Value};
 use crate::env::Env;
 use crate::executor::{BlockRowsCursor, Executor, RowCursor};
 use crate::ops::{
-    aggregate, cte, distinct, distinct_on, dml, expand, fill, filter, insert, join, lateral, limit,
-    limit_by, parallel, project, scan, setop, sort, system_scan, table_function, unpivot, values,
-    window,
+    aggregate, cte, distinct, distinct_on, dml, expand, fill, filter, insert, insert_function,
+    join, lateral, limit, limit_by, parallel, project, scan, setop, sort, system_scan,
+    table_function, unpivot, values, window,
 };
 use crate::statement::{CheckedCursor, StatementRoot};
 
@@ -211,9 +211,11 @@ pub(crate) fn build_cursor<'e>(
         PlanNode::Parallel { input } => Ok(parallel::parallel(input, env, outer)),
 
         // --- nodes that never belong on the read path ---
-        PlanNode::Insert(_) | PlanNode::Update(_) | PlanNode::Delete(_) | PlanNode::Merge(_) => {
-            Err(Error::internal("DML node reached read dispatch"))
-        }
+        PlanNode::Insert(_)
+        | PlanNode::InsertFunction(_)
+        | PlanNode::Update(_)
+        | PlanNode::Delete(_)
+        | PlanNode::Merge(_) => Err(Error::internal("DML node reached read dispatch")),
     };
     Ok(Box::new(CheckedCursor::new(cursor?)))
 }
@@ -221,7 +223,11 @@ pub(crate) fn build_cursor<'e>(
 fn is_dml_root(node: &PlanNode) -> bool {
     matches!(
         node,
-        PlanNode::Insert(_) | PlanNode::Update(_) | PlanNode::Delete(_) | PlanNode::Merge(_)
+        PlanNode::Insert(_)
+            | PlanNode::InsertFunction(_)
+            | PlanNode::Update(_)
+            | PlanNode::Delete(_)
+            | PlanNode::Merge(_)
     )
 }
 
@@ -297,6 +303,9 @@ pub(crate) fn build_dml<'e>(
 ) -> Result<Box<dyn RowCursor + 'e>> {
     let cursor = match node {
         PlanNode::Insert(i) => insert::insert(i, catalog, storage, plan, outer),
+        PlanNode::InsertFunction(f) => {
+            insert_function::insert_function(f, catalog, storage, plan, outer)
+        }
         PlanNode::Update(u) => dml::update(u, catalog, storage, plan, outer),
         PlanNode::Delete(d) => dml::delete(d, catalog, storage, plan, outer),
         PlanNode::Merge(m) => dml::merge(m, catalog, storage, plan, outer),

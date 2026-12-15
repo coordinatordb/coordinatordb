@@ -66,8 +66,8 @@ use coordinator_types::{DataType, TextStyle, Value, write_quoted, write_text};
 
 use crate::ast_ddl::{ChangeCommand, ColumnDef};
 use crate::ast_dml::{
-    ConflictAction, Delete, Insert, InsertOverriding, InsertSource, Merge, MergeAction,
-    MergeMatchKind, Update,
+    ConflictAction, Delete, Insert, InsertOverriding, InsertSource, InsertTarget, Merge,
+    MergeAction, MergeMatchKind, Update,
 };
 use crate::ast_expr::{Expr, NumberLiteral, NumberValue};
 use crate::ast_select::Select;
@@ -522,7 +522,23 @@ impl Writer {
         } else {
             "INSERT INTO "
         });
-        self.qualified(insert.table.schema.as_deref(), &insert.table.name);
+        match &insert.target {
+            InsertTarget::Table(table) => {
+                self.qualified(table.schema.as_deref(), &table.name);
+            }
+            InsertTarget::Function { name, args } => {
+                self.push("FUNCTION ");
+                self.qualified(name.schema.as_deref(), &name.name);
+                self.push("(");
+                for (i, arg) in args.iter().enumerate() {
+                    if i > 0 {
+                        self.push(", ");
+                    }
+                    self.table_function_arg(arg);
+                }
+                self.push(")");
+            }
+        }
         if let Some(columns) = &insert.columns {
             self.push(" (");
             for (i, col) in columns.iter().enumerate() {

@@ -21,3 +21,6 @@ coordinator-types = { path = "../coordinator-types" }
 [[bench]]
 name = "sort_key"
 harness = false
+
+[lints]
+workspace = true

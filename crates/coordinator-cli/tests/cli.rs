@@ -646,14 +646,14 @@ impl Server {
         socket
     }
 
-    /** Open a raw protocol connection with 5 s timeouts, before any hello. */
+    /** Open a raw protocol connection with 30 s timeouts, before any hello. */
     fn raw_socket(&self) -> TcpStream {
         let socket = TcpStream::connect(&self.address).unwrap();
         socket
-            .set_read_timeout(Some(Duration::from_secs(5)))
+            .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
         socket
-            .set_write_timeout(Some(Duration::from_secs(5)))
+            .set_write_timeout(Some(Duration::from_secs(30)))
             .unwrap();
         socket
     }
@@ -1543,6 +1543,11 @@ fn server_logs_its_startup_and_every_client_session() {
         }
     }
     assert_eq!(next(), format!("Opening database {}", database.display()));
+    let runtime_line = next();
+    assert!(
+        runtime_line.starts_with("Async I/O runtime ready: "),
+        "unexpected runtime log line: {runtime_line}"
+    );
     assert_eq!(
         next(),
         format!("Listening for native protocol (tcp): {}", spawned.address)

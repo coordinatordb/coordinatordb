@@ -357,6 +357,9 @@ fn collect_tables(node: &PlanNode, out: &mut Vec<(DatabaseId, String)>) {
                 collect_tables_insert(&mv.insert, out);
             }
         }
+        PlanNode::InsertFunction(ins) => {
+            collect_tables(&ins.source, out);
+        }
         PlanNode::Update(upd) => {
             out.push((upd.db, upd.table.clone()));
             collect_tables(&upd.input, out);

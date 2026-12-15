@@ -9,3 +9,6 @@ publish.workspace = true
 
 [dependencies]
 coordinator-types = { path = "../coordinator-types" }
+
+[lints]
+workspace = true

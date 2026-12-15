@@ -318,6 +318,14 @@ impl LocalExecutor for ConnectionLocalExecutor<'_> {
         res
     }
 
+    fn list_cluster_object_keys(
+        &self,
+        kind: coordinator::ObjectStorageKind,
+        args: &[coordinator_sql::TableFunctionArg],
+    ) -> Result<Vec<(String, u64)>, Error> {
+        self.db.list_cluster_object_keys(kind, args)
+    }
+
     fn collect_select_user_tables(
         &mut self,
         sql: &str,

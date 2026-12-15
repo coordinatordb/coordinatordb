@@ -1,6 +1,6 @@
 /*! Planner tests for bind parameters: typing, coercion, constant folding, PK pruning, and LIMIT. */
 
-use coordinator_catalog::{CatalogSnapshot, table_def_from_ast};
+use coordinator_catalog::{CatalogSnapshot, SortingKey, table_def_from_ast};
 use coordinator_expr::EvalExpr;
 use coordinator_plan::{PlanNode, QueryPlanner, RowBound, RowCount, StatementAccess};
 use coordinator_sql::{Statement, parse};
@@ -15,7 +15,11 @@ fn catalog_with_users() -> CatalogSnapshot {
     let Statement::CreateTable(create) = &ast.statements[0] else {
         unreachable!()
     };
-    let def = table_def_from_ast(create, None).unwrap();
+    let mut def = table_def_from_ast(create, None).unwrap();
+    def.storage.sorting_key = Some(SortingKey {
+        columns: vec![0],
+        primary_len: 1,
+    });
     CatalogSnapshot::single(DatabaseId::DEFAULT, vec![def])
 }
 

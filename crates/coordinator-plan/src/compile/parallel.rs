@@ -146,6 +146,7 @@ fn mark(node: &mut PlanNode, catalog: &dyn Catalog, prepared_scalars: &[bool]) {
                 mark_insert(&mut mv.insert, catalog, prepared_scalars);
             }
         }
+        PlanNode::InsertFunction(insert) => mark(&mut insert.source, catalog, prepared_scalars),
         PlanNode::Update(update) => mark(&mut update.input, catalog, prepared_scalars),
         PlanNode::Delete(delete) => mark(&mut delete.input, catalog, prepared_scalars),
         PlanNode::Merge(merge) => {

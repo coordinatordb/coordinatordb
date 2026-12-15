@@ -111,6 +111,7 @@ fn input_scan<'a>(node: &'a PlanNode, ctes: &'a [CtePlan]) -> InputScan<'a> {
         | PlanNode::Parallel { input } => input_scan(input, ctes),
         PlanNode::Unpivot(unpivot) => input_scan(&unpivot.input, ctes),
         PlanNode::Insert(insert) => input_scan(&insert.source, ctes),
+        PlanNode::InsertFunction(insert) => input_scan(&insert.source, ctes),
         PlanNode::Update(update) => {
             let scan = input_scan(&update.input, ctes);
             (scan.0, false, scan.2)
@@ -463,6 +464,8 @@ pub enum PlanNode {
     },
     /** `INSERT` / `REPLACE`; see [`Insert`]. */
     Insert(Insert),
+    /** `INSERT INTO FUNCTION <name>(...)`; see [`InsertFunction`]. */
+    InsertFunction(InsertFunction),
     /** Row-addressed `UPDATE`; see [`UpdatePlan`]. */
     Update(Box<UpdatePlan>),
     /** Row-addressed `DELETE`; see [`DeletePlan`]. */
@@ -1180,6 +1183,19 @@ pub struct Insert {
     pub conflict_update_triggers: TriggerHooks,
     /** SQL triggers firing on `DELETE` when `REPLACE INTO` removes a conflicting row. */
     pub conflict_delete_triggers: TriggerHooks,
+}
+
+/** Stream source rows into a writable external table function (`INSERT INTO FUNCTION s3/r2(...)`). */
+#[derive(Debug, Clone)]
+pub struct InsertFunction {
+    /** Bound remote sink (`s3()` / `r2()`). */
+    pub sink: std::sync::Arc<dyn coordinator_functions::TableFunctionSink>,
+    /** Input relation producing rows matching `sink.schema()`. */
+    pub source: Box<PlanNode>,
+    /** Types of `source` rows (aligned with `sink.schema()`). */
+    pub source_types: Vec<DataType>,
+    /** Non-secret display label shown in `EXPLAIN`. */
+    pub description: String,
 }
 
 /** Compiled SQL trigger indices grouped by timing and granularity for one DML event. */

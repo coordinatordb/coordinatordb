@@ -172,12 +172,10 @@ pub fn effective_shuffle_settings(
         } else if s
             .name
             .eq_ignore_ascii_case("shuffle_broadcast_threshold_bytes")
+            && let Literal::Number(n) = &s.value
+            && let Ok(bytes) = n.text.parse::<u64>()
         {
-            if let Literal::Number(n) = &s.value
-                && let Ok(bytes) = n.text.parse::<u64>()
-            {
-                out.broadcast_threshold_bytes = bytes;
-            }
+            out.broadcast_threshold_bytes = bytes;
         }
     }
     out
@@ -275,7 +273,7 @@ pub(crate) enum DagPrepared {
     /** Entire query executes locally on the coordinator without remote stages. */
     LocalOnly,
     /** Prepared multi-stage or 1-stage distributed root ready to stream. */
-    Root(PreparedDagRoot),
+    Root(Box<PreparedDagRoot>),
 }
 
 fn fresh_exchange_id(node_id: &str) -> u128 {
@@ -691,7 +689,7 @@ impl NodeCoordinator {
 
         match prepared {
             DagPrepared::LocalOnly => local.query_local_stream(stmt_sql, settings),
-            DagPrepared::Root(root) => self.finish_dag_root_stream(local, root, settings),
+            DagPrepared::Root(root) => self.finish_dag_root_stream(local, *root, settings),
         }
     }
 
@@ -998,7 +996,7 @@ impl NodeCoordinator {
         }
 
         guard.disarm();
-        Ok(DagPrepared::Root(PreparedDagRoot {
+        Ok(DagPrepared::Root(Box::new(PreparedDagRoot {
             exchange_id,
             dag,
             cluster_stats,
@@ -1008,7 +1006,7 @@ impl NodeCoordinator {
             remote_streams,
             remote_endpoints,
             prepared_inboxes: needs_exchange,
-        }))
+        })))
     }
 
     /** Attach local root stage stream + remote streams into a streaming [`GatherStream`]. */

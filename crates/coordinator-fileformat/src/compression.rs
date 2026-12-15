@@ -1,6 +1,6 @@
 /*! Reusable streaming compression resolution for local and external byte sources. */
 
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Read, Write};
 
 use coordinator_types::{Error, ErrorCode, Result};
 
@@ -54,6 +54,64 @@ impl Compression {
             Self::Auto => unreachable!("automatic compression was resolved from the path"),
         })
     }
+
+    /** Wrap an output sink in a streaming compressor resolved from `self` and `path`. */
+    pub fn writer<W: Write>(self, writer: W, path: &str) -> Result<CompressionWriter<W>> {
+        Ok(match self.for_path(path) {
+            Self::None => CompressionWriter::Plain(writer),
+            Self::Gzip => CompressionWriter::Gzip(flate2::write::GzEncoder::new(
+                writer,
+                flate2::Compression::default(),
+            )),
+            Self::Zstd => CompressionWriter::Zstd(zstd::stream::write::Encoder::new(writer, 1)?),
+            Self::Auto => unreachable!("automatic compression was resolved from the path"),
+        })
+    }
+}
+
+/** A streaming output writer with explicit trailer finalization for compressed formats. */
+pub enum CompressionWriter<W: Write> {
+    Plain(W),
+    Gzip(flate2::write::GzEncoder<W>),
+    Zstd(zstd::stream::write::Encoder<'static, W>),
+}
+
+impl<W: Write> CompressionWriter<W> {
+    /**
+     * Flush buffered data, write any compression trailer, and return the underlying sink.
+     *
+     * # Errors
+     *
+     * Returns `IO_ERROR` (or preserves an embedded `Error`) if flushing or finalization fails.
+     */
+    pub fn finish(self) -> std::io::Result<W> {
+        match self {
+            Self::Plain(mut writer) => {
+                writer.flush()?;
+                Ok(writer)
+            }
+            Self::Gzip(encoder) => encoder.finish(),
+            Self::Zstd(encoder) => encoder.finish(),
+        }
+    }
+}
+
+impl<W: Write> Write for CompressionWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(writer) => writer.write(buf),
+            Self::Gzip(encoder) => encoder.write(buf),
+            Self::Zstd(encoder) => encoder.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Plain(writer) => writer.flush(),
+            Self::Gzip(encoder) => encoder.flush(),
+            Self::Zstd(encoder) => encoder.flush(),
+        }
+    }
 }
 
 /** A plain byte stream; compressed read failures retain `CANNOT_DECOMPRESS`. */
@@ -105,7 +163,7 @@ pub(crate) fn without_compression_suffix(path: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Cursor, Write as _};
+    use std::io::Cursor;
 
     #[test]
     fn resolves_compound_suffixes_without_reading_ahead() {

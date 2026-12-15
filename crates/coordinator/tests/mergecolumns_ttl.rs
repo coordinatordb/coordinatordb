@@ -535,6 +535,7 @@ fn the_configured_default_policy_places_new_parts() {
                 vec!["cold_volume".to_string()],
             )]),
             default_policy: "cold_policy".to_string(),
+            ..Default::default()
         },
         ..Default::default()
     };

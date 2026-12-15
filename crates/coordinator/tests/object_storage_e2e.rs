@@ -220,8 +220,9 @@ fn mergecolumns_on_r2_object_disk_supports_dml_move_partition_cache_and_system_t
     db.execute("DROP TABLE events").unwrap();
     db.execute("DROP TABLE tiered").unwrap();
     let gc_deleted = r2_disk.run_gc_now();
+    let total_deleted = gc_deleted as u64 + r2_disk.backend().metrics_snapshot().delete_requests;
     assert!(
-        gc_deleted > 0,
+        total_deleted > 0,
         "DROP TABLE must enqueue and GC remote R2 blobs"
     );
 

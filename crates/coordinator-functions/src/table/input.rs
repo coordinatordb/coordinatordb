@@ -181,7 +181,7 @@ impl Decoder {
 
 /** One independently opened plain/compressed source with one decoded row at a time. */
 pub(super) struct FormattedCursor {
-    reader: Option<Box<dyn Read>>,
+    reader: Option<Box<dyn Read + Send>>,
     decoder: Decoder,
     buffer: Vec<u8>,
     config: InputConfig,

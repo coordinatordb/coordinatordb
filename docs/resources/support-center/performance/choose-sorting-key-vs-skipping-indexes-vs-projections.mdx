@@ -1,0 +1,43 @@
+---
+title: "When should I use a projection instead of a skipping index?"
+description: "Compare MergeColumns skipping indexes (lightweight granule filtering) with projections (alternate physical sort order or pre-aggregation inside each part)."
+language: en
+kbCategory: performance
+navigation:
+  label: "Projections vs skipping indexes"
+---
+
+# When should I use a projection instead of a skipping index?
+
+Both skipping indexes and projections live inside each immutable `MergeColumns` data part and are chosen automatically by the query planner, but they solve different bottlenecks.
+
+## Use a skipping index when filtering a secondary column
+
+Skipping indexes (`minmax`, `set`, `bloom_filter`, `tokenbf_v1`, `ngrambf_v1`) store small per-granule summaries so CoordinatorDB can skip granules that cannot match your `WHERE` predicate. They add minimal storage overhead and work best when matching values are clustered or rare:
+
+```sql
+CHANGE TABLE orders ADD INDEX IF NOT EXISTS idx_customer customer_id TYPE bloom_filter;
+CHANGE TABLE orders REALIZE INDEX idx_customer SETTINGS wait_for_mutations = 2;
+```
+
+## Use a projection when you need a second sort order or pre-aggregation
+
+A projection stores an extra physical copy of selected columns (sorted by a different key) or pre-aggregated rollup rows inside every part. Choose a projection when:
+
+- Queries frequently filter or sort by a high-cardinality column unrelated to the table's primary `ORDER BY` key.
+- Dashboard queries repeatedly compute the same `GROUP BY` aggregate over billions of rows.
+
+```sql
+CHANGE TABLE orders ADD PROJECTION IF NOT EXISTS by_customer (
+    SELECT * ORDER BY customer_id, created_at
+);
+CHANGE TABLE orders REALIZE PROJECTION by_customer SETTINGS wait_for_mutations = 2;
+```
+
+Inspect `EXPLAIN` output to verify whether the planner selected your skipping index or projection.
+
+## Related
+
+- [Indexes](../../../sql/indexes.mdx)
+- [Accelerate Lookups with Projections and Dictionaries](../../../guides/performance/accelerate-lookups-with-projections-and-dictionaries.mdx)
+- [Tune a Slow Query Step by Step](../../../guides/performance/tune-slow-queries.mdx)

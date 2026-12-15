@@ -1,0 +1,36 @@
+---
+title: "Why does SELECT return rows in a different order than the table ORDER BY?"
+description: "A MergeColumns table ORDER BY sorts rows inside each immutable data part, not final query output across parallel workers."
+language: en
+kbCategory: queries-sql
+navigation:
+  label: "SELECT order vs table ORDER BY"
+---
+
+# Why does `SELECT` return rows in a different order than the table `ORDER BY`?
+
+In `MergeColumns`, the `ORDER BY` clause inside `CREATE TABLE` defines the **physical sort key inside each immutable data part** so range queries can skip granules and columns compress tightly. It does **not** guarantee the output order of `SELECT` queries.
+
+## Why row order can vary
+
+- A table usually contains multiple active data parts at the same time.
+- CoordinatorDB scans parts and column granules in parallel across worker threads, so blocks arrive in completion order rather than global sort order.
+
+## How to guarantee deterministic output order
+
+Always add an explicit `ORDER BY` clause to your `SELECT` whenever output order matters:
+
+```sql
+SELECT id, kind, amount
+FROM events
+WHERE kind = 'purchase'
+ORDER BY id ASC
+LIMIT 100;
+```
+
+Adding a `LIMIT` alongside `ORDER BY` lets CoordinatorDB use a bounded top-N heap instead of sorting the entire result set.
+
+## Related
+
+- [Order Preservation](../../../sql/dialect/order-preservation.mdx)
+- [Filter, Sort, and Page Through Data](../../../guides/sql-basics/filter-and-sort-data.mdx)

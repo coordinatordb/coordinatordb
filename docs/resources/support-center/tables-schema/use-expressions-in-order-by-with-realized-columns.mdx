@@ -1,0 +1,40 @@
+---
+title: "Can I use expressions or ALIAS columns in a table ORDER BY key?"
+description: "ORDER BY and PRIMARY KEY accept stored columns only; store derived expressions in a REALIZED column to avoid code 1088."
+language: en
+kbCategory: tables-schema
+navigation:
+  label: "Use expressions in ORDER BY with REALIZED columns"
+---
+
+# Can I use expressions or `ALIAS` columns in a table `ORDER BY` key?
+
+No. `ORDER BY` and `PRIMARY KEY` in `CREATE TABLE` accept **stored columns only**. Putting a function call or `ALIAS` column directly in `ORDER BY` fails with `SORTING_KEY_ELEMENT_NOT_A_STORED_COLUMN` (code `1088`).
+
+## Solution: use a `REALIZED` generated column
+
+A `REALIZED` column is computed automatically at `INSERT` time and persisted on disk, so it can be placed directly in `ORDER BY`, `PRIMARY KEY`, and indexes:
+
+```sql
+CREATE TABLE events (
+    ts DateTime,
+    day Date REALIZED to_date(ts),
+    tenant_id UInt64,
+    payload String
+)
+ENGINE = MergeColumns
+ORDER BY (tenant_id, day, ts);
+```
+
+When inserting rows, omit `day` from your column list — CoordinatorDB populates it automatically:
+
+```sql
+INSERT INTO events (ts, tenant_id, payload)
+VALUES ('2026-12-14 10:15:00', 42, 'login');
+```
+
+## Related
+
+- [Generated Columns and Collations](../../../guides/tables/generated-columns-and-collations.mdx)
+- [CREATE TABLE Statement](../../../sql/statements/create-table.mdx)
+- [Troubleshooting](../../../troubleshooting.mdx)

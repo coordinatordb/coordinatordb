@@ -3,7 +3,7 @@
 mod conformance;
 
 use conformance::*;
-use coordinator::{Connection, ErrorCode};
+use coordinator::Connection;
 
 // ---------------------------------------------------------------------------
 // Fixtures. The primary table `t` is the primary one here; `t0` and `t2`
@@ -636,15 +636,19 @@ fn lag_and_lead_in_frame_respect_the_current_frame() {
             vec![text("B"), text("A"), text("C")],
         ],
     );
-    assert_query_error(
+    // Negative offsets step in the opposite direction while still respecting the frame:
+    // with the default frame (`UNBOUNDED PRECEDING .. CURRENT ROW`), lagInFrame(b, -1) looks
+    // forward outside the frame (NULL), while leadInFrame(b, -1) looks backward inside it.
+    assert_rows(
         &mut db,
-        "SELECT lagInFrame(b, -1) OVER (ORDER BY b) FROM t1",
-        ErrorCode::InvalidArgument,
-    );
-    assert_query_error(
-        &mut db,
-        "SELECT leadInFrame(b, -1) OVER (ORDER BY b) FROM t1",
-        ErrorCode::InvalidArgument,
+        "SELECT b, \
+                lagInFrame(b, -1) OVER (ORDER BY b), \
+                leadInFrame(b, -1) OVER (ORDER BY b) \
+         FROM t1 ORDER BY b LIMIT 2",
+        &[
+            vec![text("A"), null(), null()],
+            vec![text("B"), null(), text("A")],
+        ],
     );
 }
 

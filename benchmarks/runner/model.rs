@@ -4,6 +4,7 @@ use crate::dataset::Dataset;
 use coordinator_types::{Error, ErrorCode, Result};
 use serde::Serialize;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::path::PathBuf;
 
 pub const DEFAULT_ROWS: &[u64] = &[100_000, 1_000_000];
@@ -49,9 +50,9 @@ pub trait Database {
     fn label(&self) -> &'static str;
     fn version(&self) -> Result<String>;
     fn prepare(&self, dataset: &Dataset) -> Result<()>;
-    /** Choose the statement for this adapter before timing execution. */
-    fn scenario_sql<'a>(&self, scenario: &'a Scenario) -> &'a str {
-        &scenario.sql
+    /** Choose or adapt the SQL statement for this adapter before timing execution. */
+    fn scenario_sql<'a>(&self, scenario: &'a Scenario) -> Cow<'a, str> {
+        Cow::Borrowed(&scenario.sql)
     }
     fn execute(&self, sql: &str, monitor_memory: bool) -> Result<Execution>;
 }
@@ -102,6 +103,10 @@ pub struct Environment {
     pub rust: String,
     pub databases: Vec<(String, String)>,
     pub clickhouse_image: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub postgres_image: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub questdb_image: Option<String>,
 }
 
 #[derive(Debug, Serialize)]

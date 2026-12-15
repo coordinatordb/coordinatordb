@@ -1,0 +1,29 @@
+---
+title: "Why does startup fail with DATABASE_IN_USE (code 3002)?"
+description: "Understand the exclusive OS file lock on system-head.cdb and how to stop conflicting server or backup processes safely."
+language: en
+kbCategory: troubleshooting
+navigation:
+  label: "Fix DATABASE_IN_USE on startup"
+---
+
+# Why does startup fail with `DATABASE_IN_USE` (code `3002`)?
+
+CoordinatorDB holds an exclusive OS advisory file lock (`flock`) directly on `system-head.cdb` inside the data directory so only one process can open and mutate the catalog at a time.
+
+## Common causes
+
+- Another `coordinator-db serve` instance is already running against the same `--path` / `<storage><data_dir>`.
+- An offline `coordinator-db backup` or `coordinator-db restore` command is currently running against that directory.
+
+## How to resolve safely
+
+1. Check for existing `coordinator-db` processes pointing at the data directory and stop them cleanly (`SIGTERM`).
+2. Never run two server processes against the same data directory — use separate `--path` directories or configure a cluster instead.
+3. **Never delete `system-head.cdb`**: it is the live system metadata container, not a temporary lock file. Deleting it destroys the database catalog metadata.
+
+## Related
+
+- [Troubleshooting](../../../troubleshooting.mdx)
+- [Server Setup](../../../server/setup.mdx)
+- [Backup and Restore](../../../operations/storage/backup-and-restore.mdx)

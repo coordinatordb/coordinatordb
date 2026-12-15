@@ -1,0 +1,75 @@
+---
+title: "How do I store MergeColumns tables on S3 or Cloudflare R2?"
+description: "Configure an object-storage disk with a local NVMe block cache and storage policy in config.xml to store MergeColumns data parts on S3 or R2."
+language: en
+kbCategory: cloud-storage
+navigation:
+  label: "Store MergeColumns tables on S3 or R2"
+---
+
+# How do I store `MergeColumns` tables on S3 or Cloudflare R2?
+
+CoordinatorDB supports native object-storage disks (`<type>r2</type>` and `<type>s3</type>`) paired with a local metadata index and NVMe block cache so immutable `MergeColumns` column blobs live in cloud storage while hot reads stay fast.
+
+## 1. Define a disk, volume, and storage policy in `config.xml`
+
+```xml
+<coordinator>
+  <storage>
+    <data_dir>/var/lib/coordinatordb/data</data_dir>
+
+    <disks>
+      <disk>
+        <name>r2_main</name>
+        <type>r2</type>
+        <account_id>0123456789abcdef0123456789abcdef</account_id>
+        <jurisdiction>default</jurisdiction>
+        <bucket>coordinatordb-analytics</bucket>
+        <prefix>prod/node-1</prefix>
+        <credentials_from_env>true</credentials_from_env>
+        <metadata_path>meta-r2-main</metadata_path>
+        <cache>
+          <path>cache-r2-main</path>
+          <max_size>50G</max_size>
+          <block_size>1M</block_size>
+          <write_through>true</write_through>
+        </cache>
+      </disk>
+    </disks>
+
+    <volumes>
+      <volume>
+        <name>r2_volume</name>
+        <disk>r2_main</disk>
+      </volume>
+    </volumes>
+
+    <policies>
+      <policy>
+        <name>r2_only</name>
+        <volume>r2_volume</volume>
+      </policy>
+    </policies>
+  </storage>
+</coordinator>
+```
+
+For `<type>r2</type>`, CoordinatorDB derives the canonical endpoint from `<account_id>` and `<jurisdiction>` automatically — do not add `<region>` or `<force_path_style>`.
+
+## 2. Export credentials and verify the disk
+
+With `<credentials_from_env>true</credentials_from_env>`, export `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` (or `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` for S3), restart the server, and inspect `system.storage_targets`:
+
+```sql
+SELECT disk_name, disk_type, object_store_kind, cache_directory
+FROM system.storage_targets
+ORDER BY disk_name;
+```
+
+Assign the policy per table with `SETTINGS storage_policy = 'r2_only'`, or set `<default_policy>r2_only</default_policy>` inside `<storage>`.
+
+## Related
+
+- [Store Tables Directly on Cloudflare R2](../../../guides/cloud-storage/store-tables-on-cloudflare-r2.mdx)
+- [Connect AWS S3 or MinIO with a Local NVMe Cache](../../../guides/cloud-storage/connect-aws-s3-or-minio.mdx)
+- [Disks and Storage Policies](../../../operations/storage/disks-and-policies.mdx)

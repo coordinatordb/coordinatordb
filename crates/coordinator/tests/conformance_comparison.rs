@@ -317,9 +317,9 @@ fn block_compare_const_respects_cross_type_semantics() {
         INSERT INTO t VALUES (
             1,
             1.0,
-            toDate('2020-01-01'),
-            toDateTime('2020-01-01 00:00:00', 'UTC'),
-            toDateTime64('2020-01-01 00:00:00.000', 3, 'UTC'),
+            to_date('2020-01-01'),
+            to_datetime('2020-01-01 00:00:00', 'UTC'),
+            to_datetime64('2020-01-01 00:00:00.000', 3, 'UTC'),
             'a'
         )",
     )
@@ -328,21 +328,21 @@ fn block_compare_const_respects_cross_type_semantics() {
     // Int64 / Float64 column compared to scaled Decimal64 constant.
     assert_rows(
         &mut db,
-        "SELECT i = toDecimal64(1, 2), f = toDecimal64(1, 2) FROM t",
+        "SELECT i = to_decimal64(1, 2), f = to_decimal64(1, 2) FROM t",
         &[[uint(1), uint(1)]],
     );
     // DateTime column compared to Date constant (seconds vs days must convert, not compare raw).
     assert_rows(
         &mut db,
-        "SELECT dt < toDate('2025-01-01'), dt = toDate('2020-01-01'), d < toDateTime('1970-01-01 00:05:00', 'UTC') FROM t",
+        "SELECT dt < to_date('2025-01-01'), dt = to_date('2020-01-01'), d < to_datetime('1970-01-01 00:05:00', 'UTC') FROM t",
         &[[uint(1), uint(1), uint(0)]],
     );
     // DateTime64(3) column compared to DateTime64(6), DateTime, and Date constants.
     assert_rows(
         &mut db,
-        "SELECT dt64 = toDateTime64('2020-01-01 00:00:00.000000', 6, 'UTC'), \
-                dt64 = toDateTime('2020-01-01 00:00:00', 'UTC'), \
-                dt64 < toDate('2025-01-01') FROM t",
+        "SELECT dt64 = to_datetime64('2020-01-01 00:00:00.000000', 6, 'UTC'), \
+                dt64 = to_datetime('2020-01-01 00:00:00', 'UTC'), \
+                dt64 < to_date('2025-01-01') FROM t",
         &[[uint(1), uint(1), uint(1)]],
     );
     // String column compared to FixedString constant must use zero-padded equality.
@@ -379,12 +379,12 @@ fn sorting_key_pruning_preserves_fixed_string_and_enum_string_order() {
     // Enum compared to String uses lexical member-name order ('a' < 'z'), not Enum code order (1 < 2).
     assert_rows(
         &mut db,
-        "SELECT toString(e) FROM e_key WHERE e < 'z'",
+        "SELECT to_string(e) FROM e_key WHERE e < 'z'",
         &[[text("a")]],
     );
     assert_rows(
         &mut db,
-        "SELECT toString(e) FROM e_key WHERE e = 'z'",
+        "SELECT to_string(e) FROM e_key WHERE e = 'z'",
         &[[text("z")]],
     );
 }

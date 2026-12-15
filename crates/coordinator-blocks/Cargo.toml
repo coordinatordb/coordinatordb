@@ -23,3 +23,6 @@ lz4_flex = { version = "0.14", default-features = false, features = ["std", "saf
 lz4-sys = "1.11"
 # ZSTD block compression for lifecycle recompression.
 zstd = "0.13"
+
+[lints]
+workspace = true

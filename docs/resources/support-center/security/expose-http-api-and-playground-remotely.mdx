@@ -1,0 +1,39 @@
+---
+title: "Why is the HTTP API or Playground unreachable from another host?"
+description: "The HTTP listener on port 24702 binds strictly to loopback by design; expose it remotely behind an HTTPS reverse proxy or use native TCP TLS."
+language: en
+kbCategory: security
+navigation:
+  label: "Expose HTTP API and Playground remotely"
+---
+
+# Why is the HTTP API or Playground unreachable from another host?
+
+By design, CoordinatorDB's HTTP listener (`:24702`) binds **only** to loopback addresses (`127.0.0.1`, `::1`, `localhost`) so unencrypted HTTP SQL traffic and the `/play` web console are never accidentally exposed to a public network.
+
+## Recommended options for remote access
+
+1. **Expose HTTP SQL and `/play` behind an HTTPS reverse proxy**:
+   Place nginx or Caddy in front of `http://127.0.0.1:24702` with TLS termination, and configure `users.xml` so every SQL request requires HTTP Basic authentication.
+2. **Use native TCP with TLS on port `24700`**:
+   For CLI, server-to-server, and high-throughput binary workloads, bind `<native><host>0.0.0.0</host></native>` and enable `<native><tls><enabled>true</enabled></tls></native>` in `config.xml`.
+
+## Disable the Playground in production if unused
+
+If you only need the HTTP SQL API behind a reverse proxy and do not want the `/play` web console served, disable it in `config.xml`:
+
+```xml
+<coordinator>
+  <http>
+    <playground>
+      <enabled>false</enabled>
+    </playground>
+  </http>
+</coordinator>
+```
+
+## Related
+
+- [HTTPS Reverse Proxy](../../../server/reverse-proxy.mdx)
+- [Expose HTTP SQL and Playground Behind nginx](../../../guides/security/expose-http-and-playground-behind-nginx.mdx)
+- [Security Overview](../../../operations/security/overview.mdx)

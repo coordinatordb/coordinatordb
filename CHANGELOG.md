@@ -1,4 +1,12 @@
 # Changelog
+## 0.1.18 (2026-12-15)
+
+### Features
+
+#### Add `s3()`, `r2()`, `s3Cluster()`, and `r2Cluster()` table functions, `<connections>`, and `INSERT INTO FUNCTION`
+
+Added named external AWS S3 and Cloudflare R2 connections under `<connections>` in `config.xml` with `system.storage_connections` introspection and `UNKNOWN_STORAGE_CONNECTION` (`3005`), SQL table functions `s3()`, `r2()`, `s3Cluster()`, and `r2Cluster()` (supporting globs, streaming formats with `.gz`/`.zst`, HTTP Range reads with column projection for Parquet/Arrow IPC, hidden virtual columns `_file`/`_path`/`_size`, and size-balanced cluster execution), streaming exports via `INSERT INTO FUNCTION` with RAII multipart abort and `SETTINGS if_not_exists = 1`, and automatic SQL secret redaction in logs, `system.running_queries`, and `system.client_history`.
+
 ## 0.1.17 (2026-12-14)
 
 ### Features

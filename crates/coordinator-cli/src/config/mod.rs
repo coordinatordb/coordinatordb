@@ -75,6 +75,7 @@
  * entities.
  */
 
+mod connections;
 mod http;
 mod logger;
 mod nodes;
@@ -255,6 +256,7 @@ impl Default for Config {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RootSection {
     Storage,
+    Connections,
     Native,
     Http,
     Security,
@@ -339,10 +341,12 @@ fn parse(text: &str, path: &Path) -> CliResult<Config> {
     }
     file.no_attributes(root)?;
     let mut config = Config::default();
+    let mut parsed_connections = None;
     let mut seen = [false; RootSection::Logger as usize + 1];
     for section in file.elements(root)? {
         let kind = match section.tag_name().name() {
             "storage" => RootSection::Storage,
+            "connections" => RootSection::Connections,
             "native" => RootSection::Native,
             "http" => RootSection::Http,
             "security" => RootSection::Security,
@@ -363,6 +367,7 @@ fn parse(text: &str, path: &Path) -> CliResult<Config> {
         }
         match kind {
             RootSection::Storage => config.storage = file.storage(section)?,
+            RootSection::Connections => parsed_connections = Some(file.connections(section)?),
             RootSection::Native => config.native = file.native(section)?,
             RootSection::Http => config.http = file.http(section)?,
             RootSection::Security => config.security = file.security(section)?,
@@ -374,6 +379,9 @@ fn parse(text: &str, path: &Path) -> CliResult<Config> {
             RootSection::Cluster => config.cluster = file.cluster(section)?,
             RootSection::Logger => config.logger = file.logger(section)?,
         }
+    }
+    if let Some(connections) = parsed_connections {
+        config.storage.layout.connections = connections;
     }
     if config.security.users_file.is_none() {
         config.security.users_file =

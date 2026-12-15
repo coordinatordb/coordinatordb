@@ -27,6 +27,30 @@ pub struct Totals {
     pub bytes: Option<u64>,
 }
 
+/** Non-secret metadata for one `<connections>` entry (`system.storage_connections`). */
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SystemStorageConnection {
+    pub connection_name: String,
+    pub store_kind: String,
+    pub bucket: String,
+    pub prefix: String,
+    pub endpoint: String,
+    pub region: String,
+    pub account_id: String,
+    pub jurisdiction: String,
+    pub auth_mode: String,
+    pub read_only: bool,
+    pub multipart_chunk_size: u64,
+    pub max_concurrency: usize,
+    pub request_timeout_ms: u64,
+    pub max_retries: usize,
+}
+
+/** Provider trait implemented by the server/engine to expose `system.storage_connections`. */
+pub trait StorageConnectionSource: Send + Sync {
+    fn snapshot(&self) -> Vec<SystemStorageConnection>;
+}
+
 /** One command of one mutation of a table: a row of `system.table_changes`. */
 #[derive(Debug, Clone, Default)]
 pub struct SystemMutation {
@@ -619,6 +643,11 @@ pub trait SystemContext<'c> {
     /** Live local block cache and remote object-storage metrics (`system.storage_cache`). */
     fn storage_caches(&self) -> Result<Vec<SystemStorageCache>> {
         Ok(Vec::new())
+    }
+
+    /** External S3 and Cloudflare R2 connections declared under `<connections>` (`system.storage_connections`). */
+    fn storage_connections(&self) -> Vec<SystemStorageConnection> {
+        Vec::new()
     }
 
     /** Configured storage policies; the default policy when no registry overrides it. */

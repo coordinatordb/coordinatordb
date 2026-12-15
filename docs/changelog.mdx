@@ -2,7 +2,8 @@
 title: "Changelog"
 description: "Release history for CoordinatorDB covering new SQL features, storage improvements, replication, and bug fixes."
 language: en
-updatedAt: "2026-12-14T00:00:00Z"
+updatedAt: "2026-12-15T00:00:00Z"
+editable: false
 rss: true
 updatesPerPage: 5
 filterTagMatch: any
@@ -13,6 +14,32 @@ navigation:
 # Changelog
 
 Summary of notable releases for CoordinatorDB. See [Installation](./installation.mdx) to download or update `coordinator-db`.
+
+<Update label="December 15, 2026" description="v0.1.20" tags={["Benchmarks", "Documentation"]}>
+  ## 100M-Row SQL Benchmark Table in `README.md`
+
+  - Added a `Benchmarks` section to `README.md` comparing median end-to-end query latency on 100,000,000 rows across CoordinatorDB, DuckDB, PostgreSQL, and QuestDB for 18 analytical SQL scenarios.
+  - Updated the hero and architecture performance callouts in `README.md` to link to the new `Benchmarks` section and match the verified 100M-row measurements.
+</Update>
+
+<Update label="December 15, 2026" description="v0.1.19" tags={["SQL", "Cloud Storage", "Functions", "Cluster", "Security"]}>
+  ## External S3 & Cloudflare R2 Connections, `s3()`/`r2()` Table Functions & `INSERT INTO FUNCTION`
+
+  - Added named external object storage connections under `<connections>` in `config.xml` (`<type>s3</type>` for AWS S3 and S3-compatible endpoints, `<type>r2</type>` for Cloudflare R2 with `<account_id>` and `<jurisdiction>`), plus the read-only `system.storage_connections` table (credentials are never exposed) and error code `UNKNOWN_STORAGE_CONNECTION` (`3005`).
+  - Added `s3(...)` and `r2(...)` SQL table functions supporting named connections and inline URLs (`s3://`, `r2://`, `https://`, `http://` with trailing `SETTINGS`), glob expansion (`*`, `**`, `?`, `{a,b}`, `{N..M}`), streaming formats (CSV, TSV, JSON Lines, Protobuf, MessagePack, NumPy with `.gz`/`.zst`), HTTP Range reads with tail-prefetch and column projection pushdown for Parquet and Arrow IPC, hidden virtual columns `_file`, `_path`, and `_size`, and parallel multi-object reading.
+  - Added streaming exports via `INSERT INTO FUNCTION s3(...)` / `r2(...)` across all output formats with `.gz`/`.zst` compression, uniform-part multipart upload with automatic abort on error or cancellation, overwrite-by-default semantics, and `SETTINGS if_not_exists = 1`.
+  - Added distributed `s3Cluster(...)` and `r2Cluster(...)` table functions: the coordinator lists objects once, balances keys across live shards by byte size, and stream-merges results; supports parallel per-shard `INSERT INTO FUNCTION s3Cluster/r2Cluster` exports with `{shard}` placeholders as well as single-object exports from distributed tables.
+  - Added automatic lexer-based SQL secret redaction (`secret_access_key` and `session_token` → `'***'`) across server logs, `system.running_queries`, and `system.client_history`, SSRF blocking for inline endpoints in server mode, and `ACCESS_DENIED` enforcement against `credentials_from_env` in inline SQL.
+</Update>
+
+<Update label="December 15, 2026" description="v0.1.18" tags={["Storage", "Vector Search", "Full-Text Search", "Benchmarks", "Documentation"]}>
+  ## In-Memory HNSW & BM25 Indexes, Extended Benchmarks & Updated README
+
+  - Added native RAM-resident `vector_similarity` (HNSW via `usearch`) and `full_text` (BM25 with pre-warmed Tantivy readers and direct posting lists) search index support to `ENGINE = Memory` with durable index artifact persistence for fast restarts and single-block compaction on `OPTIMIZE TABLE ... FINAL`.
+  - Added Dockerized benchmark adapters for **PostgreSQL** (`--postgres`, `postgres:17-alpine`), **QuestDB** (`--questdb`, `questdb/questdb:8.2.3`), and **Qdrant** (`--qdrant`, `qdrant/qdrant:v1.13.6`), automatically switching CoordinatorDB's `vector_search` and `hybrid_search` benchmark tables to `ENGINE = Memory` when `--qdrant` is enabled.
+  - Upgraded benchmark runner cleanup to track multiple concurrent Docker containers, volumes, and child processes reliably.
+  - Rewrote `README.md` around CoordinatorDB as a high-performance columnar SQL database with a single executable file, minimal memory footprint, server and embedded modes, and trillion-scale architecture, and updated all documentation links.
+</Update>
 
 <Update label="December 14, 2026" description="v0.1.17" tags={["Data Types", "Storage", "Functions", "Formats"]}>
   ## Native 64-bit Roaring `Bitmap` Data Type

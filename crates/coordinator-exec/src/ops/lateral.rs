@@ -198,6 +198,7 @@ pub(super) fn block_lateral_join<'e>(
     let Some(left_schema) = left.schema() else {
         return Ok(None);
     };
+    let left_width = left_schema.types().len();
     let mut types = left_schema.types().to_vec();
     for ty in &lj.right_types {
         if lj.right_fill.is_empty() {
@@ -211,6 +212,8 @@ pub(super) fn block_lateral_join<'e>(
         lj,
         env,
         left,
+        left_width,
+        left_present: None,
         schema,
         cur_block: None,
         cur_row: 0,
@@ -228,6 +231,8 @@ struct BlockLateralJoinCursor<'e> {
     lj: &'e LateralJoin,
     env: Env<'e>,
     left: Box<dyn BlockCursor + 'e>,
+    left_width: usize,
+    left_present: Option<Vec<bool>>,
     schema: Arc<BlockSchema>,
     cur_block: Option<Block>,
     cur_row: usize,
@@ -238,6 +243,25 @@ struct BlockLateralJoinCursor<'e> {
     memo: HashMap<Vec<CellKey>, Vec<Row>>,
     memo_held: Option<Reservation>,
     done: bool,
+}
+
+impl BlockLateralJoinCursor<'_> {
+    fn init_builders(&self) -> Vec<Option<ColumnBuffer>> {
+        let present = self.left_present.as_deref();
+        self.schema
+            .types()
+            .iter()
+            .enumerate()
+            .map(|(i, ty)| {
+                let needed = if i < self.left_width {
+                    present.is_none_or(|p| p.get(i).copied().unwrap_or(false))
+                } else {
+                    true
+                };
+                needed.then(|| ColumnBuffer::new(ty))
+            })
+            .collect()
+    }
 }
 
 impl BlockCursor for BlockLateralJoinCursor<'_> {
@@ -251,8 +275,8 @@ impl BlockCursor for BlockLateralJoinCursor<'_> {
             return Ok(None);
         }
         let col_count = self.schema.types().len();
-        let mut builders: Vec<ColumnBuffer> =
-            self.schema.types().iter().map(ColumnBuffer::new).collect();
+        let mut builders: Option<Vec<Option<ColumnBuffer>>> =
+            self.left_present.as_ref().map(|_| self.init_builders());
         let mut out_rows = 0usize;
         let is_left = matches!(self.lj.join_type, JoinType::Left);
         let mut combined = Vec::with_capacity(col_count);
@@ -266,8 +290,11 @@ impl BlockCursor for BlockLateralJoinCursor<'_> {
                 combined.extend_from_slice(&right_row);
                 if on_passes(self.lj.on.as_ref(), self.env, rt, &combined)? {
                     self.cur_left_matched = true;
-                    for (b, val) in builders.iter_mut().zip(&combined) {
-                        b.push(val.clone())?;
+                    let cols = builders.get_or_insert_with(|| self.init_builders());
+                    for (b, val) in cols.iter_mut().zip(&combined) {
+                        if let Some(buf) = b {
+                            buf.push(val.clone())?;
+                        }
                     }
                     out_rows += 1;
                 }
@@ -279,11 +306,14 @@ impl BlockCursor for BlockLateralJoinCursor<'_> {
                 && is_left
                 && !self.cur_left_matched
             {
-                for (b, val) in builders
+                let cols = builders.get_or_insert_with(|| self.init_builders());
+                for (b, val) in cols
                     .iter_mut()
                     .zip(left_row.iter().chain(&self.lj.right_fill))
                 {
-                    b.push(val.clone())?;
+                    if let Some(buf) = b {
+                        buf.push(val.clone())?;
+                    }
                 }
                 out_rows += 1;
                 if out_rows >= OUTPUT_BATCH_ROWS {
@@ -295,7 +325,8 @@ impl BlockCursor for BlockLateralJoinCursor<'_> {
             let next_left = loop {
                 if let Some(block) = &self.cur_block {
                     if self.cur_row < block.rows() {
-                        let row = block.row(self.cur_row)?;
+                        let mut row = vec![Value::Null; self.left_width];
+                        block.fill_row(self.cur_row, &mut row)?;
                         self.cur_row += 1;
                         break Some(row);
                     }
@@ -303,6 +334,10 @@ impl BlockCursor for BlockLateralJoinCursor<'_> {
                 }
                 match self.left.next_block(rt)? {
                     Some(block) if block.rows() > 0 => {
+                        if self.left_present.is_none() {
+                            self.left_present =
+                                Some(block.columns().iter().map(Option::is_some).collect());
+                        }
                         self.cur_block = Some(block);
                         self.cur_row = 0;
                     }
@@ -336,10 +371,14 @@ impl BlockCursor for BlockLateralJoinCursor<'_> {
         }
         let mut held = Reservation::new(rt.memory());
         let mut columns = Vec::with_capacity(col_count);
-        for mut b in builders {
-            b.find_string_cycle();
-            held.grow(b.allocated_bytes())?;
-            columns.push(Some(Column::new(Arc::new(b))));
+        for b in builders.unwrap_or_else(|| self.init_builders()) {
+            if let Some(mut b) = b {
+                b.find_string_cycle();
+                held.grow(b.allocated_bytes())?;
+                columns.push(Some(Column::new(Arc::new(b))));
+            } else {
+                columns.push(None);
+            }
         }
         Ok(Some(
             Block::new(Arc::clone(&self.schema), columns, out_rows)?.with_reservation(held),

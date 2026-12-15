@@ -263,6 +263,8 @@ fn persistence_across_reopen_cache_and_non_transactional_nextval() {
                 .error_code(),
             ErrorCode::ReadOnly
         );
+        db.execute("ROLLBACK").unwrap();
+        db.execute("BEGIN READ ONLY").unwrap();
         assert_eq!(
             db.query("SELECT setval('cached_seq', 50)")
                 .unwrap_err()

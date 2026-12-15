@@ -17,8 +17,9 @@ pub use config::{
     DEFAULT_OBJECT_MAX_CONCURRENCY, DEFAULT_OBJECT_MAX_RETRIES, DEFAULT_OBJECT_REQUEST_TIMEOUT_MS,
     DEFAULT_SHARED_GC_GRACE_PERIOD_SEC, DEFAULT_VOLUME_MAX_DISK_USAGE_PERCENT, DiskConfig,
     DiskKind, MAX_OBJECT_CACHE_BLOCK_SIZE, MIN_MULTIPART_CHUNK_SIZE, MIN_OBJECT_CACHE_BLOCK_SIZE,
-    ObjectCacheConfig, ObjectStorageCommon, R2DiskConfig, R2Jurisdiction, S3DiskConfig,
-    StorageConfig, VolumeConfig,
+    ObjectCacheConfig, ObjectConnectionCommon, ObjectConnectionConfig, ObjectConnectionKind,
+    ObjectStorageCommon, R2ConnectionConfig, R2DiskConfig, R2Jurisdiction, S3ConnectionConfig,
+    S3DiskConfig, StorageConfig, VolumeConfig,
 };
 pub use container::format::{
     DEFAULT_MAX_SEGMENT_SIZE, HEAD_SEGMENT_ID, MIN_SEGMENT_SIZE, PRIMARY_DB_FILE, SYSTEM_DB_PREFIX,

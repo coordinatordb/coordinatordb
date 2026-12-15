@@ -1250,6 +1250,22 @@ impl NodeCoordinator {
                     select_sql,
                     select_settings,
                 } => self.run_explain_distributed(local, &select_sql, settings, &select_settings),
+                RoutePlan::SelectObjectCluster { call, select } => self
+                    .run_select_object_cluster_stream(
+                        local,
+                        &current_db,
+                        &call,
+                        &select,
+                        stmt_sql,
+                        settings,
+                    )
+                    .and_then(collect_local_stream),
+                RoutePlan::InsertFunctionDistributed => {
+                    self.run_select_distributed(local, &current_db, stmt_sql, settings)
+                }
+                RoutePlan::InsertObjectCluster { call, insert } => {
+                    self.run_insert_object_cluster(local, &current_db, &call, &insert, settings)
+                }
             };
             match stmt_res {
                 Ok(res) => last_result = res,
@@ -1445,6 +1461,21 @@ impl NodeCoordinator {
                     &source_select,
                     settings,
                 )
+                .map(|res| Box::new(ChunkedResultStream::new(res)) as Box<dyn LocalBlockStream>),
+            RoutePlan::SelectObjectCluster { call, select } => self
+                .run_select_object_cluster_stream(
+                    local,
+                    &current_db,
+                    &call,
+                    &select,
+                    stmt_sql,
+                    settings,
+                ),
+            RoutePlan::InsertFunctionDistributed => self
+                .run_select_distributed(local, &current_db, stmt_sql, settings)
+                .map(|res| Box::new(ChunkedResultStream::new(res)) as Box<dyn LocalBlockStream>),
+            RoutePlan::InsertObjectCluster { call, insert } => self
+                .run_insert_object_cluster(local, &current_db, &call, &insert, settings)
                 .map(|res| Box::new(ChunkedResultStream::new(res)) as Box<dyn LocalBlockStream>),
         };
         match stream_res {
@@ -2445,6 +2476,206 @@ impl NodeCoordinator {
         let provider =
             self.distributed_table_provider_for_tx(current_db, settings, local.active_dtx_id());
         local.query_distributed_stream(sql, settings, provider)
+    }
+
+    /**
+     * Execute `SELECT ... FROM s3Cluster/r2Cluster(...)` across all live shards:
+     * list matched remote objects once on the coordinator, partition them by byte size across
+     * shards, rewrite each shard's query to scan only its assigned keys, and merge partial
+     * streams via [`MergePlan`].
+     */
+    fn run_select_object_cluster_stream<'a>(
+        &'a self,
+        local: &'a mut dyn LocalExecutor,
+        current_db: &str,
+        call: &crate::object_cluster::ObjectClusterCall,
+        select: &coordinator_sql::Select,
+        original_sql: &str,
+        settings: &[Setting],
+    ) -> Result<Box<dyn LocalBlockStream + 'a>, Error> {
+        use crate::object_cluster::{
+            ClusterObjectScatterState, balance_keys_by_size, format_shard_select,
+            rewrite_select_for_shard,
+        };
+
+        if call.cluster_name != "default" {
+            return Err(Error::new(
+                ErrorCode::ClusterDoesntExist,
+                format!("Requested cluster '{}' not found", call.cluster_name),
+            ));
+        }
+        let mut _state = ClusterObjectScatterState::ListingObjects;
+        let snap = self.topology.snapshot();
+        if snap.remote_shards.is_empty() {
+            return local.query_local_stream(original_sql, settings);
+        }
+
+        let objects = local.list_cluster_object_keys(call.kind, &call.fn_args)?;
+        if objects.len() <= 1 {
+            return local.query_local_stream(original_sql, settings);
+        }
+
+        // Only distribute when `MergePlan` can merge partial shard results cleanly; otherwise
+        // fall back to local multi-threaded `TableFunctionMorsels` execution.
+        let Some(merge_plan) = MergePlan::try_plan(select)? else {
+            return local.query_local_stream(original_sql, settings);
+        };
+        let node_ast = coordinator_sql::parse(&merge_plan.node_sql)
+            .ok()
+            .and_then(|mut ast| match ast.statements.pop() {
+                Some(Statement::Select(sel)) => Some(*sel),
+                _ => None,
+            });
+        let Some(node_select) = node_ast else {
+            return local.query_local_stream(original_sql, settings);
+        };
+
+        let mut live_shards = Vec::new();
+        for shard in &snap.remote_shards {
+            let candidates: Vec<NodeEndpoint> =
+                ordered_shard_candidates(&self.config, &self.read_rr, shard)
+                    .into_iter()
+                    .filter(|m| !self.should_skip_known_offline(m))
+                    .map(|m| m.endpoint.clone())
+                    .collect();
+            if !candidates.is_empty() {
+                live_shards.push((
+                    shard.id.clone(),
+                    shard.primary.endpoint.id.clone(),
+                    candidates,
+                ));
+            }
+        }
+        if live_shards.is_empty() {
+            return local.query_local_stream(original_sql, settings);
+        }
+
+        let bins = balance_keys_by_size(&objects, 1 + live_shards.len());
+        let Some(local_rewritten) = rewrite_select_for_shard(&node_select, call.kind, &bins[0])
+        else {
+            return local.query_local_stream(original_sql, settings);
+        };
+        let local_sql = format_shard_select(&local_rewritten);
+
+        let mut requests = Vec::new();
+        for (idx, (shard_id, primary_id, candidates)) in live_shards.into_iter().enumerate() {
+            let shard_keys = &bins[idx + 1];
+            if shard_keys.is_empty() {
+                continue;
+            }
+            let Some(rewritten) = rewrite_select_for_shard(&node_select, call.kind, shard_keys)
+            else {
+                return local.query_local_stream(original_sql, settings);
+            };
+            requests.push(ShardFallbackRequest {
+                shard_id,
+                primary_id,
+                candidates,
+                current_db: current_db.to_owned(),
+                sql: format_shard_select(&rewritten),
+                settings: settings.to_vec(),
+                gtx_id: None,
+            });
+        }
+
+        _state = ClusterObjectScatterState::DispatchingShards {
+            active_shards: 1 + requests.len(),
+        };
+        let outcomes = Arc::clone(&self.transport).open_query_fallback_streams(requests);
+        let mut streams: Vec<Box<dyn LocalBlockStream + 'a>> =
+            Vec::with_capacity(1 + outcomes.len());
+        for outcome in outcomes {
+            match outcome.result {
+                Ok(Some(stream)) => streams.push(Box::new(RemoteStreamSource::new(
+                    stream,
+                    self.config.on_node_error,
+                    None,
+                ))),
+                Ok(None) => {}
+                Err(err) => {
+                    _state = ClusterObjectScatterState::Aborted;
+                    return Err(err);
+                }
+            }
+        }
+        streams.push(local.query_local_stream(&local_sql, settings)?);
+        _state = ClusterObjectScatterState::StreamingResults;
+        let merged = merge_plan.merge_streams(streams, 0)?;
+        _state = ClusterObjectScatterState::Completed;
+        Ok(merged)
+    }
+
+    /**
+     * Execute `INSERT INTO FUNCTION s3Cluster/r2Cluster(...) SELECT ...` in parallel across the
+     * local shard and every live remote shard, giving each shard a distinct `{shard}` output key.
+     */
+    fn run_insert_object_cluster(
+        &self,
+        local: &mut dyn LocalExecutor,
+        current_db: &str,
+        call: &crate::object_cluster::ObjectClusterCall,
+        insert: &coordinator_sql::Insert,
+        settings: &[Setting],
+    ) -> Result<QueryResult, Error> {
+        use crate::object_cluster::rewrite_insert_for_shard;
+
+        if call.cluster_name != "default" {
+            return Err(Error::new(
+                ErrorCode::ClusterDoesntExist,
+                format!("Requested cluster '{}' not found", call.cluster_name),
+            ));
+        }
+        let snap = self.topology.snapshot();
+        let local_sql = rewrite_insert_for_shard(insert, call.kind, &snap.local_shard_id)?;
+
+        let mut remote_jobs: Vec<(String, NodeEndpoint, String)> = Vec::new();
+        for shard in &snap.remote_shards {
+            if self.should_skip_known_offline(&shard.primary) {
+                if self.config.on_node_error == OnNodeError::Fail {
+                    return Err(Error::new(
+                        ErrorCode::IoError,
+                        format!(
+                            "primary '{}' of shard '{}' is offline during cluster object export",
+                            shard.primary.endpoint.id, shard.id
+                        ),
+                    ));
+                }
+                continue;
+            }
+            let shard_sql = rewrite_insert_for_shard(insert, call.kind, &shard.id)?;
+            remote_jobs.push((shard.id.clone(), shard.primary.endpoint.clone(), shard_sql));
+        }
+
+        // Dispatch remote shard exports before running local export so all shards upload in parallel.
+        let pending = if !remote_jobs.is_empty() {
+            let requests: Vec<ShardFallbackRequest> = remote_jobs
+                .into_iter()
+                .map(|(shard_id, endpoint, sql)| ShardFallbackRequest {
+                    shard_id,
+                    primary_id: endpoint.id.clone(),
+                    candidates: vec![endpoint],
+                    current_db: current_db.to_owned(),
+                    sql,
+                    settings: settings.to_vec(),
+                    gtx_id: None,
+                })
+                .collect();
+            Some(Arc::clone(&self.transport).start_query_fallback_many(requests))
+        } else {
+            None
+        };
+
+        let local_res = local.query_local(&local_sql, settings);
+        if let Some(pending) = pending {
+            for outcome in pending.wait() {
+                if let Err(err) = outcome.result
+                    && self.config.on_node_error == OnNodeError::Fail
+                {
+                    return Err(err);
+                }
+            }
+        }
+        local_res
     }
 
     /**

@@ -1680,13 +1680,16 @@ impl PartSet {
         }
         let mut names = Vec::with_capacity(victims.len());
         for part in &victims {
-            write_drop_marker(files, self.table_id, &part.name)?;
             names.push(part.name);
+        }
+        let covered_outdated = self.outdated_covered_by(&names);
+        for name in names.iter().chain(&covered_outdated) {
+            write_drop_marker(files, self.table_id, name)?;
         }
         if sync_dir {
             files.sync_dir(&table_dir(self.table_id))?;
         }
-        self.retire_dropped_parts(files, &names);
+        self.retire_dropped_parts(files, &names, &covered_outdated);
         let _ = coordinator_replication::ReplicationHookSlot::of(files)
             .emit_mergecolumns_drop_partition(self.table_id, partition_id);
         Ok(())
@@ -1869,22 +1872,49 @@ impl PartSet {
         if replaced.is_empty() {
             return Ok(false);
         }
-        for name in &replaced {
+        let covered_outdated = self.outdated_covered_by(&replaced);
+        for name in replaced.iter().chain(&covered_outdated) {
             write_drop_marker(files, self.table_id, name)?;
         }
         if sync_dir {
             files.sync_dir(&table_dir(self.table_id))?;
         }
-        self.retire_dropped_parts(files, &replaced);
+        self.retire_dropped_parts(files, &replaced, &covered_outdated);
         Ok(true)
     }
 
-    fn retire_dropped_parts(&self, files: &dyn FileStore, replaced: &[PartName]) {
+    /**
+     * Outdated parts still waiting on disk whose block ranges are covered by `dropped`.
+     *
+     * Without tombstoning these alongside the covering active part, cleanup of the dropped part
+     * (or a restart) would leave the older pre-merge parts uncovered and resurrect dropped rows.
+     */
+    fn outdated_covered_by(&self, dropped: &[PartName]) -> Vec<PartName> {
+        let inner = self.inner();
+        inner
+            .outdated
+            .iter()
+            .map(|o| o.entry.name)
+            .filter(|name| dropped.iter().any(|d| d.contains(name)))
+            .collect()
+    }
+
+    fn retire_dropped_parts(
+        &self,
+        files: &dyn FileStore,
+        replaced: &[PartName],
+        covered_outdated: &[PartName],
+    ) {
         let now = unix_seconds();
         let tx_log = TxCommitLog::of(files);
         let oldest_active = tx_log.oldest_active_snapshot_lsn();
         let ram_guard = oldest_active.map(|_| tx_log.begin_ram_publish());
         let mut inner = self.inner();
+        for existing in &mut inner.outdated {
+            if covered_outdated.contains(&existing.entry.name) {
+                existing.at = NO_LIFETIME;
+            }
+        }
         let mut active: Vec<Arc<PartEntry>> = Vec::with_capacity(inner.active.len());
         let mut outdated = Vec::with_capacity(replaced.len());
         for part in inner.active.iter() {
@@ -2907,6 +2937,7 @@ fn load(files: &dyn FileStore, table_id: u128, settings: &Settings) -> Result<Lo
         let entries = files.list(&dir)?;
         // First sweep crash-safe `.drop_part_<part_name>` tombstones left by DROP/DETACH PARTITION.
         let mut tombstones = std::collections::HashSet::new();
+        let mut dropped_parts: Vec<PartName> = Vec::new();
         for entry in &entries {
             if let Some(dropped_name) = entry.strip_prefix(DROP_MARKER_PREFIX) {
                 let marker_path = part_dir(table_id, entry);
@@ -2925,6 +2956,7 @@ fn load(files: &dyn FileStore, table_id: u128, settings: &Settings) -> Result<Lo
                     next_block = next_block
                         .max(parsed.max_block.saturating_add(1))
                         .max(parsed.mutation.saturating_add(1));
+                    dropped_parts.push(parsed);
                 }
                 if files.exists(&marker_path)? {
                     files.remove_file(&marker_path)?;
@@ -2956,6 +2988,19 @@ fn load(files: &dyn FileStore, table_id: u128, settings: &Settings) -> Result<Lo
             let Some(name) = PartName::from_dir(&entry) else {
                 continue;
             };
+            if dropped_parts.iter().any(|dropped| dropped.contains(&name)) {
+                if files.exists(&path)? {
+                    if files.is_dir(&path)? {
+                        files.remove_dir(&path)?;
+                    } else {
+                        files.remove_file(&path)?;
+                    }
+                }
+                next_block = next_block
+                    .max(name.max_block.saturating_add(1))
+                    .max(name.mutation.saturating_add(1));
+                continue;
+            }
             if crate::tx_intent::is_in_doubt_part(files, table_id, name) {
                 next_block = next_block
                     .max(name.max_block.saturating_add(1))

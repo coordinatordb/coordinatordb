@@ -498,6 +498,7 @@ fn count_references(node: &PlanNode, references: &mut [usize]) {
                 count_insert_references(&mv.insert, references);
             }
         }
+        PlanNode::InsertFunction(insert) => count_references(&insert.source, references),
         PlanNode::Update(update) => count_references(&update.input, references),
         PlanNode::Delete(delete) => count_references(&delete.input, references),
         PlanNode::Merge(merge) => {
@@ -572,6 +573,7 @@ fn inline_references(node: &mut PlanNode, bodies: &[Option<PlanNode>]) {
                 inline_insert_references(&mut mv.insert, bodies);
             }
         }
+        PlanNode::InsertFunction(insert) => inline_references(&mut insert.source, bodies),
         PlanNode::Update(update) => inline_references(&mut update.input, bodies),
         PlanNode::Delete(delete) => inline_references(&mut delete.input, bodies),
         PlanNode::Merge(merge) => {

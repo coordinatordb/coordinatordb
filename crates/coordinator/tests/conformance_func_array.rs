@@ -145,7 +145,7 @@ fn constant_nested_and_skipped_higher_order_calls_work_over_tables_and_windows()
     );
     // Failing constant higher-order call inside an untaken conditional branch must not fail.
     eval_eq(
-        "if(1, [1], array_map(x -> int_div(1, x), [0]))",
+        "if(1, [1], array_map(x -> mod(1, x), [0]))",
         Value::Array(Box::new([uint(1)])),
     );
     // Shifting expansion columns alongside a window must not shift lambda parameters.

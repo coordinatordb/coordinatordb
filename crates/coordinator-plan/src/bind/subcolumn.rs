@@ -364,7 +364,18 @@ pub(crate) fn bind_subcolumn(scope: &Scope, ctx: &mut PlanCtx, e: &Expr) -> Resu
     }
     match dotted.resolve(scope)? {
         Resolution::Plain => Ok(None),
-        Resolution::Unresolved(e) => Err(e),
+        Resolution::Unresolved(err) => {
+            if let Expr::Column {
+                schema: None,
+                table: Some(table),
+                name,
+            } = e
+                && let Some(bound) = ctx.resolve_bare_param(Some(table), name)
+            {
+                return Ok(Some(bound));
+            }
+            Err(err)
+        }
         Resolution::Nested { table, group } => bind_nested_group(scope, ctx, Some(table), group),
         Resolution::Subcolumn {
             table,

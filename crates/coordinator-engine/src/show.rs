@@ -120,6 +120,7 @@ impl SqlEngine {
                 | Object::Connection(_)
                 | Object::Disk(_)
                 | Object::StorageCache(_)
+                | Object::StorageConnection(_)
                 | Object::Error(_)
                 | Object::Node(_)
                 | Object::Metastore(_)

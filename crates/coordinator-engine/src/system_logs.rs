@@ -328,7 +328,9 @@ impl SystemLogService {
             let mut state = self.buffer.lock_state();
             let mut last = state.last_by_user.get(user).cloned();
             let mut added = 0usize;
-            for &command in commands {
+            for &raw_command in commands {
+                let redacted = coordinator_sql::redact_sql_secrets(raw_command);
+                let command: &str = redacted.as_ref();
                 if command.is_empty() || last.as_deref() == Some(command) {
                     continue;
                 }

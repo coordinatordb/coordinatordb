@@ -1,0 +1,35 @@
+---
+title: "Why does bare UNION fail with EXPECTED_ALL_OR_DISTINCT?"
+description: "CoordinatorDB requires explicit UNION ALL or UNION DISTINCT so deduplication overhead is never triggered accidentally."
+language: en
+kbCategory: queries-sql
+navigation:
+  label: "Fix EXPECTED_ALL_OR_DISTINCT on UNION"
+---
+
+# Why does bare `UNION` fail with `EXPECTED_ALL_OR_DISTINCT`?
+
+CoordinatorDB rejects bare `UNION` with error code `1068` (`EXPECTED_ALL_OR_DISTINCT`) so queries never incur hidden hash-deduplication overhead by accident.
+
+## Choose `UNION ALL` or `UNION DISTINCT` explicitly
+
+- Use **`UNION ALL`** when you want every row from both branches (fastest, zero deduplication):
+
+```sql
+SELECT id, amount FROM orders_2025
+UNION ALL
+SELECT id, amount FROM orders_2026;
+```
+
+- Use **`UNION DISTINCT`** when you explicitly need duplicate rows removed across branches:
+
+```sql
+SELECT user_id FROM web_signups
+UNION DISTINCT
+SELECT user_id FROM mobile_signups;
+```
+
+## Related
+
+- [Set Operations](../../../sql/query-syntax/setops.mdx)
+- [Troubleshooting](../../../troubleshooting.mdx)

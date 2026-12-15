@@ -57,10 +57,15 @@ pub fn plan_table_access(
 pub(crate) fn takes_sorting_key_scan(td: &TableDef) -> bool {
     td.storage.sorting_key.is_some()
         || td.storage.partition_key.is_some()
-        || td
+        || !td.skipping_indexes().is_empty()
+        || (td
             .storage
             .capabilities
-            .contains(coordinator_catalog::Capability::DataSkippingIndex)
+            .contains(coordinator_catalog::Capability::SortingKey)
+            && td
+                .storage
+                .capabilities
+                .contains(coordinator_catalog::Capability::DataSkippingIndex))
 }
 
 /**
@@ -123,6 +128,10 @@ pub(crate) fn sorting_key_access(
             };
             let mut prefix = 0;
             if base == 0
+                && td
+                    .storage
+                    .capabilities
+                    .contains(coordinator_catalog::Capability::SortingKey)
                 && td
                     .storage
                     .capabilities
@@ -396,7 +405,11 @@ pub(crate) fn stage_filter(td: &TableDef, scan: &SortingKeyScan, residual: &Eval
     if !td
         .storage
         .capabilities
-        .contains(coordinator_catalog::Capability::DataSkippingIndex)
+        .contains(coordinator_catalog::Capability::SortingKey)
+        || !td
+            .storage
+            .capabilities
+            .contains(coordinator_catalog::Capability::DataSkippingIndex)
         || scan.vector.is_some()
         || scan.text.is_some()
         || scan.qbit.is_some()

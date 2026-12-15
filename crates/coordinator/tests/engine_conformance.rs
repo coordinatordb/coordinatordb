@@ -595,7 +595,9 @@ fn cases() -> Vec<Case> {
                 sql("INSERT INTO t VALUES (7, 'two statements')"),
                 fails("ROLLBACK", ErrorCode::InvalidTransactionState),
                 fails("COMMIT", ErrorCode::InvalidTransactionState),
-                fails("BEGIN TRANSACTION", ErrorCode::UnsupportedFeature),
+                sql("BEGIN TRANSACTION"),
+                fails("START TRANSACTION", ErrorCode::InvalidTransactionState),
+                sql("ROLLBACK"),
                 rows(
                     "SELECT a, b FROM t ORDER BY a",
                     &[
@@ -1337,6 +1339,11 @@ fn probes() -> Vec<Probe> {
             SortingKey,
             Capabilities::EMPTY,
             "CREATE TABLE x(a Int64) ORDER BY a",
+        ),
+        probe(
+            Partitioning,
+            Capabilities::EMPTY,
+            "CREATE TABLE x(a Int64) PARTITION BY a",
         ),
         probe(
             AlterColumns,

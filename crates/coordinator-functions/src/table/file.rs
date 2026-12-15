@@ -13,6 +13,7 @@ use coordinator_fileformat::options::FormatOptions;
 use coordinator_fileformat::source::InputAccess;
 use coordinator_types::{Error, ErrorCode, Result, Row, Value};
 
+use super::glob::{MAX_EXPANDED_PATHS, expand_braces_bounded, glob_match};
 use super::{
     BoundTableFunction, TableFunction, TableFunctionArgument, TableFunctionBindContext,
     TableFunctionColumn, TableFunctionCursor, TableFunctionSource,
@@ -503,189 +504,7 @@ fn confined_existing_path(root: &Path, path: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
-const MAX_EXPANDED_PATHS: usize = 100_000;
-const MAX_BRACE_DEPTH: usize = 32;
-
-fn expand_braces_bounded(
-    pattern: &str,
-    depth: usize,
-    remaining: &mut usize,
-    out: &mut Vec<String>,
-) -> Result<()> {
-    let Some(open) = pattern.find('{') else {
-        if *remaining == 0 {
-            return Err(Error::new(
-                ErrorCode::SqlLimitExceeded,
-                format!(
-                    "File glob brace expansion exceeds the limit of {MAX_EXPANDED_PATHS} paths"
-                ),
-            ));
-        }
-        *remaining -= 1;
-        out.push(pattern.to_owned());
-        return Ok(());
-    };
-    if depth >= MAX_BRACE_DEPTH {
-        return Err(Error::new(
-            ErrorCode::SqlLimitExceeded,
-            format!("File glob brace nesting exceeds the limit of {MAX_BRACE_DEPTH}"),
-        ));
-    }
-    let Some(close_relative) = pattern[open + 1..].find('}') else {
-        return Err(Error::new(
-            ErrorCode::InvalidArgument,
-            "Unclosed file glob brace",
-        ));
-    };
-    let close = open + 1 + close_relative;
-    let body = &pattern[open + 1..close];
-    let alternatives: Vec<String> = if let Some((start, end)) = body.split_once("..") {
-        let start: u64 = start
-            .parse()
-            .map_err(|_| Error::new(ErrorCode::InvalidArgument, "Invalid file glob range"))?;
-        let end: u64 = end
-            .parse()
-            .map_err(|_| Error::new(ErrorCode::InvalidArgument, "Invalid file glob range"))?;
-        if end < start || end - start > MAX_EXPANDED_PATHS as u64 {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
-                "Invalid file glob range",
-            ));
-        }
-        (start..=end).map(|value| value.to_string()).collect()
-    } else {
-        body.split(',').map(str::to_owned).collect()
-    };
-    if alternatives.len() > *remaining {
-        return Err(Error::new(
-            ErrorCode::SqlLimitExceeded,
-            format!("File glob brace expansion exceeds the limit of {MAX_EXPANDED_PATHS} paths"),
-        ));
-    }
-    for alternative in alternatives {
-        let replaced = format!(
-            "{}{}{}",
-            &pattern[..open],
-            alternative,
-            &pattern[close + 1..]
-        );
-        expand_braces_bounded(&replaced, depth + 1, remaining, out)?;
-    }
-    Ok(())
-}
-
-#[derive(Clone, Copy)]
-enum GlobToken {
-    Literal(u8),
-    AnyNonSlash,
-    StarNonSlash,
-    DoubleStar,
-    DoubleStarSlash,
-}
-
-/**
- * Match a normalized forward-slash relative path against a glob pattern using linear-memory DP.
- *
- * Single `*` and `?` stay within one path segment (never crossing `/`), `**` spans across `/`,
- * and a segment-leading double-star directory wildcard matches zero or more directory levels.
- */
-fn glob_match(pattern: &str, text: &str) -> bool {
-    let mut tokens = Vec::new();
-    let pattern_bytes = pattern.as_bytes();
-    let mut i = 0;
-    while i < pattern_bytes.len() {
-        match pattern_bytes[i] {
-            b'*' => {
-                let start = i;
-                while i < pattern_bytes.len() && pattern_bytes[i] == b'*' {
-                    i += 1;
-                }
-                if i - start >= 2 {
-                    let at_segment_start = start == 0 || pattern_bytes[start - 1] == b'/';
-                    if at_segment_start && pattern_bytes.get(i) == Some(&b'/') {
-                        i += 1;
-                        tokens.push(GlobToken::DoubleStarSlash);
-                    } else {
-                        tokens.push(GlobToken::DoubleStar);
-                    }
-                } else {
-                    tokens.push(GlobToken::StarNonSlash);
-                }
-            }
-            b'?' => {
-                i += 1;
-                tokens.push(GlobToken::AnyNonSlash);
-            }
-            byte => {
-                i += 1;
-                tokens.push(GlobToken::Literal(byte));
-            }
-        }
-    }
-
-    let text_bytes = text.as_bytes();
-    let n = text_bytes.len();
-    let mut dp = vec![false; n + 1];
-    let mut next = vec![false; n + 1];
-    dp[0] = true;
-
-    for token in tokens {
-        next.fill(false);
-        match token {
-            GlobToken::Literal(byte) => {
-                for j in 0..n {
-                    if dp[j] && text_bytes[j] == byte {
-                        next[j + 1] = true;
-                    }
-                }
-            }
-            GlobToken::AnyNonSlash => {
-                for j in 0..n {
-                    if dp[j] && text_bytes[j] != b'/' {
-                        next[j + 1] = true;
-                    }
-                }
-            }
-            GlobToken::StarNonSlash => {
-                let mut active = false;
-                for j in 0..=n {
-                    if dp[j] {
-                        active = true;
-                    }
-                    next[j] = active;
-                    if j < n && text_bytes[j] == b'/' {
-                        active = false;
-                    }
-                }
-            }
-            GlobToken::DoubleStar => {
-                let mut active = false;
-                for j in 0..=n {
-                    if dp[j] {
-                        active = true;
-                    }
-                    next[j] = active;
-                }
-            }
-            GlobToken::DoubleStarSlash => {
-                let mut seen = false;
-                for j in 0..=n {
-                    if dp[j] {
-                        seen = true;
-                        next[j] = true;
-                    } else if seen && j > 0 && text_bytes[j - 1] == b'/' {
-                        next[j] = true;
-                    }
-                }
-            }
-        }
-        std::mem::swap(&mut dp, &mut next);
-    }
-
-    dp[n]
-}
-
-fn constant_paths(arg: &TableFunctionArgument) -> Result<Vec<String>> {
+pub(super) fn constant_paths(arg: &TableFunctionArgument) -> Result<Vec<String>> {
     let (_, constant, value) = arg.expression().ok_or_else(|| {
         Error::new(
             ErrorCode::IllegalTypeOfArgument,
@@ -732,7 +551,7 @@ pub(super) fn constant_name(arg: &TableFunctionArgument) -> Result<String> {
     constant_string(arg)
 }
 
-fn constant_string(arg: &TableFunctionArgument) -> Result<String> {
+pub(super) fn constant_string(arg: &TableFunctionArgument) -> Result<String> {
     let (_, constant, value) = arg.expression().ok_or_else(|| {
         Error::new(
             ErrorCode::IllegalTypeOfArgument,

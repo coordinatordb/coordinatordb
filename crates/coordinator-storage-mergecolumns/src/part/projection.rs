@@ -1292,7 +1292,7 @@ pub(crate) fn ranked_addresses(
         .iter()
         .filter(|p| p.aggregates.is_empty() && p.keys.starts_with(keys))
         .filter_map(|p| eligible(meta, table, p).map(|r| (p, r)))
-        .filter(|(_, r)| r.marks_bytes < base / 2)
+        .filter(|(_, r)| r.marks_bytes < base)
         .min_by_key(|(_, r)| r.marks_bytes + r.bytes / r.projection_input_rows.max(1))?;
     let data = Pages::open(reader, def, table, record).ok()?;
     let types = &data.keys[..keys.len()];
@@ -1328,7 +1328,7 @@ pub(crate) fn ranked_addresses(
             }
         }
         cost += page.bytes;
-        if cost >= base / 2 {
+        if cost >= base {
             return None;
         }
         for mut row in data.decode(page).ok()? {

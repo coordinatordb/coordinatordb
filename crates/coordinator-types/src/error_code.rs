@@ -506,6 +506,8 @@ error_codes! {
     ObjectStorageError = 3003, "OBJECT_STORAGE_ERROR";
     /** A write or mutation targeted an object storage disk configured as read-only. */
     ObjectStorageReadOnly = 3004, "OBJECT_STORAGE_READ_ONLY";
+    /** A query referenced a named external storage connection that is not configured. */
+    UnknownStorageConnection = 3005, "UNKNOWN_STORAGE_CONNECTION";
 
     // 4000–4999: constraint violations.
 
@@ -781,6 +783,7 @@ mod tests {
         (5012, "DISTRIBUTED_TX_OUTCOME_UNKNOWN"),
         (3003, "OBJECT_STORAGE_ERROR"),
         (3004, "OBJECT_STORAGE_READ_ONLY"),
+        (3005, "UNKNOWN_STORAGE_CONNECTION"),
     ];
 
     #[test]

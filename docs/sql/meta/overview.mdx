@@ -96,6 +96,7 @@ LIMIT 4;
 | `system.data_parts` | Active and inactive `MergeColumns` disk parts, row counts, byte sizes, and marks. |
 | `system.table_changes` | Pending, running, finished, and failed `CHANGE TABLE` mutations. |
 | `system.storage_cache` | Live local NVMe/SSD block cache and remote S3 / Cloudflare R2 I/O counters (`hits`, `misses`, `evictions`, `remote_get_*`, `remote_put_*`, `single_flight_dedups`). |
+| `system.storage_connections` | Named external AWS S3 and Cloudflare R2 connections declared under `<connections>` in `config.xml` (endpoint, bucket, prefix, region/account, auth mode, read-only flag, and concurrency/timeout limits; secrets are never exposed). |
 | `system.storage_targets` | Configured local and remote object-storage (`S3`, `R2`) disks, URIs/paths, metadata store kinds, cache directories, and capacity. |
 | `system.placement_policies` | Configured storage placement policies and their ordered volume tiers (`hot -> cold`). |
 

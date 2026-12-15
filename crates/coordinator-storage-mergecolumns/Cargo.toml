@@ -38,3 +38,6 @@ usearch = { version = "=2.26.6", default-features = false, features = ["numkong"
 tantivy = "=0.26.2"
 
 [dev-dependencies]
+
+[lints]
+workspace = true

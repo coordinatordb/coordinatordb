@@ -1,5 +1,8 @@
 /*! INSERT, REPLACE, UPDATE, DELETE, and MERGE statement AST. */
-use crate::{Expr, JoinTree, QualifiedName, ResultColumn, Select, Setting, TableOrSubquery, With};
+use crate::{
+    Expr, JoinTree, QualifiedName, ResultColumn, Select, Setting, TableFunctionArg,
+    TableOrSubquery, With,
+};
 
 /** Override policy for identity columns in `INSERT`. */
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,11 +35,38 @@ pub enum ConflictAction {
     },
 }
 
+/** Destination of an `INSERT` statement: either a table or a writable table function (`s3`/`r2`). */
+#[derive(Debug, Clone, PartialEq)]
+pub enum InsertTarget {
+    /** Regular, temporary, or qualified table name (`INSERT INTO db.tbl ...`). */
+    Table(QualifiedName),
+    /** Writable external table function (`INSERT INTO FUNCTION s3(...) ...`). */
+    Function {
+        name: QualifiedName,
+        args: Vec<TableFunctionArg>,
+    },
+}
+
+impl InsertTarget {
+    /** Return the target table name when this is a table insert, or `None` for function targets. */
+    pub fn as_table(&self) -> Option<&QualifiedName> {
+        match self {
+            Self::Table(name) => Some(name),
+            Self::Function { .. } => None,
+        }
+    }
+
+    /** Whether this insert targets a table function (`INSERT INTO FUNCTION ...`). */
+    pub fn is_function(&self) -> bool {
+        matches!(self, Self::Function { .. })
+    }
+}
+
 /** Append or upsert rows from `VALUES`, `DEFAULT VALUES`, a `SELECT`, or streaming `FORMAT`. */
 #[derive(Debug, Clone, PartialEq)]
 pub struct Insert {
     pub with: Option<With>,
-    pub table: QualifiedName,
+    pub target: InsertTarget,
     pub columns: Option<Vec<String>>,
     pub overriding: Option<InsertOverriding>,
     pub source: InsertSource,

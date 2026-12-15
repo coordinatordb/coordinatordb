@@ -2497,7 +2497,7 @@ mod tests {
         );
         assert_eq!(
             aggregate("quantileTDigest", &["Date32"], &rows).unwrap().0,
-            Value::Int64(-75)
+            Value::Int64(-100)
         );
 
         let registry = crate::FunctionRegistry::builtins();

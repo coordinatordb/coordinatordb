@@ -62,3 +62,6 @@ crc32c = "0.6.8"
 flate2 = "1"
 zstd = "0.13"
 sha2 = "0.10.9"
+
+[lints]
+workspace = true

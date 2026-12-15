@@ -439,7 +439,7 @@ fn ordered_aggregates_and_within_group_ordered_set_functions() {
                 group_concat(DISTINCT tag ORDER BY prio ASC NULLS LAST), \
                 group_concat(tag, ',' ORDER BY prio ASC) FILTER (WHERE val >= 20), \
                 any(tag ORDER BY prio ASC NULLS LAST), \
-                any_last(tag ORDER BY prio ASC NULLS LAST) \
+                anyLast(tag ORDER BY prio ASC NULLS LAST) \
          FROM items \
          GROUP BY grp \
          ORDER BY grp",

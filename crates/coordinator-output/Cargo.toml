@@ -19,3 +19,6 @@ unicode-width = { version = "0.2.2", default-features = false }
 tempfile = "=3.27.0"
 itoa = "1"
 ryu = "1"
+
+[lints]
+workspace = true

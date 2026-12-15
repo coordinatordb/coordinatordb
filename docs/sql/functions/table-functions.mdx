@@ -94,6 +94,22 @@ External I/O table functions are documented in detail in [Data Sources](../../da
   Streams remote HTTP/HTTPS resources with automatic compression detection (private/loopback/cloud metadata networks are blocked in server mode). Example: `SELECT id, amount FROM url('https://example.com/orders.jsonl.gz', 'json_lines', 'id UInt64, amount Float64') LIMIT 10` → `rows from remote URL`.
 </ParamField>
 
+<ParamField name="s3(connection_or_url[, path[, format[, structure[, compression]]]])" type="table function">
+  Reads objects (and globs `*`, `**`, `?`, `{a,b}`, `{N..M}`) from AWS S3 or S3-compatible buckets using a named `<connections>` entry or inline `s3://` / `https://` / `http://` URL (with optional trailing `SETTINGS`), or exports query results via `INSERT INTO FUNCTION s3(...)`. Supports streaming formats (`.gz`/`.zst`), HTTP Range reads for Parquet and Arrow IPC with column projection, and hidden virtual columns `_file`, `_path`, and `_size`. Example: `SELECT _file, count(*) FROM s3('data_lake', 'events/2026/*.parquet') GROUP BY _file` → `per-file row counts`.
+</ParamField>
+
+<ParamField name="r2(connection_or_url[, path[, format[, structure[, compression]]]])" type="table function">
+  First-class Cloudflare R2 counterpart to `s3(...)`, supporting named `<type>r2</type>` connections, inline `r2://bucket/key` URLs (with `SETTINGS account_id = '...', jurisdiction = 'default|eu|fedramp'`), Parquet/Arrow Range reads, globs, virtual columns, and streaming `INSERT INTO FUNCTION r2(...)`. Example: `SELECT * FROM r2('r2_lake', 'logs/2026-12-*.jsonl.zst') LIMIT 20` → `rows from R2`.
+</ParamField>
+
+<ParamField name="s3Cluster(cluster_name, connection_or_url[, path[, format[, structure[, compression]]]])" type="table function">
+  Distributes S3 object reads across live cluster shards (or runs locally on `'default'`): the coordinator lists matching objects once, balances keys by byte size across shards, and merges results in a stream. Also supports parallel per-shard export via `INSERT INTO FUNCTION s3Cluster(...)` with `{shard}` placeholders. Example: `SELECT count(*) FROM s3Cluster('default', 'data_lake', 'events/**/*.parquet')` → `total rows`.
+</ParamField>
+
+<ParamField name="r2Cluster(cluster_name, connection_or_url[, path[, format[, structure[, compression]]]])" type="table function">
+  Cloudflare R2 counterpart to `s3Cluster(...)` for distributed reads and parallel per-shard exports across live shards. Example: `SELECT count(*) FROM r2Cluster('default', 'r2_lake', 'events/**/*.parquet')` → `total rows`.
+</ParamField>
+
 <ParamField name="input('structure')" type="table function">
   Reads streamed client `FORMAT` payload inside `INSERT INTO ... SELECT ... FROM input(...) FORMAT ...`. Example: `INSERT INTO orders SELECT * FROM input('id UInt64, amount Int64') FORMAT csv` → `inserts streamed CSV rows`.
 </ParamField>

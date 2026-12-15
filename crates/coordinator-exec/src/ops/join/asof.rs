@@ -310,17 +310,15 @@ impl BlockAsofJoinCursor<'_> {
         }
 
         // Residual ON predicate: test candidates from closest outward.
-        let left_vals = left_block.row(left_row)?;
-        let mut combined = Vec::with_capacity(self.left_width + self.right_width);
+        let mut combined = vec![Value::Null; self.left_width + self.right_width];
+        left_block.fill_row(left_row, &mut combined[..self.left_width])?;
         if forward {
             for (iter_idx, e) in bucket[start_idx..].iter().enumerate() {
                 if iter_idx % 1024 == 0 {
                     rt.check_deadline()?;
                 }
-                combined.clear();
-                combined.extend_from_slice(&left_vals);
-                let right_vals = self.right_blocks[e.block as usize].row(e.row as usize)?;
-                combined.extend(right_vals);
+                self.right_blocks[e.block as usize]
+                    .fill_row(e.row as usize, &mut combined[self.left_width..])?;
                 if on_keeps(self.residual, self.env, rt, &combined)? {
                     return Ok(Some((e.block, e.row)));
                 }
@@ -330,10 +328,8 @@ impl BlockAsofJoinCursor<'_> {
                 if iter_idx % 1024 == 0 {
                     rt.check_deadline()?;
                 }
-                combined.clear();
-                combined.extend_from_slice(&left_vals);
-                let right_vals = self.right_blocks[e.block as usize].row(e.row as usize)?;
-                combined.extend(right_vals);
+                self.right_blocks[e.block as usize]
+                    .fill_row(e.row as usize, &mut combined[self.left_width..])?;
                 if on_keeps(self.residual, self.env, rt, &combined)? {
                     return Ok(Some((e.block, e.row)));
                 }

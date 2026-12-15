@@ -595,6 +595,7 @@ pub(crate) fn plan_reads_working_table(node: &PlanNode, ctes: &[CtePlan]) -> boo
         | PlanNode::InsertedBatch { .. }
         | PlanNode::ExchangeScan { .. }
         | PlanNode::Insert(_)
+        | PlanNode::InsertFunction(_)
         | PlanNode::Update(_)
         | PlanNode::Delete(_)
         | PlanNode::Merge(_) => false,
@@ -669,6 +670,7 @@ pub(crate) fn plan_reaches_materialized_body(node: &PlanNode) -> bool {
         | PlanNode::InsertedBatch { .. }
         | PlanNode::ExchangeScan { .. }
         | PlanNode::Insert(_)
+        | PlanNode::InsertFunction(_)
         | PlanNode::Update(_)
         | PlanNode::Delete(_)
         | PlanNode::Merge(_) => false,

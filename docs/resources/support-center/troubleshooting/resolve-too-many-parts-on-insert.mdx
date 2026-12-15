@@ -1,0 +1,48 @@
+---
+title: "How do I fix TOO_MANY_PARTS errors during high-frequency inserts?"
+description: "Resolve TOO_MANY_PARTS (code 1091) by batching INSERT statements, checking whether background merges are paused, and running OPTIMIZE TABLE."
+language: en
+kbCategory: troubleshooting
+navigation:
+  label: "Fix TOO_MANY_PARTS errors on INSERT"
+---
+
+# How do I fix `TOO_MANY_PARTS` errors during high-frequency inserts?
+
+`TOO_MANY_PARTS` (error code `1091`) occurs when tiny `INSERT` statements create new immutable `MergeColumns` data parts faster than background merges can compact them.
+
+## Immediate recovery steps
+
+1. **Confirm background merges are running**:
+   If merges were paused earlier, resume them:
+
+   ```sql
+   SYSTEM START MERGES;
+   ```
+
+2. **Compact existing active parts**:
+
+   ```sql
+   OPTIMIZE TABLE events;
+   ```
+
+3. **Check active part counts**:
+
+   ```sql
+   SELECT partition, count() AS active_parts, sum(rows) AS total_rows
+   FROM system.parts
+   WHERE table = 'events' AND active = 1
+   GROUP BY partition
+   ORDER BY active_parts DESC;
+   ```
+
+## Prevent it from happening again
+
+- **Batch writes**: insert thousands to hundreds of thousands of rows per `INSERT` instead of one row per request.
+- **Avoid overly granular partitions**: partition by month or day rather than per user or per minute so inserts do not scatter tiny parts across hundreds of partitions.
+- **Tune background worker threads** in `config.xml` under `<background><threads>` if ingestion concurrency is high.
+
+## Related
+
+- [Troubleshooting](../../../troubleshooting.mdx)
+- [Inspect and Compact MergeColumns Data Parts](../../../guides/partitioning/inspect-and-compact-data-parts.mdx)

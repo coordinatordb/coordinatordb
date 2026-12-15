@@ -1128,6 +1128,8 @@ fn run_worker(job: WorkerJob, db: &mut Connection) {
     let started = Instant::now();
     let access: Arc<dyn coordinator::SelectAccess> = state.users.clone();
     if let Err(error) = db.reset_for_request(database.as_deref(), access) {
+        drop(_activity);
+        drop(_permit);
         send_outcome(
             &output,
             id,
@@ -1166,14 +1168,16 @@ fn run_worker(job: WorkerJob, db: &mut Connection) {
         }
         outcome => outcome,
     };
+    // Release the query state, activity handle, and admission permit before signalling EOF
+    // so a client issuing the next request immediately upon receiving the HTTP response never
+    // races with slot release.
+    db.finish_query();
+    drop(_activity);
+    drop(_permit);
     drop(finished);
     send_outcome(
         &output, id, &peer, &user, statement, &logged, started, outcome,
     );
-    // Release the shared QueryWorkerPool thread immediately once SQL execution and output
-    // enqueuing finish so slow HTTP clients draining sockets cannot starve cluster RPCs or
-    // other queries.
-    db.finish_query();
 }
 
 /** Stream one query through the shared output renderer. */

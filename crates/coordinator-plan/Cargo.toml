@@ -23,6 +23,10 @@ coordinator-expr = { path = "../coordinator-expr" }
 # The binder resolves function names to concrete handles via the built-in
 # function registry; wired in now so the functions crate is a live part of the route.
 coordinator-functions = { path = "../coordinator-functions" }
+coordinator-fileformat = { path = "../coordinator-fileformat" }
 # The schemas of the `system` database's tables, which a `system.<table>` reference
 # binds against; the rows come from the executor.
 coordinator-system = { path = "../coordinator-system" }
+
+[lints]
+workspace = true

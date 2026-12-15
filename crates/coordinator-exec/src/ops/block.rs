@@ -671,6 +671,12 @@ impl NativeScan<'_> {
                 .def()
                 .storage
                 .capabilities
+                .contains(coordinator_catalog::Capability::SortingKey)
+            || !self
+                .table
+                .def()
+                .storage
+                .capabilities
                 .contains(coordinator_catalog::Capability::DataSkippingIndex)
         {
             return false;

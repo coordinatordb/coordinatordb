@@ -42,10 +42,16 @@ impl EngineRegistry {
             engines: Vec::new(),
             default: 0,
             temporary_default: None,
-            index_kinds: ["minmax", "set", "bloom_filter", "full_text"]
-                .map(|name| Arc::new(BlockIndexKind(name)) as Arc<dyn IndexKind>)
-                .into_iter()
-                .collect(),
+            index_kinds: [
+                "minmax",
+                "set",
+                "bloom_filter",
+                "full_text",
+                "vector_similarity",
+            ]
+            .map(|name| Arc::new(BlockIndexKind(name)) as Arc<dyn IndexKind>)
+            .into_iter()
+            .collect(),
         }
     }
 

@@ -7,6 +7,7 @@ use crate::http::HttpClient;
 use crate::model::{Database, Execution, Scenario, io, protocol};
 use coordinator_types::Result;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -106,8 +107,8 @@ impl Database for ClickHouse {
         dataset.load_into(&self.client, self.label())
     }
 
-    fn scenario_sql<'a>(&self, scenario: &'a Scenario) -> &'a str {
-        &scenario.reference_sql
+    fn scenario_sql<'a>(&self, scenario: &'a Scenario) -> Cow<'a, str> {
+        Cow::Borrowed(&scenario.reference_sql)
     }
 
     fn execute(&self, sql: &str, monitor_memory: bool) -> Result<Execution> {

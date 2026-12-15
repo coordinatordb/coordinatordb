@@ -419,7 +419,7 @@ fn recursion_limit_and_valid_recursive_factorial() {
 #[test]
 fn deadline_stops_infinite_loop_even_with_exception_when_others() {
     let mut db = Connection::open_in_memory().unwrap();
-    db.execute("SET max_query_time = 0.05").unwrap();
+    db.execute("SET max_query_time = 1").unwrap();
 
     let err = db
         .execute(

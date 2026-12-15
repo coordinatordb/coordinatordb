@@ -30,6 +30,7 @@ mod grouping;
 mod json;
 mod locale_key;
 mod names;
+pub mod object_storage;
 mod registry;
 mod scalar;
 mod selection;
@@ -48,6 +49,10 @@ pub use agg::user_aggregate::{
 };
 pub use grouping::GroupingLookup;
 pub use locale_key::LocaleSortKey;
+pub use object_storage::{
+    InlineObjectSpec, ObjectMeta, ObjectStorageClient, ObjectStorageKind, ObjectStorageProvider,
+    ObjectWriteSink, TableFunctionSink,
+};
 pub use registry::{Arity, FunctionRegistry, aggregate_modifiers};
 pub use scalar::sequence::bind_sequence_u64;
 pub use table::{
@@ -55,7 +60,7 @@ pub use table::{
     TableFunction, TableFunctionArgument, TableFunctionArgumentKind, TableFunctionBindContext,
     TableFunctionBindResources, TableFunctionColumn, TableFunctionContext, TableFunctionCursor,
     TableFunctionMorsels, TableFunctionSource, TableFunctionSourceSpec, UrlConfig,
-    decode_input_row_binary, decode_input_rows, decode_raw_input_rows,
+    decode_input_row_binary, decode_input_rows, decode_raw_input_rows, list_objects_for_cluster,
 };
 
 pub use documentation::FunctionDocumentation;

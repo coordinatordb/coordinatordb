@@ -1141,9 +1141,6 @@ impl<'a> Parser<'a> {
                 TableConstraintKind::Unique { columns }
             }
             Some(Keyword::Check) => {
-                if name.is_none() {
-                    return self.error("expected CONSTRAINT name CHECK");
-                }
                 self.bump();
                 let expr = self.parse_expr()?;
                 TableConstraintKind::Check(expr)

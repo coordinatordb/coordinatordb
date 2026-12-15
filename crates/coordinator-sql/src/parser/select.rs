@@ -1018,12 +1018,8 @@ impl<'a> Parser<'a> {
             {
                 false
             }
-            // `SAMPLE <number>` begins a table sampling clause in FROM position.
-            Some(Keyword::Sample)
-                if exclude_indexed && matches!(self.kind_at(1), TokenKind::Number(_)) =>
-            {
-                false
-            }
+            // `SAMPLE <factor>` begins a table sampling clause in FROM position; use `AS sample` for an alias.
+            Some(Keyword::Sample) if exclude_indexed => false,
             // `ARRAY JOIN` begins an array-expansion clause, not a bare table alias.
             Some(Keyword::Array) if self.kw_at(1) == Some(Keyword::Join) => false,
             // `WINDOW <name> AS` is a window-definition clause, not an alias — the same
@@ -1583,7 +1579,7 @@ impl<'a> Parser<'a> {
      * The parsed arguments and whether any argument required table-function-only grammar
      * (`SELECT`, `SETTINGS`, `ELSE`, or a nested table function with such arguments).
      */
-    fn parse_table_function_args(&mut self) -> Result<(Vec<TableFunctionArg>, bool)> {
+    pub(crate) fn parse_table_function_args(&mut self) -> Result<(Vec<TableFunctionArg>, bool)> {
         let mut args = Vec::new();
         let mut has_special = false;
         if !self.check(&TokenKind::RParen) {
@@ -1706,6 +1702,22 @@ impl<'a> Parser<'a> {
      */
     fn parse_ordering_term(&mut self, allow_fill: bool) -> Result<OrderingTerm> {
         let expr = self.parse_expr()?;
+        let parse_collate = |parser: &mut Self| -> Result<Option<String>> {
+            if parser.eat_kw(Keyword::Collate) {
+                let TokenKind::Str(name) = parser.kind() else {
+                    return parser.error("expected a collation locale string after COLLATE");
+                };
+                let name = name.clone();
+                parser.bump();
+                if let Err(e) = coordinator_collation::check_name(&name) {
+                    parser.collation_error.get_or_insert(e);
+                }
+                Ok(Some(name))
+            } else {
+                Ok(None)
+            }
+        };
+        let mut locale = parse_collate(self)?;
         let order = if self.eat_kw(Keyword::Asc) {
             Some(SortOrder::Asc)
         } else if self.eat_kw(Keyword::Desc) {
@@ -1720,19 +1732,9 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        let locale = if self.eat_kw(Keyword::Collate) {
-            let TokenKind::Str(name) = self.kind() else {
-                return self.error("expected a collation locale string after COLLATE");
-            };
-            let name = name.clone();
-            self.bump();
-            if let Err(e) = coordinator_collation::check_name(&name) {
-                self.collation_error.get_or_insert(e);
-            }
-            Some(name)
-        } else {
-            None
-        };
+        if locale.is_none() {
+            locale = parse_collate(self)?;
+        }
         let with_fill = if allow_fill && self.eat_kw2(Keyword::With, Keyword::Fill) {
             let mut from = None;
             let mut to = None;

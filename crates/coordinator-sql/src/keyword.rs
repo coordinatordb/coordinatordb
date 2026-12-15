@@ -357,7 +357,7 @@ impl Keyword {
      * ```
      * use coordinator_sql::Keyword;
      *
-     * assert_eq!(Keyword::ALL.len(), 165);
+     * assert_eq!(Keyword::ALL.len(), 167);
      * let with_sel: Vec<&str> = Keyword::ALL
      *     .iter()
      *     .map(|keyword| keyword.as_str())

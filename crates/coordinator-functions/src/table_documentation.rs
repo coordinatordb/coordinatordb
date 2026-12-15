@@ -1058,3 +1058,69 @@ INSERT INTO hackernews SELECT * FROM url('https://datasets-documentation.s3.eu-w
     deterministic: Some(false),
     higher_order: Some(false),
 };
+
+pub(crate) static DOC_S3_TABLE: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Reads or writes files in Amazon S3 or S3-compatible object storage (MinIO, Ceph, Wasabi, Backblaze B2) directly from SQL.
+
+Supports named connections declared under `<connections>` in `config.xml` (`s3('conn', 'path/*.parquet')`) as well as inline URLs (`s3('s3://bucket/path/*.parquet', SETTINGS ...)`). Supports Parquet and Arrow IPC with HTTP Range projection pushdown, streaming CSV/TSV/JSONLines/Protobuf/MessagePack/NumPy with automatic gzip/zstd compression, glob wildcards, hidden virtual columns `_file`, `_path`, `_size`, parallel multi-object reading, and `INSERT INTO FUNCTION s3(...)` exports."#,
+    syntax: r#"s3(connection_name, path [, format [, structure [, compression]]] [, SETTINGS ...]) | s3(url [, format [, structure [, compression]]] [, SETTINGS ...])"#,
+    arguments: r#"- `connection_name` or `url` — Named connection from `<connections>` or inline `s3://` / `https://` URL. - `path` — Object key, glob pattern, or array of keys (when using a named connection). - `format` — Optional input/output format. - `structure` — Optional SQL column schema. - `compression` — Optional `'auto'`, `'none'`, `'gzip'`, or `'zstd'`."#,
+    parameters: r#""#,
+    returned_value: r#"A streaming table with hidden `_file`, `_path`, and `_size` virtual columns."#,
+    examples: r#"
+SELECT _file, count() FROM s3('logs_s3', '2026/*.parquet') GROUP BY _file;
+INSERT INTO FUNCTION s3('logs_s3', 'exports/out.parquet') SELECT * FROM orders;
+"#,
+    introduced_in: r#""#,
+    categories: r#"Table Functions"#,
+    deterministic: Some(false),
+    higher_order: Some(false),
+};
+
+pub(crate) static DOC_S3CLUSTER_TABLE: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Reads or writes S3 / S3-compatible objects in parallel across all live shards of a cluster (`'default'` on single-node servers). The coordinator lists matching objects once, balances them by byte size across shards, and gathers or merges the results."#,
+    syntax: r#"s3Cluster(cluster_name, connection_or_url, ...)"#,
+    arguments: r#"- `cluster_name` — Cluster name (`'default'` or configured cluster). Remaining arguments match `s3()`."#,
+    parameters: r#""#,
+    returned_value: r#"A distributed streaming table matching `s3()`."#,
+    examples: r#"
+SELECT count(), sum(amount) FROM s3Cluster('default', 'logs_s3', '2026/*.parquet');
+"#,
+    introduced_in: r#""#,
+    categories: r#"Table Functions"#,
+    deterministic: Some(false),
+    higher_order: Some(false),
+};
+
+pub(crate) static DOC_R2_TABLE: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Reads or writes files in Cloudflare R2 object storage directly from SQL.
+
+Supports named R2 connections declared under `<connections>` in `config.xml` (`r2('analytics_r2', 'path/*.parquet')`) as well as inline `r2://` or `https://<account_id>.r2.cloudflarestorage.com/...` URLs with `SETTINGS`. Automatically configures R2 path-style addressing and `region = 'auto'`. Supports Parquet/Arrow HTTP Range reads with column projection, streaming formats with gzip/zstd, globs, hidden `_file`/`_path`/`_size` virtual columns, parallel multi-object reading, and `INSERT INTO FUNCTION r2(...)` exports."#,
+    syntax: r#"r2(connection_name, path [, format [, structure [, compression]]] [, SETTINGS ...]) | r2(url [, format [, structure [, compression]]] [, SETTINGS ...])"#,
+    arguments: r#"- `connection_name` or `url` — Named R2 connection from `<connections>` or inline `r2://` / `https://` URL. - `path` — Object key, glob pattern, or array of keys (when using a named connection). - `format` — Optional input/output format. - `structure` — Optional SQL column schema. - `compression` — Optional `'auto'`, `'none'`, `'gzip'`, or `'zstd'`."#,
+    parameters: r#""#,
+    returned_value: r#"A streaming table with hidden `_file`, `_path`, and `_size` virtual columns."#,
+    examples: r#"
+SELECT * FROM r2('analytics_r2', 'orders/2026/*.parquet') LIMIT 10;
+INSERT INTO FUNCTION r2('analytics_r2', 'exports/report.parquet') SELECT * FROM orders;
+"#,
+    introduced_in: r#""#,
+    categories: r#"Table Functions"#,
+    deterministic: Some(false),
+    higher_order: Some(false),
+};
+
+pub(crate) static DOC_R2CLUSTER_TABLE: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Reads or writes Cloudflare R2 objects in parallel across all live shards of a cluster (`'default'` on single-node servers). The coordinator lists matching objects once, balances them by byte size across shards, and gathers or merges the results."#,
+    syntax: r#"r2Cluster(cluster_name, connection_or_url, ...)"#,
+    arguments: r#"- `cluster_name` — Cluster name (`'default'` or configured cluster). Remaining arguments match `r2()`."#,
+    parameters: r#""#,
+    returned_value: r#"A distributed streaming table matching `r2()`."#,
+    examples: r#"
+SELECT count(), sum(amount) FROM r2Cluster('default', 'analytics_r2', 'orders/2026/*.parquet');
+"#,
+    introduced_in: r#""#,
+    categories: r#"Table Functions"#,
+    deterministic: Some(false),
+    higher_order: Some(false),
+};

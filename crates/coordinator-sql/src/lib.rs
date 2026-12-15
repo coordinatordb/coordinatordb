@@ -25,6 +25,7 @@ pub mod format;
 pub mod keyword;
 mod normalized;
 mod parser;
+pub mod redact;
 pub mod token;
 
 pub use ast_ddl::*;
@@ -46,6 +47,7 @@ pub use normalized::{
     normalized_query_hash, normalized_query_hash_with_names, query_kind, sip_hash64,
 };
 pub use parser::{highlight_keywords, parse_qualified_name_text};
+pub use redact::redact_sql_secrets;
 pub use token::{
     LossyTokens, ParamToken, QuoteKind, Token, TokenKind, is_ident_continue, is_ident_start,
     statement_recovery_offset, tokenize, tokenize_lossy,

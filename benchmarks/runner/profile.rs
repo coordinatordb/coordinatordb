@@ -58,7 +58,7 @@ pub fn run(config: Config, output: PathBuf, seconds: u64) -> Result<bool> {
     };
     let temporary = tempfile::tempdir()?;
     cleanup::temporary_directory(temporary.path().to_path_buf());
-    let listeners = allocate_listeners()?;
+    let listeners = allocate_listeners(2)?;
     let ports: Vec<u16> = listeners
         .iter()
         .take(2)

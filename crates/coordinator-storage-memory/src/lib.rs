@@ -9,6 +9,7 @@ mod persistence;
 mod recover;
 pub mod replication;
 mod scan;
+mod search;
 mod settings;
 mod snapshot;
 mod store;
@@ -27,7 +28,7 @@ use coordinator_sql::StorageClause;
 use coordinator_storage::{
     EngineState, PreparedEngineTx, ReadCtx, StorageEngine, StorageTable, WriteCtx,
 };
-use coordinator_types::{Error, Result};
+use coordinator_types::{Error, ErrorCode, Result};
 
 pub use observer::{Observer, Point, RecoveredBlock};
 use persistence::Persistence;
@@ -98,7 +99,8 @@ impl StorageEngine for MemoryEngine {
 
     /** Rows remain RAM-resident for reads and durable in one snapshot-and-journal file. */
     fn capabilities(&self) -> Capabilities {
-        Capability::Persistence
+        Capability::DataSkippingIndex
+            | Capability::Persistence
             | Capability::Mutations
             | Capability::LightweightDelete
             | Capability::LightweightUpdate
@@ -129,6 +131,22 @@ impl StorageEngine for MemoryEngine {
      *   unsupported TTL action (`GROUP BY`, `TO DISK`, `TO VOLUME`, `RECOMPRESS`).
      */
     fn validate(&self, table: &TableDef, clause: Option<&StorageClause>) -> Result<()> {
+        for index in table.skipping_indexes() {
+            if !matches!(
+                index.kind,
+                coordinator_catalog::SkippingIndexKind::VectorSimilarity(_)
+                    | coordinator_catalog::SkippingIndexKind::FullText(_)
+            ) {
+                return Err(Error::new(
+                    ErrorCode::UnsupportedFeature,
+                    format!(
+                        "table engine Memory does not support {} index {}",
+                        index.kind.name(),
+                        index.name
+                    ),
+                ));
+            }
+        }
         settings::Settings::validate(table, clause)?;
         ttl::validate(table, clause)
     }
@@ -188,6 +206,13 @@ impl StorageEngine for MemoryEngine {
                 let shared = store.table(table.storage.table_id);
                 store.sync_snapshot(table.storage.table_id, &shared);
                 constraints::sync_version(ctx.files(), table.storage.table_id, &shared);
+                if !table.skipping_indexes().is_empty() {
+                    let version = shared.current();
+                    let blocks: Vec<_> = version.blocks.iter().cloned().collect();
+                    shared
+                        .search_cache()
+                        .warm_blocks(ctx.files(), table, &blocks)?;
+                }
             }
         }
         Ok(())

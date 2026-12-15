@@ -15,7 +15,7 @@ use coordinator_types::{
 use crate::context::{
     SystemConnection, SystemContext, SystemDisk, SystemDistributedTransaction, SystemMetastore,
     SystemMvRefresh, SystemNode, SystemProcedure, SystemReplicationStatus, SystemSequence,
-    SystemStorageCache, SystemTransaction, SystemTrigger,
+    SystemStorageCache, SystemStorageConnection, SystemTransaction, SystemTrigger,
 };
 use crate::filter::SystemFilter;
 use crate::process_list::SystemProcess;
@@ -113,6 +113,7 @@ pub enum Object<'c> {
     MvRefresh(SystemMvRefresh),
     Disk(SystemDisk),
     StorageCache(SystemStorageCache),
+    StorageConnection(SystemStorageConnection),
     Error(SystemError),
     Process(Box<SystemProcess>),
     Format(&'static FormatInfo),
@@ -270,6 +271,7 @@ pub(crate) fn object_name<'a, 'c: 'a>(object: &'a Object<'c>) -> &'a str {
         Object::MvRefresh(info) => &info.view,
         Object::Disk(disk) => &disk.name,
         Object::StorageCache(cache) => &cache.disk_name,
+        Object::StorageConnection(conn) => &conn.connection_name,
         Object::Error(error) => error.code.name(),
         Object::Process(process) => &process.query_id,
         Object::Format(format) => format.name,

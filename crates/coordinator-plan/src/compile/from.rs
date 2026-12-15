@@ -1371,6 +1371,73 @@ fn bind_table_function(
             format!("Unknown table function {}", qualified_table_name(name)),
         ));
     }
+    let arguments = bind_table_function_arguments(ctx, args)?;
+    let function = ctx.registry.resolve_table(&name.name, args.len())?;
+    let host = PlanTableFunctionBindContext {
+        catalog: ctx.catalog,
+        insert_source: ctx.insert_source,
+        schema_seed: ctx.schema_seed,
+        resources: Arc::clone(&ctx.input_resources),
+        access: ctx.access,
+    };
+    let mut bound = function.bind(&name.name, &arguments, &host)?;
+    resolve_source_schema(ctx, &mut bound)?;
+    Ok(bound)
+}
+
+/** Bind a writable table function sink for `INSERT INTO FUNCTION <name>(...)`. */
+pub(crate) fn bind_table_function_sink(
+    ctx: &mut PlanCtx,
+    name: &QualifiedName,
+    args: &[TableFunctionArg],
+    input_schema: &coordinator_fileformat::input::InputSchema,
+) -> Result<Arc<dyn coordinator_functions::TableFunctionSink>> {
+    if name.schema.is_some() {
+        return Err(Error::new(
+            ErrorCode::UnknownFunction,
+            format!("Unknown table function {}", qualified_table_name(name)),
+        ));
+    }
+    let arguments = bind_table_function_arguments(ctx, args)?;
+    let function = ctx.registry.resolve_table(&name.name, args.len())?;
+    let host = PlanTableFunctionBindContext {
+        catalog: ctx.catalog,
+        insert_source: true,
+        schema_seed: ctx.schema_seed,
+        resources: Arc::clone(&ctx.input_resources),
+        access: ctx.access,
+    };
+    function.bind_sink(&name.name, &arguments, input_schema, &host)
+}
+
+/**
+ * Bind `s3Cluster` / `r2Cluster` SQL arguments (after the cluster name) and list matched
+ * `(key, size)` pairs on the coordinator for size-balanced shard distribution.
+ */
+pub fn list_cluster_object_keys(
+    registry: &coordinator_functions::FunctionRegistry,
+    catalog: &dyn Catalog,
+    resources: Arc<coordinator_functions::TableFunctionBindResources>,
+    access: crate::StatementAccess<'_>,
+    kind: coordinator_functions::ObjectStorageKind,
+    args: &[TableFunctionArg],
+) -> Result<Vec<(String, u64)>> {
+    let mut ctx = PlanCtx::with_access(registry, catalog, Arc::clone(&resources), access);
+    let arguments = bind_table_function_arguments(&mut ctx, args)?;
+    let host = PlanTableFunctionBindContext {
+        catalog,
+        insert_source: false,
+        schema_seed: 0,
+        resources,
+        access,
+    };
+    coordinator_functions::list_objects_for_cluster(kind, &arguments, &host)
+}
+
+fn bind_table_function_arguments(
+    ctx: &mut PlanCtx,
+    args: &[TableFunctionArg],
+) -> Result<Vec<TableFunctionArgument>> {
     let scope = Scope::empty();
     let mut arguments = Vec::with_capacity(args.len());
     for arg in args {
@@ -1477,17 +1544,7 @@ fn bind_table_function(
             kind,
         });
     }
-    let function = ctx.registry.resolve_table(&name.name, args.len())?;
-    let host = PlanTableFunctionBindContext {
-        catalog: ctx.catalog,
-        insert_source: ctx.insert_source,
-        schema_seed: ctx.schema_seed,
-        resources: Arc::clone(&ctx.input_resources),
-        access: ctx.access,
-    };
-    let mut bound = function.bind(&name.name, &arguments, &host)?;
-    resolve_source_schema(ctx, &mut bound)?;
-    Ok(bound)
+    Ok(arguments)
 }
 
 /** Sample non-zero constant of `ty` for probing a dynamic `LATERAL` table function's schema. */

@@ -119,11 +119,8 @@ fn insert_default_values_and_returning_both_engines() {
                  RETURNING * EXCLUDE (label) REPLACE (qty + 10 AS qty)",
             )
             .unwrap();
-        assert_eq!(r2.columns, ["id", "qty", "doubled"]);
-        assert_eq!(
-            r2.rows,
-            vec![vec![Value::Int64(15), Value::Int64(11), Value::Int64(2)]]
-        );
+        assert_eq!(r2.columns, ["id", "qty"]);
+        assert_eq!(r2.rows, vec![vec![Value::Int64(15), Value::Int64(11)]]);
 
         assert_eq!(
             query_rows(
@@ -310,9 +307,14 @@ fn delete_using_with_alias_dedup_and_returning_both_engines() {
             &mut db,
             &format!("CREATE TABLE orders (id Int64, status String) {engine_clause}"),
         );
+        let cancelled_engine = if label == "mem" {
+            "ENGINE = Memory"
+        } else {
+            "ENGINE = MergeColumns ORDER BY order_id"
+        };
         exec(
             &mut db,
-            &format!("CREATE TABLE cancelled (order_id Int64) {engine_clause}"),
+            &format!("CREATE TABLE cancelled (order_id Int64) {cancelled_engine}"),
         );
         exec(
             &mut db,
@@ -739,9 +741,14 @@ fn update_and_delete_with_correlated_subqueries_both_engines() {
             &mut db,
             &format!("CREATE TABLE items (id Int64, score Int64) {engine_clause}"),
         );
+        let logs_engine = if label == "mc" {
+            "ENGINE = MergeColumns ORDER BY item_id"
+        } else {
+            engine_clause
+        };
         exec(
             &mut db,
-            &format!("CREATE TABLE logs (item_id Int64, pts Int64) {engine_clause}"),
+            &format!("CREATE TABLE logs (item_id Int64, pts Int64) {logs_engine}"),
         );
         exec(&mut db, "INSERT INTO items VALUES (1, 0), (2, 0), (3, 0)");
         exec(&mut db, "INSERT INTO logs VALUES (1, 10), (1, 25), (2, 5)");

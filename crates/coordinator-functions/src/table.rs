@@ -10,15 +10,19 @@ mod catalog;
 mod file;
 mod filesystem;
 mod format;
+mod glob;
 mod input;
+pub(crate) mod object_storage;
 mod random;
 mod random_structure;
+mod range_reader;
 mod series;
 mod structure;
 mod url;
 
 pub use format::{decode_input_row_binary, decode_input_rows, decode_raw_input_rows};
 pub use input::NativeInputDecoder;
+pub use object_storage::list_objects_for_cluster;
 
 use coordinator_expr::FnContext;
 use coordinator_fileformat::input::{InputConfig, InputSchema};
@@ -30,6 +34,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::object_storage::{ObjectStorageProvider, TableFunctionSink};
 use crate::registry::{Arity, FunctionRegistry};
 
 /** Network bounds shared by every URL open in one statement. */
@@ -162,6 +167,7 @@ pub struct TableFunctionBindResources {
     pub cache: InferenceCache,
     pub memory: MemoryTracker,
     pub check: Option<StatementCheck>,
+    pub object_storage: Option<Arc<dyn ObjectStorageProvider>>,
 }
 
 impl TableFunctionBindResources {
@@ -396,6 +402,26 @@ pub trait TableFunction: std::fmt::Debug + Send + Sync {
         args: &[TableFunctionArgument],
         host: &dyn TableFunctionBindContext,
     ) -> Result<BoundTableFunction>;
+
+    /**
+     * Validate and bind one writable sink call for `INSERT INTO FUNCTION <name>(...)`.
+     *
+     * # Errors
+     *
+     * Defaults to `UNSUPPORTED_FEATURE` for read-only table functions.
+     */
+    fn bind_sink(
+        &self,
+        name: &str,
+        _args: &[TableFunctionArgument],
+        _input_schema: &InputSchema,
+        _host: &dyn TableFunctionBindContext,
+    ) -> Result<Arc<dyn TableFunctionSink>> {
+        Err(Error::new(
+            ErrorCode::UnsupportedFeature,
+            format!("INSERT INTO FUNCTION {name} is not supported"),
+        ))
+    }
 }
 
 /** A shareable bound row source. Each execution opens an independent cursor. */
@@ -508,6 +534,7 @@ pub(crate) fn register(reg: &mut FunctionRegistry) {
     filesystem::register(reg);
     random::register(reg);
     url::register(reg);
+    object_storage::register(reg);
 }
 
 /** The shared registration shape for table functions with an arity contract. */

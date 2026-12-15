@@ -161,7 +161,8 @@ Query live error counts since server start with `SELECT * FROM system.errors;` (
 | `3000` | `IO_ERROR` | Filesystem or network I/O failure. |
 | `3002` | `DATABASE_IN_USE` | Another CoordinatorDB process holds the exclusive OS `flock` on `system-head.cdb`. |
 | `3003` | `OBJECT_STORAGE_ERROR` | A remote object storage operation (S3, Cloudflare R2, or compatible) failed. |
-| `3004` | `OBJECT_STORAGE_READ_ONLY` | A write or mutation targeted an object storage disk configured as read-only. |
+| `3004` | `OBJECT_STORAGE_READ_ONLY` | A write or mutation targeted an object storage disk or external connection configured as read-only. |
+| `3005` | `UNKNOWN_STORAGE_CONNECTION` | `s3()`, `r2()`, `s3Cluster()`, or `r2Cluster()` referenced an external connection name not defined under `<connections>` in `config.xml`. |
 
 ## Constraint Violations (`4000`–`4999`)
 

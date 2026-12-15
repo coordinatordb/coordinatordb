@@ -1,0 +1,53 @@
+---
+title: "How do I query local or remote Parquet, CSV, and JSON files directly?"
+description: "Use file() for local files in user_files and url() for HTTP/HTTPS streams to query CSV, JSON Lines, and Parquet without creating a table first."
+language: en
+kbCategory: data-import
+navigation:
+  label: "Query Parquet, CSV, and JSON files directly"
+---
+
+# How do I query local or remote Parquet, CSV, and JSON files directly?
+
+You can query external files directly in the `FROM` clause using the `file()` and `url()` table functions — no staging table or ETL pipeline required.
+
+## Query local files with `file()`
+
+Place files inside the server's `user_files` directory (relative paths only; `..` and absolute paths are blocked for security) and query them directly. Format and schema are inferred automatically when omitted:
+
+```sql
+SELECT id, name
+FROM file('users.csv', 'csv_with_column_names')
+ORDER BY id
+LIMIT 20;
+```
+
+You can inspect available files inside `user_files` with `filesystem()`:
+
+```sql
+SELECT name, type, size
+FROM filesystem()
+WHERE type = 'regular'
+ORDER BY name;
+```
+
+## Stream remote datasets with `url()`
+
+`url()` reads over `http://` and `https://` with automatic `.gz` and `.zst` decompression. Passing an explicit schema avoids the extra preview HTTP `GET` request:
+
+```sql
+SELECT id, amount
+FROM url(
+    'https://example.com/orders.jsonl.gz',
+    'json_lines',
+    'id UInt64, amount Float64'
+)
+LIMIT 10;
+```
+
+Note that `url()` does not support `parquet`, `arrow_file`, or `arrow_stream` — download those formats into `user_files` for `file()` or pipe them into `INSERT INTO ... FORMAT parquet`.
+
+## Related
+
+- [Data Sources](../../../data/data-sources.mdx)
+- [Import and Export CSV, JSON, and Parquet](../../../guides/parquet/import-and-export-files.mdx)

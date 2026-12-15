@@ -7,6 +7,7 @@
 use std::fmt;
 use std::fs::File;
 use std::future::Future;
+use std::io::{self, Read, Write};
 use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
@@ -14,13 +15,18 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
-use coordinator_files::{ObjectStoreKind, R2DiskConfig, S3DiskConfig};
+use coordinator_files::{
+    ObjectConnectionCommon, ObjectStoreKind, R2ConnectionConfig, R2DiskConfig, R2Jurisdiction,
+    S3ConnectionConfig, S3DiskConfig,
+};
 use coordinator_types::{Error, ErrorCode, Result};
 use futures::stream::{self, StreamExt};
 use object_store::aws::AmazonS3Builder;
 use object_store::memory::InMemory;
 use object_store::path::Path as ObjectPath;
-use object_store::{ClientOptions, ObjectStore, PutPayload, RetryConfig};
+use object_store::{
+    ClientOptions, MultipartUpload, ObjectStore, PutMode, PutOptions, PutPayload, RetryConfig,
+};
 use tokio::runtime::{Builder as RuntimeBuilder, Handle as RuntimeHandle, Runtime};
 
 /** Snapshot of remote HTTP/API counters exposed through `system.storage_cache`. */
@@ -291,6 +297,273 @@ impl ObjectBackend {
         })
     }
 
+    /** Build an AWS S3 or S3-compatible backend from [`S3ConnectionConfig`]. */
+    pub fn from_s3_connection(
+        cfg: &S3ConnectionConfig,
+        runtime: Arc<RuntimeBridge>,
+    ) -> Result<Self> {
+        Self::build_s3(
+            &cfg.common.bucket,
+            &cfg.region,
+            cfg.endpoint.as_deref(),
+            cfg.force_path_style,
+            cfg.allow_http,
+            cfg.common.normalized_prefix(),
+            resolve_connection_s3_credentials(&cfg.common),
+            cfg.common.credentials_from_env,
+            !cfg.common.credentials_from_env
+                && cfg.common.access_key_id.is_none()
+                && cfg.common.secret_access_key.is_none(),
+            cfg.common.request_timeout_ms,
+            cfg.common.max_retries,
+            cfg.common.multipart_chunk_size,
+            cfg.common.max_concurrency,
+            cfg.display_uri(),
+            runtime,
+        )
+    }
+
+    /** Build a Cloudflare R2 backend from [`R2ConnectionConfig`]. */
+    pub fn from_r2_connection(
+        cfg: &R2ConnectionConfig,
+        runtime: Arc<RuntimeBridge>,
+    ) -> Result<Self> {
+        let endpoint = cfg.resolved_endpoint();
+        Self::build_r2(
+            &cfg.common.bucket,
+            &endpoint,
+            cfg.allow_http,
+            cfg.common.normalized_prefix(),
+            resolve_connection_r2_credentials(&cfg.common),
+            cfg.common.request_timeout_ms,
+            cfg.common.max_retries,
+            cfg.common.multipart_chunk_size,
+            cfg.common.max_concurrency,
+            cfg.display_uri(),
+            runtime,
+        )
+    }
+
+    /** Build an ad-hoc S3 backend from inline SQL parameters. */
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_inline_s3(
+        bucket: &str,
+        region: &str,
+        endpoint: Option<&str>,
+        force_path_style: bool,
+        allow_http: bool,
+        access_key_id: Option<String>,
+        secret_access_key: Option<String>,
+        session_token: Option<String>,
+        nosign: bool,
+        request_timeout_ms: u64,
+        max_retries: usize,
+        multipart_chunk_size: u64,
+        max_concurrency: usize,
+        runtime: Arc<RuntimeBridge>,
+    ) -> Result<Self> {
+        let display_uri = format!("s3://{bucket}/");
+        let skip_sig = nosign || (access_key_id.is_none() && secret_access_key.is_none());
+        Self::build_s3(
+            bucket,
+            region,
+            endpoint,
+            force_path_style,
+            allow_http,
+            "",
+            (access_key_id, secret_access_key, session_token),
+            false,
+            skip_sig,
+            request_timeout_ms,
+            max_retries,
+            multipart_chunk_size,
+            max_concurrency,
+            display_uri,
+            runtime,
+        )
+    }
+
+    /** Build an ad-hoc Cloudflare R2 backend from inline SQL parameters. */
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_inline_r2(
+        bucket: &str,
+        account_id: &str,
+        jurisdiction: R2Jurisdiction,
+        endpoint_override: Option<&str>,
+        allow_http: bool,
+        access_key_id: Option<String>,
+        secret_access_key: Option<String>,
+        session_token: Option<String>,
+        nosign: bool,
+        request_timeout_ms: u64,
+        max_retries: usize,
+        multipart_chunk_size: u64,
+        max_concurrency: usize,
+        runtime: Arc<RuntimeBridge>,
+    ) -> Result<Self> {
+        let endpoint = endpoint_override
+            .map(|ep| ep.trim_end_matches('/').to_string())
+            .unwrap_or_else(|| jurisdiction.endpoint_url(account_id));
+        let display_uri = format!("r2://{bucket}/");
+        let creds = if nosign {
+            (None, None, None)
+        } else {
+            (access_key_id, secret_access_key, session_token)
+        };
+        Self::build_r2(
+            bucket,
+            &endpoint,
+            allow_http,
+            "",
+            creds,
+            request_timeout_ms,
+            max_retries,
+            multipart_chunk_size,
+            max_concurrency,
+            display_uri,
+            runtime,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_s3(
+        bucket: &str,
+        region: &str,
+        endpoint: Option<&str>,
+        force_path_style: bool,
+        allow_http: bool,
+        prefix: &str,
+        creds: (Option<String>, Option<String>, Option<String>),
+        credentials_from_env: bool,
+        skip_signature: bool,
+        request_timeout_ms: u64,
+        max_retries: usize,
+        multipart_chunk_size: u64,
+        max_concurrency: usize,
+        display_uri: String,
+        runtime: Arc<RuntimeBridge>,
+    ) -> Result<Self> {
+        let mut builder = AmazonS3Builder::new()
+            .with_bucket_name(bucket)
+            .with_region(region)
+            .with_virtual_hosted_style_request(!force_path_style)
+            .with_allow_http(allow_http)
+            .with_client_options(client_options(request_timeout_ms, allow_http))
+            .with_retry(retry_config(max_retries));
+
+        if let Some(ep) = endpoint {
+            builder = builder.with_endpoint(ep);
+        }
+
+        let (ak, sk, tok) = creds;
+        if skip_signature {
+            builder = builder.with_skip_signature(true);
+        } else if let (Some(ak), Some(sk)) = (ak, sk) {
+            builder = builder.with_access_key_id(ak).with_secret_access_key(sk);
+            if let Some(token) = tok {
+                builder = builder.with_token(token);
+            }
+        } else if credentials_from_env {
+            builder = AmazonS3Builder::from_env()
+                .with_bucket_name(bucket)
+                .with_region(region)
+                .with_virtual_hosted_style_request(!force_path_style)
+                .with_allow_http(allow_http)
+                .with_client_options(client_options(request_timeout_ms, allow_http))
+                .with_retry(retry_config(max_retries));
+            if let Some(ep) = endpoint {
+                builder = builder.with_endpoint(ep);
+            }
+        } else {
+            builder = builder.with_skip_signature(true);
+        }
+
+        let store = builder.build().map_err(|err| {
+            Error::new(
+                ErrorCode::ConfigurationError,
+                format!("failed to initialize S3 client for bucket {bucket}: {err}"),
+            )
+        })?;
+
+        let ep_id = endpoint.unwrap_or("aws").trim_end_matches('/');
+        let bucket_identity = if prefix.is_empty() {
+            format!("s3:{ep_id}:{region}:{bucket}")
+        } else {
+            format!("s3:{ep_id}:{region}:{bucket}/{prefix}")
+        };
+
+        Ok(Self {
+            kind: ObjectStoreKind::S3,
+            bucket_identity,
+            display_uri,
+            prefix: prefix.to_string(),
+            store: Arc::new(store),
+            runtime,
+            metrics: Arc::new(BackendMetrics::default()),
+            multipart_chunk_size,
+            max_concurrency: max_concurrency.max(1),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_r2(
+        bucket: &str,
+        endpoint: &str,
+        allow_http: bool,
+        prefix: &str,
+        creds: (Option<String>, Option<String>, Option<String>),
+        request_timeout_ms: u64,
+        max_retries: usize,
+        multipart_chunk_size: u64,
+        max_concurrency: usize,
+        display_uri: String,
+        runtime: Arc<RuntimeBridge>,
+    ) -> Result<Self> {
+        let mut builder = AmazonS3Builder::new()
+            .with_endpoint(endpoint)
+            .with_bucket_name(bucket)
+            .with_region("auto")
+            .with_virtual_hosted_style_request(false)
+            .with_allow_http(allow_http)
+            .with_client_options(client_options(request_timeout_ms, allow_http))
+            .with_retry(retry_config(max_retries));
+
+        let (ak, sk, tok) = creds;
+        if let (Some(ak), Some(sk)) = (ak, sk) {
+            builder = builder.with_access_key_id(ak).with_secret_access_key(sk);
+            if let Some(token) = tok {
+                builder = builder.with_token(token);
+            }
+        } else {
+            builder = builder.with_skip_signature(true);
+        }
+
+        let store = builder.build().map_err(|err| {
+            Error::new(
+                ErrorCode::ConfigurationError,
+                format!("failed to initialize Cloudflare R2 client for bucket {bucket}: {err}"),
+            )
+        })?;
+
+        let bucket_identity = if prefix.is_empty() {
+            format!("r2:{endpoint}:{bucket}")
+        } else {
+            format!("r2:{endpoint}:{bucket}/{prefix}")
+        };
+
+        Ok(Self {
+            kind: ObjectStoreKind::R2,
+            bucket_identity,
+            display_uri,
+            prefix: prefix.to_string(),
+            store: Arc::new(store),
+            runtime,
+            metrics: Arc::new(BackendMetrics::default()),
+            multipart_chunk_size,
+            max_concurrency: max_concurrency.max(1),
+        })
+    }
+
     /**
      * Build an in-memory [`ObjectBackend`] backed by a shared `Arc<InMemory>` bucket.
      * Useful for deterministic unit tests, multi-node zero-copy replication tests, and
@@ -335,6 +608,11 @@ impl ObjectBackend {
         &self.display_uri
     }
 
+    /** Configured normalized prefix inside the bucket (empty if root). */
+    pub fn prefix(&self) -> &str {
+        &self.prefix
+    }
+
     /** Configured uniform multipart chunk size in bytes. */
     pub const fn multipart_chunk_size(&self) -> u64 {
         self.multipart_chunk_size
@@ -377,12 +655,39 @@ impl ObjectBackend {
 
     /** Upload a whole immutable buffer in a single `PUT` request. */
     pub fn put_single(&self, key: &str, data: Bytes) -> Result<()> {
+        self.put_single_mode(key, data, false)
+    }
+
+    /**
+     * Upload a single buffer with optional `if_not_exists` (`PutMode::Create`) guard.
+     *
+     * # Errors
+     *
+     * Returns `OBJECT_STORAGE_ERROR` when the key already exists under `if_not_exists = true`
+     * or when the remote `PUT` fails.
+     */
+    pub fn put_single_mode(&self, key: &str, data: Bytes, if_not_exists: bool) -> Result<()> {
         let obj_path = parse_key(key)?;
         let len = data.len() as u64;
         let store = Arc::clone(&self.store);
         let metrics = Arc::clone(&self.metrics);
+        let mode = if if_not_exists {
+            PutMode::Create
+        } else {
+            PutMode::Overwrite
+        };
         self.runtime.block_on(async move {
-            match store.put(&obj_path, PutPayload::from(data)).await {
+            match store
+                .put_opts(
+                    &obj_path,
+                    PutPayload::from(data),
+                    PutOptions {
+                        mode,
+                        ..Default::default()
+                    },
+                )
+                .await
+            {
                 Ok(_) => {
                     metrics.put_requests.fetch_add(1, Ordering::Relaxed);
                     metrics.put_bytes.fetch_add(len, Ordering::Relaxed);
@@ -395,6 +700,163 @@ impl ObjectBackend {
                 }
             }
         })
+    }
+
+    /**
+     * Fetch object metadata (`HEAD`), returning `Ok(None)` when the key does not exist.
+     *
+     * # Errors
+     *
+     * Returns `OBJECT_STORAGE_ERROR` on invalid keys or remote transport/permission failures.
+     */
+    pub fn head(&self, key: &str) -> Result<Option<RemoteObjectMeta>> {
+        let obj_path = parse_key(key)?;
+        let store = Arc::clone(&self.store);
+        let metrics = Arc::clone(&self.metrics);
+        self.runtime.block_on(async move {
+            match store.head(&obj_path).await {
+                Ok(meta) => {
+                    metrics.get_requests.fetch_add(1, Ordering::Relaxed);
+                    metrics.has_failed.store(false, Ordering::Relaxed);
+                    Ok(Some(RemoteObjectMeta {
+                        key: meta.location.to_string(),
+                        size: meta.size,
+                        e_tag: meta.e_tag,
+                        last_modified_secs: Some(meta.last_modified.timestamp()),
+                    }))
+                }
+                Err(object_store::Error::NotFound { .. }) => Ok(None),
+                Err(err) => {
+                    metrics.has_failed.store(true, Ordering::Relaxed);
+                    Err(obj_err("HEAD", key, err))
+                }
+            }
+        })
+    }
+
+    /**
+     * List remote objects under `prefix`, sorted lexicographically by key and bounded by
+     * `max_entries`.
+     *
+     * # Errors
+     *
+     * Returns `SQL_LIMIT_EXCEEDED` if more than `max_entries` objects match, or
+     * `OBJECT_STORAGE_ERROR` on remote list failures.
+     */
+    pub fn list_prefix(&self, prefix: &str, max_entries: usize) -> Result<Vec<RemoteObjectMeta>> {
+        let prefix_path = if prefix.trim_matches('/').is_empty() {
+            None
+        } else {
+            Some(parse_key(prefix.trim_matches('/'))?)
+        };
+        let store = Arc::clone(&self.store);
+        let metrics = Arc::clone(&self.metrics);
+        let mut entries = self.runtime.block_on(async move {
+            let mut stream = store.list(prefix_path.as_ref());
+            let mut out = Vec::new();
+            while let Some(item) = stream.next().await {
+                match item {
+                    Ok(meta) => {
+                        if out.len() >= max_entries {
+                            return Err(Error::new(
+                                ErrorCode::SqlLimitExceeded,
+                                format!(
+                                    "Object storage listing exceeds the limit of {max_entries} objects"
+                                ),
+                            ));
+                        }
+                        out.push(RemoteObjectMeta {
+                            key: meta.location.to_string(),
+                            size: meta.size,
+                            e_tag: meta.e_tag,
+                            last_modified_secs: Some(meta.last_modified.timestamp()),
+                        });
+                    }
+                    Err(err) => {
+                        metrics.has_failed.store(true, Ordering::Relaxed);
+                        return Err(obj_err("LIST", prefix, err));
+                    }
+                }
+            }
+            metrics.get_requests.fetch_add(1, Ordering::Relaxed);
+            metrics.has_failed.store(false, Ordering::Relaxed);
+            Ok(out)
+        })?;
+        entries.sort_by(|a, b| a.key.cmp(&b.key));
+        Ok(entries)
+    }
+
+    /**
+     * Open a bounded-memory streaming reader over a remote object (`GET` streamed chunk by chunk).
+     *
+     * # Errors
+     *
+     * Returns `OBJECT_STORAGE_ERROR` if opening the remote stream fails.
+     */
+    pub fn open_stream(&self, key: &str) -> Result<ObjectStreamReader> {
+        let obj_path = parse_key(key)?;
+        let key_owned = key.to_string();
+        let store = Arc::clone(&self.store);
+        let metrics = Arc::clone(&self.metrics);
+        let result = self.runtime.block_on(async move {
+            match store.get(&obj_path).await {
+                Ok(res) => {
+                    metrics.get_requests.fetch_add(1, Ordering::Relaxed);
+                    metrics.has_failed.store(false, Ordering::Relaxed);
+                    Ok(res)
+                }
+                Err(err) => {
+                    metrics.has_failed.store(true, Ordering::Relaxed);
+                    Err(obj_err("GetObject", &key_owned, err))
+                }
+            }
+        })?;
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Bytes>>(4);
+        let metrics_stream = Arc::clone(&self.metrics);
+        let key_err = key.to_string();
+        self.runtime.handle.spawn(async move {
+            let mut body = result.into_stream();
+            while let Some(chunk) = body.next().await {
+                match chunk {
+                    Ok(bytes) => {
+                        metrics_stream
+                            .get_bytes
+                            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                        if tx.send(Ok(bytes)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        metrics_stream.has_failed.store(true, Ordering::Relaxed);
+                        let _ = tx.send(Err(obj_err("GetObjectStream", &key_err, err)));
+                        break;
+                    }
+                }
+            }
+        });
+        Ok(ObjectStreamReader {
+            rx,
+            current: Bytes::new(),
+            offset: 0,
+            finished: false,
+        })
+    }
+
+    /**
+     * Open a streaming object writer (`PUT` for small objects, uniform-part Multipart Upload for
+     * large objects, with automatic abort on drop if not finished).
+     */
+    pub fn open_writer(
+        self: &Arc<Self>,
+        key: &str,
+        if_not_exists: bool,
+    ) -> Result<ObjectMultipartWriter> {
+        let _ = parse_key(key)?;
+        Ok(ObjectMultipartWriter::new(
+            Arc::clone(self),
+            key.to_string(),
+            if_not_exists,
+        ))
     }
 
     /**
@@ -648,4 +1110,333 @@ fn resolve_r2_credentials(cfg: &R2DiskConfig) -> (Option<String>, Option<String>
         return (ak, sk, tok);
     }
     (None, None, None)
+}
+
+fn resolve_connection_s3_credentials(
+    common: &ObjectConnectionCommon,
+) -> (Option<String>, Option<String>, Option<String>) {
+    if common.access_key_id.is_some() || common.secret_access_key.is_some() {
+        return (
+            common.access_key_id.clone(),
+            common.secret_access_key.clone(),
+            common.session_token.clone(),
+        );
+    }
+    if common.credentials_from_env {
+        return (
+            std::env::var("AWS_ACCESS_KEY_ID").ok(),
+            std::env::var("AWS_SECRET_ACCESS_KEY").ok(),
+            std::env::var("AWS_SESSION_TOKEN").ok(),
+        );
+    }
+    (None, None, None)
+}
+
+fn resolve_connection_r2_credentials(
+    common: &ObjectConnectionCommon,
+) -> (Option<String>, Option<String>, Option<String>) {
+    if common.access_key_id.is_some() || common.secret_access_key.is_some() {
+        return (
+            common.access_key_id.clone(),
+            common.secret_access_key.clone(),
+            common.session_token.clone(),
+        );
+    }
+    if common.credentials_from_env {
+        let ak = std::env::var("R2_ACCESS_KEY_ID")
+            .ok()
+            .or_else(|| std::env::var("AWS_ACCESS_KEY_ID").ok());
+        let sk = std::env::var("R2_SECRET_ACCESS_KEY")
+            .ok()
+            .or_else(|| std::env::var("AWS_SECRET_ACCESS_KEY").ok());
+        let tok = std::env::var("AWS_SESSION_TOKEN").ok();
+        return (ak, sk, tok);
+    }
+    (None, None, None)
+}
+
+/** Remote object metadata returned by `HEAD` or `LIST`. */
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteObjectMeta {
+    pub key: String,
+    pub size: u64,
+    pub e_tag: Option<String>,
+    pub last_modified_secs: Option<i64>,
+}
+
+/** Bounded streaming `Read` over an async `object_store` body stream. */
+pub struct ObjectStreamReader {
+    rx: std::sync::mpsc::Receiver<Result<Bytes>>,
+    current: Bytes,
+    offset: usize,
+    finished: bool,
+}
+
+impl Read for ObjectStreamReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() || self.finished {
+            return Ok(0);
+        }
+        while self.offset >= self.current.len() {
+            match self.rx.recv() {
+                Ok(Ok(bytes)) => {
+                    if bytes.is_empty() {
+                        continue;
+                    }
+                    self.current = bytes;
+                    self.offset = 0;
+                }
+                Ok(Err(err)) => {
+                    self.finished = true;
+                    return Err(io::Error::other(err));
+                }
+                Err(_) => {
+                    self.finished = true;
+                    return Ok(0);
+                }
+            }
+        }
+        let avail = &self.current[self.offset..];
+        let to_copy = avail.len().min(buf.len());
+        buf[..to_copy].copy_from_slice(&avail[..to_copy]);
+        self.offset += to_copy;
+        Ok(to_copy)
+    }
+}
+
+/** Explicit lifecycle state machine for streaming object uploads (`INSERT INTO FUNCTION`). */
+enum MultipartWriterState {
+    /** Buffering writes in RAM until `multipart_chunk_size` or `finish()`. */
+    BufferingInMemory(Vec<u8>),
+    /** Actively streaming uniform chunks through an open `MultipartUpload`. */
+    StreamingMultipart {
+        upload: Box<dyn MultipartUpload>,
+        buffer: Vec<u8>,
+        parts_uploaded: u64,
+        bytes_uploaded: u64,
+    },
+    /** Upload completed cleanly. */
+    Committed,
+    /** Upload aborted or failed; any subsequent write returns an error. */
+    Aborted,
+}
+
+/**
+ * Streaming `Write + Send` object writer backed by [`ObjectBackend`].
+ *
+ * Objects smaller than `multipart_chunk_size` complete in one `PUT`; larger objects transition
+ * automatically into uniform-part `MultipartUpload`. Dropping an unfinished writer aborts any
+ * in-flight multipart upload so partial objects are never published.
+ */
+pub struct ObjectMultipartWriter {
+    backend: Arc<ObjectBackend>,
+    key: String,
+    if_not_exists: bool,
+    chunk_size: usize,
+    state: MultipartWriterState,
+}
+
+impl ObjectMultipartWriter {
+    fn new(backend: Arc<ObjectBackend>, key: String, if_not_exists: bool) -> Self {
+        let chunk_size = (backend.multipart_chunk_size as usize).max(64 * 1024);
+        Self {
+            backend,
+            key,
+            if_not_exists,
+            chunk_size,
+            state: MultipartWriterState::BufferingInMemory(Vec::new()),
+        }
+    }
+
+    /** Commit the buffered or multipart upload cleanly. */
+    pub fn finish(mut self) -> Result<()> {
+        let state = std::mem::replace(&mut self.state, MultipartWriterState::Committed);
+        match state {
+            MultipartWriterState::BufferingInMemory(buf) => {
+                self.backend
+                    .put_single_mode(&self.key, Bytes::from(buf), self.if_not_exists)
+            }
+            MultipartWriterState::StreamingMultipart {
+                mut upload,
+                buffer,
+                mut parts_uploaded,
+                mut bytes_uploaded,
+            } => {
+                let key = self.key.clone();
+                let metrics = Arc::clone(&self.backend.metrics);
+                self.backend.runtime.block_on(async move {
+                    if !buffer.is_empty() {
+                        let len = buffer.len() as u64;
+                        if let Err(err) = upload.put_part(PutPayload::from(buffer)).await {
+                            let _ = upload.abort().await;
+                            metrics.has_failed.store(true, Ordering::Relaxed);
+                            return Err(obj_err("UploadPart", &key, err));
+                        }
+                        parts_uploaded += 1;
+                        bytes_uploaded += len;
+                    }
+                    if let Err(err) = upload.complete().await {
+                        let _ = upload.abort().await;
+                        metrics.has_failed.store(true, Ordering::Relaxed);
+                        return Err(obj_err("CompleteMultipartUpload", &key, err));
+                    }
+                    metrics
+                        .put_requests
+                        .fetch_add(parts_uploaded + 2, Ordering::Relaxed);
+                    metrics
+                        .put_bytes
+                        .fetch_add(bytes_uploaded, Ordering::Relaxed);
+                    metrics.has_failed.store(false, Ordering::Relaxed);
+                    Ok(())
+                })
+            }
+            MultipartWriterState::Committed => Ok(()),
+            MultipartWriterState::Aborted => Err(Error::new(
+                ErrorCode::ObjectStorageError,
+                format!("object upload for {:?} was already aborted", self.key),
+            )),
+        }
+    }
+
+    /** Abort any open multipart upload and release buffered memory. */
+    pub fn abort(&mut self) {
+        let state = std::mem::replace(&mut self.state, MultipartWriterState::Aborted);
+        if let MultipartWriterState::StreamingMultipart { mut upload, .. } = state {
+            self.backend.runtime.block_on(async move {
+                let _ = upload.abort().await;
+            });
+        }
+    }
+
+    fn flush_chunk(&mut self) -> Result<()> {
+        let chunk_size = self.chunk_size;
+        let state = std::mem::replace(&mut self.state, MultipartWriterState::Aborted);
+        match state {
+            MultipartWriterState::BufferingInMemory(mut buf) => {
+                if self.if_not_exists && self.backend.head(&self.key)?.is_some() {
+                    return Err(Error::new(
+                        ErrorCode::ObjectStorageError,
+                        format!(
+                            "object {:?} already exists and if_not_exists is enabled",
+                            self.key
+                        ),
+                    ));
+                }
+                let obj_path = parse_key(&self.key)?;
+                let store = Arc::clone(&self.backend.store);
+                let metrics = Arc::clone(&self.backend.metrics);
+                let key = self.key.clone();
+                let mut upload = self.backend.runtime.block_on(async move {
+                    store.put_multipart(&obj_path).await.map_err(|err| {
+                        metrics.has_failed.store(true, Ordering::Relaxed);
+                        obj_err("CreateMultipartUpload", &key, err)
+                    })
+                })?;
+                let mut parts_uploaded = 0u64;
+                let mut bytes_uploaded = 0u64;
+                while buf.len() >= chunk_size {
+                    let remainder = buf.split_off(chunk_size);
+                    let chunk = std::mem::replace(&mut buf, remainder);
+                    let len = chunk.len() as u64;
+                    let key = self.key.clone();
+                    let metrics = Arc::clone(&self.backend.metrics);
+                    let res = self.backend.runtime.block_on(async {
+                        if let Err(err) = upload.put_part(PutPayload::from(chunk)).await {
+                            let _ = upload.abort().await;
+                            metrics.has_failed.store(true, Ordering::Relaxed);
+                            return Err(obj_err("UploadPart", &key, err));
+                        }
+                        Ok(())
+                    });
+                    res?;
+                    parts_uploaded += 1;
+                    bytes_uploaded += len;
+                }
+                self.state = MultipartWriterState::StreamingMultipart {
+                    upload,
+                    buffer: buf,
+                    parts_uploaded,
+                    bytes_uploaded,
+                };
+                Ok(())
+            }
+            MultipartWriterState::StreamingMultipart {
+                mut upload,
+                mut buffer,
+                mut parts_uploaded,
+                mut bytes_uploaded,
+            } => {
+                while buffer.len() >= chunk_size {
+                    let remainder = buffer.split_off(chunk_size);
+                    let chunk = std::mem::replace(&mut buffer, remainder);
+                    let len = chunk.len() as u64;
+                    let key = self.key.clone();
+                    let metrics = Arc::clone(&self.backend.metrics);
+                    let res = self.backend.runtime.block_on(async {
+                        if let Err(err) = upload.put_part(PutPayload::from(chunk)).await {
+                            let _ = upload.abort().await;
+                            metrics.has_failed.store(true, Ordering::Relaxed);
+                            return Err(obj_err("UploadPart", &key, err));
+                        }
+                        Ok(())
+                    });
+                    res?;
+                    parts_uploaded += 1;
+                    bytes_uploaded += len;
+                }
+                self.state = MultipartWriterState::StreamingMultipart {
+                    upload,
+                    buffer,
+                    parts_uploaded,
+                    bytes_uploaded,
+                };
+                Ok(())
+            }
+            other => {
+                self.state = other;
+                Err(Error::new(
+                    ErrorCode::ObjectStorageError,
+                    format!("cannot write to finalized/aborted upload {:?}", self.key),
+                ))
+            }
+        }
+    }
+}
+
+impl Write for ObjectMultipartWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let should_flush = match &mut self.state {
+            MultipartWriterState::BufferingInMemory(buf) => {
+                buf.extend_from_slice(data);
+                buf.len() >= self.chunk_size
+            }
+            MultipartWriterState::StreamingMultipart { buffer, .. } => {
+                buffer.extend_from_slice(data);
+                buffer.len() >= self.chunk_size
+            }
+            MultipartWriterState::Committed | MultipartWriterState::Aborted => {
+                return Err(io::Error::other(Error::new(
+                    ErrorCode::ObjectStorageError,
+                    format!("object upload {:?} is no longer open", self.key),
+                )));
+            }
+        };
+        if should_flush {
+            self.flush_chunk().map_err(io::Error::other)?;
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for ObjectMultipartWriter {
+    fn drop(&mut self) {
+        self.abort();
+    }
 }

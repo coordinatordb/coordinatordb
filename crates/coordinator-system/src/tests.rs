@@ -432,6 +432,7 @@ fn schemas_parse_and_aliases_resolve() {
             "source_functions",
             "sql_functions",
             "storage_cache",
+            "storage_connections",
             "storage_targets",
             "table_catalog",
             "table_changes",
@@ -443,7 +444,8 @@ fn schemas_parse_and_aliases_resolve() {
     assert_eq!(
         widths,
         [
-            14, 26, 17, 70, 9, 9, 11, 14, 13, 22, 3, 6, 14, 48, 16, 3, 16, 15, 44, 18, 10, 11
+            14, 26, 17, 70, 9, 9, 11, 14, 13, 22, 3, 6, 14, 48, 16, 3, 16, 14, 14, 15, 44, 18, 10,
+            11
         ]
     );
     for t in all() {
@@ -642,6 +644,7 @@ fn objects_come_by_database_then_name() {
         ("system", "source_functions"),
         ("system", "sql_functions"),
         ("system", "storage_cache"),
+        ("system", "storage_connections"),
         ("system", "storage_targets"),
         ("system", "table_catalog"),
         ("system", "table_changes"),

@@ -660,7 +660,7 @@ mod tests {
 
         // Scalar accumulator path: argMin(Array(Int64), Nullable(Int64)) returns Array(Int64).
         let (value, ty) = aggregate(
-            "arg_min",
+            "argMin",
             &["Array(Int64)", "Nullable(Int64)"],
             &[vec![Value::Array(Box::new([Value::Int64(1)])), Value::Null]],
         )

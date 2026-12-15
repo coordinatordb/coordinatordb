@@ -1,0 +1,54 @@
+---
+title: "Are incremental materialized views updated synchronously on INSERT?"
+description: "Understand how incremental materialized views execute inside the same INSERT transaction versus scheduled refreshable materialized views."
+language: en
+kbCategory: materialized-views
+navigation:
+  label: "Incremental vs refreshable materialized views"
+---
+
+# Are incremental materialized views updated synchronously on `INSERT`?
+
+Yes. CoordinatorDB supports two materialized view modes, and **incremental** materialized views run synchronously inside the same transaction as the write to their leftmost source table.
+
+## Incremental materialized views
+
+When you create a materialized view without a `REFRESH` clause, CoordinatorDB triggers its `SELECT` over each newly inserted batch (`INSERT`, `ON CONFLICT`, `REPLACE INTO`, and `MERGE INTO` inserts) and writes the transformed rows to the target table before the transaction commits:
+
+```sql
+CREATE MATERIALIZED VIEW mv_high_value
+TO high_value_events
+POPULATE
+AS
+SELECT id, category, amount * 2 AS doubled
+FROM events
+WHERE amount >= 100;
+```
+
+Because the transform runs synchronously:
+
+- Readers see updated rollup rows as soon as the source `INSERT` commits.
+- Only the newly inserted batch is processed — historical rows are not rescanned.
+- Heavy or multi-table joins inside an incremental view add latency directly to every `INSERT`.
+
+## Refreshable materialized views
+
+If you need periodic full recomputation, complex multi-table joins, or zero impact on write latency, use a **refreshable** materialized view instead:
+
+```sql
+CREATE MATERIALIZED VIEW mv_periodic
+ENGINE = MergeColumns ORDER BY category
+REFRESH EVERY 5 MINUTE OFFSET 1 MINUTE
+WITH DATA
+AS
+SELECT category, sum(amount) AS total
+FROM events
+GROUP BY category;
+```
+
+You can also trigger an atomic, non-blocking recompute on demand with `REFRESH MATERIALIZED VIEW CONCURRENTLY mv_periodic;`.
+
+## Related
+
+- [CREATE MATERIALIZED VIEW Statement](../../../sql/statements/create-materialized-view.mdx)
+- [Build Live Rollups with Materialized Views](../../../guides/materialized-views/live-rollups.mdx)

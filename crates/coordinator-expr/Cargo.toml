@@ -15,3 +15,6 @@ coordinator-types = { path = "../coordinator-types" }
 coordinator-columns = { path = "../coordinator-columns" }
 fastdivide = "0.4"
 memchr = "2"
+
+[lints]
+workspace = true

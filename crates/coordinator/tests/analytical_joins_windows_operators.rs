@@ -945,9 +945,9 @@ fn recursive_cte_union_distinct_cycles_and_seed_dedup() {
              ) SELECT a, b FROM seed_dup ORDER BY a, b"
         ),
         vec![
-            vec![Value::Int64(1), s("x")],
-            vec![Value::Int64(2), s("x")],
-            vec![Value::Int64(2), s("y")],
+            vec![Value::UInt64(1), s("x")],
+            vec![Value::UInt64(2), s("x")],
+            vec![Value::UInt64(2), s("y")],
         ]
     );
 }

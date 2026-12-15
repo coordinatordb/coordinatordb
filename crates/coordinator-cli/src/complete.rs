@@ -1028,18 +1028,21 @@ mod tests {
             ["\"user email\"", "users", "using"]
         );
         // `orders` is not named, so its `total` is not offered.
-        assert_eq!(candidates(&mut db, "SELECT to^ FROM users"), ["to"]);
+        assert_eq!(
+            candidates(&mut db, "SELECT to^ FROM users"),
+            ["to", "totals"]
+        );
         assert_eq!(
             candidates(&mut db, "INSERT INTO orders(us^"),
             ["user_id", "users", "using"]
         );
         assert_eq!(
             candidates(&mut db, "UPDATE orders SET to^"),
-            ["to", "total"]
+            ["to", "total", "totals"]
         );
         assert_eq!(
             candidates(&mut db, "UPDATE orders SET total = 1, to^"),
-            ["to", "total"]
+            ["to", "total", "totals"]
         );
     }
 

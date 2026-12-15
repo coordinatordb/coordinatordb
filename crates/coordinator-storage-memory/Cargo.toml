@@ -15,6 +15,7 @@ coordinator-types = { path = "../coordinator-types" }
 coordinator-catalog = { path = "../coordinator-catalog" }
 coordinator-sql = { path = "../coordinator-sql" }
 coordinator-storage = { path = "../coordinator-storage" }
+coordinator-memory = { path = "../coordinator-memory" }
 # The database's process-wide state (`FileStore::caches`), where the tables' rows live.
 coordinator-files = { path = "../coordinator-files" }
 coordinator-replication = { path = "../coordinator-replication" }
@@ -27,3 +28,10 @@ coordinator-fileformat = { path = "../coordinator-fileformat" }
 coordinator-blocks = { path = "../coordinator-blocks" }
 # The delete masks of blocks: 64-bit Roaring bitmaps, as in MergeColumns.
 roaring = "0.11.5"
+# In-memory HNSW graphs and SIMD distance kernels for vector_similarity indexes.
+usearch = { version = "=2.26.6", default-features = false, features = ["numkong"] }
+# In-memory inverted indexes and query parser for full_text BM25 indexes.
+tantivy = "=0.26.2"
+
+[lints]
+workspace = true

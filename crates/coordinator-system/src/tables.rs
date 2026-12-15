@@ -222,6 +222,7 @@ const NAME: usize = column_position(COLUMNS, "object_name");
 const TEXT: &[usize] = &[
     column_position(COLUMNS, "create_statement"),
     column_position(COLUMNS, "engine_clause"),
+    column_position(COLUMNS, "partition_expression"),
     column_position(COLUMNS, "sort_expression"),
     column_position(COLUMNS, "primary_key_expression"),
     column_position(COLUMNS, "sample_expression"),
@@ -324,6 +325,7 @@ impl SystemTable for Tables {
             | Object::MvRefresh(_)
             | Object::Disk(_)
             | Object::StorageCache(_)
+            | Object::StorageConnection(_)
             | Object::Error(_)
             | Object::Process(_)
             | Object::Format(_)
@@ -786,9 +788,9 @@ pub fn create_query_of<'c>(
         Object::Replication(_) => Err(Error::internal(
             "replication metadata has no CREATE TABLE statement",
         )),
-        Object::Disk(_) | Object::StorageCache(_) => Err(Error::internal(
-            "disk metadata has no CREATE TABLE statement",
-        )),
+        Object::Disk(_) | Object::StorageCache(_) | Object::StorageConnection(_) => Err(
+            Error::internal("disk metadata has no CREATE TABLE statement"),
+        ),
         Object::Error(_) => Err(Error::internal(
             "error metadata has no CREATE TABLE statement",
         )),

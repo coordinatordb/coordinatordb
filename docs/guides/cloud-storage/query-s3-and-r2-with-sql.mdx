@@ -1,0 +1,234 @@
+---
+title: "Query and Export S3 and Cloudflare R2 with SQL"
+description: "Declare named S3 and R2 connections in config.xml, query Parquet, CSV, and JSON files with s3() and r2(), export with INSERT INTO FUNCTION, and scale reads across a cluster."
+language: en
+navigation:
+  label: "Query & Export S3 / R2"
+---
+
+# Query and Export S3 and Cloudflare R2 with SQL
+
+CoordinatorDB lets you read and write data directly in AWS S3, S3-compatible stores (MinIO, Ceph, GCS S3 interop), and Cloudflare R2 using SQL table functions — without first creating tables or copying files onto local disk.
+
+- Use `<storage><disks>` when you want `MergeColumns` tables to store their internal parts on S3 or R2 (see [Store Tables Directly on Cloudflare R2](./store-tables-on-cloudflare-r2.mdx)).
+- Use `<connections>` together with `s3()`, `r2()`, `s3Cluster()`, and `r2Cluster()` when you want to **query existing Parquet/CSV/JSON datasets** in buckets or **export query results** back to object storage.
+
+## 1. Declare Named `<connections>` in `config.xml`
+
+Keep credentials out of SQL queries by defining reusable external connections under `<connections>` in `config.xml`:
+
+```xml
+<coordinator>
+  <connections>
+    <connection>
+      <name>r2_lake</name>
+      <type>r2</type>
+      <account_id>0123456789abcdef0123456789abcdef</account_id>
+      <!-- default | eu | fedramp -->
+      <jurisdiction>default</jurisdiction>
+      <bucket>analytics-lake</bucket>
+      <prefix>warehouse</prefix>
+      <credentials_from_env>true</credentials_from_env>
+      <read_only>false</read_only>
+      <multipart_chunk_size>8M</multipart_chunk_size>
+      <max_concurrency>8</max_concurrency>
+      <request_timeout_ms>60000</request_timeout_ms>
+      <max_retries>3</max_retries>
+    </connection>
+
+    <connection>
+      <name>s3_minio</name>
+      <type>s3</type>
+      <bucket>events</bucket>
+      <region>us-east-1</region>
+      <endpoint>http://127.0.0.1:9000</endpoint>
+      <force_path_style>true</force_path_style>
+      <allow_http>true</allow_http>
+      <credentials_from_env>true</credentials_from_env>
+    </connection>
+  </connections>
+</coordinator>
+```
+
+Provider rules:
+
+- **`<type>r2</type>`**: requires `<account_id>` and `<bucket>`, automatically builds the canonical Cloudflare R2 endpoint from `<account_id>` and `<jurisdiction>` (`default`, `eu`, or `fedramp`), sets `region = "auto"`, and uses path-style addressing. Do not set `<region>`, `<endpoint>`, `<force_path_style>`, or `<allow_http>` on an R2 connection.
+- **`<type>s3</type>`**: requires `<bucket>` (and `<region>` unless implied by a custom `<endpoint>`). Supports `<endpoint>`, `<force_path_style>`, and `<allow_http>` for MinIO and other S3-compatible services.
+- **Credentials**: set `<credentials_from_env>true</credentials_from_env>` to load `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` (for R2, falling back to `AWS_*`) or `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN` (for S3). Static `<access_key_id>`, `<secret_access_key>`, and `<session_token>` are also supported, or omit credentials completely for public/anonymous buckets.
+- **Read-only guard**: set `<read_only>true</read_only>` to reject any `INSERT INTO FUNCTION` write against that connection with `OBJECT_STORAGE_READ_ONLY` (`3004`).
+
+## 2. Inspect Connections with `system.storage_connections`
+
+Verify registered connections at runtime — secrets are never exposed:
+
+```sql
+SELECT
+    connection_name,
+    store_kind,
+    bucket,
+    prefix,
+    endpoint,
+    region,
+    auth_mode,
+    read_only
+FROM system.storage_connections
+ORDER BY connection_name;
+```
+
+::: sql-output
+| connection_name | store_kind | bucket | prefix | endpoint | region | auth_mode | read_only |
+| --- | --- | --- | --- | --- | --- | --- | ---: |
+| r2_lake | r2 | analytics-lake | warehouse | https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com | auto | env | 0 |
+| s3_minio | s3 | events | | http://127.0.0.1:9000 | us-east-1 | env | 0 |
+:::
+
+## 3. Query Files and Globs with `r2()` and `s3()`
+
+Both functions share the same signature when referencing a named connection:
+
+```sql
+s3(connection_name, path_or_glob [, format] [, structure] [, compression])
+r2(connection_name, path_or_glob [, format] [, structure] [, compression])
+```
+
+- **`path_or_glob`**: object key (relative to the connection `<prefix>`), glob pattern (`*`, `**`, `?`, `{a,b}`, `{N..M}`), or `Array(String)` of keys.
+- **`format`**: optional input format (`parquet`, `arrow_file`, `arrow_stream`, `csv`, `csv_with_column_names`, `tsv`, `json_lines`, `protobuf`, `msgpack`, `npy`, etc.). Omitted or `''` infers the format from the file extension.
+- **`structure`**: optional SQL schema (`'id UInt64, event String, amount Float64'`). When omitted, CoordinatorDB infers and caches the schema automatically.
+- **`compression`**: `'auto'` (default), `'none'`, `'gzip'`, or `'zstd'`.
+
+### Query Parquet with HTTP Range Reads and Column Projection
+
+Parquet and Arrow IPC files are read over HTTP Range requests with footer prefetching (`128 KiB` tail read + forward read-ahead). Only the columns referenced by your query are fetched from the object:
+
+```sql
+SELECT
+    region,
+    count(*) AS orders,
+    round(sum(amount), 2) AS revenue
+FROM r2('r2_lake', 'orders/2026/{01..12}/*.parquet')
+WHERE status = 'paid'
+GROUP BY region
+ORDER BY revenue DESC;
+```
+
+### Query Compressed JSON Lines or CSV
+
+```sql
+SELECT id, customer, amount
+FROM s3('s3_minio', 'raw/orders-*.jsonl.zst')
+WHERE amount >= 100
+ORDER BY id
+LIMIT 20;
+```
+
+### Virtual Metadata Columns (`_file`, `_path`, `_size`)
+
+Every `s3()` and `r2()` scan provides three hidden virtual columns that are excluded from `SELECT *` unless you request them by name:
+
+- `_file` (`String`): object basename (for example, `part-0001.parquet`).
+- `_path` (`String`): full key inside the bucket (including any connection `<prefix>`).
+- `_size` (`UInt64`): object size in bytes.
+
+```sql
+SELECT
+    _file,
+    any(_size) AS bytes,
+    count(*) AS rows
+FROM r2('r2_lake', 'orders/2026/*.parquet')
+GROUP BY _file
+ORDER BY _file;
+```
+
+## 4. Inline URLs and Credential Redaction
+
+When you do not want to edit `config.xml` for a one-off query, pass a URL directly (`s3://bucket/key`, `r2://bucket/key`, `https://...`, or `http://...`) and supply connection options in trailing `SETTINGS`:
+
+```sql
+SELECT count(*)
+FROM r2(
+    'r2://analytics-lake/warehouse/orders/2026/*.parquet',
+    SETTINGS
+        account_id = '0123456789abcdef0123456789abcdef',
+        jurisdiction = 'default',
+        access_key_id = 'your-access-key-id',
+        secret_access_key = 'your-secret-access-key'
+);
+```
+
+Security safeguards for inline URLs:
+
+- **Automatic secret redaction**: `secret_access_key` and `session_token` literals are automatically replaced with `'***'` in server logs, `system.running_queries`, and `system.client_history`.
+- **No server env leakage**: `credentials_from_env = 1` is forbidden in inline SQL (`ACCESS_DENIED`, code `1106`). Declare a named `<connection>` in `config.xml` to use server environment variables safely.
+- **SSRF protection**: inline custom endpoints pointing to loopback, private networks, link-local, or cloud metadata addresses are blocked in server mode. Configure private MinIO/S3 endpoints under `<connections>` in `config.xml` instead.
+
+## 5. Export Data with `INSERT INTO FUNCTION`
+
+Write query results straight back to S3 or R2 using any supported output format:
+
+```sql
+-- Export a summary table to Parquet on R2
+INSERT INTO FUNCTION r2('r2_lake', 'exports/2026-summary.parquet', 'parquet')
+SELECT region, count(*) AS orders, sum(amount) AS revenue
+FROM orders
+GROUP BY region;
+
+-- Export compressed CSV with explicit column types
+INSERT INTO FUNCTION s3(
+    's3_minio',
+    'exports/top_customers.csv.gz',
+    'csv_with_column_names',
+    'customer String, total Float64',
+    'gzip'
+)
+SELECT customer, sum(amount)
+FROM orders
+GROUP BY customer
+ORDER BY sum(amount) DESC
+LIMIT 100;
+```
+
+Write behavior:
+
+- **Overwrite by default**: writing to an existing key replaces it atomically once the upload completes.
+- **Prevent overwrites**: pass `SETTINGS if_not_exists = 1` as the trailing argument inside `s3(...)` / `r2(...)` to fail with `OBJECT_STORAGE_ERROR` (`3003`) if the target object already exists.
+- **Streaming multipart upload**: large outputs stream in fixed-size parts (`<multipart_chunk_size>`, default `8 MiB`). If the query fails or is cancelled mid-export, the in-progress multipart upload is automatically aborted so incomplete objects are never published.
+
+## 6. Scale Across Shards with `s3Cluster()` and `r2Cluster()`
+
+In a multi-node CoordinatorDB cluster, `s3Cluster(cluster_name, ...)` and `r2Cluster(cluster_name, ...)` distribute object I/O across every live shard (and also work in single-node mode with cluster `'default'`):
+
+```sql
+-- Distributed read: coordinator lists matching objects once, balances keys
+-- across live shards by byte size, and stream-merges the results
+SELECT
+    region,
+    count(*) AS orders,
+    sum(amount) AS revenue
+FROM r2Cluster('default', 'r2_lake', 'orders/2026/**/*.parquet')
+GROUP BY region
+ORDER BY revenue DESC;
+```
+
+### Parallel Per-Shard Export
+
+Export a distributed table in parallel from every live shard by including `{shard}` in the output path (if omitted, CoordinatorDB appends `_<shard_id>` before the file extension automatically):
+
+```sql
+INSERT INTO FUNCTION r2Cluster(
+    'default',
+    'r2_lake',
+    'exports/orders_{shard}.parquet',
+    'parquet'
+)
+SELECT id, region, amount
+FROM orders;
+```
+
+To export a distributed table into a **single** combined file instead, run `INSERT INTO FUNCTION r2(...)` (non-cluster function) — the coordinator streams rows from all shards into one output object.
+
+## See Also
+
+- [Data Sources](../../data/data-sources.mdx)
+- [Table Functions](../../sql/functions/table-functions.mdx)
+- [Store Tables Directly on Cloudflare R2](./store-tables-on-cloudflare-r2.mdx)
+- [Connect AWS S3 or MinIO](./connect-aws-s3-or-minio.mdx)

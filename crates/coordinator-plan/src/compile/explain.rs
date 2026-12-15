@@ -65,6 +65,7 @@ impl Description<'_> {
             PlanNode::SortingKeyScan(scan) => {
                 writeln!(self.text, "Read from {}", scan.table).unwrap();
                 if !scan.indexes.is_empty()
+                    || !scan.partition_filter.is_empty()
                     || scan.text.is_some()
                     || scan.qbit.is_some()
                     || !scan.projection_keys.is_empty()
@@ -203,6 +204,7 @@ impl Description<'_> {
             PlanNode::Values { .. } => self.text.push_str("Values\n"),
             PlanNode::Explain { .. } => self.text.push_str("Explain\n"),
             PlanNode::Insert(_)
+            | PlanNode::InsertFunction(_)
             | PlanNode::Update(_)
             | PlanNode::Delete(_)
             | PlanNode::Merge(_) => unreachable!("EXPLAIN compiles a SELECT"),

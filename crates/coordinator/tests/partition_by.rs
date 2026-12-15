@@ -186,7 +186,7 @@ fn partition_by_validation_and_alter_column_guards() {
     assert_eq!(
         failure(
             &mut db,
-            "CREATE TABLE bad_nd(id Int64) ENGINE = MergeColumns PARTITION BY rand() ORDER BY id",
+            "CREATE TABLE bad_nd(id Int64) ENGINE = MergeColumns PARTITION BY random_uint32() ORDER BY id",
         ),
         ErrorCode::InvalidDefinition
     );
@@ -349,10 +349,10 @@ fn partition_pruning_queries_and_explain() {
         70
     );
 
-    // EXPLAIN INDEXES reports partition pruning before opening pruned parts.
+    // EXPLAIN reports partition pruning before opening pruned parts.
     let explain = rows(
         &mut db,
-        "EXPLAIN INDEXES SELECT id FROM metrics WHERE to_yyyymm(ts) = 202502",
+        "EXPLAIN SELECT id FROM metrics WHERE to_yyyymm(ts) = 202502",
     );
     let plan_text = explain.into_iter().flatten().collect::<Vec<_>>().join("\n");
     assert!(

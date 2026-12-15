@@ -432,8 +432,13 @@ impl PartMeta {
      * key column is no column of the record.
      */
     pub fn encode(&self) -> Result<Vec<u8>> {
-        let version = if self.columns.iter().any(|c| !c.string_cycle.is_empty()) {
+        let has_partition = self.partition.partition_id != crate::partition::PartitionId::ALL
+            || !self.partition.partition_values.is_empty()
+            || !self.partition.col_minmax.is_empty();
+        let version = if has_partition {
             META_VERSION
+        } else if self.columns.iter().any(|c| !c.string_cycle.is_empty()) {
+            16
         } else if self.columns.iter().any(|c| c.bound_rows.is_some()) {
             15
         } else if self.columns.iter().any(|c| c.bounds.is_some()) {

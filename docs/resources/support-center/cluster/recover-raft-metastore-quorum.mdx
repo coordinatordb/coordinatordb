@@ -1,0 +1,41 @@
+---
+title: "How do I diagnose NO_METASTORE_QUORUM (code 5009) in a cluster?"
+description: "Check Raft metastore voting quorum health in system.metastore and restore unreachable voter nodes so cluster DDL and 2PC commits succeed."
+language: en
+kbCategory: cluster
+navigation:
+  label: "Diagnose NO_METASTORE_QUORUM in a cluster"
+---
+
+# How do I diagnose `NO_METASTORE_QUORUM` (code `5009`) in a cluster?
+
+Cluster DDL, topology updates, and multi-shard two-phase commits require a strict majority of voting Raft metastore nodes to be online and reachable. When fewer than `(voters / 2) + 1` voting nodes can communicate, writes return `NO_METASTORE_QUORUM` (code `5009`) or `NOT_METASTORE_LEADER` (code `5010`).
+
+## 1. Inspect metastore quorum health
+
+Run the following query on any reachable cluster node:
+
+```sql
+SELECT node_id, role, leader_id, voters_count, quorum_healthy
+FROM system.metastore;
+```
+
+Also verify node connectivity and replication state:
+
+```sql
+SELECT shard_id, node_id, address, role
+FROM system.nodes
+ORDER BY shard_id, node_id;
+```
+
+## 2. Restore quorum safely
+
+- Bring unreachable voter nodes back online and verify inter-node TLS certificates and `<cluster><self><secret>` credentials match across peers.
+- Once a majority of voters can reach each other, the Raft metastore elects a leader automatically and reconciles any in-doubt distributed transactions (`system.distributed_transactions`).
+- Always deploy an **odd number of voting nodes** (3 or 5) so losing a single node never breaks quorum.
+
+## Related
+
+- [Raft Metastore](../../../cluster/metastore.mdx)
+- [Scale and Fail Over with the Built-In Raft Metastore](../../../guides/cluster/scale-and-failover-with-raft-metastore.mdx)
+- [Troubleshooting](../../../troubleshooting.mdx)

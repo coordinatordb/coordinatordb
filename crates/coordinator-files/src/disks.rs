@@ -576,7 +576,7 @@ impl FileStore for DiskRegistry {
         if let Some(path) = self.paths.get(disk) {
             return Ok(path.to_string_lossy().into_owned());
         }
-        store.disk_path(disk)
+        store.disk_path("default")
     }
 
     fn disk_space(&self, disk: &str) -> Result<Option<DiskSpace>> {
@@ -626,7 +626,7 @@ impl FileStore for DiskRegistry {
 
     fn disk_info(&self, disk: &str) -> Result<Option<DiskInfo>> {
         let store = self.store(disk)?;
-        let Some(mut info) = store.disk_info(disk)? else {
+        let Some(mut info) = store.disk_info("default")? else {
             return Ok(None);
         };
         info.name = disk.to_string();
@@ -963,6 +963,8 @@ mod tests {
         let cold = std::env::temp_dir().join(format!("disk_tier_cold_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&cold);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&cold).unwrap();
         let default: Arc<dyn FileStore> = Arc::new(DiskFiles::new(&root));
         let cold_store: Arc<dyn FileStore> = Arc::new(DiskFiles::new(&cold));
         let files = DiskRegistry::new(

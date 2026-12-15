@@ -36,6 +36,8 @@ pub(crate) mod dml;
 pub(crate) mod generated;
 /** Stream rows into an append-only engine after defaults and constraints are evaluated. */
 pub(crate) mod insert;
+/** Stream rows into a writable external table function (`INSERT INTO FUNCTION s3/r2`). */
+pub(crate) mod insert_function;
 /** Runtime execution of compiled SQL triggers (`BEFORE`/`AFTER`, `ROW`/`STATEMENT`). */
 pub(crate) mod trigger;
 

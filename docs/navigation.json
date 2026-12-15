@@ -7,6 +7,7 @@
         "overview",
         "installation",
         "quickstart",
+        "mcp",
         "changelog",
         "glossary"
       ]
@@ -227,6 +228,7 @@
           "pages": [
             "guides/cloud-storage/store-tables-on-cloudflare-r2",
             "guides/cloud-storage/connect-aws-s3-or-minio",
+            "guides/cloud-storage/query-s3-and-r2-with-sql",
             "guides/cloud-storage/partitioning-ttl-s3-r2",
             "guides/cloud-storage/auto-spillover-and-zero-copy-cold-starts"
           ]
@@ -511,6 +513,85 @@
         "dev/architecture",
         "dev/benchmarks",
         "troubleshooting"
+      ]
+    },
+    {
+      "group": "Support Center",
+      "pages": [
+        "resources/support-center/index",
+        {
+          "group": "Cloud storage & backups",
+          "pages": [
+            "resources/support-center/cloud-storage/store-mergecolumns-tables-on-s3-or-r2"
+          ]
+        },
+        {
+          "group": "Cluster & replication",
+          "pages": [
+            "resources/support-center/cluster/recover-raft-metastore-quorum"
+          ]
+        },
+        {
+          "group": "Configuration & settings",
+          "pages": [
+            "resources/support-center/configuration/configure-native-tcp-tls"
+          ]
+        },
+        {
+          "group": "Data import & export",
+          "pages": [
+            "resources/support-center/data-import/query-parquet-csv-json-files-directly",
+            "resources/support-center/data-import/handle-too-many-partitions-per-insert"
+          ]
+        },
+        {
+          "group": "Materialized views & projections",
+          "pages": [
+            "resources/support-center/materialized-views/incremental-vs-refreshable-materialized-views",
+            "resources/support-center/materialized-views/modify-refresh-schedule-append-view"
+          ]
+        },
+        {
+          "group": "Performance & optimization",
+          "pages": [
+            "resources/support-center/performance/prevent-out-of-memory-with-disk-spilling",
+            "resources/support-center/performance/choose-sorting-key-vs-skipping-indexes-vs-projections"
+          ]
+        },
+        {
+          "group": "Queries & SQL",
+          "pages": [
+            "resources/support-center/queries-sql/why-select-row-order-differs-from-table-order-by",
+            "resources/support-center/queries-sql/bare-union-expected-all-or-distinct"
+          ]
+        },
+        {
+          "group": "Security & access control",
+          "pages": [
+            "resources/support-center/security/create-read-only-user-or-role",
+            "resources/support-center/security/expose-http-api-and-playground-remotely"
+          ]
+        },
+        {
+          "group": "Setup & installation",
+          "pages": [
+            "resources/support-center/setup/connect-cli-http-and-playground"
+          ]
+        },
+        {
+          "group": "Tables & schema",
+          "pages": [
+            "resources/support-center/tables-schema/change-table-vs-alter-table",
+            "resources/support-center/tables-schema/use-expressions-in-order-by-with-realized-columns"
+          ]
+        },
+        {
+          "group": "Troubleshooting & errors",
+          "pages": [
+            "resources/support-center/troubleshooting/resolve-too-many-parts-on-insert",
+            "resources/support-center/troubleshooting/database-in-use-lock-error"
+          ]
+        }
       ]
     }
   ]

@@ -317,6 +317,218 @@ impl R2DiskConfig {
     }
 }
 
+/**
+ * Common bucket, authentication, timeout, and concurrency settings shared by external
+ * `<connections>` entries (S3 and Cloudflare R2) used by `s3()` / `r2()` table functions.
+ */
+#[derive(Clone, PartialEq, Eq)]
+pub struct ObjectConnectionCommon {
+    /** Remote bucket name (must be non-empty). */
+    pub bucket: String,
+    /** Optional key prefix inside the bucket (normalized without leading/trailing `/`). */
+    pub prefix: String,
+    /** Explicit access key ID (redacted in `Debug`). */
+    pub access_key_id: Option<String>,
+    /** Explicit secret access key (redacted in `Debug`). */
+    pub secret_access_key: Option<String>,
+    /** Optional temporary session token (redacted in `Debug`). */
+    pub session_token: Option<String>,
+    /** Read credentials from environment (`AWS_*` / `R2_*`) when explicit keys are omitted. */
+    pub credentials_from_env: bool,
+    /** Reject `INSERT INTO FUNCTION` writes against this connection with `OBJECT_STORAGE_READ_ONLY`. */
+    pub read_only: bool,
+    /** Uniform multipart upload chunk size in bytes (minimum `5 MiB`, default `8 MiB`). */
+    pub multipart_chunk_size: u64,
+    /** Maximum concurrent remote part uploads/downloads for this connection. */
+    pub max_concurrency: usize,
+    /** Per-request HTTP timeout in milliseconds. */
+    pub request_timeout_ms: u64,
+    /** Maximum retry attempts for transient remote errors. */
+    pub max_retries: usize,
+}
+
+impl Default for ObjectConnectionCommon {
+    fn default() -> Self {
+        Self {
+            bucket: String::new(),
+            prefix: String::new(),
+            access_key_id: None,
+            secret_access_key: None,
+            session_token: None,
+            credentials_from_env: false,
+            read_only: false,
+            multipart_chunk_size: DEFAULT_MULTIPART_CHUNK_SIZE,
+            max_concurrency: DEFAULT_OBJECT_MAX_CONCURRENCY,
+            request_timeout_ms: DEFAULT_OBJECT_REQUEST_TIMEOUT_MS,
+            max_retries: DEFAULT_OBJECT_MAX_RETRIES,
+        }
+    }
+}
+
+impl ObjectConnectionCommon {
+    /** Normalized prefix without leading or trailing slashes. */
+    pub fn normalized_prefix(&self) -> &str {
+        self.prefix.trim_matches('/')
+    }
+
+    /** Human-readable authentication mode label exposed by `system.storage_connections`. */
+    pub fn auth_mode(&self) -> &'static str {
+        if self.access_key_id.is_some() || self.secret_access_key.is_some() {
+            "static"
+        } else if self.credentials_from_env {
+            "env"
+        } else {
+            "anonymous"
+        }
+    }
+}
+
+impl fmt::Debug for ObjectConnectionCommon {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ObjectConnectionCommon")
+            .field("bucket", &self.bucket)
+            .field("prefix", &self.prefix)
+            .field(
+                "access_key_id",
+                &self.access_key_id.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "secret_access_key",
+                &self.secret_access_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "session_token",
+                &self.session_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("credentials_from_env", &self.credentials_from_env)
+            .field("read_only", &self.read_only)
+            .field("multipart_chunk_size", &self.multipart_chunk_size)
+            .field("max_concurrency", &self.max_concurrency)
+            .field("request_timeout_ms", &self.request_timeout_ms)
+            .field("max_retries", &self.max_retries)
+            .finish()
+    }
+}
+
+/** Named external AWS S3 or S3-compatible connection configured under `<connections>`. */
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct S3ConnectionConfig {
+    /** AWS region (e.g. `us-east-1`). */
+    pub region: String,
+    /** Optional custom S3 endpoint URL (for MinIO, Ceph, Wasabi, Backblaze B2, LocalStack). */
+    pub endpoint: Option<String>,
+    /** Force path-style addressing (`https://endpoint/bucket/key`). */
+    pub force_path_style: bool,
+    /** Allow unencrypted HTTP endpoints (for local development / MinIO). */
+    pub allow_http: bool,
+    /** Common bucket, authentication, and transport parameters. */
+    pub common: ObjectConnectionCommon,
+}
+
+impl Default for S3ConnectionConfig {
+    fn default() -> Self {
+        Self {
+            region: "us-east-1".to_string(),
+            endpoint: None,
+            force_path_style: false,
+            allow_http: false,
+            common: ObjectConnectionCommon::default(),
+        }
+    }
+}
+
+impl S3ConnectionConfig {
+    /** Non-secret display root URI (`s3://bucket[/prefix]/`). */
+    pub fn display_uri(&self) -> String {
+        let prefix = self.common.normalized_prefix();
+        if prefix.is_empty() {
+            format!("s3://{}/", self.common.bucket)
+        } else {
+            format!("s3://{}/{prefix}/", self.common.bucket)
+        }
+    }
+}
+
+/** Named external Cloudflare R2 connection configured under `<connections>`. */
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct R2ConnectionConfig {
+    /** Cloudflare Account ID (32-hex identifier used to build the canonical R2 endpoint). */
+    pub account_id: String,
+    /** Jurisdiction (`default`, `eu`, `fedramp`). */
+    pub jurisdiction: R2Jurisdiction,
+    /** Optional explicit endpoint override (for custom proxy or local emulator tests). */
+    pub endpoint: Option<String>,
+    /** Allow unencrypted HTTP endpoint (only with explicit custom `endpoint`). */
+    pub allow_http: bool,
+    /** Common bucket, authentication, and transport parameters. */
+    pub common: ObjectConnectionCommon,
+}
+
+impl R2ConnectionConfig {
+    /** Effective R2 S3-compatible endpoint URL. */
+    pub fn resolved_endpoint(&self) -> String {
+        if let Some(ep) = &self.endpoint {
+            ep.trim_end_matches('/').to_string()
+        } else {
+            self.jurisdiction.endpoint_url(&self.account_id)
+        }
+    }
+
+    /** Non-secret display root URI (`r2://bucket[/prefix]/`). */
+    pub fn display_uri(&self) -> String {
+        let prefix = self.common.normalized_prefix();
+        if prefix.is_empty() {
+            format!("r2://{}/", self.common.bucket)
+        } else {
+            format!("r2://{}/{prefix}/", self.common.bucket)
+        }
+    }
+}
+
+/** Backend kind of one named external object storage connection (`<connections>`). */
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ObjectConnectionKind {
+    /** Amazon S3 or S3-compatible bucket connection. */
+    S3(S3ConnectionConfig),
+    /** Cloudflare R2 bucket connection. */
+    R2(R2ConnectionConfig),
+}
+
+/** One named external object storage connection declared under `<connections>` in `config.xml`. */
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectConnectionConfig {
+    /** Unique connection name referenced from SQL (`s3('name', ...)` / `r2('name', ...)`). */
+    pub name: String,
+    /** Provider kind and connection-specific parameters. */
+    pub kind: ObjectConnectionKind,
+}
+
+impl ObjectConnectionConfig {
+    /** Construct an S3 or S3-compatible external connection. */
+    pub fn s3(name: impl Into<String>, config: S3ConnectionConfig) -> Self {
+        Self {
+            name: name.into(),
+            kind: ObjectConnectionKind::S3(config),
+        }
+    }
+
+    /** Construct a Cloudflare R2 external connection. */
+    pub fn r2(name: impl Into<String>, config: R2ConnectionConfig) -> Self {
+        Self {
+            name: name.into(),
+            kind: ObjectConnectionKind::R2(config),
+        }
+    }
+
+    /** Common bucket, auth, and transport settings for this connection. */
+    pub fn common(&self) -> &ObjectConnectionCommon {
+        match &self.kind {
+            ObjectConnectionKind::S3(cfg) => &cfg.common,
+            ObjectConnectionKind::R2(cfg) => &cfg.common,
+        }
+    }
+}
+
 /** Storage backend type of one configured disk. */
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiskKind {
@@ -417,6 +629,8 @@ pub struct StorageConfig {
     pub policies: BTreeMap<String, Vec<String>>,
     /** Policy used by tables without an explicit `storage_policy` setting. */
     pub default_policy: String,
+    /** Named external S3/R2 connections (`<connections>`) for `s3()` / `r2()` table functions. */
+    pub connections: Vec<ObjectConnectionConfig>,
 }
 
 impl StorageConfig {
@@ -580,6 +794,72 @@ impl StorageConfig {
                 }
             }
         }
+        let mut conn_names = BTreeSet::new();
+        for conn in &self.connections {
+            if conn.name.trim().is_empty() {
+                return Err(config_error("connection names must not be empty"));
+            }
+            if conn.name.contains("://") {
+                return Err(config_error(format!(
+                    "connection name '{}' must not contain '://'",
+                    conn.name
+                )));
+            }
+            if !conn_names.insert(conn.name.clone()) {
+                return Err(config_error(format!(
+                    "connection '{}' is repeated",
+                    conn.name
+                )));
+            }
+            match &conn.kind {
+                ObjectConnectionKind::S3(s3) => {
+                    if s3.region.trim().is_empty() {
+                        return Err(config_error(format!(
+                            "S3 connection '{}' requires a non-empty <region>",
+                            conn.name
+                        )));
+                    }
+                    if let Some(ep) = &s3.endpoint {
+                        if ep.trim().is_empty() {
+                            return Err(config_error(format!(
+                                "S3 connection '{}' endpoint must not be empty",
+                                conn.name
+                            )));
+                        }
+                        if ep.starts_with("http://") && !s3.allow_http {
+                            return Err(config_error(format!(
+                                "S3 connection '{}' uses http:// endpoint without allow_http = true",
+                                conn.name
+                            )));
+                        }
+                    }
+                    validate_connection_common(&conn.name, &s3.common)?;
+                }
+                ObjectConnectionKind::R2(r2) => {
+                    if r2.account_id.trim().is_empty() && r2.endpoint.is_none() {
+                        return Err(config_error(format!(
+                            "R2 connection '{}' requires <account_id> (or explicit <endpoint>)",
+                            conn.name
+                        )));
+                    }
+                    if let Some(ep) = &r2.endpoint {
+                        if ep.trim().is_empty() {
+                            return Err(config_error(format!(
+                                "R2 connection '{}' endpoint must not be empty",
+                                conn.name
+                            )));
+                        }
+                        if ep.starts_with("http://") && !r2.allow_http {
+                            return Err(config_error(format!(
+                                "R2 connection '{}' uses http:// endpoint without allow_http = true",
+                                conn.name
+                            )));
+                        }
+                    }
+                    validate_connection_common(&conn.name, &r2.common)?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -672,6 +952,35 @@ fn validate_object_common(
                 cache.block_size
             )));
         }
+    }
+    Ok(())
+}
+
+fn validate_connection_common(name: &str, common: &ObjectConnectionCommon) -> Result<()> {
+    if common.bucket.trim().is_empty() {
+        return Err(config_error(format!(
+            "object connection '{name}' requires a non-empty <bucket>"
+        )));
+    }
+    if common.prefix.split('/').any(|segment| segment == "..") {
+        return Err(config_error(format!(
+            "object connection '{name}' prefix must not contain '..'"
+        )));
+    }
+    if common.multipart_chunk_size < MIN_MULTIPART_CHUNK_SIZE {
+        return Err(config_error(format!(
+            "object connection '{name}' multipart_chunk_size must be at least {MIN_MULTIPART_CHUNK_SIZE} bytes"
+        )));
+    }
+    if common.max_concurrency == 0 {
+        return Err(config_error(format!(
+            "object connection '{name}' max_concurrency must be at least 1"
+        )));
+    }
+    if common.request_timeout_ms == 0 {
+        return Err(config_error(format!(
+            "object connection '{name}' request_timeout_ms must be greater than 0"
+        )));
     }
     Ok(())
 }

@@ -257,6 +257,7 @@ pub(crate) struct Shared {
     pub(crate) distributed_transactions: Arc<SharedDistributedTransactionSource>,
     pub(crate) system_logs: Option<Arc<SystemLogService>>,
     pub(crate) mv_scheduler: Option<Arc<crate::mv_refresh::MaterializedViewScheduler>>,
+    pub(crate) object_storage: Arc<crate::object_storage::EngineObjectStorage>,
     pub(crate) block_private_url_networks: bool,
 }
 
@@ -296,6 +297,7 @@ impl ServerContext {
                     .mv_scheduler
                     .as_ref()
                     .map(crate::mv_refresh::MaterializedViewScheduler::clone_owner),
+                object_storage: Arc::clone(&engine.object_storage),
                 block_private_url_networks: engine.block_private_url_networks,
             }),
         }
@@ -309,6 +311,13 @@ impl ServerContext {
     /** Shared virtual [`FileStore`] backing this server's databases. */
     pub fn files(&self) -> Arc<dyn FileStore> {
         Arc::clone(&self.shared.files)
+    }
+
+    /** Shared external S3/R2 connection registry (`<connections>`). */
+    pub fn object_connection_registry(
+        &self,
+    ) -> Arc<coordinator_object_store::ObjectConnectionRegistry> {
+        Arc::clone(self.shared.object_storage.registry())
     }
 
     /** Sample available and total bytes of the database directory's filesystem. */

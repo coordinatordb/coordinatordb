@@ -319,23 +319,32 @@ pub(crate) fn formatted_insert_prefix(sql: &str) -> Result<Option<FormattedInser
             TokenKind::Eof | TokenKind::Semicolon => return Ok(None),
             TokenKind::Keyword(Keyword::Insert) if previous.is_none() => {}
             TokenKind::Keyword(Keyword::Values) => {
+                // `INSERT INTO t DEFAULT VALUES ...` is not a raw formatted payload.
+                if matches!(
+                    previous.as_ref().map(|t| &t.kind),
+                    Some(TokenKind::Keyword(Keyword::Default))
+                ) {
+                    return Ok(None);
+                }
                 let consumed = statement_prefix_len(sql)?.unwrap_or(sql.len());
-                // Parameterized `INSERT INTO t VALUES ($1, ?)` must go through the SQL
-                // parser rather than the raw `sql_values` literal decoder.
+                // Parameterized `INSERT INTO t VALUES ($1, ?)` and SQL clauses such as
+                // `ON CONFLICT` / `RETURNING` must go through the SQL parser rather than
+                // the raw `sql_values` literal decoder.
                 let mut probe = Lexer::new(&sql[token.end..consumed]);
                 let mut probe_prev: Option<Token> = None;
-                let mut has_param = false;
+                let mut needs_sql_parser = false;
                 while let Ok(tok) = probe.next_token(probe_prev.as_ref()) {
                     match tok.kind {
                         TokenKind::Eof | TokenKind::Semicolon => break,
-                        TokenKind::Param(_) => {
-                            has_param = true;
+                        TokenKind::Param(_)
+                        | TokenKind::Keyword(Keyword::Returning | Keyword::On) => {
+                            needs_sql_parser = true;
                             break;
                         }
                         _ => probe_prev = Some(tok),
                     }
                 }
-                if has_param {
+                if needs_sql_parser {
                     return Ok(None);
                 }
                 let mut data_start = token.end;
@@ -743,7 +752,7 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /** Length of a nonempty `$tag$` heredoc tag at the cursor, excluding dollars. */
+    /** Length of a `$tag$` or `$$` heredoc tag at the cursor, excluding dollars. */
     fn heredoc_tag_len(&self) -> Option<usize> {
         if self.peek() != Some(b'$') {
             return None;
@@ -756,7 +765,7 @@ impl<'a> Lexer<'a> {
         {
             end += 1;
         }
-        (end > self.pos + 1 && self.bytes.get(end) == Some(&b'$')).then_some(end - self.pos - 1)
+        (self.bytes.get(end) == Some(&b'$')).then_some(end - self.pos - 1)
     }
 
     /**

@@ -1375,12 +1375,12 @@ impl AggregateFunction for ArgExtremum {
             .iter()
             .map(|ty| ty.storage_type().remove_low_cardinality_recursive())
             .collect();
-        let nullable = types.iter().any(DataType::is_nullable);
-        let return_type = if nullable {
+        let return_type = if types.iter().any(DataType::is_nullable) {
             types[0].make_nullable()
         } else {
             types[0].clone()
         };
+        let nullable = return_type.is_nullable();
         Ok(BoundAggregate {
             return_type,
             kernel: Arc::new(ArgExtremumKernel {

@@ -435,7 +435,7 @@ fn build_sample_key(
         DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64
     ) {
         return Err(Error::new(
-            ErrorCode::IllegalTypeOfArgument,
+            ErrorCode::InvalidDefinition,
             format!(
                 "SAMPLE BY expression must return an unsigned integer type (UInt8, UInt16, UInt32, or UInt64), got {data_type}"
             ),

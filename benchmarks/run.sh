@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-if [[ " $* " != *" vector_search "* && " $* " != *" hybrid_search "* && " $* " != *" --profile "* ]]; then
+if [[ " $* " == *" --qdrant "* || ( " $* " != *" vector_search "* && " $* " != *" hybrid_search "* && " $* " != *" --profile "* ) ]]; then
   if ! command -v docker >/dev/null 2>&1; then
     echo "Docker is required to run the comparative benchmarks." >&2
     exit 1

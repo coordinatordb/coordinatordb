@@ -463,18 +463,21 @@ pub fn build_distributed_dag(
     })
 }
 
+/** Constant root-level `LIMIT` / `OFFSET` and optional `WITH TIES` bounds. */
+type RootLimitPlan = (
+    Option<u64>,
+    u64,
+    Vec<SortKey>,
+    Option<RowBound>,
+    Option<RowBound>,
+);
+
 /** Parsed root-level `ORDER BY` + `LIMIT`/`OFFSET`/`WITH TIES` + hidden-sort projection. */
 struct RootGatherPlan {
     /** Optional final projection that only drops trailing hidden sort columns (`0..V`). */
     trim_project: Option<(Vec<EvalExpr>, Vec<DataType>)>,
     /** Optional constant `LIMIT` / `OFFSET` + `WITH TIES`. */
-    limit: Option<(
-        Option<u64>,
-        u64,
-        Vec<SortKey>,
-        Option<RowBound>,
-        Option<RowBound>,
-    )>,
+    limit: Option<RootLimitPlan>,
     /** Optional root `Sort` node keys & input types. */
     sort: Option<(Vec<DataType>, Vec<SortKey>, Option<SortLimit>)>,
 }
@@ -516,16 +519,8 @@ fn extract_root_gather(mut node: PlanNode, visible_columns: usize) -> (PlanNode,
             tie_keys,
             ..
         } => {
-            let lim_ok = match limit {
-                None => true,
-                Some(RowBound::Known(RowCount::Head(_))) => true,
-                _ => false,
-            };
-            let off_ok = match offset {
-                None => true,
-                Some(RowBound::Known(RowCount::Head(_))) => true,
-                _ => false,
-            };
+            let lim_ok = matches!(limit, None | Some(RowBound::Known(RowCount::Head(_))));
+            let off_ok = matches!(offset, None | Some(RowBound::Known(RowCount::Head(_))));
             lim_ok && off_ok && tie_keys.is_empty()
         }
         _ => false,

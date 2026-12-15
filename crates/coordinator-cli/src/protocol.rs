@@ -3829,7 +3829,7 @@ mod tests {
         });
         assert_eq!(
             payload,
-            b"\x02\x00\x00\x00\x11\x00\x00\x050.1.0\x00\x03cli\
+            b"\x02\x00\x00\x00\x14\x00\x00\x050.1.0\x00\x03cli\
               \x00\x02\x00\x04\x00\x05\x00\x00\x00\x00\x00\x00\x00\x2a\
               oshostagent\x00\x05alice\x00\x06secretdefault"
         );
@@ -3851,7 +3851,7 @@ mod tests {
         let response = hello_response("0.1.0", "data", MAX_FRAME as u32);
         assert_eq!(
             response,
-            b"\x00\x00\x00\x00\x11\x01\x00\x00\x00\x00\x050.1.0data"
+            b"\x00\x00\x00\x00\x14\x01\x00\x00\x00\x00\x050.1.0data"
         );
         let hello = ServerHello {
             protocol: PROTOCOL_VERSION,
@@ -3902,14 +3902,14 @@ mod tests {
                 "invalid completion request",
             ),
             (b"\x02\x00\x00", "invalid hello request"),
-            (b"\x02\x00\x00\x00\x11", "invalid hello request"),
-            (b"\x02\x00\x00\x00\x11\x00\xFF", "invalid hello request"),
+            (b"\x02\x00\x00\x00\x14", "invalid hello request"),
+            (b"\x02\x00\x00\x00\x14\x00\xFF", "invalid hello request"),
             (
-                b"\x02\x00\x00\x00\x11\x00\x00\x010",
+                b"\x02\x00\x00\x00\x14\x00\x00\x010",
                 "invalid hello request",
             ),
             (
-                b"\x02\x00\x00\x00\x11\x00\x00\x010\x00\x01\xFF",
+                b"\x02\x00\x00\x00\x14\x00\x00\x010\x00\x01\xFF",
                 "invalid hello request",
             ),
             (b"\x08\x00\x00", "invalid history request"),

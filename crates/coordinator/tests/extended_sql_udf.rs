@@ -525,7 +525,7 @@ fn sql_udaf_clauses_nulls_windows_grouping_parallel_spill_and_persistence() {
             "INSERT INTO big_mc SELECT number % 16 AS k, to_int64(number % 100) AS v FROM numbers(50000)",
         )
         .unwrap();
-        db.execute("SET max_threads = 4").unwrap();
+        db.execute("SET max_workers = 4").unwrap();
         let parallel_cmp = db
             .query(
                 "SELECT count() FROM ( \

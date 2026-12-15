@@ -1,0 +1,51 @@
+---
+title: "How do I evolve a table schema with CHANGE TABLE?"
+description: "Add, rename, modify, or drop columns, indexes, projections, and TTL rules on a live table using CHANGE TABLE."
+language: en
+kbCategory: tables-schema
+navigation:
+  label: "Evolve a table schema with CHANGE TABLE"
+---
+
+# How do I evolve a table schema with `CHANGE TABLE`?
+
+CoordinatorDB uses `CHANGE TABLE` to modify an existing table's columns, indexes, projections, TTL rules, partitions, and engine settings. Multiple commands can be combined in a single comma-separated statement.
+
+## Add, rename, modify, or drop columns
+
+Column operations always include the `COLUMN` keyword:
+
+```sql
+CHANGE TABLE events
+    ADD COLUMN IF NOT EXISTS region String DEFAULT 'us',
+    RENAME COLUMN kind TO event_kind,
+    MODIFY COLUMN amount Float64 DEFAULT 0.0,
+    DROP COLUMN IF EXISTS legacy_tag;
+```
+
+By default, column changes wait to finish before returning (`wait_for_alter = 1`).
+
+## Add and backfill indexes or projections
+
+Adding a skipping index or projection registers its metadata immediately for new data parts. To backfill existing parts, follow with `REALIZE` and set `wait_for_mutations = 2` if you want the statement to block until completion:
+
+```sql
+CHANGE TABLE events ADD INDEX IF NOT EXISTS idx_amount amount TYPE minmax;
+CHANGE TABLE events REALIZE INDEX idx_amount SETTINGS wait_for_mutations = 2;
+
+CHANGE TABLE events ADD PROJECTION IF NOT EXISTS by_region (SELECT * ORDER BY region, id);
+CHANGE TABLE events REALIZE PROJECTION by_region SETTINGS wait_for_mutations = 2;
+```
+
+## Update table settings
+
+Place `MODIFY SETTING` last when chaining multiple commands in one `CHANGE TABLE` statement:
+
+```sql
+CHANGE TABLE events MODIFY SETTING old_parts_retention = 120;
+```
+
+## Related
+
+- [CHANGE TABLE Statement](../../../sql/statements/change-table.mdx)
+- [Evolve a Live Table Schema Safely](../../../guides/tables/evolve-table-schema.mdx)

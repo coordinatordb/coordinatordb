@@ -37,7 +37,7 @@ use crate::key::compare_key_rows;
 use crate::mask::{GranuleSkips, removed_in};
 use crate::observer::Point;
 use crate::part::meta::PartTtl;
-use crate::part::reader::PartReader;
+use crate::part::reader::{PartReader, ReadAhead};
 use crate::part::writer::{FinishedPart, PartWriter};
 use crate::part::{PartName, part_dir};
 use crate::parts::PartEntry;
@@ -664,7 +664,9 @@ pub fn merge_parts<'f>(
     let codec = recompression(w, source.files(), &lifecycle_parts)?;
     let mut parts = Vec::with_capacity(inputs.len());
     for record in inputs {
-        let reader = source.open(record.name, w.table, w.key)?;
+        let reader = source
+            .open(record.name, w.table, w.key)?
+            .with_read_ahead(ReadAhead::Selected);
         if reader.meta().rows != record.rows {
             return Err(Error::format(format!(
                 "part {} of table {} holds {} rows, its entry {}",

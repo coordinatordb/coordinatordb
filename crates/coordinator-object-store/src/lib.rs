@@ -8,6 +8,7 @@
 pub mod backend;
 pub mod cache;
 pub mod metadata;
+pub mod provider;
 pub mod store;
 
 use std::sync::{Arc, OnceLock};
@@ -20,9 +21,16 @@ use coordinator_types::{Error, ErrorCode, Result};
 use object_store::memory::InMemory;
 use tokio::runtime::Handle as RuntimeHandle;
 
-pub use backend::{BackendMetrics, BackendMetricsSnapshot, ObjectBackend, RuntimeBridge};
+pub use backend::{
+    BackendMetrics, BackendMetricsSnapshot, ObjectBackend, ObjectMultipartWriter,
+    ObjectStreamReader, RemoteObjectMeta, RuntimeBridge,
+};
 pub use cache::LocalBlockCache;
 pub use metadata::{BlobRecord, GcEntry, MetadataSyncState, ObjectMetadataIndex};
+pub use provider::{
+    ConnectionSnapshot, InlineConnectionParams, ObjectConnectionRegistry, RegisteredConnection,
+    validate_inline_endpoint,
+};
 pub use store::ObjectFileStore;
 
 /** Lazily initialized shared async I/O runtime for embedded connections without a server runtime. */

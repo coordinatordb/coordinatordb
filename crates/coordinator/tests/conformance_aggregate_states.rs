@@ -567,11 +567,6 @@ fn combinator_calls_are_checked() {
     );
     assert_query_error(
         &mut db,
-        "SELECT groupConcatState(s ORDER BY s) FROM src",
-        ErrorCode::SyntaxError,
-    );
-    assert_query_error(
-        &mut db,
         "SELECT sumMerge(v) FROM src",
         ErrorCode::IllegalTypeOfArgument,
     );

@@ -21,3 +21,6 @@ coordinator-sql = { path = "../coordinator-sql" }
 coordinator-memory = { path = "../coordinator-memory" }
 coordinator-replication = { path = "../coordinator-replication" }
 elsa = "1.11"
+
+[lints]
+workspace = true

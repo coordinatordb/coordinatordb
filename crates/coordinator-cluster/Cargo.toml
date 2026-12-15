@@ -17,8 +17,12 @@ coordinator-fileformat = { path = "../coordinator-fileformat" }
 coordinator-output = { path = "../coordinator-output" }
 coordinator-storage = { path = "../coordinator-storage" }
 coordinator-plan = { path = "../coordinator-plan" }
+coordinator-functions = { path = "../coordinator-functions" }
 coordinator-catalog = { path = "../coordinator-catalog" }
 coordinator-columns = { path = "../coordinator-columns" }
 coordinator-collation = { path = "../coordinator-collation" }
 coordinator-expr = { path = "../coordinator-expr" }
 coordinator-memory = { path = "../coordinator-memory" }
+
+[lints]
+workspace = true

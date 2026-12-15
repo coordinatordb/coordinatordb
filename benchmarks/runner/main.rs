@@ -6,6 +6,12 @@ mod clickhouse;
 mod coordinator;
 #[path = "../duckdb/mod.rs"]
 mod duckdb;
+#[path = "../postgres/mod.rs"]
+mod postgres;
+#[path = "../qdrant/mod.rs"]
+mod qdrant;
+#[path = "../questdb/mod.rs"]
+mod questdb;
 
 mod cleanup;
 mod dataset;
@@ -26,6 +32,8 @@ use crate::model::{
     Attempt, Config, Database, DatabaseReport, Environment, RunReport, ScaleReport, Scenario,
     ScenarioReport, invalid, io, protocol,
 };
+use crate::postgres::Postgres;
+use crate::questdb::QuestDb;
 use coordinator_types::Result;
 use report::equivalent;
 use std::env;
@@ -41,6 +49,9 @@ Options:
   --rows N[,N...]    Event counts, underscores allowed (default: 100000,1000000)
   --100m             Run the 100,000,000-row preset (7 core scenarios unless --scenario is set)
   --duckdb           Include local DuckDB CLI in the comparative run
+  --postgres         Include Dockerized PostgreSQL in the comparative run
+  --questdb          Include Dockerized QuestDB in the comparative run
+  --qdrant           Include Dockerized Qdrant in vector_search / hybrid_search runs (uses ENGINE = Memory)
   --warmups N        Unmeasured validation runs per database (default: 1; at least one)
   --runs N           Measured runs per scenario (default: 5)
   --scenario NAME    Run only a scenario; may be repeated
@@ -52,6 +63,9 @@ Options:
 struct Arguments {
     config: Config,
     include_duckdb: bool,
+    include_postgres: bool,
+    include_questdb: bool,
+    include_qdrant: bool,
     profile: Option<PathBuf>,
     profile_seconds: u64,
 }
@@ -68,7 +82,7 @@ fn main() -> ExitCode {
         }
         Some(arguments) => match arguments.profile {
             Some(output) => profile::run(arguments.config, output, arguments.profile_seconds),
-            None => run(arguments.config, arguments.include_duckdb),
+            None => run(arguments),
         },
     });
     cleanup::cleanup();
@@ -82,7 +96,15 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(config: Config, include_duckdb: bool) -> Result<bool> {
+fn run(arguments: Arguments) -> Result<bool> {
+    let Arguments {
+        config,
+        include_duckdb,
+        include_postgres,
+        include_questdb,
+        include_qdrant,
+        ..
+    } = arguments;
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("benchmarks has a repository parent")
@@ -91,34 +113,56 @@ fn run(config: Config, include_duckdb: bool) -> Result<bool> {
         if config.scenarios.len() != 1 {
             return Err(invalid("vector_search must be run separately"));
         }
-        return vector::run(&root, config);
+        return vector::run(&root, config, include_qdrant);
     }
     if config.scenarios.iter().any(|name| name == "hybrid_search") {
         if config.scenarios.len() != 1 {
             return Err(invalid("hybrid_search must be run separately"));
         }
-        return hybrid::run(&root, config);
+        return hybrid::run(&root, config, include_qdrant);
+    }
+    if include_qdrant {
+        return Err(invalid(
+            "--qdrant only applies to --scenario vector_search or --scenario hybrid_search",
+        ));
     }
     let scenarios = scenario::load(&root.join("benchmarks/scenarios"), &config.scenarios)?;
     let temporary = tempfile::tempdir()?;
     cleanup::temporary_directory(temporary.path().to_path_buf());
-    let listeners = allocate_listeners()?;
+    let port_count = 3 + usize::from(include_postgres) + usize::from(include_questdb);
+    let listeners = allocate_listeners(port_count)?;
     let ports: Vec<u16> = listeners
         .iter()
         .map(|listener| listener.local_addr().map(|address| address.port()))
         .collect::<std::io::Result<_>>()?;
     drop(listeners);
 
+    let mut names = vec!["CoordinatorDB", "ClickHouse"];
     if include_duckdb {
-        println!("Starting isolated CoordinatorDB, ClickHouse, and DuckDB environments...");
-    } else {
-        println!("Starting isolated CoordinatorDB and ClickHouse environments...");
+        names.push("DuckDB");
     }
+    if include_postgres {
+        names.push("PostgreSQL");
+    }
+    if include_questdb {
+        names.push("QuestDB");
+    }
+    println!("Starting isolated {} environments...", names.join(", "));
     let coordinator = Coordinator::start(&root, temporary.path(), ports[0], ports[1])?;
     let clickhouse = ClickHouse::start(temporary.path(), ports[2])?;
+    let mut next_port = 3usize;
     let mut databases: Vec<Box<dyn Database>> = vec![Box::new(coordinator), Box::new(clickhouse)];
     if include_duckdb {
         databases.push(Box::new(DuckDb::start(temporary.path())?));
+    }
+    if include_postgres {
+        let port = ports[next_port];
+        next_port += 1;
+        databases.push(Box::new(Postgres::start(temporary.path(), port)?));
+    }
+    if include_questdb {
+        let port = ports[next_port];
+        databases.push(Box::new(QuestDb::start(temporary.path(), port)?));
     }
     let mut versions = Vec::new();
     for database in &databases {
@@ -135,6 +179,8 @@ fn run(config: Config, include_duckdb: bool) -> Result<bool> {
             rust: rust_version(),
             databases: versions,
             clickhouse_image: clickhouse::IMAGE.into(),
+            postgres_image: include_postgres.then(|| postgres::IMAGE.into()),
+            questdb_image: include_questdb.then(|| questdb::IMAGE.into()),
         },
         memory_metric: "Maximum tracked query memory observed by polling the database system table during execution; N/A when no sample observed the query. This is not process RSS.".into(),
         scales: Vec::new(),
@@ -200,7 +246,8 @@ fn run_scenario(
     for index in 0..databases.len() {
         let mut result = None;
         for _ in 0..warmups.max(1) {
-            match databases[index].execute(databases[index].scenario_sql(scenario), false) {
+            match databases[index].execute(databases[index].scenario_sql(scenario).as_ref(), false)
+            {
                 Ok(execution) => result = Some(execution),
                 Err(error) => {
                     reports[index].status = "ERROR".into();
@@ -248,7 +295,7 @@ fn run_scenario(
             } else {
                 databases.len() - 1 - offset
             };
-            match databases[index].execute(databases[index].scenario_sql(scenario), true) {
+            match databases[index].execute(databases[index].scenario_sql(scenario).as_ref(), true) {
                 Ok(execution) => {
                     reports[index].attempts.push(Attempt {
                         elapsed_ms: execution.elapsed_ms,
@@ -300,8 +347,8 @@ fn all_equivalent(rows: &[&Vec<serde_json::Value>], ordered: bool) -> bool {
     })
 }
 
-fn allocate_listeners() -> Result<Vec<TcpListener>> {
-    (0..3)
+pub(crate) fn allocate_listeners(count: usize) -> Result<Vec<TcpListener>> {
+    (0..count)
         .map(|_| TcpListener::bind("127.0.0.1:0").map_err(coordinator_types::Error::from))
         .collect()
 }
@@ -331,6 +378,9 @@ fn parse_args_from(mut values: impl Iterator<Item = String>) -> Result<Option<Ar
     let mut arguments = Arguments {
         config: Config::default(),
         include_duckdb: false,
+        include_postgres: false,
+        include_questdb: false,
+        include_qdrant: false,
         profile: None,
         profile_seconds: 10,
     };
@@ -352,6 +402,15 @@ fn parse_args_from(mut values: impl Iterator<Item = String>) -> Result<Option<Ar
             }
             "--duckdb" => {
                 arguments.include_duckdb = true;
+            }
+            "--postgres" => {
+                arguments.include_postgres = true;
+            }
+            "--questdb" => {
+                arguments.include_questdb = true;
+            }
+            "--qdrant" => {
+                arguments.include_qdrant = true;
             }
             "--warmups" => {
                 arguments.config.warmups = next_value(&mut values, "--warmups")?
@@ -471,5 +530,16 @@ mod tests {
         let parsed = parse(&["--rows", "100_000,100_000_000"]).unwrap().unwrap();
         assert_eq!(parsed.config.rows, vec![100_000, 100_000_000]);
         assert!(parse(&["--rows", "_100"]).is_err());
+    }
+
+    #[test]
+    fn database_flags_enable_optional_adapters() {
+        let parsed = parse(&["--duckdb", "--postgres", "--questdb", "--qdrant"])
+            .unwrap()
+            .unwrap();
+        assert!(parsed.include_duckdb);
+        assert!(parsed.include_postgres);
+        assert!(parsed.include_questdb);
+        assert!(parsed.include_qdrant);
     }
 }

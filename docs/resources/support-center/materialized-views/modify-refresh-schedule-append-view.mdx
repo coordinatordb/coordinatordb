@@ -1,0 +1,59 @@
+---
+title: "How do I change the refresh schedule or pause a materialized view?"
+description: "Pause or resume background materialized view refreshes with SYSTEM PAUSE/RESUME REFRESH, or replace a scheduled view definition safely."
+language: en
+kbCategory: materialized-views
+navigation:
+  label: "Change or pause materialized view refreshes"
+---
+
+# How do I change the refresh schedule or pause a materialized view?
+
+Use `SYSTEM PAUSE REFRESH` and `SYSTEM RESUME REFRESH` to control scheduled background execution without dropping the view, or `CREATE OR REPLACE MATERIALIZED VIEW` to update its schedule or `APPEND` / `REPLACE` mode.
+
+## Pause and resume scheduled refreshes
+
+Stop background refreshes for a single view or globally across the server:
+
+```sql
+-- Pause or resume a specific refreshable view
+SYSTEM PAUSE REFRESH mv_periodic;
+SYSTEM RESUME REFRESH mv_periodic;
+
+-- Pause or resume all refreshable views
+SYSTEM PAUSE REFRESH;
+SYSTEM RESUME REFRESH;
+```
+
+## Trigger a manual refresh
+
+Recompute a refreshable view into a staging table and swap it atomically without blocking concurrent readers:
+
+```sql
+REFRESH MATERIALIZED VIEW CONCURRENTLY mv_periodic;
+```
+
+To clear stored rows without running the `SELECT` query:
+
+```sql
+REFRESH MATERIALIZED VIEW mv_periodic WITH NO DATA;
+```
+
+## Change the schedule or mode
+
+Use `CREATE OR REPLACE MATERIALIZED VIEW` with the full target clause (`REFRESH EVERY` / `REFRESH AFTER` and `APPEND` or `REPLACE`) so the schedule and write mode stay explicit:
+
+```sql
+CREATE OR REPLACE MATERIALIZED VIEW mv_snapshots
+ENGINE = MergeColumns ORDER BY category
+REFRESH AFTER 15 MINUTE APPEND
+AS
+SELECT category, count() AS cnt
+FROM events
+GROUP BY category;
+```
+
+## Related
+
+- [CREATE MATERIALIZED VIEW Statement](../../../sql/statements/create-materialized-view.mdx)
+- [Schedule Snapshots and Append History with Refreshable Views](../../../guides/materialized-views/schedule-snapshots-and-append-history.mdx)

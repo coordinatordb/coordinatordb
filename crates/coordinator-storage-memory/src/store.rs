@@ -4,8 +4,8 @@
  */
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 use std::time::Duration;
 
 use coordinator_snapshot::SnapshotPins;
@@ -71,9 +71,14 @@ pub struct MemTable {
     gone: AtomicBool,
     schema_generation: AtomicU64,
     schemas: Mutex<Vec<Arc<BlockSchema>>>,
-    store: Mutex<Option<(u128, Arc<MemoryStore>)>>,
+    store: Mutex<Option<(u128, Weak<MemoryStore>)>>,
     constraints: Mutex<Option<(u128, Arc<crate::constraints::ConstraintManager>)>>,
     replication: Mutex<Option<(u128, Arc<coordinator_replication::ReplicationHookSlot>)>>,
+    search_cache: crate::search::SearchIndexCache,
+    /** Active row-locator DML scans that pin block layouts against background compaction. */
+    locator_scans: AtomicUsize,
+    /** Serializes background compaction publish against new row-locator scan snapshots. */
+    compact_publish: Mutex<()>,
 }
 
 impl Default for MemTable {
@@ -90,7 +95,25 @@ impl Default for MemTable {
             store: Mutex::default(),
             constraints: Mutex::default(),
             replication: Mutex::default(),
+            search_cache: crate::search::SearchIndexCache::default(),
+            locator_scans: AtomicUsize::default(),
+            compact_publish: Mutex::default(),
         }
+    }
+}
+
+/**
+ * RAII pin held while a row-addressed DML statement (`DELETE`/`UPDATE`/`MERGE`/`ON CONFLICT`)
+ * holds block-relative [`RowLocator`]s against a pinned snapshot. Background compaction skips
+ * publishing rewritten blocks while any pin is active, avoiding spurious `TransactionConflict`.
+ */
+pub struct LocatorScanPin {
+    table: Arc<MemTable>,
+}
+
+impl Drop for LocatorScanPin {
+    fn drop(&mut self) {
+        self.table.locator_scans.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -112,14 +135,49 @@ impl MemTable {
         self.schema_generation.load(Ordering::Acquire)
     }
 
+    /** Return the RAM-resident vector and full-text search index cache owned by this table. */
+    pub fn search_cache(&self) -> &crate::search::SearchIndexCache {
+        &self.search_cache
+    }
+
+    /**
+     * Pin this table against background compaction publishing until the returned guard drops.
+     *
+     * Waits for any in-flight background compaction publish to finish before returning so the
+     * caller's subsequent snapshot read observes a stable block layout.
+     */
+    pub fn pin_locator_scan(self: &Arc<Self>) -> LocatorScanPin {
+        self.locator_scans.fetch_add(1, Ordering::SeqCst);
+        let _wait = self
+            .compact_publish
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        LocatorScanPin {
+            table: Arc::clone(self),
+        }
+    }
+
+    /** Whether any statement currently holds row locators against this table's blocks. */
+    pub fn has_locator_scans(&self) -> bool {
+        self.locator_scans.load(Ordering::SeqCst) > 0
+    }
+
+    /** Serialize background compaction publish with [`Self::pin_locator_scan`]. */
+    pub fn lock_compact_publish(&self) -> MutexGuard<'_, ()> {
+        self.compact_publish
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     /** Advance the schema generation after a catalog schema or TTL change commits. */
     pub fn note_schema_change(&self) {
         self.schema_generation.fetch_add(1, Ordering::Release);
     }
 
-    /** Attach the owning [`MemoryStore`] so every commit updates the unified MVCC snapshot. */
+    /** Attach the owning [`MemoryStore`] via a weak reference (avoiding an `Arc` cycle) so every commit updates the unified MVCC snapshot. */
     pub(crate) fn set_store(&self, table_id: u128, store: Arc<MemoryStore>) {
-        *self.store.lock().unwrap_or_else(PoisonError::into_inner) = Some((table_id, store));
+        *self.store.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some((table_id, Arc::downgrade(&store)));
     }
 
     /** Acquire the owned commit lock held across two-phase transaction commits. */
@@ -180,7 +238,8 @@ impl MemTable {
             .store
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+            .as_ref()
+            .and_then(|(uuid, store)| store.upgrade().map(|s| (*uuid, s)));
         if let Some((uuid, store)) = target {
             store.publish_snapshot([(
                 uuid,
@@ -519,7 +578,7 @@ impl MemTable {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .as_ref()
-                    .map(|(_, s)| Arc::clone(s));
+                    .and_then(|(_, s)| s.upgrade());
             }
             store_updates.push((
                 entry.table_id,

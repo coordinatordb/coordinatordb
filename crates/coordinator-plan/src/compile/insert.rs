@@ -1,7 +1,8 @@
 use coordinator_catalog::TableDef;
 use coordinator_expr::EvalExpr;
+use coordinator_fileformat::input::{InputColumn, InputSchema};
 use coordinator_functions::FunctionRegistry;
-use coordinator_sql::{Expr, IdentityKind, InsertOverriding, InsertSource};
+use coordinator_sql::{Expr, IdentityKind, InsertOverriding, InsertSource, InsertTarget};
 use coordinator_types::{
     CastMode, DataType, DatabaseId, Error, ErrorCode, Result, TextStyle, Value, read_text,
     write_text,
@@ -17,7 +18,7 @@ use crate::compile::generated::{
 };
 use crate::compile::select::compile_select_with_parent;
 use crate::compile::values::bind_values_rows;
-use crate::plan::{Insert, MaterializedViewPlan, PlanNode, RowFill};
+use crate::plan::{Insert, InsertFunction, MaterializedViewPlan, PlanNode, RowFill};
 use crate::plan_ctx::{InsertedBatchOverride, MAX_MV_DEPTH, PlanCtx};
 
 /**
@@ -41,50 +42,55 @@ pub fn compile_insert_with_parent(
     stmt: &coordinator_sql::Insert,
     parent: Option<&Scope>,
 ) -> Result<(PlanNode, Vec<String>, Vec<DataType>)> {
+    let target_table = match &stmt.target {
+        InsertTarget::Function { name, args } => {
+            return compile_insert_function(ctx, stmt, name, args, parent);
+        }
+        InsertTarget::Table(table) => table,
+    };
     let catalog = ctx.catalog;
     crate::compile::from::refuse_system_write(
         ctx.catalog,
-        &stmt.table,
+        target_table,
         coordinator_system::SystemWrite::Insert,
     )?;
-    let db = crate::compile::from::resolve_ref_db(catalog, &stmt.table)?.ok_or_else(|| {
+    let db = crate::compile::from::resolve_ref_db(catalog, target_table)?.ok_or_else(|| {
         Error::new(
             ErrorCode::UnknownTable,
-            format!("Unknown table {}", stmt.table.name),
+            format!("Unknown table {}", target_table.name),
         )
     })?;
     if db != coordinator_types::DatabaseId::TEMPORARY {
-        let db_name = stmt
-            .table
+        let db_name = target_table
             .schema
             .as_deref()
             .or_else(|| catalog.database_name(db))
             .unwrap_or("default");
         ctx.access
-            .check_statement(crate::Privilege::Insert, db_name, &stmt.table.name)?;
+            .check_statement(crate::Privilege::Insert, db_name, &target_table.name)?;
     }
-    if catalog.view_in(db, &stmt.table.name)?.is_some() {
+    if catalog.view_in(db, &target_table.name)?.is_some() {
         return Err(Error::new(
             ErrorCode::UnsupportedFeature,
-            format!("Cannot insert into view {}", stmt.table.name),
+            format!("Cannot insert into view {}", target_table.name),
         ));
     }
     if catalog
-        .materialized_view_in(db, &stmt.table.name)?
+        .materialized_view_in(db, &target_table.name)?
         .is_some()
     {
         return Err(Error::new(
             ErrorCode::UnsupportedFeature,
             format!(
                 "Cannot insert directly into materialized view {}",
-                stmt.table.name
+                target_table.name
             ),
         ));
     }
-    let td = catalog.table_in(db, &stmt.table.name)?.ok_or_else(|| {
+    let td = catalog.table_in(db, &target_table.name)?.ok_or_else(|| {
         Error::new(
             ErrorCode::UnknownTable,
-            format!("Unknown table {}", stmt.table.name),
+            format!("Unknown table {}", target_table.name),
         )
     })?;
     let n = td.columns.len();
@@ -430,6 +436,118 @@ pub fn compile_insert_with_parent(
 }
 
 /**
+ * Compile `INSERT INTO FUNCTION <name>(...) { SELECT ... | VALUES ... | SELECT ... FORMAT ... }`
+ * into [`PlanNode::InsertFunction`], casting incoming columns when the sink specifies an explicit
+ * structure and deriving column names/types from the source otherwise.
+ */
+fn compile_insert_function(
+    ctx: &mut PlanCtx,
+    stmt: &coordinator_sql::Insert,
+    name: &coordinator_sql::QualifiedName,
+    args: &[coordinator_sql::TableFunctionArg],
+    parent: Option<&Scope>,
+) -> Result<(PlanNode, Vec<String>, Vec<DataType>)> {
+    let _cte_guard = stmt
+        .with
+        .as_ref()
+        .map(|with| register_with(ctx, with))
+        .transpose()?;
+
+    let (mut source, mut source_names, mut source_types) = match &stmt.source {
+        InsertSource::Select(sel) | InsertSource::SelectWithFormat(sel, _) => {
+            let prev = ctx.insert_source;
+            ctx.insert_source = true;
+            let compiled = compile_select_with_parent(ctx, sel, parent);
+            ctx.insert_source = prev;
+            let rel = compiled?;
+            (rel.node, rel.names, rel.types)
+        }
+        InsertSource::Values(rows) => {
+            let rel = crate::compile::values::compile_values(ctx, rows, parent, None, None, None)?;
+            (rel.node, rel.names, rel.types)
+        }
+        InsertSource::Format(_) => {
+            return Err(Error::new(
+                ErrorCode::UnsupportedFeature,
+                "INSERT INTO FUNCTION with bare FORMAT requires SELECT ... FROM input('...') FORMAT ...",
+            ));
+        }
+        InsertSource::DefaultValues => {
+            return Err(Error::new(
+                ErrorCode::SyntaxError,
+                "DEFAULT VALUES is not supported with INSERT INTO FUNCTION",
+            ));
+        }
+    };
+
+    if let Some(explicit_cols) = &stmt.columns {
+        if explicit_cols.len() != source_types.len() {
+            return Err(Error::new(
+                ErrorCode::ColumnCountMismatch,
+                format!(
+                    "INSERT INTO FUNCTION column list has {} columns, but source produces {}",
+                    explicit_cols.len(),
+                    source_types.len()
+                ),
+            ));
+        }
+        source_names = explicit_cols.clone();
+    }
+
+    let derived_schema: InputSchema = source_names
+        .iter()
+        .zip(source_types.iter())
+        .map(|(col_name, ty)| InputColumn::new(col_name.clone(), ty.clone()))
+        .collect();
+
+    let sink = crate::compile::from::bind_table_function_sink(ctx, name, args, &derived_schema)?;
+    let sink_schema = sink.schema();
+    if sink_schema.len() != source_types.len() {
+        return Err(Error::new(
+            ErrorCode::ColumnCountMismatch,
+            format!(
+                "INSERT INTO FUNCTION target structure expects {} columns, but source produces {}",
+                sink_schema.len(),
+                source_types.len()
+            ),
+        ));
+    }
+
+    let needs_cast = sink_schema
+        .iter()
+        .zip(source_types.iter())
+        .any(|(dst, src)| dst.data_type != *src);
+    if needs_cast {
+        let mut exprs = Vec::with_capacity(sink_schema.len());
+        let mut cast_types = Vec::with_capacity(sink_schema.len());
+        for (idx, (dst, src)) in sink_schema.iter().zip(source_types.iter()).enumerate() {
+            let bound = Bound::new(EvalExpr::Column(idx), src.clone());
+            let cast = cast_with(bound, &dst.data_type, CastMode::Cast)?;
+            exprs.push(cast.expr);
+            cast_types.push(dst.data_type.clone());
+        }
+        source = PlanNode::Project {
+            input: Box::new(source),
+            exprs,
+            types: cast_types.clone(),
+        };
+        source_types = cast_types;
+    }
+
+    let description = sink.description();
+    Ok((
+        PlanNode::InsertFunction(InsertFunction {
+            sink,
+            source: Box::new(source),
+            source_types,
+            description,
+        }),
+        Vec::new(),
+        Vec::new(),
+    ))
+}
+
+/**
  * Compile delta-insert plans for every incremental materialized view triggered by writes
  * to `source_table`, recursively chaining downstream incremental MVs with cycle detection
  * and depth limit [`MAX_MV_DEPTH`].
@@ -491,10 +609,10 @@ pub(crate) fn compile_incremental_mvs(
             let synthetic = coordinator_sql::Insert {
                 with: None,
                 replace: false,
-                table: coordinator_sql::QualifiedName {
+                target: InsertTarget::Table(coordinator_sql::QualifiedName {
                     schema: target_db_name,
                     name: mv.target_table.clone(),
-                },
+                }),
                 columns: None,
                 overriding: None,
                 source: InsertSource::Select(mv_ast.select),
@@ -698,6 +816,7 @@ fn source_missing_nulls(node: &PlanNode) -> bool {
         PlanNode::Fill(fill) => source_missing_nulls(&fill.input),
         PlanNode::Unpivot(u) => source_missing_nulls(&u.input),
         PlanNode::Insert(insert) => source_missing_nulls(&insert.source),
+        PlanNode::InsertFunction(insert) => source_missing_nulls(&insert.source),
         PlanNode::Update(_) | PlanNode::Delete(_) | PlanNode::Merge(_) => false,
         _ => false,
     }

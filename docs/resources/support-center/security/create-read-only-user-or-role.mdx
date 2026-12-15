@@ -1,0 +1,58 @@
+---
+title: "How do I create a read-only user or role in users.xml?"
+description: "Define an RBAC role with only <select> privileges in users.xml and assign it to a user with a lowercase SHA-256 password digest."
+language: en
+kbCategory: security
+navigation:
+  label: "Create a read-only user or role"
+---
+
+# How do I create a read-only user or role in `users.xml`?
+
+Users in CoordinatorDB are **fail-closed by default**: any user without `<admin>true</admin>` or assigned `<roles>` has zero table privileges. To grant read-only access, define a role containing only `<select>` entries and assign it to the user.
+
+## 1. Hash the password with SHA-256
+
+`users.xml` accepts 64-character lowercase hex SHA-256 digests only:
+
+```bash
+printf '%s' 'strong-random-password' | shasum -a 256
+```
+
+## 2. Add a read-only role and user in `users.xml`
+
+```xml
+<coordinator>
+  <roles>
+    <role>
+      <name>reader</name>
+      <select>
+        <table>default.events</table>
+        <table>analytics.*</table>
+      </select>
+    </role>
+  </roles>
+
+  <users>
+    <user>
+      <name>alice</name>
+      <password_sha256>9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08</password_sha256>
+      <roles>
+        <role>reader</role>
+      </roles>
+    </user>
+  </users>
+</coordinator>
+```
+
+## Validation rules to keep in mind
+
+- Do not combine `<admin>true</admin>` and `<roles>` on the same `<user>` — startup fails with `CONFIGURATION_ERROR` (`5002`).
+- Wildcards support `*.*` and `database.*`, while `*.table` is rejected.
+- Without `<insert>`, `<update>`, `<delete>`, `<create>`, `<drop>`, or `<change>`, all writes and DDL are denied automatically.
+- Restart `coordinator-db serve` after editing `users.xml`.
+
+## Related
+
+- [Security Overview](../../../operations/security/overview.mdx)
+- [Secure Your Server (Users, RBAC, and TLS)](../../../guides/security/secure-your-server.mdx)

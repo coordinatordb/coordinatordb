@@ -29,3 +29,6 @@ coordinator-files = { path = "../coordinator-files" }
 libc = { version = "0.2.191", default-features = false }
 
 [dev-dependencies]
+
+[lints]
+workspace = true

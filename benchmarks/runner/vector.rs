@@ -2,9 +2,10 @@
 
 use crate::coordinator::Coordinator;
 use crate::model::{Config, Database, Execution, io, protocol};
+use crate::qdrant::{self, Qdrant};
 use coordinator_types::Result;
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::Path;
@@ -20,6 +21,11 @@ struct Report {
     created_unix_seconds: u64,
     config: Config,
     database_version: String,
+    coordinator_engine: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    qdrant_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    qdrant_image: Option<String>,
     scales: Vec<Scale>,
 }
 
@@ -31,6 +37,7 @@ struct Scale {
 
 #[derive(Serialize)]
 struct Scenario {
+    database: String,
     name: String,
     cache: String,
     workers: usize,
@@ -106,10 +113,16 @@ const CASES: &[Case] = &[
     },
 ];
 
-pub fn run(root: &Path, config: Config) -> Result<bool> {
+pub fn run(root: &Path, config: Config, include_qdrant: bool) -> Result<bool> {
+    let coordinator_engine = if include_qdrant {
+        "Memory"
+    } else {
+        "MergeColumns"
+    };
     let temporary = tempfile::tempdir()?;
     crate::cleanup::temporary_directory(temporary.path().to_path_buf());
     let mut database_version = String::new();
+    let mut qdrant_version = None;
     let mut ground_truth: BTreeMap<(&u64, &'static str, usize), Vec<u64>> = BTreeMap::new();
     let mut scales = Vec::new();
     for rows in &config.rows {
@@ -119,7 +132,7 @@ pub fn run(root: &Path, config: Config) -> Result<bool> {
         if database_version.is_empty() {
             database_version = setup.version()?;
         }
-        prepare(&setup, *rows)?;
+        prepare(&setup, *rows, include_qdrant)?;
         setup.stop();
         let mut scenarios = Vec::new();
         for cache in ["cold", "warm"] {
@@ -163,6 +176,7 @@ pub fn run(root: &Path, config: Config) -> Result<bool> {
                             diagnostics = explain(&coordinator, case, query, workers)?;
                         }
                         scenarios.push(summarize(
+                            "CoordinatorDB",
                             case,
                             query,
                             cache,
@@ -174,6 +188,16 @@ pub fn run(root: &Path, config: Config) -> Result<bool> {
                 }
             }
             coordinator.stop();
+        }
+        if include_qdrant {
+            let qdrant_scenarios = run_qdrant(
+                &directory,
+                *rows,
+                &config,
+                &ground_truth,
+                &mut qdrant_version,
+            )?;
+            scenarios.extend(qdrant_scenarios);
         }
         scales.push(Scale {
             rows: *rows,
@@ -189,6 +213,9 @@ pub fn run(root: &Path, config: Config) -> Result<bool> {
         created_unix_seconds: created,
         config: config.clone(),
         database_version,
+        coordinator_engine: coordinator_engine.to_owned(),
+        qdrant_version,
+        qdrant_image: include_qdrant.then(|| qdrant::IMAGE.to_owned()),
         scales,
     };
     let output = config.output.unwrap_or_else(|| {
@@ -217,7 +244,7 @@ pub fn run(root: &Path, config: Config) -> Result<bool> {
 }
 
 fn start(root: &Path, directory: &Path) -> Result<Coordinator> {
-    let listeners = super::allocate_listeners()?;
+    let listeners = super::allocate_listeners(2)?;
     let ports: Vec<u16> = listeners
         .iter()
         .map(|listener| listener.local_addr().map(|address| address.port()))
@@ -226,7 +253,12 @@ fn start(root: &Path, directory: &Path) -> Result<Coordinator> {
     Coordinator::start(root, directory, ports[0], ports[1])
 }
 
-fn prepare(coordinator: &Coordinator, rows: u64) -> Result<()> {
+fn prepare(coordinator: &Coordinator, rows: u64, use_memory: bool) -> Result<()> {
+    let storage_clause = if use_memory {
+        "ENGINE = Memory"
+    } else {
+        "ENGINE = MergeColumns ORDER BY id SETTINGS index_step = 8192"
+    };
     for (table, granularity) in [
         ("vector_multi", "4"),
         ("vector_clustered", "4"),
@@ -236,7 +268,7 @@ fn prepare(coordinator: &Coordinator, rows: u64) -> Result<()> {
             .client()
             .sql(&format!("DROP TABLE IF EXISTS {table}"))?;
         coordinator.client().sql(&format!(
-            "CREATE TABLE {table}(id UInt64, payload String, grp UInt64, vec Array(Float32), INDEX ann vec TYPE vector_similarity('hnsw', 'cosine_distance', 8) GRANULARITY {granularity}) ENGINE = MergeColumns ORDER BY id SETTINGS index_step = 8192"
+            "CREATE TABLE {table}(id UInt64, payload String, grp UInt64, vec Array(Float32), INDEX ann vec TYPE vector_similarity('hnsw', 'cosine_distance', 8) GRANULARITY {granularity}) {storage_clause}"
         ))?;
         for part in 0..PARTS {
             let first = rows * part / PARTS;
@@ -250,6 +282,122 @@ fn prepare(coordinator: &Coordinator, rows: u64) -> Result<()> {
         .client()
         .sql("OPTIMIZE TABLE vector_single FINAL")?;
     Ok(())
+}
+
+fn run_qdrant(
+    directory: &Path,
+    rows: u64,
+    config: &Config,
+    ground_truth: &BTreeMap<(&u64, &'static str, usize), Vec<u64>>,
+    qdrant_version: &mut Option<String>,
+) -> Result<Vec<Scenario>> {
+    let listeners = super::allocate_listeners(1)?;
+    let port = listeners[0].local_addr()?.port();
+    drop(listeners);
+
+    println!("Preparing {rows} vectors in Qdrant...");
+    let mut qdrant = Qdrant::start(directory, port)?;
+    if qdrant_version.is_none() {
+        *qdrant_version = Some(qdrant.version().to_owned());
+    }
+    for (collection, segments, clustered) in [
+        ("vector_multi", 8usize, false),
+        ("vector_clustered", 8usize, true),
+        ("vector_single", 1usize, false),
+    ] {
+        qdrant.create_vector_collection(collection, 8, segments)?;
+        if collection == "vector_multi" {
+            qdrant.create_integer_index(collection, "grp")?;
+            qdrant.create_integer_index(collection, "id_mod_1024")?;
+        }
+        qdrant.upsert_dense_points(collection, rows, |row| {
+            let id = row + 1;
+            let vector = (0..8)
+                .map(|dimension| vector_value(row, dimension, clustered) as f32)
+                .collect();
+            let payload = json!({
+                "payload": format!("payload-{id}"),
+                "grp": row % 32,
+                "id_mod_1024": id % 1024,
+            });
+            (id, vector, payload)
+        })?;
+    }
+
+    let mut scenarios = Vec::new();
+    for cache in ["cold", "warm"] {
+        let mut restart = cache == "cold";
+        for case in CASES {
+            for query in 0..QUERIES {
+                let truth = &ground_truth[&(&rows, case.name, query)];
+                let body = qdrant_query_body(case, query);
+                if cache == "warm" {
+                    for _ in 0..config.warmups.max(1) {
+                        let _ = qdrant.query_ids(case.table, &body)?;
+                    }
+                }
+                let mut attempts = Vec::new();
+                for _ in 0..config.runs {
+                    if cache == "cold" && restart {
+                        qdrant.restart()?;
+                    }
+                    restart = true;
+                    let (actual, elapsed_ms) = qdrant.query_ids(case.table, &body)?;
+                    let recall_score = recall_ids(&actual, truth);
+                    attempts.push(Attempt {
+                        elapsed_ms,
+                        memory_bytes: None,
+                        process_memory_bytes: 0,
+                        recall_at_k: recall_score,
+                        valid: actual.len() == truth.len(),
+                    });
+                }
+                let process_memory_bytes = qdrant.process_memory_bytes().unwrap_or(0);
+                for attempt in &mut attempts {
+                    attempt.process_memory_bytes = process_memory_bytes;
+                }
+                let diagnostics = Diagnostics {
+                    strategy: "hnsw".to_owned(),
+                    ..Diagnostics::default()
+                };
+                scenarios.push(summarize(
+                    "Qdrant",
+                    case,
+                    query,
+                    cache,
+                    0,
+                    attempts,
+                    diagnostics,
+                ));
+            }
+        }
+    }
+    qdrant.stop();
+    Ok(scenarios)
+}
+
+fn qdrant_query_body(case: &Case, query: usize) -> Value {
+    let vector: Vec<f32> = (0..8)
+        .map(|dimension| (((query * 8 + dimension * 5) % 31) as i64 - 15) as f32)
+        .collect();
+    let filter = match case.name {
+        "selective_postfilter" => Some(json!({
+            "must": [{"key": "grp", "match": {"any": [0, 16]}}]
+        })),
+        "selective_prefilter" => Some(json!({
+            "must": [{"key": "id_mod_1024", "match": {"value": 0}}]
+        })),
+        _ => None,
+    };
+    let mut body = json!({
+        "query": vector,
+        "limit": K,
+        "with_payload": ["payload"]
+    });
+    if let Some(filter) = filter {
+        body["filter"] = filter;
+    }
+    body
 }
 
 fn csv(table: &str, first: u64, end: u64) -> Result<Vec<u8>> {
@@ -320,7 +468,11 @@ fn ids(rows: &[Value]) -> Vec<u64> {
 }
 
 fn recall(execution: &Execution, truth: &[u64]) -> f64 {
-    let actual: BTreeSet<_> = ids(&execution.rows).into_iter().collect();
+    recall_ids(&ids(&execution.rows), truth)
+}
+
+fn recall_ids(actual_ids: &[u64], truth: &[u64]) -> f64 {
+    let actual: BTreeSet<_> = actual_ids.iter().copied().collect();
     if truth.is_empty() {
         return 1.0;
     }
@@ -377,6 +529,7 @@ fn metric(text: &str, label: &str) -> Option<u64> {
 }
 
 fn summarize(
+    database: &str,
     case: &Case,
     query: usize,
     cache: &str,
@@ -403,6 +556,7 @@ fn summarize(
         .sum::<f64>()
         / attempts.len() as f64;
     Scenario {
+        database: database.to_owned(),
         name: format!("{}_q{}", case.name, query),
         cache: cache.to_owned(),
         workers,
@@ -434,11 +588,13 @@ fn percentile(values: &[f64], quantile: f64) -> f64 {
 }
 
 fn print(report: &Report) {
+    println!("CoordinatorDB engine: {}", report.coordinator_engine);
     println!("Cold means a fresh server process over the same prepared files; OS caches remain.");
     println!("Memory is observed query memory; RSS is the maximum observed server process size.");
     for scale in &report.scales {
         println!("\nRows: {}", scale.rows);
         let mut rows = vec![vec![
+            "Database".to_owned(),
             "Scenario".to_owned(),
             "Cache".to_owned(),
             "Workers".to_owned(),
@@ -457,9 +613,14 @@ fn print(report: &Report) {
         ]];
         for scenario in &scale.scenarios {
             rows.push(vec![
+                scenario.database.clone(),
                 scenario.name.clone(),
                 scenario.cache.clone(),
-                scenario.workers.to_string(),
+                if scenario.workers == 0 {
+                    "auto".to_owned()
+                } else {
+                    scenario.workers.to_string()
+                },
                 scenario.valid.to_string(),
                 scenario.strategy.clone(),
                 format!("{:.4}", scenario.recall_at_k),

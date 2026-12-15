@@ -105,11 +105,15 @@ fn transparent_recompilation_after_catalog_change() {
     // Schema change bumps catalog version; next EXECUTE must transparently recompile.
     db.execute("CHANGE TABLE t ADD COLUMN label String DEFAULT 'v2'")
         .unwrap();
+    db.execute("INSERT INTO t (id) VALUES (2)").unwrap();
     let second = db.query("EXECUTE all_rows").unwrap();
     assert_eq!(second.columns, vec!["id", "label"]);
     assert_eq!(
         second.rows,
-        vec![vec![Value::Int64(1), Value::string("v2")]]
+        vec![
+            vec![Value::Int64(1), Value::string("")],
+            vec![Value::Int64(2), Value::string("v2")],
+        ]
     );
 }
 

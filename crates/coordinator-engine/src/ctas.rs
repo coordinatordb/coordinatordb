@@ -29,7 +29,7 @@ impl SqlEngine {
         self.create_table(&typed)?;
         let insert = Statement::Insert(Box::new(Insert {
             with: None,
-            table: create.name.clone(),
+            target: coordinator_sql::InsertTarget::Table(create.name.clone()),
             columns: None,
             overriding: None,
             source: InsertSource::Select(Box::new(select.clone())),

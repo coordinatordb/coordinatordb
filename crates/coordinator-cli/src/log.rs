@@ -149,10 +149,12 @@ impl Logger {
                 self.source,
                 message,
             );
+            let redacted = coordinator_sql::redact_sql_secrets(line);
+            let bytes = redacted.as_bytes();
             if let Some(files) = FILES.get() {
-                files.write(level, line.as_bytes());
+                files.write(level, bytes);
             }
-            let _ = io::stderr().lock().write_all(line.as_bytes());
+            let _ = io::stderr().lock().write_all(bytes);
             line.clear();
             line.shrink_to(KEPT_CAPACITY);
         });

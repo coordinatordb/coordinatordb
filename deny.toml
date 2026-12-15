@@ -1,0 +1,53 @@
+# Dependency auditing configuration for cargo-deny.
+# Run locally with `cargo deny check` (also enforced in CI).
+# Reference: https://embarkstudios.github.io/cargo-deny/
+
+[graph]
+# Match the release targets built in .github/workflows/release.yml.
+targets = [
+  "x86_64-unknown-linux-gnu",
+  "aarch64-unknown-linux-gnu",
+  "aarch64-apple-darwin",
+  "x86_64-apple-darwin",
+]
+all-features = true
+
+[advisories]
+# Security vulnerabilities and unsound advisories are denied by default.
+# Check direct workspace dependencies for unmaintained status; warn on yanked versions.
+unmaintained = "workspace"
+unsound = "all"
+yanked = "warn"
+ignore = []
+
+[licenses]
+# CoordinatorDB is licensed under Apache-2.0; allow only compatible permissive licenses.
+confidence-threshold = 0.9
+allow = [
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "BSL-1.0",
+  "CC0-1.0",
+  "CDLA-Permissive-2.0",
+  "ISC",
+  "MIT",
+  "MIT-0",
+  "Unicode-3.0",
+  "Zlib",
+]
+
+[bans]
+# Warn on duplicate crate versions so they stay visible without blocking unrelated PRs.
+multiple-versions = "warn"
+# Require explicit version constraints rather than `*`.
+wildcards = "deny"
+highlight = "all"
+
+[sources]
+# Allow dependencies only from the official crates.io registry.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

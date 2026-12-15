@@ -1,6 +1,6 @@
 ---
 title: "Data Sources"
-description: "Read local files with file(), remote endpoints with url(), streaming INSERT payloads with input(), and multiple tables with merge()."
+description: "Read local files with file(), object storage with s3() and r2(), remote endpoints with url(), streaming INSERT payloads with input(), and multiple tables with merge()."
 language: en
 navigation:
   label: "Data Sources"
@@ -58,6 +58,38 @@ LIMIT 10;
 
 - Pass an explicit `structure` to avoid the extra preview HTTP `GET` request used for schema inference.
 - `url()` does not support `parquet`, `arrow_file`, or `arrow_stream` — download those into `user_files` for `file()` or pipe them into `INSERT INTO ... FORMAT parquet`.
+
+## Object Storage with `s3()`, `r2()`, `s3Cluster()`, and `r2Cluster()`
+
+Query files stored in AWS S3, S3-compatible stores (MinIO, Ceph, GCS S3 interop), or Cloudflare R2 directly inside SQL without creating tables first, and export query results back to object storage with `INSERT INTO FUNCTION`:
+
+```sql
+-- Named connection declared under <connections> in config.xml
+SELECT _file, count(*) AS rows, sum(amount) AS revenue
+FROM r2('r2_lake', 'orders/2026/{01..12}/*.parquet')
+GROUP BY _file
+ORDER BY _file;
+
+-- Inline URL with trailing SETTINGS (secrets are redacted in logs and system tables)
+SELECT *
+FROM s3(
+    's3://my-bucket/events/*.jsonl.gz',
+    SETTINGS region = 'us-east-1', access_key_id = 'AKIA...', secret_access_key = '...'
+);
+
+-- Export query results directly to Parquet on R2
+INSERT INTO FUNCTION r2('r2_lake', 'exports/summary.parquet', 'parquet')
+SELECT region, sum(amount) AS total
+FROM orders
+GROUP BY region;
+```
+
+- **All formats & compression**: streams CSV, TSV, JSON Lines, Protobuf, MessagePack, and NumPy with automatic `.gz` / `.zst` decompression, and reads `parquet` and `arrow_file` via HTTP Range requests with footer prefetching and column projection pushdown.
+- **Globs & parallelism**: supports `*`, `**`, `?`, `{a,b}`, and `{N..M}` expansion with parallel multi-object reading; select hidden virtual columns `_file`, `_path`, and `_size` explicitly when needed.
+- **Cluster execution**: `s3Cluster('default', ...)` and `r2Cluster('default', ...)` list matching objects once on the coordinator, balance keys by byte size across live shards, and stream-merge results (or export in parallel with `{shard}` placeholders).
+- **Security**: inspect configured `<connections>` without credentials via `SELECT * FROM system.storage_connections;`. Inline `secret_access_key` and `session_token` values are automatically redacted to `'***'` in server logs, `system.running_queries`, and `system.client_history`; `credentials_from_env` is allowed only in `config.xml` and rejected in inline SQL.
+
+See [Query and Export S3 and Cloudflare R2 with SQL](../guides/cloud-storage/query-s3-and-r2-with-sql.mdx) for the full configuration and usage walkthrough.
 
 ## Transforming Streams with `input()`
 
@@ -131,5 +163,6 @@ FROM format('tsv_with_column_names', 'id\tname\n1\tAda\n2\tGrace\n');
 
 ## See Also
 
+- [Query and Export S3 and Cloudflare R2 with SQL](../guides/cloud-storage/query-s3-and-r2-with-sql.mdx)
 - [Multiple Files](./multiple-files.mdx)
 - [INSERT Statements](./insert.mdx)

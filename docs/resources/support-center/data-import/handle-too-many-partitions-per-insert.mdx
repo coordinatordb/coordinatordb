@@ -1,0 +1,31 @@
+---
+title: "How do I resolve TOO_MANY_PARTITIONS (code 1126) on bulk INSERT?"
+description: "Fix TOO_MANY_PARTITIONS by batching backfills by partition or raising max_partitions_per_insert_block with CHANGE TABLE ... MODIFY SETTING."
+language: en
+kbCategory: data-import
+navigation:
+  label: "Resolve TOO_MANY_PARTITIONS on bulk INSERT"
+---
+
+# How do I resolve `TOO_MANY_PARTITIONS` (code `1126`) on bulk `INSERT`?
+
+`TOO_MANY_PARTITIONS` (error code `1126`) is triggered when a single `INSERT` block writes rows into more distinct `PARTITION BY` partitions than `max_partitions_per_insert_block` (default `100`). This guardrail prevents one unsorted backfill from exploding into hundreds of tiny data parts.
+
+## Recommended fixes
+
+1. **Batch backfills by partition**:
+   Split historical imports by month or day (matching your `PARTITION BY` expression) so each `INSERT` touches only a few partitions.
+2. **Coarsen your partition key**:
+   Prefer `to_yyyymm(ts)` (monthly) over per-day or per-hour partitions unless you explicitly drop data at finer granularity.
+3. **Raise the limit for controlled backfills**:
+   If a legitimate load must touch more than 100 partitions at once, raise the table setting with `CHANGE TABLE`:
+
+   ```sql
+   CHANGE TABLE events MODIFY SETTING max_partitions_per_insert_block = 300;
+   ```
+
+## Related
+
+- [Partitioning](../../../sql/partitioning.mdx)
+- [Partition Tables by Month](../../../guides/partitioning/partition-tables-by-month.mdx)
+- [Troubleshooting](../../../troubleshooting.mdx)

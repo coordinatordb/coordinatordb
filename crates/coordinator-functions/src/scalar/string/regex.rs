@@ -114,16 +114,33 @@ fn split_by_regexp(call: &Call, args: &[DataType]) -> Result<(Body, DataType)> {
     ))
 }
 
+enum ExtractPattern {
+    Compiled(Regex),
+    Empty,
+    NonConstant,
+}
+
 fn extract(call: &Call, args: &[DataType]) -> Result<(Body, DataType)> {
     check_strings(call, args)?;
-    let regex = compile(call, 1)?;
+    let pattern = if call.is_constant(1) {
+        match compile(call, 1)? {
+            Some(regex) => ExtractPattern::Compiled(regex),
+            None => ExtractPattern::Empty,
+        }
+    } else {
+        ExtractPattern::NonConstant
+    };
     Ok((
-        body(move |values| {
-            let Some(regex) = &regex else {
-                return Ok(Value::string(""));
-            };
-            let text = String::from_utf8_lossy(values[0].as_bytes().unwrap_or_default());
-            Ok(Value::string(regex.extract_first(&text).unwrap_or("")))
+        body(move |values| match &pattern {
+            ExtractPattern::Compiled(regex) => {
+                let text = String::from_utf8_lossy(values[0].as_bytes().unwrap_or_default());
+                Ok(Value::string(regex.extract_first(&text).unwrap_or("")))
+            }
+            ExtractPattern::Empty => Ok(Value::string("")),
+            ExtractPattern::NonConstant => Err(Error::new(
+                ErrorCode::IllegalTypeOfArgument,
+                "regular expression must be a constant string",
+            )),
         }),
         DataType::String,
     ))

@@ -1,12 +1,14 @@
-<div align="center">
+<p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/logo-dark.png">
     <source media="(prefers-color-scheme: light)" srcset=".github/assets/logo-light.png">
-    <img alt="CoordinatorDB logo" src=".github/assets/logo-light.png" width="600">
+    <img alt="CoordinatorDB" src=".github/assets/logo-light.png" width="520">
   </picture>
-</div>
+</p>
 
-<h3 align="center">Trillion-scale SQL analytics, full-text, and vector search — in one single binary.</h3>
+<h3 align="center">
+  High-performance columnar SQL database for trillions of rows — one single file, minimal RAM, server or embedded
+</h3>
 
 <p align="center">
   <a href="https://github.com/coordinatordb/coordinatordb/actions/workflows/release.yml"><img src="https://img.shields.io/github/actions/workflow/status/coordinatordb/coordinatordb/release.yml?style=flat-square&label=build" alt="Build Status"></a>
@@ -15,76 +17,42 @@
   <a href="https://github.com/coordinatordb/coordinatordb/releases"><img src="https://img.shields.io/github/v/release/coordinatordb/coordinatordb?style=flat-square&display_name=tag" alt="Latest Release"></a>
 </p>
 
----
+**CoordinatorDB** is a **high-performance columnar SQL database** built to store and query **trillions of records** with sub-millisecond latency on modest hardware.
 
-Measured end-to-end over HTTP on **1,000,000 rows** (Apple Silicon):
+The entire database ships as **one executable file (`coordinator-db`)** with no external runtime, installers, or background dependencies. You can run it as a **standalone server** for teams and services, or **embed the same engine directly inside your application** with zero network overhead.
 
-| | | Source |
-| --- | ---: | --- |
-| **6-column filtered scan on a 20-column table** | **0.21 ms** | [1M benchmark](benchmarks/results/segmented-storage-1m.json) |
-| **Full 1,000,000-row scan & `sum()`** | **0.54 ms** | [same run](#sub-millisecond-sql-on-1000000-rows) |
-| **1,000,000-row Hash `JOIN` + `GROUP BY`** | **1.40 ms** | [same run](#sub-millisecond-sql-on-1000000-rows) |
-| **1,000,000 distinct groups (`GROUP BY id`)** | **2.12 ms** | [same run](#sub-millisecond-sql-on-1000000-rows) |
+Every layer is engineered for speed and low memory: vectorized parallel block execution scans and sums 100,000,000 rows in **23.9 ms** and joins 100,000,000 rows in **40.8 ms**, while strict RAM budgets and automatic disk spilling keep heavy workloads fast and OOM-free. See [Benchmarks](#benchmarks), [benchmark docs](https://coordinatordb.com/docs/dev/benchmarks), and the [Benchmark Guide](benchmarks/README.md).
 
-## Contents
+<p align="center">
+  <strong>
+    <a href="#quick-start">Quick Start</a> •
+    <a href="#benchmarks">Benchmarks</a> •
+    <a href="#core-architecture">Architecture</a> •
+    <a href="#interfaces">Interfaces</a> •
+    <a href="#capabilities">Capabilities</a> •
+    <a href="#storage--formats">Formats & Storage</a> •
+    <a href="#development">Development</a>
+  </strong>
+</p>
 
-- [Why CoordinatorDB?](#why-coordinatordb)
-- [Sub-Millisecond SQL on 1,000,000 Rows](#sub-millisecond-sql-on-1000000-rows)
-- [Quickstart (30 seconds)](#quickstart-30-seconds)
-- [Run with Docker](#run-with-docker)
-- [Documentation & Interfaces](#documentation--interfaces)
-- [Development](#development)
-- [Community, Security & License](#community-security--license)
+## Quick Start
 
-## Why CoordinatorDB?
+### Install and Run Server
 
-| Why Switch | What You Get |
-| --- | --- |
-| **One binary — drag, drop, run** | No installers, no JVM, no runtime dependencies, no config zoo. Copy a single `coordinator-db` file onto any machine and you instantly have the database server, native TCP & HTTP APIs, interactive SQL CLI, browser Playground, and offline PITR backup. |
-| **Blazing fast — answers before you blink** | Scan and sum 1,000,000 rows in **0.54 ms**, join 1M rows in **1.40 ms**. Vectorized parallel block execution, compressed [`MergeColumns`](https://coordinatordb.com/docs/storage/engines/mergecolumns) parts, projections, and sparse primary-key / `minmax` / `set` / Bloom skipping indexes turn minutes-long reports into instant queries. |
-| **Tiny RAM footprint on every query** | Stop paying for oversized servers just to run `GROUP BY` or `ORDER BY`. Streaming columnar execution keeps per-query memory minimal, enforces hard memory budgets, and spills cleanly to disk automatically — so heavy queries finish instead of crashing with OOM. |
-| **Standalone server OR embedded in your app** | Need a shared database server for your team and services? Run `coordinator-db serve`. Need zero-latency, zero-network-hop SQL right inside your application process? Embed the exact same engine as a library — no separate daemon to babysit. |
-| **Scale out across servers when you grow** | Start on one laptop today and expand to multi-node sharded clusters tomorrow. Built-in distributed SQL execution, distributed ACID transactions (Presumed-Abort 2PC backed by embedded Raft), `async` and `semi_sync` per-shard replication, automatic replica read fallback, online snapshot bootstrap, RBAC `users.xml`, native TLS, and audit logs come out of the box. |
-| **Replace 3 databases with 1** | Why sync data across an analytics warehouse, a full-text engine, and a vector store? Run columnar OLAP, BM25 full-text search (`bm25()`), HNSW vector search (`vector_similarity`), and hybrid RAG (`rrf_score()`) in **one SQL query** with zero sync lag. |
-| **Zero-ETL over any file or URL** | Point SQL straight at local files, globs (`file()`), or remote HTTP(S) URLs (`url()`) — **Parquet, Apache Arrow IPC, CSV, TSV, JSON Lines, Protocol Buffers, MessagePack, and NumPy** with automatic gzip and Zstandard decompression. Analyze gigabytes without building a single pipeline. |
-| **Full modern SQL & real ACID** | Multi-statement MVCC Snapshot Isolation (`BEGIN` / `COMMIT` / `ROLLBACK` / `SAVEPOINT`), low-latency [`Memory`](https://coordinatordb.com/docs/storage/engines/memory) tables with `UNIQUE` & `FOREIGN KEY`, analytical SQL (`PIVOT` / `UNPIVOT`, `QUALIFY`, `ASOF JOIN`, `GROUPING SETS`, `WITH FILL`, window functions, CTEs), `MERGE`, `ON CONFLICT`, Materialized Views, SQL UDFs / UDTFs / UDAFs, triggers, stored procedures, and anonymous `DO` blocks. |
-| **Every data type you'll ever need** | Strongly typed, composable columns: `Int8`–`Int256`, `UInt8`–`UInt256`, `Float16`, `BFloat16`, `Float32`, `Float64`, `Decimal(P, S)`, `Bool`, `String`, `FixedString(N)`, `Enum8` / `Enum16`, `Date` / `Date32`, `Time` / `Time64`, `DateTime` / `DateTime64`, `Interval`, `UUID`, `IPv4` / `IPv6`, `Geometry`, nested `Array` / `Map` / `Tuple` / `Nested`, semi-structured `JSON` / `Variant` / `Dynamic`, plus `Nullable` and `LowCardinality`. |
-
-## Sub-Millisecond SQL on 1,000,000 Rows
-
-Real end-to-end median latencies measured over loopback HTTP (including full JSON Lines response streaming) on a **1,000,000-row** dataset on Apple Silicon (`aarch64`), taken directly from [segmented-storage-1m.json](benchmarks/results/segmented-storage-1m.json):
-
-| Workload | Query | Median |
-| --- | --- | ---: |
-| **6-col scan on 20-col table** | `SELECT id, v01, v05, v10, v15, v19 FROM wide_events WHERE v03 > 500000 ORDER BY id LIMIT 1000` | **0.21 ms** |
-| **10K primary-key range sum** | `SELECT count(), sum(value) FROM events WHERE id >= 100 AND id < 10100` | **0.29 ms** |
-| **Primary-key point lookup** | `SELECT id, user_id, value FROM events WHERE id = 4242` | **0.43 ms** |
-| **Filtered scan across 1M rows** | `SELECT count(), avg(value) FROM events WHERE user_id = 4242` | **0.47 ms** |
-| **Full 1M-row scan & sum** | `SELECT count(), sum(value) FROM events` | **0.54 ms** |
-| **1M-row `GROUP BY` (32 groups)** | `SELECT event_type, count(), avg(value) FROM events GROUP BY event_type ORDER BY event_type` | **0.56 ms** |
-| **1M-row Hash `JOIN` + `GROUP BY`** | `SELECT u.region, count(), avg(e.value) FROM events e INNER JOIN users u ON e.user_id = u.id GROUP BY region ORDER BY region` | **1.40 ms** |
-| **1,000,000 distinct groups** | `SELECT count(), sum(group_id) FROM (SELECT id AS group_id FROM events GROUP BY id)` | **2.12 ms** |
-| **Daily time-bucket rollup** | `SELECT to_date(ts) AS day, count(), avg(value) FROM events GROUP BY day ORDER BY day` | **2.24 ms** |
-| **Global Top-20 sort on 1M rows** | `SELECT id, ts, user_id, value FROM events ORDER BY value DESC, id ASC LIMIT 20` | **2.66 ms** |
-
-Reproduce these numbers locally with `./benchmarks/run.sh` — see the [Benchmark Guide](benchmarks/README.md) for scenarios, scales, and CPU profiling options.
-
-## Quickstart (30 seconds)
-
-### 1. Install the single binary (macOS & Linux)
+Download the single `coordinator-db` binary (macOS & Linux) and start a local database:
 
 ```bash
-curl -fsSL https://coordinatordb.com/install | bash && ./coordinator-db --version
-```
-
-### 2. Start the server and run SQL
-
-```bash
-# Start a local server storing data in ./my-db
+curl -fsSL https://coordinatordb.com/install | bash
 ./coordinator-db serve --path ./my-db
 ```
 
-In another terminal, open the interactive SQL client (`./coordinator-db client`) — or open the embedded **Browser Playground** at `http://127.0.0.1:24702/play` — and run analytics right away:
+Or run via Docker Compose:
+
+```bash
+docker compose up -d --build
+```
+
+Connect with the built-in SQL console (`./coordinator-db client`), open the Browser Playground at `http://127.0.0.1:24702/play`, or query over HTTP:
 
 ```sql
 CREATE TABLE events (
@@ -104,101 +72,125 @@ GROUP BY kind
 ORDER BY kind;
 ```
 
-```text
-+----------+------+-------+
-| kind     | rows | total |
-+----------+------+-------+
-| purchase |    2 |  68.5 |
-| signup   |    1 |   0.0 |
-+----------+------+-------+
-```
-
-Or query over HTTP with `curl`, or read local and remote files directly without creating a table:
-
 ```bash
 curl -sS 'http://127.0.0.1:24702/' -d "SELECT kind, sum(amount) FROM events GROUP BY kind"
 ```
 
-```sql
-SELECT * FROM file('orders.csv.gz', 'csv_with_column_names') LIMIT 10;
-SELECT * FROM file('exports/orders_2026_*.parquet');
-SELECT * FROM url('https://example.com/data.jsonl.zst');
-```
+HTTP listens on loopback (`127.0.0.1:24702`) by default. For production deployments with authentication and TLS, see the [Security Guide](https://coordinatordb.com/docs/operations/security/overview) and [Reverse Proxy Guide](https://coordinatordb.com/docs/server/reverse-proxy).
 
-### 3. Hybrid search (BM25 full-text + HNSW vector) in one SQL query
+### Next Steps
 
-```sql
-CREATE TABLE documents (
-    id UInt64,
-    category String,
-    content String,
-    embedding Array(Float32),
-    INDEX idx_text content TYPE full_text('simple') GRANULARITY 1,
-    INDEX idx_vec embedding TYPE vector_similarity('hnsw', 'cosine_distance', 2) GRANULARITY 1
-) ENGINE = MergeColumns ORDER BY id;
+- [Installation](https://coordinatordb.com/docs/installation)
+- [Quickstart Tutorial](https://coordinatordb.com/docs/quickstart)
+- [Full Documentation](https://coordinatordb.com/docs/overview)
+- [Embedded Library Guide](https://coordinatordb.com/docs/clients/rust)
+- [How-to Guides](https://coordinatordb.com/docs/guides/index)
 
-INSERT INTO documents VALUES
-    (1, 'engineering', 'Columnar database hybrid search', [1.0, 0.0]),
-    (2, 'engineering', 'Columnar analytics at scale',     [-0.5, -0.5]),
-    (3, 'guides',      'Vector similarity index guide',   [0.0, 1.0]);
+## Benchmarks
 
-WITH
-    text_hits AS (
-        SELECT id, bm25(content, 'columnar') AS relevance
-        FROM documents ORDER BY relevance DESC LIMIT 5
-    ),
-    text_ranked AS (
-        SELECT id, row_number() OVER (ORDER BY relevance DESC) AS rank FROM text_hits
-    ),
-    vector_hits AS (
-        SELECT id, cosine_distance(embedding, [1.0, 0.0]) AS distance
-        FROM documents ORDER BY distance ASC LIMIT 5
-    ),
-    vector_ranked AS (
-        SELECT id, row_number() OVER (ORDER BY distance ASC) AS rank FROM vector_hits
-    ),
-    ranked AS (
-        SELECT id, rank FROM text_ranked
-        UNION ALL
-        SELECT id, rank FROM vector_ranked
-    )
-SELECT id, sum(rrf_score(rank, 60)) AS score
-FROM ranked
-GROUP BY id
-ORDER BY score DESC, id ASC
-LIMIT 3;
-```
+CoordinatorDB delivers low-latency analytical SQL on 100,000,000 rows compared to DuckDB, PostgreSQL, and QuestDB (median end-to-end query latency; lower is better):
 
-See the [Installation Guide](https://coordinatordb.com/docs/get-started/installation) and [Quickstart](https://coordinatordb.com/docs/get-started/quickstart) for more options.
+|                       | CoordinatorDB | DuckDB     | PostgreSQL | QuestDB |
+| --------------------- | ------------- | ---------- | ---------- | ------- |
+| point lookup          | **0.66 ms**   | 2.88 ms    | 1.84 ms    | 47.6 ms |
+| key list lookup       | **0.92 ms**   | 3.74 ms    | 1.34 ms    | 139 ms  |
+| key range aggregate   | **0.97 ms**   | 4.32 ms    | 2.63 ms    | 316 ms  |
+| min / max aggregate   | **1.64 ms**   | 24.2 ms    | 8.57 s     | 1.67 s  |
+| keyset pagination     | **2.29 ms**   | 5.76 ms    | 2.70 ms    | 876 ms  |
+| reverse key limit     | **2.79 ms**   | 18.4 ms    | 4.67 ms    | 14.5 s  |
+| window running total  | **6.16 ms**   | 35.5 ms    | 110 ms     | 555 ms  |
+| order & limit (top 20)| **21.8 ms**   | 62.8 ms    | 9.52 s     | 2.27 s  |
+| filtered aggregate    | **22.8 ms**   | 96.8 ms    | 8.92 s     | 1.61 s  |
+| full scan aggregate   | **23.9 ms**   | 67.1 ms    | 7.79 s     | 528 ms  |
+| group by              | **27.8 ms**   | 111 ms     | 10.6 s     | 1.15 s  |
+| time aggregate (daily)| **34.7 ms**   | 248 ms     | 10.3 s     | 2.20 s  |
+| reused CTE            | **37.1 ms**   | 179 ms     | 9.68 s     | 2.97 s  |
+| join + aggregate      | **40.8 ms**   | 104 ms     | 10.6 s     | 6.35 s  |
+| CTE aggregate         | **54.8 ms**   | 279 ms     | 11.3 s     | 1.95 s  |
+| multi-key group by    | **117 ms**    | 408 ms     | 11.8 s     | 2.22 s  |
+| window rank           | 670 ms        | **264 ms** | 9.47 s     | 4.51 s  |
+| window moving average | 3.84 s        | **2.18 s** | 18.4 s     | 21.2 s  |
 
-## Run with Docker
+Source code and runner for the benchmark [here](benchmarks/README.md). Results are medians over 5 runs after 1 validation warmup on 100,000,000 rows, collected on an Apple M2 Pro (12-core, 16 GiB RAM, macOS) comparing CoordinatorDB 0.1.17, DuckDB 2.0.1, PostgreSQL 17.11, and QuestDB 8.2.3.
 
-Build and start CoordinatorDB locally with Docker Compose:
+## Core Architecture
 
-```bash
-docker compose up -d --build
-```
+### High-Performance Query Engine
 
-Connect from a host `coordinator-db` CLI over native TCP (`127.0.0.1:24700`):
+CoordinatorDB is built from the ground up as a high-performance analytical database:
 
-```bash
-coordinator-db --tcp 'coordinatordb://default@127.0.0.1:24700/default' --query "SELECT 1"
-```
+- **Vectorized parallel execution** processes compressed columnar blocks across CPU cores without row-by-row overhead.
+- **Sub-millisecond lookups & fast 100M-row scans** measured end-to-end on 100,000,000 rows (Apple M2 Pro): **0.66 ms** point lookup, **0.97 ms** key-range aggregate, **23.9 ms** full 100M-row scan & `sum()`, and **40.8 ms** 100M-row hash `JOIN` + `GROUP BY` (see [Benchmarks](#benchmarks)).
+- **Skip work before reading disk**: predicate pushdown, sparse primary keys, projections, and skipping indexes (`minmax`, `set`, Bloom) prune untouched granules prior to decompression.
 
-Or run the CLI right inside the container:
+### Single Executable File
 
-```bash
-docker compose exec coordinatordb coordinator-db client
-```
+Everything lives inside one `coordinator-db` file: the SQL engine, server, native TCP and HTTP interfaces, interactive CLI, browser Playground, and offline backup/PITR tools. Copy one file to any server or laptop and start querying immediately.
 
-> **Note on HTTP & Playground in Docker:** By design, the HTTP listener (`:24702`, including `/play`) accepts loopback addresses only so plaintext HTTP is never exposed accidentally. On Linux, you can uncomment `network_mode: host` in [docker-compose.yml](docker-compose.yml), or place a TLS-terminating reverse proxy in front of it. See the [Reverse Proxy Guide](https://coordinatordb.com/docs/operations/server/reverse-proxy).
+### Minimal Memory Footprint
 
-## Documentation & Interfaces
+CoordinatorDB avoids holding entire tables or intermediate results in RAM:
 
-- **Documentation:** [coordinatordb.com/docs](https://coordinatordb.com/docs/overview)
-- **Clients:** [CLI](https://coordinatordb.com/docs/clients/cli) · [HTTP API](https://coordinatordb.com/docs/clients/http) · [Native TCP Protocol](https://coordinatordb.com/docs/operations/server/wire-protocol) · [Browser Playground](https://coordinatordb.com/docs/clients/playground) · [Embedded Library](https://coordinatordb.com/docs/clients/rust-api) · [MCP Docs Server](https://coordinatordb.com/docs/clients/mcp)
-- **SQL Reference:** [Statements](https://coordinatordb.com/docs/sql/statements) · [Data Types](https://coordinatordb.com/docs/sql/data-types) · [Functions](https://coordinatordb.com/docs/sql/functions) · [System Tables](https://coordinatordb.com/docs/sql/system-tables)
-- **Changelog:** [CHANGELOG.md](CHANGELOG.md) · [Online Changelog](https://coordinatordb.com/docs/changelog)
+- **Columnar block streaming** evaluates filters, joins, and projections in compact typed blocks.
+- **Explicit memory limits** (`max_server_memory` and `max_query_memory`) bound query buffers, caches, and background merges.
+- **Automatic disk spill** (`max_group_by_memory`, `max_sort_memory`) moves oversized `GROUP BY` and `ORDER BY` states to temporary disk runs, while `ORDER BY ... LIMIT N` keeps only the top `N` rows in RAM.
+
+Read more in the [Memory & Disk Spill Guide](https://coordinatordb.com/docs/operations/performance/out-of-memory).
+
+### Server or Embedded
+
+Use CoordinatorDB the way your architecture requires — without changing SQL dialect or storage format:
+
+- **Server mode** (`coordinator-db serve`) serves concurrent clients over native TCP/TLS, HTTP, and the browser Playground, and scales out into multi-node clusters.
+- **Embedded mode** links the database engine directly inside your application process for local, zero-hop SQL over persistent `.cdb` files or isolated in-memory databases.
+
+### Built for Trillions of Records
+
+The [`MergeColumns`](https://coordinatordb.com/docs/sql/table-engines) storage engine organizes data into sorted, compressed immutable column parts inside rolling container files (`<db>-head.cdb` and `<db>-data-N.cdb`):
+
+- **Read only what matters**: sparse primary keys, `PARTITION BY` pruning, projections, and skipping indexes (`minmax`, `set`, Bloom) eliminate untouched blocks before decompression.
+- **Cloud-tiered storage**: store tables or spill cold partitions directly to **AWS S3, Cloudflare R2, or S3-compatible object storage**, accelerated by a persistent local LRU block cache.
+- **Automated lifecycle**: background merges, TTL expiration and rollup rules, and instant partition operations (`DROP`, `DETACH`, `ATTACH`, `MOVE PARTITION`).
+
+## Interfaces
+
+### Native TCP & CLI
+
+Stateful sessions over a binary protocol on port `24700` with optional TLS, supporting `USE`, `SET`, temporary tables, prepared statements, and multi-statement transactions. Use `coordinator-db client` interactively or automate scripts with `coordinatordb://` URIs. See [CLI Overview](https://coordinatordb.com/docs/clients/cli/overview) and [Wire Protocol](https://coordinatordb.com/docs/server/protocol).
+
+### HTTP API
+
+Stateless SQL over HTTP/1.1 (`127.0.0.1:24702`) with query parameters, streaming `INSERT`, and 18 output formats including TSV, CSV, JSON Lines, Parquet, Arrow IPC, and MessagePack. See [HTTP API](https://coordinatordb.com/docs/server/http-api).
+
+### Browser Playground
+
+Every `coordinator-db serve` instance serves a built-in web SQL console at `http://127.0.0.1:24702/play` with syntax highlighting, autocomplete, persistent tab sessions, and drag-and-drop file import. See [Browser Playground](https://coordinatordb.com/docs/server/playground).
+
+### Embedded API
+
+Run the exact same SQL engine and storage files directly in-process with typed results, prepared statements, and streaming query iteration. See [Embedded API](https://coordinatordb.com/docs/clients/rust).
+
+## Capabilities
+
+### Analytics, Full-Text & Vector Search
+
+Combine columnar OLAP, native **BM25 full-text search** (`bm25()`), **HNSW vector search** (`vector_similarity`, `Float16`, `QBit`), and **Reciprocal Rank Fusion** (`rrf_score()`) inside a single SQL query — no separate search or vector database to synchronize. See [Hybrid Search](https://coordinatordb.com/docs/guides/vector-search/hybrid-search).
+
+### Horizontal Clustering
+
+Connect equal-peer nodes into a sharded, replicated cluster with `async` and `semi_sync` replication, an embedded **Raft metastore** for linearizable DDL and automatic failover, multi-stage distributed query execution, and distributed ACID transactions. See [Cluster & High Availability](https://coordinatordb.com/docs/cluster/overview).
+
+### More Built-In Capabilities
+
+- **Direct File & URL Queries** — query local files, globs (`file()`), and HTTP(S) endpoints (`url()`) without pre-loading data into a table.
+- **Modern SQL** — CTEs, window functions, `QUALIFY`, `PIVOT` / `UNPIVOT`, `ASOF JOIN`, `LATERAL`, `GROUPING SETS`, `WITH FILL`, `MERGE INTO`, `ON CONFLICT`, Materialized Views, triggers, stored procedures, and SQL UDFs / UDTFs / UDAFs.
+- **ACID Transactions** — multi-statement MVCC Snapshot Isolation (`BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`) across `MergeColumns` and low-latency `Memory` tables.
+- **Rich Type System** — `Int8`–`Int256`, `UInt8`–`UInt256`, `Float16`, `BFloat16`, `Decimal`, `DateTime64`, `UUID`, `IPv4`/`IPv6`, `Geometry` & H3, 64-bit Roaring `Bitmap`, `Array` / `Map` / `Tuple` / `Nested`, `JSON` / `Variant` / `Dynamic`, `Nullable`, and `LowCardinality`.
+- **Security & Operations** — RBAC (`users.xml`), native TLS, audit logs, offline backup & PITR, and live `system.*` introspection tables.
+
+## Storage & Formats
+
+CoordinatorDB reads and writes **Parquet**, **Apache Arrow IPC**, **CSV**, **TSV**, **JSON Lines**, **Protocol Buffers**, **MessagePack**, and **NumPy** with automatic gzip and Zstandard decompression. Storage integrates natively with local disks, **AWS S3**, **Cloudflare R2**, and **MinIO / S3-compatible** buckets. See [Import & Export](https://coordinatordb.com/docs/data/overview) and [Disks & Storage Policies](https://coordinatordb.com/docs/operations/storage/disks-and-policies).
 
 ## Development
 

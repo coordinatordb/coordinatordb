@@ -19,3 +19,6 @@ coordinator-types = { path = "../coordinator-types" }
 coordinator-fileformat = { path = "../coordinator-fileformat" }
 coordinator-memory = { path = "../coordinator-memory" }
 siphasher = "1"
+
+[lints]
+workspace = true

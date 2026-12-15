@@ -1195,7 +1195,7 @@ fn change_table_modify_setting() {
     let err = parse("CHANGE TABLE t SETTING a = 1").unwrap_err();
     assert_eq!(
         err.message(),
-        "expected ADD, CLEAR, DELETE, DROP, LIGHTWEIGHT UPDATE, MODIFY, REALIZE, REMOVE, RENAME or UPDATE in CHANGE TABLE, near 'SETTING' (byte offset 15)"
+        "expected ADD, ATTACH, CLEAR, DELETE, DETACH, DISABLE, DROP, ENABLE, LIGHTWEIGHT UPDATE, MODIFY, MOVE, REALIZE, REMOVE, RENAME or UPDATE in CHANGE TABLE, near 'SETTING' (byte offset 15)"
     );
 }
 
@@ -1760,7 +1760,7 @@ fn insert_values_multirow() {
     let Statement::Insert(ins) = one("INSERT INTO t (a, b) VALUES (1, 2), (3, 4)") else {
         panic!()
     };
-    assert_eq!(ins.table.name, "t");
+    assert_eq!(ins.target.as_table().unwrap().name, "t");
     assert_eq!(
         ins.columns.as_ref().unwrap(),
         &["a".to_string(), "b".to_string()]
@@ -3978,7 +3978,7 @@ fn phase_3c_analytical_joins_windows_operators_roundtrip() {
     // Bitwise operator precedence: ~ > + - > << >> > & > ^ > | > comparisons
     assert_eq!(se("a | b ^ c & d"), "(| a (^ b (& c d)))");
     assert_eq!(se("a & b << 2"), "(& a (<< b 2))");
-    assert_eq!(se("~a & b"), "(& (~ a) b)");
+    assert_eq!(se("~a & b"), "(& (bitnot a) b)");
     assert_eq!(se("a & 1 = 0"), "(= (& a 1) 0)");
     assert_eq!(se("a + 1 << 2"), "(<< (+ a 1) 2)");
 

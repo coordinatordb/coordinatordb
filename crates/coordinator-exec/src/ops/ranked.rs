@@ -102,7 +102,11 @@ fn ranked_limit<'a>(
     if !def
         .storage
         .capabilities
-        .contains(coordinator_catalog::Capability::DataSkippingIndex)
+        .contains(coordinator_catalog::Capability::SortingKey)
+        || !def
+            .storage
+            .capabilities
+            .contains(coordinator_catalog::Capability::DataSkippingIndex)
         || def.columns.iter().enumerate().any(|(i, c)| {
             scan.columns.as_ref().is_none_or(|cols| cols.contains(&i))
                 && (c.generated.is_some() || c.has_computed_default() || c.name.contains('.'))
@@ -576,7 +580,11 @@ struct NumericBest {
 impl NumericBest {
     fn trim(&mut self, retain: usize, held: &mut Reservation) {
         let len = self.items.len();
-        if len <= retain {
+        if len < retain || retain == 0 {
+            return;
+        }
+        if len == retain {
+            self.cutoff = self.items.iter().copied().max();
             return;
         }
         // For a large candidate array, partition just the leading words first.

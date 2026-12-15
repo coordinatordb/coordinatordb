@@ -31,7 +31,7 @@ use crate::mask::{GranuleSkips, write_mask};
 use crate::merge::rewrite_part;
 use crate::observer::{Observer, Point, Work};
 use crate::part::meta::{ColumnMeta, IndexMeta, PartMeta};
-use crate::part::reader::PartReader;
+use crate::part::reader::{PartReader, ReadAhead};
 use crate::part::skipping::{self, IndexWriter};
 use crate::part::writer::{ColumnsWriter, WrittenColumns};
 use crate::part::{
@@ -112,7 +112,9 @@ fn materialize_ttl(
     name: PartName,
     cancel: Option<&Cancel>,
 ) -> Result<Option<PartEntry>> {
-    let reader = source.open(part.name, w.table, w.key)?;
+    let reader = source
+        .open(part.name, w.table, w.key)?
+        .with_read_ahead(ReadAhead::Selected);
     let mask = source.mask(part)?;
     let Some(finished) = rewrite_part(
         w,
@@ -190,6 +192,17 @@ fn write_meta(
     mask_len: u64,
     sync: bool,
 ) -> Result<(PartMeta, u64)> {
+    meta.modified = unix_seconds();
+    write_meta_with_timestamp(files, dir, meta, mask_len, sync)
+}
+
+fn write_meta_with_timestamp(
+    files: &dyn FileStore,
+    dir: &str,
+    mut meta: PartMeta,
+    mask_len: u64,
+    sync: bool,
+) -> Result<(PartMeta, u64)> {
     let columns: u64 = meta
         .columns
         .iter()
@@ -201,7 +214,6 @@ fn write_meta(
         .map(|index| index.bytes + index.marks_bytes)
         .sum();
     meta.bytes = meta.primary_bytes + columns + mask_len + meta.patch_bytes + indexes;
-    meta.modified = unix_seconds();
     let len = meta.write(files, dir, sync)?;
     if sync {
         files.sync_dir(dir)?;
@@ -403,7 +415,9 @@ fn mutate_indexes(
 ) -> Result<Option<PartEntry>> {
     let files = source.files();
     let dir = part_dir(w.table.storage.table_id, tmp_dir);
-    let reader = source.open(part.name, w.table, w.key)?;
+    let reader = source
+        .open(part.name, w.table, w.key)?
+        .with_read_ahead(ReadAhead::Selected);
     let mut meta = reader.meta().clone();
     meta.indexes.retain(|index| index.id != id);
     let mask_len = link_part_files(w, source, part, tmp_dir, &meta)?;
@@ -537,7 +551,9 @@ fn mutate_columns(
     let (mut written, open) = if rewrites.is_empty() || meta.granules == 0 {
         (Vec::new(), Vec::new())
     } else {
-        let reader = source.open(part.name, w.table, w.key)?;
+        let reader = source
+            .open(part.name, w.table, w.key)?
+            .with_read_ahead(ReadAhead::Selected);
         match convert_columns(w, files, &reader, &dir, &rewrites, cancel)? {
             Some(WrittenColumns { metas, open, .. }) => (metas, open),
             None => return Ok(None),
@@ -1073,7 +1089,9 @@ fn mutate_rows(
     {
         return clone_part(w, source, part, name, tmp_dir).map(Some);
     }
-    let reader = source.open(part.name, w.table, w.key)?;
+    let reader = source
+        .open(part.name, w.table, w.key)?
+        .with_read_ahead(ReadAhead::Selected);
     let meta = source.meta(part.name)?;
     let old_mask = source.mask(part)?;
     let selected = granules_of(
@@ -1451,7 +1469,9 @@ fn clone_part(
     let mask = link_part_files(w, source, part, tmp_dir, &meta)?;
     let files = source.files();
     let dir = part_dir(w.table.storage.table_id, tmp_dir);
-    let (meta, len) = write_meta(
+    // Preserve the original part's modification timestamp when cloning unchanged files so
+    // no-op mutations do not reset part age for merge selection or TTL delays.
+    let (meta, len) = write_meta_with_timestamp(
         files,
         &dir,
         PartMeta::clone(&meta),
@@ -1540,7 +1560,9 @@ pub(crate) fn eval_tx_data_program(
     {
         return Ok(out);
     }
-    let reader = source.open(part.name, w.table, w.key)?;
+    let reader = source
+        .open(part.name, w.table, w.key)?
+        .with_read_ahead(ReadAhead::Selected);
     let meta = source.meta(part.name)?;
     let old_mask = source.mask(part)?;
     let selected = granules_of(

@@ -6,9 +6,9 @@ Please read our [Code of Conduct](CODE_OF_CONDUCT.md) before participating. For 
 
 ## Prerequisites
 
-- **Rust toolchain** supporting the Rust 2024 edition (`cargo`, `rustc`, `rustfmt`, `clippy`)
+- **Rust toolchain** pinned in `rust-toolchain.toml` (`rustup` installs the exact Rust version, `rustfmt`, and `clippy` automatically)
 - **Node.js and npm** (for building the embedded browser Playground in `crates/coordinator-playground/web`)
-- Optional: **Lefthook** and **Knope** (used by `Makefile` for git hooks and changesets)
+- Optional: **Lefthook**, **Knope**, and **`cargo-deny`** (used by `Makefile` for git hooks/changesets and `deny.toml` for dependency auditing)
 
 ## Building from Source
 
@@ -31,10 +31,13 @@ cargo test --workspace
 # Single crate tests
 cargo test -p coordinator-sql
 
-# Formatting and lints
+# Formatting, workspace lints, and dependency audit
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
+cargo deny check
 ```
+
+Workspace-wide Rust and Clippy lints are configured under `[workspace.lints]` in the root `Cargo.toml` and inherited by every crate. Editor formatting defaults live in `.editorconfig`. Pull requests and pushes to `main` automatically run formatting, Clippy, workspace tests, `cargo-deny`, and Playground builds via `.github/workflows/ci.yml`.
 
 To install the repository pre-commit hooks:
 
@@ -70,7 +73,7 @@ See the [Architecture Overview](https://coordinatordb.com/docs/get-started/archi
 3. **Update documentation** in `docs/` (and `README.md` if relevant) for user-visible changes.
 4. **Record a changeset** for user-visible changes using `make change` (creates a file in `.changeset/`) and update `docs/changelog.mdx` when appropriate.
 5. **Write everything in English**: code, comments, tests, error messages, and documentation.
-6. **Verify locally**: run `./scripts/build.sh`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets`, and `cargo test --workspace`.
+6. **Verify locally**: run `./scripts/build.sh`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo deny check`, and `cargo test --workspace`.
 7. **Open a Pull Request** against `main` using the PR template and link any related issues.
 
 ## License

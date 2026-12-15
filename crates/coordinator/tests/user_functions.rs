@@ -297,13 +297,11 @@ fn validation_and_error_codes() {
         assert_eq!(err.error_code(), ErrorCode::ObjectAlreadyExists, "{sql}");
     }
 
-    // Syntax rejections: temporary, qualified, OR REPLACE + IF NOT EXISTS, non-lambda body.
+    // Syntax rejections: qualified, OR REPLACE + IF NOT EXISTS, non-lambda body.
     for sql in [
-        "CREATE TEMPORARY FUNCTION f AS (x) -> x",
         "CREATE FUNCTION default.f AS (x) -> x",
         "CREATE OR REPLACE FUNCTION IF NOT EXISTS f AS (x) -> x",
         "CREATE FUNCTION f AS 42",
-        "DROP TEMPORARY FUNCTION f",
         "DROP FUNCTION default.f",
     ] {
         let err = try_exec(&mut db, sql).unwrap_err();

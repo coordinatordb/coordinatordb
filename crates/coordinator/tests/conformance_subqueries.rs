@@ -544,16 +544,24 @@ fn correlated_values_subqueries_evaluate_outer_columns() {
         &ids(&[1, 2, 3, 4]),
     );
     // Compound subquery combining SELECT and correlated VALUES keeps matching row widths
-    // and includes the VALUES outer column in the correlation key.
+    // and includes the VALUES outer column in the correlation key. Left arm rows precede
+    // right arm rows (`s` matches ids 2 and 4; unmatched ids fall through to `VALUES (t.v)`).
     assert_rows(
         &mut db,
-        "SELECT id, (SELECT s.id FROM s WHERE s.id = t.id UNION ALL VALUES (t.v) ORDER BY 1 DESC LIMIT 1) \
+        "SELECT id, (SELECT s.id FROM s WHERE s.id = t.id UNION ALL VALUES (t.v)) \
          FROM t ORDER BY id",
         &[
             vec![int(1), int(10)],
-            vec![int(2), int(20)],
+            vec![int(2), int(2)],
             vec![int(3), int(30)],
-            vec![int(4), int(40)],
+            vec![int(4), int(4)],
         ],
+    );
+    assert_rows(
+        &mut db,
+        "SELECT id FROM t \
+         WHERE t.v IN (SELECT s.id FROM s WHERE s.id = t.id UNION ALL VALUES (t.v)) \
+         ORDER BY id",
+        &ids(&[1, 2, 3, 4]),
     );
 }

@@ -191,6 +191,11 @@ impl QueryPlanner {
 }
 
 impl QueryPlanner {
+    /** Read-only access to the shared built-in function registry. */
+    pub fn registry(&self) -> &FunctionRegistry {
+        &self.registry
+    }
+
     /**
      * Compile the commands of a mutation of rows of table `def`, against `def` itself, which may
      * be other than what `catalog` has when the mutation was written earlier.
@@ -530,6 +535,7 @@ impl QueryPlanner {
      * dag_config)` produces an identical [`crate::DistributedDag`] with the exact same
      * `plan_fingerprint`.
      */
+    #[allow(clippy::too_many_arguments)]
     pub fn plan_distributed_dag(
         &self,
         statement: &Statement,

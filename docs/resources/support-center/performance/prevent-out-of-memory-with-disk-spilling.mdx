@@ -1,0 +1,57 @@
+---
+title: "How do I prevent out-of-memory errors on large queries?"
+description: "Configure max_server_memory, per-query caps, and external disk spilling for ORDER BY and GROUP BY to avoid OOM errors."
+language: en
+kbCategory: performance
+navigation:
+  label: "Prevent out-of-memory errors on large queries"
+---
+
+# How do I prevent out-of-memory errors on large queries?
+
+CoordinatorDB enforces two nested memory ceilings: `<limits><max_server_memory>` in `config.xml` (raises `SERVER_MEMORY_LIMIT_EXCEEDED`, code `6002`) and `max_query_memory` per query (raises `QUERY_MEMORY_LIMIT_EXCEEDED`, code `6001`).
+
+## 1. Enable external disk spilling
+
+By default, `max_sort_memory` and `max_group_by_memory` are `0` (in-memory only). Set them to positive byte thresholds so large sorts and aggregations spill temporary runs to `$TMPDIR` instead of failing:
+
+```xml
+<coordinator>
+  <limits>
+    <max_server_memory>24G</max_server_memory>
+    <max_sort_memory>1G</max_sort_memory>
+    <max_group_by_memory>1G</max_group_by_memory>
+  </limits>
+</coordinator>
+```
+
+You can also override thresholds for a single heavy query:
+
+```sql
+SELECT user_id, count() AS cnt
+FROM events
+GROUP BY user_id
+ORDER BY cnt DESC
+SETTINGS max_query_memory = 2147483648,
+         max_group_by_memory = 536870912,
+         max_sort_memory = 536870912;
+```
+
+Temporary spill files are removed automatically when the query completes, fails, or is cancelled.
+
+## 2. Keep headroom for the OS and inspect live usage
+
+- Set `<max_server_memory>` to **70%–80% of physical RAM** so the OS page cache has headroom.
+- Leave `<cache><uncompressed_cache_size>` at `0` for sequential analytical scans.
+- Check live query memory usage in `system.running_queries`:
+
+```sql
+SELECT query_id, memory_bytes, peak_memory_bytes, reclaimable_memory_bytes
+FROM system.running_queries
+ORDER BY memory_bytes DESC;
+```
+
+## Related
+
+- [Out-of-Memory Issues](../../../operations/performance/out-of-memory.mdx)
+- [Prevent Out-of-Memory Errors and Spill to Disk](../../../guides/performance/prevent-out-of-memory-and-spill-to-disk.mdx)

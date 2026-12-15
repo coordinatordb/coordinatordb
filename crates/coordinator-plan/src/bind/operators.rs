@@ -372,7 +372,11 @@ pub(crate) fn compare(
     r: Bound,
 ) -> Result<Bound> {
     let collation = collation.into();
-    let (l, r) = match (string_operand(&r.ty, &l)?, string_operand(&l.ty, &r)?) {
+    let equality = matches!(op, ComparisonOp::Equals | ComparisonOp::NotEquals);
+    let (l, r) = match (
+        string_operand(&r.ty, &l, equality)?,
+        string_operand(&l.ty, &r, equality)?,
+    ) {
         (Some(StringOperand::Never), _) => return never_matches(op, null_safe, collation, r),
         (_, Some(StringOperand::Never)) => return never_matches(op, null_safe, collation, l),
         (Some(StringOperand::Value(b)), _) => (b, r),
@@ -428,11 +432,19 @@ enum StringOperand {
  *
  * See [`read_string_literal`].
  */
-fn string_operand(other: &DataType, operand: &Bound) -> Result<Option<StringOperand>> {
+fn string_operand(
+    other: &DataType,
+    operand: &Bound,
+    equality: bool,
+) -> Result<Option<StringOperand>> {
     let (Some(Value::String(text)), DataType::String) = (&operand.value, &operand.ty) else {
         return Ok(None);
     };
     let target = other.base();
+    // Ordering an Enum against a string compares member names lexicographically, not enum codes.
+    if !equality && target.is_enum() {
+        return Ok(None);
+    }
     if matches!(
         target,
         DataType::String
@@ -584,8 +596,10 @@ pub(crate) fn bind_between(
     let subject = bind_typed(scope, ctx, subject_ast)?;
     let low = bind_typed(scope, ctx, low_ast)?;
     let high = bind_typed(scope, ctx, high_ast)?;
-    let low = string_operand(&subject.ty, &low)?.map_or(Some(low), StringOperand::into_bound);
-    let high = string_operand(&subject.ty, &high)?.map_or(Some(high), StringOperand::into_bound);
+    let low =
+        string_operand(&subject.ty, &low, false)?.map_or(Some(low), StringOperand::into_bound);
+    let high =
+        string_operand(&subject.ty, &high, false)?.map_or(Some(high), StringOperand::into_bound);
     let (Some(low), Some(high)) = (low, high) else {
         // A bound no value equals folds its comparison to a constant, which the
         // `Between` node cannot hold: lower the two comparisons separately.
@@ -1127,7 +1141,7 @@ pub(crate) fn bind_case(
                     Some(op_ast) => crate::bind::scope::compare_collation(scope, op_ast, when)?,
                     None => Collation::Binary.into(),
                 };
-                let w = match string_operand(&o.ty, &w)? {
+                let w = match string_operand(&o.ty, &w, true)? {
                     Some(StringOperand::Value(b)) => Some(b),
                     // An arm whose value no operand equals never matches.
                     Some(StringOperand::Never) => None,
@@ -1457,7 +1471,7 @@ pub(crate) fn bind_coalesce(op: ConditionalOp, mut args: Vec<Bound>) -> Result<B
  */
 pub(crate) fn bind_nullif(collation: Collation, a: Bound, b: Bound) -> Result<Bound> {
     let ty = conditional_result_type(ConditionalOp::NullIf, &[a.arg(), b.arg()])?;
-    let b = match string_operand(&a.ty, &b)? {
+    let b = match string_operand(&a.ty, &b, true)? {
         Some(StringOperand::Value(v)) => v,
         Some(StringOperand::Never) => return convert(a, &ty),
         None => b,

@@ -810,10 +810,10 @@ impl SqlEngine {
             let insert = Statement::Insert(Box::new(Insert {
                 with: None,
                 replace: false,
-                table: QualifiedName {
+                target: coordinator_sql::InsertTarget::Table(QualifiedName {
                     schema: Some(target_db_name),
                     name: target_table,
-                },
+                }),
                 columns: None,
                 overriding: None,
                 source: InsertSource::Select(formatted.select.clone()),
@@ -976,10 +976,10 @@ impl SqlEngine {
                 let insert = Statement::Insert(Box::new(Insert {
                     with: None,
                     replace: false,
-                    table: QualifiedName {
+                    target: coordinator_sql::InsertTarget::Table(QualifiedName {
                         schema: Some(target_db_name.clone()),
                         name: mv.target_table.clone(),
-                    },
+                    }),
                     columns: None,
                     overriding: None,
                     source: InsertSource::Select(mv_ast.select.clone()),
@@ -1005,7 +1005,7 @@ impl SqlEngine {
                 let insert = Statement::Insert(Box::new(Insert {
                     with: None,
                     replace: false,
-                    table: target_qname.clone(),
+                    target: coordinator_sql::InsertTarget::Table(target_qname.clone()),
                     columns: None,
                     overriding: None,
                     source: InsertSource::Select(mv_ast.select.clone()),
@@ -1093,10 +1093,10 @@ impl SqlEngine {
             let insert = Statement::Insert(Box::new(Insert {
                 with: None,
                 replace: false,
-                table: QualifiedName {
+                target: coordinator_sql::InsertTarget::Table(QualifiedName {
                     schema: Some(mv_db_name.to_string()),
                     name: staging_name.clone(),
-                },
+                }),
                 columns: None,
                 overriding: None,
                 source: InsertSource::Select(Box::new(sel.clone())),

@@ -11,9 +11,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use coordinator_catalog::{IndexDef, TableDef};
 use coordinator_columns::ColumnBuffer;
 use coordinator_storage::{
-    Cancel, EngineState, MaintenanceBudget, MaintenanceTask, MutationBody, NewMutation, ReadCtx,
-    RowLocator, RowUpdate, ScanCursor, ScanMorsels, ScanRequest, StatsRequest, StorageTable,
-    TableStats, TtlCompilerSlot, WriteCtx,
+    Cancel, EngineState, MaintenanceBudget, MaintenanceTask, MutationBody, NewMutation,
+    OwnedTextScan, OwnedVectorScan, ReadCtx, RowLocator, RowUpdate, ScanCursor, ScanMorsels,
+    ScanRequest, StatsRequest, StorageTable, TableStats, TtlCompilerSlot, VectorScanMorsels,
+    WriteCtx,
 };
 use coordinator_types::{CastMode, Caster, DataType, Error, ErrorCode, Result, Row, Value};
 use roaring::RoaringTreemap;
@@ -25,7 +26,7 @@ use crate::compact::{self, CompactTask, Compacting};
 use crate::observer::Observer;
 use crate::scan::{BlockMorsels, BlocksCursor};
 use crate::settings::Settings;
-use crate::store::{MemTable, MemoryStore, Prepared};
+use crate::store::{LocatorScanPin, MemTable, MemoryStore, Prepared};
 use crate::tx::MemoryTxState;
 use crate::version::{Version, VersionChange};
 use crate::write::StatementWrite;
@@ -73,6 +74,8 @@ pub struct MemoryTable {
     related: bool,
     /** The statement's snapshot, from its first read on. */
     snapshot: RefCell<Option<Arc<Version>>>,
+    /** Pins block layouts against background compaction while holding row locators. */
+    locator_pin: RefCell<Option<LocatorScanPin>>,
     /** What the statement has written, from its first write on. */
     write: RefCell<Option<StatementWrite>>,
     /** Row-addressed deletes staged by the running statement. */
@@ -162,6 +165,7 @@ impl MemoryTable {
             session_snapshot,
             related,
             snapshot: RefCell::new(None),
+            locator_pin: RefCell::new(None),
             write: RefCell::new(None),
             row_deletes: RefCell::new(Vec::new()),
             row_updates: RefCell::new(Vec::new()),
@@ -178,6 +182,19 @@ impl MemoryTable {
         self.def.storage.table_id
     }
 
+    /** All stored columns of the table, used by search morsels that may post-filter arbitrary columns. */
+    fn all_read_columns(&self) -> Arc<[ReadColumn]> {
+        self.stored
+            .iter()
+            .enumerate()
+            .map(|(index, &position)| ReadColumn {
+                name: self.names[index].clone(),
+                ty: self.types[index].clone(),
+                position,
+            })
+            .collect()
+    }
+
     /** The stored columns a scan reads for `req`. */
     fn read_columns(&self, req: &ScanRequest<'_>) -> Arc<[ReadColumn]> {
         self.stored
@@ -190,6 +207,13 @@ impl MemoryTable {
                 position,
             })
             .collect()
+    }
+
+    /** Pin block layouts against background compaction before taking a row-locator snapshot. */
+    fn ensure_locator_pin(&self) {
+        if !self.tx.is_active() && self.locator_pin.borrow().is_none() {
+            *self.locator_pin.borrow_mut() = Some(self.table.pin_locator_scan());
+        }
     }
 
     /** The version the statement reads: the tx overlay when in a tx, else the table's current one. */
@@ -474,6 +498,9 @@ impl StorageTable for MemoryTable {
         req: &ScanRequest<'_>,
     ) -> Result<Box<dyn ScanCursor + 'a>> {
         let _ = ctx;
+        if req.include_row_locator {
+            self.ensure_locator_pin();
+        }
 
         Ok(Box::new(BlocksCursor::new(
             self.version(),
@@ -512,6 +539,45 @@ impl StorageTable for MemoryTable {
     }
 
     /**
+     * Split a RAM-resident `vector_similarity` (HNSW) or `full_text` (BM25) search into
+     * per-block parallel candidate tasks over the pinned [`Version`].
+     */
+    fn parallel_vector_scan(
+        &self,
+        ctx: ReadCtx<'_>,
+        req: &ScanRequest<'_>,
+        _morsel_rows: u64,
+    ) -> Result<Option<Arc<dyn VectorScanMorsels>>> {
+        if let Some(probe) = req.vector {
+            let morsels = crate::search::MemoryVectorMorsels::new(
+                ctx.files(),
+                &self.def,
+                self.table.search_cache(),
+                self.version(),
+                self.all_read_columns(),
+                OwnedVectorScan::from_borrowed(probe),
+            )?;
+            return Ok(morsels.map(|m| Arc::new(m) as Arc<dyn VectorScanMorsels>));
+        }
+        if let Some(probe) = req.text {
+            let morsels = crate::search::MemoryTextMorsels::new(
+                ctx.files(),
+                &self.def,
+                self.table.search_cache(),
+                self.version(),
+                self.all_read_columns(),
+                OwnedTextScan {
+                    index: probe.index,
+                    query: probe.query.to_owned(),
+                    candidates: probe.candidates,
+                },
+            )?;
+            return Ok(morsels.map(|m| Arc::new(m) as Arc<dyn VectorScanMorsels>));
+        }
+        Ok(None)
+    }
+
+    /**
      * Add a row to the running statement: it becomes part of the statement's block at
      * `finish_statement`, and no read sees it before.
      *
@@ -539,7 +605,6 @@ impl StorageTable for MemoryTable {
         if partition.is_some() {
             return Err(self.refusal(coordinator_catalog::Capability::Partitioning));
         }
-        let _ = final_;
         let ttl = if crate::ttl::has_ttl(&self.def, self.def.storage.clause.as_ref()) {
             Some(
                 ctx.files()
@@ -556,25 +621,99 @@ impl StorageTable for MemoryTable {
                 let _ = crate::ttl::apply_locked(&self.table, &self.def, program, &self.observer)?;
             }
             let version = self.table.current();
-            let blocks: Vec<BlockRef> = version
-                .blocks
-                .iter()
-                .filter(|b| b.deleted > 0)
-                .cloned()
-                .collect();
-            if !blocks.is_empty() {
-                let Some(rewritten) = compact::rewrite(&blocks, || false)? else {
-                    return Ok(());
-                };
-                let applied = compact::publish(
-                    &self.table,
-                    &self.def.name,
-                    &blocks,
-                    rewritten,
-                    &self.observer,
-                )?;
-                if let Some(observer) = &self.observer {
-                    observer.rewritten(&self.def.name, applied);
+            let block_count = version.blocks.iter().count();
+            if final_
+                && !self.def.skipping_indexes().is_empty()
+                && block_count > 1
+                && version.rows > 0
+            {
+                let schema = self.table.schema(&self.names, &self.types);
+                let mut columns: Vec<ColumnBuffer> =
+                    self.types.iter().map(ColumnBuffer::new).collect();
+                for block_ref in version.blocks.iter() {
+                    let removed = block_ref.removed.as_deref();
+                    let sources: Vec<crate::columns::ColumnSource> = self
+                        .names
+                        .iter()
+                        .zip(&self.types)
+                        .map(|(name, ty)| {
+                            crate::columns::ColumnSource::of(&block_ref.block.schema, name, ty)
+                        })
+                        .collect::<Result<_>>()?;
+                    for row in 0..block_ref.block.rows {
+                        if removed.is_some_and(|m| m.contains(row)) {
+                            continue;
+                        }
+                        for (col_idx, source) in sources.iter().enumerate() {
+                            match source {
+                                crate::columns::ColumnSource::Stored { index, cast: None } => {
+                                    columns[col_idx].push_from(
+                                        &block_ref.block.columns[*index],
+                                        row as usize,
+                                    )?;
+                                }
+                                other => {
+                                    columns[col_idx].push(
+                                        other.value(&block_ref.block.columns, row as usize)?,
+                                    )?;
+                                }
+                            }
+                        }
+                    }
+                }
+                let (_, new_version) =
+                    self.table
+                        .commit_physical(&self.def.name, &self.observer, |base| {
+                            let mut next = Version {
+                                next_block: base.next_block,
+                                ..Version::default()
+                            };
+                            let mut change = VersionChange::new(base);
+                            change.removals.extend(base.blocks.iter().map(BlockRef::id));
+                            let merged = Block::new(next.next_block, Arc::clone(&schema), columns);
+                            let merged_ref = BlockRef::whole(merged);
+                            next.rows = merged_ref.block.rows;
+                            next.bytes = merged_ref.block.bytes;
+                            next.next_block += 1;
+                            next.blocks.push(merged_ref.clone());
+                            change.adds.push(merged_ref);
+                            change.next_block = next.next_block;
+                            Ok(Prepared {
+                                version: next,
+                                change,
+                                value: (),
+                            })
+                        })?;
+                self.table.search_cache().retain_version(&new_version);
+                if !self.def.skipping_indexes().is_empty() {
+                    let blocks: Vec<BlockRef> = new_version.blocks.iter().cloned().collect();
+                    self.table
+                        .search_cache()
+                        .warm_blocks(ctx.files(), &self.def, &blocks)?;
+                }
+            } else {
+                let blocks: Vec<BlockRef> = version
+                    .blocks
+                    .iter()
+                    .filter(|b| b.deleted > 0)
+                    .cloned()
+                    .collect();
+                if !blocks.is_empty() {
+                    let Some(rewritten) = compact::rewrite(&blocks, || false)? else {
+                        return Ok(());
+                    };
+                    let applied = compact::publish(
+                        &self.table,
+                        &self.def.name,
+                        &blocks,
+                        rewritten,
+                        &self.observer,
+                    )?;
+                    if let Some(observer) = &self.observer {
+                        observer.rewritten(&self.def.name, applied);
+                    }
+                    let current = self.table.current();
+                    self.table.search_cache().retain_version(&current);
                 }
             }
         }
@@ -826,43 +965,49 @@ impl StorageTable for MemoryTable {
             self.truncate.set(false);
             self.write_gate.borrow_mut().take();
             *self.snapshot.borrow_mut() = None;
+            self.locator_pin.borrow_mut().take();
             self.session_snapshot.clear();
             return result;
         }
-        let _ = ctx;
         let deletes: Vec<RowLocator> = self.row_deletes.borrow_mut().drain(..).collect();
         let updates: Vec<RowUpdate> = self.row_updates.borrow_mut().drain(..).collect();
         let taken = self.write.borrow_mut().take();
         let snap = self.snapshot.borrow().clone();
         let mut result = Ok(());
+        let mut committed_version = None;
         if !deletes.is_empty() || !updates.is_empty() {
             let _dml = self.table.lock_dml();
             let settings = self.settings.get();
-            result = self
-                .table
-                .commit(&self.def.name, &self.observer, |base| {
-                    self.apply_row_changes(
-                        base,
-                        snap.as_deref(),
-                        &deletes,
-                        &updates,
-                        taken,
-                        &settings,
-                    )
-                })
-                .map(|((), _)| ());
+            match self.table.commit(&self.def.name, &self.observer, |base| {
+                self.apply_row_changes(base, snap.as_deref(), &deletes, &updates, taken, &settings)
+            }) {
+                Ok(((), version)) => committed_version = Some(version),
+                Err(error) => result = Err(error),
+            }
         } else if let Some(write) = taken.filter(|write| !write.is_empty()) {
             let settings = self.settings.get();
             let schema = self.table.schema(&self.names, &self.types);
+            match self.table.commit(&self.def.name, &self.observer, |base| {
+                Ok(write.apply(base, schema, &settings))
+            }) {
+                Ok(((), version)) => committed_version = Some(version),
+                Err(error) => result = Err(error),
+            }
+        }
+        if result.is_ok()
+            && !self.def.skipping_indexes().is_empty()
+            && let Some(version) = committed_version
+        {
+            self.table.search_cache().retain_version(&version);
+            let blocks: Vec<BlockRef> = version.blocks.iter().cloned().collect();
             result = self
                 .table
-                .commit(&self.def.name, &self.observer, |base| {
-                    Ok(write.apply(base, schema, &settings))
-                })
-                .map(|((), _)| ());
+                .search_cache()
+                .warm_blocks(ctx.files(), &self.def, &blocks);
         }
         self.probe_index.borrow_mut().take();
         *self.snapshot.borrow_mut() = None;
+        self.locator_pin.borrow_mut().take();
         result
     }
 
@@ -878,6 +1023,7 @@ impl StorageTable for MemoryTable {
         self.truncate.set(false);
         self.write_gate.borrow_mut().take();
         *self.snapshot.borrow_mut() = None;
+        self.locator_pin.borrow_mut().take();
         self.session_snapshot.clear();
     }
 
@@ -936,6 +1082,7 @@ impl StorageTable for MemoryTable {
         if self.def.constraints.uniques.is_empty() {
             return Ok(None);
         }
+        self.ensure_locator_pin();
         let version = self.version();
         let found = if self.tx.is_active() {
             self.tx.probe_unique(&self.def, &version, columns, key)?

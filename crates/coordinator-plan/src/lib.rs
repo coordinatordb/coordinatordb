@@ -32,11 +32,11 @@ pub use limit::{RowBound, RowCount, check_row_counts, slice};
 pub use plan::{
     Aggregate, AggregatePhase, CheckConstraint, CompiledTrigger, CompiledTriggerAction,
     ConflictActionPlan, ConflictMode, ConflictPlan, CtePlan, DeletePlan, DistinctOn, Fill,
-    FillInterpolate, FillKey, FillSpec, GeneratedProgram, GroupingSet, InSetKey, Insert, Join,
-    JoinStrategy, JoinType, LateralJoin, LateralRight, LateralTableArg, LimitBy,
-    MaterializedViewPlan, MergeActionPlan, MergeClausePlan, MergePlan, NestedFill, NestedSizes,
-    Plan, PlanNode, ReturningPlan, RowFill, SetOp, SetOpKind, SortLimit, SubPlan, TableGenerated,
-    TriggerHooks, Unpivot, UnpivotItem, UpdatePlan, Window, WindowFunc,
+    FillInterpolate, FillKey, FillSpec, GeneratedProgram, GroupingSet, InSetKey, Insert,
+    InsertFunction, Join, JoinStrategy, JoinType, LateralJoin, LateralRight, LateralTableArg,
+    LimitBy, MaterializedViewPlan, MergeActionPlan, MergeClausePlan, MergePlan, NestedFill,
+    NestedSizes, Plan, PlanNode, ReturningPlan, RowFill, SetOp, SetOpKind, SortLimit, SubPlan,
+    TableGenerated, TriggerHooks, Unpivot, UnpivotItem, UpdatePlan, Window, WindowFunc,
 };
 
 pub use window::{FrameBound, FrameExclude, FrameUnits, WindowFrame, WindowFuncKind};
@@ -57,6 +57,7 @@ pub use colname::result_column_name;
 pub use compile::ctas::{
     CtasColumn, ctas_columns, ctas_columns_with_access, ctas_columns_with_resources,
 };
+pub use compile::from::list_cluster_object_keys;
 pub use compile::insert::validate_materialized_view_cycle;
 pub use compile::parallel::runs_anywhere;
 pub use compile::trigger::validate_trigger;

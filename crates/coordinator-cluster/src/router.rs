@@ -8,11 +8,14 @@
  */
 
 use crate::merge::MergePlan;
+use crate::object_cluster::{
+    ObjectClusterCall, detect_insert_object_cluster, detect_select_object_cluster,
+};
 use coordinator_sql::{
     ChangeCommand, ColumnConstraintKind, CompoundOp, CreateTable, CreateTableBody, DropKind, Expr,
-    FunctionArgs, InRhs, InsertSource, JoinTree, Layout, QualifiedName, ResultColumn, Select,
-    SelectBody, SelectCore, Statement, TableFunctionArg, TableOrSubquery, With, format_select,
-    parse,
+    FunctionArgs, InRhs, InsertSource, InsertTarget, JoinTree, Layout, QualifiedName, ResultColumn,
+    Select, SelectBody, SelectCore, Statement, TableFunctionArg, TableOrSubquery, With,
+    format_select, parse,
 };
 use coordinator_types::{Error, ErrorCode, Result};
 
@@ -91,6 +94,18 @@ pub(crate) enum RoutePlan {
     ExplainDistributed {
         select_sql: String,
         select_settings: Vec<coordinator_sql::Setting>,
+    },
+    /** `SELECT ... FROM s3Cluster/r2Cluster(...)`: list once on coordinator, balance across shards. */
+    SelectObjectCluster {
+        call: ObjectClusterCall,
+        select: Box<Select>,
+    },
+    /** `INSERT INTO FUNCTION s3/r2(...) SELECT ...` reading distributed user tables via Level-2 provider. */
+    InsertFunctionDistributed,
+    /** `INSERT INTO FUNCTION s3Cluster/r2Cluster(...) SELECT ...`: parallel per-shard export. */
+    InsertObjectCluster {
+        call: ObjectClusterCall,
+        insert: Box<coordinator_sql::Insert>,
     },
 }
 
@@ -519,6 +534,32 @@ pub(crate) fn classify_statement_with_udaf(
             }
         }
         Statement::Insert(ins) => {
+            if let InsertTarget::Function { .. } = &ins.target {
+                if let Some(call) = detect_insert_object_cluster(ins) {
+                    return Ok(RoutePlan::InsertObjectCluster {
+                        call,
+                        insert: ins.clone(),
+                    });
+                }
+                let (with_uses_user, ctes) =
+                    with_references_user_table(ins.with.as_ref(), current_db, &is_temp);
+                let src_uses_user = match &ins.source {
+                    InsertSource::Select(select) | InsertSource::SelectWithFormat(select, _) => {
+                        select_references_user_table_with_ctes(select, current_db, &is_temp, &ctes)
+                    }
+                    InsertSource::Values(_)
+                    | InsertSource::DefaultValues
+                    | InsertSource::Format(_) => false,
+                };
+                if with_uses_user || src_uses_user {
+                    return Ok(RoutePlan::InsertFunctionDistributed);
+                }
+                return Ok(RoutePlan::LocalOnly);
+            }
+            let target_table = ins
+                .target
+                .as_table()
+                .expect("non-function INSERT target is a table");
             let modern = ins.on_conflict.is_some() || ins.replace || ins.returning.is_some();
             if modern {
                 let (with_uses_user, ctes) =
@@ -531,7 +572,7 @@ pub(crate) fn classify_statement_with_udaf(
                     | InsertSource::DefaultValues
                     | InsertSource::Format(_) => false,
                 };
-                if is_local_object(&ins.table, current_db, &is_temp)
+                if is_local_object(target_table, current_db, &is_temp)
                     && !with_uses_user
                     && !src_uses_user
                 {
@@ -542,10 +583,10 @@ pub(crate) fn classify_statement_with_udaf(
                     "INSERT with ON CONFLICT, REPLACE, or RETURNING is not supported across distributed shards",
                 ));
             }
-            if is_local_object(&ins.table, current_db, &is_temp) {
+            if is_local_object(target_table, current_db, &is_temp) {
                 return Ok(RoutePlan::LocalOnly);
             }
-            let (db, table) = resolve_table(&ins.table, current_db);
+            let (db, table) = resolve_table(target_table, current_db);
             match &ins.source {
                 InsertSource::Values(_) | InsertSource::DefaultValues => {
                     Ok(RoutePlan::InsertValues { db, table })
@@ -581,6 +622,14 @@ pub(crate) fn classify_statement_with_udaf(
             }
         }
         Statement::Select(select) => {
+            if let Some(call) = detect_select_object_cluster(select)
+                && !select_references_user_table(select, current_db, &is_temp)
+            {
+                return Ok(RoutePlan::SelectObjectCluster {
+                    call,
+                    select: select.clone(),
+                });
+            }
             let is_coord_fn = |name: &str| {
                 is_temp(name) || is_aggregate_udf(name) || is_sequence_function_name(name)
             };
@@ -639,7 +688,10 @@ pub(crate) fn extract_streaming_insert_target(
     let Statement::Insert(ref ins) = stmt else {
         return Ok(None);
     };
-    if is_local_object(&ins.table, current_db, &is_temp) {
+    let Some(target_table) = ins.target.as_table() else {
+        return Ok(None);
+    };
+    if is_local_object(target_table, current_db, &is_temp) {
         return Ok(None);
     }
     if ins.replace || ins.on_conflict.is_some() || ins.returning.is_some() {
@@ -648,7 +700,7 @@ pub(crate) fn extract_streaming_insert_target(
             "INSERT with ON CONFLICT, REPLACE, or RETURNING is not supported across distributed shards",
         ));
     }
-    let (db, table) = resolve_table(&ins.table, current_db);
+    let (db, table) = resolve_table(target_table, current_db);
     Ok(Some((stmt, db, table)))
 }
 

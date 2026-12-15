@@ -492,6 +492,8 @@ pub struct Runtime {
     trigger_depth: usize,
     /** The server connection registry exposed through `system.client_connections`, if any. */
     connections: Option<Arc<dyn ConnectionSource>>,
+    /** External S3/R2 `<connections>` exposed through `system.storage_connections`, if any. */
+    storage_connections: Option<Arc<dyn coordinator_system::StorageConnectionSource>>,
     /** The server cluster topology source exposed through `system.nodes`, if any. */
     nodes: Option<Arc<dyn NodeSource>>,
     /** The server replication status source exposed through `system.replication_status`, if any. */
@@ -566,6 +568,7 @@ impl Runtime {
             inserted_batches: HashMap::new(),
             trigger_depth: 0,
             connections: None,
+            storage_connections: None,
             nodes: None,
             replication: None,
             metastore: None,
@@ -658,6 +661,28 @@ impl Runtime {
     /** The server connection registry, borrowed for one system-table context. */
     pub(crate) fn connection_source(&self) -> Option<&dyn ConnectionSource> {
         self.connections.as_deref()
+    }
+
+    /** Expose `source` through `system.storage_connections`; `None` leaves the table empty. */
+    pub fn set_storage_connection_source(
+        &mut self,
+        source: Option<Arc<dyn coordinator_system::StorageConnectionSource>>,
+    ) {
+        self.storage_connections = source;
+    }
+
+    /** Share the external storage connection source with lightweight sessions of the same server. */
+    pub fn storage_connection_source_shared(
+        &self,
+    ) -> Option<Arc<dyn coordinator_system::StorageConnectionSource>> {
+        self.storage_connections.clone()
+    }
+
+    /** The external storage connection registry, borrowed for one system-table context. */
+    pub(crate) fn storage_connection_source(
+        &self,
+    ) -> Option<&dyn coordinator_system::StorageConnectionSource> {
+        self.storage_connections.as_deref()
     }
 
     /** Expose `source` through `system.nodes`; `None` leaves the table empty. */
@@ -807,9 +832,10 @@ impl Runtime {
         if client.initial_query_id.is_empty() {
             client.initial_query_id = id.to_string();
         }
+        let redacted_query = coordinator_sql::redact_sql_secrets(&query).into_owned();
         let guard = self.processes.register(QueryInfo {
             id,
-            query,
+            query: redacted_query,
             normalized_query_hash,
             query_kind,
             current_database: self.current_database.clone(),

@@ -212,11 +212,19 @@ async fn metastore_three_node_election_and_leader_failover() {
         .iter()
         .find(|s| s.raft_id() != initial_leader)
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(450)).await;
-    let new_leader = survivor
-        .wait_for_leader(Duration::from_secs(5))
-        .await
-        .expect("re-election after leader partition");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let new_leader = loop {
+        if let Some(leader) = survivor.current_leader().await
+            && leader != initial_leader
+        {
+            break leader;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for re-election away from isolated leader {initial_leader}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
     assert_ne!(new_leader, initial_leader);
 
     let v2 = survivor
