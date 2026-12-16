@@ -1736,22 +1736,6 @@ impl NodeCoordinator {
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
         {
-            if self.config.on_node_error == OnNodeError::Fail {
-                for shard in &snap.remote_shards {
-                    if self.should_skip_known_offline(&shard.primary) {
-                        return Err(offline_error(&shard.primary));
-                    }
-                    let health = shard.primary.health();
-                    if health.probed && !health.alive {
-                        // Re-probe stale offline status so still-unreachable or auth-rejected
-                        // peers fail DDL while newly recovered peers can proceed.
-                        if let Err(err) = self.transport.probe_status(&shard.primary.endpoint) {
-                            self.mark_remote_offline(&shard.primary, &err);
-                            return Err(err);
-                        }
-                    }
-                }
-            }
             bridge.propose_and_apply_ddl(current_db, sql)?;
             match &invalidate {
                 CacheInvalidation::Database(d) => {
