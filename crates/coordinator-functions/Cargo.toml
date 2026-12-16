@@ -39,6 +39,8 @@ geo = { version = "0.34", default-features = false, features = ["earcut", "spade
 wkt = { version = "0.15", default-features = false, features = ["geo-types"] }
 geojson = { version = "1.0", default-features = false, features = ["geo-types"] }
 h3o = { version = "0.11", default-features = false, features = ["std"] }
+# Pure-Rust IEEE 754 special math functions (`erf`, `erfc`, `tgamma`, `lgamma`, `fmod`, `nextafter`).
+libm = "0.2.16"
 roaring = "0.11.5"
 rand_pcg = "0.10"
 memchr = "2"

@@ -60,20 +60,24 @@ fn abs_of_min_integer_is_its_unsigned_magnitude() {
 }
 
 // ===========================================================================
-// round(X[,Y]) — X rounded to Y digits (default 0); a float rounds half to even,
-// an integer stays an integer of its type.
+// round(X[,Y]) — X rounded to Y digits (default 0), breaking ties away from zero;
+// round_even / roundbankers breaks ties to even.
 // ===========================================================================
 
-/** `round(X)` of a float rounds half to even (banker's rounding). */
+/** `round(X)` breaks ties away from zero; `round_even`/`roundbankers` breaks ties to even. */
 #[test]
-fn round_is_half_to_even() {
-    eval_eq("round(2.5)", real(2.0));
+fn round_is_half_away_from_zero_and_round_even_is_bankers() {
+    eval_eq("round(2.5)", real(3.0));
     eval_eq("round(3.5)", real(4.0));
     eval_eq("round(2.4)", real(2.0));
     eval_eq("round(2.6)", real(3.0));
-    eval_eq("round(-2.5)", real(-2.0));
-    eval_eq("round(0.5)", real(0.0));
-    eval_eq("round(-0.5)", real(-0.0));
+    eval_eq("round(-2.5)", real(-3.0));
+    eval_eq("round(0.5)", real(1.0));
+    eval_eq("round(-0.5)", real(-1.0));
+    eval_eq("round_even(2.5)", real(2.0));
+    eval_eq("round_even(3.5)", real(4.0));
+    eval_eq("round_even(-2.5)", real(-2.0));
+    eval_eq("roundbankers(2.5)", real(2.0));
 }
 
 /**
@@ -693,4 +697,105 @@ fn math_binary_rejects_strings() {
             ErrorCode::IllegalTypeOfArgument,
         );
     }
+}
+
+/** End-to-end coverage of DuckDB-compatible math functions, operators, and aggregates. */
+#[test]
+fn duckdb_math_functions_operators_and_aggregates() {
+    let mut db = mem();
+
+    // Constants, roots, powers, logs, trig, and precision helpers.
+    assert_scalar_approx(&mut db, "SELECT e()", consts::E, 1e-12);
+    assert_scalar_approx(&mut db, "SELECT cbrt(27)", 3.0, 1e-12);
+    assert_scalar_approx(&mut db, "SELECT cbrt(-8)", -2.0, 1e-12);
+    assert_scalar_approx(&mut db, "SELECT cot(radians(45))", 1.0, 1e-12);
+    assert_scalar_approx(&mut db, "SELECT log(1000)", 3.0, 1e-12);
+    assert_scalar_approx(&mut db, "SELECT log(2, 8)", 3.0, 1e-12);
+    assert_scalar_approx(&mut db, "SELECT exp2(10)", 1024.0, 1e-12);
+    assert_scalar_approx(&mut db, "SELECT expm1(0)", 0.0, 1e-12);
+    assert_scalar_approx(&mut db, "SELECT log1p(0)", 0.0, 1e-12);
+    assert_scalar_approx(&mut db, "SELECT hypot(3, 4)", 5.0, 1e-12);
+    assert_scalar_approx(&mut db, "SELECT erf(0)", 0.0, 1e-12);
+    assert_scalar_approx(&mut db, "SELECT erfc(0)", 1.0, 1e-12);
+    assert_scalar_approx(&mut db, "SELECT gamma(5)", 24.0, 1e-12);
+    assert_scalar_approx(&mut db, "SELECT lgamma(5)", 24.0_f64.ln(), 1e-12);
+
+    // Integer combinatorics, number theory, rounding, safety, and buckets.
+    eval_eq("factorial(5)", coordinator::Value::from_i128(120));
+    eval_eq("binom(10, 3)", int(120));
+    eval_eq("combination(5, 2)", int(10));
+    eval_eq("gcd(42, 56)", uint(14));
+    eval_eq("lcm(42, 56)", uint(168));
+    eval_eq("even(2.9)", real(4.0));
+    eval_eq("even(-2.9)", real(-4.0));
+    eval_eq("signbit(-0.0)", uint(1));
+    eval_eq("signbit(0.0)", uint(0));
+    eval_eq("fdiv(5, 2)", real(2.0));
+    eval_eq("fdiv(-5, 2)", real(-3.0));
+    eval_eq("fmod(5.5, 2.0)", real(1.5));
+    eval_eq("div0(10, 0)", real(0.0));
+    eval_eq("div0(10, 4)", real(2.5));
+    eval_eq("safe_divide(10, 0)", null());
+    eval_eq("safe_divide(10, 4)", real(2.5));
+    eval_eq("clamp(15, 0, 10)", uint(10));
+    eval_eq("clamp(-5, 0, 10)", int(0));
+    eval_eq("width_bucket(5.3, 0.2, 10.6, 5)", int(3));
+    eval_eq("width_bucket(0.0, 0.2, 10.6, 5)", int(0));
+    eval_eq("width_bucket(10.6, 0.2, 10.6, 5)", int(6));
+
+    // Aliases and operators.
+    eval_eq("power(2, 10)", real(1024.0));
+    eval_eq("ceiling(2.1)", real(3.0));
+    eval_eq("truncate(-2.9)", real(-2.0));
+    eval_eq("div(7, 2)", uint(3));
+    eval_eq("2 ^ 3 ^ 2", real(512.0));
+    eval_eq("2 ** 10", real(1024.0));
+    eval_eq("7 // 2", uint(3));
+
+    // Error checks.
+    assert_query_error(
+        &mut db,
+        "SELECT factorial(-1)",
+        ErrorCode::ArgumentOutOfBound,
+    );
+    assert_query_error(
+        &mut db,
+        "SELECT factorial(34)",
+        ErrorCode::ArgumentOutOfBound,
+    );
+    assert_query_error(
+        &mut db,
+        "SELECT clamp(5, 10, 1)",
+        ErrorCode::ArgumentOutOfBound,
+    );
+    assert_query_error(
+        &mut db,
+        "SELECT width_bucket(5, 0, 10, 0)",
+        ErrorCode::ArgumentOutOfBound,
+    );
+
+    // Statistical and regression aggregates + snake_case aliases.
+    db.execute("CREATE TABLE reg (x Float64, y Float64) ENGINE = Memory")
+        .unwrap();
+    db.execute("INSERT INTO reg VALUES (1, 3), (2, 5), (3, 7), (4, 9)")
+        .unwrap();
+    assert_scalar_approx(&mut db, "SELECT product(x) FROM reg", 24.0, 1e-12);
+    assert_scalar_approx(&mut db, "SELECT skewness(x) FROM reg", 0.0, 1e-12);
+    assert_scalar_approx(&mut db, "SELECT kurtosis(x) FROM reg", -1.2, 1e-12);
+    assert_scalar_approx(&mut db, "SELECT kurtosis_pop(x) FROM reg", -1.36, 1e-12);
+    assert_scalar_approx(&mut db, "SELECT regr_slope(y, x) FROM reg", 2.0, 1e-12);
+    assert_scalar_approx(&mut db, "SELECT regr_intercept(y, x) FROM reg", 1.0, 1e-12);
+    assert_scalar_approx(&mut db, "SELECT regr_r2(y, x) FROM reg", 1.0, 1e-12);
+    assert_scalar_approx(&mut db, "SELECT regr_sxx(y, x) FROM reg", 5.0, 1e-12);
+    assert_scalar_approx(&mut db, "SELECT regr_syy(y, x) FROM reg", 20.0, 1e-12);
+    assert_scalar_approx(&mut db, "SELECT regr_sxy(y, x) FROM reg", 10.0, 1e-12);
+    assert_scalar_approx(&mut db, "SELECT regr_avgx(y, x) FROM reg", 2.5, 1e-12);
+    assert_scalar_approx(&mut db, "SELECT regr_avgy(y, x) FROM reg", 6.0, 1e-12);
+    assert_scalar_approx(&mut db, "SELECT var_pop(x) FROM reg", 1.25, 1e-12);
+    assert_scalar_approx(
+        &mut db,
+        "SELECT stddev_pop(x) FROM reg",
+        1.25_f64.sqrt(),
+        1e-12,
+    );
 }

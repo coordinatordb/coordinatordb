@@ -114,31 +114,83 @@ Functions are case-sensitive unless marked `case-insensitive`.
 </ParamField>
 
 <ParamField name="varPop(x)" type="Float64">
-  Population variance. Example: `SELECT varPop(x) FROM VALUES('x Float64', 1, 3)` → `1`.
+  Population variance (case-insensitive alias: `var_pop`). Example: `SELECT varPop(x) FROM VALUES('x Float64', 1, 3)` → `1`.
 </ParamField>
 
 <ParamField name="varSamp(x)" type="Float64">
-  Sample variance. Example: `SELECT varSamp(x) FROM VALUES('x Float64', 2, 4, 6)` → `4`.
+  Sample variance (case-insensitive aliases: `var_samp`, `variance`). Example: `SELECT varSamp(x) FROM VALUES('x Float64', 2, 4, 6)` → `4`.
 </ParamField>
 
 <ParamField name="stddevPop(x)" type="Float64">
-  Population standard deviation. Example: `SELECT stddevPop(x) FROM VALUES('x Float64', 1, 3)` → `1`.
+  Population standard deviation (case-insensitive alias: `stddev_pop`). Example: `SELECT stddevPop(x) FROM VALUES('x Float64', 1, 3)` → `1`.
 </ParamField>
 
 <ParamField name="stddevSamp(x)" type="Float64">
-  Sample standard deviation. Example: `SELECT stddevSamp(x) FROM VALUES('x Float64', 2, 4, 6)` → `2`.
+  Sample standard deviation (case-insensitive aliases: `stddev_samp`, `stddev`). Example: `SELECT stddevSamp(x) FROM VALUES('x Float64', 2, 4, 6)` → `2`.
 </ParamField>
 
 <ParamField name="covarPop(x, y)" type="Float64">
-  Population covariance. Example: `SELECT covarPop(x, y) FROM VALUES('x Float64, y Float64', (1, 2), (3, 6))` → `2`.
+  Population covariance (case-insensitive alias: `covar_pop`). Example: `SELECT covarPop(x, y) FROM VALUES('x Float64, y Float64', (1, 2), (3, 6))` → `2`.
 </ParamField>
 
 <ParamField name="covarSamp(x, y)" type="Float64">
-  Sample covariance. Example: `SELECT covarSamp(x, y) FROM VALUES('x Float64, y Float64', (1, 2), (2, 4), (3, 6))` → `2`.
+  Sample covariance (case-insensitive alias: `covar_samp`). Example: `SELECT covarSamp(x, y) FROM VALUES('x Float64, y Float64', (1, 2), (2, 4), (3, 6))` → `2`.
 </ParamField>
 
 <ParamField name="corr(x, y)" type="Float64" post={["case-insensitive"]}>
   Pearson correlation coefficient. Example: `SELECT corr(x, y) FROM VALUES('x Float64, y Float64', (1, 2), (2, 4), (3, 6))` → `1`.
+</ParamField>
+
+<ParamField name="product(x)" type="Nullable(Float64)" post={["case-insensitive"]}>
+  Product of all non-`NULL` values (`NULL` on empty groups). Example: `SELECT product(x) FROM VALUES('x Int64', 2, 3, 4)` → `24`.
+</ParamField>
+
+<ParamField name="skewness(x)" type="Nullable(Float64)" post={["case-insensitive"]}>
+  Adjusted Fisher-Pearson sample skewness (`NULL` when fewer than 3 values or zero variance). Example: `SELECT skewness(x) FROM VALUES('x Float64', 1, 2, 3, 4)` → `0`.
+</ParamField>
+
+<ParamField name="kurtosis(x)" type="Nullable(Float64)" post={["case-insensitive"]}>
+  Sample excess kurtosis (`NULL` when fewer than 4 values or zero variance). Example: `SELECT kurtosis(x) FROM VALUES('x Float64', 1, 2, 3, 4)` → `-1.2`.
+</ParamField>
+
+<ParamField name="kurtosis_pop(x)" type="Nullable(Float64)" post={["case-insensitive"]}>
+  Population excess kurtosis (`NULL` when empty or zero variance). Example: `SELECT kurtosis_pop(x) FROM VALUES('x Float64', 1, 2, 3, 4)` → `-1.36`.
+</ParamField>
+
+<ParamField name="regr_count(y, x)" type="UInt64" post={["case-insensitive"]}>
+  Count of non-`NULL` `(y, x)` pairs. Example: `SELECT regr_count(y, x) FROM t` → `4`.
+</ParamField>
+
+<ParamField name="regr_avgx(y, x)" type="Nullable(Float64)" post={["case-insensitive"]}>
+  Mean of `x` over non-`NULL` `(y, x)` pairs.
+</ParamField>
+
+<ParamField name="regr_avgy(y, x)" type="Nullable(Float64)" post={["case-insensitive"]}>
+  Mean of `y` over non-`NULL` `(y, x)` pairs.
+</ParamField>
+
+<ParamField name="regr_sxx(y, x)" type="Nullable(Float64)" post={["case-insensitive"]}>
+  Sum of squared deviations `Σ(x - avg(x))²` over non-`NULL` `(y, x)` pairs.
+</ParamField>
+
+<ParamField name="regr_syy(y, x)" type="Nullable(Float64)" post={["case-insensitive"]}>
+  Sum of squared deviations `Σ(y - avg(y))²` over non-`NULL` `(y, x)` pairs.
+</ParamField>
+
+<ParamField name="regr_sxy(y, x)" type="Nullable(Float64)" post={["case-insensitive"]}>
+  Sum of cross-deviations `Σ(x - avg(x))(y - avg(y))` over non-`NULL` `(y, x)` pairs.
+</ParamField>
+
+<ParamField name="regr_slope(y, x)" type="Nullable(Float64)" post={["case-insensitive"]}>
+  Slope of the least-squares line `y = slope * x + intercept`.
+</ParamField>
+
+<ParamField name="regr_intercept(y, x)" type="Nullable(Float64)" post={["case-insensitive"]}>
+  Y-intercept of the least-squares line `y = slope * x + intercept`.
+</ParamField>
+
+<ParamField name="regr_r2(y, x)" type="Nullable(Float64)" post={["case-insensitive"]}>
+  Coefficient of determination (`R²`) of the linear regression of `y` on `x`.
 </ParamField>
 
 <ParamField name="grouping(e1, ...)" type="UInt64" post={["case-insensitive"]}>

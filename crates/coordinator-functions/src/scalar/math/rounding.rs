@@ -1,17 +1,19 @@
 /*!
- * `round`, `ceil`, `floor`, and `trunc` of a number to `N` decimal places (`N` = 0 by
- * default; negative `N` rounds to tens, hundreds, ...). The result has the number's type.
+ * `round`, `round_even`, `ceil`, `floor`, and `trunc` of a number to `N` decimal places
+ * (`N` = 0 by default; negative `N` rounds to tens, hundreds, ...). The result has the
+ * number's type.
  *
  * - A float is scaled by 10^N, rounded to an integer, and scaled back, in its own type:
- *   `round` breaks ties to even (`round(2.5)` is 2). Scaling rounds first, which can
- *   affect ties; `round(0.15, 1)` is 0.2.
+ *   `round` breaks ties away from zero (`round(2.5)` is 3, `round(-2.5)` is -3);
+ *   `round_even` breaks ties to the nearest even digit (`round_even(2.5)` is 2).
  * - An integer is unchanged for `N >= 0`; for `N < 0` it is rounded to a multiple of
- *   10^-N in its own type, `round` breaking ties away from zero. The arithmetic wraps:
- *   a 32-bit or wider integer at every step, a narrower one only when
- *   the result is stored back (`round(to_uint8(255), -1)` is 4, `ceil(to_uint16(65535), -1)`
- *   is 0), and a multiple larger than the type holds gives 0.
+ *   10^-N in its own type, `round` breaking ties away from zero and `round_even`
+ *   breaking ties to even. The arithmetic wraps: a 32-bit or wider integer at every step,
+ *   a narrower one only when the result is stored back (`round(to_uint8(255), -1)` is 4,
+ *   `ceil(to_uint16(65535), -1)` is 0), and a multiple larger than the type holds gives 0.
  * - A `Decimal` is rounded on its unscaled integer to a multiple of 10^(S - N), in the
- *   integer of its width, `round` breaking ties away from zero.
+ *   integer of its width, `round` breaking ties away from zero and `round_even` breaking
+ *   ties to even.
  *
  * `N` is any native integer, constant or not; a NULL `N` gives NULL.
  */
@@ -27,8 +29,10 @@ use crate::signature::{check_args, is_native_integer, is_numeric};
 /** The direction a rounding function rounds in. */
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mode {
-    /** `round`: to the nearest, ties to even for floats and away from zero otherwise. */
+    /** `round`: to the nearest, breaking ties away from zero. */
     Round,
+    /** `round_even`: to the nearest, breaking ties to even (banker's rounding). */
+    RoundEven,
     /** `floor`: toward negative infinity. */
     Floor,
     /** `ceil`: toward positive infinity. */
@@ -154,10 +158,11 @@ fn int_exp10(x: i32) -> u64 {
     }
 }
 
-/** A float rounded to an integer in `mode`; `Round` breaks ties to even, as `nearbyint` does. */
+/** A float rounded to an integer in `mode`. */
 fn round_with_mode(mode: Mode, x: f64) -> f64 {
     match mode {
-        Mode::Round => x.round_ties_even(),
+        Mode::Round => x.round(),
+        Mode::RoundEven => x.round_ties_even(),
         Mode::Floor => x.floor(),
         Mode::Ceil => x.ceil(),
         Mode::Trunc => x.trunc(),
@@ -166,7 +171,8 @@ fn round_with_mode(mode: Mode, x: f64) -> f64 {
 
 fn round_with_mode_f32(mode: Mode, x: f32) -> f32 {
     match mode {
-        Mode::Round => x.round_ties_even(),
+        Mode::Round => x.round(),
+        Mode::RoundEven => x.round_ties_even(),
         Mode::Floor => x.floor(),
         Mode::Ceil => x.ceil(),
         Mode::Trunc => x.trunc(),
@@ -282,6 +288,24 @@ macro_rules! native {
                             x = store(x.wrapping_sub(s));
                         }
                         (x.wrapping_add(s / 2) / s).wrapping_mul(s) as $t
+                    }
+                    Mode::RoundEven => {
+                        let q = x / s;
+                        let r = x % s;
+                        let half = s / 2;
+                        let q = if negative(x) {
+                            let abs_r = (0 as $p).wrapping_sub(r);
+                            if abs_r > half || (abs_r == half && (q & 1) != 0) {
+                                q.wrapping_sub(1)
+                            } else {
+                                q
+                            }
+                        } else if r > half || (r == half && (q & 1) != 0) {
+                            q.wrapping_add(1)
+                        } else {
+                            q
+                        };
+                        q.wrapping_mul(s) as $t
                     }
                 }
             }
@@ -409,6 +433,24 @@ impl Native for I256 {
                 let half = s.div_rem(I256::from_i64(2)).map_or(I256::ZERO, |(q, _)| q);
                 div(x.wrapping_add(half)).wrapping_mul(s)
             }
+            Mode::RoundEven => {
+                let (q, r) = x.div_rem(s).unwrap_or((I256::ZERO, I256::ZERO));
+                let half = s.div_rem(I256::from_i64(2)).map_or(I256::ZERO, |(q, _)| q);
+                let q_is_odd = (q.0[0] & 1) != 0;
+                let q = if x.is_negative() {
+                    let abs_r = r.wrapping_neg();
+                    if abs_r > half || (abs_r == half && q_is_odd) {
+                        q.wrapping_sub(one)
+                    } else {
+                        q
+                    }
+                } else if r > half || (r == half && q_is_odd) {
+                    q.wrapping_add(one)
+                } else {
+                    q
+                };
+                q.wrapping_mul(s)
+            }
         }
     }
 }
@@ -438,6 +480,17 @@ impl Native for U256 {
             Mode::Round => {
                 let half = s.div_rem(U256::from_u64(2)).map_or(U256::ZERO, |(q, _)| q);
                 div(self.wrapping_add(half)).wrapping_mul(s)
+            }
+            Mode::RoundEven => {
+                let (q, r) = self.div_rem(s).unwrap_or((U256::ZERO, U256::ZERO));
+                let half = s.div_rem(U256::from_u64(2)).map_or(U256::ZERO, |(q, _)| q);
+                let q_is_odd = (q.0[0] & 1) != 0;
+                let q = if r > half || (r == half && q_is_odd) {
+                    q.wrapping_add(U256::ONE)
+                } else {
+                    q
+                };
+                q.wrapping_mul(s)
             }
         }
     }
@@ -548,9 +601,24 @@ mod tests {
     #[test]
     fn floats_scale_round_and_scale_back() {
         assert_eq!(round_f64(Mode::Round, 0.15, 1), 0.2);
-        assert_eq!(round_f64(Mode::Round, 2.5, 0), 2.0);
+        assert_eq!(round_f64(Mode::Round, 2.5, 0), 3.0);
+        assert_eq!(round_f64(Mode::Round, -2.5, 0), -3.0);
+        assert_eq!(round_f64(Mode::RoundEven, 2.5, 0), 2.0);
+        assert_eq!(round_f64(Mode::RoundEven, 3.5, 0), 4.0);
+        assert_eq!(round_f64(Mode::RoundEven, -2.5, 0), -2.0);
         assert_eq!(round_f64(Mode::Round, 1234.5678, -2), 1200.0);
         assert!(round_f64(Mode::Round, 1e300, 20).is_infinite());
-        assert_eq!(round_f32(Mode::Round, 1.25, 1), 1.2);
+        assert_eq!(round_f32(Mode::Round, 1.25, 1), 1.3);
+        assert_eq!(round_f32(Mode::RoundEven, 1.25, 1), 1.2);
+    }
+
+    #[test]
+    fn integers_round_even_breaks_ties_to_even() {
+        assert_eq!(250i32.round(Mode::RoundEven, 100), 200);
+        assert_eq!(350i32.round(Mode::RoundEven, 100), 400);
+        assert_eq!((-250i32).round(Mode::RoundEven, 100), -200);
+        assert_eq!((-350i32).round(Mode::RoundEven, 100), -400);
+        assert_eq!(250u64.round(Mode::RoundEven, 100), 200);
+        assert_eq!(350u64.round(Mode::RoundEven, 100), 400);
     }
 }

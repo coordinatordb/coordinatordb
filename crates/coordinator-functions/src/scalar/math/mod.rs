@@ -1,9 +1,11 @@
 /*!
- * The math functions, with types and values: `abs`, `sign`, `round`,
- * `ceil`, `floor`, `trunc`, `exp`, `ln`, `log10`, `log2`, `pow`,
- * `sqrt`, `mod`, `pi`, `degrees`, `radians`, the trigonometric and hyperbolic functions,
- * and the scalar `max`/`min` of two or more arguments (the engine's `greatest` and
- * `least`).
+ * The math functions, with types and values: `abs`, `sign`, `signbit`, `round`,
+ * `round_even`/`roundbankers`, `even`, `ceil`/`ceiling`, `floor`, `trunc`/`truncate`,
+ * `exp`, `exp2`, `expm1`, `ln`, `log`, `log1p`, `log10`, `log2`, `pow`/`power`,
+ * `sqrt`, `cbrt`, `hypot`, `mod`, `fmod`, `int_div`/`div`, `fdiv`, `div0`, `safe_divide`,
+ * `gcd`, `lcm`, `factorial`, `binom`/`combination`, `gamma`, `lgamma`, `erf`, `erfc`,
+ * `nextafter`, `clamp`, `width_bucket`, `pi`, `e`, `degrees`, `radians`, the
+ * trigonometric and hyperbolic functions (including `cot`), and the scalar `greatest`/`least`.
  *
  * The functions over floats follow IEEE 754 rather than turning an undefined result
  * into NULL: `sqrt(-1)` and `asin(2)` are NaN, `ln(0)` is -inf, `atanh(1)` is inf.
@@ -16,6 +18,7 @@
  * Golden cases therefore use exact results for `exp`, `ln`, and `tanh`.
  */
 
+mod extra;
 mod extremum;
 mod rounding;
 
@@ -36,17 +39,34 @@ pub(crate) fn register(reg: &mut FunctionRegistry) {
     reg.add_scalar("abs", Arity::Exact(1), standard_scalar(abs));
     reg.add_scalar("sign", Arity::Exact(1), standard_scalar(sign));
     reg.add_scalar(
+        "signbit",
+        Arity::Exact(1),
+        scalar_with(extra::uint8_defaults, extra::signbit),
+    );
+    reg.add_scalar(
         "round",
         Arity::Range(1, 2),
         scalar_with(rounding::defaults, |c, a| {
             rounding::build(Mode::Round, c, a)
         }),
     );
-    reg.add_scalar(
-        "ceil",
-        Arity::Range(1, 2),
-        scalar_with(rounding::defaults, |c, a| rounding::build(Mode::Ceil, c, a)),
-    );
+    for name in ["round_even", "roundbankers"] {
+        reg.add_scalar(
+            name,
+            Arity::Range(1, 2),
+            scalar_with(rounding::defaults, |c, a| {
+                rounding::build(Mode::RoundEven, c, a)
+            }),
+        );
+    }
+    reg.add_scalar("even", Arity::Exact(1), float64_scalar(extra::even_f64));
+    for name in ["ceil", "ceiling"] {
+        reg.add_scalar(
+            name,
+            Arity::Range(1, 2),
+            scalar_with(rounding::defaults, |c, a| rounding::build(Mode::Ceil, c, a)),
+        );
+    }
     reg.add_scalar(
         "floor",
         Arity::Range(1, 2),
@@ -54,13 +74,15 @@ pub(crate) fn register(reg: &mut FunctionRegistry) {
             rounding::build(Mode::Floor, c, a)
         }),
     );
-    reg.add_scalar(
-        "trunc",
-        Arity::Range(1, 2),
-        scalar_with(rounding::defaults, |c, a| {
-            rounding::build(Mode::Trunc, c, a)
-        }),
-    );
+    for name in ["trunc", "truncate"] {
+        reg.add_scalar(
+            name,
+            Arity::Range(1, 2),
+            scalar_with(rounding::defaults, |c, a| {
+                rounding::build(Mode::Trunc, c, a)
+            }),
+        );
+    }
     // The single-argument `max` and `min` are the aggregates, in the other namespace.
     reg.add_scalar(
         "greatest",
@@ -78,10 +100,18 @@ pub(crate) fn register(reg: &mut FunctionRegistry) {
         Arity::Exact(1),
         standard_scalar(|c, a| keeps_float(c, a, f64::exp, f32::exp)),
     );
+    reg.add_scalar("exp2", Arity::Exact(1), float64_scalar(f64::exp2));
+    reg.add_scalar("expm1", Arity::Exact(1), float64_scalar(f64::exp_m1));
     reg.add_scalar(
         "ln",
         Arity::Exact(1),
         standard_scalar(|c, a| keeps_float(c, a, f64::ln, f32::ln)),
+    );
+    reg.add_scalar("log1p", Arity::Exact(1), float64_scalar(f64::ln_1p));
+    reg.add_scalar(
+        "log",
+        Arity::Range(1, 2),
+        scalar_with(float64_defaults, extra::log),
     );
     reg.add_scalar(
         "tanh",
@@ -91,6 +121,11 @@ pub(crate) fn register(reg: &mut FunctionRegistry) {
     reg.add_scalar("log10", Arity::Exact(1), float64_scalar(f64::log10));
     reg.add_scalar("log2", Arity::Exact(1), float64_scalar(f64::log2));
     reg.add_scalar("sqrt", Arity::Exact(1), float64_scalar(f64::sqrt));
+    reg.add_scalar("cbrt", Arity::Exact(1), float64_scalar(f64::cbrt));
+    reg.add_scalar("erf", Arity::Exact(1), float64_scalar(libm::erf));
+    reg.add_scalar("erfc", Arity::Exact(1), float64_scalar(libm::erfc));
+    reg.add_scalar("gamma", Arity::Exact(1), float64_scalar(libm::tgamma));
+    reg.add_scalar("lgamma", Arity::Exact(1), float64_scalar(libm::lgamma));
     reg.add_scalar(
         "degrees",
         Arity::Exact(1),
@@ -104,6 +139,7 @@ pub(crate) fn register(reg: &mut FunctionRegistry) {
     reg.add_scalar("sin", Arity::Exact(1), float64_scalar(f64::sin));
     reg.add_scalar("cos", Arity::Exact(1), float64_scalar(f64::cos));
     reg.add_scalar("tan", Arity::Exact(1), float64_scalar(f64::tan));
+    reg.add_scalar("cot", Arity::Exact(1), float64_scalar(|x| 1.0 / x.tan()));
     reg.add_scalar("asin", Arity::Exact(1), float64_scalar(f64::asin));
     reg.add_scalar("acos", Arity::Exact(1), float64_scalar(f64::acos));
     reg.add_scalar("atan", Arity::Exact(1), float64_scalar(f64::atan));
@@ -112,19 +148,82 @@ pub(crate) fn register(reg: &mut FunctionRegistry) {
     reg.add_scalar("asinh", Arity::Exact(1), float64_scalar(f64::asinh));
     reg.add_scalar("acosh", Arity::Exact(1), float64_scalar(f64::acosh));
     reg.add_scalar("atanh", Arity::Exact(1), float64_scalar(f64::atanh));
-    reg.add_scalar(
-        "pow",
-        Arity::Exact(2),
-        scalar_with(float64_defaults, |c, a| two_floats(c, a, f64::powf)),
-    );
+    for name in ["pow", "power"] {
+        reg.add_scalar(
+            name,
+            Arity::Exact(2),
+            scalar_with(float64_defaults, |c, a| two_floats(c, a, f64::powf)),
+        );
+    }
     reg.add_scalar(
         "atan2",
         Arity::Exact(2),
         scalar_with(float64_defaults, |c, a| two_floats(c, a, f64::atan2)),
     );
+    reg.add_scalar(
+        "hypot",
+        Arity::Exact(2),
+        scalar_with(float64_defaults, |c, a| two_floats(c, a, f64::hypot)),
+    );
+    reg.add_scalar(
+        "nextafter",
+        Arity::Exact(2),
+        scalar_with(float64_defaults, |c, a| two_floats(c, a, libm::nextafter)),
+    );
+    reg.add_scalar(
+        "fdiv",
+        Arity::Exact(2),
+        scalar_with(float64_defaults, |c, a| {
+            two_floats(c, a, |x, y| (x / y).floor())
+        }),
+    );
+    reg.add_scalar(
+        "fmod",
+        Arity::Exact(2),
+        scalar_with(float64_defaults, |c, a| two_floats(c, a, libm::fmod)),
+    );
+    reg.add_scalar(
+        "div0",
+        Arity::Exact(2),
+        scalar_with(float64_defaults, |c, a| {
+            two_floats(c, a, |x, y| if y == 0.0 { 0.0 } else { x / y })
+        }),
+    );
+    reg.add_scalar(
+        "safe_divide",
+        Arity::Exact(2),
+        standard_scalar(extra::safe_divide),
+    );
     reg.add_scalar("mod", Arity::Exact(2), standard_scalar(modulo));
-    reg.add_scalar("int_div", Arity::Exact(2), standard_scalar(int_div));
+    for name in ["int_div", "div"] {
+        reg.add_scalar(name, Arity::Exact(2), standard_scalar(int_div));
+    }
+    reg.add_scalar(
+        "factorial",
+        Arity::Exact(1),
+        standard_scalar(extra::factorial),
+    );
+    for name in ["binom", "combination"] {
+        reg.add_scalar(name, Arity::Exact(2), standard_scalar(extra::binom));
+    }
+    reg.add_scalar(
+        "gcd",
+        Arity::Exact(2),
+        standard_scalar(|c, a| extra::gcd_lcm(false, c, a)),
+    );
+    reg.add_scalar(
+        "lcm",
+        Arity::Exact(2),
+        standard_scalar(|c, a| extra::gcd_lcm(true, c, a)),
+    );
+    reg.add_scalar("clamp", Arity::Exact(3), standard_scalar(extra::clamp));
+    reg.add_scalar(
+        "width_bucket",
+        Arity::Exact(4),
+        standard_scalar(extra::width_bucket),
+    );
     reg.add_scalar("pi", Arity::Exact(0), scalar_with(float64_defaults, pi));
+    reg.add_scalar("e", Arity::Exact(0), scalar_with(float64_defaults, euler));
 }
 
 /** The defaults of a function whose result is `Float64` for every argument type it takes. */
@@ -157,11 +256,11 @@ impl crate::builtin::Builtin for Float64Of {
 }
 
 /** The conversion of a number to `Float64`, as `CAST` does it. */
-fn float_caster(t: &DataType) -> Result<Caster> {
+pub(super) fn float_caster(t: &DataType) -> Result<Caster> {
     Caster::new(t, &DataType::Float64, CastMode::Cast)
 }
 
-fn as_f64(v: &Value) -> f64 {
+pub(super) fn as_f64(v: &Value) -> f64 {
     match v {
         Value::Float64(x) => *x,
         _ => 0.0,
@@ -350,6 +449,11 @@ fn pi(_: &Call, _: &[DataType]) -> Result<(Body, DataType)> {
     Ok((body(|_| Ok(Value::Float64(consts::PI))), DataType::Float64))
 }
 
+/** `e()`: the `Float64` closest to Euler's number `e`. */
+fn euler(_: &Call, _: &[DataType]) -> Result<(Body, DataType)> {
+    Ok((body(|_| Ok(Value::Float64(consts::E))), DataType::Float64))
+}
+
 #[cfg(test)]
 mod tests {
     use coordinator_types::{DataType, ErrorCode, Value};
@@ -393,6 +497,85 @@ mod tests {
                 .unwrap_err()
                 .error_code(),
             ErrorCode::IllegalDivision
+        );
+    }
+
+    #[test]
+    fn extended_math_functions_cover_values_and_bounds() {
+        let i64_col = |n| column("Int64", Value::Int64(n));
+        let f64_col = |x| column("Float64", Value::Float64(x));
+
+        assert_eq!(
+            call("e", &[]).unwrap(),
+            (Value::Float64(std::f64::consts::E), DataType::Float64)
+        );
+        assert_eq!(
+            call("cbrt", &[f64_col(27.0)]).unwrap(),
+            (Value::Float64(3.0), DataType::Float64)
+        );
+        assert_eq!(
+            call("log", &[f64_col(1000.0)]).unwrap(),
+            (Value::Float64(3.0), DataType::Float64)
+        );
+        assert_eq!(
+            call("log", &[f64_col(2.0), f64_col(8.0)]).unwrap(),
+            (Value::Float64(3.0), DataType::Float64)
+        );
+        assert_eq!(
+            call("factorial", &[i64_col(5)]).unwrap(),
+            (Value::from_i128(120), DataType::Int128)
+        );
+        assert_eq!(
+            call("factorial", &[i64_col(34)]).unwrap_err().error_code(),
+            ErrorCode::ArgumentOutOfBound
+        );
+        assert_eq!(
+            call("binom", &[i64_col(10), i64_col(3)]).unwrap(),
+            (Value::Int64(120), DataType::Int64)
+        );
+        assert_eq!(
+            call("gcd", &[i64_col(-42), i64_col(56)]).unwrap(),
+            (Value::Int64(14), DataType::Int64)
+        );
+        assert_eq!(
+            call("lcm", &[i64_col(42), i64_col(56)]).unwrap(),
+            (Value::Int64(168), DataType::Int64)
+        );
+        assert_eq!(
+            call("even", &[f64_col(-2.9)]).unwrap(),
+            (Value::Float64(-4.0), DataType::Float64)
+        );
+        assert_eq!(
+            call("signbit", &[f64_col(-0.0)]).unwrap(),
+            (Value::UInt64(1), DataType::UInt8)
+        );
+        assert_eq!(
+            call("safe_divide", &[f64_col(10.0), f64_col(0.0)]).unwrap(),
+            (Value::Null, DataType::Float64.make_nullable())
+        );
+        assert_eq!(
+            call("div0", &[f64_col(10.0), f64_col(0.0)]).unwrap(),
+            (Value::Float64(0.0), DataType::Float64)
+        );
+        assert_eq!(
+            call("clamp", &[i64_col(15), i64_col(0), i64_col(10)]).unwrap(),
+            (Value::Int64(10), DataType::Int64)
+        );
+        assert_eq!(
+            call(
+                "width_bucket",
+                &[f64_col(5.3), f64_col(0.2), f64_col(10.6), i64_col(5)]
+            )
+            .unwrap(),
+            (Value::Int64(3), DataType::Int64)
+        );
+        assert!(
+            call("nextafter", &[f64_col(1.0), f64_col(2.0)])
+                .unwrap()
+                .0
+                .as_f64()
+                .unwrap()
+                > 1.0
         );
     }
 }

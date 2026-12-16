@@ -6,7 +6,6 @@ const SPECIAL_FORMS: &[&str] = &[
     "ascii",
     "caseWithExpression",
     "coalesce",
-    "e",
     "grouping",
     "if",
     "ifNull",

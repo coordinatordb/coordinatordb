@@ -159,9 +159,10 @@ pub(crate) fn bind_binary(
     let l = bind_typed(scope, ctx, left)?;
     let r = bind_typed(scope, ctx, right)?;
     match op {
-        Add | Sub | Mul | Div | Mod | BitAnd | BitOr | BitXor | Shl | Shr => {
+        Add | Sub | Mul | Div | IntDiv | Mod | BitAnd | BitOr | Shl | Shr => {
             arithmetic(arithmetic_op(op), l, r)
         }
+        Pow => call_function(scope, ctx, "pow", vec![l, r], Collation::Binary),
         Concat => call_function(scope, ctx, "concat", vec![l, r], Collation::Binary),
         Lt | Le | Gt | Ge | Eq | Ne => compare(
             comparison_op(op),
@@ -326,10 +327,10 @@ fn arithmetic_op(op: BinaryOp) -> ArithmeticOp {
         BinaryOp::Sub => ArithmeticOp::Minus,
         BinaryOp::Mul => ArithmeticOp::Multiply,
         BinaryOp::Div => ArithmeticOp::Divide,
+        BinaryOp::IntDiv => ArithmeticOp::IntDiv,
         BinaryOp::Mod => ArithmeticOp::Modulo,
         BinaryOp::BitAnd => ArithmeticOp::BitAnd,
         BinaryOp::BitOr => ArithmeticOp::BitOr,
-        BinaryOp::BitXor => ArithmeticOp::BitXor,
         BinaryOp::Shl => ArithmeticOp::BitShiftLeft,
         BinaryOp::Shr => ArithmeticOp::BitShiftRight,
         other => unreachable!("{other:?} is not an arithmetic operator"),

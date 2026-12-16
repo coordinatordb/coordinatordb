@@ -14,6 +14,7 @@ mod quantile;
 pub(crate) mod state;
 pub(crate) mod state_check;
 mod statistics;
+mod stats_extra;
 pub(crate) mod sum;
 mod theta;
 mod topk;
@@ -63,6 +64,7 @@ pub(crate) fn register(reg: &mut FunctionRegistry) {
     collection_extra::register(reg);
     map::register(reg);
     statistics::register(reg);
+    stats_extra::register(reg);
     quantile::register(reg);
     ordered_set::register(reg);
     uniq::register(reg);

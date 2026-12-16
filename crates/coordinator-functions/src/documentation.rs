@@ -10638,8 +10638,7 @@ Rounds a value to a specified number of decimal places `N`.
 - If `N < 0`, the function rounds to the left of the decimal point.
 - If `N = 0`, the function rounds to the next integer.
 
-The function returns the nearest number of the specified order.
-If the input value has equal distance to two neighboring numbers, the function uses banker's rounding for `Float*` inputs and rounds away from zero for the other number types (`Decimal*`).
+The function returns the nearest number of the specified order, breaking ties away from zero across floats, decimals, and integers. Use `round_even` for banker's rounding (ties to even).
 
 If rounding causes an overflow (for example, `round(255, -1)`), the result is undefined."#,
     syntax: r#"round(x[, N])"#,
@@ -10656,7 +10655,7 @@ SELECT number / 2 AS x, round(x) FROM system.numbers LIMIT 3;
 ```response title=Response
 ┌───x─┬─round(x)─┐
 │   0 │        0 │
-│ 0.5 │        0 │
+│ 0.5 │        1 │
 │   1 │        1 │
 └─────┴──────────┘
 ```
@@ -19981,4 +19980,620 @@ pub static DOC_RANDOM_ZIPF: FunctionDocumentation = FunctionDocumentation {
     categories: r#"Random Number"#,
     deterministic: Some(false),
     higher_order: Some(false),
+};
+
+pub static DOC_BINOM: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Computes the exact binomial coefficient `C(n, k)` (the number of ways to choose `k` items from `n`). Returns `0` when `k < 0` or `k > n`."#,
+    syntax: r#"binom(n, k)"#,
+    arguments: r#"- `n` — Non-negative integer total count.
+- `k` — Integer subset size."#,
+    parameters: r#""#,
+    returned_value: r#"`Int64` binomial coefficient."#,
+    examples: r#"SELECT binom(10, 3);"#,
+    introduced_in: r#"0.1.19"#,
+    categories: r#"Mathematical"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_CBRT: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Returns the real cube root of `x`."#,
+    syntax: r#"cbrt(x)"#,
+    arguments: r#"- `x` — Numeric value."#,
+    parameters: r#""#,
+    returned_value: r#"`Float64` cube root of `x`."#,
+    examples: r#"SELECT cbrt(27);"#,
+    introduced_in: r#"0.1.19"#,
+    categories: r#"Mathematical"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_CEILING: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Alias of `ceil`: rounds `x` up toward positive infinity to `N` decimal places."#,
+    syntax: r#"ceiling(x[, N])"#,
+    arguments: r#"- `x` — Numeric value.
+- `N` — Optional integer number of decimal places (default `0`)."#,
+    parameters: r#""#,
+    returned_value: r#"Rounded value of the same numeric type as `x`."#,
+    examples: r#"SELECT ceiling(2.1);"#,
+    introduced_in: r#"0.1.19"#,
+    categories: r#"Rounding"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_CLAMP: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Constrains `x` to the closed interval `[min_val, max_val]`."#,
+    syntax: r#"clamp(x, min_val, max_val)"#,
+    arguments: r#"- `x` — Numeric value to clamp.
+- `min_val` — Lower bound.
+- `max_val` — Upper bound (must be `>= min_val`)."#,
+    parameters: r#""#,
+    returned_value: r#"Clamped value in the common numeric supertype."#,
+    examples: r#"SELECT clamp(15, 0, 10);"#,
+    introduced_in: r#"0.1.19"#,
+    categories: r#"Mathematical"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_COMBINATION: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Alias of `binom`: computes the exact binomial coefficient `C(n, k)`."#,
+    syntax: r#"combination(n, k)"#,
+    arguments: r#"- `n` — Non-negative integer total count.
+- `k` — Integer subset size."#,
+    parameters: r#""#,
+    returned_value: r#"`Int64` binomial coefficient."#,
+    examples: r#"SELECT combination(5, 2);"#,
+    introduced_in: r#"0.1.19"#,
+    categories: r#"Mathematical"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_COT: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Returns the cotangent (`1 / tan(x)`) of angle `x` in radians."#,
+    syntax: r#"cot(x)"#,
+    arguments: r#"- `x` — Angle in radians."#,
+    parameters: r#""#,
+    returned_value: r#"`Float64` cotangent of `x`."#,
+    examples: r#"SELECT cot(radians(45));"#,
+    introduced_in: r#"0.1.19"#,
+    categories: r#"Mathematical"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_DIV: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Alias of `int_div`: returns the truncating integer quotient of `a / b`."#,
+    syntax: r#"div(a, b)"#,
+    arguments: r#"- `a` — Dividend.
+- `b` — Divisor."#,
+    parameters: r#""#,
+    returned_value: r#"Integer quotient truncated toward zero."#,
+    examples: r#"SELECT div(7, 2);"#,
+    introduced_in: r#"0.1.19"#,
+    categories: r#"Arithmetic"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_DIV0: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Divides `x` by `y` in `Float64`, returning `0.0` instead of `Inf`/`NaN` when `y` is zero."#,
+    syntax: r#"div0(x, y)"#,
+    arguments: r#"- `x` — Dividend.
+- `y` — Divisor."#,
+    parameters: r#""#,
+    returned_value: r#"`Float64` quotient, or `0.0` if `y = 0`."#,
+    examples: r#"SELECT div0(10, 0);"#,
+    introduced_in: r#"0.1.19"#,
+    categories: r#"Arithmetic"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_ERF: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Returns the Gauss error function `erf(x)`."#,
+    syntax: r#"erf(x)"#,
+    arguments: r#"- `x` — Numeric value."#,
+    parameters: r#""#,
+    returned_value: r#"`Float64` error function value in `[-1, 1]`."#,
+    examples: r#"SELECT erf(1.0);"#,
+    introduced_in: r#"0.1.19"#,
+    categories: r#"Mathematical"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_ERFC: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Returns the complementary error function `1 - erf(x)` with full precision for large positive `x`."#,
+    syntax: r#"erfc(x)"#,
+    arguments: r#"- `x` — Numeric value."#,
+    parameters: r#""#,
+    returned_value: r#"`Float64` complementary error function value."#,
+    examples: r#"SELECT erfc(1.0);"#,
+    introduced_in: r#"0.1.19"#,
+    categories: r#"Mathematical"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_EVEN: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Rounds `x` away from zero to the nearest even integer."#,
+    syntax: r#"even(x)"#,
+    arguments: r#"- `x` — Numeric value."#,
+    parameters: r#""#,
+    returned_value: r#"`Float64` even integer."#,
+    examples: r#"SELECT even(2.9);"#,
+    introduced_in: r#"0.1.19"#,
+    categories: r#"Rounding"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_EXP2: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Returns `2` raised to the power `x`."#,
+    syntax: r#"exp2(x)"#,
+    arguments: r#"- `x` — Exponent."#,
+    parameters: r#""#,
+    returned_value: r#"`Float64` value of `2^x`."#,
+    examples: r#"SELECT exp2(10);"#,
+    introduced_in: r#"0.1.19"#,
+    categories: r#"Mathematical"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_EXPM1: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Returns `exp(x) - 1` with high precision for values of `x` close to zero."#,
+    syntax: r#"expm1(x)"#,
+    arguments: r#"- `x` — Numeric value."#,
+    parameters: r#""#,
+    returned_value: r#"`Float64` value of `e^x - 1`."#,
+    examples: r#"SELECT expm1(0);"#,
+    introduced_in: r#"0.1.19"#,
+    categories: r#"Mathematical"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_FACTORIAL: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Returns the exact integer factorial `n!` for `n` between `0` and `33`."#,
+    syntax: r#"factorial(n)"#,
+    arguments: r#"- `n` — Integer in `0..=33`."#,
+    parameters: r#""#,
+    returned_value: r#"`Int128` factorial of `n`."#,
+    examples: r#"SELECT factorial(5);"#,
+    introduced_in: r#"0.1.19"#,
+    categories: r#"Mathematical"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_FDIV: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Returns the floor of floating-point division `floor(x / y)`."#,
+    syntax: r#"fdiv(x, y)"#,
+    arguments: r#"- `x` — Dividend.
+- `y` — Divisor."#,
+    parameters: r#""#,
+    returned_value: r#"`Float64` floor quotient."#,
+    examples: r#"SELECT fdiv(5, 2);"#,
+    introduced_in: r#"0.1.19"#,
+    categories: r#"Arithmetic"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_FMOD: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Returns the IEEE 754 floating-point remainder of `x / y`."#,
+    syntax: r#"fmod(x, y)"#,
+    arguments: r#"- `x` — Dividend.
+- `y` — Divisor."#,
+    parameters: r#""#,
+    returned_value: r#"`Float64` remainder."#,
+    examples: r#"SELECT fmod(5.5, 2.0);"#,
+    introduced_in: r#"0.1.19"#,
+    categories: r#"Arithmetic"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_GAMMA: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Returns the gamma function `Γ(x)` (for positive integer `n`, `gamma(n) = (n - 1)!`)."#,
+    syntax: r#"gamma(x)"#,
+    arguments: r#"- `x` — Numeric value."#,
+    parameters: r#""#,
+    returned_value: r#"`Float64` value of `Γ(x)`."#,
+    examples: r#"SELECT gamma(5);"#,
+    introduced_in: r#"0.1.19"#,
+    categories: r#"Mathematical"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_GCD: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Returns the non-negative greatest common divisor of two integers (`gcd(0, 0) = 0`)."#,
+    syntax: r#"gcd(a, b)"#,
+    arguments: r#"- `a` — First integer.
+- `b` — Second integer."#,
+    parameters: r#""#,
+    returned_value: r#"Greatest common divisor as a 64- or 128-bit integer."#,
+    examples: r#"SELECT gcd(42, 56);"#,
+    introduced_in: r#"0.1.19"#,
+    categories: r#"Mathematical"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_HYPOT: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Computes `sqrt(x^2 + y^2)` without intermediate overflow or underflow."#,
+    syntax: r#"hypot(x, y)"#,
+    arguments: r#"- `x` — First leg.
+- `y` — Second leg."#,
+    parameters: r#""#,
+    returned_value: r#"`Float64` hypotenuse length."#,
+    examples: r#"SELECT hypot(3, 4);"#,
+    introduced_in: r#"0.1.19"#,
+    categories: r#"Mathematical"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_LCM: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Returns the non-negative least common multiple of two integers (`lcm(0, x) = 0`)."#,
+    syntax: r#"lcm(a, b)"#,
+    arguments: r#"- `a` — First integer.
+- `b` — Second integer."#,
+    parameters: r#""#,
+    returned_value: r#"Least common multiple as a 64- or 128-bit integer."#,
+    examples: r#"SELECT lcm(42, 56);"#,
+    introduced_in: r#"0.1.19"#,
+    categories: r#"Mathematical"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_LGAMMA: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Returns the natural logarithm of the absolute value of the gamma function `ln(|Γ(x)|)`."#,
+    syntax: r#"lgamma(x)"#,
+    arguments: r#"- `x` — Numeric value."#,
+    parameters: r#""#,
+    returned_value: r#"`Float64` value of `ln(|Γ(x)|)`."#,
+    examples: r#"SELECT lgamma(5);"#,
+    introduced_in: r#"0.1.19"#,
+    categories: r#"Mathematical"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_LOG: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Computes the base-10 logarithm `log(x)` when called with one argument, or the base-`base` logarithm `log(base, x)` when called with two arguments."#,
+    syntax: r#"log(x) / log(base, x)"#,
+    arguments: r#"- `x` — Positive numeric value (or `base, x` for arbitrary base)."#,
+    parameters: r#""#,
+    returned_value: r#"`Float64` logarithm."#,
+    examples: r#"SELECT log(100), log(2, 8);"#,
+    introduced_in: r#"0.1.19"#,
+    categories: r#"Mathematical"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_LOG1P: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Returns `ln(1 + x)` with high precision for values of `x` close to zero."#,
+    syntax: r#"log1p(x)"#,
+    arguments: r#"- `x` — Numeric value."#,
+    parameters: r#""#,
+    returned_value: r#"`Float64` value of `ln(1 + x)`."#,
+    examples: r#"SELECT log1p(0);"#,
+    introduced_in: r#"0.1.19"#,
+    categories: r#"Mathematical"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_NEXTAFTER: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Returns the next representable `Float64` value after `x` in the direction of `y`."#,
+    syntax: r#"nextafter(x, y)"#,
+    arguments: r#"- `x` — Starting numeric value.
+- `y` — Direction value."#,
+    parameters: r#""#,
+    returned_value: r#"Adjacent `Float64` value toward `y`."#,
+    examples: r#"SELECT nextafter(1.0, 2.0);"#,
+    introduced_in: r#"0.1.19"#,
+    categories: r#"Mathematical"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_POWER: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Alias of `pow`: raises `x` to the power `y`."#,
+    syntax: r#"power(x, y)"#,
+    arguments: r#"- `x` — Base.
+- `y` — Exponent."#,
+    parameters: r#""#,
+    returned_value: r#"`Float64` value of `x^y`."#,
+    examples: r#"SELECT power(2, 10);"#,
+    introduced_in: r#"0.1.19"#,
+    categories: r#"Mathematical"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_ROUND_EVEN: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Rounds `x` to `N` decimal places using banker's rounding (ties to the nearest even digit)."#,
+    syntax: r#"round_even(x[, N])"#,
+    arguments: r#"- `x` — Numeric value.
+- `N` — Optional integer number of decimal places (default `0`)."#,
+    parameters: r#""#,
+    returned_value: r#"Rounded value of the same numeric type as `x`."#,
+    examples: r#"SELECT round_even(2.5), round_even(3.5);"#,
+    introduced_in: r#"0.1.19"#,
+    categories: r#"Rounding"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_ROUNDBANKERS: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Alias of `round_even`: rounds `x` to `N` decimal places using banker's rounding (ties to even)."#,
+    syntax: r#"roundbankers(x[, N])"#,
+    arguments: r#"- `x` — Numeric value.
+- `N` — Optional integer number of decimal places (default `0`)."#,
+    parameters: r#""#,
+    returned_value: r#"Rounded value of the same numeric type as `x`."#,
+    examples: r#"SELECT roundbankers(2.5);"#,
+    introduced_in: r#"0.1.19"#,
+    categories: r#"Rounding"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_SAFE_DIVIDE: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Divides `x` by `y` in `Float64`, returning `NULL` when `y` is zero."#,
+    syntax: r#"safe_divide(x, y)"#,
+    arguments: r#"- `x` — Dividend.
+- `y` — Divisor."#,
+    parameters: r#""#,
+    returned_value: r#"`Nullable(Float64)` quotient, or `NULL` if `y = 0`."#,
+    examples: r#"SELECT safe_divide(10, 0);"#,
+    introduced_in: r#"0.1.19"#,
+    categories: r#"Arithmetic"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_SIGNBIT: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Returns `1` if the IEEE 754 sign bit of `x` is set (including `-0.0` and `-inf`), else `0`."#,
+    syntax: r#"signbit(x)"#,
+    arguments: r#"- `x` — Numeric value."#,
+    parameters: r#""#,
+    returned_value: r#"`UInt8` (`0` or `1`)."#,
+    examples: r#"SELECT signbit(-0.0), signbit(0.0);"#,
+    introduced_in: r#"0.1.19"#,
+    categories: r#"Mathematical"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_TRUNCATE: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Alias of `trunc`: truncates `x` toward zero to `N` decimal places."#,
+    syntax: r#"truncate(x[, N])"#,
+    arguments: r#"- `x` — Numeric value.
+- `N` — Optional integer number of decimal places (default `0`)."#,
+    parameters: r#""#,
+    returned_value: r#"Truncated value of the same numeric type as `x`."#,
+    examples: r#"SELECT truncate(-2.9);"#,
+    introduced_in: r#"0.1.19"#,
+    categories: r#"Rounding"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_WIDTH_BUCKET: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Assigns `x` to an equi-width histogram bucket in `0..=count+1` over `[min_val, max_val)` (supports ascending and descending bounds)."#,
+    syntax: r#"width_bucket(x, min_val, max_val, count)"#,
+    arguments: r#"- `x` — Numeric value to classify.
+- `min_val` — Finite lower bound.
+- `max_val` — Finite upper bound (distinct from `min_val`).
+- `count` — Positive integer number of buckets."#,
+    parameters: r#""#,
+    returned_value: r#"`Int64` bucket index (`0` below range, `1..=count` in range, `count + 1` above range)."#,
+    examples: r#"SELECT width_bucket(5.3, 0.2, 10.6, 5);"#,
+    introduced_in: r#"0.1.19"#,
+    categories: r#"Mathematical"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_XOR: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Alias of `bit_xor`: computes the bitwise exclusive OR of two integers."#,
+    syntax: r#"xor(a, b)"#,
+    arguments: r#"- `a` — First integer.
+- `b` — Second integer."#,
+    parameters: r#""#,
+    returned_value: r#"Bitwise XOR of `a` and `b`."#,
+    examples: r#"SELECT xor(12, 10);"#,
+    introduced_in: r#"0.1.19"#,
+    categories: r#"Bit"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_PRODUCT: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Computes the product of all non-NULL values in a group (`NULL` for an empty group)."#,
+    syntax: r#"product(x)"#,
+    arguments: r#"- `x` — Numeric value."#,
+    parameters: r#""#,
+    returned_value: r#"`Nullable(Float64)` product."#,
+    examples: r#"SELECT product(x) FROM (VALUES (2), (3), (4)) AS t(x);"#,
+    introduced_in: r#"0.1.19"#,
+    categories: r#"Aggregate Functions"#,
+    deterministic: None,
+    higher_order: None,
+};
+
+pub static DOC_SKEWNESS: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Computes the adjusted Fisher-Pearson sample skewness of all non-NULL values (`NULL` when fewer than 3 values or zero variance)."#,
+    syntax: r#"skewness(x)"#,
+    arguments: r#"- `x` — Numeric value."#,
+    parameters: r#""#,
+    returned_value: r#"`Nullable(Float64)` sample skewness."#,
+    examples: r#"SELECT skewness(x) FROM (VALUES (1), (2), (10)) AS t(x);"#,
+    introduced_in: r#"0.1.19"#,
+    categories: r#"Aggregate Functions"#,
+    deterministic: None,
+    higher_order: None,
+};
+
+pub static DOC_KURTOSIS: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Computes the unbiased sample excess kurtosis of all non-NULL values (`NULL` when fewer than 4 values or zero variance)."#,
+    syntax: r#"kurtosis(x)"#,
+    arguments: r#"- `x` — Numeric value."#,
+    parameters: r#""#,
+    returned_value: r#"`Nullable(Float64)` sample excess kurtosis."#,
+    examples: r#"SELECT kurtosis(x) FROM (VALUES (1), (2), (3), (4)) AS t(x);"#,
+    introduced_in: r#"0.1.19"#,
+    categories: r#"Aggregate Functions"#,
+    deterministic: None,
+    higher_order: None,
+};
+
+pub static DOC_KURTOSIS_POP: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Computes the population excess kurtosis of all non-NULL values (`NULL` when empty or zero variance)."#,
+    syntax: r#"kurtosis_pop(x)"#,
+    arguments: r#"- `x` — Numeric value."#,
+    parameters: r#""#,
+    returned_value: r#"`Nullable(Float64)` population excess kurtosis."#,
+    examples: r#"SELECT kurtosis_pop(x) FROM (VALUES (1), (2), (3), (4)) AS t(x);"#,
+    introduced_in: r#"0.1.19"#,
+    categories: r#"Aggregate Functions"#,
+    deterministic: None,
+    higher_order: None,
+};
+
+pub static DOC_REGR_COUNT: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Returns the number of non-NULL `(y, x)` pairs."#,
+    syntax: r#"regr_count(y, x)"#,
+    arguments: r#"- `y` — Dependent numeric variable.
+- `x` — Independent numeric variable."#,
+    parameters: r#""#,
+    returned_value: r#"`UInt64` count of valid pairs."#,
+    examples: r#"SELECT regr_count(y, x) FROM t;"#,
+    introduced_in: r#"0.1.19"#,
+    categories: r#"Aggregate Functions"#,
+    deterministic: None,
+    higher_order: None,
+};
+
+pub static DOC_REGR_AVGX: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Returns the mean of `x` over all non-NULL `(y, x)` pairs."#,
+    syntax: r#"regr_avgx(y, x)"#,
+    arguments: r#"- `y` — Dependent numeric variable.
+- `x` — Independent numeric variable."#,
+    parameters: r#""#,
+    returned_value: r#"`Nullable(Float64)` mean of `x`."#,
+    examples: r#"SELECT regr_avgx(y, x) FROM t;"#,
+    introduced_in: r#"0.1.19"#,
+    categories: r#"Aggregate Functions"#,
+    deterministic: None,
+    higher_order: None,
+};
+
+pub static DOC_REGR_AVGY: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Returns the mean of `y` over all non-NULL `(y, x)` pairs."#,
+    syntax: r#"regr_avgy(y, x)"#,
+    arguments: r#"- `y` — Dependent numeric variable.
+- `x` — Independent numeric variable."#,
+    parameters: r#""#,
+    returned_value: r#"`Nullable(Float64)` mean of `y`."#,
+    examples: r#"SELECT regr_avgy(y, x) FROM t;"#,
+    introduced_in: r#"0.1.19"#,
+    categories: r#"Aggregate Functions"#,
+    deterministic: None,
+    higher_order: None,
+};
+
+pub static DOC_REGR_SXX: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Returns the sum of squares `Σ(x - avg(x))²` over non-NULL `(y, x)` pairs."#,
+    syntax: r#"regr_sxx(y, x)"#,
+    arguments: r#"- `y` — Dependent numeric variable.
+- `x` — Independent numeric variable."#,
+    parameters: r#""#,
+    returned_value: r#"`Nullable(Float64)` sum of squared deviations of `x`."#,
+    examples: r#"SELECT regr_sxx(y, x) FROM t;"#,
+    introduced_in: r#"0.1.19"#,
+    categories: r#"Aggregate Functions"#,
+    deterministic: None,
+    higher_order: None,
+};
+
+pub static DOC_REGR_SYY: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Returns the sum of squares `Σ(y - avg(y))²` over non-NULL `(y, x)` pairs."#,
+    syntax: r#"regr_syy(y, x)"#,
+    arguments: r#"- `y` — Dependent numeric variable.
+- `x` — Independent numeric variable."#,
+    parameters: r#""#,
+    returned_value: r#"`Nullable(Float64)` sum of squared deviations of `y`."#,
+    examples: r#"SELECT regr_syy(y, x) FROM t;"#,
+    introduced_in: r#"0.1.19"#,
+    categories: r#"Aggregate Functions"#,
+    deterministic: None,
+    higher_order: None,
+};
+
+pub static DOC_REGR_SXY: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Returns the sum of products `Σ(x - avg(x))(y - avg(y))` over non-NULL `(y, x)` pairs."#,
+    syntax: r#"regr_sxy(y, x)"#,
+    arguments: r#"- `y` — Dependent numeric variable.
+- `x` — Independent numeric variable."#,
+    parameters: r#""#,
+    returned_value: r#"`Nullable(Float64)` cross-deviation sum."#,
+    examples: r#"SELECT regr_sxy(y, x) FROM t;"#,
+    introduced_in: r#"0.1.19"#,
+    categories: r#"Aggregate Functions"#,
+    deterministic: None,
+    higher_order: None,
+};
+
+pub static DOC_REGR_SLOPE: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Returns the slope of the ordinary least-squares line `y = slope * x + intercept` over non-NULL `(y, x)` pairs."#,
+    syntax: r#"regr_slope(y, x)"#,
+    arguments: r#"- `y` — Dependent numeric variable.
+- `x` — Independent numeric variable."#,
+    parameters: r#""#,
+    returned_value: r#"`Nullable(Float64)` regression slope."#,
+    examples: r#"SELECT regr_slope(y, x) FROM t;"#,
+    introduced_in: r#"0.1.19"#,
+    categories: r#"Aggregate Functions"#,
+    deterministic: None,
+    higher_order: None,
+};
+
+pub static DOC_REGR_INTERCEPT: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Returns the y-intercept of the ordinary least-squares line `y = slope * x + intercept` over non-NULL `(y, x)` pairs."#,
+    syntax: r#"regr_intercept(y, x)"#,
+    arguments: r#"- `y` — Dependent numeric variable.
+- `x` — Independent numeric variable."#,
+    parameters: r#""#,
+    returned_value: r#"`Nullable(Float64)` regression y-intercept."#,
+    examples: r#"SELECT regr_intercept(y, x) FROM t;"#,
+    introduced_in: r#"0.1.19"#,
+    categories: r#"Aggregate Functions"#,
+    deterministic: None,
+    higher_order: None,
+};
+
+pub static DOC_REGR_R2: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Returns the coefficient of determination (`R²`) of the linear regression of `y` on `x` over non-NULL `(y, x)` pairs."#,
+    syntax: r#"regr_r2(y, x)"#,
+    arguments: r#"- `y` — Dependent numeric variable.
+- `x` — Independent numeric variable."#,
+    parameters: r#""#,
+    returned_value: r#"`Nullable(Float64)` coefficient of determination."#,
+    examples: r#"SELECT regr_r2(y, x) FROM t;"#,
+    introduced_in: r#"0.1.19"#,
+    categories: r#"Aggregate Functions"#,
+    deterministic: None,
+    higher_order: None,
 };

@@ -77,8 +77,12 @@ pub enum TokenKind {
     Arrow,
     /** `*` */
     Star,
+    /** `**`, exponentiation. */
+    DoubleStar,
     /** `/` */
     Slash,
+    /** `//`, truncating integer division. */
+    DoubleSlash,
     /** `%` */
     Percent,
     /** `||` */
@@ -127,7 +131,7 @@ pub enum TokenKind {
     ColonEq,
     /** `:` right after a [`TokenKind::Dot`], as in the JSON typed path `j.a.:Int64`. */
     Colon,
-    /** `^`, as in the JSON sub-object path `j.^a`. */
+    /** `^`: exponentiation in expressions, or JSON sub-object path `j.^a` after `.`. */
     Caret,
     /** `;` */
     Semicolon,
@@ -630,12 +634,10 @@ impl<'a> Lexer<'a> {
         loop {
             match self.peek() {
                 Some(b) if is_space(b) => self.pos += 1,
-                Some(b'-' | b'/' | b'#')
+                Some(b'-' | b'#')
                     if matches!(
                         (self.peek(), self.peek_at(1)),
-                        (Some(b'-'), Some(b'-'))
-                            | (Some(b'/'), Some(b'/'))
-                            | (Some(b'#'), Some(b'!' | b' '))
+                        (Some(b'-'), Some(b'-')) | (Some(b'#'), Some(b'!' | b' '))
                     ) =>
                 {
                     self.pos += 2;
@@ -1293,12 +1295,22 @@ impl<'a> Lexer<'a> {
                 }
             }
             b'*' => {
-                self.pos += 1;
-                TokenKind::Star
+                if two == Some(b'*') {
+                    self.pos += 2;
+                    TokenKind::DoubleStar
+                } else {
+                    self.pos += 1;
+                    TokenKind::Star
+                }
             }
             b'/' => {
-                self.pos += 1;
-                TokenKind::Slash
+                if two == Some(b'/') {
+                    self.pos += 2;
+                    TokenKind::DoubleSlash
+                } else {
+                    self.pos += 1;
+                    TokenKind::Slash
+                }
             }
             b'%' => {
                 self.pos += 1;

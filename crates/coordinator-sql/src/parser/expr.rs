@@ -33,16 +33,16 @@ const PREC_EQ: u8 = 40;
 const PREC_CMP: u8 = 50;
 /** Bitwise OR `|`. */
 const PREC_BIT_OR: u8 = 54;
-/** Bitwise XOR `^`. */
-const PREC_BIT_XOR: u8 = 56;
 /** Bitwise AND `&`. */
 const PREC_BIT_AND: u8 = 58;
 /** Bitwise shifts `<< >>`. */
 const PREC_BIT_SHIFT: u8 = 62;
 /** Binary `+ -`. */
 const PREC_ADD: u8 = 70;
-/** `* / %`. */
+/** `* / // %`. */
 const PREC_MUL: u8 = 80;
+/** Exponentiation `^` and `**` (right-associative). */
+const PREC_POW: u8 = 85;
 /** String concatenation with `||`. */
 const PREC_CONCAT: u8 = 90;
 /** Operand power of prefix `+ -`, the tightest level. */
@@ -169,11 +169,13 @@ impl<'a> Parser<'a> {
         match self.kind() {
             TokenKind::Arrow => Some(PREC_LAMBDA),
             TokenKind::Concat => Some(PREC_CONCAT),
-            TokenKind::Star | TokenKind::Slash | TokenKind::Percent => Some(PREC_MUL),
+            TokenKind::DoubleStar | TokenKind::Caret => Some(PREC_POW),
+            TokenKind::Star | TokenKind::Slash | TokenKind::DoubleSlash | TokenKind::Percent => {
+                Some(PREC_MUL)
+            }
             TokenKind::Plus | TokenKind::Minus => Some(PREC_ADD),
             TokenKind::Shl | TokenKind::Shr => Some(PREC_BIT_SHIFT),
             TokenKind::Amp => Some(PREC_BIT_AND),
-            TokenKind::Caret => Some(PREC_BIT_XOR),
             TokenKind::Pipe => Some(PREC_BIT_OR),
             TokenKind::Lt | TokenKind::LtEq | TokenKind::Gt | TokenKind::GtEq => Some(PREC_CMP),
             TokenKind::Eq | TokenKind::Ne | TokenKind::NullSafeEq => Some(PREC_EQ),
@@ -284,13 +286,14 @@ impl<'a> Parser<'a> {
             TokenKind::Concat => BinaryOp::Concat,
             TokenKind::Star => BinaryOp::Mul,
             TokenKind::Slash => BinaryOp::Div,
+            TokenKind::DoubleSlash => BinaryOp::IntDiv,
             TokenKind::Percent => BinaryOp::Mod,
+            TokenKind::DoubleStar | TokenKind::Caret => BinaryOp::Pow,
             TokenKind::Plus => BinaryOp::Add,
             TokenKind::Minus => BinaryOp::Sub,
             TokenKind::Shl => BinaryOp::Shl,
             TokenKind::Shr => BinaryOp::Shr,
             TokenKind::Amp => BinaryOp::BitAnd,
-            TokenKind::Caret => BinaryOp::BitXor,
             TokenKind::Pipe => BinaryOp::BitOr,
             TokenKind::Lt => BinaryOp::Lt,
             TokenKind::LtEq => BinaryOp::Le,
@@ -302,7 +305,8 @@ impl<'a> Parser<'a> {
             _ => return self.error("expected a binary operator"),
         };
         self.bump();
-        let rhs = self.parse_expr_bp(lbp)?;
+        let rhs_bp = if op == BinaryOp::Pow { lbp - 1 } else { lbp };
+        let rhs = self.parse_expr_bp(rhs_bp)?;
         Ok(binop(op, lhs, rhs))
     }
 
