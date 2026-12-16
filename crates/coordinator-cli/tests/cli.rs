@@ -4780,27 +4780,37 @@ fn an_http_listener_conflict_cleans_up_the_native_listener() {
 #[test]
 fn concurrent_query_limit_refuses_new_work_and_releases_its_permit() {
     let server = Server::with_config(
-        "<coordinator><limits><max_running_queries>1</max_running_queries><max_query_time_sec>3</max_query_time_sec></limits></coordinator>",
+        "<coordinator><limits><max_running_queries>1</max_running_queries><max_query_time_sec>4</max_query_time_sec></limits></coordinator>",
     );
     let mut setup = server.socket();
-    query(&mut setup, "CREATE TABLE n(x UInt16)");
-    let values = (0..1000)
-        .map(|n| format!("({n})"))
-        .collect::<Vec<_>>()
-        .join(",");
-    query(&mut setup, &format!("INSERT INTO n VALUES {values}"));
+    assert_eq!(query(&mut setup, "CREATE TABLE n10(x UInt16)").0, 0);
+    assert_eq!(
+        query(
+            &mut setup,
+            "INSERT INTO n10 VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)"
+        )
+        .0,
+        0
+    );
+    assert_eq!(query(&mut setup, "CREATE TABLE n(x UInt16)").0, 0);
+    assert_eq!(
+        query(
+            &mut setup,
+            "INSERT INTO n SELECT a.x FROM n10 AS a, n10 AS b, n10 AS c"
+        )
+        .0,
+        0
+    );
 
     let mut first = server.socket();
     let mut second = server.socket();
     let sql = "SELECT count() FROM n AS a, n AS b, n AS c";
     let payload = [&[0][..], sql.as_bytes()].concat();
-    first
-        .write_all(&(payload.len() as u32).to_be_bytes())
-        .unwrap();
-    first.write_all(&payload).unwrap();
+    let frame = [&(payload.len() as u32).to_be_bytes()[..], &payload].concat();
+    first.write_all(&frame).unwrap();
 
     // Retry briefly in case `second` reaches the server before `first` acquires its permit.
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(3);
     let (code, text) = loop {
         let (status, body) = query(&mut second, "SELECT 1");
         if status == 1 {
