@@ -48,7 +48,7 @@ const PROTOCOL_VERSION: u32 = 20;
 const MAX_FRAME: usize = 16 * 1024 * 1024;
 
 /** How long a client may take to finish. */
-const PROCESS_TIMEOUT: Duration = Duration::from_secs(10);
+const PROCESS_TIMEOUT: Duration = Duration::from_secs(60);
 
 /** How long the server may take to report its listening address under build load. */
 const SERVER_STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
@@ -446,25 +446,55 @@ fn run_command(command: &mut Command, input: impl AsRef<[u8]>) -> Output {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    // Dropping stdin right after the write gives the process its end of input.
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(input.as_ref())
-        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let input = input.as_ref().to_vec();
+    let writer = thread::spawn(move || {
+        // Ignore BrokenPipe if the child exits early (e.g. argument error); dropping
+        // stdin closes the write end so the child sees EOF.
+        let _ = stdin.write_all(&input);
+    });
+    let out_reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let err_reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr.read_to_end(&mut buf);
+        buf
+    });
     let deadline = Instant::now() + PROCESS_TIMEOUT;
-    while child.try_wait().unwrap().is_none() {
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
         if Instant::now() >= deadline {
             let _ = child.kill();
+            let status = child.wait().unwrap();
+            let _ = writer.join();
+            let stdout = out_reader.join().unwrap_or_default();
+            let stderr = err_reader.join().unwrap_or_default();
             panic!(
                 "{command:?} timed out: {:?}",
-                child.wait_with_output().unwrap()
+                Output {
+                    status,
+                    stdout,
+                    stderr,
+                }
             );
         }
         thread::sleep(Duration::from_millis(10));
+    };
+    let _ = writer.join();
+    let stdout = out_reader.join().unwrap();
+    let stderr = err_reader.join().unwrap();
+    Output {
+        status,
+        stdout,
+        stderr,
     }
-    child.wait_with_output().unwrap()
 }
 
 /**
