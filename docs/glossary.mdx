@@ -99,8 +99,6 @@ related:
 
 **Embedded Raft metastore**: Built-in cluster consensus layer (`openraft`) running over the native TCP/TLS port with segmented CRC32C WAL and LZ4 snapshots. Synchronizes DDL schemas, manages online node membership, triggers automatic shard failover, and stores 2PC commit decisions with no external ZooKeeper or etcd. [More info](./cluster/metastore.mdx)
 
-**Embedded Rust API**: In-process library interface (`coordinator` crate) for running CoordinatorDB directly inside a Rust application without a separate database server process. [More info](./clients/rust.mdx)
-
 **Epoch**: Monotonically increasing shard leadership generation number incremented on every primary failover to fence returning old primaries and prevent split-brain writes. [More info](./cluster/replication.mdx)
 
 **Event analysis aggregates**: Stateful aggregate functions for funnel, cohort, and sequence queries over event streams: `retention()`, `window_funnel()`, `sequence_match()`, `sequence_count()`, and `sequence_next_node()`. [More info](./sql/functions/aggregates.mdx)

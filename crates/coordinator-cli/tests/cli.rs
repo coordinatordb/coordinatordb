@@ -6575,8 +6575,8 @@ fn init_writes_embedded_templates_and_respects_force_and_path() {
         child: None,
         directories: vec![directory.clone()],
     };
-    let expected_config = include_str!("../../../config.xml");
-    let expected_users = include_str!("../../../users.xml.example");
+    let expected_config = include_str!("../templates/config.xml");
+    let expected_users = include_str!("../templates/users.xml.example");
 
     let output = Command::new(BINARY)
         .arg("init")

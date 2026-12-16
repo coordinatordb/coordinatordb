@@ -205,10 +205,9 @@
         {
           "group": "Clients & HTTP API",
           "pages": [
-            "guides/clients/connect-http-cli-rust",
+            "guides/clients/connect-http-and-cli",
             "guides/clients/build-safe-http-integrations",
-            "guides/clients/automate-pipelines-with-the-cli",
-            "guides/clients/embed-coordinatordb-in-rust"
+            "guides/clients/automate-pipelines-with-the-cli"
           ]
         },
         {
@@ -442,7 +441,6 @@
       "pages": [
         "clients/overview",
         "clients/connecting",
-        "clients/rust",
         {
           "group": "CLI",
           "page": "clients/cli/overview",

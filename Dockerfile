@@ -47,7 +47,7 @@ RUN apt-get update \
     && chown -R coordinator:coordinator /var/lib/coordinatordb /etc/coordinatordb
 
 COPY --from=builder /src/target/release/coordinator-db /usr/local/bin/coordinator-db
-COPY users.xml.example /etc/coordinatordb/users.xml.example
+COPY crates/coordinator-cli/templates/users.xml.example /etc/coordinatordb/users.xml.example
 
 # Default container configuration:
 # - Stores database files in /var/lib/coordinatordb/data (mounted volume)

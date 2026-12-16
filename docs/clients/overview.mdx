@@ -1,6 +1,6 @@
 ---
 title: "Clients Overview"
-description: "Connect to CoordinatorDB via the interactive CLI console, batch CLI mode, HTTP SQL API, browser Playground, or embedded Rust crate."
+description: "Connect to CoordinatorDB via the interactive CLI console, batch CLI mode, HTTP SQL API, or browser Playground."
 language: en
 navigation:
   label: "Overview"
@@ -18,7 +18,6 @@ You can query a running CoordinatorDB server using the interactive CLI console, 
 | [CLI Batch](./cli/overview.mdx) | Native TCP (+ optional TLS) | `127.0.0.1:24700` | Stateful per run | `tsv` | Scripts, pipes, streaming `INSERT` from stdin |
 | [Browser Playground](../server/playground.mdx) | HTTP + WebSocket | `http://127.0.0.1:24702/play` | Stateful per tab | `table` | Interactive exploration and file uploads in a browser |
 | [HTTP SQL API](../server/http-api.mdx) | Loopback HTTP/1.1 | `http://127.0.0.1:24702/` | Stateless | `tsv` | `curl`, web services behind an HTTPS reverse proxy |
-| [Embedded Rust API](./rust.mdx) | In-process (`coordinator` crate) | Local path / in-memory | Stateful per `Connection` | Typed Rust `Value` | Rust apps embedding CoordinatorDB without a server |
 
 ## Stateful vs Stateless Connections
 
@@ -28,7 +27,6 @@ You can query a running CoordinatorDB server using the interactive CLI console, 
 ## Pages in This Section
 
 - [Connecting](./connecting.mdx) — `coordinatordb://` URIs, passwords, native TLS, and HTTP URLs.
-- [Embedded Rust API](./rust.mdx) — embed CoordinatorDB in-process with the `coordinator` crate.
 - [CLI Overview](./cli/overview.mdx) — interactive console, batch scripts, and exit codes.
 - [CLI Arguments](./cli/arguments.mdx) — all subcommands, flags, and dynamic query setting flags.
 - [Console Commands](./cli/console-commands.mdx) — `help`, `exit`, `import`, and `\G`.
