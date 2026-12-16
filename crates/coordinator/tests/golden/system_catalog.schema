@@ -39,6 +39,7 @@ numeric_scale	decimal_scale	Nullable(UInt64)
 datetime_precision	fractional_second_digits	Nullable(UInt64)
 serialization_hint	serialization_preference	Nullable(String)
 statistics	statistic_types	String
+collation	collation	String
 column	field_name	String	column_name
 
 formats	data_formats
