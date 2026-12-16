@@ -919,6 +919,8 @@ impl Terminal {
         // emulator gets.
         let (name, attributes) = (std::ptr::null_mut(), std::ptr::null_mut::<libc::termios>());
         // SAFETY: the out-pointers are valid for the call.
+        // macOS `openpty` takes `*mut winsize` while Linux takes `*const winsize`.
+        #[allow(clippy::unnecessary_mut_passed)]
         let opened = unsafe { libc::openpty(&mut master, &mut slave, name, attributes, &mut size) };
         assert_eq!(opened, 0, "openpty: {}", std::io::Error::last_os_error());
         // SAFETY: openpty returned two open descriptors that nothing else owns.
@@ -948,6 +950,9 @@ impl Terminal {
                 if libc::setsid() == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
+                // `TIOCSCTTY` is `c_uint` on macOS (widening to `c_ulong`), but matches
+                // `ioctl`'s request type directly on Linux.
+                #[allow(clippy::useless_conversion)]
                 if libc::ioctl(0, libc::TIOCSCTTY.into(), 0) == -1 {
                     return Err(std::io::Error::last_os_error());
                 }

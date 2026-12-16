@@ -269,8 +269,16 @@ fn cases() -> Vec<Case> {
             "SELECT count(*) FROM (SELECT 1 c1, 2 c2, 3 c3, 4 c4, 5 c5, 6 c6, 7 c7) GROUP BY CUBE(c1, c2, c3, c4, c5, c6, c7)",
         ),
         case(
+            TooManyGroupingSets,
+            "SELECT count(*) FROM (SELECT 1 c1, 2 c2, 3 c3, 4 c4, 5 c5, 6 c6, 7 c7) GROUP BY CUBE(c1, c2, c3, c4), CUBE(c5, c6, c7)",
+        ),
+        case(
             ConflictTargetRequired,
             "INSERT INTO t (id, name, qty) VALUES (1, 'a', 1) ON CONFLICT DO UPDATE SET qty = excluded.qty",
+        ),
+        case(
+            ConflictTargetRequired,
+            "INSERT INTO t (id, name, qty) VALUES (1, 'a', 1) ON CONFLICT DO NOTHING",
         ),
 
         case(InvalidTransactionState, "COMMIT"),
@@ -301,8 +309,18 @@ fn cases() -> Vec<Case> {
             cleanup: "DEALLOCATE ALL",
         },
         Case {
+            code: InvalidParameterCount,
+            sql: "PREPARE p_cnt2(Int64) AS SELECT $1; EXECUTE p_cnt2".into(),
+            cleanup: "DEALLOCATE ALL",
+        },
+        Case {
             code: PreparedStatementAlreadyExists,
             sql: "PREPARE p_dup AS SELECT 1; PREPARE p_dup AS SELECT 2".into(),
+            cleanup: "DEALLOCATE ALL",
+        },
+        Case {
+            code: PreparedStatementAlreadyExists,
+            sql: "PREPARE p_dup2(Int64) AS SELECT $1; PREPARE p_dup2(Int64) AS SELECT $1 + 1".into(),
             cleanup: "DEALLOCATE ALL",
         },
         case(UnsupportedFeature, "INSERT INTO v VALUES (9, 'z')"),
@@ -342,6 +360,11 @@ fn cases() -> Vec<Case> {
             MaterializedViewCycle,
             "CREATE MATERIALIZED VIEW mv_self TO r AS SELECT x FROM r",
         ),
+        Case {
+            code: MaterializedViewCycle,
+            sql: "CREATE TABLE _mv_a (x Int64) ENGINE = Memory; CREATE TABLE _mv_b (x Int64) ENGINE = Memory; CREATE MATERIALIZED VIEW _mv_ab TO _mv_b AS SELECT x FROM _mv_a; CREATE MATERIALIZED VIEW _mv_ba TO _mv_a AS SELECT x FROM _mv_b".into(),
+            cleanup: "DROP MATERIALIZED VIEW IF EXISTS _mv_ab SYNC; DROP TABLE IF EXISTS _mv_b; DROP TABLE IF EXISTS _mv_a",
+        },
         case(SqlLimitExceeded, deep_expr),
         case(SqlLimitExceeded, many_terms),
         case(SqlLimitExceeded, many_tables),
@@ -631,9 +654,19 @@ fn cases() -> Vec<Case> {
             cleanup: "DROP PROCEDURE IF EXISTS _proc_inf",
         },
         Case {
+            code: ProcedureRecursionLimit,
+            sql: "CREATE PROCEDURE _proc_a(n Int64) AS BEGIN CALL _proc_b(n + 1); END; CREATE PROCEDURE _proc_b(n Int64) AS BEGIN CALL _proc_a(n + 1); END; CALL _proc_a(1)".into(),
+            cleanup: "DROP PROCEDURE IF EXISTS _proc_a; DROP PROCEDURE IF EXISTS _proc_b",
+        },
+        Case {
             code: ProcedureException,
             sql: "DO $$ BEGIN RAISE EXCEPTION 'boom'; END $$".into(),
             cleanup: "",
+        },
+        Case {
+            code: ProcedureException,
+            sql: "CREATE PROCEDURE _proc_boom(x Int64) AS BEGIN RAISE EXCEPTION 'boom: %', x; END; CALL _proc_boom(1)".into(),
+            cleanup: "DROP PROCEDURE IF EXISTS _proc_boom",
         },
         Case {
             code: NoDataFound,
@@ -641,9 +674,19 @@ fn cases() -> Vec<Case> {
             cleanup: "",
         },
         Case {
+            code: NoDataFound,
+            sql: "CREATE PROCEDURE _proc_ndf() AS BEGIN DECLARE v String = ''; SELECT name INTO STRICT v FROM t WHERE id = 999; END; CALL _proc_ndf()".into(),
+            cleanup: "DROP PROCEDURE IF EXISTS _proc_ndf",
+        },
+        Case {
             code: TooManyRows,
             sql: "DO $$ DECLARE v Int64 = 0; BEGIN SELECT number INTO STRICT v FROM numbers(2); END $$".into(),
             cleanup: "",
+        },
+        Case {
+            code: TooManyRows,
+            sql: "CREATE PROCEDURE _proc_tmr() AS BEGIN DECLARE v Int64 = 0; SELECT id INTO STRICT v FROM t; END; CALL _proc_tmr()".into(),
+            cleanup: "DROP PROCEDURE IF EXISTS _proc_tmr",
         },
     ]
 }
@@ -1270,24 +1313,18 @@ fn errors_doc() -> String {
 
 fn doc_rows(doc: &str) -> BTreeSet<(u16, String, String)> {
     const SECTIONS: &[(&str, &str)] = &[
-        ("<Accordion title=\"SQL errors (`1000`–`1999`)\"", "SQL"),
+        ("## SQL Errors (`1000`–`1999`)", "SQL"),
         (
-            "<Accordion title=\"Format errors (`2000`–`2999`)\"",
+            "## Format and Storage Corruption Errors (`2000`–`2999`)",
             "Format",
         ),
-        ("<Accordion title=\"I/O errors (`3000`–`3999`)\"", "I/O"),
+        ("## I/O Errors (`3000`–`3999`)", "I/O"),
+        ("## Constraint Violations (`4000`–`4999`)", "Constraint"),
         (
-            "<Accordion title=\"Constraint errors (`4000`–`4999`)\"",
-            "Constraint",
-        ),
-        (
-            "<Accordion title=\"Server, protocol, and auth errors (`5000`–`5999`)\"",
+            "## Server, Protocol, Auth, and Consensus Errors (`5000`–`5999`)",
             "Server",
         ),
-        (
-            "<Accordion title=\"Resource limit errors (`6000`–`6999`)\"",
-            "Resource limit",
-        ),
+        ("## Resource Limit Errors (`6000`–`6999`)", "Resource limit"),
     ];
     let mut rows = BTreeSet::new();
     for &(heading, category) in SECTIONS {
@@ -1295,7 +1332,7 @@ fn doc_rows(doc: &str) -> BTreeSet<(u16, String, String)> {
             .find(heading)
             .unwrap_or_else(|| panic!("docs/operations/error-codes.mdx has no {heading:?}"));
         let section = &doc[start + heading.len()..];
-        let section = &section[..section.find("</Accordion>").unwrap_or(section.len())];
+        let section = &section[..section.find("\n## ").unwrap_or(section.len())];
         for line in section.lines() {
             let cells: Vec<&str> = line.split('|').map(str::trim).collect();
             let Some(number) = cells
