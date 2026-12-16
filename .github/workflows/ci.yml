@@ -71,8 +71,9 @@ jobs:
       - name: Install Python format decoders and protoc
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends protobuf-compiler python3-msgpack python3-numpy python3-pip
-          python3 -m pip install --break-system-packages pyarrow
+          sudo apt-get install -y --no-install-recommends protobuf-compiler python3-pip
+          python3 -m pip install --break-system-packages pyarrow msgpack "numpy>=2"
+          python3 -c "import pyarrow, pyarrow.parquet, msgpack, numpy"
 
       - name: Run workspace tests
         run: cargo test --workspace
