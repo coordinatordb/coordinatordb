@@ -186,18 +186,38 @@ fn malformed_pages_keep_decoder_error_codes_with_an_intact_footer() {
     // The outer file is complete; an invalid inner record is not a physical truncation.
     assert_eq!(error.error_code(), ErrorCode::IncorrectData, "{error}");
 
-    let mut saw_format = false;
+    let mut saw_page_error = false;
     for offset in start..start + length {
         let mut corrupted = bytes.clone();
         corrupted[offset as usize] = 0xff;
         if let Err(error) =
             ParquetReader::new(Cursor::new(corrupted), None, None, 1).and_then(collect)
-            && error.error_code() == ErrorCode::FormatError
         {
-            saw_format = true;
+            assert!(
+                matches!(
+                    error.error_code(),
+                    ErrorCode::IncorrectData | ErrorCode::FormatError
+                ),
+                "offset {offset}: unexpected code {:?}: {error}",
+                error.error_code()
+            );
+            saw_page_error = true;
         }
     }
-    assert!(saw_format, "no malformed page produced a format error");
+    assert!(saw_page_error, "no malformed page produced a decoder error");
+
+    let footer_len = u32::from_le_bytes(
+        bytes[bytes.len() - 8..bytes.len() - 4]
+            .try_into()
+            .expect("four footer-length bytes"),
+    ) as usize;
+    let footer_start = bytes.len() - 8 - footer_len;
+    let mut bad_footer = bytes;
+    bad_footer[footer_start] = 0xff;
+    let error = ParquetReader::new(Cursor::new(bad_footer), None, None, 1)
+        .and_then(collect)
+        .unwrap_err();
+    assert_eq!(error.error_code(), ErrorCode::FormatError, "{error}");
 }
 
 #[test]
