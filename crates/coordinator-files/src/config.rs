@@ -46,7 +46,7 @@ pub enum R2Jurisdiction {
 
 impl R2Jurisdiction {
     /** Parse a case-insensitive jurisdiction label (`default`, `eu`, `fedramp`). */
-    pub fn parse(value: &str) -> Option<Self> {
+    pub fn from_name(value: &str) -> Option<Self> {
         if value.eq_ignore_ascii_case("default") || value.is_empty() {
             Some(Self::Default)
         } else if value.eq_ignore_ascii_case("eu") {

@@ -153,7 +153,7 @@ impl<'a, 'input> File<'a, 'input> {
                     "jurisdiction" => {
                         has_object_fields = true;
                         let raw = self.value(option)?;
-                        jurisdiction = Some(R2Jurisdiction::parse(raw).ok_or_else(|| {
+                        jurisdiction = Some(R2Jurisdiction::from_name(raw).ok_or_else(|| {
                             self.invalid(
                                 option,
                                 format_args!(

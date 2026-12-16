@@ -255,7 +255,7 @@ pub(crate) fn compile_conflict(
         return Ok(None);
     }
 
-    let is_memory = td.storage.engine.eq_ignore_ascii_case("Memory");
+    let uses_unique_probe = td.storage.relational_constraints;
     let explicit_cols: Option<Vec<usize>> = match on_conflict {
         Some(oc) if !oc.columns.is_empty() => {
             let mut resolved = Vec::with_capacity(oc.columns.len());
@@ -328,13 +328,13 @@ pub(crate) fn compile_conflict(
         return Err(td.storage.refusal(Capability::LightweightUpdate, &td.name));
     }
 
-    let mode = if is_memory {
+    let mode = if uses_unique_probe {
         if td.constraints.uniques.is_empty() {
             return Err(Error::new(
                 ErrorCode::ConflictTargetRequired,
                 format!(
-                    "Memory table {} has no UNIQUE constraint for ON CONFLICT / REPLACE",
-                    td.name
+                    "{} table {} has no UNIQUE constraint for ON CONFLICT / REPLACE",
+                    td.storage.engine, td.name
                 ),
             ));
         }
@@ -347,8 +347,8 @@ pub(crate) fn compile_conflict(
                     return Err(Error::new(
                         ErrorCode::ConflictTargetRequired,
                         format!(
-                            "ON CONFLICT target columns do not match any UNIQUE constraint on Memory table {}",
-                            td.name
+                            "ON CONFLICT target columns do not match any UNIQUE constraint on {} table {}",
+                            td.storage.engine, td.name
                         ),
                     ));
                 }

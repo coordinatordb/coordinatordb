@@ -96,7 +96,7 @@ impl ObjectStorageProvider for EngineObjectStorage {
         let jurisdiction = if spec.jurisdiction.is_empty() {
             R2Jurisdiction::Default
         } else {
-            R2Jurisdiction::parse(&spec.jurisdiction).ok_or_else(|| {
+            R2Jurisdiction::from_name(&spec.jurisdiction).ok_or_else(|| {
                 Error::new(
                     ErrorCode::InvalidArgument,
                     format!(

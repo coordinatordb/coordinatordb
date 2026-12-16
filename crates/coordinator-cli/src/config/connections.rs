@@ -124,7 +124,7 @@ impl<'a, 'input> File<'a, 'input> {
                 }
                 "account_id" => account_id = Some(value.to_string()),
                 "jurisdiction" => {
-                    jurisdiction = Some(R2Jurisdiction::parse(value).ok_or_else(|| {
+                    jurisdiction = Some(R2Jurisdiction::from_name(value).ok_or_else(|| {
                         self.invalid(
                             child,
                             format_args!(

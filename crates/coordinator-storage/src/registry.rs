@@ -204,6 +204,7 @@ impl EngineRegistry {
             engine: engine.name().to_string(),
             capabilities: engine.capabilities(),
             own_files: engine.own_files(),
+            relational_constraints: engine.relational_constraints(),
             table_id: 0,
             metadata_revision: 0,
             clause: None,

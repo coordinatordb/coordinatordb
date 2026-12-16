@@ -595,6 +595,7 @@ mod tests {
                 engine: "Memory".into(),
                 capabilities: Capabilities::EMPTY,
                 own_files: true,
+                relational_constraints: true,
                 table_id: 77,
                 clause: None,
                 partition_key: None,

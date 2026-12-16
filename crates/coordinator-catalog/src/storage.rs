@@ -216,6 +216,8 @@ pub struct StorageBinding {
     pub engine: String,
     pub capabilities: Capabilities,
     pub own_files: bool,
+    /** Whether the engine enforces `UNIQUE` / `FOREIGN KEY` constraints and supports unique-key probing. */
+    pub relational_constraints: bool,
     pub table_id: u128,
     pub clause: Option<StorageClause>,
     /** Resolved `PARTITION BY` specification when declared on the table. */
