@@ -4321,7 +4321,7 @@ fn http_sql_routes_execute_one_statement_with_fresh_session_state() {
 #[test]
 fn http_reuses_one_worker_without_reusing_request_state() {
     let server = Server::with_config(
-        "<coordinator><limits><max_running_queries>1</max_running_queries></limits></coordinator>",
+        "<coordinator><limits><max_running_queries>1</max_running_queries><query_workers>1</query_workers></limits></coordinator>",
     );
     let post = |sql: &str| http_with_body(&server.http_address, "POST", "/", None, sql.as_bytes());
     assert_eq!(post("SELECT 1 AS first").text(), "1\n");
