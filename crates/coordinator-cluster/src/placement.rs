@@ -85,7 +85,10 @@ fn collect_eligible(topology: &Topology) -> (Vec<EligibleShard>, usize) {
     (eligible, snap.all_remote_members.len() + 1)
 }
 
-/** Pick the live shard with the most free bytes (weighted tie-breaking on equal free space). */
+/**
+ * Pick the live shard with the most free bytes, using a 1% relative tie band around the
+ * freest shard so minor OS filesystem fluctuations do not pin all inserts onto one node.
+ */
 #[derive(Default)]
 pub struct MostFreePolicy {
     tie_cursor: AtomicUsize,
@@ -97,11 +100,16 @@ impl PlacementPolicy for MostFreePolicy {
         if eligible.len() <= 1 {
             return eligible.into_iter().map(|e| e.candidate).collect();
         }
+        let max_free = eligible.iter().map(|e| e.free_bytes).max().unwrap_or(0);
+        // Quantize deficit below `max_free` in 1% steps (at least 1 byte) so shards within 1%
+        // of the freest disk share tier 0 and balance via weight + round-robin tie-breaking.
+        let band = (max_free / 100).max(1);
         let rotation = self.tie_cursor.fetch_add(1, Ordering::Relaxed);
         eligible.sort_by(|a, b| {
-            // Compare weighted free score only on ties; primary key is actual free bytes.
-            b.free_bytes
-                .cmp(&a.free_bytes)
+            let tier_a = max_free.saturating_sub(a.free_bytes) / band;
+            let tier_b = max_free.saturating_sub(b.free_bytes) / band;
+            tier_a
+                .cmp(&tier_b)
                 .then_with(|| b.weight.cmp(&a.weight))
                 .then_with(|| {
                     let ka = (a.slot_id + total_slots - (rotation % total_slots)) % total_slots;

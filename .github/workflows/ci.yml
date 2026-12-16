@@ -90,8 +90,11 @@ jobs:
         with:
           cache: false
 
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@cargo-deny
+
       - name: Check dependencies
-        uses: EmbarkStudios/cargo-deny-action@v2
+        run: cargo deny check
 
   playground:
     name: Playground
