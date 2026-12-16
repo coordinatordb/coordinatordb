@@ -120,6 +120,9 @@ fn filestore_contract_publish_without_sync_hard_link_and_open_after_unlink() {
         .open_read("store/000/tbl/all_1_1_0/col_a.bin")
         .unwrap();
     store.remove_dir("store/000/tbl/all_1_1_0").unwrap();
+    // Drain the unpinned `meta` blob queued by removing `all_1_1_0` so the pin assertion below
+    // does not race with the background GC thread.
+    let _ = store.run_gc_now();
 
     // Linked copy must remain readable.
     let linked = store
@@ -131,16 +134,22 @@ fn filestore_contract_publish_without_sync_hard_link_and_open_after_unlink() {
     drop(linked);
 
     // Remove the second link while `reader` still pins the blob: GC must NOT delete it yet!
+    let deletes_while_pinned = store.backend().metrics_snapshot().delete_requests;
     store.remove_dir("store/000/tbl/all_1_1_0_1").unwrap();
     assert_eq!(store.run_gc_now(), 0);
+    assert_eq!(
+        store.backend().metrics_snapshot().delete_requests,
+        deletes_while_pinned
+    );
 
     let mut pinned_buf = vec![0u8; 20];
     reader.read_exact_at(&mut pinned_buf, 0).unwrap();
     assert_eq!(&pinned_buf, b"hello cloudflare r2!");
 
-    // Once the last open reader handle drops, GC deletes the unreferenced remote blob.
+    // Once the last open reader handle drops, GC (immediate or background) deletes the remote blob.
     drop(reader);
-    assert!(store.run_gc_now() >= 1);
+    let _ = store.run_gc_now();
+    assert!(store.backend().metrics_snapshot().delete_requests > deletes_while_pinned);
 
     let info = store.disk_info("r2_cold").unwrap().unwrap();
     assert_eq!(info.disk_type, DiskType::ObjectStorage);
