@@ -12,8 +12,8 @@
 
 <p align="center">
   <a href="https://github.com/coordinatordb/coordinatordb/actions/workflows/release.yml"><img src="https://img.shields.io/github/actions/workflow/status/coordinatordb/coordinatordb/release.yml?style=flat-square&label=build" alt="Build Status"></a>
-  <a href="https://coordinatordb.com/docs"><img src="https://img.shields.io/badge/docs-coordinatordb.com-0A66C2?style=flat-square" alt="Documentation"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/coordinatordb/coordinatordb?style=flat-square" alt="Apache 2.0 License"></a>
+  <a href="https://coordinatordb.com"><img src="https://img.shields.io/badge/docs-coordinatordb.com-0A66C2?style=flat-square" alt="Documentation"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Elastic%202.0-0A66C2?style=flat-square" alt="Elastic License 2.0"></a>
   <a href="https://github.com/coordinatordb/coordinatordb/releases"><img src="https://img.shields.io/github/v/release/coordinatordb/coordinatordb?style=flat-square&display_name=tag" alt="Latest Release"></a>
 </p>
 
@@ -83,6 +83,7 @@ HTTP listens on loopback (`127.0.0.1:24702`) by default. For production deployme
 - [Installation](https://coordinatordb.com/docs/installation)
 - [Quickstart Tutorial](https://coordinatordb.com/docs/quickstart)
 - [Full Documentation](https://coordinatordb.com/docs/overview)
+- [AI Agent Setup & MCP](https://coordinatordb.com/docs/ai/agent-setup) · [Agent Skills](https://github.com/coordinatordb/agent-skills)
 - [Embedded Library Guide](https://coordinatordb.com/docs/clients/rust)
 - [How-to Guides](https://coordinatordb.com/docs/guides/index)
 
@@ -213,4 +214,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for workspace layout, hooks, and pull req
 
 - **Contributing:** Read [CONTRIBUTING.md](CONTRIBUTING.md) and our [Code of Conduct](CODE_OF_CONDUCT.md).
 - **Security:** Please report security vulnerabilities privately following [SECURITY.md](SECURITY.md).
-- **License:** CoordinatorDB is licensed under the [Apache License 2.0](LICENSE).
+- **License:** CoordinatorDB is source-available under the [Elastic License 2.0 (ELv2)](LICENSE) — free to use, modify, redistribute, and embed in commercial products, while prohibiting offering it to third parties as a hosted or managed service.

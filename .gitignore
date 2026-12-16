@@ -31,9 +31,6 @@ flamegraph.svg
 # Lefthook: per-developer hook overrides
 lefthook-local.yml
 
-# Generated release notes body
-release-notes.md
-
 # AI agents, local instructions, traces, and internal knowledge
 AGENTS.md
 AGENTS.local.md

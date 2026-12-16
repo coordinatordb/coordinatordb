@@ -5,10 +5,10 @@ resolver = "2"
 [workspace.package]
 edition = "2024"
 version = "0.1.20"
-license = "Apache-2.0"
+license = "Elastic-2.0"
 repository = "https://github.com/coordinatordb/coordinatordb"
 homepage = "https://coordinatordb.com"
-documentation = "https://coordinatordb.com/docs"
+documentation = "https://coordinatordb.com"
 description = "Single-binary columnar SQL database in Rust for trillion-scale analytics, native BM25 full-text, HNSW vector, and hybrid search."
 publish = false
 

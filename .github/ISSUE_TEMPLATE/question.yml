@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Before opening a question, please check the [CoordinatorDB Documentation](https://coordinatordb.com/docs) and [Troubleshooting Guide](https://coordinatordb.com/docs/troubleshooting).
+        Before opening a question, please check the [CoordinatorDB Documentation](https://coordinatordb.com) and [Troubleshooting Guide](https://coordinatordb.com/docs/troubleshooting).
 
   - type: textarea
     id: question

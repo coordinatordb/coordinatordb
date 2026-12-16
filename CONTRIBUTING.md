@@ -8,7 +8,7 @@ Please read our [Code of Conduct](CODE_OF_CONDUCT.md) before participating. For 
 
 - **Rust toolchain** pinned in `rust-toolchain.toml` (`rustup` installs the exact Rust version, `rustfmt`, and `clippy` automatically)
 - **Node.js and npm** (for building the embedded browser Playground in `crates/coordinator-playground/web`)
-- Optional: **Lefthook**, **Knope**, and **`cargo-deny`** (used by `Makefile` for git hooks/changesets and `deny.toml` for dependency auditing)
+- Optional: **Lefthook** and **`cargo-deny`** (used by `Makefile` for git hooks and `deny.toml` for dependency auditing)
 
 ## Building from Source
 
@@ -71,11 +71,11 @@ See the [Architecture Overview](https://coordinatordb.com/docs/get-started/archi
 1. **Fork and branch** from `main` with a short, descriptive branch name.
 2. **Keep changes focused**: fix the root cause, avoid unrelated refactors, and add tests covering new behavior or bug fixes.
 3. **Update documentation** in `docs/` (and `README.md` if relevant) for user-visible changes.
-4. **Record a changeset** for user-visible changes using `make change` (creates a file in `.changeset/`) and update `docs/changelog.mdx` when appropriate.
+4. **Update the changelog** in `CHANGELOG.md` (and `docs/changelog.mdx` when appropriate) for user-visible changes.
 5. **Write everything in English**: code, comments, tests, error messages, and documentation.
 6. **Verify locally**: run `./scripts/build.sh`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo deny check`, and `cargo test --workspace`.
 7. **Open a Pull Request** against `main` using the PR template and link any related issues.
 
 ## License
 
-By contributing to CoordinatorDB, you agree that your contributions will be licensed under the [Apache License 2.0](LICENSE).
+By contributing to CoordinatorDB, you agree that your contributions will be licensed under the [Elastic License 2.0](LICENSE).

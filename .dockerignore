@@ -4,10 +4,7 @@
 .gitignore
 .gitattributes
 .DS_Store
-.lefthook
-.changeset
 lefthook.yml
-knope.toml
 Makefile
 
 # Build outputs and local caches
@@ -18,7 +15,6 @@ crates/coordinator-playground/web/node_modules/
 logs/
 *.log
 *.cdb
-release-notes.md
 
 # Non-build documentation, benchmarks, and internal notes
 benchmarks/results/

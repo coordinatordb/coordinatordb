@@ -21,7 +21,10 @@ yanked = "warn"
 ignore = []
 
 [licenses]
-# CoordinatorDB is licensed under Apache-2.0; allow only compatible permissive licenses.
+# CoordinatorDB is licensed under Elastic License 2.0 (Elastic-2.0);
+# ignore our own unpublished workspace crates (`publish = false`) so external
+# dependencies stay restricted to compatible permissive licenses only.
+private = { ignore = true }
 confidence-threshold = 0.9
 allow = [
   "Apache-2.0",

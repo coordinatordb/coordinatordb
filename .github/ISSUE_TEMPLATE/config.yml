@@ -1,7 +1,7 @@
 blank_issues_enabled: false
 contact_links:
   - name: CoordinatorDB Documentation
-    url: https://coordinatordb.com/docs
+    url: https://coordinatordb.com
     about: Read guides, SQL reference, storage engines, and operations manuals.
   - name: Security Vulnerability Report
     url: https://github.com/coordinatordb/coordinatordb/security/advisories/new

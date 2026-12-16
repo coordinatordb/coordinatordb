@@ -17,7 +17,7 @@
 - [ ] Ran `cargo test --workspace` (or targeted crate tests — specify below)
 - [ ] Ran `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets`
 - [ ] Updated documentation in `docs/` / `README.md` (if user-visible)
-- [ ] Added a changeset via `make change` and updated `docs/changelog.mdx` (if user-visible)
+- [ ] Updated `CHANGELOG.md` and `docs/changelog.mdx` (if user-visible)
 
 ## Notes for Reviewers
 

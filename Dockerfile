@@ -34,9 +34,9 @@ FROM debian:bookworm-slim AS runtime
 LABEL org.opencontainers.image.title="CoordinatorDB" \
       org.opencontainers.image.description="Single-binary columnar SQL database in Rust for trillion-scale analytics, native BM25 full-text, HNSW vector, and hybrid search." \
       org.opencontainers.image.url="https://coordinatordb.com" \
-      org.opencontainers.image.documentation="https://coordinatordb.com/docs" \
+      org.opencontainers.image.documentation="https://coordinatordb.com" \
       org.opencontainers.image.source="https://github.com/coordinatordb/coordinatordb" \
-      org.opencontainers.image.licenses="Apache-2.0"
+      org.opencontainers.image.licenses="Elastic-2.0"
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \

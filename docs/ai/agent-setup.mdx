@@ -1,0 +1,39 @@
+---
+title: "Agent Setup"
+description: "Configure your AI coding agent for CoordinatorDB in one prompt — install Agent Skills, connect the MCP server, and set up local workflows."
+language: en
+navigation:
+  label: "Agent Setup"
+---
+
+# Agent Setup
+
+Set up your AI coding agent (Claude Code, Cursor, Codex, VS Code, or any tool that can fetch a URL) to work accurately with CoordinatorDB. One prompt fetches our setup instructions so your agent can configure the [CoordinatorDB MCP Server](./coordinator-mcp-server.mdx), install official [Agent Skills](https://github.com/coordinatordb/agent-skills), and follow CoordinatorDB's SQL dialect and performance rules.
+
+## Setup prompt
+
+Paste the following prompt into your coding agent:
+
+```text
+Fetch https://coordinatordb.com/prompts/agent-setup.md and follow the instructions to set up CoordinatorDB for this workspace.
+```
+
+## Manual setup
+
+If you prefer to configure tools yourself instead of using the prompt:
+
+- **Install Agent Skills** (`coordinatordb/agent-skills`):
+
+  ```bash
+  npx skills add coordinatordb/agent-skills
+  ```
+
+- **Connect the documentation MCP server**: see [MCP Server](./coordinator-mcp-server.mdx).
+- **Direct Markdown indexes**: [llms.txt](/llms.txt) and [llms-full.txt](/llms-full.txt).
+
+## See also
+
+- [MCP Server](./coordinator-mcp-server.mdx)
+- [Installation](../installation.mdx)
+- [Quickstart](../quickstart.mdx)
+- [CLI Overview](../clients/cli/overview.mdx)
