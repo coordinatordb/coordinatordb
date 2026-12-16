@@ -1028,7 +1028,16 @@ impl<'a> DagBuilder<'a> {
             }
             self.require_no_correlated_user_subqueries(&key_subs)?;
             subtree.referenced_subqueries.extend(key_subs);
-            let mut proj_exprs: Vec<EvalExpr> = (0..orig_width).map(EvalExpr::Column).collect();
+            let materialized = materialized_register_mask(&subtree.node, orig_width);
+            let mut proj_exprs: Vec<EvalExpr> = (0..orig_width)
+                .map(|col| {
+                    if materialized[col] {
+                        EvalExpr::Column(col)
+                    } else {
+                        EvalExpr::Literal(subtree.types[col].default_value())
+                    }
+                })
+                .collect();
             let mut proj_types = subtree.types.clone();
             let mut key_cols = Vec::with_capacity(key_exprs.len());
             let mut specs = Vec::new();
@@ -2813,6 +2822,67 @@ fn remap_distribution_through_project(dist: &Distribution, exprs: &[EvalExpr]) -
                 null_policy: *null_policy,
             }
         }
+    }
+}
+
+/**
+ * Determine which output registers `0..width` are actually materialized by `node`.
+ *
+ * Pruned scans (`SeqScan::columns`, `SortingKeyScan::columns`) omit unread registers from
+ * emitted blocks; when `ensure_hash_partitioned` inserts a synthetic key-alignment
+ * `Project`, unmaterialized registers must emit constant default placeholders rather than
+ * `EvalExpr::Column(i)` so block evaluation never reads a pruned slot.
+ */
+fn materialized_register_mask(node: &PlanNode, width: usize) -> Vec<bool> {
+    match node {
+        PlanNode::SeqScan(scan) => match &scan.columns {
+            Some(cols) => {
+                let mut mask = vec![false; width];
+                for &col in cols {
+                    if col < width {
+                        mask[col] = true;
+                    }
+                }
+                if scan.include_row_locator && scan.column_count < width {
+                    mask[scan.column_count] = true;
+                }
+                mask
+            }
+            None => vec![true; width],
+        },
+        PlanNode::SortingKeyScan(scan) => match &scan.columns {
+            Some(cols) => {
+                let mut mask = vec![false; width];
+                for &col in cols {
+                    if col < width {
+                        mask[col] = true;
+                    }
+                }
+                mask
+            }
+            None => vec![true; width],
+        },
+        PlanNode::Filter { input, .. }
+        | PlanNode::Sort { input, .. }
+        | PlanNode::Limit { input, .. }
+        | PlanNode::Distinct { input, .. }
+        | PlanNode::Parallel { input } => materialized_register_mask(input, width),
+        PlanNode::DistinctOn(d) => materialized_register_mask(&d.input, width),
+        PlanNode::LimitBy(lb) => materialized_register_mask(&lb.input, width),
+        PlanNode::Fill(fill) => materialized_register_mask(&fill.input, width),
+        PlanNode::Join(join) => match join.join_type {
+            JoinType::Semi | JoinType::Anti => materialized_register_mask(&join.left, width),
+            JoinType::RightSemi | JoinType::RightAnti => {
+                materialized_register_mask(&join.right, width)
+            }
+            _ => {
+                let mut mask = materialized_register_mask(&join.left, join.left_width);
+                mask.extend(materialized_register_mask(&join.right, join.right_width));
+                mask.resize(width, true);
+                mask
+            }
+        },
+        _ => vec![true; width],
     }
 }
 
