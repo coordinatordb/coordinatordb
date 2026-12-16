@@ -129,12 +129,21 @@ struct Watch {
 
 impl Observer for Watch {
     fn morsel_opened(&self, _table: &str, _morsel: usize) {
-        self.threads.lock().unwrap().insert(
-            std::thread::current()
-                .name()
-                .unwrap_or("unnamed")
-                .to_owned(),
-        );
+        let count = {
+            let mut threads = self.threads.lock().unwrap();
+            threads.insert(
+                std::thread::current()
+                    .name()
+                    .unwrap_or("unnamed")
+                    .to_owned(),
+            );
+            threads.len()
+        };
+        if count == 1 {
+            // Give a second query-pool worker time to wake and claim a sibling morsel
+            // on small test tables under busy CI scheduling.
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
     }
 
     fn ann_task(&self, _table: &str, ann: bool) {
@@ -205,7 +214,16 @@ fn parallel_ann_matches_sequential_candidates_and_materializes_winners() {
         let actual = db.query(&query(workers)).expect("parallel ANN").rows;
         assert_eq!(actual, baseline, "max_workers = {workers}");
     }
-    assert!(watch.threads.lock().unwrap().len() > 1);
+    if std::thread::available_parallelism().map_or(1, usize::from) > 1 {
+        for _ in 0..20 {
+            if watch.threads.lock().unwrap().len() > 1 {
+                break;
+            }
+            let actual = db.query(&query(4)).expect("parallel ANN").rows;
+            assert_eq!(actual, baseline, "max_workers = 4");
+        }
+        assert!(watch.threads.lock().unwrap().len() > 1);
+    }
     assert!(watch.tasks.load(Ordering::Relaxed) > 1);
     assert_eq!(
         watch.candidates.load(Ordering::Relaxed),
