@@ -293,15 +293,39 @@ struct Spawned {
  * let spawned = spawn_server(BINARY.as_ref(), &args, &directory);
  * ```
  */
+/**
+ * Place a copy of the test executable at `dest`, preferring a hard link so Linux
+ * does not open `dest` for writing and risk `ETXTBSY` when sibling test threads fork.
+ */
+fn copy_binary(dest: &Path) {
+    if std::fs::hard_link(BINARY, dest).is_err() {
+        std::fs::copy(BINARY, dest).unwrap();
+    }
+}
+
 fn spawn_server(binary: &Path, args: &[&OsStr], cwd: &Path) -> Spawned {
-    let mut child = Command::new(binary)
-        .arg("serve")
-        .args(args)
-        .current_dir(cwd)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = {
+        let mut attempts = 0;
+        loop {
+            match Command::new(binary)
+                .arg("serve")
+                .args(args)
+                .current_dir(cwd)
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+            {
+                Ok(child) => break child,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 20 =>
+                {
+                    attempts += 1;
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("failed to spawn {}: {error}", binary.display()),
+            }
+        }
+    };
     let stderr = child.stderr.take().unwrap();
     let (sender, lines) = mpsc::channel();
     thread::spawn(move || {
@@ -1347,7 +1371,7 @@ fn serve_defaults_to_data_db_and_config_xml() {
         directories: vec![executable_directory.clone(), working_directory.clone()],
     };
     let binary = executable_directory.join("coordinator-db");
-    std::fs::copy(BINARY, &binary).unwrap();
+    copy_binary(&binary);
     // The relative log path starts in the directory of the configuration file.
     let config = "<coordinator><http><port>0</port></http><logger><log>logs/server.log</log></logger></coordinator>";
     std::fs::write(executable_directory.join("config.xml"), config).unwrap();
@@ -1598,8 +1622,10 @@ fn server_logs_its_startup_and_every_client_session() {
         );
         assert_eq!(record.message, format!("(from {peer}) Client {event}."));
     }
-    assert_eq!(session[0].thread, session[1].thread);
+    // Async TCP sessions run on Tokio I/O worker threads (never the main thread)
+    // and may migrate between worker threads across `.await` points.
     assert_ne!(session[0].thread, main_thread);
+    assert_ne!(session[1].thread, main_thread);
 }
 
 #[test]
@@ -3340,8 +3366,6 @@ fn every_query_is_logged_with_a_fresh_query_id() {
     let second = server.query_record("SELECT 1\n\tAS two, -- \\u{1b}[2J\\r\n'x'");
     assert!(is_query_id(&second.query), "{second:?}");
     assert_ne!(first.query, second.query);
-    // Records of the client's thread, like its session records.
-    assert_eq!(first.thread, second.thread);
     server.query_success(&second, 1, &peer.to_string());
 
     // Completion requests are not queries.
@@ -4726,7 +4750,7 @@ fn an_http_listener_conflict_cleans_up_the_native_listener() {
 #[test]
 fn concurrent_query_limit_refuses_new_work_and_releases_its_permit() {
     let server = Server::with_config(
-        "<coordinator><limits><max_running_queries>1</max_running_queries><max_query_time_sec>1</max_query_time_sec></limits></coordinator>",
+        "<coordinator><limits><max_running_queries>1</max_running_queries><max_query_time_sec>3</max_query_time_sec></limits></coordinator>",
     );
     let mut setup = server.socket();
     query(&mut setup, "CREATE TABLE n(x UInt16)");
@@ -4737,13 +4761,27 @@ fn concurrent_query_limit_refuses_new_work_and_releases_its_permit() {
     query(&mut setup, &format!("INSERT INTO n VALUES {values}"));
 
     let mut first = server.socket();
+    let mut second = server.socket();
     let sql = "SELECT count() FROM n AS a, n AS b, n AS c";
     let payload = [&[0][..], sql.as_bytes()].concat();
     first
         .write_all(&(payload.len() as u32).to_be_bytes())
         .unwrap();
     first.write_all(&payload).unwrap();
-    let (code, text) = query_error(&mut server.socket(), "SELECT 1");
+
+    // Retry briefly in case `second` reaches the server before `first` acquires its permit.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let (code, text) = loop {
+        let (status, body) = query(&mut second, "SELECT 1");
+        if status == 1 {
+            break error_of(&body);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "SELECT 1 kept succeeding while the blocking query was running"
+        );
+        thread::sleep(Duration::from_millis(20));
+    };
     assert_eq!(code, 6003);
     assert_eq!(
         text,
@@ -6595,7 +6633,7 @@ fn serve_without_config_logs_init_hint_and_omits_it_once_config_exists() {
         directories: vec![executable_directory.clone(), working_directory.clone()],
     };
     let binary = executable_directory.join("coordinator-db");
-    std::fs::copy(BINARY, &binary).unwrap();
+    copy_binary(&binary);
     let database = working_directory.join("data");
 
     // No config.xml in working_directory or executable_directory: server starts on defaults
