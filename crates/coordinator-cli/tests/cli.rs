@@ -4854,9 +4854,10 @@ fn connection_limit_refuses_a_second_session_until_the_first_closes() {
             "CoordinatorDB::Exception [code=6004 name=TOO_MANY_CONNECTIONS]: Too many simultaneous connections. Maximum: 1".to_owned(),
         )
     );
+    let first_peer = first.local_addr().unwrap();
     drop(first);
     next_record(server.lines(), |record| {
-        record.message.contains("Client disconnected")
+        record.message == format!("(from {first_peer}) Client disconnected.")
     });
     assert_eq!(query(&mut server.socket(), "SELECT 1").0, 0);
 }
