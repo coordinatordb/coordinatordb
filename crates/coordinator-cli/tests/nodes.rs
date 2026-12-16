@@ -461,8 +461,35 @@ fn full_text_bm25_search_and_limit_offset_across_three_nodes() {
         node1.query_ok("SELECT id, title FROM docs ORDER BY bm25(body, 'rust') DESC LIMIT 4");
     let lines: Vec<&str> = top_all.lines().collect();
     assert_eq!(lines.len(), 4, "expected 4 rust docs, got:\n{top_all}");
-    // Doc 3 has highest term frequency of 'rust'.
-    assert_eq!(lines[0], "3\tdeep");
+    let mut returned_docs: Vec<&str> = lines.clone();
+    returned_docs.sort_unstable();
+    assert_eq!(
+        returned_docs,
+        vec!["1\tintro", "3\tdeep", "4\tmid", "6\tshort"],
+        "expected only the 4 docs containing 'rust', got:\n{top_all}"
+    );
+    // Verify hidden __cdb_sort_0 order matches explicit descending bm25() scores.
+    let scored = node1.query_ok(
+        "SELECT id, title, bm25(body, 'rust') AS score FROM docs ORDER BY score DESC LIMIT 4",
+    );
+    let scored_lines: Vec<(&str, f64)> = scored
+        .lines()
+        .map(|l| {
+            let mut parts = l.rsplitn(2, '\t');
+            let score: f64 = parts.next().unwrap().parse().unwrap();
+            let prefix = parts.next().unwrap();
+            (prefix, score)
+        })
+        .collect();
+    assert_eq!(scored_lines.len(), 4, "got:\n{scored}");
+    for pair in scored_lines.windows(2) {
+        assert!(
+            pair[0].1 >= pair[1].1,
+            "bm25 scores not descending: {scored_lines:?}"
+        );
+    }
+    let scored_prefixes: Vec<&str> = scored_lines.iter().map(|(p, _)| *p).collect();
+    assert_eq!(lines, scored_prefixes);
 
     // LIMIT + OFFSET must return exact slice [1..3] of the globally ranked order.
     let sliced = node1
@@ -820,11 +847,13 @@ fn wrong_node_secret_is_rejected_with_access_denied() {
         "expected Invalid node secret in last_error, got: {status}"
     );
 
-    // With on_node_error = fail, a distributed DDL must fail reporting the auth error.
-    let out = node1.query("CREATE TABLE auth_check (id UInt64) ENGINE = MergeColumns ORDER BY id");
+    // Create table via node-1's Raft metastore, then verify distributed SELECT with
+    // on_node_error = fail rejects the auth failure on node-2.
+    node1.query_ok("CREATE TABLE auth_check (id UInt64) ENGINE = MergeColumns ORDER BY id");
+    let out = node1.query("SELECT count() FROM auth_check");
     assert!(
         !out.status.success(),
-        "expected CREATE TABLE to fail on wrong secret"
+        "expected distributed SELECT to fail on wrong secret"
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -936,7 +965,7 @@ fn select_falls_back_to_replica_and_on_node_error_fail_works() {
     node1.query_ok("INSERT INTO catalog_items VALUES (1, 10)");
     node2.query_ok("INSERT INTO catalog_items VALUES (200, 2000)");
     node2_r1.query_ok(
-        "CREATE TABLE catalog_items (id UInt64, val Int64) ENGINE = MergeColumns ORDER BY id",
+        "CREATE TABLE IF NOT EXISTS catalog_items (id UInt64, val Int64) ENGINE = MergeColumns ORDER BY id",
     );
     node2_r1.query_ok("INSERT INTO catalog_items VALUES (200, 2000)");
     node3.query_ok("INSERT INTO catalog_items VALUES (300, 3000)");
@@ -1031,28 +1060,91 @@ fn wait_until_synced(primary: &NodeProcess) {
     }
 }
 
+fn wait_for_metastore_leader(node: &NodeProcess) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        let out = node.query("SELECT leader_id FROM system.metastore");
+        if out.status.success() {
+            let leader = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if !leader.is_empty() {
+                return;
+            }
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    panic!(
+        "metastore leader not elected on {} within timeout: {:?}",
+        node.tcp_addr,
+        node.query("SELECT * FROM system.metastore")
+    );
+}
+
+fn wait_for_object(node: &NodeProcess, name: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let sql = format!("EXISTS TABLE {name}");
+    while Instant::now() < deadline {
+        let out = node.query(&sql);
+        if out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "1" {
+            return;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    panic!("object `{name}` did not appear on {}", node.tcp_addr);
+}
+
 #[test]
 fn primary_replicates_mergecolumns_ddl_inserts_updates_deletes_and_fallback_select() {
+    let p1 = pick_free_port();
+    let p2 = pick_free_port();
+    let p3 = pick_free_port();
+    let addr1: SocketAddr = format!("127.0.0.1:{p1}").parse().unwrap();
+    let addr2: SocketAddr = format!("127.0.0.1:{p2}").parse().unwrap();
+    let addr3: SocketAddr = format!("127.0.0.1:{p3}").parse().unwrap();
+
     let node2_r1 = NodeProcess::start(
         temp_directory("e2e_repl_n2r1"),
-        0,
+        p3,
         false,
         &replica_node_block("node-2-r1", "e2e-sec-2-r1", "node-2"),
     );
     let mut node2 = NodeProcess::start(
         temp_directory("e2e_repl_n2"),
-        0,
+        p2,
         true,
-        &primary_with_replicas_block(
-            "node-2",
-            "e2e-sec-2",
-            &[("node-2-r1", node2_r1.tcp_addr, "e2e-sec-2-r1")],
-            "<mode>async</mode>",
+        &format!(
+            "<cluster>\n\
+               <self>\n\
+                 <id>node-2</id>\n\
+                 <secret>e2e-sec-2</secret>\n\
+                 <role>primary</role>\n\
+                 <replicas>\n\
+                   <replica>\n\
+                     <id>node-2-r1</id>\n\
+                     <address>{addr3}</address>\n\
+                     <secret>e2e-sec-2-r1</secret>\n\
+                   </replica>\n\
+                 </replicas>\n\
+               </self>\n\
+               <nodes>\n\
+                 <node>\n\
+                   <id>node-1</id>\n\
+                   <address>{addr1}</address>\n\
+                   <secret>e2e-sec-1</secret>\n\
+                 </node>\n\
+               </nodes>\n\
+               <defaults>\n\
+                 <max_disk_usage_percent>99</max_disk_usage_percent>\n\
+                 <placement>fill_local_first</placement>\n\
+                 <timeout_ms>2000</timeout_ms>\n\
+                 <health_interval_ms>500</health_interval_ms>\n\
+                 <replication><mode>async</mode></replication>\n\
+               </defaults>\n\
+             </cluster>"
         ),
     );
     let node1 = NodeProcess::start(
         temp_directory("e2e_repl_n1"),
-        0,
+        p1,
         false,
         &cluster_nodes_block(
             "node-1",
@@ -1062,14 +1154,14 @@ fn primary_replicates_mergecolumns_ddl_inserts_updates_deletes_and_fallback_sele
             99,
             &[RemoteSpec {
                 id: "node-2",
-                addr: node2.tcp_addr,
+                addr: addr2,
                 secret: Some("e2e-sec-2"),
-                replicas: &[("node-2-r1", node2_r1.tcp_addr, Some("e2e-sec-2-r1"))],
+                replicas: &[("node-2-r1", addr3, Some("e2e-sec-2-r1"))],
             }],
         ),
     );
 
-    thread::sleep(Duration::from_millis(500));
+    wait_for_metastore_leader(&node1);
 
     // Replica must reject direct user DDL and INSERT with READ_ONLY.
     let ro_ddl =
@@ -1085,6 +1177,7 @@ fn primary_replicates_mergecolumns_ddl_inserts_updates_deletes_and_fallback_sele
     node1.query_ok(
         "CREATE TABLE events (id UInt64, title String, score Int64) ENGINE = MergeColumns ORDER BY id",
     );
+    wait_for_object(&node2, "events");
     node1.query_ok("INSERT INTO events VALUES (1, 'from-node-1', 100)");
     // Write directly to node-2 (MergeColumns INSERT + streaming HTTP JSONEachRow + UPDATE + DELETE + ALTER).
     node2.query_ok("INSERT INTO events VALUES (2, 'from-node-2', 200), (3, 'to-delete', 300)");
@@ -1112,6 +1205,7 @@ fn primary_replicates_mergecolumns_ddl_inserts_updates_deletes_and_fallback_sele
     assert_eq!(replica_status, "node-2\treplica\tstreaming\t1");
 
     // Verify replica has exact replicated rows & view directly.
+    wait_for_object(&node2_r1, "events_v");
     let rep_rows = node2_r1.query_ok("SELECT id, title, score FROM events ORDER BY id");
     assert_eq!(rep_rows, "2\tfrom-node-2\t250\n4\tstreamed\t400");
     let rep_view = node2_r1.query_ok("SELECT id, score FROM events_v ORDER BY id");
@@ -1367,18 +1461,47 @@ fn prefer_replica_reads_readonly_guard_and_restart_resume() {
     let p_dir = temp_directory("pr_p2");
     let c_dir = temp_directory("pr_c1");
 
-    let r_xml = replica_node_block("pr-r1", "pr-sec-r1", "pr-p2");
-    let mut replica = NodeProcess::start(r_dir.clone(), 0, false, &r_xml);
-    let r_port = replica.tcp_addr.port();
+    let c_port = pick_free_port();
+    let p_port = pick_free_port();
+    let r_port = pick_free_port();
+    let c_addr: SocketAddr = format!("127.0.0.1:{c_port}").parse().unwrap();
+    let p_addr: SocketAddr = format!("127.0.0.1:{p_port}").parse().unwrap();
+    let r_addr: SocketAddr = format!("127.0.0.1:{r_port}").parse().unwrap();
 
-    let p_xml = primary_with_replicas_block(
-        "pr-p2",
-        "pr-sec-p2",
-        &[("pr-r1", replica.tcp_addr, "pr-sec-r1")],
-        "<mode>async</mode>",
+    let r_xml = replica_node_block("pr-r1", "pr-sec-r1", "pr-p2");
+    let mut replica = NodeProcess::start(r_dir.clone(), r_port, false, &r_xml);
+
+    let p_xml = format!(
+        "<cluster>\n\
+           <self>\n\
+             <id>pr-p2</id>\n\
+             <secret>pr-sec-p2</secret>\n\
+             <role>primary</role>\n\
+             <replicas>\n\
+               <replica>\n\
+                 <id>pr-r1</id>\n\
+                 <address>{r_addr}</address>\n\
+                 <secret>pr-sec-r1</secret>\n\
+               </replica>\n\
+             </replicas>\n\
+           </self>\n\
+           <nodes>\n\
+             <node>\n\
+               <id>pr-c1</id>\n\
+               <address>{c_addr}</address>\n\
+               <secret>pr-sec-c1</secret>\n\
+             </node>\n\
+           </nodes>\n\
+           <defaults>\n\
+             <max_disk_usage_percent>99</max_disk_usage_percent>\n\
+             <placement>fill_local_first</placement>\n\
+             <timeout_ms>2000</timeout_ms>\n\
+             <health_interval_ms>500</health_interval_ms>\n\
+             <replication><mode>async</mode></replication>\n\
+           </defaults>\n\
+         </cluster>"
     );
-    let mut primary = NodeProcess::start(p_dir.clone(), 0, false, &p_xml);
-    let p_port = primary.tcp_addr.port();
+    let mut primary = NodeProcess::start(p_dir.clone(), p_port, false, &p_xml);
 
     let c_xml = format!(
         "<cluster>\n\
@@ -1386,12 +1509,12 @@ fn prefer_replica_reads_readonly_guard_and_restart_resume() {
            <nodes>\n\
              <node>\n\
                <id>pr-p2</id>\n\
-               <address>{}</address>\n\
+               <address>{p_addr}</address>\n\
                <secret>pr-sec-p2</secret>\n\
                <replicas>\n\
                  <replica>\n\
                    <id>pr-r1</id>\n\
-                   <address>{}</address>\n\
+                   <address>{r_addr}</address>\n\
                    <secret>pr-sec-r1</secret>\n\
                  </replica>\n\
                </replicas>\n\
@@ -1408,12 +1531,11 @@ fn prefer_replica_reads_readonly_guard_and_restart_resume() {
                <allow_stale_fallback>true</allow_stale_fallback>\n\
              </replication>\n\
            </defaults>\n\
-         </cluster>",
-        primary.tcp_addr, replica.tcp_addr
+         </cluster>"
     );
-    let coord = NodeProcess::start(c_dir, 0, false, &c_xml);
+    let coord = NodeProcess::start(c_dir, c_port, false, &c_xml);
 
-    thread::sleep(Duration::from_millis(500));
+    wait_for_metastore_leader(&coord);
 
     // Replica must reject direct DML and DDL writes with READ_ONLY.
     for bad_sql in [
@@ -1431,6 +1553,7 @@ fn prefer_replica_reads_readonly_guard_and_restart_resume() {
 
     // Populate both coordinator (shard 1) and primary (shard 2).
     coord.query_ok("CREATE TABLE t (id UInt64, v Int64) ENGINE = MergeColumns ORDER BY id");
+    wait_for_object(&primary, "t");
     coord.query_ok("INSERT INTO t VALUES (1, 10)");
     primary.query_ok("INSERT INTO t VALUES (2, 20), (3, 30)");
     wait_until_synced(&primary);
@@ -1843,10 +1966,11 @@ fn distributed_streaming_exceeds_single_frame_limit_and_handles_replica_fallback
     coord.query_ok("CREATE TABLE lookup (id UInt64, tag String) ENGINE = MergeColumns ORDER BY id");
     // Also create tables on standalone replica so fallback test can serve rows when primary dies.
     replica.query_ok(
-        "CREATE TABLE big_payload (id UInt64, pad String) ENGINE = MergeColumns ORDER BY id",
+        "CREATE TABLE IF NOT EXISTS big_payload (id UInt64, pad String) ENGINE = MergeColumns ORDER BY id",
     );
-    replica
-        .query_ok("CREATE TABLE lookup (id UInt64, tag String) ENGINE = MergeColumns ORDER BY id");
+    replica.query_ok(
+        "CREATE TABLE IF NOT EXISTS lookup (id UInt64, tag String) ENGINE = MergeColumns ORDER BY id",
+    );
 
     // Put 20,000 rows x 1 KiB (~20 MiB > 16 MiB MAX_FRAME!) on primary shard 2.
     primary

@@ -1751,11 +1751,10 @@ impl NodeCoordinator {
                 }
                 CacheInvalidation::None => {}
             }
-            if let Some((ref d, ref t)) = created_table {
-                for member in &snap.all_remote_members {
-                    member.mark_known_table(d, t);
-                }
-            }
+            let _ = created_table;
+            // Do not eagerly `mark_known_table` on remote members here: Raft replicates DDL
+            // asynchronously to followers/learners, so the first write to a remote member must
+            // still pass through `ensure_schema_on_member` (`CREATE TABLE IF NOT EXISTS`).
             return Ok(QueryResult {
                 columns: Vec::new(),
                 types: Vec::new(),

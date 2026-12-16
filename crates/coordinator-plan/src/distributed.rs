@@ -1028,7 +1028,16 @@ impl<'a> DagBuilder<'a> {
             }
             self.require_no_correlated_user_subqueries(&key_subs)?;
             subtree.referenced_subqueries.extend(key_subs);
-            let mut proj_exprs: Vec<EvalExpr> = (0..orig_width).map(EvalExpr::Column).collect();
+            let materialized = Self::materialized_registers(&subtree.node);
+            let mut proj_exprs: Vec<EvalExpr> = (0..orig_width)
+                .map(|col| {
+                    if materialized.as_ref().is_none_or(|set| set.contains(&col)) {
+                        EvalExpr::Column(col)
+                    } else {
+                        EvalExpr::Literal(subtree.types[col].default_value())
+                    }
+                })
+                .collect();
             let mut proj_types = subtree.types.clone();
             let mut key_cols = Vec::with_capacity(key_exprs.len());
             let mut specs = Vec::new();
@@ -1085,6 +1094,62 @@ impl<'a> DagBuilder<'a> {
             },
             resulting_dist,
         )
+    }
+
+    /**
+     * Return the set of output registers actually materialized by `node`, or `None` when
+     * every register in `0..width` is guaranteed to be populated.
+     *
+     * Pruned `SeqScan` / `SortingKeyScan` leaves leave unread columns as `None` in emitted
+     * `Block`s; any synthetic `Project` added during shuffle-key alignment must substitute a
+     * typed default literal for those unused slots rather than referencing an unmaterialized
+     * register.
+     */
+    fn materialized_registers(node: &PlanNode) -> Option<BTreeSet<usize>> {
+        match node {
+            PlanNode::SeqScan(scan) => scan.columns.as_ref().map(|cols| {
+                let mut set: BTreeSet<usize> = cols.iter().copied().collect();
+                if scan.include_row_locator {
+                    set.insert(scan.column_count);
+                }
+                set
+            }),
+            PlanNode::SortingKeyScan(scan) => scan.columns.as_ref().map(|cols| {
+                let mut set: BTreeSet<usize> = cols.iter().copied().collect();
+                if scan.include_row_locator {
+                    set.insert(scan.column_count);
+                }
+                set
+            }),
+            PlanNode::Filter { input, .. }
+            | PlanNode::Sort { input, .. }
+            | PlanNode::Limit { input, .. }
+            | PlanNode::Distinct { input, .. }
+            | PlanNode::DistinctOn(crate::plan::DistinctOn { input, .. })
+            | PlanNode::LimitBy(crate::plan::LimitBy { input, .. })
+            | PlanNode::Fill(crate::plan::Fill { input, .. })
+            | PlanNode::Parallel { input, .. } => Self::materialized_registers(input),
+            PlanNode::Join(join) => {
+                let left = Self::materialized_registers(&join.left);
+                let right = Self::materialized_registers(&join.right);
+                if left.is_none() && right.is_none() {
+                    return None;
+                }
+                let mut set = BTreeSet::new();
+                match left {
+                    Some(l) => set.extend(l),
+                    None => set.extend(0..join.left_width),
+                }
+                if !matches!(join.join_type, JoinType::Semi | JoinType::Anti) {
+                    match right {
+                        Some(r) => set.extend(r.into_iter().map(|c| c + join.left_width)),
+                        None => set.extend(join.left_width..join.left_width + join.right_width),
+                    }
+                }
+                Some(set)
+            }
+            _ => None,
+        }
     }
 
     /** Estimate table bytes from `ClusterStats` (or fall back to unknown-large so Hash Shuffle is safe). */
