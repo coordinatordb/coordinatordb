@@ -30,6 +30,39 @@ coordinator-db serve [--addr HOST:PORT] [--path PATH] [--config PATH]
 
 Relative paths inside `config.xml` resolve against the directory containing `config.xml`, not your shell's current directory.
 
+## Running in the Background (`start`, `stop`, `status`)
+
+If you want CoordinatorDB to keep running after you close your terminal or SSH session without setting up `systemd` or Docker, use `start`, `status`, and `stop` (supported on Linux and macOS):
+
+```bash
+# Start in the background and wait until the server is ready
+coordinator-db start --path ./my-db
+
+# Check whether the server is running and show its PID, ports, and log path
+coordinator-db status --path ./my-db
+
+# Stop gracefully (sends SIGTERM and waits up to 30 seconds by default)
+coordinator-db stop --path ./my-db
+```
+
+If a server is hung and does not respond to `SIGTERM`, use `--force`:
+
+```bash
+# Terminate immediately with SIGKILL
+coordinator-db stop --path ./my-db --force
+
+# Wait up to 10 seconds for graceful shutdown, then escalate to SIGKILL
+coordinator-db stop --path ./my-db --timeout 10 --force
+```
+
+How background management works:
+
+- **Detached startup with readiness check**: `start` spawns a detached background supervisor (`setsid`) that starts `coordinator-db serve` and waits up to `--timeout` seconds (default `60`) for the server to finish recovery and bind its listeners. Startup errors (such as a port conflict or invalid `config.xml`) are returned immediately with a nonzero exit code.
+- **Built-in auto-recovery watchdog**: by default, the lightweight supervisor monitors `serve` over a non-blocking internal heartbeat pipe (zero sockets, works even when HTTP is disabled or TLS/RBAC are enabled, and is unaffected by heavy SQL queries). If `serve` crashes, the supervisor restarts it automatically with capped exponential backoff (`1s` to `30s`). If `serve` hangs and misses `--watchdog-failures` consecutive `--watchdog-interval` intervals (default `3` intervals of `5s` = `15s`), the supervisor sends `SIGTERM`, escalates to `SIGKILL` after `3s` if still frozen, and immediately starts a fresh `serve`. Pass `--no-watchdog` to run detached `serve` directly without supervision.
+- **OS-locked PID files**: the supervisor holds an exclusive OS lock on `<data_dir>/coordinator-db.supervisor.pid` continuously across restarts, and every `serve` process holds an exclusive lock on `<data_dir>/coordinator-db.pid`. If a process crashes or the host reboots, the OS releases the locks automatically so stale PID files never signal unrelated processes.
+- **Logs**: if `<logger><log>` is configured in `config.xml`, both server and supervisor write there; otherwise `start` writes stderr and supervisor events to `<data_dir>/coordinator-server.log` (unless `<logger><level>` is `none`).
+- **Reboot persistence**: `start` recovers from crashes and hangs while the host is running, but does not automatically restart after a host reboot. For unattended production servers that must survive reboots, use [`systemd`](#health-check-and-systemd) or Docker.
+
 ## Starter Production `config.xml`
 
 ```xml

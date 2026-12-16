@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Background server management (`start`, `stop`, `status`), auto-recovery watchdog supervisor, and graceful signal shutdown:** Added `coordinator-db start [--addr HOST:PORT] [--path PATH] [--config PATH] [--timeout SECONDS] [--no-watchdog | --watchdog-interval SECONDS --watchdog-failures COUNT]`, `coordinator-db stop [--path PATH] [--config PATH] [--timeout SECONDS] [--force]`, and `coordinator-db status [--path PATH] [--config PATH]` in `coordinator-cli/src/{daemon.rs, supervisor.rs}`. By default `start` spawns a detached single-threaded supervisor (`setsid`) holding an exclusive OS lock on `<data_dir>/coordinator-db.supervisor.pid` that monitors `serve` over a non-blocking internal heartbeat pipe (zero sockets, compatible with disabled HTTP, TLS, and RBAC), automatically restarting `serve` with capped exponential backoff (`1s`–`30s`) after crashes and escalating `SIGTERM` → `SIGKILL` + restart after missed heartbeats (`5s × 3 = 15s` by default). Every `serve` instance holds an exclusive OS lock on `<data_dir>/coordinator-db.pid` (dropped only after WALs and `system-head.cdb` are flushed and released) and shuts down cleanly on `SIGTERM`/`SIGINT`; `stop --force` kills the supervisor first (preventing respawns) and then terminates any hung `serve` via `SIGKILL`.
+
 ## [0.1.20] - 2026-12-16
 
 ### Changed
@@ -227,6 +233,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Documentation intro:** Fixed introductory documentation copy.
 
+[Unreleased]: https://github.com/coordinatordb/coordinatordb/compare/0.1.20...HEAD
 [0.1.20]: https://github.com/coordinatordb/coordinatordb/compare/0.1.19...0.1.20
 [0.1.19]: https://github.com/coordinatordb/coordinatordb/compare/0.1.18...0.1.19
 [0.1.18]: https://github.com/coordinatordb/coordinatordb/compare/0.1.17...0.1.18

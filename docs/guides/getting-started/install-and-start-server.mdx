@@ -44,6 +44,14 @@ coordinator-db serve --path ./my-db
 
 This creates the `./my-db` folder if it does not exist and listens on `127.0.0.1:24700` by default. Leave this terminal window open while you work.
 
+If you prefer to keep the server running in the background after closing the terminal (Linux and macOS), use `start`, `status`, and `stop` instead:
+
+```bash
+coordinator-db start --path ./my-db
+coordinator-db status --path ./my-db
+coordinator-db stop --path ./my-db
+```
+
 ## 3. Connect with the CLI Client
 
 Open a second terminal window and connect to your running server:

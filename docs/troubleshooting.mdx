@@ -22,7 +22,7 @@ Match errors in applications by numeric code or name (`1000`s = SQL, `2000`s = F
   <Accordion title="`DATABASE_IN_USE` (`3002`) on startup" id="database-in-use">
     Another `coordinator-db serve` (or offline `backup` / `restore`) already holds the exclusive OS <Tooltip headline="flock" tip="An operating-system advisory file lock held directly on system-head.cdb so only one CoordinatorDB process can open a database directory at a time.">`flock`</Tooltip> on `system-head.cdb`.
 
-    - Stop the other process cleanly before starting a second server or running offline backup/restore.
+    - Check whether a server is already running with `coordinator-db status --path <dir>`, and stop it cleanly with `coordinator-db stop --path <dir>` (or `coordinator-db stop --path <dir> --force` if the process is hung) before starting a second server or running offline backup/restore.
     - **Never delete `system-head.cdb`** — it is the system metadata container, not a temporary lock file.
   </Accordion>
 

@@ -13,59 +13,81 @@ navigation:
 
 # Changelog
 
-Summary of notable releases for CoordinatorDB. See [Installation](./installation.mdx) to download or update `coordinator-db`.
+All notable changes to CoordinatorDB are documented on this page. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). See [Installation](./installation.mdx) to download or update `coordinator-db`.
 
-<Update label="December 16, 2026" description="v0.1.21" tags={["Licensing"]}>
+<Update label="December 16, 2026" description="Unreleased" tags={["Server", "CLI", "Operations"]}>
+  ## Background Server Management, Watchdog Supervisor & Graceful Shutdown
+
+  ### Added
+
+  - **Background server management (`start`, `stop`, `status`), auto-recovery watchdog supervisor, and graceful signal shutdown:** Added `coordinator-db start [--addr HOST:PORT] [--path PATH] [--config PATH] [--timeout SECONDS] [--no-watchdog | --watchdog-interval SECONDS --watchdog-failures COUNT]`, `coordinator-db stop [--path PATH] [--config PATH] [--timeout SECONDS] [--force]`, and `coordinator-db status [--path PATH] [--config PATH]` in `coordinator-cli/src/{daemon.rs, supervisor.rs}`. By default `start` spawns a detached single-threaded supervisor (`setsid`) holding an exclusive OS lock on `<data_dir>/coordinator-db.supervisor.pid` that monitors `serve` over a non-blocking internal heartbeat pipe (zero sockets, compatible with disabled HTTP, TLS, and RBAC), automatically restarting `serve` with capped exponential backoff (`1s`–`30s`) after crashes and escalating `SIGTERM` → `SIGKILL` + restart after missed heartbeats (`5s × 3 = 15s` by default). Every `serve` instance holds an exclusive OS lock on `<data_dir>/coordinator-db.pid` (dropped only after WALs and `system-head.cdb` are flushed and released) and shuts down cleanly on `SIGTERM`/`SIGINT`; `stop --force` kills the supervisor first (preventing respawns) and then terminates any hung `serve` via `SIGKILL`.
+</Update>
+
+<Update label="December 16, 2026" description="v0.1.20" tags={["Licensing"]}>
   ## Elastic License 2.0 (ELv2)
 
-  - Switched CoordinatorDB from Apache License 2.0 to the standard **Elastic License 2.0 (`Elastic-2.0`)**. You can freely use, modify, redistribute, and embed CoordinatorDB in commercial or paid products, while offering it to third parties as a hosted or managed service is prohibited.
-  - Updated `LICENSE`, workspace `Cargo.toml` manifests, `Dockerfile`, the Browser Playground, `README.md`, `CONTRIBUTING.md`, and `deny.toml`.
+  ### Changed
+
+  - **Elastic License 2.0 (ELv2):** Replaced Apache License 2.0 with the standard `Elastic-2.0` (Elastic License 2.0) across `LICENSE`, workspace and crate `Cargo.toml` manifests (`license = "Elastic-2.0"`), `Dockerfile`, Playground `package.json`, `README.md`, and `CONTRIBUTING.md`. CoordinatorDB remains free to use, modify, redistribute, and embed in commercial products, while prohibiting offering it to third parties as a hosted or managed service. Configured `deny.toml` (`[licenses].private = { ignore = true }`) so unpublished workspace crates are skipped while external dependencies remain restricted to permissive licenses.
 </Update>
 
-<Update label="December 15, 2026" description="v0.1.21" tags={["Security", "SQL", "Maintenance"]}>
-  ## Dependency Security Updates, TLS PEM Migration & `ORDER BY` Collation Consistency
+<Update label="December 16, 2026" description="v0.1.20" tags={["Security", "SQL", "Maintenance"]}>
+  ## Dependency Security Advisories, TLS PEM Migration & `ORDER BY` Collation Grammar
 
-  - Upgraded core dependencies (`arrow` and `parquet` to `60.2.0`, `object_store` to `0.14.3`, `tantivy` to `0.27.0`, `url` to `2.5.9`, `serde_json` to `1.0.157`) and replaced the unmaintained `rustls-pemfile` crate with `rustls-pki-types`'s built-in PEM parser so all dependency security checks pass without ignored advisories.
-  - Restored strict `ORDER BY` modifier ordering so `COLLATE 'locale'` always appears after `ASC`/`DESC` and `NULLS FIRST`/`NULLS LAST`, matching the SQL reference.
-  - Reduced the stack footprint of `LIKE` substring pattern matchers by boxing `memchr::memmem::Finder`.
+  ### Fixed
+
+  - **Clippy lint and `ORDER BY ... COLLATE` grammar:** Boxed `Matcher::Contains` in `coordinator-expr` to eliminate the `clippy::large_enum_variant` warning, restored the documented `ORDER BY expr [ASC|DESC] [NULLS FIRST|LAST] [COLLATE 'locale']` grammar in `coordinator-sql`, and enabled `allow-wildcard-paths` for local workspace path dependencies in `deny.toml`.
+
+  ### Security
+
+  - **Dependency security advisories:** Replaced the unmaintained `rustls-pemfile` crate with `rustls::pki_types::pem::PemObject` in `coordinator-cli`, and upgraded `arrow`/`parquet` (`60.2.0`), `object_store` (`0.14.3`), `tantivy` (`0.27.0`), `url` (`2.5.9`), `serde_json` (`1.0.157`), `serde` (`1.0.230`), and `pin-project-lite` (`0.2.19`) to resolve all `cargo-deny` advisories.
 </Update>
 
-<Update label="December 15, 2026" description="v0.1.19" tags={["SQL", "Cloud Storage", "Functions", "Cluster", "Security"]}>
+<Update label="December 15, 2026" description="v0.1.18" tags={["SQL", "Cloud Storage", "Functions", "Cluster", "Security"]}>
   ## External S3 & Cloudflare R2 Connections, `s3()`/`r2()` Table Functions & `INSERT INTO FUNCTION`
 
-  - Added named external object storage connections under `<connections>` in `config.xml` (`<type>s3</type>` for AWS S3 and S3-compatible endpoints, `<type>r2</type>` for Cloudflare R2 with `<account_id>` and `<jurisdiction>`), plus the read-only `system.storage_connections` table (credentials are never exposed) and error code `UNKNOWN_STORAGE_CONNECTION` (`3005`).
-  - Added `s3(...)` and `r2(...)` SQL table functions supporting named connections and inline URLs (`s3://`, `r2://`, `https://`, `http://` with trailing `SETTINGS`), glob expansion (`*`, `**`, `?`, `{a,b}`, `{N..M}`), streaming formats (CSV, TSV, JSON Lines, Protobuf, MessagePack, NumPy with `.gz`/`.zst`), HTTP Range reads with tail-prefetch and column projection pushdown for Parquet and Arrow IPC, hidden virtual columns `_file`, `_path`, and `_size`, and parallel multi-object reading.
-  - Added streaming exports via `INSERT INTO FUNCTION s3(...)` / `r2(...)` across all output formats with `.gz`/`.zst` compression, uniform-part multipart upload with automatic abort on error or cancellation, overwrite-by-default semantics, and `SETTINGS if_not_exists = 1`.
-  - Added distributed `s3Cluster(...)` and `r2Cluster(...)` table functions: the coordinator lists objects once, balances keys across live shards by byte size, and stream-merges results; supports parallel per-shard `INSERT INTO FUNCTION s3Cluster/r2Cluster` exports with `{shard}` placeholders as well as single-object exports from distributed tables.
-  - Added automatic lexer-based SQL secret redaction (`secret_access_key` and `session_token` → `'***'`) across server logs, `system.running_queries`, and `system.client_history`, SSRF blocking for inline endpoints in server mode, and `ACCESS_DENIED` enforcement against `credentials_from_env` in inline SQL.
+  ### Added
+
+  - **`s3()`, `r2()`, `s3Cluster()`, and `r2Cluster()` table functions, `<connections>`, and `INSERT INTO FUNCTION`:** Added named external AWS S3 and Cloudflare R2 connections under `<connections>` in `config.xml` with `system.storage_connections` introspection and `UNKNOWN_STORAGE_CONNECTION` (`3005`), SQL table functions `s3()`, `r2()`, `s3Cluster()`, and `r2Cluster()` (supporting globs, streaming formats with `.gz`/`.zst`, HTTP Range reads with column projection for Parquet/Arrow IPC, hidden virtual columns `_file`/`_path`/`_size`, and size-balanced cluster execution), and streaming exports via `INSERT INTO FUNCTION` (including parallel per-shard `{shard}` exports) with RAII multipart abort and `SETTINGS if_not_exists = 1`.
+
+  ### Security
+
+  - **SQL secret redaction and inline endpoint hardening:** Added automatic lexer-based redaction of inline storage credentials (`secret_access_key`, `session_token`) in server logs, `system.running_queries`, and `system.client_history`, SSRF blocking for inline endpoints in server mode, and `ACCESS_DENIED` enforcement against `credentials_from_env` in inline SQL.
 </Update>
 
 <Update label="December 15, 2026" description="v0.1.18" tags={["Storage", "Vector Search", "Full-Text Search", "Benchmarks", "Documentation"]}>
   ## In-Memory HNSW & BM25 Indexes, Extended Benchmarks & Updated README
 
-  - Added native RAM-resident `vector_similarity` (HNSW via `usearch`) and `full_text` (BM25 with pre-warmed Tantivy readers and direct posting lists) search index support to `ENGINE = Memory` with durable index artifact persistence for fast restarts and single-block compaction on `OPTIMIZE TABLE ... FINAL`.
-  - Added Dockerized benchmark adapters for **PostgreSQL** (`--postgres`, `postgres:17-alpine`), **QuestDB** (`--questdb`, `questdb/questdb:8.2.3`), and **Qdrant** (`--qdrant`, `qdrant/qdrant:v1.13.6`), automatically switching CoordinatorDB's `vector_search` and `hybrid_search` benchmark tables to `ENGINE = Memory` when `--qdrant` is enabled.
-  - Upgraded benchmark runner cleanup to track multiple concurrent Docker containers, volumes, and child processes reliably.
-  - Rewrote `README.md` around CoordinatorDB as a high-performance columnar SQL database with a single executable file, minimal memory footprint, server and embedded modes, and trillion-scale architecture, and updated all documentation links.
+  ### Added
+
+  - **In-memory HNSW and BM25 search indexes (`ENGINE = Memory`):** Added native RAM-resident `vector_similarity` (HNSW via `usearch`) and `full_text` (BM25 with pre-warmed Tantivy readers and direct posting lists) index support to `ENGINE = Memory`, with durable index artifact persistence for fast restarts and single-block compaction on `OPTIMIZE TABLE ... FINAL`.
+  - **PostgreSQL, QuestDB, and Qdrant benchmark adapters:** Added Dockerized benchmark adapters for PostgreSQL (`--postgres`, `postgres:17-alpine`), QuestDB (`--questdb`, `questdb/questdb:8.2.3`), and Qdrant (`--qdrant`, `qdrant/qdrant:v1.13.6`), automatically switching CoordinatorDB's `vector_search` and `hybrid_search` benchmark tables to `ENGINE = Memory` when `--qdrant` is enabled.
+
+  ### Changed
+
+  - **Benchmark runner cleanup and refreshed `README.md`:** Upgraded benchmark runner cleanup to reliably track multiple concurrent Docker containers, volumes, and child processes, and rewrote `README.md` around single-binary deployment, minimal memory footprint, server and embedded modes, trillion-scale architecture, and updated documentation links.
 </Update>
 
 <Update label="December 14, 2026" description="v0.1.17" tags={["Data Types", "Storage", "Functions", "Formats"]}>
   ## Native 64-bit Roaring `Bitmap` Data Type
 
-  - Added the native 64-bit Roaring `Bitmap` (`BITMAP`) data type with `Nullable(Bitmap)` support, `.cardinality` subcolumn, copy-on-write `BitmapValue` representation, and flat columnar `Data::Bitmaps` storage for zero-deserialization merges in `MergeColumns` and wire transfers.
-  - Added 27 scalar functions (`bitmap_build`, `bitmap_from_range`, `bitmap_and`/`or`/`xor`/`andnot` and zero-allocation `*_cardinality` variants, `bitmap_contains`, `bitmap_has_all`, `bitmap_has_any`, `bitmap_min`/`max`, `bitmap_rank`, `bitmap_add`/`remove`, `bitmap_subset_in_range`, `bitmap_subset_limit`, `bitmap_to_array`/`string`/`bytes`, `bitmap_from_bytes`) and 5 aggregate functions (`bitmap_agg`, `bitmap_union_agg`/`bitmap_union`, `bitmap_union_count`, `bitmap_intersect_agg`, `bitmap_xor_agg`) with `-State`/`-Merge`/`-If`/`-Distinct`, `SimpleAggregateFunction`, disk spill, and 2-phase distributed DAG execution.
-  - Added lossless Arrow IPC and Parquet support (`ARROW:extension:name = "coordinatordb.bitmap"`), MessagePack, CSV/TSV/JSON Base64 and list text codecs, and `Array`/`String` `CAST` conversions.
+  ### Added
+
+  - **Native 64-bit Roaring `Bitmap` data type:** Added the first-class `Bitmap` (`BITMAP`) data type backed by 64-bit Roaring bitmaps (`roaring::RoaringTreemap`), including copy-on-write `BitmapValue`, flat columnar `Data::Bitmaps` storage with zero-deserialization merges and wire transfers, `.cardinality` subcolumn, `Nullable(Bitmap)`, lossless Arrow IPC and Parquet support (`ARROW:extension:name = "coordinatordb.bitmap"`), MessagePack and text/array codecs, 27 scalar functions, and 5 aggregate functions (`bitmap_agg`, `bitmap_union_agg`/`bitmap_union`, `bitmap_union_count`, `bitmap_intersect_agg`, `bitmap_xor_agg`) with `-State`/`-Merge`/`-If`/`-Distinct`, `SimpleAggregateFunction`, disk spill, and 2-phase distributed DAG execution.
 </Update>
 
 <Update label="December 10, 2026" description="v0.1.12" tags={["Data Types", "Storage", "Formats"]}>
   ## Native `Float16` Data Type
 
-  - Added IEEE 754 binary16 `Float16` across storage (`MergeColumns` and `Memory`), SQL expressions, aggregates, `to_float16*` conversions, `vector_similarity` HNSW indexes, and Arrow, Parquet, NumPy, Protobuf, MessagePack, CSV, TSV, and JSON Lines codecs.
+  ### Added
+
+  - **Native `Float16` data type:** Added IEEE 754 binary16 `Float16` across the type system, columnar storage (`MergeColumns` and `Memory`), SQL expressions and aggregates, `to_float16*` conversion functions, `QBit(Float16, D)`, `vector_similarity` HNSW indexes over `Array(Float16)`, and Apache Arrow IPC, Parquet, NumPy (`<f2`/`>f2`), Protobuf, MessagePack, CSV, TSV, JSON Lines, and binary codecs.
 </Update>
 
 <Update label="December 8, 2026" description="Initial Release" tags={["Release"]}>
-  ## Welcome to CoordinatorDB
+  ## Initial Release
 
-  - CoordinatorDB is officially out! Download the single `coordinator-db` binary to run a fast columnar SQL database with a built-in CLI, HTTP API, Browser Playground, and native CSV, JSON, and Parquet support.
-  - Get up and running in two minutes with the [Quickstart](./quickstart.mdx) or explore the [How-to Guides](./guides/index.mdx).
+  ### Added
+
+  - **Single-binary columnar SQL database (`coordinator-db`):** Released the standalone `coordinator-db` executable bundling the columnar SQL engine, interactive CLI console, HTTP API, Browser Playground, and native CSV, JSON, and Parquet import/export. See the [Quickstart](./quickstart.mdx) and [How-to Guides](./guides/index.mdx) to get started.
 </Update>

@@ -46,6 +46,14 @@ curl -fsSL https://coordinatordb.com/install | bash
 ./coordinator-db serve --path ./my-db
 ```
 
+To keep it running in the background after closing your terminal (Linux & macOS):
+
+```bash
+./coordinator-db start --path ./my-db
+./coordinator-db status --path ./my-db
+./coordinator-db stop --path ./my-db
+```
+
 Or run via Docker Compose:
 
 ```bash

@@ -15,6 +15,10 @@ Running `coordinator-db` with no arguments (or `-h` / `--help`) prints usage hel
 ```text
 coordinator-db init [--path DIRECTORY] [--force]
 coordinator-db serve [--addr HOST:PORT] [--path PATH] [--config PATH]
+coordinator-db start [--addr HOST:PORT] [--path PATH] [--config PATH] [--timeout SECONDS]
+                     [--no-watchdog | --watchdog-interval SECONDS --watchdog-failures COUNT]
+coordinator-db stop [--path PATH] [--config PATH] [--timeout SECONDS] [--force]
+coordinator-db status [--path PATH] [--config PATH]
 coordinator-db backup [--path PATH] [--config PATH] --to DIRECTORY
 coordinator-db restore --from DIRECTORY [--path PATH] [--config PATH] [--journal DIRECTORY] [--at TIME]
 coordinator-db client [--tcp] [CONNECTION_STRING] [--ask-password] [client options]
@@ -23,20 +27,36 @@ coordinator-db [--tcp] [CONNECTION_STRING] [--query SQL | --queries-file PATH | 
 
 ## Server, Init, Backup, and Restore Flags
 
-<ParamField name="--path" type="PATH" post={["init", "serve", "backup", "restore"]}>
-  Target directory for `init`, or database directory for `serve`, `backup`, and `restore` (overrides `<storage><data_dir>`).
+<ParamField name="--path" type="PATH" post={["init", "serve", "start", "stop", "status", "backup", "restore"]}>
+  Target directory for `init`, or database directory for server, backup, and restore commands (overrides `<storage><data_dir>`).
 </ParamField>
 
-<ParamField name="--config" type="PATH" post={["serve", "backup", "restore"]}>
+<ParamField name="--config" type="PATH" post={["serve", "start", "stop", "status", "backup", "restore"]}>
   Explicit path to `config.xml`.
 </ParamField>
 
-<ParamField name="--addr" type="HOST:PORT" default="127.0.0.1:24700" post={["serve"]}>
+<ParamField name="--addr" type="HOST:PORT" default="127.0.0.1:24700" post={["serve", "start"]}>
   Native TCP listen address (use port `0` for an ephemeral port). Does not override `<http>`.
 </ParamField>
 
-<ParamField name="--force" type="flag" post={["init"]}>
-  Overwrite existing `config.xml` and `users.xml.example` files.
+<ParamField name="--timeout" type="SECONDS" post={["start", "stop"]}>
+  Readiness timeout in seconds for `start` (default `60`, minimum `1`), or graceful shutdown wait after `SIGTERM` for `stop` (default `30`).
+</ParamField>
+
+<ParamField name="--no-watchdog" type="flag" post={["start"]}>
+  Disable the built-in auto-restarting watchdog supervisor and run detached `serve` directly. Cannot be combined with `--watchdog-interval` or `--watchdog-failures`.
+</ParamField>
+
+<ParamField name="--watchdog-interval" type="SECONDS" default="5" post={["start"]}>
+  Watchdog heartbeat interval in seconds (`1`–`3600`).
+</ParamField>
+
+<ParamField name="--watchdog-failures" type="COUNT" default="3" post={["start"]}>
+  Consecutive missed watchdog intervals (`1`–`100`) before terminating a hung server and restarting it automatically.
+</ParamField>
+
+<ParamField name="--force" type="flag" post={["init", "stop"]}>
+  In `init`, overwrite existing `config.xml` and `users.xml.example` files. In `stop`, send `SIGKILL` immediately to terminate a hung server, or escalate to `SIGKILL` after `--timeout` seconds when `--timeout` is also supplied.
 </ParamField>
 
 <ParamField name="--to" type="DIRECTORY" required post={["backup"]}>

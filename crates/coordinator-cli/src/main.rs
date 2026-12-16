@@ -8,6 +8,14 @@
  * - `coordinator-db serve [--addr HOST:PORT] [--path PATH] [--config PATH]` opens one
  *   server data directory and serves every client on its own connection (see
  *   [`server`]).
+ * - `coordinator-db start [--addr HOST:PORT] [--path PATH] [--config PATH] [--timeout SECONDS] [--no-watchdog | --watchdog-interval SECONDS --watchdog-failures COUNT]`
+ *   spawns a detached background watchdog supervisor (or direct `serve` with `--no-watchdog`),
+ *   waits for readiness, and prints its PID and endpoints (see [`daemon`] and [`supervisor`]).
+ * - `coordinator-db stop [--path PATH] [--config PATH] [--timeout SECONDS] [--force]`
+ *   stops the running server gracefully with `SIGTERM`, or terminates a hung server with
+ *   `SIGKILL` when `--force` is given (see [`daemon`]).
+ * - `coordinator-db status [--path PATH] [--config PATH]` reports whether a server is
+ *   running for the data directory and exits `0` when running or `1` otherwise (see [`daemon`]).
  *   It logs its startup, every client that connects and leaves, every query, and
  *   every failure in the engine log format, to stderr and to the log files the
  *   configuration file names (see [`config`] and [`log`], with the host facts from
@@ -76,6 +84,7 @@ mod config;
 mod connection_string;
 mod connections;
 mod console;
+mod daemon;
 mod dtx_participant;
 mod error_line;
 mod help;
@@ -93,6 +102,7 @@ mod runtime;
 mod script;
 mod server;
 mod summary;
+mod supervisor;
 mod system;
 mod tls;
 mod users;
@@ -156,6 +166,30 @@ fn main() -> ExitCode {
         }
         Command::Init { directory, force } => init::init(directory.as_deref(), force),
         Command::Serve { addr, db, config } => server::serve(addr.as_deref(), db, config),
+        Command::Start {
+            addr,
+            db,
+            config,
+            timeout,
+            no_watchdog,
+            watchdog_interval,
+            watchdog_failures,
+        } => {
+            let defaults = daemon::WatchdogConfig::default();
+            let watchdog = daemon::WatchdogConfig {
+                enabled: !no_watchdog,
+                interval_secs: watchdog_interval.unwrap_or(defaults.interval_secs),
+                max_failures: watchdog_failures.unwrap_or(defaults.max_failures),
+            };
+            daemon::start(addr.as_deref(), db, config, timeout, watchdog)
+        }
+        Command::Stop {
+            db,
+            config,
+            timeout,
+            force,
+        } => daemon::stop(db, config, timeout, force),
+        Command::Status { db, config } => daemon::status(db, config),
         Command::Backup { db, config, to } => (|| {
             let database = backup::database(db, config.as_deref())?;
             let storage = backup::storage(config.as_deref())?;

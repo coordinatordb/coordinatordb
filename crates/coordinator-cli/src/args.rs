@@ -9,18 +9,26 @@ use std::path::PathBuf;
 pub const HELP: &str = "Usage:
   coordinator-db init [--path DIRECTORY] [--force]
   coordinator-db serve [--addr HOST:PORT] [--path PATH] [--config PATH]
+  coordinator-db start [--addr HOST:PORT] [--path PATH] [--config PATH] [--timeout SECONDS]
+                       [--no-watchdog | --watchdog-interval SECONDS --watchdog-failures COUNT]
+  coordinator-db stop [--path PATH] [--config PATH] [--timeout SECONDS] [--force]
+  coordinator-db status [--path PATH] [--config PATH]
   coordinator-db backup [--path PATH] [--config PATH] --to DIRECTORY
   coordinator-db restore --from DIRECTORY [--path PATH] [--config PATH] [--journal DIRECTORY] [--at TIME]
   coordinator-db client [--tcp] [CONNECTION_STRING] [--ask-password] [client options]
   coordinator-db [--tcp] [CONNECTION_STRING] [--query SQL | --queries-file PATH | SQL] [client options]
 
 Options:
-  --tcp               Use native TCP (the default)
-  --ask-password      Prompt for a password on the terminal without echoing it
-  --addr HOST:PORT    Native listen address for serve (port 0 picks a free port)
-  --path PATH         Target directory for init, or database directory for serve/backup/restore
-  --force             Overwrite existing config.xml and users.xml.example in init
-  --config PATH       XML server configuration
+  --tcp                       Use native TCP (the default)
+  --ask-password              Prompt for a password on the terminal without echoing it
+  --addr HOST:PORT            Native listen address for serve/start (port 0 picks a free port)
+  --path PATH                 Target directory for init, or database directory for server/backup/restore commands
+  --force                     Overwrite existing files in init, or send SIGKILL in stop (immediately, or after --timeout)
+  --timeout SECONDS           Readiness timeout for start (default 60) or graceful shutdown wait for stop (default 30)
+  --no-watchdog               Disable the auto-restarting watchdog supervisor in start
+  --watchdog-interval SECONDS Watchdog heartbeat interval for start (default 5)
+  --watchdog-failures COUNT   Consecutive missed watchdog intervals before restarting a hung server (default 3)
+  --config PATH               XML server configuration
   --to DIRECTORY      New backup destination (required for backup)
   --from DIRECTORY    Existing backup image (required for restore)
   --journal DIRECTORY Committed recovery journal; defaults to the backup's journal
@@ -81,6 +89,25 @@ pub enum Command {
         db: Option<PathBuf>,
         config: Option<PathBuf>,
     },
+    Start {
+        addr: Option<String>,
+        db: Option<PathBuf>,
+        config: Option<PathBuf>,
+        timeout: Option<u64>,
+        no_watchdog: bool,
+        watchdog_interval: Option<u64>,
+        watchdog_failures: Option<u32>,
+    },
+    Stop {
+        db: Option<PathBuf>,
+        config: Option<PathBuf>,
+        timeout: Option<u64>,
+        force: bool,
+    },
+    Status {
+        db: Option<PathBuf>,
+        config: Option<PathBuf>,
+    },
     Backup {
         db: Option<PathBuf>,
         config: Option<PathBuf>,
@@ -124,11 +151,23 @@ fn usage(message: impl Into<Cow<'static, str>>, show_help: bool) -> UsageError {
 enum Mode {
     Init,
     Serve,
+    Start,
+    Stop,
+    Status,
     Backup,
     Restore,
     Client,
     Query,
 }
+
+/** Upper bound for `--timeout SECONDS` (24 hours) so `Instant::now() + Duration` cannot overflow. */
+const MAX_TIMEOUT_SECS: u64 = 86_400;
+
+/** Upper bound for `--watchdog-interval SECONDS` (1 hour). */
+const MAX_WATCHDOG_INTERVAL_SECS: u64 = 3_600;
+
+/** Upper bound for `--watchdog-failures COUNT`. */
+const MAX_WATCHDOG_FAILURES: u32 = 100;
 
 /** Parse command-line arguments while preserving repeated query order. */
 pub fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, UsageError> {
@@ -141,6 +180,9 @@ pub fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Usage
         Some("-v" | "--version") => return Ok(Command::Version),
         Some("init") => Mode::Init,
         Some("serve") => Mode::Serve,
+        Some("start") => Mode::Start,
+        Some("stop") => Mode::Stop,
+        Some("status") => Mode::Status,
         Some("backup") => Mode::Backup,
         Some("restore") => Mode::Restore,
         Some("client") => Mode::Client,
@@ -153,6 +195,10 @@ pub fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Usage
     let mut addr = None;
     let mut db = None;
     let mut force = false;
+    let mut timeout = None;
+    let mut no_watchdog = false;
+    let mut watchdog_interval = None;
+    let mut watchdog_failures = None;
     let mut config = None;
     let mut to = None;
     let mut from = None;
@@ -169,7 +215,7 @@ pub fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Usage
         match text {
             Some("-h" | "--help") => return Ok(Command::Help),
             Some("-v" | "--version") => return Ok(Command::Version),
-            Some("--addr") if mode == Mode::Serve => {
+            Some("--addr") if matches!(mode, Mode::Serve | Mode::Start) => {
                 let value = args
                     .next()
                     .ok_or_else(|| usage("--addr requires HOST:PORT", false))?
@@ -186,8 +232,93 @@ pub fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Usage
                         .ok_or_else(|| usage("--path requires a path", false))?,
                 ));
             }
-            Some("--force") if mode == Mode::Init => force = true,
-            Some("--config") if matches!(mode, Mode::Serve | Mode::Backup | Mode::Restore) => {
+            Some("--force") if matches!(mode, Mode::Init | Mode::Stop) => force = true,
+            Some("--timeout") if matches!(mode, Mode::Start | Mode::Stop) => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| usage("--timeout requires SECONDS", false))?
+                    .into_string()
+                    .map_err(|_| usage("--timeout must be UTF-8", false))?;
+                let secs = raw.parse::<u64>().map_err(|_| {
+                    usage(
+                        format!("invalid --timeout {raw}: expected non-negative integer seconds"),
+                        false,
+                    )
+                })?;
+                if mode == Mode::Start && secs == 0 {
+                    return Err(usage(
+                        "--timeout must be at least 1 second for start",
+                        false,
+                    ));
+                }
+                if secs > MAX_TIMEOUT_SECS {
+                    return Err(usage(
+                        format!("--timeout must not exceed {MAX_TIMEOUT_SECS} seconds"),
+                        false,
+                    ));
+                }
+                timeout = Some(secs);
+            }
+            Some("--no-watchdog") if mode == Mode::Start => no_watchdog = true,
+            Some("--watchdog-interval") if mode == Mode::Start => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| usage("--watchdog-interval requires SECONDS", false))?
+                    .into_string()
+                    .map_err(|_| usage("--watchdog-interval must be UTF-8", false))?;
+                let secs = raw.parse::<u64>().map_err(|_| {
+                    usage(
+                        format!(
+                            "invalid --watchdog-interval {raw}: expected integer seconds from 1 to {MAX_WATCHDOG_INTERVAL_SECS}"
+                        ),
+                        false,
+                    )
+                })?;
+                if secs == 0 || secs > MAX_WATCHDOG_INTERVAL_SECS {
+                    return Err(usage(
+                        format!(
+                            "--watchdog-interval must be between 1 and {MAX_WATCHDOG_INTERVAL_SECS} seconds"
+                        ),
+                        false,
+                    ));
+                }
+                watchdog_interval = Some(secs);
+            }
+            Some("--watchdog-failures") if mode == Mode::Start => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| usage("--watchdog-failures requires COUNT", false))?
+                    .into_string()
+                    .map_err(|_| usage("--watchdog-failures must be UTF-8", false))?;
+                let count = raw.parse::<u32>().map_err(|_| {
+                    usage(
+                        format!(
+                            "invalid --watchdog-failures {raw}: expected integer count from 1 to {MAX_WATCHDOG_FAILURES}"
+                        ),
+                        false,
+                    )
+                })?;
+                if count == 0 || count > MAX_WATCHDOG_FAILURES {
+                    return Err(usage(
+                        format!(
+                            "--watchdog-failures must be between 1 and {MAX_WATCHDOG_FAILURES}"
+                        ),
+                        false,
+                    ));
+                }
+                watchdog_failures = Some(count);
+            }
+            Some("--config")
+                if matches!(
+                    mode,
+                    Mode::Serve
+                        | Mode::Start
+                        | Mode::Stop
+                        | Mode::Status
+                        | Mode::Backup
+                        | Mode::Restore
+                ) =>
+            {
                 config = Some(PathBuf::from(
                     args.next()
                         .ok_or_else(|| usage("--config requires a path", false))?,
@@ -321,6 +452,12 @@ pub fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Usage
             false,
         ));
     }
+    if no_watchdog && (watchdog_interval.is_some() || watchdog_failures.is_some()) {
+        return Err(usage(
+            "--no-watchdog cannot be combined with --watchdog-interval or --watchdog-failures",
+            false,
+        ));
+    }
     let connection = if matches!(mode, Mode::Client | Mode::Query) {
         let input = connection.unwrap_or_else(|| "coordinatordb://127.0.0.1".to_owned());
         let parsed = ConnectionString::parse(&input, DEFAULT_PORT).map_err(|error| UsageError {
@@ -343,6 +480,22 @@ pub fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Usage
             force,
         },
         Mode::Serve => Command::Serve { addr, db, config },
+        Mode::Start => Command::Start {
+            addr,
+            db,
+            config,
+            timeout,
+            no_watchdog,
+            watchdog_interval,
+            watchdog_failures,
+        },
+        Mode::Stop => Command::Stop {
+            db,
+            config,
+            timeout,
+            force,
+        },
+        Mode::Status => Command::Status { db, config },
         Mode::Backup => Command::Backup {
             db,
             config,
@@ -400,6 +553,7 @@ fn check_addr(addr: &str) -> Result<(), UsageError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     fn parse_client_args(args: &[&str]) -> Result<Command, UsageError> {
         parse_args(
@@ -598,6 +752,130 @@ mod tests {
             &["init", "--tcp"][..],
             &["init", "--format", "csv"][..],
             &["init", "extra"][..],
+        ] {
+            let error = parse_args(invalid.iter().copied().map(OsString::from)).unwrap_err();
+            assert_eq!(
+                error.error.error_code(),
+                ErrorCode::ConfigurationError,
+                "{invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn start_stop_and_status_parse_and_validate_options() {
+        let command = parse_args(
+            [
+                "start",
+                "--addr",
+                "127.0.0.1:0",
+                "--path",
+                "/srv/db",
+                "--config",
+                "/etc/coordinatordb/config.xml",
+                "--timeout",
+                "90",
+                "--watchdog-interval",
+                "2",
+                "--watchdog-failures",
+                "4",
+            ]
+            .into_iter()
+            .map(OsString::from),
+        )
+        .unwrap();
+        assert!(matches!(
+            command,
+            Command::Start {
+                addr: Some(ref a),
+                db: Some(ref d),
+                config: Some(ref c),
+                timeout: Some(90),
+                no_watchdog: false,
+                watchdog_interval: Some(2),
+                watchdog_failures: Some(4),
+            } if a == "127.0.0.1:0"
+                && d == Path::new("/srv/db")
+                && c == Path::new("/etc/coordinatordb/config.xml")
+        ));
+
+        let command =
+            parse_args(["start", "--no-watchdog"].into_iter().map(OsString::from)).unwrap();
+        assert!(matches!(
+            command,
+            Command::Start {
+                no_watchdog: true,
+                watchdog_interval: None,
+                watchdog_failures: None,
+                ..
+            }
+        ));
+
+        let command = parse_args(
+            ["stop", "--path", "/srv/db", "--timeout", "10", "--force"]
+                .into_iter()
+                .map(OsString::from),
+        )
+        .unwrap();
+        assert!(matches!(
+            command,
+            Command::Stop {
+                db: Some(ref d),
+                config: None,
+                timeout: Some(10),
+                force: true,
+            } if d == Path::new("/srv/db")
+        ));
+
+        let command = parse_args(
+            ["stop", "--force", "--timeout", "0"]
+                .into_iter()
+                .map(OsString::from),
+        )
+        .unwrap();
+        assert!(matches!(
+            command,
+            Command::Stop {
+                db: None,
+                config: None,
+                timeout: Some(0),
+                force: true,
+            }
+        ));
+
+        let command = parse_args(
+            ["status", "--path", "/srv/db", "--config", "config.xml"]
+                .into_iter()
+                .map(OsString::from),
+        )
+        .unwrap();
+        assert!(matches!(
+            command,
+            Command::Status {
+                db: Some(ref d),
+                config: Some(ref c),
+            } if d == Path::new("/srv/db") && c == Path::new("config.xml")
+        ));
+
+        for invalid in [
+            &["start", "--force"][..],
+            &["start", "--timeout", "0"][..],
+            &["start", "--timeout", "abc"][..],
+            &["start", "--timeout", "86401"][..],
+            &["start", "--no-watchdog", "--watchdog-interval", "2"][..],
+            &["start", "--no-watchdog", "--watchdog-failures", "2"][..],
+            &["start", "--watchdog-interval", "0"][..],
+            &["start", "--watchdog-interval", "3601"][..],
+            &["start", "--watchdog-failures", "0"][..],
+            &["start", "--watchdog-failures", "101"][..],
+            &["stop", "--no-watchdog"][..],
+            &["stop", "--addr", "127.0.0.1:24700"][..],
+            &["stop", "--timeout"][..],
+            &["stop", "--timeout", "-1"][..],
+            &["status", "--force"][..],
+            &["status", "--timeout", "5"][..],
+            &["status", "--addr", "127.0.0.1:24700"][..],
+            &["status", "extra"][..],
         ] {
             let error = parse_args(invalid.iter().copied().map(OsString::from)).unwrap_err();
             assert_eq!(

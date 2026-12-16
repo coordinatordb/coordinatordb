@@ -251,15 +251,34 @@ pub fn serve(
     database: Option<PathBuf>,
     config: Option<PathBuf>,
 ) -> CliResult<bool> {
-    let config = match config {
-        Some(path) => Some(config::load(&path)?),
-        None => default_config()?
-            .map(|path| config::load(&path))
-            .transpose()?,
+    if std::env::var_os(crate::daemon::SUPERVISOR_READY_FD_ENV).is_some()
+        && let Some(result) =
+            crate::supervisor::maybe_run_from_env(addr, database.clone(), config.clone())
+    {
+        return result;
+    }
+    let mut ready = crate::daemon::ReadyNotifier::from_env();
+    let setup = (|| -> CliResult<_> {
+        let target = crate::daemon::ResolvedTarget::resolve(database, config)?;
+        let defaults = config::Config::default();
+        let values = target.config.as_ref().unwrap_or(&defaults);
+        crate::audit::init(values.security.audit_log.as_deref())?;
+        if let Some(config) = &target.config {
+            log::init(&config.logger)?;
+        }
+        Ok(target)
+    })();
+    let target = match setup {
+        Ok(target) => target,
+        Err(error) => {
+            if let Some(notifier) = ready.take() {
+                notifier.notify_error(&error);
+            }
+            return Err(error);
+        }
     };
     let defaults = config::Config::default();
-    let values = config.as_ref().unwrap_or(&defaults);
-    crate::audit::init(values.security.audit_log.as_deref())?;
+    let values = target.config.as_ref().unwrap_or(&defaults);
     let configured_addr = listen_address(&values.native.host, values.native.port);
     let addr = addr.unwrap_or(&configured_addr);
     let engine = EngineConfig {
@@ -277,14 +296,6 @@ pub fn serve(
         client_history: values.client_history.clone(),
         block_private_url_networks: true,
     };
-    if let Some(config) = &config {
-        log::init(&config.logger)?;
-    }
-    let database = database.or_else(|| {
-        config
-            .as_ref()
-            .and_then(|config| config.storage.data_dir.clone())
-    });
     let max_message_size = values.native.max_message_size as usize;
     let admission = Admission {
         connections: Counter::new(values.limits.max_clients),
@@ -293,7 +304,7 @@ pub fn serve(
     let connections = Connections::new(values.metrics.collect_connections);
     if let Err(error) = listen(
         addr,
-        database,
+        Some(target.data_dir),
         engine,
         max_message_size,
         admission,
@@ -305,9 +316,13 @@ pub fn serve(
         &values.cluster,
         values.limits.io_threads,
         values.limits.query_workers,
-        config.is_some(),
+        target.config_path.as_deref(),
+        &mut ready,
     ) {
         APPLICATION.fatal(format_args!("{}", OneLine(&error)));
+        if let Some(notifier) = ready.take() {
+            notifier.notify_error(&error);
+        }
         return Ok(false);
     }
     Ok(true)
@@ -373,7 +388,8 @@ fn listen(
     nodes_config: &ClusterConfig,
     configured_io_threads: usize,
     configured_query_workers: usize,
-    config_loaded: bool,
+    config_path: Option<&Path>,
+    ready: &mut Option<crate::daemon::ReadyNotifier>,
 ) -> CliResult<()> {
     APPLICATION.information(format_args!("Starting {SERVER_NAME} {VERSION}"));
     APPLICATION.information(format_args!("OS name: {}", system::os_name()));
@@ -383,7 +399,7 @@ fn listen(
             binary_size(bytes)
         ));
     }
-    if !config_loaded {
+    if config_path.is_none() {
         APPLICATION.information(format_args!(
             "No {CONFIG_FILE} found; using built-in defaults. Run '{PRODUCT} init' to generate {CONFIG_FILE} and {USERS_EXAMPLE_FILE}."
         ));
@@ -415,6 +431,9 @@ fn listen(
             APPLICATION.information(format_args!("Error log file: {}", path.display()));
         }
     }
+    // Declared before `_owner` so on shutdown `_owner` flushes WALs and releases
+    // `system-head.cdb` before `coordinator-db.pid` is unlinked and unlocked.
+    let mut _pid_guard: Option<crate::daemon::PidFileGuard> = None;
     // Kept open until the server stops: it owns recovery, the directory lock, and maintenance.
     let mut _owner = Connection::open_with_config_and_connections(
         &absolute,
@@ -548,9 +567,39 @@ fn listen(
         )?),
         None => None,
     };
+    let native_address = listener.local_addr()?;
+    listener.set_nonblocking(true)?;
+    let async_listener = {
+        let _enter = runtime.handle().enter();
+        tokio::net::TcpListener::from_std(listener).map_err(|error| {
+            Error::from(error).with_context("cannot register native TCP listener")
+        })?
+    };
+    let effective_log_file = if logger.level.is_some() {
+        logger
+            .log
+            .clone()
+            .or_else(crate::daemon::background_log_file_from_env)
+    } else {
+        None
+    };
+    let runtime_metadata = crate::daemon::ServerMetadata {
+        pid: std::process::id(),
+        supervisor_pid: None,
+        data_dir: absolute.clone(),
+        native_addr: native_address.to_string(),
+        http_addr: http_address.map(|address| address.to_string()),
+        playground: http_address.is_some() && http.playground.enabled,
+        config_path: config_path.map(Path::to_path_buf),
+        log_file: effective_log_file,
+    };
+    _pid_guard = Some(crate::daemon::PidFileGuard::acquire(
+        &absolute,
+        &runtime_metadata,
+    )?);
+
     APPLICATION.information(format_args!(
-        "Listening for native protocol (tcp): {}",
-        listener.local_addr()?
+        "Listening for native protocol (tcp): {native_address}"
     ));
     if let Some(address) = http_address {
         APPLICATION.information(format_args!(
@@ -561,22 +610,53 @@ fn listen(
         }
     }
     APPLICATION.information(format_args!("Ready for connections."));
+    let mut heartbeat = ready
+        .take()
+        .and_then(|notifier| notifier.notify_ready(&runtime_metadata));
 
-    listener.set_nonblocking(true)?;
     let workers = runtime.workers();
     runtime.block_on(async move {
-        let listener = tokio::net::TcpListener::from_std(listener).map_err(|error| {
-            Error::from(error).with_context("cannot register native TCP listener")
-        })?;
+        let shutdown = shutdown_signal();
+        tokio::pin!(shutdown);
+        let mut heartbeat_interval = heartbeat.as_ref().map(|writer| {
+            let period = writer.period();
+            let mut interval =
+                tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            interval
+        });
         loop {
-            let (stream, peer_address) = match listener.accept().await {
-                Ok(accepted) => accepted,
-                Err(error) => {
-                    let error = Error::from(error).with_context("cannot accept a client");
-                    TCP_SERVER.error(format_args!("{}", OneLine(&error)));
-                    tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
+            let (stream, peer_address) = tokio::select! {
+                signal = &mut shutdown => {
+                    APPLICATION.information(format_args!(
+                        "Received {signal}; shutting down."
+                    ));
+                    break;
+                }
+                _ = async {
+                    if let Some(interval) = heartbeat_interval.as_mut() {
+                        interval.tick().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    if let Some(writer) = heartbeat.as_mut()
+                        && !writer.send_heartbeat()
+                    {
+                        heartbeat = None;
+                        heartbeat_interval = None;
+                    }
                     continue;
                 }
+                accepted = async_listener.accept() => match accepted {
+                    Ok(accepted) => accepted,
+                    Err(error) => {
+                        let error = Error::from(error).with_context("cannot accept a client");
+                        TCP_SERVER.error(format_args!("{}", OneLine(&error)));
+                        tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
+                        continue;
+                    }
+                },
             };
             let connected_time = unix_seconds();
             let local_address = stream.local_addr().ok();
@@ -627,7 +707,51 @@ fn listen(
                 TCP_SERVER.information(format_args!("(from {peer}) Client disconnected."));
             });
         }
-    })
+    });
+
+    // Explicit shutdown order: stop HTTP and async I/O/query workers first, then flush
+    // WALs and release `system-head.cdb` via `_owner`, and unlink/unlock `coordinator-db.pid` last.
+    drop(_http_server);
+    drop(runtime);
+    drop(_owner);
+    APPLICATION.information(format_args!("Shutdown complete."));
+    drop(_pid_guard);
+    Ok(())
+}
+
+/** Wait for the first OS termination signal (`SIGTERM` or `SIGINT`) to initiate graceful shutdown. */
+async fn shutdown_signal() -> &'static str {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        let mut sigint = signal(SignalKind::interrupt()).ok();
+        match (sigterm.as_mut(), sigint.as_mut()) {
+            (Some(term), Some(int)) => {
+                tokio::select! {
+                    _ = term.recv() => "SIGTERM",
+                    _ = int.recv() => "SIGINT",
+                }
+            }
+            (Some(term), None) => {
+                let _ = term.recv().await;
+                "SIGTERM"
+            }
+            (None, Some(int)) => {
+                let _ = int.recv().await;
+                "SIGINT"
+            }
+            (None, None) => {
+                let _ = tokio::signal::ctrl_c().await;
+                "SIGINT"
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        "SIGINT"
+    }
 }
 
 /**
@@ -657,7 +781,7 @@ fn listen(
  * $ cd /srv/app && coordinator-db serve   # reads /srv/app/config.xml if it exists
  * ```
  */
-fn default_config() -> CliResult<Option<PathBuf>> {
+pub(crate) fn default_config() -> CliResult<Option<PathBuf>> {
     let exists = |path: &Path| {
         path.try_exists().map_err(|error| {
             Error::from(error).with_context(format!("cannot read {}", path.display()))

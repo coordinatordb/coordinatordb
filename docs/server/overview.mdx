@@ -12,10 +12,16 @@ navigation:
 
 ## Starting the Server
 
-Start a local server with default settings:
+Start a local server in the foreground with default settings, or run it in the background so it keeps running after you close your terminal:
 
 ```bash
+# Foreground (for systemd, Docker, or local development)
 coordinator-db serve
+
+# Background (Unix: Linux and macOS)
+coordinator-db start --path ./my-db
+coordinator-db status --path ./my-db
+coordinator-db stop --path ./my-db
 ```
 
 By default, the server listens on:
