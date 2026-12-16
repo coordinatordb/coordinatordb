@@ -939,6 +939,16 @@ async fn run_native_connection(
                 };
                 let permit = connection_permit.take();
                 if permit.is_none() && metastore.is_none() {
+                    // Drain the client's HELLO frame before refusing and closing: closing a TCP
+                    // socket while client bytes are still unread triggers RST on Linux, which can
+                    // raise BrokenPipe/ConnectionReset before the client reads TOO_MANY_CONNECTIONS.
+                    const REFUSAL_HELLO_TIMEOUT: Duration = Duration::from_secs(2);
+                    const MAX_HELLO_FRAME: usize = 64 * 1024;
+                    let _ = tokio::time::timeout(
+                        REFUSAL_HELLO_TIMEOUT,
+                        read_frame_with_limit_async(&mut stream, MAX_HELLO_FRAME),
+                    )
+                    .await;
                     let error = Error::new(
                         ErrorCode::TooManyConnections,
                         format!(
@@ -950,6 +960,11 @@ async fn run_native_connection(
                     let _ = tokio::time::timeout(
                         HANDSHAKE_TIMEOUT,
                         write_frame_with_limit_async(&mut stream, &payload, max_message_size),
+                    )
+                    .await;
+                    let _ = tokio::time::timeout(
+                        HANDSHAKE_TIMEOUT,
+                        tokio::io::AsyncWriteExt::shutdown(&mut stream),
                     )
                     .await;
                     return Ok(());
