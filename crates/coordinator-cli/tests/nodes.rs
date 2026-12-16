@@ -39,8 +39,36 @@ fn temp_directory(tag: &str) -> PathBuf {
 }
 
 fn pick_free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
+    use std::collections::HashSet;
+    use std::sync::atomic::AtomicU16;
+    use std::sync::{Mutex, OnceLock};
+    // Allocate from a non-ephemeral range so concurrent test clients' OS-assigned outbound ports
+    // (macOS 49152..65535) cannot momentarily steal a port before the child server binds it.
+    const RANGE_START: u16 = 22_000;
+    const RANGE_LEN: u16 = 24_000;
+    static NEXT: OnceLock<AtomicU16> = OnceLock::new();
+    static USED: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
+    let next = NEXT.get_or_init(|| {
+        let seed = ((std::process::id() as u32).wrapping_mul(257) % u32::from(RANGE_LEN)) as u16;
+        AtomicU16::new(seed)
+    });
+    let used = USED.get_or_init(|| Mutex::new(HashSet::new()));
+    for _ in 0..RANGE_LEN {
+        let offset = next.fetch_add(1, Ordering::Relaxed) % RANGE_LEN;
+        let port = RANGE_START + offset;
+        let mut guard = used.lock().unwrap();
+        if !guard.insert(port) {
+            continue;
+        }
+        drop(guard);
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+    panic!(
+        "exhausted free test ports in {RANGE_START}..{}",
+        RANGE_START + RANGE_LEN
+    );
 }
 
 struct NodeProcess {
@@ -461,35 +489,36 @@ fn full_text_bm25_search_and_limit_offset_across_three_nodes() {
         node1.query_ok("SELECT id, title FROM docs ORDER BY bm25(body, 'rust') DESC LIMIT 4");
     let lines: Vec<&str> = top_all.lines().collect();
     assert_eq!(lines.len(), 4, "expected 4 rust docs, got:\n{top_all}");
-    let mut returned_docs: Vec<&str> = lines.clone();
-    returned_docs.sort_unstable();
-    assert_eq!(
-        returned_docs,
-        vec!["1\tintro", "3\tdeep", "4\tmid", "6\tshort"],
-        "expected only the 4 docs containing 'rust', got:\n{top_all}"
-    );
-    // Verify hidden __cdb_sort_0 order matches explicit descending bm25() scores.
+    // Verify the hidden sort order matches explicit bm25() scores across shards (per-shard IDF
+    // depends on `most_free` row placement, so compare directly against scored global order).
     let scored = node1.query_ok(
-        "SELECT id, title, bm25(body, 'rust') AS score FROM docs ORDER BY score DESC LIMIT 4",
+        "SELECT id, title, bm25(body, 'rust') AS s FROM docs ORDER BY bm25(body, 'rust') DESC LIMIT 4",
     );
     let scored_lines: Vec<(&str, f64)> = scored
         .lines()
-        .map(|l| {
-            let mut parts = l.rsplitn(2, '\t');
+        .map(|line| {
+            let mut parts = line.rsplitn(2, '\t');
             let score: f64 = parts.next().unwrap().parse().unwrap();
             let prefix = parts.next().unwrap();
             (prefix, score)
         })
         .collect();
-    assert_eq!(scored_lines.len(), 4, "got:\n{scored}");
-    for pair in scored_lines.windows(2) {
+    let expected_order: Vec<&str> = scored_lines.iter().map(|(prefix, _)| *prefix).collect();
+    assert_eq!(lines, expected_order);
+    assert!(
+        scored_lines.iter().all(|(_, s)| *s > 0.0),
+        "all 4 matching docs must have positive BM25 scores:\n{scored}"
+    );
+    assert!(
+        scored_lines.windows(2).all(|w| w[0].1 >= w[1].1),
+        "BM25 scores must be globally sorted descending:\n{scored}"
+    );
+    for expected_doc in ["1\tintro", "3\tdeep", "4\tmid", "6\tshort"] {
         assert!(
-            pair[0].1 >= pair[1].1,
-            "bm25 scores not descending: {scored_lines:?}"
+            lines.contains(&expected_doc),
+            "missing rust doc {expected_doc} in:\n{top_all}"
         );
     }
-    let scored_prefixes: Vec<&str> = scored_lines.iter().map(|(p, _)| *p).collect();
-    assert_eq!(lines, scored_prefixes);
 
     // LIMIT + OFFSET must return exact slice [1..3] of the globally ranked order.
     let sliced = node1
@@ -1047,6 +1076,60 @@ fn primary_with_replicas_block(
     xml
 }
 
+fn primary_with_replicas_and_peers_block(
+    id: &str,
+    secret: &str,
+    replicas: &[(&str, SocketAddr, &str)],
+    peers: &[(&str, SocketAddr, &str)],
+    replication_xml: &str,
+) -> String {
+    let mut xml = format!(
+        "<cluster>\n\
+           <self>\n\
+             <id>{id}</id>\n\
+             <secret>{secret}</secret>\n\
+             <role>primary</role>\n\
+             <replicas>\n"
+    );
+    for (rep_id, rep_addr, rep_secret) in replicas {
+        xml.push_str(&format!(
+            "      <replica>\n\
+               <id>{rep_id}</id>\n\
+               <address>{rep_addr}</address>\n\
+               <secret>{rep_secret}</secret>\n\
+             </replica>\n"
+        ));
+    }
+    xml.push_str("    </replicas>\n  </self>\n");
+    if !peers.is_empty() {
+        xml.push_str("  <nodes>\n");
+        for (peer_id, peer_addr, peer_secret) in peers {
+            xml.push_str(&format!(
+                "    <node>\n\
+                   <id>{peer_id}</id>\n\
+                   <address>{peer_addr}</address>\n\
+                   <secret>{peer_secret}</secret>\n\
+                 </node>\n"
+            ));
+        }
+        xml.push_str("  </nodes>\n");
+    }
+    xml.push_str(&format!(
+        "  <defaults>\n\
+             <max_disk_usage_percent>99</max_disk_usage_percent>\n\
+             <placement>fill_local_first</placement>\n\
+             <on_node_error>skip</on_node_error>\n\
+             <timeout_ms>2000</timeout_ms>\n\
+             <health_interval_ms>500</health_interval_ms>\n\
+             <replication>\n\
+               {replication_xml}\n\
+             </replication>\n\
+           </defaults>\n\
+         </cluster>"
+    ));
+    xml
+}
+
 fn wait_until_synced(primary: &NodeProcess) {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     loop {
@@ -1120,35 +1203,12 @@ fn primary_replicates_mergecolumns_ddl_inserts_updates_deletes_and_fallback_sele
         temp_directory("e2e_repl_n2"),
         p2,
         true,
-        &format!(
-            "<cluster>\n\
-               <self>\n\
-                 <id>node-2</id>\n\
-                 <secret>e2e-sec-2</secret>\n\
-                 <role>primary</role>\n\
-                 <replicas>\n\
-                   <replica>\n\
-                     <id>node-2-r1</id>\n\
-                     <address>{addr3}</address>\n\
-                     <secret>e2e-sec-2-r1</secret>\n\
-                   </replica>\n\
-                 </replicas>\n\
-               </self>\n\
-               <nodes>\n\
-                 <node>\n\
-                   <id>node-1</id>\n\
-                   <address>{addr1}</address>\n\
-                   <secret>e2e-sec-1</secret>\n\
-                 </node>\n\
-               </nodes>\n\
-               <defaults>\n\
-                 <max_disk_usage_percent>99</max_disk_usage_percent>\n\
-                 <placement>fill_local_first</placement>\n\
-                 <timeout_ms>2000</timeout_ms>\n\
-                 <health_interval_ms>500</health_interval_ms>\n\
-                 <replication><mode>async</mode></replication>\n\
-               </defaults>\n\
-             </cluster>"
+        &primary_with_replicas_and_peers_block(
+            "node-2",
+            "e2e-sec-2",
+            &[("node-2-r1", addr3, "e2e-sec-2-r1")],
+            &[("node-1", addr1, "e2e-sec-1")],
+            "<mode>async</mode>",
         ),
     );
     let node1 = NodeProcess::start(
@@ -1480,35 +1540,12 @@ fn prefer_replica_reads_readonly_guard_and_restart_resume() {
     let r_xml = replica_node_block("pr-r1", "pr-sec-r1", "pr-p2");
     let mut replica = NodeProcess::start(r_dir.clone(), r_port, false, &r_xml);
 
-    let p_xml = format!(
-        "<cluster>\n\
-           <self>\n\
-             <id>pr-p2</id>\n\
-             <secret>pr-sec-p2</secret>\n\
-             <role>primary</role>\n\
-             <replicas>\n\
-               <replica>\n\
-                 <id>pr-r1</id>\n\
-                 <address>{r_addr}</address>\n\
-                 <secret>pr-sec-r1</secret>\n\
-               </replica>\n\
-             </replicas>\n\
-           </self>\n\
-           <nodes>\n\
-             <node>\n\
-               <id>pr-c1</id>\n\
-               <address>{c_addr}</address>\n\
-               <secret>pr-sec-c1</secret>\n\
-             </node>\n\
-           </nodes>\n\
-           <defaults>\n\
-             <max_disk_usage_percent>99</max_disk_usage_percent>\n\
-             <placement>fill_local_first</placement>\n\
-             <timeout_ms>2000</timeout_ms>\n\
-             <health_interval_ms>500</health_interval_ms>\n\
-             <replication><mode>async</mode></replication>\n\
-           </defaults>\n\
-         </cluster>"
+    let p_xml = primary_with_replicas_and_peers_block(
+        "pr-p2",
+        "pr-sec-p2",
+        &[("pr-r1", r_addr, "pr-sec-r1")],
+        &[("pr-c1", c_addr, "pr-sec-c1")],
+        "<mode>async</mode>",
     );
     let mut primary = NodeProcess::start(p_dir.clone(), p_port, false, &p_xml);
 
@@ -1973,7 +2010,8 @@ fn distributed_streaming_exceeds_single_frame_limit_and_handles_replica_fallback
         "CREATE TABLE big_payload (id UInt64, pad String) ENGINE = MergeColumns ORDER BY id",
     );
     coord.query_ok("CREATE TABLE lookup (id UInt64, tag String) ENGINE = MergeColumns ORDER BY id");
-    // Also create tables on standalone replica so fallback test can serve rows when primary dies.
+    // Also create tables on standalone replica if Raft DDL has not reached it yet so fallback test
+    // can serve rows when primary dies.
     replica.query_ok(
         "CREATE TABLE IF NOT EXISTS big_payload (id UInt64, pad String) ENGINE = MergeColumns ORDER BY id",
     );

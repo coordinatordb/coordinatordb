@@ -237,9 +237,16 @@ pub(crate) fn call(
         }
         match name {
             "abs" => unary_float!(abs),
+            "ceil" | "ceiling" => unary_float!(ceil),
             "floor" => unary_float!(floor),
-            "round" => unary_float!(round_ties_even),
+            "trunc" | "truncate" => unary_float!(trunc),
+            "round" => unary_float!(round),
+            "round_even" | "roundbankers" => unary_float!(round_ties_even),
             "sqrt" => unary_float!(sqrt),
+            "cbrt" => unary_float!(cbrt),
+            "exp2" => unary_float!(exp2),
+            "expm1" => unary_float!(exp_m1),
+            "log1p" => unary_float!(ln_1p),
             "log2" => {
                 #[cfg(target_os = "macos")]
                 if let Some(dense) = selection.contiguous(values).filter(|v| v.len() >= 64) {

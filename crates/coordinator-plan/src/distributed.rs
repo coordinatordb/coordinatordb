@@ -1028,10 +1028,10 @@ impl<'a> DagBuilder<'a> {
             }
             self.require_no_correlated_user_subqueries(&key_subs)?;
             subtree.referenced_subqueries.extend(key_subs);
-            let materialized = Self::materialized_registers(&subtree.node);
+            let materialized = materialized_register_mask(&subtree.node, orig_width);
             let mut proj_exprs: Vec<EvalExpr> = (0..orig_width)
                 .map(|col| {
-                    if materialized.as_ref().is_none_or(|set| set.contains(&col)) {
+                    if materialized[col] {
                         EvalExpr::Column(col)
                     } else {
                         EvalExpr::Literal(subtree.types[col].default_value())
@@ -1094,62 +1094,6 @@ impl<'a> DagBuilder<'a> {
             },
             resulting_dist,
         )
-    }
-
-    /**
-     * Return the set of output registers actually materialized by `node`, or `None` when
-     * every register in `0..width` is guaranteed to be populated.
-     *
-     * Pruned `SeqScan` / `SortingKeyScan` leaves leave unread columns as `None` in emitted
-     * `Block`s; any synthetic `Project` added during shuffle-key alignment must substitute a
-     * typed default literal for those unused slots rather than referencing an unmaterialized
-     * register.
-     */
-    fn materialized_registers(node: &PlanNode) -> Option<BTreeSet<usize>> {
-        match node {
-            PlanNode::SeqScan(scan) => scan.columns.as_ref().map(|cols| {
-                let mut set: BTreeSet<usize> = cols.iter().copied().collect();
-                if scan.include_row_locator {
-                    set.insert(scan.column_count);
-                }
-                set
-            }),
-            PlanNode::SortingKeyScan(scan) => scan.columns.as_ref().map(|cols| {
-                let mut set: BTreeSet<usize> = cols.iter().copied().collect();
-                if scan.include_row_locator {
-                    set.insert(scan.column_count);
-                }
-                set
-            }),
-            PlanNode::Filter { input, .. }
-            | PlanNode::Sort { input, .. }
-            | PlanNode::Limit { input, .. }
-            | PlanNode::Distinct { input, .. }
-            | PlanNode::DistinctOn(crate::plan::DistinctOn { input, .. })
-            | PlanNode::LimitBy(crate::plan::LimitBy { input, .. })
-            | PlanNode::Fill(crate::plan::Fill { input, .. })
-            | PlanNode::Parallel { input, .. } => Self::materialized_registers(input),
-            PlanNode::Join(join) => {
-                let left = Self::materialized_registers(&join.left);
-                let right = Self::materialized_registers(&join.right);
-                if left.is_none() && right.is_none() {
-                    return None;
-                }
-                let mut set = BTreeSet::new();
-                match left {
-                    Some(l) => set.extend(l),
-                    None => set.extend(0..join.left_width),
-                }
-                if !matches!(join.join_type, JoinType::Semi | JoinType::Anti) {
-                    match right {
-                        Some(r) => set.extend(r.into_iter().map(|c| c + join.left_width)),
-                        None => set.extend(join.left_width..join.left_width + join.right_width),
-                    }
-                }
-                Some(set)
-            }
-            _ => None,
-        }
     }
 
     /** Estimate table bytes from `ClusterStats` (or fall back to unknown-large so Hash Shuffle is safe). */
@@ -2878,6 +2822,70 @@ fn remap_distribution_through_project(dist: &Distribution, exprs: &[EvalExpr]) -
                 null_policy: *null_policy,
             }
         }
+    }
+}
+
+/**
+ * Determine which output registers `0..width` are actually materialized by `node`.
+ *
+ * Pruned scans (`SeqScan::columns`, `SortingKeyScan::columns`) omit unread registers from
+ * emitted blocks; when `ensure_hash_partitioned` inserts a synthetic key-alignment
+ * `Project`, unmaterialized registers must emit constant default placeholders rather than
+ * `EvalExpr::Column(i)` so block evaluation never reads a pruned slot.
+ */
+fn materialized_register_mask(node: &PlanNode, width: usize) -> Vec<bool> {
+    match node {
+        PlanNode::SeqScan(scan) => match &scan.columns {
+            Some(cols) => {
+                let mut mask = vec![false; width];
+                for &col in cols {
+                    if col < width {
+                        mask[col] = true;
+                    }
+                }
+                if scan.include_row_locator && scan.column_count < width {
+                    mask[scan.column_count] = true;
+                }
+                mask
+            }
+            None => vec![true; width],
+        },
+        PlanNode::SortingKeyScan(scan) => match &scan.columns {
+            Some(cols) => {
+                let mut mask = vec![false; width];
+                for &col in cols {
+                    if col < width {
+                        mask[col] = true;
+                    }
+                }
+                if scan.include_row_locator && scan.column_count < width {
+                    mask[scan.column_count] = true;
+                }
+                mask
+            }
+            None => vec![true; width],
+        },
+        PlanNode::Filter { input, .. }
+        | PlanNode::Sort { input, .. }
+        | PlanNode::Limit { input, .. }
+        | PlanNode::Distinct { input, .. }
+        | PlanNode::Parallel { input } => materialized_register_mask(input, width),
+        PlanNode::DistinctOn(d) => materialized_register_mask(&d.input, width),
+        PlanNode::LimitBy(lb) => materialized_register_mask(&lb.input, width),
+        PlanNode::Fill(fill) => materialized_register_mask(&fill.input, width),
+        PlanNode::Join(join) => match join.join_type {
+            JoinType::Semi | JoinType::Anti => materialized_register_mask(&join.left, width),
+            JoinType::RightSemi | JoinType::RightAnti => {
+                materialized_register_mask(&join.right, width)
+            }
+            _ => {
+                let mut mask = materialized_register_mask(&join.left, join.left_width);
+                mask.extend(materialized_register_mask(&join.right, join.right_width));
+                mask.resize(width, true);
+                mask
+            }
+        },
+        _ => vec![true; width],
     }
 }
 

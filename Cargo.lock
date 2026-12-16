@@ -1067,6 +1067,7 @@ dependencies = [
  "h3o",
  "hashbrown 0.17.1",
  "itoa",
+ "libm",
  "md-5 0.10.6",
  "memchr",
  "rand_pcg",

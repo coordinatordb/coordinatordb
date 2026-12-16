@@ -7,7 +7,7 @@
 </p>
 
 <h3 align="center">
-  High-performance columnar SQL database for trillions of rows — one single file, minimal RAM, server or embedded
+  High-performance columnar SQL database for trillions of rows — one single file, minimal RAM
 </h3>
 
 <p align="center">
@@ -19,7 +19,7 @@
 
 **CoordinatorDB** is a **high-performance columnar SQL database** built to store and query **trillions of records** with sub-millisecond latency on modest hardware.
 
-The entire database ships as **one executable file (`coordinator-db`)** with no external runtime, installers, or background dependencies. You can run it as a **standalone server** for teams and services, or **embed the same engine directly inside your application** with zero network overhead.
+The entire database ships as **one executable file (`coordinator-db`)** with no external runtime, installers, or background dependencies. Run it as a **standalone server** for teams and services, or scale it out into a multi-node cluster.
 
 Every layer is engineered for speed and low memory: vectorized parallel block execution scans and sums 100,000,000 rows in **23.9 ms** and joins 100,000,000 rows in **40.8 ms**, while strict RAM budgets and automatic disk spilling keep heavy workloads fast and OOM-free. See [Benchmarks](#benchmarks), [benchmark docs](https://coordinatordb.com/docs/dev/benchmarks), and the [Benchmark Guide](benchmarks/README.md).
 
@@ -54,10 +54,12 @@ To keep it running in the background after closing your terminal (Linux & macOS)
 ./coordinator-db stop --path ./my-db
 ```
 
-Or run via Docker Compose:
+Or run via Docker (Docker Hub or `ghcr.io/coordinatordb/coordinatordb:latest`):
 
 ```bash
-docker compose up -d --build
+docker run -d -p 127.0.0.1:24700:24700 -v coordinatordb-data:/var/lib/coordinatordb coordinatordb/coordinatordb:latest
+# or from the repository root:
+docker compose up -d
 ```
 
 Connect with the built-in SQL console (`./coordinator-db client`), open the Browser Playground at `http://127.0.0.1:24702/play`, or query over HTTP:
@@ -92,7 +94,6 @@ HTTP listens on loopback (`127.0.0.1:24702`) by default. For production deployme
 - [Quickstart Tutorial](https://coordinatordb.com/docs/quickstart)
 - [Full Documentation](https://coordinatordb.com/docs/overview)
 - [AI Agent Setup & MCP](https://coordinatordb.com/docs/ai/agent-setup) · [Agent Skills](https://github.com/coordinatordb/agent-skills)
-- [Embedded Library Guide](https://coordinatordb.com/docs/clients/rust)
 - [How-to Guides](https://coordinatordb.com/docs/guides/index)
 
 ## Benchmarks
@@ -146,13 +147,6 @@ CoordinatorDB avoids holding entire tables or intermediate results in RAM:
 
 Read more in the [Memory & Disk Spill Guide](https://coordinatordb.com/docs/operations/performance/out-of-memory).
 
-### Server or Embedded
-
-Use CoordinatorDB the way your architecture requires — without changing SQL dialect or storage format:
-
-- **Server mode** (`coordinator-db serve`) serves concurrent clients over native TCP/TLS, HTTP, and the browser Playground, and scales out into multi-node clusters.
-- **Embedded mode** links the database engine directly inside your application process for local, zero-hop SQL over persistent `.cdb` files or isolated in-memory databases.
-
 ### Built for Trillions of Records
 
 The [`MergeColumns`](https://coordinatordb.com/docs/sql/table-engines) storage engine organizes data into sorted, compressed immutable column parts inside rolling container files (`<db>-head.cdb` and `<db>-data-N.cdb`):
@@ -174,10 +168,6 @@ Stateless SQL over HTTP/1.1 (`127.0.0.1:24702`) with query parameters, streaming
 ### Browser Playground
 
 Every `coordinator-db serve` instance serves a built-in web SQL console at `http://127.0.0.1:24702/play` with syntax highlighting, autocomplete, persistent tab sessions, and drag-and-drop file import. See [Browser Playground](https://coordinatordb.com/docs/server/playground).
-
-### Embedded API
-
-Run the exact same SQL engine and storage files directly in-process with typed results, prepared statements, and streaming query iteration. See [Embedded API](https://coordinatordb.com/docs/clients/rust).
 
 ## Capabilities
 

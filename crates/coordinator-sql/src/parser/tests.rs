@@ -59,13 +59,14 @@ fn op_sym(op: BinaryOp) -> &'static str {
         BinaryOp::Concat => "||",
         BinaryOp::Mul => "*",
         BinaryOp::Div => "/",
+        BinaryOp::IntDiv => "//",
         BinaryOp::Mod => "%",
+        BinaryOp::Pow => "^",
         BinaryOp::Add => "+",
         BinaryOp::Sub => "-",
         BinaryOp::Shl => "<<",
         BinaryOp::Shr => ">>",
         BinaryOp::BitAnd => "&",
-        BinaryOp::BitXor => "^",
         BinaryOp::BitOr => "|",
         BinaryOp::Lt => "<",
         BinaryOp::Le => "<=",
@@ -2945,7 +2946,7 @@ fn statement_prefix_does_not_read_or_parse_the_tail() {
 
 #[test]
 fn reference_comments_and_heredocs_share_the_statement_lexer() {
-    let sql = "SELECT $tag$x;y$tag$ /* outer ; /* nested ; */ still outer */ + 1 // tail ;\n";
+    let sql = "SELECT $tag$x;y$tag$ /* outer ; /* nested ; */ still outer */ + 1 -- tail ;\n";
     let parsed = crate::parse_statement_prefix(sql).unwrap().unwrap();
     let StatementPrefix::Statement {
         source, consumed, ..
@@ -2953,7 +2954,7 @@ fn reference_comments_and_heredocs_share_the_statement_lexer() {
     else {
         panic!("expected a statement")
     };
-    assert_eq!(source, sql.split(" // tail").next().unwrap());
+    assert_eq!(source, sql.split(" -- tail").next().unwrap());
     assert_eq!(consumed, sql.len());
     for comment in ["# comment ;\n", "#! comment ;\n", "-- comment ;\n"] {
         let sql = format!("{comment}SELECT 1");
@@ -3950,8 +3951,8 @@ fn phase_3c_analytical_joins_windows_operators_roundtrip() {
         "SELECT nth_value(x, 2) IGNORE NULLS OVER (ORDER BY k) FROM t",
         "SELECT lag(x, -1, 0) IGNORE NULLS OVER (ORDER BY k) FROM t",
         "SELECT lead(x, -2) RESPECT NULLS OVER (ORDER BY k) FROM t",
-        // Bitwise operators & coexistence with JSON `.^`
-        "SELECT a & b | c ^ d, ~a, a << 2, b >> 1 FROM t",
+        // Bitwise, exponentiation, integer division & coexistence with JSON `.^`
+        "SELECT a & b | c ^ d, ~a, a << 2, b >> 1, a // b, a ** b FROM t",
         "SELECT j.^sub, a ^ b FROM t",
         // Recursive CTE UNION DISTINCT
         "WITH RECURSIVE r(n) AS (SELECT 1 UNION DISTINCT SELECT n + 1 FROM r WHERE n < 5) SELECT n FROM r",
@@ -3975,8 +3976,12 @@ fn phase_3c_analytical_joins_windows_operators_roundtrip() {
         );
     }
 
-    // Bitwise operator precedence: ~ > + - > << >> > & > ^ > | > comparisons
-    assert_eq!(se("a | b ^ c & d"), "(| a (^ b (& c d)))");
+    // Operator precedence: ~ > ^/** (right-assoc) > * / // % > + - > << >> > & > | > comparisons
+    assert_eq!(se("a | b & c"), "(| a (& b c))");
+    assert_eq!(se("2 ^ 3 ^ 2"), "(^ 2 (^ 3 2))");
+    assert_eq!(se("2 ** 3 ** 2"), "(^ 2 (^ 3 2))");
+    assert_eq!(se("a * b ^ c"), "(* a (^ b c))");
+    assert_eq!(se("a + b // c"), "(+ a (// b c))");
     assert_eq!(se("a & b << 2"), "(& a (<< b 2))");
     assert_eq!(se("~a & b"), "(& (bitnot a) b)");
     assert_eq!(se("a & 1 = 0"), "(= (& a 1) 0)");

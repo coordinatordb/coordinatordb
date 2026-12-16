@@ -682,12 +682,16 @@ fn bitwise_operators_precedence_nulls_and_json_coexistence() {
             "SELECT \
                 to_int64(12 & 10), \
                 to_int64(12 | 10), \
-                to_int64(12 ^ 10), \
+                to_int64(xor(12, 10)), \
                 to_int64(~to_int64(0)), \
                 to_int64(1 << 4), \
                 to_int64(32 >> 2), \
-                to_int64(1 | 2 ^ 3 & 6), \
-                (6 & 2) = 2"
+                to_int64(1 | 3 & 6), \
+                (6 & 2) = 2, \
+                2 ^ 3 ^ 2, \
+                2 ** 10, \
+                7 // 2, \
+                -7 // 2"
         ),
         vec![vec![
             Value::Int64(8),
@@ -696,9 +700,13 @@ fn bitwise_operators_precedence_nulls_and_json_coexistence() {
             Value::Int64(-1),
             Value::Int64(16),
             Value::Int64(8),
-            // 3 & 6 = 2; 2 ^ 2 = 0; 1 | 0 = 1
-            Value::Int64(1),
+            // 3 & 6 = 2; 1 | 2 = 3
+            Value::Int64(3),
             Value::UInt64(1),
+            Value::Float64(512.0),
+            Value::Float64(1024.0),
+            Value::UInt64(3),
+            Value::Int64(-3),
         ]]
     );
 
@@ -710,7 +718,7 @@ fn bitwise_operators_precedence_nulls_and_json_coexistence() {
     assert_eq!(
         query_rows(
             &mut db,
-            "SELECT a & b, a | b, a ^ b, ~a, a << 1, a >> 1 FROM bits ORDER BY a NULLS LAST"
+            "SELECT a & b, a | b, xor(a, b), ~a, a << 1, a >> 1, a ^ b, a // b FROM bits ORDER BY a NULLS LAST"
         ),
         vec![
             vec![
@@ -720,8 +728,12 @@ fn bitwise_operators_precedence_nulls_and_json_coexistence() {
                 Value::Int64(-7),
                 Value::Int64(12),
                 Value::Int64(3),
+                Value::Float64(216.0),
+                Value::Int64(2),
             ],
             vec![
+                Value::Null,
+                Value::Null,
                 Value::Null,
                 Value::Null,
                 Value::Null,
@@ -732,14 +744,14 @@ fn bitwise_operators_precedence_nulls_and_json_coexistence() {
         ]
     );
 
-    // Coexistence of binary `^` with JSON sub-object `.^` operator.
+    // Coexistence of binary `^` (exponentiation) with JSON sub-object `.^` operator.
     db.execute("CREATE TABLE jbits (j JSON, x Int64) ENGINE = Memory")
         .unwrap();
     db.execute(r#"INSERT INTO jbits VALUES ('{"a":{"k":1}}', 5)"#)
         .unwrap();
     assert_eq!(
         query_rows(&mut db, "SELECT to_string(j.^a), x ^ 3 FROM jbits"),
-        vec![vec![s(r#"{"k":1}"#), Value::Int64(6)]]
+        vec![vec![s(r#"{"k":1}"#), Value::Float64(125.0)]]
     );
 }
 

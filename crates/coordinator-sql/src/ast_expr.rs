@@ -611,8 +611,12 @@ pub enum BinaryOp {
     Mul,
     /** `/` */
     Div,
+    /** `//`, truncating integer division */
+    IntDiv,
     /** `%` */
     Mod,
+    /** `^` / `**`, exponentiation */
+    Pow,
     /** `+` */
     Add,
     /** `-` */
@@ -623,8 +627,6 @@ pub enum BinaryOp {
     Shr,
     /** `&` */
     BitAnd,
-    /** `^` */
-    BitXor,
     /** `|` */
     BitOr,
     /** `<` */

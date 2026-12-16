@@ -19,7 +19,7 @@ CoordinatorDB is written in Rust (2024 edition) as a multi-crate Cargo workspace
 | Execution & engine | `coordinator-exec`, `coordinator-engine`, `coordinator-memory`, `coordinator-catalog`, `coordinator-snapshot` | Parallel block execution, memory tracker, disk spilling, catalog, and MVCC snapshots |
 | Storage | `coordinator-storage`, `coordinator-storage-mergecolumns`, `coordinator-storage-memory`, `coordinator-files` | `MergeColumns` and `Memory` engines and segmented `.cdb` container storage |
 | I/O & formats | `coordinator-fileformat`, `coordinator-arrow`, `coordinator-output` | CSV, TSV, JSON Lines, Parquet, Arrow, Protobuf, MessagePack, and NumPy codecs |
-| Interfaces & cluster | `coordinator`, `coordinator-cli`, `coordinator-playground`, `coordinator-system`, `coordinator-cluster`, `coordinator-metastore`, `coordinator-replication` | Embedded Rust facade, CLI/server binary, browser Playground, `system.*` tables, distributed DAG & 2PC cluster layer, embedded Raft metastore, and replication |
+| Interfaces & cluster | `coordinator`, `coordinator-cli`, `coordinator-playground`, `coordinator-system`, `coordinator-cluster`, `coordinator-metastore`, `coordinator-replication` | Core engine facade, CLI/server binary, browser Playground, `system.*` tables, distributed DAG & 2PC cluster layer, embedded Raft metastore, and replication |
 
 ## Pages in This Section
 

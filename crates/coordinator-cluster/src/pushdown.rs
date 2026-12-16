@@ -437,13 +437,13 @@ fn format_eval_expr_sql(def: &TableDef, expr: &EvalExpr) -> Option<String> {
                 ArithmeticOp::Minus => Some(format!("({ls} - {rs})")),
                 ArithmeticOp::Multiply => Some(format!("({ls} * {rs})")),
                 ArithmeticOp::Divide => Some(format!("({ls} / {rs})")),
+                ArithmeticOp::IntDiv => Some(format!("({ls} // {rs})")),
                 ArithmeticOp::Modulo => Some(format!("({ls} % {rs})")),
                 ArithmeticOp::BitAnd => Some(format!("({ls} & {rs})")),
                 ArithmeticOp::BitOr => Some(format!("({ls} | {rs})")),
-                ArithmeticOp::BitXor => Some(format!("({ls} ^ {rs})")),
+                ArithmeticOp::BitXor => Some(format!("bit_xor({ls}, {rs})")),
                 ArithmeticOp::BitShiftLeft => Some(format!("({ls} << {rs})")),
                 ArithmeticOp::BitShiftRight => Some(format!("({ls} >> {rs})")),
-                _ => None,
             }
         }
         EvalExpr::Like {

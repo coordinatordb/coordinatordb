@@ -216,9 +216,9 @@ fn mergecolumns_on_r2_object_disk_supports_dml_move_partition_cache_and_system_t
     db.execute("SYSTEM SYNC STORAGE METADATA 'r2_cold'")
         .unwrap();
 
-    // 7. DROP TABLE on an R2 table must remove the table directory on `r2_cold` and reclaim blobs via GC.
-    db.execute("DROP TABLE events").unwrap();
-    db.execute("DROP TABLE tiered").unwrap();
+    // 7. DROP TABLE SYNC on an R2 table must remove the table directory on `r2_cold` and reclaim blobs via GC.
+    db.execute("DROP TABLE events SYNC").unwrap();
+    db.execute("DROP TABLE tiered SYNC").unwrap();
     let gc_deleted = r2_disk.run_gc_now();
     let total_deleted = gc_deleted as u64 + r2_disk.backend().metrics_snapshot().delete_requests;
     assert!(

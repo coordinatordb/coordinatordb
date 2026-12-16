@@ -83,5 +83,4 @@ curl -s -u analyst "http://127.0.0.1:24702/?database=analytics&query=SELECT+1"
 - **Avoid passwords in shell history**: use `--ask-password` (reads from `/dev/tty` without echoing) instead of embedding passwords in `coordinatordb://` URIs.
 - **Percent-encoding**: encode special characters in usernames, passwords, and database names (`%40` for `@`, `%20` for space). `+` stays literal.
 - **Anonymous mode vs `users.xml`**: without `users.xml`, only `default` with an empty password is accepted. See [Security](../operations/security/overview.mdx).
-- **In-process Rust**: to open a database directory or in-memory catalog directly inside a Rust binary without TCP or HTTP, see [Embedded Rust API](./rust.mdx).
 - **HTTP details**: see [HTTP SQL API](../server/http-api.mdx) and [Native Wire Protocol](../server/protocol.mdx).

@@ -33,7 +33,7 @@ use crate::exchange::ExchangeHub;
 use crate::gather::{
     GatherSortKey, GatherSpec, GatherStream, RemoteStreamSource, ShuffleStreamCleanup,
 };
-use crate::topology::{NodeEndpoint, RemoteMember};
+use crate::topology::{NodeEndpoint, OnNodeError, RemoteMember};
 use crate::transport::{
     DagStageOutputTarget, DagStageScatterRequest, DagStageStreamRequest, LocalBlockStream,
     NodeTransport, RemoteResultStream, ShuffleInputSpec, ShuffleMode, ShufflePrepareRequest,
@@ -708,13 +708,21 @@ impl NodeCoordinator {
         settings: &[Setting],
         eff: EffectiveShuffleSettings,
     ) -> Result<DagPrepared, Error> {
+        let has_any_replica = self
+            .topology()
+            .snapshot()
+            .remote_shards
+            .iter()
+            .any(|s| !s.replicas.is_empty());
         for attempt in 0..2 {
             match self.prepare_distributed_dag_once(local, current_db, stmt_sql, settings, eff) {
                 Ok(res) => return Ok(res),
                 Err(err)
                     if attempt == 0
                         && local.active_dtx_id().is_none()
-                        && is_transport_error(&err) =>
+                        && is_transport_error(&err)
+                        && (self.config().on_node_error == OnNodeError::Skip
+                            || has_any_replica) =>
                 {
                     self.log_cluster(
                         ClusterLogLevel::Warning,

@@ -15,6 +15,35 @@ navigation:
 
 All notable changes to CoordinatorDB are documented on this page. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). See [Installation](./installation.mdx) to download or update `coordinator-db`.
 
+<Update label="December 16, 2026" description="Unreleased" tags={["Docker", "Operations", "Cluster", "Documentation"]}>
+  ## Multi-Arch Release Docker Images, Relocated Config Templates & Distributed Execution Fixes
+
+  ### Added
+
+  - **Multi-arch release Docker images (`Dockerfile.release`):** Added a `docker` job to `.github/workflows/release.yml` and a slim `Dockerfile.release` packaging prebuilt `linux/amd64` and `linux/arm64` `coordinator-db` binaries into multi-arch images published to GitHub Container Registry (`ghcr.io/coordinatordb/coordinatordb`) and Docker Hub (`coordinatordb/coordinatordb`), and updated `docker-compose.yml`, `README.md`, and `docs/installation.mdx` to run the published image by default.
+
+  ### Changed
+
+  - **Starter configuration templates relocated to `crates/coordinator-cli/templates/`:** Moved starter `config.xml` and `users.xml.example` out of the repository root into `crates/coordinator-cli/templates/` so `coordinator-db init` embeds them directly from inside `coordinator-cli` (preventing accidental root-config auto-discovery during local runs and ensuring source Docker builds always include the templates), and updated `Dockerfile` and `Dockerfile.release`.
+  - **Client documentation focused on CLI, HTTP, and native TCP:** Removed the embedded Rust library client guides (`docs/clients/rust.mdx` and `docs/guides/clients/embed-coordinatordb-in-rust.mdx`), renamed `docs/guides/clients/connect-http-cli-rust.mdx` to `docs/guides/clients/connect-http-and-cli.mdx`, and updated `README.md`, `docs/navigation.json`, and cross-links accordingly.
+
+  ### Fixed
+
+  - **Distributed shuffle projection and Raft DDL/failover edge cases:** Added `materialized_register_mask` in `coordinator-plan/src/distributed.rs` so synthetic hash-partitioning projections emit default placeholders for pruned scan registers instead of reading unmaterialized slots; enforced `OnNodeError::Fail` peer reachability checks before proposing Raft DDL and stopped eagerly marking remote members as having newly created tables before async follower apply; and enabled distributed DAG replica failover retries whenever remote shards have replicas.
+</Update>
+
+<Update label="December 16, 2026" description="Unreleased" tags={["SQL", "Functions", "Aggregates"]}>
+  ## Expanded Mathematical Functions, `^` / `//` Operators & Statistical Aggregates
+
+  ### Added
+
+  - **Expanded mathematical functions, arithmetic operators, and statistical aggregates:** Added SQL exponentiation (`^`, `**`, right-associative) and truncating integer division (`//`) operators (with bitwise XOR available via `bit_xor` and its new alias `xor`, while keeping JSON `.^` sub-object paths intact). Added 26 scalar math functions (`e`, `cbrt`, `cot`, `log(x)` / `log(base, x)`, `exp2`, `expm1`, `log1p`, `hypot`, `erf`, `erfc`, `gamma`, `lgamma`, `factorial`, `binom`/`combination`, `gcd`, `lcm`, `even`, `signbit`, `nextafter`, `fdiv`, `fmod`, `div0`, `safe_divide`, `clamp`, `width_bucket`, `round_even`/`roundbankers`) plus standard aliases (`power`, `ceiling`, `truncate`, `div`). Added 13 parallel-mergeable statistical and linear-regression aggregates (`product`, `skewness`, `kurtosis`, `kurtosis_pop`, `regr_count`, `regr_avgx`, `regr_avgy`, `regr_sxx`, `regr_syy`, `regr_sxy`, `regr_slope`, `regr_intercept`, `regr_r2`) and snake_case statistical aliases (`var_pop`, `var_samp`, `variance`, `stddev_pop`, `stddev_samp`, `stddev`, `covar_pop`, `covar_samp`), all registered in `system.sql_functions` with vectorized block paths.
+
+  ### Changed
+
+  - **Consistent half-away-from-zero `round` and `^` / `//` SQL operators:** Unified `round(x[, N])` across floats, decimals, and integers to break ties away from zero (`round(2.5) = 3`), moving banker's rounding (ties to even) to `round_even` / `roundbankers`. Reassigned `^` from bitwise XOR to exponentiation (`pow`) and `//` from C++-style line comments to truncating integer division (`int_div`).
+</Update>
+
 <Update label="December 16, 2026" description="Unreleased" tags={["Server", "CLI", "Operations"]}>
   ## Background Server Management, Watchdog Supervisor & Graceful Shutdown
 

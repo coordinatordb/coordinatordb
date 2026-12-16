@@ -15,11 +15,11 @@ pub(crate) const CONFIG_FILE: &str = "config.xml";
 /** Example users and RBAC configuration file name. */
 pub(crate) const USERS_EXAMPLE_FILE: &str = "users.xml.example";
 
-/** Starter `config.xml` embedded directly from the workspace root. */
-pub(crate) const SAMPLE_CONFIG: &str = include_str!("../../../config.xml");
+/** Starter `config.xml` embedded from `templates/config.xml`. */
+pub(crate) const SAMPLE_CONFIG: &str = include_str!("../templates/config.xml");
 
-/** Starter `users.xml.example` embedded directly from the workspace root. */
-pub(crate) const SAMPLE_USERS_EXAMPLE: &str = include_str!("../../../users.xml.example");
+/** Starter `users.xml.example` embedded from `templates/users.xml.example`. */
+pub(crate) const SAMPLE_USERS_EXAMPLE: &str = include_str!("../templates/users.xml.example");
 
 /** Embedded configuration templates written by `coordinator-db init`. */
 const TEMPLATES: &[(&str, &str)] = &[

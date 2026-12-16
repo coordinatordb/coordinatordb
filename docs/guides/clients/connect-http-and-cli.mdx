@@ -1,18 +1,17 @@
 ---
-title: "Connect from HTTP, CLI Scripts, and Rust"
-description: "Query CoordinatorDB from any language over HTTP, automate batch jobs with the CLI, or embed the engine directly inside a Rust app."
+title: "Connect from HTTP and CLI Scripts"
+description: "Query CoordinatorDB from any language over HTTP or automate batch jobs with the CLI."
 language: en
 navigation:
-  label: "Connect from Apps & Rust"
+  label: "Connect from HTTP & CLI"
 ---
 
-# Connect from HTTP, CLI Scripts, and Rust
+# Connect from HTTP and CLI Scripts
 
-You can talk to CoordinatorDB in three simple ways depending on what you are building:
+You can talk to CoordinatorDB in two simple ways depending on what you are building:
 
 - **HTTP API** — works from Python, Node.js, Go, `curl`, or any HTTP client without installing a driver.
 - **CLI (`coordinator-db`)** — great for cron jobs, shell scripts, and quick CSV/Parquet pipelines.
-- **Embedded Rust (`coordinator` crate)** — run the full SQL engine right inside your Rust binary with zero network overhead.
 
 ## 1. Query from Any Language Over HTTP
 
@@ -66,43 +65,8 @@ coordinator-db client \
   --query "SELECT count() FROM events"
 ```
 
-## 3. Embed CoordinatorDB Directly in Rust
-
-If you are writing a Rust service or desktop tool, you can skip the network server altogether and open the database directory directly using the `coordinator` crate:
-
-```rust
-use std::path::Path;
-use coordinator::{Connection, ErrorCode, Value};
-
-fn main() -> coordinator::Result<()> {
-    let mut db = Connection::open(Path::new("./app-data"))?;
-
-    db.execute(
-        "CREATE TABLE IF NOT EXISTS users (id Int64, name String) ORDER BY id;
-         INSERT INTO users VALUES (1, 'Ada'), (2, 'Grace');",
-    )?;
-
-    // Safe parameterized query
-    let res = db.query_with_params(
-        "SELECT name FROM users WHERE id = $1",
-        &[Value::Int64(1)],
-    )?;
-    println!("First user: {:?}", res.rows[0][0]);
-
-    // Handle errors cleanly by stable ErrorCode
-    if let Err(err) = db.query("SELECT * FROM no_such_table") {
-        assert_eq!(err.error_code(), ErrorCode::UnknownTable);
-    }
-
-    Ok(())
-}
-```
-
-Need multiple threads sharing the same embedded database? Grab a `ServerContext` once with `db.server_context()?` and open lightweight per-thread sessions with `Connection::open_with_context(&ctx)?`.
-
 ## See Also
 
 - [HTTP SQL API](../../server/http-api.mdx)
-- [Embedded Rust API](../../clients/rust.mdx)
 - [Connection Strings](../../clients/connecting.mdx)
 - [CLI Arguments](../../clients/cli/arguments.mdx)

@@ -1290,8 +1290,11 @@ pub fn eval_block(
                 },
             ] = args.as_slice()
                 && *ty == DataType::Float64
-                && let Some((name @ ("round" | "floor"), [DataType::Float64], _)) =
-                    kernel.signature()
+                && let Some((
+                    name @ ("round" | "round_even" | "roundbankers" | "floor"),
+                    [DataType::Float64],
+                    _,
+                )) = kernel.signature()
                 && let (EvalExpr::Column(register), EvalExpr::Literal(factor)) =
                     (left.as_ref(), right.as_ref())
                 && let [DataType::Float64, factor_type] = call.arg_types()
@@ -1302,13 +1305,13 @@ pub fn eval_block(
                 && let Some(values) = dense_f64(column)
             {
                 // Keep the Float64 product in a register until rounding it.
-                let rounded = if name == "round" {
-                    values
+                let rounded = match name {
+                    "round" => values.iter().map(|&v| (v * factor).round()).collect(),
+                    "round_even" | "roundbankers" => values
                         .iter()
                         .map(|&v| (v * factor).round_ties_even())
-                        .collect()
-                } else {
-                    values.iter().map(|&v| (v * factor).floor()).collect()
+                        .collect(),
+                    _ => values.iter().map(|&v| (v * factor).floor()).collect(),
                 };
                 return Ok(Column::new(Arc::new(ColumnBuffer::from_f64(rounded))));
             }

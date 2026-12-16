@@ -34,8 +34,36 @@ fn temp_directory(tag: &str) -> PathBuf {
 }
 
 fn pick_free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
+    use std::collections::HashSet;
+    use std::sync::atomic::AtomicU16;
+    use std::sync::{Mutex, OnceLock};
+    // Allocate from a non-ephemeral range so concurrent test clients' OS-assigned outbound ports
+    // (macOS 49152..65535) cannot momentarily steal a port before the child server binds it.
+    const RANGE_START: u16 = 22_000;
+    const RANGE_LEN: u16 = 24_000;
+    static NEXT: OnceLock<AtomicU16> = OnceLock::new();
+    static USED: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
+    let next = NEXT.get_or_init(|| {
+        let seed = ((std::process::id() as u32).wrapping_mul(257) % u32::from(RANGE_LEN)) as u16;
+        AtomicU16::new(seed)
+    });
+    let used = USED.get_or_init(|| Mutex::new(HashSet::new()));
+    for _ in 0..RANGE_LEN {
+        let offset = next.fetch_add(1, Ordering::Relaxed) % RANGE_LEN;
+        let port = RANGE_START + offset;
+        let mut guard = used.lock().unwrap();
+        if !guard.insert(port) {
+            continue;
+        }
+        drop(guard);
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+    panic!(
+        "exhausted free test ports in {RANGE_START}..{}",
+        RANGE_START + RANGE_LEN
+    );
 }
 
 struct MetaNodeProcess {
@@ -198,6 +226,7 @@ fn symmetric_node_xml(
     format!(
         "<cluster>\n\
            <self><id>{self_id}</id><address>{self_addr}</address><secret>{secret}</secret></self>\n\
+           <defaults><max_disk_usage_percent>99</max_disk_usage_percent></defaults>\n\
            <consensus>\n\
              <election_timeout_min_ms>150</election_timeout_min_ms>\n\
              <election_timeout_max_ms>300</election_timeout_max_ms>\n\

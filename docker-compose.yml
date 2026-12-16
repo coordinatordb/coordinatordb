@@ -1,9 +1,10 @@
 services:
   coordinatordb:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    image: coordinatordb:local
+    image: ghcr.io/coordinatordb/coordinatordb:latest
+    # To build locally from source instead of pulling the published release image:
+    # build:
+    #   context: .
+    #   dockerfile: Dockerfile
     container_name: coordinatordb
     restart: unless-stopped
     ports:

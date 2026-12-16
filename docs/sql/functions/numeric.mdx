@@ -57,11 +57,43 @@ Functions below are case-sensitive unless marked `case-insensitive`.
 </ParamField>
 
 <ParamField name="int_div(a, b)" type="integer" post={["case-insensitive"]}>
-  Truncating integer quotient of `a / b` (raises `ILLEGAL_DIVISION` on zero divisor or overflow). Example: `int_div(-7, 2)` → `-3`.
+  Truncating integer quotient of `a / b` (same as `a // b` and alias `div(a, b)`; raises `ILLEGAL_DIVISION` on zero divisor or overflow). Example: `int_div(-7, 2)` → `-3`.
+</ParamField>
+
+<ParamField name="fdiv(x, y)" type="Float64" post={["case-insensitive"]}>
+  Floor of floating-point division `floor(x / y)`. Example: `fdiv(-5, 2)` → `-3`.
+</ParamField>
+
+<ParamField name="fmod(x, y)" type="Float64" post={["case-insensitive"]}>
+  IEEE 754 floating-point remainder of `x / y`. Example: `fmod(5.5, 2.0)` → `1.5`.
+</ParamField>
+
+<ParamField name="div0(x, y)" type="Float64" post={["case-insensitive"]}>
+  Divides `x` by `y`, returning `0.0` instead of `Inf`/`NaN` when `y = 0`. Example: `div0(10, 0)` → `0`.
+</ParamField>
+
+<ParamField name="safe_divide(x, y)" type="Nullable(Float64)" post={["case-insensitive"]}>
+  Divides `x` by `y`, returning `NULL` when `y = 0`. Example: `safe_divide(10, 0)` → `NULL`.
 </ParamField>
 
 <ParamField name="sign(x)" type="Int8" post={["case-insensitive"]}>
   `-1` if negative, `0` if zero, `1` if positive. Example: `sign(-7)` → `-1`.
+</ParamField>
+
+<ParamField name="signbit(x)" type="UInt8" post={["case-insensitive"]}>
+  Returns `1` if the IEEE 754 sign bit of `x` is set (including `-0.0` and `-inf`), else `0`. Example: `signbit(-0.0)` → `1`.
+</ParamField>
+
+<ParamField name="clamp(x, min_val, max_val)" type="numeric" post={["case-insensitive"]}>
+  Constrains `x` to `[min_val, max_val]`. Example: `clamp(15, 0, 10)` → `10`.
+</ParamField>
+
+<ParamField name="width_bucket(x, min_val, max_val, count)" type="Int64" post={["case-insensitive"]}>
+  Assigns `x` to an equi-width histogram bucket in `0..=count+1` over `[min_val, max_val)`. Example: `width_bucket(5.3, 0.2, 10.6, 5)` → `3`.
+</ParamField>
+
+<ParamField name="nextafter(x, y)" type="Float64" post={["case-insensitive"]}>
+  Next representable `Float64` after `x` in the direction of `y`. Example: `nextafter(1.0, 2.0)` → `1.0000000000000002`.
 </ParamField>
 
 <ParamField name="is_finite(x)" type="UInt8">
@@ -81,11 +113,19 @@ Functions below are case-sensitive unless marked `case-insensitive`.
 All rounding functions keep the input type and take an optional integer `N` (default `0`):
 
 <ParamField name="round(x[, N])" type="same as x" post={["case-insensitive"]}>
-  Rounds to `N` decimal places. Example: `round(3.14159, 2)` → `3.14`.
+  Rounds to `N` decimal places, breaking ties away from zero across floats, decimals, and integers. Example: `round(2.5)` → `3`.
+</ParamField>
+
+<ParamField name="round_even(x[, N])" type="same as x" post={["case-insensitive"]}>
+  Banker's rounding to `N` decimal places, breaking ties to the nearest even digit (alias: `roundbankers`). Example: `round_even(2.5)` → `2`.
+</ParamField>
+
+<ParamField name="even(x)" type="Float64" post={["case-insensitive"]}>
+  Rounds `x` away from zero to the nearest even integer. Example: `even(2.9)` → `4`.
 </ParamField>
 
 <ParamField name="ceil(x[, N])" type="same as x" post={["case-insensitive"]}>
-  Rounds up toward `+inf`. Example: `ceil(2.1)` → `3`.
+  Rounds up toward `+inf` (alias: `ceiling`). Example: `ceil(2.1)` → `3`.
 </ParamField>
 
 <ParamField name="floor(x[, N])" type="same as x" post={["case-insensitive"]}>
@@ -93,7 +133,7 @@ All rounding functions keep the input type and take an optional integer `N` (def
 </ParamField>
 
 <ParamField name="trunc(x[, N])" type="same as x" post={["case-insensitive"]}>
-  Truncates toward zero. Example: `trunc(-2.9)` → `-2`.
+  Truncates toward zero (alias: `truncate`). Example: `trunc(-2.9)` → `-2`.
 </ParamField>
 
 ## Math and Trigonometry
@@ -101,19 +141,43 @@ All rounding functions keep the input type and take an optional integer `N` (def
 `exp`, `ln`, and `tanh` preserve `Float32` and `BFloat16`; all other functions below return `Float64`.
 
 <ParamField name="pow(x, y)" type="Float64" post={["case-insensitive"]}>
-  Raises `x` to the power `y` (`x^y`). Example: `pow(2, 10)` → `1024`.
+  Raises `x` to the power `y` (same as `x ^ y`, `x ** y`, and alias `power`). Example: `pow(2, 10)` → `1024`.
 </ParamField>
 
 <ParamField name="sqrt(x)" type="Float64" post={["case-insensitive"]}>
   Square root of `x`. Example: `sqrt(81)` → `9`.
 </ParamField>
 
+<ParamField name="cbrt(x)" type="Float64" post={["case-insensitive"]}>
+  Cube root of `x`. Example: `cbrt(27)` → `3`.
+</ParamField>
+
+<ParamField name="hypot(x, y)" type="Float64" post={["case-insensitive"]}>
+  Hypotenuse `sqrt(x^2 + y^2)` without intermediate overflow or underflow. Example: `hypot(3, 4)` → `5`.
+</ParamField>
+
 <ParamField name="exp(x)" type="Float64 | Float32 | BFloat16" post={["case-insensitive"]}>
   Exponential `e^x`. Example: `exp(0)` → `1`.
 </ParamField>
 
+<ParamField name="exp2(x)" type="Float64" post={["case-insensitive"]}>
+  Base-2 exponential `2^x`. Example: `exp2(10)` → `1024`.
+</ParamField>
+
+<ParamField name="expm1(x)" type="Float64" post={["case-insensitive"]}>
+  Accurate `exp(x) - 1` for values near zero. Example: `expm1(0)` → `0`.
+</ParamField>
+
 <ParamField name="ln(x)" type="Float64 | Float32 | BFloat16" post={["case-insensitive"]}>
   Natural (base-`e`) logarithm of `x`. Example: `ln(1)` → `0`.
+</ParamField>
+
+<ParamField name="log(x) / log(base, x)" type="Float64" post={["case-insensitive"]}>
+  Base-10 logarithm with one argument, or base-`base` logarithm with two arguments. Example: `log(2, 8)` → `3`.
+</ParamField>
+
+<ParamField name="log1p(x)" type="Float64" post={["case-insensitive"]}>
+  Accurate `ln(1 + x)` for values near zero. Example: `log1p(0)` → `0`.
 </ParamField>
 
 <ParamField name="log2(x)" type="Float64" post={["case-insensitive"]}>
@@ -125,7 +189,43 @@ All rounding functions keep the input type and take an optional integer `N` (def
 </ParamField>
 
 <ParamField name="pi()" type="Float64" post={["case-insensitive"]}>
-  Constant `pi` (use `exp(1)` for Euler's `e`). Example: `pi()` → `3.141592653589793`.
+  Constant `pi`. Example: `pi()` → `3.141592653589793`.
+</ParamField>
+
+<ParamField name="e()" type="Float64" post={["case-insensitive"]}>
+  Euler's number `e`. Example: `e()` → `2.718281828459045`.
+</ParamField>
+
+<ParamField name="factorial(n)" type="Int128" post={["case-insensitive"]}>
+  Exact integer factorial `n!` for `n` in `0..=33`. Example: `factorial(5)` → `120`.
+</ParamField>
+
+<ParamField name="binom(n, k)" type="Int64" post={["case-insensitive"]}>
+  Binomial coefficient `C(n, k)` (alias: `combination`). Example: `binom(10, 3)` → `120`.
+</ParamField>
+
+<ParamField name="gcd(a, b)" type="integer" post={["case-insensitive"]}>
+  Non-negative greatest common divisor of two integers. Example: `gcd(42, 56)` → `14`.
+</ParamField>
+
+<ParamField name="lcm(a, b)" type="integer" post={["case-insensitive"]}>
+  Non-negative least common multiple of two integers. Example: `lcm(42, 56)` → `168`.
+</ParamField>
+
+<ParamField name="gamma(x)" type="Float64" post={["case-insensitive"]}>
+  Gamma function `Γ(x)`. Example: `gamma(5)` → `24`.
+</ParamField>
+
+<ParamField name="lgamma(x)" type="Float64" post={["case-insensitive"]}>
+  Natural logarithm of `|Γ(x)|`. Example: `lgamma(5)` → `3.1780538303479458`.
+</ParamField>
+
+<ParamField name="erf(x)" type="Float64" post={["case-insensitive"]}>
+  Gauss error function `erf(x)`. Example: `erf(0)` → `0`.
+</ParamField>
+
+<ParamField name="erfc(x)" type="Float64" post={["case-insensitive"]}>
+  Complementary error function `1 - erf(x)`. Example: `erfc(0)` → `1`.
 </ParamField>
 
 <ParamField name="degrees(x)" type="Float64" post={["case-insensitive"]}>
@@ -146,6 +246,10 @@ All rounding functions keep the input type and take an optional integer `N` (def
 
 <ParamField name="tan(x)" type="Float64" post={["case-insensitive"]}>
   Tangent of `x` (in radians). Example: `tan(0)` → `0`.
+</ParamField>
+
+<ParamField name="cot(x)" type="Float64" post={["case-insensitive"]}>
+  Cotangent (`1 / tan(x)`) of `x` (in radians). Example: `cot(radians(45))` → `1`.
 </ParamField>
 
 <ParamField name="asin(x)" type="Float64" post={["case-insensitive"]}>

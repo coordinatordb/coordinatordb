@@ -16,11 +16,19 @@ pub(crate) fn register(reg: &mut FunctionRegistry) {
     reg.add_aggregate("anyHeavy", Arity::Exact(1), Arc::new(AnyHeavy));
     for (name, kind) in [
         ("varPop", StatKind::VarPop),
+        ("var_pop", StatKind::VarPop),
         ("varSamp", StatKind::VarSamp),
+        ("var_samp", StatKind::VarSamp),
+        ("variance", StatKind::VarSamp),
         ("stddevPop", StatKind::StddevPop),
+        ("stddev_pop", StatKind::StddevPop),
         ("stddevSamp", StatKind::StddevSamp),
+        ("stddev_samp", StatKind::StddevSamp),
+        ("stddev", StatKind::StddevSamp),
         ("covarPop", StatKind::CovarPop),
+        ("covar_pop", StatKind::CovarPop),
         ("covarSamp", StatKind::CovarSamp),
+        ("covar_samp", StatKind::CovarSamp),
         ("corr", StatKind::Corr),
     ] {
         reg.add_aggregate(
@@ -517,13 +525,13 @@ struct StatisticsAcc {
     moments: [f64; 6],
 }
 
-struct NumericInput<'a> {
-    view: ColumnViewWithNulls<'a>,
-    selection: &'a RowSelection,
+pub(super) struct NumericInput<'a> {
+    pub(super) view: ColumnViewWithNulls<'a>,
+    pub(super) selection: &'a RowSelection,
 }
 
 impl<'a> NumericInput<'a> {
-    fn of(column: &'a Column) -> Option<Self> {
+    pub(super) fn of(column: &'a Column) -> Option<Self> {
         let (buffer, selection) = column.buffer()?;
         if !matches!(
             buffer.data_type().remove_nullable(),
@@ -539,7 +547,7 @@ impl<'a> NumericInput<'a> {
         .then_some(Self { view, selection })
     }
 
-    fn get(&self, row: usize) -> Option<f64> {
+    pub(super) fn get(&self, row: usize) -> Option<f64> {
         let source = self.selection.source_row(row);
         if self.view.nulls.is_some_and(|nulls| nulls[source] != 0) {
             return None;
@@ -551,6 +559,10 @@ impl<'a> NumericInput<'a> {
             _ => unreachable!("native 64-bit numeric buffer"),
         })
     }
+}
+
+pub(super) fn numeric_to_f64(value: &Value, scale: Option<u8>) -> f64 {
+    StatisticsAcc::number(value, scale)
 }
 
 impl StatisticsAcc {

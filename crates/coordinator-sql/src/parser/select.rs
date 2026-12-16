@@ -600,7 +600,9 @@ impl<'a> Parser<'a> {
                 | TokenKind::Plus
                 | TokenKind::Minus
                 | TokenKind::Star
+                | TokenKind::DoubleStar
                 | TokenKind::Slash
+                | TokenKind::DoubleSlash
                 | TokenKind::Percent
                 | TokenKind::Concat
                 | TokenKind::Amp

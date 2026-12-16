@@ -7,7 +7,7 @@ use crate::registry::{Arity, FunctionRegistry};
 use crate::signature::{check_args, illegal_argument};
 
 pub(crate) fn register(reg: &mut FunctionRegistry) {
-    for name in ["bit_and", "bit_or", "bit_xor"] {
+    for name in ["bit_and", "bit_or", "bit_xor", "xor"] {
         reg.add_scalar(name, Arity::Exact(2), standard_scalar(binary_bits));
     }
     reg.add_scalar("bit_not", Arity::Exact(1), standard_scalar(bit_not));
