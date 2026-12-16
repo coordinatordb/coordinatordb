@@ -33,7 +33,7 @@ use crate::exchange::ExchangeHub;
 use crate::gather::{
     GatherSortKey, GatherSpec, GatherStream, RemoteStreamSource, ShuffleStreamCleanup,
 };
-use crate::topology::{NodeEndpoint, OnNodeError, RemoteMember};
+use crate::topology::{NodeEndpoint, RemoteMember};
 use crate::transport::{
     DagStageOutputTarget, DagStageScatterRequest, DagStageStreamRequest, LocalBlockStream,
     NodeTransport, RemoteResultStream, ShuffleInputSpec, ShuffleMode, ShufflePrepareRequest,
@@ -695,7 +695,10 @@ impl NodeCoordinator {
 
     /**
      * Execute Planning -> Prepare -> Waves `0..(K-1)` -> Open Remote Root Streams with
-     * one automatic retry on pre-stream worker failure.
+     * one automatic retry on pre-stream worker transport failure so a newly unreachable
+     * primary is marked offline and replaced by a live replica (or skipped under
+     * `on_node_error = skip`, or rejected immediately under `on_node_error = fail` when
+     * no live replica exists).
      */
     fn prepare_distributed_dag(
         &self,
@@ -711,8 +714,7 @@ impl NodeCoordinator {
                 Err(err)
                     if attempt == 0
                         && local.active_dtx_id().is_none()
-                        && is_transport_error(&err)
-                        && self.config().on_node_error == OnNodeError::Skip =>
+                        && is_transport_error(&err) =>
                 {
                     self.log_cluster(
                         ClusterLogLevel::Warning,
@@ -808,14 +810,20 @@ impl NodeCoordinator {
                 let results = Arc::clone(self.transport())
                     .start_shuffle_prepare_many(remote_endpoints.clone(), remote_req)
                     .wait();
+                let mut first_err: Option<Error> = None;
                 for (member, res) in workers.iter().zip(results) {
                     if let Err(err) = res {
                         if is_transport_error(&err) {
                             self.mark_member_offline(member, &err);
                         }
-                        guard.abort_now(err.message());
-                        return Err(err);
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
                     }
+                }
+                if let Some(err) = first_err {
+                    guard.abort_now(err.message());
+                    return Err(err);
                 }
             }
         }
@@ -981,6 +989,7 @@ impl NodeCoordinator {
             };
             let opened = Arc::clone(self.transport())
                 .open_dag_stage_streams(remote_endpoints.clone(), stream_req);
+            let mut first_err: Option<Error> = None;
             for (member, res) in workers.iter().zip(opened) {
                 match res {
                     Ok(stream) => remote_streams.push((Arc::clone(member), stream)),
@@ -988,10 +997,15 @@ impl NodeCoordinator {
                         if is_transport_error(&err) {
                             self.mark_member_offline(member, &err);
                         }
-                        guard.abort_now(err.message());
-                        return Err(err);
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
                     }
                 }
+            }
+            if let Some(err) = first_err {
+                guard.abort_now(err.message());
+                return Err(err);
             }
         }
 

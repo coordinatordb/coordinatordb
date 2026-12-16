@@ -776,24 +776,33 @@ fn http_and_streaming_insert_and_disk_threshold_enforcement() {
     assert_eq!(body, "4");
 
     // Verify max_disk_usage_percent = 1 refuses INSERT when all nodes exceed 1% disk usage.
+    // Use an isolated peer so this check bootstraps its own Raft metastore instead of
+    // colliding with node1's cluster on node-2.
+    let full_peer = NodeProcess::start(
+        temp_directory("full_n2"),
+        0,
+        false,
+        &self_only_nodes_block("full-peer", "full-sec-2"),
+    );
     let full_node = NodeProcess::start(
         temp_directory("full_n1"),
         0,
         false,
         &cluster_nodes_block(
-            "node-full",
+            "full-node",
             None,
             "most_free",
             "skip",
             1,
             &[RemoteSpec {
-                id: "node-2",
-                addr: node2.tcp_addr,
-                secret: Some("http-sec-2"),
+                id: "full-peer",
+                addr: full_peer.tcp_addr,
+                secret: Some("full-sec-2"),
                 replicas: &[],
             }],
         ),
     );
+    wait_for_metastore_leader(&full_node);
     full_node.query_ok("CREATE TABLE t (id UInt64) ENGINE = MergeColumns ORDER BY id");
     let out = full_node.query("INSERT INTO t VALUES (1)");
     assert!(
