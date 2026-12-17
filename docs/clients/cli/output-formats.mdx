@@ -1,6 +1,6 @@
 ---
 title: "CLI Output Formats"
-description: "Choose from 18 output formats with FORMAT, --format, --vertical, and understand terminal safety checks."
+description: "Choose from 19 output formats with FORMAT, --format, --vertical, and understand terminal safety checks."
 language: en
 navigation:
   label: "Output Formats"
@@ -8,7 +8,7 @@ navigation:
 
 # CLI Output Formats
 
-`coordinator-db` renders query results in 18 built-in formats. Interactive sessions default to `table`, while batch mode (`--query`, `--queries-file`, piped stdin) defaults to `tsv`.
+`coordinator-db` renders query results in 19 built-in formats. Interactive sessions default to `table`, while batch mode (`--query`, `--queries-file`, piped stdin) defaults to `tsv`.
 
 ## Format Precedence
 
@@ -19,7 +19,7 @@ From highest to lowest priority:
 3. CLI `--format <name>`, `--output-format <name>`, or `--vertical`
 4. Mode default (`table` for interactive, `tsv` for batch)
 
-## All 18 Output Formats
+## All 19 Output Formats
 
 Format names are matched case-insensitively (`json_lines` and `JSON_LINES` are identical).
 
@@ -43,6 +43,7 @@ Format names are matched case-insensitively (`json_lines` and `JSON_LINES` are i
 | `numpy` | File / pipe only | Single-column NumPy `.npy` array. |
 | `message_pack` | File / pipe only | One MessagePack array per row. |
 | `protobuf` | File / pipe only | Length-delimited Protocol Buffers messages. |
+| `xlsx` | File / pipe only | Excel Open XML (`.xlsx`) workbook. |
 
 ## Terminal Safety Checks
 

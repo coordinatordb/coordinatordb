@@ -2,7 +2,7 @@
 title: "Changelog"
 description: "Release history for CoordinatorDB covering new SQL features, storage improvements, replication, and bug fixes."
 language: en
-updatedAt: "2026-12-16T00:00:00Z"
+updatedAt: "2026-12-17T00:00:00Z"
 editable: false
 rss: true
 updatesPerPage: 5
@@ -14,6 +14,33 @@ navigation:
 # Changelog
 
 All notable changes to CoordinatorDB are documented on this page. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). See [Installation](./installation.mdx) to download or update `coordinator-db`.
+
+<Update label="December 17, 2026" description="v0.1.21" tags={["Formats", "HTTP", "Storage"]}>
+  ## Remote Parquet/Arrow/XLSX & Archives in `url()`, `file()`, `s3()`, and `r2()`
+
+  ### Added
+
+  - **Remote `parquet`, `arrow_file`, `arrow_stream`, and `xlsx` in `url()`:**
+    - Generalized the HTTP `Range` reader (`BufferedRangeReader`) to probe `HEAD` / `Range: bytes=0-0` with SSRF validation on every redirect and range hop, enabling footer prefetching and column projection pushdown over HTTP(S).
+    - Added automatic fallback to a bounded temporary spool (`max_input_temp_file_bytes`) when the server does not support byte ranges or the file is externally compressed.
+    - Extended `url()` with an optional fourth `compression` argument (`'auto'`, `'none'`, `'gzip'`, `'zstd'`).
+  - **Built-in Excel `xlsx` input and output format (`system.data_formats`):**
+    - Streaming worksheet decoding with schema inference and column projection across `url()`, `file()`, `s3()`, `r2()`, `format()`, and native `INSERT`.
+    - Workbook export via `FORMAT xlsx` and `INSERT INTO FUNCTION s3/r2(...)`.
+    - Four format settings:
+      - `xlsx_sheet`
+      - `xlsx_range`
+      - `xlsx_header`
+      - `xlsx_skip_empty_rows`
+  - **Archive container support across `url()`, `file()`, `s3()`, and `r2()`:**
+    - Query files inside archives using `archive :: member_glob` syntax (with `*`, `?`, `**`, `{a,b}`, `{N..M}` wildcards) or automatically open single-file archives without `::`.
+    - Supported archive containers:
+      - `.zip`
+      - `.tar`
+      - `.tar.gz` / `.tgz`
+      - `.tar.zst` / `.tzst`
+      - `.7z`
+</Update>
 
 <Update label="December 16, 2026" description="v0.1.20" tags={["Docker", "Operations", "Cluster", "Documentation"]}>
   ## Multi-Arch Release Docker Images, Relocated Config Templates & Distributed Execution Fixes

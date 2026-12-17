@@ -1027,31 +1027,31 @@ pub static DOC_ZEROS_MT_14112F65_TABLE: FunctionDocumentation = FunctionDocument
 
 pub static DOC_URL_TABLE: FunctionDocumentation = FunctionDocumentation {
     description: r#"
-Reads a table from an HTTP or HTTPS URL with optional format and structure arguments.
+Reads a table from an HTTP or HTTPS URL with optional format, structure, and compression arguments.
 
 ## Syntax {#syntax}
 
 ```sql
-url(URL [, format] [, structure])
+url(URL [, format] [, structure] [, compression])
 ```
 
-With an explicit structure, binding performs no network I/O and execution opens one streaming GET.
-Without a structure, one bounded preview GET infers and caches the schema for the statement, then
-execution opens a fresh GET. URL sources are non-deterministic and provide no remote snapshot
-guarantee. HTTPS certificates are verified. Redirects and network timeouts are bounded, and gzip
-or Zstandard compression is resolved from the URL path suffix.
+Supports all built-in input formats, including streaming text and binary formats (`csv`, `tsv`, `json_lines`, `protobuf`, `message_pack`, `numpy`, `arrow_stream`) as well as random-access formats (`parquet`, `arrow_file`, `xlsx`). For random-access formats and seekable archives (`.zip`, `.7z`), `url()` probes HTTP byte-range support (`HEAD` / `Range: bytes=0-0`) and reads only the footer/central directory and needed byte ranges via `Range` requests with column projection pushdown, automatically falling back to a bounded temporary spool (`max_input_temp_file_bytes`) when the server does not support ranges or the payload is externally compressed.
 
-Only SELECT input is supported. Custom headers, authentication, URL globs, virtual columns,
-non-HTTP schemes, and INSERT INTO FUNCTION url are not supported."#,
-    syntax: r#"url(URL [, format] [, structure])"#,
-    arguments: r#"- `URL` — Absolute HTTP(S) URL. - `format` — Optional input format. - `structure` — Optional column names and types."#,
+Archives (`.zip`, `.tar`, `.tar.gz`/`.tgz`, `.tar.zst`/`.tzst`, `.7z`) can be queried directly via `archive_url :: member_glob` syntax (supporting `*`, `?`, `**`, `{a,b}`, `{1..10}`), or without `::` when the archive contains a single regular file.
+
+With an explicit structure, binding performs no network I/O and execution opens a fresh HTTP request. Without a structure, one bounded preview infers and caches the schema for the statement, then execution opens a fresh request. HTTPS certificates are verified, redirects and timeouts are bounded, and SSRF protections validate every redirect and range hop.
+
+Only SELECT input is supported. Custom headers, authentication, URL globs outside archive members, virtual columns, non-HTTP schemes, and INSERT INTO FUNCTION url are not supported."#,
+    syntax: r#"url(URL [, format] [, structure] [, compression])"#,
+    arguments: r#"- `URL` — Absolute HTTP(S) URL, optionally followed by `:: member_glob` for archives (`.zip`, `.tar`, `.tar.gz`, `.tar.zst`, `.7z`). - `format` — Optional input format (inferred from URL or archive member extension when omitted). - `structure` — Optional column names and types. - `compression` — Optional `'auto'`, `'none'`, `'gzip'`, or `'zstd'`."#,
     parameters: r#""#,
-    returned_value: r#"A streaming table decoded by the shared formatted-input pipeline."#,
+    returned_value: r#"A streaming or projected table decoded by the shared formatted-input pipeline."#,
     examples: r#"
 SELECT * FROM url('https://example.com/events.csv.gz', 'csv_with_column_names') LIMIT 10;
-
--- The hackernews target and its 15 source-ordered columns must already exist.
-INSERT INTO hackernews SELECT * FROM url('https://datasets-documentation.s3.eu-west-3.amazonaws.com/hackernews/hacknernews.csv.gz', 'csv_with_column_names');
+SELECT id, amount FROM url('https://example.com/orders.parquet') WHERE amount > 100;
+SELECT * FROM url('https://example.com/report.xlsx') SETTINGS xlsx_sheet = 'Sales', xlsx_range = 'A1:D50';
+SELECT * FROM url('https://example.com/bundle.zip :: data/*.csv', 'csv_with_column_names');
+SELECT * FROM url('https://example.com/logs.tar.gz :: 2026/*.jsonl');
 "#,
     introduced_in: r#""#,
     categories: r#"Table Functions"#,

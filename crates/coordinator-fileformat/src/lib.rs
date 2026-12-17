@@ -1,8 +1,10 @@
-/*! Reusable input formats, streaming decompression, and binary value codecs. */
+/*! Reusable input formats, streaming decompression, archives, and binary value codecs. */
+pub mod archive;
 pub mod binary_rows;
 pub mod compression;
 pub mod delimited;
 pub mod format;
+pub mod glob;
 mod header;
 pub mod input;
 pub mod leb128;
@@ -17,3 +19,4 @@ pub mod source;
 mod testing;
 pub mod type_codec;
 pub mod value_codec;
+pub mod xlsx;

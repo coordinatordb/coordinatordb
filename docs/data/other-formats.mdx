@@ -1,6 +1,6 @@
 ---
 title: "Other File Formats"
-description: "Read and write Arrow IPC, MessagePack, Protobuf, NumPy, Regexp, SQL Values, and native binary formats."
+description: "Read and write Excel (XLSX), Arrow IPC, MessagePack, Protobuf, NumPy, Regexp, SQL Values, native binary formats, and archive containers."
 language: en
 navigation:
   label: "Other Formats"
@@ -10,7 +10,7 @@ navigation:
 
 Besides [CSV / TSV](./csv/overview.mdx), [JSON Lines](./json/overview.mdx), and [Parquet](./parquet/overview.mdx), CoordinatorDB supports Arrow IPC, MessagePack, Protobuf, NumPy, Regexp, SQL Values, and native binary formats out of the box.
 
-## All 21 Built-In Formats
+## All 22 Built-In Formats
 
 | Format Name | Input | Output | Auto-Detected Extensions | Notes |
 | --- | :---: | :---: | --- | --- |
@@ -35,6 +35,50 @@ Besides [CSV / TSV](./csv/overview.mdx), [JSON Lines](./json/overview.mdx), and 
 | `sql_values` | Yes | No | `.values` | Input-only SQL `VALUES` tuples `(1, 'a'), (2, 'b')` |
 | `table` | No | Yes | — | Output-only Unicode box table (interactive CLI default) |
 | `one_field_per_line` | No | Yes | — | Output-only vertical layout (`\G` / `--vertical`) |
+| `xlsx` | Yes | Yes | `.xlsx` | Excel Open XML workbook (streaming reader & exporter) |
+
+## Excel (`xlsx`)
+
+Read `.xlsx` worksheets lazily row by row (over `file()`, `url()`, `s3()`, `r2()`, `format()`, or native `INSERT`) and export query results directly to Excel workbooks with `FORMAT xlsx`:
+
+```sql
+SELECT *
+FROM url('https://example.com/sales.xlsx')
+SETTINGS
+    xlsx_sheet = 'Q4',
+    xlsx_range = 'A1:E500',
+    xlsx_header = 1,
+    xlsx_skip_empty_rows = 1;
+```
+
+```bash
+coordinator-db --query "SELECT id, name, amount FROM orders ORDER BY id FORMAT xlsx" > orders.xlsx
+```
+
+- `xlsx_sheet` (default `''`): worksheet name or 1-based sheet index (first visible sheet when empty; also sets the sheet name on export).
+- `xlsx_range` (default `''`): optional A1 cell range such as `'A1:D100'`.
+- `xlsx_header` (default `1`): treat the first row as column names when reading (and write a column-name header row on export).
+- `xlsx_skip_empty_rows` (default `1`): skip completely empty rows while streaming.
+
+## Archive Containers (`.zip`, `.tar`, `.tar.gz`, `.tar.zst`, `.7z`)
+
+Query one or many files inside an archive container across `url()`, `file()`, `s3()`, and `r2()` using `archive :: member_glob` syntax (supporting `*`, `?`, `**`, `{a,b}`, and `{N..M}`):
+
+```sql
+-- Read all matching CSV files from a remote ZIP via HTTP Range
+SELECT *
+FROM url('https://example.com/data.zip :: 2026/part_*.csv', 'csv_with_column_names');
+
+-- Stream JSON Lines from a .tar.gz archive without spooling to disk
+SELECT *
+FROM url('https://example.com/logs.tar.gz :: logs/*.jsonl');
+
+-- Read nested Parquet inside .tar.zst or .7z
+SELECT *
+FROM file('bundle.7z :: part_{1..3}.parquet');
+```
+
+- Omitting `::` on an archive opens it automatically if it contains exactly one regular file; multi-file archives require an explicit `::` selector.
 
 ## Arrow IPC (`arrow_file`, `arrow_stream`)
 

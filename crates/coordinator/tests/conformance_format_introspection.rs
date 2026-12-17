@@ -344,9 +344,24 @@ fn every_format_row_reports_all_capability_flags_and_content_type() {
                 1,
                 0,
             ),
+            row(
+                "xlsx",
+                1,
+                1,
+                0,
+                0,
+                0,
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                1,
+                1,
+                0,
+                0,
+                0,
+                1,
+            ),
         ],
     );
-    assert_scalar(&mut db, "SELECT count() FROM system.data_formats", uint(21));
+    assert_scalar(&mut db, "SELECT count() FROM system.data_formats", uint(22));
     assert_rows(
         &mut db,
         "SELECT related_formats FROM system.data_formats WHERE format_name = 'numpy'",
@@ -418,6 +433,7 @@ fn format_documentation_related_names_and_system_visibility_are_live_metadata() 
                 text("tsv_with_column_names_and_types"),
                 related(&["tsv", "tsv_with_column_names"]),
             ],
+            vec![text("xlsx"), related(&["csv", "csv_with_column_names"])],
         ],
     );
     assert_rows(

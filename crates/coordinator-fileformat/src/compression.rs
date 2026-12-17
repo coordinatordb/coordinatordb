@@ -115,6 +115,7 @@ impl<W: Write> Write for CompressionWriter<W> {
 }
 
 /** A plain byte stream; compressed read failures retain `CANNOT_DECOMPRESS`. */
+#[allow(clippy::large_enum_variant)]
 pub enum CompressionReader<R: Read> {
     Plain(R),
     Gzip(flate2::read::MultiGzDecoder<R>),

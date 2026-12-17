@@ -90,8 +90,8 @@ External I/O table functions are documented in detail in [Data Sources](../../da
   Reads matching files on the current server with explicit `format` and `structure` (`'default'` is the only accepted cluster name). Example: `SELECT * FROM fileCluster('default', 'a.csv', 'csv', 'a Int64, b String')` → `rows from a.csv`.
 </ParamField>
 
-<ParamField name="url(uri[, format[, structure]])" type="table function">
-  Streams remote HTTP/HTTPS resources with automatic compression detection (private/loopback/cloud metadata networks are blocked in server mode). Example: `SELECT id, amount FROM url('https://example.com/orders.jsonl.gz', 'json_lines', 'id UInt64, amount Float64') LIMIT 10` → `rows from remote URL`.
+<ParamField name="url(uri[, format[, structure[, compression]]])" type="table function">
+  Reads remote HTTP/HTTPS resources across streaming formats (`.gz`/`.zst`), random-access formats (`parquet`, `arrow_file`, `xlsx` via HTTP Range requests with automatic bounded spool fallback), and archives (`.zip`, `.tar`, `.tar.gz`/`.tgz`, `.tar.zst`/`.tzst`, `.7z` via `archive :: member_glob` or single-file auto-open). Private/loopback/cloud metadata networks are blocked in server mode. Example: `SELECT id, amount FROM url('https://example.com/orders.parquet') LIMIT 10` → `rows from remote URL`.
 </ParamField>
 
 <ParamField name="s3(connection_or_url[, path[, format[, structure[, compression]]]])" type="table function">

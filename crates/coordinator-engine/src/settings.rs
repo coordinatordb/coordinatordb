@@ -128,6 +128,22 @@ pub const QUERY_SETTINGS: &[QuerySettingDescriptor] = &[
         kind: INTEGER,
     },
     QuerySettingDescriptor {
+        name: "xlsx_sheet",
+        kind: QuerySettingKind::String,
+    },
+    QuerySettingDescriptor {
+        name: "xlsx_range",
+        kind: QuerySettingKind::String,
+    },
+    QuerySettingDescriptor {
+        name: "xlsx_header",
+        kind: QuerySettingKind::Boolean,
+    },
+    QuerySettingDescriptor {
+        name: "xlsx_skip_empty_rows",
+        kind: QuerySettingKind::Boolean,
+    },
+    QuerySettingDescriptor {
         name: "hnsw_candidate_list_size_for_search",
         kind: POSITIVE,
     },
@@ -492,6 +508,10 @@ impl SqlEngine {
         changed_format!(parquet_rows_per_group);
         changed_format!(parquet_bytes_per_group);
         changed_format!(max_input_temp_file_bytes);
+        changed_format!(xlsx_sheet);
+        changed_format!(xlsx_range);
+        changed_format!(xlsx_header);
+        changed_format!(xlsx_skip_empty_rows);
         if let Some(ref mode) = current.distributed_execution_mode
             && (forced("distributed_execution_mode")
                 || current.distributed_execution_mode != defaults.distributed_execution_mode)
@@ -774,6 +794,10 @@ fn apply_format_setting(options: &mut FormatOptions, setting: &Setting) -> Resul
         "parquet_rows_per_group" => options.parquet_rows_per_group = integer(setting, 1)?,
         "parquet_bytes_per_group" => options.parquet_bytes_per_group = integer(setting, 1)?,
         "max_input_temp_file_bytes" => options.max_input_temp_file_bytes = integer(setting, 0)?,
+        "xlsx_sheet" => options.xlsx_sheet = text(setting)?.to_owned(),
+        "xlsx_range" => options.xlsx_range = text(setting)?.to_owned(),
+        "xlsx_header" => options.xlsx_header = boolean(setting)?,
+        "xlsx_skip_empty_rows" => options.xlsx_skip_empty_rows = boolean(setting)?,
         _ => return Ok(false),
     }
     Ok(true)

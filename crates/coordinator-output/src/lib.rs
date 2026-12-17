@@ -7,6 +7,7 @@ mod records;
 mod regression_tests;
 mod table;
 mod tsv;
+mod xlsx;
 
 pub use json_lines::JsonLinesWriter;
 
@@ -75,6 +76,7 @@ enum Encoder {
     ArrowStream,
     ArrowFile,
     Parquet,
+    Xlsx,
 }
 
 /** A canonical output format and its shared metadata. */
@@ -149,6 +151,7 @@ impl Format {
             coordinator_fileformat::messagepack::write(batch, options, out)
         }),
     );
+    pub const XLSX: Self = Self::new(&coordinator_fileformat::format::XLSX, Encoder::Xlsx);
 
     const fn new(info: &'static FormatInfo, encoder: Encoder) -> Self {
         Self { info, encoder }
@@ -204,6 +207,7 @@ static FORMATS: &[Format] = &[
     Format::NPY,
     Format::PROTOBUF,
     Format::MESSAGE_PACK,
+    Format::XLSX,
 ];
 
 /** Total rows consumed by a successfully finalized renderer. */
@@ -287,6 +291,10 @@ fn render_direct(
         Encoder::Parquet => {
             let schema = source.schema().to_vec();
             let writer = ParquetWriter::new(out, &schema, options)?;
+            render_writer(source, writer)
+        }
+        Encoder::Xlsx => {
+            let writer = xlsx::XlsxWriter::new(out, options)?;
             render_writer(source, writer)
         }
         Encoder::ArrowFile => unreachable!("Arrow file is handled by its sink-specific path"),

@@ -20,6 +20,7 @@ pub enum InputKind {
     Npy,
     Arrow,
     Parquet,
+    Xlsx,
 }
 
 /** The record grammar and typed decoder used by an input format. */
@@ -468,6 +469,29 @@ pub static RECORDS: FormatInfo = FormatInfo::output(
     "SELECT 1 AS id FORMAT one_field_per_line;",
 );
 
+pub static XLSX: FormatInfo = FormatInfo {
+    name: "xlsx",
+    input: Some(InputDefinition {
+        kind: InputKind::Xlsx,
+        access: AccessKind::RandomAccess,
+    }),
+    is_output: true,
+    supports_parallel_parsing: false,
+    supports_parallel_formatting: false,
+    is_tty_friendly: false,
+    content_type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    supports_random_access: true,
+    has_schema_inference: true,
+    has_external_schema: false,
+    prefers_large_blocks: false,
+    supports_append: false,
+    supports_subsets_of_columns: true,
+    description: "An Excel Open XML workbook (.xlsx) with streaming worksheet decoding and workbook export.",
+    examples: "SELECT * FROM file('report.xlsx', 'xlsx');",
+    introduced_in: "",
+    related: &["csv", "csv_with_column_names"],
+};
+
 /** Every user-facing built-in format in bytewise name order. */
 pub static FORMATS: &[&FormatInfo] = &[
     &ARROW,
@@ -491,6 +515,7 @@ pub static FORMATS: &[&FormatInfo] = &[
     &TSV,
     &TSV_WITH_HEADER,
     &TSV_WITH_TYPES,
+    &XLSX,
 ];
 
 /** One case-insensitively resolved input format. */
@@ -544,6 +569,7 @@ impl InputFormat {
             "parquet" => Self::resolve("parquet"),
             "pb" | "protobuf" => Self::resolve("protobuf"),
             "bin" | "rowbinary" => Self::resolve("binary_rows"),
+            "xlsx" => Self::resolve("xlsx"),
             _ => Err(Error::new(
                 ErrorCode::InvalidArgument,
                 "Cannot infer the file format; pass it explicitly",
@@ -592,6 +618,7 @@ impl InputFormat {
                 | InputKind::Npy
                 | InputKind::Arrow
                 | InputKind::Parquet
+                | InputKind::Xlsx
                 | InputKind::Rows {
                     family: FormatFamily::BinaryRows
                         | FormatFamily::MessagePack
@@ -686,6 +713,7 @@ mod tests {
                 "tsv",
                 "tsv_with_column_names",
                 "tsv_with_column_names_and_types",
+                "xlsx",
             ]
         );
         assert!(FORMATS.windows(2).all(|pair| pair[0].name < pair[1].name));
@@ -709,6 +737,7 @@ mod tests {
                             | InputKind::Npy
                             | InputKind::Arrow
                             | InputKind::Parquet
+                            | InputKind::Xlsx
                             | InputKind::Rows {
                                 family: FormatFamily::BinaryRows
                                     | FormatFamily::MessagePack
@@ -727,7 +756,7 @@ mod tests {
             assert_eq!(info.is_tty_friendly, info.is_output && !non_terminal_output);
             assert_eq!(
                 info.supports_append,
-                info.is_output && !matches!(info.name, "arrow_file" | "numpy" | "parquet")
+                info.is_output && !matches!(info.name, "arrow_file" | "numpy" | "parquet" | "xlsx")
             );
             assert!(!info.supports_parallel_parsing);
             assert!(!info.supports_parallel_formatting);
@@ -743,6 +772,7 @@ mod tests {
                         | InputKind::Npy
                         | InputKind::Arrow
                         | InputKind::Parquet
+                        | InputKind::Xlsx
                 ));
             } else {
                 assert!(!info.supports_random_access);
@@ -829,6 +859,7 @@ mod tests {
             ("protobuf", "protobuf"),
             ("bin", "binary_rows"),
             ("rowbinary", "binary_rows"),
+            ("xlsx", "xlsx"),
         ] {
             for suffix in ["", ".gz", ".zst"] {
                 let path = format!("rows.{}{suffix}", extension.to_ascii_uppercase());

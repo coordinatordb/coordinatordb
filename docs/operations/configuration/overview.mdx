@@ -158,7 +158,23 @@ SETTINGS max_query_time = 30;
 </ParamField>
 
 <ParamField name="max_input_temp_file_bytes" type="integer bytes (>= 0)" default={1073741824}>
-  Temporary spool cap (1 GiB default) for streamed Parquet/Arrow inputs (`0` disables the cap).
+  Temporary spool cap (1 GiB default) for streamed random-access inputs (`parquet`, `arrow_file`, `xlsx`, `.zip`/`.7z` fallback) and Fortran-order NumPy (`0` disables spooling).
+</ParamField>
+
+<ParamField name="xlsx_sheet" type="string" default="''">
+  Target worksheet name or 1-based sheet index for `xlsx` input (first visible worksheet when empty), or worksheet name for `FORMAT xlsx` output.
+</ParamField>
+
+<ParamField name="xlsx_range" type="string" default="''">
+  Optional A1 cell range (for example `'A1:D100'`) restricting `xlsx` input reads.
+</ParamField>
+
+<ParamField name="xlsx_header" type="boolean (0 or 1)" default={1}>
+  When `1`, uses the first non-empty row in range as column names on `xlsx` input and writes column names on `FORMAT xlsx` output.
+</ParamField>
+
+<ParamField name="xlsx_skip_empty_rows" type="boolean (0 or 1)" default={1}>
+  When `1`, skips completely empty rows while streaming an `xlsx` worksheet.
 </ParamField>
 
 <ParamField name="regexp_pattern" type="string" default="''">

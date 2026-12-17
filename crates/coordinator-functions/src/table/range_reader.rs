@@ -1,18 +1,19 @@
 /*!
- * Coalescing HTTP Range `Read + Seek` adapter over [`ObjectStorageClient`] for random-access
- * columnar formats (Parquet and Arrow IPC File).
+ * Coalescing HTTP Range `Read + Seek` adapter for random-access columnar, spreadsheet, and
+ * archive formats (Parquet, Arrow IPC File, XLSX, ZIP, 7Z).
  *
- * Parquet readers probe the last 8 bytes for the footer length, then read the Thrift metadata
- * footer, then scan selected column chunks. Pre-fetching the trailing `128 KiB` on the first
- * tail seek collapses footer discovery into one remote HTTP Range GET, and a `1 MiB` forward
- * read-ahead window coalesces small sequential reads while tracking buffer RAM through
- * [`MemoryTracker`].
+ * Random-access readers typically probe the trailing bytes for a footer or central directory,
+ * then scan selected byte ranges. Pre-fetching the trailing `128 KiB` on the first tail seek
+ * collapses footer discovery into one remote HTTP Range GET, and a `1 MiB` forward read-ahead
+ * window coalesces small sequential reads while tracking buffer RAM through [`MemoryTracker`].
  */
 
 use std::io::{self, Read, Seek, SeekFrom};
+use std::ops::Range;
 use std::sync::Arc;
 
 use coordinator_memory::{MemoryTracker, Reservation};
+use coordinator_types::Result;
 
 use crate::object_storage::ObjectStorageClient;
 use crate::table::StatementCheck;
@@ -20,10 +21,35 @@ use crate::table::StatementCheck;
 const TAIL_PREFETCH_BYTES: u64 = 128 * 1024;
 const READ_AHEAD_BYTES: u64 = 1024 * 1024;
 
-/** Buffered `Read + Seek` over one immutable remote object via HTTP Range GETs. */
-pub(crate) struct BufferedRangeReader {
+/**
+ * Byte-range backend shared by object-storage (`s3()`/`r2()`) and HTTP (`url()`) random-access
+ * readers.
+ */
+pub(crate) trait RangeByteSource: Send + Sync {
+    /**
+     * Fetch the half-open byte range `range` (`start..end`).
+     *
+     * # Errors
+     *
+     * Returns transport, authorization, timeout, or protocol errors with their original code.
+     */
+    fn read_range(&self, range: Range<u64>) -> Result<Vec<u8>>;
+}
+
+struct ObjectStorageRangeSource {
     client: Arc<dyn ObjectStorageClient>,
     key: String,
+}
+
+impl RangeByteSource for ObjectStorageRangeSource {
+    fn read_range(&self, range: Range<u64>) -> Result<Vec<u8>> {
+        self.client.get_range(&self.key, range)
+    }
+}
+
+/** Buffered `Read + Seek` over one immutable remote resource via HTTP Range GETs. */
+pub(crate) struct BufferedRangeReader {
+    source: Arc<dyn RangeByteSource>,
     len: u64,
     pos: u64,
     window_start: u64,
@@ -35,7 +61,7 @@ pub(crate) struct BufferedRangeReader {
 }
 
 impl BufferedRangeReader {
-    /** Create a range reader for `key` whose total byte size `len` is already known from `HEAD`/`LIST`. */
+    /** Create a range reader for an object-storage `key` whose total byte size `len` is known. */
     pub(crate) fn new(
         client: Arc<dyn ObjectStorageClient>,
         key: String,
@@ -43,9 +69,23 @@ impl BufferedRangeReader {
         memory: &MemoryTracker,
         check: Option<StatementCheck>,
     ) -> Self {
+        Self::from_source(
+            Arc::new(ObjectStorageRangeSource { client, key }),
+            len,
+            memory,
+            check,
+        )
+    }
+
+    /** Create a range reader over any [`RangeByteSource`] with known total length `len`. */
+    pub(crate) fn from_source(
+        source: Arc<dyn RangeByteSource>,
+        len: u64,
+        memory: &MemoryTracker,
+        check: Option<StatementCheck>,
+    ) -> Self {
         Self {
-            client,
-            key,
+            source,
             len,
             pos: 0,
             window_start: 0,
@@ -118,8 +158,8 @@ impl Read for BufferedRangeReader {
         if in_tail_zone && self.tail.is_empty() {
             let start = self.len.saturating_sub(TAIL_PREFETCH_BYTES);
             let bytes = self
-                .client
-                .get_range(&self.key, start..self.len)
+                .source
+                .read_range(start..self.len)
                 .map_err(io::Error::other)?;
             self.tail_start = start;
             self.tail = bytes;
@@ -132,8 +172,8 @@ impl Read for BufferedRangeReader {
         if want >= READ_AHEAD_BYTES {
             let end = self.pos + want;
             let bytes = self
-                .client
-                .get_range(&self.key, self.pos..end)
+                .source
+                .read_range(self.pos..end)
                 .map_err(io::Error::other)?;
             let n = bytes.len().min(buf.len());
             buf[..n].copy_from_slice(&bytes[..n]);
@@ -143,8 +183,8 @@ impl Read for BufferedRangeReader {
 
         let end = (self.pos + READ_AHEAD_BYTES.max(want)).min(self.len);
         let bytes = self
-            .client
-            .get_range(&self.key, self.pos..end)
+            .source
+            .read_range(self.pos..end)
             .map_err(io::Error::other)?;
         self.window_start = self.pos;
         self.window = bytes;

@@ -20,10 +20,12 @@ fn format_options_work_in_session_and_statement_settings() {
          protobuf_schema_directory = 'schemas', protobuf_generate_schema = 0, \
          messagepack_uuid_format = 'STRING', arrow_compression = 'none', \
          parquet_compression = 'gzip', parquet_rows_per_group = 10, \
-         parquet_bytes_per_group = 20, max_input_temp_file_bytes = 30",
+         parquet_bytes_per_group = 20, max_input_temp_file_bytes = 30, \
+         xlsx_sheet = 'Data', xlsx_range = 'A1:C10', xlsx_header = 0, \
+         xlsx_skip_empty_rows = 0",
         &[vec![uint(1)]],
     );
-    assert_scalar(&mut db, "SELECT count() FROM system.data_formats", uint(21));
+    assert_scalar(&mut db, "SELECT count() FROM system.data_formats", uint(22));
 }
 
 #[test]
@@ -43,6 +45,8 @@ fn invalid_format_options_have_exact_codes() {
             "SET parquet_rows_per_group = 0",
             ErrorCode::InvalidSettingValue,
         ),
+        ("SET xlsx_sheet = 1", ErrorCode::InvalidSettingValue),
+        ("SET xlsx_header = 2", ErrorCode::InvalidSettingValue),
         ("SET unknown_format_option = 1", ErrorCode::UnknownSetting),
     ] {
         let error = try_exec(&mut db, sql).unwrap_err();

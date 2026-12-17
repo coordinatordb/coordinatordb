@@ -116,13 +116,14 @@ DESCRIPTION
        protobuf_generate_schema = 1, messagepack_columns_per_row = 0,
        messagepack_uuid_format = 'EXT', arrow_compression = 'lz4_frame',
        parquet_compression = 'zstd', parquet_rows_per_group = 1000000,
-       parquet_bytes_per_group = 536870912, and
-       max_input_temp_file_bytes = 1073741824. String settings take SQL string
+       parquet_bytes_per_group = 536870912, max_input_temp_file_bytes =
+       1073741824, xlsx_sheet = '', xlsx_range = '', xlsx_header = 1, and
+       xlsx_skip_empty_rows = 1. String settings take SQL string
        literals; value format and compression settings are enums. Boolean
        settings take 0 or 1. A zero temporary-file limit disables random-access
        input spooling and Fortran-order NumPy reordering. Registered formats
        include message_pack, protobuf, regexp, numpy, arrow_stream, arrow_file,
-       and parquet.
+       parquet, and xlsx.
        arrow_compression selects none, lz4_frame, or zstd for both Arrow
        output modes. parquet_compression selects none, zstd, or gzip;
        parquet_rows_per_group and parquet_bytes_per_group bound output groups.

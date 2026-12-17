@@ -57,19 +57,21 @@ FROM format('csv', 'id UInt64, name String', '1,"Ada"\n2,"Grace"\n');
 | Transform while streaming | `INSERT INTO t SELECT ... FROM input(...) FORMAT <fmt>` | [Data Sources](./data-sources.mdx) |
 | Export query results | `SELECT ... FORMAT <fmt>` or CLI `--format <fmt>` | [CLI Output Formats](../clients/cli/output-formats.mdx) |
 
-## Built-in Formats (21 Total)
+## Built-in Formats (22 Total)
 
-Query `SELECT format_name, supports_input, supports_output FROM system.data_formats ORDER BY format_name` to inspect every built-in format (19 input, 18 output):
+Query `SELECT format_name, supports_input, supports_output FROM system.data_formats ORDER BY format_name` to inspect every built-in format (20 input, 19 output):
 
 - **CSV / TSV** (input & output): `csv`, `csv_with_column_names`, `csv_with_column_names_and_types`, `tsv`, `tsv_with_column_names`, `tsv_with_column_names_and_types` — see [CSV Files](./csv/overview.mdx).
 - **JSON Lines** (input & output): `json_lines` (NDJSON), plus the native `JSON` column type — see [JSON Files](./json/overview.mdx).
-- **Parquet** (input & output): `parquet` (columnar, compressed, projection pushdown) — see [Parquet Files](./parquet/overview.mdx).
+- **Parquet** (input & output): `parquet` (columnar, compressed, HTTP Range projection pushdown) — see [Parquet Files](./parquet/overview.mdx).
+- **Excel (`xlsx`)** (input & output): streaming worksheet reader (`xlsx_sheet`, `xlsx_range`, `xlsx_header`, `xlsx_skip_empty_rows`) and workbook exporter — see [Other File Formats](./other-formats.mdx).
 - **Arrow, MessagePack, Protobuf, NumPy & Binary** (input & output): `arrow_file`, `arrow_stream`, `binary_rows_with_column_names`, `binary_rows_with_column_names_and_types`, `binary_column_blocks`, `message_pack`, `protobuf`, `numpy` — see [Other File Formats](./other-formats.mdx).
 - **Input-only formats**: `binary_rows`, `regexp`, `sql_values` — see [Other File Formats](./other-formats.mdx).
 - **Output-only formats**: `table`, `one_field_per_line` — see [CLI Output Formats](../clients/cli/output-formats.mdx).
 
-## Automatic Compression and Schema Inference
+## Automatic Compression, Archives, and Schema Inference
 
-- **Compression**: `file()` and `url()` automatically decompress `.gz`/`.gzip` (gzip) and `.zst`/`.zstd` (Zstandard) files based on the filename extension.
+- **Compression**: `file()`, `url()`, `s3()`, and `r2()` automatically decompress `.gz`/`.gzip` (gzip) and `.zst`/`.zstd` (Zstandard) files based on the filename extension.
+- **Archive containers**: query files inside `.zip`, `.tar`, `.tar.gz`/`.tgz`, `.tar.zst`/`.tzst`, and `.7z` archives using `archive :: member_glob` syntax (or omit `::` when an archive contains a single file).
 - **Format detection**: omitting the format in `file()` or `url()` guesses it from the file extension (for example, `events.jsonl.gz` → `json_lines`).
 - **Schema inference**: omitting the column list infers column names and types from a preview of up to 8 MiB or 10,000 rows. Pass an explicit schema string (`'id UInt64, name String'`) when you want exact types.

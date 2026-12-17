@@ -4,6 +4,7 @@
  * carry the bound source and never branch on a function's name.
  */
 
+mod archive;
 mod arrow;
 mod basic;
 mod catalog;
@@ -19,6 +20,7 @@ mod range_reader;
 mod series;
 mod structure;
 mod url;
+mod xlsx;
 
 pub use format::{decode_input_row_binary, decode_input_rows, decode_raw_input_rows};
 pub use input::NativeInputDecoder;

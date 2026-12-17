@@ -6,13 +6,15 @@ use std::io::{BufReader, Read};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+use coordinator_fileformat::archive::{ArchiveSpec, parse_archive_spec};
 use coordinator_fileformat::compression::Compression;
-use coordinator_fileformat::format::{AccessKind, InputFormat, InputKind};
+use coordinator_fileformat::format::{AccessKind, FormatFamily, InputFormat, InputKind};
 use coordinator_fileformat::input::{InputConfig, InputSchema};
 use coordinator_fileformat::options::FormatOptions;
 use coordinator_fileformat::source::InputAccess;
 use coordinator_types::{Error, ErrorCode, Result, Row, Value};
 
+use super::archive::ArchiveCursorConfig;
 use super::glob::{MAX_EXPANDED_PATHS, expand_braces_bounded, glob_match};
 use super::{
     BoundTableFunction, TableFunction, TableFunctionArgument, TableFunctionBindContext,
@@ -59,12 +61,35 @@ impl TableFunction for LocalFileCluster {
     }
 }
 
+fn split_file_archive_paths(paths: Vec<String>) -> Result<(Vec<String>, Option<ArchiveSpec>)> {
+    let mut outer_paths = Vec::with_capacity(paths.len());
+    let mut template: Option<ArchiveSpec> = None;
+    for raw in paths {
+        if let Some(spec) = parse_archive_spec(&raw)? {
+            if let Some(existing) = &template
+                && existing.member_pattern != spec.member_pattern
+            {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    "All archive paths in one file() call must use the same '::' member pattern",
+                ));
+            }
+            outer_paths.push(spec.outer.clone());
+            template = Some(spec);
+        } else {
+            outer_paths.push(raw);
+        }
+    }
+    Ok((outer_paths, template))
+}
+
 fn bind_file(
     args: &[TableFunctionArgument],
     host: &dyn TableFunctionBindContext,
 ) -> Result<BoundTableFunction> {
     let resources = host.resources();
-    let paths = constant_paths(&args[0])?;
+    let raw_paths = constant_paths(&args[0])?;
+    let (paths, archive_template) = split_file_archive_paths(raw_paths)?;
     let (resolved, playground_only) = resolve_paths(paths, host)?;
     if !playground_only {
         host.check_external_source("file")?;
@@ -95,9 +120,14 @@ fn bind_file(
         .or_else(|| resolved.patterns.first())
         .map(String::as_str)
         .unwrap_or_default();
-    let format = match args.get(1) {
-        Some(arg) => InputFormat::resolve(&constant_name(arg)?)?,
-        None => InputFormat::for_path(first_path)?,
+    let explicit_format = match args.get(1) {
+        Some(arg) => Some(InputFormat::resolve(&constant_name(arg)?)?),
+        None => None,
+    };
+    let mut format = match (&archive_template, explicit_format) {
+        (_, Some(format)) => Some(format),
+        (Some(spec), None) => spec.infer_format_from_pattern(),
+        (None, None) => Some(InputFormat::for_path(first_path)?),
     };
     let compression = match args.get(3) {
         Some(arg) => Compression::resolve(&constant_name(arg)?)?,
@@ -113,21 +143,40 @@ fn bind_file(
                     "No files match the requested path; specify the structure manually",
                 )
             })?;
-            super::input::to_table_schema(infer_file_schema(
-                &first,
-                format,
-                compression,
-                &resources,
-            )?)
+            if let Some(template) = &archive_template {
+                let first_str = first.to_string_lossy().into_owned();
+                let spec = archive_spec_for_path(&first_str, template)?;
+                let access = open_access(&first, Compression::None, spec.kind.access())?;
+                let (inferred_format, schema) = super::archive::infer_archive_schema(
+                    access,
+                    &spec,
+                    format,
+                    compression,
+                    &resources,
+                )?;
+                if format.is_none() {
+                    format = Some(inferred_format);
+                }
+                super::input::to_table_schema(schema)
+            } else {
+                let fmt = format.expect("non-archive file always resolves format");
+                super::input::to_table_schema(infer_file_schema(
+                    &first,
+                    fmt,
+                    compression,
+                    &resources,
+                )?)
+            }
         }
     };
-    let protobuf_schema = if matches!(
-        format.kind(),
-        coordinator_fileformat::format::InputKind::Rows {
-            family: coordinator_fileformat::format::FormatFamily::Protobuf,
-            ..
-        }
-    ) {
+    let protobuf_schema = if let Some(fmt) = format
+        && matches!(
+            fmt.kind(),
+            InputKind::Rows {
+                family: FormatFamily::Protobuf,
+                ..
+            }
+        ) {
         Some(coordinator_fileformat::protobuf::Schema::bind(
             &super::input::to_input_schema(&columns),
             resources.input,
@@ -136,11 +185,22 @@ fn bind_file(
     } else {
         None
     };
+    let missing_nulls = host.insert_source()
+        && format.is_some_and(|fmt| {
+            matches!(
+                fmt.kind(),
+                InputKind::Rows {
+                    family: FormatFamily::Protobuf,
+                    ..
+                }
+            )
+        });
     Ok(BoundTableFunction::stream(
         columns.clone(),
         Arc::new(FileSource {
             root,
             paths: resolved,
+            archive_template,
             format,
             columns,
             compression,
@@ -148,16 +208,22 @@ fn bind_file(
             options: resources.format_options.clone(),
             spool_root: resources.spool_root.clone(),
             protobuf_schema,
-            missing_nulls: host.insert_source()
-                && matches!(
-                    format.kind(),
-                    coordinator_fileformat::format::InputKind::Rows {
-                        family: coordinator_fileformat::format::FormatFamily::Protobuf,
-                        ..
-                    }
-                ),
+            missing_nulls,
         }),
     ))
+}
+
+fn archive_spec_for_path(path: &str, template: &ArchiveSpec) -> Result<ArchiveSpec> {
+    let raw = match &template.member_pattern {
+        Some(pattern) => format!("{path}::{pattern}"),
+        None => path.to_owned(),
+    };
+    parse_archive_spec(&raw)?.ok_or_else(|| {
+        Error::new(
+            ErrorCode::UnsupportedFeature,
+            format!("Unsupported archive format in '{path}'"),
+        )
+    })
 }
 
 fn infer_file_schema(
@@ -175,6 +241,10 @@ fn infer_file_schema(
             format,
             resources,
         );
+    }
+    if format.kind() == InputKind::Xlsx {
+        let access = open_access(path, compression, AccessKind::RandomAccess)?;
+        return super::xlsx::infer_schema(access, &path.to_string_lossy(), compression, resources);
     }
     let mut reader = open_reader(path, compression)?;
     let mut held = coordinator_memory::Reservation::new(&resources.memory);
@@ -212,7 +282,8 @@ fn open_access(path: &Path, compression: Compression, access: AccessKind) -> Res
 struct FileSource {
     root: PathBuf,
     paths: ResolvedPaths,
-    format: InputFormat,
+    archive_template: Option<ArchiveSpec>,
+    format: Option<InputFormat>,
     columns: Vec<TableFunctionColumn>,
     compression: Compression,
     config: InputConfig,
@@ -238,6 +309,7 @@ impl TableFunctionSource for FileSource {
     ) -> Result<Box<dyn TableFunctionCursor>> {
         Ok(Box::new(FileCursor {
             paths: PathCursor::new(self.root.clone(), self.paths.clone()),
+            archive_template: self.archive_template.clone(),
             format: self.format,
             schema: super::input::to_input_schema(&self.columns),
             compression: self.compression,
@@ -258,6 +330,8 @@ impl TableFunctionSource for FileSource {
 enum CurrentCursor {
     Formatted(super::input::FormattedCursor),
     Arrow(super::arrow::ArrowCursor),
+    Xlsx(super::xlsx::XlsxCursor),
+    Archive(Box<super::archive::ArchiveCursor>),
 }
 
 impl CurrentCursor {
@@ -265,13 +339,16 @@ impl CurrentCursor {
         match self {
             Self::Formatted(cursor) => cursor.next(ctx),
             Self::Arrow(cursor) => cursor.next_row(ctx),
+            Self::Xlsx(cursor) => cursor.next_row(ctx),
+            Self::Archive(cursor) => cursor.next_row(ctx),
         }
     }
 }
 
 struct FileCursor {
     paths: PathCursor,
-    format: InputFormat,
+    archive_template: Option<ArchiveSpec>,
+    format: Option<InputFormat>,
     schema: InputSchema,
     compression: Compression,
     config: InputConfig,
@@ -301,14 +378,42 @@ impl TableFunctionCursor for FileCursor {
                 self.done = true;
                 return Ok(None);
             };
-            let access = open_access(&path, self.compression, self.format.access())?;
-            self.current = Some(
-                if matches!(self.format.kind(), InputKind::Arrow | InputKind::Parquet) {
+            let path_str = path.to_string_lossy().into_owned();
+            if let Some(template) = &self.archive_template {
+                let spec = archive_spec_for_path(&path_str, template)?;
+                let access_kind = spec.kind.access();
+                let open_path = path.clone();
+                let cursor = super::archive::ArchiveCursor::new(
+                    spec,
+                    ArchiveCursorConfig {
+                        explicit_format: self.format,
+                        inner_compression: self.compression,
+                        schema: self.schema.clone(),
+                        input: self.config,
+                        options: self.options.clone(),
+                        spool_root: self.spool_root.clone(),
+                        protobuf_schema: self.protobuf_schema.clone(),
+                        missing_nulls: self.missing_nulls,
+                        projection: self.projection.clone(),
+                        block_size: self.block_size,
+                    },
+                    move || open_access(&open_path, Compression::None, access_kind),
+                );
+                self.current = Some(CurrentCursor::Archive(Box::new(cursor)));
+                continue;
+            }
+            let format = match self.format {
+                Some(fmt) => fmt,
+                None => InputFormat::for_path(&path_str)?,
+            };
+            let access = open_access(&path, self.compression, format.access())?;
+            self.current = Some(match format.kind() {
+                InputKind::Arrow | InputKind::Parquet => {
                     CurrentCursor::Arrow(super::arrow::ArrowCursor::new(
                         access,
-                        &path.to_string_lossy(),
+                        &path_str,
                         self.compression,
-                        self.format,
+                        format,
                         self.schema.clone(),
                         self.config,
                         &self.options,
@@ -317,22 +422,32 @@ impl TableFunctionCursor for FileCursor {
                         self.block_size,
                         ctx.memory(),
                     )?)
-                } else {
-                    CurrentCursor::Formatted(super::input::FormattedCursor::new_with_config(
-                        access,
-                        &path.to_string_lossy(),
-                        self.compression,
-                        self.format,
-                        self.schema.clone(),
-                        super::input::CursorConfig {
-                            input: self.config,
-                            format: &self.options,
-                            missing_as_null: self.missing_nulls,
-                            protobuf_schema: self.protobuf_schema.clone(),
-                        },
-                    )?)
-                },
-            );
+                }
+                InputKind::Xlsx => CurrentCursor::Xlsx(super::xlsx::XlsxCursor::new(
+                    access,
+                    &path_str,
+                    self.compression,
+                    self.schema.clone(),
+                    self.config,
+                    &self.options,
+                    self.spool_root.clone(),
+                    self.projection.clone(),
+                    self.block_size,
+                )),
+                _ => CurrentCursor::Formatted(super::input::FormattedCursor::new_with_config(
+                    access,
+                    &path_str,
+                    self.compression,
+                    format,
+                    self.schema.clone(),
+                    super::input::CursorConfig {
+                        input: self.config,
+                        format: &self.options,
+                        missing_as_null: self.missing_nulls,
+                        protobuf_schema: self.protobuf_schema.clone(),
+                    },
+                )?),
+            });
         }
     }
 }

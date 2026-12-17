@@ -145,6 +145,19 @@ impl TableFunctionSource for FormatSource {
                 self.memory.clone(),
             )?));
         }
+        if self.format.kind() == InputKind::Xlsx {
+            return Ok(Box::new(super::xlsx::XlsxCursor::new(
+                access,
+                "format",
+                Compression::None,
+                super::input::to_input_schema(&self.columns),
+                self.config,
+                &self.options,
+                self.spool_root.clone(),
+                columns.map(<[usize]>::to_vec),
+                block_size,
+            )));
+        }
         Ok(Box::new(super::input::FormattedCursor::new_with_config(
             access,
             "format",
@@ -180,6 +193,14 @@ fn infer_constant_schema(
             "format",
             Compression::None,
             format,
+            resources,
+        );
+    }
+    if format.kind() == InputKind::Xlsx {
+        return super::xlsx::infer_schema(
+            source_access(format, data),
+            "format",
+            Compression::None,
             resources,
         );
     }
