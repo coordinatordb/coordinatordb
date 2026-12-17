@@ -37,7 +37,7 @@ FROM file('orders.arrowstream');
 
 Both `arrow_file` and `arrow_stream` infer the schema directly from the Arrow metadata and support column pruning when you select a subset of columns.
 
-> `url()` does not support `arrow_file` or `arrow_stream`. Place Arrow files in `user_files` for `file()`, or stream them into `INSERT INTO ... FORMAT arrow_stream`.
+> `url()` reads both `arrow_file` (via HTTP `Range` requests or bounded temporary spool fallback) and `arrow_stream` (sequentially) directly over HTTP(S).
 
 ## 2. Export to Arrow IPC and Tune Compression
 

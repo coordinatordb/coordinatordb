@@ -154,6 +154,10 @@ pub struct FormatOptions {
     pub parquet_rows_per_group: u64,
     pub parquet_bytes_per_group: u64,
     pub max_input_temp_file_bytes: u64,
+    pub xlsx_sheet: String,
+    pub xlsx_range: String,
+    pub xlsx_header: bool,
+    pub xlsx_skip_empty_rows: bool,
 }
 
 impl Default for FormatOptions {
@@ -173,6 +177,10 @@ impl Default for FormatOptions {
             parquet_rows_per_group: 1_000_000,
             parquet_bytes_per_group: 512 << 20,
             max_input_temp_file_bytes: 1 << 30,
+            xlsx_sheet: String::new(),
+            xlsx_range: String::new(),
+            xlsx_header: true,
+            xlsx_skip_empty_rows: true,
         }
     }
 }
@@ -187,6 +195,8 @@ impl FormatOptions {
                 .protobuf_schema_root
                 .as_ref()
                 .map_or(0, |path| path.as_os_str().len())
+            + self.xlsx_sheet.capacity()
+            + self.xlsx_range.capacity()
     }
 }
 
@@ -216,6 +226,10 @@ mod tests {
         assert_eq!(options.parquet_rows_per_group, 1_000_000);
         assert_eq!(options.parquet_bytes_per_group, 536_870_912);
         assert_eq!(options.max_input_temp_file_bytes, 1 << 30);
+        assert!(options.xlsx_sheet.is_empty());
+        assert!(options.xlsx_range.is_empty());
+        assert!(options.xlsx_header);
+        assert!(options.xlsx_skip_empty_rows);
         assert!(options.protobuf_generate_schema);
         assert_eq!(options.regexp_value_format, RegexpValueFormat::Raw);
         assert_eq!(options.messagepack_uuid_format, MessagePackUuidFormat::Ext);

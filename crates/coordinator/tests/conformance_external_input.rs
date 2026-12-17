@@ -2798,3 +2798,398 @@ fn assert_no_input_spools(root: &std::path::Path) {
     }
     visit(root);
 }
+
+#[test]
+fn url_reads_parquet_and_arrow_via_http_range_and_spool_fallback() {
+    let files = Files::new();
+    let mut db = files.open();
+    let parquet = format_fixtures::fixture("simple.parquet");
+    let arrow_file = format_fixtures::fixture("simple.arrow");
+    let arrow_stream = format_fixtures::fixture("simple.arrowstream");
+    let expected = [vec![int(1), text("one")], vec![int(2), null()]];
+
+    // 1. Range-capable server: uses HTTP 206 Range GETs without spooling.
+    let range_server = http::RangeServer::start(parquet.bytes().to_vec(), true, false);
+    assert_rows(
+        &mut db,
+        &format!(
+            "SELECT * FROM url('{}') ORDER BY id",
+            range_server.url("/simple.parquet")
+        ),
+        &expected,
+    );
+    assert!(range_server.range_requests() > 0);
+    assert!(range_server.sent() > 0);
+    assert_rows(
+        &mut db,
+        &format!(
+            "SELECT id FROM url('{}') ORDER BY id",
+            range_server.url("/simple.parquet")
+        ),
+        &[vec![int(1)], vec![int(2)]],
+    );
+    assert_no_input_spools(&files.root);
+
+    // 2. Pre-signed style server that forbids HEAD (403) but supports Range: bytes=0-0.
+    let presigned = http::RangeServer::start(parquet.bytes().to_vec(), true, true);
+    assert_rows(
+        &mut db,
+        &format!(
+            "SELECT * FROM url('{}', 'parquet') ORDER BY id",
+            presigned.url("/signed.parquet?sig=abc")
+        ),
+        &expected,
+    );
+    assert!(presigned.range_requests() > 0);
+
+    // 3. Server without Range support: falls back transparently to bounded InputSpool.
+    let no_range = http::RangeServer::start(parquet.bytes().to_vec(), false, false);
+    assert_rows(
+        &mut db,
+        &format!(
+            "SELECT * FROM url('{}') ORDER BY id",
+            no_range.url("/fallback.parquet")
+        ),
+        &expected,
+    );
+    assert_eq!(no_range.range_requests(), 0);
+    assert_no_input_spools(&files.root);
+
+    // 4. Exceeding max_input_temp_file_bytes on non-Range fallback fails cleanly without leaks.
+    let err = try_query(
+        &mut db,
+        &format!(
+            "SELECT * FROM url('{}') SETTINGS max_input_temp_file_bytes = 16",
+            no_range.url("/fallback.parquet")
+        ),
+    )
+    .unwrap_err();
+    assert_eq!(err.error_code(), ErrorCode::SqlLimitExceeded);
+    assert_no_input_spools(&files.root);
+
+    // 5. Compressed .parquet.gz and Arrow IPC file + stream over url().
+    let gz_server = http::RangeServer::start(gzip(parquet.bytes()), true, false);
+    assert_rows(
+        &mut db,
+        &format!(
+            "SELECT * FROM url('{}') ORDER BY id",
+            gz_server.url("/simple.parquet.gz")
+        ),
+        &expected,
+    );
+    let arrow_file_srv = http::RangeServer::start(arrow_file.bytes().to_vec(), true, false);
+    assert_rows(
+        &mut db,
+        &format!(
+            "SELECT * FROM url('{}') ORDER BY id",
+            arrow_file_srv.url("/simple.arrow")
+        ),
+        &expected,
+    );
+    let arrow_stream_srv = http::RangeServer::start(arrow_stream.bytes().to_vec(), false, false);
+    assert_rows(
+        &mut db,
+        &format!(
+            "SELECT * FROM url('{}') ORDER BY id",
+            arrow_stream_srv.url("/simple.arrowstream")
+        ),
+        &expected,
+    );
+    assert_no_input_spools(&files.root);
+}
+
+fn build_xlsx_bytes(
+    columns: &[coordinator_fileformat::input::InputColumn],
+    rows: &[Vec<coordinator::Value>],
+    sheet_name: &str,
+) -> Vec<u8> {
+    struct StaticSource<'a> {
+        columns: &'a [coordinator_fileformat::input::InputColumn],
+        rows: Option<Vec<Vec<coordinator::Value>>>,
+    }
+    impl coordinator_output::BatchSource for StaticSource<'_> {
+        fn schema(&self) -> &[coordinator_fileformat::input::InputColumn] {
+            self.columns
+        }
+        fn next_batch(&mut self) -> coordinator::Result<Option<coordinator_output::OwnedBatch>> {
+            Ok(self
+                .rows
+                .take()
+                .map(|rows| coordinator_output::OwnedBatch { first_row: 0, rows }))
+        }
+    }
+    let mut source = StaticSource {
+        columns,
+        rows: Some(rows.to_vec()),
+    };
+    let mut options = coordinator_fileformat::options::FormatOptions::default();
+    if !sheet_name.is_empty() {
+        options.xlsx_sheet = sheet_name.to_owned();
+    }
+    let mut out = Vec::new();
+    coordinator_output::render(
+        &mut source,
+        coordinator_output::Format::XLSX,
+        coordinator_output::Style::Plain,
+        &options,
+        &mut out,
+    )
+    .unwrap();
+    out
+}
+
+#[test]
+fn url_and_file_read_and_write_xlsx_with_options() {
+    let files = Files::new();
+    let columns = vec![
+        coordinator_fileformat::input::InputColumn::new("id", coordinator::DataType::Int64),
+        coordinator_fileformat::input::InputColumn::new(
+            "name",
+            coordinator::DataType::String.make_nullable(),
+        ),
+        coordinator_fileformat::input::InputColumn::new("score", coordinator::DataType::Float64),
+    ];
+    let rows = vec![
+        vec![int(1), text("alice"), Value::Float64(9.5)],
+        vec![int(2), null(), Value::Float64(7.25)],
+        vec![int(3), text("carol"), Value::Float64(8.0)],
+    ];
+    let xlsx_bytes = build_xlsx_bytes(&columns, &rows, "Sales");
+    files.write("report.xlsx", &xlsx_bytes);
+    let mut db = files.open();
+
+    // Local file() with schema inference and projection.
+    assert_rows(
+        &mut db,
+        "SELECT id, name, score FROM file('report.xlsx') ORDER BY id",
+        &rows,
+    );
+    assert_rows(
+        &mut db,
+        "SELECT name FROM file('report.xlsx') WHERE id = 3",
+        &[vec![text("carol")]],
+    );
+
+    // Remote url() with Range and explicit sheet/range settings.
+    let srv = http::RangeServer::start(xlsx_bytes.clone(), true, false);
+    assert_rows(
+        &mut db,
+        &format!(
+            "SELECT id, name FROM url('{}') ORDER BY id SETTINGS xlsx_sheet = 'Sales', xlsx_range = 'A1:B3'",
+            srv.url("/report.xlsx")
+        ),
+        &[vec![int(1), text("alice")], vec![int(2), null()]],
+    );
+    assert_rows(
+        &mut db,
+        &format!(
+            "SELECT * FROM url('{}', 'xlsx', 'id Int64, name Nullable(String), score Float64') ORDER BY id SETTINGS xlsx_sheet = '1'",
+            srv.url("/report.xlsx")
+        ),
+        &rows,
+    );
+
+    // Without header row: reads row 1 as data when structure is strings.
+    assert_rows(
+        &mut db,
+        &format!(
+            "SELECT c1, c2 FROM url('{}') LIMIT 1 SETTINGS xlsx_header = 0",
+            srv.url("/report.xlsx")
+        ),
+        &[vec![text("id"), text("name")]],
+    );
+
+    // Non-Range fallback + corrupted XLSX error code.
+    let bad_srv = http::RangeServer::start(b"not-an-xlsx-file".to_vec(), false, false);
+    let err = try_query(
+        &mut db,
+        &format!("SELECT * FROM url('{}')", bad_srv.url("/broken.xlsx")),
+    )
+    .unwrap_err();
+    assert_eq!(err.error_code(), ErrorCode::FormatError);
+    assert_no_input_spools(&files.root);
+}
+
+fn build_zip_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut buf = std::io::Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut buf);
+        let opts = zip::write::SimpleFileOptions::default();
+        for (name, data) in entries {
+            writer.start_file(*name, opts).unwrap();
+            std::io::Write::write_all(&mut writer, data).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    buf.into_inner()
+}
+
+fn build_tar_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    {
+        let mut builder = tar::Builder::new(&mut out);
+        for (name, data) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_cksum();
+            builder.append_data(&mut header, *name, *data).unwrap();
+        }
+        builder.finish().unwrap();
+    }
+    out
+}
+
+fn build_7z_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut buf = std::io::Cursor::new(Vec::new());
+    {
+        let mut writer = sevenz_rust2::ArchiveWriter::new(&mut buf).unwrap();
+        for (name, data) in entries {
+            let entry = sevenz_rust2::ArchiveEntry::new_file(name);
+            writer
+                .push_archive_entry(entry, Some(std::io::Cursor::new(*data)))
+                .unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    buf.into_inner()
+}
+
+#[test]
+fn url_and_file_read_zip_tar_tar_gz_tar_zst_and_7z_archives() {
+    let files = Files::new();
+    let parquet = format_fixtures::fixture("simple.parquet");
+
+    // 1. Multi-file ZIP over HTTP Range + single-file ZIP auto-open + multi-file without `::` error.
+    let multi_zip = build_zip_bytes(&[
+        ("data/part_1.csv", b"id,name\n1,a\n"),
+        ("data/part_2.csv", b"id,name\n2,b\n"),
+        ("other/skip.csv", b"id,name\n99,z\n"),
+    ]);
+    let single_zip = build_zip_bytes(&[("only.csv", b"id,name\n7,solo\n")]);
+    files.write("local.zip", &multi_zip);
+
+    let zip_srv = http::RangeServer::start(multi_zip, true, false);
+    let single_srv = http::RangeServer::start(single_zip, true, false);
+
+    // 2. Streaming .tar.gz with JSONLines and .tar.zst with nested Parquet.
+    let tar_gz = gzip(&build_tar_bytes(&[
+        ("logs/2026/a.jsonl", b"{\"id\":10}\n{\"id\":20}\n"),
+        ("logs/2026/b.jsonl", b"{\"id\":30}\n"),
+    ]));
+    let tar_zst = zstd(&build_tar_bytes(&[(
+        "nested/simple.parquet",
+        parquet.bytes(),
+    )]));
+    let tgz_srv = http::RangeServer::start(tar_gz, false, false);
+    let tzst_srv = http::RangeServer::start(tar_zst, false, false);
+
+    // 3. 7Z archive with brace-expanded member glob.
+    let sevenz = build_7z_bytes(&[
+        ("part_1.csv", b"id\n100\n"),
+        ("part_2.csv", b"id\n200\n"),
+        ("part_3.csv", b"id\n300\n"),
+    ]);
+    files.write("bundle.7z", &sevenz);
+    let sz_srv = http::RangeServer::start(sevenz, true, false);
+
+    let mut db = files.open();
+
+    // ZIP with `::` glob via url() and file().
+    assert_rows(
+        &mut db,
+        &format!(
+            "SELECT * FROM url('{} :: data/part_*.csv', 'csv_with_column_names') ORDER BY id",
+            zip_srv.url("/archive.zip")
+        ),
+        &[vec![int(1), text("a")], vec![int(2), text("b")]],
+    );
+    assert!(zip_srv.range_requests() > 0);
+
+    assert_rows(
+        &mut db,
+        "SELECT * FROM file('local.zip :: data/*.csv', 'csv_with_column_names') ORDER BY id",
+        &[vec![int(1), text("a")], vec![int(2), text("b")]],
+    );
+
+    // Single-file ZIP auto-open without `::`.
+    assert_rows(
+        &mut db,
+        &format!(
+            "SELECT * FROM url('{}', 'csv_with_column_names')",
+            single_srv.url("/single.zip")
+        ),
+        &[vec![int(7), text("solo")]],
+    );
+
+    // Multi-file ZIP without `::` fails with InvalidArgument hint.
+    let multi_err = try_query(
+        &mut db,
+        &format!(
+            "SELECT * FROM url('{}', 'csv_with_column_names')",
+            zip_srv.url("/archive.zip")
+        ),
+    )
+    .unwrap_err();
+    assert_eq!(multi_err.error_code(), ErrorCode::InvalidArgument);
+
+    // Streaming .tar.gz with glob.
+    assert_rows(
+        &mut db,
+        &format!(
+            "SELECT id FROM url('{} :: logs/2026/*.jsonl') ORDER BY id",
+            tgz_srv.url("/logs.tar.gz")
+        ),
+        &[vec![int(10)], vec![int(20)], vec![int(30)]],
+    );
+
+    // Nested Parquet inside streaming .tar.zst.
+    assert_rows(
+        &mut db,
+        &format!(
+            "SELECT * FROM url('{} :: nested/*.parquet') ORDER BY id",
+            tzst_srv.url("/bundle.tar.zst")
+        ),
+        &[vec![int(1), text("one")], vec![int(2), null()]],
+    );
+
+    // 7Z with brace glob over url() and local file().
+    assert_rows(
+        &mut db,
+        &format!(
+            "SELECT * FROM url('{} :: part_{{1..2}}.csv', 'csv_with_column_names') ORDER BY id",
+            sz_srv.url("/bundle.7z")
+        ),
+        &[vec![int(100)], vec![int(200)]],
+    );
+    assert_rows(
+        &mut db,
+        "SELECT * FROM file('bundle.7z :: part_{2..3}.csv', 'csv_with_column_names') ORDER BY id",
+        &[vec![int(200)], vec![int(300)]],
+    );
+
+    // Corrupted archive and unmatched glob errors.
+    let bad_zip = http::RangeServer::start(b"not-a-zip".to_vec(), true, false);
+    let err = try_query(
+        &mut db,
+        &format!(
+            "SELECT * FROM url('{} :: *.csv', 'csv')",
+            bad_zip.url("/broken.zip")
+        ),
+    )
+    .unwrap_err();
+    assert_eq!(err.error_code(), ErrorCode::CannotDecompress);
+
+    let miss_err = try_query(
+        &mut db,
+        &format!(
+            "SELECT * FROM url('{} :: missing/*.csv', 'csv')",
+            zip_srv.url("/archive.zip")
+        ),
+    )
+    .unwrap_err();
+    assert_eq!(
+        miss_err.error_code(),
+        ErrorCode::CannotExtractTableStructure
+    );
+    assert_no_input_spools(&files.root);
+}

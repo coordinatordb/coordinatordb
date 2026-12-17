@@ -45,7 +45,7 @@ FROM url(
 LIMIT 10;
 ```
 
-Note that `url()` does not support `parquet`, `arrow_file`, or `arrow_stream` — download those formats into `user_files` for `file()` or pipe them into `INSERT INTO ... FORMAT parquet`.
+`url()` also supports `parquet`, `arrow_file`, `arrow_stream`, `xlsx`, and archive containers (`.zip`, `.tar`, `.tar.gz`, `.tar.zst`, `.7z` via `archive_url :: member_glob`), using HTTP `Range` requests when available and automatically falling back to a bounded temporary spool (`max_input_temp_file_bytes`).
 
 ## Related
 

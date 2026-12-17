@@ -40,13 +40,14 @@ ORDER BY name;
 
 ## Remote Endpoints with `url()`
 
-`url()` streams read-only datasets over `http://` and `https://` with automatic `.gz` / `.zst` decompression:
+`url()` reads remote datasets over `http://` and `https://` across streaming formats (with automatic `.gz` / `.zst` decompression), random-access formats (`parquet`, `arrow_file`, `xlsx`), and archives (`.zip`, `.tar`, `.tar.gz`/`.tgz`, `.tar.zst`/`.tzst`, `.7z`):
 
 ```sql
-url(URL [, format] [, structure])
+url(URL [, format] [, structure] [, compression])
 ```
 
 ```sql
+-- Streaming compressed JSON Lines
 SELECT id, amount
 FROM url(
     'https://example.com/orders.jsonl.gz',
@@ -54,10 +55,27 @@ FROM url(
     'id UInt64, amount Float64'
 )
 LIMIT 10;
+
+-- Remote Parquet via HTTP Range requests with column projection pushdown
+SELECT id, amount
+FROM url('https://example.com/orders.parquet')
+WHERE amount > 100;
+
+-- Remote Excel workbook with sheet and cell range selection
+SELECT *
+FROM url('https://example.com/report.xlsx')
+SETTINGS xlsx_sheet = 'Sales', xlsx_range = 'A1:D100';
+
+-- Query matching files inside a remote archive using `::`
+SELECT *
+FROM url('https://example.com/bundle.zip :: data/part_*.csv', 'csv_with_column_names');
+
+SELECT *
+FROM url('https://example.com/logs.tar.gz :: 2026/{01..03}/*.jsonl');
 ```
 
 - Pass an explicit `structure` to avoid the extra preview HTTP `GET` request used for schema inference.
-- `url()` does not support `parquet`, `arrow_file`, or `arrow_stream` — download those into `user_files` for `file()` or pipe them into `INSERT INTO ... FORMAT parquet`.
+- `url()` supports all built-in input formats, including `parquet`, `arrow_file`, `arrow_stream`, and `xlsx` (using HTTP `Range` requests with column projection pushdown when supported by the server, or automatically falling back to a bounded temporary spool limited by `max_input_temp_file_bytes`), as well as `.zip`, `.tar`, `.tar.gz`/`.tgz`, `.tar.zst`/`.tzst`, and `.7z` archives via `archive_url :: member_glob` syntax (or without `::` for single-file archives).
 
 ## Object Storage with `s3()`, `r2()`, `s3Cluster()`, and `r2Cluster()`
 
@@ -84,7 +102,7 @@ FROM orders
 GROUP BY region;
 ```
 
-- **All formats & compression**: streams CSV, TSV, JSON Lines, Protobuf, MessagePack, and NumPy with automatic `.gz` / `.zst` decompression, and reads `parquet` and `arrow_file` via HTTP Range requests with footer prefetching and column projection pushdown.
+- **All formats, spreadsheets, archives & compression**: streams CSV, TSV, JSON Lines, Protobuf, MessagePack, and NumPy with automatic `.gz` / `.zst` decompression; reads `parquet`, `arrow_file`, and `xlsx` via HTTP Range requests with footer prefetching and column projection pushdown; and extracts `.zip`, `.tar`, `.tar.gz`/`.tgz`, `.tar.zst`/`.tzst`, and `.7z` archive members via `archive_key :: member_glob` syntax.
 - **Globs & parallelism**: supports `*`, `**`, `?`, `{a,b}`, and `{N..M}` expansion with parallel multi-object reading; select hidden virtual columns `_file`, `_path`, and `_size` explicitly when needed.
 - **Cluster execution**: `s3Cluster('default', ...)` and `r2Cluster('default', ...)` list matching objects once on the coordinator, balance keys by byte size across live shards, and stream-merge results (or export in parallel with `{shard}` placeholders).
 - **Security**: inspect configured `<connections>` without credentials via `SELECT * FROM system.storage_connections;`. Inline `secret_access_key` and `session_token` values are automatically redacted to `'***'` in server logs, `system.running_queries`, and `system.client_history`; `credentials_from_env` is allowed only in `config.xml` and rejected in inline SQL.

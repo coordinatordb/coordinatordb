@@ -13,6 +13,7 @@ use std::io::BufReader;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use coordinator_fileformat::archive::{ArchiveSpec, parse_archive_spec};
 use coordinator_fileformat::compression::Compression;
 use coordinator_fileformat::format::{AccessKind, FormatFamily, InputFormat, InputKind};
 use coordinator_fileformat::input::{InputConfig, InputSchema};
@@ -23,6 +24,7 @@ use coordinator_output::{BatchSource, Format as OutputFormat, Style};
 use coordinator_sql::{Literal, NumberValue};
 use coordinator_types::{DataType, Error, ErrorCode, Result, Row, Value};
 
+use super::archive::ArchiveCursorConfig;
 use super::file::{constant_name, constant_paths, constant_string};
 use super::glob::{
     MAX_EXPANDED_PATHS, expand_braces_bounded, glob_match, has_glob_meta, literal_prefix,
@@ -309,6 +311,8 @@ struct ParsedTarget {
     client: Arc<dyn ObjectStorageClient>,
     /** Bucket-relative key patterns (already prefixed with connection `base_prefix` when named). */
     raw_keys: Vec<String>,
+    /** Optional archive selector (`archive :: member_glob` or single-file auto-open). */
+    archive_template: Option<ArchiveSpec>,
     /** Optional positional format, structure, compression arguments. */
     format_arg: Option<String>,
     structure_arg: Option<String>,
@@ -359,11 +363,15 @@ fn parse_target(
     })?;
 
     let first = constant_string(&positional[0])?;
-    let (client, raw_keys, opt_offset) = if first.contains("://") {
+    let (client, raw_keys, archive_template, opt_offset) = if first.contains("://") {
         // Inline URL mode: s3('s3://bucket/key', [format, [structure, [compression]]], [SETTINGS ...])
-        let (spec, key_pattern) = parse_inline_url(kind, &first, &settings)?;
+        let archive = parse_archive_spec(&first)?;
+        let outer_url = archive
+            .as_ref()
+            .map_or(first.as_str(), |spec| spec.outer.as_str());
+        let (spec, key_pattern) = parse_inline_url(kind, outer_url, &settings)?;
         let client = provider.open_inline(&spec)?;
-        (client, vec![key_pattern], 1usize)
+        (client, vec![key_pattern], archive, 1usize)
     } else {
         // Named connection mode: s3('conn_name', 'path' | ['p1', 'p2'], [format, [structure, [compression]]], [SETTINGS ...])
         if positional.len() < 2 {
@@ -391,10 +399,24 @@ fn parse_target(
         let paths = constant_paths(&positional[1])?;
         let base = client.base_prefix();
         let mut keys = Vec::with_capacity(paths.len());
+        let mut archive_template: Option<ArchiveSpec> = None;
         for p in paths {
-            keys.push(join_under_prefix(base, &p)?);
+            if let Some(spec) = parse_archive_spec(&p)? {
+                if let Some(existing) = &archive_template
+                    && existing.member_pattern != spec.member_pattern
+                {
+                    return Err(Error::new(
+                        ErrorCode::InvalidArgument,
+                        "All archive keys in one object-storage call must use the same '::' member pattern",
+                    ));
+                }
+                keys.push(join_under_prefix(base, &spec.outer)?);
+                archive_template = Some(spec);
+            } else {
+                keys.push(join_under_prefix(base, &p)?);
+            }
         }
-        (client, keys, 2usize)
+        (client, keys, archive_template, 2usize)
     };
 
     if positional.len() > opt_offset + 3 {
@@ -442,6 +464,7 @@ fn parse_target(
     Ok(ParsedTarget {
         client,
         raw_keys,
+        archive_template,
         format_arg,
         structure_arg,
         compression_arg,
@@ -813,9 +836,14 @@ fn bind_object_read(
         .map(|m| m.key.as_str())
         .or_else(|| parsed.raw_keys.first().map(String::as_str))
         .unwrap_or_default();
-    let format = match parsed.format_arg.as_deref() {
-        Some(name) => InputFormat::resolve(name)?,
-        None => InputFormat::for_path(sample_path)?,
+    let explicit_format = match parsed.format_arg.as_deref() {
+        Some(name) => Some(InputFormat::resolve(name)?),
+        None => None,
+    };
+    let mut format = match (&parsed.archive_template, explicit_format) {
+        (_, Some(format)) => Some(format),
+        (Some(spec), None) => spec.infer_format_from_pattern(),
+        (None, None) => Some(InputFormat::for_path(sample_path)?),
     };
     let compression = parsed.compression_arg.unwrap_or(Compression::Auto);
 
@@ -828,30 +856,55 @@ fn bind_object_read(
                     "No objects match the requested path; specify the structure manually",
                 )
             })?;
+            let member_key = parsed
+                .archive_template
+                .as_ref()
+                .map(|spec| format!("::{}", spec.member_pattern.as_deref().unwrap_or("*")))
+                .unwrap_or_default();
             let cache_key = format!(
-                "{}{}?etag={}",
+                "{}{}{}?etag={}",
                 parsed.client.display_uri(),
                 first.key,
+                member_key,
                 first.e_tag.as_deref().unwrap_or("")
             );
+            let cache_format = format.map_or("auto", InputFormat::name);
             let schema = match resources.cache.get(
                 &cache_key,
-                format.name(),
+                cache_format,
                 resources.input,
                 &resources.format_options,
             ) {
                 Some(cached) => cached,
                 None => {
-                    let inferred = infer_object_schema(
-                        &parsed.client,
-                        first,
-                        format,
-                        compression,
-                        &resources,
-                    )?;
+                    let inferred = if let Some(template) = &parsed.archive_template {
+                        let spec = object_archive_spec(&first.key, template)?;
+                        let access = open_object_access(
+                            &parsed.client,
+                            first,
+                            Compression::None,
+                            spec.kind.access(),
+                            &resources.memory,
+                            resources.check.clone(),
+                        )?;
+                        let (inferred_format, schema) = super::archive::infer_archive_schema(
+                            access,
+                            &spec,
+                            format,
+                            compression,
+                            &resources,
+                        )?;
+                        if format.is_none() {
+                            format = Some(inferred_format);
+                        }
+                        schema
+                    } else {
+                        let fmt = format.expect("non-archive object always resolves format");
+                        infer_object_schema(&parsed.client, first, fmt, compression, &resources)?
+                    };
                     resources.cache.insert(
                         &cache_key,
-                        format.name(),
+                        cache_format,
                         resources.input,
                         &resources.format_options,
                         inferred.clone(),
@@ -864,13 +917,14 @@ fn bind_object_read(
         }
     };
 
-    let protobuf_schema = if matches!(
-        format.kind(),
-        InputKind::Rows {
-            family: FormatFamily::Protobuf,
-            ..
-        }
-    ) {
+    let protobuf_schema = if let Some(fmt) = format
+        && matches!(
+            fmt.kind(),
+            InputKind::Rows {
+                family: FormatFamily::Protobuf,
+                ..
+            }
+        ) {
         Some(coordinator_fileformat::protobuf::Schema::bind(
             &super::input::to_input_schema(&data_columns),
             resources.input,
@@ -897,9 +951,20 @@ fn bind_object_read(
         }
     }
 
+    let missing_nulls = host.insert_source()
+        && format.is_some_and(|fmt| {
+            matches!(
+                fmt.kind(),
+                InputKind::Rows {
+                    family: FormatFamily::Protobuf,
+                    ..
+                }
+            )
+        });
     let source = Arc::new(ObjectStorageSource {
         client: parsed.client,
         objects: Arc::new(objects),
+        archive_template: parsed.archive_template,
         format,
         data_columns,
         virtuals,
@@ -908,14 +973,7 @@ fn bind_object_read(
         options: resources.format_options.clone(),
         spool_root: resources.spool_root.clone(),
         protobuf_schema,
-        missing_nulls: host.insert_source()
-            && matches!(
-                format.kind(),
-                InputKind::Rows {
-                    family: FormatFamily::Protobuf,
-                    ..
-                }
-            ),
+        missing_nulls,
         check: resources.check.clone(),
     });
 
@@ -948,6 +1006,19 @@ fn open_object_access(
     }
 }
 
+fn object_archive_spec(key: &str, template: &ArchiveSpec) -> Result<ArchiveSpec> {
+    let raw = match &template.member_pattern {
+        Some(pattern) => format!("{key}::{pattern}"),
+        None => key.to_owned(),
+    };
+    parse_archive_spec(&raw)?.ok_or_else(|| {
+        Error::new(
+            ErrorCode::UnsupportedFeature,
+            format!("Unsupported archive format in object key '{key}'"),
+        )
+    })
+}
+
 fn infer_object_schema(
     client: &Arc<dyn ObjectStorageClient>,
     meta: &ObjectMeta,
@@ -967,6 +1038,17 @@ fn infer_object_schema(
         )?;
         return super::arrow::infer_schema(access, &meta.key, compression, format, resources);
     }
+    if format.kind() == InputKind::Xlsx {
+        let access = open_object_access(
+            client,
+            meta,
+            compression,
+            AccessKind::RandomAccess,
+            &resources.memory,
+            resources.check.clone(),
+        )?;
+        return super::xlsx::infer_schema(access, &meta.key, compression, resources);
+    }
     let stream = client.open_stream(&meta.key)?;
     let mut reader = compression.reader(BufReader::new(stream), &meta.key)?;
     let mut held = coordinator_memory::Reservation::new(&resources.memory);
@@ -984,7 +1066,8 @@ fn infer_object_schema(
 struct ObjectStorageSource {
     client: Arc<dyn ObjectStorageClient>,
     objects: Arc<Vec<ObjectMeta>>,
-    format: InputFormat,
+    archive_template: Option<ArchiveSpec>,
+    format: Option<InputFormat>,
     data_columns: Vec<TableFunctionColumn>,
     virtuals: Vec<VirtualColumnKind>,
     compression: Compression,
@@ -1022,6 +1105,7 @@ impl ObjectStorageSource {
         ObjectStorageCursor {
             client: Arc::clone(&self.client),
             pending: slice,
+            archive_template: self.archive_template.clone(),
             format: self.format,
             schema: super::input::to_input_schema(&self.data_columns),
             virtuals: self.virtuals.clone(),
@@ -1063,6 +1147,7 @@ impl TableFunctionSource for ObjectStorageSource {
             source: ObjectStorageSource {
                 client: Arc::clone(&self.client),
                 objects: Arc::clone(&self.objects),
+                archive_template: self.archive_template.clone(),
                 format: self.format,
                 data_columns: self.data_columns.clone(),
                 virtuals: self.virtuals.clone(),
@@ -1118,6 +1203,8 @@ impl TableFunctionMorsels for ObjectStorageMorsels {
 enum CurrentObjectCursor {
     Formatted(super::input::FormattedCursor),
     Arrow(super::arrow::ArrowCursor),
+    Xlsx(super::xlsx::XlsxCursor),
+    Archive(Box<super::archive::ArchiveCursor>),
 }
 
 impl CurrentObjectCursor {
@@ -1125,6 +1212,15 @@ impl CurrentObjectCursor {
         match self {
             Self::Formatted(cursor) => cursor.next(ctx),
             Self::Arrow(cursor) => cursor.next_row(ctx),
+            Self::Xlsx(cursor) => cursor.next_row(ctx),
+            Self::Archive(cursor) => cursor.next_row(ctx),
+        }
+    }
+
+    fn archive_member(&self) -> Option<(&str, Option<u64>)> {
+        match self {
+            Self::Archive(cursor) => cursor.current_member(),
+            _ => None,
         }
     }
 }
@@ -1132,7 +1228,8 @@ impl CurrentObjectCursor {
 struct ObjectStorageCursor {
     client: Arc<dyn ObjectStorageClient>,
     pending: VecDeque<ObjectMeta>,
-    format: InputFormat,
+    archive_template: Option<ArchiveSpec>,
+    format: Option<InputFormat>,
     schema: InputSchema,
     virtuals: Vec<VirtualColumnKind>,
     virtual_included: Vec<bool>,
@@ -1156,8 +1253,9 @@ impl TableFunctionCursor for ObjectStorageCursor {
             if let Some(current) = &mut self.current {
                 if let Some(mut row) = current.next(ctx)? {
                     if !self.virtuals.is_empty()
-                        && let Some((file_name, full_path, size)) = &self.current_meta
+                        && let Some((obj_file_name, obj_full_path, obj_size)) = &self.current_meta
                     {
+                        let archive_member = current.archive_member();
                         row.reserve(self.virtuals.len());
                         for (kind, include) in self.virtuals.iter().zip(&self.virtual_included) {
                             if !*include {
@@ -1171,12 +1269,28 @@ impl TableFunctionCursor for ObjectStorageCursor {
                             } else {
                                 row.push(match kind {
                                     VirtualColumnKind::File => {
-                                        Value::String(file_name.as_bytes().to_vec().into())
+                                        let name = match archive_member {
+                                            Some((member, _)) => {
+                                                member.rsplit('/').next().unwrap_or(member)
+                                            }
+                                            None => obj_file_name.as_str(),
+                                        };
+                                        Value::String(name.as_bytes().to_vec().into())
                                     }
                                     VirtualColumnKind::Path => {
-                                        Value::String(full_path.as_bytes().to_vec().into())
+                                        if let Some((member, _)) = archive_member {
+                                            let path = format!("{obj_full_path}::{member}");
+                                            Value::String(path.into_bytes().into())
+                                        } else {
+                                            Value::String(obj_full_path.as_bytes().to_vec().into())
+                                        }
                                     }
-                                    VirtualColumnKind::Size => Value::UInt64(*size),
+                                    VirtualColumnKind::Size => {
+                                        let sz = archive_member
+                                            .and_then(|(_, sz)| sz)
+                                            .unwrap_or(*obj_size);
+                                        Value::UInt64(sz)
+                                    }
                                 });
                             }
                         }
@@ -1194,43 +1308,6 @@ impl TableFunctionCursor for ObjectStorageCursor {
                 self.done = true;
                 return Ok(None);
             };
-            let access = open_object_access(
-                &self.client,
-                &meta,
-                self.compression,
-                self.format.access(),
-                &ctx.memory(),
-                self.check.clone(),
-            )?;
-            let cursor = if matches!(self.format.kind(), InputKind::Arrow | InputKind::Parquet) {
-                CurrentObjectCursor::Arrow(super::arrow::ArrowCursor::new(
-                    access,
-                    &meta.key,
-                    self.compression,
-                    self.format,
-                    self.schema.clone(),
-                    self.config,
-                    &self.options,
-                    self.spool_root.clone(),
-                    self.data_projection.clone(),
-                    self.block_size,
-                    ctx.memory(),
-                )?)
-            } else {
-                CurrentObjectCursor::Formatted(super::input::FormattedCursor::new_with_config(
-                    access,
-                    &meta.key,
-                    self.compression,
-                    self.format,
-                    self.schema.clone(),
-                    super::input::CursorConfig {
-                        input: self.config,
-                        format: &self.options,
-                        missing_as_null: self.missing_nulls,
-                        protobuf_schema: self.protobuf_schema.clone(),
-                    },
-                )?)
-            };
             let file_name = meta.key.rsplit('/').next().unwrap_or(&meta.key).to_string();
             let root = self.client.display_uri();
             let base_prefix = self.client.base_prefix();
@@ -1241,6 +1318,97 @@ impl TableFunctionCursor for ObjectStorageCursor {
                 root
             };
             let full_path = format!("{display_root}{}", meta.key);
+            if let Some(template) = &self.archive_template {
+                let spec = object_archive_spec(&meta.key, template)?;
+                let kind_access = spec.kind.access();
+                let client = Arc::clone(&self.client);
+                let meta_clone = meta.clone();
+                let mem = ctx.memory();
+                let check = self.check.clone();
+                let cursor = super::archive::ArchiveCursor::new(
+                    spec,
+                    ArchiveCursorConfig {
+                        explicit_format: self.format,
+                        inner_compression: self.compression,
+                        schema: self.schema.clone(),
+                        input: self.config,
+                        options: self.options.clone(),
+                        spool_root: self.spool_root.clone(),
+                        protobuf_schema: self.protobuf_schema.clone(),
+                        missing_nulls: self.missing_nulls,
+                        projection: self.data_projection.clone(),
+                        block_size: self.block_size,
+                    },
+                    move || {
+                        open_object_access(
+                            &client,
+                            &meta_clone,
+                            Compression::None,
+                            kind_access,
+                            &mem,
+                            check,
+                        )
+                    },
+                );
+                self.current_meta = Some((file_name, full_path, meta.size));
+                self.current = Some(CurrentObjectCursor::Archive(Box::new(cursor)));
+                continue;
+            }
+            let format = match self.format {
+                Some(fmt) => fmt,
+                None => InputFormat::for_path(&meta.key)?,
+            };
+            let access = open_object_access(
+                &self.client,
+                &meta,
+                self.compression,
+                format.access(),
+                &ctx.memory(),
+                self.check.clone(),
+            )?;
+            let cursor = match format.kind() {
+                InputKind::Arrow | InputKind::Parquet => {
+                    CurrentObjectCursor::Arrow(super::arrow::ArrowCursor::new(
+                        access,
+                        &meta.key,
+                        self.compression,
+                        format,
+                        self.schema.clone(),
+                        self.config,
+                        &self.options,
+                        self.spool_root.clone(),
+                        self.data_projection.clone(),
+                        self.block_size,
+                        ctx.memory(),
+                    )?)
+                }
+                InputKind::Xlsx => CurrentObjectCursor::Xlsx(super::xlsx::XlsxCursor::new(
+                    access,
+                    &meta.key,
+                    self.compression,
+                    self.schema.clone(),
+                    self.config,
+                    &self.options,
+                    self.spool_root.clone(),
+                    self.data_projection.clone(),
+                    self.block_size,
+                )),
+                _ => {
+                    CurrentObjectCursor::Formatted(super::input::FormattedCursor::new_with_config(
+                        access,
+                        &meta.key,
+                        self.compression,
+                        format,
+                        self.schema.clone(),
+                        super::input::CursorConfig {
+                            input: self.config,
+                            format: &self.options,
+                            missing_as_null: self.missing_nulls,
+                            protobuf_schema: self.protobuf_schema.clone(),
+                        },
+                    )?)
+                }
+            };
             self.current_meta = Some((file_name, full_path, meta.size));
             self.current = Some(cursor);
         }
@@ -1261,6 +1429,12 @@ fn bind_object_sink(
                 "Cannot write to read-only object storage target {}",
                 parsed.client.display_uri()
             ),
+        ));
+    }
+    if parsed.archive_template.is_some() {
+        return Err(Error::new(
+            ErrorCode::UnsupportedFeature,
+            "INSERT INTO FUNCTION does not support writing directly into archive containers",
         ));
     }
     if parsed.raw_keys.len() != 1 {

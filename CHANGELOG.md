@@ -5,6 +5,30 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.21] - 2026-12-17
+
+### Added
+
+- **Remote Parquet/Arrow IPC, Excel (`xlsx`), and archive containers across `url()`, `file()`, `s3()`, and `r2()`:**
+  - Generalized HTTP `Range` reading (`BufferedRangeReader`) with `HEAD` and `Range: bytes=0-0` probing, `128 KiB` tail prefetching, `1 MiB` forward read-ahead, column projection pushdown, SSRF checks on every redirect/range hop, and automatic fallback to a bounded `InputSpool` (`max_input_temp_file_bytes`).
+  - Added `url()` support for:
+    - `parquet`
+    - `arrow_file`
+    - `arrow_stream`
+    - `xlsx`
+    - optional 4th `compression` argument (`auto`, `none`, `gzip`, `zstd`)
+  - Added the built-in `xlsx` format (`system.data_formats`) for streaming worksheet input (via `calamine`) and workbook export (`FORMAT xlsx` via `rust_xlsxwriter`) with four typed settings:
+    - `xlsx_sheet`
+    - `xlsx_range`
+    - `xlsx_header`
+    - `xlsx_skip_empty_rows`
+  - Added a shared pure-Rust archive layer (`coordinator_fileformat::archive`) supporting `archive :: member_glob` (with `*`, `?`, `**`, `{a,b}`, `{N..M}` expansion) and single-file auto-open across `url()`, `file()`, `s3()`, and `r2()` for:
+    - `.zip`
+    - `.tar`
+    - `.tar.gz` / `.tgz`
+    - `.tar.zst` / `.tzst`
+    - `.7z`
+
 ## [0.1.20] - 2026-12-16
 
 ### Added
@@ -861,6 +885,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Documentation intro:** Fixed introductory documentation copy.
 
+[0.1.21]: https://github.com/coordinatordb/coordinatordb/compare/0.1.20...0.1.21
 [0.1.20]: https://github.com/coordinatordb/coordinatordb/compare/0.1.19...0.1.20
 [0.1.19]: https://github.com/coordinatordb/coordinatordb/compare/0.1.18...0.1.19
 [0.1.18]: https://github.com/coordinatordb/coordinatordb/compare/0.1.17...0.1.18

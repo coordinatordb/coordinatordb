@@ -189,7 +189,7 @@ Connect equal-peer nodes into a sharded, replicated cluster with `async` and `se
 
 ## Storage & Formats
 
-CoordinatorDB reads and writes **Parquet**, **Apache Arrow IPC**, **CSV**, **TSV**, **JSON Lines**, **Protocol Buffers**, **MessagePack**, and **NumPy** with automatic gzip and Zstandard decompression. Storage integrates natively with local disks, **AWS S3**, **Cloudflare R2**, and **MinIO / S3-compatible** buckets. See [Import & Export](https://coordinatordb.com/docs/data/overview) and [Disks & Storage Policies](https://coordinatordb.com/docs/operations/storage/disks-and-policies).
+CoordinatorDB reads and writes **Parquet**, **Apache Arrow IPC**, **Excel (`.xlsx`)**, **CSV**, **TSV**, **JSON Lines**, **Protocol Buffers**, **MessagePack**, and **NumPy** with automatic gzip and Zstandard decompression, plus direct queries inside **`.zip`**, **`.tar`**, **`.tar.gz`**, **`.tar.zst`**, and **`.7z`** archives across `url()`, `file()`, `s3()`, and `r2()`. Storage integrates natively with local disks, **AWS S3**, **Cloudflare R2**, and **MinIO / S3-compatible** buckets. See [Import & Export](https://coordinatordb.com/docs/data/overview) and [Disks & Storage Policies](https://coordinatordb.com/docs/operations/storage/disks-and-policies).
 
 ## Development
 

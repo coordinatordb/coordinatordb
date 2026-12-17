@@ -2973,7 +2973,9 @@ impl InsertDecoder {
                 coordinator::ErrorCode::UnsupportedFeature,
                 "Block input requires its dedicated INSERT adapter",
             )),
-            InputKind::BinaryBlocks | InputKind::Npy => unreachable!("binary input returned above"),
+            InputKind::BinaryBlocks | InputKind::Npy | InputKind::Xlsx => {
+                unreachable!("binary input returned above")
+            }
         }
     }
 

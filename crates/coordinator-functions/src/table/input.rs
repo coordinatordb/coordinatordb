@@ -94,7 +94,7 @@ pub(super) fn infer_schema(
                 .schema()
                 .clone(),
         ),
-        InputKind::Arrow | InputKind::Parquet => Err(Error::new(
+        InputKind::Arrow | InputKind::Parquet | InputKind::Xlsx => Err(Error::new(
             ErrorCode::UnsupportedFeature,
             "Block input requires its dedicated schema reader",
         )),
@@ -107,6 +107,7 @@ enum Decoder {
     BinaryBlocks(Box<BinaryBlockDecoder>),
     Npy(Box<NpyDecoder>),
     Arrow(Box<super::arrow::NativeArrowDecoder>),
+    Xlsx(Box<super::xlsx::NativeXlsxDecoder>),
 }
 
 impl Decoder {
@@ -115,9 +116,9 @@ impl Decoder {
             Self::Rows(decoder) => decoder.push_next_with_consumed(bytes),
             Self::BinaryBlocks(decoder) => decoder.push_next(bytes),
             Self::Npy(decoder) => decoder.push_next(bytes),
-            Self::Arrow(_) => Err(Error::new(
+            Self::Arrow(_) | Self::Xlsx(_) => Err(Error::new(
                 ErrorCode::UnsupportedFeature,
-                "Arrow input requires its dedicated cursor",
+                "Arrow and XLSX input require their dedicated cursor",
             )),
         }
     }
@@ -127,9 +128,9 @@ impl Decoder {
             Self::Rows(decoder) => decoder.finish_next(),
             Self::BinaryBlocks(decoder) => decoder.finish_next(),
             Self::Npy(decoder) => decoder.finish_next(),
-            Self::Arrow(_) => Err(Error::new(
+            Self::Arrow(_) | Self::Xlsx(_) => Err(Error::new(
                 ErrorCode::UnsupportedFeature,
-                "Arrow input requires its dedicated cursor",
+                "Arrow and XLSX input require their dedicated cursor",
             )),
         }
     }
@@ -140,6 +141,7 @@ impl Decoder {
             Self::BinaryBlocks(decoder) => decoder.push_bounded(bytes),
             Self::Npy(decoder) => decoder.push_bounded(bytes),
             Self::Arrow(decoder) => Ok((decoder.push(bytes)?, bytes.len())),
+            Self::Xlsx(decoder) => Ok((decoder.push(bytes)?, bytes.len())),
         }
     }
 
@@ -149,23 +151,26 @@ impl Decoder {
             Self::BinaryBlocks(decoder) => decoder.finish_bounded(),
             Self::Npy(decoder) => decoder.finish_bounded(),
             Self::Arrow(decoder) => decoder.finish(),
+            Self::Xlsx(decoder) => decoder.finish(),
         }
     }
 
     fn decode_records(&mut self, records: &[InputRecord]) -> Result<Vec<Row>> {
         match self {
             Self::Rows(decoder) => decoder.decode_records(records),
-            Self::BinaryBlocks(_) | Self::Npy(_) | Self::Arrow(_) => Err(Error::new(
-                ErrorCode::UnsupportedFeature,
-                "Binary block input requires raw bytes rather than protocol records",
-            )),
+            Self::BinaryBlocks(_) | Self::Npy(_) | Self::Arrow(_) | Self::Xlsx(_) => {
+                Err(Error::new(
+                    ErrorCode::UnsupportedFeature,
+                    "Binary block input requires raw bytes rather than protocol records",
+                ))
+            }
         }
     }
 
     fn finish_framed(&mut self) -> Result<()> {
         match self {
             Self::Rows(decoder) => decoder.finish_framed(),
-            Self::BinaryBlocks(_) | Self::Npy(_) | Self::Arrow(_) => Ok(()),
+            Self::BinaryBlocks(_) | Self::Npy(_) | Self::Arrow(_) | Self::Xlsx(_) => Ok(()),
         }
     }
 
@@ -175,6 +180,7 @@ impl Decoder {
             Self::BinaryBlocks(decoder) => decoder.set_memory(memory),
             Self::Npy(decoder) => decoder.set_memory(memory),
             Self::Arrow(decoder) => decoder.set_memory(memory),
+            Self::Xlsx(decoder) => decoder.set_memory(memory),
         }
     }
 }
@@ -201,6 +207,7 @@ pub(super) struct CursorConfig<'a> {
 }
 
 impl FormattedCursor {
+    #[cfg(test)]
     pub fn new(
         access: InputAccess,
         path: &str,
@@ -268,7 +275,7 @@ impl FormattedCursor {
                 config.input,
                 config.format,
             ))),
-            InputKind::Arrow | InputKind::Parquet => {
+            InputKind::Arrow | InputKind::Parquet | InputKind::Xlsx => {
                 return Err(Error::new(
                     ErrorCode::UnsupportedFeature,
                     "Block input requires its dedicated cursor",
@@ -427,6 +434,9 @@ impl NativeInputDecoder {
                     format, schema, config, options, spool_root, memory,
                 )?))
             }
+            InputKind::Xlsx => Decoder::Xlsx(Box::new(super::xlsx::NativeXlsxDecoder::new(
+                schema, config, options, spool_root, memory,
+            )?)),
         };
         Ok(Self {
             format,

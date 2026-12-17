@@ -83,7 +83,7 @@ FORMAT parquet;
 ## Notes
 
 - On read, CoordinatorDB supports **uncompressed**, **gzip**, and **zstd** Parquet pages. Files encoded with Snappy, LZ4, LZO, or Brotli fail with `UNSUPPORTED_FEATURE`.
-- `url()` does not support `parquet`. Place Parquet files in `user_files` for `file()`, or stream them with `INSERT INTO ... FORMAT parquet`.
+- `url()` reads remote `parquet` files directly over HTTP(S) using `Range` requests with column projection pushdown when supported by the server, or automatically falls back to a bounded temporary spool (`max_input_temp_file_bytes`).
 
 ## See Also
 

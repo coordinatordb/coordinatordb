@@ -45,7 +45,7 @@ Options:
                       binary_rows_with_column_names,
                       binary_rows_with_column_names_and_types, json_lines,
                       arrow_stream, arrow_file, parquet, binary_column_blocks,
-                      numpy, message_pack, protobuf)
+                      numpy, message_pack, protobuf, xlsx)
   --output-format NAME  Alias for --format
   --vertical          Use one_field_per_line output
   -v, --version       Print the database version

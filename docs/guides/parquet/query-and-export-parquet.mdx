@@ -95,7 +95,7 @@ FROM file('exports/orders_*.parquet');
 cat orders.parquet | coordinator-db --query "INSERT INTO orders FORMAT parquet"
 ```
 
-> `url()` does not support `parquet`. Download remote Parquet files into `user_files` for `file()`, or stream them into `INSERT INTO ... FORMAT parquet`.
+> `url()` reads remote `parquet` files directly over HTTP(S) via `Range` requests with column projection pushdown (falling back to a bounded temporary spool bounded by `max_input_temp_file_bytes` when the server does not support byte ranges).
 
 ## 5. Export Query Results to Parquet
 

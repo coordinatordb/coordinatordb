@@ -19,6 +19,8 @@ unicode-width = { version = "0.2.2", default-features = false }
 tempfile = "=3.27.0"
 itoa = "1"
 ryu = "1"
+# Pure-Rust Excel XLSX output writer.
+rust_xlsxwriter = { version = "0.102", default-features = false }
 
 [lints]
 workspace = true
