@@ -14,6 +14,7 @@ Code samples and walkthroughs for common tasks with CoordinatorDB.
 ## Getting started
 
 - [Install and Start Your First Server](./getting-started/install-and-start-server.mdx)
+- [Run CoordinatorDB with Docker Compose](./getting-started/run-with-docker-compose.mdx)
 - [Use the Browser Playground](./getting-started/browser-playground.mdx)
 - [List Tables](./getting-started/list-tables.mdx)
 - [CLI Console Tips and Shortcuts](./getting-started/cli-console-tips.mdx)
@@ -65,6 +66,7 @@ Code samples and walkthroughs for common tasks with CoordinatorDB.
 - [Upsert and Sync Tables](./upserts/upsert-and-sync-tables.mdx)
 - [Update and Delete Rows Using Joins and CTEs](./upserts/update-and-delete-with-joins.mdx)
 - [Sync Staging Batches with MERGE](./upserts/sync-staging-batches-with-merge.mdx)
+- [Track Dimension History with SCD Type 2 and MERGE](./upserts/track-history-with-scd-type-2.mdx)
 - [Deduplicate Tables and Handle Conflicts](./upserts/deduplicate-tables-and-handle-conflicts.mdx)
 
 ## Joins
@@ -130,6 +132,14 @@ Code samples and walkthroughs for common tasks with CoordinatorDB.
 - [Shrink Embeddings with Float16 and QBit](./vector-search/compact-embeddings-with-qbit-and-float16.mdx)
 - [Search Text and Embeddings (Hybrid Search)](./vector-search/hybrid-search.mdx)
 
+## AI, RAG & agents
+
+- [Build a RAG Knowledge Base with Hybrid Search](./ai-agents/build-a-rag-knowledge-base.mdx)
+- [Store Long-Term Memory for AI Agents](./ai-agents/long-term-memory-for-ai-agents.mdx)
+- [Build a Semantic Cache for LLM Responses](./ai-agents/semantic-cache-for-llm-responses.mdx)
+- [Track LLM Costs, Latency, and Traces (AI Observability)](./ai-agents/llm-observability-costs-and-latency.mdx)
+- [Evaluate and Rerank Retrieval Quality in SQL](./ai-agents/evaluate-and-rerank-retrieval-quality.mdx)
+
 ## Materialized views
 
 - [Filter and Route Event Streams with Materialized Views](./materialized-views/filter-and-route-streams-with-incremental-views.mdx)
@@ -160,9 +170,12 @@ Code samples and walkthroughs for common tasks with CoordinatorDB.
 ## Performance & indexes
 
 - [Design Fast Sorting Keys and Column Codecs](./performance/design-fast-sorting-keys-and-codecs.mdx)
+- [Choose an Insert Strategy for High Throughput](./performance/bulk-insert-strategies.mdx)
+- [Choose Between Denormalization, JOINs, Dictionaries, and Projections](./performance/denormalize-vs-join-and-dictionaries.mdx)
 - [Tune a Slow Query Step by Step](./performance/tune-slow-queries.mdx)
 - [Accelerate Lookups with Projections and Dictionaries](./performance/accelerate-lookups-with-projections-and-dictionaries.mdx)
 - [Prevent Out-of-Memory Errors and Spill to Disk](./performance/prevent-out-of-memory-and-spill-to-disk.mdx)
+- [Avoid Common Anti-Patterns](./performance/avoid-common-antipatterns.mdx)
 
 ## Partitioning & TTL
 
@@ -175,6 +188,8 @@ Code samples and walkthroughs for common tasks with CoordinatorDB.
 
 - [Store Tables Directly on Cloudflare R2](./cloud-storage/store-tables-on-cloudflare-r2.mdx)
 - [Connect AWS S3 or MinIO with a Local NVMe Cache](./cloud-storage/connect-aws-s3-or-minio.mdx)
+- [Query and Export S3 and Cloudflare R2 with SQL](./cloud-storage/query-s3-and-r2-with-sql.mdx)
+- [Build a Parquet Data Lake Workflow on S3 and Cloudflare R2](./cloud-storage/build-a-parquet-data-lake-on-s3-and-r2.mdx)
 - [Scale Large Tables with Partitioning, TTL, and Tiered Storage](./cloud-storage/partitioning-ttl-s3-r2.mdx)
 - [Auto-Spillover, Cold Starts, and Zero-Copy Replication](./cloud-storage/auto-spillover-and-zero-copy-cold-starts.mdx)
 
@@ -184,6 +199,8 @@ Code samples and walkthroughs for common tasks with CoordinatorDB.
 - [Expose HTTP SQL and Playground Behind nginx](./security/expose-http-and-playground-behind-nginx.mdx)
 - [Back Up Data and Recover to Any Point in Time](./security/backup-and-pitr.mdx)
 - [Run CoordinatorDB in Production](./security/run-coordinatordb-in-production.mdx)
+- [Size Hardware and Plan Capacity](./security/sizing-and-capacity-planning.mdx)
+- [Monitor CoordinatorDB with System Tables](./security/monitor-coordinatordb-with-system-tables.mdx)
 
 ## Clustering & HA
 
@@ -191,3 +208,10 @@ Code samples and walkthroughs for common tasks with CoordinatorDB.
 - [Run a Multi-Shard Cluster with Replication and Failover](./cluster/highly-available-cluster.mdx)
 - [Scale and Fail Over with the Built-In Raft Metastore](./cluster/scale-and-failover-with-raft-metastore.mdx)
 - [Tune Distributed Queries and Multi-Shard Transactions](./cluster/tune-distributed-queries-and-transactions.mdx)
+
+## Use cases
+
+- [Store and Search Application Logs (Observability)](./use-cases/logs-and-observability.mdx)
+- [Build Multi-Tenant SaaS Product Analytics](./use-cases/multi-tenant-saas-analytics.mdx)
+- [Analyze Financial Ticks, OHLCV Bars, and VWAP](./use-cases/financial-ticks-ohlcv-and-vwap.mdx)
+- [Collect and Downsample IoT Sensor Telemetry](./use-cases/iot-sensor-telemetry.mdx)

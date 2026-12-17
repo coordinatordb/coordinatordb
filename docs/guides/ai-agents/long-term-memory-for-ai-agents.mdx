@@ -1,0 +1,129 @@
+---
+title: "Store Long-Term Memory for AI Agents"
+description: "Build episodic and semantic memory for AI agents in CoordinatorDB with vector recall, importance and recency ranking, automatic TTL forgetting, and transactional consolidation."
+language: en
+navigation:
+  label: "Long-Term Agent Memory"
+---
+
+# Store Long-Term Memory for AI Agents
+
+AI agents need two layers of memory: **short-term** working notes from recent turns that should expire automatically, and **long-term** facts and preferences that stay searchable across months of conversations.
+
+CoordinatorDB lets you store both in one table per agent/user, retrieve the best memories using similarity + importance + recency in a single SQL query, and expire stale short-term notes automatically with `TTL`.
+
+## 1. Create the Agent Memory Table with Conditional TTL
+
+Put `(agent_id, user_id)` at the front of `ORDER BY` so every agent turn scans only that user's memories. Use a conditional `TTL` to delete `'short_term'` scratchpad rows after 7 days while preserving `'long_term'` facts indefinitely:
+
+```sql
+CREATE TABLE agent_memories (
+    agent_id LowCardinality(String),
+    user_id UInt64,
+    memory_id UInt64,
+    memory_type LowCardinality(String),
+    importance Float32,
+    created_at DateTime CODEC(DoubleDelta, LZ4),
+    content String,
+    embedding Array(Float16),
+    INDEX idx_emb embedding TYPE vector_similarity('hnsw', 'cosine_distance', 4)
+)
+ENGINE = MergeColumns
+ORDER BY (agent_id, user_id, created_at, memory_id)
+TTL created_at + INTERVAL 7 DAY DELETE WHERE memory_type = 'short_term';
+```
+
+Insert sample memories for `assistant` and user `42`:
+
+```sql
+INSERT INTO agent_memories VALUES
+    ('assistant', 42, 1, 'long_term',  0.9, '2026-06-15 09:00:00',
+        'User prefers concise Python examples using Polars instead of pandas.',
+        [1.0, 0.0, 0.0, 0.0]),
+    ('assistant', 42, 2, 'long_term',  0.8, '2026-05-16 09:00:00',
+        'User works on a Linux workstation in UTC+2 time zone.',
+        [0.8, 0.6, 0.0, 0.0]),
+    ('assistant', 42, 3, 'short_term', 0.4, '2026-06-15 08:00:00',
+        'Currently debugging a flaky CI step in the billing repository.',
+        [0.0, 1.0, 0.0, 0.0]);
+```
+
+## 2. Recall Memories Ranked by Similarity, Importance, and Recency
+
+Pure vector similarity often surfaces an old low-value note ahead of a critical recent preference. Fetch top vector candidates for the user first, then blend three signals in one query:
+
+- **Semantic similarity (`0.60` weight):** `1.0 - cosine_distance(embedding, query_vec)`
+- **Importance (`0.25` weight):** explicit score (`0.0`–`1.0`) assigned when the agent extracted the memory
+- **Recency decay (`0.15` weight):** `1.0 / (1.0 + age_days / 30.0)` so fresher memories gently outrank older ties
+
+```sql
+WITH candidates AS (
+    SELECT
+        memory_id,
+        memory_type,
+        importance,
+        created_at,
+        content,
+        1.0 - cosine_distance(embedding, [1.0, 0.0, 0.0, 0.0]) AS similarity
+    FROM agent_memories
+    WHERE agent_id = 'assistant'
+      AND user_id = 42
+    ORDER BY cosine_distance(embedding, [1.0, 0.0, 0.0, 0.0]) ASC
+    LIMIT 20
+)
+SELECT
+    memory_id,
+    memory_type,
+    round(
+        0.60 * similarity
+        + 0.25 * importance
+        + 0.15 / (1.0 + date_diff('day', to_date(created_at), to_date('2026-06-15')) / 30.0),
+        3
+    ) AS memory_score,
+    content
+FROM candidates
+ORDER BY memory_score DESC
+LIMIT 3;
+```
+
+::: sql-output
+| memory_id | memory_type | memory_score | content |
+| ---: | --- | ---: | --- |
+| 1 | long_term | 0.975 | User prefers concise Python examples using Polars instead of pandas. |
+| 2 | long_term | 0.755 | User works on a Linux workstation in UTC+2 time zone. |
+| 3 | short_term | 0.25 | Currently debugging a flaky CI step in the billing repository. |
+:::
+
+In production, replace `to_date('2026-06-15')` with `today('UTC')`.
+
+## 3. Consolidate Short-Term Notes into Long-Term Facts
+
+When a background reflection job merges several short-term notes into one durable long-term memory, run the cleanup and promotion inside a single transaction so concurrent agent turns never see half-consolidated state:
+
+```sql
+BEGIN;
+
+DELETE FROM agent_memories
+WHERE agent_id = 'assistant'
+  AND user_id = 42
+  AND memory_id = 3;
+
+INSERT INTO agent_memories VALUES
+    ('assistant', 42, 4, 'long_term', 0.85, '2026-06-15 18:00:00',
+        'User maintains the billing repository and runs CI on GitHub Actions.',
+        [0.2, 0.98, 0.0, 0.0]);
+
+COMMIT;
+```
+
+## 4. Keep Per-User Isolation Strict
+
+- Always pass `agent_id` and `user_id` via bound query parameters (`{user_id:UInt64}`) when querying from your agent service.
+- Add `LIMIT` to every recall query so prompt token budgets stay bounded even for power users with thousands of stored memories.
+
+## See Also
+
+- [Build a RAG Knowledge Base with Hybrid Search](./build-a-rag-knowledge-base.mdx)
+- [Build a Semantic Cache for LLM Responses](./semantic-cache-for-llm-responses.mdx)
+- [Auto-Expire, Roll Up, and Recompress Data with TTL](../partitioning/auto-expire-and-rollup-data-with-ttl.mdx)
+- [Use MVCC Transactions and Savepoints](../transactions/use-mvcc-transactions-and-savepoints.mdx)

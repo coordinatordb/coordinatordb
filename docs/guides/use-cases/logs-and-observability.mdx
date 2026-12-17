@@ -1,0 +1,135 @@
+---
+title: "Store and Search Application Logs (Observability)"
+description: "Build a self-hosted log and trace store in CoordinatorDB using native JSON columns, BM25 full-text search, bloom_filter trace lookups, monthly partitions, and tiered TTL."
+language: en
+navigation:
+  label: "Logs & Observability"
+---
+
+# Store and Search Application Logs (Observability)
+
+Log search platforms get expensive fast when you store terabytes of noisy JSON events. CoordinatorDB lets you keep structured fields, flexible JSON attributes, full-text `bm25()` search, and fast trace lookups inside one compact `MergeColumns` table — with automatic `TTL` tiering to S3 or Cloudflare R2.
+
+## 1. Design the Log Table
+
+Put your most common equality filters (`service`, `level`) ahead of `ts` in `ORDER BY`, compress fixed-width columns with codecs, index `trace_id` with a `bloom_filter`, and index `message` with `full_text` for instant keyword search:
+
+```sql
+CREATE TABLE service_logs (
+    ts DateTime64(3) CODEC(DoubleDelta, LZ4),
+    service LowCardinality(String),
+    level LowCardinality(String),
+    status_code UInt16 CODEC(T64, ZSTD(3)),
+    latency_ms Float32 CODEC(Gorilla, ZSTD(3)),
+    trace_id String,
+    message String,
+    attrs JSON,
+    INDEX idx_trace trace_id TYPE bloom_filter GRANULARITY 1,
+    INDEX idx_msg message TYPE full_text('simple', 1.2, 0.75)
+)
+ENGINE = MergeColumns
+PARTITION BY to_yyyymm(ts)
+ORDER BY (service, level, ts)
+TTL
+    ts + INTERVAL 14 DAY DELETE WHERE level = 'debug',
+    ts + INTERVAL 60 DAY RECOMPRESS CODEC(ZSTD(6)),
+    ts + INTERVAL 180 DAY DELETE;
+```
+
+> If you configure an S3 or Cloudflare R2 cold disk in `config.xml`, add `ts + INTERVAL 30 DAY TO DISK 'r2_cold'` to the `TTL` clause so hot logs stay on NVMe while older months move automatically to object storage.
+
+Insert a sample batch of logs:
+
+```sql
+INSERT INTO service_logs VALUES
+    ('2026-06-15 10:00:01.120', 'api',     'info',  200, 12.0,  'tr-9001', 'GET /v1/orders completed',                   '{"region":"us-east","user_id":42}'),
+    ('2026-06-15 10:00:02.450', 'api',     'info',  200, 18.0,  'tr-9002', 'GET /v1/items completed',                    '{"region":"eu-west","user_id":88}'),
+    ('2026-06-15 10:00:03.900', 'api',     'error', 503, 420.0, 'tr-9001', 'Upstream connection timeout to payment API', '{"region":"us-east","retry":3}'),
+    ('2026-06-15 10:00:04.100', 'billing', 'info',  200, 25.0,  'tr-9003', 'Invoice generated for subscription',         '{"region":"us-east","plan":"pro"}'),
+    ('2026-06-15 10:00:05.330', 'billing', 'error', 500, 310.0, 'tr-9001', 'Payment gateway timeout during capture',     '{"region":"us-east","retry":2}');
+```
+
+## 2. Track Error Rates and Latency per Service
+
+Aggregate error rates and tail latency (`quantileExact` or `quantileTiming` for high-volume streams) across services:
+
+```sql
+SELECT
+    service,
+    count() AS total_requests,
+    countIf(level = 'error') AS errors,
+    round(countIf(level = 'error') * 100.0 / count(), 2) AS error_pct,
+    max(latency_ms) AS max_ms
+FROM service_logs
+WHERE ts >= '2026-06-15 10:00:00'
+  AND ts < '2026-06-15 11:00:00'
+GROUP BY service
+ORDER BY error_pct DESC, service;
+```
+
+::: sql-output
+| service | total_requests | errors | error_pct | max_ms |
+| --- | ---: | ---: | ---: | ---: |
+| billing | 2 | 1 | 50 | 310 |
+| api | 3 | 1 | 33.33 | 420 |
+:::
+
+## 3. Search Log Messages with Full-Text `bm25()`
+
+Instead of scanning every log line with `LIKE '%timeout%'`, use the `full_text` index with `bm25()` to rank matching error messages in milliseconds:
+
+```sql
+SELECT
+    ts,
+    service,
+    trace_id,
+    message,
+    round(bm25(message, 'payment timeout'), 3) AS score
+FROM service_logs
+WHERE level = 'error'
+ORDER BY bm25(message, 'payment timeout') DESC
+LIMIT 5;
+```
+
+Because `level = 'error'` uses the primary key prefix and `bm25()` uses `idx_msg`, CoordinatorDB skips non-matching granules and irrelevant messages.
+
+## 4. Follow a Request Across Services by `trace_id`
+
+When debugging a failed request, pull every span for one `trace_id` and inspect nested fields inside `attrs` with dot notation:
+
+```sql
+SELECT
+    ts,
+    service,
+    level,
+    status_code,
+    attrs.region AS region,
+    attrs.retry.:Int64 AS retry_count,
+    message
+FROM service_logs
+WHERE trace_id = 'tr-9001'
+ORDER BY ts;
+```
+
+::: sql-output
+| ts | service | level | status_code | region | retry_count | message |
+| --- | --- | --- | ---: | --- | ---: | --- |
+| 2026-06-15 10:00:01.120 | api | info | 200 | us-east | NULL | GET /v1/orders completed |
+| 2026-06-15 10:00:03.900 | api | error | 503 | us-east | 3 | Upstream connection timeout to payment API |
+| 2026-06-15 10:00:05.330 | billing | error | 500 | us-east | 2 | Payment gateway timeout during capture |
+:::
+
+`idx_trace` (`bloom_filter`) skips every granule that does not contain `'tr-9001'`.
+
+## 5. Keep Ingestion Fast at Scale
+
+- **Batch log shippers** (such as Fluent Bit, Vector, or your own worker) to flush **10,000–100,000 lines per `INSERT INTO service_logs FORMAT json_lines`** over HTTP `POST`.
+- **Keep hot dashboards instant** with an incremental `MATERIALIZED VIEW` rolling up per-minute error counts and `quantileTimingState(0.95)(latency_ms)` per service.
+- **Expire noisy `debug` logs early** with `TTL ... DELETE WHERE level = 'debug'` so debug traffic does not inflate storage bills.
+
+## See Also
+
+- [Add Full-Text Search with BM25](../full-text/add-full-text-search-with-bm25.mdx)
+- [Store Semi-Structured Data in Native JSON Columns](../json/store-native-json-columns.mdx)
+- [Auto-Expire, Roll Up, and Recompress Data with TTL](../partitioning/auto-expire-and-rollup-data-with-ttl.mdx)
+- [Scale Large Tables with Partitioning, TTL, and Tiered Storage](../cloud-storage/partitioning-ttl-s3-r2.mdx)

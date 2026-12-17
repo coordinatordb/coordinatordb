@@ -1,0 +1,123 @@
+---
+title: "Choose an Insert Strategy for High Throughput"
+description: "Load millions of rows into MergeColumns tables fast by batching inserts, picking columnar formats, pre-sorting data, and deferring secondary indexes during backfills."
+language: en
+navigation:
+  label: "Bulk Insert Strategies"
+---
+
+# Choose an Insert Strategy for High Throughput
+
+Every `INSERT` into a `MergeColumns` table sorts the incoming rows by `ORDER BY`, compresses each column, builds index marks, and writes at least one new immutable **data part** on disk.
+
+When you insert in large batches, CoordinatorDB ingests millions of rows per second effortlessly. When you send thousands of tiny single-row `INSERT`s, background merges fall behind, queries slow down, and writes eventually hit `TOO_MANY_PARTS` (`1091`).
+
+## 1. Batch Inserts into 10,000–1,000,000 Rows
+
+Buffer rows in your application or pipeline before sending each `INSERT`:
+
+- **Target batch size:** `10,000` to `1,000,000` rows per statement (or flush every `1`–`5` seconds for low-traffic streams).
+- **Automatic splitting:** if you stream a huge file (for example, 50 million rows in one `INSERT`), CoordinatorDB automatically slices it into parts up to `max_insert_batch_rows` (default `1,048,449` rows) — you do not need to split files manually.
+- **Avoid tiny per-request writes:** never issue one `INSERT INTO events VALUES (...)` per incoming HTTP event or webhook. Buffer in memory (or a queue) and flush batches over HTTP `POST` or CLI stdin.
+
+Check whether any table is accumulating too many small parts:
+
+```sql
+SELECT
+    table_name,
+    partition_id,
+    count() AS active_parts,
+    sum(row_count) AS total_rows,
+    round(sum(row_count) / greatest(count(), 1), 0) AS avg_rows_per_part
+FROM system.data_parts
+WHERE database_name = 'default'
+  AND is_active = 1
+GROUP BY table_name, partition_id
+ORDER BY active_parts DESC
+LIMIT 10;
+```
+
+::: sql-output
+| table_name | partition_id | active_parts | total_rows | avg_rows_per_part |
+| --- | --- | ---: | ---: | ---: |
+| events | 202606 | 4 | 4000000 | 1000000 |
+| audit_log | 202606 | 2 | 250000 | 125000 |
+:::
+
+If `active_parts` grows into the hundreds while `avg_rows_per_part` is in the tens or hundreds, increase your batch size immediately.
+
+## 2. Pick the Fastest Input Format
+
+Text parsing (quoting, escaping, decimal conversion) often costs more CPU than writing the columns themselves. Choose the highest-throughput format your producer can emit:
+
+| Format | Speed | Best For |
+| --- | --- | --- |
+| `parquet` | Very fast | Existing data lake files, analytics pipelines, S3/R2 imports |
+| `arrow_stream` / `arrow_file` | Fastest | In-memory columnar pipelines (Python, Rust, Go) |
+| `binary_column_blocks` | Fastest | High-throughput native batching directly into CoordinatorDB |
+| `json_lines` | Moderate | Application logs, webhooks, semi-structured `JSON` columns |
+| `csv` / `tsv` | Moderate | Legacy exports and spreadsheets |
+
+Stream compressed files directly over CLI stdin or HTTP without writing intermediate SQL `VALUES`:
+
+```bash
+# Stream Parquet over CLI stdin
+cat events_2026_06.parquet | coordinator-db --query "INSERT INTO events FORMAT parquet"
+
+# Stream JSON Lines over HTTP POST
+curl -sS -u app:your-password -X POST \
+  --data-binary @events.jsonl \
+  'http://127.0.0.1:24702/?database=analytics&query=INSERT+INTO+events+FORMAT+json_lines'
+```
+
+For large local `.parquet` files, place them in the server's `user_files/` directory and load with `file()` instead of piping over stdin — `file()` seeks directly without spooling through a temporary file (`max_input_temp_file_bytes`, default `1 GiB`):
+
+```sql
+INSERT INTO events
+SELECT *
+FROM file('events_2026_06.parquet');
+```
+
+## 3. Avoid Scattering One Batch Across Many Partitions
+
+If a single `INSERT` writes rows spanning more distinct `PARTITION BY` buckets than `max_partitions_per_insert_block` (default `100` — for example, 5 years of daily partitions in one mixed file), CoordinatorDB has to open and write a separate part per partition at once and rejects the batch with `TOO_MANY_PARTITIONS` (`1126`).
+
+Two simple fixes:
+
+1. **Use monthly partitions (`PARTITION BY to_yyyymm(ts)`)** instead of daily or high-cardinality partitions.
+2. **Load historical backfills one month (or one partition) at a time**, or sort the incoming file by `(partition_key, order_by_key)` first.
+
+## 4. Keep Input Roughly Ordered by `ORDER BY`
+
+Because `MergeColumns` sorts every batch by its `ORDER BY` key before writing the part:
+
+- Feeding append-only streams roughly ordered by timestamp makes in-batch sorting much faster.
+- Future background merges touch narrower key ranges and finish faster with less disk I/O.
+
+## 5. Defer Secondary Indexes and Projections During Huge Backfills
+
+Every skipping index (`bloom_filter`, `minmax`, `set`), `full_text` BM25 index, `vector_similarity` HNSW graph, and `PROJECTION` adds CPU and disk work on every inserted part.
+
+When backfilling tens of millions or billions of historical rows into a brand-new table:
+
+1. Create the table with just `ORDER BY`, `PARTITION BY`, and column `CODEC(...)`.
+2. Bulk-load all historical batches first.
+3. Add secondary indexes and projections afterward and materialize them in one pass:
+
+```sql
+CREATE INDEX idx_trace ON logs (trace_id) TYPE bloom_filter GRANULARITY 1;
+CHANGE TABLE logs REALIZE INDEX idx_trace SETTINGS wait_for_mutations = 2;
+
+CHANGE TABLE logs
+ADD PROJECTION by_service (
+    SELECT service, count() GROUP BY service
+);
+CHANGE TABLE logs REALIZE PROJECTION by_service SETTINGS wait_for_mutations = 2;
+```
+
+## See Also
+
+- [Import Performance](../../operations/performance/import.mdx)
+- [Inspect and Compact MergeColumns Data Parts](../partitioning/inspect-and-compact-data-parts.mdx)
+- [Resolve TOO_MANY_PARTITIONS on Bulk INSERT](../../resources/support-center/data-import/handle-too-many-partitions-per-insert.mdx)
+- [Avoid Common Anti-Patterns](./avoid-common-antipatterns.mdx)

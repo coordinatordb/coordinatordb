@@ -1,0 +1,149 @@
+---
+title: "Collect and Downsample IoT Sensor Telemetry"
+description: "Ingest high-frequency IoT sensor readings, compress time-series floats with Gorilla codecs, handle device outages with WITH FILL and STALENESS, and downsample old data automatically using TTL GROUP BY."
+language: en
+navigation:
+  label: "IoT Sensor Telemetry"
+---
+
+# Collect and Downsample IoT Sensor Telemetry
+
+IoT fleets generate continuous streams of device readings with two classic headaches: devices drop offline (leaving holes in charts) and keeping 1-second raw readings forever fills up disks fast.
+
+CoordinatorDB solves both inside one table using `DoubleDelta` + `Gorilla` compression, `WITH FILL ... STALENESS` gap filling, and automatic `TTL ... GROUP BY` downsampling.
+
+## 1. Create a Telemetry Table with Automatic Hourly Downsampling
+
+Include `hour_bucket` in the leading prefix of `ORDER BY (device_id, hour_bucket, ts)` so `TTL ... GROUP BY device_id, hour_bucket` can automatically collapse high-frequency raw readings older than 30 days into hourly averages, peaks, and sample counts during background merges:
+
+```sql
+CREATE TABLE sensor_telemetry (
+    device_id LowCardinality(String),
+    hour_bucket DateTime CODEC(DoubleDelta, LZ4),
+    ts DateTime CODEC(DoubleDelta, LZ4),
+    temp_c Float32 CODEC(Gorilla, ZSTD(3)),
+    temp_max_c Float32 CODEC(Gorilla, ZSTD(3)),
+    samples UInt64 DEFAULT 1
+)
+ENGINE = MergeColumns
+PARTITION BY to_yyyymm(ts)
+ORDER BY (device_id, hour_bucket, ts)
+TTL
+    ts + INTERVAL 30 DAY
+        GROUP BY device_id, hour_bucket
+        SET temp_c = avg(temp_c),
+            temp_max_c = max(temp_max_c),
+            samples = sum(samples),
+    ts + INTERVAL 365 DAY DELETE;
+```
+
+Insert sample readings for `pump-1` (which goes offline for 15 minutes between `12:05` and `12:25`):
+
+```sql
+INSERT INTO sensor_telemetry (device_id, hour_bucket, ts, temp_c, temp_max_c) VALUES
+    ('pump-1', '2026-06-15 12:00:00', '2026-06-15 12:00:00', 42.0, 42.0),
+    ('pump-1', '2026-06-15 12:00:00', '2026-06-15 12:05:00', 43.0, 43.0),
+    ('pump-1', '2026-06-15 12:00:00', '2026-06-15 12:25:00', 48.0, 48.0),
+    ('pump-2', '2026-06-15 12:00:00', '2026-06-15 12:00:00', 38.0, 38.0),
+    ('pump-2', '2026-06-15 12:00:00', '2026-06-15 12:05:00', 38.5, 38.5);
+```
+
+## 2. Fill Brief Packet Drops Without Masking Real Outages
+
+Bucket readings to 5-minute intervals, carry forward the last known temperature with `INTERPOLATE (avg_temp AS LOCF)`, and stop filling after `STALENESS INTERVAL 10 MINUTE` so a dead sensor still appears as an outage on your dashboard:
+
+```sql
+SELECT
+    device_id,
+    time_bucket(INTERVAL 5 MINUTE, ts) AS bucket,
+    avg(temp_c) AS avg_temp
+FROM sensor_telemetry
+WHERE device_id = 'pump-1'
+GROUP BY device_id, bucket
+ORDER BY
+    device_id ASC,
+    bucket ASC WITH FILL
+        STEP INTERVAL 5 MINUTE
+        STALENESS INTERVAL 10 MINUTE
+INTERPOLATE (avg_temp AS LOCF);
+```
+
+::: sql-output
+| device_id | bucket | avg_temp |
+| --- | --- | ---: |
+| pump-1 | 2026-06-15 12:00:00 | 42 |
+| pump-1 | 2026-06-15 12:05:00 | 43 |
+| pump-1 | 2026-06-15 12:10:00 | 43 |
+| pump-1 | 2026-06-15 12:15:00 | 43 |
+| pump-1 | 2026-06-15 12:25:00 | 48 |
+:::
+
+Notice how `12:10` and `12:15` (within 10 minutes of `12:05`) carry forward `43`, while `12:20` (15 minutes after the last real reading) stays absent until `pump-1` reconnects at `12:25`.
+
+## 3. Detect Temperature Spikes with Rolling Window Baselines
+
+Compare every reading against each device's rolling window average to flag sudden overheating without an external stream processor:
+
+```sql
+SELECT
+    device_id,
+    ts,
+    temp_c,
+    round(
+        avg(temp_c) OVER (
+            PARTITION BY device_id
+            ORDER BY ts
+            ROWS BETWEEN 2 PRECEDING AND CURRENT ROW
+        ),
+        2
+    ) AS rolling_avg,
+    round(
+        temp_c - avg(temp_c) OVER (
+            PARTITION BY device_id
+            ORDER BY ts
+            ROWS BETWEEN 2 PRECEDING AND CURRENT ROW
+        ),
+        2
+    ) AS delta_from_avg
+FROM sensor_telemetry
+WHERE device_id = 'pump-1'
+ORDER BY ts;
+```
+
+::: sql-output
+| device_id | ts | temp_c | rolling_avg | delta_from_avg |
+| --- | --- | ---: | ---: | ---: |
+| pump-1 | 2026-06-15 12:00:00 | 42 | 42 | 0 |
+| pump-1 | 2026-06-15 12:05:00 | 43 | 42.5 | 0.5 |
+| pump-1 | 2026-06-15 12:25:00 | 48 | 44.33 | 3.67 |
+:::
+
+## 4. Query Mixed Raw and Downsampled History Seamlessly
+
+Because `TTL ... GROUP BY` updates `samples` when rolling raw rows into hourly summaries, use `avgWeighted(temp_c, samples)` whenever a query spans both recent raw data (`samples = 1`) and older rolled-up hours (`samples > 1`):
+
+```sql
+SELECT
+    device_id,
+    to_date(hour_bucket) AS day,
+    round(avgWeighted(temp_c, samples), 2) AS weighted_avg_temp,
+    max(temp_max_c) AS peak_temp,
+    sum(samples) AS total_readings
+FROM sensor_telemetry
+GROUP BY device_id, day
+ORDER BY device_id, day;
+```
+
+::: sql-output
+| device_id | day | weighted_avg_temp | peak_temp | total_readings |
+| --- | --- | ---: | ---: | ---: |
+| pump-1 | 2026-06-15 | 44.33 | 48 | 3 |
+| pump-2 | 2026-06-15 | 38.25 | 38.5 | 2 |
+:::
+
+## See Also
+
+- [Fill Missing Gaps with WITH FILL and STALENESS](../time-series/fill-missing-gaps-with-staleness.mdx)
+- [Auto-Expire, Roll Up, and Recompress Data with TTL](../partitioning/auto-expire-and-rollup-data-with-ttl.mdx)
+- [Rolling Windows and Period Comparisons](../time-series/rolling-windows-and-period-comparisons.mdx)
+- [Choose an Insert Strategy for High Throughput](../performance/bulk-insert-strategies.mdx)

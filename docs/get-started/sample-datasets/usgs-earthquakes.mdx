@@ -1,0 +1,154 @@
+---
+title: "USGS Earthquakes"
+description: "Load recent global seismic events from the US Geological Survey into CoordinatorDB to find the strongest earthquakes and most active regions."
+language: en
+navigation:
+  label: "USGS Earthquakes"
+---
+
+# USGS Earthquakes
+
+This snapshot from the [USGS Earthquake Hazards Program](https://earthquake.usgs.gov/earthquakes/feed/) records **10,880 global seismic events** over a 30-day window, with timestamps, coordinates, focal depth, magnitude, and location descriptions.
+
+| Property | Value |
+| --- | --- |
+| Source | US Geological Survey (USGS) |
+| License | Public Domain (US Government) |
+| Format | `csv_with_column_names` (`all_month.csv`) |
+| Size | 2.0 MB |
+| Rows | 10,880 |
+| Use cases | Seismic monitoring, peak magnitudes, geographic activity clusters |
+
+<Steps>
+  <Step title="Inspect the feed directly">
+    Preview the most recent earthquakes straight from `datasets.coordinatordb.com`:
+
+    ```sql
+    SELECT time, latitude, longitude, depth, mag, place
+    FROM url(
+        'https://datasets.coordinatordb.com/sample-datasets/geo/usgs-earthquakes/all_month.csv',
+        'csv_with_column_names'
+    )
+    LIMIT 5;
+    ```
+  </Step>
+
+  <Step title="Create the table">
+    Store resolution-4 H3 cells (~1,770 km² regional hexagons) in `ORDER BY` to cluster seismic zones quickly:
+
+    ```sql
+    CREATE TABLE earthquakes (
+        event_time String,
+        lat Float64,
+        lon Float64,
+        depth_km Nullable(Float64),
+        mag Nullable(Float64),
+        mag_type LowCardinality(String),
+        id String,
+        place String,
+        event_type LowCardinality(String),
+        h3_res4 UInt64
+    )
+    ENGINE = MergeColumns
+    ORDER BY (event_type, h3_res4, id);
+    ```
+  </Step>
+
+  <Step title="Load the seismic events">
+    Compute `h3_lat_lng_to_cell(latitude, longitude, 4)` while loading directly from `url()`:
+
+    ```sql
+    INSERT INTO earthquakes
+    SELECT
+        time,
+        latitude,
+        longitude,
+        depth,
+        mag,
+        coalesce(magType, ''),
+        id,
+        coalesce(place, ''),
+        type,
+        h3_lat_lng_to_cell(latitude, longitude, 4)
+    FROM url(
+        'https://datasets.coordinatordb.com/sample-datasets/geo/usgs-earthquakes/all_month.csv',
+        'csv_with_column_names'
+    );
+    ```
+
+    Verify summary statistics:
+
+    ```sql
+    SELECT
+        count() AS events,
+        round(max(mag), 2) AS max_mag,
+        round(avg(depth_km), 1) AS avg_depth_km
+    FROM earthquakes;
+    ```
+
+    ::: sql-output
+    | events | max_mag | avg_depth_km |
+    | ---: | ---: | ---: |
+    | 10880 | 7.4 | 23.3 |
+    :::
+  </Step>
+
+  <Step title="Find strongest earthquakes and active clusters">
+    List the six strongest earthquakes in the snapshot:
+
+    ```sql
+    SELECT
+        id,
+        substring(event_time, 1, 19) AS utc_time,
+        round(mag, 2) AS mag,
+        round(depth_km, 1) AS depth_km,
+        place
+    FROM earthquakes
+    WHERE mag IS NOT NULL
+    ORDER BY mag DESC
+    LIMIT 6;
+    ```
+
+    ::: sql-output
+    | id | utc_time | mag | depth_km | place |
+    | --- | --- | ---: | ---: | --- |
+    | us6000uee5 | 2026-11-30 03:07:41 | 7.4 | 10 | 295 km ESE of Attu Station, Alaska |
+    | us6000uei4 | 2026-11-30 13:35:59 | 6.8 | 127 | 3 km S of Nueva Palestina, Mexico |
+    | us6000ucij | 2026-11-21 09:42:08 | 6.8 | 128.7 | 102 km NE of Lospalos, Timor Leste |
+    | us6000ue3p | 2026-11-28 13:15:07 | 6.7 | 191 | 62 km NNW of Yelizovo, Russia |
+    | us6000ucfm | 2026-11-21 00:09:21 | 6.7 | 125 | 13 km NE of Carhuamayo, Peru |
+    | us6000ucvm | 2026-11-23 02:40:58 | 6.5 | 598 | Vanuatu region |
+    :::
+
+    Group earthquakes into resolution-4 H3 hexagons to find the most active seismic clusters:
+
+    ```sql
+    SELECT
+        h3_res4,
+        any(place) AS area,
+        count() AS quakes,
+        round(max(mag), 2) AS peak_mag
+    FROM earthquakes
+    WHERE event_type = 'earthquake'
+    GROUP BY h3_res4
+    ORDER BY quakes DESC
+    LIMIT 6;
+    ```
+
+    ::: sql-output
+    | h3_res4 | area | quakes | peak_mag |
+    | ---: | --- | ---: | ---: |
+    | 595182231278845951 | 2 km S of Anderson Springs, CA | 1278 | 2.8 |
+    | 595079504251060223 | 62 km W of Adak, Alaska | 354 | 4.1 |
+    | 595208095571902463 | 10 km NW of Pinnacles, CA | 272 | 4.98 |
+    | 595207803514126335 | 7 km WSW of Hermosa Beach, CA | 255 | 5.01 |
+    | 595207485686546431 | 3 km WSW of Anza, CA | 244 | 2.31 |
+    | 596112572734767103 | 1 km SW of Pāhala, Hawaii | 205 | 3.27 |
+    :::
+  </Step>
+</Steps>
+
+## Next Steps
+
+- Learn distance and area calculations in [Calculate Distances, Lengths, and Areas](../../guides/geo/calculate-distances-and-areas.mdx).
+- Try 2M point-to-point urban trips in [NYC Citi Bike Trips](./citibike.mdx).

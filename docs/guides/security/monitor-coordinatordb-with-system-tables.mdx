@@ -1,0 +1,178 @@
+---
+title: "Monitor CoordinatorDB with System Tables"
+description: "Build a complete operational health dashboard using SQL queries against system.running_queries, system.errors, system.data_parts, system.storage_targets, system.storage_cache, and cluster system tables."
+language: en
+navigation:
+  label: "Monitor with System Tables"
+---
+
+# Monitor CoordinatorDB with System Tables
+
+CoordinatorDB exposes live query execution, error counters, disk utilization, part fragmentation, object-storage cache hit rates, replication lag, and Raft quorum health directly through SQL tables in the `system` database. You can poll these queries from any cron script, health probe, or monitoring agent over HTTP or CLI.
+
+> Remember that `system` and all `system.*` table names are lowercase and case-sensitive. Grant monitoring accounts `<system>true</system>` in `users.xml` to see all connections and cluster state.
+
+## 1. Check Live Queries and Memory Spikes
+
+Spot slow or memory-hungry queries currently running on the server via `system.running_queries`:
+
+```sql
+SELECT
+    query_id,
+    user_name,
+    round(elapsed_seconds, 2) AS elapsed_s,
+    memory_bytes,
+    peak_memory_bytes,
+    reclaimable_memory_bytes,
+    statement_kind
+FROM system.running_queries
+ORDER BY elapsed_seconds DESC
+LIMIT 10;
+```
+
+**Red flags:** queries running longer than your SLA, `memory_bytes` approaching `max_query_memory`, or `reclaimable_memory_bytes = 0` on huge sorts/aggregations (which means external disk spilling is not enabled).
+
+## 2. Track Error Spikes Since Startup
+
+Inspect non-zero error counters in `system.errors` to catch recurring client bugs, auth failures, or resource limits (`TOO_MANY_PARTS`, `TOO_MANY_QUERIES`, `QUERY_MEMORY_LIMIT_EXCEEDED`):
+
+```sql
+SELECT
+    error_code,
+    error_name,
+    occurrences,
+    last_seen_at,
+    last_message
+FROM system.errors
+WHERE occurrences > 0
+ORDER BY occurrences DESC, error_code
+LIMIT 15;
+```
+
+## 3. Watch Part Fragmentation and Pending Mutations
+
+Healthy `MergeColumns` tables keep a small number of large active parts per partition. Check `system.data_parts` for partitions creeping toward `part_limit` (default `3000`):
+
+```sql
+SELECT
+    database_name,
+    table_name,
+    partition_id,
+    count() AS active_parts,
+    sum(row_count) AS rows,
+    sum(compressed_bytes) AS compressed_bytes
+FROM system.data_parts
+WHERE is_active = 1
+GROUP BY database_name, table_name, partition_id
+ORDER BY active_parts DESC
+LIMIT 10;
+```
+
+Check for stuck or long-running `CHANGE TABLE` mutations (`REALIZE INDEX`, `REALIZE TTL`, `REALIZE PROJECTION`):
+
+```sql
+SELECT
+    database_name,
+    table_name,
+    mutation_id,
+    change_command,
+    pending_part_count,
+    is_complete
+FROM system.table_changes
+WHERE is_complete = 0
+ORDER BY created_at ASC;
+```
+
+## 4. Check Disk Free Space and Object-Storage Cache Hit Rate
+
+Verify local and remote disks in `system.storage_targets`:
+
+```sql
+SELECT
+    disk_name,
+    disk_type,
+    round(free_gb, 2) AS free_gb,
+    round(available_gb, 2) AS available_gb,
+    round(capacity_gb, 2) AS capacity_gb,
+    has_failed
+FROM system.storage_targets
+ORDER BY disk_name;
+```
+
+If you use AWS S3 or Cloudflare R2 disks with a local NVMe cache, watch cache hit ratio and remote GET traffic in `system.storage_cache`:
+
+```sql
+SELECT
+    disk_name,
+    used_bytes,
+    max_bytes,
+    hits,
+    misses,
+    round(hits * 100.0 / greatest(hits + misses, 1), 1) AS hit_rate_pct,
+    evictions,
+    remote_get_requests,
+    remote_get_bytes
+FROM system.storage_cache
+ORDER BY disk_name;
+```
+
+**Red flags:** `has_failed = 1`, `available_gb` dropping below 20% of `capacity_gb`, or a falling `hit_rate_pct` accompanied by high `evictions` (increase `<cache><max_size>`).
+
+## 5. Monitor Open Transactions, Connections, and Refreshable Views
+
+Long-lived open transactions pin MVCC snapshots and delay cleanup of old data parts. Watch for forgotten transactions in `system.transactions`:
+
+```sql
+SELECT
+    tx_id,
+    user,
+    database,
+    state,
+    mode,
+    round(elapsed_seconds, 1) AS elapsed_s,
+    tables_modified
+FROM system.transactions
+ORDER BY elapsed_seconds DESC;
+```
+
+Check connection counts by protocol and user, plus refreshable materialized view errors:
+
+```sql
+SELECT connection_protocol, user_name, connection_state, count() AS conns
+FROM system.client_connections
+GROUP BY connection_protocol, user_name, connection_state;
+
+SELECT view, status, refresh_count, last_refresh_duration_ms, exception
+FROM system.materialized_view_refreshes
+WHERE status IN ('Failed', 'Paused') OR exception <> ''
+ORDER BY view;
+```
+
+## 6. Monitor Cluster Nodes, Replication Lag, and Raft Quorum
+
+On a multi-node cluster, poll three tables continuously:
+
+```sql
+-- 1. Node liveness and disk usage across shards
+SELECT shard_id, node_id, role, is_alive, used_percent, consecutive_failures
+FROM system.nodes
+ORDER BY shard_id, node_id;
+
+-- 2. Embedded Raft metastore quorum and catalog sync
+SELECT node_id, role, leader_id, applied_catalog_version, committed_catalog_version, quorum_healthy
+FROM system.metastore;
+
+-- 3. Primary -> replica streaming lag
+SELECT shard_id, peer_id, role, state, lag_lsn, lag_ms, last_error
+FROM system.replication_status
+ORDER BY shard_id, peer_id;
+```
+
+**Red flags:** any node with `is_alive = 0`, `quorum_healthy = 0`, `applied_catalog_version < committed_catalog_version`, or growing `lag_ms` / non-empty `last_error` in `system.replication_status`.
+
+## See Also
+
+- [System Tables and Metadata Reference](../../sql/meta/overview.mdx)
+- [Run CoordinatorDB in Production](./run-coordinatordb-in-production.mdx)
+- [Size Hardware and Plan Capacity](./sizing-and-capacity-planning.mdx)
+- [Scale and Fail Over with the Built-In Raft Metastore](../cluster/scale-and-failover-with-raft-metastore.mdx)

@@ -1,0 +1,205 @@
+---
+title: "OpenFlights Routes and Airports"
+description: "Load 67,663 global airline routes and 6,072 airports into CoordinatorDB to find major flight hubs, multi-stop connections, and the longest nonstop routes."
+language: en
+navigation:
+  label: "OpenFlights Graph"
+---
+
+# OpenFlights Routes and Airports
+
+The [OpenFlights](https://openflights.org/data.html) dataset models the global commercial aviation network as **67,663 directed airline routes** connecting **6,072 airports** with coordinates. Use it to rank major hubs, trace multi-stop flight paths, and measure route distances.
+
+| Property | Value |
+| --- | --- |
+| Source | OpenFlights |
+| License | ODbL 1.0 |
+| Format | `csv`, no header (`airports.csv`, `routes.csv`) |
+| Size | 1.1 MB + 2.3 MB |
+| Rows | 7,698 airports (6,072 with IATA codes) + 67,663 routes |
+| Use cases | Flight network analysis, multi-stop route finding, hub rankings |
+
+<Steps>
+  <Step title="Inspect the headerless CSV files">
+    OpenFlights files omit header rows and encode missing values as `\N`. Pass an explicit `structure` with `Nullable(String)` for optional columns:
+
+    ```sql
+    SELECT airline, src_airport, dst_airport, stops
+    FROM url(
+        'https://datasets.coordinatordb.com/sample-datasets/graphs/openflights/routes.csv',
+        'csv',
+        'airline String, airline_id Nullable(String), src_airport String, src_airport_id Nullable(String), dst_airport String, dst_airport_id Nullable(String), codeshare Nullable(String), stops Int32, equipment Nullable(String)'
+    )
+    LIMIT 5;
+    ```
+  </Step>
+
+  <Step title="Create the airports and routes tables">
+    Sort `of_airports` by `iata` for fast hub lookups and `of_routes` by `(src, dst)` so recursive graph joins expand outgoing edges sequentially:
+
+    ```sql
+    CREATE TABLE of_airports (
+        airport_id Int32,
+        name String,
+        city String,
+        country LowCardinality(String),
+        iata String,
+        lat Float64,
+        lon Float64
+    )
+    ENGINE = MergeColumns
+    ORDER BY iata;
+
+    CREATE TABLE of_routes (
+        airline LowCardinality(String),
+        src String,
+        dst String,
+        stops UInt8
+    )
+    ENGINE = MergeColumns
+    ORDER BY (src, dst);
+    ```
+  </Step>
+
+  <Step title="Load both tables">
+    Load both files directly from `url()` (filtering airports to those with an IATA code):
+
+    ```sql
+    INSERT INTO of_airports
+    SELECT
+        airport_id,
+        name,
+        coalesce(city, ''),
+        country,
+        coalesce(iata, ''),
+        lat,
+        lon
+    FROM url(
+        'https://datasets.coordinatordb.com/sample-datasets/graphs/openflights/airports.csv',
+        'csv',
+        'airport_id Int32, name String, city Nullable(String), country String, iata Nullable(String), icao Nullable(String), lat Float64, lon Float64, altitude Int32, timezone Nullable(String), dst Nullable(String), tz_name Nullable(String), type String, source String'
+    )
+    WHERE iata IS NOT NULL AND iata != '';
+
+    INSERT INTO of_routes
+    SELECT DISTINCT
+        airline,
+        src_airport,
+        dst_airport,
+        to_uint8(stops)
+    FROM url(
+        'https://datasets.coordinatordb.com/sample-datasets/graphs/openflights/routes.csv',
+        'csv',
+        'airline String, airline_id Nullable(String), src_airport String, src_airport_id Nullable(String), dst_airport String, dst_airport_id Nullable(String), codeshare Nullable(String), stops Int32, equipment Nullable(String)'
+    );
+    ```
+
+    Verify the graph size:
+
+    ```sql
+    SELECT
+        (SELECT count() FROM of_airports) AS airports,
+        (SELECT count() FROM of_routes) AS routes;
+    ```
+
+    ::: sql-output
+    | airports | routes |
+    | ---: | ---: |
+    | 6072 | 67663 |
+    :::
+  </Step>
+
+  <Step title="Run graph traversal, hub, and distance queries">
+    Rank the world's most connected airports by distinct direct destinations:
+
+    ```sql
+    SELECT
+        r.src,
+        any(a.name) AS airport,
+        any(a.country) AS country,
+        count(DISTINCT r.dst) AS direct_destinations
+    FROM of_routes AS r
+    INNER JOIN of_airports AS a ON r.src = a.iata
+    GROUP BY r.src
+    ORDER BY direct_destinations DESC
+    LIMIT 6;
+    ```
+
+    ::: sql-output
+    | src | airport | country | direct_destinations |
+    | --- | --- | --- | ---: |
+    | FRA | Frankfurt am Main Airport | Germany | 239 |
+    | CDG | Charles de Gaulle International Airport | France | 237 |
+    | AMS | Amsterdam Airport Schiphol | Netherlands | 232 |
+    | IST | Istanbul Airport | Turkey | 227 |
+    | ATL | Hartsfield Jackson Atlanta International Airport | United States | 217 |
+    | ORD | Chicago O'Hare International Airport | United States | 206 |
+    :::
+
+    Find 1-stop (`hops = 2`) flight paths from Keflavík (`KEF`) to Tokyo Narita (`NRT`) using `WITH RECURSIVE`, preventing cycles with `array_contains(f.path, r.dst) = 0`:
+
+    ```sql
+    WITH RECURSIVE flights(code, hops, path) AS (
+        SELECT 'KEF', 0, ['KEF']
+        UNION ALL
+        SELECT
+            r.dst,
+            f.hops + 1,
+            array_append(f.path, r.dst)
+        FROM flights AS f
+        INNER JOIN (SELECT DISTINCT src, dst FROM of_routes) AS r ON r.src = f.code
+        WHERE array_contains(f.path, r.dst) = 0
+          AND f.hops < 2
+    )
+    SELECT
+        code AS destination,
+        hops,
+        array_join_to_string(path, ' -> ') AS route
+    FROM flights
+    WHERE code = 'NRT'
+    ORDER BY hops, route
+    LIMIT 6;
+    ```
+
+    ::: sql-output
+    | destination | hops | route |
+    | --- | ---: | --- |
+    | NRT | 2 | KEF -> AMS -> NRT |
+    | NRT | 2 | KEF -> BOS -> NRT |
+    | NRT | 2 | KEF -> CDG -> NRT |
+    | NRT | 2 | KEF -> CPH -> NRT |
+    | NRT | 2 | KEF -> DEN -> NRT |
+    | NRT | 2 | KEF -> EWR -> NRT |
+    :::
+
+    Find the longest nonstop commercial routes in kilometers using `geo_distance()`:
+
+    ```sql
+    SELECT
+        r.src,
+        r.dst,
+        round(geo_distance(a1.lon, a1.lat, a2.lon, a2.lat) / 1000.0, 0) AS distance_km
+    FROM (SELECT DISTINCT src, dst FROM of_routes) AS r
+    INNER JOIN of_airports AS a1 ON r.src = a1.iata
+    INNER JOIN of_airports AS a2 ON r.dst = a2.iata
+    WHERE r.src < r.dst
+    ORDER BY distance_km DESC
+    LIMIT 5;
+    ```
+
+    ::: sql-output
+    | src | dst | distance_km |
+    | --- | --- | ---: |
+    | ATL | JNB | 13582 |
+    | DXB | LAX | 13420 |
+    | JED | LAX | 13409 |
+    | DXB | IAH | 13144 |
+    | DXB | SFO | 13041 |
+    :::
+  </Step>
+</Steps>
+
+## Next Steps
+
+- Learn shortest-path and cycle-detection patterns in [Find Shortest Paths and Avoid Cycles](../../guides/graphs/find-shortest-paths-and-cycles.mdx).
+- Explore the full global airfield catalog in [Global Airport Codes](./airports.mdx).

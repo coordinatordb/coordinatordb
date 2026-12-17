@@ -1,0 +1,181 @@
+---
+title: "Online Retail II Transactions"
+description: "Load 1.07 million UK e-commerce invoice line items into CoordinatorDB and analyze country revenue, top products, and monthly active buyers."
+language: en
+navigation:
+  label: "Online Retail II"
+---
+
+# Online Retail II Transactions
+
+The [UCI Online Retail II](https://archive.ics.uci.edu/dataset/502/online+retail+ii) dataset records **1,067,371 line items** across 53,628 invoices from a UK-based online retailer between December 2009 and December 2011. Use it to explore sales by country, top-selling products, and monthly customer activity.
+
+| Property | Value |
+| --- | --- |
+| Source | UCI Machine Learning Repository |
+| License | CC BY 4.0 |
+| Format | `csv_with_column_names` (`online_retail_II.csv`) |
+| Size | 90.5 MB |
+| Rows | 1,067,371 |
+| Use cases | Sales reporting, top products, monthly active customers |
+
+<Steps>
+  <Step title="Inspect the file">
+    Query the remote CSV directly with `url()` to inspect its columns and sample rows:
+
+    ```sql
+    SELECT Invoice, StockCode, Description, Quantity, InvoiceDate, Price, Country
+    FROM url(
+        'https://datasets.coordinatordb.com/sample-datasets/analytics/uci-online-retail/online_retail_II.csv',
+        'csv_with_column_names'
+    )
+    LIMIT 5;
+    ```
+
+    Or download a local copy into `user_files/`:
+
+    ```bash
+    curl -fSL --create-dirs \
+      -o ./my-db/user_files/analytics/uci-online-retail/online_retail_II.csv \
+      "https://datasets.coordinatordb.com/sample-datasets/analytics/uci-online-retail/online_retail_II.csv"
+    ```
+  </Step>
+
+  <Step title="Create the table">
+    Partition by invoice month (`to_yyyymm(invoice_date)`) and sort by `(country, invoice_date, invoice)` for fast country and time-window scans. Note that `customer_id` is `Nullable(Int64)` because guest checkouts omit a customer ID:
+
+    ```sql
+    CREATE TABLE online_retail (
+        invoice String,
+        stock_code LowCardinality(String),
+        description String,
+        quantity Int32,
+        invoice_date DateTime,
+        price Float64,
+        customer_id Nullable(Int64),
+        country LowCardinality(String)
+    )
+    ENGINE = MergeColumns
+    PARTITION BY to_yyyymm(invoice_date)
+    ORDER BY (country, invoice_date, invoice);
+    ```
+  </Step>
+
+  <Step title="Load the data">
+    Stream all 1.07M rows directly into `online_retail`:
+
+    ```sql
+    INSERT INTO online_retail
+    SELECT
+        to_string(Invoice),
+        to_string(StockCode),
+        coalesce(Description, ''),
+        to_int32(Quantity),
+        to_datetime(InvoiceDate),
+        to_float64(Price),
+        to_int64("Customer ID"),
+        Country
+    FROM url(
+        'https://datasets.coordinatordb.com/sample-datasets/analytics/uci-online-retail/online_retail_II.csv',
+        'csv_with_column_names'
+    );
+    ```
+
+    Check the loaded row, invoice, and country counts:
+
+    ```sql
+    SELECT
+        count() AS rows,
+        count(DISTINCT invoice) AS invoices,
+        count(DISTINCT country) AS countries
+    FROM online_retail;
+    ```
+
+    ::: sql-output
+    | rows | invoices | countries |
+    | ---: | ---: | ---: |
+    | 1067371 | 53628 | 43 |
+    :::
+  </Step>
+
+  <Step title="Run analytical queries">
+    Rank top markets by net order revenue (excluding returns where `quantity <= 0` and zero-price adjustments):
+
+    ```sql
+    SELECT
+        country,
+        count(DISTINCT invoice) AS orders,
+        round(sum(quantity * price), 2) AS revenue
+    FROM online_retail
+    WHERE quantity > 0 AND price > 0
+    GROUP BY country
+    ORDER BY revenue DESC
+    LIMIT 5;
+    ```
+
+    ::: sql-output
+    | country | orders | revenue |
+    | --- | ---: | ---: |
+    | United Kingdom | 36536 | 17871351.35 |
+    | EIRE | 626 | 664431.78 |
+    | Netherlands | 228 | 554232.34 |
+    | Germany | 789 | 431262.46 |
+    | France | 622 | 356944.6 |
+    :::
+
+    Find the highest-grossing SKUs:
+
+    ```sql
+    SELECT
+        stock_code,
+        any(description) AS product,
+        sum(quantity) AS units_sold,
+        round(sum(quantity * price), 2) AS revenue
+    FROM online_retail
+    WHERE quantity > 0 AND price > 0 AND description != ''
+    GROUP BY stock_code
+    ORDER BY revenue DESC
+    LIMIT 5;
+    ```
+
+    ::: sql-output
+    | stock_code | product | units_sold | revenue |
+    | --- | --- | ---: | ---: |
+    | 22423 | REGENCY CAKESTAND 3 TIER | 27577 | 344563.25 |
+    | M | Manual | 10051 | 341089.85 |
+    | DOT | DOTCOM POSTAGE | 1436 | 322657.48 |
+    | 85123A | WHITE HANGING HEART T-LIGHT HOLDER | 96147 | 263109.67 |
+    | 85099B | JUMBO BAG RED WHITE SPOTTY | 98349 | 183454.83 |
+    :::
+
+    Track monthly active buyers and revenue across the first six months:
+
+    ```sql
+    SELECT
+        to_yyyymm(invoice_date) AS ym,
+        count(DISTINCT customer_id) AS active_customers,
+        round(sum(quantity * price), 2) AS monthly_revenue
+    FROM online_retail
+    WHERE quantity > 0 AND price > 0 AND customer_id IS NOT NULL
+    GROUP BY ym
+    ORDER BY ym
+    LIMIT 6;
+    ```
+
+    ::: sql-output
+    | ym | active_customers | monthly_revenue |
+    | ---: | ---: | ---: |
+    | 200912 | 955 | 686654.16 |
+    | 201001 | 720 | 557319.06 |
+    | 201002 | 772 | 506371.07 |
+    | 201003 | 1057 | 699608.99 |
+    | 201004 | 942 | 594609.19 |
+    | 201005 | 966 | 599985.79 |
+    :::
+  </Step>
+</Steps>
+
+## Next Steps
+
+- Learn how to partition and manage monthly data in [Partition Tables by Month](../../guides/partitioning/partition-tables-by-month.mdx).
+- Measure clickstream conversion funnels in [E-commerce User Events](./ecommerce-events.mdx).

@@ -27,4 +27,4 @@ Include as much of the following as you can so we can reproduce and fix the issu
 
 - Enable RBAC authentication via `<security><users_file>` in `config.xml` before exposing the native TCP listener beyond loopback.
 - Enable TLS on the native TCP listener (`<native><tls>`) for non-loopback traffic.
-- Keep the HTTP listener (`:24702`) on loopback (enforced by default) and terminate HTTPS through a reverse proxy when remote HTTP or Playground access is needed. See the [Security Overview](https://coordinatordb.com/docs/operations/security) and [Reverse Proxy Guide](https://coordinatordb.com/docs/operations/server/reverse-proxy).
+- Keep the HTTP listener (`:24702`) on loopback (enforced by default) and terminate HTTPS through a reverse proxy when remote HTTP or Playground access is needed. See the [Security Overview](https://coordinatordb.com/docs/operations/security/overview) and [Reverse Proxy Guide](https://coordinatordb.com/docs/server/reverse-proxy).

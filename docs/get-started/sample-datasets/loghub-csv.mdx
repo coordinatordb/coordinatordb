@@ -1,0 +1,143 @@
+---
+title: "Structured System Logs (LogHub)"
+description: "Load structured HDFS, Apache, and Linux system logs into CoordinatorDB to summarize recurring templates and search warning messages."
+language: en
+navigation:
+  label: "System Logs (LogHub)"
+---
+
+# Structured System Logs (LogHub)
+
+This collection from the [LogPAI LogHub](https://github.com/logpai/loghub) benchmark provides three structured CSV log files — **HDFS**, **Apache**, and **Linux** (2,000 rows each) — complete with extracted event IDs and message templates.
+
+| Property | Value |
+| --- | --- |
+| Source | LogPAI LogHub |
+| License | MIT |
+| Format | `csv_with_column_names` (`hdfs_2k.csv`, `apache_2k.csv`, `linux_2k.csv`) |
+| Size | 408 KB + 256 KB + 324 KB |
+| Rows | 2,000 per file (6,000 total) |
+| Use cases | System log exploration, error templates, warning search |
+
+<Steps>
+  <Step title="Inspect the logs directly">
+    Preview HDFS log entries directly over HTTP using `url()`:
+
+    ```sql
+    SELECT LineId, Level, Component, EventId, Content
+    FROM url(
+        'https://datasets.coordinatordb.com/sample-datasets/product-logs/loghub-csv/hdfs_2k.csv',
+        'csv_with_column_names'
+    )
+    LIMIT 5;
+    ```
+
+    Optionally download all three files into `user_files/`:
+
+    ```bash
+    for f in hdfs_2k.csv apache_2k.csv linux_2k.csv; do
+      curl -fSL --create-dirs \
+        -o "./my-db/user_files/product-logs/loghub-csv/${f}" \
+        "https://datasets.coordinatordb.com/sample-datasets/product-logs/loghub-csv/${f}"
+    done
+    ```
+  </Step>
+
+  <Step title="Create the table">
+    Sort by `(level, component, line_id)` for fast severity filters, add a `bloom_filter` index on `event_id` for pinpoint event lookups, and index `content` with `full_text`:
+
+    ```sql
+    CREATE TABLE loghub_hdfs (
+        line_id UInt32,
+        log_date String,
+        log_time String,
+        pid UInt32,
+        level LowCardinality(String),
+        component LowCardinality(String),
+        content String,
+        event_id LowCardinality(String),
+        event_template String,
+        INDEX idx_event event_id TYPE bloom_filter GRANULARITY 1,
+        INDEX idx_content content TYPE full_text('simple', 1.2, 0.75)
+    )
+    ENGINE = MergeColumns
+    ORDER BY (level, component, line_id);
+    ```
+  </Step>
+
+  <Step title="Load the HDFS log file">
+    Stream `hdfs_2k.csv` straight into `loghub_hdfs`:
+
+    ```sql
+    INSERT INTO loghub_hdfs
+    SELECT
+        to_uint32(LineId),
+        to_string(Date),
+        to_string(Time),
+        to_uint32(Pid),
+        Level,
+        Component,
+        Content,
+        EventId,
+        EventTemplate
+    FROM url(
+        'https://datasets.coordinatordb.com/sample-datasets/product-logs/loghub-csv/hdfs_2k.csv',
+        'csv_with_column_names'
+    );
+    ```
+  </Step>
+
+  <Step title="Run observability queries">
+    Count the most frequent log templates:
+
+    ```sql
+    SELECT
+        event_id,
+        any(event_template) AS template,
+        count() AS occurrences
+    FROM loghub_hdfs
+    GROUP BY event_id
+    ORDER BY occurrences DESC
+    LIMIT 5;
+    ```
+
+    ::: sql-output
+    | event_id | template | occurrences |
+    | --- | --- | ---: |
+    | E6 | BLOCK* NameSystem.addStoredBlock: blockMap updated: `<*>:<*>` is added to `blk_<*>` size `<*>` | 314 |
+    | E10 | PacketResponder `<*>` for block `blk_<*>` terminating | 311 |
+    | E13 | Receiving block `blk_<*>` src: `/<*>:<*>` dest: `/<*>:<*>` | 292 |
+    | E11 | Received block `blk_<*>` of size `<*>` from `/<*>` | 292 |
+    | E9 | Deleting block `blk_<*>` file `/<*>/blk_<*>` | 263 |
+    :::
+
+    Combine a `WHERE level = 'WARN'` filter with BM25 relevance ranking on `content`:
+
+    ```sql
+    SELECT
+        line_id,
+        level,
+        component,
+        content
+    FROM loghub_hdfs
+    WHERE level = 'WARN'
+    ORDER BY bm25(content, 'exception serving block') DESC
+    LIMIT 5;
+    ```
+
+    ::: sql-output
+    | line_id | level | component | content |
+    | ---: | --- | --- | --- |
+    | 78 | WARN | dfs.DataNode$DataXceiver | 10.251.30.85:50010:Got exception while serving blk_-2918118818249673980 to /10.251.90.64: |
+    | 79 | WARN | dfs.DataNode$DataXceiver | 10.251.126.255:50010:Got exception while serving blk_8376667364205250596 to /10.251.91.159: |
+    | 81 | WARN | dfs.DataNode$DataXceiver | 10.251.123.132:50010:Got exception while serving blk_3763728533434719668 to /10.251.38.214: |
+    | 82 | WARN | dfs.DataNode$DataXceiver | 10.250.13.188:50010:Got exception while serving blk_6241141267506413726 to /10.251.194.245: |
+    | 84 | WARN | dfs.DataNode$DataXceiver | 10.251.199.19:50010:Got exception while serving blk_8466246428293623262 to /10.251.106.37: |
+    :::
+  </Step>
+</Steps>
+
+## Next Steps
+
+- Scale up to 575K cluster log sequences in [HDFS Distributed Logs](./hdfs-logs.mdx).
+- Follow the full production architecture in [Store and Search Application Logs](../../guides/use-cases/logs-and-observability.mdx).

@@ -1,0 +1,143 @@
+---
+title: "Track Dimension History with SCD Type 2 and MERGE"
+description: "Maintain full Slowly Changing Dimension (SCD Type 2) history in CoordinatorDB using atomic MVCC transactions, MERGE INTO, valid_from/valid_to ranges, and point-in-time queries."
+language: en
+navigation:
+  label: "SCD Type 2 History (MERGE)"
+---
+
+# Track Dimension History with SCD Type 2 and MERGE
+
+When a product changes price or a customer switches plans, overwriting the row erases history — past revenue reports suddenly show today's price instead of what was true last month.
+
+**Slowly Changing Dimension Type 2 (SCD Type 2)** solves this by closing the old row (`valid_to`, `is_current = false`) and inserting a brand-new current row (`valid_from`, `valid_to = '9999-12-31'`, `is_current = true`). Using an explicit MVCC transaction with `MERGE INTO` makes each daily sync atomic and safe to retry.
+
+## 1. Create the Dimension History Table and Staging Batch
+
+Store every version in `product_history` sorted by `(sku, valid_from)`, and load today's upstream snapshot into a session-local `TEMPORARY` table:
+
+```sql
+CREATE TABLE product_history (
+    sku String,
+    name String,
+    price Decimal(10, 2),
+    valid_from Date,
+    valid_to Date,
+    is_current Bool
+)
+ENGINE = MergeColumns
+ORDER BY (sku, valid_from);
+
+-- Initial snapshot on June 1
+INSERT INTO product_history VALUES
+    ('A-100', 'USB Cable', 12.00, '2026-06-01', '9999-12-31', true),
+    ('B-200', 'Desk Lamp', 45.00, '2026-06-01', '9999-12-31', true);
+
+-- Incoming snapshot on June 15:
+-- A-100 unchanged, B-200 price raised to 49.00, C-300 brand new
+CREATE TEMPORARY TABLE staging_products (
+    sku String,
+    name String,
+    price Decimal(10, 2)
+);
+
+INSERT INTO staging_products VALUES
+    ('A-100', 'USB Cable', 12.00),
+    ('B-200', 'Desk Lamp', 49.00),
+    ('C-300', 'Keyboard',  79.00);
+```
+
+## 2. Apply SCD Type 2 Atomically Inside a Transaction
+
+Wrap two steps inside `BEGIN ... COMMIT` so readers never see a moment where `B-200` has zero current rows or two current rows:
+
+1. **`MERGE INTO`** expires any current row whose `name` or `price` changed.
+2. **`INSERT ... LEFT ANTI JOIN`** inserts new current rows for every brand-new SKU **and** every SKU whose previous current row was just closed in step 1.
+
+```sql
+BEGIN;
+
+-- Step 1: Close changed current versions as of yesterday (2026-06-14)
+MERGE INTO product_history AS t
+USING staging_products AS s
+ON t.sku = s.sku AND t.is_current = true
+WHEN MATCHED AND (t.name <> s.name OR t.price <> s.price) THEN
+    UPDATE SET
+        valid_to = to_date('2026-06-14'),
+        is_current = false;
+
+-- Step 2: Insert new versions for changed SKUs and newly added SKUs
+INSERT INTO product_history (sku, name, price, valid_from, valid_to, is_current)
+SELECT
+    s.sku,
+    s.name,
+    s.price,
+    to_date('2026-06-15') AS valid_from,
+    to_date('9999-12-31') AS valid_to,
+    true AS is_current
+FROM staging_products AS s
+LEFT ANTI JOIN product_history AS t
+    ON t.sku = s.sku AND t.is_current = true;
+
+COMMIT;
+```
+
+Inspect the full version history:
+
+```sql
+SELECT sku, name, price, valid_from, valid_to, is_current
+FROM product_history
+ORDER BY sku, valid_from;
+```
+
+::: sql-output
+| sku | name | price | valid_from | valid_to | is_current |
+| --- | --- | ---: | --- | --- | --- |
+| A-100 | USB Cable | 12.00 | 2026-06-01 | 9999-12-31 | true |
+| B-200 | Desk Lamp | 45.00 | 2026-06-01 | 2026-06-14 | false |
+| B-200 | Desk Lamp | 49.00 | 2026-06-15 | 9999-12-31 | true |
+| C-300 | Keyboard | 79.00 | 2026-06-15 | 9999-12-31 | true |
+:::
+
+Why this pattern is **idempotent**: if your ETL job retries the exact same June 15 batch, step 1 finds zero rows with `t.price <> s.price` and step 2's `LEFT ANTI JOIN` skips every SKU that already has `is_current = true`.
+
+## 3. Query Current State or Any Historical Date
+
+Get the current catalog simply by filtering on `is_current = true`, or reconstruct the exact catalog as it existed on **June 10** using `BETWEEN valid_from AND valid_to`:
+
+```sql
+-- Catalog as of June 10, 2026
+SELECT sku, name, price
+FROM product_history
+WHERE to_date('2026-06-10') BETWEEN valid_from AND valid_to
+ORDER BY sku;
+```
+
+::: sql-output
+| sku | name | price |
+| --- | --- | ---: |
+| A-100 | USB Cable | 12.00 |
+| B-200 | Desk Lamp | 45.00 |
+:::
+
+To enrich an `orders` table with each product's exact price on the day the order was placed, join on `o.sku = h.sku AND o.order_date BETWEEN h.valid_from AND h.valid_to`.
+
+## 4. Handle Soft Deletions from Upstream
+
+If your staging export is a full daily snapshot and missing SKUs mean "discontinued", add one branch to step 1's `MERGE INTO`:
+
+```sql
+WHEN NOT MATCHED BY SOURCE AND t.is_current = true THEN
+    UPDATE SET
+        valid_to = to_date('2026-06-14'),
+        is_current = false
+```
+
+Discontinued items stay queryable for historical dates before June 15 while disappearing from `WHERE is_current = true`.
+
+## See Also
+
+- [Sync Staging Batches with MERGE](./sync-staging-batches-with-merge.mdx)
+- [Use MVCC Transactions and Savepoints](../transactions/use-mvcc-transactions-and-savepoints.mdx)
+- [Filter Matches with SEMI and ANTI Joins](../joins/filter-matches-with-semi-and-anti-joins.mdx)
+- [MERGE Statement](../../sql/statements/merge.mdx)

@@ -1,0 +1,144 @@
+---
+title: "Build a Semantic Cache for LLM Responses"
+description: "Cut LLM API costs and latency with a two-tier exact and HNSW semantic response cache in CoordinatorDB, automatic TTL expiration, and cache hit-rate analytics."
+language: en
+navigation:
+  label: "Semantic LLM Cache"
+---
+
+# Build a Semantic Cache for LLM Responses
+
+Users ask AI assistants the same questions phrased slightly differently ("How do I reset my API key?" vs "Where can I rotate my API token?"). Calling an LLM every time wastes latency and money.
+
+A **semantic cache** checks exact prompt hashes first, then runs a fast HNSW vector lookup for semantically equivalent prompts within a strict cosine distance threshold — expiring stale answers automatically with `TTL`.
+
+## 1. Create the Cache Table with Auto-Expiration
+
+Sort by `(model, created_at)` so lookups stay scoped to the exact LLM model version, add a `bloom_filter` on `prompt_hash` for exact matches, add an HNSW index on `embedding` for semantic matches, and expire entries automatically after 24 hours:
+
+```sql
+CREATE TABLE llm_cache (
+    model LowCardinality(String),
+    prompt_hash String,
+    created_at DateTime CODEC(DoubleDelta, LZ4),
+    prompt_text String,
+    response_text String,
+    est_cost_usd Float64,
+    embedding Array(Float16),
+    INDEX idx_hash prompt_hash TYPE bloom_filter GRANULARITY 1,
+    INDEX idx_emb embedding TYPE vector_similarity('hnsw', 'cosine_distance', 4)
+)
+ENGINE = MergeColumns
+ORDER BY (model, created_at)
+TTL created_at + INTERVAL 24 HOUR DELETE;
+```
+
+Populate two cached answers:
+
+```sql
+INSERT INTO llm_cache VALUES
+    ('assistant-v2', 'h_reset_key', '2026-06-15 10:00:00',
+        'How do I reset my API key?',
+        'Open Settings -> API Keys and click Rotate Key.',
+        0.0045,
+        [1.0, 0.0, 0.0, 0.0]),
+    ('assistant-v2', 'h_export_csv', '2026-06-15 10:05:00',
+        'How do I export a table to CSV?',
+        'Run SELECT * FROM my_table FORMAT csv_with_column_names.',
+        0.0030,
+        [0.0, 1.0, 0.0, 0.0]);
+```
+
+## 2. Tier 1: Exact Prompt Hash Lookup (Zero Embedding Cost)
+
+Before generating an embedding for a new prompt, check whether the exact normalized prompt hash already exists:
+
+```sql
+SELECT response_text, est_cost_usd
+FROM llm_cache
+WHERE model = 'assistant-v2'
+  AND prompt_hash = 'h_reset_key'
+ORDER BY created_at DESC
+LIMIT 1;
+```
+
+::: sql-output
+| response_text | est_cost_usd |
+| --- | ---: |
+| Open Settings -> API Keys and click Rotate Key. | 0.0045 |
+:::
+
+## 3. Tier 2: Semantic Nearest-Neighbor Lookup with Distance Threshold
+
+If the exact hash misses, embed the incoming prompt and query the nearest cached entry for the same `model`. Accept the cached response **only** when `cosine_distance` is below a tight threshold (for example, `<= 0.08`):
+
+```sql
+WITH nearest AS (
+    SELECT
+        prompt_text,
+        response_text,
+        est_cost_usd,
+        round(cosine_distance(embedding, [0.96, 0.28, 0.0, 0.0]), 4) AS dist
+    FROM llm_cache
+    WHERE model = 'assistant-v2'
+    ORDER BY cosine_distance(embedding, [0.96, 0.28, 0.0, 0.0]) ASC
+    LIMIT 1
+)
+SELECT prompt_text, response_text, dist
+FROM nearest
+WHERE dist <= 0.08;
+```
+
+::: sql-output
+| prompt_text | response_text | dist |
+| --- | --- | ---: |
+| How do I reset my API key? | Open Settings -> API Keys and click Rotate Key. | 0.04 |
+:::
+
+If this query returns zero rows (distance `> 0.08`), call the LLM, return the fresh answer to the user, and insert the new entry into `llm_cache`.
+
+> Keep the distance threshold conservative (`0.05`–`0.10` depending on your embedding model) and always include `tenant_id` in `ORDER BY` and `WHERE` if responses contain tenant-specific data.
+
+## 4. Measure Cache Hit Rate and Dollars Saved
+
+Log each lookup outcome in a lightweight `llm_cache_events` table so you can measure exact ROI per model:
+
+```sql
+CREATE TABLE llm_cache_events (
+    ts DateTime CODEC(DoubleDelta, LZ4),
+    model LowCardinality(String),
+    outcome LowCardinality(String), -- 'exact_hit', 'semantic_hit', 'miss'
+    saved_usd Float64
+)
+ENGINE = MergeColumns
+PARTITION BY to_yyyymm(ts)
+ORDER BY (model, ts);
+
+INSERT INTO llm_cache_events VALUES
+    ('2026-06-15 10:10:00', 'assistant-v2', 'exact_hit',    0.0045),
+    ('2026-06-15 10:11:00', 'assistant-v2', 'semantic_hit', 0.0045),
+    ('2026-06-15 10:12:00', 'assistant-v2', 'miss',         0.0),
+    ('2026-06-15 10:13:00', 'assistant-v2', 'semantic_hit', 0.0030);
+
+SELECT
+    model,
+    count() AS total_lookups,
+    round(countIf(outcome <> 'miss') * 100.0 / count(), 1) AS hit_rate_pct,
+    round(sum(saved_usd), 4) AS total_saved_usd
+FROM llm_cache_events
+GROUP BY model
+ORDER BY model;
+```
+
+::: sql-output
+| model | total_lookups | hit_rate_pct | total_saved_usd |
+| --- | ---: | ---: | ---: |
+| assistant-v2 | 4 | 75 | 0.012 |
+:::
+
+## See Also
+
+- [Nearest-Neighbor Vector Search with HNSW](../vector-search/nearest-neighbor-search-with-hnsw.mdx)
+- [Track LLM Costs, Latency, and Traces (AI Observability)](./llm-observability-costs-and-latency.mdx)
+- [Build a RAG Knowledge Base with Hybrid Search](./build-a-rag-knowledge-base.mdx)
+- [Auto-Expire, Roll Up, and Recompress Data with TTL](../partitioning/auto-expire-and-rollup-data-with-ttl.mdx)

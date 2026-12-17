@@ -1,0 +1,164 @@
+---
+title: "Smart Meter Energy Telemetry"
+description: "Load 200,000 hourly smart-meter readings into CoordinatorDB to analyze tariff billing, voltage quality, and power drops."
+language: en
+navigation:
+  label: "Smart Meter Telemetry"
+---
+
+# Smart Meter Energy Telemetry
+
+This utility telemetry dataset contains **200,000 hourly smart-meter readings** across 10 electricity distribution utilities, including energy usage, grid voltage, current, power factor, and tariff bands.
+
+| Property | Value |
+| --- | --- |
+| Source | Household Smart Meter Utility Telemetry |
+| License | Open utility telemetry dataset |
+| Format | `csv_with_column_names` (`energy.csv`, 17.2 MB) and `parquet` (`energy.parquet`, 2.0 MB) |
+| Rows | 200,000 |
+| Use cases | Utility billing, energy usage by tariff, grid voltage monitoring |
+
+<Steps>
+  <Step title="Download or preview the dataset">
+    <Tabs>
+      <Tab title="Parquet (2.0 MB)">
+        Download the Zstd-compressed Parquet file into `user_files/`:
+
+        ```bash
+        curl -fSL --create-dirs \
+          -o ./my-db/user_files/timeseries/smart-meter/energy.parquet \
+          "https://datasets.coordinatordb.com/sample-datasets/timeseries/smart-meter/energy.parquet"
+        ```
+      </Tab>
+
+      <Tab title="CSV via url() (17.2 MB)">
+        Query the CSV directly over HTTP with no local download:
+
+        ```sql
+        SELECT meter_id, disco, timestamp, consumption_kwh, voltage_v, tariff_band
+        FROM url(
+            'https://datasets.coordinatordb.com/sample-datasets/timeseries/smart-meter/energy.csv',
+            'csv_with_column_names'
+        )
+        LIMIT 5;
+        ```
+      </Tab>
+    </Tabs>
+  </Step>
+
+  <Step title="Create the table">
+    Partition by reading month and sort by `(disco, meter_id, ts)` so utility-wide dashboards and per-meter history queries read contiguous granules:
+
+    ```sql
+    CREATE TABLE smart_meter (
+        meter_id LowCardinality(String),
+        disco LowCardinality(String),
+        feeder_id LowCardinality(String),
+        ts DateTime CODEC(DoubleDelta, LZ4),
+        consumption_kwh Float64 CODEC(Gorilla, ZSTD(3)),
+        voltage_v Float32,
+        current_a Float32,
+        power_factor Float32,
+        tariff_band LowCardinality(String),
+        prepaid UInt8,
+        price_ngn_kwh Float32
+    )
+    ENGINE = MergeColumns
+    PARTITION BY to_yyyymm(ts)
+    ORDER BY (disco, meter_id, ts);
+    ```
+  </Step>
+
+  <Step title="Load the readings">
+    Load all 200,000 rows from `energy.parquet`:
+
+    ```sql
+    INSERT INTO smart_meter
+    SELECT
+        meter_id,
+        disco,
+        feeder_id,
+        to_datetime(timestamp),
+        consumption_kwh,
+        to_float32(voltage_v),
+        to_float32(current_a),
+        to_float32(power_factor),
+        tariff_band,
+        if(prepaid, 1, 0),
+        to_float32(price_ngn_kwh)
+    FROM file('timeseries/smart-meter/energy.parquet');
+    ```
+
+    Verify the loaded counts:
+
+    ```sql
+    SELECT
+        count() AS readings,
+        count(DISTINCT meter_id) AS meters,
+        count(DISTINCT disco) AS utilities
+    FROM smart_meter;
+    ```
+
+    ::: sql-output
+    | readings | meters | utilities |
+    | ---: | ---: | ---: |
+    | 200000 | 200000 | 10 |
+    :::
+  </Step>
+
+  <Step title="Run billing and grid-quality queries">
+    Summarize consumption and total billed revenue across tariff bands `A` through `E`:
+
+    ```sql
+    SELECT
+        tariff_band,
+        count() AS readings,
+        round(avg(consumption_kwh), 3) AS avg_kwh,
+        round(avg(price_ngn_kwh), 1) AS avg_price_ngn,
+        round(sum(consumption_kwh * price_ngn_kwh), 0) AS total_billed_ngn
+    FROM smart_meter
+    GROUP BY tariff_band
+    ORDER BY tariff_band;
+    ```
+
+    ::: sql-output
+    | tariff_band | readings | avg_kwh | avg_price_ngn | total_billed_ngn |
+    | --- | ---: | ---: | ---: | ---: |
+    | A | 40216 | 0.891 | 206 | 7382174 |
+    | B | 40143 | 0.886 | 150 | 5334140 |
+    | C | 39600 | 0.886 | 120 | 4208993 |
+    | D | 39882 | 0.893 | 90 | 3205293 |
+    | E | 40159 | 0.894 | 60 | 2154296 |
+    :::
+
+    Measure 5th-percentile voltage (`quantileExact(0.05)`) and under-voltage brownout events (`voltage_v < 200`) per distribution utility:
+
+    ```sql
+    SELECT
+        disco,
+        round(avg(voltage_v), 1) AS avg_voltage_v,
+        round(quantileExact(0.05)(voltage_v), 1) AS p05_voltage_v,
+        countIf(voltage_v < 200) AS brownout_readings
+    FROM smart_meter
+    GROUP BY disco
+    ORDER BY brownout_readings DESC
+    LIMIT 6;
+    ```
+
+    ::: sql-output
+    | disco | avg_voltage_v | p05_voltage_v | brownout_readings |
+    | --- | ---: | ---: | ---: |
+    | Enugu | 222.7 | 205.1 | 641 |
+    | Benin | 222.9 | 205.6 | 622 |
+    | Ibadan | 223.1 | 204.9 | 621 |
+    | Port Harcourt | 223 | 205.1 | 614 |
+    | Abuja | 222.9 | 205.2 | 613 |
+    | Kano | 222.9 | 205.8 | 603 |
+    :::
+  </Step>
+</Steps>
+
+## Next Steps
+
+- Fill missing sensor intervals with `WITH FILL` in [Fill Missing Gaps with WITH FILL and STALENESS](../../guides/time-series/fill-missing-gaps-with-staleness.mdx).
+- Build automated telemetry rollups in [Collect and Downsample IoT Sensor Telemetry](../../guides/use-cases/iot-sensor-telemetry.mdx).

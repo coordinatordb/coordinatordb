@@ -1,0 +1,121 @@
+---
+title: "HDFS Distributed Logs"
+description: "Load labeled HDFS cluster log sequences into CoordinatorDB to measure anomaly rates and search failure traces."
+language: en
+navigation:
+  label: "HDFS Logs"
+---
+
+# HDFS Distributed Logs
+
+This JSON Lines dataset contains labeled Hadoop Distributed File System (HDFS) block-level log sequences — **115,012 test sequences** (`hdfs-test.jsonl`, 104 MB) and **460,049 training sequences** (`hdfs-train.jsonl`, 414 MB) — where `label = 1` marks anomalous cluster activity.
+
+| Property | Value |
+| --- | --- |
+| Source | LogPAI / HDFS Log Anomaly Corpus |
+| License | Apache-2.0 |
+| Format | `json_lines` (`hdfs-test.jsonl`, `hdfs-train.jsonl`) |
+| Size | 103.6 MB (`test`) / 414.5 MB (`train`) |
+| Rows | 115,012 (`test`) / 460,049 (`train`) |
+| Use cases | Cluster log search, anomaly analysis, failure triage |
+
+<Steps>
+  <Step title="Download or preview the JSONL file">
+    Preview records directly from `datasets.coordinatordb.com` using `url()`:
+
+    ```sql
+    SELECT label, length(text) AS chars, substring(text, 1, 90) AS preview
+    FROM url(
+        'https://datasets.coordinatordb.com/sample-datasets/product-logs/hdfs-logs/hdfs-test.jsonl',
+        'json_lines'
+    )
+    LIMIT 3;
+    ```
+
+    Or download `hdfs-test.jsonl` (and optionally `hdfs-train.jsonl`) into `user_files/`:
+
+    ```bash
+    curl -fSL --create-dirs \
+      -o ./my-db/user_files/product-logs/hdfs-logs/hdfs-test.jsonl \
+      "https://datasets.coordinatordb.com/sample-datasets/product-logs/hdfs-logs/hdfs-test.jsonl"
+    ```
+  </Step>
+
+  <Step title="Create the table">
+    Order rows by `(label, seq_id)` so anomaly scans touch only the anomalous partition of granules, and index `text` with `full_text` for instant keyword search:
+
+    ```sql
+    CREATE TABLE hdfs_logs (
+        seq_id UInt64,
+        label UInt8,
+        text String,
+        INDEX idx_text text TYPE full_text('simple', 1.2, 0.75)
+    )
+    ENGINE = MergeColumns
+    ORDER BY (label, seq_id);
+    ```
+  </Step>
+
+  <Step title="Load the log sequences">
+    Assign a sequential ID with `row_number() OVER ()` while streaming `hdfs-test.jsonl` into the table:
+
+    ```sql
+    INSERT INTO hdfs_logs
+    SELECT
+        row_number() OVER () AS seq_id,
+        to_uint8(label),
+        text
+    FROM file('product-logs/hdfs-logs/hdfs-test.jsonl', 'json_lines');
+    ```
+
+    To also load the 460K-row training split, run the same `INSERT` against `hdfs-train.jsonl`.
+  </Step>
+
+  <Step title="Analyze anomaly rates and search logs">
+    Check the total number of sequences and the anomaly rate:
+
+    ```sql
+    SELECT
+        count() AS sequences,
+        countIf(label = 1) AS anomalies,
+        round(100.0 * countIf(label = 1) / count(), 2) AS anomaly_pct
+    FROM hdfs_logs;
+    ```
+
+    ::: sql-output
+    | sequences | anomalies | anomaly_pct |
+    | ---: | ---: | ---: |
+    | 115012 | 3407 | 2.96 |
+    :::
+
+    Rank the most relevant error sequences using `bm25()`:
+
+    ```sql
+    SELECT
+        seq_id,
+        label,
+        length(text) AS chars,
+        bm25(text, 'exception timeout error') AS score
+    FROM hdfs_logs
+    ORDER BY bm25(text, 'exception timeout error') DESC
+    LIMIT 5;
+    ```
+
+    ::: sql-output
+    | seq_id | label | chars | score |
+    | ---: | ---: | ---: | ---: |
+    | 28447 | 1 | 1432 | 7.679905564002851 |
+    | 84657 | 1 | 1432 | 7.679905564002851 |
+    | 110473 | 1 | 1432 | 7.679905564002851 |
+    | 3120 | 1 | 1345 | 7.656531181504733 |
+    | 4330 | 1 | 1345 | 7.656531181504733 |
+    :::
+
+    Every top hit for `'exception timeout error'` carries `label = 1` (confirmed anomaly).
+  </Step>
+</Steps>
+
+## Next Steps
+
+- Build a production observability schema with `JSON`, `bloom_filter`, and `TTL` in [Store and Search Application Logs](../../guides/use-cases/logs-and-observability.mdx).
+- Explore structured multi-service logs in [Structured System Logs (LogHub)](./loghub-csv.mdx).

@@ -1,0 +1,158 @@
+---
+title: "Stack Overflow Posts"
+description: "Load 1 million Stack Overflow developer posts into CoordinatorDB to analyze popular programming tags and search questions."
+language: en
+navigation:
+  label: "Stack Overflow Posts"
+---
+
+# Stack Overflow Posts
+
+This shard of the public [Stack Overflow](https://archive.org/details/stackexchange) corpus contains **1,000,000 developer questions and answers**, including tag lists, scores, view counts, titles, and post bodies.
+
+| Property | Value |
+| --- | --- |
+| Source | Stack Exchange Data Dump (Stack Overflow) |
+| License | CC BY-SA 4.0 |
+| Format | `parquet` (Zstd, `posts-00000.parquet`) |
+| Size | 279 MB |
+| Rows | 1,000,000 posts (246,346 questions) |
+| Use cases | Tag popularity, developer Q&A analytics, question search |
+
+<Steps>
+  <Step title="Download the Parquet file">
+    Download `posts-00000.parquet` into your server's `user_files/` directory:
+
+    ```bash
+    curl -fSL --create-dirs \
+      -o ./my-db/user_files/product-logs/stackoverflow/posts-00000.parquet \
+      "https://datasets.coordinatordb.com/sample-datasets/product-logs/stackoverflow/posts-00000.parquet"
+    ```
+  </Step>
+
+  <Step title="Inspect the file">
+    Preview question rows and their `Tags` arrays directly with `file()`:
+
+    ```sql
+    SELECT Id, Score, ViewCount, Title, Tags
+    FROM file('product-logs/stackoverflow/posts-00000.parquet')
+    WHERE PostTypeId = 1
+    LIMIT 5;
+    ```
+  </Step>
+
+  <Step title="Create the table">
+    Store tags natively as `Array(String)` and add a `full_text` index on `title` for instant BM25 question search:
+
+    ```sql
+    CREATE TABLE so_posts (
+        id Int64,
+        post_type_id Int8,
+        parent_id Nullable(Int64),
+        score Int32,
+        view_count Nullable(Int64),
+        title String,
+        body String,
+        creation_date String,
+        owner_user_id Nullable(Int64),
+        tags Array(String),
+        INDEX idx_title title TYPE full_text('simple', 1.2, 0.75)
+    )
+    ENGINE = MergeColumns
+    ORDER BY (post_type_id, id);
+    ```
+  </Step>
+
+  <Step title="Load all questions">
+    Filter to `PostTypeId = 1` (questions, which always include a non-null `Tags` array and `Title`):
+
+    ```sql
+    INSERT INTO so_posts
+    SELECT
+        Id,
+        to_int8(PostTypeId),
+        ParentId,
+        to_int32(Score),
+        ViewCount,
+        coalesce(Title, ''),
+        coalesce(Body, ''),
+        coalesce(CreationDate, ''),
+        OwnerUserId,
+        Tags
+    FROM file('product-logs/stackoverflow/posts-00000.parquet')
+    WHERE PostTypeId = 1;
+    ```
+
+    Verify the loaded question count and engagement stats:
+
+    ```sql
+    SELECT
+        count() AS questions,
+        round(avg(score), 1) AS avg_score,
+        max(view_count) AS max_views
+    FROM so_posts;
+    ```
+
+    ::: sql-output
+    | questions | avg_score | max_views |
+    | ---: | ---: | ---: |
+    | 246346 | 22.6 | 12425542 |
+    :::
+  </Step>
+
+  <Step title="Analyze popular tags and search questions">
+    Unfold the `tags` array with `ARRAY JOIN` to rank the most popular programming tags and their average scores:
+
+    ```sql
+    SELECT
+        tag,
+        count() AS questions,
+        round(avg(score), 1) AS avg_score
+    FROM so_posts
+    ARRAY JOIN tags AS tag
+    GROUP BY tag
+    ORDER BY questions DESC
+    LIMIT 6;
+    ```
+
+    ::: sql-output
+    | tag | questions | avg_score |
+    | --- | ---: | ---: |
+    | c# | 34310 | 19.3 |
+    | .net | 20322 | 18.5 |
+    | java | 17530 | 28 |
+    | asp.net | 15613 | 6.8 |
+    | javascript | 12775 | 50.6 |
+    | php | 11999 | 13.4 |
+    :::
+
+    Search question titles with `bm25()`:
+
+    ```sql
+    SELECT
+        id,
+        score,
+        view_count,
+        title,
+        bm25(title, 'sql index performance') AS relevance
+    FROM so_posts
+    ORDER BY bm25(title, 'sql index performance') DESC
+    LIMIT 5;
+    ```
+
+    ::: sql-output
+    | id | score | view_count | title | relevance |
+    | ---: | ---: | ---: | --- | ---: |
+    | 919173 | 1 | 612 | SQL Index Performance | 19.10064161218957 |
+    | 1089056 | 7 | 7503 | SQL Server Index performance - long column | 16.015946773546364 |
+    | 948161 | 1 | 169 | Index performance | 15.691391096170962 |
+    | 906907 | 0 | 2038 | SQL Server Performance and clustered index values | 15.19781340867079 |
+    | 117301 | 5 | 5469 | How does including a SQL index hint affect query performance? | 13.178278262168668 |
+    :::
+  </Step>
+</Steps>
+
+## Next Steps
+
+- Learn array transformations and lambdas in [Unfold Parallel Arrays with ARRAY JOIN](../../guides/arrays/unfold-parallel-arrays-with-array-join.mdx).
+- Combine keyword search with embeddings in [Search Text and Embeddings (Hybrid Search)](../../guides/vector-search/hybrid-search.mdx).

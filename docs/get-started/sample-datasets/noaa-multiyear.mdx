@@ -1,0 +1,135 @@
+---
+title: "NOAA Multi-Year Weather (2020–2024)"
+description: "Scan and load 190.2 million daily weather observations across five yearly files in CoordinatorDB to test multi-file speed, compression, and memory limits."
+language: en
+navigation:
+  label: "NOAA 5-Year (190M)"
+---
+
+# NOAA Multi-Year Weather (2020–2024)
+
+This five-year [NOAA GHCN-Daily](https://www.ncei.noaa.gov/products/land-based-station/global-historical-climatology-network-daily) benchmark spans **190,233,913 daily station observations** across five compressed yearly files (`2020.csv.gz` through `2024.csv.gz`, 843 MB total).
+
+| Property | Value |
+| --- | --- |
+| Source | NOAA National Centers for Environmental Information |
+| License | Public Domain (US Government) |
+| Format | `csv` + gzip, no header (`2020.csv.gz` – `2024.csv.gz`) |
+| Size | 843 MB compressed across 5 files |
+| Rows | 190,233,913 |
+| Use cases | 190M-row benchmarks, multi-file ingestion, compression and memory tests |
+
+<Steps>
+  <Step title="Download all five yearly files">
+    Download `2020.csv.gz` through `2024.csv.gz` into `user_files/benchmarks/noaa-multiyear/`:
+
+    ```bash
+    for y in 2020 2021 2022 2023 2024; do
+      curl -fSL --create-dirs \
+        -o "./my-db/user_files/benchmarks/noaa-multiyear/${y}.csv.gz" \
+        "https://datasets.coordinatordb.com/sample-datasets/benchmarks/noaa-multiyear/${y}.csv.gz"
+    done
+    ```
+  </Step>
+
+  <Step title="Query all 190.2M rows directly with a glob">
+    Aggregate observations and unique stations per year straight from the five compressed files without pre-loading into a table:
+
+    ```sql
+    SELECT
+        substring(date_str, 1, 4) AS yr,
+        count() AS observations,
+        count(DISTINCT station) AS stations
+    FROM file(
+        'benchmarks/noaa-multiyear/*.csv.gz',
+        'csv',
+        'station String, date_str String, element String, value Int32, m_flag String, q_flag String, s_flag String, obs_time String'
+    )
+    GROUP BY yr
+    ORDER BY yr;
+    ```
+
+    ::: sql-output
+    | yr | observations | stations |
+    | --- | ---: | ---: |
+    | 2020 | 37168315 | 43040 |
+    | 2021 | 38133523 | 43659 |
+    | 2022 | 38181514 | 43835 |
+    | 2023 | 38294489 | 44415 |
+    | 2024 | 38456072 | 44869 |
+    :::
+  </Step>
+
+  <Step title="Create the table">
+    Partition by `year(obs_date)` and sort by `(element, station, obs_date)` so queries over a single metric such as `TMAX` or `PRCP` skip unrelated granules:
+
+    ```sql
+    CREATE TABLE noaa_multiyear (
+        station LowCardinality(String),
+        obs_date Date,
+        element LowCardinality(String),
+        value Int32 CODEC(T64, ZSTD(3)),
+        q_flag LowCardinality(String)
+    )
+    ENGINE = MergeColumns
+    PARTITION BY year(obs_date)
+    ORDER BY (element, station, obs_date);
+    ```
+  </Step>
+
+  <Step title="Load all five years">
+    Load all 190.2M rows in a single `INSERT` from the glob:
+
+    ```sql
+    INSERT INTO noaa_multiyear
+    SELECT
+        station,
+        to_date(concat(substring(date_str, 1, 4), '-', substring(date_str, 5, 2), '-', substring(date_str, 7, 2))),
+        element,
+        value,
+        coalesce(q_flag, '')
+    FROM file(
+        'benchmarks/noaa-multiyear/*.csv.gz',
+        'csv',
+        'station String, date_str String, element String, value Int32, m_flag String, q_flag String, s_flag String, obs_time String'
+    );
+    ```
+  </Step>
+
+  <Step title="Benchmark high-cardinality grouping and inspect compression">
+    Compute five-year station temperature summaries under a 64 MiB `GROUP BY` memory cap to exercise automatic disk spill:
+
+    ```sql
+    SELECT
+        station,
+        count() AS days_measured,
+        round(avg(value) / 10.0, 1) AS avg_max_c,
+        round(max(value) / 10.0, 1) AS peak_c
+    FROM noaa_multiyear
+    WHERE element = 'TMAX' AND q_flag = ''
+    GROUP BY station
+    ORDER BY peak_c DESC
+    LIMIT 10
+    SETTINGS max_group_by_memory = 67108864;
+    ```
+
+    Inspect compressed vs. uncompressed bytes per yearly partition in `system.data_parts`:
+
+    ```sql
+    SELECT
+        partition_id,
+        sum(row_count) AS rows,
+        round(sum(compressed_bytes) / 1048576.0, 1) AS compressed_mb,
+        round(sum(uncompressed_bytes) / 1048576.0, 1) AS uncompressed_mb
+    FROM system.data_parts
+    WHERE table_name = 'noaa_multiyear' AND is_active = 1
+    GROUP BY partition_id
+    ORDER BY partition_id;
+    ```
+  </Step>
+</Steps>
+
+## Next Steps
+
+- Compare against a 107.5M-row Parquet workload in [NYC Yellow Taxi 2015 (Multi-Month Benchmark)](./nyc-taxi-2015.mdx).
+- Tune codecs, sorting keys, and memory limits in [Design Fast Sorting Keys and Column Codecs](../../guides/performance/design-fast-sorting-keys-and-codecs.mdx).

@@ -1,0 +1,157 @@
+---
+title: "Open Food Facts Products"
+description: "Load packaged food product records from Open Food Facts into CoordinatorDB for nutrition analysis and product search."
+language: en
+navigation:
+  label: "Open Food Facts"
+---
+
+# Open Food Facts Products
+
+[Open Food Facts](https://world.openfoodfacts.org/) is an open catalog of millions of packaged food products worldwide with ingredients, brands, countries, Nutri-Score grades, and nutrition facts per 100 g.
+
+::: note
+Although the upstream filename ends in `.csv.gz`, the file is **tab-separated**. Pass `'tsv_with_column_names'` to `url()` or `file()`, and CoordinatorDB decompresses the `.gz` stream automatically.
+:::
+
+| Property | Value |
+| --- | --- |
+| Source | Open Food Facts |
+| License | ODbL 1.0 |
+| Format | `tsv_with_column_names` + gzip (`products.csv.gz`) |
+| Size | 1.5 GB compressed |
+| Columns | 211 |
+| Use cases | Wide catalog analytics, nutrition comparisons, product search |
+
+<Steps>
+  <Step title="Download or preview the stream">
+    Because the full compressed file is 1.5 GB, download it into `user_files/` for repeated experiments, or preview a handful of rows directly over HTTP:
+
+    ```bash
+    curl -fSL --create-dirs \
+      -o ./my-db/user_files/analytics/open-food-facts/products.csv.gz \
+      "https://datasets.coordinatordb.com/sample-datasets/analytics/open-food-facts/products.csv.gz"
+    ```
+
+    Preview three rows without creating a table:
+
+    ```sql
+    SELECT code, product_name, brands, countries_en
+    FROM file('analytics/open-food-facts/products.csv.gz', 'tsv_with_column_names')
+    LIMIT 3;
+    ```
+
+    ::: sql-output
+    | code | product_name | brands | countries_en |
+    | --- | --- | --- | --- |
+    | 101209159 | Véritable pâte à tartiner noisettes chocolat noir | Bovetti | France |
+    | 105000011 | Chamomile Herbal Tea | Lagg's | United States |
+    | 105000042 | Lagg's, herbal tea, peppermint | Lagg's | United States |
+    :::
+  </Step>
+
+  <Step title="Create the table">
+    Project the 8 analytical and search columns you need instead of storing all 211 raw fields, and attach a `full_text` index to `product_name`:
+
+    ```sql
+    CREATE TABLE food_products (
+        code String,
+        product_name String,
+        brands String,
+        countries_en LowCardinality(String),
+        nutriscore_grade LowCardinality(String),
+        energy_kcal_100g Nullable(Float32),
+        sugars_100g Nullable(Float32),
+        proteins_100g Nullable(Float32),
+        INDEX idx_name product_name TYPE full_text('simple', 1.2, 0.75)
+    )
+    ENGINE = MergeColumns
+    ORDER BY (nutriscore_grade, code);
+    ```
+  </Step>
+
+  <Step title="Load a 200K-row sample (or the full catalog)">
+    Start with `LIMIT 200000` to load in seconds on a laptop; remove the `LIMIT` clause to ingest the entire multi-million-row catalog:
+
+    ```sql
+    INSERT INTO food_products
+    SELECT
+        coalesce(to_string(code), ''),
+        coalesce(product_name, ''),
+        coalesce(brands, ''),
+        coalesce(countries_en, ''),
+        lower(coalesce(nutriscore_grade, '')),
+        to_float32("energy-kcal_100g"),
+        to_float32(sugars_100g),
+        to_float32(proteins_100g)
+    FROM file('analytics/open-food-facts/products.csv.gz', 'tsv_with_column_names')
+    LIMIT 200000;
+    ```
+
+    Verify the row count:
+
+    ```sql
+    SELECT count() AS rows FROM food_products;
+    ```
+
+    ::: sql-output
+    | rows |
+    | ---: |
+    | 200000 |
+    :::
+  </Step>
+
+  <Step title="Explore nutrition grades and search products">
+    Compare average sugar and protein content across Nutri-Score grades `a` through `e`:
+
+    ```sql
+    SELECT
+        nutriscore_grade,
+        count() AS products,
+        round(avg(sugars_100g), 1) AS avg_sugar_g,
+        round(avg(proteins_100g), 1) AS avg_protein_g
+    FROM food_products
+    WHERE nutriscore_grade IN ('a', 'b', 'c', 'd', 'e')
+    GROUP BY nutriscore_grade
+    ORDER BY nutriscore_grade;
+    ```
+
+    ::: sql-output
+    | nutriscore_grade | products | avg_sugar_g | avg_protein_g |
+    | --- | ---: | ---: | ---: |
+    | a | 26673 | 2.8 | 9.3 |
+    | b | 14032 | 4.1 | 5.2 |
+    | c | 27080 | 7.8 | 7.4 |
+    | d | 38240 | 17.5 | 11.2 |
+    | e | 53354 | 48.8 | 11 |
+    :::
+
+    Search product names with BM25 relevance ranking:
+
+    ```sql
+    SELECT
+        product_name,
+        brands,
+        nutriscore_grade,
+        bm25(product_name, 'organic dark chocolate') AS score
+    FROM food_products
+    ORDER BY bm25(product_name, 'organic dark chocolate') DESC
+    LIMIT 5;
+    ```
+
+    ::: sql-output
+    | product_name | brands | nutriscore_grade | score |
+    | --- | --- | --- | ---: |
+    | Organic Dark Chocolate | Equal Exchange | d | 11.602302803846152 |
+    | Organic dark chocolate | Cocofuel | d | 11.602302803846152 |
+    | Organic Dark Chocolate | Luna, Luna & Larry's, Coconut Bliss | d | 11.602302803846152 |
+    | Organic dark chocolate | Chocxo | e | 11.602302803846152 |
+    | Organic Dark Chocolate | Equal Exchange | e | 11.602302803846152 |
+    :::
+  </Step>
+</Steps>
+
+## Next Steps
+
+- Tune BM25 parameters and filter text search in [Add Full-Text Search with BM25](../../guides/full-text/add-full-text-search-with-bm25.mdx).
+- Clean messy delimiters and columns on ingest in [Clean Messy CSV Data on Import](../../guides/csv/clean-messy-csv-data.mdx).

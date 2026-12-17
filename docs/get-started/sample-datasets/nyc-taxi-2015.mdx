@@ -1,0 +1,142 @@
+---
+title: "NYC Yellow Taxi 2015 (Multi-Month Benchmark)"
+description: "Scan and load 107.5 million NYC Yellow Taxi trips across nine monthly files in CoordinatorDB to test large-scale queries, storage compression, and memory limits."
+language: en
+navigation:
+  label: "NYC Taxi 2015 (107M)"
+---
+
+# NYC Yellow Taxi 2015 (Multi-Month Benchmark)
+
+This large-scale benchmark spans **nine consecutive months** (April–December 2015) of NYC Yellow Taxi trip records — **107,512,851 rows** across **1.44 GB** of data files.
+
+| Property | Value |
+| --- | --- |
+| Source | NYC Taxi and Limousine Commission (TLC) |
+| License | NYC Open Data / Public Domain |
+| Format | `parquet` (9 files: `yellow_tripdata_2015-04.parquet` through `2015-12.parquet`) |
+| Size | 1.44 GB total |
+| Rows | 107,512,851 |
+| Use cases | 100M+ row benchmarks, multi-file scans, compression and memory tests |
+
+<Steps>
+  <Step title="Download all nine Parquet files">
+    Download months `04` through `12` into `user_files/benchmarks/nyc-taxi-2015/`:
+
+    ```bash
+    for m in 04 05 06 07 08 09 10 11 12; do
+      curl -fSL --create-dirs \
+        -o "./my-db/user_files/benchmarks/nyc-taxi-2015/yellow_tripdata_2015-${m}.parquet" \
+        "https://datasets.coordinatordb.com/sample-datasets/benchmarks/nyc-taxi-2015/yellow_tripdata_2015-${m}.parquet"
+    done
+    ```
+  </Step>
+
+  <Step title="Query all 107.5M rows directly with a Parquet glob">
+    Before loading anything into a table, run a monthly aggregation directly over all nine Parquet files using a wildcard glob (projection pushdown reads only the three referenced columns):
+
+    ```sql
+    SELECT
+        to_yyyymm(to_datetime(tpep_pickup_datetime)) AS ym,
+        count() AS trips,
+        round(avg(trip_distance), 2) AS avg_miles,
+        round(sum(total_amount), 2) AS total_revenue
+    FROM file('benchmarks/nyc-taxi-2015/yellow_tripdata_2015-*.parquet')
+    GROUP BY ym
+    ORDER BY ym;
+    ```
+
+    ::: sql-output
+    | ym | trips | avg_miles | total_revenue |
+    | ---: | ---: | ---: | ---: |
+    | 201504 | 13063758 | 31.48 | 209489176.66 |
+    | 201505 | 13157677 | 13.63 | 216132642.65 |
+    | 201506 | 12324936 | 11.83 | 201861093.77 |
+    | 201507 | 11559666 | 7.3 | 186613092.57 |
+    | 201508 | 11123123 | 7.85 | 179675968.86 |
+    | 201509 | 11218122 | 7.06 | 184995135.39 |
+    | 201510 | 12307333 | 4.23 | 203360213 |
+    | 201511 | 11305240 | 9.12 | 184998801.21 |
+    | 201512 | 11452996 | 5.14 | 188113951.99 |
+    :::
+  </Step>
+
+  <Step title="Create the table">
+    Create a compact table partitioned by pickup month (`to_yyyymm(pickup_time)`) with `DoubleDelta` timestamp codecs:
+
+    ```sql
+    CREATE TABLE taxi_bench_2015 (
+        pickup_time DateTime CODEC(DoubleDelta, LZ4),
+        dropoff_time DateTime CODEC(DoubleDelta, LZ4),
+        passenger_count UInt8,
+        trip_distance Float32,
+        pu_location_id UInt16,
+        do_location_id UInt16,
+        payment_type UInt8,
+        fare_amount Float32,
+        tip_amount Float32,
+        total_amount Float32
+    )
+    ENGINE = MergeColumns
+    PARTITION BY to_yyyymm(pickup_time)
+    ORDER BY (pu_location_id, pickup_time);
+    ```
+  </Step>
+
+  <Step title="Load all nine months">
+    Ingest all 107.5M rows in a single glob `INSERT`:
+
+    ```sql
+    INSERT INTO taxi_bench_2015
+    SELECT
+        to_datetime(tpep_pickup_datetime),
+        to_datetime(tpep_dropoff_datetime),
+        to_uint8(passenger_count),
+        to_float32(trip_distance),
+        to_uint16(PULocationID),
+        to_uint16(DOLocationID),
+        to_uint8(payment_type),
+        to_float32(fare_amount),
+        to_float32(tip_amount),
+        to_float32(total_amount)
+    FROM file('benchmarks/nyc-taxi-2015/yellow_tripdata_2015-*.parquet');
+    ```
+  </Step>
+
+  <Step title="Benchmark 100M-row queries under strict memory budgets">
+    Test high-cardinality route grouping (`pu_location_id`, `do_location_id`) with an explicit `max_group_by_memory` budget to observe automatic disk spill without OOM:
+
+    ```sql
+    SELECT
+        pu_location_id,
+        do_location_id,
+        count() AS trips,
+        round(avg(fare_amount), 2) AS avg_fare,
+        round(avg(tip_amount), 2) AS avg_tip
+    FROM taxi_bench_2015
+    GROUP BY pu_location_id, do_location_id
+    ORDER BY trips DESC
+    LIMIT 10
+    SETTINGS max_group_by_memory = 67108864;
+    ```
+
+    Check compressed vs. uncompressed on-disk size per monthly partition in `system.data_parts`:
+
+    ```sql
+    SELECT
+        partition_id,
+        sum(row_count) AS rows,
+        round(sum(compressed_bytes) / 1048576.0, 1) AS compressed_mb,
+        round(sum(uncompressed_bytes) / 1048576.0, 1) AS uncompressed_mb
+    FROM system.data_parts
+    WHERE table_name = 'taxi_bench_2015' AND is_active = 1
+    GROUP BY partition_id
+    ORDER BY partition_id;
+    ```
+  </Step>
+</Steps>
+
+## Next Steps
+
+- Learn how memory limits and automatic disk spill work in [Prevent Out-of-Memory Errors and Spill to Disk](../../guides/performance/prevent-out-of-memory-and-spill-to-disk.mdx).
+- Explore another 100M+ row benchmark in [NOAA Multi-Year Weather (2020–2024)](./noaa-multiyear.mdx).

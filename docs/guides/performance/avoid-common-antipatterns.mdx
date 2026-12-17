@@ -1,0 +1,98 @@
+---
+title: "Avoid Common Anti-Patterns"
+description: "Spot and fix the most common CoordinatorDB mistakes: single-row inserts, unnecessary Nullable columns, over-partitioning, frequent mutations, excessive OPTIMIZE FINAL, and SELECT *."
+language: en
+navigation:
+  label: "Avoid Anti-Patterns"
+---
+
+# Avoid Common Anti-Patterns
+
+Most performance and operational surprises in a columnar database come from bringing row-store habits into an analytical engine. Use this checklist to catch the seven most common mistakes early.
+
+## 1. Sending One Row per `INSERT`
+
+- **Mistake:** running `INSERT INTO events VALUES (...)` inside a tight loop or per HTTP request.
+- **Why it hurts:** every `INSERT` writes a new immutable `MergeColumns` part on disk. Thousands of tiny parts slow down scans, strain background merges, and eventually hit `TOO_MANY_PARTS` (`1091`).
+- **Fix:** buffer **10,000 to 1,000,000 rows** per `INSERT` (or flush every few seconds in low-volume apps), and prefer `parquet`, `arrow_stream`, or `json_lines` batches over single-row `VALUES`.
+
+## 2. Wrapping Every Column in `Nullable(T)`
+
+- **Mistake:** marking every column `Nullable(...)` "just in case", the way you might in a traditional row database.
+- **Why it hurts:** every `Nullable(T)` column stores and reads an extra null-mask byte per row, disables several fast non-null vectorized paths, and hurts compression.
+- **Fix:** use non-nullable types with sensible defaults (`''`, `0`, `false`) unless distinguishing "missing" from `0` or `''` is genuinely required by your business logic:
+
+```sql
+-- Avoid unnecessary Nullable wrappers
+CREATE TABLE metrics_fast (
+    host LowCardinality(String),
+    ts DateTime CODEC(DoubleDelta, LZ4),
+    cpu_pct Float32 DEFAULT 0.0,
+    region LowCardinality(String) DEFAULT ''
+) ORDER BY (host, ts);
+```
+
+## 3. Running Frequent Single-Row `UPDATE` or `DELETE` Mutations
+
+- **Mistake:** treating a massive `MergeColumns` event table like an OLTP queue with thousands of small `UPDATE` or `DELETE` statements per minute.
+- **Why it hurts:** `MergeColumns` parts are immutable — frequent deletes and updates accumulate patch/mask overhead and trigger background rewrites.
+- **Fix:**
+  - Keep event tables **append-only** and let `TTL` drop old data automatically.
+  - Batch periodic changes into one `MERGE INTO` statement instead of looping row-by-row.
+  - Put small, frequently mutated state tables (like user profiles, counters, or feature flags) on `ENGINE = Memory` or sync them in batches.
+
+## 4. Running `OPTIMIZE TABLE ... FINAL` in a Cron Job
+
+- **Mistake:** scheduling `OPTIMIZE TABLE events FINAL` every hour or after every batch insert.
+- **Why it hurts:** `FINAL` forces CoordinatorDB to rewrite every part in every partition — burning disk I/O and SSD endurance on gigabytes or terabytes of data that background merges already handle automatically.
+- **Fix:** let automatic background merges compact active parts. Only run `OPTIMIZE TABLE events PARTITION 202605 FINAL;` manually on a **single finished partition** after a one-time backfill or before archiving.
+
+## 5. Partitioning Too Finely (`PARTITION BY user_id` or `to_yyyymmdd_hhmmss(ts)`)
+
+- **Mistake:** using a high-cardinality column (`user_id`, `tenant_id`, or per-hour timestamps) in `PARTITION BY`.
+- **Why it hurts:** `PARTITION BY` is a **lifecycle and storage management** boundary, not a query index. Thousands of tiny partitions blow up file descriptors, slow down inserts, and trigger `TOO_MANY_PARTITIONS` (`1126`).
+- **Fix:**
+  - Put high-cardinality filter columns (`tenant_id`, `user_id`) at the front of **`ORDER BY`**, not `PARTITION BY`.
+  - Keep `PARTITION BY` coarse — usually monthly (`PARTITION BY to_yyyymm(ts)`) so a year of data is 12 partitions, not 100,000.
+
+## 6. Putting the Timestamp First in `ORDER BY` When Queries Filter by Tenant or Service
+
+- **Mistake:** declaring `ORDER BY (ts, tenant_id)` when almost every query runs `WHERE tenant_id = 42 AND ts >= ...`.
+- **Why it hurts:** if `ts` comes first, tenant `42`'s rows are scattered across every granule of the time range, forcing CoordinatorDB to scan rows belonging to every other tenant.
+- **Fix:** put **equality filters first** (from lower to higher cardinality) and the **range column last**:
+
+```sql
+-- Fast for tenant-scoped time-range dashboards
+ORDER BY (tenant_id, event_type, ts)
+```
+
+## 7. Using `SELECT *` on Wide Tables
+
+- **Mistake:** running `SELECT * FROM events WHERE ...` in application code when the UI only renders 3 fields.
+- **Why it hurts:** columnar storage is fast because it skips unread columns completely. `SELECT *` forces CoordinatorDB to decompress and transfer every single column — including huge `String`, `JSON`, or embedding columns you throw away in app code.
+- **Fix:** list only the columns you need, or use `* EXCLUDE (raw_payload, embedding)` when exploring interactively.
+
+## Quick Audit Query
+
+Spot tables with tiny average part sizes or excessive partitions in one query:
+
+```sql
+SELECT
+    table_name,
+    count(DISTINCT partition_id) AS partitions,
+    count() AS active_parts,
+    sum(row_count) AS total_rows,
+    round(sum(row_count) / greatest(count(), 1), 0) AS avg_rows_per_part
+FROM system.data_parts
+WHERE database_name = 'default'
+  AND is_active = 1
+GROUP BY table_name
+ORDER BY active_parts DESC;
+```
+
+## See Also
+
+- [Choose an Insert Strategy for High Throughput](./bulk-insert-strategies.mdx)
+- [Design Fast Sorting Keys and Column Codecs](./design-fast-sorting-keys-and-codecs.mdx)
+- [Tune a Slow Query Step by Step](./tune-slow-queries.mdx)
+- [Choose Between Denormalization, JOINs, Dictionaries, and Projections](./denormalize-vs-join-and-dictionaries.mdx)

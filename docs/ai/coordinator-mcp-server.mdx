@@ -14,103 +14,91 @@ The CoordinatorDB Model Context Protocol (MCP) server provides tools that AI age
 
 Choose your MCP client below to connect to the CoordinatorDB documentation MCP server.
 
-:::: tabs
-::: tab Cursor
+<Tabs>
+  <Tab title="Cursor">
+    [Install in Cursor](cursor://anysphere.cursor-deeplink/mcp/install?name=coordinatordb-docs&config=eyJ1cmwiOiJodHRwczovL21jcC5jb29yZGluYXRvcmRiLmNvbS9tY3AifQ%3D%3D)
 
-[Install in Cursor](cursor://anysphere.cursor-deeplink/mcp/install?name=coordinatordb-docs&config=eyJ1cmwiOiJodHRwczovL21jcC5jb29yZGluYXRvcmRiLmNvbS9tY3AifQ%3D%3D)
+    Select **Install in Cursor** to open Cursor and add the CoordinatorDB MCP server. To configure it manually, add the following configuration to `~/.cursor/mcp.json` (global) or `.cursor/mcp.json` (project).
 
-Select **Install in Cursor** to open Cursor and add the CoordinatorDB MCP server. To configure it manually, add the following configuration to `~/.cursor/mcp.json` (global) or `.cursor/mcp.json` (project).
-
-```json
-{
-  "mcpServers": {
-    "coordinatordb-docs": {
-      "url": "https://mcp.coordinatordb.com/mcp"
+    ```json
+    {
+      "mcpServers": {
+        "coordinatordb-docs": {
+          "url": "https://mcp.coordinatordb.com/mcp"
+        }
+      }
     }
-  }
-}
-```
+    ```
 
-For more information, see [Cursor's MCP documentation](https://cursor.com/docs/mcp).
+    For more information, see [Cursor's MCP documentation](https://cursor.com/docs/mcp).
+  </Tab>
+  <Tab title="Claude Code">
+    Run the following command to add the CoordinatorDB MCP server to Claude Code:
 
-:::
-::: tab Claude Code
+    ```bash
+    claude mcp add --transport http coordinatordb-docs https://mcp.coordinatordb.com/mcp
+    ```
 
-Run the following command to add the CoordinatorDB MCP server to Claude Code:
+    After you add the server, start Claude Code and run `/mcp` to confirm `coordinatordb-docs` is connected.
 
-```bash
-claude mcp add --transport http coordinatordb-docs https://mcp.coordinatordb.com/mcp
-```
+    For more information, see the [Claude Code MCP documentation](https://code.claude.com/docs/en/mcp).
+  </Tab>
+  <Tab title="Claude Desktop">
+    To connect the CoordinatorDB MCP server in Claude on the web or Claude Desktop:
 
-After you add the server, start Claude Code and run `/mcp` to confirm `coordinatordb-docs` is connected.
+    1. Open **Settings** and select **Connectors**.
+    2. Select **Add custom connector**.
+    3. Enter `CoordinatorDB Docs` as the name and `https://mcp.coordinatordb.com/mcp` as the remote MCP server URL, then select **Add**.
+    4. In a conversation, open **Connectors** and enable **CoordinatorDB Docs**.
+  </Tab>
+  <Tab title="Codex">
+    Run the following command to add the CoordinatorDB MCP server to Codex:
 
-For more information, see the [Claude Code MCP documentation](https://code.claude.com/docs/en/mcp).
+    ```bash
+    codex mcp add coordinatordb-docs --url https://mcp.coordinatordb.com/mcp
+    ```
 
-:::
-::: tab Claude Desktop
+    Or add the server manually to `~/.codex/config.toml`:
 
-To connect the CoordinatorDB MCP server in Claude on the web or Claude Desktop:
+    ```toml
+    [mcp_servers.coordinatordb-docs]
+    url = "https://mcp.coordinatordb.com/mcp"
+    ```
 
-1. Open **Settings** and select **Connectors**.
-2. Select **Add custom connector**.
-3. Enter `CoordinatorDB Docs` as the name and `https://mcp.coordinatordb.com/mcp` as the remote MCP server URL, then select **Add**.
-4. In a conversation, open **Connectors** and enable **CoordinatorDB Docs**.
+    The Codex CLI and Codex IDE extension share this configuration on your machine. For more information, see the OpenAI [Codex MCP documentation](https://learn.chatgpt.com/docs/extend/mcp).
+  </Tab>
+  <Tab title="VS Code">
+    [Install in VS Code](https://vscode.dev/redirect/mcp/install?name=coordinatordb-docs&config=%7B%22type%22%3A%22http%22%2C%22url%22%3A%22https%3A%2F%2Fmcp.coordinatordb.com%2Fmcp%22%7D)
 
-:::
-::: tab Codex
+    Select **Install in VS Code** to open VS Code and add the CoordinatorDB MCP server. To configure it manually, add the following configuration to `.vscode/mcp.json` in your workspace.
 
-Run the following command to add the CoordinatorDB MCP server to Codex:
-
-```bash
-codex mcp add coordinatordb-docs --url https://mcp.coordinatordb.com/mcp
-```
-
-Or add the server manually to `~/.codex/config.toml`:
-
-```toml
-[mcp_servers.coordinatordb-docs]
-url = "https://mcp.coordinatordb.com/mcp"
-```
-
-The Codex CLI and Codex IDE extension share this configuration on your machine. For more information, see the OpenAI [Codex MCP documentation](https://learn.chatgpt.com/docs/extend/mcp).
-
-:::
-::: tab VS Code
-
-[Install in VS Code](https://vscode.dev/redirect/mcp/install?name=coordinatordb-docs&config=%7B%22type%22%3A%22http%22%2C%22url%22%3A%22https%3A%2F%2Fmcp.coordinatordb.com%2Fmcp%22%7D)
-
-Select **Install in VS Code** to open VS Code and add the CoordinatorDB MCP server. To configure it manually, add the following configuration to `.vscode/mcp.json` in your workspace.
-
-```json
-{
-  "servers": {
-    "coordinatordb-docs": {
-      "type": "http",
-      "url": "https://mcp.coordinatordb.com/mcp"
+    ```json
+    {
+      "servers": {
+        "coordinatordb-docs": {
+          "type": "http",
+          "url": "https://mcp.coordinatordb.com/mcp"
+        }
+      }
     }
-  }
-}
-```
+    ```
 
-See the [VS Code MCP documentation](https://code.visualstudio.com/docs/agent-customization/mcp-servers) for more information.
+    See the [VS Code MCP documentation](https://code.visualstudio.com/docs/agent-customization/mcp-servers) for more information.
+  </Tab>
+  <Tab title="Other">
+    MCP is an open protocol supported by many clients. Follow your client's MCP setup instructions and use `https://mcp.coordinatordb.com/mcp` as the remote Streamable HTTP server URL. No authentication headers are required.
 
-:::
-::: tab Other
-
-MCP is an open protocol supported by many clients. Follow your client's MCP setup instructions and use `https://mcp.coordinatordb.com/mcp` as the remote Streamable HTTP server URL. No authentication headers are required.
-
-```json
-{
-  "mcpServers": {
-    "coordinatordb-docs": {
-      "url": "https://mcp.coordinatordb.com/mcp"
+    ```json
+    {
+      "mcpServers": {
+        "coordinatordb-docs": {
+          "url": "https://mcp.coordinatordb.com/mcp"
+        }
+      }
     }
-  }
-}
-```
-
-:::
-::::
+    ```
+  </Tab>
+</Tabs>
 
 ## Tools
 
@@ -135,6 +123,6 @@ If your workflow does not use MCP, you can also consume the documentation direct
 ## See also
 
 - [Agent Setup](./agent-setup.mdx)
-- [Quickstart](../quickstart.mdx)
+- [Quickstart](../get-started/quickstart.mdx)
 - [HTTP SQL API](../server/http-api.mdx)
 - [CLI Overview](../clients/cli/overview.mdx)

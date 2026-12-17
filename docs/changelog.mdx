@@ -13,7 +13,7 @@ navigation:
 
 # Changelog
 
-All notable changes to CoordinatorDB are documented on this page. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). See [Installation](./installation.mdx) to download or update `coordinator-db`.
+All notable changes to CoordinatorDB are documented on this page. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). See [Installation](./get-started/installation.mdx) to download or update `coordinator-db`.
 
 <Update label="December 17, 2026" description="v0.1.21" tags={["Formats", "HTTP", "Storage"]}>
   ## Remote Parquet/Arrow/XLSX & Archives in `url()`, `file()`, `s3()`, and `r2()`
@@ -40,6 +40,33 @@ All notable changes to CoordinatorDB are documented on this page. The format is 
       - `.tar.gz` / `.tgz`
       - `.tar.zst` / `.tzst`
       - `.7z`
+</Update>
+
+<Update label="December 17, 2026" description="v0.1.20" tags={["Documentation", "Guides", "AI"]}>
+  ## New AI, RAG & Agents Category, End-to-End Use Cases & Operations Guides
+
+  ### Added
+
+  - **New `AI, RAG & agents` guide category (`docs/guides/ai-agents/`):**
+    - `build-a-rag-knowledge-base.mdx` — chunked documents, BM25 + Float16 HNSW hybrid search with `rrf_score()`, and atomic transactional re-indexing.
+    - `long-term-memory-for-ai-agents.mdx` — episodic and semantic agent memory ranked by similarity, importance, and recency, with conditional `TTL` forgetting.
+    - `semantic-cache-for-llm-responses.mdx` — two-tier exact hash and HNSW semantic response caching with 24-hour `TTL` eviction and hit-rate analytics.
+    - `llm-observability-costs-and-latency.mdx` — token spend rollups via materialized views, latency percentiles, and BM25 error search.
+    - `evaluate-and-rerank-retrieval-quality.mdx` — two-stage `QBit` coarse-to-fine reranking and SQL evaluation of Recall@K and MRR.
+  - **New `Use cases` guide category (`docs/guides/use-cases/`):**
+    - `logs-and-observability.mdx` — structured and JSON logs, BM25 message search, `bloom_filter` trace lookups, and tiered `TTL`.
+    - `multi-tenant-saas-analytics.mdx` — tenant-first `ORDER BY`, live rollup materialized views, `window_funnel` conversions, and parameterized HTTP queries.
+    - `financial-ticks-ohlcv-and-vwap.mdx` — `DateTime64(3)` ticks, OHLCV bars, `avgWeighted` VWAP, and `ASOF LEFT JOIN` slippage analysis.
+    - `iot-sensor-telemetry.mdx` — `DoubleDelta`/`Gorilla` compression, `WITH FILL` + `STALENESS` gap filling, and `TTL ... GROUP BY` hourly downsampling.
+  - **New deployment, performance, data lake, and operations guides:**
+    - `getting-started/run-with-docker-compose.mdx` — Docker Compose with persistent volumes, mounted `config.xml`/`users.xml`, and an HTTPS `nginx` sidecar.
+    - `performance/bulk-insert-strategies.mdx` — batch sizing, columnar formats, partition hygiene, and deferred secondary indexes.
+    - `performance/denormalize-vs-join-and-dictionaries.mdx` — choosing between denormalized tables, `CREATE DICTIONARY`, `PROJECTION`, and `JOIN`.
+    - `performance/avoid-common-antipatterns.mdx` — practical checklist of common schema and query mistakes and their fixes.
+    - `upserts/track-history-with-scd-type-2.mdx` — atomic, idempotent SCD Type 2 history tracking using `BEGIN ... COMMIT` and `MERGE INTO`.
+    - `cloud-storage/build-a-parquet-data-lake-on-s3-and-r2.mdx` — Parquet lake discovery with virtual columns, incremental ingestion, and `r2Cluster`/`s3Cluster` exports.
+    - `security/sizing-and-capacity-planning.mdx` — measuring real compression ratios, RAM/spill sizing, CPU thread pools, and shard scaling criteria.
+    - `security/monitor-coordinatordb-with-system-tables.mdx` — operational health SQL queries across `system.*` tables with red-flag checks.
 </Update>
 
 <Update label="December 16, 2026" description="v0.1.20" tags={["Docker", "Operations", "Cluster", "Documentation"]}>
@@ -330,5 +357,5 @@ All notable changes to CoordinatorDB are documented on this page. The format is 
       - HTTP API
       - Browser Playground
       - Native CSV, JSON, and Parquet import/export
-    - See the [Quickstart](./quickstart.mdx) and [How-to Guides](./guides/index.mdx) to get started.
+    - See the [Quickstart](./get-started/quickstart.mdx) and [How-to Guides](./guides/index.mdx) to get started.
 </Update>

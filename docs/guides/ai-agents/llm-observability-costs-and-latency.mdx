@@ -1,0 +1,169 @@
+---
+title: "Track LLM Costs, Latency, and Traces (AI Observability)"
+description: "Monitor AI applications in CoordinatorDB by storing LLM traces, computing live token and cost rollups with materialized views, tracking latency percentiles, and searching errors with BM25."
+language: en
+navigation:
+  label: "LLM Observability & Costs"
+---
+
+# Track LLM Costs, Latency, and Traces (AI Observability)
+
+Once an AI agent or RAG pipeline reaches production, small prompt changes can quietly double token spend or spike p99 latency. CoordinatorDB stores every LLM call, tool span, token count, and error message in one analytical table so you can monitor spend and debug failures in real time.
+
+## 1. Create the LLM Traces Table and Daily Cost Rollup
+
+Store per-call metrics alongside flexible `metadata JSON` (prompt template version, temperature, tool names). Attach a `bloom_filter` on `trace_id`, a `full_text` BM25 index on `error_message`, and an incremental `MATERIALIZED VIEW` for instant cost dashboards:
+
+```sql
+CREATE TABLE llm_traces (
+    tenant_id UInt32,
+    model LowCardinality(String),
+    ts DateTime64(3) CODEC(DoubleDelta, LZ4),
+    trace_id String,
+    span_id String,
+    prompt_tokens UInt32 CODEC(T64, ZSTD(3)),
+    completion_tokens UInt32 CODEC(T64, ZSTD(3)),
+    cost_usd Float64,
+    latency_ms Float32 CODEC(Gorilla, ZSTD(3)),
+    status LowCardinality(String),
+    error_message String,
+    metadata JSON,
+    INDEX idx_trace trace_id TYPE bloom_filter GRANULARITY 1,
+    INDEX idx_err error_message TYPE full_text('simple', 1.2, 0.75)
+)
+ENGINE = MergeColumns
+PARTITION BY to_yyyymm(ts)
+ORDER BY (tenant_id, model, ts)
+TTL ts + INTERVAL 90 DAY DELETE;
+
+CREATE TABLE llm_daily_costs (
+    tenant_id UInt32,
+    model LowCardinality(String),
+    day Date,
+    calls UInt64,
+    error_calls UInt64,
+    prompt_tokens UInt64,
+    completion_tokens UInt64,
+    cost_usd Float64
+)
+ENGINE = MergeColumns
+PARTITION BY to_yyyymm(day)
+ORDER BY (tenant_id, model, day);
+
+CREATE MATERIALIZED VIEW mv_llm_daily_costs
+TO llm_daily_costs
+AS
+SELECT
+    tenant_id,
+    model,
+    to_date(ts) AS day,
+    count() AS calls,
+    countIf(status = 'error') AS error_calls,
+    sum(prompt_tokens) AS prompt_tokens,
+    sum(completion_tokens) AS completion_tokens,
+    sum(cost_usd) AS cost_usd
+FROM llm_traces
+GROUP BY tenant_id, model, day;
+```
+
+Insert sample trace spans:
+
+```sql
+INSERT INTO llm_traces VALUES
+    (1, 'fast-mini', '2026-06-15 10:00:01.000', 'tr-1', 'sp-1', 1000, 200, 0.0003, 420.0,  'ok',    '',                            '{"prompt_v":"v3","tool":"search"}'),
+    (1, 'fast-mini', '2026-06-15 10:00:04.000', 'tr-2', 'sp-1', 1500, 300, 0.0005, 580.0,  'ok',    '',                            '{"prompt_v":"v3","tool":"summarize"}'),
+    (1, 'pro-large', '2026-06-15 10:00:10.000', 'tr-3', 'sp-1', 2000, 500, 0.0135, 1100.0, 'ok',    '',                            '{"prompt_v":"v4","tool":"reason"}'),
+    (1, 'pro-large', '2026-06-15 10:00:15.000', 'tr-3', 'sp-2', 2500, 0,   0.0075, 2400.0, 'error', 'Upstream rate limit exceeded', '{"prompt_v":"v4","tool":"reason"}');
+```
+
+## 2. Check Daily Token Spend and Error Rates
+
+Query the pre-aggregated `llm_daily_costs` table for instant billing and budget dashboards:
+
+```sql
+SELECT
+    model,
+    sum(calls) AS calls,
+    sum(error_calls) AS errors,
+    sum(prompt_tokens + completion_tokens) AS total_tokens,
+    round(sum(cost_usd), 4) AS total_cost_usd
+FROM llm_daily_costs
+WHERE tenant_id = 1
+  AND day = '2026-06-15'
+GROUP BY model
+ORDER BY total_cost_usd DESC;
+```
+
+::: sql-output
+| model | calls | errors | total_tokens | total_cost_usd |
+| --- | ---: | ---: | ---: | ---: |
+| pro-large | 2 | 1 | 5000 | 0.021 |
+| fast-mini | 2 | 0 | 3000 | 0.0008 |
+:::
+
+## 3. Measure Latency Percentiles and Prompt Version Regressions
+
+Compare latency and average cost across prompt versions stored inside `metadata JSON`:
+
+```sql
+SELECT
+    model,
+    metadata.prompt_v AS prompt_version,
+    count() AS calls,
+    round(avg(latency_ms), 1) AS avg_ms,
+    quantileExact(0.95)(latency_ms) AS p95_ms
+FROM llm_traces
+WHERE tenant_id = 1
+GROUP BY model, prompt_version
+ORDER BY avg_ms DESC;
+```
+
+::: sql-output
+| model | prompt_version | calls | avg_ms | p95_ms |
+| --- | --- | ---: | ---: | ---: |
+| pro-large | v4 | 2 | 1750 | 2400 |
+| fast-mini | v3 | 2 | 500 | 580 |
+:::
+
+> On tables with millions of spans, use `quantileTiming(0.95)(latency_ms)` or `quantileTDigest(0.95)(latency_ms)` for fast bounded-memory latency percentiles.
+
+## 4. Search LLM Failure Messages and Inspect a Full Multi-Step Trace
+
+Find specific provider failures with BM25 full-text search:
+
+```sql
+SELECT ts, trace_id, model, error_message
+FROM llm_traces
+WHERE status = 'error'
+ORDER BY bm25(error_message, 'rate limit') DESC
+LIMIT 5;
+```
+
+::: sql-output
+| ts | trace_id | model | error_message |
+| --- | --- | --- | --- |
+| 2026-06-15 10:00:15.000 | tr-3 | pro-large | Upstream rate limit exceeded |
+:::
+
+Then inspect every step in that multi-turn agent trace using `idx_trace`:
+
+```sql
+SELECT span_id, model, metadata.tool AS tool, status, latency_ms, cost_usd
+FROM llm_traces
+WHERE trace_id = 'tr-3'
+ORDER BY ts;
+```
+
+::: sql-output
+| span_id | model | tool | status | latency_ms | cost_usd |
+| --- | --- | --- | --- | ---: | ---: |
+| sp-1 | pro-large | reason | ok | 1100 | 0.0135 |
+| sp-2 | pro-large | reason | error | 2400 | 0.0075 |
+:::
+
+## See Also
+
+- [Store and Search Application Logs (Observability)](../use-cases/logs-and-observability.mdx)
+- [Build a Semantic Cache for LLM Responses](./semantic-cache-for-llm-responses.mdx)
+- [Build Live Rollups with Materialized Views](../materialized-views/live-rollups.mdx)
+- [Conditional Aggregates and Percentiles](../pivots/conditional-aggregates-and-percentiles.mdx)

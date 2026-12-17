@@ -1,0 +1,24 @@
+---
+title: "Scale and Benchmarks"
+description: "Multi-file datasets with over 100 million rows for testing ingestion speed, storage compression, and low memory usage in CoordinatorDB."
+language: en
+navigation:
+  label: "Scale & benchmarks"
+---
+
+# Scale and Benchmarks
+
+These multi-file datasets contain over 100 million rows each so you can test CoordinatorDB's ingestion throughput, compact on-disk storage, and predictable memory limits on your own laptop or server.
+
+<Columns cols={2}>
+  <Card title="NOAA Multi-Year Weather (2020–2024)" icon="gauge" href="./noaa-multiyear.mdx">
+    190.2M daily weather observations across five compressed yearly files (843 MB) for testing large-scale ingestion and disk compression.
+  </Card>
+  <Card title="NYC Yellow Taxi 2015 (Multi-Month)" icon="server" href="./nyc-taxi-2015.mdx">
+    107.5M taxi trips across nine monthly files (1.44 GB) for testing multi-file scans and bounded-memory workloads.
+  </Card>
+</Columns>
+
+## Explore Other Categories
+
+- Browse all categories on the [Sample Datasets](../sample-datasets.mdx) overview.

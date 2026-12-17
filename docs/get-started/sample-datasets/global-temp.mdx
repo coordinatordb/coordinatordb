@@ -1,0 +1,142 @@
+---
+title: "Global Temperature Anomalies"
+description: "Load over 175 years of monthly global surface temperature anomalies into CoordinatorDB to compare decades and moving averages."
+language: en
+navigation:
+  label: "Global Temperatures"
+---
+
+# Global Temperature Anomalies
+
+This compact climate time series combines monthly global land-ocean temperature anomalies from two scientific agencies — **GCAG** (NOAA, starting in 1850) and **GISTEMP** (NASA, starting in 1880).
+
+| Property | Value |
+| --- | --- |
+| Source | NOAA GCAG & NASA GISTEMP via DataHub |
+| License | Public Domain / PDDL |
+| Format | `csv_with_column_names` (`monthly.csv`) |
+| Size | 80 KB |
+| Rows | 3,882 |
+| Use cases | Long-term climate trends, decade averages, moving averages |
+
+<Steps>
+  <Step title="Inspect the file directly">
+    Preview rows over HTTP with `url()`:
+
+    ```sql
+    SELECT Source, Year, Mean
+    FROM url(
+        'https://datasets.coordinatordb.com/sample-datasets/timeseries/global-temp/monthly.csv',
+        'csv_with_column_names'
+    )
+    LIMIT 5;
+    ```
+  </Step>
+
+  <Step title="Create the table">
+    Use `Date32` instead of `Date` because the series begins in 1850 (standard `Date` starts at `1970-01-01`):
+
+    ```sql
+    CREATE TABLE global_temp (
+        source LowCardinality(String),
+        obs_month Date32,
+        mean_anomaly Float64
+    )
+    ENGINE = MergeColumns
+    ORDER BY (source, obs_month);
+    ```
+  </Step>
+
+  <Step title="Load the data">
+    Append `'-01'` to each `YYYY-MM` label and convert it with `to_date32()`:
+
+    ```sql
+    INSERT INTO global_temp
+    SELECT
+        Source,
+        to_date32(concat(Year, '-01')),
+        to_float64(Mean)
+    FROM url(
+        'https://datasets.coordinatordb.com/sample-datasets/timeseries/global-temp/monthly.csv',
+        'csv_with_column_names'
+    );
+    ```
+
+    Verify the coverage of each series:
+
+    ```sql
+    SELECT
+        source,
+        count() AS months,
+        min(obs_month) AS first_month,
+        max(obs_month) AS last_month
+    FROM global_temp
+    GROUP BY source
+    ORDER BY source;
+    ```
+
+    ::: sql-output
+    | source | months | first_month | last_month |
+    | --- | ---: | --- | --- |
+    | GCAG | 2119 | 1850-01-01 | 2026-07-01 |
+    | GISTEMP | 1763 | 1880-01-01 | 2026-11-01 |
+    :::
+  </Step>
+
+  <Step title="Run decade and moving-average queries">
+    Compare decade-by-decade mean temperature anomalies side by side across GCAG and GISTEMP since 1950:
+
+    ```sql
+    SELECT
+        to_int32(year(obs_month) / 10) * 10 AS decade,
+        round(avgIf(mean_anomaly, source = 'GCAG'), 3) AS gcag_avg_c,
+        round(avgIf(mean_anomaly, source = 'GISTEMP'), 3) AS gistemp_avg_c
+    FROM global_temp
+    WHERE year(obs_month) >= 1950
+    GROUP BY decade
+    ORDER BY decade;
+    ```
+
+    ::: sql-output
+    | decade | gcag_avg_c | gistemp_avg_c |
+    | ---: | ---: | ---: |
+    | 1950 | -0.09 | -0.048 |
+    | 1960 | -0.118 | -0.03 |
+    | 1970 | -0.061 | 0.035 |
+    | 1980 | 0.157 | 0.247 |
+    | 1990 | 0.314 | 0.386 |
+    | 2000 | 0.515 | 0.591 |
+    | 2010 | 0.728 | 0.807 |
+    | 2020 | 0.975 | 1.096 |
+    :::
+
+    Compute a 12-month trailing moving average over the GISTEMP series using a window frame:
+
+    ```sql
+    SELECT
+        obs_month,
+        round(mean_anomaly, 3) AS anomaly_c,
+        round(avg(mean_anomaly) OVER (ORDER BY obs_month ROWS BETWEEN 11 PRECEDING AND CURRENT ROW), 3) AS ma_12m
+    FROM global_temp
+    WHERE source = 'GISTEMP' AND obs_month >= '2016-07-01'
+    ORDER BY obs_month
+    LIMIT 6;
+    ```
+
+    ::: sql-output
+    | obs_month | anomaly_c | ma_12m |
+    | --- | ---: | ---: |
+    | 2016-07-01 | 0.84 | 0.84 |
+    | 2016-08-01 | 1.02 | 0.93 |
+    | 2016-09-01 | 0.9 | 0.92 |
+    | 2016-10-01 | 0.87 | 0.908 |
+    | 2016-11-01 | 0.92 | 0.91 |
+    | 2016-12-01 | 0.86 | 0.902 |
+    :::
+  </Step>
+</Steps>
+
+## Next Steps
+
+- Explore more time-series functions in [Analyze Time-Series Data](../../guides/time-series/time-series.mdx).
+- Query 38.5M daily station observations in [NOAA Daily Weather (GHCN-Daily)](./noaa-weather.mdx).

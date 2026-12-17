@@ -1,0 +1,169 @@
+---
+title: "Build a Parquet Data Lake Workflow on S3 and Cloudflare R2"
+description: "Explore Parquet archives directly in S3 or R2 with globs and virtual columns, ingest new lake files incrementally without duplicates, and export compacted Parquet snapshots across shards."
+language: en
+navigation:
+  label: "Parquet Data Lake (S3 / R2)"
+---
+
+# Build a Parquet Data Lake Workflow on S3 and Cloudflare R2
+
+Many teams keep years of historical Parquet files in AWS S3, MinIO, or Cloudflare R2 and want to explore them directly, load selected slices into fast `MergeColumns` tables, and publish clean Parquet exports back to the lake for downstream tools.
+
+This guide walks through a complete end-to-end Parquet data lake workflow using named `<connections>`, `s3()` / `r2()`, and `s3Cluster()` / `r2Cluster()`.
+
+> First declare your named `<connection>` (such as `r2_lake` or `s3_lake`) in `config.xml` with `<credentials_from_env>true</credentials_from_env>` — see [Query and Export S3 and Cloudflare R2 with SQL](./query-s3-and-r2-with-sql.mdx).
+
+## 1. Inventory Parquet Archives Using Virtual Columns
+
+Before loading anything, inspect which objects exist under a prefix, how large they are, and how many rows each file holds using the hidden `_file`, `_path`, and `_size` virtual columns:
+
+```sql
+SELECT
+    _path,
+    _file,
+    any(_size) AS bytes,
+    count() AS rows
+FROM r2('r2_lake', 'raw/orders/2026/{01..06}/*.parquet')
+GROUP BY _path, _file
+ORDER BY _path;
+```
+
+::: sql-output
+| _path | _file | bytes | rows |
+| --- | --- | ---: | ---: |
+| warehouse/raw/orders/2026/05/part-0001.parquet | part-0001.parquet | 4821900 | 125000 |
+| warehouse/raw/orders/2026/06/part-0001.parquet | part-0001.parquet | 5104320 | 132400 |
+:::
+
+Because CoordinatorDB reads Parquet over HTTP Range requests with footer prefetching, counting rows or reading 2 columns from a 50-column Parquet file fetches only the required byte ranges.
+
+## 2. Run Ad-Hoc Analytics Directly Over the Lake
+
+Filter and aggregate directly across months of Parquet objects without creating a table first:
+
+```sql
+SELECT
+    region,
+    count() AS orders,
+    round(sum(amount), 2) AS revenue
+FROM r2('r2_lake', 'raw/orders/2026/{01..06}/*.parquet')
+WHERE status = 'paid'
+GROUP BY region
+ORDER BY revenue DESC;
+```
+
+On a multi-node cluster, swap `r2(...)` for `r2Cluster('default', ...)` (or `s3Cluster('default', ...)`) so the coordinator lists matching keys once and balances files across all live shards by byte size:
+
+```sql
+SELECT
+    region,
+    count() AS orders,
+    round(sum(amount), 2) AS revenue
+FROM r2Cluster('default', 'r2_lake', 'raw/orders/2026/**/*.parquet')
+WHERE status = 'paid'
+GROUP BY region
+ORDER BY revenue DESC;
+```
+
+## 3. Ingest New Lake Files Incrementally Without Duplicates
+
+When new Parquet files land in your bucket every hour, keep a tiny `ingested_lake_files` ledger table and load only unseen `_path` values inside one atomic MVCC transaction:
+
+```sql
+CREATE TABLE lake_orders (
+    order_id UInt64,
+    ts DateTime CODEC(DoubleDelta, LZ4),
+    region LowCardinality(String),
+    status LowCardinality(String),
+    amount Float64,
+    source_file String
+)
+ENGINE = MergeColumns
+PARTITION BY to_yyyymm(ts)
+ORDER BY (region, ts, order_id);
+
+CREATE TABLE ingested_lake_files (
+    file_path String,
+    loaded_at DateTime DEFAULT now()
+)
+ENGINE = MergeColumns
+ORDER BY file_path;
+```
+
+Run this idempotent ingestion transaction on each schedule tick:
+
+```sql
+BEGIN;
+
+CREATE TEMPORARY TABLE pending_files AS
+SELECT DISTINCT _path AS file_path
+FROM r2('r2_lake', 'raw/orders/2026/06/*.parquet')
+WHERE _path NOT IN (SELECT file_path FROM ingested_lake_files);
+
+INSERT INTO lake_orders (order_id, ts, region, status, amount, source_file)
+SELECT
+    order_id,
+    ts,
+    region,
+    status,
+    amount,
+    _path AS source_file
+FROM r2('r2_lake', 'raw/orders/2026/06/*.parquet')
+WHERE _path IN (SELECT file_path FROM pending_files);
+
+INSERT INTO ingested_lake_files (file_path)
+SELECT file_path FROM pending_files;
+
+COMMIT;
+```
+
+If the job crashes or retries mid-run, the transaction rolls back cleanly — no half-loaded file ever gets recorded in `ingested_lake_files`, and already-loaded files are skipped automatically.
+
+## 4. Export Curated Parquet Archives Back to S3 or R2
+
+Publish cleaned daily or monthly snapshots back to your bucket with `INSERT INTO FUNCTION`. Pass `SETTINGS if_not_exists = 1` when you want immutable archive objects that refuse accidental overwrites (`OBJECT_STORAGE_ERROR`, code `3003`):
+
+```sql
+-- Export one immutable monthly summary Parquet file
+INSERT INTO FUNCTION r2(
+    'r2_lake',
+    'curated/monthly_revenue_2026_06.parquet',
+    'parquet',
+    SETTINGS if_not_exists = 1
+)
+SELECT
+    to_date(ts) AS day,
+    region,
+    count() AS orders,
+    sum(amount) AS revenue
+FROM lake_orders
+WHERE ts >= '2026-06-01 00:00:00'
+  AND ts < '2026-07-01 00:00:00'
+GROUP BY day, region
+ORDER BY day, region;
+```
+
+For multi-terabyte exports on a cluster, write one Parquet file per shard in parallel using `{shard}` with `r2Cluster()` or `s3Cluster()`:
+
+```sql
+INSERT INTO FUNCTION r2Cluster(
+    'default',
+    'r2_lake',
+    'curated/orders_2026_06_{shard}.parquet',
+    'parquet'
+)
+SELECT order_id, ts, region, status, amount
+FROM lake_orders
+WHERE ts >= '2026-06-01 00:00:00'
+  AND ts < '2026-07-01 00:00:00';
+```
+
+Multipart uploads stream in fixed-size chunks (`<multipart_chunk_size>`, default `8 MiB`) and automatically abort if the query is cancelled, so partial corrupt Parquet files are never left behind in the bucket.
+
+## See Also
+
+- [Query and Export S3 and Cloudflare R2 with SQL](./query-s3-and-r2-with-sql.mdx)
+- [Store Tables Directly on Cloudflare R2](./store-tables-on-cloudflare-r2.mdx)
+- [Connect AWS S3 or MinIO with a Local NVMe Cache](./connect-aws-s3-or-minio.mdx)
+- [Query and Export Parquet Files](../parquet/query-and-export-parquet.mdx)

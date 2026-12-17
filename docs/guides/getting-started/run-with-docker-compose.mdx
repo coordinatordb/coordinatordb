@@ -1,0 +1,162 @@
+---
+title: "Run CoordinatorDB with Docker Compose"
+description: "Launch CoordinatorDB locally or in production with Docker Compose, persistent storage volumes, custom config.xml and users.xml, health checks, and an HTTPS nginx sidecar."
+language: en
+navigation:
+  label: "Run with Docker Compose"
+---
+
+# Run CoordinatorDB with Docker Compose
+
+Running CoordinatorDB with Docker Compose gives your team a reproducible single-command setup (`docker compose up -d`) with persistent storage, explicit configuration, and built-in health checks.
+
+Official multi-arch images (`linux/amd64` and `linux/arm64`) are published on both Docker Hub (`coordinatordb/coordinatordb`) and GitHub Container Registry (`ghcr.io/coordinatordb/coordinatordb`).
+
+## 1. Local Development Setup (`docker-compose.yml`)
+
+Create a `docker-compose.yml` file that mounts a named Docker volume to `/var/lib/coordinatordb` so your databases survive container restarts and upgrades:
+
+```yaml
+services:
+  coordinatordb:
+    image: ghcr.io/coordinatordb/coordinatordb:latest
+    container_name: coordinatordb
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:24700:24700"
+    volumes:
+      - coordinatordb-data:/var/lib/coordinatordb
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:24702/ping"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  coordinatordb-data:
+```
+
+Start the stack and wait until the container reports `healthy`:
+
+```bash
+docker compose up -d
+docker compose ps
+```
+
+Open an interactive SQL shell right inside the running container:
+
+```bash
+docker compose exec coordinatordb coordinator-db client
+```
+
+Or run a quick one-shot query from the host:
+
+```bash
+docker compose exec -T coordinatordb coordinator-db --query "SELECT version()"
+```
+
+## 2. Mount Custom `config.xml` and `users.xml`
+
+For shared environments or production, never rely on default anonymous access. Generate starter files once and mount them read-only into `/etc/coordinatordb/`:
+
+```bash
+mkdir -p ./config
+docker run --rm -v "$(pwd)/config:/out" ghcr.io/coordinatordb/coordinatordb:latest \
+  init --path /out
+```
+
+Create `./config/users.xml` with hashed credentials (see [Secure Your Server](../security/secure-your-server.mdx)), pin an exact image tag (such as `:0.1.20`), and pass memory caps via `config.xml`:
+
+```yaml
+services:
+  coordinatordb:
+    image: ghcr.io/coordinatordb/coordinatordb:0.1.20
+    container_name: coordinatordb
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:24700:24700"
+    volumes:
+      - coordinatordb-data:/var/lib/coordinatordb
+      - ./config/config.xml:/etc/coordinatordb/config.xml:ro
+      - ./config/users.xml:/etc/coordinatordb/users.xml:ro
+      - ./certs:/etc/coordinatordb/certs:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:24702/ping"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  coordinatordb-data:
+```
+
+Make sure `<storage><data_dir>` in your mounted `config.xml` points to `/var/lib/coordinatordb/data` so it matches the container's default layout inside the persistent `/var/lib/coordinatordb` volume.
+
+## 3. Expose HTTP SQL and Browser Playground via an nginx Sidecar
+
+By security design, CoordinatorDB's HTTP SQL API and Browser Playground (`:24702`) listen **only** on loopback (`127.0.0.1`). A normal Docker port publish (`-p 24702:24702`) cannot reach a loopback-only socket inside the container.
+
+Instead, attach an `nginx` sidecar that shares the container's network namespace (`network_mode: "service:coordinatordb"`). Inside that shared loopback namespace, `nginx` proxies cleanly to `http://127.0.0.1:24702` while terminating HTTPS on port `443`:
+
+```yaml
+services:
+  coordinatordb:
+    image: ghcr.io/coordinatordb/coordinatordb:0.1.20
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:24700:24700"
+      - "443:443"
+    volumes:
+      - coordinatordb-data:/var/lib/coordinatordb
+      - ./config/config.xml:/etc/coordinatordb/config.xml:ro
+      - ./config/users.xml:/etc/coordinatordb/users.xml:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:24702/ping"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+  nginx:
+    image: nginx:alpine
+    restart: unless-stopped
+    network_mode: "service:coordinatordb"
+    depends_on:
+      coordinatordb:
+        condition: service_healthy
+    volumes:
+      - ./nginx/coordinatordb.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./certs:/etc/nginx/certs:ro
+
+volumes:
+  coordinatordb-data:
+```
+
+Use the streaming + WebSocket configuration from [Expose HTTP SQL and Playground Behind nginx](../security/expose-http-and-playground-behind-nginx.mdx) inside `./nginx/coordinatordb.conf`.
+
+> On Linux hosts in local development, you can alternatively set `network_mode: host` on `coordinatordb` (removing `ports:`) to reach `http://127.0.0.1:24702/play` directly from the host browser without a proxy.
+
+## 4. Upgrade Safely Without Losing Data
+
+Because all `.cdb` database containers and metadata live in the named `coordinatordb-data` volume, upgrading is a clean image swap:
+
+```bash
+# 1. Back up the volume first (recommended in production)
+docker compose stop coordinatordb
+
+# 2. Pull the new release tag and recreate the container
+docker compose pull coordinatordb
+docker compose up -d coordinatordb
+docker compose ps
+```
+
+CoordinatorDB handles `SIGTERM` gracefully on `docker compose stop`, flushing WALs and releasing the data directory lock before exiting.
+
+## See Also
+
+- [Install with Docker](../../get-started/installation/docker.mdx)
+- [Install and Start Your First Server](./install-and-start-server.mdx)
+- [Expose HTTP SQL and Playground Behind nginx](../security/expose-http-and-playground-behind-nginx.mdx)
+- [Run CoordinatorDB in Production](../security/run-coordinatordb-in-production.mdx)

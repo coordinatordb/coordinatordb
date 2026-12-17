@@ -1,0 +1,188 @@
+---
+title: "NYC Yellow Taxi and Zones"
+description: "Load 13.1 million New York City Yellow Taxi trips alongside 263 neighborhood zones into CoordinatorDB for pickup analytics and zone lookups."
+language: en
+navigation:
+  label: "NYC Yellow Taxi"
+---
+
+# NYC Yellow Taxi and Zones
+
+This urban mobility dataset pairs **13,063,758 NYC Yellow Taxi trips** from April 2015 with **263 NYC taxi zone boundaries**. Use it to find the busiest pickup neighborhoods, calculate average fares, and match coordinates to city zones.
+
+| Property | Value |
+| --- | --- |
+| Source | NYC Taxi and Limousine Commission (TLC) |
+| License | NYC Open Data / Public Domain |
+| Format | `parquet` (Zstd) & `csv_with_column_names` |
+| Size | 172 MB (`yellow_tripdata_2015-04.parquet`) + 1.3 MB (`taxi_zones_wkt.parquet`) |
+| Rows | 13,063,758 trips + 263 zones |
+| Use cases | Urban mobility, neighborhood demand, map zone lookups |
+
+<Steps>
+  <Step title="Download the trip and zone files">
+    Download the taxi zone polygons and one month of trips into `user_files/`:
+
+    ```bash
+    curl -fSL --create-dirs \
+      -o ./my-db/user_files/geo/nyc-taxi/taxi_zones_wkt.parquet \
+      "https://datasets.coordinatordb.com/sample-datasets/geo/nyc-taxi/taxi_zones_wkt.parquet"
+
+    curl -fSL --create-dirs \
+      -o ./my-db/user_files/benchmarks/nyc-taxi-2015/yellow_tripdata_2015-04.parquet \
+      "https://datasets.coordinatordb.com/sample-datasets/benchmarks/nyc-taxi-2015/yellow_tripdata_2015-04.parquet"
+    ```
+
+    A lightweight lookup table without geometry (`taxi_zone_lookup.csv`, 16 KB) and a CSV copy of the WKT polygons (`taxi_zones_wkt.csv`, 3.6 MB) are also hosted under `geo/nyc-taxi/` for direct `url()` queries.
+  </Step>
+
+  <Step title="Create the zones and trips tables">
+    Sort `taxi_zones` by `location_id` for fast hash joins, and sort `nyc_taxi_trips` by `(pu_location_id, pickup_time)` with `DoubleDelta` compression on timestamps:
+
+    ```sql
+    CREATE TABLE taxi_zones (
+        location_id UInt16,
+        borough LowCardinality(String),
+        zone String,
+        shape_area Float64,
+        wkt String
+    )
+    ENGINE = MergeColumns
+    ORDER BY location_id;
+
+    CREATE TABLE nyc_taxi_trips (
+        pickup_time DateTime CODEC(DoubleDelta, LZ4),
+        dropoff_time DateTime CODEC(DoubleDelta, LZ4),
+        passenger_count UInt8,
+        trip_distance Float32,
+        pu_location_id UInt16,
+        do_location_id UInt16,
+        payment_type UInt8,
+        fare_amount Float32,
+        tip_amount Float32,
+        total_amount Float32
+    )
+    ENGINE = MergeColumns
+    PARTITION BY to_yyyymm(pickup_time)
+    ORDER BY (pu_location_id, pickup_time);
+    ```
+  </Step>
+
+  <Step title="Load both tables">
+    Load the 263 zone polygons and 13.1M taxi trips from Parquet:
+
+    ```sql
+    INSERT INTO taxi_zones
+    SELECT
+        to_uint16("Location ID"),
+        Borough,
+        Zone,
+        "Shape Area",
+        "Shape Geometry"
+    FROM file('geo/nyc-taxi/taxi_zones_wkt.parquet');
+
+    INSERT INTO nyc_taxi_trips
+    SELECT
+        to_datetime(tpep_pickup_datetime),
+        to_datetime(tpep_dropoff_datetime),
+        to_uint8(passenger_count),
+        to_float32(trip_distance),
+        to_uint16(PULocationID),
+        to_uint16(DOLocationID),
+        to_uint8(payment_type),
+        to_float32(fare_amount),
+        to_float32(tip_amount),
+        to_float32(total_amount)
+    FROM file('benchmarks/nyc-taxi-2015/yellow_tripdata_2015-04.parquet');
+    ```
+
+    Verify the loaded row count and gross fare volume:
+
+    ```sql
+    SELECT
+        count() AS trips,
+        round(sum(total_amount), 2) AS total_revenue
+    FROM nyc_taxi_trips;
+    ```
+
+    ::: sql-output
+    | trips | total_revenue |
+    | ---: | ---: |
+    | 13063758 | 209489176.38 |
+    :::
+  </Step>
+
+  <Step title="Run zone analytics and polygon queries">
+    Join trips with `taxi_zones` to find the busiest pickup neighborhoods:
+
+    ```sql
+    SELECT
+        z.borough,
+        z.zone,
+        count() AS pickups,
+        round(avg(t.fare_amount), 2) AS avg_fare,
+        round(avg(t.trip_distance), 2) AS avg_miles
+    FROM nyc_taxi_trips AS t
+    INNER JOIN taxi_zones AS z ON t.pu_location_id = z.location_id
+    GROUP BY z.borough, z.zone
+    ORDER BY pickups DESC
+    LIMIT 6;
+    ```
+
+    ::: sql-output
+    | borough | zone | pickups | avg_fare | avg_miles |
+    | --- | --- | ---: | ---: | ---: |
+    | Manhattan | Upper East Side South | 497701 | 9.81 | 7.91 |
+    | Manhattan | Midtown Center | 460933 | 11.62 | 19.77 |
+    | Manhattan | Upper East Side North | 454259 | 10.23 | 28.02 |
+    | Manhattan | Midtown East | 437909 | 11.67 | 10.16 |
+    | Manhattan | Murray Hill | 424661 | 11.17 | 37.25 |
+    | Manhattan | Union Sq | 421011 | 11.04 | 2.19 |
+    :::
+
+    Parse the WKT polygons directly in SQL to find the largest taxi zones by geometric area:
+
+    ```sql
+    SELECT
+        zone,
+        borough,
+        st_geometry_type(st_geom_from_wkt(wkt)) AS geom_type,
+        round(st_area(st_geom_from_wkt(wkt)), 6) AS deg_sq_area
+    FROM taxi_zones
+    ORDER BY deg_sq_area DESC
+    LIMIT 5;
+    ```
+
+    ::: sql-output
+    | zone | borough | geom_type | deg_sq_area |
+    | --- | --- | --- | ---: |
+    | Bloomfield/Emerson Hill | Staten Island | MultiPolygon | 0.002091 |
+    | JFK Airport | Queens | MultiPolygon | 0.001939 |
+    | Heartland Village/Todt Hill | Staten Island | MultiPolygon | 0.001827 |
+    | Charleston/Tottenville | Staten Island | MultiPolygon | 0.00144 |
+    | Jamaica Bay | Queens | MultiPolygon | 0.001423 |
+    :::
+
+    Find which taxi zone polygon contains the Empire State Building (`lon = -73.9857`, `lat = 40.7484`) with `st_contains()`:
+
+    ```sql
+    SELECT
+        location_id,
+        borough,
+        zone
+    FROM taxi_zones
+    WHERE st_contains(st_geom_from_wkt(wkt), (-73.9857, 40.7484)::Point) = 1;
+    ```
+
+    ::: sql-output
+    | location_id | borough | zone |
+    | ---: | --- | --- |
+    | 164 | Manhattan | Midtown South |
+    :::
+  </Step>
+</Steps>
+
+## Next Steps
+
+- Scale across nine months (109M+ trips) in [NYC Yellow Taxi 2015 (Multi-Month)](./nyc-taxi-2015.mdx).
+- Work with polygons, WKT, and GeoJSON in [Work with WKT, GeoJSON, and Polygons](../../guides/geo/work-with-wkt-geojson-and-polygons.mdx).

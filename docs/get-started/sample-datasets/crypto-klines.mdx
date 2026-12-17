@@ -1,0 +1,156 @@
+---
+title: "Crypto Market OHLCV (BTC & ETH)"
+description: "Load multi-year BTC and ETH spot and perpetual market candles into CoordinatorDB to build yearly summaries and spot-to-futures spreads."
+language: en
+navigation:
+  label: "Crypto OHLCV (BTC & ETH)"
+---
+
+# Crypto Market OHLCV (BTC & ETH)
+
+This market data bundle includes **BTCUSDT 1-hour** (60,974 candles) and **1-minute** (3.66M candles) bars from 2020 to 2026 alongside matched **ETHUSDT spot** (2.54M candles) and **perpetual futures** (2.85M candles) 1-minute series.
+
+| Property | Value |
+| --- | --- |
+| Source | Public crypto exchange historical klines (BTCUSDT & ETHUSDT) |
+| License | MIT / Public market data |
+| Format | `parquet` (Zstd) |
+| Size | 5.3 MB (`btcusdt_1h`), 292 MB (`btcusdt_1m`), 54 MB (`ethusdt_spot_1m`), 115 MB (`ethusdt_perp_1m`) |
+| Rows | 9.1M candles combined |
+| Use cases | Market history, yearly price summaries, spot vs. futures spreads |
+
+<Steps>
+  <Step title="Download the Parquet files">
+    Download the hourly BTC candles plus the matched ETH spot and perpetual 1-minute files into `user_files/` (add `btcusdt_1m.parquet` for 3.66M 1-minute BTC bars):
+
+    ```bash
+    for f in btcusdt_1h.parquet ethusdt_spot_1m.parquet ethusdt_perp_1m.parquet; do
+      curl -fSL --create-dirs \
+        -o "./my-db/user_files/timeseries/crypto-klines/${f}" \
+        "https://datasets.coordinatordb.com/sample-datasets/timeseries/crypto-klines/${f}"
+    done
+    ```
+  </Step>
+
+  <Step title="Create the tables">
+    Pair `DoubleDelta` on timestamps with `Gorilla` on floating-point OHLC prices, partition by year, and sort chronologically by `ts`:
+
+    ```sql
+    CREATE TABLE btcusdt_1h (
+        ts DateTime64(3) CODEC(DoubleDelta, LZ4),
+        open Float64 CODEC(Gorilla, ZSTD(3)),
+        high Float64 CODEC(Gorilla, ZSTD(3)),
+        low Float64 CODEC(Gorilla, ZSTD(3)),
+        close Float64 CODEC(Gorilla, ZSTD(3)),
+        volume Float64,
+        no_of_trades UInt64
+    )
+    ENGINE = MergeColumns
+    PARTITION BY year(ts)
+    ORDER BY ts;
+
+    CREATE TABLE ethusdt_spot_1m (
+        ts DateTime64(3) CODEC(DoubleDelta, LZ4),
+        open Float64 CODEC(Gorilla, ZSTD(3)),
+        high Float64 CODEC(Gorilla, ZSTD(3)),
+        low Float64 CODEC(Gorilla, ZSTD(3)),
+        close Float64 CODEC(Gorilla, ZSTD(3)),
+        volume Float64
+    )
+    ENGINE = MergeColumns
+    PARTITION BY year(ts)
+    ORDER BY ts;
+
+    CREATE TABLE ethusdt_perp_1m (
+        ts DateTime64(3) CODEC(DoubleDelta, LZ4),
+        open Float64 CODEC(Gorilla, ZSTD(3)),
+        high Float64 CODEC(Gorilla, ZSTD(3)),
+        low Float64 CODEC(Gorilla, ZSTD(3)),
+        close Float64 CODEC(Gorilla, ZSTD(3)),
+        volume Float64,
+        num_trades Int64
+    )
+    ENGINE = MergeColumns
+    PARTITION BY year(ts)
+    ORDER BY ts;
+    ```
+  </Step>
+
+  <Step title="Load the Parquet files">
+    Load all three tables from `user_files/`:
+
+    ```sql
+    INSERT INTO btcusdt_1h
+    SELECT datetime, open, high, low, close, volume, no_of_trades
+    FROM file('timeseries/crypto-klines/btcusdt_1h.parquet');
+
+    INSERT INTO ethusdt_spot_1m
+    SELECT timestamp, open, high, low, close, volume
+    FROM file('timeseries/crypto-klines/ethusdt_spot_1m.parquet');
+
+    INSERT INTO ethusdt_perp_1m
+    SELECT timestamp, open, high, low, close, volume, num_trades
+    FROM file('timeseries/crypto-klines/ethusdt_perp_1m.parquet');
+    ```
+  </Step>
+
+  <Step title="Run market summaries and spread analysis">
+    Roll up hourly BTCUSDT candles into annual OHLCV bars using `argMin()` and `argMax()`:
+
+    ```sql
+    SELECT
+        year(ts) AS yr,
+        round(argMin(open, ts), 2) AS year_open,
+        round(max(high), 2) AS year_high,
+        round(min(low), 2) AS year_low,
+        round(argMax(close, ts), 2) AS year_close,
+        round(sum(volume), 0) AS total_btc_vol
+    FROM btcusdt_1h
+    GROUP BY yr
+    ORDER BY yr;
+    ```
+
+    ::: sql-output
+    | yr | year_open | year_high | year_low | year_close | total_btc_vol |
+    | ---: | ---: | ---: | ---: | ---: | ---: |
+    | 2020 | 7195.24 | 29300 | 3782.13 | 28923.63 | 25733668 |
+    | 2021 | 28923.63 | 69000 | 28130 | 46216.93 | 25522272 |
+    | 2022 | 46216.93 | 48189.84 | 15476 | 16542.4 | 53451195 |
+    | 2023 | 16541.77 | 44700 | 16499.01 | 42283.58 | 36605337 |
+    | 2024 | 42283.58 | 108353 | 38555 | 93576 | 12931112 |
+    | 2025 | 93576 | 126199.63 | 74508 | 87648.22 | 7710511 |
+    | 2026 | 87648.21 | 97924.49 | 40832.87 | 44038.03 | 6854852 |
+    :::
+
+    Align every ETHUSDT spot minute with the latest perpetual futures candle using `ASOF JOIN` to measure the daily futures basis in USD and basis points:
+
+    ```sql
+    SELECT
+        to_date(s.ts) AS day,
+        round(avg(p.close - s.close), 2) AS avg_basis_usd,
+        round(avg(10000.0 * (p.close - s.close) / s.close), 2) AS avg_basis_bps
+    FROM ethusdt_spot_1m AS s
+    ASOF JOIN ethusdt_perp_1m AS p
+        ON s.ts >= p.ts
+    WHERE s.ts >= '2024-03-01 00:00:00'
+      AND s.ts < '2024-03-06 00:00:00'
+    GROUP BY day
+    ORDER BY day;
+    ```
+
+    ::: sql-output
+    | day | avg_basis_usd | avg_basis_bps |
+    | --- | ---: | ---: |
+    | 2024-03-01 | 3.45 | 10.14 |
+    | 2024-03-02 | 3.65 | 10.67 |
+    | 2024-03-03 | 3.2 | 9.33 |
+    | 2024-03-04 | 3.39 | 9.62 |
+    | 2024-03-05 | 4.72 | 12.82 |
+    :::
+  </Step>
+</Steps>
+
+## Next Steps
+
+- Learn more OHLCV, VWAP, and tick-matching patterns in [Analyze Financial Ticks, OHLCV Bars, and VWAP](../../guides/use-cases/financial-ticks-ohlcv-and-vwap.mdx).
+- Dive deeper into timestamp matching in [Match Nearest Timestamps with ASOF JOIN](../../guides/joins/match-nearest-timestamps-with-asof-join.mdx).

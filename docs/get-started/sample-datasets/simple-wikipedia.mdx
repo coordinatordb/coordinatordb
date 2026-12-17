@@ -1,0 +1,140 @@
+---
+title: "Simple Wikipedia"
+description: "Load 241,787 Simple English Wikipedia articles into CoordinatorDB to search encyclopedia entries and build a local knowledge base."
+language: en
+navigation:
+  label: "Simple Wikipedia"
+---
+
+# Simple Wikipedia
+
+This official [Wikimedia Foundation](https://dumps.wikimedia.org/) dump contains **241,787 Simple English Wikipedia articles** with titles, URLs, and full plain text averaging about 1.1 KB per article.
+
+| Property | Value |
+| --- | --- |
+| Source | Wikimedia Foundation (Simple English Wikipedia) |
+| License | CC BY-SA 4.0 |
+| Format | `parquet` (Zstd, `simple-wiki.parquet`) |
+| Size | 104 MB |
+| Rows | 241,787 articles |
+| Use cases | Encyclopedia text search, document ranking, knowledge bases |
+
+<Steps>
+  <Step title="Download the Parquet file">
+    Download `simple-wiki.parquet` into `user_files/`:
+
+    ```bash
+    curl -fSL --create-dirs \
+      -o ./my-db/user_files/ai-search/simple-wikipedia/simple-wiki.parquet \
+      "https://datasets.coordinatordb.com/sample-datasets/ai-search/simple-wikipedia/simple-wiki.parquet"
+    ```
+  </Step>
+
+  <Step title="Inspect the file">
+    Preview article rows directly with `file()`:
+
+    ```sql
+    SELECT id, title, substring(text, 1, 100) AS snippet
+    FROM file('ai-search/simple-wikipedia/simple-wiki.parquet')
+    LIMIT 5;
+    ```
+  </Step>
+
+  <Step title="Create the table">
+    Attach separate `full_text` indexes to `title` and `body` so you can query either field independently or combine them with weighted CTEs:
+
+    ```sql
+    CREATE TABLE simple_wiki (
+        id UInt64,
+        url String,
+        title String,
+        body String,
+        INDEX idx_title title TYPE full_text('simple', 1.2, 0.75),
+        INDEX idx_body body TYPE full_text('simple', 1.2, 0.75)
+    )
+    ENGINE = MergeColumns
+    ORDER BY id;
+    ```
+  </Step>
+
+  <Step title="Load all 241.8K articles">
+    Insert the articles from `simple-wiki.parquet`:
+
+    ```sql
+    INSERT INTO simple_wiki
+    SELECT
+        to_uint64_or_zero(id),
+        url,
+        title,
+        text
+    FROM file('ai-search/simple-wikipedia/simple-wiki.parquet');
+    ```
+
+    Verify the corpus size and average article length:
+
+    ```sql
+    SELECT
+        count() AS articles,
+        round(avg(length(body)), 0) AS avg_chars
+    FROM simple_wiki;
+    ```
+
+    ::: sql-output
+    | articles | avg_chars |
+    | ---: | ---: |
+    | 241787 | 1113 |
+    :::
+  </Step>
+
+  <Step title="Search articles">
+    Search across all 241.8K article bodies with `bm25()`:
+
+    ```sql
+    SELECT
+        id,
+        title,
+        bm25(body, 'columnar database compression') AS score
+    FROM simple_wiki
+    ORDER BY bm25(body, 'columnar database compression') DESC
+    LIMIT 6;
+    ```
+
+    ::: sql-output
+    | id | title | score |
+    | ---: | --- | ---: |
+    | 49003 | Compression | 15.627741476159317 |
+    | 449535 | Lossy compression | 14.796968470844865 |
+    | 840278 | Compression artifact | 14.719987898009723 |
+    | 993924 | Lossless data compression | 14.623802797328402 |
+    | 48998 | Physical compression | 14.325401211611542 |
+    | 531806 | H.264/MPEG-4 AVC | 14.093534017012832 |
+    :::
+
+    Find the longest articles in the corpus:
+
+    ```sql
+    SELECT
+        id,
+        title,
+        length(body) AS chars
+    FROM simple_wiki
+    ORDER BY chars DESC
+    LIMIT 5;
+    ```
+
+    ::: sql-output
+    | id | title | chars |
+    | ---: | --- | ---: |
+    | 513675 | List of people from Texas | 239577 |
+    | 910629 | List of minor planets: 1001–2000 | 137506 |
+    | 910632 | List of minor planets: 3001–4000 | 137394 |
+    | 910631 | List of minor planets: 2001–3000 | 137336 |
+    | 910634 | List of minor planets: 5001–6000 | 136898 |
+    :::
+  </Step>
+</Steps>
+
+## Next Steps
+
+- Add an `Array(Float16)` embedding column and HNSW index for hybrid search in [Build a RAG Knowledge Base with Hybrid Search](../../guides/ai-agents/build-a-rag-knowledge-base.mdx).
+- Compress high-dimensional embeddings in [Shrink Embeddings with Float16 and QBit](../../guides/vector-search/compact-embeddings-with-qbit-and-float16.mdx).

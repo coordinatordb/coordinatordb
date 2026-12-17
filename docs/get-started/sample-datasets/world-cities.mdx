@@ -1,0 +1,174 @@
+---
+title: "World Cities"
+description: "Load global city populations and coordinates into CoordinatorDB to find nearby cities and compare urban populations by country."
+language: en
+navigation:
+  label: "World Cities"
+---
+
+# World Cities
+
+This geographic dataset ships in three formats — **5,979 major cities** in CSV and Parquet, plus an extended **9,083-city** JSON Lines file — with populations, countries, time zones, and coordinates.
+
+| Property | Value |
+| --- | --- |
+| Source | GeoNames / Open World Cities |
+| License | CC BY 4.0 |
+| Format | `csv_with_column_names`, `parquet` (Zstd), and `json_lines` |
+| Size | 392 KB (`CSV`), 268 KB (`Parquet`), 1.9 MB (`JSONL`) |
+| Rows | 5,979 (`CSV`/`Parquet`), 9,083 (`JSONL`) |
+| Use cases | Nearest-city search, country population rankings, multi-format loading |
+
+<Steps>
+  <Step title="Preview or download in your preferred format">
+    <Tabs>
+      <Tab title="CSV via url()">
+        Query directly over HTTP without saving any file locally:
+
+        ```sql
+        SELECT name, country_code, population, latitude, longitude
+        FROM url(
+            'https://datasets.coordinatordb.com/sample-datasets/geo/world-cities/world_cities.csv',
+            'csv_with_column_names'
+        )
+        ORDER BY population DESC
+        LIMIT 5;
+        ```
+      </Tab>
+
+      <Tab title="JSON Lines via url()">
+        Preview the 9,083-city JSONL file directly over HTTP:
+
+        ```sql
+        SELECT city, country, continent, latitude, longitude
+        FROM url(
+            'https://datasets.coordinatordb.com/sample-datasets/geo/world-cities/world_cities_geo.jsonl',
+            'json_lines'
+        )
+        LIMIT 5;
+        ```
+      </Tab>
+
+      <Tab title="Local Parquet">
+        Download the Parquet file into `user_files/`:
+
+        ```bash
+        curl -fSL --create-dirs \
+          -o ./my-db/user_files/geo/world-cities/world_cities.parquet \
+          "https://datasets.coordinatordb.com/sample-datasets/geo/world-cities/world_cities.parquet"
+        ```
+      </Tab>
+    </Tabs>
+  </Step>
+
+  <Step title="Create the table">
+    Store coordinates alongside a precomputed resolution-5 H3 hexagon cell (`h3_res5`):
+
+    ```sql
+    CREATE TABLE world_cities (
+        geoname_id Int64,
+        name String,
+        country_code LowCardinality(String),
+        population Int64,
+        latitude Float64,
+        longitude Float64,
+        timezone LowCardinality(String),
+        h3_res5 UInt64
+    )
+    ENGINE = MergeColumns
+    ORDER BY (country_code, population);
+    ```
+  </Step>
+
+  <Step title="Load the cities">
+    Load directly from `url()` (or replace `url(...)` with `file('geo/world-cities/world_cities.parquet')` if using Parquet):
+
+    ```sql
+    INSERT INTO world_cities
+    SELECT
+        geoname_id,
+        name,
+        coalesce(country_code, ''),
+        population,
+        latitude,
+        longitude,
+        coalesce(timezone, ''),
+        h3_lat_lng_to_cell(latitude, longitude, 5)
+    FROM url(
+        'https://datasets.coordinatordb.com/sample-datasets/geo/world-cities/world_cities.csv',
+        'csv_with_column_names'
+    );
+    ```
+
+    Verify the table counts:
+
+    ```sql
+    SELECT
+        count() AS cities,
+        count(DISTINCT country_code) AS countries
+    FROM world_cities;
+    ```
+
+    ::: sql-output
+    | cities | countries |
+    | ---: | ---: |
+    | 5979 | 171 |
+    :::
+  </Step>
+
+  <Step title="Run proximity and population queries">
+    Find the six closest cities with at least 500,000 residents to central Berlin (`lon = 13.4050`, `lat = 52.5200`):
+
+    ```sql
+    SELECT
+        name,
+        country_code,
+        population,
+        round(geo_distance(13.4050, 52.5200, longitude, latitude) / 1000.0, 1) AS km_from_berlin
+    FROM world_cities
+    WHERE population >= 500000
+    ORDER BY km_from_berlin ASC
+    LIMIT 6;
+    ```
+
+    ::: sql-output
+    | name | country_code | population | km_from_berlin |
+    | --- | --- | ---: | ---: |
+    | Berlin | DE | 3426354 | 0.6 |
+    | Leipzig | DE | 504971 | 149.3 |
+    | Dresden | DE | 556227 | 165.1 |
+    | Poznan | PL | 536151 | 239.9 |
+    | Hannover | DE | 515140 | 250.2 |
+    | Hamburg | DE | 1845229 | 256 |
+    :::
+
+    Rank countries by total urban population in the dataset:
+
+    ```sql
+    SELECT
+        country_code,
+        count() AS cities,
+        sum(population) AS urban_population
+    FROM world_cities
+    GROUP BY country_code
+    ORDER BY urban_population DESC
+    LIMIT 6;
+    ```
+
+    ::: sql-output
+    | country_code | cities | urban_population |
+    | --- | ---: | ---: |
+    | CN | 641 | 631663076 |
+    | IN | 534 | 253813885 |
+    | BR | 382 | 125937928 |
+    | US | 356 | 110403980 |
+    | JP | 293 | 100906365 |
+    | RU | 214 | 79358096 |
+    :::
+  </Step>
+</Steps>
+
+## Next Steps
+
+- Explore geospatial functions in [Run Location and Map Queries (Geo & H3)](../../guides/geo/geo-and-h3.mdx).
+- Try a larger spatial catalog in [Global Airport Codes](./airports.mdx).

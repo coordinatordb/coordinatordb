@@ -1,0 +1,149 @@
+---
+title: "Build Multi-Tenant SaaS Product Analytics"
+description: "Model multi-tenant event tables with tenant-first sorting keys, instant live rollups via materialized views, conversion funnels, and safe parameterized dashboard queries."
+language: en
+navigation:
+  label: "Multi-Tenant SaaS Analytics"
+---
+
+# Build Multi-Tenant SaaS Product Analytics
+
+Customer-facing analytics dashboards inside a SaaS product share one strict rule: every chart filters by `tenant_id`, and every customer expects sub-second load times even when your shared table holds billions of events across thousands of workspaces.
+
+## 1. Put `tenant_id` First in `ORDER BY` (Not `PARTITION BY`)
+
+Putting `tenant_id` first in `ORDER BY (tenant_id, event_type, ts)` clusters each workspace's rows into contiguous granules so a tenant dashboard reads only that tenant's blocks — while keeping `PARTITION BY to_yyyymm(ts)` coarse and healthy for merges and retention:
+
+```sql
+CREATE TABLE product_events (
+    tenant_id UInt32,
+    event_type LowCardinality(String),
+    ts DateTime CODEC(DoubleDelta, LZ4),
+    user_id UInt64,
+    amount Float64 DEFAULT 0.0,
+    props JSON
+)
+ENGINE = MergeColumns
+PARTITION BY to_yyyymm(ts)
+ORDER BY (tenant_id, event_type, ts);
+```
+
+> Never use `PARTITION BY tenant_id` when you have thousands of workspaces — that creates thousands of tiny partitions and degrades insert throughput. Put `tenant_id` first in `ORDER BY` instead.
+
+## 2. Precompute Daily Tenant Rollups with an Incremental Materialized View
+
+For overview cards (daily events, daily active users, daily revenue), attach an incremental `MATERIALIZED VIEW` that updates automatically inside the same transaction as every `INSERT`:
+
+```sql
+CREATE TABLE tenant_daily_stats (
+    tenant_id UInt32,
+    day Date,
+    event_count UInt64,
+    active_users AggregateFunction(uniq, UInt64),
+    revenue Float64
+)
+ENGINE = MergeColumns
+PARTITION BY to_yyyymm(day)
+ORDER BY (tenant_id, day);
+
+CREATE MATERIALIZED VIEW mv_tenant_daily
+TO tenant_daily_stats
+AS
+SELECT
+    tenant_id,
+    to_date(ts) AS day,
+    count() AS event_count,
+    uniqState(user_id) AS active_users,
+    sum(amount) AS revenue
+FROM product_events
+GROUP BY tenant_id, day;
+```
+
+Insert sample events for two workspaces:
+
+```sql
+INSERT INTO product_events VALUES
+    (10, 'signup',   '2026-06-01 09:00:00', 1,   0.0,   '{"source":"organic"}'),
+    (10, 'activate', '2026-06-01 09:15:00', 1,   0.0,   '{}'),
+    (10, 'upgrade',  '2026-06-01 10:00:00', 1,   99.0,  '{"plan":"pro"}'),
+    (10, 'signup',   '2026-06-01 11:00:00', 2,   0.0,   '{"source":"ads"}'),
+    (10, 'activate', '2026-06-01 11:30:00', 2,   0.0,   '{}'),
+    (10, 'signup',   '2026-06-01 12:00:00', 3,   0.0,   '{"source":"ads"}'),
+    (20, 'signup',   '2026-06-01 08:00:00', 100, 0.0,   '{"source":"referral"}'),
+    (20, 'activate', '2026-06-01 08:20:00', 100, 0.0,   '{}'),
+    (20, 'upgrade',  '2026-06-01 09:00:00', 100, 299.0, '{"plan":"enterprise"}');
+```
+
+## 3. Serve Instant Overview Cards from the Rollup Table
+
+Query `tenant_daily_stats` with `uniqMerge(...)` so dashboards read a handful of summary rows instead of scanning raw events:
+
+```sql
+SELECT
+    tenant_id,
+    day,
+    sum(event_count) AS events,
+    uniqMerge(active_users) AS dau,
+    sum(revenue) AS revenue
+FROM tenant_daily_stats
+GROUP BY tenant_id, day
+ORDER BY tenant_id, day;
+```
+
+::: sql-output
+| tenant_id | day | events | dau | revenue |
+| ---: | --- | ---: | ---: | ---: |
+| 10 | 2026-06-01 | 6 | 3 | 99 |
+| 20 | 2026-06-01 | 3 | 1 | 299 |
+:::
+
+## 4. Run Tenant-Scoped Conversion Funnels on Demand
+
+For interactive funnel charts (`signup` → `activate` → `upgrade` within 24 hours), query `product_events` directly with `WHERE tenant_id = ...` and `window_funnel(86400)`:
+
+```sql
+WITH per_user AS (
+    SELECT
+        user_id,
+        window_funnel(86400)(
+            ts,
+            event_type = 'signup',
+            event_type = 'activate',
+            event_type = 'upgrade'
+        ) AS step
+    FROM product_events
+    WHERE tenant_id = 10
+      AND ts >= '2026-06-01 00:00:00'
+      AND ts < '2026-06-02 00:00:00'
+    GROUP BY user_id
+)
+SELECT
+    countIf(step >= 1) AS signed_up,
+    countIf(step >= 2) AS activated,
+    countIf(step >= 3) AS upgraded
+FROM per_user;
+```
+
+::: sql-output
+| signed_up | activated | upgraded |
+| ---: | ---: | ---: |
+| 3 | 2 | 1 |
+:::
+
+## 5. Pass `tenant_id` Safely via Bound Query Parameters
+
+When your backend calls the HTTP SQL API on behalf of a logged-in customer, never concatenate `tenant_id` into SQL strings. Pass it as a typed bind parameter (`{tenant:UInt32}`):
+
+```bash
+curl -sS -u dashboard_ro:your-password \
+  'http://127.0.0.1:24702/?param_tenant=10&query=SELECT+day%2C+sum(event_count)+AS+events%2C+uniqMerge(active_users)+AS+dau+FROM+tenant_daily_stats+WHERE+tenant_id+%3D+%7Btenant%3AUInt32%7D+GROUP+BY+day+ORDER+BY+day+FORMAT+json_lines'
+```
+
+Use a dedicated read-only RBAC user (`dashboard_ro`) in `users.xml`, and enforce `<limits><max_query_time_sec>` in `config.xml` alongside per-query `SETTINGS max_query_memory = ...` so one heavy customer export cannot impact other tenants.
+
+## See Also
+
+- [Build Live Rollups with Materialized Views](../materialized-views/live-rollups.mdx)
+- [Build Funnels and Retention Reports](../funnels/funnels-and-retention.mdx)
+- [Build Safe HTTP Integrations](../clients/build-safe-http-integrations.mdx)
+- [Design Fast Sorting Keys and Column Codecs](../performance/design-fast-sorting-keys-and-codecs.mdx)

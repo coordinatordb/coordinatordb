@@ -7,16 +7,87 @@
         "overview",
         {
           "group": "Installation",
-          "page": "installation",
+          "page": "get-started/installation",
           "pages": [
-            "installation/linux",
-            "installation/macos",
-            "installation/docker",
-            "installation/windows",
-            "installation/from-source"
+            "get-started/installation/linux",
+            "get-started/installation/macos",
+            "get-started/installation/docker",
+            "get-started/installation/windows",
+            "get-started/installation/from-source"
           ]
         },
-        "quickstart",
+        "get-started/quickstart",
+        {
+          "group": "Sample datasets",
+          "page": "get-started/sample-datasets",
+          "pages": [
+            {
+              "group": "Public records & open data",
+              "page": "get-started/sample-datasets/analytics",
+              "pages": [
+                "get-started/sample-datasets/owid-covid",
+                "get-started/sample-datasets/uci-online-retail",
+                "get-started/sample-datasets/open-food-facts",
+                "get-started/sample-datasets/us-stocks"
+              ]
+            },
+            {
+              "group": "Events, logs & observability",
+              "page": "get-started/sample-datasets/product-logs",
+              "pages": [
+                "get-started/sample-datasets/ecommerce-events",
+                "get-started/sample-datasets/hdfs-logs",
+                "get-started/sample-datasets/loghub-csv",
+                "get-started/sample-datasets/stackoverflow"
+              ]
+            },
+            {
+              "group": "Time series, finance & IoT",
+              "page": "get-started/sample-datasets/time-series",
+              "pages": [
+                "get-started/sample-datasets/crypto-klines",
+                "get-started/sample-datasets/noaa-weather",
+                "get-started/sample-datasets/smart-meter",
+                "get-started/sample-datasets/global-temp"
+              ]
+            },
+            {
+              "group": "Maps & location data",
+              "page": "get-started/sample-datasets/geospatial",
+              "pages": [
+                "get-started/sample-datasets/nyc-taxi",
+                "get-started/sample-datasets/citibike",
+                "get-started/sample-datasets/world-cities",
+                "get-started/sample-datasets/airports",
+                "get-started/sample-datasets/usgs-earthquakes"
+              ]
+            },
+            {
+              "group": "Search & AI knowledge bases",
+              "page": "get-started/sample-datasets/ai-search",
+              "pages": [
+                "get-started/sample-datasets/simple-wikipedia",
+                "get-started/sample-datasets/arxiv-ml",
+                "get-started/sample-datasets/pubmed"
+              ]
+            },
+            {
+              "group": "Graphs & networks",
+              "page": "get-started/sample-datasets/graphs",
+              "pages": [
+                "get-started/sample-datasets/openflights"
+              ]
+            },
+            {
+              "group": "Scale & benchmarks",
+              "page": "get-started/sample-datasets/benchmarks",
+              "pages": [
+                "get-started/sample-datasets/noaa-multiyear",
+                "get-started/sample-datasets/nyc-taxi-2015"
+              ]
+            }
+          ]
+        },
         {
           "group": "AI",
           "pages": [
@@ -36,6 +107,7 @@
           "group": "Getting started",
           "pages": [
             "guides/getting-started/install-and-start-server",
+            "guides/getting-started/run-with-docker-compose",
             "guides/getting-started/browser-playground",
             "guides/getting-started/list-tables",
             "guides/getting-started/cli-console-tips"
@@ -101,6 +173,7 @@
             "guides/upserts/upsert-and-sync-tables",
             "guides/upserts/update-and-delete-with-joins",
             "guides/upserts/sync-staging-batches-with-merge",
+            "guides/upserts/track-history-with-scd-type-2",
             "guides/upserts/deduplicate-tables-and-handle-conflicts"
           ]
         },
@@ -186,6 +259,16 @@
           ]
         },
         {
+          "group": "AI, RAG & agents",
+          "pages": [
+            "guides/ai-agents/build-a-rag-knowledge-base",
+            "guides/ai-agents/long-term-memory-for-ai-agents",
+            "guides/ai-agents/semantic-cache-for-llm-responses",
+            "guides/ai-agents/llm-observability-costs-and-latency",
+            "guides/ai-agents/evaluate-and-rerank-retrieval-quality"
+          ]
+        },
+        {
           "group": "Materialized views",
           "pages": [
             "guides/materialized-views/filter-and-route-streams-with-incremental-views",
@@ -224,9 +307,12 @@
           "group": "Performance & indexes",
           "pages": [
             "guides/performance/design-fast-sorting-keys-and-codecs",
+            "guides/performance/bulk-insert-strategies",
+            "guides/performance/denormalize-vs-join-and-dictionaries",
             "guides/performance/tune-slow-queries",
             "guides/performance/accelerate-lookups-with-projections-and-dictionaries",
-            "guides/performance/prevent-out-of-memory-and-spill-to-disk"
+            "guides/performance/prevent-out-of-memory-and-spill-to-disk",
+            "guides/performance/avoid-common-antipatterns"
           ]
         },
         {
@@ -244,6 +330,7 @@
             "guides/cloud-storage/store-tables-on-cloudflare-r2",
             "guides/cloud-storage/connect-aws-s3-or-minio",
             "guides/cloud-storage/query-s3-and-r2-with-sql",
+            "guides/cloud-storage/build-a-parquet-data-lake-on-s3-and-r2",
             "guides/cloud-storage/partitioning-ttl-s3-r2",
             "guides/cloud-storage/auto-spillover-and-zero-copy-cold-starts"
           ]
@@ -254,7 +341,9 @@
             "guides/security/secure-your-server",
             "guides/security/expose-http-and-playground-behind-nginx",
             "guides/security/backup-and-pitr",
-            "guides/security/run-coordinatordb-in-production"
+            "guides/security/run-coordinatordb-in-production",
+            "guides/security/sizing-and-capacity-planning",
+            "guides/security/monitor-coordinatordb-with-system-tables"
           ]
         },
         {
@@ -264,6 +353,15 @@
             "guides/cluster/highly-available-cluster",
             "guides/cluster/scale-and-failover-with-raft-metastore",
             "guides/cluster/tune-distributed-queries-and-transactions"
+          ]
+        },
+        {
+          "group": "Use cases",
+          "pages": [
+            "guides/use-cases/logs-and-observability",
+            "guides/use-cases/multi-tenant-saas-analytics",
+            "guides/use-cases/financial-ticks-ohlcv-and-vwap",
+            "guides/use-cases/iot-sensor-telemetry"
           ]
         }
       ]

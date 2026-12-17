@@ -1,0 +1,84 @@
+---
+title: "Size Hardware and Plan Capacity"
+description: "Estimate disk, compression ratios, RAM budgets, CPU cores, and S3/R2 hot-cold tiering for CoordinatorDB from millions to trillions of rows."
+language: en
+navigation:
+  label: "Sizing & Capacity Planning"
+---
+
+# Size Hardware and Plan Capacity
+
+Because CoordinatorDB compresses columns tightly and spills large sorts or aggregations to disk when configured, it needs far less hardware than a row-oriented database. Still, sizing disk, RAM, and CPU upfront keeps latency predictable as your tables grow from millions to trillions of rows.
+
+## 1. Measure Real Disk Footprint Instead of Guessing
+
+Uncompressed row size rarely matches disk size. Depending on your `ORDER BY` key and column codecs, `MergeColumns` typically compresses analytical tables by **4x to 15x** (numeric telemetry and timestamps often reach **20x+**; random UUIDs or encrypted payloads compress around **1x**).
+
+Load a realistic sample (for example, 1,000,000 rows) into your target schema and calculate exact bytes per row from `system.data_parts`:
+
+```sql
+SELECT
+    table_name,
+    sum(row_count) AS rows,
+    sum(uncompressed_bytes) AS raw_bytes,
+    sum(compressed_bytes) AS disk_bytes,
+    round(sum(uncompressed_bytes) / greatest(sum(compressed_bytes), 1), 2) AS ratio,
+    round(sum(compressed_bytes) / greatest(sum(row_count), 1), 2) AS bytes_per_row
+FROM system.data_parts
+WHERE database_name = 'default'
+  AND is_active = 1
+GROUP BY table_name
+ORDER BY disk_bytes DESC;
+```
+
+::: sql-output
+| table_name | rows | raw_bytes | disk_bytes | ratio | bytes_per_row |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| events | 1000000 | 124000000 | 18600000 | 6.67 | 18.6 |
+:::
+
+Multiply `bytes_per_row` by your projected total row count, then add **headroom**:
+
+- **Local NVMe disk:** provision at least **1.5x to 2x** the active compressed dataset size so background merges, mutations, and temporary `$TMPDIR` spill files always have free space.
+- **Hot + cold tiering (S3 / R2):** keep only your hot query window (for example, the last 7–30 days) on local NVMe and route older months to S3 or Cloudflare R2 with `TTL ... TO DISK` plus a local NVMe block cache (`<cache><max_size>`).
+- **Embeddings and search indexes:** budget **2 bytes × dimensions** per row for `Array(Float16)` or `QBit(Float16, D)`, plus ~1.5x–2x overhead if you attach an HNSW `vector_similarity` index.
+
+## 2. Size RAM and Configure Memory Caps
+
+CoordinatorDB streams query blocks through bounded memory buffers rather than loading entire tables into RAM. Use these baseline rules for `<limits>` and `<cache>` in `config.xml`:
+
+| Workload Tier | Suggested Host RAM | `<max_server_memory>` | `<max_sort_memory>` / `<max_group_by_memory>` |
+| --- | --- | --- | --- |
+| Dev / small service (up to 100M rows) | 4–8 GiB | `3G`–`6G` | `256M`–`512M` |
+| Production single node (100M–10B rows) | 16–64 GiB | 70%–80% of RAM | `1G`–`2G` |
+| Heavy analytics / high concurrency | 64–256 GiB | 70%–80% of RAM | `2G`–`4G` |
+
+Keep four memory rules in mind:
+
+1. **Leave 20%–30% RAM for the OS page cache:** hot compressed `.cdb` blocks cached by Linux/macOS make repeated scans feel in-memory without burning heap RAM.
+2. **Always set spill thresholds:** positive `<max_sort_memory>` and `<max_group_by_memory>` let unexpected huge queries spill cleanly to `$TMPDIR` (point `TMPDIR` to fast NVMe) instead of failing with `QUERY_MEMORY_LIMIT_EXCEEDED` (`6001`).
+3. **Keep `<uncompressed_cache_size>` at `0`** for analytical scans; enable it (`512M`–`4G`) only for high-QPS point-lookup workloads hitting the same hot granules repeatedly.
+4. **Budget RAM for `ENGINE = Memory` tables and dictionaries:** `Memory` tables and `CREATE DICTIONARY` sources live completely in RAM.
+
+## 3. Size CPU Cores and Thread Pools
+
+Analytical scans, decompression, filtering, and aggregation parallelize across CPU cores:
+
+- **Default auto-sizing works well:** leave `<limits><io_threads>0</io_threads>` and `<limits><query_workers>0</query_workers>` at `0` so CoordinatorDB adapts to available cores (`io_threads = min(cpus, 8).max(2)` and `query_workers = (cpus * 2).clamp(8, 128)`).
+- **Control concurrency under burst traffic:** set `<limits><max_running_queries>` (for example, `2x`–`4x` physical cores for mixed workloads) so heavy queries queue or fail fast with `TOO_MANY_QUERIES` (`6003`) instead of thrashing CPU caches.
+- **Background merges (`<background><threads>`):** default `16` threads handles high ingest rates smoothly; on small 2–4 core VMs, lowering it to `4` keeps foreground query latency steadier during bulk loads.
+
+## 4. Know When to Scale Out to a Multi-Shard Cluster
+
+A single modern NVMe server with CoordinatorDB comfortably serves billions of rows. Move to a multi-shard cluster (see [Run a Multi-Shard Cluster](../cluster/highly-available-cluster.mdx)) when:
+
+- Your **hot working set** exceeds one server's NVMe capacity or I/O bandwidth.
+- **Single-query scan latency** on multi-billion-row aggregations needs more CPU cores than one machine provides.
+- You require **high availability** with zero-downtime automatic failover via read replicas and the built-in Raft metastore (start with 3 voting nodes so the cluster survives a node failure).
+
+## See Also
+
+- [Prevent Out-of-Memory Errors and Spill to Disk](../performance/prevent-out-of-memory-and-spill-to-disk.mdx)
+- [Design Fast Sorting Keys and Column Codecs](../performance/design-fast-sorting-keys-and-codecs.mdx)
+- [Scale Large Tables with Partitioning, TTL, and Tiered Storage](../cloud-storage/partitioning-ttl-s3-r2.mdx)
+- [Monitor CoordinatorDB with System Tables](./monitor-coordinatordb-with-system-tables.mdx)

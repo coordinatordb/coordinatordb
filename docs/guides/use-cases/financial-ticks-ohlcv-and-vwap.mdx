@@ -1,0 +1,154 @@
+---
+title: "Analyze Financial Ticks, OHLCV Bars, and VWAP"
+description: "Store millisecond market trades and quotes with Gorilla and DoubleDelta codecs, build OHLCV candlesticks and VWAP with argMin/argMax/avgWeighted, and measure slippage with ASOF JOIN."
+language: en
+navigation:
+  label: "Financial Ticks, OHLCV & VWAP"
+---
+
+# Analyze Financial Ticks, OHLCV Bars, and VWAP
+
+Market data combines high ingest rates, millisecond timestamps, and strict chronological queries: aggregating raw trades into OHLCV candlestick bars, calculating Volume-Weighted Average Price (VWAP), and matching each fill against the latest order-book quote to measure slippage.
+
+## 1. Create Compact `trades` and `quotes` Tables
+
+Sort both tables by `(symbol, ts)` so per-symbol time ranges prune cleanly, and pair `DoubleDelta` on timestamps with `Gorilla` on prices for tight compression:
+
+```sql
+CREATE TABLE trades (
+    trade_id UInt64,
+    symbol LowCardinality(String),
+    ts DateTime64(3) CODEC(DoubleDelta, LZ4),
+    price Float64 CODEC(Gorilla, ZSTD(3)),
+    qty UInt32 CODEC(T64, ZSTD(3))
+)
+ENGINE = MergeColumns
+PARTITION BY to_yyyymm(ts)
+ORDER BY (symbol, ts, trade_id);
+
+CREATE TABLE quotes (
+    symbol LowCardinality(String),
+    ts DateTime64(3) CODEC(DoubleDelta, LZ4),
+    bid Float64 CODEC(Gorilla, ZSTD(3)),
+    ask Float64 CODEC(Gorilla, ZSTD(3))
+)
+ENGINE = MergeColumns
+PARTITION BY to_yyyymm(ts)
+ORDER BY (symbol, ts);
+```
+
+Insert sample ticks and quotes for `ACME`:
+
+```sql
+INSERT INTO quotes VALUES
+    ('ACME', '2026-06-15 10:00:00.000', 99.90,  100.10),
+    ('ACME', '2026-06-15 10:00:20.000', 101.50, 101.90),
+    ('ACME', '2026-06-15 10:01:00.000', 101.40, 101.60);
+
+INSERT INTO trades VALUES
+    (1, 'ACME', '2026-06-15 10:00:01.100', 100.00, 100),
+    (2, 'ACME', '2026-06-15 10:00:25.400', 102.00, 300),
+    (3, 'ACME', '2026-06-15 10:00:50.000', 101.00, 100),
+    (4, 'ACME', '2026-06-15 10:01:05.000', 101.50, 200),
+    (5, 'ACME', '2026-06-15 10:01:40.000', 103.00, 200);
+```
+
+## 2. Build 1-Minute OHLCV Bars and VWAP
+
+Use `time_bucket()` for the candle boundary, `argMin(price, ts)` and `argMax(price, ts)` for Open and Close, `min`/`max` for High and Low, `sum(qty)` for Volume, and `avgWeighted(price, qty)` for VWAP:
+
+```sql
+SELECT
+    symbol,
+    time_bucket(INTERVAL 1 MINUTE, ts) AS bar_start,
+    argMin(price, ts) AS open,
+    max(price) AS high,
+    min(price) AS low,
+    argMax(price, ts) AS close,
+    sum(qty) AS volume,
+    round(avgWeighted(price, qty), 4) AS vwap
+FROM trades
+WHERE symbol = 'ACME'
+GROUP BY symbol, bar_start
+ORDER BY bar_start;
+```
+
+::: sql-output
+| symbol | bar_start | open | high | low | close | volume | vwap |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| ACME | 2026-06-15 10:00:00.000 | 100 | 102 | 100 | 101 | 500 | 101.4 |
+| ACME | 2026-06-15 10:01:00.000 | 101.5 | 103 | 101.5 | 103 | 400 | 102.25 |
+:::
+
+Change `INTERVAL 1 MINUTE` to `INTERVAL 5 MINUTE`, `INTERVAL 15 MINUTE`, or `INTERVAL 1 HOUR` to switch bar granularity with zero schema changes.
+
+## 3. Measure Execution Slippage Against Quotes (`ASOF LEFT JOIN`)
+
+Trades rarely land on the exact millisecond a quote updated. Pair each trade with the latest quote at or before the trade (`t.ts >= q.ts`) using `ASOF LEFT JOIN` and compare the fill price against the quote mid-price `(bid + ask) / 2`:
+
+```sql
+SELECT
+    t.trade_id,
+    t.ts AS trade_ts,
+    t.price AS fill_price,
+    round((q.bid + q.ask) / 2.0, 4) AS mid_price,
+    round(t.price - (q.bid + q.ask) / 2.0, 4) AS slippage
+FROM trades AS t
+ASOF LEFT JOIN quotes AS q
+    ON t.symbol = q.symbol AND t.ts >= q.ts
+WHERE t.symbol = 'ACME'
+  AND t.ts < '2026-06-15 10:01:00.000'
+ORDER BY t.trade_id;
+```
+
+::: sql-output
+| trade_id | trade_ts | fill_price | mid_price | slippage |
+| ---: | --- | ---: | ---: | ---: |
+| 1 | 2026-06-15 10:00:01.100 | 100 | 100 | 0 |
+| 2 | 2026-06-15 10:00:25.400 | 102 | 101.7 | 0.3 |
+| 3 | 2026-06-15 10:00:50.000 | 101 | 101.7 | -0.7 |
+:::
+
+## 4. Precompute Live 1-Minute Bars for Real-Time Charts
+
+For charting screens queried by hundreds of users, store partial candle states in an incremental `MATERIALIZED VIEW` using `argMinState`, `argMaxState`, `minState`, `maxState`, and `avgWeightedState`:
+
+```sql
+CREATE TABLE bars_1m (
+    symbol LowCardinality(String),
+    bar_start DateTime64(3),
+    open_state AggregateFunction(argMin, Float64, DateTime64(3)),
+    high_state AggregateFunction(max, Float64),
+    low_state AggregateFunction(min, Float64),
+    close_state AggregateFunction(argMax, Float64, DateTime64(3)),
+    volume UInt64,
+    vwap_state AggregateFunction(avgWeighted, Float64, UInt32)
+)
+ENGINE = MergeColumns
+PARTITION BY to_yyyymm(bar_start)
+ORDER BY (symbol, bar_start);
+
+CREATE MATERIALIZED VIEW mv_bars_1m
+TO bars_1m
+AS
+SELECT
+    symbol,
+    time_bucket(INTERVAL 1 MINUTE, ts) AS bar_start,
+    argMinState(price, ts) AS open_state,
+    maxState(price) AS high_state,
+    minState(price) AS low_state,
+    argMaxState(price, ts) AS close_state,
+    sum(qty) AS volume,
+    avgWeightedState(price, qty) AS vwap_state
+FROM trades
+GROUP BY symbol, bar_start;
+```
+
+Query `bars_1m` with `argMinMerge(open_state)`, `maxMerge(high_state)`, `minMerge(low_state)`, `argMaxMerge(close_state)`, `sum(volume)`, and `avgWeightedMerge(vwap_state)` to render historical charts in milliseconds.
+
+## See Also
+
+- [Match Nearest Timestamps with ASOF JOIN](../joins/match-nearest-timestamps-with-asof-join.mdx)
+- [Analyze Time-Series Data](../time-series/time-series.mdx)
+- [Build Live Rollups with Materialized Views](../materialized-views/live-rollups.mdx)
+- [Aggregate Functions](../../sql/functions/aggregates.mdx)

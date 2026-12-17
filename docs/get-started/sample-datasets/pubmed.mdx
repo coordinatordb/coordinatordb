@@ -1,0 +1,123 @@
+---
+title: "PubMed Biomedical Articles and QA"
+description: "Load 211,269 PubMed clinical QA records and 23,985 full research articles into CoordinatorDB for biomedical literature search."
+language: en
+navigation:
+  label: "PubMed Biomedical"
+---
+
+# PubMed Biomedical Articles and QA
+
+This biomedical collection includes **211,269 clinical question-answer pairs** (`pubmedqa-artificial.parquet`) with yes/no verdicts, plus **23,985 full research articles and abstracts** (`pubmed-articles-0.parquet`).
+
+| Property | Value |
+| --- | --- |
+| Source | NIH / NLM PubMed (PubMedQA & PubMed Articles) |
+| License | MIT / Public biomedical research corpus |
+| Format | `parquet` (Zstd) |
+| Size | 145.4 MB (`pubmedqa-artificial.parquet`), 127.1 MB (`pubmed-articles-0.parquet`) |
+| Rows | 211,269 QA pairs + 23,985 full articles |
+| Use cases | Medical literature search, clinical QA filtering, research retrieval |
+
+<Steps>
+  <Step title="Download the Parquet files">
+    Download `pubmedqa-artificial.parquet` (and optionally `pubmed-articles-0.parquet`) into `user_files/`:
+
+    ```bash
+    curl -fSL --create-dirs \
+      -o ./my-db/user_files/ai-search/pubmed/pubmedqa-artificial.parquet \
+      "https://datasets.coordinatordb.com/sample-datasets/ai-search/pubmed/pubmedqa-artificial.parquet"
+
+    curl -fSL --create-dirs \
+      -o ./my-db/user_files/ai-search/pubmed/pubmed-articles-0.parquet \
+      "https://datasets.coordinatordb.com/sample-datasets/ai-search/pubmed/pubmed-articles-0.parquet"
+    ```
+  </Step>
+
+  <Step title="Inspect the QA schema">
+    Preview rows directly with `file()`:
+
+    ```sql
+    SELECT pubid, final_decision, question
+    FROM file('ai-search/pubmed/pubmedqa-artificial.parquet')
+    LIMIT 5;
+    ```
+  </Step>
+
+  <Step title="Create the table">
+    Sort by `(final_decision, pubid)` so filtered queries over `'yes'` or `'no'` verdicts prune untouched granules, and index both `question` and `long_answer` with `full_text`:
+
+    ```sql
+    CREATE TABLE pubmed_qa (
+        pubid Int32,
+        question String,
+        long_answer String,
+        final_decision LowCardinality(String),
+        INDEX idx_q question TYPE full_text('simple', 1.2, 0.75),
+        INDEX idx_a long_answer TYPE full_text('simple', 1.2, 0.75)
+    )
+    ENGINE = MergeColumns
+    ORDER BY (final_decision, pubid);
+    ```
+  </Step>
+
+  <Step title="Load all 211.3K QA records">
+    Project the four flat columns directly from Parquet (projection pushdown skips reading the nested `context` column):
+
+    ```sql
+    INSERT INTO pubmed_qa
+    SELECT
+        pubid,
+        question,
+        long_answer,
+        final_decision
+    FROM file('ai-search/pubmed/pubmedqa-artificial.parquet');
+    ```
+
+    Verify the verdict breakdown:
+
+    ```sql
+    SELECT
+        count() AS rows,
+        countIf(final_decision = 'yes') AS yes_count,
+        countIf(final_decision = 'no') AS no_count
+    FROM pubmed_qa;
+    ```
+
+    ::: sql-output
+    | rows | yes_count | no_count |
+    | ---: | ---: | ---: |
+    | 211269 | 196144 | 15125 |
+    :::
+  </Step>
+
+  <Step title="Search clinical questions">
+    Search clinical questions by exact domain terms using `bm25()`:
+
+    ```sql
+    SELECT
+        pubid,
+        final_decision,
+        question,
+        bm25(question, 'insulin resistance diabetes') AS score
+    FROM pubmed_qa
+    ORDER BY bm25(question, 'insulin resistance diabetes') DESC
+    LIMIT 5;
+    ```
+
+    ::: sql-output
+    | pubid | final_decision | question | score |
+    | ---: | --- | --- | ---: |
+    | 9870469 | yes | Does insulin resistance precede microalbuminuria in patients with insulin-dependent diabetes mellitus? | 15.141918294670791 |
+    | 20424233 | yes | Does leptin deficiency cause insulin resistance induced by uncontrolled diabetes? | 14.452644475301764 |
+    | 19106274 | yes | Is the Finnish Diabetes Risk Score associated with insulin resistance and progression towards type 2 diabetes? | 13.686806256056006 |
+    | 23331570 | no | Does lack of GPR40/FFAR1 induce diabetes even under insulin resistance condition? | 13.62390190266861 |
+    | 15480539 | yes | Is insulin resistance a risk factor for progression to type 1 diabetes? | 13.62390190266861 |
+    :::
+  </Step>
+</Steps>
+
+## Next Steps
+
+- Evaluate retrieval quality and reranking in SQL in [Evaluate and Rerank Retrieval Quality in SQL](../../guides/ai-agents/evaluate-and-rerank-retrieval-quality.mdx).
+- Explore another search corpus in [Simple Wikipedia](./simple-wikipedia.mdx).

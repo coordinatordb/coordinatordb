@@ -33,6 +33,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Expanded How-to Guides, new `AI, RAG & agents` category, and end-to-end `Use cases` guides (`docs/guides/`, `docs/navigation.json`):**
+  - New `AI, RAG & agents` category (`docs/guides/ai-agents/`):
+    - `build-a-rag-knowledge-base.mdx`
+    - `long-term-memory-for-ai-agents.mdx`
+    - `semantic-cache-for-llm-responses.mdx`
+    - `llm-observability-costs-and-latency.mdx`
+    - `evaluate-and-rerank-retrieval-quality.mdx`
+  - New `Use cases` category (`docs/guides/use-cases/`):
+    - `logs-and-observability.mdx`
+    - `multi-tenant-saas-analytics.mdx`
+    - `financial-ticks-ohlcv-and-vwap.mdx`
+    - `iot-sensor-telemetry.mdx`
+  - New performance, data modeling, and operations guides:
+    - `docs/guides/getting-started/run-with-docker-compose.mdx`
+    - `docs/guides/performance/bulk-insert-strategies.mdx`
+    - `docs/guides/performance/denormalize-vs-join-and-dictionaries.mdx`
+    - `docs/guides/performance/avoid-common-antipatterns.mdx`
+    - `docs/guides/upserts/track-history-with-scd-type-2.mdx`
+    - `docs/guides/cloud-storage/build-a-parquet-data-lake-on-s3-and-r2.mdx`
+    - `docs/guides/security/sizing-and-capacity-planning.mdx`
+    - `docs/guides/security/monitor-coordinatordb-with-system-tables.mdx`
 - **Multi-arch release Docker images (`Dockerfile.release`):**
   - Added a `docker` job to `.github/workflows/release.yml` and a slim `Dockerfile.release` packaging prebuilt `linux/amd64` and `linux/arm64` `coordinator-db` binaries.
   - Published multi-arch images to:

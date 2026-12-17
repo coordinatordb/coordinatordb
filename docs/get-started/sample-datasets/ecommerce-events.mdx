@@ -1,0 +1,176 @@
+---
+title: "E-commerce User Events"
+description: "Load 885,129 online store clickstream events into CoordinatorDB and measure shopping conversion funnels and brand revenue."
+language: en
+navigation:
+  label: "E-commerce Events"
+---
+
+# E-commerce User Events
+
+This behavioral clickstream dataset captures **885,129 user events** (`view`, `cart`, `purchase`) from an electronics store across 407,283 unique users and 53,453 products. Use it to measure shopping conversion funnels and rank top-selling brands.
+
+| Property | Value |
+| --- | --- |
+| Source | Electronics Store Behavior Events |
+| License | CC BY 4.0 |
+| Format | `parquet` (`events.parquet`) |
+| Size | 16.9 MB |
+| Rows | 885,129 |
+| Use cases | Conversion funnels, user journeys, brand revenue |
+
+<Steps>
+  <Step title="Download the Parquet file">
+    Download `events.parquet` into your server's `user_files/` directory:
+
+    ```bash
+    curl -fSL --create-dirs \
+      -o ./my-db/user_files/product-logs/ecommerce-events/events.parquet \
+      "https://datasets.coordinatordb.com/sample-datasets/product-logs/ecommerce-events/events.parquet"
+    ```
+  </Step>
+
+  <Step title="Inspect the file">
+    Query the Parquet file directly with `file()` before loading:
+
+    ```sql
+    SELECT event_time, event_type, product_id, brand, price, user_id
+    FROM file('product-logs/ecommerce-events/events.parquet')
+    LIMIT 5;
+    ```
+  </Step>
+
+  <Step title="Create the table">
+    Sort by `(user_id, event_time)` so funnel and session queries read each user's timeline sequentially:
+
+    ```sql
+    CREATE TABLE ecommerce_events (
+        event_time DateTime,
+        event_type LowCardinality(String),
+        product_id UInt64,
+        category_code LowCardinality(String),
+        brand LowCardinality(String),
+        price Float64,
+        user_id UInt64,
+        user_session String
+    )
+    ENGINE = MergeColumns
+    PARTITION BY to_yyyymm(event_time)
+    ORDER BY (user_id, event_time);
+    ```
+  </Step>
+
+  <Step title="Load the data">
+    Parse the string timestamps (stripping the trailing ` UTC`) and numeric fields on ingest:
+
+    ```sql
+    INSERT INTO ecommerce_events
+    SELECT
+        to_datetime(substring(event_time, 1, 19)),
+        event_type,
+        to_uint64_or_zero(product_id),
+        coalesce(category_code, ''),
+        coalesce(brand, ''),
+        to_float64_or_zero(price),
+        to_uint64_or_zero(user_id),
+        coalesce(user_session, '')
+    FROM file('product-logs/ecommerce-events/events.parquet');
+    ```
+
+    Verify the table size:
+
+    ```sql
+    SELECT
+        count() AS events,
+        count(DISTINCT user_id) AS users,
+        count(DISTINCT product_id) AS products
+    FROM ecommerce_events;
+    ```
+
+    ::: sql-output
+    | events | users | products |
+    | ---: | ---: | ---: |
+    | 885129 | 407283 | 53453 |
+    :::
+  </Step>
+
+  <Step title="Run funnel and revenue queries">
+    Count events and unique users per funnel stage:
+
+    ```sql
+    SELECT
+        event_type,
+        count() AS events,
+        count(DISTINCT user_id) AS unique_users
+    FROM ecommerce_events
+    GROUP BY event_type
+    ORDER BY events DESC;
+    ```
+
+    ::: sql-output
+    | event_type | events | unique_users |
+    | --- | ---: | ---: |
+    | view | 793748 | 406863 |
+    | cart | 54035 | 36952 |
+    | purchase | 37346 | 21304 |
+    :::
+
+    Compute a strict 1-hour conversion funnel (`view` → `cart` → `purchase`) using `window_funnel(3600)`:
+
+    ```sql
+    WITH per_user AS (
+        SELECT
+            user_id,
+            window_funnel(3600)(
+                event_time,
+                event_type = 'view',
+                event_type = 'cart',
+                event_type = 'purchase'
+            ) AS step
+        FROM ecommerce_events
+        GROUP BY user_id
+    )
+    SELECT
+        countIf(step >= 1) AS viewed,
+        countIf(step >= 2) AS added_to_cart,
+        countIf(step >= 3) AS purchased,
+        round(100.0 * countIf(step >= 3) / countIf(step >= 1), 2) AS conversion_pct
+    FROM per_user;
+    ```
+
+    ::: sql-output
+    | viewed | added_to_cart | purchased | conversion_pct |
+    | ---: | ---: | ---: | ---: |
+    | 406863 | 36666 | 19600 | 4.82 |
+    :::
+
+    Rank the top five brands by purchase revenue:
+
+    ```sql
+    SELECT
+        brand,
+        count() AS purchases,
+        round(sum(price), 2) AS revenue
+    FROM ecommerce_events
+    WHERE event_type = 'purchase' AND brand != ''
+    GROUP BY brand
+    ORDER BY revenue DESC
+    LIMIT 5;
+    ```
+
+    ::: sql-output
+    | brand | purchases | revenue |
+    | --- | ---: | ---: |
+    | msi | 1788 | 643492.34 |
+    | gigabyte | 1741 | 556183.04 |
+    | palit | 1077 | 484210.58 |
+    | asus | 1261 | 330147.11 |
+    | sapphire | 917 | 306192.94 |
+    :::
+  </Step>
+</Steps>
+
+## Next Steps
+
+- Build cohort retention tables and user journey paths in [Build Funnels and Retention Reports](../../guides/funnels/funnels-and-retention.mdx).
+- Explore multi-tenant product event design in [Build Multi-Tenant SaaS Product Analytics](../../guides/use-cases/multi-tenant-saas-analytics.mdx).

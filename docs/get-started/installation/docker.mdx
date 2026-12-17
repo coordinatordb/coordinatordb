@@ -1,0 +1,144 @@
+---
+title: "Install with Docker"
+description: "Run the official multi-arch CoordinatorDB Docker image (linux/amd64 and linux/arm64) from Docker Hub or GHCR."
+language: en
+navigation:
+  label: "Docker"
+---
+
+# Install with Docker
+
+Official multi-arch Linux images (`linux/amd64` and `linux/arm64`) package the `coordinator-db` executable inside a minimal non-root Debian runtime (`UID 10001`) with a built-in health check. Images are published to both [Docker Hub](https://hub.docker.com/r/coordinatordb/coordinatordb) and [GitHub Container Registry (GHCR)](https://github.com/orgs/coordinatordb/packages/container/package/coordinatordb).
+
+<Steps>
+  <Step title="Start the CoordinatorDB container">
+    Pull and launch a persistent container from **Docker Hub** or **GHCR**:
+
+    <Tabs>
+      <Tab title="Docker Hub">
+        ```bash
+        docker run -d \
+          --name coordinatordb \
+          -p 127.0.0.1:24700:24700 \
+          -v coordinatordb-data:/var/lib/coordinatordb \
+          coordinatordb/coordinatordb:latest
+        ```
+      </Tab>
+
+      <Tab title="GHCR">
+        ```bash
+        docker run -d \
+          --name coordinatordb \
+          -p 127.0.0.1:24700:24700 \
+          -v coordinatordb-data:/var/lib/coordinatordb \
+          ghcr.io/coordinatordb/coordinatordb:latest
+        ```
+      </Tab>
+    </Tabs>
+  </Step>
+
+  <Step title="Verify the container is healthy">
+    Wait a few seconds and confirm the built-in health check reports `healthy`:
+
+    ```bash
+    docker ps --filter name=coordinatordb
+    ```
+  </Step>
+
+  <Step title="Connect and run your first query">
+    Open the interactive SQL console directly inside the container:
+
+    ```bash
+    docker exec -it coordinatordb coordinator-db client
+    ```
+
+    Or connect from a host `coordinator-db` CLI over native TCP (`127.0.0.1:24700`):
+
+    ```bash
+    coordinator-db --tcp 'coordinatordb://default@127.0.0.1:24700/default' --query "SELECT version()"
+    ```
+  </Step>
+
+  <Step title="Execute">
+    Now you can execute SQL statements in the interactive shell:
+
+    <AccordionGroup>
+      <Accordion title="Create a table">
+        Create a table for users:
+
+        ```sql
+        CREATE TABLE users (
+            id UInt64,
+            username String
+        ) ORDER BY id;
+        ```
+      </Accordion>
+
+      <Accordion title="Insert data">
+        Insert some data into the `users` table:
+
+        ```sql
+        INSERT INTO users VALUES
+            (1, 'alice'),
+            (2, 'bob');
+        ```
+      </Accordion>
+
+      <Accordion title="Query data">
+        Query all users from the table:
+
+        ```sql
+        SELECT id, username FROM users ORDER BY id;
+        ```
+
+        This will return:
+
+        ```text
+        +----+----------+
+        | id | username |
+        +----+----------+
+        | 1  | alice    |
+        | 2  | bob      |
+        +----+----------+
+        ```
+      </Accordion>
+    </AccordionGroup>
+  </Step>
+
+  <Step title="Optional: mount custom `config.xml` and `users.xml`">
+    Before exposing port `24700` beyond `127.0.0.1`, mount your own configuration and fail-closed RBAC users file read-only:
+
+    ```bash
+    docker run -d \
+      --name coordinatordb \
+      -p 24700:24700 \
+      -v coordinatordb-data:/var/lib/coordinatordb \
+      -v "$(pwd)/config.xml:/etc/coordinatordb/config.xml:ro" \
+      -v "$(pwd)/users.xml:/etc/coordinatordb/users.xml:ro" \
+      coordinatordb/coordinatordb:latest
+    ```
+  </Step>
+</Steps>
+
+## Image Tags & Container Details
+
+- **Tags:** use `:latest` for the newest stable release, `:<major>.<minor>` (for example, `:0.1`) for patch updates, or pin an exact version (for example, `:0.1.20`) in production.
+- **Data volume:** all `.cdb` containers and metadata persist in `/var/lib/coordinatordb`.
+- **Ports:** native TCP/TLS listens on `0.0.0.0:24700`. The HTTP SQL API and browser Playground (`:24702`) are loopback-only inside the container by security design — place an HTTPS reverse proxy sidecar in front (see [Reverse Proxy](../../server/reverse-proxy.mdx)), or use `--network host` on Linux.
+- **Build locally from source:** clone the repository and run `docker build -t coordinatordb:local .`.
+
+## Update or Remove
+
+To upgrade while keeping your data intact, pull the new image and recreate the container with the same `coordinatordb-data` volume:
+
+```bash
+docker pull coordinatordb/coordinatordb:latest
+docker stop coordinatordb && docker rm coordinatordb
+```
+
+Then run step 1 again. To also delete stored database files, run `docker volume rm coordinatordb-data`.
+
+## Next Steps
+
+- Run your first analytical queries in the [Quickstart](../quickstart.mdx).
+- Enable RBAC and native TLS in the [Security Guide](../../operations/security/overview.mdx).

@@ -64,7 +64,7 @@ CoordinatorDB is organized as a Rust workspace under `crates/`:
 - `docs/` — user-facing documentation (MDX)
 - `benchmarks/` — SQL benchmark scenarios and runner
 
-See the [Architecture Overview](https://coordinatordb.com/docs/get-started/architecture) for more details.
+See the [Architecture Overview](https://coordinatordb.com/docs/dev/architecture) for more details.
 
 ## Pull Request Process
 

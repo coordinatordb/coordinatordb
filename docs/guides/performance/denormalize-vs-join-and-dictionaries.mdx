@@ -1,0 +1,137 @@
+---
+title: "Choose Between Denormalization, JOINs, Dictionaries, and Projections"
+description: "Decide when to flatten attributes into a wide table, enrich lookups with an in-memory dictionary, add a projection, or keep a normalized JOIN in CoordinatorDB."
+language: en
+navigation:
+  label: "Denormalize vs JOIN"
+---
+
+# Choose Between Denormalization, JOINs, Dictionaries, and Projections
+
+In transactional row databases, you split every entity into separate tables and join them on read. In a columnar analytical database like CoordinatorDB, reading extra columns is cheap while repeatedly shuffling millions of rows through a `JOIN` costs CPU and RAM.
+
+You have four ways to combine or reshape data — picking the right one makes dashboards orders of magnitude faster.
+
+## 1. Quick Decision Matrix
+
+| Pattern | Best For | Storage Cost | Freshness on Attribute Change |
+| --- | --- | --- | --- |
+| **Denormalized wide table** | Immutable event facts (price paid, country at purchase, plan at event time) | Low (repeating values compress tightly with `LowCardinality(String)`) | Snapshot at insert time (historical truth) |
+| **`CREATE DICTIONARY`** | Small, mutable reference tables (countries, SKUs, feature flags, tenant tiers) | Lives in RAM (`Memory` source table) | Instant (reads live MVCC snapshot) |
+| **`PROJECTION`** | Same table queried by two different `ORDER BY` keys or repeated `GROUP BY` | Extra sorted/aggregated copy inside each part | Automatic on every insert and merge |
+| **Standard `JOIN`** | Ad-hoc queries, large-to-large joins, or infrequent reports | None | Always live |
+
+## 2. Denormalize Immutable Fact Attributes
+
+If an order's country, currency, or customer plan at checkout should never change retroactively, store those fields right inside the fact table. With columnar compression and `LowCardinality(String)`, storing them costs almost nothing on disk and completely eliminates query-time joins:
+
+```sql
+CREATE TABLE order_events (
+    tenant_id UInt32,
+    ts DateTime CODEC(DoubleDelta, LZ4),
+    order_id UInt64,
+    country LowCardinality(String),
+    plan_at_purchase LowCardinality(String),
+    amount Float64
+)
+ENGINE = MergeColumns
+PARTITION BY to_yyyymm(ts)
+ORDER BY (tenant_id, ts, order_id);
+
+INSERT INTO order_events VALUES
+    (1, '2026-06-01 10:00:00', 1001, 'US', 'pro',        49.0),
+    (1, '2026-06-01 10:05:00', 1002, 'DE', 'enterprise', 199.0),
+    (1, '2026-06-01 10:12:00', 1003, 'US', 'pro',        49.0);
+
+SELECT
+    country,
+    plan_at_purchase,
+    count() AS orders,
+    sum(amount) AS revenue
+FROM order_events
+WHERE tenant_id = 1
+GROUP BY country, plan_at_purchase
+ORDER BY revenue DESC;
+```
+
+::: sql-output
+| country | plan_at_purchase | orders | revenue |
+| --- | --- | ---: | ---: |
+| DE | enterprise | 1 | 199 |
+| US | pro | 2 | 98 |
+:::
+
+Because CoordinatorDB only reads the columns referenced in `SELECT` and `WHERE`, wide tables with 40–100 columns do **not** slow down queries that touch 3 columns.
+
+## 3. Use `CREATE DICTIONARY` for Mutable Reference Data
+
+What if a customer changes their account name or region and every dashboard should immediately show the **new** value — without rewriting billions of historical event rows?
+
+Keep the mutable reference table in a persistent `Memory` table with a `UNIQUE` key, wrap it in a `DICTIONARY`, and join against `dictionary('...')`:
+
+```sql
+CREATE TABLE tenant_dim (
+    tenant_id UInt32 UNIQUE,
+    company_name String,
+    current_tier LowCardinality(String)
+) ENGINE = Memory;
+
+INSERT INTO tenant_dim VALUES
+    (1, 'Acme Corp', 'enterprise'),
+    (2, 'Northwind', 'starter');
+
+CREATE DICTIONARY IF NOT EXISTS tenants
+SOURCE tenant_dim
+KEY (tenant_id);
+
+SELECT
+    d.company_name,
+    d.current_tier,
+    count() AS orders,
+    sum(e.amount) AS revenue
+FROM order_events AS e
+JOIN dictionary('tenants') AS d ON e.tenant_id = d.tenant_id
+GROUP BY d.company_name, d.current_tier
+ORDER BY revenue DESC;
+```
+
+::: sql-output
+| company_name | current_tier | orders | revenue |
+| --- | --- | ---: | ---: |
+| Acme Corp | enterprise | 3 | 297 |
+:::
+
+When `Acme Corp` upgrades or renames itself in `tenant_dim`, every subsequent query sees the updated name immediately — zero backfills, zero `UPDATE` mutations on `order_events`.
+
+## 4. Use a `PROJECTION` Instead of Maintaining a Second Table
+
+When one dashboard queries `order_events` by `(tenant_id, ts)` and another always looks up individual rows by `order_id` (or aggregates totals by `country`), add a `PROJECTION` on the same table instead of duplicating pipelines:
+
+```sql
+CHANGE TABLE order_events
+ADD PROJECTION by_order_id (
+    SELECT * ORDER BY order_id
+);
+
+CHANGE TABLE order_events
+REALIZE PROJECTION by_order_id
+SETTINGS wait_for_mutations = 2;
+```
+
+The planner automatically switches to `by_order_id` whenever a query filters by `WHERE order_id = 1002`.
+
+## 5. Optimize Remaining `JOIN`s When You Really Need Them
+
+Sometimes a real table-to-table `JOIN` is the cleanest answer (for example, joining two large datasets or matching nearest timestamps with `ASOF JOIN`). Keep those joins fast:
+
+- **Filter both sides early** inside CTEs or `WHERE` clauses so the hash build table stays small.
+- **Put the smaller table on the right side** of an `INNER`/`LEFT` join so less RAM goes into the hash table.
+- **Use `SEMI JOIN` / `ANTI JOIN`** instead of `INNER JOIN` + `DISTINCT` when you only need to test membership.
+- **Keep join key types identical** (`UInt32 = UInt32`) to avoid implicit casting on every row.
+
+## See Also
+
+- [Accelerate Lookups with Projections and Dictionaries](./accelerate-lookups-with-projections-and-dictionaries.mdx)
+- [Combine Tables with Joins](../joins/combine-tables-with-joins.mdx)
+- [Filter Matches with SEMI and ANTI Joins](../joins/filter-matches-with-semi-and-anti-joins.mdx)
+- [Match Nearest Timestamps with ASOF JOIN](../joins/match-nearest-timestamps-with-asof-join.mdx)

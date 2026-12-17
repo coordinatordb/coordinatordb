@@ -1,0 +1,150 @@
+---
+title: "NOAA Daily Weather (GHCN-Daily)"
+description: "Load 38.5 million daily weather observations from 44,869 global NOAA stations into CoordinatorDB and explore climate extremes."
+language: en
+navigation:
+  label: "NOAA Weather (2024)"
+---
+
+# NOAA Daily Weather (GHCN-Daily)
+
+The [NOAA Global Historical Climatology Network (GHCN-Daily)](https://www.ncei.noaa.gov/products/land-based-station/global-historical-climatology-network-daily) records daily weather measurements from stations worldwide. The 2024 file holds **38,456,072 observations** across **44,869 stations**.
+
+| Property | Value |
+| --- | --- |
+| Source | NOAA National Centers for Environmental Information |
+| License | Public Domain (US Government) |
+| Format | `csv` + gzip, no header (`2024.csv.gz`) |
+| Size | 170 MB compressed |
+| Rows | 38,456,072 |
+| Use cases | Global climate analytics, weather station summaries, temperature extremes |
+
+<Steps>
+  <Step title="Download or preview the gzip CSV">
+    Download `2024.csv.gz` into `user_files/` for fast local loading (or stream directly via `url()`):
+
+    ```bash
+    curl -fSL --create-dirs \
+      -o ./my-db/user_files/timeseries/noaa-weather/2024.csv.gz \
+      "https://datasets.coordinatordb.com/sample-datasets/timeseries/noaa-weather/2024.csv.gz"
+    ```
+
+    Because GHCN-Daily files have no header row, pass an explicit `structure` string:
+
+    ```sql
+    SELECT station, date_str, element, value, q_flag
+    FROM file(
+        'timeseries/noaa-weather/2024.csv.gz',
+        'csv',
+        'station String, date_str String, element String, value Int32, m_flag String, q_flag String, s_flag String, obs_time String'
+    )
+    LIMIT 5;
+    ```
+  </Step>
+
+  <Step title="Create the table">
+    Partition by observation month, compress integer readings with `CODEC(T64, ZSTD(3))`, and sort by `(element, station, obs_date)` so queries filtering on `element = 'TMAX'` skip unrelated metrics:
+
+    ```sql
+    CREATE TABLE noaa_2024 (
+        station LowCardinality(String),
+        obs_date Date,
+        element LowCardinality(String),
+        value Int32 CODEC(T64, ZSTD(3)),
+        q_flag LowCardinality(String)
+    )
+    ENGINE = MergeColumns
+    PARTITION BY to_yyyymm(obs_date)
+    ORDER BY (element, station, obs_date);
+    ```
+  </Step>
+
+  <Step title="Load all 38.5M observations">
+    Convert `YYYYMMDD` strings to `Date` values while streaming directly from the `.csv.gz` file:
+
+    ```sql
+    INSERT INTO noaa_2024
+    SELECT
+        station,
+        to_date(concat(substring(date_str, 1, 4), '-', substring(date_str, 5, 2), '-', substring(date_str, 7, 2))),
+        element,
+        value,
+        coalesce(q_flag, '')
+    FROM file(
+        'timeseries/noaa-weather/2024.csv.gz',
+        'csv',
+        'station String, date_str String, element String, value Int32, m_flag String, q_flag String, s_flag String, obs_time String'
+    );
+    ```
+
+    Verify the total observations and distinct stations:
+
+    ```sql
+    SELECT
+        count() AS observations,
+        count(DISTINCT station) AS stations
+    FROM noaa_2024;
+    ```
+
+    ::: sql-output
+    | observations | stations |
+    | ---: | ---: |
+    | 38456072 | 44869 |
+    :::
+  </Step>
+
+  <Step title="Run climate queries">
+    Count valid quality-checked observations (`q_flag = ''`) by measurement element (`PRCP` precipitation, `SNOW`, `TMAX`/`TMIN` in tenths of °C):
+
+    ```sql
+    SELECT
+        element,
+        count() AS readings,
+        round(avg(value), 1) AS avg_raw_val
+    FROM noaa_2024
+    WHERE q_flag = ''
+    GROUP BY element
+    ORDER BY readings DESC
+    LIMIT 6;
+    ```
+
+    ::: sql-output
+    | element | readings | avg_raw_val |
+    | --- | ---: | ---: |
+    | PRCP | 11449641 | 28.7 |
+    | SNOW | 5773456 | 1.6 |
+    | TMAX | 4360036 | 173.6 |
+    | TMIN | 4350332 | 60 |
+    | SNWD | 3307975 | 69.8 |
+    | TAVG | 2192121 | 108.4 |
+    :::
+
+    Find the five hottest daily maximum temperatures recorded in 2024 (`TMAX` is stored in tenths of a degree Celsius):
+
+    ```sql
+    SELECT
+        station,
+        obs_date,
+        round(value / 10.0, 1) AS max_temp_c
+    FROM noaa_2024
+    WHERE element = 'TMAX' AND q_flag = ''
+    ORDER BY value DESC
+    LIMIT 5;
+    ```
+
+    ::: sql-output
+    | station | obs_date | max_temp_c |
+    | --- | --- | ---: |
+    | USC00042319 | 2024-07-07 | 53.9 |
+    | USC00042319 | 2024-07-06 | 53.3 |
+    | USC00042319 | 2024-07-10 | 53.3 |
+    | USW00053139 | 2024-07-10 | 53.1 |
+    | USW00053139 | 2024-07-09 | 53 |
+    :::
+  </Step>
+</Steps>
+
+## Next Steps
+
+- Scale this exact schema to five years (~190M rows) in [NOAA Multi-Year Weather (2020–2024)](./noaa-multiyear.mdx).
+- Explore IoT sensor downsampling patterns in [Collect and Downsample IoT Sensor Telemetry](../../guides/use-cases/iot-sensor-telemetry.mdx).

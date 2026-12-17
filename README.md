@@ -90,11 +90,11 @@ HTTP listens on loopback (`127.0.0.1:24702`) by default. For production deployme
 
 ### Next Steps
 
-- [Installation](https://coordinatordb.com/docs/installation)
-- [Quickstart Tutorial](https://coordinatordb.com/docs/quickstart)
+- [Installation](https://coordinatordb.com/docs/get-started/installation)
+- [Quickstart Tutorial](https://coordinatordb.com/docs/get-started/quickstart)
 - [Full Documentation](https://coordinatordb.com/docs/overview)
 - [AI Agent Setup & MCP](https://coordinatordb.com/docs/ai/agent-setup) · [Agent Skills](https://github.com/coordinatordb/agent-skills)
-- [How-to Guides](https://coordinatordb.com/docs/guides/index)
+- [How-to Guides](https://coordinatordb.com/docs/guides)
 
 ## Benchmarks
 

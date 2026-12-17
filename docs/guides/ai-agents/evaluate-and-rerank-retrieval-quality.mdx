@@ -1,0 +1,177 @@
+---
+title: "Evaluate and Rerank Retrieval Quality in SQL"
+description: "Run two-stage coarse-to-fine QBit vector reranking and measure Recall@K and Mean Reciprocal Rank (MRR) over golden RAG evaluation sets directly in CoordinatorDB SQL."
+language: en
+navigation:
+  label: "RAG Evals & Reranking"
+---
+
+# Evaluate and Rerank Retrieval Quality in SQL
+
+Tuning a RAG pipeline — changing chunk sizes, switching embedding models, or adjusting hybrid weights — is guesswork unless you measure retrieval quality on a golden test set.
+
+CoordinatorDB lets you run fast two-stage **coarse-to-fine reranking** with `QBit` vectors and compute **Recall@K** and **Mean Reciprocal Rank (MRR)** right inside SQL.
+
+## 1. Two-Stage Coarse-to-Fine Reranking with `QBit`
+
+With a bit-sliced `QBit(Float16, dims)` column, you can scan millions of embeddings cheaply at low bit precision (reading only the top 6 bit planes), then rerank the top 50 candidates at full 16-bit precision — with **no** HNSW graph index to maintain:
+
+```sql
+CREATE TABLE eval_corpus (
+    doc_id UInt64,
+    title String,
+    vec QBit(Float16, 4)
+)
+ENGINE = MergeColumns
+ORDER BY doc_id;
+
+INSERT INTO eval_corpus VALUES
+    (1, 'Columnar Storage Internals', [1.0, 0.0, 0.0, 0.0]),
+    (2, 'Vector Compression & QBit',  [0.8, 0.6, 0.0, 0.0]),
+    (3, 'Backup and PITR Recovery',   [0.0, 0.0, 1.0, 0.0]),
+    (4, 'Partition Pruning Basics',   [0.7, 0.7, 0.1, 0.0]);
+```
+
+Fetch coarse top-50 candidates using 6 bits, then rescore them at full 16-bit precision:
+
+```sql
+WITH coarse AS (
+    SELECT doc_id
+    FROM eval_corpus
+    ORDER BY cosine_distance_transposed(vec, [0.9, 0.4, 0.0, 0.0], 6) ASC
+    LIMIT 50
+)
+SELECT
+    c.doc_id,
+    c.title,
+    round(cosine_distance_transposed(c.vec, [0.9, 0.4, 0.0, 0.0], 16), 4) AS exact_dist
+FROM eval_corpus AS c
+JOIN coarse AS k ON c.doc_id = k.doc_id
+ORDER BY exact_dist ASC
+LIMIT 3;
+```
+
+::: sql-output
+| doc_id | title | exact_dist |
+| ---: | --- | ---: |
+| 2 | Vector Compression & QBit | 0.0253 |
+| 4 | Partition Pruning Basics | 0.0714 |
+| 1 | Columnar Storage Internals | 0.0862 |
+:::
+
+## 2. Store Golden Eval Questions and Retrieval Runs
+
+Keep a small table of labeled benchmark questions (`eval_questions`) and log the top-K results returned by each retrieval experiment (`eval_runs`):
+
+```sql
+CREATE TABLE eval_questions (
+    query_id UInt32,
+    question String,
+    expected_doc_id UInt64
+) ORDER BY query_id;
+
+CREATE TABLE eval_runs (
+    run_name LowCardinality(String),
+    query_id UInt32,
+    rank UInt16,
+    retrieved_doc_id UInt64
+) ORDER BY (run_name, query_id, rank);
+
+INSERT INTO eval_questions VALUES
+    (1, 'How does QBit compress embeddings?',  2),
+    (2, 'How do I restore point in time?',     3),
+    (3, 'How does partition pruning work?',    4);
+
+INSERT INTO eval_runs VALUES
+    -- Experiment A: pure vector search
+    ('vec_only', 1, 1, 2),
+    ('vec_only', 1, 2, 4),
+    ('vec_only', 1, 3, 1),
+    ('vec_only', 2, 1, 1),
+    ('vec_only', 2, 2, 3),
+    ('vec_only', 2, 3, 4),
+    ('vec_only', 3, 1, 1),
+    ('vec_only', 3, 2, 2),
+    ('vec_only', 3, 3, 3),
+    -- Experiment B: hybrid BM25 + vector RRF
+    ('hybrid_rrf', 1, 1, 2),
+    ('hybrid_rrf', 1, 2, 1),
+    ('hybrid_rrf', 1, 3, 4),
+    ('hybrid_rrf', 2, 1, 3),
+    ('hybrid_rrf', 2, 2, 1),
+    ('hybrid_rrf', 2, 3, 2),
+    ('hybrid_rrf', 3, 1, 4),
+    ('hybrid_rrf', 3, 2, 2),
+    ('hybrid_rrf', 3, 3, 1);
+```
+
+## 3. Compute Recall@3 and MRR Across Experiments
+
+Compare every retrieval experiment side by side in a single SQL query:
+
+- **Recall@3:** fraction of questions where `expected_doc_id` appeared in the top 3.
+- **MRR (Mean Reciprocal Rank):** average of `1 / rank` for the first matching hit (`0` on a miss), rewarding experiments that put the right answer at rank 1.
+
+```sql
+WITH per_query AS (
+    SELECT
+        r.run_name,
+        q.query_id,
+        coalesce(
+            minIf(r.rank, r.retrieved_doc_id = q.expected_doc_id AND r.rank <= 3),
+            0
+        ) AS hit_rank
+    FROM eval_runs AS r
+    JOIN eval_questions AS q ON q.query_id = r.query_id
+    GROUP BY r.run_name, q.query_id
+)
+SELECT
+    run_name,
+    count() AS queries,
+    round(countIf(hit_rank > 0) * 1.0 / count(), 4) AS recall_at_3,
+    round(avg(if(hit_rank > 0, 1.0 / hit_rank, 0.0)), 4) AS mrr
+FROM per_query
+GROUP BY run_name
+ORDER BY mrr DESC;
+```
+
+::: sql-output
+| run_name | queries | recall_at_3 | mrr |
+| --- | ---: | ---: | ---: |
+| hybrid_rrf | 3 | 1 | 1 |
+| vec_only | 3 | 0.6667 | 0.5 |
+:::
+
+## 4. Spot Which Questions Failed
+
+Drill into misses from any experiment to see why a retrieval strategy underperformed:
+
+```sql
+SELECT
+    q.query_id,
+    q.question,
+    q.expected_doc_id,
+    groupArray(r.retrieved_doc_id) AS top_3_returned
+FROM eval_questions AS q
+JOIN eval_runs AS r ON r.query_id = q.query_id
+WHERE r.run_name = 'vec_only'
+  AND r.rank <= 3
+GROUP BY q.query_id, q.question, q.expected_doc_id
+HAVING array_contains(top_3_returned, q.expected_doc_id) = 0
+ORDER BY q.query_id;
+```
+
+::: sql-output
+| query_id | question | expected_doc_id | top_3_returned |
+| ---: | --- | ---: | --- |
+| 3 | How does partition pruning work? | 4 | `[1,2,3]` |
+:::
+
+Store every CI evaluation run in `eval_runs` so you can catch retrieval regressions before deploying a new embedding model or chunker to production.
+
+## See Also
+
+- [Build a RAG Knowledge Base with Hybrid Search](./build-a-rag-knowledge-base.mdx)
+- [Shrink Embeddings with Float16 and QBit](../vector-search/compact-embeddings-with-qbit-and-float16.mdx)
+- [Filter Vector Search and Tune HNSW Recall](../vector-search/filtered-vector-search-and-recall-tuning.mdx)
+- [Track LLM Costs, Latency, and Traces (AI Observability)](./llm-observability-costs-and-latency.mdx)

@@ -1,0 +1,164 @@
+---
+title: "COVID-19 Global Metrics (OWID)"
+description: "Load 640,326 daily country-level COVID-19 records from Our World in Data into CoordinatorDB and explore pandemic trends over time."
+language: en
+navigation:
+  label: "COVID-19 (OWID)"
+---
+
+# COVID-19 Global Metrics (OWID)
+
+This dataset from [Our World in Data](https://ourworldindata.org/coronavirus) contains **640,326 daily country-level records** across 262 countries and territories from 2020 through 2026. Use it to compare cumulative cases, mortality totals, and yearly regional trends.
+
+| Property | Value |
+| --- | --- |
+| Source | Our World in Data |
+| License | CC BY 4.0 |
+| Format | `csv_with_column_names` (`compact.csv`) |
+| Size | 188 MB |
+| Rows | 640,326 |
+| Use cases | Global reporting, yearly trend comparisons, country rankings |
+
+<Steps>
+  <Step title="Inspect the file directly">
+    Preview rows straight from `datasets.coordinatordb.com` using [`url()`](../../data/data-sources.mdx#remote-endpoints-with-url) without creating a table first:
+
+    ```sql
+    SELECT country, date, total_cases, new_cases, population
+    FROM url(
+        'https://datasets.coordinatordb.com/sample-datasets/analytics/owid-covid/compact.csv',
+        'csv_with_column_names'
+    )
+    WHERE country = 'Germany' AND total_cases IS NOT NULL
+    LIMIT 5;
+    ```
+
+    If you plan to reload the file repeatedly, download it into your server's `user_files/` directory:
+
+    ```bash
+    curl -fSL --create-dirs \
+      -o ./my-db/user_files/analytics/owid-covid/compact.csv \
+      "https://datasets.coordinatordb.com/sample-datasets/analytics/owid-covid/compact.csv"
+    ```
+  </Step>
+
+  <Step title="Create the table">
+    Store low-cardinality dimensions with `LowCardinality(String)`, partition by calendar year, and sort by `(country, report_date)` so per-country time ranges skip untouched granules:
+
+    ```sql
+    CREATE TABLE owid_covid (
+        country LowCardinality(String),
+        continent LowCardinality(String),
+        iso_code LowCardinality(String),
+        report_date Date,
+        total_cases Nullable(Float64),
+        new_cases Nullable(Float64),
+        total_deaths Nullable(Float64),
+        new_deaths Nullable(Float64),
+        population Nullable(Int64)
+    )
+    ENGINE = MergeColumns
+    PARTITION BY year(report_date)
+    ORDER BY (country, report_date);
+    ```
+  </Step>
+
+  <Step title="Load the data">
+    Insert the selected columns directly from `url()` (or swap `url(...)` for `file('analytics/owid-covid/compact.csv', 'csv_with_column_names')` if you downloaded the file locally):
+
+    ```sql
+    INSERT INTO owid_covid
+    SELECT
+        country,
+        coalesce(continent, '') AS continent,
+        coalesce(code, '') AS iso_code,
+        to_date(date) AS report_date,
+        total_cases,
+        new_cases,
+        total_deaths,
+        new_deaths,
+        to_int64(population)
+    FROM url(
+        'https://datasets.coordinatordb.com/sample-datasets/analytics/owid-covid/compact.csv',
+        'csv_with_column_names'
+    );
+    ```
+
+    Verify the loaded row count and date coverage:
+
+    ```sql
+    SELECT
+        count() AS rows,
+        count(DISTINCT country) AS countries,
+        min(report_date) AS first_day,
+        max(report_date) AS last_day
+    FROM owid_covid;
+    ```
+
+    ::: sql-output
+    | rows | countries | first_day | last_day |
+    | ---: | ---: | --- | --- |
+    | 640326 | 262 | 2020-01-01 | 2026-11-29 |
+    :::
+  </Step>
+
+  <Step title="Run analytical queries">
+    Find the five countries with the highest cumulative case totals (filtering out aggregate rows like `World` where `continent` is empty):
+
+    ```sql
+    SELECT
+        country,
+        round(max(total_cases)) AS total_cases,
+        round(max(total_deaths)) AS total_deaths
+    FROM owid_covid
+    WHERE continent != ''
+    GROUP BY country
+    ORDER BY total_cases DESC
+    LIMIT 5;
+    ```
+
+    ::: sql-output
+    | country | total_cases | total_deaths |
+    | --- | ---: | ---: |
+    | United States | 103436829 | 1241554 |
+    | China | 99381761 | 122398 |
+    | India | 45056221 | 533849 |
+    | France | 39070917 | 168207 |
+    | Germany | 38437953 | 174979 |
+    :::
+
+    Compare annual new cases across Europe, Asia, and North America from 2020 to 2022:
+
+    ```sql
+    SELECT
+        year(report_date) AS yr,
+        continent,
+        round(sum(new_cases)) AS annual_new_cases
+    FROM owid_covid
+    WHERE continent IN ('Europe', 'Asia', 'North America')
+      AND year(report_date) BETWEEN 2020 AND 2022
+    GROUP BY yr, continent
+    ORDER BY yr, annual_new_cases DESC;
+    ```
+
+    ::: sql-output
+    | yr | continent | annual_new_cases |
+    | ---: | --- | ---: |
+    | 2020 | Europe | 23229762 |
+    | 2020 | North America | 22699780 |
+    | 2020 | Asia | 20502359 |
+    | 2021 | Asia | 64144814 |
+    | 2021 | Europe | 63192743 |
+    | 2021 | North America | 41404408 |
+    | 2022 | Asia | 189920775 |
+    | 2022 | Europe | 155893828 |
+    | 2022 | North America | 55401903 |
+    :::
+  </Step>
+</Steps>
+
+## Next Steps
+
+- Build multi-level rollups in [Multi-Level Subtotals with GROUPING SETS](../../guides/pivots/multi-level-grouping-sets.mdx).
+- Explore rolling windows and period-over-period comparisons in [Rolling Windows and Period Comparisons](../../guides/time-series/rolling-windows-and-period-comparisons.mdx).
+- Try another open analytical dataset in [Online Retail II Transactions](./uci-online-retail.mdx).

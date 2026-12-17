@@ -1,0 +1,147 @@
+---
+title: "Build a RAG Knowledge Base with Hybrid Search"
+description: "Store chunked documents, JSON metadata, BM25 full-text indexes, and Float16 HNSW embeddings in one CoordinatorDB table, query with filtered Reciprocal Rank Fusion, and re-index documents atomically."
+language: en
+navigation:
+  label: "RAG Knowledge Base"
+---
+
+# Build a RAG Knowledge Base with Hybrid Search
+
+Production Retrieval-Augmented Generation (RAG) needs three things in every lookup: semantic matching (vectors), exact keyword matching (BM25 for product codes, error strings, and names), and strict metadata filters (such as `tenant_id` and permissions).
+
+Instead of synchronizing a separate vector store, full-text engine, and metadata database, CoordinatorDB keeps all three inside one `MergeColumns` table with MVCC transactions.
+
+## 1. Create the Chunk Table with BM25 and HNSW Indexes
+
+Put `tenant_id` first in `ORDER BY (tenant_id, doc_id, chunk_id)` so every tenant lookup prunes non-matching granules immediately. Use `Array(Float16)` to cut embedding storage in half while keeping full HNSW search support:
+
+```sql
+CREATE TABLE rag_chunks (
+    tenant_id UInt32,
+    doc_id UInt64,
+    chunk_id UInt32,
+    source LowCardinality(String),
+    updated_at DateTime CODEC(DoubleDelta, LZ4),
+    content String,
+    metadata JSON,
+    embedding Array(Float16),
+    INDEX idx_content content TYPE full_text('simple', 1.2, 0.75),
+    INDEX idx_emb embedding TYPE vector_similarity('hnsw', 'cosine_distance', 4)
+)
+ENGINE = MergeColumns
+ORDER BY (tenant_id, doc_id, chunk_id)
+SETTINGS max_granule_bytes = 10485760;
+```
+
+> In real applications, embeddings usually have 384 to 1536 dimensions; we use 4 dimensions below so the examples stay easy to read.
+
+Insert sample document chunks for tenant `1`:
+
+```sql
+INSERT INTO rag_chunks VALUES
+    (1, 101, 1, 'docs', '2026-06-15 09:00:00',
+        'Configure TLS certificates in config.xml before opening port 24700.',
+        '{"visibility":"public","section":"security"}',
+        [0.6, 0.8, 0.0, 0.0]),
+    (1, 101, 2, 'docs', '2026-06-15 09:00:00',
+        'Enable RBAC roles in users.xml to enforce least-privilege TLS access.',
+        '{"visibility":"public","section":"security"}',
+        [0.8, 0.6, 0.0, 0.0]),
+    (1, 102, 1, 'wiki', '2026-06-15 09:05:00',
+        'Internal salary bands and quarterly HR compensation guidelines.',
+        '{"visibility":"private","section":"hr"}',
+        [0.0, 0.0, 1.0, 0.0]);
+```
+
+## 2. Run Tenant- and Permission-Filtered Hybrid Search
+
+Combine a filtered BM25 full-text branch and a filtered HNSW vector branch using Reciprocal Rank Fusion (`rrf_score(rank)`). Notice both branches enforce `tenant_id = 1` and `metadata.visibility = 'public'` so private documents never enter the prompt context:
+
+```sql
+WITH
+    text_hits AS (
+        SELECT
+            doc_id,
+            chunk_id,
+            row_number() OVER () AS rnk
+        FROM rag_chunks
+        WHERE tenant_id = 1
+          AND metadata.visibility = 'public'
+        ORDER BY bm25(content, 'TLS config.xml') DESC
+        LIMIT 20
+    ),
+    vec_hits AS (
+        SELECT
+            doc_id,
+            chunk_id,
+            row_number() OVER () AS rnk
+        FROM rag_chunks
+        WHERE tenant_id = 1
+          AND metadata.visibility = 'public'
+        ORDER BY cosine_distance(embedding, [0.6, 0.8, 0.0, 0.0]) ASC
+        LIMIT 20
+    ),
+    fused AS (
+        SELECT doc_id, chunk_id, rrf_score(rnk) AS score FROM text_hits
+        UNION ALL
+        SELECT doc_id, chunk_id, rrf_score(rnk) AS score FROM vec_hits
+    )
+SELECT
+    c.doc_id,
+    c.chunk_id,
+    c.source,
+    round(sum(f.score), 4) AS hybrid_score,
+    c.content
+FROM fused AS f
+JOIN rag_chunks AS c
+    ON c.tenant_id = 1
+   AND c.doc_id = f.doc_id
+   AND c.chunk_id = f.chunk_id
+GROUP BY c.doc_id, c.chunk_id, c.source, c.content
+ORDER BY hybrid_score DESC
+LIMIT 3;
+```
+
+::: sql-output
+| doc_id | chunk_id | source | hybrid_score | content |
+| ---: | ---: | --- | ---: | --- |
+| 101 | 1 | docs | 0.0328 | Configure TLS certificates in config.xml before opening port 24700. |
+| 101 | 2 | docs | 0.0323 | Enable RBAC roles in users.xml to enforce least-privilege TLS access. |
+:::
+
+By default (`vector_search_filter_strategy = 'auto'`), CoordinatorDB checks how selective your `WHERE` clause is and expands HNSW candidates automatically so filtered vector search still returns a full `LIMIT` of results.
+
+## 3. Re-Index Updated Documents Atomically
+
+When a source document changes, replacing its chunks in two separate non-transactional queries creates a race window where RAG queries see either zero chunks or duplicated old + new chunks.
+
+Wrap `DELETE` and `INSERT` inside one MVCC transaction so every reader sees either the old version or the complete new version:
+
+```sql
+BEGIN;
+
+DELETE FROM rag_chunks
+WHERE tenant_id = 1 AND doc_id = 101;
+
+INSERT INTO rag_chunks VALUES
+    (1, 101, 1, 'docs', '2026-06-15 12:00:00',
+        'Configure TLS 1.3 certificates in config.xml before opening port 24700.',
+        '{"visibility":"public","section":"security"}',
+        [0.6, 0.8, 0.0, 0.0]);
+
+COMMIT;
+```
+
+## 4. Scale Tips for Millions of Chunks
+
+- **Cap granule size** (`max_granule_bytes = 10485760`) because text + embedding rows are wide; smaller granules keep filtered reads fast.
+- **Avoid HNSW rebuild overhead on fast-changing corpora** by switching `embedding` to [`QBit(Float16, dims)`](../vector-search/compact-embeddings-with-qbit-and-float16.mdx) if documents are updated continuously.
+- **Tune recall per query** with `SETTINGS hnsw_candidate_list_size_for_search = 512, vector_search_index_fetch_multiplier = 2.0` on complex multi-filter queries.
+
+## See Also
+
+- [Search Text and Embeddings (Hybrid Search)](../vector-search/hybrid-search.mdx)
+- [Shrink Embeddings with Float16 and QBit](../vector-search/compact-embeddings-with-qbit-and-float16.mdx)
+- [Store Long-Term Memory for AI Agents](./long-term-memory-for-ai-agents.mdx)
+- [Evaluate and Rerank Retrieval Quality in SQL](./evaluate-and-rerank-retrieval-quality.mdx)

@@ -1,0 +1,165 @@
+---
+title: "ML ArXiv Papers"
+description: "Load 117,592 machine learning ArXiv titles and abstracts into CoordinatorDB and search across paper titles and summaries."
+language: en
+navigation:
+  label: "ML ArXiv Papers"
+---
+
+# ML ArXiv Papers
+
+This academic corpus collects **117,592 machine learning research papers** from [arXiv](https://arxiv.org/) with full titles and abstracts. Use it to search abstracts or rank papers by matching both titles and summaries.
+
+| Property | Value |
+| --- | --- |
+| Source | arXiv Machine Learning Papers |
+| License | CC0 / arXiv open metadata |
+| Format | `csv` (`ML-Arxiv-Papers.csv`) |
+| Size | 140.1 MB |
+| Rows | 117,592 papers |
+| Use cases | Literature search, weighted title-and-abstract ranking, research datasets |
+
+<Steps>
+  <Step title="Download or preview the CSV">
+    Download `ML-Arxiv-Papers.csv` into `user_files/` for repeated queries (or stream directly via `url()`):
+
+    ```bash
+    curl -fSL --create-dirs \
+      -o ./my-db/user_files/ai-search/arxiv-ml/ML-Arxiv-Papers.csv \
+      "https://datasets.coordinatordb.com/sample-datasets/ai-search/arxiv-ml/ML-Arxiv-Papers.csv"
+    ```
+
+    Because the raw CSV starts with an unnamed index column (`,Unnamed: 0,title,abstract`), read it with `'csv'` and an explicit `structure`, filtering out the header row with `WHERE title != 'title'`:
+
+    ```sql
+    SELECT idx, title, substring(abstract, 1, 90) AS snippet
+    FROM file(
+        'ai-search/arxiv-ml/ML-Arxiv-Papers.csv',
+        'csv',
+        'idx String, orig_idx String, title String, abstract String'
+    )
+    WHERE title != 'title'
+    LIMIT 5;
+    ```
+  </Step>
+
+  <Step title="Create the table">
+    Create independent `full_text` indexes on `title` and `abstract` so you can boost title matches over abstract matches at index speed:
+
+    ```sql
+    CREATE TABLE arxiv_ml (
+        paper_id UInt64,
+        title String,
+        abstract String,
+        INDEX idx_title title TYPE full_text('simple', 1.2, 0.75),
+        INDEX idx_abstract abstract TYPE full_text('simple', 1.2, 0.75)
+    )
+    ENGINE = MergeColumns
+    ORDER BY paper_id;
+    ```
+  </Step>
+
+  <Step title="Load all 117.6K papers">
+    Load the papers into `arxiv_ml`:
+
+    ```sql
+    INSERT INTO arxiv_ml
+    SELECT
+        to_uint64_or_zero(idx),
+        title,
+        abstract
+    FROM file(
+        'ai-search/arxiv-ml/ML-Arxiv-Papers.csv',
+        'csv',
+        'idx String, orig_idx String, title String, abstract String'
+    )
+    WHERE title != 'title';
+    ```
+
+    Verify the paper count and average abstract length:
+
+    ```sql
+    SELECT
+        count() AS papers,
+        round(avg(length(abstract)), 0) AS avg_abstract_chars
+    FROM arxiv_ml;
+    ```
+
+    ::: sql-output
+    | papers | avg_abstract_chars |
+    | ---: | ---: |
+    | 117592 | 1157 |
+    :::
+  </Step>
+
+  <Step title="Search paper abstracts and titles">
+    Search across all 117.6K abstracts with `bm25()`:
+
+    ```sql
+    SELECT
+        paper_id,
+        title,
+        bm25(abstract, 'transformer attention quantization') AS score
+    FROM arxiv_ml
+    ORDER BY bm25(abstract, 'transformer attention quantization') DESC
+    LIMIT 5;
+    ```
+
+    ::: sql-output
+    | paper_id | title | score |
+    | ---: | --- | ---: |
+    | 91342 | Understanding and Overcoming the Challenges of Efficient Transformer Quantization | 17.12712873127621 |
+    | 64364 | Extremely Low Bit Transformer Quantization for On-Device Neural Machine Translation | 14.359963385634968 |
+    | 39755 | Neural Machine Translation with 4-Bit Precision and Beyond | 14.137659685294851 |
+    | 86147 | Power Law Graph Transformer for Machine Translation and Representation Learning | 13.661386900931895 |
+    | 99908 | VAQF: Fully Automatic Software-Hardware Co-Design Framework for Low-Bit Vision Transformer | 13.523065636551138 |
+    :::
+
+    Boost `title` matches (`2.0x`) over `abstract` matches (`1.0x`) by running each `bm25()` scan in its own CTE so both `full_text` indexes fire:
+
+    ```sql
+    WITH
+        title_hits AS (
+            SELECT paper_id, bm25(title, 'graph neural network') AS score
+            FROM arxiv_ml
+            ORDER BY bm25(title, 'graph neural network') DESC
+            LIMIT 50
+        ),
+        abstract_hits AS (
+            SELECT paper_id, bm25(abstract, 'graph neural network') AS score
+            FROM arxiv_ml
+            ORDER BY bm25(abstract, 'graph neural network') DESC
+            LIMIT 50
+        ),
+        combined AS (
+            SELECT paper_id, score * 2.0 AS weighted_score FROM title_hits
+            UNION ALL
+            SELECT paper_id, score AS weighted_score FROM abstract_hits
+        )
+    SELECT
+        a.paper_id,
+        a.title,
+        round(sum(c.weighted_score), 2) AS combined_score
+    FROM combined AS c
+    INNER JOIN arxiv_ml AS a ON a.paper_id = c.paper_id
+    GROUP BY a.paper_id, a.title
+    ORDER BY combined_score DESC
+    LIMIT 5;
+    ```
+
+    ::: sql-output
+    | paper_id | title | combined_score |
+    | ---: | --- | ---: |
+    | 34356 | Factor Graph Neural Network | 30.8 |
+    | 31639 | Graph Wavelet Neural Network | 30.72 |
+    | 96329 | Network In Graph Neural Network | 22.52 |
+    | 53618 | Binarized Graph Neural Network | 21.65 |
+    | 85772 | Curvature Graph Neural Network | 21.65 |
+    :::
+  </Step>
+</Steps>
+
+## Next Steps
+
+- Learn multi-column scoring and `REALIZED` search columns in [Search Across Multiple Columns](../../guides/full-text/search-across-multiple-columns.mdx).
+- Combine BM25 with vector embeddings in [Search Text and Embeddings (Hybrid Search)](../../guides/vector-search/hybrid-search.mdx).

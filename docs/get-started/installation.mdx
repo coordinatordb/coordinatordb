@@ -10,13 +10,23 @@ navigation:
 
 Choose your platform to install **CoordinatorDB** as a single executable binary (`coordinator-db`) or run the official multi-arch Docker image.
 
-::: cards
-- [Linux](./installation/linux.mdx)
-- [macOS](./installation/macos.mdx)
-- [Docker](./installation/docker.mdx)
-- [Windows](./installation/windows.mdx)
-- [Build from Source](./installation/from-source.mdx)
-:::
+<Columns cols={2}>
+  <Card title="Linux" icon="linux" href="./installation/linux.mdx">
+    Install CoordinatorDB on Linux (`x86_64` and `ARM64`) as a single binary (`glibc 2.28+`) or with Docker.
+  </Card>
+  <Card title="macOS" icon="apple" href="./installation/macos.mdx">
+    Install CoordinatorDB on macOS (Apple Silicon and Intel) as a single binary or with Docker.
+  </Card>
+  <Card title="Docker" icon="docker" href="./installation/docker.mdx">
+    Run the official multi-arch CoordinatorDB Docker image (`linux/amd64` and `linux/arm64`) from Docker Hub or GHCR.
+  </Card>
+  <Card title="Windows" icon="windows" href="./installation/windows.mdx">
+    Run CoordinatorDB on Windows using Docker Desktop or Windows Subsystem for Linux (WSL).
+  </Card>
+  <Card title="Build from Source" icon="terminal" href="./installation/from-source.mdx">
+    Compile the single-file `coordinator-db` release binary directly from Rust source code.
+  </Card>
+</Columns>
 
 ## Choosing an Installation Method
 
@@ -31,5 +41,5 @@ Choose your platform to install **CoordinatorDB** as a single executable binary 
 ## Next Steps
 
 - Walk through creating tables and running analytical queries in the [Quickstart](./quickstart.mdx).
-- Configure `config.xml`, RBAC (`users.xml`), TLS, and cloud storage in [Server Setup](./server/setup.mdx).
-- Set up AI coding agents and the documentation MCP server in [Agent Setup](./ai/agent-setup.mdx).
+- Configure `config.xml`, RBAC (`users.xml`), TLS, and cloud storage in [Server Setup](../server/setup.mdx).
+- Set up AI coding agents and the documentation MCP server in [Agent Setup](../ai/agent-setup.mdx).
