@@ -1,0 +1,211 @@
+---
+title: "Install on macOS"
+description: "Install CoordinatorDB on macOS (Apple Silicon and Intel) as a single binary or with Docker."
+language: en
+navigation:
+  label: "macOS"
+---
+
+# Install on macOS
+
+CoordinatorDB runs on **Apple Silicon (`arm64`)** and **Intel (`x86_64`)** Macs. Choose either the native single executable (`coordinator-db`) or the official Docker image.
+
+::::: tabs
+:::: tab Single Binary
+
+::: steps
+1. **Download the `coordinator-db` binary**
+
+   Run the official installer script in your terminal. It detects your Mac architecture (`arm64` or `x86_64`), downloads the latest release, and verifies its SHA-256 checksum:
+
+   ```bash
+   curl -fsSL https://coordinatordb.com/install | bash
+   ```
+
+2. **Add `coordinator-db` to your `PATH`**
+
+   Move the downloaded executable into `/usr/local/bin` so you can run it from any directory:
+
+   ```bash
+   sudo mkdir -p /usr/local/bin && sudo mv coordinator-db /usr/local/bin/
+   ```
+
+3. **Verify the installation**
+
+   Confirm the binary is on your `PATH` and check its version:
+
+   ```bash
+   coordinator-db --version
+   ```
+
+   You should see output similar to:
+
+   ```text
+   coordinator-db 0.1.20
+   ```
+
+4. **Start a local database server**
+
+   Start CoordinatorDB with a persistent data directory:
+
+   ```bash
+   coordinator-db serve --path ./my-db
+   ```
+
+   To run it in the background instead, use `coordinator-db start --path ./my-db` (check with `status`, stop with `stop`).
+
+5. **Connect and run your first query**
+
+   Open the interactive SQL console in a second terminal tab:
+
+   ```bash
+   coordinator-db client
+   ```
+
+   Or open the built-in browser Playground at `http://127.0.0.1:24702/play`.
+
+6. **Execute**
+
+   Now you can execute SQL statements in the interactive shell:
+
+   <AccordionGroup>
+     <Accordion title="Create a table">
+       Create a table for users:
+
+       ```sql
+       CREATE TABLE users (
+           id UInt64,
+           username String
+       ) ORDER BY id;
+       ```
+     </Accordion>
+
+     <Accordion title="Insert data">
+       Insert some data into the `users` table:
+
+       ```sql
+       INSERT INTO users VALUES
+           (1, 'alice'),
+           (2, 'bob');
+       ```
+     </Accordion>
+
+     <Accordion title="Query data">
+       Query all users from the table:
+
+       ```sql
+       SELECT id, username FROM users ORDER BY id;
+       ```
+
+       This will return:
+
+       ```text
+       +----+----------+
+       | id | username |
+       +----+----------+
+       | 1  | alice    |
+       | 2  | bob      |
+       +----+----------+
+       ```
+     </Accordion>
+   </AccordionGroup>
+:::
+
+### Update or Remove
+
+To upgrade to the latest release, repeat steps 1 and 2 above.
+
+To uninstall CoordinatorDB, remove the binary:
+
+```bash
+sudo rm /usr/local/bin/coordinator-db
+```
+
+::::
+:::: tab Docker
+
+::: steps
+1. **Start Docker Desktop**
+
+   Make sure [Docker Desktop for Mac](https://www.docker.com/products/docker-desktop/) (or OrbStack / Colima) is running. The official image supports both Apple Silicon (`linux/arm64`) and Intel (`linux/amd64`) natively.
+
+2. **Pull and run the container**
+
+   Start a persistent container from Docker Hub (or replace the image with `ghcr.io/coordinatordb/coordinatordb:latest`):
+
+   ```bash
+   docker run -d \
+     --name coordinatordb \
+     -p 127.0.0.1:24700:24700 \
+     -v coordinatordb-data:/var/lib/coordinatordb \
+     coordinatordb/coordinatordb:latest
+   ```
+
+3. **Verify the container is healthy**
+
+   ```bash
+   docker ps --filter name=coordinatordb
+   ```
+
+4. **Connect with the interactive SQL console**
+
+   ```bash
+   docker exec -it coordinatordb coordinator-db client
+   ```
+
+5. **Execute**
+
+   Now you can execute SQL statements in the interactive shell:
+
+   <AccordionGroup>
+     <Accordion title="Create a table">
+       Create a table for users:
+
+       ```sql
+       CREATE TABLE users (
+           id UInt64,
+           username String
+       ) ORDER BY id;
+       ```
+     </Accordion>
+
+     <Accordion title="Insert data">
+       Insert some data into the `users` table:
+
+       ```sql
+       INSERT INTO users VALUES
+           (1, 'alice'),
+           (2, 'bob');
+       ```
+     </Accordion>
+
+     <Accordion title="Query data">
+       Query all users from the table:
+
+       ```sql
+       SELECT id, username FROM users ORDER BY id;
+       ```
+
+       This will return:
+
+       ```text
+       +----+----------+
+       | id | username |
+       +----+----------+
+       | 1  | alice    |
+       | 2  | bob      |
+       +----+----------+
+       ```
+     </Accordion>
+   </AccordionGroup>
+:::
+
+For pinned tags, GHCR mirrors, and mounting custom `config.xml` / `users.xml`, see [Install with Docker](./docker.mdx).
+
+::::
+:::::
+
+## Next Steps
+
+- Run your first table, import, and analytical queries in the [Quickstart](../quickstart.mdx).
+- Configure production settings, TLS, and RBAC in [Server Setup](../server/setup.mdx).

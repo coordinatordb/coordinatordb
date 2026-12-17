@@ -1,6 +1,6 @@
 ---
 title: "Installation"
-description: "Install CoordinatorDB on macOS or Linux in two commands."
+description: "Install CoordinatorDB on Linux, macOS, Docker, Windows, or build from source in minutes."
 language: en
 navigation:
   label: "Installation"
@@ -8,87 +8,28 @@ navigation:
 
 # Installation
 
-CoordinatorDB is a single file called `coordinator-db`. It runs on macOS and Linux.
+Choose your platform to install **CoordinatorDB** as a single executable binary (`coordinator-db`) or run the official multi-arch Docker image.
 
-## Download
+::: cards
+- [Linux](./installation/linux.mdx)
+- [macOS](./installation/macos.mdx)
+- [Docker](./installation/docker.mdx)
+- [Windows](./installation/windows.mdx)
+- [Build from Source](./installation/from-source.mdx)
+:::
 
-In your terminal, run:
+## Choosing an Installation Method
 
-```bash
-curl -fsSL https://coordinatordb.com/install | bash
-```
-
-This downloads `coordinator-db` into the current folder.
-
-## Make It Available Everywhere
-
-Move the file to a folder on your `PATH`, so you can run it from anywhere:
-
-```bash
-sudo mkdir -p /usr/local/bin && sudo mv coordinator-db /usr/local/bin/
-```
-
-## Check the Installation
-
-```bash
-coordinator-db --version
-```
-
-You see the version number, for example:
-
-```text
-coordinator-db 0.1.13
-```
-
-## Run with Docker
-
-Pull and run the prebuilt multi-arch Linux image (`amd64` and `arm64`) from Docker Hub (also mirrored on GitHub Container Registry at `ghcr.io/coordinatordb/coordinatordb:latest`):
-
-```bash
-docker run -d \
-  --name coordinatordb \
-  -p 127.0.0.1:24700:24700 \
-  -v coordinatordb-data:/var/lib/coordinatordb \
-  coordinatordb/coordinatordb:latest
-```
-
-Or start it with Docker Compose from the repository root:
-
-```bash
-docker compose up -d
-```
-
-Connect using the interactive SQL client inside the container:
-
-```bash
-docker exec -it coordinatordb coordinator-db client
-```
-
-Or connect from a host `coordinator-db` CLI over native TCP (`127.0.0.1:24700`):
-
-```bash
-coordinator-db --tcp 'coordinatordb://default@127.0.0.1:24700/default' --query "SELECT 1"
-```
-
-Database files persist in the `coordinatordb-data` Docker volume (`/var/lib/coordinatordb`). To build an image locally from source instead, use `docker build -t coordinatordb:local .`.
-
-## Supported Systems
-
-- macOS on Apple Silicon or Intel
-- Linux on x86_64 or ARM64
-
-On Windows, use [WSL](https://learn.microsoft.com/windows/wsl/install) and follow the Linux steps.
-
-## Update or Remove
-
-To update, run both commands from [Download](#download) and [Make It Available Everywhere](#make-it-available-everywhere) again.
-
-To remove CoordinatorDB, delete the file:
-
-```bash
-sudo rm /usr/local/bin/coordinator-db
-```
+| Platform | Package | Architectures | Best For |
+| --- | --- | --- | --- |
+| [Linux](./installation/linux.mdx) | Single binary (`glibc 2.28+`) | `x86_64`, `ARM64` (`aarch64`) | Bare-metal servers, VMs, CI pipelines, `systemd` services |
+| [macOS](./installation/macos.mdx) | Single binary (`coordinator-db`) | Apple Silicon (`arm64`), Intel (`x86_64`) | Local development, Playground (`/play`), CLI workflows |
+| [Docker](./installation/docker.mdx) | Docker Hub & GHCR image | `linux/amd64`, `linux/arm64` | Containerized workloads, reproducible environments, Kubernetes |
+| [Windows](./installation/windows.mdx) | Docker Desktop or WSL | `x86_64`, `ARM64` | Local development on Windows 10 / 11 |
+| [Build from Source](./installation/from-source.mdx) | Rust workspace (`cargo`) | Any Rust target | Custom builds, unreleased `main` commits, contributing |
 
 ## Next Steps
 
-Run your first query with the [Quickstart](./quickstart.mdx).
+- Walk through creating tables and running analytical queries in the [Quickstart](./quickstart.mdx).
+- Configure `config.xml`, RBAC (`users.xml`), TLS, and cloud storage in [Server Setup](./server/setup.mdx).
+- Set up AI coding agents and the documentation MCP server in [Agent Setup](./ai/agent-setup.mdx).

@@ -5,7 +5,17 @@
       "expanded": true,
       "pages": [
         "overview",
-        "installation",
+        {
+          "group": "Installation",
+          "page": "installation",
+          "pages": [
+            "installation/linux",
+            "installation/macos",
+            "installation/docker",
+            "installation/windows",
+            "installation/from-source"
+          ]
+        },
         "quickstart",
         {
           "group": "AI",

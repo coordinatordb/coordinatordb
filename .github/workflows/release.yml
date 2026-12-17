@@ -247,3 +247,13 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+
+      - name: Sync Docker Hub repository description
+        if: steps.registries.outputs.dockerhub_enabled == 'true'
+        uses: peter-evans/dockerhub-description@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          repository: ${{ vars.DOCKERHUB_REPOSITORY || 'coordinatordb/coordinatordb' }}
+          short-description: Single-binary columnar SQL database in Rust for analytics, BM25 full-text & HNSW vector search.
+          readme-filepath: ./.github/dockerhub-readme.md

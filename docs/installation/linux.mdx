@@ -1,0 +1,225 @@
+---
+title: "Install on Linux"
+description: "Install CoordinatorDB on Linux (x86_64 and ARM64) as a single binary (glibc 2.28+) or with Docker."
+language: en
+navigation:
+  label: "Linux"
+---
+
+# Install on Linux
+
+CoordinatorDB supports **`x86_64`** and **`ARM64` (`aarch64`)** on Linux distributions with `glibc 2.28+` (Ubuntu 20.04+, Debian 10+, RHEL / Rocky / AlmaLinux 8+, Amazon Linux 2023). Choose either the native single binary or the official Docker image.
+
+::::: tabs
+:::: tab Single Binary
+
+::: steps
+1. **Download the `coordinator-db` binary**
+
+   Run the official installer script. It detects your CPU architecture (`x86_64` or `aarch64`), fetches the latest release archive, and verifies its SHA-256 checksum:
+
+   ```bash
+   curl -fsSL https://coordinatordb.com/install | bash
+   ```
+
+2. **Install into `PATH`**
+
+   Move the executable to `/usr/local/bin` so it is available system-wide:
+
+   ```bash
+   sudo mkdir -p /usr/local/bin && sudo mv coordinator-db /usr/local/bin/
+   ```
+
+3. **Verify the installation**
+
+   Check that `coordinator-db` runs and prints its version:
+
+   ```bash
+   coordinator-db --version
+   ```
+
+   You should see output similar to:
+
+   ```text
+   coordinator-db 0.1.20
+   ```
+
+4. **Start the database server**
+
+   Start CoordinatorDB in the foreground with a data directory:
+
+   ```bash
+   coordinator-db serve --path ./my-db
+   ```
+
+   Or manage it as a background daemon:
+
+   ```bash
+   coordinator-db start --path ./my-db
+   coordinator-db status --path ./my-db
+   coordinator-db stop --path ./my-db
+   ```
+
+5. **Connect and query**
+
+   Connect with the interactive SQL console:
+
+   ```bash
+   coordinator-db client
+   ```
+
+   Or send a quick query over the loopback HTTP SQL API:
+
+   ```bash
+   curl -sS 'http://127.0.0.1:24702/' -d "SELECT version()"
+   ```
+
+6. **Execute**
+
+   Now you can execute SQL statements in the interactive shell:
+
+   <AccordionGroup>
+     <Accordion title="Create a table">
+       Create a table for users:
+
+       ```sql
+       CREATE TABLE users (
+           id UInt64,
+           username String
+       ) ORDER BY id;
+       ```
+     </Accordion>
+
+     <Accordion title="Insert data">
+       Insert some data into the `users` table:
+
+       ```sql
+       INSERT INTO users VALUES
+           (1, 'alice'),
+           (2, 'bob');
+       ```
+     </Accordion>
+
+     <Accordion title="Query data">
+       Query all users from the table:
+
+       ```sql
+       SELECT id, username FROM users ORDER BY id;
+       ```
+
+       This will return:
+
+       ```text
+       +----+----------+
+       | id | username |
+       +----+----------+
+       | 1  | alice    |
+       | 2  | bob      |
+       +----+----------+
+       ```
+     </Accordion>
+   </AccordionGroup>
+:::
+
+### Update or Remove
+
+To upgrade to the latest release, repeat steps 1 and 2 above.
+
+To uninstall CoordinatorDB, delete the binary:
+
+```bash
+sudo rm /usr/local/bin/coordinator-db
+```
+
+::::
+:::: tab Docker
+
+::: steps
+1. **Pull and run the container**
+
+   Start a persistent container from Docker Hub (or use `ghcr.io/coordinatordb/coordinatordb:latest`):
+
+   ```bash
+   docker run -d \
+     --name coordinatordb \
+     -p 127.0.0.1:24700:24700 \
+     -v coordinatordb-data:/var/lib/coordinatordb \
+     coordinatordb/coordinatordb:latest
+   ```
+
+2. **Verify the container is healthy**
+
+   ```bash
+   docker ps --filter name=coordinatordb
+   ```
+
+3. **Connect and run your first query**
+
+   Open the interactive SQL console inside the container:
+
+   ```bash
+   docker exec -it coordinatordb coordinator-db client
+   ```
+
+   Or query over native TCP from a host `coordinator-db` CLI:
+
+   ```bash
+   coordinator-db --tcp 'coordinatordb://default@127.0.0.1:24700/default' --query "SELECT version()"
+   ```
+
+4. **Execute**
+
+   Now you can execute SQL statements in the interactive shell:
+
+   <AccordionGroup>
+     <Accordion title="Create a table">
+       Create a table for users:
+
+       ```sql
+       CREATE TABLE users (
+           id UInt64,
+           username String
+       ) ORDER BY id;
+       ```
+     </Accordion>
+
+     <Accordion title="Insert data">
+       Insert some data into the `users` table:
+
+       ```sql
+       INSERT INTO users VALUES
+           (1, 'alice'),
+           (2, 'bob');
+       ```
+     </Accordion>
+
+     <Accordion title="Query data">
+       Query all users from the table:
+
+       ```sql
+       SELECT id, username FROM users ORDER BY id;
+       ```
+
+       This will return:
+
+       ```text
+       +----+----------+
+       | id | username |
+       +----+----------+
+       | 1  | alice    |
+       | 2  | bob      |
+       +----+----------+
+       ```
+     </Accordion>
+   </AccordionGroup>
+:::
+
+For pinned tags, GHCR mirrors, `--network host`, and mounting custom `config.xml` / `users.xml`, see [Install with Docker](./docker.mdx).
+
+::::
+:::::
+
+## Next Steps
+
+- Walk through creating tables and running queries in the [Quickstart](../quickstart.mdx).
+- Configure `config.xml`, RBAC (`users.xml`), TLS, and `systemd` in [Server Setup](../server/setup.mdx).
