@@ -261,3 +261,123 @@ jobs:
           repository: ${{ vars.DOCKERHUB_REPOSITORY || 'coordinatordb/coordinatordb' }}
           short-description: Single-binary columnar SQL database in Rust for analytics, BM25 full-text & HNSW vector search.
           readme-filepath: ./.github/dockerhub-readme.md
+
+  homebrew:
+    name: Update Homebrew tap
+    needs: [build, publish]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+
+    steps:
+      - name: Check Homebrew tap update eligibility
+        id: check
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          set -euo pipefail
+          {
+            echo "release_tag=${RELEASE_TAG}"
+            echo "version=${RELEASE_TAG#v}"
+            if [[ "${RELEASE_TAG}" == *-* ]]; then
+              echo "Skipping Homebrew tap update for prerelease ${RELEASE_TAG}." >&2
+              echo "enabled=false"
+            elif [ -z "${HOMEBREW_TAP_TOKEN}" ]; then
+              echo "Skipping Homebrew tap update because HOMEBREW_TAP_TOKEN is not configured." >&2
+              echo "enabled=false"
+            else
+              echo "enabled=true"
+            fi
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Download release artifacts
+        if: steps.check.outputs.enabled == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          pattern: coordinator-db-*
+          merge-multiple: true
+          path: dist
+
+      - name: Checkout Homebrew tap repository
+        if: steps.check.outputs.enabled == 'true'
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ vars.HOMEBREW_TAP_REPOSITORY || 'coordinatordb/homebrew-tap' }}
+          ref: main
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: homebrew-tap
+
+      - name: Update Formula/coordinatordb.rb
+        if: steps.check.outputs.enabled == 'true'
+        env:
+          FORMULA_VERSION: ${{ steps.check.outputs.version }}
+          RELEASE_TAG: ${{ steps.check.outputs.release_tag }}
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import os
+          import pathlib
+          import re
+
+          version = os.environ["FORMULA_VERSION"]
+          release_tag = os.environ["RELEASE_TAG"]
+          dist_dir = pathlib.Path("dist")
+          formula_path = pathlib.Path("homebrew-tap/Formula/coordinatordb.rb")
+          content = formula_path.read_text(encoding="utf-8")
+
+          content, n = re.subn(
+              r'^(\s*version\s+)"[^"]+"',
+              rf'\1"{version}"',
+              content,
+              count=1,
+              flags=re.MULTILINE,
+          )
+          if n != 1:
+              raise SystemExit("Failed to update version in Formula/coordinatordb.rb")
+
+          targets = [
+              "coordinator-db-aarch64-apple-darwin.tar.gz",
+              "coordinator-db-x86_64-apple-darwin.tar.gz",
+              "coordinator-db-aarch64-unknown-linux-gnu.tar.gz",
+              "coordinator-db-x86_64-unknown-linux-gnu.tar.gz",
+          ]
+
+          for filename in targets:
+              archive = dist_dir / filename
+              if not archive.is_file():
+                  raise SystemExit(f"Missing release artifact: {archive}")
+              digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+              pattern = (
+                  r'(url\s+"https://github\.com/coordinatordb/coordinatordb/releases/download/)'
+                  r'[^/]+(/' + re.escape(filename) + r'"\n\s*sha256\s+)"[0-9a-f]{64}"'
+              )
+              tag_expr = "#{version}" if release_tag == version else release_tag
+              content, count = re.subn(
+                  pattern,
+                  rf'\g<1>{tag_expr}\g<2>"{digest}"',
+                  content,
+                  count=1,
+              )
+              if count != 1:
+                  raise SystemExit(f"Failed to update sha256 for {filename}")
+
+          formula_path.write_text(content, encoding="utf-8")
+          PY
+
+      - name: Commit and push updated formula
+        if: steps.check.outputs.enabled == 'true'
+        env:
+          FORMULA_VERSION: ${{ steps.check.outputs.version }}
+        working-directory: homebrew-tap
+        run: |
+          set -euo pipefail
+          if git diff --quiet Formula/coordinatordb.rb; then
+            echo "Formula/coordinatordb.rb is already up to date for ${FORMULA_VERSION}."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/coordinatordb.rb
+          git commit -m "coordinatordb ${FORMULA_VERSION}"
+          git push origin HEAD:main
