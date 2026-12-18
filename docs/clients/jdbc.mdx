@@ -1,6 +1,6 @@
 ---
 title: "JDBC Driver"
-description: "Connect Java, Kotlin, Scala, Apache Spark, DataGrip, DBeaver, and BI tools to CoordinatorDB with the official zero-dependency JDBC 4.2 driver."
+description: "Connect to CoordinatorDB from Java, Kotlin, Scala, Apache Spark, DataGrip, and DBeaver using the JDBC driver."
 language: en
 navigation:
   label: "JDBC Driver"
@@ -8,29 +8,40 @@ navigation:
 
 # JDBC Driver
 
-The official **CoordinatorDB JDBC Driver** ([`coordinatordb/coordinatordb-jdbc`](https://github.com/coordinatordb/coordinatordb-jdbc)) is a zero-dependency **JDBC 4.2** driver for **Java 11+** built directly on CoordinatorDB's [HTTP SQL API](../server/http-api.mdx) and JDK `java.net.http.HttpClient`.
+The CoordinatorDB JDBC driver lets Java applications and JDBC tools — including DataGrip, DBeaver, Apache Spark, Metabase, and Tableau — talk to CoordinatorDB over its [HTTP SQL API](../server/http-api.mdx).
 
-Use it from Java, Kotlin, Scala, and JVM tools (Apache Spark, Flyway, Liquibase, Metabase, Tableau), or load the single JAR directly into [DataGrip and DBeaver](./sql-ides.mdx).
-
-## Highlights
-
-- **Single self-contained JAR (~90 KB)** — zero runtime dependencies, no shading conflicts, works on JDK 11 through JDK 25.
-- **Streaming results** — reads rows lazily in constant memory over `tsv_with_column_names_and_types`, preserving `NULL`, escape sequences, `Decimal(P, S)` scale, `DateTime64` timezones, unsigned 64-bit / 128-bit / 256-bit integers, and `NaN` / `Inf` / `-Inf`.
-- **Coalesced batch inserts** — automatically combines `PreparedStatement` `INSERT INTO ... VALUES (?, ...)` batches into multi-row inserts (5,000 rows per HTTP request) to prevent `TOO_MANY_PARTS` on `MergeColumns` tables.
-- **Full catalog introspection** — implements `DatabaseMetaData` over `system.database_catalog`, `system.table_catalog`, `system.column_catalog`, `system.procedures`, and `system.sql_functions`.
-- **HTTPS & authentication** — supports HTTP Basic auth (`users.xml`), HTTPS reverse proxies, custom PEM CA bundles (`sslCa`), `pathPrefix`, and `readOnly=true` enforcement via HTTP `GET`.
+It ships as a single JAR file with no extra dependencies and works on Java 11 and newer. Source code and releases live in [`coordinatordb/coordinatordb-jdbc`](https://github.com/coordinatordb/coordinatordb-jdbc).
 
 ## Download
 
-Download the latest single JAR from [GitHub Releases](https://github.com/coordinatordb/coordinatordb-jdbc/releases/latest):
+Download the latest JAR from [GitHub Releases](https://github.com/coordinatordb/coordinatordb-jdbc/releases/latest):
 
 ```bash
 curl -fLO https://github.com/coordinatordb/coordinatordb-jdbc/releases/latest/download/coordinatordb-jdbc.jar
 ```
 
-The driver registers `com.coordinatordb.jdbc.CoordinatorDriver` automatically via `META-INF/services/java.sql.Driver` — no `Class.forName(...)` call is required.
+Put `coordinatordb-jdbc.jar` on your application's classpath. Java's `DriverManager` discovers the driver automatically, so you do not need to call `Class.forName(...)`.
 
-## Connection URL
+## Connecting
+
+Start a CoordinatorDB server (by default, the HTTP API listens on `127.0.0.1:24702`) and open a connection with a `jdbc:coordinatordb:` URL:
+
+```java
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.ResultSet;
+import java.sql.Statement;
+
+try (Connection conn = DriverManager.getConnection("jdbc:coordinatordb://127.0.0.1:24702/default");
+     Statement stmt = conn.createStatement();
+     ResultSet rs = stmt.executeQuery("SELECT 1 + 1 AS two")) {
+    if (rs.next()) {
+        System.out.println(rs.getInt("two"));
+    }
+}
+```
+
+### Connection URL Format
 
 ```text
 jdbc:coordinatordb://[user[:password]@]host[:port][/database][?key=value&...]
@@ -38,76 +49,81 @@ jdbc:coordinatordb:http://host[:port][/database][?key=value&...]
 jdbc:coordinatordb:https://host[:port][/database][?key=value&...]
 ```
 
-- `jdbc:coordinatordb://` and `jdbc:coordinatordb:http://` default to port **`24702`** and database **`default`**.
-- `jdbc:coordinatordb:https://` enables TLS automatically and defaults to port **`443`**.
-- For remote production servers, put an HTTPS [Reverse Proxy](../server/reverse-proxy.mdx) in front of CoordinatorDB's loopback HTTP listener (`127.0.0.1:24702`).
+- `jdbc:coordinatordb://` and `jdbc:coordinatordb:http://` default to port `24702` and database `default`.
+- `jdbc:coordinatordb:https://` turns on HTTPS and defaults to port `443`.
+- When `users.xml` is enabled on the server, pass your username and password either as arguments to `DriverManager.getConnection(url, user, password)` or in a `Properties` object.
 
 ### Connection Properties
 
-Pass properties either in the URL query string (`?ssl=true&readOnly=true`) or via `java.util.Properties` (properties passed to `DriverManager.getConnection(url, props)` override URL parameters):
+You can pass options in the URL query string (such as `?readOnly=true&socketTimeout=30000`) or in a `java.util.Properties` object. Values in `Properties` take priority over URL parameters.
 
-| Property | Alias | Default | Description |
-| --- | --- | --- | --- |
-| `user` | `username` | *(empty)* | Username for HTTP Basic authentication (`users.xml`). |
-| `password` | — | *(empty)* | Password for HTTP Basic authentication. |
-| `database` | `db` | `default` | Target database name (overrides URL path segment). |
-| `ssl` | `tls` | `false` (`true` for `https://`) | Enable HTTPS transport. |
-| `sslCa` | `tls_ca` | *(system roots)* | Path to a PEM CA certificate bundle for custom or self-signed HTTPS proxies. |
-| `sslVerify` | `ssl_verify` | `true` | Verify TLS server certificates (set `false` only for local dev proxies). |
-| `connectTimeout` | `connect_timeout` | `10000` | HTTP connection timeout in milliseconds. |
-| `socketTimeout` | `queryTimeout` | `0` | Per-query read timeout in milliseconds (`0` = unlimited). |
-| `readOnly` | `read_only` | `false` | Execute queries via HTTP `GET` so CoordinatorDB enforces `403 READ_ONLY` on writes. |
-| `pathPrefix` | `path_prefix` | *(empty)* | Optional URL path prefix when CoordinatorDB is served under a reverse-proxy subpath (e.g. `/coordinatordb`). |
-| `clientName` | `client_name` | `coordinatordb-jdbc/<version>` | Custom `User-Agent` header recorded in `system.client_connections`. |
+| Property | Default | What It Controls |
+| --- | --- | --- |
+| `user` | *(empty)* | Username for HTTP Basic authentication (`users.xml`). |
+| `password` | *(empty)* | Password for HTTP Basic authentication. |
+| `database` | `default` | Target database (overrides the database in the URL path). |
+| `ssl` | `false` (`true` for `https://`) | Use HTTPS instead of HTTP. |
+| `sslCa` | *(system roots)* | Path to a PEM CA file for verifying a self-signed or private HTTPS proxy certificate. |
+| `sslVerify` | `true` | Verify server TLS certificates (set `false` only for local testing). |
+| `connectTimeout` | `10000` | Connection timeout in milliseconds. |
+| `socketTimeout` | `0` | Per-query read timeout in milliseconds (`0` means no limit). |
+| `readOnly` | `false` | Send queries via HTTP `GET` so the server blocks writes with `READ_ONLY`. |
+| `pathPrefix` | *(empty)* | URL path prefix if CoordinatorDB sits behind a reverse proxy subpath, such as `/coordinatordb`. |
+| `clientName` | `coordinatordb-jdbc/<version>` | `User-Agent` value shown in `system.client_connections`. |
 
-## Java Examples
+## Running Queries and Inserts
 
-### Query and Batch Insert with `DriverManager`
+### Creating Tables and Querying Rows
+
+Use `Statement` for DDL and ad-hoc queries, and `PreparedStatement` whenever you pass parameters:
 
 ```java
-import java.math.BigDecimal;
-import java.sql.Connection;
-import java.sql.DriverManager;
-import java.sql.PreparedStatement;
-import java.sql.ResultSet;
-import java.sql.Statement;
+try (Statement stmt = conn.createStatement()) {
+    stmt.executeUpdate(
+        "CREATE TABLE IF NOT EXISTS events (" +
+        "  id UInt64, kind String, amount Decimal(12, 2)" +
+        ") ORDER BY (kind, id)"
+    );
+}
 
-String url = "jdbc:coordinatordb://127.0.0.1:24702/default";
-try (Connection conn = DriverManager.getConnection(url)) {
-    try (Statement stmt = conn.createStatement()) {
-        stmt.executeUpdate(
-            "CREATE TABLE IF NOT EXISTS events (" +
-            "  id UInt64, kind String, amount Decimal(12, 2)" +
-            ") ORDER BY (kind, id)"
-        );
-    }
-
-    // Automatically coalesced into a single multi-row INSERT
-    try (PreparedStatement ps = conn.prepareStatement(
-            "INSERT INTO events (id, kind, amount) VALUES (?, ?, ?)")) {
-        for (long i = 1; i <= 1000; i++) {
-            ps.setLong(1, i);
-            ps.setString(2, "purchase");
-            ps.setBigDecimal(3, new BigDecimal("19.99"));
-            ps.addBatch();
-        }
-        ps.executeBatch();
-    }
-
-    try (PreparedStatement ps = conn.prepareStatement(
-            "SELECT kind, count() AS rows, sum(amount) AS total FROM events WHERE kind = ? GROUP BY kind")) {
-        ps.setString(1, "purchase");
-        try (ResultSet rs = ps.executeQuery()) {
-            while (rs.next()) {
-                System.out.printf("%s: %d rows, total=%s%n",
-                    rs.getString("kind"), rs.getLong("rows"), rs.getBigDecimal("total"));
-            }
+try (PreparedStatement ps = conn.prepareStatement(
+        "SELECT kind, count() AS rows, sum(amount) AS total " +
+        "FROM events WHERE kind = ? GROUP BY kind")) {
+    ps.setString(1, "purchase");
+    try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+            System.out.println(
+                rs.getString("kind") + ": " +
+                rs.getLong("rows") + " rows, total = " +
+                rs.getBigDecimal("total")
+            );
         }
     }
 }
 ```
 
-### Using `CoordinatorDataSource` (HikariCP / Spring Boot)
+Results stream row by row over HTTP, so large queries do not need to load the entire result into memory at once.
+
+### Batch Inserts
+
+When you insert many rows with a `PreparedStatement` (`INSERT INTO ... VALUES (?, ?, ?)`), the driver automatically groups your `addBatch()` calls into multi-row `INSERT` requests (up to 5,000 rows per request). This keeps bulk loading fast and avoids creating lots of small data parts on disk:
+
+```java
+try (PreparedStatement ps = conn.prepareStatement(
+        "INSERT INTO events (id, kind, amount) VALUES (?, ?, ?)")) {
+    for (long i = 1; i <= 1000; i++) {
+        ps.setLong(1, i);
+        ps.setString(2, "purchase");
+        ps.setBigDecimal(3, new BigDecimal("19.99"));
+        ps.addBatch();
+    }
+    ps.executeBatch();
+}
+```
+
+### Using `DataSource`
+
+For frameworks and connection pools like HikariCP or Spring Boot, use `CoordinatorDataSource`:
 
 ```java
 import com.coordinatordb.jdbc.CoordinatorDataSource;
@@ -118,34 +134,36 @@ ds.setPassword("secret");
 ds.setProperty("readOnly", "true");
 ```
 
-### Switching Databases and Transactions
+### Databases and Transactions
 
-- `USE analytics` or `conn.setSchema("analytics")` updates the target database sent on subsequent HTTP requests.
-- Multi-statement ACID transactions work when sent in a single `POST` request (`BEGIN; ...; COMMIT;`).
+- Calling `conn.setSchema("analytics")` or running `USE analytics` switches the target database for subsequent queries on that connection.
+- Because the HTTP interface is stateless, multi-statement transactions must be sent in a single `execute` call (`BEGIN; ...; COMMIT;`).
 
-## Type Mapping
+## Data Type Mapping
 
-| CoordinatorDB Type | JDBC `java.sql.Types` | Default Java Type (`getObject`) |
+| CoordinatorDB Type | JDBC Type (`java.sql.Types`) | Java Type (`getObject`) |
 | --- | --- | --- |
 | `Bool` | `BOOLEAN` | `Boolean` |
-| `Int8` / `Int16` / `Int32` / `Int64` | `TINYINT` / `SMALLINT` / `INTEGER` / `BIGINT` | `Byte` / `Short` / `Integer` / `Long` |
-| `UInt8` / `UInt16` / `UInt32` | `SMALLINT` / `INTEGER` / `BIGINT` | `Short` / `Integer` / `Long` |
+| `Int8`, `Int16`, `Int32`, `Int64` | `TINYINT`, `SMALLINT`, `INTEGER`, `BIGINT` | `Byte`, `Short`, `Integer`, `Long` |
+| `UInt8`, `UInt16`, `UInt32` | `SMALLINT`, `INTEGER`, `BIGINT` | `Short`, `Integer`, `Long` |
 | `UInt64`, `Int128`–`UInt256` | `NUMERIC` | `BigInteger` |
 | `Float16`, `BFloat16`, `Float32` | `FLOAT` | `Float` |
 | `Float64` | `DOUBLE` | `Double` |
-| `Decimal(P, S)` | `DECIMAL` | `BigDecimal` (preserves scale `S`) |
-| `String` / `FixedString(N)` | `VARCHAR` / `CHAR` | `String` |
-| `Date` / `Date32` | `DATE` | `java.sql.Date` (`LocalDate` via `getObject(i, LocalDate.class)`) |
-| `Time` / `Time64(P)` | `TIME` | `java.sql.Time` (`LocalTime` via `getObject(i, LocalTime.class)`) |
-| `DateTime` / `DateTime64(P)` | `TIMESTAMP` (`TIMESTAMP_WITH_TIMEZONE` with tz) | `java.sql.Timestamp` (`LocalDateTime` / `Instant` / `OffsetDateTime`) |
+| `Decimal(P, S)` | `DECIMAL` | `BigDecimal` |
+| `String`, `FixedString(N)` | `VARCHAR`, `CHAR` | `String` |
+| `Date`, `Date32` | `DATE` | `java.sql.Date` (or `LocalDate`) |
+| `Time`, `Time64(P)` | `TIME` | `java.sql.Time` (or `LocalTime`) |
+| `DateTime`, `DateTime64(P)` | `TIMESTAMP` (`TIMESTAMP_WITH_TIMEZONE` with tz) | `java.sql.Timestamp` (or `LocalDateTime`, `Instant`, `OffsetDateTime`) |
 | `UUID` | `OTHER` | `java.util.UUID` |
 | `IPv4`, `IPv6`, `Enum8`, `Enum16` | `VARCHAR` | `String` |
 | `Array(T)` | `ARRAY` | `String` |
 | `Map`, `Tuple`, `JSON`, `Variant`, `Dynamic`, `QBit`, `Bitmap`, `Geometry` | `OTHER` | `String` |
 
+You can also pass modern `java.time` classes directly to `rs.getObject(col, LocalDate.class)`, `LocalTime.class`, `LocalDateTime.class`, `OffsetDateTime.class`, `Instant.class`, and `UUID.class`.
+
 ## See Also
 
-- [SQL IDEs (DataGrip & DBeaver)](./sql-ides.mdx) — step-by-step setup in JetBrains DataGrip, PhpStorm, IntelliJ, and DBeaver.
-- [HTTP SQL API](../server/http-api.mdx) — underlying HTTP/1.1 interface, status codes, and Basic authentication.
-- [HTTPS Reverse Proxy](../server/reverse-proxy.mdx) — exposing CoordinatorDB remotely over TLS.
-- [`coordinatordb/coordinatordb-jdbc` on GitHub](https://github.com/coordinatordb/coordinatordb-jdbc) — source code, releases, and issue tracker.
+- [SQL IDEs (DataGrip & DBeaver)](./sql-ides.mdx)
+- [HTTP SQL API](../server/http-api.mdx)
+- [HTTPS Reverse Proxy](../server/reverse-proxy.mdx)
+- [`coordinatordb/coordinatordb-jdbc` on GitHub](https://github.com/coordinatordb/coordinatordb-jdbc)
