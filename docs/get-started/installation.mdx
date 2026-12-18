@@ -8,14 +8,14 @@ navigation:
 
 # Installation
 
-Choose your platform to install **CoordinatorDB** as a single executable binary (`coordinator-db`) or run the official multi-arch Docker image.
+Choose your platform to install **CoordinatorDB** as a single executable binary (`coordinator-db`), via [Homebrew](https://github.com/coordinatordb/homebrew-tap), or with the official multi-arch Docker image.
 
 <Columns cols={2}>
   <Card title="Linux" icon="linux" href="./installation/linux.mdx">
-    Install CoordinatorDB on Linux (`x86_64` and `ARM64`) as a single binary (`glibc 2.28+`) or with Docker.
+    Install CoordinatorDB on Linux (`x86_64` and `ARM64`) as a single binary (`glibc 2.28+`), via Homebrew, or with Docker.
   </Card>
   <Card title="macOS" icon="apple" href="./installation/macos.mdx">
-    Install CoordinatorDB on macOS (Apple Silicon and Intel) as a single binary or with Docker.
+    Install CoordinatorDB on macOS (Apple Silicon and Intel) via Homebrew, as a single binary, or with Docker.
   </Card>
   <Card title="Docker" icon="docker" href="./installation/docker.mdx">
     Run the official multi-arch CoordinatorDB Docker image (`linux/amd64` and `linux/arm64`) from Docker Hub or GHCR.
@@ -32,8 +32,8 @@ Choose your platform to install **CoordinatorDB** as a single executable binary 
 
 | Platform | Package | Architectures | Best For |
 | --- | --- | --- | --- |
-| [Linux](./installation/linux.mdx) | Single binary (`glibc 2.28+`) | `x86_64`, `ARM64` (`aarch64`) | Bare-metal servers, VMs, CI pipelines, `systemd` services |
-| [macOS](./installation/macos.mdx) | Single binary (`coordinator-db`) | Apple Silicon (`arm64`), Intel (`x86_64`) | Local development, Playground (`/play`), CLI workflows |
+| [Linux](./installation/linux.mdx) | Single binary (`glibc 2.28+`) or Homebrew | `x86_64`, `ARM64` (`aarch64`) | Bare-metal servers, VMs, CI pipelines, `systemd` services |
+| [macOS](./installation/macos.mdx) | Homebrew or single binary (`coordinator-db`) | Apple Silicon (`arm64`), Intel (`x86_64`) | Local development, `brew services`, Playground (`/play`), CLI workflows |
 | [Docker](./installation/docker.mdx) | Docker Hub & GHCR image | `linux/amd64`, `linux/arm64` | Containerized workloads, reproducible environments, Kubernetes |
 | [Windows](./installation/windows.mdx) | Docker Desktop or WSL | `x86_64`, `ARM64` | Local development on Windows 10 / 11 |
 | [Build from Source](./installation/from-source.mdx) | Rust workspace (`cargo`) | Any Rust target | Custom builds, unreleased `main` commits, contributing |

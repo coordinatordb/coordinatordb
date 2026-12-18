@@ -12,15 +12,16 @@ Get CoordinatorDB running on your machine in a few minutes. You will install the
 
 ## 1. Install `coordinator-db`
 
-Download the binary for macOS or Linux:
+Install via [Homebrew](https://github.com/coordinatordb/homebrew-tap) (macOS and Linux):
+
+```bash
+brew install coordinatordb/tap/coordinatordb
+```
+
+Or download the single binary directly:
 
 ```bash
 curl -fsSL https://coordinatordb.com/install | bash
-```
-
-Move it to a folder on your `PATH` so you can run `coordinator-db` from any directory:
-
-```bash
 sudo mkdir -p /usr/local/bin && sudo mv coordinator-db /usr/local/bin/
 ```
 

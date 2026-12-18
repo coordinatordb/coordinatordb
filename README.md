@@ -39,7 +39,14 @@ Every layer is engineered for speed and low memory: vectorized parallel block ex
 
 ### Install and Run Server
 
-Download the single `coordinator-db` binary (macOS & Linux) and start a local database:
+Install via [Homebrew](https://github.com/coordinatordb/homebrew-tap) (macOS & Linux):
+
+```bash
+brew install coordinatordb/tap/coordinatordb
+coordinator-db serve --path ./my-db
+```
+
+Or download the single `coordinator-db` binary directly (macOS & Linux):
 
 ```bash
 curl -fsSL https://coordinatordb.com/install | bash
@@ -90,7 +97,7 @@ HTTP listens on loopback (`127.0.0.1:24702`) by default. For production deployme
 
 ### Next Steps
 
-- [Installation](https://coordinatordb.com/docs/get-started/installation)
+- [Installation](https://coordinatordb.com/docs/get-started/installation) · [Homebrew Tap](https://github.com/coordinatordb/homebrew-tap)
 - [Quickstart Tutorial](https://coordinatordb.com/docs/get-started/quickstart)
 - [Full Documentation](https://coordinatordb.com/docs/overview)
 - [AI Agent Setup & MCP](https://coordinatordb.com/docs/ai/agent-setup) · [Agent Skills](https://github.com/coordinatordb/agent-skills)
