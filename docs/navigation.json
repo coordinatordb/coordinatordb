@@ -18,6 +18,13 @@
         },
         "get-started/quickstart",
         {
+          "group": "AI",
+          "pages": [
+            "ai/agent-setup",
+            "ai/coordinator-mcp-server"
+          ]
+        },
+        {
           "group": "Sample datasets",
           "page": "get-started/sample-datasets",
           "pages": [
@@ -97,13 +104,6 @@
                 "get-started/sample-datasets/nyc-taxi-2015"
               ]
             }
-          ]
-        },
-        {
-          "group": "AI",
-          "pages": [
-            "ai/agent-setup",
-            "ai/coordinator-mcp-server"
           ]
         },
         "changelog",
