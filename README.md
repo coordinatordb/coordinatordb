@@ -100,6 +100,7 @@ HTTP listens on loopback (`127.0.0.1:24702`) by default. For production deployme
 - [Installation](https://coordinatordb.com/docs/get-started/installation) · [Homebrew Tap](https://github.com/coordinatordb/homebrew-tap)
 - [Quickstart Tutorial](https://coordinatordb.com/docs/get-started/quickstart)
 - [Full Documentation](https://coordinatordb.com/docs/overview)
+- [JDBC Driver & SQL IDEs](https://coordinatordb.com/docs/clients/jdbc) · [DataGrip & DBeaver Setup](https://coordinatordb.com/docs/clients/sql-ides) · [`coordinatordb-jdbc`](https://github.com/coordinatordb/coordinatordb-jdbc)
 - [AI Agent Setup & MCP](https://coordinatordb.com/docs/ai/agent-setup) · [Agent Skills](https://github.com/coordinatordb/agent-skills)
 - [How-to Guides](https://coordinatordb.com/docs/guides)
 
@@ -175,6 +176,10 @@ Stateless SQL over HTTP/1.1 (`127.0.0.1:24702`) with query parameters, streaming
 ### Browser Playground
 
 Every `coordinator-db serve` instance serves a built-in web SQL console at `http://127.0.0.1:24702/play` with syntax highlighting, autocomplete, persistent tab sessions, and drag-and-drop file import. See [Browser Playground](https://coordinatordb.com/docs/server/playground).
+
+### JDBC Driver & SQL IDEs
+
+Connect **JetBrains DataGrip**, **DBeaver**, **Apache Spark**, **Tableau**, **Metabase**, and Java 11+ applications using the official zero-dependency [`coordinatordb-jdbc`](https://github.com/coordinatordb/coordinatordb-jdbc) driver over HTTP/HTTPS. See [JDBC Driver](https://coordinatordb.com/docs/clients/jdbc) and [SQL IDEs](https://coordinatordb.com/docs/clients/sql-ides).
 
 ## Capabilities
 

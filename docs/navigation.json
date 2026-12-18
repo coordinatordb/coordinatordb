@@ -560,6 +560,8 @@
       "pages": [
         "clients/overview",
         "clients/connecting",
+        "clients/jdbc",
+        "clients/sql-ides",
         {
           "group": "CLI",
           "page": "clients/cli/overview",
