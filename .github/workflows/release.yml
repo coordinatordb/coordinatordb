@@ -311,7 +311,6 @@ jobs:
       - name: Update Formula/coordinatordb.rb
         if: steps.check.outputs.enabled == 'true'
         env:
-          FORMULA_VERSION: ${{ steps.check.outputs.version }}
           RELEASE_TAG: ${{ steps.check.outputs.release_tag }}
         run: |
           python3 - <<'PY'
@@ -320,21 +319,10 @@ jobs:
           import pathlib
           import re
 
-          version = os.environ["FORMULA_VERSION"]
           release_tag = os.environ["RELEASE_TAG"]
           dist_dir = pathlib.Path("dist")
           formula_path = pathlib.Path("homebrew-tap/Formula/coordinatordb.rb")
           content = formula_path.read_text(encoding="utf-8")
-
-          content, n = re.subn(
-              r'^(\s*version\s+)"[^"]+"',
-              rf'\1"{version}"',
-              content,
-              count=1,
-              flags=re.MULTILINE,
-          )
-          if n != 1:
-              raise SystemExit("Failed to update version in Formula/coordinatordb.rb")
 
           targets = [
               "coordinator-db-aarch64-apple-darwin.tar.gz",
@@ -352,15 +340,14 @@ jobs:
                   r'(url\s+"https://github\.com/coordinatordb/coordinatordb/releases/download/)'
                   r'[^/]+(/' + re.escape(filename) + r'"\n\s*sha256\s+)"[0-9a-f]{64}"'
               )
-              tag_expr = "#{version}" if release_tag == version else release_tag
               content, count = re.subn(
                   pattern,
-                  rf'\g<1>{tag_expr}\g<2>"{digest}"',
+                  lambda m, tag=release_tag, sha=digest: f'{m.group(1)}{tag}{m.group(2)}"{sha}"',
                   content,
                   count=1,
               )
               if count != 1:
-                  raise SystemExit(f"Failed to update sha256 for {filename}")
+                  raise SystemExit(f"Failed to update url/sha256 for {filename}")
 
           formula_path.write_text(content, encoding="utf-8")
           PY
