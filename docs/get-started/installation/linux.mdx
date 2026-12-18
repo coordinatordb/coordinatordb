@@ -1,6 +1,6 @@
 ---
 title: "Install on Linux"
-description: "Install CoordinatorDB on Linux (x86_64 and ARM64) as a single binary (glibc 2.28+), via Homebrew, or with Docker."
+description: "Install CoordinatorDB on Linux (x86_64 and ARM64) as a single binary (glibc 2.28+), with Docker, or via Homebrew."
 language: en
 navigation:
   label: "Linux"
@@ -8,7 +8,7 @@ navigation:
 
 # Install on Linux
 
-CoordinatorDB supports **`x86_64`** and **`ARM64` (`aarch64`)** on Linux distributions with `glibc 2.28+` (Ubuntu 20.04+, Debian 10+, RHEL / Rocky / AlmaLinux 8+, Amazon Linux 2023). Choose the native single binary, [Homebrew](https://github.com/coordinatordb/homebrew-tap), or the official Docker image.
+CoordinatorDB supports **`x86_64`** and **`ARM64` (`aarch64`)** on Linux distributions with `glibc 2.28+` (Ubuntu 20.04+, Debian 10+, RHEL / Rocky / AlmaLinux 8+, Amazon Linux 2023). Choose the native single binary, the official Docker image, or [Homebrew](https://github.com/coordinatordb/homebrew-tap).
 
 <Tabs>
   <Tab title="Single Binary">
@@ -131,6 +131,90 @@ CoordinatorDB supports **`x86_64`** and **`ARM64` (`aarch64`)** on Linux distrib
     ```
   </Tab>
 
+  <Tab title="Docker">
+    <Steps>
+      <Step title="Pull and run the container">
+        Start a persistent container from Docker Hub (or use `ghcr.io/coordinatordb/coordinatordb:latest`):
+
+        ```bash
+        docker run -d \
+          --name coordinatordb \
+          -p 127.0.0.1:24700:24700 \
+          -v coordinatordb-data:/var/lib/coordinatordb \
+          coordinatordb/coordinatordb:latest
+        ```
+      </Step>
+
+      <Step title="Verify the container is healthy">
+        ```bash
+        docker ps --filter name=coordinatordb
+        ```
+      </Step>
+
+      <Step title="Connect and run your first query">
+        Open the interactive SQL console inside the container:
+
+        ```bash
+        docker exec -it coordinatordb coordinator-db client
+        ```
+
+        Or query over native TCP from a host `coordinator-db` CLI:
+
+        ```bash
+        coordinator-db --tcp 'coordinatordb://default@127.0.0.1:24700/default' --query "SELECT version()"
+        ```
+      </Step>
+
+      <Step title="Execute">
+        Now you can execute SQL statements in the interactive shell:
+
+        <AccordionGroup>
+          <Accordion title="Create a table">
+            Create a table for users:
+
+            ```sql
+            CREATE TABLE users (
+                id UInt64,
+                username String
+            ) ORDER BY id;
+            ```
+          </Accordion>
+
+          <Accordion title="Insert data">
+            Insert some data into the `users` table:
+
+            ```sql
+            INSERT INTO users VALUES
+                (1, 'alice'),
+                (2, 'bob');
+            ```
+          </Accordion>
+
+          <Accordion title="Query data">
+            Query all users from the table:
+
+            ```sql
+            SELECT id, username FROM users ORDER BY id;
+            ```
+
+            This will return:
+
+            ```text
+            +----+----------+
+            | id | username |
+            +----+----------+
+            | 1  | alice    |
+            | 2  | bob      |
+            +----+----------+
+            ```
+          </Accordion>
+        </AccordionGroup>
+      </Step>
+    </Steps>
+
+    For pinned tags, GHCR mirrors, `--network host`, and mounting custom `config.xml` / `users.xml`, see [Install with Docker](./docker.mdx).
+  </Tab>
+
   <Tab title="Homebrew">
     <Steps>
       <Step title="Install with Homebrew">
@@ -246,90 +330,6 @@ CoordinatorDB supports **`x86_64`** and **`ARM64` (`aarch64`)** on Linux distrib
     brew uninstall coordinatordb
     brew untap coordinatordb/tap
     ```
-  </Tab>
-
-  <Tab title="Docker">
-    <Steps>
-      <Step title="Pull and run the container">
-        Start a persistent container from Docker Hub (or use `ghcr.io/coordinatordb/coordinatordb:latest`):
-
-        ```bash
-        docker run -d \
-          --name coordinatordb \
-          -p 127.0.0.1:24700:24700 \
-          -v coordinatordb-data:/var/lib/coordinatordb \
-          coordinatordb/coordinatordb:latest
-        ```
-      </Step>
-
-      <Step title="Verify the container is healthy">
-        ```bash
-        docker ps --filter name=coordinatordb
-        ```
-      </Step>
-
-      <Step title="Connect and run your first query">
-        Open the interactive SQL console inside the container:
-
-        ```bash
-        docker exec -it coordinatordb coordinator-db client
-        ```
-
-        Or query over native TCP from a host `coordinator-db` CLI:
-
-        ```bash
-        coordinator-db --tcp 'coordinatordb://default@127.0.0.1:24700/default' --query "SELECT version()"
-        ```
-      </Step>
-
-      <Step title="Execute">
-        Now you can execute SQL statements in the interactive shell:
-
-        <AccordionGroup>
-          <Accordion title="Create a table">
-            Create a table for users:
-
-            ```sql
-            CREATE TABLE users (
-                id UInt64,
-                username String
-            ) ORDER BY id;
-            ```
-          </Accordion>
-
-          <Accordion title="Insert data">
-            Insert some data into the `users` table:
-
-            ```sql
-            INSERT INTO users VALUES
-                (1, 'alice'),
-                (2, 'bob');
-            ```
-          </Accordion>
-
-          <Accordion title="Query data">
-            Query all users from the table:
-
-            ```sql
-            SELECT id, username FROM users ORDER BY id;
-            ```
-
-            This will return:
-
-            ```text
-            +----+----------+
-            | id | username |
-            +----+----------+
-            | 1  | alice    |
-            | 2  | bob      |
-            +----+----------+
-            ```
-          </Accordion>
-        </AccordionGroup>
-      </Step>
-    </Steps>
-
-    For pinned tags, GHCR mirrors, `--network host`, and mounting custom `config.xml` / `users.xml`, see [Install with Docker](./docker.mdx).
   </Tab>
 </Tabs>
 

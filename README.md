@@ -39,14 +39,7 @@ Every layer is engineered for speed and low memory: vectorized parallel block ex
 
 ### Install and Run Server
 
-Install via [Homebrew](https://github.com/coordinatordb/homebrew-tap) (macOS & Linux):
-
-```bash
-brew install coordinatordb/tap/coordinatordb
-coordinator-db serve --path ./my-db
-```
-
-Or download the single `coordinator-db` binary directly (macOS & Linux):
+Download the single `coordinator-db` binary (macOS & Linux) and start a local database:
 
 ```bash
 curl -fsSL https://coordinatordb.com/install | bash
@@ -67,6 +60,13 @@ Or run via Docker (Docker Hub or `ghcr.io/coordinatordb/coordinatordb:latest`):
 docker run -d -p 127.0.0.1:24700:24700 -v coordinatordb-data:/var/lib/coordinatordb coordinatordb/coordinatordb:latest
 # or from the repository root:
 docker compose up -d
+```
+
+Or install via [Homebrew](https://github.com/coordinatordb/homebrew-tap) (macOS & Linux):
+
+```bash
+brew install coordinatordb/tap/coordinatordb
+coordinator-db serve --path ./my-db
 ```
 
 Connect with the built-in SQL console (`./coordinator-db client`), open the Browser Playground at `http://127.0.0.1:24702/play`, or query over HTTP:
