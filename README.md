@@ -163,7 +163,7 @@ Stateful sessions over a binary protocol on port `24700` with optional TLS, supp
 
 ### HTTP API
 
-Stateless SQL over HTTP/1.1 (`127.0.0.1:24702`) with query parameters, streaming `INSERT`, and 18 output formats including TSV, CSV, JSON Lines, Parquet, Arrow IPC, and MessagePack. See [HTTP API](https://coordinatordb.com/docs/server/http-api).
+Stateless SQL over HTTP/1.1 (`127.0.0.1:24702`) with query parameters, streaming `INSERT`, and 19 output formats including TSV, CSV, JSON Lines, Excel (`.xlsx`), Parquet, Arrow IPC, and MessagePack. See [HTTP API](https://coordinatordb.com/docs/server/http-api).
 
 ### Browser Playground
 

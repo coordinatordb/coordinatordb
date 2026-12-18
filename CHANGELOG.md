@@ -1,10 +1,5 @@
 # Changelog
 
-All notable changes to this project will be documented in this file.
-
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
-and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
-
 ## [0.1.21] - 2026-12-17
 
 ### Added
@@ -28,6 +23,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - `.tar.gz` / `.tgz`
     - `.tar.zst` / `.tzst`
     - `.7z`
+
+### Fixed
+
+- **Native TLS startup & connection reliability:**
+  - Installed the `ring` crypto provider explicitly at CLI startup and in `coordinator-cli` TLS builders so `<native><tls>` servers and `tls=true` clients no longer panic when multiple `rustls` crypto provider features are present in the workspace.
+- **Query engine, SQL parser, projections, and functions:**
+  - Fixed `LEFT JOIN`, `RIGHT JOIN`, `FULL JOIN`, and `ASOF LEFT JOIN` on `LowCardinality(T)` columns by supporting non-nullable-to-nullable dictionary widening (`LowCardinality(T)` to `LowCardinality(Nullable(T))`) in `ColumnBuffer`.
+  - Fixed `bm25()` calls nested inside `SELECT` expressions (such as `round(bm25(col, 'query'), 3)` and `bm25(col, 'query') * 2.0`) when accelerated by `ORDER BY bm25(col, 'query') DESC LIMIT N`.
+  - Fixed SQL line (`--`, `//`, `# `) and block (`/* ... */`) comments appearing before or between rows in `INSERT INTO ... VALUES`.
+  - Fixed SQL UDTF and stored procedure parameters passed into table functions (such as `numbers(n)`).
+  - Extended `MergeColumns` `PROJECTION` definitions to support `LowCardinality` sort/group keys and `sum(Float32)` / `sum(Float64)` aggregates.
+  - Fixed `map_update()` to coerce key and value types via common supertype, matching `map_concat()`.
+  - Fixed `avgWeighted()` when mixing floating-point or signed values with unsigned/integer weights (such as `avgWeighted(Float64, UInt32)` VWAP queries and `BFloat16` inputs) so values are accumulated in `Float64` without integer truncation or sign wrap, and added a vectorized float group accumulator.
+  - Fixed nested derived tables (`FROM (SELECT ...)`) inside `LATERAL` and correlated subqueries — both correlated (resolving outer columns and propagating `LATERAL` memoization keys) and uncorrelated (keeping `CteScan` intact inside `LateralJoin` instead of inlining base-0 CTE bodies across an outer prefix).
+  - Made `groupArrayIntersect()` output order deterministic by sorting finalized elements.
+  - Fixed a race condition in `MergeColumns` background mutations where an in-flight retry of a killed mutation (`KILL MUTATION`) could report a stale failure and fail subsequent mutations with `UNFINISHED`.
+- **Documentation accuracy:**
+  - Updated output format counts (19), query settings counts (37), `max_input_temp_file_bytes = 0` semantics, `CHECK` on `UPDATE`/`MERGE`, `{01..03}` zero-padded brace range behavior, `<connections>` in the `config.xml` map, `Date32` for `'9999-12-31'` SCD Type 2 ranges, `cityhash64(...)` in `SAMPLE BY` examples, `Memory` search index support (`full_text` and `vector_similarity`), HTTP single-statement vs transaction behavior, and SQL examples across guides.
 
 ## [0.1.20] - 2026-12-16
 

@@ -1013,6 +1013,110 @@ pub fn replace_columns(expr: &mut EvalExpr, replace: &mut impl FnMut(usize) -> O
     }
 }
 
+/**
+ * Recursively rewrite matching sub-expressions in place.
+ *
+ * When `replace` returns `Some(replacement)`, the matched node is replaced directly
+ * without recursing into `replacement`.
+ */
+pub fn replace_expr(expr: &mut EvalExpr, replace: &mut impl FnMut(&EvalExpr) -> Option<EvalExpr>) {
+    if let Some(replacement) = replace(expr) {
+        *expr = replacement;
+        return;
+    }
+    use EvalExpr as E;
+    let mut visit = |child: &mut E| replace_expr(child, replace);
+    match expr {
+        E::Column(_) | E::Literal(_) | E::Now(_) | E::ScalarSubquery(_) | E::Exists { .. } => {}
+        E::Unary { operand, .. }
+        | E::Cast { operand, .. }
+        | E::Subcolumn { operand, .. }
+        | E::IsNull(operand)
+        | E::NotNull(operand) => visit(operand),
+        E::Arith { left, right, .. }
+        | E::Concat { left, right }
+        | E::Compare { left, right, .. }
+        | E::NullIf { left, right, .. }
+        | E::And(left, right)
+        | E::Or(left, right) => {
+            visit(left);
+            visit(right);
+        }
+        E::Logic { args, .. } | E::Coalesce(args) | E::Array(args) | E::Tuple(args) => {
+            for arg in args {
+                visit(arg);
+            }
+        }
+        E::Between {
+            subject, low, high, ..
+        } => {
+            visit(subject);
+            visit(low);
+            visit(high);
+        }
+        E::InList { subject, items, .. } => {
+            visit(subject);
+            for item in items {
+                visit(item);
+            }
+        }
+        E::InSubquery { subject, .. } => visit(subject),
+        E::InSubqueryRow { subjects, .. } => {
+            for subject in subjects {
+                visit(subject);
+            }
+        }
+        E::Case {
+            operand,
+            whens,
+            else_expr,
+            ..
+        } => {
+            if let Some(operand) = operand {
+                visit(operand);
+            }
+            for when in whens {
+                visit(&mut when.when);
+                visit(&mut when.then);
+            }
+            if let Some(otherwise) = else_expr {
+                visit(otherwise);
+            }
+        }
+        E::Like {
+            subject,
+            pattern,
+            escape,
+            ..
+        } => {
+            visit(subject);
+            visit(pattern);
+            if let Some(escape) = escape {
+                visit(escape);
+            }
+        }
+        E::Func { args, .. } => {
+            for arg in args {
+                visit(arg);
+            }
+        }
+        E::HigherOrderFunc { args, lambdas, .. } => {
+            for arg in args {
+                visit(arg);
+            }
+            for lambda in lambdas {
+                visit(&mut lambda.body);
+            }
+        }
+        E::Map(entries) => {
+            for (key, value) in entries {
+                visit(key);
+                visit(value);
+            }
+        }
+    }
+}
+
 // Compile-time contract: the compiled IR must stay `Send + Sync` so a prepared
 // statement can be shared immutably across query worker threads (each thread holds its
 // own `&mut EvalContext`; the evaluator has no shared writable state). Adding a

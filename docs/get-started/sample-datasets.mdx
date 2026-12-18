@@ -1,6 +1,6 @@
 ---
 title: "Tutorials and Example Datasets"
-description: "Get started with CoordinatorDB using real-world datasets for search, logs, maps, finance, IoT, graphs, open data, and 100M-row benchmarks."
+description: "Get started with CoordinatorDB using 34 real-world datasets across Excel workbooks, archives, Parquet, JSON, and CSV for search, logs, maps, finance, IoT, graphs, open data, and 100M-row benchmarks."
 language: en
 navigation:
   label: "Sample Datasets"
@@ -11,29 +11,30 @@ navigation:
 We have a lot of resources to help you get started and learn how CoordinatorDB works:
 
 - If you have not installed CoordinatorDB yet, follow the [Installation](./installation.mdx) guide or the [Quickstart](./quickstart.mdx) to start a local server in a minute.
-- Every server ships with a built-in [Browser Playground](../guides/getting-started/browser-playground.mdx), so you can load data, search records, and explore results right from your browser.
-- If you are looking for a place to start learning, try the [New York City taxi data](./sample-datasets/nyc-taxi.mdx) tutorial, or pick any category below — from full-text search and application logs to maps, IoT telemetry, financial feeds, and graph routing.
+- Every server ships with a built-in [Browser Playground](../guides/getting-started/browser-playground.mdx), so you can load remote datasets, search records, and explore results right from your browser.
+- Every dataset below is hosted on `datasets.coordinatordb.com` and loads directly from its URL — including Excel workbooks, ZIP and TAR.GZ archives, Parquet files, compressed JSON, and CSV — with no manual downloads required.
+- If you are looking for a quick place to start, try the [New York City taxi data](./sample-datasets/nyc-taxi.mdx) tutorial or [UN World Population Prospects](./sample-datasets/un-population.mdx), or browse any category below.
 
-We have built tutorials based on a range of real-world datasets. They show how CoordinatorDB handles diverse workloads inside a single database — search, observability, location lookups, sensor streams, connected networks, and large-scale storage. The sample dataset categories include:
+We have built tutorials around 34 real-world datasets covering diverse workloads inside a single database — public registries and spreadsheets, application logs, financial ticks, IoT sensors, GPS tracks, full-text search, AI benchmarks, connected graphs, and 100M+ row benchmarks. The sample dataset categories include:
 
 <Columns cols={2}>
   <Card title="Public records & open data" icon="database" href="./sample-datasets/analytics.mdx">
-    4 datasets covering global health records, retail orders, packaged food catalogs, and public company registries.
+    5 datasets covering UN demographics in Excel, UK property sales, retail invoices, global climate & energy, and packaged foods.
   </Card>
   <Card title="Events, logs & observability" icon="scroll-text" href="./sample-datasets/product-logs.mdx">
-    4 datasets covering online store clicks, cluster failure logs, server logs, and developer Q&A archives.
+    6 datasets covering GitHub activity feeds, Linux server logs, top 1M web domains, store clicks, cluster failures, and developer Q&A.
   </Card>
   <Card title="Time series, finance & IoT" icon="flame" href="./sample-datasets/time-series.mdx">
-    4 datasets covering crypto market feeds, weather stations, smart electricity meters, and historical climate.
+    5 datasets covering Bitcoin tick trades, European power grids, smart electricity meters, air quality sensors, and daily weather.
   </Card>
   <Card title="Maps & location data" icon="globe" href="./sample-datasets/geospatial.mdx">
-    5 datasets covering city taxi zones, bike rides, world cities, global airports, and live earthquake feeds.
+    7 datasets covering marine ship tracks, US traffic accidents, city bike rides, global power plants, world cities, taxi zones, and earthquakes.
   </Card>
   <Card title="Search & AI knowledge bases" icon="search" href="./sample-datasets/ai-search.mdx">
-    3 text corpora covering Wikipedia articles, machine learning papers, and biomedical research for search and RAG.
+    6 datasets covering AI chat trees, financial news, reasoning benchmarks, Wikipedia articles, biomedical Q&A, and ML papers.
   </Card>
   <Card title="Graphs & networks" icon="git-branch" href="./sample-datasets/graphs.mdx">
-    1 network dataset mapping global commercial airline routes, flight connections, and major hubs.
+    3 network datasets mapping global airline routes, crypto trust webs, 16.5M US patent citations, and California road intersections.
   </Card>
   <Card title="Scale & benchmarks" icon="gauge" href="./sample-datasets/benchmarks.mdx">
     2 large multi-file datasets with 100M+ rows for testing ingestion speed, disk compression, and low memory usage.

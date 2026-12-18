@@ -572,8 +572,12 @@ fn build_projection(
         Ok(column)
     };
     let ordered = |ty: &DataType| {
+        let base = match ty {
+            DataType::LowCardinality(inner) => inner.as_ref(),
+            other => other,
+        };
         matches!(
-            ty,
+            base,
             Int8 | Int16
                 | Int32
                 | Int64
@@ -610,6 +614,7 @@ fn build_projection(
             (Count, _) => UInt64,
             (Sum, Some(Int8 | Int16 | Int32 | Int64)) => Int64,
             (Sum, Some(UInt8 | UInt16 | UInt32 | UInt64)) => UInt64,
+            (Sum, Some(Float32 | Float64)) => Float64,
             (Min | Max, Some(ty)) if ordered(ty) => ty.clone(),
             _ => {
                 return Err(Error::new(

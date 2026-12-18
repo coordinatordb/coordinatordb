@@ -21,8 +21,8 @@ CREATE TABLE product_history (
     sku String,
     name String,
     price Decimal(10, 2),
-    valid_from Date,
-    valid_to Date,
+    valid_from Date32,
+    valid_to Date32,
     is_current Bool
 )
 ENGINE = MergeColumns
@@ -63,7 +63,7 @@ USING staging_products AS s
 ON t.sku = s.sku AND t.is_current = true
 WHEN MATCHED AND (t.name <> s.name OR t.price <> s.price) THEN
     UPDATE SET
-        valid_to = to_date('2026-06-14'),
+        valid_to = to_date32('2026-06-14'),
         is_current = false;
 
 -- Step 2: Insert new versions for changed SKUs and newly added SKUs
@@ -72,8 +72,8 @@ SELECT
     s.sku,
     s.name,
     s.price,
-    to_date('2026-06-15') AS valid_from,
-    to_date('9999-12-31') AS valid_to,
+    to_date32('2026-06-15') AS valid_from,
+    to_date32('9999-12-31') AS valid_to,
     true AS is_current
 FROM staging_products AS s
 LEFT ANTI JOIN product_history AS t
@@ -109,7 +109,7 @@ Get the current catalog simply by filtering on `is_current = true`, or reconstru
 -- Catalog as of June 10, 2026
 SELECT sku, name, price
 FROM product_history
-WHERE to_date('2026-06-10') BETWEEN valid_from AND valid_to
+WHERE to_date32('2026-06-10') BETWEEN valid_from AND valid_to
 ORDER BY sku;
 ```
 
@@ -129,7 +129,7 @@ If your staging export is a full daily snapshot and missing SKUs mean "discontin
 ```sql
 WHEN NOT MATCHED BY SOURCE AND t.is_current = true THEN
     UPDATE SET
-        valid_to = to_date('2026-06-14'),
+        valid_to = to_date32('2026-06-14'),
         is_current = false
 ```
 

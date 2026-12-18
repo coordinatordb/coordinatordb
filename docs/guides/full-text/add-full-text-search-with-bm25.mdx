@@ -100,7 +100,7 @@ LIMIT 2;
 
 ## 4. What to Keep in Mind
 
-- `full_text` indexes work on stored `String` columns in `MergeColumns` tables (not `Memory` tables or virtual `ALIAS` columns).
+- `full_text` indexes work on stored `String` columns in both `MergeColumns` and `Memory` tables (not virtual `ALIAS` columns).
 - Always include a `LIMIT` with `ORDER BY bm25(...) DESC` so CoordinatorDB activates the index probe instead of scoring the whole table.
 - To remove an index you no longer need, run `DROP INDEX idx_note ON support_notes;`.
 

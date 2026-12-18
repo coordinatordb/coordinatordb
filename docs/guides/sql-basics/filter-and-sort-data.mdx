@@ -50,12 +50,12 @@ ORDER BY price;
 | 2 | SQL Pocket Guide | 24 |
 :::
 
-For text matching, use `LIKE` (case-sensitive) or `ILIKE` (case-insensitive). `%` matches any characters:
+For text matching, use `LIKE` (case-sensitive) or `lower(...) LIKE ...` for case-insensitive matching. `%` matches any characters:
 
 ```sql
 SELECT id, name
 FROM products
-WHERE name ILIKE '%guide%' OR name ILIKE '%knight%'
+WHERE lower(name) LIKE '%guide%' OR lower(name) LIKE '%knight%'
 ORDER BY id;
 ```
 

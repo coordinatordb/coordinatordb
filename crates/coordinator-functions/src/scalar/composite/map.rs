@@ -651,13 +651,12 @@ fn concat(call: &Call, args: &[DataType]) -> Result<(Body, DataType)> {
 }
 
 fn update(call: &Call, args: &[DataType]) -> Result<(Body, DataType)> {
-    let (DataType::Map(first), DataType::Map(_)) = (&args[0], &args[1]) else {
+    let (DataType::Map(first), DataType::Map(second)) = (&args[0], &args[1]) else {
         return Err(illegal_argument(&call.name, 0, &args[0]));
     };
-    if args[0] != args[1] {
-        return Err(illegal_argument(&call.name, 1, &args[1]));
-    }
-    let key = first.key.clone();
+    let (key, key_casters) = super::common(&[first.key.clone(), second.key.clone()])?;
+    let (value, value_casters) = super::common(&[first.value.clone(), second.value.clone()])?;
+    let output = DataType::map(key.clone(), value)?;
     let collation = call.collation;
     Ok((
         body(move |inputs| {
@@ -665,27 +664,25 @@ fn update(call: &Call, args: &[DataType]) -> Result<(Body, DataType)> {
             else {
                 return Ok(Value::Null);
             };
-            let mut out = Vec::with_capacity(first_entries.len() + second_entries.len());
-            out.extend(
-                first_entries
-                    .iter()
-                    .filter(|(candidate, _)| {
-                        !second_entries.iter().any(|(replacement, _)| {
-                            compare_values(
-                                &key,
-                                candidate,
-                                replacement,
-                                NullOrder::Greatest,
-                                collation,
-                            )
-                            .is_eq()
-                        })
-                    })
-                    .cloned(),
-            );
-            out.extend(second_entries.iter().cloned());
+            let mut cast_second = Vec::with_capacity(second_entries.len());
+            for (k, v) in second_entries {
+                cast_second.push((
+                    key_casters[1].cast(k.clone())?,
+                    value_casters[1].cast(v.clone())?,
+                ));
+            }
+            let mut out = Vec::with_capacity(first_entries.len() + cast_second.len());
+            for (k, v) in first_entries {
+                let ck = key_casters[0].cast(k.clone())?;
+                if !cast_second.iter().any(|(replacement, _)| {
+                    compare_values(&key, &ck, replacement, NullOrder::Greatest, collation).is_eq()
+                }) {
+                    out.push((ck, value_casters[0].cast(v.clone())?));
+                }
+            }
+            out.extend(cast_second);
             Ok(Value::Map(out.into_boxed_slice()))
         }),
-        args[0].clone(),
+        output,
     ))
 }

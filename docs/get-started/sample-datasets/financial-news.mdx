@@ -1,0 +1,117 @@
+---
+title: "Financial News Articles"
+description: "Load 153,121 full-length financial news articles from remote Parquet into CoordinatorDB to search headlines and article bodies by relevance."
+language: en
+navigation:
+  label: "Financial News"
+---
+
+# Financial News Articles
+
+This financial journalism corpus contains **153,121 full-length Reuters and market news articles** averaging 2,466 characters each, covering central bank policy, corporate earnings, mergers and acquisitions, and commodities. Index both headlines and full article bodies independently for fast financial search and RAG retrieval.
+
+| Property | Value |
+| --- | --- |
+| Source | Financial News Articles Corpus (Reuters / Market News) |
+| License | CC0 / Public News Research Corpus |
+| Format | `parquet` (Zstd, `news-0.parquet`) |
+| Size | 159.3 MB |
+| Rows | 153,121 full articles |
+| Use cases | Financial news search, headline monitoring, RAG document retrieval |
+
+<Steps>
+  <Step title="Create the news articles table">
+    Attach separate full-text indexes to `title` and `body` so you can search crisp headlines or deep article text independently:
+
+    ```sql
+    CREATE TABLE financial_news (
+        title String,
+        body String,
+        url String,
+        INDEX idx_title title TYPE full_text('simple') GRANULARITY 64,
+        INDEX idx_body body TYPE full_text('simple') GRANULARITY 64
+    )
+    ENGINE = MergeColumns
+    ORDER BY title;
+    ```
+  </Step>
+
+  <Step title="Load all 153K articles directly from remote Parquet">
+    Stream `news-0.parquet` straight from its URL into `financial_news`:
+
+    ```sql
+    INSERT INTO financial_news
+    SELECT
+        coalesce(title, ''),
+        coalesce(text, ''),
+        coalesce(url, '')
+    FROM url('https://datasets.coordinatordb.com/sample-datasets/ai-search/financial-news/news-0.parquet');
+    ```
+
+    Verify the article count and average body length:
+
+    ```sql
+    SELECT
+        count() AS articles,
+        round(avg(length(body)), 0) AS avg_chars
+    FROM financial_news;
+    ```
+
+    ::: sql-output
+    | articles | avg_chars |
+    | ---: | ---: |
+    | 153121 | 2466 |
+    :::
+  </Step>
+
+  <Step title="Search monetary policy and M&A coverage">
+    Rank full article bodies for Federal Reserve interest-rate and inflation coverage:
+
+    ```sql
+    SELECT
+        title,
+        bm25(body, 'federal reserve interest rate inflation') AS score
+    FROM financial_news
+    ORDER BY bm25(body, 'federal reserve interest rate inflation') DESC
+    LIMIT 6;
+    ```
+
+    ::: sql-output
+    | title | score |
+    | --- | ---: |
+    | Fed's Evans says no rate hikes needed before mid-2018 | 24.163068763311315 |
+    | Fed's Rosengren urges study of creating target range for inflation | 24.04467704240794 |
+    | Fed's Kashkari tweets skepticism on inflation after data | 23.445251019066536 |
+    | DIARY-Top Economic Events to Feb 27 | 23.234121295839163 |
+    | DIARY-Top Economic Events to Feb 27 | 23.214769952122698 |
+    | DIARY-Top Economic Events to Feb 27 | 23.105544950535453 |
+    :::
+
+    Search headlines directly for billion-dollar acquisitions and mergers:
+
+    ```sql
+    SELECT
+        title,
+        bm25(title, 'acquisition merger billion') AS score
+    FROM financial_news
+    ORDER BY bm25(title, 'acquisition merger billion') DESC
+    LIMIT 6;
+    ```
+
+    ::: sql-output
+    | title | score |
+    | --- | ---: |
+    | BRIEF-Global Partner Acquisition, Purple Innovation Revise Merger Agreement | 11.261209023727506 |
+    | M III Acquisition Corp. Completes Merger With IEA Services LLC | 10.823007892315475 |
+    | EU clears Essilor's 48 billion euro merger with Luxottica | 10.594187460691039 |
+    | Genworth, Oceanwide renew application for $2.7 billion merger assent | 10.594187460691039 |
+    | Biotech's $20 billion Merger Monday sparks hope for more deals | 10.197382419231186 |
+    | Global Partner Acquisition Corp. and Purple Innovation, LLC Announce Revised Merger Agreement | 10.041527221740889 |
+    :::
+  </Step>
+</Steps>
+
+## Next Steps
+
+- Build a hybrid keyword-and-vector knowledge base in [Build a RAG Knowledge Base with Hybrid Search](../../guides/ai-agents/build-a-rag-knowledge-base.mdx).
+- Pair market news with live-style crypto tick streams in [Binance BTC/USDT Market Ticks](./binance-ticks.mdx).

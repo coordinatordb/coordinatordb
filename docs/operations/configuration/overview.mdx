@@ -51,7 +51,7 @@ SETTINGS max_query_time = 30;
 | signup | 1 |
 :::
 
-## Query Settings Reference (All 33 Settings)
+## Query Settings Reference (All 37 Settings)
 
 ### Execution, Memory, and Mutations
 
@@ -216,6 +216,7 @@ All server-wide settings live under `<coordinator>` in `config.xml` (unknown tag
 | Section | Key Options | Documentation |
 | --- | --- | --- |
 | `<storage>` | `<data_dir>`, `<max_segment_size>` (1G), `<recovery_journal>`, `<default_policy>`, `<disks>`, `<volumes>`, `<policies>` | [Disks & Policies](../storage/disks-and-policies.mdx), [Backup & PITR](../storage/backup-and-restore.mdx) |
+| `<connections>` | Named `<connection>` entries (`<type>s3\|r2</type>`, `<endpoint>`, `<bucket>`, `<region>`, credentials) for `s3()` / `r2()` | [Data Sources](../../data/data-sources.mdx) |
 | `<native>` | `<host>` (`127.0.0.1`), `<port>` (`24700`), `<max_message_size>` (`16M`), `<tls><enabled>/<certificate>/<private_key>` | [Server Setup](../../server/setup.mdx), [Security](../security/overview.mdx) |
 | `<http>` | `<enabled>` (`true`), `<host>` (`127.0.0.1`, loopback-only), `<port>` (`24702`), `<playground><enabled>/<max_upload_size>` (1G) | [HTTP API](../../server/http-api.mdx), [Playground](../../server/playground.mdx) |
 | `<security>` | `<users_file>`, `<audit_log>` | [Security](../security/overview.mdx), [Logging](../logging.mdx) |

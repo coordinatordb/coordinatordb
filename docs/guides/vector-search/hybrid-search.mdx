@@ -60,9 +60,9 @@ LIMIT 3;
 ::: sql-output
 | id | title | dist |
 | ---: | --- | ---: |
-| 3 | Hybrid Search | 0.0299 |
-| 2 | Vector Search | 0.1235 |
-| 1 | Columnar Storage | 0.3712 |
+| 3 | Hybrid Search | 0.0204 |
+| 2 | Vector Search | 0.1271 |
+| 1 | Columnar Storage | 0.3768 |
 :::
 
 You can add a regular `WHERE` clause (such as `WHERE category = 'guides'`) alongside vector search. By default (`vector_search_filter_strategy = 'auto'`), CoordinatorDB checks how selective your filter is and expands HNSW candidates automatically so you still get a full `LIMIT` of matches.
@@ -74,21 +74,29 @@ BM25 scores and cosine distances are on completely different scales, so adding t
 ```sql
 WITH
     text_hits AS (
-        SELECT id, row_number() OVER () AS rnk
+        SELECT id, bm25(body, 'embeddings search') AS relevance
         FROM docs
         ORDER BY bm25(body, 'embeddings search') DESC
         LIMIT 20
     ),
+    text_ranked AS (
+        SELECT id, row_number() OVER (ORDER BY relevance DESC) AS rnk
+        FROM text_hits
+    ),
     vec_hits AS (
-        SELECT id, row_number() OVER () AS rnk
+        SELECT id, cosine_distance(embedding, [0.5, 0.7, 0.0]) AS dist
         FROM docs
         ORDER BY cosine_distance(embedding, [0.5, 0.7, 0.0]) ASC
         LIMIT 20
     ),
+    vec_ranked AS (
+        SELECT id, row_number() OVER (ORDER BY dist ASC) AS rnk
+        FROM vec_hits
+    ),
     fused AS (
-        SELECT id, rrf_score(rnk) AS score FROM text_hits
+        SELECT id, rrf_score(rnk) AS score FROM text_ranked
         UNION ALL
-        SELECT id, rrf_score(rnk) AS score FROM vec_hits
+        SELECT id, rrf_score(rnk) AS score FROM vec_ranked
     )
 SELECT d.id, d.title, round(sum(f.score), 4) AS hybrid_score
 FROM fused AS f

@@ -94,7 +94,7 @@ SYSTEM FLUSH LOGS system.client_history;
 
 SELECT entry_id, database_name, recorded_at, command
 FROM system.client_history
-WHERE command ILIKE '%CREATE TABLE%'
+WHERE lower(command) LIKE '%create table%'
 ORDER BY entry_id DESC
 LIMIT 5;
 ```

@@ -1,0 +1,172 @@
+---
+title: "US Patents & California Road Network"
+description: "Load 16.5 million US patent citations and 5.5 million California road edges directly from compressed SNAP edge lists into CoordinatorDB."
+language: en
+navigation:
+  label: "US Patents & CA Roads"
+---
+
+# US Patents & California Road Network
+
+These two classic [Stanford SNAP](https://snap.stanford.edu/data/) large-graph datasets test high-volume edge ingestion and traversal in CoordinatorDB: **16,518,948 directed US patent citations** (`cit-Patents.tsv.gz`, 1975–1999) and **5,533,214 directed road segments** connecting nearly two million California intersections (`roadNet-CA.tsv.gz`). Both files begin with `#` comment headers that CoordinatorDB skips automatically during ingest.
+
+| Property | Value |
+| --- | --- |
+| Source | Stanford Network Analysis Project (SNAP / NBER) |
+| License | Open Research Data |
+| Format | `tsv` + gzip with `#` comment headers (`cit-Patents.tsv.gz` & `roadNet-CA.tsv.gz`) |
+| Size | 81.2 MB (`patents`) + 17.1 MB (`roads`) compressed |
+| Rows | 16,518,948 patent citations + 5,533,214 road edges |
+| Use cases | Large-scale graph storage, citation ranking, degree histograms, breadth-first search |
+
+<Steps>
+  <Step title="Create the citation and road-network tables">
+    Sort both edge lists by `(source, target)` so outgoing neighbor lookups scan compact, contiguous ranges:
+
+    ```sql
+    CREATE TABLE patent_citations (
+        citing_id UInt32,
+        cited_id UInt32
+    )
+    ENGINE = MergeColumns
+    ORDER BY (citing_id, cited_id);
+
+    CREATE TABLE ca_roads (
+        from_node UInt32,
+        to_node UInt32
+    )
+    ENGINE = MergeColumns
+    ORDER BY (from_node, to_node);
+    ```
+  </Step>
+
+  <Step title="Load 22 million edges directly from the compressed URLs">
+    Use the `regexp` input format with `regexp_skip_unmatched_lines = 1` so CoordinatorDB automatically ignores the `#` comment header lines while streaming both `.tsv.gz` files:
+
+    ```sql
+    SET regexp_pattern = '^(\d+)\t(\d+)\r?$', regexp_skip_unmatched_lines = 1;
+
+    INSERT INTO patent_citations
+    SELECT citing_id, cited_id
+    FROM url(
+        'https://datasets.coordinatordb.com/sample-datasets/graphs/patents-roads/cit-Patents.tsv.gz',
+        'regexp',
+        'citing_id UInt32, cited_id UInt32'
+    );
+
+    INSERT INTO ca_roads
+    SELECT from_node, to_node
+    FROM url(
+        'https://datasets.coordinatordb.com/sample-datasets/graphs/patents-roads/roadNet-CA.tsv.gz',
+        'regexp',
+        'from_node UInt32, to_node UInt32'
+    );
+    ```
+
+    Verify both edge counts:
+
+    ```sql
+    SELECT
+        (SELECT count() FROM patent_citations) AS patent_edges,
+        (SELECT count() FROM ca_roads) AS road_edges;
+    ```
+
+    ::: sql-output
+    | patent_edges | road_edges |
+    | ---: | ---: |
+    | 16518948 | 5533214 |
+    :::
+  </Step>
+
+  <Step title="Rank top-cited patents and traverse the California road grid">
+    Find the most heavily cited US patents across all 16.5 million citation edges:
+
+    ```sql
+    SELECT
+        cited_id AS patent_id,
+        count() AS citations
+    FROM patent_citations
+    GROUP BY cited_id
+    ORDER BY citations DESC
+    LIMIT 8;
+    ```
+
+    ::: sql-output
+    | patent_id | citations |
+    | ---: | ---: |
+    | 4723129 | 779 |
+    | 4463359 | 716 |
+    | 4740796 | 678 |
+    | 4345262 | 658 |
+    | 4558333 | 654 |
+    | 4313124 | 633 |
+    | 4683195 | 630 |
+    | 4459600 | 613 |
+    :::
+
+    Compute the intersection degree histogram of the California road network (notice how three-way T-junctions dominate with 971K intersections):
+
+    ```sql
+    SELECT
+        degree,
+        count() AS intersections
+    FROM (
+        SELECT from_node, count() AS degree
+        FROM ca_roads
+        GROUP BY from_node
+    )
+    GROUP BY degree
+    ORDER BY degree
+    LIMIT 8;
+    ```
+
+    ::: sql-output
+    | degree | intersections |
+    | ---: | ---: |
+    | 1 | 321027 |
+    | 2 | 204754 |
+    | 3 | 971276 |
+    | 4 | 454208 |
+    | 5 | 11847 |
+    | 6 | 1917 |
+    | 7 | 143 |
+    | 8 | 30 |
+    :::
+
+    Run a 6-hop breadth-first expansion starting from intersection `0`:
+
+    ```sql
+    WITH RECURSIVE bfs AS (
+        SELECT 0::UInt32 AS node, 0::UInt8 AS hops
+        UNION ALL
+        SELECT r.to_node, b.hops + 1
+        FROM ca_roads AS r
+        INNER JOIN bfs AS b ON r.from_node = b.node
+        WHERE b.hops < 6
+    )
+    SELECT
+        hops,
+        count(DISTINCT node) AS intersections
+    FROM bfs
+    GROUP BY hops
+    ORDER BY hops;
+    ```
+
+    ::: sql-output
+    | hops | intersections |
+    | ---: | ---: |
+    | 0 | 1 |
+    | 1 | 3 |
+    | 2 | 6 |
+    | 3 | 11 |
+    | 4 | 22 |
+    | 5 | 38 |
+    | 6 | 66 |
+    :::
+  </Step>
+</Steps>
+
+## Next Steps
+
+- Learn cycle prevention and path tracking in [Find Shortest Paths and Avoid Cycles](../../guides/graphs/find-shortest-paths-and-cycles.mdx).
+- Explore airline connections in [OpenFlights Airline Network](./openflights.mdx).

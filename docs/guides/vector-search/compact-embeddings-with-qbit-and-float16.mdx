@@ -89,8 +89,8 @@ LIMIT 2;
 ::: sql-output
 | id | title | approx_dist |
 | ---: | --- | ---: |
-| 2 | Vector Compression | 0.0253 |
-| 4 | Partition Pruning | 0.0714 |
+| 2 | Vector Compression | 0.0667 |
+| 4 | Partition Pruning | 0.0703 |
 :::
 
 Verify with `EXPLAIN` that CoordinatorDB reads only those 6 bit planes:
@@ -136,7 +136,7 @@ LIMIT 2;
 ::: sql-output
 | id | title | exact_dist |
 | ---: | --- | ---: |
-| 2 | Vector Compression | 0.2236 |
+| 2 | Vector Compression | 0.2238 |
 | 4 | Partition Pruning | 0.3742 |
 :::
 

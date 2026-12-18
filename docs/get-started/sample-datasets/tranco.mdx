@@ -1,0 +1,150 @@
+---
+title: "Tranco Top 1M Websites"
+description: "Load the Tranco research ranking of the top 1 million internet domains directly from a remote ZIP archive into CoordinatorDB."
+language: en
+navigation:
+  label: "Tranco Top 1M"
+---
+
+# Tranco Top 1M Websites
+
+[Tranco](https://tranco-list.eu/) publishes a research-oriented, manipulation-resistant ranking of the **top 1,000,000 domains on the web** averaged across multiple DNS and web traffic lists. Use this compact `.zip` dataset to enrich security logs, classify hostnames, and inspect top-level domain (TLD) distributions.
+
+| Property | Value |
+| --- | --- |
+| Source | Tranco Research Project (KU Leuven & CISPA) |
+| License | Open Research Data |
+| Format | `zip` containing headerless `csv` (`top-1m.csv.zip`) |
+| Size | 9.2 MB compressed |
+| Rows | 1,000,000 ranked domains across 1,013 TLDs |
+| Use cases | Domain lookup tables, DNS/security enrichment, TLD market share |
+
+<Steps>
+  <Step title="Create the domains table">
+    Sort by `rank` so top-N lookups and range filters return instantaneously:
+
+    ```sql
+    CREATE TABLE tranco_domains (
+        rank UInt32,
+        domain String,
+        tld LowCardinality(String)
+    )
+    ENGINE = MergeColumns
+    ORDER BY rank;
+    ```
+  </Step>
+
+  <Step title="Load all 1 million domains directly from the ZIP archive">
+    CoordinatorDB opens the single-file `.zip` archive over HTTP and extracts the top-level domain from each hostname during ingest:
+
+    ```sql
+    INSERT INTO tranco_domains
+    SELECT
+        rank,
+        domain,
+        array_element(split_by_char('.', domain), -1) AS tld
+    FROM url(
+        'https://datasets.coordinatordb.com/sample-datasets/events-logs/tranco/top-1m.csv.zip',
+        'csv',
+        'rank UInt32, domain String'
+    );
+    ```
+
+    Confirm the total domain and TLD counts:
+
+    ```sql
+    SELECT
+        count() AS domains,
+        count(DISTINCT tld) AS tlds
+    FROM tranco_domains;
+    ```
+
+    ::: sql-output
+    | domains | tlds |
+    | ---: | ---: |
+    | 1000000 | 1013 |
+    :::
+  </Step>
+
+  <Step title="Explore the top domains and TLD rankings">
+    List the ten highest-ranked domains worldwide:
+
+    ```sql
+    SELECT rank, domain
+    FROM tranco_domains
+    ORDER BY rank
+    LIMIT 10;
+    ```
+
+    ::: sql-output
+    | rank | domain |
+    | ---: | --- |
+    | 1 | google.com |
+    | 2 | cloudflare.com |
+    | 3 | ezviz7.com |
+    | 4 | amazonaws.com |
+    | 5 | facebook.com |
+    | 6 | fbcdn.net |
+    | 7 | googleapis.com |
+    | 8 | youtube.com |
+    | 9 | gstatic.com |
+    | 10 | microsoft.com |
+    :::
+
+    Count domains per top-level domain along with the highest rank in each extension:
+
+    ```sql
+    SELECT
+        tld,
+        count() AS domains,
+        min(rank) AS top_rank
+    FROM tranco_domains
+    GROUP BY tld
+    ORDER BY domains DESC
+    LIMIT 10;
+    ```
+
+    ::: sql-output
+    | tld | domains | top_rank |
+    | --- | ---: | ---: |
+    | com | 422390 | 1 |
+    | net | 45121 | 6 |
+    | org | 41384 | 36 |
+    | uk | 34912 | 248 |
+    | de | 32461 | 125 |
+    | ru | 31431 | 26 |
+    | nl | 16644 | 1173 |
+    | jp | 16264 | 466 |
+    | it | 14954 | 225 |
+    | br | 14719 | 568 |
+    :::
+
+    Filter for the highest-ranked developer `.dev` domains:
+
+    ```sql
+    SELECT rank, domain
+    FROM tranco_domains
+    WHERE tld = 'dev'
+    ORDER BY rank
+    LIMIT 8;
+    ```
+
+    ::: sql-output
+    | rank | domain |
+    | ---: | --- |
+    | 84 | aws.dev |
+    | 110 | workers.dev |
+    | 120 | amazon.dev |
+    | 182 | pages.dev |
+    | 1059 | epicgames.dev |
+    | 2124 | web.dev |
+    | 2260 | mam.dev |
+    | 2421 | crm.dev |
+    :::
+  </Step>
+</Steps>
+
+## Next Steps
+
+- Accelerate domain enrichment lookups with in-memory dictionaries in [Accelerate Lookups with Projections and Dictionaries](../../guides/performance/accelerate-lookups-with-projections-and-dictionaries.mdx).
+- Explore developer activity streams in [GitHub Archive Events](./github-archive.mdx).

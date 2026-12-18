@@ -1,0 +1,164 @@
+---
+title: "Linux Server Syslog (LogHub)"
+description: "Stream real Linux server syslog lines directly from a remote TAR.GZ archive into CoordinatorDB to inspect daemon activity and hunt failed logins."
+language: en
+navigation:
+  label: "Linux Server Syslog"
+---
+
+# Linux Server Syslog (LogHub)
+
+The [LogHub](https://github.com/logpai/loghub) Linux dataset captures **25,549 real syslog messages** from a production Linux host (`Linux.log`) packaged inside a compact `.tar.gz` archive. CoordinatorDB opens the remote `.tar.gz` archive automatically, parses raw syslog lines into structured columns, and indexes message bodies for instant security triage.
+
+| Property | Value |
+| --- | --- |
+| Source | LogPAI / LogHub (Zenodo) |
+| License | MIT / Research Open Data |
+| Format | `tar.gz` containing raw syslog text (`Linux.tar.gz`) |
+| Size | 220 KB compressed (2.3 MB uncompressed) |
+| Rows | 25,549 structured log lines |
+| Use cases | Server log parsing, failed-login hunting, full-text incident triage |
+
+<Steps>
+  <Step title="Create the syslog table">
+    Sort by `(service, month, day, log_time)` and attach a full-text index to `message` for fast log search:
+
+    ```sql
+    CREATE TABLE linux_syslog (
+        month LowCardinality(String),
+        day UInt8,
+        log_time String,
+        host LowCardinality(String),
+        service LowCardinality(String),
+        message String,
+        INDEX idx_msg message TYPE full_text('simple') GRANULARITY 64
+    )
+    ENGINE = MergeColumns
+    ORDER BY (service, month, day, log_time);
+    ```
+  </Step>
+
+  <Step title="Parse and load directly from the TAR.GZ archive">
+    Because `Linux.tar.gz` contains a single log file (`Linux.log`), CoordinatorDB opens it automatically from the URL while extracting timestamp, host, daemon, and message fields with a regular expression:
+
+    ```sql
+    INSERT INTO linux_syslog
+    SELECT
+        g[1],
+        to_uint8_or_zero(g[2]),
+        g[3],
+        g[4],
+        g[5],
+        g[6]
+    FROM (
+        SELECT regex_extract_groups(
+            line,
+            '^([A-Z][a-z]{2})\s+(\d+)\s+(\d\d:\d\d:\d\d)\s+(\S+)\s+([^:]+):\s*(.*)$'
+        ) AS g
+        FROM url(
+            'https://datasets.coordinatordb.com/sample-datasets/events-logs/linux-syslog/Linux.tar.gz',
+            'tsv',
+            'line String'
+        )
+    )
+    WHERE length(g) = 6;
+    ```
+
+    Verify the total log lines and unique service entries:
+
+    ```sql
+    SELECT
+        count() AS log_lines,
+        count(DISTINCT service) AS services
+    FROM linux_syslog;
+    ```
+
+    ::: sql-output
+    | log_lines | services |
+    | ---: | ---: |
+    | 25549 | 8397 |
+    :::
+  </Step>
+
+  <Step title="Rank noisy daemons and investigate failed logins">
+    Strip process IDs (such as `[19993]`) to see which system daemons generate the most log volume:
+
+    ```sql
+    SELECT
+        split_by_char('[', service)[1] AS daemon,
+        count() AS lines
+    FROM linux_syslog
+    GROUP BY daemon
+    ORDER BY lines DESC
+    LIMIT 8;
+    ```
+
+    ::: sql-output
+    | daemon | lines |
+    | --- | ---: |
+    | kernel | 13670 |
+    | sshd(pam_unix) | 4996 |
+    | ftpd | 3453 |
+    | su(pam_unix) | 944 |
+    | udev | 484 |
+    | named | 320 |
+    | logrotate | 231 |
+    | telnetd | 179 |
+    :::
+
+    Search log messages for authentication failures using relevance ranking:
+
+    ```sql
+    SELECT
+        month,
+        day,
+        log_time,
+        service,
+        bm25(message, 'authentication failure') AS score,
+        substring(message, 1, 75) AS preview
+    FROM linux_syslog
+    ORDER BY bm25(message, 'authentication failure') DESC
+    LIMIT 5;
+    ```
+
+    ::: sql-output
+    | month | day | log_time | service | score | preview |
+    | --- | ---: | --- | --- | ---: | --- |
+    | Aug | 8 | 09:57:43 | login[19993] | 4.048304496425047 | FAILED LOGIN 1 FROM (null) FOR   , Authentication failure |
+    | Aug | 8 | 09:57:43 | login[19993] | 4.048304496425047 | FAILED LOGIN 2 FROM (null) FOR , Authentication failure |
+    | Aug | 5 | 05:01:30 | login[25160] | 4.048304496425047 | FAILED LOGIN 1 FROM (null) FOR    , Authentication failure |
+    | Aug | 5 | 05:01:30 | login[25160] | 4.048304496425047 | FAILED LOGIN 2 FROM (null) FOR , Authentication failure |
+    | Aug | 8 | 06:26:26 | login[2831] | 3.8769277504393393 | FAILED LOGIN 1 FROM (null) FOR root, Authentication failure |
+    :::
+
+    Extract `rhost=` IP addresses from failed SSH authentication attempts to spot brute-force sources:
+
+    ```sql
+    SELECT
+        regex_extract(message, 'rhost=([0-9.]+)') AS source_ip,
+        count() AS failed_attempts
+    FROM linux_syslog
+    WHERE message LIKE '%authentication failure%'
+    GROUP BY source_ip
+    HAVING source_ip != ''
+    ORDER BY failed_attempts DESC
+    LIMIT 6;
+    ```
+
+    ::: sql-output
+    | source_ip | failed_attempts |
+    | --- | ---: |
+    | 219.150.28.34 | 85 |
+    | 219.72.254.36 | 83 |
+    | 65.168.94.4 | 81 |
+    | 150.183.249.110 | 80 |
+    | 220.82.197.48 | 80 |
+    | 210.109.97.31 | 70 |
+    :::
+  </Step>
+</Steps>
+
+## Next Steps
+
+- Explore distributed cluster anomaly traces in [HDFS Distributed Logs](./hdfs-logs.mdx).
+- Design production log schemas with retention policies in [Store and Search Application Logs](../../guides/use-cases/logs-and-observability.mdx).

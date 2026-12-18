@@ -1,0 +1,177 @@
+---
+title: "NOAA Marine Vessel Tracking (AIS)"
+description: "Load 8.16 million real ship GPS pings from 15,932 vessels directly from a remote NOAA ZIP archive into CoordinatorDB for maritime mapping and speed analysis."
+language: en
+navigation:
+  label: "Marine Vessel Tracking"
+---
+
+# NOAA Marine Vessel Tracking (AIS)
+
+The [NOAA MarineCadastre AIS](https://marinecadastre.gov/ais/) dataset records Automatic Identification System (AIS) radio broadcasts from commercial ships, ferries, tankers, and tugs operating in US coastal waters. This single-day snapshot (`AIS_2023_01_01.zip`, 304 MB) contains **8,156,509 GPS pings** from **15,932 unique vessels** with latitude, longitude, speed over ground (knots), heading, vessel type, and dimensions.
+
+| Property | Value |
+| --- | --- |
+| Source | NOAA & US Coast Guard (MarineCadastre) |
+| License | Public Domain (US Government) |
+| Format | `zip` containing `csv_with_column_names` (`AIS_2023_01_01.zip`) |
+| Size | 304.3 MB compressed (836 MB uncompressed) |
+| Rows | 8,156,509 GPS pings across 15,932 vessels |
+| Use cases | Maritime fleet tracking, shipping lane heatmaps, moving-object telemetry |
+
+<Steps>
+  <Step title="Create the vessel tracking table">
+    Sort by `(mmsi, ts)` so per-ship tracks scan sequentially and compress timestamps with `DoubleDelta`:
+
+    ```sql
+    CREATE TABLE marine_ais (
+        mmsi UInt64,
+        ts DateTime CODEC(DoubleDelta, LZ4),
+        lat Float64,
+        lon Float64,
+        sog Float32,
+        vessel_name String,
+        vessel_type UInt16,
+        length_m Nullable(UInt16),
+        transceiver LowCardinality(String)
+    )
+    ENGINE = MergeColumns
+    ORDER BY (mmsi, ts);
+    ```
+  </Step>
+
+  <Step title="Load all 8.16 million GPS pings from the ZIP archive">
+    Because `AIS_2023_01_01.zip` is 304 MB compressed (836 MB uncompressed), download it once into `user_files/` for fast local loading (or replace `file(...)` with `url('https://datasets.coordinatordb.com/sample-datasets/maps/marine-ais/AIS_2023_01_01.zip', 'csv_with_column_names')` to stream directly):
+
+    ```bash
+    curl -fSL --create-dirs \
+      -o ./my-db/user_files/maps/marine-ais/AIS_2023_01_01.zip \
+      "https://datasets.coordinatordb.com/sample-datasets/maps/marine-ais/AIS_2023_01_01.zip"
+    ```
+
+    CoordinatorDB opens the single-file `.zip` archive automatically and streams all 8.16 million rows into `marine_ais`:
+
+    ```sql
+    INSERT INTO marine_ais
+    SELECT
+        to_uint64(coalesce(MMSI, 0)),
+        BaseDateTime,
+        coalesce(LAT, 0.0),
+        coalesce(LON, 0.0),
+        to_float32(coalesce(SOG, 0.0)),
+        coalesce(VesselName, ''),
+        to_uint16(coalesce(VesselType, 0)),
+        to_uint16(Length),
+        coalesce(TransceiverClass, '')
+    FROM file(
+        'maps/marine-ais/AIS_2023_01_01.zip',
+        'csv_with_column_names'
+    )
+    WHERE BaseDateTime IS NOT NULL;
+    ```
+
+    Verify the ping count, distinct ships, and 24-hour coverage:
+
+    ```sql
+    SELECT
+        count() AS pings,
+        count(DISTINCT mmsi) AS vessels,
+        min(ts) AS first_ping,
+        max(ts) AS last_ping
+    FROM marine_ais;
+    ```
+
+    ::: sql-output
+    | pings | vessels | first_ping | last_ping |
+    | ---: | ---: | --- | --- |
+    | 8156509 | 15932 | 2023-01-01 00:00:00 | 2023-01-01 23:59:59 |
+    :::
+  </Step>
+
+  <Step title="Map congested maritime hexagons, fastest ferries, and traffic windows">
+    Group pings into resolution-4 H3 hexagons to find the busiest harbors and coastal shipping corridors:
+
+    ```sql
+    SELECT
+        h3_lat_lng_to_cell(lat, lon, 4) AS h3_cell,
+        count() AS pings,
+        count(DISTINCT mmsi) AS vessels,
+        round(avg(sog), 1) AS avg_knots
+    FROM marine_ais
+    GROUP BY h3_cell
+    ORDER BY vessels DESC
+    LIMIT 6;
+    ```
+
+    ::: sql-output
+    | h3_cell | pings | vessels | avg_knots |
+    | ---: | ---: | ---: | ---: |
+    | 595193501273030655 | 299104 | 690 | 0.4 |
+    | 595682491889614847 | 219520 | 681 | 2.2 |
+    | 595678849757347839 | 301088 | 484 | 0.5 |
+    | 595682500479549439 | 87287 | 382 | 1.8 |
+    | 595182179739238399 | 134709 | 352 | 1.5 |
+    | 595683419602550783 | 83757 | 339 | 1.1 |
+    :::
+
+    Find the fastest continuously moving vessels (high-speed passenger ferries such as Key West Express and Halunder Jet top the list):
+
+    ```sql
+    SELECT
+        mmsi,
+        any(vessel_name) AS name,
+        any(vessel_type) AS vtype,
+        count() AS pings,
+        round(max(sog), 1) AS max_knots,
+        round(avg(sog), 1) AS avg_knots
+    FROM marine_ais
+    WHERE vessel_name != '' AND sog BETWEEN 1 AND 50
+    GROUP BY mmsi
+    HAVING pings >= 200
+    ORDER BY avg_knots DESC
+    LIMIT 6;
+    ```
+
+    ::: sql-output
+    | mmsi | name | vtype | pings | max_knots | avg_knots |
+    | ---: | --- | ---: | ---: | ---: | ---: |
+    | 338467292 | SKIRT CHASER | 37 | 255 | 48 | 32.8 |
+    | 367098340 | KEY WEST EXPRESS | 60 | 434 | 35 | 30.2 |
+    | 338319112 | SALT SHAKER | 30 | 233 | 34.4 | 28 |
+    | 366989380 | MARE ISLAND | 60 | 227 | 36.3 | 25.7 |
+    | 212259000 | HALUNDER JET | 60 | 251 | 30.3 | 25.4 |
+    | 367145870 | IYANOUGH | 60 | 459 | 35.5 | 25.2 |
+    :::
+
+    Track active vs. underway vessels (`sog >= 5` knots) in 3-hour windows across the day:
+
+    ```sql
+    SELECT
+        start_of_interval(ts, INTERVAL 3 HOUR) AS window_start,
+        count() AS pings,
+        count(DISTINCT mmsi) AS active_vessels,
+        count(DISTINCT mmsi) FILTER (WHERE sog >= 5) AS moving_vessels
+    FROM marine_ais
+    GROUP BY window_start
+    ORDER BY window_start;
+    ```
+
+    ::: sql-output
+    | window_start | pings | active_vessels | moving_vessels |
+    | --- | ---: | ---: | ---: |
+    | 2023-01-01 00:00:00 | 1042066 | 13322 | 2895 |
+    | 2023-01-01 03:00:00 | 1022614 | 13136 | 2288 |
+    | 2023-01-01 06:00:00 | 1009999 | 12963 | 1743 |
+    | 2023-01-01 09:00:00 | 1001833 | 12930 | 1727 |
+    | 2023-01-01 12:00:00 | 994527 | 13120 | 2188 |
+    | 2023-01-01 15:00:00 | 1021087 | 13431 | 3125 |
+    | 2023-01-01 18:00:00 | 1041554 | 13492 | 3661 |
+    | 2023-01-01 21:00:00 | 1022829 | 13346 | 3323 |
+    :::
+  </Step>
+</Steps>
+
+## Next Steps
+
+- Build hexagonal heatmaps and radius lookups in [Build H3 Heatmaps and Proximity Search](../../guides/geo/build-h3-heatmaps-and-proximity-search.mdx).
+- Explore urban bike-share tracks in [NYC Citi Bike 2024 Trips](./citibike.mdx).

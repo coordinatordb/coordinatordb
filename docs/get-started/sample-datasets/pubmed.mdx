@@ -1,51 +1,37 @@
 ---
-title: "PubMed Biomedical Articles and QA"
-description: "Load 211,269 PubMed clinical QA records and 23,985 full research articles into CoordinatorDB for biomedical literature search."
+title: "PubMedQA Biomedical Corpus"
+description: "Load 211,269 PubMed clinical question-answer records directly from remote Parquet into CoordinatorDB for biomedical literature search."
 language: en
 navigation:
-  label: "PubMed Biomedical"
+  label: "PubMedQA Biomedical"
 ---
 
-# PubMed Biomedical Articles and QA
+# PubMedQA Biomedical Corpus
 
-This biomedical collection includes **211,269 clinical question-answer pairs** (`pubmedqa-artificial.parquet`) with yes/no verdicts, plus **23,985 full research articles and abstracts** (`pubmed-articles-0.parquet`).
+This biomedical research collection contains **211,269 clinical question-answer pairs** (`pubmedqa-artificial.parquet`, 145.4 MB) derived from NIH PubMed abstracts, complete with yes/no verdicts, structured contexts, and long-form clinical summaries.
 
 | Property | Value |
 | --- | --- |
-| Source | NIH / NLM PubMed (PubMedQA & PubMed Articles) |
+| Source | NIH / NLM PubMed (PubMedQA) |
 | License | MIT / Public biomedical research corpus |
-| Format | `parquet` (Zstd) |
-| Size | 145.4 MB (`pubmedqa-artificial.parquet`), 127.1 MB (`pubmed-articles-0.parquet`) |
-| Rows | 211,269 QA pairs + 23,985 full articles |
+| Format | `parquet` (Zstd, `pubmedqa-artificial.parquet`) |
+| Size | 145.4 MB |
+| Rows | 211,269 clinical QA pairs |
 | Use cases | Medical literature search, clinical QA filtering, research retrieval |
 
 <Steps>
-  <Step title="Download the Parquet files">
-    Download `pubmedqa-artificial.parquet` (and optionally `pubmed-articles-0.parquet`) into `user_files/`:
-
-    ```bash
-    curl -fSL --create-dirs \
-      -o ./my-db/user_files/ai-search/pubmed/pubmedqa-artificial.parquet \
-      "https://datasets.coordinatordb.com/sample-datasets/ai-search/pubmed/pubmedqa-artificial.parquet"
-
-    curl -fSL --create-dirs \
-      -o ./my-db/user_files/ai-search/pubmed/pubmed-articles-0.parquet \
-      "https://datasets.coordinatordb.com/sample-datasets/ai-search/pubmed/pubmed-articles-0.parquet"
-    ```
-  </Step>
-
-  <Step title="Inspect the QA schema">
-    Preview rows directly with `file()`:
+  <Step title="Preview clinical questions directly from remote Parquet">
+    Project only the flat metadata columns — CoordinatorDB skips reading the nested `context` column over HTTP Range requests:
 
     ```sql
     SELECT pubid, final_decision, question
-    FROM file('ai-search/pubmed/pubmedqa-artificial.parquet')
+    FROM url('https://datasets.coordinatordb.com/sample-datasets/ai-search/pubmed/pubmedqa-artificial.parquet')
     LIMIT 5;
     ```
   </Step>
 
-  <Step title="Create the table">
-    Sort by `(final_decision, pubid)` so filtered queries over `'yes'` or `'no'` verdicts prune untouched granules, and index both `question` and `long_answer` with `full_text`:
+  <Step title="Create the clinical QA table">
+    Sort by `(final_decision, pubid)` so filtered queries over `'yes'` or `'no'` verdicts prune untouched granules, and index both `question` and `long_answer`:
 
     ```sql
     CREATE TABLE pubmed_qa (
@@ -62,7 +48,7 @@ This biomedical collection includes **211,269 clinical question-answer pairs** (
   </Step>
 
   <Step title="Load all 211.3K QA records">
-    Project the four flat columns directly from Parquet (projection pushdown skips reading the nested `context` column):
+    Project the four flat columns directly from the remote Parquet file:
 
     ```sql
     INSERT INTO pubmed_qa
@@ -71,7 +57,7 @@ This biomedical collection includes **211,269 clinical question-answer pairs** (
         question,
         long_answer,
         final_decision
-    FROM file('ai-search/pubmed/pubmedqa-artificial.parquet');
+    FROM url('https://datasets.coordinatordb.com/sample-datasets/ai-search/pubmed/pubmedqa-artificial.parquet');
     ```
 
     Verify the verdict breakdown:
@@ -91,8 +77,8 @@ This biomedical collection includes **211,269 clinical question-answer pairs** (
     :::
   </Step>
 
-  <Step title="Search clinical questions">
-    Search clinical questions by exact domain terms using `bm25()`:
+  <Step title="Search clinical questions by medical terms">
+    Rank clinical questions matching diabetes and insulin resistance terminology:
 
     ```sql
     SELECT

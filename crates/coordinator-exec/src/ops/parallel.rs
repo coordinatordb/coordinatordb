@@ -605,6 +605,7 @@ struct CandidatePlan {
     filter_columns: Vec<usize>,
     output_columns: Vec<usize>,
     score_output: Option<usize>,
+    score_column: Option<usize>,
     retain: usize,
     order: SortOrder,
 }
@@ -658,6 +659,17 @@ impl CandidatePlan {
         }
         output_columns.sort_unstable();
         output_columns.dedup();
+        let score_column = if scan.text.is_some() {
+            match project.get(*output) {
+                Some(EvalExpr::Func { args, .. }) => match args.first() {
+                    Some(EvalExpr::Column(col)) => Some(*col),
+                    _ => None,
+                },
+                _ => None,
+            }
+        } else {
+            None
+        };
         Some((
             scan,
             Self {
@@ -666,6 +678,7 @@ impl CandidatePlan {
                 filter_columns,
                 output_columns,
                 score_output: scan.text.is_some().then_some(*output),
+                score_column,
                 retain: *retain,
                 order: SortOrder {
                     descending: key.desc,
@@ -1368,19 +1381,60 @@ impl<'e> ParallelCursor<'e> {
             (address_count * (size_of::<VectorAddress>() + size_of::<(VectorAddress, usize)>()))
                 as u64,
         );
+        let bm25_target =
+            if let (Some(col), Some(text_probe)) = (plan.score_column, prepared.text()) {
+                Some((col, text_probe.query.as_bytes().to_vec()))
+            } else {
+                None
+            };
+        let score_slot = rows.values().next().map_or(def.columns.len(), Vec::len);
+        let mut rewritten_project = plan.project.clone();
+        if let Some((bm25_col, ref query_bytes)) = bm25_target {
+            let mut probe_ctx = EvalCtx {
+                rt,
+                env,
+                outer: self.outer,
+            };
+            for expression in &mut rewritten_project {
+                coordinator_expr::replace_expr(expression, &mut |node| {
+                    let EvalExpr::Func { kernel, args, .. } = node else {
+                        return None;
+                    };
+                    let (name, _, _) = kernel.signature()?;
+                    if name != "bm25" || args.len() != 2 {
+                        return None;
+                    }
+                    if !matches!(args[0], EvalExpr::Column(c) if c == bm25_col) {
+                        return None;
+                    }
+                    if let Ok(Value::String(bytes)) = eval(&args[1], &[], &mut probe_ctx)
+                        && bytes.as_ref() == query_bytes.as_slice()
+                    {
+                        return Some(EvalExpr::Column(score_slot));
+                    }
+                    None
+                });
+            }
+        }
         let mut output = Vec::with_capacity(winners.len());
         for (position, winner) in winners.iter().enumerate() {
-            let row = rows
+            let mut row = rows
                 .remove(&position)
                 .expect("every winner was materialized");
             final_held.shrink(row_bytes(&row) + size_of::<(usize, Row)>() as u64);
-            let mut projected = Vec::with_capacity(plan.project.len());
+            if bm25_target.is_some() {
+                if row.len() < score_slot {
+                    row.resize(score_slot, Value::Null);
+                }
+                row.push(Value::Float64(winner.distance));
+            }
+            let mut projected = Vec::with_capacity(rewritten_project.len());
             let mut ctx = EvalCtx {
                 rt,
                 env,
                 outer: &row,
             };
-            for (position, expression) in plan.project.iter().enumerate() {
+            for (position, expression) in rewritten_project.iter().enumerate() {
                 if plan.score_output == Some(position) {
                     projected.push(Value::Float64(winner.distance));
                 } else {

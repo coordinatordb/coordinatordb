@@ -1,6 +1,6 @@
 ---
 title: "Graphs and Networks"
-description: "Connected network datasets for tracing multi-hop routes, finding major hubs, and navigating relationships in CoordinatorDB."
+description: "Global airline routes, signed crypto trust networks, 16.5M US patent citations, and California road intersections in CoordinatorDB."
 language: en
 navigation:
   label: "Graphs & networks"
@@ -8,11 +8,17 @@ navigation:
 
 # Graphs and Networks
 
-Connected network data lets you store relationships, trace multi-hop paths, rank central hubs, and prevent loops without setting up a separate graph database.
+Connected network data lets you store relationships, trace multi-hop paths, rank central hubs, and measure neighborhood reach without setting up a separate graph database. These datasets range from compact airline and trust networks to 16.5 million patent citations and 5.5 million road segments.
 
 <Columns cols={2}>
-  <Card title="OpenFlights Routes and Airports" icon="git-branch" href="./openflights.mdx">
-    67.7K global commercial airline routes connecting 6,072 airports for finding multi-stop flights, major hubs, and longest nonstop connections.
+  <Card title="OpenFlights Airline Network" icon="git-branch" href="./openflights.mdx">
+    67.7K commercial airline routes connecting 6,072 airports loaded from a single TAR.GZ archive for hub ranking and multi-stop paths.
+  </Card>
+  <Card title="Bitcoin Trust Networks" icon="shield" href="./bitcoin-trust.mdx">
+    59.8K signed trust ratings across two peer-to-peer Bitcoin exchanges for ranking trusted traders and tracing multi-hop reputation.
+  </Card>
+  <Card title="US Patents & California Road Network" icon="network" href="./patents-roads.mdx">
+    16.5M patent citations alongside 5.5M road intersections for large-scale hub ranking, degree distributions, and graph traversal.
   </Card>
 </Columns>
 

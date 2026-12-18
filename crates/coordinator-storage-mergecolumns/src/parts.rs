@@ -2517,12 +2517,23 @@ impl PartSet {
 
     /**
      * Mutation `version` failed on `part`. Every mutation the part has yet to reach shows the
-     * failure, and whoever waits for one hears
-     * of it. The part tries again later, each wait twice the last.
+     * failure, and whoever waits for one hears of it. The part tries again later, each wait twice
+     * the last.
+     *
+     * Reports from a mutation that was already killed or settled (or for a part that is no longer
+     * active) are ignored so an in-flight retry cannot poison later mutations.
      */
     pub fn mutation_failed(&self, part: PartName, version: u64, error: &Error) {
         let now = unix_seconds();
         let mut inner = self.inner();
+        if !inner
+            .mutations
+            .get(&version)
+            .is_some_and(|entry| !entry.done)
+            || !inner.active.iter().any(|p| p.name == part)
+        {
+            return;
+        }
         let fail = MutationFail {
             part: part.to_string(),
             time: now,
@@ -4289,6 +4300,26 @@ mod tests {
             set.wait_mutation("t", first).unwrap_err().message(),
             "Mutation mutation_2.txt was killed"
         );
+    }
+
+    #[test]
+    fn a_killed_mutation_failure_does_not_poison_a_later_mutation() {
+        let files = MemFiles::new();
+        make_part(&files, 7, name(1, 1, 0, 0), 1);
+        let set = PartSet::new(7);
+        set.active(&files).unwrap();
+        let killed = add_committed(&set, &files);
+        assert!(set.kill_mutation(&files, "mutation_2.txt").unwrap());
+        let later = add_committed(&set, &files);
+        // Simulate an in-flight retry of the killed mutation reporting an error after KILL MUTATION.
+        set.mutation_failed(
+            name(1, 1, 0, 0),
+            killed,
+            &Error::new(ErrorCode::CannotParseText, "stale failure"),
+        );
+        let inner = set.inner();
+        assert!(inner.mutations.get(&later).unwrap().fail.is_none());
+        assert!(!inner.retries.contains_key(&name(1, 1, 0, 0)));
     }
 
     #[test]

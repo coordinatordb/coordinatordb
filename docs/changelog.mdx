@@ -40,6 +40,24 @@ All notable changes to CoordinatorDB are documented on this page. The format is 
       - `.tar.gz` / `.tgz`
       - `.tar.zst` / `.tzst`
       - `.7z`
+
+  ### Fixed
+
+  - **Native TLS startup and client handshakes:**
+    - Explicitly configured the `ring` crypto provider for `rustls` so `<native><tls>` servers and `tls=true` clients start and connect cleanly without panicking when multiple TLS provider features exist in the dependency graph.
+  - **SQL execution, parser, projections, and map functions:**
+    - Fixed outer joins (`LEFT JOIN`, `RIGHT JOIN`, `FULL JOIN`, and `ASOF LEFT JOIN`) on `LowCardinality(T)` columns by supporting widening into `LowCardinality(Nullable(T))` column buffers.
+    - Fixed `bm25()` wrapped inside `SELECT` expressions (such as `round(bm25(...), 3)` or weighted multiplications) when accelerated by `ORDER BY bm25(...) DESC LIMIT N`.
+    - Fixed SQL comments (`--`, `//`, `# `, and `/* ... */`) before or between tuples in `INSERT INTO ... VALUES`.
+    - Fixed passing UDTF and stored procedure parameters into table functions (for example `numbers(n)`).
+    - Added `LowCardinality` key support and `Float32` / `Float64` `sum()` support to `MergeColumns` projections.
+    - Updated `map_update()` to coerce compatible key and value types automatically, matching `map_concat()`.
+    - Fixed `avgWeighted()` when mixing floating-point or signed values with integer weights (including `BFloat16` inputs) so weighted sums accumulate in `Float64` without integer truncation or sign wrapping, with a dedicated vectorized float group accumulator.
+    - Fixed nested derived tables (`FROM (SELECT ...)`) inside `LATERAL` and correlated subqueries, both correlated (resolving outer columns and preserving `LATERAL` memoization keys) and uncorrelated (preserving `CteScan` inside `LateralJoin` instead of inlining base-0 CTE bodies across an outer prefix).
+    - Made `groupArrayIntersect()` return elements in deterministic sorted order.
+    - Fixed a race condition in `MergeColumns` background mutations where an in-flight retry of a killed mutation (`KILL MUTATION`) could report a stale failure and fail subsequent mutations with `UNFINISHED`.
+  - **Documentation consistency:**
+    - Synced output format count (`19`), query settings count (`37`), `max_input_temp_file_bytes = 0` behavior, `CHECK` enforcement on `UPDATE`/`MERGE`, zero-padded `{01..03}` glob ranges, `<connections>` in the `config.xml` map, `Date32` in SCD Type 2 examples, `cityhash64(...)` in `SAMPLE BY` guides, `Memory` `full_text`/`vector_similarity` index support, HTTP single-statement vs transaction rules, and guide SQL examples with live behavior.
 </Update>
 
 <Update label="December 17, 2026" description="v0.1.20" tags={["Documentation", "Guides", "AI"]}>

@@ -1,0 +1,143 @@
+---
+title: "Household Electric Power"
+description: "Load 2.05 million minute-level smart electricity meter readings directly from a remote ZIP archive into CoordinatorDB to inspect daily load curves."
+language: en
+navigation:
+  label: "Household Electric Power"
+---
+
+# Household Electric Power
+
+The [UCI Individual Household Electric Power Consumption](https://archive.ics.uci.edu/dataset/235/individual+household+electric+power+consumption) dataset records **2,049,280 valid one-minute readings** from a home smart meter in France between December 2006 and November 2010 — total active power, voltage, current intensity, and three appliance sub-meters (kitchen, laundry, and heating/AC). The archive contains a semicolon-delimited text file with `?` missing-value markers, which CoordinatorDB parses and filters cleanly on ingest.
+
+| Property | Value |
+| --- | --- |
+| Source | UCI Machine Learning Repository (EDF) |
+| License | CC BY 4.0 |
+| Format | `zip` containing semicolon-separated text (`household-power.zip`) |
+| Size | 19.7 MB compressed (127 MB uncompressed) |
+| Rows | 2,049,280 valid minute readings |
+| Use cases | Smart-meter telemetry, daily peak-load profiling, appliance sub-metering |
+
+<Steps>
+  <Step title="Create the smart-meter table">
+    Sort by `(reading_date, reading_time)` for fast date-range and hourly profile queries:
+
+    ```sql
+    CREATE TABLE household_power (
+        reading_date Date,
+        reading_time String,
+        active_power_kw Float32,
+        reactive_power_kw Float32,
+        voltage Float32,
+        intensity_amp Float32,
+        kitchen_wh Float32,
+        laundry_wh Float32,
+        hvac_wh Float32
+    )
+    ENGINE = MergeColumns
+    ORDER BY (reading_date, reading_time);
+    ```
+  </Step>
+
+  <Step title="Parse and load directly from the ZIP archive">
+    Configure a `regexp` input pattern that splits the semicolon-delimited fields and automatically skips the header row and any `?` missing-sensor rows:
+
+    ```sql
+    SET regexp_pattern = '^(\d+)/(\d+)/(\d+);(\d\d:\d\d:\d\d);([0-9.]+);([0-9.]+);([0-9.]+);([0-9.]+);([0-9.]+);([0-9.]+);([0-9.]+)\r?$',
+        regexp_skip_unmatched_lines = 1;
+
+    INSERT INTO household_power
+    SELECT
+        to_date(concat(yr, '-', left_pad(mo, 2, '0'), '-', left_pad(dy, 2, '0'))),
+        tm,
+        ap,
+        rp,
+        v,
+        amp,
+        s1,
+        s2,
+        s3
+    FROM url(
+        'https://datasets.coordinatordb.com/sample-datasets/time-series/household-power/household-power.zip',
+        'regexp',
+        'dy String, mo String, yr String, tm String, ap Float32, rp Float32, v Float32, amp Float32, s1 Float32, s2 Float32, s3 Float32'
+    );
+    ```
+
+    Verify the total readings and date span:
+
+    ```sql
+    SELECT
+        count() AS readings,
+        min(reading_date) AS first_day,
+        max(reading_date) AS last_day
+    FROM household_power;
+    ```
+
+    ::: sql-output
+    | readings | first_day | last_day |
+    | ---: | --- | --- |
+    | 2049280 | 2006-12-16 | 2010-11-26 |
+    :::
+  </Step>
+
+  <Step title="Inspect annual averages and peak hours of the day">
+    Compare average load, peak spikes, and line voltage by year:
+
+    ```sql
+    SELECT
+        year(reading_date) AS yr,
+        count() AS minutes,
+        round(avg(active_power_kw), 3) AS avg_kw,
+        round(max(active_power_kw), 2) AS peak_kw,
+        round(avg(voltage), 2) AS avg_volts
+    FROM household_power
+    GROUP BY yr
+    ORDER BY yr;
+    ```
+
+    ::: sql-output
+    | yr | minutes | avg_kw | peak_kw | avg_volts |
+    | ---: | ---: | ---: | ---: | ---: |
+    | 2006 | 21992 | 1.901 | 9.13 | 241.44 |
+    | 2007 | 521669 | 1.117 | 10.67 | 239.38 |
+    | 2008 | 526905 | 1.072 | 10.35 | 240.63 |
+    | 2009 | 521320 | 1.079 | 11.12 | 241.89 |
+    | 2010 | 457394 | 1.061 | 9.72 | 241.52 |
+    :::
+
+    Find the busiest hours of the day and see how kitchen, laundry, and HVAC circuits drive morning and evening peaks:
+
+    ```sql
+    SELECT
+        substring(reading_time, 1, 2) AS hour,
+        round(avg(active_power_kw), 3) AS avg_kw,
+        round(avg(kitchen_wh), 2) AS kitchen_wh,
+        round(avg(laundry_wh), 2) AS laundry_wh,
+        round(avg(hvac_wh), 2) AS hvac_wh
+    FROM household_power
+    GROUP BY hour
+    ORDER BY avg_kw DESC
+    LIMIT 8;
+    ```
+
+    ::: sql-output
+    | hour | avg_kw | kitchen_wh | laundry_wh | hvac_wh |
+    | --- | ---: | ---: | ---: | ---: |
+    | 20 | 1.899 | 2.78 | 1.9 | 8.44 |
+    | 21 | 1.878 | 2.82 | 1.78 | 7.62 |
+    | 19 | 1.733 | 2.61 | 2.11 | 6.75 |
+    | 07 | 1.502 | 0.31 | 0.5 | 10.74 |
+    | 08 | 1.461 | 1.37 | 1.01 | 12.66 |
+    | 22 | 1.413 | 2.23 | 1.17 | 5.7 |
+    | 09 | 1.332 | 1.47 | 1.08 | 12.54 |
+    | 18 | 1.326 | 1.32 | 1.8 | 5.76 |
+    :::
+  </Step>
+</Steps>
+
+## Next Steps
+
+- Build automated downsampling pipelines for sensor feeds in [Collect and Downsample IoT Sensor Telemetry](../../guides/use-cases/iot-sensor-telemetry.mdx).
+- Explore national-scale hourly load in [European Power Grid (OPSD)](./eu-power-grid.mdx).

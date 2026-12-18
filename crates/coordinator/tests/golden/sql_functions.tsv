@@ -209,12 +209,12 @@ SELECT finalizeAggregation(CAST(unhex('01000000000000000100000000000000050000000
 SELECT avgWeightedMerge(s), hex(avgWeightedState(toInt8(100),toInt8(1))) FROM (SELECT avgWeightedState(toInt8(100),toInt8(1)) AS s UNION ALL SELECT avgWeightedState(toInt8(100),toInt8(1)))	Float64	String\n100	C8000000000000000200000000000000
 SELECT quantileTDigest(x), quantileTDigestWeighted(x,toUInt64(1)), toTypeName(quantileTDigest(x)), toTypeName(quantileTDigestWeighted(x,toUInt64(1))) FROM (SELECT toUInt64(1) AS x WHERE 0)	Float32	Float32	String	String\nnan	nan	Float32	Float32
 SELECT quantileExactWeighted(x,w), hex(quantileExactWeightedState(x,w)) FROM (SELECT 1 AS x, toUInt64(18446744073709551615) AS w UNION ALL SELECT 1, toUInt64(18446744073709551615))	UInt8	String\n1	0101FEFFFFFFFFFFFFFF
-SELECT avgWeighted(toFloat64(4),toUInt64(2)), avgWeighted(toInt8(-1),toUInt8(1)), avgWeighted(toInt128(4),toUInt128(2)), avgWeighted(toFloat64(4),toInt8(2)), hex(avgWeightedState(toFloat64(4),toInt8(2)))	Float64	Float64	Float64	Float64	String\n4	18446744073709552000	4	4	08000000000000000200000000000000
+SELECT avgWeighted(toFloat64(4),toUInt64(2)), avgWeighted(toInt8(-1),toUInt8(1)), avgWeighted(toInt128(4),toUInt128(2)), avgWeighted(toFloat64(4),toInt8(2)), hex(avgWeightedState(toFloat64(4),toInt8(2)))	Float64	Float64	Float64	Float64	String\n4	-1	4	4	00000000000020400200000000000000
 SELECT avgWeightedMerge(s) FROM (SELECT avgWeightedState(toUInt8(100),toUInt8(200)) AS s UNION ALL SELECT avgWeightedState(toUInt8(100),toUInt8(200)))	Float64\n100
 SELECT hex(avgWeightedState(x,w)) FROM (SELECT toUInt8(100) AS x,toUInt8(200) AS w UNION ALL SELECT toUInt8(100),toUInt8(200))	String\n409C0000000000009003
 SELECT nonNegativeDerivative(sum(number),toDateTime(sum(number))) OVER () FROM numbers(4) WHERE arrayJoin([1]) = 1	Float64\n0
 SELECT avgWeighted(toInt64(4),toFloat32(2)), hex(avgWeightedState(toInt64(4),toFloat32(2)))	Float64	String\n4	00000000000020400000000000000040
-SELECT avgWeighted(toInt128(4),toInt8(2)), hex(avgWeightedState(toInt128(4),toInt8(2)))	Float64	String\n4	08000000000000000200000000000000
+SELECT avgWeighted(toInt128(4),toInt8(2)), hex(avgWeightedState(toInt128(4),toInt8(2)))	Float64	String\n4	00000000000020400200000000000000
 SELECT avgWeighted(toInt8(4),toInt128(2)), hex(avgWeightedState(toInt8(4),toInt128(2)))	Float64	String\n4	00000000000020400000000000000040
 SELECT L2Distance([1, 2], [4, 6]), cosineDistance([1, 0], [0, 1]), dotProduct((1, 2), (3, 4))	Float64	Float64	UInt32\n5	1	11
 SELECT L2DistanceTransposed([0, 1]::QBit(Float64, 2), [1, 2], 16), round(cosineDistanceTransposed([0, 1]::QBit(Float64, 2), [1, 2], 16), 6), dotProductTransposed([0, 1]::QBit(Float64, 2), [1, 2], 16)	Float64	Float64	Float64\n1.3922918381215914	0.105573	2.0625

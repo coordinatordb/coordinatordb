@@ -13,7 +13,7 @@ Constraints enforce rules on the data stored in a table. You define them inside 
 | Constraint | `MergeColumns` | `Memory` | Purpose |
 | --- | --- | --- | --- |
 | `NOT NULL` / `NULL` | Yes | Yes | Controls whether a column can store `NULL`. |
-| `CHECK` | Yes | Yes | Rejects inserted rows that fail a condition. |
+| `CHECK` | Yes | Yes | Rejects inserted or updated rows that fail a condition. |
 | `UNIQUE` | No | Yes | Prevents duplicate values. |
 | `FOREIGN KEY` | No | Yes | Requires a matching key in another table. |
 
@@ -38,7 +38,7 @@ INSERT INTO products VALUES ('Freebie', -1.0);
 CoordinatorDB::Exception [code=4004 name=CHECK_VIOLATION]: Check constraint is violated: products
 ```
 
-If the condition evaluates to false (`0`) or `NULL`, the insert fails. `CHECK` runs on `INSERT`, not on `UPDATE`.
+If the condition evaluates to false (`0`) or `NULL`, the write fails. `CHECK` runs on `INSERT`, `UPDATE`, `ON CONFLICT DO UPDATE`, and `MERGE`.
 
 ## Not Null and Null
 

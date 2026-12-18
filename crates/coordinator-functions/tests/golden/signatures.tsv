@@ -3403,7 +3403,7 @@ mapExtractKeyLike	Map(String, Int8)	String	Map(String, Int8)
 mapExtractKeyLike	Map(LowCardinality(String), UInt8)	String	Map(String, UInt8)
 mapConcat	Map(String, Int8)	Map(String, Int8)	Map(String, Int8)
 mapUpdate	Map(String, Int8)	Map(String, Int8)	Map(String, Int8)
-mapUpdate	Map(String, UInt8)	Map(String, Int16)	!ILLEGAL_TYPE_OF_ARGUMENT
+mapUpdate	Map(String, UInt8)	Map(String, Int16)	Map(String, Int16)
 today	Date
 yesterday	Date
 now	DateTime

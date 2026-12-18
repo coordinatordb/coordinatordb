@@ -1234,6 +1234,7 @@ impl Data {
             Self::Dictionary {
                 keys: source,
                 codes: input,
+                nullable: source_nullable,
                 ..
             },
         ) = (self, other)
@@ -1246,7 +1247,7 @@ impl Data {
             let code = &mut mapping[source_code];
             if *code == usize::MAX {
                 let bytes = source.bytes_of(source_code);
-                *code = if *nullable && source_code == 0 {
+                *code = if *source_nullable && source_code == 0 {
                     0
                 } else if let Some(slot) = index.find(keys, *nullable, bytes) {
                     slot
@@ -1350,14 +1351,21 @@ impl Data {
                     nullable: other_nullable,
                     ..
                 },
-            ) if nullable == other_nullable => {
+            ) if *nullable == *other_nullable || (*nullable && !*other_nullable) => {
                 if keys.len() == 0 {
-                    for reserved in 0..=usize::from(*nullable) {
-                        keys.push_from(other_keys, reserved)?;
+                    if *nullable && !*other_nullable {
+                        // Widening LowCardinality(T) into LowCardinality(Nullable(T)) reserves
+                        // slot 0 for NULL and slot 1 for the non-null default value.
+                        keys.push_from(other_keys, 0)?;
+                        keys.push_from(other_keys, 0)?;
+                    } else {
+                        for reserved in 0..=usize::from(*nullable) {
+                            keys.push_from(other_keys, reserved)?;
+                        }
                     }
                 }
                 let other = other_codes.get(row);
-                if *nullable && other == 0 {
+                if *other_nullable && other == 0 {
                     codes.push(0);
                     return Ok(());
                 }

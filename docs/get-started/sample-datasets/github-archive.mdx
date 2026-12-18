@@ -1,0 +1,156 @@
+---
+title: "GitHub Archive Events"
+description: "Stream 223,540 real public GitHub events from compressed JSON Lines directly into CoordinatorDB to inspect repositories, contributors, and event rates."
+language: en
+navigation:
+  label: "GitHub Archive"
+---
+
+# GitHub Archive Events
+
+[GH Archive](https://www.gharchive.org/) records the public GitHub event timeline as hourly compressed JSON Lines files. This snapshot (`2025-01-01-12.json.gz`, 72.6 MB) captures **223,540 events** across **103,217 repositories** and **37,297 accounts** — pushes, repository creations, pull requests, stars, issue comments, and forks.
+
+| Property | Value |
+| --- | --- |
+| Source | GH Archive (GitHub public timeline) |
+| License | Public GitHub timeline data |
+| Format | `json_lines` + gzip (`2025-01-01-12.json.gz`) |
+| Size | 72.6 MB compressed |
+| Rows | 223,540 events across 103,217 repositories |
+| Use cases | Event stream ingestion, JSON field extraction, developer activity monitoring |
+
+<Steps>
+  <Step title="Create the events table">
+    Sort by `(event_type, created_at, repo_name)` so event-type breakdowns and time-window queries scan sequentially:
+
+    ```sql
+    CREATE TABLE github_events (
+        event_id String,
+        event_type LowCardinality(String),
+        actor_login String,
+        repo_name String,
+        created_at DateTime
+    )
+    ENGINE = MergeColumns
+    ORDER BY (event_type, created_at, repo_name);
+    ```
+  </Step>
+
+  <Step title="Stream and extract fields directly from the compressed JSON URL">
+    CoordinatorDB decompresses the `.json.gz` stream on the fly while extracting nested `actor.login` and `repo.name` fields into typed columns:
+
+    ```sql
+    INSERT INTO github_events
+    SELECT
+        id,
+        type,
+        json_extract_string(actor, 'login'),
+        json_extract_string(repo, 'name'),
+        to_datetime(concat(substring(created_at, 1, 10), ' ', substring(created_at, 12, 8)))
+    FROM url(
+        'https://datasets.coordinatordb.com/sample-datasets/events-logs/github-archive/2025-01-01-12.json.gz',
+        'json_lines',
+        'id String, type String, actor String, repo String, created_at String'
+    );
+    ```
+
+    Verify the loaded event, repository, and contributor counts:
+
+    ```sql
+    SELECT
+        count() AS events,
+        count(DISTINCT repo_name) AS repos,
+        count(DISTINCT actor_login) AS actors
+    FROM github_events;
+    ```
+
+    ::: sql-output
+    | events | repos | actors |
+    | ---: | ---: | ---: |
+    | 223540 | 103217 | 37297 |
+    :::
+  </Step>
+
+  <Step title="Inspect event types, active repositories, and 10-minute volume">
+    Break down activity across GitHub event types:
+
+    ```sql
+    SELECT
+        event_type,
+        count() AS events,
+        count(DISTINCT repo_name) AS repos
+    FROM github_events
+    GROUP BY event_type
+    ORDER BY events DESC
+    LIMIT 8;
+    ```
+
+    ::: sql-output
+    | event_type | events | repos |
+    | --- | ---: | ---: |
+    | PushEvent | 168413 | 86758 |
+    | CreateEvent | 19203 | 10477 |
+    | PullRequestEvent | 10465 | 4651 |
+    | WatchEvent | 8628 | 6868 |
+    | IssueCommentEvent | 4989 | 2397 |
+    | DeleteEvent | 4056 | 2000 |
+    | IssuesEvent | 1850 | 1174 |
+    | ForkEvent | 1712 | 1523 |
+    :::
+
+    Find the most active repositories in this hour (automated mirror and CI bots stand out immediately by having 1 contributor):
+
+    ```sql
+    SELECT
+        repo_name,
+        count() AS events,
+        count(DISTINCT actor_login) AS contributors
+    FROM github_events
+    GROUP BY repo_name
+    ORDER BY events DESC
+    LIMIT 8;
+    ```
+
+    ::: sql-output
+    | repo_name | events | contributors |
+    | --- | ---: | ---: |
+    | frdpzk2/ppub | 1758 | 1 |
+    | brand22/d3 | 1750 | 1 |
+    | frdpzk3/ppub | 1106 | 1 |
+    | CelestiaNFT/Welcome-NFT | 1043 | 1 |
+    | iniadittt/iniadittt | 689 | 1 |
+    | Farrit1184/Klipper-backup | 675 | 1 |
+    | Raihan-Fadillah/database | 616 | 1 |
+    | SoliSpirit/proxy-list | 614 | 1 |
+    :::
+
+    Bucket pushes and stars into 10-minute intervals across the hour:
+
+    ```sql
+    SELECT
+        start_of_interval(created_at, INTERVAL 10 MINUTE) AS bucket,
+        count() AS events,
+        count() FILTER (WHERE event_type = 'PushEvent') AS pushes,
+        count() FILTER (WHERE event_type = 'WatchEvent') AS stars
+    FROM github_events
+    GROUP BY bucket
+    ORDER BY bucket;
+    ```
+
+    ::: sql-output
+    | bucket | events | pushes | stars |
+    | --- | ---: | ---: | ---: |
+    | 2025-01-01 12:00:00 | 28628 | 19365 | 1194 |
+    | 2025-01-01 12:10:00 | 38565 | 29457 | 1290 |
+    | 2025-01-01 12:20:00 | 39888 | 30905 | 1111 |
+    | 2025-01-01 12:30:00 | 41456 | 32445 | 1412 |
+    | 2025-01-01 12:40:00 | 34449 | 25262 | 1658 |
+    | 2025-01-01 12:50:00 | 40554 | 30979 | 1963 |
+    :::
+  </Step>
+</Steps>
+
+## Next Steps
+
+- Store semi-structured payloads natively in [Store Native JSON Columns](../../guides/json/store-native-json-columns.mdx).
+- Build real-time log pipelines in [Store and Search Application Logs](../../guides/use-cases/logs-and-observability.mdx).

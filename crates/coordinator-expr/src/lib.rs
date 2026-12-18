@@ -39,7 +39,7 @@ mod pattern;
 
 pub use ir::{
     BoundLambda, CaseWhen, EvalExpr, InSet, LikeKind, NowKind, SubqueryId, column_refs,
-    replace_columns, same_expression, scalar_subquery_refs, shift_columns,
+    replace_columns, replace_expr, same_expression, scalar_subquery_refs, shift_columns,
 };
 
 pub use block_eval::{

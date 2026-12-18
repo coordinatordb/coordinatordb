@@ -1,6 +1,6 @@
 ---
 title: "HDFS Distributed Logs"
-description: "Load labeled HDFS cluster log sequences into CoordinatorDB to measure anomaly rates and search failure traces."
+description: "Load 115,012 labeled HDFS cluster log sequences directly from JSON Lines into CoordinatorDB to measure anomaly rates and search failure traces."
 language: en
 navigation:
   label: "HDFS Logs"
@@ -8,41 +8,33 @@ navigation:
 
 # HDFS Distributed Logs
 
-This JSON Lines dataset contains labeled Hadoop Distributed File System (HDFS) block-level log sequences — **115,012 test sequences** (`hdfs-test.jsonl`, 104 MB) and **460,049 training sequences** (`hdfs-train.jsonl`, 414 MB) — where `label = 1` marks anomalous cluster activity.
+This JSON Lines dataset contains **115,012 labeled Hadoop Distributed File System (HDFS) block-level log sequences** (`hdfs-test.jsonl`, 103.6 MB), where `label = 1` marks confirmed anomalous cluster activity. Use it to index verbose cluster traces and rank failure patterns by relevance.
 
 | Property | Value |
 | --- | --- |
 | Source | LogPAI / HDFS Log Anomaly Corpus |
 | License | Apache-2.0 |
-| Format | `json_lines` (`hdfs-test.jsonl`, `hdfs-train.jsonl`) |
-| Size | 103.6 MB (`test`) / 414.5 MB (`train`) |
-| Rows | 115,012 (`test`) / 460,049 (`train`) |
+| Format | `json_lines` (`hdfs-test.jsonl`) |
+| Size | 103.6 MB |
+| Rows | 115,012 log sequences |
 | Use cases | Cluster log search, anomaly analysis, failure triage |
 
 <Steps>
-  <Step title="Download or preview the JSONL file">
-    Preview records directly from `datasets.coordinatordb.com` using `url()`:
+  <Step title="Preview the JSON Lines stream">
+    Inspect the first rows directly from `datasets.coordinatordb.com` over HTTP:
 
     ```sql
     SELECT label, length(text) AS chars, substring(text, 1, 90) AS preview
     FROM url(
-        'https://datasets.coordinatordb.com/sample-datasets/product-logs/hdfs-logs/hdfs-test.jsonl',
+        'https://datasets.coordinatordb.com/sample-datasets/events-logs/hdfs-logs/hdfs-test.jsonl',
         'json_lines'
     )
     LIMIT 3;
     ```
-
-    Or download `hdfs-test.jsonl` (and optionally `hdfs-train.jsonl`) into `user_files/`:
-
-    ```bash
-    curl -fSL --create-dirs \
-      -o ./my-db/user_files/product-logs/hdfs-logs/hdfs-test.jsonl \
-      "https://datasets.coordinatordb.com/sample-datasets/product-logs/hdfs-logs/hdfs-test.jsonl"
-    ```
   </Step>
 
-  <Step title="Create the table">
-    Order rows by `(label, seq_id)` so anomaly scans touch only the anomalous partition of granules, and index `text` with `full_text` for instant keyword search:
+  <Step title="Create the log table">
+    Order rows by `(label, seq_id)` so anomaly scans touch only the anomalous granules, and index `text` for instant keyword search:
 
     ```sql
     CREATE TABLE hdfs_logs (
@@ -56,8 +48,8 @@ This JSON Lines dataset contains labeled Hadoop Distributed File System (HDFS) b
     ```
   </Step>
 
-  <Step title="Load the log sequences">
-    Assign a sequential ID with `row_number() OVER ()` while streaming `hdfs-test.jsonl` into the table:
+  <Step title="Load all 115,012 log sequences">
+    Assign a sequential ID while streaming `hdfs-test.jsonl` directly from the URL into `hdfs_logs`:
 
     ```sql
     INSERT INTO hdfs_logs
@@ -65,13 +57,14 @@ This JSON Lines dataset contains labeled Hadoop Distributed File System (HDFS) b
         row_number() OVER () AS seq_id,
         to_uint8(label),
         text
-    FROM file('product-logs/hdfs-logs/hdfs-test.jsonl', 'json_lines');
+    FROM url(
+        'https://datasets.coordinatordb.com/sample-datasets/events-logs/hdfs-logs/hdfs-test.jsonl',
+        'json_lines'
+    );
     ```
-
-    To also load the 460K-row training split, run the same `INSERT` against `hdfs-train.jsonl`.
   </Step>
 
-  <Step title="Analyze anomaly rates and search logs">
+  <Step title="Analyze anomaly rates and search failure traces">
     Check the total number of sequences and the anomaly rate:
 
     ```sql
@@ -88,7 +81,7 @@ This JSON Lines dataset contains labeled Hadoop Distributed File System (HDFS) b
     | 115012 | 3407 | 2.96 |
     :::
 
-    Rank the most relevant error sequences using `bm25()`:
+    Rank the most relevant error sequences across the entire corpus:
 
     ```sql
     SELECT
@@ -117,5 +110,5 @@ This JSON Lines dataset contains labeled Hadoop Distributed File System (HDFS) b
 
 ## Next Steps
 
-- Build a production observability schema with `JSON`, `bloom_filter`, and `TTL` in [Store and Search Application Logs](../../guides/use-cases/logs-and-observability.mdx).
-- Explore structured multi-service logs in [Structured System Logs (LogHub)](./loghub-csv.mdx).
+- Build a production observability schema in [Store and Search Application Logs](../../guides/use-cases/logs-and-observability.mdx).
+- Parse raw server syslog streams in [Linux Server Syslog (LogHub)](./linux-syslog.mdx).

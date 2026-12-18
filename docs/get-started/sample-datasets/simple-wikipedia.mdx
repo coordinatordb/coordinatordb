@@ -1,6 +1,6 @@
 ---
 title: "Simple Wikipedia"
-description: "Load 241,787 Simple English Wikipedia articles into CoordinatorDB to search encyclopedia entries and build a local knowledge base."
+description: "Load 241,787 Simple English Wikipedia articles directly from remote Parquet into CoordinatorDB to search encyclopedia entries and build a local knowledge base."
 language: en
 navigation:
   label: "Simple Wikipedia"
@@ -8,40 +8,30 @@ navigation:
 
 # Simple Wikipedia
 
-This official [Wikimedia Foundation](https://dumps.wikimedia.org/) dump contains **241,787 Simple English Wikipedia articles** with titles, URLs, and full plain text averaging about 1.1 KB per article.
+This official [Wikimedia Foundation](https://dumps.wikimedia.org/) dump contains **241,787 Simple English Wikipedia articles** in Zstd-compressed Parquet with titles, URLs, and full plain text averaging about 1.1 KB per article.
 
 | Property | Value |
 | --- | --- |
 | Source | Wikimedia Foundation (Simple English Wikipedia) |
 | License | CC BY-SA 4.0 |
 | Format | `parquet` (Zstd, `simple-wiki.parquet`) |
-| Size | 104 MB |
+| Size | 104.0 MB |
 | Rows | 241,787 articles |
-| Use cases | Encyclopedia text search, document ranking, knowledge bases |
+| Use cases | Encyclopedia text search, document ranking, RAG knowledge bases |
 
 <Steps>
-  <Step title="Download the Parquet file">
-    Download `simple-wiki.parquet` into `user_files/`:
-
-    ```bash
-    curl -fSL --create-dirs \
-      -o ./my-db/user_files/ai-search/simple-wikipedia/simple-wiki.parquet \
-      "https://datasets.coordinatordb.com/sample-datasets/ai-search/simple-wikipedia/simple-wiki.parquet"
-    ```
-  </Step>
-
-  <Step title="Inspect the file">
-    Preview article rows directly with `file()`:
+  <Step title="Preview articles directly from the remote Parquet file">
+    Inspect the first rows straight over HTTP without downloading the file:
 
     ```sql
     SELECT id, title, substring(text, 1, 100) AS snippet
-    FROM file('ai-search/simple-wikipedia/simple-wiki.parquet')
+    FROM url('https://datasets.coordinatordb.com/sample-datasets/ai-search/simple-wikipedia/simple-wiki.parquet')
     LIMIT 5;
     ```
   </Step>
 
-  <Step title="Create the table">
-    Attach separate `full_text` indexes to `title` and `body` so you can query either field independently or combine them with weighted CTEs:
+  <Step title="Create the encyclopedia table">
+    Attach separate full-text indexes to `title` and `body` so you can query either field independently or combine them with weighted scores:
 
     ```sql
     CREATE TABLE simple_wiki (
@@ -58,7 +48,7 @@ This official [Wikimedia Foundation](https://dumps.wikimedia.org/) dump contains
   </Step>
 
   <Step title="Load all 241.8K articles">
-    Insert the articles from `simple-wiki.parquet`:
+    Stream the articles directly from the remote Parquet URL into `simple_wiki`:
 
     ```sql
     INSERT INTO simple_wiki
@@ -67,7 +57,7 @@ This official [Wikimedia Foundation](https://dumps.wikimedia.org/) dump contains
         url,
         title,
         text
-    FROM file('ai-search/simple-wikipedia/simple-wiki.parquet');
+    FROM url('https://datasets.coordinatordb.com/sample-datasets/ai-search/simple-wikipedia/simple-wiki.parquet');
     ```
 
     Verify the corpus size and average article length:
@@ -86,8 +76,8 @@ This official [Wikimedia Foundation](https://dumps.wikimedia.org/) dump contains
     :::
   </Step>
 
-  <Step title="Search articles">
-    Search across all 241.8K article bodies with `bm25()`:
+  <Step title="Search articles and inspect corpus length">
+    Search across all 241.8K article bodies with relevance ranking:
 
     ```sql
     SELECT

@@ -1,6 +1,6 @@
 ---
 title: "Stack Overflow Posts"
-description: "Load 1 million Stack Overflow developer posts into CoordinatorDB to analyze popular programming tags and search questions."
+description: "Load Stack Overflow developer questions directly from remote Parquet into CoordinatorDB to analyze popular programming tags and search questions."
 language: en
 navigation:
   label: "Stack Overflow Posts"
@@ -8,41 +8,31 @@ navigation:
 
 # Stack Overflow Posts
 
-This shard of the public [Stack Overflow](https://archive.org/details/stackexchange) corpus contains **1,000,000 developer questions and answers**, including tag lists, scores, view counts, titles, and post bodies.
+This shard of the public [Stack Overflow](https://archive.org/details/stackexchange) corpus contains **1,000,000 developer questions and answers** in Zstd-compressed Parquet, including tag lists, scores, view counts, titles, and post bodies. CoordinatorDB reads only the requested columns over HTTP Range requests.
 
 | Property | Value |
 | --- | --- |
 | Source | Stack Exchange Data Dump (Stack Overflow) |
 | License | CC BY-SA 4.0 |
 | Format | `parquet` (Zstd, `posts-00000.parquet`) |
-| Size | 279 MB |
+| Size | 279.5 MB |
 | Rows | 1,000,000 posts (246,346 questions) |
-| Use cases | Tag popularity, developer Q&A analytics, question search |
+| Use cases | Tag popularity, developer Q&A trends, question search |
 
 <Steps>
-  <Step title="Download the Parquet file">
-    Download `posts-00000.parquet` into your server's `user_files/` directory:
-
-    ```bash
-    curl -fSL --create-dirs \
-      -o ./my-db/user_files/product-logs/stackoverflow/posts-00000.parquet \
-      "https://datasets.coordinatordb.com/sample-datasets/product-logs/stackoverflow/posts-00000.parquet"
-    ```
-  </Step>
-
-  <Step title="Inspect the file">
-    Preview question rows and their `Tags` arrays directly with `file()`:
+  <Step title="Preview questions directly from the remote Parquet file">
+    Project only the metadata columns you want to inspect — CoordinatorDB skips the large `Body` column over HTTP Range requests:
 
     ```sql
     SELECT Id, Score, ViewCount, Title, Tags
-    FROM file('product-logs/stackoverflow/posts-00000.parquet')
+    FROM url('https://datasets.coordinatordb.com/sample-datasets/events-logs/stackoverflow/posts-00000.parquet')
     WHERE PostTypeId = 1
     LIMIT 5;
     ```
   </Step>
 
-  <Step title="Create the table">
-    Store tags natively as `Array(String)` and add a `full_text` index on `title` for instant BM25 question search:
+  <Step title="Create the questions table">
+    Store tags natively as `Array(String)` and add a full-text index on `title` for instant question search:
 
     ```sql
     CREATE TABLE so_posts (
@@ -63,7 +53,7 @@ This shard of the public [Stack Overflow](https://archive.org/details/stackexcha
     ```
   </Step>
 
-  <Step title="Load all questions">
+  <Step title="Load all 246,346 questions">
     Filter to `PostTypeId = 1` (questions, which always include a non-null `Tags` array and `Title`):
 
     ```sql
@@ -79,7 +69,7 @@ This shard of the public [Stack Overflow](https://archive.org/details/stackexcha
         coalesce(CreationDate, ''),
         OwnerUserId,
         Tags
-    FROM file('product-logs/stackoverflow/posts-00000.parquet')
+    FROM url('https://datasets.coordinatordb.com/sample-datasets/events-logs/stackoverflow/posts-00000.parquet')
     WHERE PostTypeId = 1;
     ```
 
@@ -101,7 +91,7 @@ This shard of the public [Stack Overflow](https://archive.org/details/stackexcha
   </Step>
 
   <Step title="Analyze popular tags and search questions">
-    Unfold the `tags` array with `ARRAY JOIN` to rank the most popular programming tags and their average scores:
+    Expand the `tags` array to rank the most popular programming tags and their average scores:
 
     ```sql
     SELECT
@@ -126,7 +116,7 @@ This shard of the public [Stack Overflow](https://archive.org/details/stackexcha
     | php | 11999 | 13.4 |
     :::
 
-    Search question titles with `bm25()`:
+    Search question titles with relevance ranking:
 
     ```sql
     SELECT

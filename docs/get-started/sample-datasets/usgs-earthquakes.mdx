@@ -1,6 +1,6 @@
 ---
 title: "USGS Earthquakes"
-description: "Load recent global seismic events from the US Geological Survey into CoordinatorDB to find the strongest earthquakes and most active regions."
+description: "Load 10,888 global seismic events from the US Geological Survey directly into CoordinatorDB to inspect magnitudes, depths, and seismic hotspots."
 language: en
 navigation:
   label: "USGS Earthquakes"
@@ -8,7 +8,7 @@ navigation:
 
 # USGS Earthquakes
 
-This snapshot from the [USGS Earthquake Hazards Program](https://earthquake.usgs.gov/earthquakes/feed/) records **10,880 global seismic events** over a 30-day window, with timestamps, coordinates, focal depth, magnitude, and location descriptions.
+The [USGS Earthquake Hazards Program](https://earthquake.usgs.gov/earthquakes/feed/) publishes global seismic feeds with millisecond timestamps, epicenters, depths, and magnitudes. This 30-day snapshot (`all_month.csv`, 2.0 MB) contains **10,888 seismic events** up to magnitude `7.4` for rapid location queries and spatial heatmaps.
 
 | Property | Value |
 | --- | --- |
@@ -16,139 +16,122 @@ This snapshot from the [USGS Earthquake Hazards Program](https://earthquake.usgs
 | License | Public Domain (US Government) |
 | Format | `csv_with_column_names` (`all_month.csv`) |
 | Size | 2.0 MB |
-| Rows | 10,880 |
-| Use cases | Seismic monitoring, peak magnitudes, geographic activity clusters |
+| Rows | 10,888 seismic events |
+| Use cases | Seismic event tracking, geospatial hotspots, real-time alert feeds |
 
 <Steps>
-  <Step title="Inspect the feed directly">
-    Preview the most recent earthquakes straight from `datasets.coordinatordb.com`:
-
-    ```sql
-    SELECT time, latitude, longitude, depth, mag, place
-    FROM url(
-        'https://datasets.coordinatordb.com/sample-datasets/geo/usgs-earthquakes/all_month.csv',
-        'csv_with_column_names'
-    )
-    LIMIT 5;
-    ```
-  </Step>
-
-  <Step title="Create the table">
-    Store resolution-4 H3 cells (~1,770 km² regional hexagons) in `ORDER BY` to cluster seismic zones quickly:
+  <Step title="Create the earthquakes table">
+    Sort by `(event_type, event_time, event_id)` and compress millisecond timestamps with `DoubleDelta`:
 
     ```sql
     CREATE TABLE earthquakes (
-        event_time String,
-        lat Float64,
-        lon Float64,
-        depth_km Nullable(Float64),
-        mag Nullable(Float64),
-        mag_type LowCardinality(String),
-        id String,
+        event_id String,
+        event_time DateTime64(3) CODEC(DoubleDelta, LZ4),
+        latitude Float64,
+        longitude Float64,
+        depth_km Float64,
+        magnitude Float32,
         place String,
-        event_type LowCardinality(String),
-        h3_res4 UInt64
+        event_type LowCardinality(String)
     )
     ENGINE = MergeColumns
-    ORDER BY (event_type, h3_res4, id);
+    ORDER BY (event_type, event_time, event_id);
     ```
   </Step>
 
-  <Step title="Load the seismic events">
-    Compute `h3_lat_lng_to_cell(latitude, longitude, 4)` while loading directly from `url()`:
+  <Step title="Load all 10,888 seismic events directly from the URL">
+    Stream `all_month.csv` straight into `earthquakes`:
 
     ```sql
     INSERT INTO earthquakes
     SELECT
-        time,
-        latitude,
-        longitude,
-        depth,
-        mag,
-        coalesce(magType, ''),
-        id,
+        coalesce(id, ''),
+        to_datetime64(time, 3),
+        coalesce(latitude, 0.0),
+        coalesce(longitude, 0.0),
+        coalesce(depth, 0.0),
+        to_float32(coalesce(mag, 0.0)),
         coalesce(place, ''),
-        type,
-        h3_lat_lng_to_cell(latitude, longitude, 4)
+        coalesce(type, '')
     FROM url(
-        'https://datasets.coordinatordb.com/sample-datasets/geo/usgs-earthquakes/all_month.csv',
+        'https://datasets.coordinatordb.com/sample-datasets/maps/usgs-earthquakes/all_month.csv',
         'csv_with_column_names'
-    );
+    )
+    WHERE time IS NOT NULL;
     ```
 
-    Verify summary statistics:
+    Verify the event count, peak magnitude, and time span:
 
     ```sql
     SELECT
         count() AS events,
-        round(max(mag), 2) AS max_mag,
-        round(avg(depth_km), 1) AS avg_depth_km
+        round(max(magnitude), 2) AS max_mag,
+        min(event_time) AS first_event,
+        max(event_time) AS last_event
     FROM earthquakes;
     ```
 
     ::: sql-output
-    | events | max_mag | avg_depth_km |
-    | ---: | ---: | ---: |
-    | 10880 | 7.4 | 23.3 |
+    | events | max_mag | first_event | last_event |
+    | ---: | ---: | --- | --- |
+    | 10888 | 7.4 | 2026-11-17 19:09:14.634 | 2026-12-17 18:56:29.870 |
     :::
   </Step>
 
-  <Step title="Find strongest earthquakes and active clusters">
-    List the six strongest earthquakes in the snapshot:
+  <Step title="Find the strongest earthquakes and active seismic clusters">
+    Rank the six strongest seismic events in the 30-day window:
 
     ```sql
     SELECT
-        id,
-        substring(event_time, 1, 19) AS utc_time,
-        round(mag, 2) AS mag,
+        event_time,
+        round(magnitude, 2) AS mag,
         round(depth_km, 1) AS depth_km,
         place
     FROM earthquakes
-    WHERE mag IS NOT NULL
-    ORDER BY mag DESC
+    ORDER BY magnitude DESC
     LIMIT 6;
     ```
 
     ::: sql-output
-    | id | utc_time | mag | depth_km | place |
-    | --- | --- | ---: | ---: | --- |
-    | us6000uee5 | 2026-11-30 03:07:41 | 7.4 | 10 | 295 km ESE of Attu Station, Alaska |
-    | us6000uei4 | 2026-11-30 13:35:59 | 6.8 | 127 | 3 km S of Nueva Palestina, Mexico |
-    | us6000ucij | 2026-11-21 09:42:08 | 6.8 | 128.7 | 102 km NE of Lospalos, Timor Leste |
-    | us6000ue3p | 2026-11-28 13:15:07 | 6.7 | 191 | 62 km NNW of Yelizovo, Russia |
-    | us6000ucfm | 2026-11-21 00:09:21 | 6.7 | 125 | 13 km NE of Carhuamayo, Peru |
-    | us6000ucvm | 2026-11-23 02:40:58 | 6.5 | 598 | Vanuatu region |
+    | event_time | mag | depth_km | place |
+    | --- | ---: | ---: | --- |
+    | 2026-11-30 03:07:41.480 | 7.4 | 10 | 295 km ESE of Attu Station, Alaska |
+    | 2026-11-21 09:42:08.666 | 6.8 | 128.7 | 102 km NE of Lospalos, Timor Leste |
+    | 2026-11-30 13:35:59.722 | 6.8 | 127 | 3 km S of Nueva Palestina, Mexico |
+    | 2026-11-21 00:09:21.821 | 6.7 | 125 | 13 km NE of Carhuamayo, Peru |
+    | 2026-11-28 13:15:07.475 | 6.7 | 191 | 62 km NNW of Yelizovo, Russia |
+    | 2026-11-23 02:40:58.268 | 6.5 | 598 | Vanuatu region |
     :::
 
-    Group earthquakes into resolution-4 H3 hexagons to find the most active seismic clusters:
+    Group earthquakes into resolution-3 H3 hexagons to spot the most active seismic zones:
 
     ```sql
     SELECT
-        h3_res4,
-        any(place) AS area,
+        h3_lat_lng_to_cell(latitude, longitude, 3) AS h3_cell,
         count() AS quakes,
-        round(max(mag), 2) AS peak_mag
+        round(max(magnitude), 2) AS max_mag,
+        argMax(place, magnitude) AS sample_place
     FROM earthquakes
     WHERE event_type = 'earthquake'
-    GROUP BY h3_res4
+    GROUP BY h3_cell
     ORDER BY quakes DESC
     LIMIT 6;
     ```
 
     ::: sql-output
-    | h3_res4 | area | quakes | peak_mag |
-    | ---: | --- | ---: | ---: |
-    | 595182231278845951 | 2 km S of Anderson Springs, CA | 1278 | 2.8 |
-    | 595079504251060223 | 62 km W of Adak, Alaska | 354 | 4.1 |
-    | 595208095571902463 | 10 km NW of Pinnacles, CA | 272 | 4.98 |
-    | 595207803514126335 | 7 km WSW of Hermosa Beach, CA | 255 | 5.01 |
-    | 595207485686546431 | 3 km WSW of Anza, CA | 244 | 2.31 |
-    | 596112572734767103 | 1 km SW of Pāhala, Hawaii | 205 | 3.27 |
+    | h3_cell | quakes | max_mag | sample_place |
+    | ---: | ---: | ---: | --- |
+    | 590678674601148415 | 1291 | 2.8 | 2 km NNE of The Geysers, CA |
+    | 590188223695683583 | 440 | 3.6 | 52 km W of Happy Valley, Alaska |
+    | 590704306965970943 | 398 | 3.77 | 27 km NW of Ocotillo, CA |
+    | 590575938983428095 | 390 | 4.3 | 41 km SSW of Adak, Alaska |
+    | 590704513124401151 | 331 | 4.98 | 10 km NW of Pinnacles, CA |
+    | 591608998877200383 | 317 | 3.27 | 2 km WNW of Pāhala, Hawaii |
     :::
   </Step>
 </Steps>
 
 ## Next Steps
 
-- Learn distance and area calculations in [Calculate Distances, Lengths, and Areas](../../guides/geo/calculate-distances-and-areas.mdx).
-- Try 2M point-to-point urban trips in [NYC Citi Bike Trips](./citibike.mdx).
+- Build spatial clusters and proximity lookups in [Build H3 Heatmaps and Proximity Search](../../guides/geo/build-h3-heatmaps-and-proximity-search.mdx).
+- Explore global cities in [GeoNames World Cities](./geonames-cities.mdx).

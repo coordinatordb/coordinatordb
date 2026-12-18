@@ -1,6 +1,6 @@
 ---
 title: "Public Records and Open Data"
-description: "Open health records, retail orders, packaged food catalogs, and public company registries to explore in CoordinatorDB."
+description: "UN demographic workbooks, UK property transactions, retail orders, climate and energy records, and global food catalogs to explore in CoordinatorDB."
 language: en
 navigation:
   label: "Public records & open data"
@@ -8,20 +8,23 @@ navigation:
 
 # Public Records and Open Data
 
-These everyday open datasets cover public health records, retail invoices, global food product catalogs, and stock exchange company registries. Pick any tutorial below to practice loading structured catalogs, searching products, linking reference tables, and tracking business metrics.
+These everyday open datasets span official demographic spreadsheets, national property registries, retail invoices, climate and energy records, and a global catalog of packaged foods. Pick any tutorial below to practice loading Excel workbooks, ZIP archives, and large tabular registries straight from a URL.
 
 <Columns cols={2}>
-  <Card title="COVID-19 Global Metrics (OWID)" icon="chart-bar" href="./owid-covid.mdx">
-    640K daily country-level public health records from 2020 onward for comparing case and mortality timelines across regions.
+  <Card title="UN World Population Prospects 2024" icon="table" href="./un-population.mdx">
+    Multi-sheet UN Excel workbook with 21,978 historical demographic records (1950–2023) plus 2050 population projections.
   </Card>
-  <Card title="Online Retail II Transactions" icon="table" href="./uci-online-retail.mdx">
-    1.07M real UK retail invoice line items for exploring orders by country, best-selling items, and monthly buyers.
+  <Card title="UCI Online Retail" icon="package" href="./uci-online-retail.mdx">
+    541,909 real UK retail invoice line items stored as an Excel workbook inside a ZIP archive across 38 countries.
+  </Card>
+  <Card title="UK Property Price Paid 2024" icon="blocks" href="./uk-property-prices.mdx">
+    932,974 residential and commercial property sales across England and Wales in 2024 for comparing regional medians.
+  </Card>
+  <Card title="OWID Global CO₂ and Energy" icon="chart-bar" href="./owid-climate.mdx">
+    Two linked global datasets tracking emissions (56K rows) and electricity mix (23K rows) across countries and decades.
   </Card>
   <Card title="Open Food Facts Products" icon="database" href="./open-food-facts.mdx">
     A 1.5 GB global catalog of packaged food products for full-text product search and nutrition comparisons.
-  </Card>
-  <Card title="S&P 500 and NASDAQ Listings" icon="blocks" href="./us-stocks.mdx">
-    Two compact US company registries for cross-checking exchange listings and industry sectors.
   </Card>
 </Columns>
 

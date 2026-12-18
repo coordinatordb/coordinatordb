@@ -258,6 +258,10 @@ pub(crate) async fn connect_address_async(
     Ok(AsyncClientStream::Tls(Box::new(tls)))
 }
 
+fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 fn build_client_config(tls_ca: Option<&Path>) -> CliResult<ClientConfig> {
     let mut roots = RootCertStore::empty();
     if let Some(path) = tls_ca {
@@ -272,9 +276,15 @@ fn build_client_config(tls_ca: Option<&Path>) -> CliResult<ClientConfig> {
     } else {
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     }
-    Ok(ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth())
+    let builder = ClientConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|error| {
+            Error::new(
+                ErrorCode::ConfigurationError,
+                format!("cannot configure native TLS protocol versions: {error}"),
+            )
+        })?;
+    Ok(builder.with_root_certificates(roots).with_no_client_auth())
 }
 
 fn server_name_for_host(host: &str) -> CliResult<ServerName<'static>> {
@@ -308,7 +318,14 @@ pub(crate) fn server_config(config: &TlsConfig) -> CliResult<Option<Arc<ServerCo
     })?;
     let certificates = certificates(certificate_path)?;
     let key = private_key(key_path)?;
-    let server = ServerConfig::builder()
+    let server = ServerConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|error| {
+            Error::new(
+                ErrorCode::ConfigurationError,
+                format!("cannot configure native TLS protocol versions: {error}"),
+            )
+        })?
         .with_no_client_auth()
         .with_single_cert(certificates, key)
         .map_err(|error| {

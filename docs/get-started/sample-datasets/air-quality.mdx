@@ -1,0 +1,138 @@
+---
+title: "Urban Air Quality Sensors"
+description: "Select and load an Excel worksheet directly from inside a multi-file remote ZIP archive into CoordinatorDB to analyze urban pollution cycles."
+language: en
+navigation:
+  label: "Urban Air Quality"
+---
+
+# Urban Air Quality Sensors
+
+The [UCI Air Quality](https://archive.ics.uci.edu/dataset/360/air+quality) dataset records **9,357 hourly readings** from a multi-sensor gas analyzer deployed near a busy Italian road between March 2004 and April 2005 — measuring carbon monoxide (CO), benzene, nitrogen oxides (NOx / NO₂), temperature, and humidity. The remote `.zip` archive bundles both `AirQualityUCI.csv` and `AirQualityUCI.xlsx`; CoordinatorDB selects the Excel workbook inside the archive using the `::` archive member syntax.
+
+| Property | Value |
+| --- | --- |
+| Source | UCI Machine Learning Repository |
+| License | CC BY 4.0 |
+| Format | `zip :: AirQualityUCI.xlsx` (`air-quality.zip`, 2 files) |
+| Size | 1.5 MB compressed |
+| Rows | 9,357 hourly sensor readings |
+| Use cases | Multi-file archive member selection, IoT sensor cleaning, rush-hour pollution |
+
+<Steps>
+  <Step title="Create the air quality table">
+    Sort readings chronologically by `(reading_date, reading_hour)`:
+
+    ```sql
+    CREATE TABLE air_quality (
+        reading_date Date32,
+        reading_hour UInt8,
+        co_mg Float64,
+        benzene_ug Float64,
+        nox_ppb Float64,
+        no2_ug Float64,
+        temp_c Float64,
+        rel_humidity Float64
+    )
+    ENGINE = MergeColumns
+    ORDER BY (reading_date, reading_hour);
+    ```
+  </Step>
+
+  <Step title="Load the Excel workbook from inside the ZIP archive">
+    Use `archive_url :: member_name` to read `AirQualityUCI.xlsx` directly out of `air-quality.zip` without downloading or extracting:
+
+    ```sql
+    INSERT INTO air_quality
+    SELECT
+        Date,
+        hour(Time),
+        "CO(GT)",
+        "C6H6(GT)",
+        "NOx(GT)",
+        "NO2(GT)",
+        T,
+        RH
+    FROM url('https://datasets.coordinatordb.com/sample-datasets/time-series/air-quality/air-quality.zip :: AirQualityUCI.xlsx')
+    WHERE Date IS NOT NULL;
+    ```
+
+    Verify the loaded hours and date coverage:
+
+    ```sql
+    SELECT
+        count() AS rows,
+        min(reading_date) AS first_day,
+        max(reading_date) AS last_day
+    FROM air_quality;
+    ```
+
+    ::: sql-output
+    | rows | first_day | last_day |
+    | ---: | --- | --- |
+    | 9357 | 2004-03-10 | 2005-04-04 |
+    :::
+  </Step>
+
+  <Step title="Filter missing sensor sentinels and find peak rush hours">
+    Missing readings in this dataset are encoded as `-200`. Filter them out per metric with `FILTER (WHERE ...)` to track monthly averages:
+
+    ```sql
+    SELECT
+        start_of_month(reading_date) AS month,
+        count() AS hours,
+        round(avg(co_mg) FILTER (WHERE co_mg > -200), 2) AS avg_co,
+        round(avg(no2_ug) FILTER (WHERE no2_ug > -200), 1) AS avg_no2,
+        round(avg(temp_c) FILTER (WHERE temp_c > -200), 1) AS avg_temp_c
+    FROM air_quality
+    GROUP BY month
+    ORDER BY month
+    LIMIT 8;
+    ```
+
+    ::: sql-output
+    | month | hours | avg_co | avg_no2 | avg_temp_c |
+    | --- | ---: | ---: | ---: | ---: |
+    | 2004-03-01 | 510 | 2.29 | 102.6 | 14.4 |
+    | 2004-04-01 | 720 | 2.3 | 96.9 | 16.8 |
+    | 2004-05-01 | 744 | 1.94 | 93.1 | 20.3 |
+    | 2004-06-01 | 720 | 1.9 | 94.1 | 26.5 |
+    | 2004-07-01 | 744 | 1.78 | 104.1 | 29.4 |
+    | 2004-08-01 | 744 | 1.28 | 70.1 | 29.1 |
+    | 2004-09-01 | 720 | 2.16 | 108 | 24.6 |
+    | 2004-10-01 | 744 | 2.72 | 89.8 | 20.5 |
+    :::
+
+    Rank the hours of the day with the highest carbon monoxide, benzene, and NO₂ levels — evening and morning commuter rush hours stand out immediately:
+
+    ```sql
+    SELECT
+        reading_hour,
+        round(avg(co_mg) FILTER (WHERE co_mg > -200), 2) AS avg_co,
+        round(avg(benzene_ug) FILTER (WHERE benzene_ug > -200), 2) AS avg_benzene,
+        round(avg(no2_ug) FILTER (WHERE no2_ug > -200), 1) AS avg_no2
+    FROM air_quality
+    GROUP BY reading_hour
+    ORDER BY avg_co DESC
+    LIMIT 8;
+    ```
+
+    ::: sql-output
+    | reading_hour | avg_co | avg_benzene | avg_no2 |
+    | ---: | ---: | ---: | ---: |
+    | 19 | 3.73 | 17.74 | 150.1 |
+    | 20 | 3.47 | 15.38 | 145.1 |
+    | 18 | 3.44 | 16.64 | 145.9 |
+    | 9 | 2.97 | 14.76 | 130.9 |
+    | 8 | 2.82 | 15.89 | 121.2 |
+    | 17 | 2.82 | 13.94 | 135.8 |
+    | 21 | 2.6 | 11.09 | 130.9 |
+    | 10 | 2.57 | 12.24 | 133.7 |
+    :::
+  </Step>
+</Steps>
+
+## Next Steps
+
+- Learn more about querying files inside `.zip`, `.tar.gz`, and `.7z` archives in [Data Sources](../../data/data-sources.mdx).
+- Handle sensor gaps and interpolation in [Fill Missing Gaps with Staleness Limits](../../guides/time-series/fill-missing-gaps-with-staleness.mdx).

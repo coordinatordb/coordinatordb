@@ -1,6 +1,6 @@
 ---
 title: "Search and AI Knowledge Bases"
-description: "Encyclopedia articles, machine learning papers, and biomedical research corpora for full-text search and AI retrieval in CoordinatorDB."
+description: "AI chat conversation trees, financial news articles, LLM reasoning benchmarks, Wikipedia, biomedical Q&A, and ML research papers in CoordinatorDB."
 language: en
 navigation:
   label: "Search & AI knowledge bases"
@@ -8,17 +8,26 @@ navigation:
 
 # Search and AI Knowledge Bases
 
-These text collections cover encyclopedia articles, machine learning research papers, and clinical question-answer archives. Use them to build fast search engines, rank documents across titles and full text, and power knowledge bases for AI assistants and RAG applications.
+These text collections cover human-written AI assistant conversations, financial news archives, multi-subject reasoning benchmarks, encyclopedia articles, clinical question-answer pairs, and machine learning papers. Use them to build fast search engines, rank documents by relevance, inspect multi-turn chat trees, and power retrieval workflows for AI applications.
 
 <Columns cols={2}>
+  <Card title="OpenAssistant Conversations (oasst1)" icon="sparkles" href="./openassistant.mdx">
+    84.4K multilingual human-assistant conversation messages across 9,846 branching dialogue trees in Parquet.
+  </Card>
+  <Card title="Financial News Articles" icon="file-text" href="./financial-news.mdx">
+    153K full-length Reuters and market news articles in Parquet for searching monetary policy, earnings, and M&A headlines.
+  </Card>
+  <Card title="MMLU-Pro Reasoning Benchmark" icon="puzzle" href="./mmlu-pro.mdx">
+    12K graduate-level multiple-choice reasoning questions across 14 academic subjects in Parquet for AI evaluation and topic search.
+  </Card>
   <Card title="Simple Wikipedia" icon="book-open" href="./simple-wikipedia.mdx">
-    241.8K Simple English Wikipedia articles for building a fast encyclopedia search engine or RAG knowledge base.
+    241.8K Simple English Wikipedia articles in Parquet for building a fast encyclopedia search engine or RAG knowledge base.
   </Card>
-  <Card title="ML ArXiv Papers" icon="sparkles" href="./arxiv-ml.mdx">
+  <Card title="PubMedQA Biomedical Corpus" icon="search" href="./pubmed.mdx">
+    211.3K clinical question-answer records in Parquet with structured abstracts and MeSH tags for medical retrieval.
+  </Card>
+  <Card title="ML ArXiv Papers" icon="book" href="./arxiv-ml.mdx">
     117.6K machine learning titles and abstracts for searching technical literature across titles and summaries.
-  </Card>
-  <Card title="PubMed Biomedical Articles and QA" icon="search" href="./pubmed.mdx">
-    211K clinical question-answer records and 24K full biomedical articles for medical search and retrieval evaluation.
   </Card>
 </Columns>
 

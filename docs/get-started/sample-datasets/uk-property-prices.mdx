@@ -1,0 +1,172 @@
+---
+title: "UK Property Price Paid 2024"
+description: "Load 932,974 official HM Land Registry property transactions across England and Wales in 2024 into CoordinatorDB to compare regional prices and monthly trends."
+language: en
+navigation:
+  label: "UK Property Prices"
+---
+
+# UK Property Price Paid 2024
+
+The [HM Land Registry Price Paid](https://www.gov.uk/government/statistical-data-sets/price-paid-data-downloads) dataset records **932,974 residential and commercial property sales** completed in England and Wales during 2024. Each record includes the sale price in GBP, transfer date, postcode, property type (`D` detached, `S` semi-detached, `T` terraced, `F` flat, `O` other), town, district, and county.
+
+| Property | Value |
+| --- | --- |
+| Source | HM Land Registry (UK Government) |
+| License | Open Government Licence v3.0 |
+| Format | `csv` without header row (`pp-2024.csv`) |
+| Size | 155.2 MB |
+| Rows | 932,974 transactions |
+| Use cases | Real estate pricing, regional medians, monthly market volume |
+
+<Steps>
+  <Step title="Create the property sales table">
+    Partition by month and sort by `(county, town, transfer_date)` for fast regional lookups and time-range scans:
+
+    ```sql
+    CREATE TABLE uk_property_sales (
+        tx_id String,
+        price UInt32,
+        transfer_date Date,
+        postcode String,
+        property_type LowCardinality(String),
+        is_new LowCardinality(String),
+        duration LowCardinality(String),
+        town LowCardinality(String),
+        district LowCardinality(String),
+        county LowCardinality(String)
+    )
+    ENGINE = MergeColumns
+    PARTITION BY to_yyyymm(transfer_date)
+    ORDER BY (county, town, transfer_date);
+    ```
+  </Step>
+
+  <Step title="Load all 2024 transactions directly from the URL">
+    Because `pp-2024.csv` ships without a header row, pass an explicit schema string so CoordinatorDB maps all 16 columns in a single streaming pass:
+
+    ```sql
+    INSERT INTO uk_property_sales
+    SELECT
+        tx_id,
+        price,
+        to_date(substring(transfer_date_str, 1, 10)),
+        postcode,
+        property_type,
+        is_new,
+        duration,
+        town,
+        district,
+        county
+    FROM url(
+        'https://datasets.coordinatordb.com/sample-datasets/public-data/uk-property-prices/pp-2024.csv',
+        'csv',
+        'tx_id String, price UInt32, transfer_date_str String, postcode String, property_type String, is_new String, duration String, paon String, saon String, street String, locality String, town String, district String, county String, ppd_cat String, record_status String'
+    );
+    ```
+
+    Verify the loaded row count, date coverage, and average sale price:
+
+    ```sql
+    SELECT
+        count() AS sales,
+        min(transfer_date) AS first_sale,
+        max(transfer_date) AS last_sale,
+        round(avg(price), 0) AS avg_price_gbp
+    FROM uk_property_sales;
+    ```
+
+    ::: sql-output
+    | sales | first_sale | last_sale | avg_price_gbp |
+    | ---: | --- | --- | ---: |
+    | 932974 | 2024-01-01 | 2024-12-31 | 400645 |
+    :::
+  </Step>
+
+  <Step title="Compare towns, property types, and monthly medians">
+    Find the highest-priced major towns (at least 5,000 transactions) ranked by median price:
+
+    ```sql
+    SELECT
+        town,
+        count() AS sales,
+        round(avg(price), 0) AS avg_price_gbp,
+        round(quantile(0.5)(price), 0) AS median_gbp
+    FROM uk_property_sales
+    GROUP BY town
+    HAVING sales >= 5000
+    ORDER BY median_gbp DESC
+    LIMIT 8;
+    ```
+
+    ::: sql-output
+    | town | sales | avg_price_gbp | median_gbp |
+    | --- | ---: | ---: | ---: |
+    | LONDON | 66863 | 978205 | 560000 |
+    | READING | 5270 | 519527 | 408700 |
+    | BRISTOL | 14118 | 446231 | 335000 |
+    | YORK | 5259 | 413918 | 302500 |
+    | SOUTHAMPTON | 6729 | 369369 | 300000 |
+    | NORTHAMPTON | 5361 | 389487 | 280000 |
+    | NORWICH | 7004 | 324752 | 278000 |
+    | LEICESTER | 7402 | 333916 | 261130 |
+    :::
+
+    Compare volume and prices across property types (`S` semi-detached, `T` terraced, `D` detached, `F` flat, `O` other):
+
+    ```sql
+    SELECT
+        property_type,
+        count() AS sales,
+        round(avg(price), 0) AS avg_price_gbp,
+        round(quantile(0.5)(price), 0) AS median_gbp
+    FROM uk_property_sales
+    GROUP BY property_type
+    ORDER BY sales DESC;
+    ```
+
+    ::: sql-output
+    | property_type | sales | avg_price_gbp | median_gbp |
+    | --- | ---: | ---: | ---: |
+    | S | 252417 | 314479 | 275000 |
+    | T | 250324 | 291209 | 257000 |
+    | D | 211748 | 505249 | 415000 |
+    | F | 164136 | 335643 | 255000 |
+    | O | 54349 | 1093646 | 290000 |
+    :::
+
+    Track monthly sales volume and median price across all 12 months of 2024:
+
+    ```sql
+    SELECT
+        start_of_month(transfer_date) AS month,
+        count() AS sales,
+        round(quantile(0.5)(price), 0) AS median_gbp
+    FROM uk_property_sales
+    GROUP BY month
+    ORDER BY month;
+    ```
+
+    ::: sql-output
+    | month | sales | median_gbp |
+    | --- | ---: | ---: |
+    | 2024-01-01 | 56638 | 249995 |
+    | 2024-02-01 | 62256 | 265000 |
+    | 2024-03-01 | 73726 | 272500 |
+    | 2024-04-01 | 65301 | 266750 |
+    | 2024-05-01 | 77820 | 280000 |
+    | 2024-06-01 | 76609 | 288000 |
+    | 2024-07-01 | 82383 | 299950 |
+    | 2024-08-01 | 88257 | 320000 |
+    | 2024-09-01 | 80203 | 299248 |
+    | 2024-10-01 | 96221 | 312000 |
+    | 2024-11-01 | 89116 | 312250 |
+    | 2024-12-01 | 84444 | 305000 |
+    :::
+  </Step>
+</Steps>
+
+## Next Steps
+
+- Partition larger tables by month in [Partition Tables by Month](../../guides/partitioning/partition-tables-by-month.mdx).
+- Compute percentiles and conditional totals in [Conditional Aggregates and Percentiles](../../guides/pivots/conditional-aggregates-and-percentiles.mdx).

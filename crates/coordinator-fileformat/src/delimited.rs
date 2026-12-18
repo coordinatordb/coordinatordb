@@ -26,6 +26,7 @@ struct ValuesState {
     block_comment: usize,
     block_comment_prev: Option<u8>,
     line_comment: bool,
+    pending_outside_comment: Option<u8>,
     heredoc: Option<Vec<u8>>,
 }
 
@@ -242,12 +243,16 @@ impl DelimitedDecoder {
             self.check_size(self.values.row.len() + 1)?;
             if self.values.line_comment {
                 self.values.line_comment = *byte != b'\n';
-                self.values.row.push(*byte);
+                if self.values.depth != 0 {
+                    self.values.row.push(*byte);
+                }
                 continue;
             }
             if self.values.block_comment != 0 {
                 let prev = self.values.block_comment_prev;
-                self.values.row.push(*byte);
+                if self.values.depth != 0 {
+                    self.values.row.push(*byte);
+                }
                 if prev == Some(b'/') && *byte == b'*' {
                     self.values.block_comment += 1;
                     self.values.block_comment_prev = None;
@@ -256,6 +261,34 @@ impl DelimitedDecoder {
                     self.values.block_comment_prev = None;
                 } else {
                     self.values.block_comment_prev = Some(*byte);
+                }
+                continue;
+            }
+            if let Some(pending) = self.values.pending_outside_comment.take() {
+                match (pending, *byte) {
+                    (b'-', b'-') | (b'/', b'/') | (b'#', b'!' | b' ') => {
+                        self.values.line_comment = true;
+                        continue;
+                    }
+                    (b'/', b'*') => {
+                        self.values.block_comment = 1;
+                        self.values.block_comment_prev = None;
+                        continue;
+                    }
+                    _ => return Err(format_error("expected a parenthesized VALUES row")),
+                }
+            }
+            if self.values.depth == 0 {
+                match *byte {
+                    b'-' | b'/' | b'#' => {
+                        self.values.pending_outside_comment = Some(*byte);
+                    }
+                    b'(' => {
+                        self.values.depth = 1;
+                        self.values.row.push(*byte);
+                    }
+                    b' ' | b'\t' | b'\n' | b'\r' | 0x0c | b',' | b';' => {}
+                    _ => return Err(format_error("expected a parenthesized VALUES row")),
                 }
                 continue;
             }
@@ -355,6 +388,9 @@ impl DelimitedDecoder {
                 });
             !tail.ends_with(std::str::from_utf8(marker).expect("ASCII heredoc tag"))
         });
+        if self.values.pending_outside_comment.is_some() {
+            return Err(format_error("expected a parenthesized VALUES row"));
+        }
         if self.values.quote.is_some()
             || self.values.block_comment != 0
             || self.values.depth != 0

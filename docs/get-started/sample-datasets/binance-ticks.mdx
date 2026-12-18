@@ -1,0 +1,204 @@
+---
+title: "Binance BTC/USDT Market Ticks"
+description: "Load 3.49 million Bitcoin spot trades, 1.68 million futures trades, and 1-minute mark prices directly from remote ZIP archives into CoordinatorDB."
+language: en
+navigation:
+  label: "Binance BTC/USDT Ticks"
+---
+
+# Binance BTC/USDT Market Ticks
+
+This single-day tick-level market snapshot from [Binance Public Data](https://data.binance.vision/) (2025-01-15) pairs **3,487,945 BTC/USDT spot trades**, **1,681,098 USD-M perpetual futures aggregated trades**, and **1,440 one-minute mark-price candles** across three `.zip` archives. CoordinatorDB streams each `.zip` archive straight from its URL for hourly VWAP, order-flow balance, and spot-to-futures basis calculations.
+
+| Property | Value |
+| --- | --- |
+| Source | Binance Public Market Data (2025-01-15) |
+| License | Public Market Data |
+| Format | `zip` containing `csv` (3 archives) |
+| Size | 32.6 MB (`trades`) + 20.3 MB (`aggTrades`) + 34 KB (`markPrice`) |
+| Rows | 3,487,945 spot trades + 1,681,098 futures trades + 1,440 candles |
+| Use cases | Financial tick storage, VWAP candles, order-flow imbalance, spot-futures basis |
+
+<Steps>
+  <Step title="Create the spot, futures, and mark-price tables">
+    Sort every table by timestamp and compress monotonic timestamps with `DoubleDelta`:
+
+    ```sql
+    CREATE TABLE btc_spot_trades (
+        trade_id UInt64,
+        price Float64,
+        qty Float64,
+        quote_qty Float64,
+        trade_time DateTime CODEC(DoubleDelta, LZ4),
+        is_buyer_maker Bool
+    )
+    ENGINE = MergeColumns
+    ORDER BY (trade_time, trade_id);
+
+    CREATE TABLE btc_futures_trades (
+        agg_trade_id UInt64,
+        price Float64,
+        qty Float64,
+        trade_time DateTime CODEC(DoubleDelta, LZ4),
+        is_buyer_maker Bool
+    )
+    ENGINE = MergeColumns
+    ORDER BY (trade_time, agg_trade_id);
+
+    CREATE TABLE btc_mark_price (
+        open_time DateTime CODEC(DoubleDelta, LZ4),
+        open Float64,
+        high Float64,
+        low Float64,
+        close Float64
+    )
+    ENGINE = MergeColumns
+    ORDER BY open_time;
+    ```
+  </Step>
+
+  <Step title="Load all three ZIP archives directly from their URLs">
+    CoordinatorDB opens each single-file `.zip` archive over HTTP and converts microsecond and millisecond Unix epochs into `DateTime` values on ingest:
+
+    ```sql
+    INSERT INTO btc_spot_trades
+    SELECT
+        trade_id,
+        price,
+        qty,
+        quote_qty,
+        from_unix_timestamp(int_div(ts_us, 1000000)),
+        is_buyer_maker
+    FROM url(
+        'https://datasets.coordinatordb.com/sample-datasets/time-series/binance-ticks/BTCUSDT-trades-2025-01-15.zip',
+        'csv',
+        'trade_id UInt64, price Float64, qty Float64, quote_qty Float64, ts_us Int64, is_buyer_maker Bool, is_best_match Bool'
+    );
+
+    INSERT INTO btc_futures_trades
+    SELECT
+        agg_trade_id,
+        price,
+        quantity,
+        from_unix_timestamp(int_div(transact_time, 1000)),
+        is_buyer_maker
+    FROM url(
+        'https://datasets.coordinatordb.com/sample-datasets/time-series/binance-ticks/BTCUSDT-aggTrades-2025-01-15.zip',
+        'csv_with_column_names',
+        'agg_trade_id UInt64, price Float64, quantity Float64, first_trade_id UInt64, last_trade_id UInt64, transact_time Int64, is_buyer_maker Bool'
+    );
+
+    INSERT INTO btc_mark_price
+    SELECT
+        from_unix_timestamp(int_div(open_time, 1000)),
+        open,
+        high,
+        low,
+        close
+    FROM url(
+        'https://datasets.coordinatordb.com/sample-datasets/time-series/binance-ticks/BTCUSDT-markPrice-1m-2025-01-15.zip',
+        'csv_with_column_names'
+    );
+    ```
+
+    Verify the row counts across all three feeds:
+
+    ```sql
+    SELECT
+        (SELECT count() FROM btc_spot_trades) AS spot_trades,
+        (SELECT count() FROM btc_futures_trades) AS futures_agg_trades,
+        (SELECT count() FROM btc_mark_price) AS mark_candles;
+    ```
+
+    ::: sql-output
+    | spot_trades | futures_agg_trades | mark_candles |
+    | ---: | ---: | ---: |
+    | 3487945 | 1681098 | 1440 |
+    :::
+  </Step>
+
+  <Step title="Compute hourly VWAP, spot-to-futures basis, and taker flow">
+    Build hourly volume-weighted average price (VWAP) and high/low range across 3.49 million spot ticks:
+
+    ```sql
+    SELECT
+        start_of_interval(trade_time, INTERVAL 1 HOUR) AS hour,
+        count() AS trades,
+        round(sum(qty), 2) AS btc_volume,
+        round(sum(price * qty) / sum(qty), 2) AS vwap,
+        round(min(price), 2) AS low,
+        round(max(price), 2) AS high
+    FROM btc_spot_trades
+    GROUP BY hour
+    ORDER BY hour
+    LIMIT 8;
+    ```
+
+    ::: sql-output
+    | hour | trades | btc_volume | vwap | low | high |
+    | --- | ---: | ---: | ---: | ---: | ---: |
+    | 2025-01-15 00:00:00 | 154266 | 998.94 | 96988.7 | 96500 | 97332.52 |
+    | 2025-01-15 01:00:00 | 167015 | 1002.14 | 97190.84 | 96789.38 | 97554.63 |
+    | 2025-01-15 02:00:00 | 113304 | 647.36 | 97047.03 | 96746.71 | 97464.8 |
+    | 2025-01-15 03:00:00 | 79066 | 641.52 | 97015.22 | 96751.47 | 97324 |
+    | 2025-01-15 04:00:00 | 113644 | 1125.99 | 97380.9 | 97072.7 | 97724.96 |
+    | 2025-01-15 05:00:00 | 75012 | 809.67 | 96940.3 | 96750 | 97242.29 |
+    | 2025-01-15 06:00:00 | 56516 | 457.25 | 96982.24 | 96851.5 | 97147.95 |
+    | 2025-01-15 07:00:00 | 102484 | 666.95 | 97365.7 | 97105.47 | 97600.31 |
+    :::
+
+    Align every spot trade with the most recent futures mark price using `ASOF JOIN` to track the hourly spot-to-mark basis:
+
+    ```sql
+    SELECT
+        start_of_interval(s.trade_time, INTERVAL 1 HOUR) AS hour,
+        round(avg(s.price), 2) AS spot_avg,
+        round(avg(m.close), 2) AS mark_avg,
+        round(avg(m.close - s.price), 2) AS basis_usd
+    FROM btc_spot_trades AS s
+    ASOF JOIN btc_mark_price AS m
+        ON s.trade_time >= m.open_time
+    GROUP BY hour
+    ORDER BY hour
+    LIMIT 8;
+    ```
+
+    ::: sql-output
+    | hour | spot_avg | mark_avg | basis_usd |
+    | --- | ---: | ---: | ---: |
+    | 2025-01-15 00:00:00 | 96913.87 | 96877.69 | -36.17 |
+    | 2025-01-15 01:00:00 | 97140.31 | 97101.71 | -38.6 |
+    | 2025-01-15 02:00:00 | 97052.84 | 97005.53 | -47.31 |
+    | 2025-01-15 03:00:00 | 97041.19 | 97008.16 | -33.03 |
+    | 2025-01-15 04:00:00 | 97375.83 | 97349.08 | -26.75 |
+    | 2025-01-15 05:00:00 | 96959.83 | 96920.45 | -39.38 |
+    | 2025-01-15 06:00:00 | 96987.33 | 96944.11 | -43.22 |
+    | 2025-01-15 07:00:00 | 97326.96 | 97282.92 | -44.04 |
+    :::
+
+    Compare aggressive buyer vs. seller volume across the full 24-hour session:
+
+    ```sql
+    SELECT
+        if(is_buyer_maker, 'Sell taker', 'Buy taker') AS side,
+        count() AS trades,
+        round(sum(qty), 2) AS btc_volume,
+        round(sum(quote_qty) / 1000000.0, 2) AS usd_millions
+    FROM btc_spot_trades
+    GROUP BY side
+    ORDER BY btc_volume DESC;
+    ```
+
+    ::: sql-output
+    | side | trades | btc_volume | usd_millions |
+    | --- | ---: | ---: | ---: |
+    | Buy taker | 1673121 | 15494.18 | 1527.73 |
+    | Sell taker | 1814824 | 15015.81 | 1478.51 |
+    :::
+  </Step>
+</Steps>
+
+## Next Steps
+
+- Build OHLCV rollups and live VWAP materialized views in [Financial Ticks, OHLCV, and VWAP](../../guides/use-cases/financial-ticks-ohlcv-and-vwap.mdx).
+- Master nearest-timestamp joins in [Match Nearest Timestamps with ASOF JOIN](../../guides/joins/match-nearest-timestamps-with-asof-join.mdx).

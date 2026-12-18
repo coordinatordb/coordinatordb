@@ -16,10 +16,10 @@ Start with a sales table where `channel` can be `NULL` (an order with no tracked
 
 ```sql
 CREATE TABLE sales (
-    region Nullable(String),
+    region String,
     channel Nullable(String),
     revenue Int64
-) ORDER BY (region, channel);
+) ORDER BY region;
 
 INSERT INTO sales VALUES
     ('US', 'web',    120),
