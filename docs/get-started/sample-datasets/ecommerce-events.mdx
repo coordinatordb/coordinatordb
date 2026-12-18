@@ -1,6 +1,6 @@
 ---
 title: "E-commerce User Events"
-description: "Load 885,129 online store clickstream events into CoordinatorDB and measure shopping conversion funnels and brand revenue."
+description: "Load 885,129 online store clickstream events directly from remote Parquet into CoordinatorDB and measure shopping conversion funnels and brand revenue."
 language: en
 navigation:
   label: "E-commerce Events"
@@ -20,27 +20,17 @@ This behavioral clickstream dataset captures **885,129 user events** (`view`, `c
 | Use cases | Conversion funnels, user journeys, brand revenue |
 
 <Steps>
-  <Step title="Download the Parquet file">
-    Download `events.parquet` into your server's `user_files/` directory:
-
-    ```bash
-    curl -fSL --create-dirs \
-      -o ./my-db/user_files/product-logs/ecommerce-events/events.parquet \
-      "https://datasets.coordinatordb.com/sample-datasets/product-logs/ecommerce-events/events.parquet"
-    ```
-  </Step>
-
-  <Step title="Inspect the file">
-    Query the Parquet file directly with `file()` before loading:
+  <Step title="Preview the remote Parquet file">
+    Inspect the first rows directly from `datasets.coordinatordb.com` over HTTP without downloading the file:
 
     ```sql
     SELECT event_time, event_type, product_id, brand, price, user_id
-    FROM file('product-logs/ecommerce-events/events.parquet')
+    FROM url('https://datasets.coordinatordb.com/sample-datasets/events-logs/ecommerce-events/events.parquet')
     LIMIT 5;
     ```
   </Step>
 
-  <Step title="Create the table">
+  <Step title="Create the events table">
     Sort by `(user_id, event_time)` so funnel and session queries read each user's timeline sequentially:
 
     ```sql
@@ -60,7 +50,7 @@ This behavioral clickstream dataset captures **885,129 user events** (`view`, `c
     ```
   </Step>
 
-  <Step title="Load the data">
+  <Step title="Load all 885,129 events directly from the URL">
     Parse the string timestamps (stripping the trailing ` UTC`) and numeric fields on ingest:
 
     ```sql
@@ -74,7 +64,7 @@ This behavioral clickstream dataset captures **885,129 user events** (`view`, `c
         to_float64_or_zero(price),
         to_uint64_or_zero(user_id),
         coalesce(user_session, '')
-    FROM file('product-logs/ecommerce-events/events.parquet');
+    FROM url('https://datasets.coordinatordb.com/sample-datasets/events-logs/ecommerce-events/events.parquet');
     ```
 
     Verify the table size:
@@ -115,7 +105,7 @@ This behavioral clickstream dataset captures **885,129 user events** (`view`, `c
     | purchase | 37346 | 21304 |
     :::
 
-    Compute a strict 1-hour conversion funnel (`view` → `cart` → `purchase`) using `window_funnel(3600)`:
+    Compute a strict 1-hour conversion funnel (`view` → `cart` → `purchase`):
 
     ```sql
     WITH per_user AS (

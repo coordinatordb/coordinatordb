@@ -114,7 +114,7 @@ All map functions are case-sensitive.
 ## Notes
 
 - Looking up a missing key with `m[key]` returns the value type's default (`0`, `''`, or `NULL` if `Nullable`).
-- `map_update(m1, m2)` requires both maps to have the same `Map(K, V)` type.
+- `map_update(m1, m2)` automatically coerces compatible key and value types to a common supertype, matching `map_concat()`.
 
 ## See Also
 

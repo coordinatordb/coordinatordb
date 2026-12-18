@@ -25,7 +25,7 @@ FROM table_name SAMPLE k [OFFSET m]
 
 ## Examples
 
-Create a table with `SAMPLE BY id` and load 10,000 rows:
+Create a table with a uniformly distributed `SAMPLE BY` key (`cityhash64(id)`) and load 10,000 rows:
 
 ```sql
 CREATE TABLE events (
@@ -33,7 +33,7 @@ CREATE TABLE events (
     value UInt64
 )
 ORDER BY id
-SAMPLE BY id;
+SAMPLE BY cityhash64(id);
 
 INSERT INTO events
 SELECT number, number % 100 FROM numbers(10000);
@@ -62,6 +62,7 @@ FROM events SAMPLE 1000;
 
 ## Notes
 
+- Sampling partitions the unsigned integer's full domain (`0` to `2^N - 1`), so hash sequential IDs with `cityhash64(...)` for uniform slices (or store a `REALIZED` hash column at the front of `ORDER BY` for granule pruning).
 - Sampling is **deterministic**: running the same `SAMPLE` query again reads the same rows.
 - When `SAMPLE BY` uses a leading column of the table's `PRIMARY KEY` / `ORDER BY`, CoordinatorDB skips non-matching granules instead of reading the whole table.
 - Calling `SAMPLE` on a table without `SAMPLE BY` returns an error (`UNSUPPORTED_FEATURE`).

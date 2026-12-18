@@ -12,25 +12,26 @@ When a table holds hundreds of millions of rows and you only need a rough trend,
 
 ## 1. Create the Table with `SAMPLE BY`
 
-To query a table with `SAMPLE`, define a `SAMPLE BY` expression when creating it. The expression must produce an unsigned integer from stored columns.
+To query a table with `SAMPLE`, define a `SAMPLE BY` expression when creating it. The expression must produce an unsigned integer uniformly distributed across its full bit width (`0` to `2^N - 1`) — hash sequential IDs with `cityhash64(...)` so each slice covers the expected share of rows.
 
-Put the `SAMPLE BY` column at the start of `ORDER BY` (or `PRIMARY KEY`) so CoordinatorDB can skip whole granules on disk instead of reading and filtering rows:
+Put the `SAMPLE BY` expression (or column) at the start of `ORDER BY` (or `PRIMARY KEY`) so CoordinatorDB can skip whole granules on disk instead of reading and filtering rows:
 
 ```sql
 CREATE TABLE web_events (
     event_id UInt64,
+    sample_key UInt64 REALIZED cityhash64(event_id),
     country String,
     latency_ms UInt32
 )
 ENGINE = MergeColumns
-ORDER BY (event_id, country)
-SAMPLE BY event_id;
+ORDER BY (sample_key, event_id)
+SAMPLE BY sample_key;
 ```
 
 Load 100,000 synthetic rows using `numbers(...)`:
 
 ```sql
-INSERT INTO web_events
+INSERT INTO web_events (event_id, country, latency_ms)
 SELECT
     number AS event_id,
     if(number % 2 = 0, 'US', 'DE') AS country,

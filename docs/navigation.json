@@ -25,19 +25,22 @@
               "group": "Public records & open data",
               "page": "get-started/sample-datasets/analytics",
               "pages": [
-                "get-started/sample-datasets/owid-covid",
+                "get-started/sample-datasets/un-population",
                 "get-started/sample-datasets/uci-online-retail",
-                "get-started/sample-datasets/open-food-facts",
-                "get-started/sample-datasets/us-stocks"
+                "get-started/sample-datasets/uk-property-prices",
+                "get-started/sample-datasets/owid-climate",
+                "get-started/sample-datasets/open-food-facts"
               ]
             },
             {
               "group": "Events, logs & observability",
               "page": "get-started/sample-datasets/product-logs",
               "pages": [
+                "get-started/sample-datasets/github-archive",
+                "get-started/sample-datasets/linux-syslog",
+                "get-started/sample-datasets/tranco",
                 "get-started/sample-datasets/ecommerce-events",
                 "get-started/sample-datasets/hdfs-logs",
-                "get-started/sample-datasets/loghub-csv",
                 "get-started/sample-datasets/stackoverflow"
               ]
             },
@@ -45,20 +48,23 @@
               "group": "Time series, finance & IoT",
               "page": "get-started/sample-datasets/time-series",
               "pages": [
-                "get-started/sample-datasets/crypto-klines",
-                "get-started/sample-datasets/noaa-weather",
-                "get-started/sample-datasets/smart-meter",
-                "get-started/sample-datasets/global-temp"
+                "get-started/sample-datasets/binance-ticks",
+                "get-started/sample-datasets/eu-power-grid",
+                "get-started/sample-datasets/household-power",
+                "get-started/sample-datasets/air-quality",
+                "get-started/sample-datasets/noaa-weather"
               ]
             },
             {
               "group": "Maps & location data",
               "page": "get-started/sample-datasets/geospatial",
               "pages": [
-                "get-started/sample-datasets/nyc-taxi",
+                "get-started/sample-datasets/marine-ais",
+                "get-started/sample-datasets/us-accidents",
                 "get-started/sample-datasets/citibike",
-                "get-started/sample-datasets/world-cities",
-                "get-started/sample-datasets/airports",
+                "get-started/sample-datasets/power-plants",
+                "get-started/sample-datasets/geonames-cities",
+                "get-started/sample-datasets/nyc-taxi",
                 "get-started/sample-datasets/usgs-earthquakes"
               ]
             },
@@ -66,16 +72,21 @@
               "group": "Search & AI knowledge bases",
               "page": "get-started/sample-datasets/ai-search",
               "pages": [
+                "get-started/sample-datasets/openassistant",
+                "get-started/sample-datasets/financial-news",
+                "get-started/sample-datasets/mmlu-pro",
                 "get-started/sample-datasets/simple-wikipedia",
-                "get-started/sample-datasets/arxiv-ml",
-                "get-started/sample-datasets/pubmed"
+                "get-started/sample-datasets/pubmed",
+                "get-started/sample-datasets/arxiv-ml"
               ]
             },
             {
               "group": "Graphs & networks",
               "page": "get-started/sample-datasets/graphs",
               "pages": [
-                "get-started/sample-datasets/openflights"
+                "get-started/sample-datasets/openflights",
+                "get-started/sample-datasets/bitcoin-trust",
+                "get-started/sample-datasets/patents-roads"
               ]
             },
             {

@@ -18,7 +18,7 @@ The [`file()`](./data-sources.mdx) table function can read many files in a singl
 | `**` | Any number of nested subdirectories | `'logs/**/*.jsonl.gz'` |
 | `?` | Any single character (except `/`) | `'part_?.csv'` |
 | `{a,b}` | Match any item in the list | `'2026/{01,02,03}/*.parquet'` |
-| `{start..end}` | Integer range up to 100,000 values (unpadded) | `'part_{1..10}.csv'` |
+| `{start..end}` | Integer range up to 100,000 values (preserves zero-padding when written like `{01..03}`) | `'part_{01..10}.csv'` |
 
 Query all Parquet files in a folder:
 
@@ -48,6 +48,6 @@ ORDER BY id;
 
 - Matched files are read in lexicographical path order.
 - When you omit the `structure` argument, CoordinatorDB infers the schema from the first matching file and applies it to the rest. Pass an explicit schema string (`'id UInt64, name String'`) if files may differ in nullable or numeric types.
-- Numeric ranges `{01..03}` strip leading zeros (`1`, `2`, `3`). Use brace alternation `{01,02,03}` when filenames are zero-padded.
+- Numeric ranges like `{01..03}` preserve zero-padding (`01`, `02`, `03`), matching the width of the padded bound.
 - All paths must stay inside the server's `user_files` directory.
 - To union multiple existing database tables instead of files, use [`merge()`](./data-sources.mdx).

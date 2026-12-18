@@ -1,0 +1,131 @@
+---
+title: "MMLU-Pro Reasoning Benchmark"
+description: "Load 12,032 graduate-level MMLU-Pro reasoning questions directly from remote Parquet into CoordinatorDB for AI evaluation and topic search."
+language: en
+navigation:
+  label: "MMLU-Pro Benchmark"
+---
+
+# MMLU-Pro Reasoning Benchmark
+
+[MMLU-Pro](https://huggingface.co/datasets/TIGER-Lab/MMLU-Pro) is an MIT-licensed language model evaluation benchmark containing **12,032 challenging multiple-choice questions** across **14 academic subjects** (math, physics, chemistry, law, engineering, economics, health, and more), with up to 10 candidate answers stored as a native array per question.
+
+| Property | Value |
+| --- | --- |
+| Source | TIGER-Lab (MMLU-Pro) |
+| License | MIT |
+| Format | `parquet` (Zstd, `test.parquet`) |
+| Size | 2.6 MB |
+| Rows | 12,032 questions across 14 subjects |
+| Use cases | LLM evaluation datasets, array option storage, subject search |
+
+<Steps>
+  <Step title="Create the benchmark table">
+    Store answer choices in a native `Array(Nullable(String))` column, sort by `(category, question_id)`, and index `question` for fast keyword lookup:
+
+    ```sql
+    CREATE TABLE mmlu_pro (
+        question_id Int64,
+        category LowCardinality(String),
+        question String,
+        options Array(Nullable(String)),
+        answer LowCardinality(String),
+        src LowCardinality(String),
+        INDEX idx_q question TYPE full_text('simple') GRANULARITY 64
+    )
+    ENGINE = MergeColumns
+    ORDER BY (category, question_id);
+    ```
+  </Step>
+
+  <Step title="Load all 12,032 questions directly from remote Parquet">
+    Stream the Parquet file straight into `mmlu_pro` in seconds:
+
+    ```sql
+    INSERT INTO mmlu_pro
+    SELECT
+        coalesce(question_id, 0),
+        coalesce(category, ''),
+        coalesce(question, ''),
+        options,
+        coalesce(answer, ''),
+        coalesce(src, '')
+    FROM url('https://datasets.coordinatordb.com/sample-datasets/ai-search/mmlu-pro/test.parquet');
+    ```
+
+    Verify the question count, subjects, and average number of answer options:
+
+    ```sql
+    SELECT
+        count() AS questions,
+        count(DISTINCT category) AS categories,
+        round(avg(length(options)), 2) AS avg_choices
+    FROM mmlu_pro;
+    ```
+
+    ::: sql-output
+    | questions | categories | avg_choices |
+    | ---: | ---: | ---: |
+    | 12032 | 14 | 9.47 |
+    :::
+  </Step>
+
+  <Step title="Inspect subject distribution and search questions by topic">
+    Compare question counts and average choice counts across the largest academic categories:
+
+    ```sql
+    SELECT
+        category,
+        count() AS questions,
+        round(avg(length(options)), 1) AS avg_choices
+    FROM mmlu_pro
+    GROUP BY category
+    ORDER BY questions DESC
+    LIMIT 10;
+    ```
+
+    ::: sql-output
+    | category | questions | avg_choices |
+    | --- | ---: | ---: |
+    | math | 1351 | 9.8 |
+    | physics | 1299 | 9.9 |
+    | chemistry | 1132 | 9.8 |
+    | law | 1101 | 9.2 |
+    | engineering | 969 | 9.6 |
+    | other | 924 | 9.1 |
+    | economics | 844 | 9.1 |
+    | health | 818 | 9.1 |
+    | psychology | 798 | 9.5 |
+    | business | 789 | 9.9 |
+    :::
+
+    Search the benchmark for linear algebra and matrix determinant problems:
+
+    ```sql
+    SELECT
+        question_id,
+        category,
+        answer,
+        bm25(question, 'eigenvalue matrix determinant') AS score,
+        substring(question, 1, 70) AS preview
+    FROM mmlu_pro
+    ORDER BY bm25(question, 'eigenvalue matrix determinant') DESC
+    LIMIT 5;
+    ```
+
+    ::: sql-output
+    | question_id | category | answer | score | preview |
+    | ---: | --- | --- | ---: | --- |
+    | 8541 | math | D | 18.521307774462954 | Statement 1 \| The set of 2 x 2 matrices with integer entries and nonze |
+    | 8058 | math | I | 18.09795093407158 | What is the determinant of matrix [[0, 1, 2], [7, 8, 3], [6, 5, 4]]? |
+    | 7970 | math | H | 17.883904925789437 | For matrix A = [[2, 4, 3], [3, 3, 1], [42, 20, 51]], what is its deter |
+    | 8193 | math | G | 17.883904925789437 | For matrix A = [[2, 4, 3], [3, 0, 1], [1, 2, 5]], what is its determin |
+    | 8757 | math | A | 17.674862816733114 | What is the determinant of the matrix A = [[1, 2, 3], [4, 5, 6], [7, 8 |
+    :::
+  </Step>
+</Steps>
+
+## Next Steps
+
+- Measure retrieval precision and reranking scores in [Evaluate and Rerank Retrieval Quality in SQL](../../guides/ai-agents/evaluate-and-rerank-retrieval-quality.mdx).
+- Track LLM costs, latency, and evaluation runs in [LLM Observability, Costs, and Latency](../../guides/ai-agents/llm-observability-costs-and-latency.mdx).

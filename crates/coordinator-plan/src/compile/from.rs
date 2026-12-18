@@ -44,13 +44,28 @@ fn table_width(source: &Source) -> usize {
 // Phase 1: resolve the FROM tree into the visible sources.
 // ---------------------------------------------------------------------------
 
+/** Correlation collectors threaded from an enclosing correlated or `LATERAL` query into `FROM`. */
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CorrelationOut<'a> {
+    pub saw_correlated: Option<&'a Cell<bool>>,
+    pub correlated_cols: Option<&'a RefCell<Vec<usize>>>,
+    pub nondet: Option<&'a Cell<bool>>,
+}
+
 pub fn resolve_from<'a>(
     catalog: &'a dyn Catalog,
     from: &Option<FromClause>,
     base_offset: usize,
     ctx: Option<&mut PlanCtx>,
 ) -> Result<(Vec<Source<'a>>, Vec<Coalesced>)> {
-    resolve_from_scoped(catalog, from, base_offset, ctx, None)
+    resolve_from_scoped(
+        catalog,
+        from,
+        base_offset,
+        ctx,
+        None,
+        CorrelationOut::default(),
+    )
 }
 
 pub(crate) fn resolve_from_scoped<'a>(
@@ -59,6 +74,7 @@ pub(crate) fn resolve_from_scoped<'a>(
     base_offset: usize,
     mut ctx: Option<&mut PlanCtx>,
     parent: Option<&Scope>,
+    corr: CorrelationOut<'_>,
 ) -> Result<(Vec<Source<'a>>, Vec<Coalesced>)> {
     let mut sources = Vec::new();
     let mut coalesced = Vec::new();
@@ -69,6 +85,7 @@ pub(crate) fn resolve_from_scoped<'a>(
             tree,
             base_offset,
             parent,
+            corr,
             &mut sources,
             &mut coalesced,
         )?;
@@ -87,19 +104,28 @@ fn is_lateral_source(tos: &TableOrSubquery) -> bool {
 /** Whether outer joins fill their non-preserved side with NULLs and type defaults. */
 const JOIN_FILL_NULLS: bool = true;
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_tree<'a>(
     catalog: &'a dyn Catalog,
     ctx: &mut Option<&mut PlanCtx>,
     tree: &JoinTree,
     base_offset: usize,
     parent: Option<&Scope>,
+    corr: CorrelationOut<'_>,
     sources: &mut Vec<Source<'a>>,
     coalesced: &mut Vec<Coalesced>,
 ) -> Result<usize> {
     match tree {
-        JoinTree::Table(tos) => {
-            resolve_leaf(catalog, ctx, tos, base_offset, parent, sources, coalesced)
-        }
+        JoinTree::Table(tos) => resolve_leaf(
+            catalog,
+            ctx,
+            tos,
+            base_offset,
+            parent,
+            corr,
+            sources,
+            coalesced,
+        ),
 
         // a parenthesized sub-join contributing MULTIPLE sources ([`resolve_leaf`]) —
         JoinTree::Join {
@@ -109,8 +135,16 @@ fn resolve_tree<'a>(
             constraint,
         } => {
             let left_start = sources.len();
-            let left_width =
-                resolve_tree(catalog, ctx, left, base_offset, parent, sources, coalesced)?;
+            let left_width = resolve_tree(
+                catalog,
+                ctx,
+                left,
+                base_offset,
+                parent,
+                corr,
+                sources,
+                coalesced,
+            )?;
             let right_start = sources.len();
             if is_lateral_source(right)
                 && (op.natural
@@ -130,6 +164,7 @@ fn resolve_tree<'a>(
                 right,
                 base_offset + left_width,
                 parent,
+                corr,
                 sources,
                 coalesced,
             )?;
@@ -189,19 +224,28 @@ fn resolve_tree<'a>(
  *
  * Same as [`resolve_from`].
  */
+#[allow(clippy::too_many_arguments)]
 fn resolve_leaf<'a>(
     catalog: &'a dyn Catalog,
     ctx: &mut Option<&mut PlanCtx>,
     tos: &TableOrSubquery,
     base_offset: usize,
     parent: Option<&Scope>,
+    corr: CorrelationOut<'_>,
     sources: &mut Vec<Source<'a>>,
     coalesced: &mut Vec<Coalesced>,
 ) -> Result<usize> {
     match tos {
-        TableOrSubquery::Join(jt) => {
-            resolve_tree(catalog, ctx, jt, base_offset, parent, sources, coalesced)
-        }
+        TableOrSubquery::Join(jt) => resolve_tree(
+            catalog,
+            ctx,
+            jt,
+            base_offset,
+            parent,
+            corr,
+            sources,
+            coalesced,
+        ),
         TableOrSubquery::Subquery {
             select,
             alias,
@@ -216,9 +260,38 @@ fn resolve_leaf<'a>(
                 column_aliases,
                 base_offset,
                 parent,
+                corr,
                 sources,
                 coalesced,
             )?;
+            let width = table_width(&src);
+            sources.push(src);
+            Ok(width)
+        }
+        TableOrSubquery::Subquery {
+            select,
+            alias,
+            column_aliases,
+            lateral: false,
+        } if parent.is_some() && ctx.as_deref().is_some_and(|c| !c.schema_only) => {
+            // A derived table inside a `LATERAL` or correlated subquery can reference
+            // columns from `parent` (strictly outer scopes, not left siblings in the
+            // same FROM). Compile against `parent` first; if no outer column is used,
+            // fall back to the normal uncorrelated `CtePlan::Materialized` path.
+            if let Some(src) = resolve_correlated_derived(
+                ctx.as_deref_mut().expect("checked Some"),
+                select,
+                alias.as_deref(),
+                column_aliases,
+                base_offset,
+                parent.expect("checked Some"),
+                corr,
+            )? {
+                let width = table_width(&src);
+                sources.push(src);
+                return Ok(width);
+            }
+            let src = resolve_table(catalog, ctx, tos, base_offset)?;
             let width = table_width(&src);
             sources.push(src);
             Ok(width)
@@ -768,6 +841,7 @@ fn inner_source_column_names(
             source,
             0,
             None,
+            CorrelationOut::default(),
             &mut inner_sources,
             &mut inner_coalesced,
         );
@@ -780,6 +854,7 @@ fn inner_source_column_names(
             source,
             0,
             None,
+            CorrelationOut::default(),
             &mut inner_sources,
             &mut inner_coalesced,
         )?;
@@ -1497,16 +1572,29 @@ fn bind_table_function_arguments(
                 table,
                 name,
             }) => {
-                let qualified = QualifiedName {
-                    schema: schema.clone().or_else(|| table.clone()),
-                    name: name.clone(),
-                };
-                (
-                    TableFunctionArgumentKind::Identifier(qualified),
-                    DataType::Nothing,
-                    false,
-                    None,
-                )
+                if schema.is_none()
+                    && let Some(bound) = ctx
+                        .resolve_udtf_param(table.as_deref(), name)
+                        .or_else(|| ctx.resolve_bare_param(table.as_deref(), name))
+                {
+                    (
+                        TableFunctionArgumentKind::Expression,
+                        bound.ty,
+                        bound.constant,
+                        bound.value,
+                    )
+                } else {
+                    let qualified = QualifiedName {
+                        schema: schema.clone().or_else(|| table.clone()),
+                        name: name.clone(),
+                    };
+                    (
+                        TableFunctionArgumentKind::Identifier(qualified),
+                        DataType::Nothing,
+                        false,
+                        None,
+                    )
+                }
             }
             TableFunctionArg::Expr(Expr::Function {
                 name,
@@ -1564,6 +1652,92 @@ fn sample_value_for_type(ty: &DataType) -> Value {
     }
 }
 
+/**
+ * Try compiling a non-`LATERAL` derived table `FROM (SELECT ...)` against `parent`
+ * (strictly outer scopes from an enclosing `LATERAL` or correlated subquery).
+ *
+ * Returns `Ok(Some(source))` as a correlated [`Source::lateral_source`] when the
+ * subquery actually references at least one outer column, propagating those outer
+ * column indices to `corr` so the enclosing `LATERAL` memoization key stays accurate.
+ * Returns `Ok(None)` (rolling back any pushed CTEs) when the subquery is uncorrelated,
+ * letting the caller compile it via the normal base-0 `CtePlan::Materialized` path.
+ */
+fn resolve_correlated_derived<'a>(
+    plan_ctx: &mut PlanCtx,
+    select: &Select,
+    alias: Option<&str>,
+    column_aliases: &[String],
+    base_offset: usize,
+    parent: &Scope,
+    corr: CorrelationOut<'_>,
+) -> Result<Option<Source<'a>>> {
+    let cte_mark = plan_ctx.ctes.len();
+    let saw_corr = Cell::new(false);
+    let corr_cols = RefCell::new(Vec::new());
+    let nondet = Cell::new(false);
+    let rel = crate::compile::select::compile_select_scoped(
+        plan_ctx,
+        select,
+        Some(parent),
+        base_offset,
+        Some(&saw_corr),
+        Some(&corr_cols),
+        Some(&nondet),
+    )?;
+    if !saw_corr.get() {
+        plan_ctx.ctes.truncate(cte_mark);
+        return Ok(None);
+    }
+    if !column_aliases.is_empty() && column_aliases.len() != rel.names.len() {
+        return Err(Error::new(
+            ErrorCode::ColumnCountMismatch,
+            "Derived-table column alias count differs from its result width",
+        ));
+    }
+    let exposed_name = alias.unwrap_or_default().to_owned();
+    let columns: Vec<SynthCol> = rel
+        .names
+        .into_iter()
+        .zip(&rel.types)
+        .enumerate()
+        .map(|(i, (name, ty))| SynthCol {
+            name: column_aliases.get(i).cloned().unwrap_or(name),
+            collation: Collation::Binary,
+            data_type: ty.clone(),
+            hidden: false,
+            register: None,
+        })
+        .collect();
+    let mut correlated_cols = corr_cols.into_inner();
+    correlated_cols.sort_unstable();
+    correlated_cols.dedup();
+    if let Some(flag) = corr.saw_correlated {
+        flag.set(true);
+    }
+    if let Some(cols) = corr.correlated_cols {
+        cols.borrow_mut().extend(correlated_cols.iter().copied());
+    }
+    if let Some(nd) = corr.nondet
+        && nondet.get()
+    {
+        nd.set(true);
+    }
+    let deterministic = !nondet.get()
+        && !crate::compile::select::plan_reaches_materialized_body(&rel.node)
+        && !crate::compile::select::plan_reads_working_table(&rel.node, &plan_ctx.ctes);
+    Ok(Some(Source::lateral_source(
+        exposed_name,
+        columns,
+        base_offset,
+        LateralCompiled {
+            right: LateralRight::Subquery(Box::new(rel.node)),
+            right_types: rel.types,
+            correlated_cols,
+            deterministic,
+        },
+    )))
+}
+
 /** Resolve a `LATERAL (SELECT ...)` subquery against the preceding FROM sources. */
 #[allow(clippy::too_many_arguments)]
 fn resolve_lateral_subquery<'a>(
@@ -1574,6 +1748,7 @@ fn resolve_lateral_subquery<'a>(
     column_aliases: &[String],
     base_offset: usize,
     parent: Option<&Scope>,
+    corr: CorrelationOut<'_>,
     left_sources: &[Source<'a>],
     coalesced: &[Coalesced],
 ) -> Result<Source<'a>> {
@@ -1649,6 +1824,27 @@ fn resolve_lateral_subquery<'a>(
     let mut correlated_cols = corr_cols.into_inner();
     correlated_cols.sort_unstable();
     correlated_cols.dedup();
+    if parent.is_some() {
+        let local_base = left_sources.first().map_or(base_offset, Source::base);
+        let outer_cols: Vec<usize> = correlated_cols
+            .iter()
+            .copied()
+            .filter(|&col| col < local_base)
+            .collect();
+        if !outer_cols.is_empty() {
+            if let Some(flag) = corr.saw_correlated {
+                flag.set(true);
+            }
+            if let Some(cols) = corr.correlated_cols {
+                cols.borrow_mut().extend(outer_cols);
+            }
+        }
+        if let Some(nd) = corr.nondet
+            && nondet.get()
+        {
+            nd.set(true);
+        }
+    }
     let deterministic = !nondet.get()
         && !crate::compile::select::plan_reaches_materialized_body(&rel.node)
         && !crate::compile::select::plan_reads_working_table(&rel.node, &plan_ctx.ctes);
@@ -2803,6 +2999,15 @@ fn build_join(
             if !matches!(right, TableOrSubquery::Join(_))
                 && let Some(compiled) = source_at(scope, right_start)?.lateral_compiled()
             {
+                if !matches!(
+                    join_type,
+                    JoinType::Cross | JoinType::Inner | JoinType::Left
+                ) {
+                    return Err(Error::new(
+                        ErrorCode::InvalidDefinition,
+                        "Correlated subquery in FROM is only supported on CROSS, INNER, LEFT, or comma joins",
+                    ));
+                }
                 let right_src = source_at(scope, right_start)?;
                 *next += 1;
                 let right_width = table_width(right_src);
@@ -2972,6 +3177,7 @@ fn build_subjoin(
         jt,
         0,
         scope.parent,
+        CorrelationOut::default(),
         &mut sources,
         &mut coalesced,
     )?;
@@ -4453,6 +4659,7 @@ pub(crate) fn reorder_comma_join(
         from,
         base_offset,
         None,
+        CorrelationOut::default(),
         &mut sources,
         &mut coalesced,
     )

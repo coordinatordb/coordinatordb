@@ -1240,8 +1240,14 @@ fn resolve_and_build_extra_from<'a>(
         return Ok((None, combined, Vec::new()));
     };
     let catalog = ctx.catalog;
-    let (extra_sources_0, extra_coalesced_0) =
-        resolve_from_scoped(catalog, &Some(tree.clone()), 0, Some(ctx), None)?;
+    let (extra_sources_0, extra_coalesced_0) = resolve_from_scoped(
+        catalog,
+        &Some(tree.clone()),
+        0,
+        Some(ctx),
+        None,
+        super::from::CorrelationOut::default(),
+    )?;
     let extra_scope_0 = Scope::with_coalesced(&extra_sources_0, &extra_coalesced_0);
     let (extra_node, residual) = build_from(ctx, &extra_scope_0, &Some(tree.clone()), 0, None)?;
     debug_assert!(residual.is_none());

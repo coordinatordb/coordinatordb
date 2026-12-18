@@ -1,6 +1,6 @@
 ---
 title: "Events, Logs, and Observability"
-description: "Application clickstreams, cluster failure logs, server logs, and developer Q&A archives for observability, search, and user behavior in CoordinatorDB."
+description: "GitHub event streams, Linux server logs, top web domains, online store clickstreams, cluster failure logs, and developer Q&A archives in CoordinatorDB."
 language: en
 navigation:
   label: "Events, logs & observability"
@@ -8,20 +8,26 @@ navigation:
 
 # Events, Logs, and Observability
 
-These datasets mirror real production application traffic: user clickstreams, distributed cluster logs, structured server logs, and developer Q&A archives. Use them to investigate incidents, search error traces, spot anomalies, and follow user journeys from first visit to purchase.
+These datasets mirror real production traffic and operational telemetry: public GitHub event streams, Linux system logs, the top one million web domains, e-commerce clickstreams, cluster failure traces, and developer discussions. Use them to investigate incidents, search error logs, inspect JSON feeds, and follow user journeys.
 
 <Columns cols={2}>
+  <Card title="GitHub Archive Events" icon="github" href="./github-archive.mdx">
+    223K real GitHub events from a single hour in compressed JSON for inspecting pushes, stars, pull requests, and active repositories.
+  </Card>
+  <Card title="Linux Server Syslog (LogHub)" icon="linux" href="./linux-syslog.mdx">
+    25.5K real Linux system log lines inside a TAR.GZ archive for parsing daemon events and hunting failed login attempts.
+  </Card>
+  <Card title="Tranco Top 1M Websites" icon="globe" href="./tranco.mdx">
+    One million ranked internet domains inside a ZIP archive for exploring web traffic rankings and top-level domain trends.
+  </Card>
   <Card title="E-commerce User Events" icon="workflow" href="./ecommerce-events.mdx">
-    885K online store view, cart, and purchase events for tracking shopping journeys, conversions, and top brands.
+    885K online store view, cart, and purchase events in Parquet for tracking shopping journeys, conversions, and top brands.
   </Card>
   <Card title="HDFS Distributed Logs" icon="scroll-text" href="./hdfs-logs.mdx">
-    575K labeled cluster log sequences for detecting failures and searching error traces.
-  </Card>
-  <Card title="Structured System Logs (LogHub)" icon="terminal" href="./loghub-csv.mdx">
-    Compact HDFS, Apache, and Linux server logs for grouping recurring log patterns and triaging warnings.
+    575K labeled cluster log sequences in JSON Lines for detecting failures and searching error traces.
   </Card>
   <Card title="Stack Overflow Posts" icon="code" href="./stackoverflow.mdx">
-    1M developer questions and answers with topic tags for searching discussions and tracking technology trends.
+    1M developer questions and answers in Parquet with topic tags for searching discussions and tracking technology trends.
   </Card>
 </Columns>
 

@@ -142,6 +142,9 @@ type CliResult<T> = Result<T, Error>;
  * arguments are invalid, a fatal error occurred, or `--query` hit an SQL error.
  */
 fn main() -> ExitCode {
+    // Install the workspace's chosen rustls crypto provider once before any TLS
+    // listener, client, or HTTPS request builds a rustls config.
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let command = match args::parse_args(std::env::args_os().skip(1)) {
         Ok(command) => command,
         Err(usage) => {

@@ -1820,6 +1820,7 @@ fn weighted_kind(name: &str, ty: &DataType) -> Option<OverflowKind> {
         | DataType::Int256
         | DataType::UInt256
         | DataType::Float16
+        | DataType::BFloat16
         | DataType::Float32
         | DataType::Float64 => Some(OverflowKind::F64),
         DataType::Int8
@@ -1831,6 +1832,31 @@ fn weighted_kind(name: &str, ty: &DataType) -> Option<OverflowKind> {
         | DataType::Int64
         | DataType::UInt64 => OverflowKind::of(name, ty).ok(),
         _ => None,
+    }
+}
+
+fn float_kind(kind: OverflowKind) -> bool {
+    matches!(
+        kind,
+        OverflowKind::F16 | OverflowKind::BF16 | OverflowKind::F32 | OverflowKind::F64
+    )
+}
+
+/**
+ * Choose the numerator accumulator kind from both value and weight kinds.
+ *
+ * Floating-point values or weights, as well as mixed signed/unsigned pairs,
+ * accumulate the weighted sum in `Float64` so fractional prices/measurements
+ * are never truncated and negative values never wrap into unsigned integers.
+ */
+fn weighted_numerator_kind(value_kind: OverflowKind, weight_kind: OverflowKind) -> OverflowKind {
+    if float_kind(value_kind)
+        || float_kind(weight_kind)
+        || unsigned_kind(value_kind) != unsigned_kind(weight_kind)
+    {
+        OverflowKind::F64
+    } else {
+        weight_kind
     }
 }
 
@@ -1866,16 +1892,16 @@ impl AggregateFunction for AvgWeighted {
         bind_skipping_nulls(args, |types| {
             let value_type = &types[0];
             let weight_type = &types[1];
-            let (Some(_), Some(weight_kind)) = (
-                weighted_kind(name, value_type),
-                weighted_kind(name, weight_type),
-            ) else {
+            let Some(value_kind) = weighted_kind(name, value_type) else {
                 return Err(illegal_aggregate_argument(name, value_type));
+            };
+            let Some(weight_kind) = weighted_kind(name, weight_type) else {
+                return Err(illegal_aggregate_argument(name, weight_type));
             };
             Ok((
                 DataType::Float64,
                 Arc::new(AvgWeightedKernel {
-                    numerator: weight_kind,
+                    numerator: weighted_numerator_kind(value_kind, weight_kind),
                     denominator: weight_kind,
                 }),
             ))
@@ -1904,11 +1930,121 @@ impl AggregateKernel for AvgWeightedKernel {
     }
 
     fn dense_group_aggregate(&self) -> Option<Box<dyn GroupAggregate>> {
-        matches!(
-            self.denominator,
-            OverflowKind::U8 | OverflowKind::U16 | OverflowKind::U32 | OverflowKind::U64
-        )
-        .then(|| Box::new(WeightedUnsignedGroups(Vec::new())) as _)
+        if matches!(self.numerator, OverflowKind::F64) {
+            Some(Box::new(WeightedFloatGroups(Vec::new())) as _)
+        } else if unsigned_kind(self.numerator) && unsigned_kind(self.denominator) {
+            Some(Box::new(WeightedUnsignedGroups(Vec::new())) as _)
+        } else {
+            None
+        }
+    }
+}
+
+/** Floating-point or mixed-sign weighted average groups accumulating exact `f64` totals. */
+struct WeightedFloatGroups(Vec<(f64, f64)>);
+
+impl GroupAggregate for WeightedFloatGroups {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn groups(&self) -> usize {
+        self.0.len()
+    }
+    fn add_groups(&mut self, count: usize) {
+        self.0.resize(self.0.len() + count, (0.0, 0.0));
+    }
+    fn heap_bytes(&self) -> usize {
+        self.0.capacity() * size_of::<(f64, f64)>()
+    }
+
+    fn step_groups_block(
+        &mut self,
+        ids: &[u32],
+        args: &[coordinator_columns::Column],
+        _: &mut dyn FnContext,
+    ) -> Result<()> {
+        let mut add = |id: u32, value: f64, weight: f64| {
+            let (total, weights) = &mut self.0[id as usize];
+            *total += value * weight;
+            *weights += weight;
+        };
+        if let (Some((xs, xr)), Some((ws, wr))) = (args[0].buffer(), args[1].buffer()) {
+            let x = xs.view();
+            let w = ws.view();
+            if !selected_has_nulls(x.nulls, xr) && !selected_has_nulls(w.nulls, wr) {
+                macro_rules! step {
+                    ($values:expr, $weights:expr) => {{
+                        if matches!((xr, wr), (RowSelection::All, RowSelection::All)) {
+                            for ((&id, &value), &weight) in ids.iter().zip($values).zip($weights) {
+                                add(id, value as f64, weight as f64);
+                            }
+                        } else {
+                            for (row, &id) in ids.iter().enumerate() {
+                                add(
+                                    id,
+                                    $values[xr.source_row(row)] as f64,
+                                    $weights[wr.source_row(row)] as f64,
+                                );
+                            }
+                        }
+                        return Ok(());
+                    }};
+                }
+                macro_rules! weighted {
+                    ($values:expr) => {
+                        match w.values {
+                            ColumnView::UInt8(weights) => step!($values, weights),
+                            ColumnView::UInt16(weights) => step!($values, weights),
+                            ColumnView::UInt32(weights) => step!($values, weights),
+                            ColumnView::UInt64(weights) => step!($values, weights),
+                            ColumnView::Int8(weights) => step!($values, weights),
+                            ColumnView::Int16(weights) => step!($values, weights),
+                            ColumnView::Int32(weights) => step!($values, weights),
+                            ColumnView::Int64(weights) => step!($values, weights),
+                            ColumnView::Float32(weights) => step!($values, weights),
+                            ColumnView::Float64(weights) => step!($values, weights),
+                            _ => {}
+                        }
+                    };
+                }
+                match x.values {
+                    ColumnView::Float64(values) => weighted!(values),
+                    ColumnView::Float32(values) => weighted!(values),
+                    ColumnView::Int64(values) => weighted!(values),
+                    ColumnView::Int32(values) => weighted!(values),
+                    ColumnView::UInt64(values) => weighted!(values),
+                    ColumnView::UInt32(values) => weighted!(values),
+                    _ => {}
+                }
+            }
+        }
+        for (row, &id) in ids.iter().enumerate() {
+            let xv = args[0].value(row)?;
+            let wv = args[1].value(row)?;
+            if !xv.is_null() && !wv.is_null() {
+                add(id, weighted_f64(&xv), weighted_f64(&wv));
+            }
+        }
+        Ok(())
+    }
+
+    fn merge_from(&mut self, other: &dyn GroupAggregate, pairs: &[(u32, u32)]) -> Result<()> {
+        let other = other
+            .as_any()
+            .downcast_ref::<Self>()
+            .ok_or_else(|| Error::internal("weighted average group state types differ"))?;
+        for &(from, to) in pairs {
+            let (x, w) = other.0[from as usize];
+            let (total, weights) = &mut self.0[to as usize];
+            *total += x;
+            *weights += w;
+        }
+        Ok(())
+    }
+
+    fn finalize(&mut self, group: usize, _: &mut dyn FnContext) -> Result<Value> {
+        let (total, weights) = self.0[group];
+        Ok(Value::Float64(total / weights))
     }
 }
 
@@ -1974,8 +2110,9 @@ impl GroupAggregate for WeightedUnsignedGroups {
                     };
                 }
                 match x.values {
-                    ColumnView::Float64(values) => weighted!(values),
-                    ColumnView::Int64(values) => weighted!(values),
+                    ColumnView::UInt8(values) => weighted!(values),
+                    ColumnView::UInt16(values) => weighted!(values),
+                    ColumnView::UInt32(values) => weighted!(values),
                     ColumnView::UInt64(values) => weighted!(values),
                     _ => {}
                 }
@@ -2493,7 +2630,24 @@ mod tests {
         .unwrap();
         assert_eq!(
             format!("{:?}", bound.kernel),
-            "AvgWeightedKernel { numerator: I8, denominator: I8 }"
+            "AvgWeightedKernel { numerator: F64, denominator: I8 }"
+        );
+        let float_rows = vec![
+            vec![Value::Float64(101.5), Value::UInt64(200)],
+            vec![Value::Float64(103.0), Value::UInt64(200)],
+        ];
+        assert_eq!(
+            aggregate("avgWeighted", &["Float64", "UInt32"], &float_rows)
+                .unwrap()
+                .0,
+            Value::Float64(102.25)
+        );
+        let mixed_sign = vec![vec![Value::Int64(-1), Value::UInt64(1)]];
+        assert_eq!(
+            aggregate("avgWeighted", &["Int8", "UInt8"], &mixed_sign)
+                .unwrap()
+                .0,
+            Value::Float64(-1.0)
         );
         let rows = vec![vec![Value::Int64(2)], vec![Value::Int64(3)]];
         assert_eq!(

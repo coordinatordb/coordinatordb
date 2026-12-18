@@ -10,34 +10,29 @@ navigation:
 
 [Open Food Facts](https://world.openfoodfacts.org/) is an open catalog of millions of packaged food products worldwide with ingredients, brands, countries, Nutri-Score grades, and nutrition facts per 100 g.
 
-::: note
-Although the upstream filename ends in `.csv.gz`, the file is **tab-separated**. Pass `'tsv_with_column_names'` to `url()` or `file()`, and CoordinatorDB decompresses the `.gz` stream automatically.
-:::
+<Note>
+  Although the upstream filename ends in `.csv.gz`, the file is **tab-separated**. Pass `'tsv_with_column_names'` to `url()` or `file()`, and CoordinatorDB decompresses the `.gz` stream automatically.
+</Note>
 
 | Property | Value |
 | --- | --- |
 | Source | Open Food Facts |
 | License | ODbL 1.0 |
 | Format | `tsv_with_column_names` + gzip (`products.csv.gz`) |
-| Size | 1.5 GB compressed |
+| Size | 1.46 GB compressed |
 | Columns | 211 |
-| Use cases | Wide catalog analytics, nutrition comparisons, product search |
+| Use cases | Wide catalog exploration, nutrition comparisons, product search |
 
 <Steps>
-  <Step title="Download or preview the stream">
-    Because the full compressed file is 1.5 GB, download it into `user_files/` for repeated experiments, or preview a handful of rows directly over HTTP:
-
-    ```bash
-    curl -fSL --create-dirs \
-      -o ./my-db/user_files/analytics/open-food-facts/products.csv.gz \
-      "https://datasets.coordinatordb.com/sample-datasets/analytics/open-food-facts/products.csv.gz"
-    ```
-
-    Preview three rows without creating a table:
+  <Step title="Preview the stream directly from the URL">
+    Preview three rows straight over HTTP without creating a table or downloading the 1.46 GB file:
 
     ```sql
     SELECT code, product_name, brands, countries_en
-    FROM file('analytics/open-food-facts/products.csv.gz', 'tsv_with_column_names')
+    FROM url(
+        'https://datasets.coordinatordb.com/sample-datasets/public-data/open-food-facts/products.csv.gz',
+        'tsv_with_column_names'
+    )
     LIMIT 3;
     ```
 
@@ -50,8 +45,8 @@ Although the upstream filename ends in `.csv.gz`, the file is **tab-separated**.
     :::
   </Step>
 
-  <Step title="Create the table">
-    Project the 8 analytical and search columns you need instead of storing all 211 raw fields, and attach a `full_text` index to `product_name`:
+  <Step title="Create the product table">
+    Project the 8 analytical and search columns you need instead of storing all 211 raw fields, and attach a full-text index to `product_name`:
 
     ```sql
     CREATE TABLE food_products (
@@ -71,7 +66,7 @@ Although the upstream filename ends in `.csv.gz`, the file is **tab-separated**.
   </Step>
 
   <Step title="Load a 200K-row sample (or the full catalog)">
-    Start with `LIMIT 200000` to load in seconds on a laptop; remove the `LIMIT` clause to ingest the entire multi-million-row catalog:
+    Start with `LIMIT 200000` to stream a fast working sample directly from the URL; remove `LIMIT` (or download once to `user_files/` for repeated loads) to ingest the entire catalog:
 
     ```sql
     INSERT INTO food_products
@@ -84,11 +79,14 @@ Although the upstream filename ends in `.csv.gz`, the file is **tab-separated**.
         to_float32("energy-kcal_100g"),
         to_float32(sugars_100g),
         to_float32(proteins_100g)
-    FROM file('analytics/open-food-facts/products.csv.gz', 'tsv_with_column_names')
+    FROM url(
+        'https://datasets.coordinatordb.com/sample-datasets/public-data/open-food-facts/products.csv.gz',
+        'tsv_with_column_names'
+    )
     LIMIT 200000;
     ```
 
-    Verify the row count:
+    Verify the loaded row count:
 
     ```sql
     SELECT count() AS rows FROM food_products;
@@ -119,14 +117,14 @@ Although the upstream filename ends in `.csv.gz`, the file is **tab-separated**.
     ::: sql-output
     | nutriscore_grade | products | avg_sugar_g | avg_protein_g |
     | --- | ---: | ---: | ---: |
-    | a | 26673 | 2.8 | 9.3 |
-    | b | 14032 | 4.1 | 5.2 |
-    | c | 27080 | 7.8 | 7.4 |
+    | a | 26676 | 2.8 | 9.3 |
+    | b | 14029 | 4.1 | 5.2 |
+    | c | 27078 | 7.8 | 7.4 |
     | d | 38240 | 17.5 | 11.2 |
-    | e | 53354 | 48.8 | 11 |
+    | e | 53352 | 48.9 | 11 |
     :::
 
-    Search product names with BM25 relevance ranking:
+    Search product names with relevance ranking:
 
     ```sql
     SELECT
@@ -142,16 +140,16 @@ Although the upstream filename ends in `.csv.gz`, the file is **tab-separated**.
     ::: sql-output
     | product_name | brands | nutriscore_grade | score |
     | --- | --- | --- | ---: |
-    | Organic Dark Chocolate | Equal Exchange | d | 11.602302803846152 |
-    | Organic dark chocolate | Cocofuel | d | 11.602302803846152 |
-    | Organic Dark Chocolate | Luna, Luna & Larry's, Coconut Bliss | d | 11.602302803846152 |
-    | Organic dark chocolate | Chocxo | e | 11.602302803846152 |
-    | Organic Dark Chocolate | Equal Exchange | e | 11.602302803846152 |
+    | Organic Dark Chocolate | Equal Exchange | d | 11.602222626220131 |
+    | Organic dark chocolate | Cocofuel | d | 11.602222626220131 |
+    | Organic Dark Chocolate | Luna, Luna & Larry's, Coconut Bliss | d | 11.602222626220131 |
+    | Organic dark chocolate | Chocxo | e | 11.602222626220131 |
+    | Organic Dark Chocolate | Equal Exchange | e | 11.602222626220131 |
     :::
   </Step>
 </Steps>
 
 ## Next Steps
 
-- Tune BM25 parameters and filter text search in [Add Full-Text Search with BM25](../../guides/full-text/add-full-text-search-with-bm25.mdx).
+- Tune relevance parameters and filter text search in [Add Full-Text Search with BM25](../../guides/full-text/add-full-text-search-with-bm25.mdx).
 - Clean messy delimiters and columns on ingest in [Clean Messy CSV Data on Import](../../guides/csv/clean-messy-csv-data.mdx).

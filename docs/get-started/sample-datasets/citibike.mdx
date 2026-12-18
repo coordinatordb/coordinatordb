@@ -1,158 +1,171 @@
 ---
-title: "NYC Citi Bike Trips"
-description: "Load 2 million NYC Citi Bike rides with GPS coordinates into CoordinatorDB to measure trip distances and map pickup hotspots."
+title: "NYC Citi Bike 2024 Trips"
+description: "Load 1.89 million January 2024 New York City Citi Bike rides across two CSV files inside a single ZIP archive into CoordinatorDB for distance and heatmap queries."
 language: en
 navigation:
-  label: "NYC Citi Bike"
+  label: "NYC Citi Bike 2024"
 ---
 
-# NYC Citi Bike Trips
+# NYC Citi Bike 2024 Trips
 
-This urban bike-share dataset contains **2,000,000 Citi Bike trips** in New York City with pickup and drop-off coordinates, station names, bike types, and rider membership tiers.
+This urban mobility dataset from [Citi Bike System Data](https://citibikenyc.com/system-data) captures **1,888,085 bike-share rides** across **2,129 stations** in January 2024, distinguishing classic vs. electric bikes and annual members vs. casual riders. The ZIP archive bundles two CSV shards (`202401-citibike-tripdata_1.csv` and `202401-citibike-tripdata_2.csv`); CoordinatorDB reads both shards in one query with `:: *.csv` archive glob syntax.
 
 | Property | Value |
 | --- | --- |
-| Source | NYC Citi Bike System Data |
-| License | Citi Bike Data License |
-| Format | `parquet` (Zstd, `citibike_multiyear.parquet`) |
-| Size | 59.4 MB |
-| Rows | 2,000,000 |
-| Use cases | Bike-share analytics, trip distances, city pickup heatmaps |
+| Source | Citi Bike NYC (Lyft) |
+| License | Citi Bike Data License Agreement |
+| Format | `zip :: *.csv` (`202401-citibike-tripdata.zip`, 2 CSV shards) |
+| Size | 351.9 MB archive |
+| Rows | 1,888,085 trips across 2,129 stations |
+| Use cases | Multi-file archive globs, rider segmentation, trip distances, pickup heatmaps |
 
 <Steps>
-  <Step title="Download the Parquet file">
-    Download `citibike_multiyear.parquet` into `user_files/`:
-
-    ```bash
-    curl -fSL --create-dirs \
-      -o ./my-db/user_files/geo/citibike/citibike_multiyear.parquet \
-      "https://datasets.coordinatordb.com/sample-datasets/geo/citibike/citibike_multiyear.parquet"
-    ```
-  </Step>
-
-  <Step title="Inspect the file">
-    Preview ride rows directly with `file()`:
+  <Step title="Create the bike trips table">
+    Sort by `(member_casual, started_at)` and compress millisecond timestamps with `DoubleDelta`:
 
     ```sql
-    SELECT ride_id, rideable_type, started_at, start_station_name, start_lat, start_lng
-    FROM file('geo/citibike/citibike_multiyear.parquet')
-    LIMIT 5;
-    ```
-  </Step>
-
-  <Step title="Create the table">
-    Precompute resolution-8 H3 cells (~0.7 km² hexagons) on ingest and put `start_h3` first in `ORDER BY` so spatial tile queries scan only matching hexagons:
-
-    ```sql
-    CREATE TABLE citibike_rides (
+    CREATE TABLE citibike_trips (
         ride_id String,
         rideable_type LowCardinality(String),
-        started_at DateTime CODEC(DoubleDelta, LZ4),
-        ended_at DateTime CODEC(DoubleDelta, LZ4),
-        start_station_name LowCardinality(String),
-        end_station_name LowCardinality(String),
-        start_lat Float64,
-        start_lng Float64,
-        end_lat Float64,
-        end_lng Float64,
-        start_h3 UInt64,
+        started_at DateTime64(3) CODEC(DoubleDelta, LZ4),
+        ended_at DateTime64(3) CODEC(DoubleDelta, LZ4),
+        start_station String,
+        end_station String,
+        start_lat Nullable(Float64),
+        start_lng Nullable(Float64),
+        end_lat Nullable(Float64),
+        end_lng Nullable(Float64),
         member_casual LowCardinality(String)
     )
     ENGINE = MergeColumns
-    PARTITION BY to_yyyymm(started_at)
-    ORDER BY (start_h3, started_at);
+    ORDER BY (member_casual, started_at);
     ```
   </Step>
 
-  <Step title="Load all 2M rides">
-    Compute `h3_lat_lng_to_cell(start_lat, start_lng, 8)` inline during `INSERT`:
+  <Step title="Load both CSV shards from the ZIP archive">
+    Because the archive is 352 MB, download it once into `user_files/` for fast repeated loads (or replace `file(...)` with `url('https://datasets.coordinatordb.com/sample-datasets/maps/citibike-2024/202401-citibike-tripdata.zip :: *.csv', ...)` to stream directly):
+
+    ```bash
+    curl -fSL --create-dirs \
+      -o ./my-db/user_files/maps/citibike-2024/202401-citibike-tripdata.zip \
+      "https://datasets.coordinatordb.com/sample-datasets/maps/citibike-2024/202401-citibike-tripdata.zip"
+    ```
+
+    Read both CSV members in a single query using `:: *.csv`:
 
     ```sql
-    INSERT INTO citibike_rides
+    INSERT INTO citibike_trips
     SELECT
         ride_id,
         rideable_type,
-        to_datetime(started_at),
-        to_datetime(ended_at),
+        started_at,
+        ended_at,
         coalesce(start_station_name, ''),
         coalesce(end_station_name, ''),
-        coalesce(start_lat, 0.0),
-        coalesce(start_lng, 0.0),
-        coalesce(end_lat, 0.0),
-        coalesce(end_lng, 0.0),
-        if(start_lat IS NOT NULL AND start_lng IS NOT NULL, h3_lat_lng_to_cell(start_lat, start_lng, 8), to_uint64(0)),
+        start_lat,
+        start_lng,
+        end_lat,
+        end_lng,
         member_casual
-    FROM file('geo/citibike/citibike_multiyear.parquet');
+    FROM file(
+        'maps/citibike-2024/202401-citibike-tripdata.zip :: *.csv',
+        'csv_with_column_names',
+        'ride_id String, rideable_type String, started_at DateTime64(3), ended_at DateTime64(3), start_station_name Nullable(String), start_station_id Nullable(String), end_station_name Nullable(String), end_station_id Nullable(String), start_lat Nullable(Float64), start_lng Nullable(Float64), end_lat Nullable(Float64), end_lng Nullable(Float64), member_casual String'
+    );
     ```
 
-    Verify the row count and number of distinct H3 cells covered:
+    Verify the loaded trip and station counts:
 
     ```sql
     SELECT
-        count() AS rides,
-        count(DISTINCT start_h3) AS h3_cells
-    FROM citibike_rides;
+        count() AS trips,
+        count(DISTINCT start_station) AS stations
+    FROM citibike_trips;
     ```
 
     ::: sql-output
-    | rides | h3_cells |
+    | trips | stations |
     | ---: | ---: |
-    | 2000000 | 353 |
+    | 1888085 | 2129 |
     :::
   </Step>
 
-  <Step title="Measure ride distances and pickup hotspots">
-    Compare average straight-line trip distance (in kilometers) by membership and bike type using `geo_distance(lon1, lat1, lon2, lat2)`:
+  <Step title="Compare e-bikes vs. classic bikes, top stations, and pickup heatmaps">
+    Compare ride counts and average trip duration across rider and bike types:
 
     ```sql
     SELECT
         member_casual,
         rideable_type,
-        count() AS rides,
-        round(avg(geo_distance(start_lng, start_lat, end_lng, end_lat)) / 1000.0, 2) AS avg_km
-    FROM citibike_rides
-    WHERE start_lat != 0 AND end_lat != 0
+        count() AS trips,
+        round(avg(date_diff('second', started_at, ended_at)) / 60.0, 1) AS avg_minutes
+    FROM citibike_trips
     GROUP BY member_casual, rideable_type
-    ORDER BY rides DESC;
+    ORDER BY trips DESC;
     ```
 
     ::: sql-output
-    | member_casual | rideable_type | rides | avg_km |
+    | member_casual | rideable_type | trips | avg_minutes |
     | --- | --- | ---: | ---: |
-    | member | electric_bike | 1108994 | 2.3 |
-    | member | classic_bike | 449040 | 1.56 |
-    | casual | electric_bike | 320409 | 2.37 |
-    | casual | classic_bike | 114250 | 2.04 |
+    | member | electric_bike | 1055714 | 10.1 |
+    | member | classic_bike | 624122 | 11.7 |
+    | casual | electric_bike | 158812 | 15.4 |
+    | casual | classic_bike | 49437 | 25.7 |
     :::
 
-    Aggregate the hottest resolution-8 H3 pickup hexagons across the city:
+    Find the busiest departure stations and average straight-line ride distance in kilometers:
 
     ```sql
     SELECT
-        start_h3,
-        any(start_station_name) AS sample_station,
-        count() AS pickups
-    FROM citibike_rides
-    WHERE start_h3 != 0
-    GROUP BY start_h3
-    ORDER BY pickups DESC
+        start_station,
+        count() AS departures,
+        round(avg(geo_distance(start_lng, start_lat, end_lng, end_lat)) / 1000.0, 2) AS avg_km
+    FROM citibike_trips
+    WHERE start_station != '' AND start_lat IS NOT NULL AND end_lat IS NOT NULL
+    GROUP BY start_station
+    ORDER BY departures DESC
     LIMIT 6;
     ```
 
     ::: sql-output
-    | start_h3 | sample_station | pickups |
-    | ---: | --- | ---: |
-    | 613229524194164735 | E 5 St & Ave C | 51115 |
-    | 613229551463432191 | Orchard St & Grand St | 45641 |
-    | 613229524173193215 | Broadway & E 19 St | 40810 |
-    | 613229551461335039 | University Pl & E 8 St | 38819 |
-    | 613229551465529343 | Washington St & W 10 St | 37825 |
-    | 613229524175290367 | Gramercy Park N & Gramercy Park E | 37609 |
+    | start_station | departures | avg_km |
+    | --- | ---: | ---: |
+    | W 21 St & 6 Ave | 8320 | 1.38 |
+    | 1 Ave & E 68 St | 6555 | 2.29 |
+    | 8 Ave & W 31 St | 6325 | 1.82 |
+    | W 31 St & 7 Ave | 6021 | 1.7 |
+    | E 33 St & 1 Ave | 5879 | 1.76 |
+    | Ave A & E 14 St | 5876 | 1.11 |
+    :::
+
+    Group departures into resolution-7 H3 hexagons to map New York's densest bike pickup neighborhoods:
+
+    ```sql
+    SELECT
+        h3_lat_lng_to_cell(start_lat, start_lng, 7) AS h3_cell,
+        count() AS trips,
+        any(start_station) AS sample_station
+    FROM citibike_trips
+    WHERE start_lat IS NOT NULL
+    GROUP BY h3_cell
+    ORDER BY trips DESC
+    LIMIT 6;
+    ```
+
+    ::: sql-output
+    | h3_cell | trips | sample_station |
+    | ---: | ---: | --- |
+    | 608725924560502783 | 260174 | Perry St & Greenwich Ave |
+    | 608725951840255999 | 195164 | Cleveland Pl & Spring St |
+    | 608725924627611647 | 170228 | E 55 St & 2 Ave |
+    | 608725924577279999 | 115040 | N 5 St & Northside Piers |
+    | 608725951722815487 | 99668 | 11 Ave & W 27 St |
+    | 608725924694720511 | 75355 | Duffield St & Willoughby St |
     :::
   </Step>
 </Steps>
 
 ## Next Steps
 
-- Roll up multi-zoom H3 heatmaps and fast nearby searches in [Build H3 Heatmaps and Fast Proximity Search](../../guides/geo/build-h3-heatmaps-and-proximity-search.mdx).
-- Explore polygon containment with [NYC Yellow Taxi and Zones](./nyc-taxi.mdx).
+- Combine neighborhood polygons with 13.1M rides in [NYC Yellow Taxi and Zones](./nyc-taxi.mdx).
+- Build hexagonal heatmaps and radius lookups in [Build H3 Heatmaps and Proximity Search](../../guides/geo/build-h3-heatmaps-and-proximity-search.mdx).

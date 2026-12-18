@@ -1,0 +1,187 @@
+---
+title: "UN World Population Prospects 2024"
+description: "Query and load the United Nations multi-sheet Excel workbook directly in CoordinatorDB to explore global demographics from 1950 to 2050."
+language: en
+navigation:
+  label: "UN World Population"
+---
+
+# UN World Population Prospects 2024
+
+The United Nations [World Population Prospects 2024](https://population.un.org/wpp/) workbook tracks annual demographic indicators — population, density, median age, fertility, and life expectancy — across 295 countries and regions from 1950 to 2023 on the `Estimates` sheet, plus future projections on the `Medium variant` sheet. CoordinatorDB reads the remote `.xlsx` workbook directly with sheet and cell-range selection.
+
+| Property | Value |
+| --- | --- |
+| Source | United Nations Population Division |
+| License | CC BY 3.0 IGO |
+| Format | `xlsx` (`wpp2024.xlsx`, multi-sheet workbook) |
+| Size | 24.9 MB |
+| Rows | 21,978 historical rows (`Estimates`) + projections (`Medium variant`) |
+| Use cases | Spreadsheet ingestion, demographic reporting, multi-sheet projections |
+
+<Steps>
+  <Step title="Preview the workbook directly from its URL">
+    The `Estimates` worksheet starts its column headers on row 17. Select the sheet and cell range to inspect the first rows without downloading the file:
+
+    ```sql
+    SELECT
+        "Region, subregion, country or area *" AS region,
+        Type AS location_type,
+        Year,
+        "Total Population, as of 1 July (thousands)" AS pop_thousands
+    FROM url('https://datasets.coordinatordb.com/sample-datasets/public-data/un-population/wpp2024.xlsx')
+    LIMIT 2
+    SETTINGS xlsx_sheet = 'Estimates', xlsx_header = 1, xlsx_range = 'A17:M25';
+    ```
+
+    ::: sql-output
+    | region | location_type | Year | pop_thousands |
+    | --- | --- | ---: | ---: |
+    | World | World | 1950 | 2493092.848 |
+    | World | World | 1951 | 2536927.035 |
+    :::
+  </Step>
+
+  <Step title="Create the demographics table">
+    Store the key demographic indicators sorted by `(location_type, region, year)` for fast country and time-range filtering:
+
+    ```sql
+    CREATE TABLE un_population (
+        region String,
+        iso3 LowCardinality(String),
+        location_type LowCardinality(String),
+        year UInt16,
+        pop_thousands Float64,
+        density Nullable(Float64),
+        median_age Nullable(Float64),
+        fertility_rate Nullable(Float64),
+        life_expectancy Nullable(Float64)
+    )
+    ENGINE = MergeColumns
+    ORDER BY (location_type, region, year);
+    ```
+  </Step>
+
+  <Step title="Load historical estimates from the Excel sheet">
+    Set the worksheet and header range for the session, then stream the `Estimates` sheet directly into `un_population`:
+
+    ```sql
+    SET xlsx_sheet = 'Estimates', xlsx_header = 1, xlsx_range = 'A17:AI25000';
+
+    INSERT INTO un_population
+    SELECT
+        coalesce("Region, subregion, country or area *", ''),
+        coalesce("ISO3 Alpha-code", ''),
+        coalesce(Type, ''),
+        to_uint16(Year),
+        to_float64_or_zero(to_string("Total Population, as of 1 July (thousands)")),
+        to_float64_or_null(to_string("Population Density, as of 1 July (persons per square km)")),
+        to_float64_or_null(to_string("Median Age, as of 1 July (years)")),
+        to_float64_or_null(to_string("Total Fertility Rate (live births per woman)")),
+        to_float64_or_null(to_string("Life Expectancy at Birth, both sexes (years)"))
+    FROM url('https://datasets.coordinatordb.com/sample-datasets/public-data/un-population/wpp2024.xlsx')
+    WHERE to_uint16_or_zero(to_string(Year)) > 0;
+    ```
+
+    Verify the loaded row count and year coverage:
+
+    ```sql
+    SELECT
+        count() AS rows,
+        count(DISTINCT region) AS regions,
+        min(year) AS min_year,
+        max(year) AS max_year
+    FROM un_population;
+    ```
+
+    ::: sql-output
+    | rows | regions | min_year | max_year |
+    | ---: | ---: | ---: | ---: |
+    | 21978 | 295 | 1950 | 2023 |
+    :::
+  </Step>
+
+  <Step title="Compare countries, decades, and 2050 projections">
+    Rank the most populous countries in 2023 alongside median age and life expectancy:
+
+    ```sql
+    SELECT
+        region,
+        round(pop_thousands / 1000.0, 2) AS pop_millions,
+        round(median_age, 1) AS median_age,
+        round(life_expectancy, 1) AS life_exp
+    FROM un_population
+    WHERE location_type = 'Country/Area' AND year = 2023
+    ORDER BY pop_thousands DESC
+    LIMIT 8;
+    ```
+
+    ::: sql-output
+    | region | pop_millions | median_age | life_exp |
+    | --- | ---: | ---: | ---: |
+    | India | 1438.07 | 28.1 | 72 |
+    | China | 1422.58 | 39.1 | 78 |
+    | United States of America | 343.48 | 38 | 79.3 |
+    | Indonesia | 281.19 | 29.8 | 71.1 |
+    | Pakistan | 247.5 | 20.3 | 67.6 |
+    | Nigeria | 227.88 | 17.8 | 54.5 |
+    | Brazil | 211.14 | 33.9 | 75.8 |
+    | Bangladesh | 171.47 | 25.3 | 74.7 |
+    :::
+
+    Track global population, fertility, and life expectancy across decades:
+
+    ```sql
+    SELECT
+        year,
+        round(pop_thousands / 1000000.0, 2) AS world_billions,
+        round(fertility_rate, 2) AS births_per_woman,
+        round(life_expectancy, 1) AS life_exp
+    FROM un_population
+    WHERE region = 'World' AND year IN (1950, 1970, 1990, 2000, 2010, 2020, 2023)
+    ORDER BY year;
+    ```
+
+    ::: sql-output
+    | year | world_billions | births_per_woman | life_exp |
+    | ---: | ---: | ---: | ---: |
+    | 1950 | 2.49 | 4.85 | 46.4 |
+    | 1970 | 3.69 | 4.83 | 56.3 |
+    | 1990 | 5.33 | 3.31 | 64 |
+    | 2000 | 6.17 | 2.75 | 66.4 |
+    | 2010 | 7.02 | 2.6 | 70.1 |
+    | 2020 | 7.89 | 2.32 | 71.9 |
+    | 2023 | 8.09 | 2.25 | 73.2 |
+    :::
+
+    Query the second worksheet (`Medium variant`) directly over HTTP to see projected top countries in 2050:
+
+    ```sql
+    SELECT
+        "Region, subregion, country or area *" AS country,
+        to_uint16(Year) AS year,
+        round(to_float64_or_zero(to_string("Total Population, as of 1 July (thousands)")) / 1000.0, 1) AS pop_millions
+    FROM url('https://datasets.coordinatordb.com/sample-datasets/public-data/un-population/wpp2024.xlsx')
+    WHERE Type = 'Country/Area' AND to_uint16_or_zero(to_string(Year)) = 2050
+    ORDER BY pop_millions DESC
+    LIMIT 6
+    SETTINGS xlsx_sheet = 'Medium variant', xlsx_header = 1, xlsx_range = 'A17:M25000';
+    ```
+
+    ::: sql-output
+    | country | year | pop_millions |
+    | --- | ---: | ---: |
+    | India | 2050 | 1679.6 |
+    | China | 2050 | 1260.3 |
+    | United States of America | 2050 | 380.8 |
+    | Pakistan | 2050 | 371.9 |
+    | Nigeria | 2050 | 359.2 |
+    | Indonesia | 2050 | 320.7 |
+    :::
+  </Step>
+</Steps>
+
+## Next Steps
+
+- Learn more about reading and exporting Excel workbooks in [Other Formats](../../data/other-formats.mdx).
+- Combine demographic records with energy and emissions in [OWID Global CO₂ and Energy](./owid-climate.mdx).

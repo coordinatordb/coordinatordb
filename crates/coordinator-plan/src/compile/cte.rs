@@ -485,6 +485,10 @@ fn count_references(node: &PlanNode, references: &mut [usize]) {
         PlanNode::LateralJoin(lj) => {
             count_references(&lj.left, references);
             if let crate::LateralRight::Subquery(sub) = &lj.right {
+                // `LateralRight::Subquery` runs per left row with a non-empty outer
+                // prefix; count its CTE references twice so single-use inlining keeps
+                // `CteScan` (which caches the materialized body and prepends `outer`).
+                count_references(sub, references);
                 count_references(sub, references);
             }
         }
@@ -559,9 +563,8 @@ fn inline_references(node: &mut PlanNode, bodies: &[Option<PlanNode>]) {
         }
         PlanNode::LateralJoin(lj) => {
             inline_references(&mut lj.left, bodies);
-            if let crate::LateralRight::Subquery(sub) = &mut lj.right {
-                inline_references(sub, bodies);
-            }
+            // Do not inline base-0 CTE bodies into `LateralRight::Subquery`: it runs
+            // with an outer prefix, so `CteScan` must stay intact to prepend `outer`.
         }
         PlanNode::SetOp(set) => {
             inline_references(&mut set.left, bodies);

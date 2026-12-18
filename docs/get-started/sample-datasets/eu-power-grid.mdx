@@ -1,0 +1,147 @@
+---
+title: "European Power Grid (OPSD)"
+description: "Load 50,401 hourly European electricity load, solar, and wind generation records into CoordinatorDB to track renewable energy growth and peak hours."
+language: en
+navigation:
+  label: "European Power Grid"
+---
+
+# European Power Grid (OPSD)
+
+The [Open Power System Data (OPSD)](https://data.open-power-system-data.org/time_series/) time series dataset aggregates **50,401 hourly readings** (2015–2020) of electricity demand, solar output, wind generation, and day-ahead prices across 37 European countries from ENTSO-E. Project only the columns you care about to study renewable penetration and grid peaks.
+
+| Property | Value |
+| --- | --- |
+| Source | Open Power System Data (ENTSO-E Transparency Platform) |
+| License | CC BY 4.0 / ODbL 1.0 |
+| Format | `csv_with_column_names` (`time_series_60min.csv`) |
+| Size | 124.3 MB |
+| Rows | 50,401 hourly timestamps (300 columns) |
+| Use cases | Energy grid monitoring, renewable share tracking, seasonal load curves |
+
+<Steps>
+  <Step title="Create the power grid table">
+    Project load, solar, and wind generation columns for Germany, France, Spain, and Great Britain, sorted by `ts` with `DoubleDelta` compression:
+
+    ```sql
+    CREATE TABLE eu_power_grid (
+        ts DateTime CODEC(DoubleDelta, LZ4),
+        de_load_mw Nullable(Float64),
+        de_solar_mw Nullable(Float64),
+        de_wind_mw Nullable(Float64),
+        fr_load_mw Nullable(Float64),
+        fr_solar_mw Nullable(Float64),
+        fr_wind_mw Nullable(Float64),
+        es_load_mw Nullable(Float64),
+        es_solar_mw Nullable(Float64),
+        es_wind_mw Nullable(Float64),
+        gb_load_mw Nullable(Float64),
+        gb_solar_mw Nullable(Float64),
+        gb_wind_mw Nullable(Float64)
+    )
+    ENGINE = MergeColumns
+    ORDER BY ts;
+    ```
+  </Step>
+
+  <Step title="Load six years of hourly grid data">
+    Stream `time_series_60min.csv` directly from its URL and select the 13 columns into `eu_power_grid`:
+
+    ```sql
+    INSERT INTO eu_power_grid
+    SELECT
+        utc_timestamp,
+        DE_load_actual_entsoe_transparency,
+        DE_solar_generation_actual,
+        DE_wind_generation_actual,
+        FR_load_actual_entsoe_transparency,
+        FR_solar_generation_actual,
+        FR_wind_onshore_generation_actual,
+        ES_load_actual_entsoe_transparency,
+        ES_solar_generation_actual,
+        ES_wind_onshore_generation_actual,
+        GB_GBN_load_actual_entsoe_transparency,
+        GB_GBN_solar_generation_actual,
+        GB_GBN_wind_generation_actual
+    FROM url(
+        'https://datasets.coordinatordb.com/sample-datasets/time-series/eu-power-grid/time_series_60min.csv',
+        'csv_with_column_names'
+    )
+    WHERE utc_timestamp IS NOT NULL;
+    ```
+
+    Verify the hourly span:
+
+    ```sql
+    SELECT
+        count() AS hours,
+        min(ts) AS first_hour,
+        max(ts) AS last_hour
+    FROM eu_power_grid;
+    ```
+
+    ::: sql-output
+    | hours | first_hour | last_hour |
+    | ---: | --- | --- |
+    | 50401 | 2014-12-31 23:00:00 | 2020-09-30 23:00:00 |
+    :::
+  </Step>
+
+  <Step title="Measure annual renewable growth and peak hours">
+    Track Germany's annual average load and combined solar + wind output from 2015 to 2019:
+
+    ```sql
+    SELECT
+        year(ts) AS yr,
+        round(avg(de_load_mw) / 1000.0, 2) AS avg_load_gw,
+        round(sum(de_solar_mw) / 1000000.0, 2) AS solar_twh,
+        round(sum(de_wind_mw) / 1000000.0, 2) AS wind_twh,
+        round(100.0 * (sum(de_solar_mw) + sum(de_wind_mw)) / sum(de_load_mw), 1) AS solar_wind_pct
+    FROM eu_power_grid
+    WHERE de_load_mw IS NOT NULL AND year(ts) BETWEEN 2015 AND 2019
+    GROUP BY yr
+    ORDER BY yr;
+    ```
+
+    ::: sql-output
+    | yr | avg_load_gw | solar_twh | wind_twh | solar_wind_pct |
+    | ---: | ---: | ---: | ---: | ---: |
+    | 2015 | 54.74 | 34.8 | 77.17 | 23.4 |
+    | 2016 | 55.44 | 34.37 | 75.93 | 22.7 |
+    | 2017 | 56.18 | 35.88 | 102.67 | 28.2 |
+    | 2018 | 56.95 | 41.23 | 108.56 | 30 |
+    | 2019 | 55.99 | 41.91 | 123.8 | 33.8 |
+    :::
+
+    Find the single hours where solar and wind met the highest share of Germany's total electricity demand:
+
+    ```sql
+    SELECT
+        ts,
+        round(de_load_mw / 1000.0, 2) AS load_gw,
+        round(de_solar_mw / 1000.0, 2) AS solar_gw,
+        round(de_wind_mw / 1000.0, 2) AS wind_gw,
+        round(100.0 * (de_solar_mw + de_wind_mw) / de_load_mw, 1) AS renewable_pct
+    FROM eu_power_grid
+    WHERE de_load_mw > 0 AND de_solar_mw IS NOT NULL AND de_wind_mw IS NOT NULL
+    ORDER BY renewable_pct DESC
+    LIMIT 6;
+    ```
+
+    ::: sql-output
+    | ts | load_gw | solar_gw | wind_gw | renewable_pct |
+    | --- | ---: | ---: | ---: | ---: |
+    | 2020-07-04 12:00:00 | 50.27 | 22.33 | 27.29 | 98.7 |
+    | 2020-07-04 13:00:00 | 49.41 | 19.88 | 28.18 | 97.3 |
+    | 2020-05-17 12:00:00 | 43.88 | 27.21 | 15.32 | 96.9 |
+    | 2020-07-04 11:00:00 | 51.65 | 23.5 | 26.28 | 96.4 |
+    | 2020-07-04 09:00:00 | 52.49 | 22.82 | 27.21 | 95.3 |
+    | 2018-05-01 12:00:00 | 49.39 | 19.7 | 27.25 | 95.1 |
+    :::
+  </Step>
+</Steps>
+
+## Next Steps
+
+- Smooth noisy series and compute rolling averages in [Rolling Windows and Period Comparisons](../../guides/time-series/rolling-windows-and-period-comparisons.mdx).
+- Explore individual power plants by fuel and coordinates in [Global Power Plants](./power-plants.mdx).

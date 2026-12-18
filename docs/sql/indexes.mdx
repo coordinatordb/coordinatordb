@@ -34,8 +34,8 @@ Add these indexes to columns that are not at the front of `ORDER BY`:
 
 | Type | What It Does | Supported Column |
 | --- | --- | --- |
-| `full_text('simple'[, k1, b])` | Word search and relevance ranking with `bm25()`. | One stored `String` column (`MergeColumns`). |
-| `vector_similarity('hnsw', metric, dims[, quantization, connectivity, expansion_add])` | Fast nearest-neighbor search over embedding vectors. | One stored `Array(Float16 \| BFloat16 \| Float32 \| Float64)` column (`MergeColumns`). |
+| `full_text('simple'[, k1, b])` | Word search and relevance ranking with `bm25()`. | One stored `String` column (`MergeColumns` and `Memory`). |
+| `vector_similarity('hnsw', metric, dims[, quantization, connectivity, expansion_add])` | Fast nearest-neighbor search over embedding vectors. | One stored `Array(Float16 \| BFloat16 \| Float32 \| Float64)` column (`MergeColumns` and `Memory`). |
 
 #### Full-Text Search (`full_text` and `bm25`)
 
@@ -153,5 +153,5 @@ Index events.idx_status: granules 1 -> 1
 
 ## Limitations
 
-- Data skipping and search indexes are supported only on `MergeColumns` tables, not `Memory` tables.
+- Data skipping indexes (`minmax`, `set`, `bloom_filter`) are supported only on `MergeColumns` tables. Search indexes (`full_text` and `vector_similarity`) work on both `MergeColumns` and `Memory` tables.
 - Every extra index uses disk space and adds work on `INSERT`. Add indexes only for columns you filter on frequently. See [Indexing Performance](../operations/performance/indexing.mdx) and [Search and Vector Functions](./functions/search-and-vector.mdx) for details.

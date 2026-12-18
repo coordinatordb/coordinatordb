@@ -1,6 +1,6 @@
 ---
 title: "Time Series, Finance, and IoT"
-description: "Crypto market feeds, weather station networks, smart electricity meters, and historical climate datasets in CoordinatorDB."
+description: "Bitcoin tick trades, European electricity grids, household smart meters, air quality sensors, and global daily weather stations in CoordinatorDB."
 language: en
 navigation:
   label: "Time series, finance & IoT"
@@ -8,20 +8,23 @@ navigation:
 
 # Time Series, Finance, and IoT
 
-These chronological datasets span live-style market candlesticks, global weather station networks, utility smart meters, and 175+ years of climate history. Use them to store high-frequency feeds compactly, monitor grid reliability, compare spot and futures markets, and track long-term shifts.
+These chronological datasets span tick-level crypto order flow, continent-wide electricity grids, minute-by-minute home power meters, urban air quality sensors, and global weather stations. Use them to store high-frequency streams compactly, align spot and futures feeds, monitor renewable energy peaks, and inspect sensor telemetry.
 
 <Columns cols={2}>
-  <Card title="Crypto Market OHLCV (BTC & ETH)" icon="flame" href="./crypto-klines.mdx">
-    9.1M hourly and 1-minute BTC and ETH spot and futures candles for market history and spot-to-futures spreads.
+  <Card title="Binance BTC/USDT Market Ticks" icon="flame" href="./binance-ticks.mdx">
+    3.49M spot trades, 1.68M futures trades, and 1,440 mark-price candles in ZIP archives for VWAP, order flow, and spot-futures spreads.
   </Card>
-  <Card title="NOAA Daily Weather (GHCN-Daily)" icon="cloud" href="./noaa-weather.mdx">
+  <Card title="European Power Grid (OPSD)" icon="zap" href="./eu-power-grid.mdx">
+    50.4K hourly electricity load, wind, and solar generation readings across European countries from 2015 to 2020.
+  </Card>
+  <Card title="Household Electric Power" icon="cpu" href="./household-power.mdx">
+    2.05M minute-level home smart-meter readings inside a ZIP archive covering four years of kitchen, laundry, and HVAC demand.
+  </Card>
+  <Card title="Urban Air Quality Sensors" icon="cloud" href="./air-quality.mdx">
+    9,357 hourly gas and weather sensor readings stored in Excel and CSV inside a single ZIP archive for tracking rush-hour pollution.
+  </Card>
+  <Card title="NOAA Daily Weather (GHCN-Daily)" icon="chart-bar" href="./noaa-weather.mdx">
     38.5M daily readings from 44,869 weather stations in 2024 for monitoring extreme heat, snow, and rainfall.
-  </Card>
-  <Card title="Smart Meter Energy Telemetry" icon="zap" href="./smart-meter.mdx">
-    200K hourly electricity meter readings across 10 utilities for billing, load monitoring, and detecting voltage drops.
-  </Card>
-  <Card title="Global Temperature Anomalies" icon="chart-bar" href="./global-temp.mdx">
-    Monthly global temperature records since 1850 for comparing decades and smoothing long-term trends.
   </Card>
 </Columns>
 

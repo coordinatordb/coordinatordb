@@ -64,28 +64,36 @@ WITH
         SELECT
             doc_id,
             chunk_id,
-            row_number() OVER () AS rnk
+            bm25(content, 'TLS config.xml') AS relevance
         FROM rag_chunks
         WHERE tenant_id = 1
           AND metadata.visibility = 'public'
         ORDER BY bm25(content, 'TLS config.xml') DESC
         LIMIT 20
     ),
+    text_ranked AS (
+        SELECT doc_id, chunk_id, row_number() OVER (ORDER BY relevance DESC) AS rnk
+        FROM text_hits
+    ),
     vec_hits AS (
         SELECT
             doc_id,
             chunk_id,
-            row_number() OVER () AS rnk
+            cosine_distance(embedding, [0.6, 0.8, 0.0, 0.0]) AS dist
         FROM rag_chunks
         WHERE tenant_id = 1
           AND metadata.visibility = 'public'
         ORDER BY cosine_distance(embedding, [0.6, 0.8, 0.0, 0.0]) ASC
         LIMIT 20
     ),
+    vec_ranked AS (
+        SELECT doc_id, chunk_id, row_number() OVER (ORDER BY dist ASC) AS rnk
+        FROM vec_hits
+    ),
     fused AS (
-        SELECT doc_id, chunk_id, rrf_score(rnk) AS score FROM text_hits
+        SELECT doc_id, chunk_id, rrf_score(rnk) AS score FROM text_ranked
         UNION ALL
-        SELECT doc_id, chunk_id, rrf_score(rnk) AS score FROM vec_hits
+        SELECT doc_id, chunk_id, rrf_score(rnk) AS score FROM vec_ranked
     )
 SELECT
     c.doc_id,

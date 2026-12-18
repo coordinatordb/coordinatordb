@@ -57,6 +57,7 @@ Only these query-string keys are accepted (unknown or repeated keys return `400 
 
 ## How HTTP Requests Behave
 
+- **Single statement per request**: `GET` and `POST` execute one SQL statement per request (multi-statement bodies are rejected with `SYNTAX_ERROR`), except for a single-request `BEGIN; ...; COMMIT;` transaction over `POST`.
 - **Fresh session every request**: HTTP is stateless — `USE`, `SET`, and temporary tables reset before every request.
 - **No `PREPARE` over HTTP**: stateful `PREPARE`/`EXECUTE`/`DEALLOCATE` are rejected over HTTP. Use `param_<name>` bind parameters (or native TCP) instead.
 - **Transactions**: a `BEGIN; ...; COMMIT;` transaction works if it starts and finishes inside one `POST` request. Leaving a transaction open rolls it back automatically and returns an error.

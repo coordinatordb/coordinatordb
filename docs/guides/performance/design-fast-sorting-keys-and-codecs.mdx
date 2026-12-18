@@ -70,7 +70,7 @@ INSERT INTO api_requests (tenant_id, service, ts, status_code, latency_ms, reque
 SELECT
     number % 50 AS tenant_id,
     if(number % 3 = 0, 'billing', if(number % 3 = 1, 'auth', 'search')) AS service,
-    add_seconds(to_datetime('2026-06-01 00:00:00', 'UTC'), number) AS ts,
+    to_datetime('2026-06-01 00:00:00', 'UTC') + to_interval_second(number) AS ts,
     if(number % 20 = 0, 500, 200) AS status_code,
     12.5 + (number % 10) * 0.25 AS latency_ms,
     '00000000-0000-0000-0000-000000000001' AS request_id,

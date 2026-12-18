@@ -1,0 +1,160 @@
+---
+title: "GeoNames World Cities"
+description: "Load 237,836 populated cities worldwide directly from a remote GeoNames ZIP archive into CoordinatorDB for proximity search and global population heatmaps."
+language: en
+navigation:
+  label: "GeoNames World Cities"
+---
+
+# GeoNames World Cities
+
+The [GeoNames `cities500`](https://download.geonames.org/export/dump/) gazetteer lists **237,836 cities and towns with at least 500 residents** across **246 countries and territories**, covering 4.61 billion urban residents with coordinates, population, elevation, and IANA timezones. CoordinatorDB opens the remote `.zip` archive automatically and reads the tab-separated file in a single pass.
+
+| Property | Value |
+| --- | --- |
+| Source | GeoNames Gazetteer (`cities500`) |
+| License | CC BY 4.0 |
+| Format | `zip` containing headerless `tsv` (`cities500.zip`) |
+| Size | 13.3 MB compressed (40 MB uncompressed) |
+| Rows | 237,836 cities across 246 countries |
+| Use cases | Nearest-city lookup, timezone enrichment, hexagonal population heatmaps |
+
+<Steps>
+  <Step title="Create the world cities table">
+    Sort by `(country_code, population, geoname_id)` for fast national summaries and lookups:
+
+    ```sql
+    CREATE TABLE world_cities (
+        geoname_id UInt32,
+        name String,
+        country_code LowCardinality(String),
+        latitude Float64,
+        longitude Float64,
+        population UInt64,
+        timezone LowCardinality(String)
+    )
+    ENGINE = MergeColumns
+    ORDER BY (country_code, population, geoname_id);
+    ```
+  </Step>
+
+  <Step title="Load all 237,836 cities directly from the ZIP archive">
+    Pass an explicit schema string for the 19 GeoNames columns while CoordinatorDB unpacks `cities500.txt` straight from the remote `.zip`:
+
+    ```sql
+    INSERT INTO world_cities
+    SELECT
+        geonameid,
+        name,
+        country_code,
+        latitude,
+        longitude,
+        population,
+        timezone
+    FROM url(
+        'https://datasets.coordinatordb.com/sample-datasets/maps/geonames-cities/cities500.zip',
+        'tsv',
+        'geonameid UInt32, name String, asciiname String, alternatenames String, latitude Float64, longitude Float64, feature_class String, feature_code String, country_code String, cc2 String, admin1 String, admin2 String, admin3 String, admin4 String, population UInt64, elevation String, dem String, timezone String, modification_date String'
+    );
+    ```
+
+    Verify the city count, country coverage, and total urban population:
+
+    ```sql
+    SELECT
+        count() AS cities,
+        count(DISTINCT country_code) AS countries,
+        sum(population) AS total_pop
+    FROM world_cities;
+    ```
+
+    ::: sql-output
+    | cities | countries | total_pop |
+    | ---: | ---: | ---: |
+    | 237836 | 246 | 4614171686 |
+    :::
+  </Step>
+
+  <Step title="Rank megacities, find nearby hubs, and build population hexagons">
+    List the eight largest cities by recorded population:
+
+    ```sql
+    SELECT
+        name,
+        country_code,
+        population,
+        timezone
+    FROM world_cities
+    ORDER BY population DESC
+    LIMIT 8;
+    ```
+
+    ::: sql-output
+    | name | country_code | population | timezone |
+    | --- | --- | ---: | --- |
+    | Shanghai | CN | 24874500 | Asia/Shanghai |
+    | Chongqing | CN | 22000000 | Asia/Shanghai |
+    | Chengdu | CN | 20937757 | Asia/Shanghai |
+    | Beijing | CN | 18960744 | Asia/Shanghai |
+    | Guangzhou | CN | 18676605 | Asia/Shanghai |
+    | Shenzhen | CN | 17494398 | Asia/Shanghai |
+    | Kinshasa | CD | 16000000 | Africa/Kinshasa |
+    | Istanbul | TR | 15701602 | Europe/Istanbul |
+    :::
+
+    Find the nearest million-plus cities to central Tokyo (`lon = 139.6917`, `lat = 35.6895`):
+
+    ```sql
+    SELECT
+        name,
+        country_code,
+        population,
+        round(geo_distance(139.6917, 35.6895, longitude, latitude) / 1000.0, 1) AS km_from_tokyo
+    FROM world_cities
+    WHERE population >= 1000000
+    ORDER BY km_from_tokyo ASC
+    LIMIT 6;
+    ```
+
+    ::: sql-output
+    | name | country_code | population | km_from_tokyo |
+    | --- | --- | ---: | ---: |
+    | Tokyo | JP | 9733276 | 0 |
+    | Kawasaki | JP | 1538262 | 18.9 |
+    | Saitama | JP | 1324854 | 24.5 |
+    | Yokohama | JP | 3777491 | 28.7 |
+    | Nagoya | JP | 2332176 | 259.1 |
+    | Sendai | JP | 1096704 | 304.5 |
+    :::
+
+    Aggregate city populations into resolution-3 H3 hexagons to surface the densest metropolitan clusters on Earth:
+
+    ```sql
+    SELECT
+        h3_lat_lng_to_cell(latitude, longitude, 3) AS h3_cell,
+        count() AS cities,
+        sum(population) AS total_pop,
+        argMax(name, population) AS anchor_city
+    FROM world_cities
+    GROUP BY h3_cell
+    ORDER BY total_pop DESC
+    LIMIT 6;
+    ```
+
+    ::: sql-output
+    | h3_cell | cities | total_pop | anchor_city |
+    | ---: | ---: | ---: | --- |
+    | 591117036143247359 | 592 | 64927839 | Shenzhen |
+    | 590826558915084287 | 47 | 49590314 | Shanghai |
+    | 591117104862724095 | 147 | 41556091 | Guangzhou |
+    | 590804637402005503 | 333 | 39490008 | Tokyo |
+    | 592928206672101375 | 152 | 35981442 | São Paulo |
+    | 591266088688287743 | 827 | 34367984 | Mexico City |
+    :::
+  </Step>
+</Steps>
+
+## Next Steps
+
+- Build hexagonal heatmaps and proximity queries in [Build H3 Heatmaps and Proximity Search](../../guides/geo/build-h3-heatmaps-and-proximity-search.mdx).
+- Explore real-time seismic monitoring in [USGS Earthquakes](./usgs-earthquakes.mdx).

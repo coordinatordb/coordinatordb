@@ -947,6 +947,11 @@ fn compile_core(
                 base_offset,
                 Some(&mut *ctx),
                 parent,
+                super::from::CorrelationOut {
+                    saw_correlated: correlated_out,
+                    correlated_cols: correlated_cols_out,
+                    nondet: nondet_out,
+                },
             )?;
             // Derived tables and views bind in a separate scope. Record their presence
             // before inlining removes the boundary from the expression subquery's plan.

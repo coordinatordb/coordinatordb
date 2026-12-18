@@ -133,6 +133,7 @@ impl ProjectionWriter {
                         match (total, value) {
                             (Value::UInt64(sum), Value::UInt64(v)) => *sum = sum.wrapping_add(v),
                             (Value::Int64(sum), Value::Int64(v)) => *sum = sum.wrapping_add(v),
+                            (Value::Float64(sum), Value::Float64(v)) => *sum += v,
                             _ => {
                                 return Err(Error::internal(
                                     "unexpected projection sum input type",

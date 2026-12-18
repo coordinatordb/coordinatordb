@@ -115,7 +115,7 @@ ORDER BY service;
 ::: sql-output
 | service | non_zero | scaled | patched |
 | --- | --- | --- | --- |
-| api | `{'ok':120,'err':3}` | `{'OK':1200,'ERR':30,'TIMEOUT':0}` | `{'ok':120,'err':0,'timeout':0,'region_eu':1}` |
+| api | `{'ok':120,'err':3}` | `{'OK':1200,'ERR':30,'TIMEOUT':0}` | `{'ok':120,'timeout':0,'err':0,'region_eu':1}` |
 | auth | `{'ok':80,'err':1}` | `{'OK':800,'ERR':10}` | `{'ok':80,'err':0,'region_eu':1}` |
 :::
 
@@ -137,10 +137,10 @@ FROM summed;
 ::: sql-output
 | all_services |
 | --- |
-| `{'err':4,'ok':200,'timeout':0}` |
+| `{'err':4,'ok':200}` |
 :::
 
-The same aggregate works directly on `Nested` subcolumns too — for example, ``SELECT sumMapWithOverflow(`items.sku`, `items.qty`) FROM invoices;`` returns `(['book','lamp','pen'],[3,1,3])`. Because `sumMapWithOverflow` keeps the input integer width, use `Int64` or `UInt64` values when totals can grow large.
+Keys whose summed value equals `0` (like `'timeout'`) are omitted from the result. The same aggregate works directly on `Nested` subcolumns too — for example, ``SELECT sumMapWithOverflow(`items.sku`, `items.qty`) FROM invoices;`` returns `(['book','lamp','pen'],[3,1,3])`. Because `sumMapWithOverflow` keeps the input integer width, use `Int64` or `UInt64` values when totals can grow large.
 
 ## See Also
 

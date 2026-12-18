@@ -335,7 +335,11 @@ impl AggregateAccumulator for IntersectAcc {
     }
 
     fn finalize(&mut self, _: &mut dyn FnContext) -> Result<Value> {
-        Ok(Value::Array(self.values.iter().cloned().collect()))
+        let mut out: Vec<Value> = self.values.iter().cloned().collect();
+        out.sort_unstable_by(|a, b| {
+            compare_values(&self.element, a, b, NullOrder::Greatest, Collation::Binary)
+        });
+        Ok(Value::Array(out.into_boxed_slice()))
     }
 
     fn write_state(&self, out: &mut Vec<u8>) -> Result<()> {

@@ -1,0 +1,166 @@
+---
+title: "OpenAssistant Conversations (oasst1)"
+description: "Load 84,437 multilingual human-assistant conversation messages from OpenAssistant into CoordinatorDB to search dialogues and traverse conversation trees."
+language: en
+navigation:
+  label: "OpenAssistant (oasst1)"
+---
+
+# OpenAssistant Conversations (oasst1)
+
+[OpenAssistant (`oasst1`)](https://huggingface.co/datasets/OpenAssistant/oasst1) is an Apache-2.0 licensed corpus of **84,437 human-written prompt and assistant messages** organized into **9,846 branching conversation trees** across **24 languages**. Each message links to its parent via `parent_id`, making it ideal for combining full-text search with recursive tree traversal in a single table.
+
+| Property | Value |
+| --- | --- |
+| Source | LAION / OpenAssistant (`oasst1`) |
+| License | Apache-2.0 |
+| Format | `parquet` (Zstd, `oasst1-train.parquet`) |
+| Size | 25.6 MB |
+| Rows | 84,437 messages across 9,846 trees and 24 languages |
+| Use cases | Conversational search, multilingual AI datasets, multi-turn dialogue trees |
+
+<Steps>
+  <Step title="Create the conversations table">
+    Sort by `(lang, role, tree_id, message_id)` for fast language filtering and index `text` for instant keyword ranking:
+
+    ```sql
+    CREATE TABLE oasst_messages (
+        message_id String,
+        parent_id Nullable(String),
+        tree_id String,
+        role LowCardinality(String),
+        lang LowCardinality(String),
+        rank Nullable(Int32),
+        text String,
+        INDEX idx_text text TYPE full_text('simple') GRANULARITY 64
+    )
+    ENGINE = MergeColumns
+    ORDER BY (lang, role, tree_id, message_id);
+    ```
+  </Step>
+
+  <Step title="Load all 84.4K messages directly from remote Parquet">
+    CoordinatorDB reads only the requested columns from the remote Parquet file over HTTP Range requests:
+
+    ```sql
+    INSERT INTO oasst_messages
+    SELECT
+        coalesce(message_id, ''),
+        parent_id,
+        coalesce(message_tree_id, ''),
+        coalesce(role, ''),
+        coalesce(lang, ''),
+        rank,
+        coalesce(text, '')
+    FROM url('https://datasets.coordinatordb.com/sample-datasets/ai-search/openassistant/oasst1-train.parquet');
+    ```
+
+    Verify the message, tree, and language counts:
+
+    ```sql
+    SELECT
+        count() AS messages,
+        count(DISTINCT tree_id) AS trees,
+        count(DISTINCT lang) AS languages
+    FROM oasst_messages;
+    ```
+
+    ::: sql-output
+    | messages | trees | languages |
+    | ---: | ---: | ---: |
+    | 84437 | 9846 | 24 |
+    :::
+  </Step>
+
+  <Step title="Break down languages, search messages, and measure tree depth">
+    Compare prompt and assistant reply volume across the top languages:
+
+    ```sql
+    SELECT
+        lang,
+        count() AS messages,
+        count() FILTER (WHERE role = 'prompter') AS prompts,
+        count() FILTER (WHERE role = 'assistant') AS replies
+    FROM oasst_messages
+    GROUP BY lang
+    ORDER BY messages DESC
+    LIMIT 8;
+    ```
+
+    ::: sql-output
+    | lang | messages | prompts | replies |
+    | --- | ---: | ---: | ---: |
+    | en | 39283 | 15200 | 24083 |
+    | es | 22763 | 7463 | 15300 |
+    | ru | 7242 | 3075 | 4167 |
+    | zh | 3314 | 1276 | 2038 |
+    | de | 3050 | 1213 | 1837 |
+    | fr | 2474 | 982 | 1492 |
+    | th | 1460 | 640 | 820 |
+    | pt-BR | 1165 | 430 | 735 |
+    :::
+
+    Search across all 84,437 messages with relevance ranking:
+
+    ```sql
+    SELECT
+        message_id,
+        role,
+        lang,
+        bm25(text, 'quantum computing entanglement') AS score,
+        substring(text, 1, 75) AS preview
+    FROM oasst_messages
+    ORDER BY bm25(text, 'quantum computing entanglement') DESC
+    LIMIT 5;
+    ```
+
+    ::: sql-output
+    | message_id | role | lang | score | preview |
+    | --- | --- | --- | ---: | --- |
+    | 2d80efdc-6ba8-46ed-82b6-ac28335705ea | assistant | en | 30.77814888871722 | Quantum entanglement is a phenomenon in which two particles can be connecte |
+    | d0e85f39-47d7-4dcf-8ef0-cec319542d99 | assistant | en | 29.72892544101517 | Quantum entanglement is a phenomenon in which two particles become connecte |
+    | 79c20b48-2ba4-4d6a-8142-916506a10582 | prompter | en | 29.61904700157239 | What are the implications and consequences of the quantum entanglement phen |
+    | 714cfa94-a535-4dae-b435-32b6a16bcd9d | assistant | en | 25.396875383032025 | The observer effect in quantum mechanics refers to the impact of measuremen |
+    | 51d1f697-1614-4a80-a601-b5f26e56e49d | assistant | en | 25.379432825177815 | Quantum entanglement is a phenomenon that occurs when two particles become |
+    :::
+
+    Walk every conversation tree from its root prompt (`parent_id IS NULL`) using `WITH RECURSIVE` to measure turn depth across the entire corpus:
+
+    ```sql
+    WITH RECURSIVE tree_depth AS (
+        SELECT message_id, 0 AS depth
+        FROM oasst_messages
+        WHERE parent_id IS NULL
+        UNION ALL
+        SELECT m.message_id, d.depth + 1
+        FROM oasst_messages AS m
+        INNER JOIN tree_depth AS d ON m.parent_id = d.message_id
+        WHERE d.depth < 10
+    )
+    SELECT
+        depth,
+        count() AS messages
+    FROM tree_depth
+    GROUP BY depth
+    ORDER BY depth
+    LIMIT 8;
+    ```
+
+    ::: sql-output
+    | depth | messages |
+    | ---: | ---: |
+    | 0 | 9846 |
+    | 1 | 29518 |
+    | 2 | 16118 |
+    | 3 | 21948 |
+    | 4 | 5560 |
+    | 5 | 1446 |
+    | 6 | 1 |
+    :::
+  </Step>
+</Steps>
+
+## Next Steps
+
+- Store persistent conversational memory for AI agents in [Long-Term Memory for AI Agents](../../guides/ai-agents/long-term-memory-for-ai-agents.mdx).
+- Explore hierarchical queries in [Roll Up Totals Across a Hierarchy](../../guides/graphs/roll-up-totals-across-a-hierarchy.mdx).

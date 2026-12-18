@@ -1,0 +1,168 @@
+---
+title: "OWID Global CO₂ and Energy"
+description: "Load Our World in Data emissions and electricity generation tables into CoordinatorDB to compare country carbon footprints and renewable energy grids."
+language: en
+navigation:
+  label: "OWID CO₂ & Energy"
+---
+
+# OWID Global CO₂ and Energy
+
+[Our World in Data](https://ourworldindata.org/) publishes two companion open datasets: **CO₂ and Greenhouse Gas Emissions** (56,269 country-year records) and **Energy Data** (23,377 country-year records). Load both tables to compare emissions by fuel source and join them to see which large economies run the cleanest electricity grids.
+
+| Property | Value |
+| --- | --- |
+| Source | Our World in Data (Global Carbon Project & Ember / Energy Institute) |
+| License | CC BY 4.0 |
+| Format | `csv_with_column_names` (`owid-co2-data.csv` & `owid-energy-data.csv`) |
+| Size | 14.5 MB + 8.8 MB |
+| Rows | 56,269 emissions rows + 23,377 energy rows |
+| Use cases | Climate reporting, electricity mix comparisons, multi-table joins |
+
+<Steps>
+  <Step title="Create the emissions and energy tables">
+    Select the core emissions and electricity mix columns from each wide CSV and sort both tables by `(country, year)`:
+
+    ```sql
+    CREATE TABLE owid_co2 (
+        country LowCardinality(String),
+        iso_code LowCardinality(String),
+        year UInt16,
+        population Nullable(Float64),
+        co2 Nullable(Float64),
+        co2_per_capita Nullable(Float64),
+        coal_co2 Nullable(Float64),
+        oil_co2 Nullable(Float64),
+        gas_co2 Nullable(Float64)
+    )
+    ENGINE = MergeColumns
+    ORDER BY (country, year);
+
+    CREATE TABLE owid_energy (
+        country LowCardinality(String),
+        iso_code LowCardinality(String),
+        year UInt16,
+        electricity_generation Nullable(Float64),
+        renewables_share_elec Nullable(Float64),
+        solar_share_elec Nullable(Float64),
+        wind_share_elec Nullable(Float64),
+        nuclear_share_elec Nullable(Float64),
+        fossil_share_elec Nullable(Float64)
+    )
+    ENGINE = MergeColumns
+    ORDER BY (country, year);
+    ```
+  </Step>
+
+  <Step title="Load both datasets directly from their URLs">
+    Stream both CSV files straight into CoordinatorDB:
+
+    ```sql
+    INSERT INTO owid_co2
+    SELECT
+        country,
+        coalesce(iso_code, ''),
+        to_uint16(year),
+        population,
+        co2,
+        co2_per_capita,
+        coal_co2,
+        oil_co2,
+        gas_co2
+    FROM url('https://datasets.coordinatordb.com/sample-datasets/public-data/owid-climate/owid-co2-data.csv', 'csv_with_column_names')
+    WHERE year IS NOT NULL;
+
+    INSERT INTO owid_energy
+    SELECT
+        country,
+        coalesce(iso_code, ''),
+        to_uint16(year),
+        electricity_generation,
+        renewables_share_elec,
+        solar_share_elec,
+        wind_share_elec,
+        nuclear_share_elec,
+        fossil_share_elec
+    FROM url('https://datasets.coordinatordb.com/sample-datasets/public-data/owid-climate/owid-energy-data.csv', 'csv_with_column_names')
+    WHERE year IS NOT NULL;
+    ```
+
+    Verify the row counts in both tables:
+
+    ```sql
+    SELECT
+        (SELECT count() FROM owid_co2) AS co2_rows,
+        (SELECT count() FROM owid_energy) AS energy_rows;
+    ```
+
+    ::: sql-output
+    | co2_rows | energy_rows |
+    | ---: | ---: |
+    | 56269 | 23377 |
+    :::
+  </Step>
+
+  <Step title="Compare national emissions and renewable electricity share">
+    Rank the largest emitting countries in 2023 alongside per-capita emissions and coal share:
+
+    ```sql
+    SELECT
+        country,
+        round(co2, 1) AS co2_mt,
+        round(co2_per_capita, 2) AS tons_per_capita,
+        round(coal_co2, 1) AS coal_mt
+    FROM owid_co2
+    WHERE iso_code != '' AND year = 2023 AND co2 IS NOT NULL
+    ORDER BY co2 DESC
+    LIMIT 8;
+    ```
+
+    ::: sql-output
+    | country | co2_mt | tons_per_capita | coal_mt |
+    | --- | ---: | ---: | ---: |
+    | China | 12303.1 | 8.65 | 8750.7 |
+    | United States | 4924.1 | 14.34 | 762.6 |
+    | India | 3049.4 | 2.12 | 2032 |
+    | Russia | 1734.4 | 11.93 | 382.4 |
+    | Japan | 986.3 | 7.93 | 387.8 |
+    | Iran | 821.1 | 9.06 | 8.6 |
+    | Indonesia | 742.9 | 2.64 | 399.1 |
+    | Saudi Arabia | 613.2 | 18.43 | 0.8 |
+    :::
+
+    Join both tables on ISO code and year to rank major electricity producers (≥ 100 TWh in 2023) by renewable power share:
+
+    ```sql
+    SELECT
+        e.country,
+        round(e.electricity_generation, 1) AS twh,
+        round(e.renewables_share_elec, 1) AS renewables_pct,
+        round(coalesce(e.solar_share_elec, 0.0) + coalesce(e.wind_share_elec, 0.0), 1) AS solar_wind_pct,
+        round(c.co2_per_capita, 2) AS co2_per_capita
+    FROM owid_energy AS e
+    INNER JOIN owid_co2 AS c
+        ON e.iso_code = c.iso_code AND e.year = c.year
+    WHERE e.iso_code != '' AND e.year = 2023 AND e.electricity_generation >= 100
+    ORDER BY renewables_pct DESC
+    LIMIT 8;
+    ```
+
+    ::: sql-output
+    | country | twh | renewables_pct | solar_wind_pct | co2_per_capita |
+    | --- | ---: | ---: | ---: | ---: |
+    | Norway | 153.6 | 98.5 | 9.3 | 7.04 |
+    | Brazil | 708.1 | 89 | 20.7 | 2.3 |
+    | Sweden | 166.1 | 69.4 | 22.5 | 3.47 |
+    | Canada | 641.4 | 65.4 | 7.6 | 13.77 |
+    | Germany | 506.7 | 54.7 | 40.3 | 7 |
+    | Spain | 279.1 | 51.5 | 40.4 | 4.42 |
+    | Netherlands | 120 | 47.4 | 41 | 6.45 |
+    | United Kingdom | 292.5 | 46.4 | 32.8 | 4.47 |
+    :::
+  </Step>
+</Steps>
+
+## Next Steps
+
+- Explore hourly European wind and solar power generation in [European Power Grid (OPSD)](./eu-power-grid.mdx).
+- Map 34,936 power stations worldwide in [Global Power Plants](./power-plants.mdx).

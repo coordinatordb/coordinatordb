@@ -1,0 +1,170 @@
+---
+title: "Global Power Plants"
+description: "Load 34,936 power plants across 167 countries into CoordinatorDB to compare fuel capacity worldwide and locate major stations near any coordinates."
+language: en
+navigation:
+  label: "Global Power Plants"
+---
+
+# Global Power Plants
+
+The [World Resources Institute Global Power Plant Database](https://datasets.wri.org/dataset/globalpowerplantdatabase) catalogs **34,936 power stations across 167 countries** totaling **5,707 GW** of installed generating capacity, complete with GPS coordinates, primary fuel type, commissioning year, and owner.
+
+| Property | Value |
+| --- | --- |
+| Source | World Resources Institute (WRI) |
+| License | CC BY 4.0 |
+| Format | `csv_with_column_names` (`global_power_plants.csv`) |
+| Size | 11.4 MB |
+| Rows | 34,936 power plants across 167 countries |
+| Use cases | Energy infrastructure mapping, fuel mix reporting, proximity lookups |
+
+<Steps>
+  <Step title="Create the power plants table">
+    Sort by `(country_code, primary_fuel, capacity_mw)` for fast national and fuel-level summaries:
+
+    ```sql
+    CREATE TABLE power_plants (
+        country_code LowCardinality(String),
+        country LowCardinality(String),
+        name String,
+        capacity_mw Float64,
+        latitude Float64,
+        longitude Float64,
+        primary_fuel LowCardinality(String),
+        commissioning_year Nullable(UInt16),
+        owner String
+    )
+    ENGINE = MergeColumns
+    ORDER BY (country_code, primary_fuel, capacity_mw);
+    ```
+  </Step>
+
+  <Step title="Load all 34,936 stations directly from the URL">
+    Stream `global_power_plants.csv` straight into `power_plants`:
+
+    ```sql
+    INSERT INTO power_plants
+    SELECT
+        coalesce(country, ''),
+        coalesce(country_long, ''),
+        coalesce(name, ''),
+        coalesce(capacity_mw, 0.0),
+        coalesce(latitude, 0.0),
+        coalesce(longitude, 0.0),
+        coalesce(primary_fuel, ''),
+        to_uint16(commissioning_year),
+        coalesce(owner, '')
+    FROM url(
+        'https://datasets.coordinatordb.com/sample-datasets/maps/power-plants/global_power_plants.csv',
+        'csv_with_column_names'
+    );
+    ```
+
+    Verify the global station count and total installed gigawatts:
+
+    ```sql
+    SELECT
+        count() AS plants,
+        count(DISTINCT country_code) AS countries,
+        round(sum(capacity_mw) / 1000.0, 1) AS total_gw
+    FROM power_plants;
+    ```
+
+    ::: sql-output
+    | plants | countries | total_gw |
+    | ---: | ---: | ---: |
+    | 34936 | 167 | 5707 |
+    :::
+  </Step>
+
+  <Step title="Compare fuel capacity, national grids, and nearest gigawatt plants">
+    Rank global generating capacity by primary fuel alongside plant count and average plant size:
+
+    ```sql
+    SELECT
+        primary_fuel,
+        count() AS plants,
+        round(sum(capacity_mw) / 1000.0, 1) AS capacity_gw,
+        round(avg(capacity_mw), 1) AS avg_mw
+    FROM power_plants
+    GROUP BY primary_fuel
+    ORDER BY capacity_gw DESC
+    LIMIT 8;
+    ```
+
+    ::: sql-output
+    | primary_fuel | plants | capacity_gw | avg_mw |
+    | --- | ---: | ---: | ---: |
+    | Coal | 2330 | 1965.5 | 843.6 |
+    | Gas | 3998 | 1493.1 | 373.4 |
+    | Hydro | 7156 | 1053.2 | 147.2 |
+    | Nuclear | 195 | 407.9 | 2091.9 |
+    | Wind | 5344 | 263.1 | 49.2 |
+    | Oil | 2320 | 261.9 | 112.9 |
+    | Solar | 10665 | 188.3 | 17.7 |
+    | Biomass | 1430 | 34.3 | 24 |
+    :::
+
+    Compare total vs. renewable capacity across the top eight countries:
+
+    ```sql
+    SELECT
+        country,
+        count() AS plants,
+        round(sum(capacity_mw) / 1000.0, 1) AS total_gw,
+        round(
+            sum(capacity_mw) FILTER (WHERE primary_fuel IN ('Solar', 'Wind', 'Hydro', 'Geothermal')) / 1000.0,
+            1
+        ) AS renewable_gw
+    FROM power_plants
+    GROUP BY country
+    ORDER BY total_gw DESC
+    LIMIT 8;
+    ```
+
+    ::: sql-output
+    | country | plants | total_gw | renewable_gw |
+    | --- | ---: | ---: | ---: |
+    | China | 4235 | 1415.1 | 364.8 |
+    | United States of America | 9833 | 1204.6 | 248 |
+    | India | 1589 | 316.1 | 74.8 |
+    | Russia | 545 | 228.2 | 46.5 |
+    | Japan | 522 | 215.4 | 33.8 |
+    | Brazil | 2360 | 147.6 | 110.1 |
+    | Canada | 1159 | 143.6 | 94.6 |
+    | Germany | 1309 | 112 | 21.8 |
+    :::
+
+    Find the closest gigawatt-scale (`>= 1000 MW`) power stations to Paris (`lon = 2.3522`, `lat = 48.8566`):
+
+    ```sql
+    SELECT
+        name,
+        country,
+        primary_fuel,
+        round(capacity_mw, 1) AS mw,
+        round(geo_distance(2.3522, 48.8566, longitude, latitude) / 1000.0, 1) AS km_from_paris
+    FROM power_plants
+    WHERE capacity_mw >= 1000
+    ORDER BY km_from_paris ASC
+    LIMIT 6;
+    ```
+
+    ::: sql-output
+    | name | country | primary_fuel | mw | km_from_paris |
+    | --- | --- | --- | ---: | ---: |
+    | PORCHEVILLE | France | Oil | 2290 | 45.3 |
+    | NOGENT | France | Nuclear | 2620 | 93.8 |
+    | DAMPIERRE | France | Nuclear | 3560 | 125.6 |
+    | ST LAURENT | France | Nuclear | 1830 | 138.9 |
+    | PENLY | France | Nuclear | 2660 | 149.6 |
+    | BELLEVILLE | France | Nuclear | 2620 | 154.7 |
+    :::
+  </Step>
+</Steps>
+
+## Next Steps
+
+- Explore hourly European renewable output in [European Power Grid (OPSD)](./eu-power-grid.mdx).
+- Measure real-world distances and areas in [Calculate Distances and Areas](../../guides/geo/calculate-distances-and-areas.mdx).

@@ -96,7 +96,7 @@ ORDER BY store_count DESC;
 
 ## 4. Find Nearby Points Fast with `h3_grid_disk`
 
-To search all hexagons within `k` rings around a user's location, expand their H3 cell with `h3_grid_disk(cell, k)` and filter with `IN` (or `has`), then refine the few matching rows with exact `geo_distance()`:
+To search all hexagons within `k` rings around a user's location, expand their H3 cell with `h3_grid_disk(cell, k)` and filter with `IN` (or `array_contains`), then refine the few matching rows with exact `geo_distance()`:
 
 ```sql
 WITH
@@ -111,7 +111,7 @@ SELECT
     round(geo_distance(13.3900, 52.5150, s.lon, s.lat) / 1000.0, 2) AS km_away
 FROM stores AS s
 CROSS JOIN nearby_cells AS n
-WHERE has(n.ring, h3_lat_lng_to_cell(s.lat, s.lon, 7))
+WHERE array_contains(n.ring, h3_lat_lng_to_cell(s.lat, s.lon, 7))
 ORDER BY km_away ASC;
 ```
 

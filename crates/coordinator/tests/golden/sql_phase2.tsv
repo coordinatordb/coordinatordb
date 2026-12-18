@@ -120,7 +120,7 @@ SELECT mapFromArrays(CAST(['a'], 'Array(Nullable(String))'), [1]), toTypeName(ma
 SELECT mapFromArrays(CAST([NULL], 'Array(Nullable(String))'), [1])	!BAD_ARGUMENTS
 SELECT mapContains(CAST(map('a',1), 'Map(LowCardinality(String), UInt8)'),'a'), mapContainsKey(CAST(map('a',1), 'Map(LowCardinality(String), UInt8)'),'a'), mapExtractKeyLike(CAST(map('abc',1,'def',2), 'Map(LowCardinality(String), UInt8)'),'a%'), toTypeName(mapExtractKeyLike(CAST(map('abc',1,'def',2), 'Map(LowCardinality(String), UInt8)'),'a%'))	UInt8	UInt8	Map(String, UInt8)	String\n1	1	{'abc':1}	Map(String, UInt8)
 SELECT mapUpdate(map('key1',1,'key3',0),map('key1',10,'key2',10))	Map(String, UInt8)\n{'key3':0,'key1':10,'key2':10}
-SELECT mapUpdate(map('a',toUInt8(1)),map('b',toInt16(2)))	!ILLEGAL_TYPE_OF_ARGUMENT
+SELECT mapUpdate(map('a',toUInt8(1)),map('b',toInt16(2)))	Map(String, Int16)\n{'a':1,'b':2}
 SELECT toDayOfWeek(toDate('2024-01-07')), toDayOfWeek(toDate('2024-01-07'),0), toDayOfWeek(toDate('2024-01-07'),1), toDayOfWeek(toDate('2024-01-07'),2), toDayOfWeek(toDate('2024-01-07'),3), toDayOfWeek(toDate('2024-01-07'),4), toDayOfWeek(toDate('2024-01-07'),5), toDayOfWeek(toDate('2024-01-07'),255), toDayOfWeek(toDateTime('2024-01-07 23:00:00','Europe/Moscow'),0,'Europe/Moscow')	UInt8	UInt8	UInt8	UInt8	UInt8	UInt8	UInt8	UInt8	UInt8\n7	7	6	0	1	7	6	1	7
 SELECT toDayOfWeek(d,mode) FROM (SELECT toDate('2024-01-07') AS d, 1 AS mode)	UInt8\n6
 SELECT toDayOfWeek(toDate('2024-01-07'),toUInt16(1))	!ILLEGAL_TYPE_OF_ARGUMENT

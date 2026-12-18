@@ -52,8 +52,8 @@ SELECT
     h3_cell_to_parent(h3_res9, 6) AS district_cell,
     count() AS rides,
     round(avg(fare), 2) AS avg_fare,
-    round(h3_cell_to_lat_lng(district_cell).1, 4) AS center_lat,
-    round(h3_cell_to_lat_lng(district_cell).2, 4) AS center_lon
+    round(h3_cell_to_lat_lng(h3_cell_to_parent(h3_res9, 6)).1, 4) AS center_lat,
+    round(h3_cell_to_lat_lng(h3_cell_to_parent(h3_res9, 6)).2, 4) AS center_lon
 FROM rides
 GROUP BY district_cell
 ORDER BY rides DESC;
