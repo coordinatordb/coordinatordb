@@ -233,6 +233,8 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ${{ steps.registries.outputs.images }}
+          flavor: |
+            latest=false
           tags: |
             type=semver,pattern={{version}},value=${{ steps.registries.outputs.release_tag }}
             type=semver,pattern={{major}}.{{minor}},value=${{ steps.registries.outputs.release_tag }}
@@ -248,9 +250,11 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
 
+      # Updating repository descriptions via the Docker Hub API requires a PAT
+      # with Read, Write, Delete scope on DOCKERHUB_TOKEN.
       - name: Sync Docker Hub repository description
         if: steps.registries.outputs.dockerhub_enabled == 'true'
-        uses: peter-evans/dockerhub-description@v4
+        uses: peter-evans/dockerhub-description@v5
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
