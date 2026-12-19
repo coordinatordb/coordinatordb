@@ -20,6 +20,15 @@ All notable changes to CoordinatorDB are documented on this page. The format is 
 
   ### Added
 
+  - **Server and session introspection SQL functions (`system.sql_functions`):**
+    - Added case-insensitive zero-argument scalar functions with O(1) constant-column block evaluation, shared server start time across sessions, live `system.client_connections` UUID matching, and parallel worker propagation (and made `current_database()` case-insensitive):
+      - `version()`
+      - `current_user()`
+      - `uptime()`
+      - `host_name()`
+      - `current_schema()`
+      - `database()`
+      - `connection_id()`
   - **Remote `parquet`, `arrow_file`, `arrow_stream`, and `xlsx` in `url()`:**
     - Generalized the HTTP `Range` reader (`BufferedRangeReader`) to probe `HEAD` / `Range: bytes=0-0` with SSRF validation on every redirect and range hop, enabling footer prefetching and column projection pushdown over HTTP(S).
     - Added automatic fallback to a bounded temporary spool (`max_input_temp_file_bytes`) when the server does not support byte ranges or the file is externally compressed.

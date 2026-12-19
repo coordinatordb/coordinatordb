@@ -1066,7 +1066,7 @@ fn compute_window<I: WindowInput + Send + Sync + 'static>(
             let memory = rt.memory().clone();
             let process = rt.query_status();
             let deadline = rt.deadline();
-            let current_database: Arc<str> = Arc::from(rt.current_database());
+            let session = rt.worker_session();
             let now_ns = rt.now_ns();
             let function = Arc::new(function);
             let worker_count = workers
@@ -1083,11 +1083,11 @@ fn compute_window<I: WindowInput + Send + Sync + 'static>(
                 let all_rows = Arc::clone(all_rows);
                 let memory = memory.clone();
                 let process = process.clone();
-                let current_database = Arc::clone(&current_database);
+                let session = session.clone();
                 processors.push(Processor::new(Vec::new(), move || {
                     let _process_thread = process.as_ref().map(QueryStatus::enter_thread);
                     let mut ctx = WorkerCtx::new(0)
-                        .with_current_database(&current_database)
+                        .with_session(&session)
                         .with_now_ns(now_ns)
                         .with_resources(memory.clone(), deadline, process);
                     let mut outputs = Vec::with_capacity(end - start);

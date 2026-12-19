@@ -1837,13 +1837,13 @@ async fn authenticate(
         .and_then(|value| value.to_str().ok())
         .unwrap_or("")
         .to_owned();
-    request.extensions_mut().insert(http_client_info(
-        peer,
-        state.local,
-        &user,
-        method,
-        &user_agent,
-    ));
+    let mut client = http_client_info(peer, state.local, &user, method, &user_agent);
+    client.connection_id = Some(
+        connection
+            .as_ref()
+            .map_or_else(|| QueryId::random().bits(), ConnectionGuard::id),
+    );
+    request.extensions_mut().insert(client);
     request.extensions_mut().insert(credentials);
     let resources = Arc::new(RequestResources {
         _permit: permit,

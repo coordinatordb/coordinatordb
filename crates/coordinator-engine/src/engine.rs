@@ -332,6 +332,7 @@ impl SqlEngine {
         let snapshot = snapshot.in_database(current, Arc::clone(&current_name));
         let session = StorageSession::new(Arc::clone(&shared.registry), Arc::clone(&shared.files));
         let mut rt = Runtime::with_config(crate::memory::server_memory(), shared.settings.clone());
+        rt.set_server_started_at(shared.started_at);
         if let Some(root) = &shared.spill_root {
             rt.set_spill_root(root);
         }

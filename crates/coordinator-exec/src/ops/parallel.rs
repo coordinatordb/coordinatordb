@@ -83,7 +83,7 @@ use crate::ops::scan::prepare_scan;
 use crate::ops::sort::{BlockHeapItem, SortedRuns};
 use crate::row::resolve_base_table;
 use crate::runner::build_cursor;
-use crate::runtime::Runtime;
+use crate::runtime::{Runtime, WorkerSession};
 use crate::spill::SpillManager;
 
 /** The most rows a thread hands over at once in the rows mode: one storage granule. */
@@ -190,7 +190,7 @@ where
     };
     let threads = threads.min(morsels.len());
     let segment = Arc::new(segment);
-    let database: Arc<str> = Arc::from(rt.current_database());
+    let session = rt.worker_session();
     let process = rt.query_status();
     let now_ns = rt.now_ns();
     let deadline = rt.deadline();
@@ -206,7 +206,7 @@ where
             let morsels = Arc::clone(&morsels);
             let schema = Arc::clone(&schema);
             let segment = Arc::clone(&segment);
-            let database = Arc::clone(&database);
+            let session = session.clone();
             let process = process.clone();
             let memory = memory.clone();
             let next = Arc::clone(&next);
@@ -217,7 +217,7 @@ where
             crate::pipeline::Processor::new(Vec::new(), move || {
                 let _thread = process.as_ref().map(QueryStatus::enter_thread);
                 let mut ctx = WorkerCtx::new(worker_id)
-                    .with_current_database(&database)
+                    .with_session(&session)
                     .with_now_ns(now_ns)
                     .with_resources(memory, deadline, process.clone());
                 let mut state = init()?;
@@ -809,7 +809,7 @@ impl<'e> ParallelCursor<'e> {
             return Ok(None);
         };
         let segment = Arc::new(segment);
-        let database: Arc<str> = Arc::from(rt.current_database());
+        let session = rt.worker_session();
         let process = rt.query_status();
         let now = rt.now_ns();
         let deadline = rt.deadline();
@@ -819,13 +819,13 @@ impl<'e> ParallelCursor<'e> {
                 let morsels = Arc::clone(&morsels);
                 let schema = schema.clone();
                 let segment = segment.clone();
-                let database = database.clone();
+                let session = session.clone();
                 let process = process.clone();
                 let memory = rt.memory().clone();
                 crate::pipeline::Processor::new(Vec::new(), move || {
                     let _thread = process.as_ref().map(QueryStatus::enter_thread);
                     let mut ctx = WorkerCtx::new(i)
-                        .with_current_database(&database)
+                        .with_session(&session)
                         .with_now_ns(now)
                         .with_resources(memory.clone(), deadline, process.clone());
                     let mut cursor = morsels.open(i)?;
@@ -956,7 +956,7 @@ impl<'e> ParallelCursor<'e> {
         let worker_space = budget.saturating_sub(strings.as_deref().map_or(0, ShortStrings::bytes));
         let mut shared = Arc::new(Shared {
             strings,
-            current_database: Arc::from(rt.current_database()),
+            session: rt.worker_session(),
             now_ns: rt.now_ns(),
             segment,
             scalar_subqueries,
@@ -1230,7 +1230,7 @@ impl<'e> ParallelCursor<'e> {
             }
             .min(morsels.len());
             let shared = Arc::new(Shared {
-                current_database: Arc::from(rt.current_database()),
+                session: rt.worker_session(),
                 now_ns: rt.now_ns(),
                 strings: None,
                 segment: segment.clone(),
@@ -1258,7 +1258,7 @@ impl<'e> ParallelCursor<'e> {
             });
             let finished = if threads <= 1 {
                 let mut ctx = WorkerCtx::new(0)
-                    .with_current_database(&shared.current_database)
+                    .with_session(&shared.session)
                     .with_now_ns(shared.now_ns)
                     .with_resources(
                         shared.memory.clone(),
@@ -1274,7 +1274,7 @@ impl<'e> ParallelCursor<'e> {
                 workers.finish()?
             } else {
                 let mut ctx = WorkerCtx::new(0)
-                    .with_current_database(&shared.current_database)
+                    .with_session(&shared.session)
                     .with_now_ns(shared.now_ns)
                     .with_resources(
                         shared.memory.clone(),
@@ -3000,7 +3000,7 @@ impl MorselSource {
 /** What the threads of one part share. */
 struct Shared {
     strings: Option<Box<ShortStrings>>,
-    current_database: Arc<str>,
+    session: WorkerSession,
     /** The statement's wall-clock timestamp, identical in every worker. */
     now_ns: i128,
     /** The part they run. */
@@ -3329,7 +3329,7 @@ fn work(shared: &Shared, n: usize, on_caller: bool) -> Finished {
         .filter(|_| !on_caller)
         .map(QueryStatus::enter_thread);
     let mut ctx = WorkerCtx::new(n)
-        .with_current_database(&shared.current_database)
+        .with_session(&shared.session)
         .with_now_ns(shared.now_ns)
         .with_scalar_subqueries(shared.scalar_subqueries.clone())
         .with_resources(
@@ -4382,6 +4382,9 @@ impl Drop for RowsStream {
 
 pub(crate) struct WorkerCtx<'a> {
     current_database: &'a str,
+    current_user: &'a str,
+    uptime_seconds: u64,
+    connection_id: u128,
     /** The statement timestamp shared by query workers. */
     now_ns: i128,
 
@@ -4403,9 +4406,12 @@ pub(crate) struct WorkerCtx<'a> {
 }
 
 impl<'a> WorkerCtx<'a> {
-    /** Use the originating session's database, including on a background mutation. */
-    pub(crate) fn with_current_database(mut self, name: &'a str) -> Self {
-        self.current_database = name;
+    /** Share the statement's session metadata (`current_database`, `current_user`, `uptime`, `connection_id`). */
+    pub(crate) fn with_session(mut self, session: &'a WorkerSession) -> Self {
+        self.current_database = &session.database;
+        self.current_user = &session.user;
+        self.uptime_seconds = session.uptime_seconds;
+        self.connection_id = session.connection_id;
         self
     }
 
@@ -4437,6 +4443,9 @@ impl<'a> WorkerCtx<'a> {
     pub(crate) fn new(n: usize) -> Self {
         WorkerCtx {
             current_database: "default",
+            current_user: "default",
+            uptime_seconds: 0,
+            connection_id: 0,
             now_ns: crate::runtime::wall_now_ns(),
             subqueries: None,
             scalar_subqueries: None,
@@ -4486,6 +4495,22 @@ impl<'a> WorkerCtx<'a> {
 impl FnContext for WorkerCtx<'_> {
     fn current_database(&self) -> &str {
         self.current_database
+    }
+
+    fn current_user(&self) -> &str {
+        self.current_user
+    }
+
+    fn uptime_seconds(&self) -> u64 {
+        self.uptime_seconds
+    }
+
+    fn host_name(&self) -> &str {
+        coordinator_system::hostname()
+    }
+
+    fn connection_id(&self) -> u128 {
+        self.connection_id
     }
 
     fn now_unix_millis(&self) -> i64 {

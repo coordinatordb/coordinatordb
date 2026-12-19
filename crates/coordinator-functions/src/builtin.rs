@@ -119,6 +119,15 @@ pub(crate) trait Builtin: Send + Sync + 'static {
         true
     }
 
+    /**
+     * Whether a zero-argument call returns the same value for every row of a single statement,
+     * allowing [`Bound::call_block`] to emit an O(1) constant column even when `deterministic`
+     * is `false` (for example `current_database`, `current_user`, `version`, `uptime`, `host_name`).
+     */
+    fn statement_constant(&self) -> bool {
+        self.deterministic()
+    }
+
     /** The element type of a set-returning built-in, or `None` for an ordinary scalar. */
     fn set_returning_element(&self, _result: &DataType) -> Option<DataType> {
         None
@@ -425,7 +434,7 @@ impl<F: Builtin> ScalarKernel for Bound<F> {
         {
             return Ok(column);
         }
-        if args.is_empty() && self.0.source().f.deterministic() {
+        if args.is_empty() && self.0.source().f.statement_constant() {
             return Ok(Column::constant(ty.clone(), self.call(&[], ctx)?, rows));
         }
         let mut output = ColumnBuffer::new(ty);

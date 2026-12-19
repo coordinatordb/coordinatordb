@@ -132,6 +132,11 @@ pub(crate) struct ConnectionGuard {
 }
 
 impl ConnectionGuard {
+    /** Unique UUIDv4 bits identifying this connection in `system.client_connections`. */
+    pub(crate) fn id(&self) -> u128 {
+        self.id
+    }
+
     /** Mark this session active with `query_id` until the returned owned guard is dropped. */
     pub(crate) fn start_query(&self, query_id: QueryId) -> QueryGuard {
         let mut rows = self

@@ -2314,7 +2314,7 @@ impl<'e> BlockAggregateCursor<'e> {
         let memory = rt.memory().clone();
         let process = rt.query_status();
         let deadline = rt.deadline();
-        let current_database: Arc<str> = Arc::from(rt.current_database());
+        let session = rt.worker_session();
         let cancel = Arc::new(AtomicBool::new(false));
         let now_ns = rt.now_ns();
         let a = self.a;
@@ -2350,14 +2350,14 @@ impl<'e> BlockAggregateCursor<'e> {
                 block_sequence += 1;
                 let memory = memory.clone();
                 let process = process.clone();
-                let current_database = Arc::clone(&current_database);
+                let session = session.clone();
                 let worker_a = Arc::clone(&worker_a);
                 let cancel = Arc::clone(&cancel);
                 let (send, receive) = mpsc::channel();
                 crate::worker::WorkerPool::spawn_cooperative(move || {
                     let _thread = process.as_ref().map(QueryStatus::enter_thread);
                     let mut ctx = super::parallel::WorkerCtx::new(0)
-                        .with_current_database(&current_database)
+                        .with_session(&session)
                         .with_now_ns(now_ns)
                         .with_resources(memory.clone(), deadline, process);
                     let mut groups = DenseGroups::new(&worker_a, &memory);

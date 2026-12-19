@@ -437,12 +437,12 @@ pub(super) fn reduce(
             let a = Arc::clone(&a);
             let process = rt.query_status();
             let deadline = rt.deadline();
-            let database = rt.current_database().to_owned();
+            let session = rt.worker_session();
             let now = rt.now_ns();
             crate::pipeline::Processor::new(Vec::new(), move || {
                 let _thread = process.as_ref().map(QueryStatus::enter_thread);
                 let mut ctx = WorkerCtx::new(i)
-                    .with_current_database(&database)
+                    .with_session(&session)
                     .with_now_ns(now)
                     .with_resources(manager.memory.clone(), deadline, process.clone());
                 let mut reducer = Reducer {

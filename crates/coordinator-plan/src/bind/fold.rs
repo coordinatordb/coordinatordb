@@ -201,6 +201,32 @@ impl FnContext for FoldContext {
         self.impure.set(true);
         "default"
     }
+
+    fn current_user(&self) -> &str {
+        self.impure.set(true);
+        "default"
+    }
+
+    fn server_version(&self) -> &str {
+        self.impure.set(true);
+        ""
+    }
+
+    fn uptime_seconds(&self) -> u64 {
+        self.impure.set(true);
+        0
+    }
+
+    fn host_name(&self) -> &str {
+        self.impure.set(true);
+        ""
+    }
+
+    fn connection_id(&self) -> u128 {
+        self.impure.set(true);
+        0
+    }
+
     fn now_unix_millis(&self) -> i64 {
         self.impure.set(true);
         0

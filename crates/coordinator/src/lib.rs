@@ -37,8 +37,8 @@ pub use coordinator_engine::{
     ReplicationSource, ScheduledHandle, SelectAccess, ServerContext, StageInput, StageOutput,
     StagePlacement, StatementPrefix, StreamBatch, StreamBlock, StreamMetadata, SystemConnection,
     SystemDistributedTransaction, SystemMetastore, SystemNode, SystemReplicationStatus, TableDef,
-    TableStatsSnapshot, format_distributed_dag, format_options_with_settings, is_query_setting,
-    parse_query_setting, schedule_periodic, thread_id,
+    TableStatsSnapshot, format_distributed_dag, format_options_with_settings, hostname,
+    is_query_setting, parse_query_setting, schedule_periodic, thread_id,
 };
 pub use coordinator_fileformat::options::{
     ArrowCompression, FormatOptions, MessagePackUuidFormat, ParquetCompression, RegexpValueFormat,

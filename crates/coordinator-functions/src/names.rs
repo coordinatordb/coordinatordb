@@ -1076,6 +1076,14 @@ pub const FUNCTION_NAMES: &[FunctionName] = &[
         allow_readonly: false,
     },
     FunctionName {
+        name: "connection_id",
+        kind: FunctionKind::Scalar,
+        case_insensitive: true,
+        alias_to: "",
+        documentation: &DOC_CONNECTION_ID,
+        allow_readonly: false,
+    },
+    FunctionName {
         name: "corr",
         kind: FunctionKind::Aggregate,
         case_insensitive: true,
@@ -1174,9 +1182,25 @@ pub const FUNCTION_NAMES: &[FunctionName] = &[
     FunctionName {
         name: "current_database",
         kind: FunctionKind::Scalar,
-        case_insensitive: false,
+        case_insensitive: true,
         alias_to: "",
         documentation: &DOC_CURRENTDATABASE_C29416A7,
+        allow_readonly: false,
+    },
+    FunctionName {
+        name: "current_schema",
+        kind: FunctionKind::Scalar,
+        case_insensitive: true,
+        alias_to: "current_database",
+        documentation: &DOC_CURRENT_SCHEMA,
+        allow_readonly: false,
+    },
+    FunctionName {
+        name: "current_user",
+        kind: FunctionKind::Scalar,
+        case_insensitive: true,
+        alias_to: "",
+        documentation: &DOC_CURRENT_USER,
         allow_readonly: false,
     },
     FunctionName {
@@ -1185,6 +1209,14 @@ pub const FUNCTION_NAMES: &[FunctionName] = &[
         case_insensitive: true,
         alias_to: "",
         documentation: &DOC_CURRVAL,
+        allow_readonly: false,
+    },
+    FunctionName {
+        name: "database",
+        kind: FunctionKind::Scalar,
+        case_insensitive: true,
+        alias_to: "current_database",
+        documentation: &DOC_DATABASE,
         allow_readonly: false,
     },
     FunctionName {
@@ -1737,6 +1769,14 @@ pub const FUNCTION_NAMES: &[FunctionName] = &[
         case_insensitive: true,
         alias_to: "",
         documentation: &DOC_HOP_START,
+        allow_readonly: false,
+    },
+    FunctionName {
+        name: "host_name",
+        kind: FunctionKind::Scalar,
+        case_insensitive: true,
+        alias_to: "",
+        documentation: &DOC_HOST_NAME,
         allow_readonly: false,
     },
     FunctionName {
@@ -5172,6 +5212,14 @@ pub const FUNCTION_NAMES: &[FunctionName] = &[
         allow_readonly: false,
     },
     FunctionName {
+        name: "uptime",
+        kind: FunctionKind::Scalar,
+        case_insensitive: true,
+        alias_to: "",
+        documentation: &DOC_UPTIME,
+        allow_readonly: false,
+    },
+    FunctionName {
         name: "url",
         kind: FunctionKind::Table,
         case_insensitive: false,
@@ -5241,6 +5289,14 @@ pub const FUNCTION_NAMES: &[FunctionName] = &[
         case_insensitive: false,
         alias_to: "",
         documentation: &DOC_VARSAMP_66ABE149,
+        allow_readonly: false,
+    },
+    FunctionName {
+        name: "version",
+        kind: FunctionKind::Scalar,
+        case_insensitive: true,
+        alias_to: "",
+        documentation: &DOC_VERSION,
         allow_readonly: false,
     },
     FunctionName {

@@ -27,14 +27,15 @@ use crate::context::PreparedSubquery;
 use crate::env::Env;
 use crate::ops::parallel::WorkerCtx;
 use crate::ops::scan::{PrefixEnd, key_prefix, key_ranges_for_terms};
-use crate::runtime::Runtime;
+use crate::runtime::{Runtime, WorkerSession};
 
 /**
  * An expression over a table row, bound by the planner and evaluated on any thread.
- * Each evaluation receives a fresh RNG stream and the captured database and subquery results.
+ * Each evaluation receives a fresh RNG stream and the captured session and subquery results.
  */
 struct CompiledRowExpr {
-    current_database: Arc<str>,
+    session: WorkerSession,
+    now_ns: Option<i128>,
     expr: EvalExpr,
     deterministic: bool,
     reads: Vec<usize>,
@@ -44,21 +45,40 @@ struct CompiledRowExpr {
 }
 
 impl CompiledRowExpr {
-    /** `planned`, reading `subqueries`. */
-    fn compile(
+    /** `planned` for a background fill or TTL rule without an active client session. */
+    fn compile_for_database(
         planned: &PlannedRowExpr,
         subqueries: Option<&Arc<[PreparedSubquery]>>,
         current_database: &str,
     ) -> Result<Arc<dyn RowExpr>> {
+        let session = WorkerSession {
+            database: Arc::from(current_database),
+            user: Arc::from("default"),
+            uptime_seconds: 0,
+            connection_id: 0,
+        };
+        Self::compile_with_session(planned, subqueries, session, None)
+    }
+
+    /** `planned`, reading `subqueries` and the originating statement's `session` and clock. */
+    fn compile_with_session(
+        planned: &PlannedRowExpr,
+        subqueries: Option<&Arc<[PreparedSubquery]>>,
+        session: WorkerSession,
+        now_ns: Option<i128>,
+    ) -> Result<Arc<dyn RowExpr>> {
         let ranges = if planned.key.is_empty() {
             None
         } else {
-            let mut ctx = WorkerCtx::of_mutation(subqueries.cloned(), 0)
-                .with_current_database(current_database);
+            let mut ctx = WorkerCtx::of_mutation(subqueries.cloned(), 0).with_session(&session);
+            if let Some(now_ns) = now_ns {
+                ctx = ctx.with_now_ns(now_ns);
+            }
             Some(key_ranges_for_terms(&planned.key, &mut ctx, &[])?.unwrap_or_default())
         };
         Ok(Arc::new(CompiledRowExpr {
-            current_database: Arc::from(current_database),
+            session,
+            now_ns,
             expr: planned.expr.clone(),
             deterministic: planned.is_deterministic(),
             reads: planned.reads.clone(),
@@ -83,8 +103,11 @@ impl RowExpr for CompiledRowExpr {
      */
     fn eval(&self, row: &[Value]) -> Result<Value> {
         let draw = self.draws.fetch_add(1, Ordering::Relaxed);
-        let mut ctx = WorkerCtx::of_mutation(self.subqueries.clone(), draw)
-            .with_current_database(&self.current_database);
+        let mut ctx =
+            WorkerCtx::of_mutation(self.subqueries.clone(), draw).with_session(&self.session);
+        if let Some(now_ns) = self.now_ns {
+            ctx = ctx.with_now_ns(now_ns);
+        }
         eval(&self.expr, row, &mut ctx)
     }
 
@@ -151,8 +174,15 @@ pub fn compile_data_commands(
         }
         Some(prepared.into())
     };
+    let session = rt.worker_session();
+    let now_ns = (rt.now_ns() != 0).then(|| rt.now_ns());
     let compile = |planned: &PlannedRowExpr| -> Result<Arc<dyn RowExpr>> {
-        let expr = CompiledRowExpr::compile(planned, subqueries.as_ref(), rt.current_database())?;
+        let expr = CompiledRowExpr::compile_with_session(
+            planned,
+            subqueries.as_ref(),
+            session.clone(),
+            now_ns,
+        )?;
         if planned.reads.is_empty() {
             expr.eval(&[])?;
         }
@@ -385,7 +415,7 @@ impl FillCompiler for PlannedFills {
             .map(|(position, planned)| {
                 Ok(ComputedColumn {
                     position: *position,
-                    expr: CompiledRowExpr::compile(planned, None, database)?,
+                    expr: CompiledRowExpr::compile_for_database(planned, None, database)?,
                 })
             })
             .collect()
@@ -424,7 +454,9 @@ impl TtlCompiler for PlannedTtls {
                             PlannedTtlAction::Delete { predicate } => TtlActionProgram::Delete {
                                 predicate: predicate
                                     .as_ref()
-                                    .map(|expr| CompiledRowExpr::compile(expr, None, database))
+                                    .map(|expr| {
+                                        CompiledRowExpr::compile_for_database(expr, None, database)
+                                    })
                                     .transpose()?,
                             },
                             PlannedTtlAction::Rollup { group_by, set } => {
@@ -455,7 +487,11 @@ impl TtlCompiler for PlannedTtls {
                         };
                         Ok(TtlRuleProgram {
                             id: Arc::from(id),
-                            expr: CompiledRowExpr::compile(&planned.expr.expr, None, database)?,
+                            expr: CompiledRowExpr::compile_for_database(
+                                &planned.expr.expr,
+                                None,
+                                database,
+                            )?,
                             ty: planned.expr.ty,
                             action,
                         })
@@ -481,7 +517,11 @@ impl TtlCompiler for PlannedTtls {
                 Ok(TtlColumnProgram {
                     id: Arc::from(id),
                     position: planned.position,
-                    expr: CompiledRowExpr::compile(&planned.expr.expr, None, database)?,
+                    expr: CompiledRowExpr::compile_for_database(
+                        &planned.expr.expr,
+                        None,
+                        database,
+                    )?,
                     ty: planned.expr.ty,
                 })
             })

@@ -7450,3 +7450,203 @@ fn daemon_no_watchdog_runs_without_supervisor() {
     assert!(stopped.status.success());
     assert!(!data_dir.join("coordinator-db.pid").exists());
 }
+
+#[test]
+fn server_introspection_functions_work_over_http_and_native_tcp() {
+    let directory = temp_directory();
+    let config = directory.join("config.xml");
+    std::fs::write(
+        &config,
+        "<coordinator><http><port>0</port></http></coordinator>",
+    )
+    .unwrap();
+    std::fs::write(
+        directory.join("users.xml"),
+        "<coordinator><users>\
+         <user><name>alice</name><password_sha256>2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b</password_sha256><admin>true</admin></user>\
+         <user><name>bob</name><password_sha256>2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b</password_sha256><admin>true</admin></user>\
+         </users></coordinator>",
+    )
+    .unwrap();
+    let server = Server::start_in(directory, Some(config));
+    let alice = Some("Basic YWxpY2U6c2VjcmV0");
+    let bob = Some("Basic Ym9iOnNlY3JldA==");
+
+    let response = http_with_body(
+        &server.http_address,
+        "POST",
+        "/",
+        alice,
+        b"SELECT version(), current_user(), host_name()",
+    );
+    assert_eq!(response.status, 200, "{response:?}");
+    let expected_host = coordinator::hostname();
+    assert_eq!(
+        response.text(),
+        format!("{}\talice\t{}\n", env!("CARGO_PKG_VERSION"), expected_host)
+    );
+
+    let bob_resp = http_with_body(
+        &server.http_address,
+        "POST",
+        "/",
+        bob,
+        b"SELECT CURRENT_USER(), VERSION(), HOST_NAME()",
+    );
+    assert_eq!(bob_resp.status, 200, "{bob_resp:?}");
+    assert_eq!(
+        bob_resp.text(),
+        format!("bob\t{}\t{}\n", env!("CARGO_PKG_VERSION"), expected_host)
+    );
+
+    let up1: u64 = http_with_body(&server.http_address, "POST", "/", alice, b"SELECT uptime()")
+        .text()
+        .trim()
+        .parse()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let up2: u64 = http_with_body(&server.http_address, "POST", "/", bob, b"SELECT uptime()")
+        .text()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        up2 > up1,
+        "expected shared server uptime to advance: before={up1}, after={up2}"
+    );
+
+    let tcp = Command::new(BINARY)
+        .args([
+            &format!("coordinatordb://alice:secret@{}/default", server.address),
+            "--format",
+            "tsv",
+            "--query",
+            "SELECT version(), current_user(), host_name()",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        tcp.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&tcp.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&tcp.stdout),
+        format!("{}\talice\t{}\n", env!("CARGO_PKG_VERSION"), expected_host)
+    );
+
+    // Database aliases + connection_id() matching system.client_connections over HTTP.
+    let create_db = http_with_body(
+        &server.http_address,
+        "POST",
+        "/",
+        alice,
+        b"CREATE DATABASE analytics",
+    );
+    assert_eq!(create_db.status, 200, "{create_db:?}");
+    let db_resp = http_with_body(
+        &server.http_address,
+        "POST",
+        "/?database=analytics",
+        alice,
+        b"SELECT current_database(), CURRENT_DATABASE(), current_schema(), database()",
+    );
+    assert_eq!(db_resp.status, 200, "{db_resp:?}");
+    assert_eq!(
+        db_resp.text(),
+        "analytics\tanalytics\tanalytics\tanalytics\n"
+    );
+
+    let http_cid = http_with_body(
+        &server.http_address,
+        "POST",
+        "/",
+        alice,
+        b"SELECT count() FROM system.client_connections WHERE connection_id = connection_id()",
+    );
+    assert_eq!(http_cid.status, 200, "{http_cid:?}");
+    assert_eq!(http_cid.text(), "1\n");
+
+    // Native TCP: connection_id() stays identical across queries on one session and matches system.client_connections.
+    let tcp_cid = Command::new(BINARY)
+        .args([
+            &format!("coordinatordb://alice:secret@{}/analytics", server.address),
+            "--format",
+            "tsv",
+            "--query",
+            "SELECT connection_id(), current_schema(), database(), (SELECT count() FROM system.client_connections WHERE connection_id = connection_id())",
+            "--query",
+            "SELECT connection_id()",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        tcp_cid.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&tcp_cid.stderr)
+    );
+    let tcp_out = String::from_utf8_lossy(&tcp_cid.stdout);
+    let lines: Vec<&str> = tcp_out.lines().collect();
+    assert_eq!(lines.len(), 2, "unexpected tcp output: {tcp_out}");
+    let first_cols: Vec<&str> = lines[0].split('\t').collect();
+    assert_eq!(first_cols.len(), 4);
+    assert_eq!(first_cols[1], "analytics");
+    assert_eq!(first_cols[2], "analytics");
+    assert_eq!(first_cols[3], "1");
+    assert_eq!(first_cols[0], lines[1]);
+
+    // UPDATE and CHANGE TABLE ... UPDATE preserve authenticated current_user() and connection_id().
+    assert_eq!(
+        http_with_body(
+            &server.http_address,
+            "POST",
+            "/",
+            alice,
+            b"CREATE TABLE audit_introspection (id UInt64, u String, cid UUID) ORDER BY id",
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        http_with_body(
+            &server.http_address,
+            "POST",
+            "/",
+            alice,
+            b"INSERT INTO audit_introspection VALUES (1, 'init', to_uuid('00000000-0000-0000-0000-000000000000')), (2, 'init', to_uuid('00000000-0000-0000-0000-000000000000'))",
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        http_with_body(
+            &server.http_address,
+            "POST",
+            "/",
+            alice,
+            b"CHANGE TABLE audit_introspection UPDATE u = current_user(), cid = connection_id() WHERE id = 1",
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        http_with_body(
+            &server.http_address,
+            "POST",
+            "/",
+            bob,
+            b"UPDATE audit_introspection SET u = current_user(), cid = connection_id() WHERE id = 2",
+        )
+        .status,
+        200
+    );
+    let updated = http_with_body(
+        &server.http_address,
+        "POST",
+        "/",
+        alice,
+        b"SELECT id, u, cid != to_uuid('00000000-0000-0000-0000-000000000000') FROM audit_introspection ORDER BY id",
+    );
+    assert_eq!(updated.status, 200, "{updated:?}");
+    assert_eq!(updated.text(), "1\talice\t1\n2\tbob\t1\n");
+}

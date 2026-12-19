@@ -259,6 +259,7 @@ pub(crate) struct Shared {
     pub(crate) mv_scheduler: Option<Arc<crate::mv_refresh::MaterializedViewScheduler>>,
     pub(crate) object_storage: Arc<crate::object_storage::EngineObjectStorage>,
     pub(crate) block_private_url_networks: bool,
+    pub(crate) started_at: std::time::Instant,
 }
 
 impl Drop for Shared {
@@ -299,6 +300,7 @@ impl ServerContext {
                     .map(crate::mv_refresh::MaterializedViewScheduler::clone_owner),
                 object_storage: Arc::clone(&engine.object_storage),
                 block_private_url_networks: engine.block_private_url_networks,
+                started_at: engine.rt.server_started_at(),
             }),
         }
     }

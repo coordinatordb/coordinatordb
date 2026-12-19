@@ -5,10 +5,29 @@ use crate::signature::{check_args, is_native_number, is_string};
 use coordinator_types::{ArgType, DataType, Error, ErrorCode, FunctionDefaults, Result, Value};
 
 pub(crate) fn register(reg: &mut FunctionRegistry) {
+    for name in ["current_database", "current_schema", "database"] {
+        reg.add_scalar(
+            name,
+            Arity::Exact(0),
+            crate::builtin::scalar(CurrentDatabase),
+        );
+    }
     reg.add_scalar(
-        "current_database",
+        "current_user",
         Arity::Exact(0),
-        crate::builtin::scalar(CurrentDatabase),
+        crate::builtin::scalar(CurrentUser),
+    );
+    reg.add_scalar("version", Arity::Exact(0), crate::builtin::scalar(Version));
+    reg.add_scalar("uptime", Arity::Exact(0), crate::builtin::scalar(Uptime));
+    reg.add_scalar(
+        "host_name",
+        Arity::Exact(0),
+        crate::builtin::scalar(HostName),
+    );
+    reg.add_scalar(
+        "connection_id",
+        Arity::Exact(0),
+        crate::builtin::scalar(ConnectionId),
     );
     reg.add_scalar(
         "is_null",
@@ -625,5 +644,88 @@ impl crate::builtin::Builtin for CurrentDatabase {
     }
     fn deterministic(&self) -> bool {
         false
+    }
+    fn statement_constant(&self) -> bool {
+        true
+    }
+}
+
+struct CurrentUser;
+impl crate::builtin::Builtin for CurrentUser {
+    fn build(&self, _: &Call, _: &[DataType]) -> Result<(Body, DataType)> {
+        Ok((
+            Box::new(|_, context| Ok(Value::string(context.current_user()))),
+            DataType::String,
+        ))
+    }
+    fn deterministic(&self) -> bool {
+        false
+    }
+    fn statement_constant(&self) -> bool {
+        true
+    }
+}
+
+struct Version;
+impl crate::builtin::Builtin for Version {
+    fn build(&self, _: &Call, _: &[DataType]) -> Result<(Body, DataType)> {
+        Ok((
+            Box::new(|_, context| Ok(Value::string(context.server_version()))),
+            DataType::String,
+        ))
+    }
+    fn deterministic(&self) -> bool {
+        false
+    }
+    fn statement_constant(&self) -> bool {
+        true
+    }
+}
+
+struct Uptime;
+impl crate::builtin::Builtin for Uptime {
+    fn build(&self, _: &Call, _: &[DataType]) -> Result<(Body, DataType)> {
+        Ok((
+            Box::new(|_, context| Ok(Value::UInt64(context.uptime_seconds()))),
+            DataType::UInt64,
+        ))
+    }
+    fn deterministic(&self) -> bool {
+        false
+    }
+    fn statement_constant(&self) -> bool {
+        true
+    }
+}
+
+struct HostName;
+impl crate::builtin::Builtin for HostName {
+    fn build(&self, _: &Call, _: &[DataType]) -> Result<(Body, DataType)> {
+        Ok((
+            Box::new(|_, context| Ok(Value::string(context.host_name()))),
+            DataType::String,
+        ))
+    }
+    fn deterministic(&self) -> bool {
+        false
+    }
+    fn statement_constant(&self) -> bool {
+        true
+    }
+}
+
+struct ConnectionId;
+impl crate::builtin::Builtin for ConnectionId {
+    fn build(&self, _: &Call, _: &[DataType]) -> Result<(Body, DataType)> {
+        Ok((
+            Box::new(|_, context| Ok(Value::from_u128(context.connection_id()))),
+            DataType::Uuid,
+        ))
+    }
+    fn deterministic(&self) -> bool {
+        false
+    }
+    fn statement_constant(&self) -> bool {
+        true
     }
 }

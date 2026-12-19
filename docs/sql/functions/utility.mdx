@@ -170,8 +170,36 @@ Functions below are case-sensitive unless marked `case-insensitive`.
   Resets the sequence counter to `val` and returns `val`. Example: `setval('order_seq', 200)` → `200`.
 </ParamField>
 
-<ParamField name="current_database()" type="String">
+<ParamField name="current_database()" type="String" post={["case-insensitive"]}>
   Active database name for the current session. Example: `current_database()` → `'default'`.
+</ParamField>
+
+<ParamField name="current_schema()" type="String" post={["case-insensitive"]}>
+  Alias for `current_database()`. Returns the active database name for the current session. Example: `current_schema()` → `'default'`.
+</ParamField>
+
+<ParamField name="database()" type="String" post={["case-insensitive"]}>
+  Alias for `current_database()`. Returns the active database name for the current session. Example: `database()` → `'default'`.
+</ParamField>
+
+<ParamField name="connection_id()" type="UUID" post={["case-insensitive"]}>
+  Unique UUIDv4 identifier of the active client connection (matching `system.client_connections.connection_id`) or embedded session. Example: `connection_id()` → `'01234567-89ab-4cde-8fab-cdef01234567'`.
+</ParamField>
+
+<ParamField name="current_user()" type="String" post={["case-insensitive"]}>
+  Authenticated user name for the current session (`'default'` when authentication is not configured). Example: `current_user()` → `'default'`.
+</ParamField>
+
+<ParamField name="version()" type="String" post={["case-insensitive"]}>
+  Running CoordinatorDB release version string. Example: `version()` → `'0.1.21'`.
+</ParamField>
+
+<ParamField name="uptime()" type="UInt64" post={["case-insensitive"]}>
+  Whole seconds elapsed since the CoordinatorDB server or engine instance started, captured once per statement. Example: `uptime()` → `42`.
+</ParamField>
+
+<ParamField name="host_name()" type="String" post={["case-insensitive"]}>
+  Operating-system hostname of the node executing the query. Example: `host_name()` → `'db-node-1'`.
 </ParamField>
 
 <ParamField name="finalize_aggregation(state)" type="result type">

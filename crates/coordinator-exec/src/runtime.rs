@@ -433,9 +433,24 @@ pub(crate) struct MaterializedBlocks {
     pub _held: Reservation,
 }
 
+/** Immutable session metadata snapshotted once per statement for parallel worker contexts. */
+#[derive(Clone)]
+pub(crate) struct WorkerSession {
+    pub database: Arc<str>,
+    pub user: Arc<str>,
+    pub uptime_seconds: u64,
+    pub connection_id: u128,
+}
+
 pub struct Runtime {
     /** The selected database captured before executing the current statement. */
     current_database: String,
+    /** Fallback UUIDv4 identifying an embedded session when no transport connection ID is set. */
+    connection_id: u128,
+    /** Monotonic instant when the owning server or engine instance started. */
+    server_started_at: Instant,
+    /** Whole seconds elapsed since `server_started_at`, captured once per statement. */
+    statement_uptime_secs: Option<u64>,
     /** The wall-clock timestamp captured once for the running statement. */
     now_ns: i128,
     /** SplitMix64 state, advanced whenever a function requests random data. */
@@ -549,6 +564,9 @@ impl Runtime {
     pub fn with_config(server_memory: MemoryTracker, settings: QuerySettings) -> Runtime {
         Runtime {
             current_database: "default".into(),
+            connection_id: QueryId::random().bits(),
+            server_started_at: Instant::now(),
+            statement_uptime_secs: None,
             now_ns: 0,
             rng_state: DEFAULT_SEED,
             recursive_frames: Vec::new(),
@@ -912,12 +930,15 @@ impl Runtime {
         self.query_id = None;
         self.client = ClientInfo::default();
         self.cancellation = QueryCancellation::default();
+        self.statement_uptime_secs = None;
     }
 
     /** Restore request-local state while preserving the process registries and spill root. */
     pub fn reset_for_request(&mut self, settings: QuerySettings) {
         self.finish_query();
         self.current_database = "default".into();
+        self.connection_id = QueryId::random().bits();
+        self.statement_uptime_secs = None;
         self.now_ns = 0;
         self.rng_state = DEFAULT_SEED;
         self.recursive_frames.clear();
@@ -966,6 +987,42 @@ impl Runtime {
     pub fn set_current_database(&mut self, name: &str) {
         self.current_database.clear();
         self.current_database.push_str(name);
+    }
+
+    /** Monotonic start instant shared across sessions of the same server instance. */
+    pub fn server_started_at(&self) -> Instant {
+        self.server_started_at
+    }
+
+    /** Align this session's `uptime()` origin with the owning server instance. */
+    pub fn set_server_started_at(&mut self, started_at: Instant) {
+        self.server_started_at = started_at;
+    }
+
+    /** Whole seconds elapsed since `server_started_at`, stable within the active statement. */
+    pub fn uptime_seconds(&self) -> u64 {
+        self.statement_uptime_secs
+            .unwrap_or_else(|| self.server_started_at.elapsed().as_secs())
+    }
+
+    /** The operating-system hostname of this node, cached once per process. */
+    pub fn host_name(&self) -> &str {
+        coordinator_system::hostname()
+    }
+
+    /** Unique UUIDv4 of the active network connection (`system.client_connections`) or embedded session. */
+    pub fn connection_id(&self) -> u128 {
+        self.client.connection_id.unwrap_or(self.connection_id)
+    }
+
+    /** Snapshot the session context fields needed by parallel worker threads. */
+    pub(crate) fn worker_session(&self) -> WorkerSession {
+        WorkerSession {
+            database: Arc::from(self.current_database.as_str()),
+            user: Arc::from(self.user()),
+            uptime_seconds: self.uptime_seconds(),
+            connection_id: self.connection_id(),
+        }
     }
 
     pub fn query_settings(&self) -> &QuerySettings {
@@ -1057,6 +1114,7 @@ impl Runtime {
         }
         self.spill = None;
         self.now_ns = wall_now_ns();
+        self.statement_uptime_secs = Some(self.server_started_at.elapsed().as_secs());
         self.memory =
             MemoryTracker::with_parent(self.settings.max_query_memory, &self.server_memory);
         self.deadline = (self.settings.max_query_time != 0)

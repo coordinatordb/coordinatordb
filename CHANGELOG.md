@@ -4,6 +4,15 @@
 
 ### Added
 
+- **Server and session introspection SQL functions (`system.sql_functions`):**
+  - Added case-insensitive, O(1)-block-evaluated zero-argument scalar functions with shared server start time across sessions, live `system.client_connections` UUID matching, and parallel worker propagation (and made `current_database()` case-insensitive):
+    - `version()`
+    - `current_user()`
+    - `uptime()`
+    - `host_name()`
+    - `current_schema()`
+    - `database()`
+    - `connection_id()`
 - **Remote Parquet/Arrow IPC, Excel (`xlsx`), and archive containers across `url()`, `file()`, `s3()`, and `r2()`:**
   - Generalized HTTP `Range` reading (`BufferedRangeReader`) with `HEAD` and `Range: bytes=0-0` probing, `128 KiB` tail prefetching, `1 MiB` forward read-ahead, column projection pushdown, SSRF checks on every redirect/range hop, and automatic fallback to a bounded `InputSpool` (`max_input_temp_file_bytes`).
   - Added `url()` support for:

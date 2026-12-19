@@ -37,6 +37,22 @@ impl FnContext for EvalCtx<'_> {
         self.rt.current_database()
     }
 
+    fn current_user(&self) -> &str {
+        self.rt.user()
+    }
+
+    fn uptime_seconds(&self) -> u64 {
+        self.rt.uptime_seconds()
+    }
+
+    fn host_name(&self) -> &str {
+        self.rt.host_name()
+    }
+
+    fn connection_id(&self) -> u128 {
+        self.rt.connection_id()
+    }
+
     fn now_unix_millis(&self) -> i64 {
         (self.rt.now_ns() / 1_000_000) as i64
     }

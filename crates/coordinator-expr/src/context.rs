@@ -26,6 +26,31 @@ pub trait FnContext {
         "default"
     }
 
+    /** The authenticated user of the session that evaluates this statement. */
+    fn current_user(&self) -> &str {
+        "default"
+    }
+
+    /** The running CoordinatorDB release version string. */
+    fn server_version(&self) -> &str {
+        env!("CARGO_PKG_VERSION")
+    }
+
+    /** Whole seconds elapsed since the server (or engine instance) started, captured per statement. */
+    fn uptime_seconds(&self) -> u64 {
+        0
+    }
+
+    /** The operating-system hostname of the node executing this statement. */
+    fn host_name(&self) -> &str {
+        ""
+    }
+
+    /** Unique UUIDv4 identifier of the active client connection or embedded session. */
+    fn connection_id(&self) -> u128 {
+        0
+    }
+
     /**
      * Current wall-clock time as Unix milliseconds (UTC), for `CURRENT_*` and the
      * date/time functions.

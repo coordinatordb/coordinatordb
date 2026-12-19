@@ -131,23 +131,8 @@ pub fn os_user() -> String {
 }
 
 /** The client machine's hostname, or an empty string when it cannot be read. */
-#[cfg(unix)]
 pub fn hostname() -> String {
-    let mut bytes = [0u8; 256];
-    // SAFETY: `bytes` is a live buffer of the passed size; the result is NUL-terminated.
-    if unsafe { libc::gethostname(bytes.as_mut_ptr().cast(), bytes.len()) } != 0 {
-        return String::new();
-    }
-    let len = bytes
-        .iter()
-        .position(|byte| *byte == 0)
-        .unwrap_or(bytes.len());
-    String::from_utf8_lossy(&bytes[..len]).into_owned()
-}
-
-#[cfg(not(unix))]
-pub fn hostname() -> String {
-    std::env::var("COMPUTERNAME").unwrap_or_default()
+    coordinator::hostname().to_owned()
 }
 
 /** The AI agent that invoked the client, detected from its environment when present. */

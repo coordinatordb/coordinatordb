@@ -203,6 +203,26 @@ impl FnContext for FnEvalAdapter<'_> {
         self.0.current_database()
     }
 
+    fn current_user(&self) -> &str {
+        self.0.current_user()
+    }
+
+    fn server_version(&self) -> &str {
+        self.0.server_version()
+    }
+
+    fn uptime_seconds(&self) -> u64 {
+        self.0.uptime_seconds()
+    }
+
+    fn host_name(&self) -> &str {
+        self.0.host_name()
+    }
+
+    fn connection_id(&self) -> u128 {
+        self.0.connection_id()
+    }
+
     fn now_unix_millis(&self) -> i64 {
         self.0.now_unix_millis()
     }

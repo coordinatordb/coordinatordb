@@ -157,6 +157,8 @@ pub struct ClientInfo {
     pub quota_key: String,
     pub distributed_depth: u64,
     pub is_internal: bool,
+    /** Unique UUIDv4 of the network connection (`system.client_connections.connection_id`), if any. */
+    pub connection_id: Option<u128>,
 }
 
 impl Default for ClientInfo {
@@ -186,6 +188,7 @@ impl Default for ClientInfo {
             quota_key: String::new(),
             distributed_depth: 0,
             is_internal: false,
+            connection_id: None,
         }
     }
 }

@@ -1341,7 +1341,7 @@ async fn greet_async(
                                             connected_time,
                                         )
                                     });
-                                let process_client = addresses
+                                let mut process_client = addresses
                                     .map(|(peer_address, local_address)| {
                                         client_info(
                                             peer_address,
@@ -1358,6 +1358,11 @@ async fn greet_async(
                                         )
                                     })
                                     .unwrap_or_default();
+                                process_client.connection_id =
+                                    Some(connection.as_ref().map_or_else(
+                                        || QueryId::random().bits(),
+                                        ConnectionGuard::id,
+                                    ));
                                 return Ok(Some(GreetOutcome::Sql(Box::new(ClientSession {
                                     db,
                                     context,

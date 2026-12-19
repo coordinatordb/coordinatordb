@@ -69,7 +69,8 @@ pub use coordinator_sql::{Expr, Setting, Statement, StatementPrefix, TableFuncti
 pub use coordinator_system::{
     ClientInfo, ConnectionSource, DistributedTransactionSource, INTERFACE_HTTP, INTERFACE_TCP,
     MetastoreSource, NodeSource, QueryCancellation, QueryId, ReplicationSource, SystemConnection,
-    SystemDistributedTransaction, SystemMetastore, SystemNode, SystemReplicationStatus, thread_id,
+    SystemDistributedTransaction, SystemMetastore, SystemNode, SystemReplicationStatus, hostname,
+    thread_id,
 };
 pub use coordinator_types::{ParamValue, QueryParams};
 pub use stream::{QueryStream, StreamBatch, StreamBlock, StreamMetadata};

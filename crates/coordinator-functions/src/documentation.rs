@@ -29,6 +29,111 @@ pub static EMPTY_DOCUMENTATION: FunctionDocumentation = FunctionDocumentation {
     higher_order: None,
 };
 
+pub static DOC_VERSION: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Returns the running CoordinatorDB release version string."#,
+    syntax: r#"version()"#,
+    arguments: r#""#,
+    parameters: r#""#,
+    returned_value: r#"CoordinatorDB version string. [`String`](/reference/data-types/string)"#,
+    examples: r#"```sql
+SELECT version();
+```"#,
+    introduced_in: r#"0.1.21"#,
+    categories: r#"Other"#,
+    deterministic: Some(false),
+    higher_order: Some(false),
+};
+
+pub static DOC_CURRENT_USER: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Returns the authenticated user name of the current session (or `'default'` when authentication is not configured)."#,
+    syntax: r#"current_user()"#,
+    arguments: r#""#,
+    parameters: r#""#,
+    returned_value: r#"Current session user name. [`String`](/reference/data-types/string)"#,
+    examples: r#"```sql
+SELECT current_user();
+```"#,
+    introduced_in: r#"0.1.21"#,
+    categories: r#"Other"#,
+    deterministic: Some(false),
+    higher_order: Some(false),
+};
+
+pub static DOC_UPTIME: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Returns the number of whole seconds elapsed since the CoordinatorDB server or engine instance started, captured once per statement."#,
+    syntax: r#"uptime()"#,
+    arguments: r#""#,
+    parameters: r#""#,
+    returned_value: r#"Elapsed uptime in seconds. [`UInt64`](/reference/data-types/int-uint)"#,
+    examples: r#"```sql
+SELECT uptime();
+```"#,
+    introduced_in: r#"0.1.21"#,
+    categories: r#"Other"#,
+    deterministic: Some(false),
+    higher_order: Some(false),
+};
+
+pub static DOC_HOST_NAME: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Returns the operating-system hostname of the node executing the query."#,
+    syntax: r#"host_name()"#,
+    arguments: r#""#,
+    parameters: r#""#,
+    returned_value: r#"Server hostname string. [`String`](/reference/data-types/string)"#,
+    examples: r#"```sql
+SELECT host_name();
+```"#,
+    introduced_in: r#"0.1.21"#,
+    categories: r#"Other"#,
+    deterministic: Some(false),
+    higher_order: Some(false),
+};
+
+pub static DOC_CURRENT_SCHEMA: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Alias for `current_database()`. Returns the active database name for the current session."#,
+    syntax: r#"current_schema()"#,
+    arguments: r#""#,
+    parameters: r#""#,
+    returned_value: r#"Current database name. [`String`](/reference/data-types/string)"#,
+    examples: r#"```sql
+SELECT current_schema();
+```"#,
+    introduced_in: r#"0.1.21"#,
+    categories: r#"Other"#,
+    deterministic: Some(false),
+    higher_order: Some(false),
+};
+
+pub static DOC_DATABASE: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Alias for `current_database()`. Returns the active database name for the current session."#,
+    syntax: r#"database()"#,
+    arguments: r#""#,
+    parameters: r#""#,
+    returned_value: r#"Current database name. [`String`](/reference/data-types/string)"#,
+    examples: r#"```sql
+SELECT database();
+```"#,
+    introduced_in: r#"0.1.21"#,
+    categories: r#"Other"#,
+    deterministic: Some(false),
+    higher_order: Some(false),
+};
+
+pub static DOC_CONNECTION_ID: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Returns the unique UUIDv4 identifier of the active client connection (matching `system.client_connections.connection_id`) or embedded session."#,
+    syntax: r#"connection_id()"#,
+    arguments: r#""#,
+    parameters: r#""#,
+    returned_value: r#"Connection identifier. [`UUID`](/reference/data-types/uuid)"#,
+    examples: r#"```sql
+SELECT connection_id();
+```"#,
+    introduced_in: r#"0.1.21"#,
+    categories: r#"Other"#,
+    deterministic: Some(false),
+    higher_order: Some(false),
+};
+
 pub static DOC_CURRVAL: FunctionDocumentation = FunctionDocumentation {
     description: r#"Returns the value most recently obtained by `nextval` for the named sequence in the current session."#,
     syntax: r#"currval(sequence_name)"#,

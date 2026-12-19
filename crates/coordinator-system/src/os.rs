@@ -49,3 +49,41 @@ pub fn random_bytes() -> Option<[u8; 32]> {
 pub fn random_bytes() -> Option<[u8; 32]> {
     None
 }
+
+/**
+ * The operating-system hostname of the local machine, looked up once per process.
+ *
+ * # Returns
+ *
+ * A cached UTF-8 hostname string slice, or an empty string if the OS call fails.
+ *
+ * # Examples
+ *
+ * ```
+ * let _name: &str = coordinator_system::hostname();
+ * ```
+ */
+pub fn hostname() -> &'static str {
+    use std::sync::OnceLock;
+    static HOSTNAME: OnceLock<String> = OnceLock::new();
+    HOSTNAME.get_or_init(os_hostname).as_str()
+}
+
+#[cfg(unix)]
+fn os_hostname() -> String {
+    let mut bytes = [0u8; 256];
+    // SAFETY: `bytes` is a live buffer of the passed size; the result is NUL-terminated.
+    if unsafe { libc::gethostname(bytes.as_mut_ptr().cast(), bytes.len()) } != 0 {
+        return String::new();
+    }
+    let len = bytes
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..len]).into_owned()
+}
+
+#[cfg(not(unix))]
+fn os_hostname() -> String {
+    std::env::var("COMPUTERNAME").unwrap_or_default()
+}

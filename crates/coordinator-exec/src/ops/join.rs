@@ -792,11 +792,11 @@ impl<'e> DirectJoinAggregate<'e> {
                 .min(crate::worker::WorkerPool::capacity())
                 .max(1);
             let process = rt.query_status();
-            let current_database: Arc<str> = Arc::from(rt.current_database());
+            let session = rt.worker_session();
             let now_ns = rt.now_ns();
             if workers <= 1 {
                 let mut ctx = super::parallel::WorkerCtx::new(0)
-                    .with_current_database(&current_database)
+                    .with_session(&session)
                     .with_now_ns(now_ns)
                     .with_resources(memory.clone(), shared.deadline, process);
                 let mut groups = if !shared.mixed && shared.left_groups.is_empty() {
@@ -850,12 +850,12 @@ impl<'e> DirectJoinAggregate<'e> {
                         let a = Arc::clone(&a);
                         let memory = memory.clone();
                         let process = process.clone();
-                        let current_database = Arc::clone(&current_database);
+                        let session = session.clone();
                         let (send, receive) = mpsc::channel();
                         crate::worker::WorkerPool::spawn_cooperative(move || {
                             let _thread = process.as_ref().map(QueryStatus::enter_thread);
                             let mut ctx = super::parallel::WorkerCtx::new(0)
-                                .with_current_database(&current_database)
+                                .with_session(&session)
                                 .with_now_ns(now_ns)
                                 .with_resources(memory.clone(), shared.deadline, process);
                             let result = (|| {
@@ -3468,7 +3468,7 @@ impl BlockHashJoin<'_> {
                     .filter(|_| numeric_residual.is_none())
                     .cloned()
                     .map(Arc::new),
-                database: Arc::from(rt.current_database()),
+                session: rt.worker_session(),
                 now_ns: rt.now_ns(),
                 process: rt.query_status(),
                 swap_output: self.swap_output,
@@ -4126,7 +4126,7 @@ struct ParallelProbe {
     right_width: usize,
     residual: Option<Arc<EvalExpr>>,
     numeric_residual: Option<(usize, usize, coordinator_types::ComparisonOp, bool)>,
-    database: Arc<str>,
+    session: crate::runtime::WorkerSession,
     now_ns: i128,
     process: Option<Arc<QueryStatus>>,
     required: Option<Arc<[bool]>>,
@@ -4213,7 +4213,7 @@ impl ParallelProbe {
         )?;
         let block = if let Some(predicate) = &self.residual {
             let mut ctx = super::parallel::WorkerCtx::new(0)
-                .with_current_database(&self.database)
+                .with_session(&self.session)
                 .with_now_ns(self.now_ns)
                 .with_resources(self.memory.clone(), self.deadline, self.process.clone());
             let filtered = super::block::filtered(&block, predicate, &mut ctx)?;
@@ -4250,7 +4250,7 @@ impl ParallelProbe {
         let mut key_memory = Reservation::new(&self.memory);
         let packed_keys = if let Some((_, inputs)) = &self.packed {
             let mut ctx = super::parallel::WorkerCtx::new(0)
-                .with_current_database(&self.database)
+                .with_session(&self.session)
                 .with_now_ns(self.now_ns)
                 .with_resources(self.memory.clone(), self.deadline, self.process.clone());
             let mut columns = Vec::with_capacity(inputs.len());
