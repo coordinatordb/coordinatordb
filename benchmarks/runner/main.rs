@@ -18,6 +18,7 @@ mod dataset;
 mod execution;
 mod http;
 mod hybrid;
+mod json;
 mod model;
 mod profile;
 mod report;
@@ -28,6 +29,7 @@ use crate::clickhouse::ClickHouse;
 use crate::coordinator::Coordinator;
 use crate::dataset::{Dataset, LARGE_SCALE_ROWS};
 use crate::duckdb::DuckDb;
+use crate::json::JsonValue;
 use crate::model::{
     Attempt, Config, Database, DatabaseReport, Environment, RunReport, ScaleReport, Scenario,
     ScenarioReport, invalid, io, protocol,
@@ -35,7 +37,7 @@ use crate::model::{
 use crate::postgres::Postgres;
 use crate::questdb::QuestDb;
 use coordinator_types::Result;
-use report::equivalent;
+use report::{ResultSchema, equivalent};
 use std::env;
 use std::fs;
 use std::net::TcpListener;
@@ -271,11 +273,25 @@ fn run_scenario(
             databases: reports,
         };
     }
+    let schema = match resolve_schema(databases, scenario) {
+        Ok(schema) => schema,
+        Err(error) => {
+            for report in &mut reports {
+                report.status = "ERROR".into();
+                report.error = Some(error.to_string());
+            }
+            return ScenarioReport {
+                name: scenario.name.clone(),
+                sql: scenario.sql.clone(),
+                databases: reports,
+            };
+        }
+    };
     let rows: Vec<_> = validation
         .iter()
         .map(|execution| &execution.as_ref().expect("validated").rows)
         .collect();
-    if !all_equivalent(&rows, scenario.ordered) {
+    if !all_equivalent(&rows, scenario.ordered, schema.as_ref()) {
         for report in &mut reports {
             report.status = "MISMATCH".into();
             report.error = Some("Databases returned different query results".into());
@@ -288,7 +304,7 @@ fn run_scenario(
     }
 
     for run in 0..runs {
-        let mut current: Vec<Option<Vec<serde_json::Value>>> = vec![None; databases.len()];
+        let mut current: Vec<Option<Vec<JsonValue>>> = vec![None; databases.len()];
         for offset in 0..databases.len() {
             let index = if run % 2 == 0 {
                 offset
@@ -318,7 +334,7 @@ fn run_scenario(
             .iter()
             .map(|rows| rows.as_ref().expect("executed"))
             .collect();
-        if !all_equivalent(&rows, scenario.ordered) {
+        if !all_equivalent(&rows, scenario.ordered, schema.as_ref()) {
             for report in &mut reports {
                 report.status = "MISMATCH".into();
                 report.error = Some("Databases returned different query results".into());
@@ -339,11 +355,23 @@ fn run_scenario(
     }
 }
 
-fn all_equivalent(rows: &[&Vec<serde_json::Value>], ordered: bool) -> bool {
+fn resolve_schema(
+    databases: &[Box<dyn Database>],
+    scenario: &Scenario,
+) -> Result<Option<ResultSchema>> {
+    for database in databases {
+        if let Some(schema) = database.result_schema(database.scenario_sql(scenario).as_ref())? {
+            return Ok(Some(schema));
+        }
+    }
+    Ok(None)
+}
+
+fn all_equivalent(rows: &[&Vec<JsonValue>], ordered: bool, schema: Option<&ResultSchema>) -> bool {
     rows.first().is_none_or(|first| {
         rows.iter()
             .skip(1)
-            .all(|other| equivalent(first, other, ordered))
+            .all(|other| equivalent(first, other, ordered, schema))
     })
 }
 

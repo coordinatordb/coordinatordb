@@ -2,11 +2,12 @@
 
 use crate::cleanup;
 use crate::dataset::{Dataset, EVENTS_CHUNK_ROWS, USERS, WIDE_EVENTS_CHUNK_ROWS};
+use crate::json::{JsonValue, parse_value};
 use crate::model::{Database, Execution, Scenario, io, protocol};
 use coordinator_sql::TokenKind;
 use coordinator_types::Result;
-use serde_json::{Map, Value};
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
 use std::process::Command;
@@ -105,13 +106,13 @@ impl QuestDb {
         let raw_version = rows
             .first()
             .and_then(|row| row.get("build"))
-            .and_then(Value::as_str)
+            .and_then(JsonValue::as_str)
             .ok_or_else(|| protocol("QuestDB returned no build version"))?;
         adapter.version = parse_version(raw_version);
         Ok(adapter)
     }
 
-    fn exec_sql(&self, sql: &str) -> Result<(Vec<Value>, f64)> {
+    fn exec_sql(&self, sql: &str) -> Result<(Vec<JsonValue>, f64)> {
         let encoded = percent_encode(sql.trim().trim_end_matches(';'));
         let url = format!("{}/exec?query={encoded}&timings=false", self.base_url);
         let started = Instant::now();
@@ -129,7 +130,7 @@ impl QuestDb {
             .map_err(|error| io(format!("Cannot read QuestDB response: {error}")))?;
         let elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0;
 
-        let body: Value = serde_json::from_slice(&bytes).map_err(|error| {
+        let body = parse_value(&bytes).map_err(|error| {
             protocol(format!(
                 "QuestDB returned invalid JSON (HTTP {status}): {error}: {}",
                 String::from_utf8_lossy(&bytes).trim()
@@ -138,7 +139,7 @@ impl QuestDb {
         if !status.is_success() || body.get("error").is_some() {
             let message = body
                 .get("error")
-                .and_then(Value::as_str)
+                .and_then(JsonValue::as_str)
                 .unwrap_or("unknown QuestDB error");
             return Err(protocol(format!(
                 "QuestDB error (HTTP {status}): {message}"
@@ -185,18 +186,18 @@ impl QuestDb {
                 String::from_utf8_lossy(&bytes).trim()
             )));
         }
-        let report: Value = serde_json::from_slice(&bytes).map_err(|error| {
+        let report = parse_value(&bytes).map_err(|error| {
             protocol(format!(
                 "QuestDB /imp returned invalid JSON for {table}: {error}"
             ))
         })?;
         let import_status = report
             .get("status")
-            .and_then(Value::as_str)
+            .and_then(JsonValue::as_str)
             .unwrap_or("UNKNOWN");
         let rejected = report
             .get("rowsRejected")
-            .and_then(Value::as_u64)
+            .and_then(JsonValue::as_u64)
             .unwrap_or(0);
         if import_status != "OK" || rejected > 0 {
             return Err(protocol(format!(
@@ -212,7 +213,7 @@ impl QuestDb {
         let loaded = rows
             .first()
             .and_then(|row| row.get("row_count"))
-            .and_then(Value::as_u64)
+            .and_then(JsonValue::as_u64)
             .ok_or_else(|| protocol("QuestDB returned no loaded row count"))?;
         if loaded != expected {
             return Err(protocol(format!(
@@ -330,22 +331,22 @@ fn wide_events_schema() -> String {
     format!("[{}]", parts.join(","))
 }
 
-fn decode_dataset(body: &Value) -> Result<Vec<Value>> {
-    let Some(columns) = body.get("columns").and_then(Value::as_array) else {
+fn decode_dataset(body: &JsonValue) -> Result<Vec<JsonValue>> {
+    let Some(columns) = body.get("columns").and_then(JsonValue::as_array) else {
         return Ok(Vec::new());
     };
-    let Some(dataset) = body.get("dataset").and_then(Value::as_array) else {
+    let Some(dataset) = body.get("dataset").and_then(JsonValue::as_array) else {
         return Ok(Vec::new());
     };
     let mut column_specs = Vec::with_capacity(columns.len());
     for column in columns {
         let name = column
             .get("name")
-            .and_then(Value::as_str)
+            .and_then(JsonValue::as_str)
             .ok_or_else(|| protocol("QuestDB column definition missing name"))?;
         let col_type = column
             .get("type")
-            .and_then(Value::as_str)
+            .and_then(JsonValue::as_str)
             .unwrap_or_default();
         column_specs.push((name, col_type));
     }
@@ -354,7 +355,7 @@ fn decode_dataset(body: &Value) -> Result<Vec<Value>> {
         let values = record
             .as_array()
             .ok_or_else(|| protocol("QuestDB dataset row is not a JSON array"))?;
-        let mut object = Map::with_capacity(column_specs.len());
+        let mut object = BTreeMap::new();
         for ((name, col_type), value) in column_specs.iter().zip(values.iter()) {
             let normalized = if *col_type == "TIMESTAMP" {
                 normalize_questdb_timestamp(value)
@@ -363,12 +364,12 @@ fn decode_dataset(body: &Value) -> Result<Vec<Value>> {
             };
             object.insert((*name).to_owned(), normalized);
         }
-        rows.push(Value::Object(object));
+        rows.push(JsonValue::Object(object));
     }
     Ok(rows)
 }
 
-fn normalize_questdb_timestamp(value: &Value) -> Value {
+fn normalize_questdb_timestamp(value: &JsonValue) -> JsonValue {
     let Some(text) = value.as_str() else {
         return value.clone();
     };
@@ -380,7 +381,7 @@ fn normalize_questdb_timestamp(value: &Value) -> Value {
         let mut normalized = trimmed.to_owned();
         let bytes = unsafe { normalized.as_bytes_mut() };
         bytes[10] = b' ';
-        return Value::String(normalized);
+        return JsonValue::String(normalized);
     }
     value.clone()
 }

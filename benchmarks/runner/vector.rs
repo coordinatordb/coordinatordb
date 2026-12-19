@@ -1,6 +1,7 @@
 /*! CoordinatorDB ANN benchmarks with exact ground truth and isolated cold starts. */
 
 use crate::coordinator::Coordinator;
+use crate::json::JsonValue;
 use crate::model::{Config, Database, Execution, io, protocol};
 use crate::qdrant::{self, Qdrant};
 use coordinator_types::Result;
@@ -461,9 +462,9 @@ fn exact_ids(coordinator: &Coordinator, case: &Case, query: usize) -> Result<Vec
     Ok(ids(&rows))
 }
 
-fn ids(rows: &[Value]) -> Vec<u64> {
+fn ids(rows: &[JsonValue]) -> Vec<u64> {
     rows.iter()
-        .filter_map(|row| row.get("id").and_then(Value::as_u64))
+        .filter_map(|row| row.get("id").and_then(JsonValue::as_u64))
         .collect()
 }
 

@@ -1,9 +1,10 @@
 /*! Shared contracts for database adapters, measured attempts, and JSON reports. */
 
 use crate::dataset::Dataset;
+use crate::json::JsonValue;
+use crate::report::ResultSchema;
 use coordinator_types::{Error, ErrorCode, Result};
 use serde::Serialize;
-use serde_json::Value;
 use std::borrow::Cow;
 use std::path::PathBuf;
 
@@ -38,7 +39,7 @@ pub struct Scenario {
 }
 
 pub struct Execution {
-    pub rows: Vec<Value>,
+    pub rows: Vec<JsonValue>,
     pub elapsed_ms: f64,
     pub memory_bytes: Option<u64>,
     pub peak_thread_count: Option<u64>,
@@ -53,6 +54,10 @@ pub trait Database {
     /** Choose or adapt the SQL statement for this adapter before timing execution. */
     fn scenario_sql<'a>(&self, scenario: &'a Scenario) -> Cow<'a, str> {
         Cow::Borrowed(&scenario.sql)
+    }
+    /** Optional result column schema for type-aware result equivalence checking. */
+    fn result_schema(&self, _sql: &str) -> Result<Option<ResultSchema>> {
+        Ok(None)
     }
     fn execute(&self, sql: &str, monitor_memory: bool) -> Result<Execution>;
 }

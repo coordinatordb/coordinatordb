@@ -3,10 +3,10 @@
 use crate::cleanup;
 use crate::dataset::{Dataset, EVENTS_CHUNK_ROWS, USERS, WIDE_EVENTS_CHUNK_ROWS};
 use crate::http::parse_json_lines;
+use crate::json::JsonValue;
 use crate::model::{Database, Execution, Scenario, io, protocol};
 use coordinator_sql::TokenKind;
 use coordinator_types::Result;
-use serde_json::Value;
 use std::borrow::Cow;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
@@ -285,7 +285,7 @@ impl Postgres {
         let loaded = rows
             .first()
             .and_then(|row| row.get("row_count"))
-            .and_then(Value::as_u64)
+            .and_then(JsonValue::as_u64)
             .ok_or_else(|| protocol("PostgreSQL returned no loaded row count"))?;
         if loaded != expected {
             return Err(protocol(format!(
@@ -519,19 +519,19 @@ fn translate_sql(sql: &str) -> String {
 }
 
 /** Normalize PostgreSQL `row_to_json` ISO-8601 timestamps (`YYYY-MM-DDTHH:MM:SS`) to space-separated form. */
-fn normalize_timestamps(value: &mut Value) {
+fn normalize_timestamps(value: &mut JsonValue) {
     match value {
-        Value::Object(map) => {
+        JsonValue::Object(map) => {
             for field in map.values_mut() {
                 normalize_timestamps(field);
             }
         }
-        Value::Array(items) => {
+        JsonValue::Array(items) => {
             for item in items {
                 normalize_timestamps(item);
             }
         }
-        Value::String(text) if is_iso_timestamp(text) => {
+        JsonValue::String(text) if is_iso_timestamp(text) => {
             // SAFETY: index 10 is verified to be ASCII 'T'.
             let bytes = unsafe { text.as_bytes_mut() };
             bytes[10] = b' ';

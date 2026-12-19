@@ -1,9 +1,9 @@
 /*! Deterministic canonical CSV data streamed in fixed-size chunks to every database adapter. */
 
 use crate::http::HttpClient;
+use crate::json::JsonValue;
 use crate::model::{Scenario, protocol};
 use coordinator_types::Result;
-use serde_json::Value;
 
 /** Row count used by the `--100m` large-scale benchmark preset. */
 pub const LARGE_SCALE_ROWS: u64 = 100_000_000;
@@ -210,7 +210,7 @@ fn verify_row_count(
     let loaded = rows
         .first()
         .and_then(|row| row.get("row_count"))
-        .and_then(Value::as_u64)
+        .and_then(JsonValue::as_u64)
         .ok_or_else(|| protocol(format!("{database_label} returned no loaded row count")))?;
     if loaded != expected {
         return Err(protocol(format!(

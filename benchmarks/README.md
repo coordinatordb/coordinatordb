@@ -256,7 +256,7 @@ Each table shows the scenario name and its complete single-line SQL query, follo
 
 Memory polling observes live queries, so it can miss a short query or its actual peak. `N/A` means no sample observed that execution; zero is a real observed value. The polling query also adds a small amount of server work. Compare memory values with this limitation in mind. Every timing run uses the same transport and monitoring approach for both databases.
 
-Database order reverses on alternating repetitions. Results must be equivalent: order matters only for scenarios marked `ordered: true`; other rows are compared as multisets, and floating-point values use a relative tolerance of `1e-9`. A query error or mismatch produces a nonzero exit status. Independent scenarios still run, but no performance ratio is reported for the failed comparison.
+Database order reverses on alternating repetitions. Results must be equivalent: order matters only for scenarios marked `ordered: true`; other rows are compared as multisets. Integer and `Decimal` columns are compared exactly without floating-point conversion, while floating-point columns (`Float16`/`BFloat16`/`Float32`/`Float64`) use a relative tolerance of `1e-9`. A query error or mismatch produces a nonzero exit status. Independent scenarios still run, but no performance ratio is reported for the failed comparison.
 
 The JSON report contains all measured attempts, observed-memory availability, optional observed peak thread counts, configuration, database versions, container image, operating system, architecture, and Rust compiler version.
 

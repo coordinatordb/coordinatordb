@@ -1,6 +1,7 @@
 /*! Full-text and hybrid-search benchmarks with exact text and vector references. */
 
 use crate::coordinator::Coordinator;
+use crate::json::JsonValue;
 use crate::model::{Config, Database, Execution, io, protocol};
 use crate::qdrant::{self, Qdrant};
 use coordinator_types::Result;
@@ -314,7 +315,7 @@ fn prepare(coordinator: &Coordinator, rows: u64, use_memory: bool) -> Result<()>
         .json("SELECT count() AS row_count FROM documents")?
         .first()
         .and_then(|row| row.get("row_count"))
-        .and_then(Value::as_u64)
+        .and_then(JsonValue::as_u64)
         .ok_or_else(|| protocol("CoordinatorDB returned no hybrid benchmark row count"))?;
     if loaded != rows {
         return Err(protocol(format!(
@@ -593,11 +594,11 @@ fn sql(case: &Case, query: usize, workers: usize, reference: bool, explain: bool
     }
 }
 
-fn ids(rows: &[Value]) -> Result<Vec<u64>> {
+fn ids(rows: &[JsonValue]) -> Result<Vec<u64>> {
     rows.iter()
         .map(|row| {
             row.get("id")
-                .and_then(Value::as_u64)
+                .and_then(JsonValue::as_u64)
                 .ok_or_else(|| protocol("Hybrid benchmark result has no UInt64 id"))
         })
         .collect()

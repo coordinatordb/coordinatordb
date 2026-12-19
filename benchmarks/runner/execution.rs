@@ -1,6 +1,7 @@
 /*! Timed query execution and live tracked-memory observation. */
 
 use crate::http::{HttpClient, parse_json_lines};
+use crate::json::JsonValue;
 use crate::model::{Execution, io};
 use coordinator_types::Result;
 use std::sync::Arc;
@@ -31,13 +32,12 @@ pub fn execute(client: &HttpClient, sql: &str, memory_query: Option<String>) -> 
                                     .then(|| object.values().next())
                                     .flatten()
                             });
-                            if let Some(bytes) = memory.and_then(serde_json::Value::as_u64) {
+                            if let Some(bytes) = memory.and_then(JsonValue::as_u64) {
                                 observed.store(true, Ordering::Release);
                                 peak.fetch_max(bytes, Ordering::Relaxed);
                             }
-                            if let Some(threads) = object
-                                .get("peak_thread_count")
-                                .and_then(serde_json::Value::as_u64)
+                            if let Some(threads) =
+                                object.get("peak_thread_count").and_then(JsonValue::as_u64)
                             {
                                 threads_observed.store(true, Ordering::Release);
                                 thread_peak.fetch_max(threads, Ordering::Relaxed);

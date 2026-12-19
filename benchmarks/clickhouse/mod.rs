@@ -4,9 +4,10 @@ use crate::cleanup;
 use crate::dataset::{Dataset, WIDE_EVENT_COLUMNS};
 use crate::execution::{execute, sql_literal, wait_ready};
 use crate::http::HttpClient;
+use crate::json::JsonValue;
 use crate::model::{Database, Execution, Scenario, io, protocol};
-use coordinator_types::Result;
-use serde_json::Value;
+use crate::report::{ResultSchema, ValueRule};
+use coordinator_types::{DataType, Result};
 use std::borrow::Cow;
 use std::path::Path;
 use std::process::Command;
@@ -81,7 +82,7 @@ impl Database for ClickHouse {
             .json("SELECT version() AS version")?
             .first()
             .and_then(|row| row.get("version"))
-            .and_then(Value::as_str)
+            .and_then(JsonValue::as_str)
             .map(str::to_owned)
             .ok_or_else(|| protocol("ClickHouse returned no version"))
     }
@@ -111,6 +112,12 @@ impl Database for ClickHouse {
         Cow::Borrowed(&scenario.reference_sql)
     }
 
+    fn result_schema(&self, sql: &str) -> Result<Option<ResultSchema>> {
+        let trimmed = sql.trim().trim_end_matches(';');
+        let rows = self.client.json(&format!("DESCRIBE ({trimmed})"))?;
+        parse_describe_schema(&rows).map(Some)
+    }
+
     fn execute(&self, sql: &str, monitor_memory: bool) -> Result<Execution> {
         let id = EXECUTION_ID.fetch_add(1, Ordering::Relaxed);
         let sql = format!("/* coordinator-benchmark:{id} */\n{sql}\nFORMAT JSONLines");
@@ -121,5 +128,62 @@ impl Database for ClickHouse {
             )
         });
         execute(&self.client, &sql, memory_query)
+    }
+}
+
+fn parse_describe_schema(rows: &[JsonValue]) -> Result<ResultSchema> {
+    let mut schema = ResultSchema::new();
+    for row in rows {
+        let name = row
+            .get("name")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| protocol("ClickHouse DESCRIBE row missing column name"))?;
+        let type_name = row
+            .get("type")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| protocol(format!("ClickHouse DESCRIBE row for {name} missing type")))?;
+        let rule = DataType::from_name(type_name)
+            .map(|data_type| ValueRule::from_data_type(&data_type))
+            .unwrap_or(ValueRule::Inferred);
+        schema.insert(name.to_owned(), rule);
+    }
+    Ok(schema)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::json::parse_json_lines;
+
+    #[test]
+    fn parses_clickhouse_describe_rows_into_value_rules() {
+        let describe = concat!(
+            r#"{"name":"id","type":"UInt64"}"#,
+            "\n",
+            r#"{"name":"total_price","type":"Decimal(18, 2)"}"#,
+            "\n",
+            r#"{"name":"opt_price","type":"Nullable(Decimal64(2))"}"#,
+            "\n",
+            r#"{"name":"avg_val","type":"Float64"}"#,
+            "\n",
+            r#"{"name":"counts","type":"Map(String, UInt64)"}"#,
+            "\n",
+            r#"{"name":"payload","type":"JSON"}"#,
+            "\n",
+            r#"{"name":"exotic","type":"UnsupportedCustomType"}"#,
+            "\n",
+        );
+        let rows = parse_json_lines(describe.as_bytes()).expect("valid DESCRIBE lines");
+        let schema = parse_describe_schema(&rows).expect("parsed schema");
+        assert_eq!(schema.get("id"), Some(&ValueRule::Exact));
+        assert_eq!(schema.get("total_price"), Some(&ValueRule::Exact));
+        assert_eq!(schema.get("opt_price"), Some(&ValueRule::Exact));
+        assert_eq!(schema.get("avg_val"), Some(&ValueRule::Float));
+        assert_eq!(
+            schema.get("counts"),
+            Some(&ValueRule::Map(Box::new(ValueRule::Exact)))
+        );
+        assert_eq!(schema.get("payload"), Some(&ValueRule::Inferred));
+        assert_eq!(schema.get("exotic"), Some(&ValueRule::Inferred));
     }
 }

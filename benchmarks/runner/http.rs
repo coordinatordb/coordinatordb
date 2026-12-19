@@ -1,8 +1,8 @@
 /*! Minimal persistent HTTP transport shared by every database adapter. */
 
+use crate::json::{JsonValue, parse_json_lines as parse_lossless_json_lines};
 use crate::model::{io, protocol};
 use coordinator_types::Result;
-use serde_json::Value;
 use std::io::Read;
 use std::time::Duration;
 
@@ -48,7 +48,7 @@ impl HttpClient {
         self.post(sql.as_bytes())
     }
 
-    pub fn json(&self, sql: &str) -> Result<Vec<Value>> {
+    pub fn json(&self, sql: &str) -> Result<Vec<JsonValue>> {
         let bytes = self.sql(&format!("{sql} FORMAT {}", self.json_format))?;
         parse_json_lines(&bytes)
     }
@@ -104,14 +104,6 @@ impl HttpClient {
     }
 }
 
-pub fn parse_json_lines(bytes: &[u8]) -> Result<Vec<Value>> {
-    let text = std::str::from_utf8(bytes)
-        .map_err(|error| protocol(format!("json_lines response is not UTF-8: {error}")))?;
-    text.lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| {
-            serde_json::from_str(line)
-                .map_err(|error| protocol(format!("Invalid json_lines row {line}: {error}")))
-        })
-        .collect()
+pub fn parse_json_lines(bytes: &[u8]) -> Result<Vec<JsonValue>> {
+    parse_lossless_json_lines(bytes)
 }

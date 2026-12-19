@@ -4,9 +4,9 @@ use crate::cleanup;
 use crate::dataset::{Dataset, EVENTS_CHUNK_ROWS, USERS, WIDE_EVENTS_CHUNK_ROWS};
 use crate::execution::sql_literal;
 use crate::http::parse_json_lines;
+use crate::json::JsonValue;
 use crate::model::{Database, Execution, io, protocol};
 use coordinator_types::Result;
-use serde_json::Value;
 use std::fs;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -165,7 +165,7 @@ impl DuckDb {
         let loaded = rows
             .first()
             .and_then(|row| row.get("row_count"))
-            .and_then(Value::as_u64)
+            .and_then(JsonValue::as_u64)
             .ok_or_else(|| protocol("DuckDB returned no loaded row count"))?;
         if loaded != expected {
             return Err(protocol(format!(
