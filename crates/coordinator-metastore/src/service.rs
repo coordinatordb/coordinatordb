@@ -894,8 +894,8 @@ impl MetastoreService {
                             continue;
                         }
                         last_err = Some(Error::new(
-                            ErrorCode::NotMetastoreLeader,
-                            "metastore leadership changed during write",
+                            ErrorCode::NoMetastoreQuorum,
+                            "metastore leadership lost during write",
                         ));
                     }
                     Ok(Err(err)) => {
@@ -961,8 +961,8 @@ impl MetastoreService {
                     }
                     Ok(MetastoreRpcResponse::NotLeader { .. }) => {
                         last_err = Some(Error::new(
-                            ErrorCode::NotMetastoreLeader,
-                            "remote metastore peer is no longer leader",
+                            ErrorCode::NoMetastoreQuorum,
+                            "remote metastore peer is no longer leader and no new leader is elected",
                         ));
                     }
                     Ok(MetastoreRpcResponse::Error { code, message }) => {
@@ -978,7 +978,15 @@ impl MetastoreService {
                         ));
                     }
                     Err(err) => {
-                        last_err = Some(err);
+                        last_err = Some(Error::new(
+                            ErrorCode::NoMetastoreQuorum,
+                            format!(
+                                "metastore leader '{}' ({}) unreachable during write: {}",
+                                lnode.node_id,
+                                lnode.address,
+                                err.message()
+                            ),
+                        ));
                     }
                 }
             }

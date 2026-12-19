@@ -1,11 +1,11 @@
 # Changelog
 
-## [0.1.21] - 2026-12-17
+## [0.1.22] - 2026-12-19
 
 ### Added
 
 - **Server and session introspection SQL functions (`system.sql_functions`):**
-  - Added case-insensitive, O(1)-block-evaluated zero-argument scalar functions with shared server start time across sessions, live `system.client_connections` UUID matching, and parallel worker propagation (and made `current_database()` case-insensitive):
+  - Added case-insensitive, O(1)-block-evaluated zero-argument scalar functions with shared server start time across sessions, live `system.client_connections` UUID matching, and propagation across parallel workers and `UPDATE` / `CHANGE TABLE ... UPDATE` / `DELETE` mutations (and made `current_database()` case-insensitive):
     - `version()`
     - `current_user()`
     - `uptime()`
@@ -13,6 +13,19 @@
     - `current_schema()`
     - `database()`
     - `connection_id()`
+- **Packaging and client documentation:**
+  - Automated Homebrew tap formula updates on stable releases in GitHub Actions and added Homebrew installation instructions for macOS and Linux.
+  - Added documentation for the JDBC driver and SQL IDEs (DataGrip and DBeaver).
+
+### Fixed
+
+- **Embedded Raft metastore quorum error reporting:**
+  - Fixed `MetastoreService::write_command` to return `NO_METASTORE_QUORUM` (instead of a raw transport `IO_ERROR` or `NOT_METASTORE_LEADER`) when forwarding a write from a follower fails because the Raft leader is unreachable or quorum is lost.
+
+## [0.1.21] - 2026-12-17
+
+### Added
+
 - **Remote Parquet/Arrow IPC, Excel (`xlsx`), and archive containers across `url()`, `file()`, `s3()`, and `r2()`:**
   - Generalized HTTP `Range` reading (`BufferedRangeReader`) with `HEAD` and `Range: bytes=0-0` probing, `128 KiB` tail prefetching, `1 MiB` forward read-ahead, column projection pushdown, SSRF checks on every redirect/range hop, and automatic fallback to a bounded `InputSpool` (`max_input_temp_file_bytes`).
   - Added `url()` support for:
@@ -928,6 +941,7 @@
 
 - **Documentation intro:** Fixed introductory documentation copy.
 
+[0.1.22]: https://github.com/coordinatordb/coordinatordb/compare/0.1.21...0.1.22
 [0.1.21]: https://github.com/coordinatordb/coordinatordb/compare/0.1.20...0.1.21
 [0.1.20]: https://github.com/coordinatordb/coordinatordb/compare/0.1.19...0.1.20
 [0.1.19]: https://github.com/coordinatordb/coordinatordb/compare/0.1.18...0.1.19

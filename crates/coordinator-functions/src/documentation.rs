@@ -38,7 +38,7 @@ pub static DOC_VERSION: FunctionDocumentation = FunctionDocumentation {
     examples: r#"```sql
 SELECT version();
 ```"#,
-    introduced_in: r#"0.1.21"#,
+    introduced_in: r#"0.1.22"#,
     categories: r#"Other"#,
     deterministic: Some(false),
     higher_order: Some(false),
@@ -53,7 +53,7 @@ pub static DOC_CURRENT_USER: FunctionDocumentation = FunctionDocumentation {
     examples: r#"```sql
 SELECT current_user();
 ```"#,
-    introduced_in: r#"0.1.21"#,
+    introduced_in: r#"0.1.22"#,
     categories: r#"Other"#,
     deterministic: Some(false),
     higher_order: Some(false),
@@ -68,7 +68,7 @@ pub static DOC_UPTIME: FunctionDocumentation = FunctionDocumentation {
     examples: r#"```sql
 SELECT uptime();
 ```"#,
-    introduced_in: r#"0.1.21"#,
+    introduced_in: r#"0.1.22"#,
     categories: r#"Other"#,
     deterministic: Some(false),
     higher_order: Some(false),
@@ -83,7 +83,7 @@ pub static DOC_HOST_NAME: FunctionDocumentation = FunctionDocumentation {
     examples: r#"```sql
 SELECT host_name();
 ```"#,
-    introduced_in: r#"0.1.21"#,
+    introduced_in: r#"0.1.22"#,
     categories: r#"Other"#,
     deterministic: Some(false),
     higher_order: Some(false),
@@ -98,7 +98,7 @@ pub static DOC_CURRENT_SCHEMA: FunctionDocumentation = FunctionDocumentation {
     examples: r#"```sql
 SELECT current_schema();
 ```"#,
-    introduced_in: r#"0.1.21"#,
+    introduced_in: r#"0.1.22"#,
     categories: r#"Other"#,
     deterministic: Some(false),
     higher_order: Some(false),
@@ -113,7 +113,7 @@ pub static DOC_DATABASE: FunctionDocumentation = FunctionDocumentation {
     examples: r#"```sql
 SELECT database();
 ```"#,
-    introduced_in: r#"0.1.21"#,
+    introduced_in: r#"0.1.22"#,
     categories: r#"Other"#,
     deterministic: Some(false),
     higher_order: Some(false),
@@ -128,7 +128,7 @@ pub static DOC_CONNECTION_ID: FunctionDocumentation = FunctionDocumentation {
     examples: r#"```sql
 SELECT connection_id();
 ```"#,
-    introduced_in: r#"0.1.21"#,
+    introduced_in: r#"0.1.22"#,
     categories: r#"Other"#,
     deterministic: Some(false),
     higher_order: Some(false),
