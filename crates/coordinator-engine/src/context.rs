@@ -327,6 +327,27 @@ impl ServerContext {
         self.shared.files.space()
     }
 
+    /** Count non-system, non-temporary user databases and tables in the loaded catalog. */
+    pub fn catalog_counts(&self) -> Result<(usize, usize)> {
+        let temp = coordinator_catalog::TemporaryCatalog::default();
+        let snap = self.shared.catalog.snapshot(DatabaseId::DEFAULT, &temp);
+        let mut databases = 0usize;
+        let mut tables = 0usize;
+        for db in snap.databases() {
+            if db.temporary
+                || db.name.eq_ignore_ascii_case("system")
+                || db
+                    .name
+                    .eq_ignore_ascii_case("_temporary_and_external_tables")
+            {
+                continue;
+            }
+            databases += 1;
+            tables += snap.tables_in(db.id)?.len();
+        }
+        Ok((databases, tables))
+    }
+
     /** Register (or clear) the live cluster [`NodeSource`] exposed through `system.nodes`. */
     pub fn set_node_source(&self, source: Option<Weak<dyn NodeSource>>) {
         self.shared.nodes.set(source);

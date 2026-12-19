@@ -116,6 +116,11 @@ impl Logger {
         self.write(Level::Error, None, message);
     }
 
+    /** Write `message` as a [`Level::Warning`] record outside any query (see [`Logger::write`]). */
+    pub fn warning(&self, message: fmt::Arguments<'_>) {
+        self.write(Level::Warning, None, message);
+    }
+
     /** Write `message` as a [`Level::Information`] record outside any query (see [`Logger::write`]). */
     pub fn information(&self, message: fmt::Arguments<'_>) {
         self.write(Level::Information, None, message);

@@ -66,6 +66,11 @@ impl Users {
         self.hashes.is_empty()
     }
 
+    /** Number of configured user accounts loaded from `users.xml`. */
+    pub(crate) fn len(&self) -> usize {
+        self.hashes.len()
+    }
+
     /**
      * Verify a password without an early exit when the hashes differ.
      * An unknown name uses a dummy hash, so verification still performs SHA-256 and comparison.

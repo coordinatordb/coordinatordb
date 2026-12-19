@@ -56,10 +56,15 @@
  *
  * ```text
  * $ coordinator-db serve
- * 2026.10.22 18:44:22.729326 [ 37071306 ] {} <Information> Application: Starting CoordinatorDB 0.1.0
+ * 2026.10.22 18:44:22.729326 [ 37071306 ] {} <Information> Application: Starting CoordinatorDB 0.1.23
  * 2026.10.22 18:44:22.729784 [ 37071306 ] {} <Information> Application: OS name: Darwin
+ * 2026.10.22 18:44:22.729810 [ 37071306 ] {} <Information> Application: CPU: 12 core(s) (aarch64), PID: 48219
  * 2026.10.22 18:44:22.729878 [ 37071306 ] {} <Information> Application: Available RAM: 16.00 GiB (17179869184 bytes)
+ * 2026.10.22 18:44:22.729884 [ 37071306 ] {} <Information> Application: Memory limit: unlimited (part cache: 64.00 MiB, uncompressed cache: off)
  * 2026.10.22 18:44:22.729896 [ 37071306 ] {} <Information> Application: Opening database /path/to/target/release/data
+ * 2026.10.22 18:44:22.730090 [ 37071306 ] {} <Information> Application: Loaded 1 database(s), 0 table(s) in 0.012 sec.
+ * 2026.10.22 18:44:22.730112 [ 37071306 ] {} <Information> Application: Total disk space: 460.43 GiB (494384795648 bytes)
+ * 2026.10.22 18:44:22.730118 [ 37071306 ] {} <Information> Application: Available disk space: 124.50 GiB (133680857088 bytes)
  * 2026.10.22 18:44:22.772438 [ 37071306 ] {} <Information> Application: Listening for native protocol (tcp): 127.0.0.1:24700
  * 2026.10.22 18:44:22.772922 [ 37071306 ] {} <Information> Application: Ready for connections.
  *

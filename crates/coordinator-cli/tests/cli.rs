@@ -363,7 +363,8 @@ fn spawn_server(binary: &Path, args: &[&OsStr], cwd: &Path) -> Spawned {
             .map(str::to_owned)
     };
     let (Some(address), Some(database)) = (
-        field("Listening for native protocol (tcp): "),
+        field("Listening for native protocol (tcp): ")
+            .or_else(|| field("Listening for native protocol (tcp+tls): ")),
         field("Opening database "),
     ) else {
         let _ = child.kill();
@@ -1530,11 +1531,11 @@ fn server_logs_its_startup_and_every_client_session() {
     // `Application` records from the main thread, in local time, outside any query.
     let main_thread = spawned.startup[0].thread;
     for record in &spawned.startup {
-        assert_eq!(
-            (record.level.as_str(), record.source.as_str()),
-            ("Information", "Application"),
+        assert!(
+            matches!(record.level.as_str(), "Information" | "Warning"),
             "{record:?}"
         );
+        assert_eq!(record.source.as_str(), "Application", "{record:?}");
         assert_eq!(record.thread, main_thread, "{record:?}");
         assert_eq!(record.query, "", "{record:?}");
         let minute = &record.time[..before.len()];
@@ -1543,24 +1544,63 @@ fn server_logs_its_startup_and_every_client_session() {
             "{record:?} is not local time"
         );
     }
-    let mut messages = spawned.startup.iter().map(|record| record.message.as_str());
-    let mut next = || {
-        messages
+    fn take_level<'a>(
+        records: &mut std::iter::Peekable<std::slice::Iter<'a, Record>>,
+        all: &[Record],
+        expected: &str,
+    ) -> &'a str {
+        let record = records
             .next()
-            .unwrap_or_else(|| panic!("too few startup records: {:#?}", spawned.startup))
-    };
+            .unwrap_or_else(|| panic!("too few startup records: {all:#?}"));
+        assert_eq!(record.level, expected, "{record:?}");
+        record.message.as_str()
+    }
+    let all = &spawned.startup;
+    let mut records = all.iter().peekable();
     assert_eq!(
-        next(),
+        take_level(&mut records, all, "Information"),
         format!("Starting CoordinatorDB {}", env!("CARGO_PKG_VERSION"))
     );
     let uname = Command::new("uname").arg("-s").output().unwrap();
     assert_eq!(
-        next(),
+        take_level(&mut records, all, "Information"),
         format!(
             "OS name: {}",
             String::from_utf8_lossy(&uname.stdout).trim_end()
         )
     );
+    let cpu_line = take_level(&mut records, all, "Information");
+    assert!(
+        cpu_line.starts_with("CPU: ")
+            && cpu_line.contains(&format!(" core(s) ({}), PID: ", std::env::consts::ARCH)),
+        "unexpected CPU/PID log line: {cpu_line}"
+    );
+    let parse_size_record = |message: &str, prefix: &str| -> u64 {
+        let value = message.strip_prefix(prefix).expect(message);
+        let (readable, bytes) = value
+            .strip_suffix(" bytes)")
+            .and_then(|value| value.split_once(" ("))
+            .expect(value);
+        let bytes: u64 = bytes.parse().unwrap();
+        let (number, unit) = readable.split_once(' ').unwrap();
+        let exponent = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"]
+            .iter()
+            .position(|name| *name == unit)
+            .unwrap();
+        if bytes == 0 {
+            assert_eq!(exponent, 0, "{readable} should use bytes for zero");
+        } else {
+            assert!(
+                (1..1024).contains(&(bytes >> (10 * exponent))),
+                "{readable} is not the largest unit"
+            );
+        }
+        assert_eq!(
+            number,
+            format!("{:.2}", bytes as f64 / 1024f64.powi(exponent as i32))
+        );
+        bytes
+    };
     // The memory is reported where the server reads it (see `system::physical_memory`):
     // `Available RAM: 16.00 GiB (17179869184 bytes)`, the byte count and the same
     // count in its largest binary unit with two decimals.
@@ -1569,26 +1609,11 @@ fn server_logs_its_startup_and_every_client_session() {
         target_os = "linux",
         target_os = "android"
     )) {
-        let message = next();
-        let ram = message.strip_prefix("Available RAM: ").expect(message);
-        let (readable, bytes) = ram
-            .strip_suffix(" bytes)")
-            .and_then(|ram| ram.split_once(" ("))
-            .expect(ram);
-        let bytes: u64 = bytes.parse().unwrap();
-        let (number, unit) = readable.split_once(' ').unwrap();
-        let exponent = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"]
-            .iter()
-            .position(|name| *name == unit)
-            .unwrap();
-        assert!(
-            (1..1024).contains(&(bytes >> (10 * exponent))),
-            "{readable} is not the largest unit"
+        let bytes = parse_size_record(
+            take_level(&mut records, all, "Information"),
+            "Available RAM: ",
         );
-        assert_eq!(
-            number,
-            format!("{:.2}", bytes as f64 / 1024f64.powi(exponent as i32))
-        );
+        assert!(bytes > 0, "available RAM should be positive");
         #[cfg(target_os = "macos")]
         {
             let memsize = Command::new("sysctl")
@@ -1601,14 +1626,62 @@ fn server_logs_its_startup_and_every_client_session() {
             );
         }
     }
-    assert_eq!(next(), format!("Opening database {}", database.display()));
-    let runtime_line = next();
+    assert_eq!(
+        take_level(&mut records, all, "Information"),
+        "Memory limit: unlimited (part cache: 64.00 MiB, uncompressed cache: off)"
+    );
+    if records
+        .peek()
+        .is_some_and(|record| record.message.starts_with("Low open-file limit "))
+    {
+        let warning = take_level(&mut records, all, "Warning");
+        assert!(warning.contains("recommended >= 65536"), "{warning}");
+    }
+    assert_eq!(
+        take_level(&mut records, all, "Information"),
+        format!("Config file: {}", config.display())
+    );
+    assert_eq!(
+        take_level(&mut records, all, "Warning"),
+        "Authentication: disabled (no users configured); connections run as 'default' without a password."
+    );
+    assert_eq!(
+        take_level(&mut records, all, "Information"),
+        format!("Opening database {}", database.display())
+    );
+    let loaded_line = take_level(&mut records, all, "Information");
+    let elapsed = loaded_line
+        .strip_prefix("Loaded 1 database(s), 0 table(s) in ")
+        .and_then(|rest| rest.strip_suffix(" sec."))
+        .unwrap_or_else(|| panic!("unexpected loaded catalog line: {loaded_line}"));
+    assert_elapsed(elapsed);
+    let total_disk = parse_size_record(
+        take_level(&mut records, all, "Information"),
+        "Total disk space: ",
+    );
+    let available_disk = parse_size_record(
+        take_level(&mut records, all, "Information"),
+        "Available disk space: ",
+    );
+    assert!(total_disk > 0, "total disk space should be positive");
+    assert!(
+        available_disk <= total_disk,
+        "available disk space ({available_disk}) exceeded total ({total_disk})"
+    );
+    if records
+        .peek()
+        .is_some_and(|record| record.message.starts_with("Low disk space: "))
+    {
+        let warning = take_level(&mut records, all, "Warning");
+        assert!(warning.ends_with(" free"), "{warning}");
+    }
+    let runtime_line = take_level(&mut records, all, "Information");
     assert!(
         runtime_line.starts_with("Async I/O runtime ready: "),
         "unexpected runtime log line: {runtime_line}"
     );
     assert_eq!(
-        next(),
+        take_level(&mut records, all, "Information"),
         format!("Listening for native protocol (tcp): {}", spawned.address)
     );
     let port = spawned
@@ -1617,20 +1690,27 @@ fn server_logs_its_startup_and_every_client_session() {
         .expect(&spawned.address);
     assert_ne!(port.parse::<u16>().unwrap(), 0);
     assert_eq!(
-        next(),
+        take_level(&mut records, all, "Information"),
         format!(
             "Listening for HTTP protocol (http): {}",
             spawned.http_address.as_deref().unwrap()
         )
     );
     assert_eq!(
-        next(),
+        take_level(&mut records, all, "Information"),
         format!(
             "Playground: http://{}/play",
             spawned.http_address.as_deref().unwrap()
         )
     );
-    assert_eq!(next(), "Ready for connections.");
+    assert_eq!(
+        take_level(&mut records, all, "Information"),
+        "Ready for connections."
+    );
+    assert!(
+        records.next().is_none(),
+        "unexpected trailing startup records: {all:#?}",
+    );
 
     // A session: `TCPServer` records from the client's own thread, the second one
     // once the client closes its socket.
@@ -6752,6 +6832,15 @@ fn serve_without_config_logs_init_hint_and_omits_it_once_config_exists() {
             .startup
             .iter()
             .all(|record| !record.message.contains("No config.xml found")),
+        "{:#?}",
+        spawned_with_config.startup
+    );
+    assert!(
+        spawned_with_config.startup.iter().any(|record| {
+            record.level == "Information"
+                && record.message.starts_with("Config file: ")
+                && record.message.ends_with("config.xml")
+        }),
         "{:#?}",
         spawned_with_config.startup
     );

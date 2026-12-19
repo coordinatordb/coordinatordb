@@ -15,6 +15,29 @@ navigation:
 
 All notable changes to CoordinatorDB are documented on this page. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). See [Installation](./get-started/installation.mdx) to download or update `coordinator-db`.
 
+<Update label="December 19, 2026" description="v0.1.23" tags={["Operations", "CLI"]}>
+  ## Richer Server & Client Startup Diagnostics
+
+  ### Added
+
+  - **Server startup diagnostics (`coordinator-db serve`):**
+    - Logged host capacity, loaded configuration, security status, catalog load timing, and database filesystem capacity during startup:
+      - `CPU: <cores> core(s) (<arch>), PID: <pid>`
+      - `Memory limit: <size|unlimited> (part cache: <size|off>, uncompressed cache: <size|off>)`
+      - `Config file: <path>` when a `config.xml` is loaded
+      - `Authentication: <count> user(s) loaded` (or a `<Warning>` when no users are configured and passwordless `default` access is active)
+      - `Loaded <databases> database(s), <tables> table(s) in <seconds> sec.`
+      - `Total disk space: <size> (<bytes> bytes)` and `Available disk space: <size> (<bytes> bytes)`
+      - `Audit log: <path>` and `Recovery journal (PITR): <path>` when configured
+      - `Storage disks: <count> configured (...)` when additional local, S3, or R2 disks are configured beyond `default`
+      - `<Warning>` alerts when free disk space is below `10%` or `1 GiB`, when the soft open-file limit (`ulimit -n`) is below `4096`, or when the native listener binds a non-loopback address without TLS
+    - Reported `(tcp+tls)` in `Listening for native protocol` when native TLS is enabled.
+  - **Interactive client banner (`coordinator-db client`):**
+    - Included user, database, and optional `TLS` status in `Connecting to <addr> as user '<user>' (database '<db>'[, TLS]).`.
+    - Printed a warning when the client release version differs from the connected server version.
+    - Updated the interactive console hint to mention `'help'`, `'exit'`, and `Ctrl+D`.
+</Update>
+
 <Update label="December 19, 2026" description="v0.1.22" tags={["SQL", "Cluster", "Docs"]}>
   ## Server & Session Introspection Functions and Metastore Quorum Fix
 

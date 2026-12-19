@@ -23,10 +23,10 @@
  *
  * ```text
  * $ coordinator-db client --tcp 'coordinatordb://default@localhost/default'
- * coordinator-db client version 0.1.0 (official build).
- * Connecting to 127.0.0.1:24700.
- * Connected to coordinator-db server version 0.1.0.
- * coordinator-db SQL console. Type help for commands.
+ * coordinator-db client version 0.1.23 (official build).
+ * Connecting to 127.0.0.1:24700 as user 'default' (database 'default').
+ * Connected to coordinator-db server version 0.1.23.
+ * coordinator-db SQL console. Type 'help' for commands, 'exit' or Ctrl+D to quit.
  * data> SELECT 1 AS one
  * ┌─one─┐
  * │   1 │
@@ -137,6 +137,39 @@ fn reopen_terminal_input() -> io::Result<()> {
     Ok(())
 }
 
+/** Format the interactive connection line with user, target database, and optional TLS indicator. */
+fn format_connecting_line(connection: &ConnectionString) -> String {
+    if connection.tls {
+        format!(
+            "Connecting to {} as user '{}' (database '{}', TLS).",
+            connection.address, connection.user, connection.database
+        )
+    } else {
+        format!(
+            "Connecting to {} as user '{}' (database '{}').",
+            connection.address, connection.user, connection.database
+        )
+    }
+}
+
+/** Return a warning when the connected server reports a different release version than the client. */
+fn format_version_mismatch_warning(client_version: &str, server_version: &str) -> Option<String> {
+    (client_version != server_version).then(|| {
+        format!(
+            "Warning: client version ({client_version}) differs from server version ({server_version})."
+        )
+    })
+}
+
+/** Print the post-handshake interactive console banner and any client/server version warning. */
+fn print_connected_banner(server: &ServerInfo) {
+    eprintln!("Connected to {PRODUCT} server version {}.", server.version);
+    if let Some(warning) = format_version_mismatch_warning(VERSION, &server.version) {
+        eprintln!("{warning}");
+    }
+    eprintln!("coordinator-db SQL console. Type 'help' for commands, 'exit' or Ctrl+D to quit.");
+}
+
 /**
  * Connect with the parsed connection string and run the session until `exit` or the end of
  * stdin.
@@ -184,7 +217,7 @@ pub fn run(
     let terminal = io::stdin().is_terminal();
     if terminal {
         eprintln!("{PRODUCT} client version {VERSION} (official build).");
-        eprintln!("Connecting to {}.", connection.address);
+        eprintln!("{}", format_connecting_line(connection));
     }
     let Some((stream, server)) = connect(connection, ask_password)? else {
         return Ok(false);
@@ -229,8 +262,7 @@ pub fn run(
         session.output = Output::Interactive;
         session.history = Some(Vec::new());
     }
-    eprintln!("Connected to {PRODUCT} server version {}.", server.version);
-    eprintln!("coordinator-db SQL console. Type help for commands.");
+    print_connected_banner(&server);
     run_terminal(session, &server.database).map(|()| true)
 }
 
@@ -1157,8 +1189,7 @@ pub fn run_query(
             Style::Plain
         };
         session.history = Some(Vec::new());
-        eprintln!("Connected to {PRODUCT} server version {}.", server.version);
-        eprintln!("coordinator-db SQL console. Type help for commands.");
+        print_connected_banner(&server);
         run_terminal(session, &server.database).map(|()| true)
     } else {
         Ok(true)
@@ -1595,5 +1626,35 @@ mod tests {
         let alias = highlight_sql("SELECT 1 AS left");
         assert!(alias.contains("\x1b[1;34mAS\x1b[0m"));
         assert!(!alias.contains("\x1b[1;34mleft\x1b[0m"));
+    }
+
+    #[test]
+    fn connecting_line_shows_user_database_and_optional_tls() {
+        let plain =
+            ConnectionString::parse("coordinatordb://default@127.0.0.1:24700/default", 24700)
+                .unwrap();
+        assert_eq!(
+            format_connecting_line(&plain),
+            "Connecting to 127.0.0.1:24700 as user 'default' (database 'default')."
+        );
+
+        let tls = ConnectionString::parse(
+            "coordinatordb://admin@db.example.com:24700/analytics?tls=true",
+            24700,
+        )
+        .unwrap();
+        assert_eq!(
+            format_connecting_line(&tls),
+            "Connecting to db.example.com:24700 as user 'admin' (database 'analytics', TLS)."
+        );
+    }
+
+    #[test]
+    fn version_mismatch_warning_triggers_only_when_versions_differ() {
+        assert_eq!(format_version_mismatch_warning("0.1.23", "0.1.23"), None);
+        assert_eq!(
+            format_version_mismatch_warning("0.1.22", "0.1.23").as_deref(),
+            Some("Warning: client version (0.1.22) differs from server version (0.1.23).")
+        );
     }
 }

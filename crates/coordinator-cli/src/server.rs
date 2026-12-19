@@ -128,6 +128,97 @@ pub(crate) const EXECUTE_QUERY: Logger = Logger::new("executeQuery");
 /** The source of the records about the other failures of a session. */
 const TCP_HANDLER: Logger = Logger::new("TCPHandler");
 
+/** Percentage of free filesystem capacity below which startup emits a low-disk warning. */
+const LOW_DISK_FREE_PERCENT: f64 = 10.0;
+
+/** Absolute free filesystem space below which startup emits a low-disk warning (1 GiB). */
+const LOW_DISK_FREE_BYTES: u64 = 1024 * 1024 * 1024;
+
+/** Process open-file soft limit below which startup emits a warning. */
+const MIN_RECOMMENDED_OPEN_FILES: usize = 4096;
+
+/** Recommended production open-file limit cited in startup warnings. */
+const TARGET_OPEN_FILES: usize = 65_536;
+
+/** Format the server memory limit and cache budgets for the startup log. */
+fn format_memory_budget(
+    max_server_memory: u64,
+    part_cache_bytes: usize,
+    uncompressed_cache_bytes: usize,
+) -> String {
+    let limit = if max_server_memory == 0 {
+        "unlimited".to_owned()
+    } else {
+        binary_size(max_server_memory)
+    };
+    let part_cache = if part_cache_bytes == 0 {
+        "off".to_owned()
+    } else {
+        binary_size(part_cache_bytes as u64)
+    };
+    let uncompressed_cache = if uncompressed_cache_bytes == 0 {
+        "off".to_owned()
+    } else {
+        binary_size(uncompressed_cache_bytes as u64)
+    };
+    format!(
+        "Memory limit: {limit} (part cache: {part_cache}, uncompressed cache: {uncompressed_cache})"
+    )
+}
+
+/** Return a startup warning when the database filesystem has critically low free space. */
+fn low_disk_space_warning(free: u64, total: u64) -> Option<String> {
+    if total == 0 {
+        return None;
+    }
+    let free_percent = (free as f64) * 100.0 / (total as f64);
+    if free < LOW_DISK_FREE_BYTES || free_percent < LOW_DISK_FREE_PERCENT {
+        Some(format!(
+            "Low disk space: only {} ({free_percent:.1}%) free",
+            binary_size(free)
+        ))
+    } else {
+        None
+    }
+}
+
+/** Return a startup warning when the process open-file soft limit is too low. */
+fn low_open_file_limit_warning(soft_limit: Option<usize>) -> Option<String> {
+    let limit = soft_limit?;
+    (limit < MIN_RECOMMENDED_OPEN_FILES).then(|| {
+        format!("Low open-file limit (ulimit -n = {limit}); recommended >= {TARGET_OPEN_FILES}")
+    })
+}
+
+/** Return a startup warning when the native listener binds a non-loopback address without TLS. */
+fn exposed_without_tls_warning(address: SocketAddr, tls_enabled: bool) -> Option<String> {
+    (!tls_enabled && !address.ip().is_loopback()).then(|| {
+        format!("Native listener {address} is exposed on a non-loopback address without TLS.")
+    })
+}
+
+/** Summarize configured storage disks when additional local or object disks exist beyond `default`. */
+fn format_storage_disks(storage: &coordinator_files::StorageConfig) -> Option<String> {
+    if storage.disks.is_empty() {
+        return None;
+    }
+    let mut entries = Vec::with_capacity(1 + storage.disks.len());
+    entries.push("default [Local]".to_owned());
+    for disk in &storage.disks {
+        let kind = match &disk.kind {
+            coordinator_files::DiskKind::Local { .. } => "Local",
+            coordinator_files::DiskKind::S3(_) => "S3",
+            coordinator_files::DiskKind::R2(_) => "R2",
+        };
+        entries.push(format!("{} [{kind}]", disk.name));
+    }
+    Some(format!(
+        "Storage disks: {} configured ({})",
+        entries.len(),
+        entries.join(", ")
+    ))
+}
+
 #[derive(Clone)]
 pub(crate) struct Counter {
     limit: usize,
@@ -393,13 +484,32 @@ fn listen(
 ) -> CliResult<()> {
     APPLICATION.information(format_args!("Starting {SERVER_NAME} {VERSION}"));
     APPLICATION.information(format_args!("OS name: {}", system::os_name()));
+    APPLICATION.information(format_args!(
+        "CPU: {} core(s) ({}), PID: {}",
+        system::cpu_cores(),
+        std::env::consts::ARCH,
+        std::process::id(),
+    ));
     if let Some(bytes) = system::physical_memory() {
         APPLICATION.information(format_args!(
             "Available RAM: {} ({bytes} bytes)",
             binary_size(bytes)
         ));
     }
-    if config_path.is_none() {
+    APPLICATION.information(format_args!(
+        "{}",
+        format_memory_budget(
+            engine.max_server_memory,
+            engine.part_cache_bytes,
+            engine.uncompressed_cache_bytes,
+        )
+    ));
+    if let Some(warning) = low_open_file_limit_warning(system::open_file_limit()) {
+        APPLICATION.warning(format_args!("{warning}"));
+    }
+    if let Some(path) = config_path {
+        APPLICATION.information(format_args!("Config file: {}", path.display()));
+    } else {
         APPLICATION.information(format_args!(
             "No {CONFIG_FILE} found; using built-in defaults. Run '{PRODUCT} init' to generate {CONFIG_FILE} and {USERS_EXAMPLE_FILE}."
         ));
@@ -417,6 +527,16 @@ fn listen(
         .map(TcpListener::local_addr)
         .transpose()?;
     let users = Arc::new(users::load(security)?);
+    if users.is_empty() {
+        APPLICATION.warning(format_args!(
+            "Authentication: disabled (no users configured); connections run as 'default' without a password."
+        ));
+    } else {
+        APPLICATION.information(format_args!(
+            "Authentication: {} user(s) loaded",
+            users.len()
+        ));
+    }
     let cannot_open =
         |error: Error| error.with_context(format!("cannot open {}", database.display()));
     // The path as given, made absolute but with its symbolic links kept, so the
@@ -431,9 +551,16 @@ fn listen(
             APPLICATION.information(format_args!("Error log file: {}", path.display()));
         }
     }
+    if let Some(path) = &security.audit_log {
+        APPLICATION.information(format_args!("Audit log: {}", path.display()));
+    }
+    if let Some(path) = &engine.recovery_journal {
+        APPLICATION.information(format_args!("Recovery journal (PITR): {}", path.display()));
+    }
     // Declared before `_owner` so on shutdown `_owner` flushes WALs and releases
     // `system-head.cdb` before `coordinator-db.pid` is unlinked and unlocked.
     let mut _pid_guard: Option<crate::daemon::PidFileGuard> = None;
+    let open_started = Instant::now();
     // Kept open until the server stops: it owns recovery, the directory lock, and maintenance.
     let mut _owner = Connection::open_with_config_and_connections(
         &absolute,
@@ -443,6 +570,31 @@ fn listen(
     .map_err(cannot_open)?;
     _owner.ensure_system_logs().map_err(cannot_open)?;
     let context = Arc::new(_owner.server_context().map_err(cannot_open)?);
+    let open_elapsed = open_started.elapsed();
+    if let Ok((databases, tables)) = context.catalog_counts() {
+        APPLICATION.information(format_args!(
+            "Loaded {databases} database(s), {tables} table(s) in {:.3} sec.",
+            open_elapsed.as_secs_f64()
+        ));
+    }
+    if let Ok(Some(space)) = context.disk_space() {
+        APPLICATION.information(format_args!(
+            "Total disk space: {} ({} bytes)",
+            binary_size(space.total),
+            space.total
+        ));
+        APPLICATION.information(format_args!(
+            "Available disk space: {} ({} bytes)",
+            binary_size(space.free),
+            space.free
+        ));
+        if let Some(warning) = low_disk_space_warning(space.free, space.total) {
+            APPLICATION.warning(format_args!("{warning}"));
+        }
+    }
+    if let Some(summary) = format_storage_disks(&engine.storage) {
+        APPLICATION.information(format_args!("{summary}"));
+    }
     let runtime = ServerRuntime::start(&context, configured_io_threads, configured_query_workers)?;
     APPLICATION.information(format_args!(
         "Async I/O runtime ready: {} I/O thread(s), {} SQL worker thread(s).",
@@ -598,9 +750,17 @@ fn listen(
         &runtime_metadata,
     )?);
 
+    let native_protocol = if native_tls.is_some() {
+        "tcp+tls"
+    } else {
+        "tcp"
+    };
     APPLICATION.information(format_args!(
-        "Listening for native protocol (tcp): {native_address}"
+        "Listening for native protocol ({native_protocol}): {native_address}"
     ));
+    if let Some(warning) = exposed_without_tls_warning(native_address, native_tls.is_some()) {
+        APPLICATION.warning(format_args!("{warning}"));
+    }
     if let Some(address) = http_address {
         APPLICATION.information(format_args!(
             "Listening for HTTP protocol (http): {address}"
@@ -4259,5 +4419,79 @@ mod tests {
         assert_eq!(binary_size(17_179_869_184), "16.00 GiB");
         // EiB is the last unit: the largest size stays in it.
         assert_eq!(binary_size(u64::MAX), "16.00 EiB");
+    }
+
+    #[test]
+    fn format_memory_budget_formats_unlimited_and_explicit_limits() {
+        assert_eq!(
+            format_memory_budget(0, 64 * 1024 * 1024, 0),
+            "Memory limit: unlimited (part cache: 64.00 MiB, uncompressed cache: off)"
+        );
+        assert_eq!(
+            format_memory_budget(12 * 1024 * 1024 * 1024, 0, 1024 * 1024 * 1024),
+            "Memory limit: 12.00 GiB (part cache: off, uncompressed cache: 1.00 GiB)"
+        );
+    }
+
+    #[test]
+    fn startup_warnings_fire_only_below_thresholds() {
+        let gib = 1024 * 1024 * 1024;
+        assert_eq!(low_disk_space_warning(0, 0), None);
+        assert_eq!(low_disk_space_warning(50 * gib, 100 * gib), None);
+        assert_eq!(
+            low_disk_space_warning(5 * gib, 100 * gib).as_deref(),
+            Some("Low disk space: only 5.00 GiB (5.0%) free")
+        );
+        assert_eq!(
+            low_disk_space_warning(512 * 1024 * 1024, 2 * gib).as_deref(),
+            Some("Low disk space: only 512.00 MiB (25.0%) free")
+        );
+
+        assert_eq!(low_open_file_limit_warning(None), None);
+        assert_eq!(low_open_file_limit_warning(Some(4096)), None);
+        assert_eq!(
+            low_open_file_limit_warning(Some(256)).as_deref(),
+            Some("Low open-file limit (ulimit -n = 256); recommended >= 65536")
+        );
+
+        let loopback_v4: SocketAddr = "127.0.0.1:24700".parse().unwrap();
+        let loopback_v6: SocketAddr = "[::1]:24700".parse().unwrap();
+        let exposed_v4: SocketAddr = "0.0.0.0:24700".parse().unwrap();
+        let exposed_v6: SocketAddr = "[::]:24700".parse().unwrap();
+        assert_eq!(exposed_without_tls_warning(loopback_v4, false), None);
+        assert_eq!(exposed_without_tls_warning(loopback_v6, false), None);
+        assert_eq!(exposed_without_tls_warning(exposed_v4, true), None);
+        assert_eq!(
+            exposed_without_tls_warning(exposed_v4, false).as_deref(),
+            Some("Native listener 0.0.0.0:24700 is exposed on a non-loopback address without TLS.")
+        );
+        assert_eq!(
+            exposed_without_tls_warning(exposed_v6, false).as_deref(),
+            Some("Native listener [::]:24700 is exposed on a non-loopback address without TLS.")
+        );
+    }
+
+    #[test]
+    fn format_storage_disks_reports_only_multi_disk_setups() {
+        let mut storage = coordinator_files::StorageConfig::default();
+        assert_eq!(format_storage_disks(&storage), None);
+
+        storage
+            .disks
+            .push(coordinator_files::DiskConfig::local("nvme_2", "/mnt/nvme2"));
+        storage.disks.push(coordinator_files::DiskConfig::s3(
+            "archive_s3",
+            coordinator_files::S3DiskConfig::default(),
+        ));
+        storage.disks.push(coordinator_files::DiskConfig::r2(
+            "cold_r2",
+            coordinator_files::R2DiskConfig::default(),
+        ));
+        assert_eq!(
+            format_storage_disks(&storage).as_deref(),
+            Some(
+                "Storage disks: 4 configured (default [Local], nvme_2 [Local], archive_s3 [S3], cold_r2 [R2])"
+            )
+        );
     }
 }

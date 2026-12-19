@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.1.23] - 2026-12-19
+
+### Added
+
+- **Richer server startup diagnostics (`coordinator-db serve`):**
+  - Added startup `Application` records covering host resources, active configuration, security, catalog load time, and disk capacity:
+    - `CPU: <cores> core(s) (<arch>), PID: <pid>`
+    - `Memory limit: <size|unlimited> (part cache: <size|off>, uncompressed cache: <size|off>)`
+    - `Config file: <path>` whenever a `config.xml` is loaded
+    - `Authentication: <count> user(s) loaded` (or a `<Warning>` when no users are configured and passwordless `default` access is active)
+    - `Loaded <databases> database(s), <tables> table(s) in <seconds> sec.`
+    - `Total disk space: <size> (<bytes> bytes)` and `Available disk space: <size> (<bytes> bytes)` for the database filesystem
+    - `Audit log: <path>` and `Recovery journal (PITR): <path>` when configured
+    - `Storage disks: <count> configured (...)` when additional local, S3, or R2 disks are configured beyond `default`
+    - `<Warning>` records when free disk space drops below `10%` or `1 GiB`, when the process open-file limit (`ulimit -n`) is below `4096`, or when the native listener binds a non-loopback address without TLS
+  - Reported `(tcp+tls)` instead of `(tcp)` in `Listening for native protocol` when native TLS is enabled.
+- **Interactive client startup banner (`coordinator-db client`):**
+  - Included user name, target database, and TLS indicator in the connection line (`Connecting to <addr> as user '<user>' (database '<db>'[, TLS]).`).
+  - Added a warning after handshake when the client version differs from the server version.
+  - Updated the interactive console hint to show `'help'`, `'exit'`, and `Ctrl+D`.
+
 ## [0.1.22] - 2026-12-19
 
 ### Added
@@ -941,6 +962,7 @@
 
 - **Documentation intro:** Fixed introductory documentation copy.
 
+[0.1.23]: https://github.com/coordinatordb/coordinatordb/compare/0.1.22...0.1.23
 [0.1.22]: https://github.com/coordinatordb/coordinatordb/compare/0.1.21...0.1.22
 [0.1.21]: https://github.com/coordinatordb/coordinatordb/compare/0.1.20...0.1.21
 [0.1.20]: https://github.com/coordinatordb/coordinatordb/compare/0.1.19...0.1.20

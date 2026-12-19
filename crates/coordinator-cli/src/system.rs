@@ -243,6 +243,42 @@ pub fn physical_memory() -> Option<u64> {
 }
 
 /**
+ * Logical CPU cores available to this process, respecting OS affinity and container quotas
+ * when supported by the Rust standard library.
+ */
+pub fn cpu_cores() -> usize {
+    std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+}
+
+/**
+ * Soft open-file descriptor limit (`RLIMIT_NOFILE`) for this process, or `None` when
+ * the limit is unlimited (`RLIM_INFINITY`) or cannot be read.
+ */
+#[cfg(unix)]
+pub fn open_file_limit() -> Option<usize> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a live local; `getrlimit` only writes it.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return None;
+    }
+    if limit.rlim_cur == libc::RLIM_INFINITY {
+        return None;
+    }
+    usize::try_from(limit.rlim_cur).ok()
+}
+
+/** Open-file limits are reported on Unix hosts only. */
+#[cfg(not(unix))]
+pub fn open_file_limit() -> Option<usize> {
+    None
+}
+
+/**
  * The memory limit of the cgroup mounted at `/sys/fs/cgroup`, in bytes: the
  * smaller of the cgroup v2 file `memory.max` and the cgroup v1 file
  * `memory/memory.limit_in_bytes`, whichever exist.
@@ -333,5 +369,10 @@ mod tests {
     #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
     fn physical_memory_is_reported() {
         assert!(physical_memory().is_some_and(|bytes| bytes > 0));
+    }
+
+    #[test]
+    fn cpu_cores_is_positive() {
+        assert!(cpu_cores() >= 1);
     }
 }
