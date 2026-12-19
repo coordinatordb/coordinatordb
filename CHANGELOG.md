@@ -4,6 +4,14 @@
 
 ### Added
 
+- **Stateful HTTP sessions and multi-request transactions (`coordinator-cli`):**
+  - Added stateful HTTP session support to the HTTP SQL endpoint (`/`) so JDBC, Go, and HTTP clients can run real multi-request ACID transactions, savepoints, `USE`, `SET`, temporary tables, and `PREPARE`/`EXECUTE` over HTTP:
+    - `session_id` query parameter (1–128 ASCII characters from `[A-Za-z0-9._-]`)
+    - `session_timeout` sliding idle timeout in seconds
+    - `session_check=1` guard rejecting missing or expired sessions with `INVALID_TRANSACTION_STATE` instead of silently recreating a fresh session
+    - `session_close=1` on `POST` to immediately tear down a session and roll back any uncommitted transaction
+    - `X-CoordinatorDB-In-Transaction` response header (`1` or `0`, exposed via CORS) reflecting live server-side transaction state
+  - Enforced per-user session ownership (`ACCESS_DENIED`), exclusive in-flight session checkout (`INVALID_TRANSACTION_STATE`), configurable `<http><sessions>` limits (`default_timeout`, `max_timeout`, `max_sessions`), and background reaping of expired idle sessions with automatic local and distributed transaction rollback.
 - **Richer server startup diagnostics (`coordinator-db serve`):**
   - Added startup `Application` records covering host resources, active configuration, security, catalog load time, and disk capacity:
     - `CPU: <cores> core(s) (<arch>), PID: <pid>`

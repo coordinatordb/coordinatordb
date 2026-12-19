@@ -4427,7 +4427,9 @@ fn http_rejects_ambiguous_or_unsupported_request_parameters() {
         "/?query=SELECT%201&database=default&database=default",
         "/?query=SELECT%201&max_query_time=1",
         "/?user=default&password=secret&query=SELECT%201",
-        "/?session_id=one&query=SELECT%201",
+        "/?session_id=bad%20id&query=SELECT%201",
+        "/?session_timeout=0&session_id=one&query=SELECT%201",
+        "/?session_check=1&query=SELECT%201",
     ] {
         let response = http(&server.http_address, "GET", path, None);
         assert_eq!(response.status, 400, "{path}");
@@ -7738,4 +7740,460 @@ fn server_introspection_functions_work_over_http_and_native_tcp() {
     );
     assert_eq!(updated.status, 200, "{updated:?}");
     assert_eq!(updated.text(), "1\talice\t1\n2\tbob\t1\n");
+}
+
+#[test]
+fn http_session_transactions_commit_rollback_and_snapshot_isolation() {
+    let server = Server::new();
+    let post = |path: &str, sql: &str| {
+        http_with_body(&server.http_address, "POST", path, None, sql.as_bytes())
+    };
+
+    assert_eq!(
+        post(
+            "/",
+            "CREATE TABLE ledger (id UInt64, amount Int64) ORDER BY id"
+        )
+        .status,
+        200
+    );
+    assert_eq!(post("/", "INSERT INTO ledger VALUES (1, 100)").status, 200);
+
+    // Begin transaction on session s1.
+    let begin = post("/?session_id=s1&session_timeout=60", "BEGIN");
+    assert_eq!(begin.status, 200, "{begin:?}");
+    assert_eq!(
+        begin
+            .headers
+            .get("x-coordinatordb-in-transaction")
+            .map(String::as_str),
+        Some("1")
+    );
+
+    // Insert inside s1: visible inside s1, invisible to stateless readers and s2.
+    let ins = post(
+        "/?session_id=s1&session_check=1",
+        "INSERT INTO ledger VALUES (2, 200)",
+    );
+    assert_eq!(ins.status, 200, "{ins:?}");
+    assert_eq!(
+        ins.headers
+            .get("x-coordinatordb-in-transaction")
+            .map(String::as_str),
+        Some("1")
+    );
+
+    let s1_read = post(
+        "/?session_id=s1&session_check=1",
+        "SELECT count(), sum(amount) FROM ledger",
+    );
+    assert_eq!(s1_read.status, 200);
+    assert_eq!(s1_read.text(), "2\t300\n");
+
+    let outside_read = post("/", "SELECT count(), sum(amount) FROM ledger");
+    assert_eq!(outside_read.status, 200);
+    assert_eq!(outside_read.text(), "1\t100\n");
+
+    // Rollback discards s1's uncommitted row.
+    let rb = post("/?session_id=s1&session_check=1", "ROLLBACK");
+    assert_eq!(rb.status, 200, "{rb:?}");
+    assert_eq!(
+        rb.headers
+            .get("x-coordinatordb-in-transaction")
+            .map(String::as_str),
+        Some("0")
+    );
+    assert_eq!(
+        post("/", "SELECT count(), sum(amount) FROM ledger").text(),
+        "1\t100\n"
+    );
+
+    // Second transaction on the same session: DDL + DML committed atomically.
+    assert_eq!(post("/?session_id=s1&session_check=1", "BEGIN").status, 200);
+    assert_eq!(
+        post(
+            "/?session_id=s1&session_check=1",
+            "CREATE TABLE tx_ddl (k UInt64) ORDER BY k"
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        post(
+            "/?session_id=s1&session_check=1",
+            "INSERT INTO tx_ddl VALUES (42)"
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        post(
+            "/?session_id=s1&session_check=1",
+            "INSERT INTO ledger VALUES (3, 300)"
+        )
+        .status,
+        200
+    );
+    let commit = post("/?session_id=s1&session_check=1", "COMMIT");
+    assert_eq!(commit.status, 200, "{commit:?}");
+    assert_eq!(
+        commit
+            .headers
+            .get("x-coordinatordb-in-transaction")
+            .map(String::as_str),
+        Some("0")
+    );
+
+    assert_eq!(post("/", "SELECT k FROM tx_ddl").text(), "42\n");
+    assert_eq!(
+        post("/", "SELECT count(), sum(amount) FROM ledger").text(),
+        "2\t400\n"
+    );
+
+    // Close session explicitly.
+    let close = http_with_body(
+        &server.http_address,
+        "POST",
+        "/?session_id=s1&session_close=1",
+        None,
+        b"",
+    );
+    assert_eq!(close.status, 200, "{close:?}");
+
+    // session_check=1 must fail after explicit close rather than recreating a session.
+    let after_close = post("/?session_id=s1&session_check=1", "SELECT 1");
+    assert_eq!(after_close.status, 400);
+    assert!(after_close.text().contains("INVALID_TRANSACTION_STATE"));
+}
+
+#[test]
+fn http_session_savepoints_aborted_recovery_and_read_only() {
+    let server = Server::new();
+    let post = |path: &str, sql: &str| {
+        http_with_body(&server.http_address, "POST", path, None, sql.as_bytes())
+    };
+    assert_eq!(
+        post(
+            "/",
+            "CREATE TABLE items (id UInt64, name String) ORDER BY id"
+        )
+        .status,
+        200
+    );
+
+    assert_eq!(post("/?session_id=sp1", "BEGIN").status, 200);
+    assert_eq!(
+        post(
+            "/?session_id=sp1&session_check=1",
+            "INSERT INTO items VALUES (1, 'keep')"
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        post("/?session_id=sp1&session_check=1", "SAVEPOINT before_bad").status,
+        200
+    );
+    assert_eq!(
+        post(
+            "/?session_id=sp1&session_check=1",
+            "INSERT INTO items VALUES (2, 'discard')"
+        )
+        .status,
+        200
+    );
+
+    // Failing statement aborts transaction; header still reports in_transaction=1.
+    let failed = post(
+        "/?session_id=sp1&session_check=1",
+        "SELECT * FROM no_such_table",
+    );
+    assert_eq!(failed.status, 400);
+    assert_eq!(
+        failed
+            .headers
+            .get("x-coordinatordb-in-transaction")
+            .map(String::as_str),
+        Some("1")
+    );
+
+    // Commands are rejected while aborted until ROLLBACK TO SAVEPOINT.
+    let blocked = post("/?session_id=sp1&session_check=1", "SELECT 1");
+    assert_eq!(blocked.status, 400);
+    assert!(blocked.text().contains("INVALID_TRANSACTION_STATE"));
+
+    // Recover via ROLLBACK TO SAVEPOINT, release savepoint, insert, and commit.
+    assert_eq!(
+        post(
+            "/?session_id=sp1&session_check=1",
+            "ROLLBACK TO SAVEPOINT before_bad"
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        post(
+            "/?session_id=sp1&session_check=1",
+            "RELEASE SAVEPOINT before_bad"
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        post(
+            "/?session_id=sp1&session_check=1",
+            "INSERT INTO items VALUES (3, 'after')"
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        post("/?session_id=sp1&session_check=1", "COMMIT").status,
+        200
+    );
+    assert_eq!(
+        post("/", "SELECT id, name FROM items ORDER BY id").text(),
+        "1\tkeep\n3\tafter\n"
+    );
+
+    // READ ONLY transaction blocks writes with 403 READ_ONLY.
+    assert_eq!(
+        post("/?session_id=sp1&session_check=1", "BEGIN READ ONLY").status,
+        200
+    );
+    let ro_write = post(
+        "/?session_id=sp1&session_check=1",
+        "INSERT INTO items VALUES (4, 'nope')",
+    );
+    assert_eq!(ro_write.status, 403);
+    assert!(ro_write.text().contains("READ_ONLY"));
+    assert_eq!(
+        post("/?session_id=sp1&session_check=1", "ROLLBACK").status,
+        200
+    );
+}
+
+#[test]
+fn http_session_close_expiry_ownership_and_state_persistence() {
+    let directory = temp_directory();
+    let config = directory.join("config.xml");
+    std::fs::write(
+        &config,
+        "<coordinator><http><port>0</port><sessions><default_timeout>10</default_timeout><max_timeout>60</max_timeout><max_sessions>16</max_sessions></sessions></http></coordinator>",
+    )
+    .unwrap();
+    std::fs::write(
+        directory.join("users.xml"),
+        "<coordinator><users>\
+         <user><name>alice</name><password_sha256>2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b</password_sha256><admin>true</admin></user>\
+         <user><name>bob</name><password_sha256>2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b</password_sha256><admin>true</admin></user>\
+         </users></coordinator>",
+    )
+    .unwrap();
+    let server = Server::start_in(directory, Some(config));
+    let alice = Some("Basic YWxpY2U6c2VjcmV0");
+    let bob = Some("Basic Ym9iOnNlY3JldA==");
+
+    assert_eq!(
+        http_with_body(
+            &server.http_address,
+            "POST",
+            "/",
+            alice,
+            b"CREATE DATABASE sdb"
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        http_with_body(
+            &server.http_address,
+            "POST",
+            "/?database=sdb",
+            alice,
+            b"CREATE TABLE t (id UInt64) ORDER BY id",
+        )
+        .status,
+        200
+    );
+
+    // State persistence: temp table, USE, and PREPARE/EXECUTE survive across requests in one session.
+    assert_eq!(
+        http_with_body(
+            &server.http_address,
+            "POST",
+            "/?session_id=alice_s1",
+            alice,
+            b"USE sdb",
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        http_with_body(
+            &server.http_address,
+            "POST",
+            "/?session_id=alice_s1&session_check=1",
+            alice,
+            b"CREATE TEMPORARY TABLE scratch (x UInt64)",
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        http_with_body(
+            &server.http_address,
+            "POST",
+            "/?session_id=alice_s1&session_check=1",
+            alice,
+            b"INSERT INTO scratch VALUES (77)",
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        http_with_body(
+            &server.http_address,
+            "POST",
+            "/?session_id=alice_s1&session_check=1",
+            alice,
+            b"SELECT current_database(), x FROM scratch",
+        )
+        .text(),
+        "sdb\t77\n"
+    );
+    assert_eq!(
+        http_with_body(
+            &server.http_address,
+            "POST",
+            "/?session_id=alice_s1&session_check=1",
+            alice,
+            b"PREPARE p1 (Int64) AS SELECT $1 + 1",
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        http_with_body(
+            &server.http_address,
+            "POST",
+            "/?session_id=alice_s1&session_check=1",
+            alice,
+            b"EXECUTE p1(41)",
+        )
+        .text(),
+        "42\n"
+    );
+
+    // Ownership enforcement: bob cannot touch or close alice's session.
+    let hijack = http_with_body(
+        &server.http_address,
+        "POST",
+        "/?session_id=alice_s1&session_check=1",
+        bob,
+        b"SELECT 1",
+    );
+    assert_eq!(hijack.status, 403);
+    assert!(hijack.text().contains("ACCESS_DENIED"));
+
+    let hijack_close = http_with_body(
+        &server.http_address,
+        "POST",
+        "/?session_id=alice_s1&session_close=1",
+        bob,
+        b"",
+    );
+    assert_eq!(hijack_close.status, 403);
+    assert!(hijack_close.text().contains("ACCESS_DENIED"));
+
+    // Closing a session with an uncommitted transaction rolls it back immediately.
+    assert_eq!(
+        http_with_body(
+            &server.http_address,
+            "POST",
+            "/?session_id=alice_s1&session_check=1",
+            alice,
+            b"BEGIN",
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        http_with_body(
+            &server.http_address,
+            "POST",
+            "/?session_id=alice_s1&session_check=1",
+            alice,
+            b"INSERT INTO t VALUES (10)",
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        http_with_body(
+            &server.http_address,
+            "POST",
+            "/?session_id=alice_s1&session_close=1",
+            alice,
+            b"",
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        http_with_body(
+            &server.http_address,
+            "POST",
+            "/?database=sdb",
+            alice,
+            b"SELECT count() FROM t",
+        )
+        .text(),
+        "0\n"
+    );
+
+    // Session timeout expiry rolls back uncommitted writes and fails session_check=1.
+    assert_eq!(
+        http_with_body(
+            &server.http_address,
+            "POST",
+            "/?database=sdb&session_id=short_lived&session_timeout=1",
+            alice,
+            b"BEGIN",
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        http_with_body(
+            &server.http_address,
+            "POST",
+            "/?session_id=short_lived&session_check=1",
+            alice,
+            b"INSERT INTO t VALUES (20)",
+        )
+        .status,
+        200
+    );
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    let expired = http_with_body(
+        &server.http_address,
+        "POST",
+        "/?session_id=short_lived&session_check=1",
+        alice,
+        b"COMMIT",
+    );
+    assert_eq!(expired.status, 400);
+    assert!(expired.text().contains("INVALID_TRANSACTION_STATE"));
+    assert_eq!(
+        http_with_body(
+            &server.http_address,
+            "POST",
+            "/?database=sdb",
+            alice,
+            b"SELECT count() FROM t",
+        )
+        .text(),
+        "0\n"
+    );
 }

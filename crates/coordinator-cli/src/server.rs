@@ -709,6 +709,7 @@ fn listen(
         Some(listener) => Some(HttpServer::start(
             &runtime.handle(),
             listener,
+            Arc::clone(&context),
             Arc::clone(&users),
             Arc::clone(&connections),
             admission.clone(),
@@ -716,6 +717,7 @@ fn listen(
             nodes.clone(),
             Arc::clone(&playground),
             http.playground.enabled,
+            http.sessions.clone(),
         )?),
         None => None,
     };

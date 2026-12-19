@@ -13,10 +13,12 @@
 
 use crate::CliResult;
 use crate::cluster_transport::ConnectionLocalExecutor;
+use crate::config::HttpSessionsConfig;
 use crate::connections::{
     ConnectionGuard, Connections, QueryGuard, http_client_info, unix_seconds,
 };
 use crate::error_line::{KeepLines, OneLine};
+use crate::http_session::{HttpSessionStore, SessionReservation, validate_session_id};
 use crate::log::{Level, Logger, QueryId};
 use crate::playground::{
     ConsoleConnection, ConsoleCredentials, PlaygroundManager, SESSION_COOKIE, session_token,
@@ -31,7 +33,7 @@ use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, Extension, Path as UrlPath, Request, State};
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::{delete, get, post};
@@ -40,7 +42,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use coordinator::{
     ClientInfo, Connection, Error, ErrorCode, ErrorQueryContext, QueryCancellation, QueryParams,
-    Value,
+    ServerContext, Value,
 };
 use coordinator_cluster::{
     LocalExecutor, NodeCoordinator, StreamingInsertTarget, is_transport_error,
@@ -65,6 +67,8 @@ const HTTP_CHUNK_BYTES: usize = 64 * 1024;
 const OUTPUT_CHUNKS: usize = 2;
 /** Input chunks retained between the HTTP body and an INSERT worker. */
 const INPUT_CHUNKS: usize = 2;
+/** Response header reporting whether a stateful HTTP session currently has an open transaction. */
+const HEADER_IN_TRANSACTION: HeaderName = HeaderName::from_static("x-coordinatordb-in-transaction");
 
 /** Data shared by the handlers of one HTTP listener. */
 struct HttpState {
@@ -73,6 +77,7 @@ struct HttpState {
     admission: Admission,
     workers: Arc<QueryWorkerPool>,
     nodes: Option<Arc<NodeCoordinator>>,
+    sessions: Arc<HttpSessionStore>,
     playground: Arc<PlaygroundManager>,
     local: SocketAddr,
 }
@@ -93,6 +98,7 @@ impl Drop for RequestResources {
 /** Runs on the shared server Tokio runtime until shutdown; dropping stops the listener. */
 pub(crate) struct HttpServer {
     shutdown: Option<oneshot::Sender<()>>,
+    reaper_shutdown: Option<oneshot::Sender<()>>,
 }
 
 impl HttpServer {
@@ -108,6 +114,7 @@ impl HttpServer {
     pub(crate) fn start(
         handle: &tokio::runtime::Handle,
         listener: TcpListener,
+        context: Arc<ServerContext>,
         users: Arc<Users>,
         connections: Arc<Connections>,
         admission: Admission,
@@ -115,18 +122,23 @@ impl HttpServer {
         nodes: Option<Arc<NodeCoordinator>>,
         playground_sessions: Arc<PlaygroundManager>,
         playground_enabled: bool,
+        sessions_config: HttpSessionsConfig,
     ) -> CliResult<Self> {
         let local = listener.local_addr()?;
         listener.set_nonblocking(true)?;
         let _guard = handle.enter();
         let listener = tokio::net::TcpListener::from_std(listener)
             .map_err(|error| Error::from(error).with_context("cannot register HTTP listener"))?;
+        let sessions = HttpSessionStore::new(context, nodes.clone(), sessions_config);
+        let (reaper_shutdown, reaper_stopped) = oneshot::channel();
+        sessions.start_reaper(handle, reaper_stopped);
         let state = Arc::new(HttpState {
             users,
             connections,
             admission,
             workers,
             nodes,
+            sessions,
             playground: playground_sessions,
             local,
         });
@@ -192,6 +204,7 @@ impl HttpServer {
         drop(task);
         Ok(Self {
             shutdown: Some(shutdown),
+            reaper_shutdown: Some(reaper_shutdown),
         })
     }
 }
@@ -200,6 +213,9 @@ impl Drop for HttpServer {
     fn drop(&mut self) {
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());
+        }
+        if let Some(reaper_shutdown) = self.reaper_shutdown.take() {
+            let _ = reaper_shutdown.send(());
         }
     }
 }
@@ -655,13 +671,18 @@ enum OutputEvent {
     Started {
         content_type: &'static str,
         chunk: Bytes,
+        in_transaction: Option<bool>,
     },
     Chunk(Bytes),
     Finished {
         content_type: &'static str,
         tail: Bytes,
+        in_transaction: Option<bool>,
     },
-    Failed(Error),
+    Failed {
+        error: Error,
+        in_transaction: Option<bool>,
+    },
 }
 
 /** A worker channel and the acknowledgement that releases its process registration. */
@@ -738,24 +759,62 @@ async fn root(
     let request_database = parameters.database.clone();
     let query_params = QueryParams::named(parameters.query_params);
     let body = request.into_body();
+    if parameters.session_close {
+        if read_only {
+            return request_error(
+                &peer,
+                Error::new(
+                    ErrorCode::InvalidArgument,
+                    "HTTP session_close requires POST",
+                ),
+            );
+        }
+        if let Err(error) = ensure_empty_body(body).await {
+            return request_error(&peer, error);
+        }
+        let session_id = parameters
+            .session_id
+            .as_deref()
+            .expect("session_close requires session_id");
+        let to_drop = match state.sessions.close(session_id, &client.user) {
+            Ok(to_drop) => to_drop,
+            Err(error) => return request_error(&peer, error),
+        };
+        if !to_drop.is_empty() {
+            let sessions = Arc::clone(&state.sessions);
+            let _ =
+                tokio::task::spawn_blocking(move || sessions.cleanup_connections(to_drop)).await;
+        }
+        return text_response(StatusCode::OK, "");
+    }
     if read_only && parameters.query.is_none() {
+        if parameters.session_id.is_some() {
+            return request_error(
+                &peer,
+                Error::new(
+                    ErrorCode::InvalidArgument,
+                    "HTTP session_id requires a SQL query or session_close=1",
+                ),
+            );
+        }
         if let Err(error) = ensure_empty_body(body).await {
             return request_error(&peer, error);
         }
         return text_response(StatusCode::OK, "Ok.\n");
     }
 
+    let has_session = parameters.session_id.is_some();
     let (work, inline, body) = if read_only {
         let sql = parameters.query.expect("GET query was checked");
         if let Err(error) = ensure_empty_body(body).await {
             return request_error(&peer, error);
         }
-        match parse_request_sql(sql, true) {
+        match parse_request_sql(sql, true, has_session) {
             Ok((work, inline)) => (work, inline, Body::empty()),
             Err(error) => return request_error(&peer, error),
         }
     } else if let Some(sql) = parameters.query {
-        match parse_request_sql(sql, false) {
+        match parse_request_sql(sql, false, has_session) {
             Ok((work @ (RequestWork::Query { .. } | RequestWork::Transaction { .. }), inline)) => {
                 if let Err(error) = ensure_empty_body(body).await {
                     return request_error(&peer, error);
@@ -779,15 +838,38 @@ async fn root(
                 );
             }
         };
-        match parse_request_sql(sql, false) {
+        match parse_request_sql(sql, false, has_session) {
             Ok((work, inline)) => (work, inline, Body::empty()),
             Err(error) => return request_error(&peer, error),
         }
     };
 
+    let session_reservation = if let Some(session_id) = parameters.session_id.as_deref() {
+        match state.sessions.reserve(
+            session_id,
+            &client.user,
+            parameters.session_timeout,
+            parameters.session_check,
+        ) {
+            Ok((reservation, expired)) => {
+                if !expired.is_empty() {
+                    let cleanup_store = Arc::clone(&state.sessions);
+                    tokio::task::spawn_blocking(move || cleanup_store.cleanup_connections(expired));
+                }
+                Some(reservation)
+            }
+            Err(error) => return request_error(&peer, error),
+        }
+    } else {
+        None
+    };
+
     let permit = match state.admission.queries.acquire() {
         Some(permit) => permit,
         None => {
+            if let Some(reservation) = session_reservation {
+                state.sessions.release_unused(reservation);
+            }
             return request_error(
                 &peer,
                 Error::new(
@@ -813,7 +895,7 @@ async fn root(
         (None, None)
     };
     let worker = match spawn_worker(WorkerJob {
-        state,
+        state: Arc::clone(&state),
         peer,
         client,
         id,
@@ -823,6 +905,7 @@ async fn root(
         database: request_database,
         query_params,
         work,
+        session: session_reservation,
         input: receiver,
         output: None,
         finished: None,
@@ -841,12 +924,32 @@ async fn root(
 struct Parameters {
     query: Option<String>,
     database: Option<String>,
+    session_id: Option<String>,
+    session_timeout: Option<u64>,
+    session_check: bool,
+    session_close: bool,
     query_params: std::collections::HashMap<String, Value>,
 }
 
-/** Decode parameters (`query`, `database`, `param_<name>`) and reject repeated or unsupported names. */
+/** Parse an HTTP boolean query parameter (`1`, `0`, `true`, `false`). */
+fn parse_http_bool(name: &str, value: &str) -> coordinator::Result<bool> {
+    if value == "1" || value.eq_ignore_ascii_case("true") {
+        Ok(true)
+    } else if value == "0" || value.eq_ignore_ascii_case("false") {
+        Ok(false)
+    } else {
+        Err(Error::new(
+            ErrorCode::InvalidArgument,
+            format!("HTTP parameter {name} must be 0, 1, true, or false, not \"{value}\""),
+        ))
+    }
+}
+
+/** Decode parameters (`query`, `database`, `session_*`, `param_<name>`) and reject repeated or unsupported names. */
 fn parameters(raw: Option<&str>) -> coordinator::Result<Parameters> {
     let mut parsed = Parameters::default();
+    let mut seen_session_check = false;
+    let mut seen_session_close = false;
     for (name, value) in form_urlencoded::parse(raw.unwrap_or("").as_bytes()) {
         let name = name.into_owned();
         let value = value.into_owned();
@@ -869,28 +972,108 @@ fn parameters(raw: Option<&str>) -> coordinator::Result<Parameters> {
             }
             continue;
         }
-        let slot = match name.as_str() {
-            "query" => &mut parsed.query,
-            "database" => &mut parsed.database,
+        match name.as_str() {
+            "query" => {
+                if parsed.query.replace(value).is_some() {
+                    return Err(Error::new(
+                        ErrorCode::InvalidArgument,
+                        format!("HTTP parameter {name} is repeated"),
+                    ));
+                }
+            }
+            "database" => {
+                if parsed.database.replace(value).is_some() {
+                    return Err(Error::new(
+                        ErrorCode::InvalidArgument,
+                        format!("HTTP parameter {name} is repeated"),
+                    ));
+                }
+            }
+            "session_id" => {
+                validate_session_id(&value)?;
+                if parsed.session_id.replace(value).is_some() {
+                    return Err(Error::new(
+                        ErrorCode::InvalidArgument,
+                        "HTTP parameter session_id is repeated",
+                    ));
+                }
+            }
+            "session_timeout" => {
+                let seconds = value
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|s| *s > 0)
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::InvalidArgument,
+                            format!(
+                                "HTTP parameter session_timeout must be a positive number of seconds, not \"{value}\""
+                            ),
+                        )
+                    })?;
+                if parsed.session_timeout.replace(seconds).is_some() {
+                    return Err(Error::new(
+                        ErrorCode::InvalidArgument,
+                        "HTTP parameter session_timeout is repeated",
+                    ));
+                }
+            }
+            "session_check" => {
+                if seen_session_check {
+                    return Err(Error::new(
+                        ErrorCode::InvalidArgument,
+                        "HTTP parameter session_check is repeated",
+                    ));
+                }
+                seen_session_check = true;
+                parsed.session_check = parse_http_bool("session_check", &value)?;
+            }
+            "session_close" => {
+                if seen_session_close {
+                    return Err(Error::new(
+                        ErrorCode::InvalidArgument,
+                        "HTTP parameter session_close is repeated",
+                    ));
+                }
+                seen_session_close = true;
+                parsed.session_close = parse_http_bool("session_close", &value)?;
+            }
             _ => {
                 return Err(Error::new(
                     ErrorCode::InvalidArgument,
                     format!("Unknown HTTP parameter {name}"),
                 ));
             }
-        };
-        if slot.replace(value).is_some() {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
-                format!("HTTP parameter {name} is repeated"),
-            ));
         }
+    }
+    if parsed.session_id.is_none()
+        && (parsed.session_timeout.is_some() || seen_session_check || seen_session_close)
+    {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            "HTTP parameters session_timeout, session_check, and session_close require session_id",
+        ));
+    }
+    if parsed.session_close
+        && (parsed.query.is_some()
+            || parsed.session_timeout.is_some()
+            || seen_session_check
+            || !parsed.query_params.is_empty())
+    {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            "HTTP session_close cannot be combined with query or other session parameters",
+        ));
     }
     Ok(parsed)
 }
 
 /** Validate one statement and separate only POST's formatted INSERT payload. */
-fn parse_request_sql(sql: String, read_only: bool) -> coordinator::Result<(RequestWork, Vec<u8>)> {
+fn parse_request_sql(
+    sql: String,
+    read_only: bool,
+    has_session: bool,
+) -> coordinator::Result<(RequestWork, Vec<u8>)> {
     let Some(prefix) = parse_statement_prefix(&sql)? else {
         return Ok((
             RequestWork::Query {
@@ -917,29 +1100,33 @@ fn parse_request_sql(sql: String, read_only: bool) -> coordinator::Result<(Reque
             Vec::new(),
         ));
     };
-    if matches!(
-        statement,
-        Statement::Prepare { .. } | Statement::Execute { .. } | Statement::Deallocate { .. }
-    ) {
+    if !has_session
+        && matches!(
+            statement,
+            Statement::Prepare { .. } | Statement::Execute { .. } | Statement::Deallocate { .. }
+        )
+    {
         return Err(Error::new(
             ErrorCode::UnsupportedFeature,
-            "Stateless HTTP does not support PREPARE, EXECUTE, or DEALLOCATE; use URL query parameters (param_<name>=<value>) or the native TCP protocol.",
+            "Stateless HTTP does not support PREPARE, EXECUTE, or DEALLOCATE; use session_id, URL query parameters (param_<name>=<value>), or the native TCP protocol.",
         ));
     }
     let trailing = parse(&sql[*consumed..])?;
     if !trailing.statements.is_empty() {
         if !read_only && matches!(statement, Statement::Begin { .. }) {
-            if trailing.statements.iter().any(|stmt| {
-                matches!(
-                    stmt,
-                    Statement::Prepare { .. }
-                        | Statement::Execute { .. }
-                        | Statement::Deallocate { .. }
-                )
-            }) {
+            if !has_session
+                && trailing.statements.iter().any(|stmt| {
+                    matches!(
+                        stmt,
+                        Statement::Prepare { .. }
+                            | Statement::Execute { .. }
+                            | Statement::Deallocate { .. }
+                    )
+                })
+            {
                 return Err(Error::new(
                     ErrorCode::UnsupportedFeature,
-                    "Stateless HTTP does not support PREPARE, EXECUTE, or DEALLOCATE; use URL query parameters (param_<name>=<value>) or the native TCP protocol.",
+                    "Stateless HTTP does not support PREPARE, EXECUTE, or DEALLOCATE; use session_id, URL query parameters (param_<name>=<value>), or the native TCP protocol.",
                 ));
             }
             return Ok((RequestWork::Transaction { sql }, Vec::new()));
@@ -949,10 +1136,10 @@ fn parse_request_sql(sql: String, read_only: bool) -> coordinator::Result<(Reque
             "Multi-statements are not allowed",
         ));
     }
-    if !read_only && matches!(statement, Statement::Begin { .. }) {
+    if !has_session && !read_only && matches!(statement, Statement::Begin { .. }) {
         return Err(Error::new(
             ErrorCode::InvalidTransactionState,
-            "Stateless HTTP does not support open transactions across requests; send BEGIN; ...; COMMIT; in a single POST request.",
+            "Stateless HTTP does not support open transactions across requests; pass session_id or send BEGIN; ...; COMMIT; in a single POST request.",
         ));
     }
     if !read_only && let Some(insert) = formatted_insert {
@@ -1060,55 +1247,64 @@ struct WorkerJob {
     database: Option<String>,
     query_params: QueryParams,
     work: RequestWork,
+    session: Option<SessionReservation>,
     input: Option<async_mpsc::Receiver<InputEvent>>,
     output: Option<async_mpsc::Sender<OutputEvent>>,
     finished: Option<oneshot::Receiver<()>>,
 }
 
-/** Queue blocking execution on the shared query worker pool using a reusable session. */
+/** Queue blocking execution on the shared query worker pool using a stateless or stateful session. */
 fn spawn_worker(mut job: WorkerJob) -> coordinator::Result<WorkerHandle> {
     let (output, events) = async_mpsc::channel(OUTPUT_CHUNKS);
     let (completion, finished) = oneshot::channel();
     job.output = Some(output.clone());
     job.finished = Some(finished);
     let workers = Arc::clone(&job.state.workers);
-    workers.spawn_stateless(move |db| match db {
-        Ok(db) => run_worker(job, db),
-        Err(error) => {
-            let _ = output.blocking_send(OutputEvent::Failed(error));
+    if let Some(reservation) = job.session.take() {
+        let sessions = Arc::clone(&job.state.sessions);
+        // Wrap reservation so if enqueueing fails it is still released cleanly.
+        let holder = std::sync::Arc::new(std::sync::Mutex::new(Some(reservation)));
+        let holder_for_task = Arc::clone(&holder);
+        if let Err(error) = workers.spawn_stateful(move || {
+            let reservation = holder_for_task
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+                .expect("stateful HTTP session reservation is present");
+            run_stateful_worker(job, reservation);
+        }) {
+            if let Some(reservation) = holder
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                sessions.release_unused(reservation);
+            }
+            return Err(error);
         }
-    })?;
+    } else {
+        workers.spawn_stateless(move |db| match db {
+            Ok(db) => run_stateless_worker(job, db),
+            Err(error) => {
+                let _ = output.blocking_send(OutputEvent::Failed {
+                    error,
+                    in_transaction: None,
+                });
+            }
+        })?;
+    }
     Ok(WorkerHandle { events, completion })
 }
 
-/** Execute and log one request, then wait until its response lifetime ends. */
-fn run_worker(job: WorkerJob, db: &mut Connection) {
-    let WorkerJob {
-        state,
-        peer,
-        client,
-        id,
-        _activity,
-        _permit,
-        cancellation,
-        database,
-        query_params,
-        work,
-        input,
-        output,
-        finished,
-    } = job;
-    let output = output.expect("worker output is installed");
-    let finished = finished.expect("worker completion is installed");
-    let user = client.user.clone();
-    let _query_context = ErrorQueryContext::enter(id.to_string());
-    let logged = match &work {
+/** Format SQL logging metadata shared by stateless and stateful HTTP workers. */
+fn worker_log_fields(work: &RequestWork) -> (String, &'static str) {
+    let logged = match work {
         RequestWork::Query { sql, .. } | RequestWork::Transaction { sql } => {
             sql.trim_end().to_owned()
         }
         RequestWork::Insert { prefix, format } => format!("{prefix} FORMAT {format}"),
     };
-    let statement = match &work {
+    let statement = match work {
         RequestWork::Query {
             prefix: Some(coordinator_sql::StatementPrefix::Statement { statement, .. }),
             ..
@@ -1120,6 +1316,32 @@ fn run_worker(job: WorkerJob, db: &mut Connection) {
         RequestWork::Transaction { .. } => "Begin",
         RequestWork::Insert { .. } => "Insert",
     };
+    (logged, statement)
+}
+
+/** Execute and log one stateless request, resetting the worker's reusable session first. */
+fn run_stateless_worker(job: WorkerJob, db: &mut Connection) {
+    let WorkerJob {
+        state,
+        peer,
+        client,
+        id,
+        _activity,
+        _permit,
+        cancellation,
+        database,
+        query_params,
+        work,
+        session: _,
+        input,
+        output,
+        finished,
+    } = job;
+    let output = output.expect("worker output is installed");
+    let finished = finished.expect("worker completion is installed");
+    let user = client.user.clone();
+    let _query_context = ErrorQueryContext::enter(id.to_string());
+    let (logged, statement) = worker_log_fields(&work);
     EXECUTE_QUERY.write(
         Level::Debug,
         Some(&id),
@@ -1139,6 +1361,7 @@ fn run_worker(job: WorkerJob, db: &mut Connection) {
             &logged,
             started,
             Err(error),
+            None,
         );
         return;
     }
@@ -1149,9 +1372,9 @@ fn run_worker(job: WorkerJob, db: &mut Connection) {
             sql: _,
             prefix,
             read_only,
-        } => execute_query(db, nodes, prefix, &query_params, read_only, &output),
+        } => execute_query(db, nodes, prefix, &query_params, read_only, false, &output),
         RequestWork::Transaction { sql } => {
-            execute_transaction(db, nodes, &sql, &query_params, &output)
+            execute_transaction(db, nodes, &sql, &query_params, false, &output)
         }
         RequestWork::Insert { prefix, format } => execute_insert(
             db,
@@ -1176,7 +1399,115 @@ fn run_worker(job: WorkerJob, db: &mut Connection) {
     drop(_permit);
     drop(finished);
     send_outcome(
-        &output, id, &peer, &user, statement, &logged, started, outcome,
+        &output, id, &peer, &user, statement, &logged, started, outcome, None,
+    );
+}
+
+/** Execute and log one stateful HTTP session request, returning the session before EOF. */
+fn run_stateful_worker(job: WorkerJob, reservation: SessionReservation) {
+    let WorkerJob {
+        state,
+        peer,
+        client,
+        id,
+        _activity,
+        _permit,
+        cancellation,
+        database,
+        query_params,
+        work,
+        session: _,
+        input,
+        output,
+        finished,
+    } = job;
+    let output = output.expect("worker output is installed");
+    let finished = finished.expect("worker completion is installed");
+    let user = client.user.clone();
+    let _query_context = ErrorQueryContext::enter(id.to_string());
+    let (logged, statement) = worker_log_fields(&work);
+    EXECUTE_QUERY.write(
+        Level::Debug,
+        Some(&id),
+        format_args!("(from {peer})\n{}", KeepLines(&logged)),
+    );
+    let started = Instant::now();
+    let access: Arc<dyn coordinator::SelectAccess> = state.users.clone();
+    let mut session = match state
+        .sessions
+        .activate(reservation, database.as_deref(), access)
+    {
+        Ok(session) => session,
+        Err(error) => {
+            drop(_activity);
+            drop(_permit);
+            drop(finished);
+            send_outcome(
+                &output,
+                id,
+                &peer,
+                &user,
+                statement,
+                &logged,
+                started,
+                Err(error),
+                None,
+            );
+            return;
+        }
+    };
+    session.begin_query(id, client, cancellation.clone());
+    let nodes = state.nodes.as_deref();
+    let outcome = match work {
+        RequestWork::Query {
+            sql: _,
+            prefix,
+            read_only,
+        } => execute_query(
+            &mut session,
+            nodes,
+            prefix,
+            &query_params,
+            read_only,
+            true,
+            &output,
+        ),
+        RequestWork::Transaction { sql } => {
+            execute_transaction(&mut session, nodes, &sql, &query_params, true, &output)
+        }
+        RequestWork::Insert { prefix, format } => execute_insert(
+            &mut session,
+            nodes,
+            &prefix,
+            &format,
+            input.expect("formatted INSERT has an input channel"),
+            &cancellation,
+        ),
+    };
+    let outcome = match outcome {
+        Err(error) if cancellation.is_cancelled() && error.error_code() == ErrorCode::IoError => {
+            Err(cancelled_error())
+        }
+        outcome => outcome,
+    };
+    let in_transaction = session.in_transaction();
+    session.finish_query();
+    // Return the session to the idle pool before signalling EOF so a sequential client request
+    // issued immediately upon reading the HTTP response never hits a spurious lock error.
+    session.checkin();
+    drop(_activity);
+    drop(_permit);
+    drop(finished);
+    send_outcome(
+        &output,
+        id,
+        &peer,
+        &user,
+        statement,
+        &logged,
+        started,
+        outcome,
+        Some(in_transaction),
     );
 }
 
@@ -1187,8 +1518,10 @@ fn execute_query(
     prefix: Option<StatementPrefix>,
     query_params: &QueryParams,
     read_only: bool,
+    has_session: bool,
     output: &async_mpsc::Sender<OutputEvent>,
 ) -> coordinator::Result<WorkerSuccess> {
+    let in_tx_header = has_session.then(|| db.in_transaction());
     let mut query = if let Some(nodes) = nodes
         && let Some(StatementPrefix::Statement {
             ref statement,
@@ -1237,7 +1570,8 @@ fn execute_query(
                 let columns = schema(stream.columns(), stream.types());
                 if format.name() == Format::JSON_LINES.name() {
                     let writer = coordinator_output::JsonLinesWriter::new(&columns);
-                    let sink = ChannelSink::new(output.clone(), format.content_type());
+                    let sink =
+                        ChannelSink::new(output.clone(), format.content_type(), in_tx_header);
                     let mut out = io::BufWriter::with_capacity(HTTP_CHUNK_BYTES, sink);
                     let mut rows = 0usize;
                     while let Some(block) = stream.next_block()? {
@@ -1265,7 +1599,7 @@ fn execute_query(
                     }
                     Ok(None)
                 });
-                let sink = ChannelSink::new(output.clone(), format.content_type());
+                let sink = ChannelSink::new(output.clone(), format.content_type(), in_tx_header);
                 let mut out = io::BufWriter::with_capacity(HTTP_CHUNK_BYTES, sink);
                 let rendered = coordinator_output::render(
                     &mut batch_source,
@@ -1296,7 +1630,7 @@ fn execute_query(
     let columns = schema(&metadata.columns, &metadata.types);
     if format.name() == Format::JSON_LINES.name() {
         let writer = coordinator_output::JsonLinesWriter::new(&columns);
-        let sink = ChannelSink::new(output.clone(), format.content_type());
+        let sink = ChannelSink::new(output.clone(), format.content_type(), in_tx_header);
         let mut out = io::BufWriter::with_capacity(HTTP_CHUNK_BYTES, sink);
         let mut rows = 0;
         while let Some(batch) = query.next_block_batch()? {
@@ -1313,7 +1647,7 @@ fn execute_query(
             })
         })
     });
-    let sink = ChannelSink::new(output.clone(), format.content_type());
+    let sink = ChannelSink::new(output.clone(), format.content_type(), in_tx_header);
     let mut out = io::BufWriter::with_capacity(HTTP_CHUNK_BYTES, sink);
     let rendered = coordinator_output::render(
         &mut source,
@@ -1335,6 +1669,7 @@ fn execute_transaction(
     nodes: Option<&NodeCoordinator>,
     sql: &str,
     query_params: &QueryParams,
+    has_session: bool,
     output: &async_mpsc::Sender<OutputEvent>,
 ) -> coordinator::Result<WorkerSuccess> {
     let run_res = if let Some(nodes) = nodes {
@@ -1371,11 +1706,13 @@ fn execute_transaction(
     let result = match run_res {
         Ok(result) => result,
         Err(err) => {
-            cleanup_uncommitted(db);
+            if !has_session {
+                cleanup_uncommitted(db);
+            }
             return Err(err);
         }
     };
-    if db.active_dtx_id().is_some() || db.in_transaction() {
+    if !has_session && (db.active_dtx_id().is_some() || db.in_transaction()) {
         cleanup_uncommitted(db);
         return Err(Error::new(
             ErrorCode::InvalidTransactionState,
@@ -1389,7 +1726,11 @@ fn execute_transaction(
         rows: result.rows,
     });
     let mut batch_source = FnBatchSource::new(columns, || Ok(batch.take()));
-    let sink = ChannelSink::new(output.clone(), format.content_type());
+    let sink = ChannelSink::new(
+        output.clone(),
+        format.content_type(),
+        has_session.then(|| db.in_transaction()),
+    );
     let mut out = io::BufWriter::with_capacity(HTTP_CHUNK_BYTES, sink);
     let rendered = coordinator_output::render(
         &mut batch_source,
@@ -1555,14 +1896,20 @@ fn cancelled_error() -> Error {
 struct ChannelSink {
     output: async_mpsc::Sender<OutputEvent>,
     content_type: &'static str,
+    in_transaction: Option<bool>,
     started: bool,
 }
 
 impl ChannelSink {
-    fn new(output: async_mpsc::Sender<OutputEvent>, content_type: &'static str) -> Self {
+    fn new(
+        output: async_mpsc::Sender<OutputEvent>,
+        content_type: &'static str,
+        in_transaction: Option<bool>,
+    ) -> Self {
         Self {
             output,
             content_type,
+            in_transaction,
             started: false,
         }
     }
@@ -1581,6 +1928,7 @@ impl Write for ChannelSink {
                 OutputEvent::Started {
                     content_type: self.content_type,
                     chunk,
+                    in_transaction: self.in_transaction,
                 }
             };
             self.output
@@ -1607,6 +1955,7 @@ fn send_outcome(
     logged: &str,
     started: Instant,
     outcome: coordinator::Result<WorkerSuccess>,
+    in_transaction: Option<bool>,
 ) {
     let elapsed = started.elapsed();
     let (succeeded, error_code) = match &outcome {
@@ -1636,6 +1985,7 @@ fn send_outcome(
             let _ = output.blocking_send(OutputEvent::Finished {
                 content_type: success.content_type,
                 tail: success.tail,
+                in_transaction,
             });
         }
         Err(error) => {
@@ -1649,7 +1999,10 @@ fn send_outcome(
                     elapsed.as_secs_f64()
                 ),
             );
-            let _ = output.blocking_send(OutputEvent::Failed(error));
+            let _ = output.blocking_send(OutputEvent::Failed {
+                error,
+                in_transaction,
+            });
         }
     }
 }
@@ -1661,19 +2014,40 @@ async fn streaming_response(worker: WorkerHandle, resources: Arc<RequestResource
         completion,
     } = worker;
     let first = events.recv().await;
-    let (status, content_type, first, done) = match first {
+    let (status, content_type, first, done, in_transaction) = match first {
         Some(OutputEvent::Started {
             content_type,
             chunk,
-        }) => (StatusCode::OK, content_type, Some(chunk), false),
-        Some(OutputEvent::Finished { content_type, tail }) => (
+            in_transaction,
+        }) => (
+            StatusCode::OK,
+            content_type,
+            Some(chunk),
+            false,
+            in_transaction,
+        ),
+        Some(OutputEvent::Finished {
+            content_type,
+            tail,
+            in_transaction,
+        }) => (
             StatusCode::OK,
             content_type,
             (!tail.is_empty()).then_some(tail),
             true,
+            in_transaction,
         ),
-        Some(OutputEvent::Failed(error)) => {
+        Some(OutputEvent::Failed {
+            error,
+            in_transaction,
+        }) => {
             let mut response = query_error_response(error);
+            if let Some(active) = in_transaction {
+                response.headers_mut().insert(
+                    HEADER_IN_TRANSACTION,
+                    HeaderValue::from_static(if active { "1" } else { "0" }),
+                );
+            }
             response
                 .extensions_mut()
                 .insert(completion_extension(completion));
@@ -1721,7 +2095,7 @@ async fn streaming_response(worker: WorkerHandle, resources: Arc<RequestResource
                 state.done = true;
                 (!tail.is_empty()).then_some((Ok(tail), state))
             }
-            Some(OutputEvent::Failed(error)) => {
+            Some(OutputEvent::Failed { error, .. }) => {
                 state.done = true;
                 Some((Err(error), state))
             }
@@ -1739,6 +2113,12 @@ async fn streaming_response(worker: WorkerHandle, resources: Arc<RequestResource
         .header(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     if let Some(length) = length {
         response = response.header(header::CONTENT_LENGTH, length);
+    }
+    if let Some(active) = in_transaction {
+        response = response.header(
+            HEADER_IN_TRANSACTION,
+            HeaderValue::from_static(if active { "1" } else { "0" }),
+        );
     }
     response
         .body(Body::from_stream(body))
@@ -1776,6 +2156,10 @@ fn add_cors_headers(headers: &mut HeaderMap) {
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
         HeaderValue::from_static("Authorization, Content-Type"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static("X-CoordinatorDB-In-Transaction"),
     );
 }
 
@@ -1994,6 +2378,43 @@ mod tests {
     }
 
     #[test]
+    fn http_parameters_validate_session_options() {
+        let parsed = parameters(Some(
+            "database=analytics&session_id=tx-123_abc.4&session_timeout=30&session_check=1",
+        ))
+        .unwrap();
+        assert_eq!(parsed.session_id.as_deref(), Some("tx-123_abc.4"));
+        assert_eq!(parsed.session_timeout, Some(30));
+        assert!(parsed.session_check);
+        assert!(!parsed.session_close);
+
+        let close = parameters(Some("session_id=tx-123&session_close=1")).unwrap();
+        assert_eq!(close.session_id.as_deref(), Some("tx-123"));
+        assert!(close.session_close);
+
+        for invalid in [
+            "session_id=",
+            "session_id=bad%20space",
+            "session_id=a/b",
+            "session_timeout=60",
+            "session_check=1",
+            "session_close=1",
+            "session_id=ok&session_timeout=0",
+            "session_id=ok&session_timeout=abc",
+            "session_id=ok&session_check=maybe",
+            "session_id=ok&session_close=1&query=SELECT+1",
+            "session_id=ok&session_close=1&session_check=1",
+            "session_id=a&session_id=b",
+        ] {
+            assert_eq!(
+                parameters(Some(invalid)).unwrap_err().error_code(),
+                ErrorCode::InvalidArgument,
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
     fn stateless_http_rejects_prepare_execute_deallocate() {
         for sql in [
             "PREPARE q AS SELECT 1",
@@ -2002,10 +2423,38 @@ mod tests {
             "DEALLOCATE ALL",
             "BEGIN; PREPARE q AS SELECT 1; EXECUTE q; COMMIT;",
         ] {
-            let err = parse_request_sql(sql.to_owned(), false)
+            let err = parse_request_sql(sql.to_owned(), false, false)
                 .err()
-                .expect("must reject stateful prepared statement over HTTP");
+                .expect("must reject stateful prepared statement over stateless HTTP");
             assert_eq!(err.error_code(), ErrorCode::UnsupportedFeature, "{sql}");
         }
+    }
+
+    #[test]
+    fn stateful_http_allows_session_transactions_and_prepared_statements() {
+        for sql in [
+            "BEGIN",
+            "BEGIN READ ONLY",
+            "COMMIT",
+            "ROLLBACK",
+            "SAVEPOINT s1",
+            "ROLLBACK TO SAVEPOINT s1",
+            "RELEASE SAVEPOINT s1",
+            "PREPARE q AS SELECT 1",
+            "EXECUTE q",
+            "DEALLOCATE q",
+        ] {
+            assert!(
+                parse_request_sql(sql.to_owned(), false, true).is_ok(),
+                "{sql}"
+            );
+        }
+        assert_eq!(
+            parse_request_sql("BEGIN".to_owned(), false, false)
+                .err()
+                .expect("stateless HTTP still rejects standalone BEGIN")
+                .error_code(),
+            ErrorCode::InvalidTransactionState
+        );
     }
 }

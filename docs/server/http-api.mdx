@@ -35,6 +35,19 @@ curl -s -u writer:secret -X POST \
   'http://127.0.0.1:24702/?database=analytics'
 ```
 
+Run a multi-request ACID transaction using a stateful HTTP session (`session_id`):
+
+```bash
+curl -s -u writer:secret -X POST -d 'BEGIN' \
+  'http://127.0.0.1:24702/?database=analytics&session_id=tx-1&session_timeout=60'
+curl -s -u writer:secret -X POST -d 'INSERT INTO orders VALUES (2, 75)' \
+  'http://127.0.0.1:24702/?session_id=tx-1&session_check=1'
+curl -s -u writer:secret -X POST -d 'COMMIT' \
+  'http://127.0.0.1:24702/?session_id=tx-1&session_check=1'
+curl -s -u writer:secret -X POST \
+  'http://127.0.0.1:24702/?session_id=tx-1&session_close=1'
+```
+
 ## Endpoints
 
 | Request | Auth (`users.xml`) | What It Does |
@@ -54,15 +67,22 @@ Only these query-string keys are accepted (unknown or repeated keys return `400 
 | `query` | URL-encoded SQL text (required for `GET` queries; optional for `POST` if SQL is in the body). |
 | `database` | Database to run against (defaults to `default`). |
 | `param_<name>` | Value for a named SQL bind parameter (`{name:Type}`, `:name`, or `@name`). |
+| `session_id` | Enables a stateful server-side HTTP session (1–128 ASCII characters from `[A-Za-z0-9._-]`). Preserves open transactions, savepoints, selected database, `SET` settings, temporary tables, and `PREPARE`/`EXECUTE` across sequential requests. |
+| `session_timeout` | Optional idle timeout in seconds for the session (requires `session_id`; defaults to `60`, capped by `<sessions><max_timeout>`). Slides forward after each completed request. |
+| `session_check` | Optional boolean (`0`/`1`/`true`/`false`, requires `session_id`). When enabled, fails with `INVALID_TRANSACTION_STATE` if the session does not exist or has expired instead of silently creating a fresh one. |
+| `session_close` | Optional boolean (`1`/`true` on `POST` with an empty body, requires `session_id`). Immediately closes the session and rolls back any uncommitted transaction. |
 
 ## How HTTP Requests Behave
 
 - **Single statement per request**: `GET` and `POST` execute one SQL statement per request (multi-statement bodies are rejected with `SYNTAX_ERROR`), except for a single-request `BEGIN; ...; COMMIT;` transaction over `POST`.
-- **Fresh session every request**: HTTP is stateless — `USE`, `SET`, and temporary tables reset before every request.
-- **No `PREPARE` over HTTP**: stateful `PREPARE`/`EXECUTE`/`DEALLOCATE` are rejected over HTTP. Use `param_<name>` bind parameters (or native TCP) instead.
-- **Transactions**: a `BEGIN; ...; COMMIT;` transaction works if it starts and finishes inside one `POST` request. Leaving a transaction open rolls it back automatically and returns an error.
+- **Stateless by default**: without `session_id`, `USE`, `SET`, temporary tables, and `PREPARE` reset on every request, and transactions must start and finish inside one `POST` request.
+- **Stateful HTTP sessions (`session_id`)**:
+  - Bound to the authenticated user (`403 ACCESS_DENIED` if another user supplies the same `session_id`).
+  - Exclusive per session: concurrent requests targeting the same `session_id` fail with `INVALID_TRANSACTION_STATE` while another request is in flight.
+  - Every session response includes the `X-CoordinatorDB-In-Transaction` header (`1` when an explicit transaction is open, `0` when idle).
+  - Idle sessions expire automatically after `session_timeout` seconds and roll back any uncommitted local or distributed transaction.
 - **Streaming**: responses stream in 64 KiB chunks. Headers are sent once the first chunk (or clean empty result) is ready; if an error happens mid-stream, the body aborts.
-- **CORS**: `/` sends `Access-Control-Allow-Origin: *`, `Access-Control-Allow-Methods: GET, POST, OPTIONS`, and `Access-Control-Allow-Headers: Authorization, Content-Type`.
+- **CORS**: `/` sends `Access-Control-Allow-Origin: *`, `Access-Control-Allow-Methods: GET, POST, OPTIONS`, `Access-Control-Allow-Headers: Authorization, Content-Type`, and `Access-Control-Expose-Headers: X-CoordinatorDB-In-Transaction`.
 - **Auth**: when `users.xml` defines users, missing or wrong credentials return `401 Unauthorized` with `WWW-Authenticate: Basic realm="CoordinatorDB"`.
 
 ## HTTP Status Codes
@@ -86,6 +106,11 @@ Only these query-string keys are accepted (unknown or repeated keys return `400 
     <enabled>true</enabled>
     <host>127.0.0.1</host>
     <port>24702</port>
+    <sessions>
+      <default_timeout>60</default_timeout>
+      <max_timeout>3600</max_timeout>
+      <max_sessions>1024</max_sessions>
+    </sessions>
   </http>
 </coordinator>
 ```

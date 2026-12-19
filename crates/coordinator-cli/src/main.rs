@@ -95,6 +95,7 @@ mod error_line;
 mod help;
 mod history;
 mod http;
+mod http_session;
 mod init;
 mod input;
 mod log;

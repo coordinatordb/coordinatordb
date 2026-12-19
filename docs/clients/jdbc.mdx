@@ -67,7 +67,8 @@ You can pass options in the URL query string (such as `?readOnly=true&socketTime
 | `sslVerify` | `true` | Verify server TLS certificates (set `false` only for local testing). |
 | `connectTimeout` | `10000` | Connection timeout in milliseconds. |
 | `socketTimeout` | `0` | Per-query read timeout in milliseconds (`0` means no limit). |
-| `readOnly` | `false` | Send queries via HTTP `GET` so the server blocks writes with `READ_ONLY`. |
+| `sessionTimeout` | `60` | Idle timeout in seconds for transactional HTTP sessions opened by `setAutoCommit(false)`. |
+| `readOnly` | `false` | Send queries via HTTP `GET` (and `BEGIN READ ONLY` in transactions) so the server blocks writes with `READ_ONLY`. |
 | `pathPrefix` | *(empty)* | URL path prefix if CoordinatorDB sits behind a reverse proxy subpath, such as `/coordinatordb`. |
 | `clientName` | `coordinatordb-jdbc/<version>` | `User-Agent` value shown in `system.client_connections`. |
 
@@ -137,7 +138,12 @@ ds.setProperty("readOnly", "true");
 ### Databases and Transactions
 
 - Calling `conn.setSchema("analytics")` or running `USE analytics` switches the target database for subsequent queries on that connection.
-- Because the HTTP interface is stateless, multi-statement transactions must be sent in a single `execute` call (`BEGIN; ...; COMMIT;`).
+- **ACID MVCC transactions & savepoints**: calling `conn.setAutoCommit(false)` opens a dedicated stateful HTTP session (`session_id`) on CoordinatorDB and begins a real MVCC Snapshot Isolation (`TRANSACTION_REPEATABLE_READ`) transaction.
+  - `conn.commit()`, `conn.rollback()`, `conn.setSavepoint()`, `conn.rollback(Savepoint)`, and `conn.releaseSavepoint(Savepoint)` execute real `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `ROLLBACK TO SAVEPOINT`, and `RELEASE SAVEPOINT` statements on the server.
+  - Closing a connection (`conn.close()`) with an uncommitted transaction immediately closes the server session and rolls back uncommitted changes.
+  - Strictly enforces JDBC 4.2 rules: `commit()`, `rollback()`, and `setSavepoint()` throw `SQLException` (`25000`) when `autoCommit == true`, and `setAutoCommit(false)` throws `SQLFeatureNotSupportedException` (`0A000`) if connected to an older CoordinatorDB server without HTTP session support.
+  - Compatible with Spring `@Transactional`, Flyway, Liquibase, and DataGrip / DBeaver manual transaction mode.
+- Single-request `BEGIN; ...; COMMIT;` SQL blocks remain supported in stateless `autoCommit=true` mode as well.
 
 ## Data Type Mapping
 

@@ -61,7 +61,28 @@ impl Default for PlaygroundConfig {
     }
 }
 
-/** Independent HTTP listener settings and nested Playground options. */
+/** Stateful HTTP session defaults and limits nested inside `<http>`. */
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HttpSessionsConfig {
+    /** Default idle timeout in seconds when `session_timeout` is omitted. */
+    pub default_timeout: u64,
+    /** Upper bound in seconds accepted for client-supplied `session_timeout`. */
+    pub max_timeout: u64,
+    /** Maximum number of simultaneous stateful HTTP sessions retained by the server. */
+    pub max_sessions: usize,
+}
+
+impl Default for HttpSessionsConfig {
+    fn default() -> Self {
+        Self {
+            default_timeout: 60,
+            max_timeout: 3600,
+            max_sessions: 1024,
+        }
+    }
+}
+
+/** Independent HTTP listener settings and nested Playground and session options. */
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HttpConfig {
     /** Whether HTTP is enabled; native TCP is independent of this value. */
@@ -72,6 +93,8 @@ pub struct HttpConfig {
     pub port: u16,
     /** Browser Playground settings under `/play`. */
     pub playground: PlaygroundConfig,
+    /** Stateful HTTP session pool defaults and limits. */
+    pub sessions: HttpSessionsConfig,
 }
 
 impl Default for HttpConfig {
@@ -81,6 +104,7 @@ impl Default for HttpConfig {
             host: DEFAULT_HOST.to_owned(),
             port: DEFAULT_HTTP_PORT,
             playground: PlaygroundConfig::default(),
+            sessions: HttpSessionsConfig::default(),
         }
     }
 }
@@ -183,6 +207,7 @@ impl<'a, 'input> File<'a, 'input> {
         self.no_attributes(http)?;
         let mut config = HttpConfig::default();
         let mut playground_node = None;
+        let mut sessions_node = None;
         let mut seen = BTreeSet::new();
         for option in self.elements(http)? {
             let key = option.tag_name().name();
@@ -200,6 +225,7 @@ impl<'a, 'input> File<'a, 'input> {
                     config.port = parse_port(self, option, value)?;
                 }
                 "playground" => playground_node = Some(option),
+                "sessions" => sessions_node = Some(option),
                 _ => {
                     return Err(
                         self.invalid(option, format_args!("unknown setting <{key}> in <http>"))
@@ -209,6 +235,81 @@ impl<'a, 'input> File<'a, 'input> {
         }
         if let Some(playground) = playground_node {
             config.playground = self.playground(playground)?;
+        }
+        if let Some(sessions) = sessions_node {
+            config.sessions = self.http_sessions(sessions)?;
+        }
+        Ok(config)
+    }
+
+    /** Validate `<sessions>` inside `<http>`. */
+    fn http_sessions(&self, section: Node<'a, 'input>) -> CliResult<HttpSessionsConfig> {
+        self.no_attributes(section)?;
+        let mut config = HttpSessionsConfig::default();
+        let mut seen = BTreeSet::new();
+        for option in self.elements(section)? {
+            let key = option.tag_name().name();
+            if !seen.insert(key) {
+                return Err(self.invalid(option, format_args!("<{key}> is repeated")));
+            }
+            let value = self.value(option)?;
+            match key {
+                "default_timeout" => {
+                    config.default_timeout = value
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|seconds| *seconds > 0)
+                        .ok_or_else(|| {
+                            self.invalid(
+                                option,
+                                format_args!(
+                                    "<default_timeout> must be a positive number of seconds, not \"{value}\""
+                                ),
+                            )
+                        })?;
+                }
+                "max_timeout" => {
+                    config.max_timeout = value
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|seconds| *seconds > 0)
+                        .ok_or_else(|| {
+                            self.invalid(
+                                option,
+                                format_args!(
+                                    "<max_timeout> must be a positive number of seconds, not \"{value}\""
+                                ),
+                            )
+                        })?;
+                }
+                "max_sessions" => {
+                    config.max_sessions = parse_count(value)
+                        .filter(|count| *count > 0)
+                        .ok_or_else(|| {
+                            self.invalid(
+                                option,
+                                format_args!(
+                                    "<max_sessions> must be a positive integer, not \"{value}\""
+                                ),
+                            )
+                        })?;
+                }
+                _ => {
+                    return Err(self.invalid(
+                        option,
+                        format_args!("unknown setting <{key}> in <sessions>"),
+                    ));
+                }
+            }
+        }
+        if config.default_timeout > config.max_timeout {
+            return Err(self.invalid(
+                section,
+                format_args!(
+                    "<default_timeout> ({}) cannot exceed <max_timeout> ({})",
+                    config.default_timeout, config.max_timeout
+                ),
+            ));
         }
         Ok(config)
     }

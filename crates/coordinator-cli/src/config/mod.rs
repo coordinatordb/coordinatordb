@@ -81,7 +81,7 @@ mod logger;
 mod nodes;
 mod storage;
 
-pub use http::{HttpConfig, NativeConfig, SecurityConfig, TlsConfig};
+pub use http::{HttpConfig, HttpSessionsConfig, NativeConfig, SecurityConfig, TlsConfig};
 pub use logger::LoggerConfig;
 pub use storage::StorageSection;
 
@@ -867,6 +867,7 @@ pub(super) mod tests {
                         enabled: true,
                         max_upload_size: 1 << 30,
                     },
+                    sessions: HttpSessionsConfig::default(),
                 },
                 security: SecurityConfig {
                     users_file: Some("/etc/coordinator/users.xml".into()),
@@ -1071,10 +1072,40 @@ pub(super) mod tests {
                     enabled: false,
                     max_upload_size: 2 << 30,
                 },
+                sessions: HttpSessionsConfig::default(),
+            }
+        );
+        let sessions_config = parse(
+            "<coordinator><http><sessions>\
+             <default_timeout>30</default_timeout>\
+             <max_timeout>600</max_timeout>\
+             <max_sessions>256</max_sessions>\
+             </sessions></http></coordinator>",
+            Path::new("config.xml"),
+        )
+        .unwrap();
+        assert_eq!(
+            sessions_config.http.sessions,
+            HttpSessionsConfig {
+                default_timeout: 30,
+                max_timeout: 600,
+                max_sessions: 256,
             }
         );
         for (options, expected) in [
             ("<enabled>1</enabled>", "<enabled> must be true or false"),
+            (
+                "<sessions><default_timeout>0</default_timeout></sessions>",
+                "<default_timeout> must be a positive number of seconds",
+            ),
+            (
+                "<sessions><default_timeout>120</default_timeout><max_timeout>60</max_timeout></sessions>",
+                "cannot exceed <max_timeout>",
+            ),
+            (
+                "<sessions><max_sessions>0</max_sessions></sessions>",
+                "<max_sessions> must be a positive integer",
+            ),
             (
                 "<playground><enabled>1</enabled></playground>",
                 "<enabled> must be true or false",

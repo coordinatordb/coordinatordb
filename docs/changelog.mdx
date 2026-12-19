@@ -15,11 +15,19 @@ navigation:
 
 All notable changes to CoordinatorDB are documented on this page. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). See [Installation](./get-started/installation.mdx) to download or update `coordinator-db`.
 
-<Update label="December 19, 2026" description="v0.1.23" tags={["Operations", "CLI"]}>
-  ## Richer Server & Client Startup Diagnostics
+<Update label="December 19, 2026" description="v0.1.23" tags={["Operations", "CLI", "HTTP"]}>
+  ## Stateful HTTP Sessions and Richer Startup Diagnostics
 
   ### Added
 
+  - **Stateful HTTP sessions and multi-request transactions:**
+    - Added stateful HTTP session parameters on `/` to enable real multi-request ACID transactions, savepoints, `USE`, `SET`, temporary tables, and `PREPARE`/`EXECUTE` over HTTP:
+      - `session_id` (1–128 ASCII characters from `[A-Za-z0-9._-]`)
+      - `session_timeout` (sliding idle timeout in seconds)
+      - `session_check=1` (fails with `INVALID_TRANSACTION_STATE` when a session does not exist or has expired)
+      - `session_close=1` on `POST` (closes the session immediately and rolls back any uncommitted transaction)
+      - `X-CoordinatorDB-In-Transaction` response header (`1` or `0`) exposed via CORS
+    - Added per-user session ownership checks (`ACCESS_DENIED`), exclusive per-session request locking, `<http><sessions>` XML configuration (`default_timeout`, `max_timeout`, `max_sessions`), and automatic idle session expiration with local and distributed transaction rollback.
   - **Server startup diagnostics (`coordinator-db serve`):**
     - Logged host capacity, loaded configuration, security status, catalog load timing, and database filesystem capacity during startup:
       - `CPU: <cores> core(s) (<arch>), PID: <pid>`
