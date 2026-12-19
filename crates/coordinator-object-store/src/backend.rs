@@ -150,6 +150,7 @@ impl RuntimeBridge {
 pub struct ObjectBackend {
     kind: ObjectStoreKind,
     bucket_identity: String,
+    bucket_root_identity: String,
     display_uri: String,
     prefix: String,
     store: Arc<dyn ObjectStore>,
@@ -164,6 +165,7 @@ impl fmt::Debug for ObjectBackend {
         f.debug_struct("ObjectBackend")
             .field("kind", &self.kind)
             .field("bucket_identity", &self.bucket_identity)
+            .field("bucket_root_identity", &self.bucket_root_identity)
             .field("display_uri", &self.display_uri)
             .field("prefix", &self.prefix)
             .field("multipart_chunk_size", &self.multipart_chunk_size)
@@ -228,11 +230,16 @@ impl ObjectBackend {
             )
         })?;
 
+        let bucket_identity = cfg.bucket_identity();
+        let prefix = cfg.common.normalized_prefix().to_string();
+        let bucket_root_identity = strip_identity_prefix(&bucket_identity, &prefix);
+
         Ok(Self {
             kind: ObjectStoreKind::S3,
-            bucket_identity: cfg.bucket_identity(),
+            bucket_identity,
+            bucket_root_identity,
             display_uri: cfg.display_uri(),
-            prefix: cfg.common.normalized_prefix().to_string(),
+            prefix,
             store: Arc::new(store),
             runtime,
             metrics: Arc::new(BackendMetrics::default()),
@@ -285,11 +292,16 @@ impl ObjectBackend {
             )
         })?;
 
+        let bucket_identity = cfg.bucket_identity();
+        let prefix = cfg.common.normalized_prefix().to_string();
+        let bucket_root_identity = strip_identity_prefix(&bucket_identity, &prefix);
+
         Ok(Self {
             kind: ObjectStoreKind::R2,
-            bucket_identity: cfg.bucket_identity(),
+            bucket_identity,
+            bucket_root_identity,
             display_uri: cfg.display_uri(),
-            prefix: cfg.common.normalized_prefix().to_string(),
+            prefix,
             store: Arc::new(store),
             runtime,
             metrics: Arc::new(BackendMetrics::default()),
@@ -487,15 +499,17 @@ impl ObjectBackend {
         })?;
 
         let ep_id = endpoint.unwrap_or("aws").trim_end_matches('/');
+        let bucket_root_identity = format!("s3:{ep_id}:{region}:{bucket}");
         let bucket_identity = if prefix.is_empty() {
-            format!("s3:{ep_id}:{region}:{bucket}")
+            bucket_root_identity.clone()
         } else {
-            format!("s3:{ep_id}:{region}:{bucket}/{prefix}")
+            format!("{bucket_root_identity}/{prefix}")
         };
 
         Ok(Self {
             kind: ObjectStoreKind::S3,
             bucket_identity,
+            bucket_root_identity,
             display_uri,
             prefix: prefix.to_string(),
             store: Arc::new(store),
@@ -546,15 +560,17 @@ impl ObjectBackend {
             )
         })?;
 
+        let bucket_root_identity = format!("r2:{endpoint}:{bucket}");
         let bucket_identity = if prefix.is_empty() {
-            format!("r2:{endpoint}:{bucket}")
+            bucket_root_identity.clone()
         } else {
-            format!("r2:{endpoint}:{bucket}/{prefix}")
+            format!("{bucket_root_identity}/{prefix}")
         };
 
         Ok(Self {
             kind: ObjectStoreKind::R2,
             bucket_identity,
+            bucket_root_identity,
             display_uri,
             prefix: prefix.to_string(),
             store: Arc::new(store),
@@ -581,11 +597,15 @@ impl ObjectBackend {
         multipart_chunk_size: u64,
         max_concurrency: usize,
     ) -> Self {
+        let bucket_identity = bucket_identity.into();
+        let prefix = prefix.into().trim_matches('/').to_string();
+        let bucket_root_identity = strip_identity_prefix(&bucket_identity, &prefix);
         Self {
             kind,
-            bucket_identity: bucket_identity.into(),
+            bucket_identity,
+            bucket_root_identity,
             display_uri: display_uri.into(),
-            prefix: prefix.into().trim_matches('/').to_string(),
+            prefix,
             store: memory,
             runtime,
             metrics: Arc::new(BackendMetrics::default()),
@@ -602,6 +622,11 @@ impl ObjectBackend {
     /** Canonical non-secret bucket identity used for shared-bucket replica matching. */
     pub fn bucket_identity(&self) -> &str {
         &self.bucket_identity
+    }
+
+    /** Canonical non-secret bucket root identity without prefix (for same-bucket `CopyObject` checks). */
+    pub fn bucket_root_identity(&self) -> &str {
+        &self.bucket_root_identity
     }
 
     /** Display URI (`s3://...` or `r2://...`) for `system.storage_targets.root_path`. */
@@ -634,15 +659,21 @@ impl ObjectBackend {
         self.metrics.snapshot()
     }
 
-    /** Build the full remote object key for an immutable blob UUID. */
-    pub fn blob_key(&self, blob_id: u128) -> String {
+    /** Build the full remote object key for an immutable blob UUID under an arbitrary prefix. */
+    pub fn blob_key_under(prefix: &str, blob_id: u128) -> String {
         let hex = format!("{blob_id:032x}");
         let shard = &hex[..2];
-        if self.prefix.is_empty() {
+        let trimmed = prefix.trim_matches('/');
+        if trimmed.is_empty() {
             format!("blobs/{shard}/{hex}.blob")
         } else {
-            format!("{}/blobs/{shard}/{hex}.blob", self.prefix)
+            format!("{trimmed}/blobs/{shard}/{hex}.blob")
         }
+    }
+
+    /** Build the full remote object key for an immutable blob UUID. */
+    pub fn blob_key(&self, blob_id: u128) -> String {
+        Self::blob_key_under(&self.prefix, blob_id)
     }
 
     /** Build a remote object key under `<prefix>/_meta/<name>`. */
@@ -1005,6 +1036,35 @@ impl ObjectBackend {
     }
 
     /**
+     * Issue a server-side `CopyObject` within the same bucket from `from_key` to `to_key`
+     * without transferring object bytes through the CoordinatorDB host.
+     *
+     * # Errors
+     *
+     * Returns `OBJECT_STORAGE_ERROR` if either key is invalid, the source object does not exist,
+     * or the remote server-side copy request fails.
+     */
+    pub fn copy_object(&self, from_key: &str, to_key: &str) -> Result<()> {
+        let src = parse_key(from_key)?;
+        let dst = parse_key(to_key)?;
+        let store = Arc::clone(&self.store);
+        let metrics = Arc::clone(&self.metrics);
+        self.runtime.block_on(async move {
+            match store.copy(&src, &dst).await {
+                Ok(()) => {
+                    metrics.put_requests.fetch_add(1, Ordering::Relaxed);
+                    metrics.has_failed.store(false, Ordering::Relaxed);
+                    Ok(())
+                }
+                Err(err) => {
+                    metrics.has_failed.store(true, Ordering::Relaxed);
+                    Err(obj_err("CopyObject", to_key, err))
+                }
+            }
+        })
+    }
+
+    /**
      * Delete a batch of remote object keys using `delete_stream` (up to 1000 per S3/R2 batch).
      * Missing objects (`NotFound`) are treated as already deleted.
      */
@@ -1043,6 +1103,17 @@ impl ObjectBackend {
             Ok(deleted)
         })
     }
+}
+
+fn strip_identity_prefix(identity: &str, prefix: &str) -> String {
+    if prefix.is_empty() {
+        return identity.to_string();
+    }
+    let suffix = format!("/{prefix}");
+    identity
+        .strip_suffix(&suffix)
+        .unwrap_or(identity)
+        .to_string()
 }
 
 fn parse_key(key: &str) -> Result<ObjectPath> {

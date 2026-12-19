@@ -15,6 +15,25 @@ navigation:
 
 All notable changes to CoordinatorDB are documented on this page. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). See [Installation](./get-started/installation.mdx) to download or update `coordinator-db`.
 
+<Update label="December 19, 2026" description="v0.1.24" tags={["Storage", "Operations", "CLI"]}>
+  ## Durable S3 / Cloudflare R2 Object-Storage Backups and Native Copy
+
+  ### Added
+
+  - **Durable S3 / Cloudflare R2 object-storage backups and restores (`coordinator-db backup`, `coordinator-db restore`):**
+    - Upgraded offline backup manifests to structured JSON (`CDBBACKUP3`) and added durable object-blob backup and restore modes that stay completely independent of live merges and remote garbage collection:
+      - Default self-contained local mode downloading every live referenced blob into `disks/<disk>/blobs/<2hex>/<uuid>.blob` with CRC32C verification
+      - `--remote-prefix PREFIX` for fast server-side S3/R2 `CopyObject` into an isolated non-overlapping prefix (zero host blob traffic) and side-by-side prefix override during `restore`
+      - `--remote-connection NAME` for cross-bucket / cross-account disaster-recovery backups and restores via named `<connections>` entries
+      - `--base-backup DIRECTORY` for incremental object-blob deduplication (hard-linking unchanged local blobs or reusing verified unchanged remote backup keys)
+
+  ### Fixed
+
+  - **Object-storage backup durability and restore isolation:**
+    - Fixed `coordinator-db backup` on S3/R2 disks previously saving only local metadata (`meta.ckpt`, `meta.wal`) without preserving remote blobs, preventing backups from becoming unrecoverable after background compaction or remote GC.
+    - Stripped pending `gc_queue` entries from backed-up and restored metadata checkpoints and disabled remote `_meta/` writes during restore verification so restoring never mutates a live bucket's `_meta/latest.json`.
+</Update>
+
 <Update label="December 19, 2026" description="v0.1.23" tags={["Operations", "CLI", "HTTP"]}>
   ## Stateful HTTP Sessions and Richer Startup Diagnostics
 

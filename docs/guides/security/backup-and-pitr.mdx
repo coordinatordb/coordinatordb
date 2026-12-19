@@ -1,6 +1,6 @@
 ---
 title: "Back Up Data and Recover to Any Point in Time"
-description: "Create clean offline backups, enable the recovery journal, and restore a database to the exact second before an accidental mistake."
+description: "Create durable offline backups across local disks and S3 / R2 object storage, run fast server-side remote backups, enable the recovery journal, and restore to the exact second before an accidental mistake."
 language: en
 navigation:
   label: "Backups & Point-in-Time Recovery"
@@ -8,7 +8,7 @@ navigation:
 
 # Back Up Data and Recover to Any Point in Time
 
-Regular backups protect you from disk failure. Turning on the **recovery journal** goes one step further: if someone accidentally drops a table at `10:15:30`, you can rewind the whole database back to `10:15:00`.
+Regular backups protect you from disk failure, bad migrations, and accidental `DROP TABLE`. Turning on the **recovery journal** goes one step further: if someone accidentally drops a table at `10:15:30`, you can rewind the whole database back to `10:15:00`.
 
 ## 1. Turn On the Recovery Journal (`config.xml`)
 
@@ -33,15 +33,23 @@ Stop `coordinator-db serve` briefly so the backup captures a clean checkpointed 
 # Simple single-disk server
 coordinator-db backup \
   --path /var/lib/coordinatordb/data \
-  --to /backups/2026-12-14
+  --to /backups/2026-12-19
 
-# Multi-disk or S3/R2 server (pass --config so extra disks are included)
+# Multi-disk or S3/R2 server — self-contained local backup (downloads all live S3/R2 blobs with CRC32C checks)
 coordinator-db backup \
   --config /etc/coordinatordb/config.xml \
-  --to /backups/2026-12-14
+  --to /backups/2026-12-19
+
+# Large S3/R2 server — fast server-side CopyObject into an isolated prefix (zero host blob traffic)
+coordinator-db backup \
+  --config /etc/coordinatordb/config.xml \
+  --to /backups/2026-12-19 \
+  --remote-prefix backups/2026-12-19
 ```
 
-Start `coordinator-db serve` again right after the backup finishes.
+For daily backups, add `--base-backup /backups/2026-12-18` to hard-link (local mode) or reuse (remote mode) unchanged immutable blobs. For cross-bucket disaster recovery, pass `--remote-connection <connection_name>` referencing a writable `<connection>` in `config.xml`.
+
+Start `coordinator-db serve` again right after the backup finishes. Subsequent background merges, `DROP TABLE`, or remote garbage collection cannot affect your backup because every live blob has been durably copied out of the live prefix.
 
 ## 3. Restore from a Backup
 
@@ -49,31 +57,39 @@ To restore a backup onto a fresh directory (or a brand-new machine):
 
 ```bash
 coordinator-db restore \
-  --from /backups/2026-12-14 \
+  --from /backups/2026-12-19 \
   --path /var/lib/coordinatordb/restored
 ```
 
-If the backup came from a multi-disk config, pass `--config /etc/coordinatordb/config.xml` too.
+If the backup came from a multi-disk or S3/R2 config, pass `--config` too. When testing a restore side by side with a running S3/R2 server, pass `--remote-prefix` (or point `--config` at a fresh `<prefix>`) so restored blobs go into an isolated prefix and never touch live data:
+
+```bash
+coordinator-db restore \
+  --from /backups/2026-12-19 \
+  --path /var/lib/coordinatordb/restored \
+  --config /etc/coordinatordb/config.xml \
+  --remote-prefix cluster-a/shard-1-restored
+```
 
 ## 4. Rewind to an Exact Timestamp (PITR)
 
-Suppose a bad script ran `DROP TABLE orders;` at `10:15:30 UTC` on December 14.
+Suppose a bad script ran `DROP TABLE orders;` at `10:15:30 UTC` on December 19.
 
 Restore your base backup and replay the recovery journal up to `10:15:00 UTC` — 30 seconds before the accident:
 
 ```bash
 coordinator-db restore \
-  --from /backups/2026-12-14 \
+  --from /backups/2026-12-19 \
   --path /var/lib/coordinatordb/restored \
   --journal /var/lib/coordinatordb/recovery_journal/recovery \
-  --at 2026-12-14T10:15:00Z
+  --at 2026-12-19T10:15:00Z
 ```
 
-`restore` copies the base backup, replays every committed change up to `--at`, and opens the database once to verify that everything recovered cleanly.
+`restore` copies the base backup, restores all object-storage blobs (uploading local backup blobs or using server-side `CopyObject`), replays every committed change up to `--at`, and opens the database once to verify that everything recovered cleanly.
 
 ## 5. Verify the Restored Data Before Switching Over
 
-Start a temporary server on a different port to check that `orders` is back and complete:
+Start a temporary server on a different port to check that `orders` is back and complete (if your database uses S3/R2 disks, pass a temporary `restored.xml` whose `<prefix>` matches the restored prefix):
 
 ```bash
 coordinator-db serve --path /var/lib/coordinatordb/restored --addr 127.0.0.1:24799
@@ -86,7 +102,7 @@ coordinator-db client 'coordinatordb://default@127.0.0.1:24799/default' \
   --query "SELECT count() FROM orders"
 ```
 
-Once verified, stop the temporary server and point your production config at the restored directory.
+Once verified, stop the temporary server and point your production config at the restored directory (and restored S3/R2 prefix if applicable).
 
 ## See Also
 

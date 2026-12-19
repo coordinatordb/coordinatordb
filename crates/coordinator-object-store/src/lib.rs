@@ -6,6 +6,7 @@
  */
 
 pub mod backend;
+pub mod backup;
 pub mod cache;
 pub mod metadata;
 pub mod provider;
@@ -14,7 +15,8 @@ pub mod store;
 use std::sync::{Arc, OnceLock};
 
 use coordinator_files::{
-    DiskConfig, DiskKind, FileStore, ObjectStorageCommon, ObjectStoreKind, StoreCaches,
+    DiskConfig, DiskKind, FileStore, ObjectConnectionConfig, ObjectConnectionKind,
+    ObjectStorageCommon, ObjectStoreKind, StoreCaches,
 };
 use coordinator_snapshot::SnapshotPins;
 use coordinator_types::{Error, ErrorCode, Result};
@@ -25,8 +27,15 @@ pub use backend::{
     BackendMetrics, BackendMetricsSnapshot, ObjectBackend, ObjectMultipartWriter,
     ObjectStreamReader, RemoteObjectMeta, RuntimeBridge,
 };
+pub use backup::{
+    ObjectBackupStorageKind, ObjectBackupSummary, ObjectBackupTarget, ObjectBaseBackup,
+    ObjectRestoreSource, ObjectRestoreSummary, backup_object_disk, load_source_snapshot,
+    local_blob_path, normalize_remote_prefix, prefixes_overlap_live_namespace, restore_object_disk,
+};
 pub use cache::LocalBlockCache;
-pub use metadata::{BlobRecord, GcEntry, MetadataSyncState, ObjectMetadataIndex};
+pub use metadata::{
+    BlobRecord, GcEntry, MetadataSyncState, ObjectMetadataIndex, ObjectMetadataSnapshot,
+};
 pub use provider::{
     ConnectionSnapshot, InlineConnectionParams, ObjectConnectionRegistry, RegisteredConnection,
     validate_inline_endpoint,
@@ -41,6 +50,61 @@ fn shared_object_runtime() -> Result<Arc<RuntimeBridge>> {
     }
     let built = Arc::new(RuntimeBridge::new_owned(2)?);
     Ok(Arc::clone(SHARED.get_or_init(|| built)))
+}
+
+/**
+ * Open a standalone [`ObjectBackend`] for a configured S3/R2 [`DiskConfig`] without opening
+ * local metadata or spawning a background GC thread (used by offline backup and restore).
+ *
+ * # Errors
+ *
+ * Returns `CONFIGURATION_ERROR` if `disk` is a local disk or fails client initialization.
+ */
+pub fn open_object_backend(
+    disk: &DiskConfig,
+    runtime_handle: Option<RuntimeHandle>,
+) -> Result<Arc<ObjectBackend>> {
+    let bridge = match runtime_handle {
+        Some(handle) => Arc::new(RuntimeBridge::from_handle(handle)),
+        None => shared_object_runtime()?,
+    };
+    let backend = match &disk.kind {
+        DiskKind::S3(s3) => ObjectBackend::from_s3(s3, bridge)?,
+        DiskKind::R2(r2) => ObjectBackend::from_r2(r2, bridge)?,
+        DiskKind::Local { .. } => {
+            return Err(Error::new(
+                ErrorCode::ConfigurationError,
+                format!(
+                    "disk '{}' is a local disk, not an object storage disk",
+                    disk.name
+                ),
+            ));
+        }
+    };
+    Ok(Arc::new(backend))
+}
+
+/**
+ * Open a standalone [`ObjectBackend`] for a configured external `<connection>` (used by
+ * cross-bucket offline backup and restore).
+ *
+ * # Errors
+ *
+ * Returns `CONFIGURATION_ERROR` if client initialization fails.
+ */
+pub fn open_connection_backend(
+    conn: &ObjectConnectionConfig,
+    runtime_handle: Option<RuntimeHandle>,
+) -> Result<Arc<ObjectBackend>> {
+    let bridge = match runtime_handle {
+        Some(handle) => Arc::new(RuntimeBridge::from_handle(handle)),
+        None => shared_object_runtime()?,
+    };
+    let backend = match &conn.kind {
+        ObjectConnectionKind::S3(s3) => ObjectBackend::from_s3_connection(s3, bridge)?,
+        ObjectConnectionKind::R2(r2) => ObjectBackend::from_r2_connection(r2, bridge)?,
+    };
+    Ok(Arc::new(backend))
 }
 
 /**

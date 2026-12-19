@@ -14,7 +14,11 @@ pub const HELP: &str = "Usage:
   coordinator-db stop [--path PATH] [--config PATH] [--timeout SECONDS] [--force]
   coordinator-db status [--path PATH] [--config PATH]
   coordinator-db backup [--path PATH] [--config PATH] --to DIRECTORY
-  coordinator-db restore --from DIRECTORY [--path PATH] [--config PATH] [--journal DIRECTORY] [--at TIME]
+                        [--remote-prefix PREFIX] [--remote-connection NAME]
+                        [--base-backup DIRECTORY]
+  coordinator-db restore --from DIRECTORY [--path PATH] [--config PATH]
+                         [--journal DIRECTORY] [--at TIME]
+                         [--remote-prefix PREFIX] [--remote-connection NAME]
   coordinator-db client [--tcp] [CONNECTION_STRING] [--ask-password] [client options]
   coordinator-db [--tcp] [CONNECTION_STRING] [--query SQL | --queries-file PATH | SQL] [client options]
 
@@ -31,6 +35,13 @@ Options:
   --config PATH               XML server configuration
   --to DIRECTORY      New backup destination (required for backup)
   --from DIRECTORY    Existing backup image (required for restore)
+  --remote-prefix PREFIX
+                      Isolated S3/R2 prefix for server-side remote backup blobs, or target
+                      prefix override for restore (<PREFIX>/<disk>)
+  --remote-connection NAME
+                      Named S3/R2 <connection> from config.xml for cross-bucket backup/restore
+  --base-backup DIRECTORY
+                      Previous backup directory for incremental object-blob deduplication
   --journal DIRECTORY Committed recovery journal; defaults to the backup's journal
   --at TIME           Restore time: Unix nanoseconds or RFC 3339; defaults to now
   -q, --query SQL     Run SQL; may be repeated and may contain multiple statements
@@ -112,6 +123,9 @@ pub enum Command {
         db: Option<PathBuf>,
         config: Option<PathBuf>,
         to: PathBuf,
+        remote_prefix: Option<String>,
+        remote_connection: Option<String>,
+        base_backup: Option<PathBuf>,
     },
     Restore {
         db: Option<PathBuf>,
@@ -119,6 +133,8 @@ pub enum Command {
         from: PathBuf,
         journal: Option<PathBuf>,
         at: Option<String>,
+        remote_prefix: Option<String>,
+        remote_connection: Option<String>,
     },
     Client {
         connection: ConnectionString,
@@ -202,6 +218,9 @@ pub fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Usage
     let mut config = None;
     let mut to = None;
     let mut from = None;
+    let mut remote_prefix = None;
+    let mut remote_connection = None;
+    let mut base_backup = None;
     let mut journal = None;
     let mut at = None;
     let mut queries = Vec::new();
@@ -335,6 +354,30 @@ pub fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Usage
                     args.next()
                         .ok_or_else(|| usage("--from requires a path", false))?,
                 ));
+            }
+            Some("--remote-prefix") if matches!(mode, Mode::Backup | Mode::Restore) => {
+                remote_prefix = Some(
+                    args.next()
+                        .ok_or_else(|| usage("--remote-prefix requires a prefix", false))?
+                        .into_string()
+                        .map_err(|_| usage("--remote-prefix must be UTF-8", false))?,
+                );
+            }
+            Some("--remote-connection") if matches!(mode, Mode::Backup | Mode::Restore) => {
+                remote_connection = Some(
+                    args.next()
+                        .ok_or_else(|| {
+                            usage("--remote-connection requires a connection name", false)
+                        })?
+                        .into_string()
+                        .map_err(|_| usage("--remote-connection must be UTF-8", false))?,
+                );
+            }
+            Some("--base-backup") if mode == Mode::Backup => {
+                base_backup =
+                    Some(PathBuf::from(args.next().ok_or_else(|| {
+                        usage("--base-backup requires a directory", false)
+                    })?));
             }
             Some("--journal") if mode == Mode::Restore => {
                 journal = Some(PathBuf::from(
@@ -500,6 +543,9 @@ pub fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Usage
             db,
             config,
             to: to.ok_or_else(|| usage("backup requires --to DIRECTORY", false))?,
+            remote_prefix,
+            remote_connection,
+            base_backup,
         },
         Mode::Restore => Command::Restore {
             db,
@@ -507,6 +553,8 @@ pub fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Usage
             from: from.ok_or_else(|| usage("restore requires --from DIRECTORY", false))?,
             journal,
             at,
+            remote_prefix,
+            remote_connection,
         },
         Mode::Client => Command::Client {
             connection: connection.expect("client connection was validated"),
@@ -914,6 +962,94 @@ mod tests {
                 parse_client_args(&["--query", "SELECT 1", flag.as_str(), "1"]).unwrap_err();
             assert_eq!(error.error.error_code(), ErrorCode::ConfigurationError);
             assert!(error.error.message().contains(&flag), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn backup_and_restore_parse_remote_and_incremental_flags() {
+        let cmd = parse_args(
+            [
+                "backup",
+                "--config",
+                "/etc/coordinatordb/config.xml",
+                "--to",
+                "/backups/day2",
+                "--remote-prefix",
+                "backups/day2",
+                "--remote-connection",
+                "dr_r2",
+                "--base-backup",
+                "/backups/day1",
+            ]
+            .into_iter()
+            .map(OsString::from),
+        )
+        .unwrap();
+        assert!(matches!(
+            cmd,
+            Command::Backup {
+                db: None,
+                config: Some(ref cfg),
+                ref to,
+                remote_prefix: Some(ref rp),
+                remote_connection: Some(ref rc),
+                base_backup: Some(ref bb),
+            } if cfg == Path::new("/etc/coordinatordb/config.xml")
+                && to == Path::new("/backups/day2")
+                && rp == "backups/day2"
+                && rc == "dr_r2"
+                && bb == Path::new("/backups/day1")
+        ));
+
+        let cmd = parse_args(
+            [
+                "restore",
+                "--from",
+                "/backups/day2",
+                "--path",
+                "/var/lib/coordinatordb/restored",
+                "--config",
+                "/etc/coordinatordb/config.xml",
+                "--remote-prefix",
+                "restored/test",
+                "--remote-connection",
+                "dr_r2",
+            ]
+            .into_iter()
+            .map(OsString::from),
+        )
+        .unwrap();
+        assert!(matches!(
+            cmd,
+            Command::Restore {
+                db: Some(ref db),
+                config: Some(ref cfg),
+                ref from,
+                journal: None,
+                at: None,
+                remote_prefix: Some(ref rp),
+                remote_connection: Some(ref rc),
+            } if db == Path::new("/var/lib/coordinatordb/restored")
+                && cfg == Path::new("/etc/coordinatordb/config.xml")
+                && from == Path::new("/backups/day2")
+                && rp == "restored/test"
+                && rc == "dr_r2"
+        ));
+
+        for invalid in [
+            &["backup", "--to", "/b", "--remote-prefix"][..],
+            &["backup", "--to", "/b", "--remote-connection"][..],
+            &["backup", "--to", "/b", "--base-backup"][..],
+            &["restore", "--from", "/b", "--base-backup", "/b0"][..],
+            &["restore", "--from", "/b", "--remote-prefix"][..],
+            &["restore", "--from", "/b", "--remote-connection"][..],
+        ] {
+            let error = parse_args(invalid.iter().copied().map(OsString::from)).unwrap_err();
+            assert_eq!(
+                error.error.error_code(),
+                ErrorCode::ConfigurationError,
+                "{invalid:?}"
+            );
         }
     }
 }

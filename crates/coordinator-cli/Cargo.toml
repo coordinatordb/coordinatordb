@@ -63,6 +63,7 @@ base64 = "0.22.1"
 sha2 = "0.10.9"
 subtle = { version = "2.6.1", default-features = false }
 crc32c = "0.6.8"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Shared connection-string parsing, strict component decoding, and TTY-only password input.
 url = "2.5.9"

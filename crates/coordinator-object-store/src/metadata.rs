@@ -135,6 +135,171 @@ struct WalWriter {
 }
 
 /**
+ * Immutable, GC-clean point-in-time snapshot of an [`ObjectMetadataIndex`] used for
+ * self-contained offline backups, remote server-side copies, and restores.
+ */
+#[derive(Debug, Clone)]
+pub struct ObjectMetadataSnapshot {
+    state: MetaState,
+}
+
+impl ObjectMetadataSnapshot {
+    /**
+     * Load a clean metadata snapshot from `dir` (`meta.ckpt` + optional `meta.wal`)
+     * strictly read-only without truncating WAL files or mutating live state.
+     *
+     * Any zero-refcount blobs and pending `gc_queue` entries are stripped so the resulting
+     * snapshot represents only live referenced objects and never schedules stale remote deletes.
+     *
+     * # Errors
+     *
+     * Returns `IO_ERROR` on filesystem errors or `FORMAT_ERROR` / `CHECKSUM_DOESNT_MATCH`
+     * when `meta.ckpt` is corrupt.
+     */
+    pub fn load_dir_read_only(dir: &Path) -> Result<Self> {
+        let ckpt_path = dir.join(CKPT_FILE);
+        let wal_path = dir.join(WAL_FILE);
+        let mut state = if ckpt_path.exists() {
+            read_checkpoint(&ckpt_path)?
+        } else {
+            MetaState::default()
+        };
+        let _ = replay_wal_inner(&wal_path, &mut state, false)?;
+        let mut snapshot = Self { state };
+        snapshot.strip_unreferenced();
+        Ok(snapshot)
+    }
+
+    /**
+     * Load a clean metadata snapshot directly from a `meta.ckpt` file.
+     *
+     * # Errors
+     *
+     * Returns `IO_ERROR`, `FORMAT_ERROR`, or `CHECKSUM_DOESNT_MATCH` on unreadable or corrupt files.
+     */
+    pub fn load_checkpoint_file(path: &Path) -> Result<Self> {
+        let state = read_checkpoint(path)?;
+        let mut snapshot = Self { state };
+        snapshot.strip_unreferenced();
+        Ok(snapshot)
+    }
+
+    /**
+     * Decode a clean metadata snapshot from a zstd-compressed remote `_meta/manifest-<gen>.bin`
+     * payload after verifying its CRC32C checksum.
+     *
+     * # Errors
+     *
+     * Returns `CHECKSUM_DOESNT_MATCH`, `CANNOT_DECOMPRESS`, or `FORMAT_ERROR` on corruption.
+     */
+    pub fn from_compressed_remote(compressed: &[u8], expected_crc: u32) -> Result<Self> {
+        let actual_crc = crc32c::crc32c(compressed);
+        if actual_crc != expected_crc {
+            return Err(Error::new(
+                ErrorCode::ChecksumDoesntMatch,
+                format!(
+                    "remote metadata snapshot checksum mismatch: expected {expected_crc:#x}, got {actual_crc:#x}"
+                ),
+            ));
+        }
+        let raw = zstd::decode_all(compressed).map_err(|err| {
+            Error::new(
+                ErrorCode::CannotDecompress,
+                format!("failed to decompress remote metadata snapshot: {err}"),
+            )
+        })?;
+        let state = decode_checkpoint_bytes(&raw)?;
+        let mut snapshot = Self { state };
+        snapshot.strip_unreferenced();
+        Ok(snapshot)
+    }
+
+    /** Whether this snapshot contains no directories, files, or live blobs. */
+    pub fn is_empty(&self) -> bool {
+        self.state.generation == 0
+            && self.state.root.files.is_empty()
+            && self.state.root.subdirs.is_empty()
+            && self.state.blobs.is_empty()
+    }
+
+    /** All unique live [`BlobRecord`]s referenced by this snapshot, sorted by `blob_id`. */
+    pub fn blobs(&self) -> Vec<BlobRecord> {
+        let mut out: Vec<BlobRecord> = self.state.blobs.values().cloned().collect();
+        out.sort_by_key(|rec| rec.blob_id);
+        out
+    }
+
+    /** Look up one live [`BlobRecord`] by `blob_id`. */
+    pub fn blob(&self, blob_id: u128) -> Option<&BlobRecord> {
+        self.state.blobs.get(&blob_id)
+    }
+
+    /** Number of pending entries in `gc_queue` (always `0` for clean backup snapshots). */
+    pub fn gc_queue_len(&self) -> usize {
+        self.state.gc_queue.len()
+    }
+
+    /**
+     * Rewrite every live blob's `remote_key` according to `new_keys` and clear `gc_queue`.
+     *
+     * # Errors
+     *
+     * Returns `FORMAT_ERROR` if any live `blob_id` in this snapshot has no entry in `new_keys`.
+     */
+    pub fn rewrite_remote_keys(&mut self, new_keys: &HashMap<u128, String>) -> Result<()> {
+        for (&blob_id, rec) in &mut self.state.blobs {
+            let Some(new_key) = new_keys.get(&blob_id) else {
+                return Err(Error::format(format!(
+                    "missing rewritten remote key for live blob {blob_id:032x}"
+                )));
+            };
+            rec.remote_key = new_key.clone();
+        }
+        self.state.gc_queue.clear();
+        Ok(())
+    }
+
+    /**
+     * Atomically write a clean `meta.ckpt` (with empty `gc_queue`) into `dir` and remove any
+     * stale `meta.wal` file.
+     *
+     * # Errors
+     *
+     * Returns `IO_ERROR` if the directory or checkpoint file cannot be written.
+     */
+    pub fn write_clean_dir(&self, dir: &Path) -> Result<()> {
+        fs::create_dir_all(dir).map_err(|err| {
+            Error::new(
+                ErrorCode::IoError,
+                format!("cannot create object metadata dir {}: {err}", dir.display()),
+            )
+        })?;
+        let mut clean = self.state.clone();
+        clean.blobs.retain(|_, rec| rec.refcount > 0);
+        clean.gc_queue.clear();
+        write_checkpoint(dir, &clean)?;
+        let wal_path = dir.join(WAL_FILE);
+        if wal_path.exists() {
+            fs::remove_file(&wal_path).map_err(|err| {
+                Error::new(
+                    ErrorCode::IoError,
+                    format!(
+                        "cannot remove stale metadata WAL {}: {err}",
+                        wal_path.display()
+                    ),
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    fn strip_unreferenced(&mut self) {
+        self.state.blobs.retain(|_, rec| rec.refcount > 0);
+        self.state.gc_queue.clear();
+    }
+}
+
+/**
  * Durable local path-to-blob metadata index with O(1) `hard_link`, atomic `rename_dir`,
  * open-after-unlink handle pinning, crash-safe `gc_queue`, and zstd snapshot export/import.
  */
@@ -1085,22 +1250,31 @@ fn reset_wal(dir: &Path, wal: &mut WalWriter) -> Result<()> {
 }
 
 fn replay_wal(wal_path: &Path, state: &mut MetaState) -> Result<u64> {
+    replay_wal_inner(wal_path, state, true)
+}
+
+fn replay_wal_inner(
+    wal_path: &Path,
+    state: &mut MetaState,
+    truncate_torn_tail: bool,
+) -> Result<u64> {
     if !wal_path.exists() {
         return Ok(0);
     }
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(wal_path)
-        .map_err(|err| {
-            Error::new(
-                ErrorCode::IoError,
-                format!(
-                    "cannot open metadata WAL {} for replay: {err}",
-                    wal_path.display()
-                ),
-            )
-        })?;
+    let mut file = if truncate_torn_tail {
+        OpenOptions::new().read(true).write(true).open(wal_path)
+    } else {
+        File::open(wal_path)
+    }
+    .map_err(|err| {
+        Error::new(
+            ErrorCode::IoError,
+            format!(
+                "cannot open metadata WAL {} for replay: {err}",
+                wal_path.display()
+            ),
+        )
+    })?;
     let mut valid_offset = 0u64;
     let mut header = [0u8; 8];
     loop {
@@ -1118,7 +1292,7 @@ fn replay_wal(wal_path: &Path, state: &mut MetaState) -> Result<u64> {
         let expected_crc = u32::from_be_bytes(header[4..8].try_into().expect("4 bytes"));
         let mut payload = vec![0u8; len];
         if file.read_exact(&mut payload).is_err() {
-            // Torn tail from crash: truncate cleanly at the last valid frame boundary.
+            // Torn tail from crash: stop at the last valid frame boundary.
             break;
         }
         if crc32c::crc32c(&payload) != expected_crc {
@@ -1130,10 +1304,12 @@ fn replay_wal(wal_path: &Path, state: &mut MetaState) -> Result<u64> {
         let _ = apply_op_to_state(state, &op, None);
         valid_offset += 8 + len as u64;
     }
-    let total_len = file.metadata().map(|m| m.len()).unwrap_or(valid_offset);
-    if total_len > valid_offset {
-        let _ = file.set_len(valid_offset);
-        let _ = file.sync_all();
+    if truncate_torn_tail {
+        let total_len = file.metadata().map(|m| m.len()).unwrap_or(valid_offset);
+        if total_len > valid_offset {
+            let _ = file.set_len(valid_offset);
+            let _ = file.sync_all();
+        }
     }
     Ok(valid_offset)
 }

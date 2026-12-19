@@ -1,22 +1,109 @@
-/*! Consistent offline base backups and physical point-in-time restore over per-database `<db>-head.cdb` and `<db>-data-N.cdb` files. */
+/*!
+ * Consistent offline backups and physical point-in-time restore over per-database
+ * `<db>-head.cdb` / `<db>-data-N.cdb` container files and S3 / Cloudflare R2 object storage disks.
+ *
+ * Object storage disks are always backed up durably (never as bare pointers into live prefixes
+ * that background compaction or remote GC could later delete):
+ *
+ * - **Local self-contained mode (default):** downloads every live referenced blob into
+ *   `<backup>/disks/<disk>/blobs/<2hex>/<uuid>.blob` with CRC32C verification (optionally
+ *   hard-linking unchanged blobs from `--base-backup`).
+ * - **Remote server-side copy mode (`--remote-prefix`):** copies live referenced blobs inside the
+ *   same S3/R2 bucket into an isolated `<prefix>/<disk>/blobs/...` namespace using native
+ *   server-side `CopyObject` without transferring bytes through the CoordinatorDB host.
+ * - **Cross-bucket remote mode (`--remote-connection`):** copies live referenced blobs into a
+ *   named `<connection>` from `config.xml` (using `CopyObject` when sharing a bucket or
+ *   bounded-memory streaming with CRC32C verification across buckets).
+ */
 
 use crate::{CliResult, config, server};
 use coordinator::{EngineConfig, Error, ErrorCode};
 use coordinator_files::{
-    DatabaseDir, DiskKind, DiskRegistry, DiskType, FileStore, PRIMARY_DB_FILE, StorageConfig,
-    is_container_file_name,
+    DatabaseDir, DiskConfig, DiskKind, DiskRegistry, FileStore, ObjectConnectionConfig,
+    PRIMARY_DB_FILE, StorageConfig, is_container_file_name,
 };
+use coordinator_object_store::{
+    ObjectBackend, ObjectBackupStorageKind, ObjectBackupSummary, ObjectBackupTarget,
+    ObjectBaseBackup, ObjectRestoreSource, backup_object_disk, normalize_remote_prefix,
+    open_connection_backend, open_object_backend, restore_object_disk,
+};
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const MAGIC: &str = "CDBBACKUP2\n";
+const FORMAT_V3: &str = "CDBBACKUP3";
+const LEGACY_FORMAT_V2: &str = "CDBBACKUP2";
 
-/** Write a consistent base image by checkpointing and copying every `<db>-head.cdb` and `<db>-data-N.cdb` file. */
+/** Options controlling object-storage placement and incremental deduplication during `backup`. */
+#[derive(Debug, Default, Clone)]
+pub(crate) struct BackupOptions {
+    /** Isolated remote prefix for server-side S3/R2 backup blobs (`<prefix>/<disk>/blobs/...`). */
+    pub remote_prefix: Option<String>,
+    /** Named S3/R2 `<connection>` from `config.xml` for cross-bucket backups. */
+    pub remote_connection: Option<String>,
+    /** Previous `CDBBACKUP3` backup directory for incremental object-blob reuse. */
+    pub base_backup: Option<PathBuf>,
+}
+
+/** Options controlling object-storage source/target resolution during `restore`. */
+#[derive(Debug, Default, Clone)]
+pub(crate) struct RestoreOptions {
+    /** Optional target prefix override (`<prefix>/<disk>`) for restored object storage disks. */
+    pub remote_prefix: Option<String>,
+    /** Optional named S3/R2 `<connection>` holding remote backup blobs when restoring across buckets. */
+    pub remote_connection: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BackupManifest {
+    format: String,
+    timestamp_ns: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    base_backup: Option<String>,
+    disks: Vec<BackupDiskEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum BackupDiskEntry {
+    Local {
+        name: String,
+    },
+    ObjectStorage {
+        name: String,
+        blob_storage: ObjectBackupStorageKind,
+        source_bucket_root: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        remote_bucket_root: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        remote_prefix: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        remote_connection: Option<String>,
+        blob_count: usize,
+        blob_bytes: u64,
+        reused_blobs: usize,
+        copied_blobs: usize,
+    },
+}
+
+/**
+ * Write a consistent offline base backup: checkpoint and copy every local `.cdb` container file,
+ * and back up every S3 / R2 object storage disk durably according to `options`.
+ *
+ * # Errors
+ *
+ * Returns `INVALID_ARGUMENT` if `destination` already exists or a remote prefix is invalid/unsafe,
+ * `CONFIGURATION_ERROR` if remote options do not match configured disks/connections,
+ * `OBJECT_STORAGE_ERROR` / `CHECKSUM_DOESNT_MATCH` on remote blob failures, or `IO_ERROR` on
+ * local filesystem errors. Any partial local directory and newly created remote backup blobs are
+ * cleaned up automatically on failure.
+ */
 pub(crate) fn backup(
     database: &Path,
     destination: &Path,
     storage: &StorageConfig,
+    options: &BackupOptions,
 ) -> CliResult<()> {
     if destination.exists() {
         return Err(Error::new(
@@ -27,81 +114,224 @@ pub(crate) fn backup(
             ),
         ));
     }
-    let (owner, extra_containers, files) = open_store(database, storage)?;
+    storage.validate()?;
+
+    let has_object_disks = storage
+        .disks
+        .iter()
+        .any(|d| matches!(d.kind, DiskKind::S3(_) | DiskKind::R2(_)));
+    if (options.remote_prefix.is_some() || options.remote_connection.is_some()) && !has_object_disks
+    {
+        return Err(Error::new(
+            ErrorCode::ConfigurationError,
+            "--remote-prefix and --remote-connection require at least one S3 or R2 disk in --config",
+        ));
+    }
+
+    let normalized_remote_prefix = options
+        .remote_prefix
+        .as_deref()
+        .map(normalize_remote_prefix)
+        .transpose()?;
+
+    let remote_conn = match options.remote_connection.as_deref() {
+        Some(name) => {
+            let conn = find_connection(storage, name)?;
+            if conn.common().read_only {
+                return Err(Error::new(
+                    ErrorCode::ObjectStorageReadOnly,
+                    format!("backup target connection '{name}' is configured as read_only"),
+                ));
+            }
+            let backend = open_connection_backend(conn, None)?;
+            Some((name.to_string(), backend))
+        }
+        None => None,
+    };
+
+    let base_manifest = match options.base_backup.as_deref() {
+        Some(base_dir) => Some((base_dir.to_path_buf(), read_manifest(base_dir)?)),
+        None => None,
+    };
+
+    // Acquire the exclusive lock on `system-head.cdb` and checkpoint all local `.cdb` containers.
+    // Object disks are inspected read-only via `ObjectBackend` + `ObjectMetadataSnapshot` without
+    // starting background GC threads or mutating live remote metadata.
+    let (owner, extra_containers) = open_local_containers(database, storage)?;
     owner.flush_and_checkpoint()?;
     for container in &extra_containers {
         container.flush_and_checkpoint()?;
     }
-    // Sync object-storage metadata snapshots so remote disks are consistent with local catalog.
-    let _ = files.sync_remote_metadata(None);
+
     std::fs::create_dir(destination)?;
-    let result = (|| {
-        let mut disks = Vec::new();
-        for disk in files.disk_names() {
-            if let Some(info) = files.disk_info(&disk)?
-                && info.disk_type == DiskType::ObjectStorage
-            {
-                // Object storage blobs live durably in S3/R2; copy only the compact local metadata index.
-                if let Some(cfg) = storage.disks.iter().find(|d| d.name == disk)
-                    && let Some(common) = cfg.object_common()
-                {
-                    copy_object_metadata(
-                        &common.metadata_path,
-                        &destination.join("disks").join(&disk),
-                    )?;
-                    disks.push(disk);
+    let mut created_remote_batches: Vec<(Arc<ObjectBackend>, Vec<String>)> = Vec::new();
+    let result = (|| -> CliResult<(u64, usize, usize, usize)> {
+        let mut disk_entries = Vec::new();
+        let mut total_blobs = 0usize;
+        let mut total_reused = 0usize;
+        let mut total_copied = 0usize;
+
+        copy_segments(database, &destination.join("disks").join("default"))?;
+        disk_entries.push(BackupDiskEntry::Local {
+            name: "default".to_string(),
+        });
+
+        for disk in &storage.disks {
+            let disk_dest = destination.join("disks").join(&disk.name);
+            match &disk.kind {
+                DiskKind::Local { path } => {
+                    copy_segments(path, &disk_dest)?;
+                    disk_entries.push(BackupDiskEntry::Local {
+                        name: disk.name.clone(),
+                    });
                 }
-                continue;
+                DiskKind::S3(_) | DiskKind::R2(_) => {
+                    let common = disk
+                        .object_common()
+                        .expect("object disk has ObjectStorageCommon");
+                    let source_backend = open_object_backend(disk, None)?;
+
+                    let base_disk_dir = base_manifest
+                        .as_ref()
+                        .map(|(dir, _)| dir.join("disks").join(&disk.name));
+                    let base_backup = find_object_base_backup(
+                        base_manifest.as_ref().map(|(_, m)| m),
+                        base_disk_dir.as_deref(),
+                        &disk.name,
+                    );
+
+                    let summary: ObjectBackupSummary =
+                        if let Some((conn_name, conn_backend)) = &remote_conn {
+                            let target_prefix = combine_remote_disk_prefix(
+                                conn_backend.prefix(),
+                                normalized_remote_prefix.as_deref(),
+                                &disk.name,
+                            )?;
+                            backup_object_disk(
+                                &common.metadata_path,
+                                &source_backend,
+                                common.remote_metadata_sync,
+                                &disk_dest,
+                                ObjectBackupTarget::Remote {
+                                    target_backend: conn_backend,
+                                    target_prefix: &target_prefix,
+                                    target_connection: Some(conn_name.as_str()),
+                                },
+                                base_backup,
+                            )?
+                        } else if let Some(prefix) = normalized_remote_prefix.as_deref() {
+                            let target_prefix = format!("{prefix}/{}", disk.name);
+                            backup_object_disk(
+                                &common.metadata_path,
+                                &source_backend,
+                                common.remote_metadata_sync,
+                                &disk_dest,
+                                ObjectBackupTarget::Remote {
+                                    target_backend: &source_backend,
+                                    target_prefix: &target_prefix,
+                                    target_connection: None,
+                                },
+                                base_backup,
+                            )?
+                        } else {
+                            backup_object_disk(
+                                &common.metadata_path,
+                                &source_backend,
+                                common.remote_metadata_sync,
+                                &disk_dest,
+                                ObjectBackupTarget::Local,
+                                base_backup,
+                            )?
+                        };
+
+                    if !summary.newly_created_remote_keys.is_empty() {
+                        let cleanup_backend = remote_conn
+                            .as_ref()
+                            .map(|(_, b)| Arc::clone(b))
+                            .unwrap_or_else(|| Arc::clone(&source_backend));
+                        created_remote_batches
+                            .push((cleanup_backend, summary.newly_created_remote_keys.clone()));
+                    }
+
+                    total_blobs += summary.blob_count;
+                    total_reused += summary.reused_blobs;
+                    total_copied += summary.copied_blobs;
+                    disk_entries.push(BackupDiskEntry::ObjectStorage {
+                        name: disk.name.clone(),
+                        blob_storage: summary.blob_storage,
+                        source_bucket_root: summary.source_bucket_root,
+                        remote_bucket_root: summary.remote_bucket_root,
+                        remote_prefix: summary.remote_prefix,
+                        remote_connection: summary.remote_connection,
+                        blob_count: summary.blob_count,
+                        blob_bytes: summary.blob_bytes,
+                        reused_blobs: summary.reused_blobs,
+                        copied_blobs: summary.copied_blobs,
+                    });
+                }
             }
-            let source = PathBuf::from(files.disk_path(&disk)?);
-            copy_segments(&source, &destination.join("disks").join(&disk))?;
-            disks.push(disk);
         }
+
         let timestamp = now_ns();
-        let mut manifest = MAGIC.to_string();
-        manifest.push_str(&format!("{timestamp}\n"));
-        for disk in disks {
-            manifest.push_str(&disk);
-            manifest.push('\n');
-        }
-        let manifest_path = destination.join("manifest");
-        let mut file = std::fs::File::create_new(manifest_path)?;
-        std::io::Write::write_all(&mut file, manifest.as_bytes())?;
-        file.sync_all()?;
-        Ok(timestamp)
+        let manifest = BackupManifest {
+            format: FORMAT_V3.to_string(),
+            timestamp_ns: timestamp,
+            base_backup: options
+                .base_backup
+                .as_ref()
+                .map(|p| p.display().to_string()),
+            disks: disk_entries,
+        };
+        write_manifest(&destination.join("manifest"), &manifest)?;
+        Ok((timestamp, total_blobs, total_reused, total_copied))
     })();
+
+    drop(extra_containers);
+    drop(owner);
+
     match result {
-        Ok(timestamp) => {
-            println!("Backup created at {timestamp}: {}", destination.display());
+        Ok((timestamp, total_blobs, total_reused, total_copied)) => {
+            if has_object_disks {
+                println!(
+                    "Backup created at {timestamp}: {} ({total_blobs} object blob(s): {total_copied} copied, {total_reused} reused)",
+                    destination.display()
+                );
+            } else {
+                println!("Backup created at {timestamp}: {}", destination.display());
+            }
             Ok(())
         }
         Err(error) => {
             let _ = std::fs::remove_dir_all(destination);
+            for (backend, keys) in created_remote_batches {
+                let _ = backend.delete_batch(&keys);
+            }
             Err(error)
         }
     }
 }
 
-/** Restore a base image, replay optional committed groups up to `at_ns`, and validate recovery. */
+/**
+ * Restore a `CDBBACKUP3` base image (local containers and durable object-storage blobs),
+ * replay optional committed PITR groups up to `at_ns`, and validate recovery.
+ *
+ * # Errors
+ *
+ * Returns `FORMAT_ERROR` on unknown or legacy manifests, `INVALID_ARGUMENT` if `at_ns` precedes
+ * the backup or `database` already contains `system-head.cdb`, `CONFIGURATION_ERROR` if configured
+ * disks/connections do not match the backup, `CHECKSUM_DOESNT_MATCH` on corrupt backup blobs,
+ * or `OBJECT_STORAGE_ERROR` / `IO_ERROR` on transfer failures.
+ */
 pub(crate) fn restore(
     backup: &Path,
     database: &Path,
     journal: Option<&Path>,
     at_ns: Option<u64>,
     mut storage: StorageConfig,
+    options: &RestoreOptions,
 ) -> CliResult<()> {
-    let manifest = std::fs::read_to_string(backup.join("manifest"))?;
-    let mut lines = manifest.lines();
-    if lines.next() != Some(MAGIC.trim_end()) {
-        return Err(Error::new(
-            ErrorCode::FormatError,
-            "backup manifest has an unknown format",
-        ));
-    }
-    let base_ns = lines
-        .next()
-        .and_then(|value| value.parse::<u64>().ok())
-        .ok_or_else(|| Error::new(ErrorCode::FormatError, "backup timestamp is invalid"))?;
+    let manifest = read_manifest(backup)?;
+    let base_ns = manifest.timestamp_ns;
     let at_ns = at_ns.unwrap_or_else(now_ns);
     if at_ns < base_ns {
         return Err(Error::new(
@@ -109,7 +339,6 @@ pub(crate) fn restore(
             "restore time must not precede the base backup",
         ));
     }
-    let disks: Vec<&str> = lines.collect();
     if database.join(PRIMARY_DB_FILE).exists() {
         return Err(Error::new(
             ErrorCode::InvalidArgument,
@@ -119,6 +348,53 @@ pub(crate) fn restore(
             ),
         ));
     }
+
+    let prefix_override = options
+        .remote_prefix
+        .as_deref()
+        .map(normalize_remote_prefix)
+        .transpose()?;
+
+    if let Some(prefix) = prefix_override.as_deref() {
+        for disk in &mut storage.disks {
+            match &mut disk.kind {
+                DiskKind::S3(s3) => s3.common.prefix = format!("{prefix}/{}", disk.name),
+                DiskKind::R2(r2) => r2.common.prefix = format!("{prefix}/{}", disk.name),
+                DiskKind::Local { .. } => {}
+            }
+        }
+    }
+    storage.validate()?;
+
+    // Pre-validate every disk entry in the manifest before creating destination files.
+    for entry in &manifest.disks {
+        match entry {
+            BackupDiskEntry::Local { name } if name == "default" => {}
+            BackupDiskEntry::Local { name } => {
+                let cfg = find_disk(&storage, name)?;
+                if !matches!(cfg.kind, DiskKind::Local { .. }) {
+                    return Err(Error::new(
+                        ErrorCode::ConfigurationError,
+                        format!(
+                            "backup disk '{name}' is local, but restore configuration defines it as object storage"
+                        ),
+                    ));
+                }
+            }
+            BackupDiskEntry::ObjectStorage { name, .. } => {
+                let cfg = find_disk(&storage, name)?;
+                if !matches!(cfg.kind, DiskKind::S3(_) | DiskKind::R2(_)) {
+                    return Err(Error::new(
+                        ErrorCode::ConfigurationError,
+                        format!(
+                            "backup disk '{name}' is object storage, but restore configuration defines it as local"
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
     std::fs::create_dir_all(database)?;
     for disk in &mut storage.disks {
         match &mut disk.kind {
@@ -137,65 +413,176 @@ pub(crate) fn restore(
         }
     }
 
-    // Copy segment/metadata files before opening `DatabaseDir` so the container loads the restored image.
-    for disk in &disks {
-        if *disk == "default" {
-            copy_segments(&backup.join("disks").join(disk), database)?;
-            continue;
-        }
-        let cfg = storage
-            .disks
-            .iter()
-            .find(|d| d.name == *disk)
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::ConfigurationError,
-                    format!("restore configuration has no disk {disk}"),
-                )
-            })?;
-        match &cfg.kind {
-            DiskKind::Local { path } => {
-                copy_segments(&backup.join("disks").join(disk), path)?;
+    let mut total_restored_blobs = 0usize;
+    let mut total_native_copied = 0usize;
+    let mut total_skipped_blobs = 0usize;
+    let mut had_object_disks = false;
+
+    // Copy local segment files and restore object-storage blobs + clean metadata checkpoints
+    // before opening `DatabaseDir` so the container loads the restored image.
+    for entry in &manifest.disks {
+        match entry {
+            BackupDiskEntry::Local { name } if name == "default" => {
+                copy_segments(&backup.join("disks").join(name), database)?;
             }
-            DiskKind::S3(s3) => {
-                copy_object_metadata(&backup.join("disks").join(disk), &s3.common.metadata_path)?;
+            BackupDiskEntry::Local { name } => {
+                let cfg = find_disk(&storage, name)?;
+                if let DiskKind::Local { path } = &cfg.kind {
+                    copy_segments(&backup.join("disks").join(name), path)?;
+                }
             }
-            DiskKind::R2(r2) => {
-                copy_object_metadata(&backup.join("disks").join(disk), &r2.common.metadata_path)?;
+            BackupDiskEntry::ObjectStorage {
+                name,
+                blob_storage,
+                remote_bucket_root,
+                remote_connection,
+                ..
+            } => {
+                had_object_disks = true;
+                let cfg = find_disk(&storage, name)?;
+                let common = cfg.object_common().expect("validated object storage disk");
+                let target_backend = open_object_backend(cfg, None)?;
+                let disk_backup_dir = backup.join("disks").join(name);
+
+                let summary = match blob_storage {
+                    ObjectBackupStorageKind::Local => restore_object_disk(
+                        &disk_backup_dir,
+                        &common.metadata_path,
+                        &target_backend,
+                        ObjectRestoreSource::Local,
+                    )?,
+                    ObjectBackupStorageKind::RemoteSameBucket => {
+                        let backup_root = remote_bucket_root.as_deref().unwrap_or_default();
+                        if let Some(conn_name) = options.remote_connection.as_deref() {
+                            let conn = find_connection(&storage, conn_name)?;
+                            let source_backend = open_connection_backend(conn, None)?;
+                            restore_object_disk(
+                                &disk_backup_dir,
+                                &common.metadata_path,
+                                &target_backend,
+                                ObjectRestoreSource::Remote {
+                                    source_backend: &source_backend,
+                                    backup_bucket_root: backup_root,
+                                },
+                            )?
+                        } else {
+                            restore_object_disk(
+                                &disk_backup_dir,
+                                &common.metadata_path,
+                                &target_backend,
+                                ObjectRestoreSource::Remote {
+                                    source_backend: &target_backend,
+                                    backup_bucket_root: backup_root,
+                                },
+                            )?
+                        }
+                    }
+                    ObjectBackupStorageKind::RemoteConnection => {
+                        let backup_root = remote_bucket_root.as_deref().unwrap_or_default();
+                        let conn_name = options
+                            .remote_connection
+                            .as_deref()
+                            .or(remote_connection.as_deref())
+                            .ok_or_else(|| {
+                                Error::new(
+                                    ErrorCode::ConfigurationError,
+                                    format!(
+                                        "backup disk '{name}' stored blobs in a remote connection; pass --remote-connection NAME"
+                                    ),
+                                )
+                            })?;
+                        let conn = find_connection(&storage, conn_name)?;
+                        let source_backend = open_connection_backend(conn, None)?;
+                        restore_object_disk(
+                            &disk_backup_dir,
+                            &common.metadata_path,
+                            &target_backend,
+                            ObjectRestoreSource::Remote {
+                                source_backend: &source_backend,
+                                backup_bucket_root: backup_root,
+                            },
+                        )?
+                    }
+                };
+                total_restored_blobs += summary.restored_blobs;
+                total_native_copied += summary.native_copied_blobs;
+                total_skipped_blobs += summary.skipped_existing_blobs;
             }
         }
     }
 
-    let (owner, extra_containers, files) = open_store(database, &storage)?;
-    let journal = journal
+    let journal_path = journal
         .map(Path::to_path_buf)
         .unwrap_or_else(|| backup.join("recovery"));
-    let applied = coordinator_files::restore_groups(&*files, &journal, base_ns, at_ns)?;
-    if applied > 0 {
-        owner.flush_and_checkpoint()?;
-        for container in &extra_containers {
-            container.flush_and_checkpoint()?;
+    let applied = if journal_path.join("groups").is_dir() {
+        let mut replay_storage = storage.clone();
+        disable_remote_metadata_sync(&mut replay_storage);
+        let (owner, extra_containers, files) = open_store(database, &replay_storage)?;
+        let applied = coordinator_files::restore_groups(&*files, &journal_path, base_ns, at_ns)?;
+        if applied > 0 {
+            owner.flush_and_checkpoint()?;
+            for container in &extra_containers {
+                container.flush_and_checkpoint()?;
+            }
         }
-    }
-    drop(files);
-    drop(extra_containers);
-    drop(owner);
+        drop(files);
+        drop(extra_containers);
+        drop(owner);
+        applied
+    } else {
+        0
+    };
+
+    // Verify recovery by opening the restored database once without mutating remote `_meta/`.
+    let mut verify_storage = storage.clone();
+    disable_remote_metadata_sync(&mut verify_storage);
     let config = EngineConfig {
-        storage,
+        storage: verify_storage,
         ..EngineConfig::default()
     };
     let engine = coordinator::Connection::open_with_config(database, config)?;
     drop(engine);
-    println!(
-        "Restored at {at_ns} with {applied} committed groups: {}",
-        database.display()
-    );
+
+    if had_object_disks {
+        if let Some(prefix) = prefix_override.as_deref() {
+            println!(
+                "Restored at {at_ns} with {applied} committed groups ({total_restored_blobs} object blob(s) restored, {total_native_copied} native-copied, {total_skipped_blobs} already present; remote prefix override: {prefix}/<disk>): {}",
+                database.display()
+            );
+        } else {
+            println!(
+                "Restored at {at_ns} with {applied} committed groups ({total_restored_blobs} object blob(s) restored, {total_native_copied} native-copied, {total_skipped_blobs} already present): {}",
+                database.display()
+            );
+        }
+    } else {
+        println!(
+            "Restored at {at_ns} with {applied} committed groups: {}",
+            database.display()
+        );
+    }
     Ok(())
 }
 
 type OpenedStore = (Arc<DatabaseDir>, Vec<Arc<DatabaseDir>>, Arc<dyn FileStore>);
 
-/** Open one locked database directory and its configured disk registry. */
+/** Open only the local database containers (acquiring exclusive locks without spawning object GC). */
+fn open_local_containers(
+    database: &Path,
+    storage: &StorageConfig,
+) -> CliResult<(Arc<DatabaseDir>, Vec<Arc<DatabaseDir>>)> {
+    let owner = Arc::new(DatabaseDir::open(database)?);
+    let mut extra_containers = Vec::new();
+    for disk in &storage.disks {
+        if let DiskKind::Local { path } = &disk.kind {
+            std::fs::create_dir_all(path)?;
+            extra_containers.push(Arc::new(DatabaseDir::open(path)?));
+        }
+    }
+    Ok((owner, extra_containers))
+}
+
+/** Open one locked database directory and its full configured disk registry (used for PITR replay). */
 fn open_store(database: &Path, storage: &StorageConfig) -> CliResult<OpenedStore> {
     storage.validate()?;
     let owner = Arc::new(DatabaseDir::open(database)?);
@@ -230,16 +617,136 @@ fn open_store(database: &Path, storage: &StorageConfig) -> CliResult<OpenedStore
     Ok((owner, extra_containers, Arc::new(files)))
 }
 
-/** Copy compact object-storage metadata index files (`meta.ckpt`, `meta.wal`) without downloading remote blobs. */
-fn copy_object_metadata(source: &Path, destination: &Path) -> CliResult<()> {
-    std::fs::create_dir_all(destination)?;
-    for name in ["meta.ckpt", "meta.wal"] {
-        let src = source.join(name);
-        if src.is_file() {
-            std::fs::copy(&src, destination.join(name))?;
+fn disable_remote_metadata_sync(storage: &mut StorageConfig) {
+    for disk in &mut storage.disks {
+        match &mut disk.kind {
+            DiskKind::S3(s3) => s3.common.remote_metadata_sync = false,
+            DiskKind::R2(r2) => r2.common.remote_metadata_sync = false,
+            DiskKind::Local { .. } => {}
         }
     }
+}
+
+fn find_disk<'a>(storage: &'a StorageConfig, name: &str) -> CliResult<&'a DiskConfig> {
+    storage
+        .disks
+        .iter()
+        .find(|d| d.name == name)
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::ConfigurationError,
+                format!("restore configuration has no disk {name}"),
+            )
+        })
+}
+
+fn find_connection<'a>(
+    storage: &'a StorageConfig,
+    name: &str,
+) -> CliResult<&'a ObjectConnectionConfig> {
+    storage
+        .connections
+        .iter()
+        .find(|c| c.name == name)
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::ConfigurationError,
+                format!("configuration has no <connection> named {name:?}"),
+            )
+        })
+}
+
+fn combine_remote_disk_prefix(
+    conn_prefix: &str,
+    cli_prefix: Option<&str>,
+    disk_name: &str,
+) -> CliResult<String> {
+    let conn_trimmed = conn_prefix.trim_matches('/');
+    let base = match (conn_trimmed.is_empty(), cli_prefix) {
+        (true, None) => {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                "--remote-connection requires --remote-prefix when the connection has no <prefix>",
+            ));
+        }
+        (true, Some(cli)) => cli.to_string(),
+        (false, None) => conn_trimmed.to_string(),
+        (false, Some(cli)) => format!("{conn_trimmed}/{cli}"),
+    };
+    normalize_remote_prefix(&format!("{base}/{disk_name}"))
+}
+
+fn find_object_base_backup<'a>(
+    base_manifest: Option<&'a BackupManifest>,
+    base_disk_dir: Option<&'a Path>,
+    disk_name: &str,
+) -> Option<ObjectBaseBackup<'a>> {
+    let manifest = base_manifest?;
+    let disk_dir = base_disk_dir?;
+    manifest.disks.iter().find_map(|entry| match entry {
+        BackupDiskEntry::ObjectStorage {
+            name,
+            blob_storage: ObjectBackupStorageKind::Local,
+            ..
+        } if name == disk_name => Some(ObjectBaseBackup::Local { disk_dir }),
+        BackupDiskEntry::ObjectStorage {
+            name,
+            blob_storage:
+                ObjectBackupStorageKind::RemoteSameBucket
+                | ObjectBackupStorageKind::RemoteConnection,
+            remote_bucket_root: Some(bucket_root),
+            ..
+        } if name == disk_name => Some(ObjectBaseBackup::Remote {
+            disk_dir,
+            bucket_root: bucket_root.as_str(),
+        }),
+        _ => None,
+    })
+}
+
+fn write_manifest(path: &Path, manifest: &BackupManifest) -> CliResult<()> {
+    let json = serde_json::to_string_pretty(manifest)
+        .map_err(|err| Error::internal(format!("failed serializing backup manifest: {err}")))?;
+    let mut file = std::fs::File::create_new(path)?;
+    std::io::Write::write_all(&mut file, json.as_bytes())?;
+    std::io::Write::write_all(&mut file, b"\n")?;
+    file.sync_all()?;
     Ok(())
+}
+
+fn read_manifest(backup: &Path) -> CliResult<BackupManifest> {
+    let path = backup.join("manifest");
+    let raw = std::fs::read_to_string(&path).map_err(|err| {
+        Error::new(
+            ErrorCode::IoError,
+            format!("cannot read backup manifest {}: {err}", path.display()),
+        )
+    })?;
+    if raw.starts_with(LEGACY_FORMAT_V2) {
+        return Err(Error::new(
+            ErrorCode::FormatError,
+            "backup manifest uses unsupported legacy format CDBBACKUP2; create a fresh backup with the current coordinator-db",
+        ));
+    }
+    let manifest: BackupManifest = serde_json::from_str(&raw).map_err(|err| {
+        Error::new(
+            ErrorCode::FormatError,
+            format!(
+                "backup manifest {} has an unknown format: {err}",
+                path.display()
+            ),
+        )
+    })?;
+    if manifest.format != FORMAT_V3 {
+        return Err(Error::new(
+            ErrorCode::FormatError,
+            format!(
+                "backup manifest has unsupported format {:?} (expected {FORMAT_V3:?})",
+                manifest.format
+            ),
+        ));
+    }
+    Ok(manifest)
 }
 
 /** Copy every `<db>-head.cdb` and `<db>-data-N.cdb` file from `source` to `destination`. */
@@ -332,4 +839,115 @@ pub(crate) fn timestamp(value: &str) -> CliResult<u64> {
             "restore time must be after the Unix epoch",
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_round_trip_and_legacy_v2_rejection() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = BackupManifest {
+            format: FORMAT_V3.to_string(),
+            timestamp_ns: 123_456_789,
+            base_backup: Some("/backups/prev".to_string()),
+            disks: vec![
+                BackupDiskEntry::Local {
+                    name: "default".to_string(),
+                },
+                BackupDiskEntry::ObjectStorage {
+                    name: "r2_cold".to_string(),
+                    blob_storage: ObjectBackupStorageKind::RemoteSameBucket,
+                    source_bucket_root: "r2:https://acct.r2.cloudflarestorage.com:prod".to_string(),
+                    remote_bucket_root: Some(
+                        "r2:https://acct.r2.cloudflarestorage.com:prod".to_string(),
+                    ),
+                    remote_prefix: Some("backups/2026-12-19/r2_cold".to_string()),
+                    remote_connection: None,
+                    blob_count: 10,
+                    blob_bytes: 4096,
+                    reused_blobs: 7,
+                    copied_blobs: 3,
+                },
+            ],
+        };
+        write_manifest(&dir.path().join("manifest"), &manifest).unwrap();
+        let loaded = read_manifest(dir.path()).unwrap();
+        assert_eq!(loaded.format, FORMAT_V3);
+        assert_eq!(loaded.timestamp_ns, 123_456_789);
+        assert_eq!(loaded.disks.len(), 2);
+
+        let legacy_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            legacy_dir.path().join("manifest"),
+            "CDBBACKUP2\n123456\ndefault\n",
+        )
+        .unwrap();
+        let err = read_manifest(legacy_dir.path()).unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::FormatError);
+        assert!(err.message().contains("CDBBACKUP2"));
+    }
+
+    #[test]
+    fn combine_remote_disk_prefix_enforces_non_empty_namespace() {
+        assert_eq!(
+            combine_remote_disk_prefix("", Some("daily/2026-12-19"), "r2_cold").unwrap(),
+            "daily/2026-12-19/r2_cold"
+        );
+        assert_eq!(
+            combine_remote_disk_prefix("dr-root/", Some("daily/2026-12-19"), "r2_cold").unwrap(),
+            "dr-root/daily/2026-12-19/r2_cold"
+        );
+        assert_eq!(
+            combine_remote_disk_prefix("dr-root/2026-12-19", None, "r2_cold").unwrap(),
+            "dr-root/2026-12-19/r2_cold"
+        );
+        let err = combine_remote_disk_prefix("", None, "r2_cold").unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::InvalidArgument);
+    }
+
+    #[test]
+    fn local_only_backup_and_restore_round_trip() {
+        let root = tempfile::tempdir().unwrap();
+        let src_db = root.path().join("src_db");
+        let backup_dir = root.path().join("backup_1");
+        let restored_db = root.path().join("restored_db");
+
+        {
+            let mut conn = coordinator::Connection::open(&src_db).unwrap();
+            conn.execute(
+                "CREATE TABLE items (id UInt64, name String) ENGINE = MergeColumns ORDER BY id",
+            )
+            .unwrap();
+            conn.execute("INSERT INTO items VALUES (1, 'alpha'), (2, 'beta')")
+                .unwrap();
+        }
+
+        backup(
+            &src_db,
+            &backup_dir,
+            &StorageConfig::default(),
+            &BackupOptions::default(),
+        )
+        .unwrap();
+
+        let manifest = read_manifest(&backup_dir).unwrap();
+        assert_eq!(manifest.format, FORMAT_V3);
+        assert_eq!(manifest.disks.len(), 1);
+
+        restore(
+            &backup_dir,
+            &restored_db,
+            None,
+            None,
+            StorageConfig::default(),
+            &RestoreOptions::default(),
+        )
+        .unwrap();
+
+        let mut conn = coordinator::Connection::open(&restored_db).unwrap();
+        let result = conn.query("SELECT count() FROM items").unwrap();
+        assert_eq!(result.rows.len(), 1);
+    }
 }

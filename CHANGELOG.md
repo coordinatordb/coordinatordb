@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.1.24] - 2026-12-19
+
+### Added
+
+- **Durable S3 / Cloudflare R2 object-storage backups and restores (`coordinator-object-store`, `coordinator-cli`):**
+  - Upgraded the offline backup manifest format to JSON (`CDBBACKUP3`) and added durable object-blob backup and restore modes that remain fully immune to live background compaction, `DROP TABLE`, and remote garbage collection:
+    - Default local self-contained mode downloading all live referenced blobs into `disks/<disk>/blobs/<2hex>/<uuid>.blob` with streaming CRC32C verification
+    - `--remote-prefix PREFIX` for fast server-side S3/R2 `CopyObject` into an isolated non-overlapping prefix (zero blob traffic through the CoordinatorDB host) and safe side-by-side prefix override during `restore`
+    - `--remote-connection NAME` for cross-bucket / cross-account DR backups and restores via named `<connections>` entries (bounded-memory streaming with CRC32C verification or automatic `CopyObject` when sharing a bucket)
+    - `--base-backup DIRECTORY` for incremental object-blob deduplication (hard-linking unchanged local blobs or reusing verified unchanged remote backup keys)
+
+### Fixed
+
+- **Object-storage backup durability and restore isolation (`coordinator-cli`, `coordinator-object-store`):**
+  - Fixed `coordinator-db backup` on S3/R2 disks previously copying only local metadata (`meta.ckpt`, `meta.wal`) without preserving remote blobs, which caused backups to become unrecoverable once background merges or remote garbage collection removed old objects.
+  - Prevented offline `backup` and `restore` from spawning background remote GC threads, carrying stale `gc_queue` entries into backed-up or restored metadata, or overwriting remote `_meta/latest.json` during restore verification.
+
 ## [0.1.23] - 2026-12-19
 
 ### Added

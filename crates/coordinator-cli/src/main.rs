@@ -199,10 +199,22 @@ fn main() -> ExitCode {
             force,
         } => daemon::stop(db, config, timeout, force),
         Command::Status { db, config } => daemon::status(db, config),
-        Command::Backup { db, config, to } => (|| {
+        Command::Backup {
+            db,
+            config,
+            to,
+            remote_prefix,
+            remote_connection,
+            base_backup,
+        } => (|| {
             let database = backup::database(db, config.as_deref())?;
             let storage = backup::storage(config.as_deref())?;
-            backup::backup(&database, &to, &storage).map(|()| true)
+            let options = backup::BackupOptions {
+                remote_prefix,
+                remote_connection,
+                base_backup,
+            };
+            backup::backup(&database, &to, &storage, &options).map(|()| true)
         })(),
         Command::Restore {
             db,
@@ -210,11 +222,18 @@ fn main() -> ExitCode {
             from,
             journal,
             at,
+            remote_prefix,
+            remote_connection,
         } => (|| {
             let database = backup::database(db, config.as_deref())?;
             let storage = backup::storage(config.as_deref())?;
             let at = at.as_deref().map(backup::timestamp).transpose()?;
-            backup::restore(&from, &database, journal.as_deref(), at, storage).map(|()| true)
+            let options = backup::RestoreOptions {
+                remote_prefix,
+                remote_connection,
+            };
+            backup::restore(&from, &database, journal.as_deref(), at, storage, &options)
+                .map(|()| true)
         })(),
         Command::Client {
             connection,

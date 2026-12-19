@@ -20,7 +20,11 @@ coordinator-db start [--addr HOST:PORT] [--path PATH] [--config PATH] [--timeout
 coordinator-db stop [--path PATH] [--config PATH] [--timeout SECONDS] [--force]
 coordinator-db status [--path PATH] [--config PATH]
 coordinator-db backup [--path PATH] [--config PATH] --to DIRECTORY
-coordinator-db restore --from DIRECTORY [--path PATH] [--config PATH] [--journal DIRECTORY] [--at TIME]
+                      [--remote-prefix PREFIX] [--remote-connection NAME]
+                      [--base-backup DIRECTORY]
+coordinator-db restore --from DIRECTORY [--path PATH] [--config PATH]
+                       [--journal DIRECTORY] [--at TIME]
+                       [--remote-prefix PREFIX] [--remote-connection NAME]
 coordinator-db client [--tcp] [CONNECTION_STRING] [--ask-password] [client options]
 coordinator-db [--tcp] [CONNECTION_STRING] [--query SQL | --queries-file PATH | SQL] [client options]
 ```
@@ -65,6 +69,18 @@ coordinator-db [--tcp] [CONNECTION_STRING] [--query SQL | --queries-file PATH | 
 
 <ParamField name="--from" type="DIRECTORY" required post={["restore"]}>
   Existing backup directory to restore from.
+</ParamField>
+
+<ParamField name="--remote-prefix" type="PREFIX" post={["backup", "restore"]}>
+  For `backup`, copy live S3/R2 object blobs into an isolated `<PREFIX>/<disk>/blobs/...` namespace using server-side `CopyObject` instead of downloading them locally. For `restore`, override each restored S3/R2 disk's target prefix to `<PREFIX>/<disk>` for safe side-by-side restores.
+</ParamField>
+
+<ParamField name="--remote-connection" type="NAME" post={["backup", "restore"]}>
+  Named external S3/R2 `<connection>` from `config.xml` used to store (during `backup`) or read (during `restore`) remote backup blobs across buckets or accounts.
+</ParamField>
+
+<ParamField name="--base-backup" type="DIRECTORY" post={["backup"]}>
+  Previous `CDBBACKUP3` backup directory used for incremental object-blob deduplication (hard-links unchanged local blobs or reuses verified unchanged remote backup keys).
 </ParamField>
 
 <ParamField name="--journal" type="DIRECTORY" post={["restore"]}>
