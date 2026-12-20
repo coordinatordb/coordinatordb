@@ -561,6 +561,8 @@
         "clients/overview",
         "clients/connecting",
         "clients/go",
+        "clients/javascript",
+        "clients/rust",
         "clients/jdbc",
         "clients/sql-ides",
         {

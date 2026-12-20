@@ -1,0 +1,272 @@
+---
+title: "JavaScript / TypeScript Client"
+description: "Connect to CoordinatorDB from Node.js 18+, browsers, Cloudflare Workers, Bun, and Deno using @coordinatordb/client."
+language: en
+navigation:
+  label: "JavaScript / TS"
+---
+
+# JavaScript / TypeScript Client
+
+The CoordinatorDB JavaScript / TypeScript client (`@coordinatordb/client`) connects Node.js, browser, and edge applications to CoordinatorDB over the [HTTP SQL API](../server/http-api.mdx). It has no runtime dependencies and ships dual ESM and CommonJS builds with TypeScript declarations.
+
+The package provides two entrypoints over a shared `Transport` interface:
+
+- **`@coordinatordb/client`** (Node.js 18+) — uses `node:http` / `node:https` with keep-alive pooling, custom PEM CA bundles, mTLS client certificates, and chunked streaming.
+- **`@coordinatordb/client/web`** (browsers, Cloudflare Workers, Edge, Bun, Deno) — uses standard Fetch and Web Streams with no `node:*` imports (resolved automatically via `browser`, `worker`, and `edge-light` package exports).
+
+Source code and releases are available at [`coordinatordb/coordinatordb-js`](https://github.com/coordinatordb/coordinatordb-js).
+
+## Installation
+
+Requires Node.js 18+ or any runtime with Fetch and Web Streams:
+
+```bash
+npm install @coordinatordb/client
+```
+
+<Note>
+  Public declarations expose `[Symbol.asyncDispose]()` for `await using`. If `skipLibCheck` is disabled on TypeScript 5.2+, include `"ESNext.Disposable"` (or `"ESNext"`) in `tsconfig.json` `lib`.
+</Note>
+
+## Connecting
+
+Start a CoordinatorDB server (the HTTP listener defaults to `127.0.0.1:24702`) and open a client with `open` or `openDSN`:
+
+```ts
+import { open } from "@coordinatordb/client";
+
+const client = open({
+  addr: "127.0.0.1:24702",
+  database: "default",
+  auth: { username: "analyst", password: "secret" },
+  connectTimeoutMs: 5_000,
+  queryTimeoutMs: 30_000,
+});
+
+try {
+  await client.ping();
+  const version = await client.serverVersion();
+  console.log("Connected to CoordinatorDB", version);
+} finally {
+  await client.close();
+}
+```
+
+For browsers, Cloudflare Workers, Bun, or Deno, import from `@coordinatordb/client/web`:
+
+```ts
+import { open } from "@coordinatordb/client/web";
+
+const client = open({
+  addr: "https://db.example.com",
+  database: "analytics",
+  auth: { username: "analyst", password: "secret" },
+  readOnly: true,
+});
+
+const version = await client.serverVersion();
+```
+
+In browser environments, `ping()` requests `GET /` (which returns CORS headers) rather than `GET /ping`.
+
+### Connection URL (DSN) Format
+
+```text
+coordinatordb://[user[:password]@]host1[:port1][,host2[:port2],...][/database][?key=value&...]
+http://[user[:password]@]host1[:port1][,host2[:port2],...][/database][?key=value&...]
+https://[user[:password]@]host1[:port1][,host2[:port2],...][/database][?key=value&...]
+coordinatordb+http://...
+coordinatordb+https://...
+```
+
+- `coordinatordb://` and `http://` default to port `24702` and database `default`.
+- `https://` and `coordinatordb+https://` enable TLS and default to port `443`.
+- Multiple comma-separated hosts enable cluster failover; stateful sessions remain pinned to the node that created them.
+- Durations accept milliseconds (`5000`) or human duration strings (`500ms`, `1.5s`, `1m30s`, `2m`).
+
+### Connection Options
+
+| Option | DSN Parameter | Default | Description |
+| --- | --- | --- | --- |
+| `addr` / `addrs` | `host[:port][,host2[:port2]]` | `127.0.0.1:24702` | Single endpoint or comma-separated cluster endpoints. |
+| `database` | `/database`, `database`, `db` | `default` | Target database. |
+| `auth.username` | `user`, `username` | *(empty)* | HTTP Basic Auth username (`users.xml`). |
+| `auth.password` | `password` | *(empty)* | HTTP Basic Auth password. |
+| `tls.enabled` | `ssl`, `tls` | `false` (`true` for `https://`) | Enable HTTPS. |
+| `tls.caPath` / `tls.caPem` | `ssl_ca`, `sslCa`, `tls_ca` | *(system roots)* | Custom PEM CA bundle (Node.js). |
+| `tls.certPath` / `tls.keyPath` | `ssl_cert`, `ssl_key` | *(none)* | Client certificate and private key PEM files for mTLS (Node.js). |
+| `tls.rejectUnauthorized` | `ssl_verify=false` | `true` | Disable server certificate verification when `false` (Node.js, development only). |
+| `connectTimeoutMs` | `connect_timeout` | `10000` (`10s`) | TCP dial and TLS handshake timeout. |
+| `queryTimeoutMs` | `query_timeout`, `socket_timeout` | `0` *(unlimited)* | Default per-query timeout in addition to `AbortSignal`. |
+| `sessionTimeoutSec` | `session_timeout` | `60` (`60s`) | Idle timeout for stateful HTTP sessions. |
+| `readOnly` | `read_only` | `false` | Send queries via HTTP `GET` (`403 READ_ONLY` on writes) and start transactions with `BEGIN READ ONLY`. |
+| `pathPrefix` | `path_prefix` | *(empty)* | Reverse-proxy URL prefix (for example `/coordinatordb`). |
+| `clientName` | `client_name` | `coordinatordb-js/<version>` | `User-Agent` recorded in `system.client_connections`. |
+| `headers` | `header.<name>` | *(none)* | Extra static HTTP headers sent on every request. |
+| `retry` | — | *(disabled)* | Optional `RetryPolicy` for safe read-only `GET` queries and `ping()`. |
+| `transport` / `wrapTransport` | — | Node HTTP/1.1 or Fetch | Custom or wrapped `Transport` (`createNodeTransport` / `createFetchTransport`). |
+
+## Querying Data
+
+### Materialized Queries and Streaming Cursors
+
+Use `queryAll<T>()` and `queryScalar<T>()` to collect small results, or iterate `for await (const row of rows)` to stream large tables in O(1) memory:
+
+```ts
+import { Decimal } from "@coordinatordb/client";
+
+interface KindSummary {
+  kind: string;
+  rows: bigint;
+  total: Decimal;
+}
+
+const summaries = await client.queryAll<KindSummary>(
+  `SELECT kind, count() AS rows, sum(amount) AS total
+   FROM events
+   WHERE amount >= {min:Decimal(12, 2)}
+   GROUP BY kind
+   ORDER BY kind`,
+  {
+    params: { min: Decimal.parse("10.00") },
+    readOnly: true,
+  }
+);
+
+// Stream rows in O(1) memory
+const rows = await client.query<{ id: bigint; kind: string }>(
+  "SELECT id, kind FROM events ORDER BY id",
+  { readOnly: true }
+);
+try {
+  for await (const row of rows) {
+    console.log(row.id, row.kind);
+  }
+} finally {
+  await rows.close();
+}
+```
+
+Pass `{ rawStrings: true }` to receive raw `Uint8Array` bytes for `String` and `FixedString(N)` columns (including `0x00` and arbitrary non-UTF-8 bytes).
+
+## Batch Inserts and File Formats
+
+### Streaming Batch Inserts
+
+`prepareBatch` streams rows over chunked HTTP `POST` without buffering the full batch in memory, avoiding `TOO_MANY_PARTS` on `MergeColumns` tables:
+
+```ts
+const batch = client.prepareBatch("INSERT INTO events (id, kind, amount)", {
+  batchSize: 5_000,
+});
+for (let i = 1; i <= 50_000; i++) {
+  await batch.append(i, "purchase", Decimal.parse("19.99"));
+}
+await batch.send();
+```
+
+`prepareBatch` uses `Format.SQLValues` by default so empty strings, `"NULL"`, high-precision `Decimal` values, and 128/256-bit integers round-trip without ambiguity. Pass `{ format: Format.TSV }` for tab-separated input.
+
+### Export and Import
+
+`exportStream` and `exportBytes` export query results across all 22 supported formats (`Format.Parquet`, `Format.ArrowStream`, `Format.JSONLines`, `Format.CSVWithNames`, `Format.XLSX`, and more), and `insertStream` loads streams directly into a table:
+
+```ts
+import { Format } from "@coordinatordb/client";
+
+const parquetBytes = await client.exportBytes(
+  "SELECT id, kind, amount FROM events ORDER BY id",
+  Format.Parquet,
+  { readOnly: true }
+);
+
+await client.insertStream(
+  "INSERT INTO events",
+  Format.JSONLines,
+  jsonlReadableStream
+);
+```
+
+## Sessions and Transactions
+
+`client.tx` runs an interactive ACID transaction over a stateful HTTP session (`session_id`) with MVCC Snapshot Isolation (`REPEATABLE READ`), read-your-own-writes, savepoints, and optional retries on `TRANSACTION_CONFLICT`:
+
+```ts
+await client.tx(
+  async (tx) => {
+    await tx.exec("INSERT INTO events VALUES (?, ?, ?)", {
+      args: [1, "purchase", Decimal.parse("49.50")],
+    });
+    const cnt = await tx.queryScalar<bigint>("SELECT count() FROM events");
+    await tx.savepoint("sp1");
+    await tx.exec("INSERT INTO audit_log VALUES (?, ?)", {
+      args: [cnt, "created"],
+    });
+    await tx.releaseSavepoint("sp1");
+  },
+  { maxRetries: 3 }
+);
+```
+
+For session-scoped state (`USE`, `SET`, `CREATE TEMPORARY TABLE`, `PREPARE`/`EXECUTE`), open a `Session`:
+
+```ts
+const sess = client.newSession({ timeoutSec: 60 });
+try {
+  await sess.exec("USE analytics");
+  await sess.exec("CREATE TEMPORARY TABLE scratch (id UInt64)");
+} finally {
+  await sess.close();
+}
+```
+
+## Error Handling
+
+Server errors decode into `CoordinatorError` and match numeric `ErrorCode` constants via `isErrorCode`:
+
+```ts
+import { CoordinatorError, ErrorCode, isErrorCode } from "@coordinatordb/client";
+
+try {
+  await client.exec("SELECT * FROM missing_table");
+} catch (err) {
+  if (isErrorCode(err, ErrorCode.TooManyParts)) {
+    // Back off and send larger batches
+  }
+  if (err instanceof CoordinatorError && err.isRetryable()) {
+    console.error(`retryable error [${err.code} ${err.errorName}]: ${err.serverMessage}`);
+  }
+}
+```
+
+## Data Type Mapping
+
+| CoordinatorDB Type | TypeScript / JavaScript Type |
+| --- | --- |
+| `Bool` | `boolean` |
+| `Int8`, `Int16`, `Int32`, `UInt8`, `UInt16`, `UInt32` | `number` |
+| `Int64`, `UInt64`, `Int128`, `UInt128`, `Int256`, `UInt256` | `bigint` |
+| `Float16`, `BFloat16`, `Float32`, `Float64` | `number` (preserves `NaN`, `±Infinity`) |
+| `Decimal(P, S)` | `Decimal` |
+| `String`, `FixedString(N)` | `string` or `Uint8Array` (via `rawStrings: true`) |
+| `Nullable(T)` | `T \| null` |
+| `Date`, `Date32` | `CoordinatorDate` |
+| `Time`, `Time64(S)` | `string` (`-999:59:59`..`+999:59:59`) |
+| `DateTime`, `DateTime64(P[, tz])` | `Date` |
+| `UUID` | `UUID` or `string` |
+| `IPv4`, `IPv6`, `Enum8`, `Enum16` | `string` |
+| `Array(T)`, `QBit(E, D)` | `T[]` (for example `number[]`, `string[]`, `bigint[]`) |
+| `Map(K, V)` | `Map<K, V>` |
+| `Tuple(...)`, `Nested(...)` | object (named fields) or `unknown[]` |
+| `JSON` | parsed JSON value |
+
+## See Also
+
+- [Clients Overview](./overview.mdx)
+- [Go Client](./go.mdx)
+- [Rust Client](./rust.mdx)
+- [JDBC Driver](./jdbc.mdx)
+- [HTTP SQL API](../server/http-api.mdx)
+- [Error Codes Reference](../operations/error-codes.mdx)
+- [`coordinatordb/coordinatordb-js` on GitHub](https://github.com/coordinatordb/coordinatordb-js)

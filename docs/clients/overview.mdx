@@ -1,6 +1,6 @@
 ---
 title: "Clients Overview"
-description: "Connect to CoordinatorDB via the Go client (native & database/sql), JDBC driver (DataGrip, DBeaver, Java), interactive CLI console, batch CLI mode, HTTP SQL API, or browser Playground."
+description: "Connect to CoordinatorDB using the Go, JavaScript / TypeScript, Rust, or JDBC clients, the interactive CLI, the HTTP SQL API, or the browser Playground."
 language: en
 navigation:
   label: "Overview"
@@ -8,32 +8,50 @@ navigation:
 
 # Clients
 
-You can query a running CoordinatorDB server using the [Go Client](./go.mdx) (native client and `database/sql` driver), the [JDBC Driver](./jdbc.mdx) (for Java, DataGrip, DBeaver, and BI tools), the interactive CLI console, batch CLI scripts, the HTTP API, or the built-in browser Playground. Every interface uses the same SQL engine and `users.xml` permissions.
+CoordinatorDB provides client libraries for Go, JavaScript / TypeScript, Rust, and Java (JDBC), along with an interactive CLI, an HTTP SQL API, and a browser Playground. All clients execute against the same SQL engine and enforce the same `users.xml` permissions.
 
-## Choosing a Client
+<Columns cols={2}>
+  <Card title="Go Client" icon="go" href="./go.mdx">
+    Go 1.21+ native client and `database/sql` driver with streaming reads, batch inserts, and MVCC transactions.
+  </Card>
+  <Card title="JavaScript / TypeScript" icon="javascript" href="./javascript.mdx">
+    Node.js 18+, browser, and edge client with zero runtime dependencies, streaming cursors, and MVCC transactions.
+  </Card>
+  <Card title="Rust Client" icon="rust" href="./rust.mdx">
+    Async Rust client on Tokio, Hyper, and Rustls with streaming reads, batch inserts, mTLS, and MVCC transactions.
+  </Card>
+  <Card title="Java (JDBC)" icon="java" href="./jdbc.mdx">
+    JDBC 4.2 driver for Java 11+, Kotlin, Scala, Apache Spark, DataGrip, DBeaver, and BI tools.
+  </Card>
+  <Card title="SQL IDEs" icon="monitor" href="./sql-ides.mdx">
+    Connect JetBrains DataGrip, PhpStorm, IntelliJ, and DBeaver to CoordinatorDB over JDBC.
+  </Card>
+  <Card title="CLI" icon="terminal" href="./cli/overview.mdx">
+    Interactive SQL console with Tab completion, batch scripts, pipes, and streaming imports.
+  </Card>
+  <Card title="HTTP SQL API" icon="globe" href="../server/http-api.mdx">
+    HTTP/1.1 SQL endpoint for `curl`, scripts, reverse proxies, and custom clients.
+  </Card>
+  <Card title="Browser Playground" icon="play" href="../server/playground.mdx">
+    Built-in web UI with stateful tabs, query exploration, and file uploads.
+  </Card>
+</Columns>
 
-| Interface | Transport | Default Address | Session State | Default Output | Best For |
-| --- | --- | --- | --- | --- | --- |
-| [CLI Console](./cli/overview.mdx) | Native TCP (+ optional TLS) | `127.0.0.1:24700` | Stateful | `table` | Interactive queries, Tab completion, `help`, `\G` |
-| [CLI Batch](./cli/overview.mdx) | Native TCP (+ optional TLS) | `127.0.0.1:24700` | Stateful per run | `tsv` | Scripts, pipes, streaming `INSERT` from stdin |
-| [Browser Playground](../server/playground.mdx) | HTTP + WebSocket | `http://127.0.0.1:24702/play` | Stateful per tab | `table` | Interactive exploration and file uploads in a browser |
-| [HTTP SQL API](../server/http-api.mdx) | Loopback HTTP/1.1 | `http://127.0.0.1:24702/` | Stateless | `tsv` | `curl`, web services behind an HTTPS reverse proxy |
-| [Go Client](./go.mdx) | HTTP/HTTPS (`coordinatordb://`) | `127.0.0.1:24702` | Stateless (`USE` tracked in `database/sql`) | `tsv_with_column_names_and_types` | Go 1.21+ services, streaming batch inserts, Parquet/Arrow export, `database/sql` |
-| [JDBC Driver](./jdbc.mdx) | HTTP/HTTPS (`jdbc:coordinatordb://`) | `127.0.0.1:24702` | Stateless (`USE` tracked) | `tsv_with_column_names_and_types` | [DataGrip, DBeaver](./sql-ides.mdx), Java, Kotlin, Scala, Spark, BI tools |
+## Choosing a Connection Mode
 
-## Stateful vs Stateless Connections
-
-- **Native TCP** (`coordinator-db client`, batch runs, Playground tabs) keeps session state (`USE database`, `SET`, `TEMPORARY` tables, prepared statements, open transactions) until the connection closes.
-- **HTTP** resets session state before every request. Pass `?database=<name>`, query parameters (`&param_x=...`), and statement `SETTINGS` per request.
+- **Native TCP** (`coordinator-db client`, batch runs, Playground tabs) maintains session state (`USE`, `SET`, `TEMPORARY` tables, prepared statements, and open transactions) for the lifetime of the connection.
+- **HTTP** is stateless per request by default: pass `database`, `param_<name>`, and `SETTINGS` with each call. For interactive transactions, `USE`, `SET`, and temporary tables over HTTP, the server provides stateful sessions (`session_id`, `session_timeout`, `session_check`, `session_close`), which the official Go, JavaScript / TypeScript, Rust, and JDBC clients manage automatically.
 
 ## Pages in This Section
 
-- [Connecting](./connecting.mdx) — `coordinatordb://` URIs, passwords, native TLS, and HTTP URLs.
-- [Go Client](./go.mdx) — zero-dependency Go 1.21+ native client, generics, streaming batches, and `database/sql` driver.
-- [JDBC Driver](./jdbc.mdx) — connect from Java 11+, Kotlin, Scala, Apache Spark, and BI tools.
-- [SQL IDEs (DataGrip & DBeaver)](./sql-ides.mdx) — set up JetBrains DataGrip, PhpStorm, IntelliJ, and DBeaver.
-- [CLI Overview](./cli/overview.mdx) — interactive console, batch scripts, and exit codes.
-- [CLI Arguments](./cli/arguments.mdx) — all subcommands, flags, and dynamic query setting flags.
+- [Connecting](./connecting.mdx) — `coordinatordb://` URIs, authentication, native TLS, and HTTP URLs.
+- [Go Client](./go.mdx) — Go 1.21+ native client and `database/sql` driver.
+- [JavaScript / TypeScript Client](./javascript.mdx) — Node.js 18+, browser, and edge client (`@coordinatordb/client`).
+- [Rust Client](./rust.mdx) — async Rust client (`coordinatordb`) on Tokio, Hyper, and Rustls.
+- [JDBC Driver](./jdbc.mdx) — Java 11+ JDBC 4.2 driver for applications and BI tools.
+- [SQL IDEs (DataGrip & DBeaver)](./sql-ides.mdx) — setup guides for JetBrains IDEs and DBeaver.
+- [CLI Overview](./cli/overview.mdx) — interactive console, batch execution, and exit codes.
+- [CLI Arguments](./cli/arguments.mdx) — subcommands, flags, and query setting overrides.
 - [Console Commands](./cli/console-commands.mdx) — `help`, `exit`, `import`, and `\G`.
-- [Output Formats](./cli/output-formats.mdx) — all 19 output formats, precedence, and TTY checks.
-- [Editing and History](./cli/editing.mdx) — multiline `-m` mode, shortcuts, and `system.client_history`.
+- [Output Formats](./cli/output-formats.mdx) — all 22 output formats, precedence, and TTY behavior.
+- [Editing and History](./cli/editing.mdx) — multiline editing, shortcuts, and `system.client_history`.

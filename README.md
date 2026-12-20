@@ -101,6 +101,8 @@ HTTP listens on loopback (`127.0.0.1:24702`) by default. For production deployme
 - [Quickstart Tutorial](https://coordinatordb.com/docs/get-started/quickstart)
 - [Full Documentation](https://coordinatordb.com/docs/overview)
 - [Go Client & `database/sql` Driver](https://coordinatordb.com/docs/clients/go) · [`coordinatordb-go`](https://github.com/coordinatordb/coordinatordb-go)
+- [JavaScript / TypeScript Client](https://coordinatordb.com/docs/clients/javascript) · [`coordinatordb-js`](https://github.com/coordinatordb/coordinatordb-js)
+- [Rust Client](https://coordinatordb.com/docs/clients/rust) · [`coordinatordb-rs`](https://github.com/coordinatordb/coordinatordb-rs)
 - [JDBC Driver & SQL IDEs](https://coordinatordb.com/docs/clients/jdbc) · [DataGrip & DBeaver Setup](https://coordinatordb.com/docs/clients/sql-ides) · [`coordinatordb-jdbc`](https://github.com/coordinatordb/coordinatordb-jdbc)
 - [AI Agent Setup & MCP](https://coordinatordb.com/docs/ai/agent-setup) · [Agent Skills](https://github.com/coordinatordb/agent-skills)
 - [How-to Guides](https://coordinatordb.com/docs/guides)
@@ -180,7 +182,15 @@ Every `coordinator-db serve` instance serves a built-in web SQL console at `http
 
 ### Go Client & `database/sql` Driver
 
-Connect Go 1.21+ services with the official zero-dependency [`coordinatordb-go`](https://github.com/coordinatordb/coordinatordb-go) client featuring strongly-typed options, Go generics (`QueryAll[T]`, `QueryOne[T]`), O(1)-memory streaming batch inserts, direct Parquet/Arrow/XLSX export, atomic transactions, and a full `database/sql` driver. See [Go Client](https://coordinatordb.com/docs/clients/go).
+Connect Go 1.21+ applications with [`coordinatordb-go`](https://github.com/coordinatordb/coordinatordb-go) (Go standard library only): typed options, generics (`QueryAll[T]`, `QueryOne[T]`), O(1)-memory streaming batch inserts, Parquet/Arrow/XLSX export, stateful MVCC transactions, and a `database/sql` driver. See [Go Client](https://coordinatordb.com/docs/clients/go).
+
+### JavaScript / TypeScript Client
+
+Connect Node.js 18+, browser, Cloudflare Workers, Bun, and Deno applications with [`@coordinatordb/client`](https://github.com/coordinatordb/coordinatordb-js) (zero runtime dependencies, dual ESM + CommonJS builds, streaming cursors and batch inserts, stateful sessions, and MVCC transactions). See [JavaScript / TypeScript Client](https://coordinatordb.com/docs/clients/javascript).
+
+### Rust Client
+
+Connect async Rust applications with [`coordinatordb`](https://github.com/coordinatordb/coordinatordb-rs) (built on `tokio`, `hyper`, and `rustls` with `#![forbid(unsafe_code)]`, O(1) streaming, mTLS, cluster failover, and MVCC transactions). See [Rust Client](https://coordinatordb.com/docs/clients/rust).
 
 ### JDBC Driver & SQL IDEs
 

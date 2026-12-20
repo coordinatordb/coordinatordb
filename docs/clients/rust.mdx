@@ -1,0 +1,279 @@
+---
+title: "Rust Client"
+description: "Connect to CoordinatorDB from async Rust applications using the coordinatordb crate on Tokio, Hyper, and Rustls."
+language: en
+navigation:
+  label: "Rust Client"
+---
+
+# Rust Client
+
+The CoordinatorDB Rust client (`coordinatordb`) is an async client built on `tokio`, `hyper` 1.x, and `rustls` (TLS 1.2+) with `#![forbid(unsafe_code)]`. It connects to CoordinatorDB over the [HTTP SQL API](../server/http-api.mdx) and supports streaming reads, chunked batch inserts, format import/export across all 22 formats, stateful HTTP sessions, interactive MVCC transactions, cluster failover, and mTLS.
+
+Source code and releases are available at [`coordinatordb/coordinatordb-rs`](https://github.com/coordinatordb/coordinatordb-rs).
+
+## Installation
+
+Add `coordinatordb` and `tokio` to your project:
+
+```bash
+cargo add coordinatordb
+```
+
+```toml
+[dependencies]
+coordinatordb = "0.1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```
+
+## Connecting
+
+Start a CoordinatorDB server (the HTTP listener defaults to `127.0.0.1:24702`) and open a client with `Client::open` or `Client::open_dsn`:
+
+```rust
+use std::time::Duration;
+use coordinatordb::{Auth, Client, Options};
+
+#[tokio::main]
+async fn main() -> coordinatordb::Result<()> {
+    let mut opts = Options::new("127.0.0.1:24702");
+    opts.database = "default".to_string();
+    opts.auth = Auth::new("analyst", "secret");
+    opts.connect_timeout = Duration::from_secs(5);
+    opts.query_timeout = Some(Duration::from_secs(30));
+
+    let client = Client::open(opts)?;
+    client.ping().await?;
+
+    let version = client.server_version().await?;
+    println!("Connected to CoordinatorDB {version}");
+
+    client.close().await?;
+    Ok(())
+}
+```
+
+### Connection URL (DSN) Format
+
+```text
+coordinatordb://[user[:password]@]host1[:port1][,host2[:port2],...][/database][?key=value&...]
+http://[user[:password]@]host1[:port1][,host2[:port2],...][/database][?key=value&...]
+https://[user[:password]@]host1[:port1][,host2[:port2],...][/database][?key=value&...]
+coordinatordb+http://...
+coordinatordb+https://...
+```
+
+- `coordinatordb://` and `http://` default to port `24702` and database `default`.
+- `https://` and `coordinatordb+https://` enable TLS 1.2+ and default to port `443`.
+- Multiple comma-separated hosts enable cluster failover; stateful sessions remain pinned to the node that created them.
+- Durations accept milliseconds (`5000`) or human duration strings (`500ms`, `1.5s`, `1m30s`, `2m`).
+
+### Connection Options
+
+| Option | DSN Parameter | Default | Description |
+| --- | --- | --- | --- |
+| `addrs` | `host[:port][,host2[:port2]]` | `127.0.0.1:24702` | Single endpoint or comma-separated cluster endpoints. |
+| `database` | `/database`, `database`, `db` | `default` | Target database. |
+| `auth.username` | `user`, `username` | *(empty)* | HTTP Basic Auth username (`users.xml`). |
+| `auth.password` | `password` | *(empty)* | HTTP Basic Auth password. |
+| `tls.enabled` | `ssl`, `tls` | `false` (`true` for `https://`) | Enable HTTPS. |
+| `tls.ca_path` / `tls.ca_pem` | `ssl_ca`, `sslCa`, `tls_ca` | *(system roots)* | Custom PEM CA bundle. |
+| `tls.cert_path` / `tls.key_path` | `ssl_cert`, `ssl_key` | *(none)* | Client certificate and private key PEM files for mTLS. |
+| `tls.verify` | `ssl_verify=false` | `true` | Disable server certificate verification when `false` (development only). |
+| `connect_timeout` | `connect_timeout` | `10s` | TCP dial and TLS handshake timeout. |
+| `query_timeout` | `query_timeout`, `socket_timeout` | `None` *(unlimited)* | End-to-end per-query timeout across headers and response stream. |
+| `session_timeout_secs` | `session_timeout` | `60` (`60s`) | Idle timeout for stateful HTTP sessions. |
+| `read_only` | `read_only` | `false` | Send queries via HTTP `GET` (`403 READ_ONLY` on writes) and start transactions with `BEGIN READ ONLY`. |
+| `path_prefix` | `path_prefix` | *(empty)* | Reverse-proxy URL prefix (for example `/coordinatordb`). |
+| `client_name` | `client_name` | `coordinatordb-rs/<version>` | `User-Agent` recorded in `system.client_connections`. |
+| `headers` | `header.<name>` | *(none)* | Extra static HTTP headers sent on every request. |
+| `retry` | — | *(disabled)* | Optional `RetryPolicy` for safe read-only `GET` queries and `ping()`. |
+| `Client::with_transport` | — | HTTP/1.1 + Rustls | Custom or wrapped `Transport` (wrap `HttpTransport::new(&opts)`). |
+
+## Querying Data
+
+### Streaming Rows and Typed Getters
+
+`client.query_with` streams rows in O(1) memory; use `query_all_with` or `query_scalar_with` when collecting small results:
+
+```rust
+use coordinatordb::{Decimal, QueryOptions};
+
+let mut rows = client
+    .query_with(
+        "SELECT kind, count() AS rows, sum(amount) AS total
+         FROM events
+         WHERE amount >= {min:Decimal(12, 2)}
+         GROUP BY kind
+         ORDER BY kind",
+        QueryOptions::default()
+            .with_param("min", Decimal::parse("10.00")?)
+            .read_only(true),
+    )
+    .await?;
+
+while let Some(row) = rows.next_row().await? {
+    let kind: String = row.get_by_name("kind")?;
+    let count: u64 = row.get_by_name("rows")?;
+    let total: Decimal = row.get_by_name("total")?;
+    println!("{kind}: {count} rows, total={total}");
+}
+```
+
+Use `QueryOptions::default().raw_strings(true)` or `row.get_raw_bytes(idx)` to read raw bytes (`0x00` and non-UTF-8 sequences) from `String` and `FixedString(N)` columns.
+
+## Batch Inserts and File Formats
+
+### Streaming Batch Inserts
+
+`prepare_batch` streams rows over chunked HTTP `POST` without buffering the full batch in memory, avoiding `TOO_MANY_PARTS` on `MergeColumns` tables:
+
+```rust
+use coordinatordb::{BatchOptions, Decimal, Value};
+
+let mut batch = client.prepare_batch(
+    "INSERT INTO events (id, kind, amount)",
+    BatchOptions {
+        batch_size: 5_000,
+        ..BatchOptions::default()
+    },
+)?;
+
+for i in 1u64..=50_000 {
+    batch
+        .append(&[
+            Value::Uint(i),
+            Value::from("purchase"),
+            Value::Decimal(Decimal::parse("19.99")?),
+        ])
+        .await?;
+}
+batch.send().await?;
+```
+
+`prepare_batch` uses `Format::SqlValues` by default so empty strings, `"NULL"`, high-precision `Decimal` values, and 128/256-bit integers round-trip without ambiguity. Set `format: Format::Tsv` for tab-separated input.
+
+### Export and Import
+
+`export_stream` and `export_bytes` export query output across all 22 supported formats (`Format::Parquet`, `Format::ArrowStream`, `Format::JsonLines`, `Format::CsvWithColumnNames`, `Format::Xlsx`, and more), and `insert_stream` streams bytes directly into a table:
+
+```rust
+use coordinatordb::{Format, QueryOptions};
+
+let parquet_bytes = client
+    .export_bytes(
+        "SELECT id, kind, amount FROM events ORDER BY id",
+        Format::Parquet,
+        QueryOptions::default().read_only(true),
+    )
+    .await?;
+
+client
+    .insert_stream(
+        "INSERT INTO events",
+        Format::JsonLines,
+        jsonl_byte_stream,
+        QueryOptions::default(),
+    )
+    .await?;
+```
+
+## Sessions and Transactions
+
+`client.tx` runs an interactive ACID transaction over a stateful HTTP session (`session_id`) with MVCC Snapshot Isolation (`REPEATABLE READ`), read-your-own-writes, savepoints, and optional retries on `TRANSACTION_CONFLICT`:
+
+```rust
+use coordinatordb::{Decimal, QueryOptions, SessionOptions, TxOptions, Value};
+
+client
+    .tx(
+        TxOptions {
+            max_retries: 3,
+            ..TxOptions::default()
+        },
+        |tx| async move {
+            tx.exec_with(
+                "INSERT INTO events VALUES (?, ?, ?)",
+                QueryOptions::default().with_args([
+                    Value::Uint(1),
+                    Value::from("purchase"),
+                    Value::Decimal(Decimal::parse("49.50")?),
+                ]),
+            )
+            .await?;
+            let cnt: u64 = tx.query_scalar("SELECT count() FROM events").await?;
+            tx.savepoint("sp1").await?;
+            tx.exec_with(
+                "INSERT INTO audit_log VALUES (?, ?)",
+                QueryOptions::default().with_args([Value::Uint(cnt), Value::from("created")]),
+            )
+            .await?;
+            tx.release_savepoint("sp1").await
+        },
+    )
+    .await?;
+```
+
+For session-scoped state (`USE`, `SET`, `CREATE TEMPORARY TABLE`, `PREPARE`/`EXECUTE`), open a `Session`:
+
+```rust
+let sess = client.new_session(SessionOptions {
+    timeout_secs: Some(60),
+    ..SessionOptions::default()
+})?;
+sess.exec("USE analytics").await?;
+sess.exec("CREATE TEMPORARY TABLE scratch (id UInt64)").await?;
+sess.close().await?;
+```
+
+## Error Handling
+
+Server errors decode into `Error::Server(ServerError)` and match numeric `ErrorCode` constants directly:
+
+```rust
+use coordinatordb::ErrorCode;
+
+if let Err(err) = client.exec("SELECT * FROM missing_table").await {
+    if err.is_code(ErrorCode::TOO_MANY_PARTS) {
+        // Back off and send larger batches
+    }
+    if let Some(srv) = err.as_server() {
+        if srv.is_retryable() {
+            eprintln!("retryable error [{} {}]: {}", srv.code.code(), srv.name, srv.message);
+        }
+    }
+}
+```
+
+## Data Type Mapping
+
+| CoordinatorDB Type | Rust Type |
+| --- | --- |
+| `Bool` | `bool` |
+| `Int8`, `Int16`, `Int32`, `Int64` | `i32` / `i64` (`Value::Int`) |
+| `UInt8`, `UInt16`, `UInt32`, `UInt64` | `u64` (`Value::Uint`) |
+| `Int128`, `UInt128` | `i128` / `u128` (`Value::Int128` / `Value::Uint128`) |
+| `Int256`, `UInt256` | `Value::BigInt(String)` |
+| `Float16`, `BFloat16`, `Float32`, `Float64` | `f32` / `f64` (preserves `NaN`, `±Inf`) |
+| `Decimal(P, S)` | `Decimal` |
+| `String`, `FixedString(N)` | `String` or `Vec<u8>` (lossless binary bytes) |
+| `Nullable(T)` | `Option<T>` |
+| `Date`, `Date32` | `CoordinatorDate` |
+| `Time`, `Time64(S)` | `CoordinatorTime` (`-999:59:59`..`+999:59:59`) |
+| `DateTime`, `DateTime64(P[, tz])` | `CoordinatorDateTime` |
+| `UUID` | `Uuid` or `String` |
+| `IPv4`, `IPv6`, `Enum8`, `Enum16` | `String` |
+| `Array(T)`, `QBit(E, D)` | `Value::Array(Vec<Value>)` |
+| `Map(K, V)` | `Value::Map(Vec<(Value, Value)>)` |
+| `Tuple(...)`, `Nested(...)` | `Value::Tuple(Vec<Value>)` / `Value::Array(...)` |
+| `JSON` | `Value::Json(String)` |
+
+## See Also
+
+- [Clients Overview](./overview.mdx)
+- [Go Client](./go.mdx)
+- [JavaScript / TypeScript Client](./javascript.mdx)
+- [JDBC Driver](./jdbc.mdx)
+- [HTTP SQL API](../server/http-api.mdx)
+- [Error Codes Reference](../operations/error-codes.mdx)
+- [`coordinatordb/coordinatordb-rs` on GitHub](https://github.com/coordinatordb/coordinatordb-rs)
