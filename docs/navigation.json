@@ -560,6 +560,7 @@
       "pages": [
         "clients/overview",
         "clients/connecting",
+        "clients/go",
         "clients/jdbc",
         "clients/sql-ides",
         {

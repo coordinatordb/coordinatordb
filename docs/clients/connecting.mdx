@@ -84,4 +84,5 @@ curl -s -u analyst "http://127.0.0.1:24702/?database=analytics&query=SELECT+1"
 - **Percent-encoding**: encode special characters in usernames, passwords, and database names (`%40` for `@`, `%20` for space). `+` stays literal.
 - **Anonymous mode vs `users.xml`**: without `users.xml`, only `default` with an empty password is accepted. See [Security](../operations/security/overview.mdx).
 - **HTTP details**: see [HTTP SQL API](../server/http-api.mdx) and [Native Wire Protocol](../server/protocol.mdx).
+- **Go client & `database/sql`**: connect from Go 1.21+ applications with typed `Options` or `coordinatordb://` DSNs — see [Go Client](./go.mdx).
 - **JDBC & SQL IDEs**: connect from Java, DataGrip, or DBeaver using `jdbc:coordinatordb://` URLs — see [JDBC Driver](./jdbc.mdx) and [SQL IDEs](./sql-ides.mdx).

@@ -1,0 +1,286 @@
+---
+title: "Go Client"
+description: "Connect to CoordinatorDB from Go 1.21+ applications with the official zero-dependency Go client and database/sql driver."
+language: en
+navigation:
+  label: "Go Client"
+---
+
+# Go Client
+
+The official CoordinatorDB Go client (`coordinatordb-go`) lets Go 1.21+ applications query, stream, batch-insert, and run transactions against CoordinatorDB over its [HTTP SQL API](../server/http-api.mdx).
+
+It has **zero external dependencies** (pure Go standard library) and ships two complementary APIs over a single pluggable `Transport` layer:
+
+- **Native Client (`coordinatordb.Client`)** — strongly-typed `Options` and `With...` query options for full IDE autocomplete, Go generics (`QueryAll[T]`, `QueryOne[T]`, `CollectRows[T]`), O(1)-memory streaming rows, streaming `PrepareBatch` inserts, direct `Export` / `InsertReader` across all 19 formats, and single-request atomic `Tx` transactions.
+- **Standard `database/sql` Driver (`coordinatordb/stdlib`)** — full `database/sql` compatibility for `sqlx`, `goose`, connection pooling, and existing Go code.
+
+Source code and releases live in [`coordinatordb/coordinatordb-go`](https://github.com/coordinatordb/coordinatordb-go).
+
+## Install
+
+Requires Go 1.21 or newer:
+
+```bash
+go get github.com/coordinatordb/coordinatordb-go
+```
+
+## Connecting
+
+Start a CoordinatorDB server (by default, the HTTP API listens on `127.0.0.1:24702`) and open a client using typed `Options` or a DSN string:
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"time"
+
+	"github.com/coordinatordb/coordinatordb-go"
+)
+
+func main() {
+	ctx := context.Background()
+
+	client, err := coordinatordb.Open(&coordinatordb.Options{
+		Addr:           "127.0.0.1:24702",
+		Database:       "default",
+		Auth:           coordinatordb.Auth{Username: "analyst", Password: "secret"},
+		ConnectTimeout: 5 * time.Second,
+		QueryTimeout:   30 * time.Second,
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer client.Close()
+
+	if err := client.Ping(ctx); err != nil {
+		log.Fatal(err)
+	}
+
+	version, err := client.ServerVersion(ctx)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println("Connected to CoordinatorDB", version)
+}
+```
+
+### Connection URL (DSN) Format
+
+You can also open a client from a URL with `coordinatordb.OpenDSN(...)`:
+
+```text
+coordinatordb://[user[:password]@]host[:port][/database][?key=value&...]
+http://[user[:password]@]host[:port][/database][?key=value&...]
+https://[user[:password]@]host[:port][/database][?key=value&...]
+```
+
+- `coordinatordb://` and `http://` default to port `24702` and database `default`.
+- `https://` enables TLS and defaults to port `443`.
+- Duration parameters accept either Go duration strings (`5s`, `500ms`) or millisecond integers (`5000`).
+
+### Connection Options
+
+| `Options` Field | DSN Parameter | Default | What It Controls |
+| --- | --- | --- | --- |
+| `Addr` | `host[:port]` | `127.0.0.1:24702` | Server address (or `http://` / `https://` URL). |
+| `Database` | `/database`, `database`, `db` | `default` | Target database for queries. |
+| `Auth.Username` | `user`, `username` | *(empty)* | Username for HTTP Basic authentication (`users.xml`). |
+| `Auth.Password` | `password` | *(empty)* | Password for HTTP Basic authentication. |
+| `TLS.Enabled` | `ssl`, `tls` | `false` (`true` for `https://`) | Enable HTTPS. |
+| `TLS.CAFile` / `TLS.CAPEM` | `sslCa`, `tls_ca` | *(system roots)* | Custom PEM CA bundle for self-signed or private HTTPS proxies. |
+| `TLS.InsecureSkipVerify` | `sslVerify=false` | `false` | Skip TLS certificate verification (local development only). |
+| `ConnectTimeout` | `connect_timeout` | `10s` | TCP dial and TLS handshake timeout. |
+| `QueryTimeout` | `query_timeout`, `socketTimeout` | `0` *(no limit)* | Default per-query timeout in addition to `context.Context`. |
+| `ReadOnly` | `read_only` | `false` | Execute queries over HTTP `GET` so the server rejects writes with `READ_ONLY`. |
+| `PathPrefix` | `path_prefix` | *(empty)* | URL path prefix behind an HTTPS reverse proxy (for example `/coordinatordb`). |
+| `ClientName` | `client_name` | `coordinatordb-go/<version>` | `User-Agent` value recorded in `system.client_connections`. |
+| `Transport` | — | HTTP/1.1 pool | Optional custom `Transport` implementation for tracing, metrics, retries, or testing. |
+
+## Running Queries and Inserts
+
+### Typed Queries with Generics
+
+Use `QueryAll[T]` and `QueryOne[T]` to map result rows directly into Go structs (by `cdb:"..."` tag, `db:"..."` tag, or snake\_case field name) or single-column scalar values:
+
+```go
+type KindSummary struct {
+	Kind  string                `cdb:"kind"`
+	Rows  uint64                `cdb:"rows"`
+	Total coordinatordb.Decimal `cdb:"total"`
+}
+
+summaries, err := coordinatordb.QueryAll[KindSummary](ctx, client,
+	`SELECT kind, count() AS rows, sum(amount) AS total
+	 FROM events
+	 WHERE amount >= {min:Decimal(12, 2)}
+	 GROUP BY kind
+	 ORDER BY kind`,
+	coordinatordb.WithParam("min", coordinatordb.MustDecimal("10.00")),
+	coordinatordb.WithReadOnly(),
+)
+```
+
+For very large result sets, use `client.Query(...)` to stream rows lazily in O(1) memory:
+
+```go
+rows, err := client.Query(ctx, "SELECT id, kind, amount FROM events ORDER BY id")
+if err != nil {
+	return err
+}
+defer rows.Close()
+
+for rows.Next() {
+	var id uint64
+	var kind string
+	var amount coordinatordb.Decimal
+	if err := rows.Scan(&id, &kind, &amount); err != nil {
+		return err
+	}
+}
+if err := rows.Err(); err != nil {
+	return err
+}
+```
+
+### Streaming Batch Inserts
+
+Use `PrepareBatch` to stream large inserts over an `io.Pipe` directly into CoordinatorDB without buffering all rows in RAM or creating excessive parts on `MergeColumns` tables:
+
+```go
+batch, err := client.PrepareBatch(ctx,
+	"INSERT INTO events (id, kind, amount)",
+	coordinatordb.WithBatchSize(10_000),
+)
+if err != nil {
+	return err
+}
+defer batch.Abort()
+
+for i := uint64(1); i <= 50_000; i++ {
+	if err := batch.Append(i, "purchase", coordinatordb.MustDecimal("19.99")); err != nil {
+		return err
+	}
+}
+if err := batch.Send(); err != nil {
+	return err
+}
+```
+
+You can also pass structs directly with `batch.AppendStruct(&event)`, or switch to tab-delimited streaming with `coordinatordb.WithBatchFormat(coordinatordb.FormatTSV)`.
+
+### Streaming Export and Import
+
+Export query results directly into any `io.Writer` or load any `io.Reader` across all 19 CoordinatorDB formats (`FormatParquet`, `FormatArrowStream`, `FormatJSONLines`, `FormatCSVWithNames`, `FormatXLSX`, and more):
+
+```go
+// Export directly to Parquet
+_, err := client.Export(
+	ctx,
+	"SELECT id, kind, amount FROM events ORDER BY id",
+	coordinatordb.FormatParquet,
+	outFile,
+	coordinatordb.WithReadOnly(),
+)
+
+// Stream JSON Lines directly into a table
+err = client.InsertReader(
+	ctx,
+	"INSERT INTO events",
+	coordinatordb.FormatJSONLines,
+	jsonlFile,
+)
+```
+
+### Transactions and Savepoints
+
+`client.Tx` executes queued statements atomically as a single `BEGIN; ...; COMMIT;` HTTP `POST` request with full savepoint support:
+
+```go
+err := client.Tx(ctx, func(tx *coordinatordb.Tx) error {
+	if err := tx.Exec("INSERT INTO events VALUES (?, ?, ?)", 1, "purchase", coordinatordb.MustDecimal("49.50")); err != nil {
+		return err
+	}
+	if err := tx.Savepoint("sp1"); err != nil {
+		return err
+	}
+	if err := tx.Exec("INSERT INTO audit_log VALUES (?, ?)", 1, "created"); err != nil {
+		return err
+	}
+	return tx.ReleaseSavepoint("sp1")
+})
+```
+
+### Structured Error Matching
+
+Engine errors are parsed into `*coordinatordb.Error` and match any stable `coordinatordb.ErrCode*` constant directly via `errors.Is`:
+
+```go
+if errors.Is(err, coordinatordb.ErrCodeTooManyParts) {
+	// back off and batch larger writes
+}
+
+var cdbErr *coordinatordb.Error
+if errors.As(err, &cdbErr) && cdbErr.IsRetryable() {
+	log.Printf("transient CoordinatorDB error [%d %s]: %s", cdbErr.Code, cdbErr.Name, cdbErr.Message)
+}
+```
+
+## Standard `database/sql` Driver
+
+Importing `coordinatordb` or `coordinatordb/stdlib` automatically registers the `"coordinatordb"` SQL driver:
+
+```go
+import (
+	"database/sql"
+	"github.com/coordinatordb/coordinatordb-go"
+	"github.com/coordinatordb/coordinatordb-go/stdlib"
+)
+
+// Typed Options (recommended for IDE autocomplete)
+db, err := stdlib.OpenDB(&coordinatordb.Options{
+	Addr:     "127.0.0.1:24702",
+	Database: "analytics",
+	Auth:     coordinatordb.Auth{Username: "analyst", Password: "secret"},
+})
+
+// Or standard sql.Open with a DSN
+db, err := sql.Open("coordinatordb", "coordinatordb://analyst:secret@127.0.0.1:24702/analytics")
+
+// Supports positional ?, sql.Named, ColumnTypes(), USE <db>, and BeginTx
+rows, err := db.QueryContext(ctx,
+	"SELECT id, amount FROM events WHERE amount >= {min:Decimal(12, 2)}",
+	sql.Named("min", coordinatordb.MustDecimal("10.00")),
+)
+```
+
+## Data Type Mapping
+
+| CoordinatorDB Type | Go Type |
+| --- | --- |
+| `Bool` | `bool` |
+| `Int8`, `Int16`, `Int32`, `Int64` | `int8`, `int16`, `int32`, `int64` |
+| `UInt8`, `UInt16`, `UInt32`, `UInt64` | `uint8`, `uint16`, `uint32`, `uint64` |
+| `Int128`, `UInt128`, `Int256`, `UInt256` | `coordinatordb.BigInt` (or `*big.Int`) |
+| `Float16`, `BFloat16`, `Float32`, `Float64` | `float32`, `float64` (preserves `NaN`, `±Inf`) |
+| `Decimal(P, S)` | `coordinatordb.Decimal` (exact precision, including `Decimal(38, 10)`) |
+| `String`, `FixedString(N)` | `string` or `[]byte` (lossless binary bytes) |
+| `Nullable(T)` | `coordinatordb.Null[T]`, `*T`, or `sql.Null*` |
+| `Date`, `Date32` | `coordinatordb.Date` (or `time.Time`) |
+| `DateTime`, `DateTime64(P[, tz])` | `time.Time` |
+| `UUID` | `coordinatordb.UUID` (or `string`) |
+| `IPv4`, `IPv6`, `Enum8`, `Enum16` | `string` |
+| `Array(T)` | `[]T` (for example `[]float32` for HNSW vector embeddings, `[]string`, `[]int64`) |
+| `Map(K, V)` | `map[K]V` |
+| `JSON` | `json.RawMessage`, `string`, or any Go struct |
+
+## See Also
+
+- [Clients Overview](./overview.mdx)
+- [HTTP SQL API](../server/http-api.mdx)
+- [HTTPS Reverse Proxy](../server/reverse-proxy.mdx)
+- [Error Codes Reference](../operations/error-codes.mdx)
+- [`coordinatordb/coordinatordb-go` on GitHub](https://github.com/coordinatordb/coordinatordb-go)

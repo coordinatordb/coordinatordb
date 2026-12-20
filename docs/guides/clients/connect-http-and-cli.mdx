@@ -10,7 +10,7 @@ navigation:
 
 You can talk to CoordinatorDB in two simple ways depending on what you are building:
 
-- **HTTP API** — works from Python, Node.js, Go, `curl`, or any HTTP client without installing a driver.
+- **HTTP API** — works from Python, Node.js, Go, `curl`, or any HTTP client without installing a driver. For Go 1.21+ services, you can also use the official zero-dependency [Go Client](../../clients/go.mdx) ([`coordinatordb-go`](https://github.com/coordinatordb/coordinatordb-go)) for typed generics, streaming batch inserts, and `database/sql` support.
 - **CLI (`coordinator-db`)** — great for cron jobs, shell scripts, and quick CSV/Parquet pipelines.
 
 ## 1. Query from Any Language Over HTTP
@@ -67,6 +67,8 @@ coordinator-db client \
 
 ## See Also
 
+- [Go Client](../../clients/go.mdx)
+- [JDBC Driver](../../clients/jdbc.mdx)
 - [HTTP SQL API](../../server/http-api.mdx)
 - [Connection Strings](../../clients/connecting.mdx)
 - [CLI Arguments](../../clients/cli/arguments.mdx)

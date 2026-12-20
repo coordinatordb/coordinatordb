@@ -26,6 +26,8 @@ All notable changes to CoordinatorDB are documented on this page. The format is 
       - `--remote-prefix PREFIX` for fast server-side S3/R2 `CopyObject` into an isolated non-overlapping prefix (zero host blob traffic) and side-by-side prefix override during `restore`
       - `--remote-connection NAME` for cross-bucket / cross-account disaster-recovery backups and restores via named `<connections>` entries
       - `--base-backup DIRECTORY` for incremental object-blob deduplication (hard-linking unchanged local blobs or reusing verified unchanged remote backup keys)
+  - **Official Go client documentation:**
+    - Added the [Go Client](./clients/go.mdx) guide for [`coordinatordb/coordinatordb-go`](https://github.com/coordinatordb/coordinatordb-go), covering the zero-dependency native Go 1.21+ client, generics, streaming batch inserts, format import/export, transactions, and the `database/sql` driver.
 
   ### Fixed
 
