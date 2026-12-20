@@ -122,6 +122,19 @@ try (PreparedStatement ps = conn.prepareStatement(
 }
 ```
 
+### Health Check (`PingResult`)
+
+Standard JDBC `conn.isValid(5)` returns a `boolean`. To read the server reply, round-trip latency, and responding endpoint, unwrap `CoordinatorConnection` and call `ping()`:
+
+```java
+import com.coordinatordb.jdbc.CoordinatorConnection;
+import com.coordinatordb.jdbc.PingResult;
+
+PingResult ping = conn.unwrap(CoordinatorConnection.class).ping();
+System.out.printf("Ping %s: %s (%dms)%n",
+    ping.getEndpoint(), ping.getMessage(), ping.getLatencyMillis());
+```
+
 ### Using `DataSource`
 
 For frameworks and connection pools like HikariCP or Spring Boot, use `CoordinatorDataSource`:

@@ -54,9 +54,11 @@ func main() {
 	}
 	defer client.Close()
 
-	if err := client.Ping(ctx); err != nil {
+	ping, err := client.Ping(ctx)
+	if err != nil {
 		log.Fatal(err)
 	}
+	fmt.Printf("Ping %s: %s (%v)\n", ping.Endpoint, ping.Message, ping.Latency)
 
 	version, err := client.ServerVersion(ctx)
 	if err != nil {
