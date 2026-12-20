@@ -17,12 +17,12 @@ Source code and releases are available at [`coordinatordb/coordinatordb-rs`](htt
 Add `coordinatordb` and `tokio` to your project:
 
 ```bash
-cargo add coordinatordb
+cargo add --git https://github.com/coordinatordb/coordinatordb-rs
 ```
 
 ```toml
 [dependencies]
-coordinatordb = "0.1"
+coordinatordb = { git = "https://github.com/coordinatordb/coordinatordb-rs" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
