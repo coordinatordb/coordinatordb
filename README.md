@@ -17,7 +17,7 @@
   <a href="https://github.com/coordinatordb/coordinatordb/releases"><img src="https://img.shields.io/github/v/release/coordinatordb/coordinatordb?style=flat-square&display_name=tag" alt="Latest Release"></a>
 </p>
 
-**CoordinatorDB** is a **high-performance columnar SQL database** built to store and query **trillions of records** with sub-millisecond latency on modest hardware.
+**CoordinatorDB** is a **columnar SQL database** written in Rust to store and query **trillions of records** with sub-millisecond latency on modest hardware.
 
 The entire database ships as **one executable file (`coordinator-db`)** with no external runtime, installers, or background dependencies. Run it as a **standalone server** for teams and services, or scale it out into a multi-node cluster.
 
@@ -136,9 +136,9 @@ Source code and runner for the benchmark [here](benchmarks/README.md). Results a
 
 ## Core Architecture
 
-### High-Performance Query Engine
+### Vectorized Query Engine
 
-CoordinatorDB is built from the ground up as a high-performance analytical database:
+CoordinatorDB is built from the ground up for low-latency analytical SQL:
 
 - **Vectorized parallel execution** processes compressed columnar blocks across CPU cores without row-by-row overhead.
 - **Sub-millisecond lookups & fast 100M-row scans** measured end-to-end on 100,000,000 rows (Apple M2 Pro): **0.66 ms** point lookup, **0.97 ms** key-range aggregate, **23.9 ms** full 100M-row scan & `sum()`, and **40.8 ms** 100M-row hash `JOIN` + `GROUP BY` (see [Benchmarks](#benchmarks)).
