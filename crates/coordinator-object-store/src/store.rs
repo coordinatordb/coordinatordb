@@ -302,6 +302,7 @@ struct ObjectStoreInner {
     gc_grace_period_sec: u64,
     gc_enabled: Arc<AtomicBool>,
     gc_control: Arc<GcControl>,
+    gc_sweep_lock: Mutex<()>,
     gc_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -606,6 +607,10 @@ impl ObjectStoreInner {
         if !self.gc_enabled.load(Ordering::Acquire) || self.read_only {
             return 0;
         }
+        let _sweep_guard = self
+            .gc_sweep_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let batch = self
             .metadata
             .eligible_gc_batch(self.gc_grace_period_sec, GC_BATCH_LIMIT);
@@ -696,6 +701,7 @@ impl ObjectFileStore {
             gc_grace_period_sec: common.effective_gc_grace_period_sec(),
             gc_enabled: Arc::clone(&gc_enabled),
             gc_control: Arc::clone(&gc_control),
+            gc_sweep_lock: Mutex::new(()),
             gc_thread: Mutex::new(None),
         });
 
@@ -704,33 +710,35 @@ impl ObjectFileStore {
             let _ = inner.try_hydrate_from_remote()?;
         }
 
-        // Start background batch GC worker.
+        // Start background batch GC worker. Sleep before each sweep without holding a strong
+        // `Arc<ObjectStoreInner>` so `Drop` wakes and joins the thread promptly, and so
+        // cold-start work or explicit `run_gc_now()` calls never race an immediate sweep.
         let weak = Arc::downgrade(&inner);
+        let thread_gc_control = Arc::clone(&gc_control);
         let thread_name = format!("cdb-obj-gc-{disk_name}");
         let gc_handle = thread::Builder::new()
             .name(thread_name)
             .spawn(move || {
                 loop {
-                    let Some(store) = weak.upgrade() else {
-                        break;
-                    };
-                    let _ = store.run_gc_sweep();
-                    let stop_guard = store
-                        .gc_control
+                    let stop_guard = thread_gc_control
                         .stop
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner);
                     if *stop_guard {
                         break;
                     }
-                    let (guard, _) = store
-                        .gc_control
+                    let (guard, _) = thread_gc_control
                         .wake
                         .wait_timeout(stop_guard, GC_POLL_INTERVAL)
                         .unwrap_or_else(PoisonError::into_inner);
                     if *guard {
                         break;
                     }
+                    drop(guard);
+                    let Some(store) = weak.upgrade() else {
+                        break;
+                    };
+                    let _ = store.run_gc_sweep();
                 }
             })
             .map_err(|err| {
