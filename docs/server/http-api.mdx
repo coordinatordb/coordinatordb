@@ -19,12 +19,12 @@ curl -s -u analyst:secret \
   'http://127.0.0.1:24702/?database=analytics&param_min=100&query=SELECT+id+FROM+orders+WHERE+amount+%3E%3D+%7Bmin%3AInt64%7D+FORMAT+json_lines'
 ```
 
-Stream a file into a table with `POST`:
+Stream a file into a table with `POST` (optionally passing per-request query settings such as `async_insert=1&wait_for_async_insert=0`):
 
 ```bash
 curl -s -u writer:secret -X POST \
   --data-binary @orders.jsonl \
-  'http://127.0.0.1:24702/?query=INSERT+INTO+orders+FORMAT+json_lines'
+  'http://127.0.0.1:24702/?query=INSERT+INTO+orders+FORMAT+json_lines&async_insert=1&wait_for_async_insert=0'
 ```
 
 Send SQL in the `POST` body (including a full single-request transaction):
@@ -71,6 +71,7 @@ Only these query-string keys are accepted (unknown or repeated keys return `400 
 | `session_timeout` | Optional idle timeout in seconds for the session (requires `session_id`; defaults to `60`, capped by `<sessions><max_timeout>`). Slides forward after each completed request. |
 | `session_check` | Optional boolean (`0`/`1`/`true`/`false`, requires `session_id`). When enabled, fails with `INVALID_TRANSACTION_STATE` if the session does not exist or has expired instead of silently creating a fresh one. |
 | `session_close` | Optional boolean (`1`/`true` on `POST` with an empty body, requires `session_id`). Immediately closes the session and rolls back any uncommitted transaction. |
+| `<setting_name>` | Any valid [query setting](../operations/configuration/overview.mdx) (for example `async_insert=1`, `wait_for_async_insert=0`, `max_query_time=30`). Boolean settings accept `0`, `1`, `true`, or `false`. Repeated or unknown names return `400 Bad Request`. |
 
 ## How HTTP Requests Behave
 
@@ -95,8 +96,8 @@ Only these query-string keys are accepted (unknown or repeated keys return `400 
 | `403` | `ACCESS_DENIED` or `READ_ONLY` (for example, a write on `GET`) |
 | `409` | `TRANSACTION_CONFLICT` |
 | `500` | `IO_ERROR` or `INTERNAL_ERROR` |
-| `503` | `TOO_MANY_CONNECTIONS` or `TOO_MANY_QUERIES` |
-| `504` | `TIMEOUT_EXCEEDED` |
+| `503` | `TOO_MANY_CONNECTIONS`, `TOO_MANY_QUERIES`, or `ASYNC_INSERT_QUEUE_FULL` |
+| `504` | `TIMEOUT_EXCEEDED` or `ASYNC_INSERT_TIMEOUT` |
 
 ## Configuration
 

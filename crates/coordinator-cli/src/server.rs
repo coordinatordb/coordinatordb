@@ -385,6 +385,7 @@ pub fn serve(
         max_segment_size: values.storage.max_segment_size,
         recovery_journal: values.storage.recovery_journal.clone(),
         client_history: values.client_history.clone(),
+        async_insert: values.async_insert.clone(),
         block_private_url_networks: true,
     };
     let max_message_size = values.native.max_message_size as usize;
@@ -871,10 +872,27 @@ fn listen(
         }
     });
 
-    // Explicit shutdown order: stop HTTP and async I/O/query workers first, then flush
-    // WALs and release `system-head.cdb` via `_owner`, and unlink/unlock `coordinator-db.pid` last.
+    // Explicit shutdown order: stop HTTP and async I/O/query workers first, drain any
+    // pending async insert buckets while the engine is still open, then flush WALs and
+    // release `system-head.cdb` via `_owner`, and unlink/unlock `coordinator-db.pid` last.
     drop(_http_server);
     drop(runtime);
+    match _owner.flush_async_insert_queue_stats(None) {
+        Ok(stats) => {
+            if stats.buckets > 0 || stats.failed_buckets > 0 {
+                APPLICATION.information(format_args!(
+                    "Flushed async insert queue on shutdown: {} bucket(s), {} row(s), {} failed bucket(s).",
+                    stats.buckets, stats.rows, stats.failed_buckets
+                ));
+            }
+        }
+        Err(error) => {
+            APPLICATION.warning(format_args!(
+                "Failed to flush async insert queue on shutdown: {}",
+                OneLine(&error)
+            ));
+        }
+    }
     drop(_owner);
     APPLICATION.information(format_args!("Shutdown complete."));
     drop(_pid_guard);

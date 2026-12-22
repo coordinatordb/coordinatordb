@@ -31,7 +31,7 @@ Every SQL statement supported by CoordinatorDB.
 
 <Columns cols={2}>
   <Card title="INSERT" icon="download" href="./insert.mdx">
-    Add or upsert rows (`VALUES`, `DEFAULT VALUES`, `SELECT`, `ON CONFLICT`, `REPLACE`, `RETURNING`).
+    Add or upsert rows (`VALUES`, `DEFAULT VALUES`, `SELECT`, `FORMAT`, `ON CONFLICT`, `REPLACE`, `RETURNING`, `SETTINGS`).
   </Card>
   <Card title="UPDATE" icon="wrench" href="./update.mdx">
     Change existing rows (`SET`, `FROM`, `WITH`, `WHERE`, `RETURNING`).
@@ -122,6 +122,6 @@ Every SQL statement supported by CoordinatorDB.
     Cancel or preview background `MergeColumns` mutations.
   </Card>
   <Card title="SYSTEM" icon="server" href="./system.mdx">
-    Administer merges, logs, refreshes, replication, and Raft cluster topology.
+    Administer merges, logs, async insert queue, refreshes, replication, and Raft cluster topology.
   </Card>
 </Columns>

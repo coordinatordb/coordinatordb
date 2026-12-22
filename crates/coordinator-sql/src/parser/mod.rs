@@ -994,10 +994,21 @@ impl<'a> Parser<'a> {
             SystemAction::StartMerges
         } else if self.at_ident_eq("flush") {
             self.bump();
-            if !self.at_ident_eq("logs") {
-                return self.error("expected LOGS");
+            if self.at_ident_eq("logs") {
+                SystemAction::FlushLogs
+            } else if self.at_ident_eq("async") {
+                self.bump();
+                if !self.at_ident_eq("insert") {
+                    return self.error("expected INSERT after FLUSH ASYNC");
+                }
+                self.bump();
+                if !self.at_ident_eq("queue") {
+                    return self.error("expected QUEUE after FLUSH ASYNC INSERT");
+                }
+                SystemAction::FlushAsyncInsertQueue
+            } else {
+                return self.error("expected LOGS or ASYNC INSERT QUEUE");
             }
-            SystemAction::FlushLogs
         } else if self.at_ident_eq("sync") {
             self.bump();
             if self.at_ident_eq("replica") {

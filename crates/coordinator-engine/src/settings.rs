@@ -206,6 +206,30 @@ pub const QUERY_SETTINGS: &[QuerySettingDescriptor] = &[
         name: "runtime_filter_max_bytes",
         kind: INTEGER,
     },
+    QuerySettingDescriptor {
+        name: "async_insert",
+        kind: QuerySettingKind::Boolean,
+    },
+    QuerySettingDescriptor {
+        name: "wait_for_async_insert",
+        kind: QuerySettingKind::Boolean,
+    },
+    QuerySettingDescriptor {
+        name: "wait_for_async_insert_timeout",
+        kind: INTEGER,
+    },
+    QuerySettingDescriptor {
+        name: "async_insert_max_data_size",
+        kind: POSITIVE,
+    },
+    QuerySettingDescriptor {
+        name: "async_insert_busy_timeout_ms",
+        kind: INTEGER,
+    },
+    QuerySettingDescriptor {
+        name: "async_insert_stale_timeout_ms",
+        kind: INTEGER,
+    },
 ];
 
 /** Whether the setting is supported by this engine. */
@@ -278,6 +302,36 @@ pub fn parse_query_setting(name: &str, text: &str) -> Result<Setting> {
         with_settings(QuerySettings::default(), std::slice::from_ref(&setting))?;
     }
     Ok(setting)
+}
+
+/**
+ * Parse and validate a query setting supplied as an HTTP URL query parameter.
+ *
+ * Unlike [`parse_query_setting`] (which strictly accepts `"0"` or `"1"` for booleans on
+ * the CLI), HTTP boolean parameters accept `"0"`, `"1"`, `"true"`, and `"false"`
+ * (case-insensitive).
+ */
+pub fn parse_query_setting_http(name: &str, text: &str) -> Result<Setting> {
+    let Some(descriptor) = QUERY_SETTINGS.iter().find(|setting| setting.name == name) else {
+        return Err(Error::new(
+            ErrorCode::UnknownSetting,
+            format!("unknown setting {name}"),
+        ));
+    };
+    if matches!(descriptor.kind, QuerySettingKind::Boolean) {
+        let value = if text == "0" || text.eq_ignore_ascii_case("false") {
+            Literal::False
+        } else if text == "1" || text.eq_ignore_ascii_case("true") {
+            Literal::True
+        } else {
+            return Err(invalid_setting(name, "0, 1, true, or false", text));
+        };
+        return Ok(Setting {
+            name: name.to_owned(),
+            value,
+        });
+    }
+    parse_query_setting(name, text)
 }
 
 fn invalid_setting(name: &str, domain: &str, value: &str) -> Error {
@@ -387,8 +441,10 @@ impl SqlEngine {
     ) -> Result<StatementSettings> {
         let own = match stmt {
             Statement::Select(select) => &select.settings[..],
+            Statement::Insert(insert) => &insert.settings[..],
             Statement::Explain(inner) => match inner.as_ref() {
                 Statement::Select(select) => &select.settings[..],
+                Statement::Insert(insert) => &insert.settings[..],
                 _ => &[],
             },
             Statement::ChangeTable(alter) => &alter.settings[..],
@@ -503,6 +559,12 @@ impl SqlEngine {
         changed!(enable_join_reordering);
         changed!(enable_runtime_bloom_filters);
         changed!(runtime_filter_max_bytes);
+        changed!(async_insert);
+        changed!(wait_for_async_insert);
+        changed!(wait_for_async_insert_timeout);
+        changed!(async_insert_max_data_size);
+        changed!(async_insert_busy_timeout_ms);
+        changed!(async_insert_stale_timeout_ms);
         macro_rules! changed_format {
             ($name:ident) => {
                 if forced(stringify!($name))
@@ -702,6 +764,14 @@ pub(crate) fn with_settings(base: QuerySettings, settings: &[Setting]) -> Result
             out.enable_runtime_bloom_filters = boolean(setting)?;
             continue;
         }
+        if setting.name == "async_insert" {
+            out.async_insert = boolean(setting)?;
+            continue;
+        }
+        if setting.name == "wait_for_async_insert" {
+            out.wait_for_async_insert = boolean(setting)?;
+            continue;
+        }
         if setting.name == "vector_search_index_fetch_multiplier" {
             out.vector_search_index_fetch_multiplier = finite_float(setting, 1.0, 1000.0)?;
             continue;
@@ -773,6 +843,10 @@ pub(crate) fn with_settings(base: QuerySettings, settings: &[Setting]) -> Result
                 out.max_limit_for_vector_search_queries = value
             }
             "runtime_filter_max_bytes" => out.runtime_filter_max_bytes = value,
+            "wait_for_async_insert_timeout" => out.wait_for_async_insert_timeout = value,
+            "async_insert_max_data_size" => out.async_insert_max_data_size = value,
+            "async_insert_busy_timeout_ms" => out.async_insert_busy_timeout_ms = value,
+            "async_insert_stale_timeout_ms" => out.async_insert_stale_timeout_ms = value,
             _ => unreachable!("descriptor and QuerySettings field lists diverged"),
         }
     }
@@ -1190,5 +1264,161 @@ mod tests {
                 ErrorCode::InvalidSettingValue
             );
         }
+    }
+
+    #[test]
+    fn async_insert_settings_validate_defaults_and_bounds() {
+        let defaults = QuerySettings::default();
+        assert!(!defaults.async_insert);
+        assert!(defaults.wait_for_async_insert);
+        assert_eq!(defaults.wait_for_async_insert_timeout, 120);
+        assert_eq!(defaults.async_insert_max_data_size, 10 * 1024 * 1024);
+        assert_eq!(defaults.async_insert_busy_timeout_ms, 200);
+        assert_eq!(defaults.async_insert_stale_timeout_ms, 0);
+
+        let changed = set(
+            defaults,
+            "async_insert = 1, wait_for_async_insert = false, wait_for_async_insert_timeout = 30, \
+             async_insert_max_data_size = 65536, async_insert_busy_timeout_ms = 500, \
+             async_insert_stale_timeout_ms = 50",
+        )
+        .unwrap();
+        assert!(changed.async_insert);
+        assert!(!changed.wait_for_async_insert);
+        assert_eq!(changed.wait_for_async_insert_timeout, 30);
+        assert_eq!(changed.async_insert_max_data_size, 65_536);
+        assert_eq!(changed.async_insert_busy_timeout_ms, 500);
+        assert_eq!(changed.async_insert_stale_timeout_ms, 50);
+
+        for invalid in [
+            "async_insert = 2",
+            "wait_for_async_insert = 'yes'",
+            "wait_for_async_insert_timeout = -1",
+            "async_insert_max_data_size = 0",
+            "async_insert_busy_timeout_ms = -5",
+            "async_insert_stale_timeout_ms = 'fast'",
+        ] {
+            assert_eq!(
+                set(QuerySettings::default(), invalid)
+                    .unwrap_err()
+                    .error_code(),
+                ErrorCode::InvalidSettingValue,
+                "{invalid}"
+            );
+        }
+
+        // Strict CLI parser accepts 0/1 for booleans and enforces bounds for all 6 settings.
+        for (name, value) in [
+            ("async_insert", "1"),
+            ("wait_for_async_insert", "0"),
+            ("wait_for_async_insert_timeout", "45"),
+            ("async_insert_max_data_size", "4096"),
+            ("async_insert_busy_timeout_ms", "100"),
+            ("async_insert_stale_timeout_ms", "25"),
+        ] {
+            assert!(is_query_setting(name), "{name}");
+            let parsed = parse_query_setting(name, value).unwrap();
+            assert_eq!(parsed.name, name);
+        }
+        for (name, bad) in [
+            ("async_insert", "true"),
+            ("wait_for_async_insert", "false"),
+            ("wait_for_async_insert_timeout", "-1"),
+            ("async_insert_max_data_size", "0"),
+            ("async_insert_busy_timeout_ms", "-5"),
+            ("async_insert_stale_timeout_ms", "fast"),
+        ] {
+            assert_eq!(
+                parse_query_setting(name, bad).unwrap_err().error_code(),
+                ErrorCode::InvalidSettingValue,
+                "{name}={bad}"
+            );
+        }
+
+        // HTTP parser accepts both 0/1 and true/false for boolean settings.
+        let s1 = parse_query_setting_http("async_insert", "true").unwrap();
+        let s2 = parse_query_setting_http("wait_for_async_insert", "FALSE").unwrap();
+        let s3 = parse_query_setting_http("async_insert_busy_timeout_ms", "75").unwrap();
+        let applied = with_settings(QuerySettings::default(), &[s1, s2, s3]).unwrap();
+        assert!(applied.async_insert);
+        assert!(!applied.wait_for_async_insert);
+        assert_eq!(applied.async_insert_busy_timeout_ms, 75);
+        assert_eq!(
+            parse_query_setting_http("async_insert", "2")
+                .unwrap_err()
+                .error_code(),
+            ErrorCode::InvalidSettingValue
+        );
+    }
+
+    #[test]
+    fn async_insert_settings_tracked_in_changed_process_settings_and_scoped_per_insert() {
+        let mut db = SqlEngine::open_in_memory().unwrap();
+        // Default session reports no changed async_insert settings.
+        let initial = db.changed_process_settings(&[], &[]);
+        for name in [
+            "async_insert",
+            "wait_for_async_insert",
+            "wait_for_async_insert_timeout",
+            "async_insert_max_data_size",
+            "async_insert_busy_timeout_ms",
+            "async_insert_stale_timeout_ms",
+        ] {
+            assert!(!initial.contains_key(name), "unexpected default key {name}");
+        }
+
+        // Session SET tracks all 6 modified settings in changed_process_settings.
+        db.run_program(
+            "SET async_insert = 1, wait_for_async_insert = 0, wait_for_async_insert_timeout = 15, \
+             async_insert_max_data_size = 8192, async_insert_busy_timeout_ms = 50, \
+             async_insert_stale_timeout_ms = 10",
+        )
+        .unwrap();
+        let changed = db.changed_process_settings(&[], &[]);
+        assert_eq!(
+            changed.get("async_insert").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            changed.get("wait_for_async_insert").map(String::as_str),
+            Some("false")
+        );
+        assert_eq!(
+            changed
+                .get("wait_for_async_insert_timeout")
+                .map(String::as_str),
+            Some("15")
+        );
+        assert_eq!(
+            changed
+                .get("async_insert_max_data_size")
+                .map(String::as_str),
+            Some("8192")
+        );
+        assert_eq!(
+            changed
+                .get("async_insert_busy_timeout_ms")
+                .map(String::as_str),
+            Some("50")
+        );
+        assert_eq!(
+            changed
+                .get("async_insert_stale_timeout_ms")
+                .map(String::as_str),
+            Some("10")
+        );
+
+        // Statement-level INSERT ... SETTINGS overrides only for that statement and restores session.
+        db.run_program("SET async_insert = 0, wait_for_async_insert = 1")
+            .unwrap();
+        db.run_program("CREATE TABLE sc (id UInt64) ENGINE = Memory")
+            .unwrap();
+        db.run_program(
+            "INSERT INTO sc SETTINGS async_insert = 1, wait_for_async_insert = 1, async_insert_busy_timeout_ms = 20 VALUES (1)",
+        )
+        .unwrap();
+        assert!(!db.rt.query_settings().async_insert);
+        assert!(db.rt.query_settings().wait_for_async_insert);
+        assert_eq!(db.rt.query_settings().async_insert_busy_timeout_ms, 50);
     }
 }

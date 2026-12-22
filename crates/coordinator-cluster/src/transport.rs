@@ -1138,6 +1138,11 @@ pub trait LocalExecutor {
         Vec::new()
     }
 
+    /** Active session-level `async_insert` `SET` overrides on this connection. */
+    fn session_insert_settings(&self) -> Vec<Setting> {
+        Vec::new()
+    }
+
     /**
      * Verify that the current session user is authorized to execute `statement` before any
      * remote shard receives forwarded traffic.

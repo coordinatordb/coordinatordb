@@ -332,11 +332,14 @@ pub(crate) fn formatted_insert_prefix(sql: &str) -> Result<Option<FormattedInser
                 }
                 let consumed = statement_prefix_len(sql)?.unwrap_or(sql.len());
                 // Parameterized `INSERT INTO t VALUES ($1, ?)` and SQL clauses such as
-                // `ON CONFLICT` / `RETURNING` must go through the SQL parser rather than
-                // the raw `sql_values` literal decoder.
-                let mut probe = Lexer::new(&sql[token.end..consumed]);
+                // `ON CONFLICT`, `RETURNING`, or trailing `SETTINGS <ident> = ...` must go
+                // through the SQL parser rather than the raw `sql_values` literal decoder.
+                let payload_sql = &sql[token.end..consumed];
+                let mut probe = Lexer::new(payload_sql);
                 let mut probe_prev: Option<Token> = None;
                 let mut needs_sql_parser = false;
+                let mut paren_depth: usize = 0;
+                let mut settings_stage: u8 = 0;
                 while let Ok(tok) = probe.next_token(probe_prev.as_ref()) {
                     match tok.kind {
                         TokenKind::Eof | TokenKind::Semicolon => break,
@@ -345,8 +348,42 @@ pub(crate) fn formatted_insert_prefix(sql: &str) -> Result<Option<FormattedInser
                             needs_sql_parser = true;
                             break;
                         }
-                        _ => probe_prev = Some(tok),
+                        TokenKind::LParen => {
+                            paren_depth += 1;
+                            settings_stage = 0;
+                        }
+                        TokenKind::RParen => {
+                            paren_depth = paren_depth.saturating_sub(1);
+                            settings_stage = 0;
+                        }
+                        TokenKind::Ident
+                            if paren_depth == 0
+                                && settings_stage == 0
+                                && tok.text(payload_sql).eq_ignore_ascii_case("settings") =>
+                        {
+                            settings_stage = 1;
+                        }
+                        TokenKind::Ident | TokenKind::QuotedIdent { .. }
+                            if paren_depth == 0 && settings_stage == 1 =>
+                        {
+                            settings_stage = 2;
+                        }
+                        TokenKind::Keyword(kw)
+                            if paren_depth == 0
+                                && settings_stage == 1
+                                && kw.can_be_identifier() =>
+                        {
+                            settings_stage = 2;
+                        }
+                        TokenKind::Eq if paren_depth == 0 && settings_stage == 2 => {
+                            needs_sql_parser = true;
+                            break;
+                        }
+                        _ => {
+                            settings_stage = 0;
+                        }
                     }
+                    probe_prev = Some(tok);
                 }
                 if needs_sql_parser {
                     return Ok(None);

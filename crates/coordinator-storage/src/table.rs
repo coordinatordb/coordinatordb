@@ -733,6 +733,19 @@ pub trait StorageTable: Send {
         request: &ScanRequest<'_>,
     ) -> Result<Box<dyn ScanCursor + 'a>>;
     fn append(&self, ctx: ReadCtx<'_>, row: Row) -> Result<()>;
+    /**
+     * Append all rows of a canonical table-schema [`Block`] to the running statement.
+     *
+     * Engines with native columnar write buffers override this to extend their column
+     * buffers directly without per-row `Vec<Value>` materialization.
+     */
+    fn append_block(&self, ctx: &mut WriteCtx<'_>, block: &Block) -> Result<()> {
+        let read = ctx.read();
+        for row_idx in 0..block.rows() {
+            self.append(read, block.row(row_idx)?)?;
+        }
+        Ok(())
+    }
     fn statistics(&self, ctx: ReadCtx<'_>, request: &StatsRequest) -> Result<TableStats> {
         Ok(TableStats {
             rows: if request.rows {

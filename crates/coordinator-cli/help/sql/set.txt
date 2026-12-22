@@ -1,6 +1,6 @@
 name: SET
 summary: set the query settings of the session
-see-also: SELECT, SYSTEM
+see-also: SELECT, INSERT, SYSTEM
 
 SYNOPSIS
        SET setting-name = value [, ...]
@@ -8,8 +8,8 @@ SYNOPSIS
 DESCRIPTION
        Sets query settings for the rest of the connection's session. The
        settings apply in order, so a name given twice keeps its last value. A
-       SELECT sets them for itself alone with
-       SETTINGS at its end (see SELECT). Names are case-sensitive, and each
+       SELECT or INSERT sets them for itself alone with
+       SETTINGS (see SELECT and INSERT). Names are case-sensitive, and each
        setting takes its documented integer, boolean, string, or enum value.
 
        max_workers (default 0)
@@ -109,6 +109,33 @@ DESCRIPTION
               Include both local and remote rows of every registered code in
               system.errors, even when their counters are zero. At the default
               only nonzero counters appear. Boolean values take 0 or 1.
+
+       async_insert (default 0)
+              Enable asynchronous insert buffering so small eligible INSERT
+              statements targeting the same table coalesce into larger
+              columnar storage batches. Boolean values take 0 or 1.
+
+       wait_for_async_insert (default 1)
+              When async_insert is enabled, wait until the batch containing
+              this INSERT is durably flushed to storage (1), or return
+              immediately after validation and queue admission (0).
+
+       wait_for_async_insert_timeout (default 120)
+              Maximum whole seconds a waiting async insert caller blocks for
+              queue headroom or flush completion (0 disables the wait timeout;
+              still bounded by max_query_time and cancellation).
+
+       async_insert_max_data_size (default 10485760)
+              Per-bucket buffered columnar byte threshold (minimum 1) that
+              triggers an immediate background flush.
+
+       async_insert_busy_timeout_ms (default 200)
+              Maximum milliseconds from the first entry entering a collecting
+              bucket until forced flush (0 disables the busy timer).
+
+       async_insert_stale_timeout_ms (default 0)
+              Maximum idle milliseconds since the most recent entry entered a
+              collecting bucket until flush (0 disables the stale timer).
 
        Format options use these typed values and defaults: regexp_pattern = '',
        regexp_value_format = 'Raw', regexp_skip_unmatched_lines = 0,

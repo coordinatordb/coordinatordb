@@ -1,11 +1,19 @@
 name: INSERT
 summary: append rows to a table
-see-also: CREATE TABLE, SELECT, CHANGE TABLE
+see-also: CREATE TABLE, SELECT, CHANGE TABLE, SET, SYSTEM
 
 SYNOPSIS
-       INSERT INTO [database.]table [(column, ...)] VALUES (expr, ...), ...
-       INSERT INTO [database.]table [(column, ...)] SELECT ...
-       INSERT INTO [database.]table [(column, ...)] FORMAT format_name data
+       INSERT INTO [database.]table [(column, ...)]
+           [SETTINGS name = value [, ...]]
+           VALUES (expr, ...), ...
+           [SETTINGS name = value [, ...]]
+       INSERT INTO [database.]table [(column, ...)]
+           [SETTINGS name = value [, ...]]
+           SELECT ...
+           [SETTINGS name = value [, ...]]
+       INSERT INTO [database.]table [(column, ...)]
+           [SETTINGS name = value [, ...]]
+           FORMAT format_name data
 
 DESCRIPTION
        Appends rows in blocks. An omitted column uses its DEFAULT expression
@@ -19,6 +27,16 @@ DESCRIPTION
        numpy, message_pack, protobuf, and regexp. Text and binary payloads
        may be supplied through stdin, including one-byte protocol frames.
 
+       Statement-level SETTINGS may appear either before the source
+       (VALUES/SELECT/FORMAT) or at the end of a non-FORMAT INSERT (not in
+       both positions). Enable async_insert = 1 (with wait_for_async_insert = 1
+       or 0) to coalesce frequent small inserts per table into larger columnar
+       storage batches; flush pending buckets with SYSTEM FLUSH ASYNC INSERT
+       QUEUE and inspect them in system.async_inserts.
+
 EXAMPLES
        INSERT INTO users(id, name) VALUES (1, 'ann'), (2, 'bob');
+       INSERT INTO users(id, name)
+           SETTINGS async_insert = 1, wait_for_async_insert = 0
+           VALUES (3, 'carol');
        INSERT INTO archive SELECT * FROM users;

@@ -313,6 +313,7 @@ impl SystemTable for Tables {
                 materialized_view_row(ctx, *database, def, need)?
             }
             Object::Database(_)
+            | Object::AsyncInsert(_)
             | Object::Connection(_)
             | Object::Node(_)
             | Object::Metastore(_)
@@ -775,6 +776,9 @@ pub fn create_query_of<'c>(
         Object::SystemTable(id) => Ok(create_query(id.table(), layout)),
         Object::Format(_) => Err(Error::internal(
             "format metadata has no CREATE TABLE statement",
+        )),
+        Object::AsyncInsert(_) => Err(Error::internal(
+            "async insert metadata has no CREATE TABLE statement",
         )),
         Object::Connection(_) => Err(Error::internal(
             "connection metadata has no CREATE TABLE statement",

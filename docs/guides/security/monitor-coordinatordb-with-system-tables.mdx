@@ -146,6 +146,11 @@ SELECT view, status, refresh_count, last_refresh_duration_ms, exception
 FROM system.materialized_view_refreshes
 WHERE status IN ('Failed', 'Paused') OR exception <> ''
 ORDER BY view;
+
+SELECT database, table, status, entries, rows, bytes, flush_trigger, flush_duration_ms, error_code, error_message
+FROM system.async_inserts
+ORDER BY bucket_id DESC
+LIMIT 15;
 ```
 
 ## 6. Monitor Cluster Nodes, Replication Lag, and Raft Quorum
@@ -173,6 +178,7 @@ ORDER BY shard_id, peer_id;
 ## See Also
 
 - [System Tables and Metadata Reference](../../sql/meta/overview.mdx)
+- [Asynchronous Inserts](../../operations/async-inserts.mdx)
 - [Run CoordinatorDB in Production](./run-coordinatordb-in-production.mdx)
 - [Size Hardware and Plan Capacity](./sizing-and-capacity-planning.mdx)
 - [Scale and Fail Over with the Built-In Raft Metastore](../cluster/scale-and-failover-with-raft-metastore.mdx)

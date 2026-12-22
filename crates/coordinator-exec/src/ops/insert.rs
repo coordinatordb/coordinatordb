@@ -7,13 +7,17 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use coordinator_catalog::Catalog;
-use coordinator_columns::{Block, BlockSchema, Column};
+use coordinator_columns::{Block, BlockSchema, Column, ColumnBuffer};
 use coordinator_expr::eval;
 use coordinator_plan::{
-    ConflictActionPlan, ConflictMode, ConflictPlan, Insert, MaterializedViewPlan, Plan,
+    ConflictActionPlan, ConflictMode, ConflictPlan, Insert, MaterializedViewPlan, Plan, PlanNode,
 };
-use coordinator_storage::{RowLocator, RowUpdate, ScanRequest, StorageSet, StorageTable};
-use coordinator_types::{Collation, DataType, Error, Result, Row, Value, truth, value_bytes};
+use coordinator_storage::{
+    RowLocator, RowUpdate, ScanRequest, StorageSet, StorageTable, StorageView,
+};
+use coordinator_types::{
+    Collation, DataType, DatabaseId, Error, ErrorCode, Result, Row, Value, truth, value_bytes,
+};
 
 use crate::RowCursor;
 use crate::context::EvalCtx;
@@ -137,11 +141,7 @@ impl InsertCursor<'_> {
 
         while let Some(row) = source.next_row(rt)? {
             rt.check_deadline()?;
-            let clean = clean_source_row(&row, node.source_width)?;
-            let mut logical = map_row(node, clean, n)?;
-            if !node.fills.is_empty() {
-                fills.compute(&mut logical, env, rt)?;
-            }
+            let mut logical = prepare_insert_row(node, &row, n, &mut fills, env, rt)?;
             if has_before_row {
                 match run_before_row_triggers(
                     &node.triggers.before_row,
@@ -161,15 +161,7 @@ impl InsertCursor<'_> {
                     }
                 }
             }
-            check_nested_sizes(&node.nested, &logical)?;
-            if !node.checks.is_empty() {
-                let mut ctx = EvalCtx {
-                    rt,
-                    env,
-                    outer: &logical,
-                };
-                enforce_checks(&node.checks, &logical, &mut ctx)?;
-            }
+            validate_insert_constraints(node, &logical, env, rt)?;
             let bytes = logical.iter().map(value_bytes).sum::<usize>() as u64;
             if let Some(ret) = &node.returning {
                 let out_row = eval_returning(ret, &logical, read_env, rt)?;
@@ -881,7 +873,37 @@ pub(crate) fn run_mv_plans<'e>(
         held.grow(bytes)?;
         blocks.push(block);
     }
-    let prev_batch = rt.set_inserted_batch(batch_id, Arc::new(blocks));
+    let outcome = run_mv_plans_blocks(
+        mv_plans,
+        batch_id,
+        Arc::new(blocks),
+        catalog,
+        storage,
+        plan,
+        rt,
+    );
+    drop(held);
+    outcome
+}
+
+/**
+ * Execute all incremental materialized view delta plans over pre-built canonical
+ * table-schema [`Block`]s inside the caller's active [`StorageSet`] statement.
+ */
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_mv_plans_blocks<'e>(
+    mv_plans: &'e [MaterializedViewPlan],
+    batch_id: usize,
+    blocks: Arc<Vec<Block>>,
+    catalog: &'e dyn Catalog,
+    storage: StorageSet<'e>,
+    plan: &'e Plan,
+    rt: &mut Runtime,
+) -> Result<()> {
+    if mv_plans.is_empty() || blocks.is_empty() {
+        return Ok(());
+    }
+    let prev_batch = rt.set_inserted_batch(batch_id, blocks);
     let outcome: Result<()> = (|| {
         for mv in mv_plans {
             rt.check_deadline()?;
@@ -902,8 +924,206 @@ pub(crate) fn run_mv_plans<'e>(
         Ok(())
     })();
     rt.restore_inserted_batch(batch_id, prev_batch);
-    drop(held);
     outcome
+}
+
+/**
+ * Evaluate, fill defaults/generated columns, and validate `Nested`/`CHECK` constraints for
+ * an eligible [`Insert`] plan, packing the validated rows directly into a canonical
+ * table-schema [`Block`].
+ *
+ * Shares the exact row mapping, default/identity/generated evaluation, and constraint
+ * enforcement helpers used by [`InsertCursor::run_plain`]. Returns `Ok(None)` when the
+ * source produces zero rows.
+ *
+ * # Errors
+ *
+ * Propagates source evaluation, default/sequence, `Nested` size, `CHECK` constraint,
+ * deadline/cancellation, or query memory-limit errors synchronously before returning.
+ */
+pub fn materialize_insert_block<'e>(
+    node: &'e Insert,
+    catalog: &'e dyn Catalog,
+    storage_view: StorageView<'e>,
+    plan: &'e Plan,
+    outer: &'e [Value],
+    rt: &mut Runtime,
+) -> Result<Option<Block>> {
+    let def = resolve_base_table(catalog, node.db, &node.table)?;
+    if node.column_count != def.columns.len() {
+        return Err(Error::internal(
+            "INSERT column count differs from its table",
+        ));
+    }
+    let n = node.column_count;
+    let own = storage_view.one(node.db)?;
+    let env = Env::new(catalog, own, plan);
+    let read_env = Env {
+        storage: storage_view,
+        ..env
+    };
+    let mut source = build_cursor(&node.source, read_env, outer)?;
+    let mut fills = RowFills::new(&node.fills, n);
+
+    let types: Vec<DataType> = def.columns.iter().map(|c| c.data_type.clone()).collect();
+    let has_partition_key = def
+        .storage
+        .partition_key
+        .as_ref()
+        .is_some_and(|pk| !pk.exprs.is_empty());
+    let materialize_all = node.capture_batch_id.is_some() || has_partition_key;
+    let mut buffers: Vec<Option<ColumnBuffer>> = def
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(pos, col)| {
+            (def.stores_column(pos) || materialize_all).then(|| ColumnBuffer::new(&col.data_type))
+        })
+        .collect();
+    let mut row_count = 0usize;
+    let mut held = Reservation::batched(rt.memory());
+
+    while let Some(row) = source.next_row(rt)? {
+        rt.check_deadline()?;
+        let logical = prepare_insert_row(node, &row, n, &mut fills, env, rt)?;
+        validate_insert_constraints(node, &logical, env, rt)?;
+        let bytes = logical.iter().map(value_bytes).sum::<usize>() as u64;
+        held.grow(bytes)?;
+        for (slot, val) in buffers.iter_mut().zip(logical) {
+            if let Some(buf) = slot {
+                buf.push(val)?;
+            }
+        }
+        row_count += 1;
+        if let Some(process) = rt.query_status() {
+            process.add_written(1, bytes);
+        }
+    }
+    drop(held);
+
+    if row_count == 0 {
+        return Ok(None);
+    }
+
+    let columns: Vec<Option<Column>> = buffers
+        .into_iter()
+        .zip(types.iter())
+        .map(|(buf, ty)| match buf {
+            Some(b) => Some(Column::new(Arc::new(b))),
+            None => Some(Column::constant(ty.clone(), Value::Null, row_count)),
+        })
+        .collect();
+    let schema = Arc::new(BlockSchema::new(types));
+    Ok(Some(Block::new(schema, columns, row_count)?))
+}
+
+/**
+ * Append pre-validated canonical table-schema [`Block`]s directly into `table_id` via
+ * [`StorageTable::append_block`] and execute any attached incremental materialized views
+ * inside the same [`StorageSet`] statement.
+ *
+ * Iterates `blocks` directly without concatenating or copying buffers, keeping peak RAM
+ * flat while coalescing multiple callers into a single storage batch.
+ *
+ * # Errors
+ *
+ * * `UNKNOWN_TABLE` if `table_id` no longer exists in `catalog`.
+ * * `CONCURRENT_DDL` if the table's `metadata_revision` differs from
+ *   `expected_metadata_revision`.
+ * * Any storage append or downstream incremental materialized view error.
+ */
+#[allow(clippy::too_many_arguments)]
+pub fn execute_async_insert_blocks<'e>(
+    db: DatabaseId,
+    table_id: u128,
+    expected_metadata_revision: u128,
+    blocks: &[Block],
+    catalog: &'e dyn Catalog,
+    mut storage: StorageSet<'e>,
+    mv_plan: Option<&'e Plan>,
+    rt: &mut Runtime,
+) -> Result<()> {
+    let def = catalog.table_by_uuid(table_id).ok_or_else(|| {
+        Error::new(
+            ErrorCode::UnknownTable,
+            format!("Table {table_id} no longer exists"),
+        )
+    })?;
+    if def.storage.metadata_revision != expected_metadata_revision {
+        return Err(Error::new(
+            ErrorCode::ConcurrentDdl,
+            format!(
+                "Table {} schema changed while async insert was queued",
+                def.name
+            ),
+        ));
+    }
+    let table = storage.writable(catalog, db, def)?;
+    let mut write_ctx = storage.session.write();
+    for block in blocks {
+        if !block.is_empty() {
+            table.append_block(&mut write_ctx, block)?;
+        }
+    }
+    if let Some(plan) = mv_plan
+        && let PlanNode::Insert(ins) = &plan.root
+        && let Some(batch_id) = ins.capture_batch_id
+        && !ins.mv_plans.is_empty()
+    {
+        let non_empty: Vec<Block> = blocks
+            .iter()
+            .filter(|block| !block.is_empty())
+            .cloned()
+            .collect();
+        if !non_empty.is_empty() {
+            run_mv_plans_blocks(
+                &ins.mv_plans,
+                batch_id,
+                Arc::new(non_empty),
+                catalog,
+                storage,
+                plan,
+                rt,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/** Map a source row into canonical table column order and compute default/generated fills. */
+fn prepare_insert_row(
+    node: &Insert,
+    raw_row: &[Value],
+    n: usize,
+    fills: &mut RowFills<'_>,
+    env: Env<'_>,
+    rt: &mut Runtime,
+) -> Result<Row> {
+    let clean = clean_source_row(raw_row, node.source_width)?;
+    let mut logical = map_row(node, clean, n)?;
+    if !node.fills.is_empty() {
+        fills.compute(&mut logical, env, rt)?;
+    }
+    Ok(logical)
+}
+
+/** Enforce `Nested` array-length invariants and `CHECK` constraints on a prepared logical row. */
+fn validate_insert_constraints(
+    node: &Insert,
+    logical: &Row,
+    env: Env<'_>,
+    rt: &mut Runtime,
+) -> Result<()> {
+    check_nested_sizes(&node.nested, logical)?;
+    if !node.checks.is_empty() {
+        let mut ctx = EvalCtx {
+            rt,
+            env,
+            outer: logical,
+        };
+        enforce_checks(&node.checks, logical, &mut ctx)?;
+    }
+    Ok(())
 }
 
 /** Row-cursor fallback for `PlanNode::InsertedBatch` (used when correlated `outer` is non-empty). */

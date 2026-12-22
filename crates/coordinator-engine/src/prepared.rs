@@ -407,18 +407,13 @@ impl SqlEngine {
         self.run_statement_with_params(&statement, &source, params)
     }
 
-    /** Execute a pre-compiled [`Plan`] with full statement finish/abort and trigger handling. */
+    /** Execute a pre-compiled [`Plan`] with full statement finish/abort, async insert, and trigger handling. */
     fn execute_cached_plan(
         &mut self,
         statement: &Statement,
         plan: &Plan,
     ) -> Result<Option<QueryResult>> {
-        let rows = self.execute_plan_with_trigger_tx(statement, plan, true)?;
-        Ok(Some(QueryResult {
-            columns: plan.result_columns.clone(),
-            types: plan.result_types.clone(),
-            rows,
-        }))
+        self.execute_compiled_plan(statement, plan, true)
     }
 
     /**

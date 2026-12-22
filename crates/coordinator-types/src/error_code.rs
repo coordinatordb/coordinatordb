@@ -567,6 +567,10 @@ error_codes! {
     TooManyRetriesToFetchParts = 6006, "TOO_MANY_RETRIES_TO_FETCH_PARTS";
     /** Cancellation of the running statement was requested through its query status. */
     QueryWasCancelled = 6007, "QUERY_WAS_CANCELLED";
+    /** The async insert queue memory budget cannot admit a non-waiting insert. */
+    AsyncInsertQueueFull = 6008, "ASYNC_INSERT_QUEUE_FULL";
+    /** Waiting for an async insert batch to flush exceeded `wait_for_async_insert_timeout`. */
+    AsyncInsertTimeout = 6009, "ASYNC_INSERT_TIMEOUT";
 }
 
 impl ErrorCode {
@@ -784,6 +788,8 @@ mod tests {
         (3003, "OBJECT_STORAGE_ERROR"),
         (3004, "OBJECT_STORAGE_READ_ONLY"),
         (3005, "UNKNOWN_STORAGE_CONNECTION"),
+        (6008, "ASYNC_INSERT_QUEUE_FULL"),
+        (6009, "ASYNC_INSERT_TIMEOUT"),
     ];
 
     #[test]

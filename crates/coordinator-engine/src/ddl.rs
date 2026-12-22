@@ -694,6 +694,9 @@ impl SqlEngine {
                 self.cleanup_inner_table(created_inner_table);
                 return Err(err);
             }
+            if let Some(src_uuid) = source_table_uuid {
+                self.flush_async_insert_table_barrier(src_uuid)?;
+            }
             MaterializedViewKind::Incremental {
                 source_db,
                 source_table,
@@ -802,6 +805,7 @@ impl SqlEngine {
         let should_populate =
             (create.populate || create.with_data == Some(true)) && !self.bypass_replication_guards;
         if should_populate {
+            self.flush_async_insert_all_barrier()?;
             let target_db_name = self
                 .snapshot
                 .database(target_db)
@@ -819,6 +823,7 @@ impl SqlEngine {
                 source: InsertSource::Select(formatted.select.clone()),
                 on_conflict: None,
                 returning: None,
+                settings: Vec::new(),
             }));
             if let Err(err) = self.plan_and_collect(&insert) {
                 self.session.abort_statement();
@@ -925,6 +930,7 @@ impl SqlEngine {
         _concurrently: bool,
         with_data: bool,
     ) -> Result<u64> {
+        self.flush_async_insert_all_barrier()?;
         self.refresh_snapshot();
         let mv = self
             .snapshot
@@ -985,6 +991,7 @@ impl SqlEngine {
                     source: InsertSource::Select(mv_ast.select.clone()),
                     on_conflict: None,
                     returning: None,
+                    settings: Vec::new(),
                 }));
                 let before_rows = self.table_row_count(mv.target_db, &mv.target_table);
                 self.plan_and_collect(&insert)?;
@@ -1011,6 +1018,7 @@ impl SqlEngine {
                     source: InsertSource::Select(mv_ast.select.clone()),
                     on_conflict: None,
                     returning: None,
+                    settings: Vec::new(),
                 }));
                 let started_internal_tx = !self.tx.is_active();
                 if started_internal_tx {
@@ -1102,6 +1110,7 @@ impl SqlEngine {
                 source: InsertSource::Select(Box::new(sel.clone())),
                 on_conflict: None,
                 returning: None,
+                settings: Vec::new(),
             }));
             if let Err(err) = self.plan_and_collect(&insert) {
                 self.session.abort_statement();
@@ -1351,6 +1360,8 @@ impl SqlEngine {
             self.refresh_snapshot();
             return Ok(());
         }
+
+        self.flush_async_insert_table_barrier(td.storage.table_id)?;
 
         let created = if let Some(overlay) = self.tx.overlay_mut() {
             self.catalog.stage_create_trigger(overlay, db, create)?
@@ -1748,6 +1759,10 @@ impl SqlEngine {
             {
                 return Err(table.storage.alter_refusal("DROP_INDEX"));
             }
+            let table_id = table.storage.table_id;
+            if db != DatabaseId::TEMPORARY {
+                self.flush_async_insert_table_barrier(table_id)?;
+            }
             let alter = coordinator_sql::ChangeTable {
                 name: name.clone(),
                 commands: vec![coordinator_sql::ChangeCommand::DropIndex {
@@ -1786,11 +1801,14 @@ impl SqlEngine {
                 .database(db)
                 .map(|d| d.name.clone())
                 .unwrap_or_else(|| self.current_name.to_string());
-            if let Some(mv) = self.snapshot.materialized_view_in(db, &drop.name.name)?
-                && mv.owns_inner_table
-                && !self.tx.is_active()
-            {
-                cancel_table_maintenance(&self.session, mv.target_table_uuid);
+            let inner_to_flush = self
+                .snapshot
+                .materialized_view_in(db, &drop.name.name)?
+                .filter(|mv| mv.owns_inner_table && !self.tx.is_active())
+                .map(|mv| mv.target_table_uuid);
+            if let Some(inner_uuid) = inner_to_flush {
+                self.flush_async_insert_table_barrier(inner_uuid)?;
+                cancel_table_maintenance(&self.session, inner_uuid);
             }
             if !self.tx.is_active() {
                 self.session.unpin_snapshot();
@@ -1863,13 +1881,19 @@ impl SqlEngine {
                 ))
             };
         }
-        if let Some(def) = self.snapshot.table_in(db, &drop.name.name)? {
+        let table_to_flush = if let Some(def) = self.snapshot.table_in(db, &drop.name.name)? {
             coordinator_catalog::check_parent_available(&self.snapshot, def.storage.table_id)?;
             coordinator_catalog::check_source_available(&self.snapshot, def.storage.table_id)?;
             coordinator_catalog::check_mv_target_available(&self.snapshot, def.storage.table_id)?;
-            if !self.tx.is_active() {
-                cancel_table_maintenance(&self.session, def.storage.table_id);
+            (!self.tx.is_active()).then_some(def.storage.table_id)
+        } else {
+            None
+        };
+        if let Some(table_id) = table_to_flush {
+            if db != DatabaseId::TEMPORARY {
+                self.flush_async_insert_table_barrier(table_id)?;
             }
+            cancel_table_maintenance(&self.session, table_id);
         }
         if !self.tx.is_active() {
             // Readers already hold their own handles. The dropping statement must not pin itself.

@@ -18,7 +18,7 @@ Buffer rows in your application or pipeline before sending each `INSERT`:
 
 - **Target batch size:** `10,000` to `1,000,000` rows per statement (or flush every `1`–`5` seconds for low-traffic streams).
 - **Automatic splitting:** if you stream a huge file (for example, 50 million rows in one `INSERT`), CoordinatorDB automatically slices it into parts up to `max_insert_batch_rows` (default `1,048,449` rows) — you do not need to split files manually.
-- **Avoid tiny per-request writes:** never issue one `INSERT INTO events VALUES (...)` per incoming HTTP event or webhook. Buffer in memory (or a queue) and flush batches over HTTP `POST` or CLI stdin.
+- **Avoid tiny unbuffered writes:** never send one synchronous `INSERT INTO events VALUES (...)` per incoming HTTP event or webhook. Either buffer batches in your application/queue or enable server-side [Asynchronous Inserts](../../operations/async-inserts.mdx) (`async_insert = 1`) so CoordinatorDB coalesces concurrent small writes per table into larger columnar batches automatically.
 
 Check whether any table is accumulating too many small parts:
 
@@ -44,7 +44,32 @@ LIMIT 10;
 | audit_log | 202606 | 2 | 250000 | 125000 |
 :::
 
-If `active_parts` grows into the hundreds while `avg_rows_per_part` is in the tens or hundreds, increase your batch size immediately.
+If `active_parts` grows into the hundreds while `avg_rows_per_part` is in the tens or hundreds, increase your batch size or enable `async_insert = 1` immediately.
+
+### Server-Side Coalescing with `async_insert`
+
+When dozens of microservices, serverless workers, or webhooks cannot share a client-side buffer, enable asynchronous insert buffering per statement, per session, over HTTP URL parameters, or server-wide in `<async_insert>` in `config.xml`:
+
+```sql
+-- Wait until the coalesced batch is durably flushed (read-your-writes visibility)
+INSERT INTO events (id, category)
+SETTINGS async_insert = 1, wait_for_async_insert = 1
+VALUES (1, 'click');
+
+-- Or return immediately after synchronous validation and queue admission
+INSERT INTO events (id, category)
+SETTINGS async_insert = 1, wait_for_async_insert = 0
+VALUES (2, 'view');
+```
+
+```bash
+# HTTP POST with per-request async insert URL settings
+curl -sS -u app:your-password -X POST \
+  --data-binary @events.jsonl \
+  'http://127.0.0.1:24702/?database=analytics&query=INSERT+INTO+events+FORMAT+json_lines&async_insert=1&wait_for_async_insert=0'
+```
+
+CoordinatorDB validates authorization, column types, defaults, and `CHECK` constraints synchronously before admitting rows, coalesces matching `(database, table, metadata_revision)` payloads up to `async_insert_max_data_size` (default `10 MiB`) or `async_insert_busy_timeout_ms` (default `200 ms`), bounds RAM via `<async_insert><max_queue_memory>` (default `256M`), and drains pending buckets automatically before DDL/DML barriers or on `SYSTEM FLUSH ASYNC INSERT QUEUE`. Monitor live and completed batches in `system.async_inserts`. See [Asynchronous Inserts](../../operations/async-inserts.mdx) for bypass rules and tuning.
 
 ## 2. Pick the Fastest Input Format
 
@@ -117,6 +142,7 @@ CHANGE TABLE logs REALIZE PROJECTION by_service SETTINGS wait_for_mutations = 2;
 
 ## See Also
 
+- [Asynchronous Inserts](../../operations/async-inserts.mdx)
 - [Import Performance](../../operations/performance/import.mdx)
 - [Inspect and Compact MergeColumns Data Parts](../partitioning/inspect-and-compact-data-parts.mdx)
 - [Resolve TOO_MANY_PARTITIONS on Bulk INSERT](../../resources/support-center/data-import/handle-too-many-partitions-per-insert.mdx)

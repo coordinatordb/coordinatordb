@@ -338,6 +338,8 @@ pub enum SystemAction {
     StartMerges,
     /** `FLUSH LOGS` (flush buffered system log tables to disk). */
     FlushLogs,
+    /** `FLUSH ASYNC INSERT QUEUE [[db.]table]` (synchronously flush pending async insert buckets). */
+    FlushAsyncInsertQueue,
     /** `SYNC REPLICA` (wait until replicas catch up to the current primary LSN). */
     SyncReplica,
     /** `PAUSE REPLICATION` (temporarily pause outgoing primary->replica streaming). */

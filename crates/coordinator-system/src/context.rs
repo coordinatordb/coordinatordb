@@ -457,6 +457,47 @@ pub struct SystemSequence {
     pub create_statement: String,
 }
 
+/** One live or recent async insert bucket exposed by `system.async_inserts`. */
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SystemAsyncInsert {
+    /** Monotonic queue bucket identifier. */
+    pub bucket_id: u64,
+    /** Target database name. */
+    pub database: String,
+    /** Target table name. */
+    pub table: String,
+    /** Stable target table UUID. */
+    pub table_id: u128,
+    /** Table catalog metadata revision for this bucket. */
+    pub metadata_revision: u64,
+    /** Explicit bucket state: `Collecting`, `Flushing`, `Completed`, or `Failed`. */
+    pub status: String,
+    /** Number of coalesced `INSERT` requests in this bucket. */
+    pub entries: u64,
+    /** Total rows in this bucket. */
+    pub rows: u64,
+    /** Total memory-tracked columnar bytes in this bucket. */
+    pub bytes: u64,
+    /** Wall-clock UTC timestamp (milliseconds since Unix epoch) when the first entry joined. */
+    pub first_update_ms: i64,
+    /** Wall-clock UTC timestamp (milliseconds since Unix epoch) when the most recent entry joined. */
+    pub last_update_ms: i64,
+    /** Flush cause (empty while `Collecting`). */
+    pub flush_trigger: String,
+    /** Flush duration in milliseconds (`0` while `Collecting`). */
+    pub flush_duration_ms: u64,
+    /** Numeric `ErrorCode` if `Failed`, otherwise `0`. */
+    pub error_code: u16,
+    /** Error message if `Failed`, otherwise empty string. */
+    pub error_message: String,
+}
+
+/** The engine-owned queue source read by `system.async_inserts`. */
+pub trait AsyncInsertSource: Send + Sync {
+    /** Clone one consistent snapshot of live and recently finished async insert buckets. */
+    fn snapshot(&self) -> Vec<SystemAsyncInsert>;
+}
+
 /** One materialized view refresh record exposed through `system.materialized_view_refreshes`. */
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SystemMvRefresh {
@@ -622,6 +663,11 @@ pub trait SystemContext<'c> {
 
     /** Refresh status records for materialized views (`system.materialized_view_refreshes`). */
     fn mv_refreshes(&self) -> Vec<SystemMvRefresh> {
+        Vec::new()
+    }
+
+    /** Live and recently finished async insert buckets (`system.async_inserts`). */
+    fn async_inserts(&self) -> Vec<SystemAsyncInsert> {
         Vec::new()
     }
 

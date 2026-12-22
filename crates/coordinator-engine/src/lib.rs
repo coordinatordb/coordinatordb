@@ -6,6 +6,7 @@ use std::sync::Arc;
 // feature lands in its own file and this hub stays thin. `lib.rs` keeps only the
 // `Engine` seam trait and the two named constructors the facade routes through.
 mod alter;
+mod async_insert;
 mod background;
 mod context;
 mod ctas;
@@ -29,6 +30,11 @@ mod system_db;
 mod system_logs;
 mod tx;
 
+pub use async_insert::{
+    AsyncInsertConfig, AsyncInsertFlushStats, DEFAULT_ASYNC_INSERT_HISTORY_SIZE,
+    DEFAULT_ASYNC_INSERT_MAX_CONCURRENT_FLUSHES, DEFAULT_ASYNC_INSERT_MAX_QUEUE_MEMORY,
+    MAX_ASYNC_INSERT_CONCURRENT_FLUSHES,
+};
 pub use context::{
     BootstrapCatalogExport, BootstrapSequenceInfo, BootstrapTableInfo, MetastoreAdmin,
     ReplicationAdmin, ServerContext,
@@ -44,6 +50,7 @@ pub use registry::{builtin_registry, builtin_registry_with_config};
 pub use scheduler::{ScheduledHandle, schedule_periodic};
 pub use settings::{
     QUERY_SETTINGS, format_options_with_settings, is_query_setting, parse_query_setting,
+    parse_query_setting_http,
 };
 pub use system_logs::{
     CLIENT_HISTORY_TABLE, ClientHistoryConfig, DEFAULT_CLIENT_HISTORY_FLUSH_BATCH_SIZE,
@@ -103,6 +110,8 @@ pub struct EngineConfig {
     pub recovery_journal: Option<std::path::PathBuf>,
     /** Configuration for the persistent `system.client_history` `MergeColumns` log table. */
     pub client_history: ClientHistoryConfig,
+    /** Configuration and default session settings for asynchronous insert buffering. */
+    pub async_insert: AsyncInsertConfig,
     /**
      * When `true` (network server default), blocks `url()` from connecting to loopback,
      * RFC1918, CGNAT, and IPv6 ULA addresses to prevent SSRF. Link-local / cloud metadata
@@ -126,6 +135,7 @@ impl Default for EngineConfig {
             max_segment_size: coordinator_files::DEFAULT_MAX_SEGMENT_SIZE,
             recovery_journal: None,
             client_history: ClientHistoryConfig::default(),
+            async_insert: AsyncInsertConfig::default(),
             block_private_url_networks: false,
         }
     }
@@ -267,6 +277,18 @@ pub trait Engine: Send {
         read_only: bool,
     ) -> Result<Box<dyn QueryStream + 'a>>;
 
+    /** Execute a validated statement prefix with request settings and bound parameters as a pull stream. */
+    fn query_stream_prefix_with_settings_and_params<'a>(
+        &'a mut self,
+        prefix: Option<StatementPrefix>,
+        settings: &[coordinator_sql::Setting],
+        params: &QueryParams,
+        read_only: bool,
+    ) -> Result<Box<dyn QueryStream + 'a>> {
+        let _ = settings;
+        self.query_stream_prefix_with_params(prefix, params, read_only)
+    }
+
     /** Execute a validated statement prefix with bound parameters and a distributed provider. */
     fn query_stream_prefix_with_params_and_distributed_provider<'a>(
         &'a mut self,
@@ -277,6 +299,19 @@ pub trait Engine: Send {
     ) -> Result<Box<dyn QueryStream + 'a>> {
         let _ = provider;
         self.query_stream_prefix_with_params(prefix, params, read_only)
+    }
+
+    /** Execute a validated statement prefix with request settings, bound parameters, and a distributed provider. */
+    fn query_stream_prefix_with_settings_and_params_and_distributed_provider<'a>(
+        &'a mut self,
+        prefix: Option<StatementPrefix>,
+        settings: &[coordinator_sql::Setting],
+        params: &QueryParams,
+        read_only: bool,
+        provider: Arc<dyn DistributedTableProvider>,
+    ) -> Result<Box<dyn QueryStream + 'a>> {
+        let _ = provider;
+        self.query_stream_prefix_with_settings_and_params(prefix, settings, params, read_only)
     }
 
     /**
@@ -393,6 +428,11 @@ pub trait Engine: Send {
         Vec::new()
     }
 
+    /** Active session-level `async_insert` `SET` overrides on this connection. */
+    fn session_insert_settings(&self) -> Vec<coordinator_sql::Setting> {
+        Vec::new()
+    }
+
     /** Execute one statement and pull owned result batches until clean EOF. */
     fn query_stream_with_settings<'a>(
         &'a mut self,
@@ -470,6 +510,19 @@ pub trait Engine: Send {
     /** Flush all buffered system log tables to disk synchronously. */
     fn flush_system_logs(&self) -> Result<()> {
         Ok(())
+    }
+
+    /** Flush pending async inserts for `table` (`[db.]table`) or the entire queue (`None`). */
+    fn flush_async_insert_queue(&mut self, _table: Option<&str>) -> Result<()> {
+        Ok(())
+    }
+
+    /** Flush pending async inserts and return flushed bucket/row statistics. */
+    fn flush_async_insert_queue_stats(
+        &mut self,
+        _table: Option<&str>,
+    ) -> Result<AsyncInsertFlushStats> {
+        Ok(AsyncInsertFlushStats::default())
     }
 
     /**

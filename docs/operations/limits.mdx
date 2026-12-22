@@ -46,6 +46,8 @@ CoordinatorDB enforces fixed safety bounds in the parser and type system, plus c
 | Per-query timeout (seconds) | `0` (unlimited) | `<limits><max_query_time_sec>` / `max_query_time` |
 | Shared async I/O runtime threads | `0` (auto: `min(cpus, 8).max(2)`) | `<limits><io_threads>` |
 | Shared SQL execution worker pool | `0` (auto: `(cpus * 2).clamp(8, 128)`) | `<limits><query_workers>` |
+| Async insert queue memory budget | `256 MiB` | `<async_insert><max_queue_memory>` |
+| Concurrent async insert background flushes | `4` (range `1`–`64`) | `<async_insert><max_concurrent_flushes>` |
 | Native TCP frame size | `16 MiB` | `<native><max_message_size>` |
 | Temporary input spool (stdin/HTTP Parquet) | `1 GiB` | `max_input_temp_file_bytes` |
 | Container data segment size (`<db>-data-N.cdb`) | `1 GiB` | `<storage><max_segment_size>` |

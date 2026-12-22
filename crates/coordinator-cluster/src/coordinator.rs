@@ -1601,6 +1601,7 @@ impl NodeCoordinator {
         }
 
         let candidates = self.select_insert_targets()?;
+        let effective_settings = merge_insert_settings(local.session_insert_settings(), settings);
         let mut create_sql_cache: Option<String> = None;
         let mut last_err: Option<Error> = None;
 
@@ -1684,7 +1685,7 @@ impl NodeCoordinator {
                         &current_db,
                         prefix,
                         format,
-                        settings,
+                        &effective_settings,
                     ) {
                         Ok(stream) => {
                             return Ok(StreamingInsertTarget::Remote { member, stream });
@@ -1950,6 +1951,7 @@ impl NodeCoordinator {
         settings: &[Setting],
     ) -> Result<QueryResult, Error> {
         let candidates = self.select_insert_targets()?;
+        let effective_settings = merge_insert_settings(local.session_insert_settings(), settings);
         let mut create_sql_cache: Option<String> = None;
         let mut last_err: Option<Error> = None;
         let est_bytes = (sql.len() as u64).max(MIN_INSERT_BYTES_ESTIMATE);
@@ -2021,10 +2023,12 @@ impl NodeCoordinator {
                         return Err(err);
                     }
 
-                    match self
-                        .transport
-                        .query(&member.endpoint, current_db, sql, settings)
-                    {
+                    match self.transport.query(
+                        &member.endpoint,
+                        current_db,
+                        sql,
+                        &effective_settings,
+                    ) {
                         Ok(res) => {
                             self.note_remote_written_bytes(&member, est_bytes);
                             return Ok(res);
@@ -3907,6 +3911,32 @@ fn statement_writes_dtx_state(stmt: &Statement) -> bool {
     )
 }
 
+/**
+ * Merge session-level `async_insert` `SET` overrides with per-request `settings`.
+ *
+ * Per-request settings win over session overrides (matching case-insensitively on name).
+ */
+fn merge_insert_settings(session: Vec<Setting>, request: &[Setting]) -> Vec<Setting> {
+    if session.is_empty() {
+        return request.to_vec();
+    }
+    if request.is_empty() {
+        return session;
+    }
+    let mut merged = session;
+    for req in request {
+        if let Some(existing) = merged
+            .iter_mut()
+            .find(|s| s.name.eq_ignore_ascii_case(&req.name))
+        {
+            existing.value = req.value.clone();
+        } else {
+            merged.push(req.clone());
+        }
+    }
+    merged
+}
+
 /** Whether `member` was recently probed offline within the current health-check window. */
 fn is_member_known_offline(config: &ClusterConfig, member: &RemoteMember) -> bool {
     let h = member.health();
@@ -5545,6 +5575,124 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|(n, e)| n == "node-3" && e == "tx_abort")
+        );
+    }
+
+    #[test]
+    fn merge_insert_settings_lets_request_override_session() {
+        let session = vec![
+            Setting {
+                name: "async_insert".into(),
+                value: coordinator_sql::Literal::True,
+            },
+            Setting {
+                name: "wait_for_async_insert".into(),
+                value: coordinator_sql::Literal::False,
+            },
+        ];
+        let request = vec![
+            Setting {
+                name: "wait_for_async_insert".into(),
+                value: coordinator_sql::Literal::True,
+            },
+            Setting {
+                name: "async_insert_busy_timeout_ms".into(),
+                value: coordinator_sql::Literal::number(75),
+            },
+        ];
+        let merged = merge_insert_settings(session, &request);
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].name, "async_insert");
+        assert_eq!(merged[0].value, coordinator_sql::Literal::True);
+        assert_eq!(merged[1].name, "wait_for_async_insert");
+        assert_eq!(merged[1].value, coordinator_sql::Literal::True);
+        assert_eq!(merged[2].name, "async_insert_busy_timeout_ms");
+        assert_eq!(merged[2].value, coordinator_sql::Literal::number(75));
+    }
+
+    #[test]
+    fn system_flush_async_insert_queue_broadcasts_and_tolerates_missing_table() {
+        let cfg = ClusterConfig {
+            self_node: SelfNodeConfig {
+                id: "node-1".into(),
+                ..SelfNodeConfig::default()
+            },
+            placement: PlacementKind::MostFree,
+            on_node_error: OnNodeError::Fail,
+            health_interval_ms: 60_000,
+            remote_shards: vec![
+                RemoteShardConfig {
+                    id: "node-2".into(),
+                    primary: endpoint("node-2", 90),
+                    replicas: Vec::new(),
+                },
+                RemoteShardConfig {
+                    id: "node-3".into(),
+                    primary: endpoint("node-3", 90),
+                    replicas: Vec::new(),
+                },
+            ],
+            ..ClusterConfig::default()
+        };
+        let transport = MockTransport::new(vec![
+            (
+                "node-2",
+                MockNodeBehavior {
+                    status: Ok(NodeStatusInfo {
+                        free_bytes: 800,
+                        total_bytes: 1000,
+                        readonly: false,
+                        node_id: "node-2".into(),
+                        server_version: "0.1.26".into(),
+                        ..NodeStatusInfo::default()
+                    }),
+                    query_rows: Ok(Vec::new()),
+                },
+            ),
+            (
+                "node-3",
+                MockNodeBehavior {
+                    status: Ok(NodeStatusInfo {
+                        free_bytes: 800,
+                        total_bytes: 1000,
+                        readonly: false,
+                        node_id: "node-3".into(),
+                        server_version: "0.1.26".into(),
+                        ..NodeStatusInfo::default()
+                    }),
+                    query_rows: Err(Error::new(
+                        ErrorCode::UnknownTable,
+                        "Unknown table default.events",
+                    )),
+                },
+            ),
+        ]);
+        let coord = NodeCoordinator::start(
+            cfg,
+            "0.1.26",
+            Arc::clone(&transport) as Arc<dyn NodeTransport>,
+            Arc::new(MockDisk(DiskSpace {
+                free: 500,
+                total: 1000,
+            })),
+            noop_log(),
+        );
+        coord.probe_all_nodes();
+
+        let mut local = MockLocal { rows: Vec::new() };
+        coord
+            .execute_query(&mut local, "SYSTEM FLUSH ASYNC INSERT QUEUE events", &[])
+            .unwrap();
+        let calls = transport.calls.lock().unwrap();
+        assert!(
+            calls
+                .iter()
+                .any(|(n, sql)| n == "node-2" && sql.contains("FLUSH ASYNC INSERT QUEUE"))
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|(n, sql)| n == "node-3" && sql.contains("FLUSH ASYNC INSERT QUEUE"))
         );
     }
 }

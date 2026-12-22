@@ -63,9 +63,9 @@
  * ```
  *
  * The root element is `<coordinator>` and contains only logical sections: `<storage>`,
- * `<native>`, `<http>`, `<security>`, `<limits>`, `<cache>`, `<background>`, `<metrics>`,
- * `<client_history>`, `<cluster>`, and `<logger>`. Every section and option may be left
- * out, which keeps its default.
+ * `<connections>`, `<native>`, `<http>`, `<security>`, `<limits>`, `<cache>`, `<background>`,
+ * `<metrics>`, `<client_history>`, `<async_insert>`, `<cluster>`, and `<logger>`. Every
+ * section and option may be left out, which keeps its default.
  *
  * The file is read strictly: an unknown or repeated element, an attribute, text
  * outside a value, an element inside a value, or an invalid value is a
@@ -227,6 +227,8 @@ pub struct Config {
     pub metrics: MetricsConfig,
     /** `<client_history>`: persistent `system.client_history` `MergeColumns` log table. */
     pub client_history: coordinator::ClientHistoryConfig,
+    /** `<async_insert>`: server-wide asynchronous insert buffering defaults and limits. */
+    pub async_insert: coordinator::AsyncInsertConfig,
     /** `<cluster>`: optional multi-node shards, replicas, and per-node secrets. */
     pub cluster: ClusterConfig,
     /** `<logger>`: the log files and their rotation. */
@@ -246,6 +248,7 @@ impl Default for Config {
             background: BackgroundConfig::default(),
             metrics: MetricsConfig::default(),
             client_history: engine.client_history,
+            async_insert: engine.async_insert,
             cluster: ClusterConfig::default(),
             logger: LoggerConfig::default(),
         }
@@ -265,6 +268,7 @@ enum RootSection {
     Background,
     Metrics,
     ClientHistory,
+    AsyncInsert,
     Cluster,
     Logger,
 }
@@ -373,6 +377,7 @@ pub(super) fn parse_with_env(
             "background" => RootSection::Background,
             "metrics" => RootSection::Metrics,
             "client_history" => RootSection::ClientHistory,
+            "async_insert" => RootSection::AsyncInsert,
             "cluster" => RootSection::Cluster,
             "logger" => RootSection::Logger,
             _ => {
@@ -394,6 +399,7 @@ pub(super) fn parse_with_env(
             RootSection::Background => config.background = file.background(section)?,
             RootSection::Metrics => config.metrics = file.metrics(section)?,
             RootSection::ClientHistory => config.client_history = file.client_history(section)?,
+            RootSection::AsyncInsert => config.async_insert = file.async_insert(section)?,
             RootSection::Cluster => config.cluster = file.cluster(section)?,
             RootSection::Logger => config.logger = file.logger(section)?,
         }
@@ -412,6 +418,10 @@ pub(super) fn parse_with_env(
         .map_err(|error| file.invalid(root, format_args!("{}", error.message())))?;
     config
         .client_history
+        .validate()
+        .map_err(|error| file.invalid(root, format_args!("{}", error.message())))?;
+    config
+        .async_insert
         .validate()
         .map_err(|error| file.invalid(root, format_args!("{}", error.message())))?;
     Ok(config)
@@ -628,6 +638,109 @@ impl<'a, 'input> File<'a, 'input> {
                     return Err(
                         self.invalid(option, format_args!("unknown setting <{key}> in <metrics>"))
                     );
+                }
+            }
+        }
+        Ok(config)
+    }
+
+    /** Validate `<async_insert>` and build its [`coordinator::AsyncInsertConfig`]. */
+    fn async_insert(&self, section: Node<'a, 'input>) -> CliResult<coordinator::AsyncInsertConfig> {
+        self.no_attributes(section)?;
+        let mut config = coordinator::AsyncInsertConfig::default();
+        let mut seen = BTreeSet::new();
+        for option in self.elements(section)? {
+            let key = option.tag_name().name();
+            if !seen.insert(key) {
+                return Err(self.invalid(option, format_args!("<{key}> is repeated")));
+            }
+            let value = self.value(option)?;
+            match key {
+                "enabled" => config.enabled = parse_bool(self, option, value)?,
+                "wait_for_async_insert" => {
+                    config.wait_for_async_insert = parse_bool(self, option, value)?;
+                }
+                "wait_for_async_insert_timeout_sec" => {
+                    config.wait_for_async_insert_timeout_sec =
+                        parse_u64(value).ok_or_else(|| {
+                            self.invalid(
+                                option,
+                                format_args!(
+                                    "<wait_for_async_insert_timeout_sec> must be a nonnegative integer, not \"{value}\""
+                                ),
+                            )
+                        })?;
+                }
+                "max_data_size" => {
+                    config.max_data_size = parse_size(value).ok_or_else(|| {
+                        self.invalid(
+                            option,
+                            format_args!(
+                                "<max_data_size> must be a positive byte count, not \"{value}\""
+                            ),
+                        )
+                    })?;
+                }
+                "busy_timeout_ms" => {
+                    config.busy_timeout_ms = parse_u64(value).ok_or_else(|| {
+                        self.invalid(
+                            option,
+                            format_args!(
+                                "<busy_timeout_ms> must be a nonnegative integer, not \"{value}\""
+                            ),
+                        )
+                    })?;
+                }
+                "stale_timeout_ms" => {
+                    config.stale_timeout_ms = parse_u64(value).ok_or_else(|| {
+                        self.invalid(
+                            option,
+                            format_args!(
+                                "<stale_timeout_ms> must be a nonnegative integer, not \"{value}\""
+                            ),
+                        )
+                    })?;
+                }
+                "max_queue_memory" => {
+                    config.max_queue_memory = parse_size(value).ok_or_else(|| {
+                        self.invalid(
+                            option,
+                            format_args!(
+                                "<max_queue_memory> must be a positive byte count, not \"{value}\""
+                            ),
+                        )
+                    })?;
+                }
+                "max_concurrent_flushes" => {
+                    config.max_concurrent_flushes = parse_count(value)
+                        .filter(|&n| {
+                            (1..=coordinator::MAX_ASYNC_INSERT_CONCURRENT_FLUSHES).contains(&n)
+                        })
+                        .ok_or_else(|| {
+                            self.invalid(
+                                option,
+                                format_args!(
+                                    "<max_concurrent_flushes> must be an integer between 1 and {}, not \"{value}\"",
+                                    coordinator::MAX_ASYNC_INSERT_CONCURRENT_FLUSHES
+                                ),
+                            )
+                        })?;
+                }
+                "history_size" => {
+                    config.history_size = parse_count(value).ok_or_else(|| {
+                        self.invalid(
+                            option,
+                            format_args!(
+                                "<history_size> must be a nonnegative integer, not \"{value}\""
+                            ),
+                        )
+                    })?;
+                }
+                _ => {
+                    return Err(self.invalid(
+                        option,
+                        format_args!("unknown setting <{key}> in <async_insert>"),
+                    ));
                 }
             }
         }
@@ -853,6 +966,13 @@ pub(super) fn parse_count(value: &str) -> Option<usize> {
         .flatten()
 }
 
+/** Parse a nonnegative 64-bit decimal integer (digits only). */
+fn parse_u64(value: &str) -> Option<u64> {
+    (!value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| value.parse().ok())
+        .flatten()
+}
+
 #[cfg(test)]
 pub(super) mod tests {
     use super::http::PlaygroundConfig;
@@ -959,6 +1079,7 @@ pub(super) mod tests {
                     collect_connections: true,
                 },
                 client_history: coordinator::ClientHistoryConfig::default(),
+                async_insert: coordinator::AsyncInsertConfig::default(),
                 cluster: ClusterConfig::default(),
                 logger: LoggerConfig {
                     level: Some(Level::Debug),
@@ -1484,5 +1605,120 @@ pub(super) mod tests {
         )
         .unwrap_err();
         assert_eq!(err.error_code(), ErrorCode::ConfigurationError);
+    }
+
+    #[test]
+    fn async_insert_section_parses_and_validates() {
+        // Empty <async_insert/> keeps all defaults.
+        let defaults = parse_text("<coordinator><async_insert/></coordinator>").unwrap();
+        assert_eq!(
+            defaults.async_insert,
+            coordinator::AsyncInsertConfig::default()
+        );
+
+        // Typical size suffixes (10M, 256M) and history_size = 0 are accepted.
+        let suffixes = parse_text(
+            "<coordinator>\
+               <async_insert>\
+                 <max_data_size>10M</max_data_size>\
+                 <max_queue_memory>256M</max_queue_memory>\
+                 <history_size>0</history_size>\
+               </async_insert>\
+             </coordinator>",
+        )
+        .unwrap();
+        assert_eq!(suffixes.async_insert.max_data_size, 10 << 20);
+        assert_eq!(suffixes.async_insert.max_queue_memory, 256 << 20);
+        assert_eq!(suffixes.async_insert.history_size, 0);
+
+        let config = parse_text(
+            "<coordinator>\
+               <async_insert>\
+                 <enabled>true</enabled>\
+                 <wait_for_async_insert>false</wait_for_async_insert>\
+                 <wait_for_async_insert_timeout_sec>30</wait_for_async_insert_timeout_sec>\
+                 <max_data_size>4M</max_data_size>\
+                 <busy_timeout_ms>150</busy_timeout_ms>\
+                 <stale_timeout_ms>50</stale_timeout_ms>\
+                 <max_queue_memory>64M</max_queue_memory>\
+                 <max_concurrent_flushes>8</max_concurrent_flushes>\
+                 <history_size>256</history_size>\
+               </async_insert>\
+             </coordinator>",
+        )
+        .unwrap();
+        assert_eq!(
+            config.async_insert,
+            coordinator::AsyncInsertConfig {
+                enabled: true,
+                wait_for_async_insert: false,
+                wait_for_async_insert_timeout_sec: 30,
+                max_data_size: 4 << 20,
+                busy_timeout_ms: 150,
+                stale_timeout_ms: 50,
+                max_queue_memory: 64 << 20,
+                max_concurrent_flushes: 8,
+                history_size: 256,
+            }
+        );
+
+        for (body, expected) in [
+            (
+                "<async_insert><max_data_size>32M</max_data_size><max_queue_memory>16M</max_queue_memory></async_insert>",
+                "max_queue_memory",
+            ),
+            (
+                "<async_insert><max_data_size>0</max_data_size></async_insert>",
+                "<max_data_size> must be a positive byte count",
+            ),
+            (
+                "<async_insert><max_queue_memory>0</max_queue_memory></async_insert>",
+                "<max_queue_memory> must be a positive byte count",
+            ),
+            (
+                "<async_insert><max_concurrent_flushes>0</max_concurrent_flushes></async_insert>",
+                "<max_concurrent_flushes> must be an integer between 1 and 64",
+            ),
+            (
+                "<async_insert><max_concurrent_flushes>65</max_concurrent_flushes></async_insert>",
+                "<max_concurrent_flushes> must be an integer between 1 and 64",
+            ),
+            (
+                "<async_insert><wait_for_async_insert_timeout_sec>-1</wait_for_async_insert_timeout_sec></async_insert>",
+                "<wait_for_async_insert_timeout_sec> must be a nonnegative integer",
+            ),
+            (
+                "<async_insert><busy_timeout_ms>-10</busy_timeout_ms></async_insert>",
+                "<busy_timeout_ms> must be a nonnegative integer",
+            ),
+            (
+                "<async_insert><stale_timeout_ms>-5</stale_timeout_ms></async_insert>",
+                "<stale_timeout_ms> must be a nonnegative integer",
+            ),
+            (
+                "<async_insert><history_size>-1</history_size></async_insert>",
+                "<history_size> must be a nonnegative integer",
+            ),
+            (
+                "<async_insert><enabled>1</enabled></async_insert>",
+                "<enabled> must be true or false",
+            ),
+            (
+                "<async_insert><unknown>1</unknown></async_insert>",
+                "unknown setting <unknown> in <async_insert>",
+            ),
+            (
+                "<async_insert><enabled>true</enabled><enabled>false</enabled></async_insert>",
+                "<enabled> is repeated",
+            ),
+            (
+                "<async_insert/><async_insert/>",
+                "<async_insert> is repeated",
+            ),
+        ] {
+            let err = parse_text(&format!("<coordinator>{body}</coordinator>")).unwrap_err();
+            assert_eq!(err.error_code(), ErrorCode::ConfigurationError, "{body}");
+            assert!(err.message().contains(expected), "{body}: {err}");
+        }
     }
 }

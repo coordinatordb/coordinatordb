@@ -14,7 +14,7 @@ CoordinatorDB stores columns separately in sorted `MergeColumns` blocks (<Toolti
 
 1. **Design `ORDER BY` for your filters**: place frequent equality filter columns first (low to high cardinality), then time or range columns. See [Schema Design](./schema.mdx).
 2. **Avoid `SELECT *` on wide tables**: `MergeColumns` skips reading unreferenced column files.
-3. **Batch inserts**: insert tens to hundreds of thousands of rows per `INSERT` to minimize parts and merge overhead. See [Import Performance](./import.mdx).
+3. **Batch inserts**: insert tens to hundreds of thousands of rows per `INSERT` to minimize parts and merge overhead, or enable [Asynchronous Inserts](../async-inserts.mdx) (`async_insert = 1`) when many producers send small writes concurrently. See [Import Performance](./import.mdx).
 4. **Use compact types**: prefer `UInt32` over `UInt64`, `Date` over `DateTime`, and <Tooltip headline="LowCardinality(T)" tip="Dictionary-encodes repeated string values into small integer IDs, shrinking disk usage and speeding up GROUP BY and filters.">`LowCardinality(String)`</Tooltip> for repeated strings.
 5. **Add skipping indexes or projections**: for filters outside the leading `ORDER BY` columns, add `minmax`, `set`, `bloom_filter`, or a <Tooltip headline="Projection" tip="An extra physical sort order or pre-aggregated layout stored inside each MergeColumns data part and selected automatically by the planner.">`PROJECTION`</Tooltip> and verify pruning with `EXPLAIN`. See [Indexing](./indexing.mdx) and [My Workload Is Slow](./my-workload-is-slow.mdx).
 6. **Set memory limits and disk spilling**: cap `<limits><max_server_memory>` to 70%–80% of RAM and configure `max_sort_memory` / `max_group_by_memory`. See [Out-of-Memory Issues](./out-of-memory.mdx).

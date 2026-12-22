@@ -1,4 +1,8 @@
 /*! A connection over the server's shared Atomic catalog and independent table handles. */
+use crate::async_insert::{
+    AsyncInsertFlushStats, AsyncInsertQueue, AsyncInsertRequest, AsyncInsertService, FlushTrigger,
+    WaiterSlot, concatenate_blocks, wait_on_slot,
+};
 use crate::background::MaintenanceUser;
 use crate::context::ServerContext;
 use crate::system_logs::SystemLogService;
@@ -6,12 +10,13 @@ use crate::{Engine, builtin_registry};
 use coordinator_catalog::{
     AtomicCatalog, Catalog, CatalogSnapshot, StorageBinder, TemporaryCatalog,
 };
+use coordinator_columns::{Block, BlockSchema};
 use coordinator_exec::{
     Executor, PlannedFills, PlannedTtls, Reservation, Runtime, StreamingExecutor, row_bytes,
 };
 use coordinator_fileformat::input::InputRecord;
 use coordinator_files::{DatabaseDir, DiskKind, DiskRegistry, FileStore, MemFiles, RecoveryFiles};
-use coordinator_plan::{AllowAll, Plan, QueryPlanner, SelectAccess, StatementAccess};
+use coordinator_plan::{AllowAll, Plan, PlanNode, QueryPlanner, SelectAccess, StatementAccess};
 use coordinator_sql::{StatementPrefix, parse};
 use coordinator_storage::{
     EngineRegistry, FillCompilerSlot, StorageSession, StorageSet, TtlCompilerSlot,
@@ -22,6 +27,7 @@ use coordinator_types::{
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /** Session state. Catalog snapshots cost one Arc clone; inserts take no catalog writer lock. */
 pub struct SqlEngine {
@@ -44,6 +50,8 @@ pub struct SqlEngine {
     pub(crate) stream_plan: Option<Plan>,
     /** External-input services shared by every planning probe of the running statement. */
     pub(crate) statement_input: Option<Arc<coordinator_functions::TableFunctionBindResources>>,
+    /** Asynchronous insert buffering coordinator (absent on internal helper sessions). */
+    pub(crate) async_inserts: Option<Arc<AsyncInsertService>>,
     /** Buffered persistent system log tables (absent on internal helper sessions). */
     pub(crate) system_logs: Option<Arc<SystemLogService>>,
     /** Periodic background driver for refreshable materialized views (absent on internal sessions). */
@@ -70,11 +78,45 @@ pub struct SqlEngine {
     pub(crate) proc_savepoint_seq: u64,
 }
 
+/** Explicit streaming input mode for `run_input_batch`. */
+enum InputBatchMode {
+    /** Standard synchronous streaming directly into `StorageSession`. */
+    DirectStorage,
+    /** Asynchronous buffering: validates chunks into canonical blocks and submits on `finish`. */
+    AsyncBuffer(Box<AsyncBatchAccumulator>),
+}
+
+/** Captured per-statement async insert settings for a multi-chunk streaming `InputBatch`. */
+#[derive(Clone, Copy)]
+struct AsyncBatchSettings {
+    wait_for_async_insert: bool,
+    wait_timeout_sec: u64,
+    max_data_size: u64,
+    busy_timeout_ms: u64,
+    stale_timeout_ms: u64,
+}
+
+/** Accumulator owned by [`InputBatchMode::AsyncBuffer`] across streaming chunks. */
+struct AsyncBatchAccumulator {
+    db_id: DatabaseId,
+    db_name: String,
+    table_id: u128,
+    table_name: String,
+    metadata_revision: u128,
+    schema: Arc<BlockSchema>,
+    settings: AsyncBatchSettings,
+    blocks: Vec<Block>,
+    total_bytes: u64,
+    reservation: Reservation,
+    mid_stream_waiters: Vec<Arc<WaiterSlot>>,
+}
+
 struct InputBatch {
     prefix: String,
     format: String,
     plan: Plan,
     decoder: coordinator_functions::NativeInputDecoder,
+    mode: InputBatchMode,
 }
 
 enum BatchRecords<'a> {
@@ -140,6 +182,7 @@ impl SqlEngine {
     }
     fn configure(config: &crate::EngineConfig) -> Result<()> {
         config.client_history.validate()?;
+        config.async_insert.validate()?;
         crate::background::configure_pool(
             config.background_threads,
             config.background_tasks_per_thread,
@@ -242,6 +285,19 @@ impl SqlEngine {
         let current_name: Arc<str> = Arc::from("default");
         let snapshot = snapshot.in_database(current, Arc::clone(&current_name));
         let session = StorageSession::new(Arc::clone(&registry), Arc::clone(&files));
+        let spill_root = root
+            .as_ref()
+            .map(|r| coordinator_types::database_temp_dir(r, "tmp"));
+        let replication_admin = Arc::new(crate::context::SharedReplicationAdmin::default());
+        let async_inserts = AsyncInsertService::new(
+            config.async_insert.clone(),
+            &catalog,
+            &files,
+            &registry,
+            planner.clone(),
+            spill_root.clone(),
+            Arc::clone(&replication_admin),
+        );
         let system_logs = SystemLogService::new(
             config.client_history.clone(),
             &catalog,
@@ -254,14 +310,19 @@ impl SqlEngine {
             &files,
             &registry,
             planner.clone(),
-            root.as_ref()
-                .map(|r| coordinator_types::database_temp_dir(r, "tmp")),
+            spill_root.clone(),
         );
         mv_scheduler.ensure_scheduler_started();
         let request_defaults = coordinator_exec::QuerySettings {
             max_query_time: config.max_query_time,
             max_sort_memory: config.max_sort_memory,
             max_group_by_memory: config.max_group_by_memory,
+            async_insert: config.async_insert.enabled,
+            wait_for_async_insert: config.async_insert.wait_for_async_insert,
+            wait_for_async_insert_timeout: config.async_insert.wait_for_async_insert_timeout_sec,
+            async_insert_max_data_size: config.async_insert.max_data_size,
+            async_insert_busy_timeout_ms: config.async_insert.busy_timeout_ms,
+            async_insert_stale_timeout_ms: config.async_insert.stale_timeout_ms,
             ..coordinator_exec::QuerySettings::default()
         };
         let object_registry = Arc::new(
@@ -278,11 +339,12 @@ impl SqlEngine {
         rt.set_sequence_files(Arc::clone(&files));
         rt.set_transaction_source(Some(crate::tx::TxRegistrySource::of(&*files)));
         rt.set_mv_refresh_source(Some(crate::mv_refresh::MvRefreshRegistry::of(&*files)));
+        rt.set_async_insert_source(Some(async_inserts.queue_source()));
         rt.set_storage_connection_source(Some(
             Arc::clone(&object_storage) as Arc<dyn coordinator_system::StorageConnectionSource>
         ));
-        if let Some(root) = &root {
-            rt.set_spill_root(&coordinator_types::database_temp_dir(root, "tmp"));
+        if let Some(spill_root) = &spill_root {
+            rt.set_spill_root(spill_root);
         }
         let mut engine = Self {
             catalog,
@@ -302,11 +364,12 @@ impl SqlEngine {
             input_batch: None,
             stream_plan: None,
             statement_input: None,
+            async_inserts: Some(async_inserts),
             system_logs: Some(system_logs),
             mv_scheduler: Some(mv_scheduler),
             object_storage,
             block_private_url_networks: config.block_private_url_networks,
-            replication_admin: None,
+            replication_admin: Some(replication_admin),
             metastore_admin: None,
             bypass_replication_guards: false,
             tx: crate::tx::SessionTxState::Idle,
@@ -353,6 +416,16 @@ impl SqlEngine {
         rt.set_mv_refresh_source(Some(crate::mv_refresh::MvRefreshRegistry::of(
             &*shared.files,
         )));
+        rt.set_async_insert_source(Some(
+            shared
+                .async_inserts
+                .as_ref()
+                .map(|svc| svc.queue_source())
+                .unwrap_or_else(|| {
+                    AsyncInsertQueue::of_or_default(&*shared.files)
+                        as Arc<dyn coordinator_system::AsyncInsertSource>
+                }),
+        ));
         rt.set_storage_connection_source(Some(Arc::clone(&shared.object_storage)
             as Arc<dyn coordinator_system::StorageConnectionSource>));
         Ok(Self {
@@ -373,6 +446,10 @@ impl SqlEngine {
             input_batch: None,
             stream_plan: None,
             statement_input: None,
+            async_inserts: shared
+                .async_inserts
+                .as_ref()
+                .map(AsyncInsertService::clone_owner),
             system_logs: shared
                 .system_logs
                 .as_ref()
@@ -420,6 +497,8 @@ impl SqlEngine {
         rt.set_sequence_files(Arc::clone(&files));
         rt.set_transaction_source(Some(crate::tx::TxRegistrySource::of(&*files)));
         rt.set_mv_refresh_source(Some(crate::mv_refresh::MvRefreshRegistry::of(&*files)));
+        rt.set_async_insert_source(Some(AsyncInsertQueue::of_or_default(&*files)
+            as Arc<dyn coordinator_system::AsyncInsertSource>));
         rt.set_storage_connection_source(Some(
             Arc::clone(&object_storage) as Arc<dyn coordinator_system::StorageConnectionSource>
         ));
@@ -441,6 +520,7 @@ impl SqlEngine {
             input_batch: None,
             stream_plan: None,
             statement_input: None,
+            async_inserts: None,
             system_logs: None,
             mv_scheduler: None,
             object_storage,
@@ -483,6 +563,236 @@ impl SqlEngine {
                 ensure_empty_table,
             )?;
         }
+        Ok(())
+    }
+
+    /** Synchronously flush pending async inserts targeting `table_id` (lock-free no-op when idle). */
+    pub(crate) fn flush_async_insert_table(
+        &self,
+        table_id: u128,
+        trigger: FlushTrigger,
+    ) -> Result<AsyncInsertFlushStats> {
+        let Some(service) = self.async_inserts.as_ref() else {
+            return Ok(AsyncInsertFlushStats::default());
+        };
+        if !service.has_pending() {
+            return Ok(AsyncInsertFlushStats::default());
+        }
+        service.flush_table_with_components(
+            table_id,
+            trigger,
+            &self.catalog,
+            self.session.shared_files(),
+            &self.registry,
+        )
+    }
+
+    /** Synchronously flush pending async inserts targeting any table in `db_id`. */
+    pub(crate) fn flush_async_insert_database(
+        &self,
+        db_id: DatabaseId,
+        trigger: FlushTrigger,
+    ) -> Result<AsyncInsertFlushStats> {
+        let Some(service) = self.async_inserts.as_ref() else {
+            return Ok(AsyncInsertFlushStats::default());
+        };
+        if !service.has_pending() {
+            return Ok(AsyncInsertFlushStats::default());
+        }
+        service.flush_database_with_components(
+            db_id,
+            trigger,
+            &self.catalog,
+            self.session.shared_files(),
+            &self.registry,
+        )
+    }
+
+    /** Synchronously flush all pending async inserts across all databases. */
+    pub(crate) fn flush_async_insert_all(
+        &self,
+        trigger: FlushTrigger,
+    ) -> Result<AsyncInsertFlushStats> {
+        let Some(service) = self.async_inserts.as_ref() else {
+            return Ok(AsyncInsertFlushStats::default());
+        };
+        if !service.has_pending() {
+            return Ok(AsyncInsertFlushStats::default());
+        }
+        service.flush_all_with_components(
+            trigger,
+            &self.catalog,
+            self.session.shared_files(),
+            &self.registry,
+        )
+    }
+
+    /**
+     * Run a DDL/DML flush barrier for `table_id` and refresh the session's snapshot/handles
+     * if any buffered or in-flight buckets were flushed outside an active transaction.
+     */
+    pub(crate) fn flush_async_insert_table_barrier(&mut self, table_id: u128) -> Result<()> {
+        let had_pending = self
+            .async_inserts
+            .as_ref()
+            .is_some_and(|svc| svc.has_pending());
+        if !had_pending {
+            return Ok(());
+        }
+        let _ = self.flush_async_insert_table(table_id, FlushTrigger::DdlBarrier)?;
+        if !self.tx.is_active() && !self.session.has_participants() {
+            self.session.end_statement();
+            self.refresh_snapshot();
+        }
+        Ok(())
+    }
+
+    /** Run a DDL flush barrier for all tables in `db_id`. */
+    pub(crate) fn flush_async_insert_database_barrier(&mut self, db_id: DatabaseId) -> Result<()> {
+        let had_pending = self
+            .async_inserts
+            .as_ref()
+            .is_some_and(|svc| svc.has_pending());
+        if !had_pending {
+            return Ok(());
+        }
+        let _ = self.flush_async_insert_database(db_id, FlushTrigger::DdlBarrier)?;
+        if !self.tx.is_active() && !self.session.has_participants() {
+            self.session.end_statement();
+            self.refresh_snapshot();
+        }
+        Ok(())
+    }
+
+    /** Run a global flush barrier (e.g. before `REFRESH MATERIALIZED VIEW` / `POPULATE`). */
+    pub(crate) fn flush_async_insert_all_barrier(&mut self) -> Result<()> {
+        let had_pending = self
+            .async_inserts
+            .as_ref()
+            .is_some_and(|svc| svc.has_pending());
+        if !had_pending {
+            return Ok(());
+        }
+        let _ = self.flush_async_insert_all(FlushTrigger::DdlBarrier)?;
+        if !self.tx.is_active() && !self.session.has_participants() {
+            self.session.end_statement();
+            self.refresh_snapshot();
+        }
+        Ok(())
+    }
+
+    /** Best-effort DDL/DML barrier resolving `name` against the current snapshot. */
+    pub(crate) fn flush_async_insert_table_by_name(
+        &mut self,
+        name: &coordinator_sql::QualifiedName,
+    ) -> Result<()> {
+        if !self
+            .async_inserts
+            .as_ref()
+            .is_some_and(|svc| svc.has_pending())
+        {
+            return Ok(());
+        }
+        if let Ok(db) = self.alter_target_db(name)
+            && db != DatabaseId::TEMPORARY
+            && let Ok(Some(def)) = self.snapshot.table_in(db, &name.name)
+        {
+            let table_id = def.storage.table_id;
+            self.flush_async_insert_table_barrier(table_id)?;
+        }
+        Ok(())
+    }
+
+    /**
+     * Public-API flush helper backing `Connection::flush_async_insert_queue[_stats]`.
+     * Accepts `None` (entire queue) or `Some("table")` / `Some("db.table")`.
+     */
+    pub(crate) fn flush_async_insert_queue_by_name(
+        &mut self,
+        table: Option<&str>,
+    ) -> Result<AsyncInsertFlushStats> {
+        let Some(raw) = table else {
+            return self.flush_async_insert_all(FlushTrigger::ManualFlush);
+        };
+        let parsed = parse(&format!("SYSTEM FLUSH ASYNC INSERT QUEUE {raw}"))?;
+        if parsed.statements.len() != 1 {
+            return Err(Error::new(
+                ErrorCode::SyntaxError,
+                format!("Invalid table name for async insert flush: {raw}"),
+            ));
+        }
+        let Some(coordinator_sql::Statement::System {
+            table: Some(qname), ..
+        }) = parsed.statements.first()
+        else {
+            return Err(Error::new(
+                ErrorCode::SyntaxError,
+                format!("Invalid table name for async insert flush: {raw}"),
+            ));
+        };
+        self.refresh_snapshot();
+        let db = self.alter_target_db(qname)?;
+        let table_id = self
+            .snapshot
+            .table_in(db, &qname.name)?
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::UnknownTable,
+                    format!("Unknown table {}", qname.name),
+                )
+            })?
+            .storage
+            .table_id;
+        self.flush_async_insert_table(table_id, FlushTrigger::ManualFlush)
+    }
+
+    /**
+     * Write a canonical table-schema `Block` synchronously through this session (used when
+     * an oversized batch bypasses the queue under `wait_for_async_insert = 1`).
+     */
+    pub(crate) fn write_async_block_directly(
+        &mut self,
+        db_id: DatabaseId,
+        table_id: u128,
+        metadata_revision: u128,
+        block: Block,
+    ) -> Result<()> {
+        let def = self
+            .snapshot
+            .table_by_uuid(table_id)
+            .cloned()
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::UnknownTable,
+                    format!("Table {table_id} no longer exists"),
+                )
+            })?;
+        let mv_plan = self.planner.plan_incremental_mvs(
+            &self.snapshot,
+            db_id,
+            &def,
+            self.statement_input_resources(),
+            Some(
+                StorageSet {
+                    session: &self.session,
+                }
+                .view(),
+            ),
+            self.planner_settings(),
+        )?;
+        coordinator_exec::execute_async_insert_blocks(
+            db_id,
+            table_id,
+            metadata_revision,
+            std::slice::from_ref(&block),
+            &self.snapshot,
+            StorageSet {
+                session: &self.session,
+            },
+            mv_plan.as_ref(),
+            &mut self.rt,
+        )?;
+        self.session.finish_statement()?;
         Ok(())
     }
 
@@ -987,25 +1297,163 @@ impl SqlEngine {
                     plan.input_columns().expect("input plan was checked"),
                     &engine.statement_input_resources(),
                 )?;
+                let mode = match (statement, &plan.root) {
+                    (coordinator_sql::Statement::Insert(ins), PlanNode::Insert(plan_ins)) => {
+                        match engine.is_async_insert_eligible(ins, plan_ins) {
+                            Some(target) => {
+                                let qs = engine.rt.query_settings();
+                                InputBatchMode::AsyncBuffer(Box::new(AsyncBatchAccumulator {
+                                    db_id: target.db_id,
+                                    db_name: target.db_name,
+                                    table_id: target.table_id,
+                                    table_name: target.table_name,
+                                    metadata_revision: target.metadata_revision,
+                                    schema: target.schema,
+                                    settings: AsyncBatchSettings {
+                                        wait_for_async_insert: qs.wait_for_async_insert,
+                                        wait_timeout_sec: qs.wait_for_async_insert_timeout,
+                                        max_data_size: qs.async_insert_max_data_size,
+                                        busy_timeout_ms: qs.async_insert_busy_timeout_ms,
+                                        stale_timeout_ms: qs.async_insert_stale_timeout_ms,
+                                    },
+                                    blocks: Vec::new(),
+                                    total_bytes: 0,
+                                    reservation: Reservation::new(engine.rt.memory()),
+                                    mid_stream_waiters: Vec::new(),
+                                }))
+                            }
+                            None => InputBatchMode::DirectStorage,
+                        }
+                    }
+                    _ => InputBatchMode::DirectStorage,
+                };
                 batch = Some(InputBatch {
                     prefix: prefix.to_owned(),
                     format: format.to_owned(),
                     plan,
                     decoder,
+                    mode,
                 });
             }
             let batch = batch.as_mut().expect("input batch was just initialized");
             let mut output_rows = Vec::new();
+            let flush_acc = |engine: &mut SqlEngine,
+                             acc: &mut AsyncBatchAccumulator,
+                             wait_deadline: Option<Instant>|
+             -> Result<()> {
+                if acc.blocks.is_empty() {
+                    return Ok(());
+                }
+                let blocks = std::mem::take(&mut acc.blocks);
+                acc.total_bytes = 0;
+                let block = concatenate_blocks(Arc::clone(&acc.schema), blocks)?;
+                // Release statement accumulator reservation before enqueueing so queue memory
+                // accounting does not double-count against the shared parent server tracker.
+                acc.reservation = Reservation::new(engine.rt.memory());
+                if block.is_empty() {
+                    return Ok(());
+                }
+                let service = engine
+                    .async_inserts
+                    .clone()
+                    .expect("async insert service present when AsyncBuffer mode is active");
+                let block_bytes = block.allocated_bytes();
+                if block_bytes > service.max_queue_memory() {
+                    if acc.settings.wait_for_async_insert {
+                        return engine.write_async_block_directly(
+                            acc.db_id,
+                            acc.table_id,
+                            acc.metadata_revision,
+                            block,
+                        );
+                    }
+                    return Err(Error::new(
+                        ErrorCode::AsyncInsertQueueFull,
+                        format!(
+                            "Async insert payload ({block_bytes} bytes) exceeds max_queue_memory ({} bytes)",
+                            service.max_queue_memory()
+                        ),
+                    ));
+                }
+                let req = AsyncInsertRequest {
+                    db_id: acc.db_id,
+                    db_name: acc.db_name.clone(),
+                    table_id: acc.table_id,
+                    table_name: acc.table_name.clone(),
+                    metadata_revision: acc.metadata_revision,
+                    block,
+                    wait_for_async_insert: acc.settings.wait_for_async_insert,
+                    wait_timeout_sec: acc.settings.wait_timeout_sec,
+                    max_data_size: acc.settings.max_data_size,
+                    busy_timeout_ms: acc.settings.busy_timeout_ms,
+                    stale_timeout_ms: acc.settings.stale_timeout_ms,
+                };
+                if let Some(waiter) = service.submit_enqueued(req, wait_deadline, &engine.rt)? {
+                    acc.mid_stream_waiters.push(waiter);
+                }
+                Ok(())
+            };
             let mut execute = |rows: Vec<Row>| -> Result<()> {
                 engine.rt.check_deadline()?;
                 let bytes = rows.iter().map(|row| row_bytes(row)).sum::<u64>();
                 let mut held = Reservation::new(engine.rt.memory());
                 held.grow(bytes)?;
                 engine.rt.set_input_rows(rows);
-                let result = engine.execute_plan_collect(&batch.plan);
-                engine.rt.set_input_rows(Vec::new());
-                drop(held);
-                output_rows.extend(result?);
+                match &mut batch.mode {
+                    InputBatchMode::DirectStorage => {
+                        let result = engine.execute_plan_collect(&batch.plan);
+                        engine.rt.set_input_rows(Vec::new());
+                        drop(held);
+                        output_rows.extend(result?);
+                    }
+                    InputBatchMode::AsyncBuffer(acc) => {
+                        let PlanNode::Insert(plan_ins) = &batch.plan.root else {
+                            engine.rt.set_input_rows(Vec::new());
+                            drop(held);
+                            return Err(Error::internal(
+                                "AsyncBuffer input batch requires PlanNode::Insert",
+                            ));
+                        };
+                        engine.sync_sequence_write_guard(false);
+                        let materialized = coordinator_exec::materialize_insert_block(
+                            plan_ins,
+                            &engine.snapshot,
+                            StorageSet {
+                                session: &engine.session,
+                            }
+                            .view(),
+                            &batch.plan,
+                            &[],
+                            &mut engine.rt,
+                        );
+                        engine.rt.set_input_rows(Vec::new());
+                        drop(held);
+                        if let Some(block) = materialized?
+                            && !block.is_empty()
+                        {
+                            let blk_bytes = block.allocated_bytes();
+                            let max_queue_memory = engine
+                                .async_inserts
+                                .as_ref()
+                                .map_or(u64::MAX, |svc| svc.max_queue_memory());
+                            let threshold = acc.settings.max_data_size.min(max_queue_memory).max(1);
+                            if !acc.blocks.is_empty()
+                                && acc.total_bytes.saturating_add(blk_bytes) >= threshold
+                            {
+                                let dl = (acc.settings.wait_for_async_insert
+                                    && acc.settings.wait_timeout_sec > 0)
+                                    .then(|| {
+                                        Instant::now()
+                                            + Duration::from_secs(acc.settings.wait_timeout_sec)
+                                    });
+                                flush_acc(engine, acc, dl)?;
+                            }
+                            acc.reservation.grow(blk_bytes)?;
+                            acc.total_bytes = acc.total_bytes.saturating_add(blk_bytes);
+                            acc.blocks.push(block);
+                        }
+                    }
+                }
                 Ok(())
             };
             if let Some(data) = data {
@@ -1042,19 +1490,42 @@ impl SqlEngine {
                 batch.decoder.finish_framed()?;
             }
             if batch.plan.mutates && finish {
-                engine.session.finish_statement()?;
-                if engine.tx.is_active() {
-                    if let coordinator_sql::Statement::Insert(ins) = statement
-                        && let Some(target_table) = ins.target.as_table()
-                        && let Ok(db) = engine.alter_target_db(target_table)
-                        && let Ok(Some(def)) = engine
-                            .snapshot
-                            .table_in(db, &target_table.name)
-                            .map(|o| o.cloned())
-                    {
-                        engine.note_tx_dml(db, &def);
+                match &mut batch.mode {
+                    InputBatchMode::DirectStorage => {
+                        engine.session.finish_statement()?;
+                        if engine.tx.is_active() {
+                            if let coordinator_sql::Statement::Insert(ins) = statement
+                                && let Some(target_table) = ins.target.as_table()
+                                && let Ok(db) = engine.alter_target_db(target_table)
+                                && let Ok(Some(def)) = engine
+                                    .snapshot
+                                    .table_in(db, &target_table.name)
+                                    .map(|o| o.cloned())
+                            {
+                                engine.note_tx_dml(db, &def);
+                            }
+                            engine.sync_tx_registry();
+                        }
                     }
-                    engine.sync_tx_registry();
+                    InputBatchMode::AsyncBuffer(acc) => {
+                        let wait_deadline = (acc.settings.wait_for_async_insert
+                            && acc.settings.wait_timeout_sec > 0)
+                            .then(|| {
+                                Instant::now() + Duration::from_secs(acc.settings.wait_timeout_sec)
+                            });
+                        flush_acc(engine, acc, wait_deadline)?;
+                        if acc.settings.wait_for_async_insert {
+                            let waiters = std::mem::take(&mut acc.mid_stream_waiters);
+                            for slot in waiters {
+                                wait_on_slot(
+                                    &slot,
+                                    wait_deadline,
+                                    acc.settings.wait_timeout_sec,
+                                    &engine.rt,
+                                )?;
+                            }
+                        }
+                    }
                 }
             }
             Ok(Some(QueryResult {
@@ -1267,6 +1738,9 @@ impl Drop for SqlEngine {
     fn drop(&mut self) {
         self.rollback_active_tx();
         self.active_dtx_id = None;
+        if let Some(async_inserts) = self.async_inserts.take() {
+            async_inserts.release_owner(&self.catalog, self.session.shared_files(), &self.registry);
+        }
         if let Some(logs) = self.system_logs.take() {
             logs.release_owner(&self.catalog, self.session.shared_files(), &self.registry);
         }
@@ -1419,6 +1893,16 @@ impl Engine for SqlEngine {
         SqlEngine::query_stream_prefix_with_params(self, prefix, &[], params, read_only)
     }
 
+    fn query_stream_prefix_with_settings_and_params<'a>(
+        &'a mut self,
+        prefix: Option<StatementPrefix>,
+        settings: &[coordinator_sql::Setting],
+        params: &QueryParams,
+        read_only: bool,
+    ) -> Result<Box<dyn crate::QueryStream + 'a>> {
+        SqlEngine::query_stream_prefix_with_params(self, prefix, settings, params, read_only)
+    }
+
     fn query_stream_prefix_with_params_and_distributed_provider<'a>(
         &'a mut self,
         prefix: Option<StatementPrefix>,
@@ -1433,6 +1917,19 @@ impl Engine for SqlEngine {
             params,
             read_only,
             provider,
+        )
+    }
+
+    fn query_stream_prefix_with_settings_and_params_and_distributed_provider<'a>(
+        &'a mut self,
+        prefix: Option<StatementPrefix>,
+        settings: &[coordinator_sql::Setting],
+        params: &QueryParams,
+        read_only: bool,
+        provider: Arc<dyn coordinator_storage::DistributedTableProvider>,
+    ) -> Result<Box<dyn crate::QueryStream + 'a>> {
+        SqlEngine::query_stream_prefix_with_params_and_distributed_provider(
+            self, prefix, settings, params, read_only, provider,
         )
     }
 
@@ -1620,6 +2117,60 @@ impl Engine for SqlEngine {
         out
     }
 
+    fn session_insert_settings(&self) -> Vec<coordinator_sql::Setting> {
+        let qs = self.rt.query_settings();
+        let is_overridden = |name: &str| {
+            self.overridden_settings
+                .iter()
+                .any(|overridden| overridden.eq_ignore_ascii_case(name))
+        };
+        let bool_lit = |value: bool| {
+            if value {
+                coordinator_sql::Literal::True
+            } else {
+                coordinator_sql::Literal::False
+            }
+        };
+        let mut out = Vec::new();
+        if is_overridden("async_insert") {
+            out.push(coordinator_sql::Setting {
+                name: "async_insert".to_owned(),
+                value: bool_lit(qs.async_insert),
+            });
+        }
+        if is_overridden("wait_for_async_insert") {
+            out.push(coordinator_sql::Setting {
+                name: "wait_for_async_insert".to_owned(),
+                value: bool_lit(qs.wait_for_async_insert),
+            });
+        }
+        if is_overridden("wait_for_async_insert_timeout") {
+            out.push(coordinator_sql::Setting {
+                name: "wait_for_async_insert_timeout".to_owned(),
+                value: coordinator_sql::Literal::number(qs.wait_for_async_insert_timeout),
+            });
+        }
+        if is_overridden("async_insert_max_data_size") {
+            out.push(coordinator_sql::Setting {
+                name: "async_insert_max_data_size".to_owned(),
+                value: coordinator_sql::Literal::number(qs.async_insert_max_data_size),
+            });
+        }
+        if is_overridden("async_insert_busy_timeout_ms") {
+            out.push(coordinator_sql::Setting {
+                name: "async_insert_busy_timeout_ms".to_owned(),
+                value: coordinator_sql::Literal::number(qs.async_insert_busy_timeout_ms),
+            });
+        }
+        if is_overridden("async_insert_stale_timeout_ms") {
+            out.push(coordinator_sql::Setting {
+                name: "async_insert_stale_timeout_ms".to_owned(),
+                value: coordinator_sql::Literal::number(qs.async_insert_stale_timeout_ms),
+            });
+        }
+        out
+    }
+
     fn query_stream_with_settings<'a>(
         &'a mut self,
         sql: &str,
@@ -1711,6 +2262,17 @@ impl Engine for SqlEngine {
 
     fn flush_system_logs(&self) -> Result<()> {
         self.flush_system_logs_now(false)
+    }
+
+    fn flush_async_insert_queue(&mut self, table: Option<&str>) -> Result<()> {
+        self.flush_async_insert_queue_by_name(table).map(|_| ())
+    }
+
+    fn flush_async_insert_queue_stats(
+        &mut self,
+        table: Option<&str>,
+    ) -> Result<AsyncInsertFlushStats> {
+        self.flush_async_insert_queue_by_name(table)
     }
 
     fn load_client_history(&self, user: &str, limit: usize) -> Result<Vec<String>> {

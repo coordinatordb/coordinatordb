@@ -131,6 +131,8 @@ coordinator-db serve --config /etc/coordinatordb/config.xml
 | `<limits><query_workers>` | `0` (auto) | Bounded SQL execution worker pool shared by native TCP and HTTP requests. |
 | `<background><threads>` | `16` | Worker threads for background merges, mutations, and TTL cleanup. |
 | `<background><tasks_per_thread>` | `2` | Maximum queued background maintenance tasks per worker thread. |
+| `<async_insert><max_queue_memory>` | `256M` | Hard memory cap for buffered asynchronous inserts (parented under `<max_server_memory>`). |
+| `<async_insert><max_concurrent_flushes>` | `4` | Maximum parallel storage flush tasks draining the async insert queue (`1`–`64`). |
 | `<metrics><collect_connections>` | `true` | Track active client connections in `system.client_connections`. |
 
 To join or form a multi-shard cluster, add a `<cluster>` section to `config.xml` (see [Cluster Overview](../cluster/overview.mdx)). To configure multiple disks or a point-in-time recovery journal, see [Disks and Storage Policies](../operations/storage/disks-and-policies.mdx) and [Backup and Restore](../operations/storage/backup-and-restore.mdx).

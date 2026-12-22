@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use coordinator_catalog::TableDef;
-use coordinator_columns::ColumnBuffer;
+use coordinator_columns::{Block, ColumnBuffer};
 use coordinator_files::{FileStore, QueryIo};
 use coordinator_storage::PartitionProgram;
 use coordinator_types::{DataType, Error, ErrorCode, Result, Row, Value};
@@ -266,6 +266,100 @@ impl TableWrite {
         self.buffered += 1;
         if self.buffered >= w.settings.max_insert_batch_rows {
             self.write_block(w, files)?;
+        }
+        Ok(())
+    }
+
+    /**
+     * Append a canonical table-schema [`Block`], extending columnar buffers directly on
+     * unpartitioned tables without per-row `Vec<Value>` materialization.
+     */
+    pub fn push_block(
+        &mut self,
+        w: &TableWriter<'_>,
+        files: &dyn FileStore,
+        set: &Arc<PartSet>,
+        block: &Block,
+    ) -> Result<()> {
+        if block.is_empty() {
+            return Ok(());
+        }
+        if block.schema().len() != w.table.columns.len() {
+            return Err(Error::internal(format!(
+                "a block of {} columns written to table {} of {} columns",
+                block.schema().len(),
+                w.table.name,
+                w.table.columns.len()
+            )));
+        }
+        if let Some(program) = self.ensure_program(w, files)? {
+            let mut row = vec![Value::Null; w.table.columns.len()];
+            for row_idx in 0..block.rows() {
+                block.fill_row(row_idx, &mut row)?;
+                let mut pvalues = Vec::with_capacity(program.exprs.len());
+                for expr in &program.exprs {
+                    pvalues.push(expr.eval(&row)?);
+                }
+                let pid = format_partition_id(&pvalues, &program.data_types);
+                if !self.seen_partitions.contains(&pid) {
+                    let limit = w.settings.max_partitions_per_insert_block;
+                    if limit > 0 && self.seen_partitions.len() as u64 >= limit {
+                        return Err(Error::new(
+                            ErrorCode::TooManyPartitions,
+                            format!(
+                                "INSERT into table {} exceeds max_partitions_per_insert_block ({limit})",
+                                w.table.name
+                            ),
+                        ));
+                    }
+                    self.check_part_limit(w, files, set, &pid)?;
+                    self.seen_partitions.insert(pid);
+                }
+                let entry = self
+                    .partitioned
+                    .entry(pid)
+                    .or_insert_with(|| PartitionBuffer::new(w, pvalues, program.columns.len()));
+                for (slot, &col_pos) in entry.col_minmax.iter_mut().zip(program.columns.iter()) {
+                    observe_minmax(slot, &w.table.columns[col_pos].data_type, &row[col_pos]);
+                }
+                entry.push_row(w, &mut row)?;
+                self.buffered += 1;
+                if self.buffered >= w.settings.max_insert_batch_rows {
+                    self.write_block(w, files)?;
+                }
+            }
+            return Ok(());
+        }
+
+        self.check_part_limit(w, files, set, &PartitionId::ALL)?;
+        let total_rows = block.rows();
+        let mut offset = 0;
+        while offset < total_rows {
+            let room = w
+                .settings
+                .max_insert_batch_rows
+                .saturating_sub(self.buffered)
+                .max(1);
+            let take = (total_rows - offset).min(room);
+            let chunk_range = offset..offset + take;
+            let rows_before = self.buffered;
+            for (i, &position) in w.stored.iter().enumerate() {
+                let col = block.column(position)?.slice(chunk_range.clone());
+                if let Err(e) = self.buffer[i].extend_column(&col) {
+                    for column in &mut self.buffer[..i] {
+                        column.truncate(rows_before);
+                    }
+                    return Err(e.with_context(format_args!(
+                        "column {} of table {}",
+                        w.table.columns[position].name, w.table.name
+                    )));
+                }
+            }
+            self.buffered += take;
+            offset += take;
+            if self.buffered >= w.settings.max_insert_batch_rows {
+                self.write_block(w, files)?;
+            }
         }
         Ok(())
     }

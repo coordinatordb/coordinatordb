@@ -331,6 +331,25 @@ impl MemoryTable {
             .append(&self.stored, row)
     }
 
+    /** Add a canonical table-schema block directly to the running statement's buffers. */
+    fn push_block(&self, block: &coordinator_columns::Block) -> Result<()> {
+        if block.schema().len() != self.def.columns.len() {
+            return Err(Error::internal(format!(
+                "a block of {} columns written to table {} of {} columns",
+                block.schema().len(),
+                self.def.name,
+                self.def.columns.len()
+            )));
+        }
+        if block.is_empty() {
+            return Ok(());
+        }
+        let mut write = self.write.borrow_mut();
+        write
+            .get_or_insert_with(|| StatementWrite::new(&self.types))
+            .append_block(&self.stored, block)
+    }
+
     /** Whether the running statement staged any row-addressed deletes, updates, or appends. */
     fn has_staged_row_changes(&self) -> bool {
         !self.row_deletes.borrow().is_empty()
@@ -653,6 +672,15 @@ impl StorageTable for MemoryTable {
     fn append(&self, ctx: ReadCtx<'_>, row: Row) -> Result<()> {
         let _ = ctx;
         self.push(row)
+    }
+
+    fn append_block(
+        &self,
+        ctx: &mut WriteCtx<'_>,
+        block: &coordinator_columns::Block,
+    ) -> Result<()> {
+        let _ = ctx;
+        self.push_block(block)
     }
 
     /**

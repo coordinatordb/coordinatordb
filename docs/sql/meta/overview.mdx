@@ -25,11 +25,11 @@ LIMIT 5;
 ::: sql-output
 | object_name | engine_name |
 | --- | --- |
+| async_inserts | SystemAsyncInserts |
 | client_connections | SystemConnections |
 | client_history | MergeColumns |
 | column_catalog | SystemColumns |
 | data_formats | SystemFormats |
-| data_parts | SystemParts |
 :::
 
 Inspect the columns of a table via `system.column_catalog`:
@@ -104,6 +104,7 @@ LIMIT 4;
 
 | Table | Purpose |
 | --- | --- |
+| `system.async_inserts` | Live `Collecting`/`Flushing` async insert buckets and recent `Completed`/`Failed` flush history (`bucket_id`, `database`, `table`, `table_id`, `metadata_revision`, `status`, `entries`, `rows`, `bytes`, `first_update`, `last_update`, `flush_trigger`, `flush_duration_ms`, `error_code`, `error_message`). |
 | `system.running_queries` | Currently running queries, elapsed time, memory use, and progress. |
 | `system.transactions` | Currently open local explicit transactions, access modes, and savepoints. |
 | `system.distributed_transactions` | Currently active cluster-wide 2PC transactions (`gtx_id`, coordinator, state, mode, participants, dirty participants, savepoints). |

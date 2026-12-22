@@ -201,6 +201,8 @@ Query live error counts since server start with `SELECT * FROM system.errors;` (
 | `6005` | `TIMEOUT_EXCEEDED` | Statement exceeded `max_query_time`. |
 | `6006` | `TOO_MANY_RETRIES_TO_FETCH_PARTS` | Repeated table source produced empty passes past retry cap. |
 | `6007` | `QUERY_WAS_CANCELLED` | Query was cancelled by client disconnect or explicit cancellation. |
+| `6008` | `ASYNC_INSERT_QUEUE_FULL` | Async insert queue memory budget (`max_queue_memory`) cannot admit a non-waiting (`wait_for_async_insert = 0`) insert, or a fire-and-forget payload exceeds the queue budget. |
+| `6009` | `ASYNC_INSERT_TIMEOUT` | Caller with `wait_for_async_insert = 1` exceeded `wait_for_async_insert_timeout` while waiting for queue memory headroom or flush completion. |
 
 ## See Also
 

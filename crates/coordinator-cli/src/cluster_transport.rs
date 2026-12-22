@@ -171,6 +171,10 @@ impl LocalExecutor for ConnectionLocalExecutor<'_> {
         self.db.session_cluster_settings()
     }
 
+    fn session_insert_settings(&self) -> Vec<Setting> {
+        self.db.session_insert_settings()
+    }
+
     fn authorize_statement(&self, statement: &coordinator_sql::Statement) -> Result<(), Error> {
         self.db.authorize_statement(statement)
     }

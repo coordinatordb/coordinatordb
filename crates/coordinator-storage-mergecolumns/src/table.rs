@@ -311,6 +311,14 @@ impl MergeColumnsTable {
         write.push(&writer, files, &self.set, row)
     }
 
+    /** Buffer a canonical table-schema block using the columnar fast path. */
+    fn push_block(&self, files: &dyn FileStore, block: &coordinator_columns::Block) -> Result<()> {
+        let writer = self.writer();
+        let mut write = self.write.borrow_mut();
+        let write = write.get_or_insert_with(|| TableWrite::new(&writer));
+        write.push_block(&writer, files, &self.set, block)
+    }
+
     /**
      * Partition staged row-addressed deletes and updates into per-part delete masks, sparse
      * column patches (for non-key columns physically present with matching type), and
@@ -1599,6 +1607,14 @@ impl StorageTable for MergeColumnsTable {
      */
     fn append(&self, ctx: ReadCtx<'_>, row: Row) -> Result<()> {
         self.push(ctx.files(), row)
+    }
+
+    fn append_block(
+        &self,
+        ctx: &mut WriteCtx<'_>,
+        block: &coordinator_columns::Block,
+    ) -> Result<()> {
+        self.push_block(ctx.files(), block)
     }
 
     /**

@@ -76,6 +76,8 @@ pub struct Insert {
     pub replace: bool,
     /** Optional `RETURNING` projection emitted for each inserted or updated row. */
     pub returning: Option<Vec<ResultColumn>>,
+    /** Optional statement-scoped `SETTINGS` clause (`INSERT ... SETTINGS ...`). */
+    pub settings: Vec<Setting>,
 }
 
 /** Source rows, preserving their expression types. */

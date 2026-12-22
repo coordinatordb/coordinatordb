@@ -121,12 +121,32 @@ pub struct QuerySettings {
     pub enable_runtime_bloom_filters: bool,
     /** Maximum byte budget per runtime Bloom filter (`0` disables runtime filters). */
     pub runtime_filter_max_bytes: u64,
+    /** Enable asynchronous insert buffering for eligible small INSERT statements. */
+    pub async_insert: bool,
+    /** Wait until the coalesced async insert batch is durably flushed before returning. */
+    pub wait_for_async_insert: bool,
+    /** Maximum seconds to wait for an async insert batch when `wait_for_async_insert = 1` (0 = unlimited). */
+    pub wait_for_async_insert_timeout: u64,
+    /** Per-bucket buffered columnar byte threshold triggering an immediate flush. */
+    pub async_insert_max_data_size: u64,
+    /** Maximum ms from first entry in a Collecting bucket until forced flush (0 = disabled). */
+    pub async_insert_busy_timeout_ms: u64,
+    /** Maximum idle ms since last entry in a Collecting bucket until flush (0 = disabled). */
+    pub async_insert_stale_timeout_ms: u64,
     /** Typed input/output format options resolved for this statement. */
     pub format_options: FormatOptions,
 }
 
 /** The default of [`QuerySettings::merge_min_rows_per_task`]: two granules of 8192 rows. */
 pub const DEFAULT_MERGE_MIN_ROWS_PER_TASK: u64 = 2 * 8192;
+/** Default of [`QuerySettings::wait_for_async_insert_timeout`] in seconds. */
+pub const DEFAULT_WAIT_FOR_ASYNC_INSERT_TIMEOUT: u64 = 120;
+/** Default of [`QuerySettings::async_insert_max_data_size`] in bytes (10 MiB). */
+pub const DEFAULT_ASYNC_INSERT_MAX_DATA_SIZE: u64 = 10 * 1024 * 1024;
+/** Default of [`QuerySettings::async_insert_busy_timeout_ms`] in milliseconds. */
+pub const DEFAULT_ASYNC_INSERT_BUSY_TIMEOUT_MS: u64 = 200;
+/** Default of [`QuerySettings::async_insert_stale_timeout_ms`] in milliseconds. */
+pub const DEFAULT_ASYNC_INSERT_STALE_TIMEOUT_MS: u64 = 0;
 
 impl Default for QuerySettings {
     fn default() -> QuerySettings {
@@ -155,6 +175,12 @@ impl Default for QuerySettings {
             enable_join_reordering: true,
             enable_runtime_bloom_filters: true,
             runtime_filter_max_bytes: coordinator_plan::DEFAULT_RUNTIME_FILTER_MAX_BYTES,
+            async_insert: false,
+            wait_for_async_insert: true,
+            wait_for_async_insert_timeout: DEFAULT_WAIT_FOR_ASYNC_INSERT_TIMEOUT,
+            async_insert_max_data_size: DEFAULT_ASYNC_INSERT_MAX_DATA_SIZE,
+            async_insert_busy_timeout_ms: DEFAULT_ASYNC_INSERT_BUSY_TIMEOUT_MS,
+            async_insert_stale_timeout_ms: DEFAULT_ASYNC_INSERT_STALE_TIMEOUT_MS,
             format_options: FormatOptions::default(),
         }
     }

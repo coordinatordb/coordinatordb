@@ -192,9 +192,22 @@ pub(crate) fn classify_statement_with_udaf(
         | Statement::Describe(_)
         | Statement::Exists(_)
         | Statement::KillMutation { .. }
-        | Statement::System { .. }
         | Statement::Prepare { .. }
         | Statement::Deallocate { .. } => Ok(RoutePlan::LocalOnly),
+
+        Statement::System {
+            action: coordinator_sql::SystemAction::FlushAsyncInsertQueue,
+            table,
+        } => {
+            if let Some(target) = table
+                && is_local_object(target, current_db, &is_temp)
+            {
+                Ok(RoutePlan::LocalOnly)
+            } else {
+                Ok(RoutePlan::DmlBroadcast)
+            }
+        }
+        Statement::System { .. } => Ok(RoutePlan::LocalOnly),
 
         Statement::Explain(inner) => {
             if let Statement::Select(select) = inner.as_ref() {
@@ -2168,5 +2181,40 @@ mod tests {
             .unwrap(),
             RoutePlan::SelectDistributed { allow_dag: false }
         ));
+    }
+
+    #[test]
+    fn system_flush_async_insert_queue_routing() {
+        for sql in [
+            "SYSTEM FLUSH ASYNC INSERT QUEUE",
+            "SYSTEM FLUSH ASYNC INSERT QUEUE events",
+            "SYSTEM FLUSH ASYNC INSERT QUEUE analytics.events",
+        ] {
+            let stmt = parse(sql).unwrap();
+            let route = classify_statement(&stmt.statements[0], "default", |_| false, |_, _| false)
+                .unwrap();
+            assert!(
+                matches!(route, RoutePlan::DmlBroadcast),
+                "expected DmlBroadcast for `{sql}`, got {route:?}"
+            );
+        }
+
+        for sql in [
+            "SYSTEM FLUSH ASYNC INSERT QUEUE tmp_t",
+            "SYSTEM FLUSH ASYNC INSERT QUEUE system.async_inserts",
+        ] {
+            let stmt = parse(sql).unwrap();
+            let route = classify_statement(
+                &stmt.statements[0],
+                "default",
+                |name| name == "tmp_t",
+                |_, _| false,
+            )
+            .unwrap();
+            assert!(
+                matches!(route, RoutePlan::LocalOnly),
+                "expected LocalOnly for `{sql}`, got {route:?}"
+            );
+        }
     }
 }

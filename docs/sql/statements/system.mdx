@@ -8,9 +8,9 @@ navigation:
 
 # SYSTEM Statements
 
-`SYSTEM` commands let administrators control background tasks, log flushing, materialized view refreshes, replication, and cluster membership. Every `SYSTEM` command requires `<system>true</system>` (or `<admin>true</admin>`) in `users.xml` and cannot run inside an open transaction.
+`SYSTEM` commands let administrators control background tasks, log flushing, async insert queue flushing, materialized view refreshes, replication, and cluster membership. Every `SYSTEM` command requires `<system>true</system>` (or `<admin>true</admin>`) in `users.xml` (except `SYSTEM FLUSH ASYNC INSERT QUEUE [database.]table_name`, which requires `INSERT` privilege on that table) and cannot run inside an open transaction.
 
-## Merges and Buffered Logs
+## Merges, Buffered Logs, and Async Insert Queue
 
 ```sql
 -- Pause or resume background MergeColumns merges (globally or for one table)
@@ -19,6 +19,10 @@ SYSTEM START MERGES [[database.]table_name];
 
 -- Flush buffered system log tables (such as system.client_history) to disk now
 SYSTEM FLUSH LOGS [[database.]table_name];
+
+-- Synchronously flush pending asynchronous insert buckets (globally or for one table;
+-- broadcasts to all online shards in cluster mode)
+SYSTEM FLUSH ASYNC INSERT QUEUE [[database.]table_name];
 ```
 
 ## Materialized View Refreshes
@@ -80,6 +84,7 @@ See [Disks, S3 / Cloudflare R2, and Storage Policies](../../operations/storage/d
 
 ## See Also
 
+- [Asynchronous Inserts](../../operations/async-inserts.mdx)
 - [Replication](../../cluster/replication.mdx)
 - [Embedded Raft Metastore](../../cluster/metastore.mdx)
 - [CREATE MATERIALIZED VIEW](./create-materialized-view.mdx)

@@ -1057,6 +1057,14 @@ const NOT_REACHABLE_FROM_SQL: &[(ErrorCode, &str)] = &[
         ErrorCode::ObjectStorageReadOnly,
         "`read_only_object_disk_refuses_mutations` in `coordinator-object-store`: write targeted at a read-only object disk",
     ),
+    (
+        ErrorCode::AsyncInsertQueueFull,
+        "`async_insert_queue_full_and_timeout` in `async_insert`: queue memory limit exceeded for non-waiting async insert",
+    ),
+    (
+        ErrorCode::AsyncInsertTimeout,
+        "`async_insert_queue_full_and_timeout` in `async_insert`: waiting async insert exceeded wait_for_async_insert_timeout",
+    ),
 ];
 
 fn snapshot(db: &mut Connection) -> Vec<String> {

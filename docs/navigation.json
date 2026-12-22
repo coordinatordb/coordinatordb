@@ -697,6 +697,7 @@
           ]
         },
         "operations/security/overview",
+        "operations/async-inserts",
         "operations/limits",
         {
           "group": "Storage & Backups",

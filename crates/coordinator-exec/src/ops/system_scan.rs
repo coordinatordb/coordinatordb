@@ -22,13 +22,14 @@ use coordinator_expr::eval;
 use coordinator_plan::SystemTableScan;
 use coordinator_storage::{StorageView, TtlPartInfo, TtlRangeInfo};
 use coordinator_system::{
-    ConnectionSource, DistributedTransactionSource, MetastoreSource, MvRefreshSource, NodeSource,
-    PartSizes, ProcessList, ReplicationSource, Setting, StorageConnectionSource, SystemConnection,
-    SystemContext, SystemDisk, SystemDistributedTransaction, SystemFilter, SystemMetastore,
-    SystemMutation, SystemMvRefresh, SystemNode, SystemPart, SystemProcedure, SystemProcess,
-    SystemReplicationStatus, SystemScan, SystemSequence, SystemStorageCache,
-    SystemStorageConnection, SystemStoragePolicy, SystemTransaction, SystemTrigger,
-    SystemTtlPartInfo, SystemTtlRangeInfo, Totals, TransactionSource,
+    AsyncInsertSource, ConnectionSource, DistributedTransactionSource, MetastoreSource,
+    MvRefreshSource, NodeSource, PartSizes, ProcessList, ReplicationSource, Setting,
+    StorageConnectionSource, SystemAsyncInsert, SystemConnection, SystemContext, SystemDisk,
+    SystemDistributedTransaction, SystemFilter, SystemMetastore, SystemMutation, SystemMvRefresh,
+    SystemNode, SystemPart, SystemProcedure, SystemProcess, SystemReplicationStatus, SystemScan,
+    SystemSequence, SystemStorageCache, SystemStorageConnection, SystemStoragePolicy,
+    SystemTransaction, SystemTrigger, SystemTtlPartInfo, SystemTtlRangeInfo, Totals,
+    TransactionSource,
 };
 use coordinator_types::{DataType, DatabaseId, Result, Row, SystemError, Value};
 
@@ -89,6 +90,7 @@ impl RowCursor for SystemScanCursor<'_> {
             .with_transaction_source(rt.transaction_source())
             .with_distributed_transaction_source(rt.distributed_transaction_source())
             .with_mv_refresh_source(rt.mv_refresh_source())
+            .with_async_insert_source(rt.async_insert_source())
             .with_temp_sequence_store(Some(rt.temp_sequence_store()))
             .with_zero_error_values(rt.query_settings().system_events_show_zero_values)
             .with_process_list(rt.process_list())
@@ -149,6 +151,7 @@ impl SystemScanCursor<'_> {
             .with_transaction_source(rt.transaction_source())
             .with_distributed_transaction_source(rt.distributed_transaction_source())
             .with_mv_refresh_source(rt.mv_refresh_source())
+            .with_async_insert_source(rt.async_insert_source())
             .with_temp_sequence_store(Some(rt.temp_sequence_store()))
             .with_zero_error_values(rt.query_settings().system_events_show_zero_values)
             .with_process_list(rt.process_list())
@@ -182,6 +185,8 @@ pub struct StorageSystem<'e, 'c> {
     distributed_transactions: Option<&'c dyn DistributedTransactionSource>,
     /** Materialized view refresh status registry, absent if unset. */
     mv_refreshes: Option<&'c dyn MvRefreshSource>,
+    /** Async insert queue snapshot source (`system.async_inserts`), absent if unset. */
+    async_inserts: Option<&'c dyn AsyncInsertSource>,
     /** External S3/R2 connections registry (`system.storage_connections`), absent if unset. */
     storage_connections: Option<&'c dyn StorageConnectionSource>,
     /** Session-scoped temporary sequence state store, absent if unset. */
@@ -209,6 +214,7 @@ impl<'e> StorageSystem<'e, 'static> {
             transactions: None,
             distributed_transactions: None,
             mv_refreshes: None,
+            async_inserts: None,
             storage_connections: None,
             temp_sequences: None,
             processes: None,
@@ -240,6 +246,7 @@ impl<'e, 'c> StorageSystem<'e, 'c> {
             transactions: self.transactions,
             distributed_transactions: self.distributed_transactions,
             mv_refreshes: self.mv_refreshes,
+            async_inserts: self.async_inserts,
             storage_connections: source,
             temp_sequences: self.temp_sequences,
             processes: self.processes,
@@ -267,6 +274,7 @@ impl<'e, 'c> StorageSystem<'e, 'c> {
             transactions: self.transactions,
             distributed_transactions: self.distributed_transactions,
             mv_refreshes: self.mv_refreshes,
+            async_inserts: self.async_inserts,
             storage_connections: self.storage_connections,
             temp_sequences: self.temp_sequences,
             processes: self.processes,
@@ -291,6 +299,7 @@ impl<'e, 'c> StorageSystem<'e, 'c> {
             transactions: self.transactions,
             distributed_transactions: self.distributed_transactions,
             mv_refreshes: self.mv_refreshes,
+            async_inserts: self.async_inserts,
             storage_connections: self.storage_connections,
             temp_sequences: self.temp_sequences,
             processes: self.processes,
@@ -318,6 +327,7 @@ impl<'e, 'c> StorageSystem<'e, 'c> {
             transactions: self.transactions,
             distributed_transactions: self.distributed_transactions,
             mv_refreshes: self.mv_refreshes,
+            async_inserts: self.async_inserts,
             storage_connections: self.storage_connections,
             temp_sequences: self.temp_sequences,
             processes: self.processes,
@@ -345,6 +355,7 @@ impl<'e, 'c> StorageSystem<'e, 'c> {
             transactions: self.transactions,
             distributed_transactions: self.distributed_transactions,
             mv_refreshes: self.mv_refreshes,
+            async_inserts: self.async_inserts,
             storage_connections: self.storage_connections,
             temp_sequences: self.temp_sequences,
             processes: self.processes,
@@ -372,6 +383,7 @@ impl<'e, 'c> StorageSystem<'e, 'c> {
             transactions: source,
             distributed_transactions: self.distributed_transactions,
             mv_refreshes: self.mv_refreshes,
+            async_inserts: self.async_inserts,
             storage_connections: self.storage_connections,
             temp_sequences: self.temp_sequences,
             processes: self.processes,
@@ -399,6 +411,7 @@ impl<'e, 'c> StorageSystem<'e, 'c> {
             transactions: self.transactions,
             distributed_transactions: source,
             mv_refreshes: self.mv_refreshes,
+            async_inserts: self.async_inserts,
             storage_connections: self.storage_connections,
             temp_sequences: self.temp_sequences,
             processes: self.processes,
@@ -426,6 +439,35 @@ impl<'e, 'c> StorageSystem<'e, 'c> {
             transactions: self.transactions,
             distributed_transactions: self.distributed_transactions,
             mv_refreshes: source,
+            async_inserts: self.async_inserts,
+            storage_connections: self.storage_connections,
+            temp_sequences: self.temp_sequences,
+            processes: self.processes,
+            show_zero_errors: self.show_zero_errors,
+            resources: self.resources,
+            user_scope: self.user_scope,
+        }
+    }
+
+    /** Include the async insert queue source in reads of `system.async_inserts`. */
+    pub fn with_async_insert_source<'s>(
+        self,
+        source: Option<&'s dyn AsyncInsertSource>,
+    ) -> StorageSystem<'e, 's>
+    where
+        'c: 's,
+    {
+        StorageSystem {
+            catalog: self.catalog,
+            storage: self.storage,
+            connections: self.connections,
+            nodes: self.nodes,
+            replication: self.replication,
+            metastore: self.metastore,
+            transactions: self.transactions,
+            distributed_transactions: self.distributed_transactions,
+            mv_refreshes: self.mv_refreshes,
+            async_inserts: source,
             storage_connections: self.storage_connections,
             temp_sequences: self.temp_sequences,
             processes: self.processes,
@@ -453,6 +495,7 @@ impl<'e, 'c> StorageSystem<'e, 'c> {
             transactions: self.transactions,
             distributed_transactions: self.distributed_transactions,
             mv_refreshes: self.mv_refreshes,
+            async_inserts: self.async_inserts,
             storage_connections: self.storage_connections,
             temp_sequences: store,
             processes: self.processes,
@@ -545,6 +588,12 @@ impl<'e, 'c> SystemContext<'e> for StorageSystem<'e, 'c> {
         self.mv_refreshes
             .as_ref()
             .map_or_else(Vec::new, |source| source.snapshot(self.catalog))
+    }
+
+    fn async_inserts(&self) -> Vec<SystemAsyncInsert> {
+        self.async_inserts
+            .as_ref()
+            .map_or_else(Vec::new, |source| source.snapshot())
     }
 
     fn sequences(&self) -> Result<Vec<SystemSequence>> {

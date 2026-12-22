@@ -62,7 +62,7 @@ A table's `ORDER BY` sorts rows inside each immutable disk part, not query outpu
 
 Frequent small inserts created active parts faster than background merges could combine them.
 
-- Batch inserts (thousands to hundreds of thousands of rows per `INSERT`).
+- Batch inserts (thousands to hundreds of thousands of rows per `INSERT`), or enable [Asynchronous Inserts](./operations/async-inserts.mdx) (`async_insert = 1`) to coalesce frequent small writes server-side.
 - Run `OPTIMIZE TABLE table_name;` and verify merges are not paused (`SYSTEM START MERGES;`).
 
 ### `MERGES_STOPPED` (`1095`)
@@ -80,6 +80,13 @@ Another session ran `CHANGE TABLE` on the same table while an `INSERT` was prepa
 ### `TOO_MANY_PARTITIONS` (`1126`)
 
 A single `INSERT` touched more distinct `PARTITION BY` partitions than `max_partitions_per_insert_block` (default `100`). Batch inserts by partition or raise `max_partitions_per_insert_block` via `CHANGE TABLE ... MODIFY SETTING`.
+
+### `ASYNC_INSERT_QUEUE_FULL` (`6008`) or `ASYNC_INSERT_TIMEOUT` (`6009`)
+
+The asynchronous insert queue hit `<async_insert><max_queue_memory>` (default `256M`) or a waiting caller exceeded `wait_for_async_insert_timeout` (default `120` seconds).
+
+- Inspect live `Collecting` and `Flushing` buckets plus recent errors in `SELECT * FROM system.async_inserts ORDER BY bucket_id DESC LIMIT 20;`.
+- Raise `<async_insert><max_queue_memory>` or `<max_concurrent_flushes>` in `config.xml`, lower `async_insert_max_data_size` / `async_insert_busy_timeout_ms` to flush sooner, or use `wait_for_async_insert = 1` for large payloads that exceed `max_queue_memory`. See [Asynchronous Inserts](./operations/async-inserts.mdx).
 
 ## Cluster, Raft Metastore, and Distributed Transactions
 

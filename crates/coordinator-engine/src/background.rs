@@ -133,6 +133,12 @@ enum Job {
         generation: u64,
         immediate: bool,
     },
+    /** One-shot background closure reusing existing pool worker threads. */
+    OneShot {
+        #[allow(dead_code)]
+        name: &'static str,
+        job: Box<dyn FnOnce() + Send + 'static>,
+    },
 }
 
 /** A job due at `due`. */
@@ -259,6 +265,9 @@ impl Pool {
                         crate::scheduler::run_scheduled(task, generation, immediate)
                     }));
                 }
+                Job::OneShot { job, .. } => {
+                    let _ = catch_unwind(AssertUnwindSafe(job));
+                }
             }
         }
     }
@@ -320,6 +329,14 @@ pub(crate) fn push_scheduled_later(
         },
         delay,
     );
+}
+
+/** Queue a one-shot background closure on the shared process maintenance pool without spawning a new OS thread. */
+pub(crate) fn spawn_background_job(name: &'static str, job: impl FnOnce() + Send + 'static) {
+    pool().push(Job::OneShot {
+        name,
+        job: Box::new(job),
+    });
 }
 
 // ---- One database's tasks ----------------------------------------------------------

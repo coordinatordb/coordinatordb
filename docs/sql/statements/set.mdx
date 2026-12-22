@@ -36,6 +36,17 @@ Allow unfiltered `UPDATE` and `DELETE` statements without a `WHERE` clause (`0` 
 SET allow_unfiltered_mutations = 1;
 ```
 
+Enable asynchronous insert buffering for high-frequency small writes:
+
+```sql
+SET async_insert = 1,
+    wait_for_async_insert = 1,
+    wait_for_async_insert_timeout = 120,
+    async_insert_max_data_size = 10485760,
+    async_insert_busy_timeout_ms = 200,
+    async_insert_stale_timeout_ms = 0;
+```
+
 ## Syntax
 
 ```sql
@@ -46,6 +57,6 @@ SET setting_name = value [, setting_name = value ...];
 
 - Setting names are case-sensitive.
 - If any setting name is unknown or out of range, the whole `SET` statement fails and nothing changes.
-- `SET` applies only to the current connection. To override a setting for a single query, add `SETTINGS name = value` at the end of that statement.
+- `SET` applies only to the current connection. To override a setting for a single statement, add `SETTINGS name = value` to that statement (at the end of `SELECT`, `CHANGE TABLE`, or `DELETE`, or either before the source or at the end of `INSERT`).
 - To change table settings (not session settings), use `CREATE TABLE ... SETTINGS` or `CHANGE TABLE ... MODIFY SETTING`.
 - See [Configuration Overview](../../operations/configuration/overview.mdx) for server and session settings.

@@ -36,6 +36,7 @@ impl SqlEngine {
             on_conflict: None,
             replace: false,
             returning: None,
+            settings: Vec::new(),
         }));
         if let Err(error) = self.plan_and_collect(&insert) {
             self.session.abort_statement();

@@ -4,7 +4,7 @@ resolver = "2"
 
 [workspace.package]
 edition = "2024"
-version = "0.1.26"
+version = "0.1.27"
 license = "Elastic-2.0"
 repository = "https://github.com/coordinatordb/coordinatordb"
 homepage = "https://coordinatordb.com"

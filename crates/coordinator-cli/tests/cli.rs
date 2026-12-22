@@ -4425,7 +4425,8 @@ fn http_rejects_ambiguous_or_unsupported_request_parameters() {
     for path in [
         "/?query=SELECT%201&query=SELECT%202",
         "/?query=SELECT%201&database=default&database=default",
-        "/?query=SELECT%201&max_query_time=1",
+        "/?query=SELECT%201&unknown_setting=1",
+        "/?query=SELECT%201&max_query_time=1&max_query_time=2",
         "/?user=default&password=secret&query=SELECT%201",
         "/?session_id=bad%20id&query=SELECT%201",
         "/?session_timeout=0&session_id=one&query=SELECT%201",

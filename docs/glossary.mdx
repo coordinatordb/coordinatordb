@@ -33,6 +33,8 @@ related:
 
 **ASOF JOIN**: Inexact join (`ASOF [LEFT] JOIN`) that matches each left row with at most one nearest right row along an ordered key (`>=`, `>`, `<=`, `<`), optionally partitioned by equality keys. [More info](./sql/query-syntax/from.mdx)
 
+**Asynchronous insert (`async_insert`)**: Server-side insert buffering (`async_insert = 1`) that synchronously validates small eligible `INSERT` statements and coalesces canonical columnar blocks per `(database, table, metadata_revision)` into larger storage batches bounded by `<async_insert><max_queue_memory>`, with waiting (`wait_for_async_insert = 1`) and fire-and-forget (`0`) modes, automatic DDL/DML flush barriers, `SYSTEM FLUSH ASYNC INSERT QUEUE`, and `system.async_inserts` observability. [More info](./operations/async-inserts.mdx)
+
 **Audit log**: Optional JSON Lines security log recording authentication events, authorization denials, DDL changes, and administrative commands. [More info](./operations/logging.mdx)
 
 ## B

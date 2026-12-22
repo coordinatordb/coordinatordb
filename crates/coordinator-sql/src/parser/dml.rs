@@ -10,7 +10,7 @@ use crate::ast_stmt::With;
 use crate::keyword::Keyword;
 use crate::parser::Parser;
 use crate::token::TokenKind;
-use coordinator_types::Result;
+use coordinator_types::{ErrorCode, Result};
 
 impl<'a> Parser<'a> {
     pub(crate) fn parse_insert(&mut self, with: Option<With>) -> Result<Insert> {
@@ -59,6 +59,7 @@ impl<'a> Parser<'a> {
             None
         };
         let overriding = self.parse_opt_overriding()?;
+        let pre_settings = self.parse_query_settings()?;
         let source = self.parse_insert_source(columns.is_some())?;
         let on_conflict = if self.eat_kw(Keyword::On) {
             self.expect_kw(Keyword::Conflict)?;
@@ -70,6 +71,20 @@ impl<'a> Parser<'a> {
             None
         };
         let returning = self.parse_opt_returning()?;
+        let post_settings_pos = self.pos;
+        let post_settings = self.parse_query_settings()?;
+        if !pre_settings.is_empty() && !post_settings.is_empty() {
+            return self.fail_at(
+                post_settings_pos,
+                ErrorCode::SyntaxError,
+                "duplicate SETTINGS clause in INSERT",
+            );
+        }
+        let settings = if !pre_settings.is_empty() {
+            pre_settings
+        } else {
+            post_settings
+        };
         if target.is_function() {
             if overriding.is_some() {
                 return self.error("OVERRIDING is not supported with INSERT INTO FUNCTION");
@@ -93,6 +108,7 @@ impl<'a> Parser<'a> {
             on_conflict,
             replace,
             returning,
+            settings,
         })
     }
 

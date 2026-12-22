@@ -10,12 +10,19 @@ navigation:
 
 How to load millions of rows quickly into `MergeColumns` tables without overloading background merges.
 
-## 1. Batch Your Inserts
+## 1. Batch Your Inserts (or Enable Asynchronous Inserts)
 
 Every `INSERT` into a `MergeColumns` table writes at least one new immutable disk part. Sending thousands of single-row `INSERT` statements creates thousands of tiny parts, slows reads, and can hit `TOO_MANY_PARTS` (`part_limit`, default `3000`).
 
 - Batch **10,000 to 1,000,000 rows** per `INSERT` whenever possible.
 - `MergeColumns` automatically splits very large streams into parts of up to `max_insert_batch_rows` (default `1,048,449` rows).
+- When many independent producers or webhooks cannot batch client-side, enable server-side [Asynchronous Inserts](../async-inserts.mdx) (`SETTINGS async_insert = 1`, with `wait_for_async_insert = 1` for durable wait or `0` for fire-and-forget) so CoordinatorDB coalesces small concurrent writes into larger columnar batches automatically while validating every row synchronously.
+
+```sql
+INSERT INTO events (id, category)
+SETTINGS async_insert = 1, wait_for_async_insert = 1
+VALUES (1, 'click');
+```
 
 ## 2. Prefer Parquet, Arrow, or Binary Formats Over CSV / JSON
 

@@ -124,6 +124,16 @@ pub fn format_statement(stmt: &Statement, layout: Layout) -> Option<String> {
                 w.push(" FINAL");
             }
         }
+        Statement::System {
+            action: crate::ast_stmt::SystemAction::FlushAsyncInsertQueue,
+            table,
+        } => {
+            w.push("SYSTEM FLUSH ASYNC INSERT QUEUE");
+            if let Some(table) = table {
+                w.push(" ");
+                w.qualified(table.schema.as_deref(), &table.name);
+            }
+        }
         Statement::Explain(inner) => {
             let formatted = format_statement(inner, layout)?;
             w.push("EXPLAIN ");
@@ -555,6 +565,14 @@ impl Writer {
                 InsertOverriding::UserValue => " OVERRIDING USER VALUE",
             });
         }
+        let pre_source_settings = matches!(
+            insert.source,
+            InsertSource::Format(_) | InsertSource::SelectWithFormat(..)
+        );
+        if pre_source_settings && !insert.settings.is_empty() {
+            self.push(" SETTINGS ");
+            self.settings(&insert.settings);
+        }
         match &insert.source {
             InsertSource::DefaultValues => {
                 self.push(" DEFAULT VALUES");
@@ -620,6 +638,11 @@ impl Writer {
         if let Some(returning) = &insert.returning {
             self.push(" RETURNING");
             self.list(returning, |w, col| w.result_column(col));
+        }
+        if !pre_source_settings && !insert.settings.is_empty() {
+            self.clause_break();
+            self.push("SETTINGS ");
+            self.settings(&insert.settings);
         }
     }
 

@@ -1,5 +1,6 @@
 /*! Immutable server-wide state shared by lightweight SQL sessions. */
 
+use crate::async_insert::AsyncInsertService;
 use crate::engine::SqlEngine;
 use crate::system_logs::SystemLogService;
 use coordinator_catalog::{
@@ -255,6 +256,7 @@ pub(crate) struct Shared {
     pub(crate) metastore: Arc<SharedMetastoreSource>,
     pub(crate) metastore_admin: Arc<SharedMetastoreAdmin>,
     pub(crate) distributed_transactions: Arc<SharedDistributedTransactionSource>,
+    pub(crate) async_inserts: Option<Arc<AsyncInsertService>>,
     pub(crate) system_logs: Option<Arc<SystemLogService>>,
     pub(crate) mv_scheduler: Option<Arc<crate::mv_refresh::MaterializedViewScheduler>>,
     pub(crate) object_storage: Arc<crate::object_storage::EngineObjectStorage>,
@@ -264,6 +266,9 @@ pub(crate) struct Shared {
 
 impl Drop for Shared {
     fn drop(&mut self) {
+        if let Some(async_inserts) = self.async_inserts.take() {
+            async_inserts.release_owner(&self.catalog, &self.files, &self.registry);
+        }
         if let Some(logs) = self.system_logs.take() {
             logs.release_owner(&self.catalog, &self.files, &self.registry);
         }
@@ -286,10 +291,17 @@ impl ServerContext {
                 connections: engine.rt.connection_source_shared(),
                 nodes: Arc::new(SharedNodeSource::default()),
                 replication: Arc::new(SharedReplicationSource::default()),
-                replication_admin: Arc::new(SharedReplicationAdmin::default()),
+                replication_admin: engine
+                    .replication_admin
+                    .clone()
+                    .unwrap_or_else(|| Arc::new(SharedReplicationAdmin::default())),
                 metastore: Arc::new(SharedMetastoreSource::default()),
                 metastore_admin: Arc::new(SharedMetastoreAdmin::default()),
                 distributed_transactions: Arc::new(SharedDistributedTransactionSource::default()),
+                async_inserts: engine
+                    .async_inserts
+                    .as_ref()
+                    .map(AsyncInsertService::clone_owner),
                 system_logs: engine
                     .system_logs
                     .as_ref()

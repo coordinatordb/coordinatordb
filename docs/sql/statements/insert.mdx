@@ -59,15 +59,33 @@ INSERT INTO users (id, name) FORMAT json_lines
 {"id": 4, "name": "Dan"}
 ```
 
+Buffer small frequent inserts asynchronously with statement-level `SETTINGS` (either before `VALUES`/`FORMAT` or trailing after `VALUES`):
+
+```sql
+INSERT INTO users (id, name)
+SETTINGS async_insert = 1, wait_for_async_insert = 1
+VALUES (5, 'Eve');
+
+INSERT INTO users (id, name) VALUES (6, 'Frank')
+SETTINGS async_insert = 1, wait_for_async_insert = 0;
+
+INSERT INTO users (id, name)
+SETTINGS async_insert = 1, wait_for_async_insert = 0
+FORMAT json_lines
+{"id": 7, "name": "Grace"}
+```
+
 ## Syntax
 
 ```sql
 [WITH [RECURSIVE] ...]
 INSERT INTO [database.]table_name [(col1, col2, ...)]
     [OVERRIDING { SYSTEM | USER } VALUE]
+    [SETTINGS name = value [, ...]]
     { DEFAULT VALUES | VALUES (expr, ...) [, ...] | SELECT ... }
     [ON CONFLICT [(col1, ...)] DO { NOTHING | UPDATE SET col = expr [, ...] [WHERE condition] }]
-    [RETURNING expr [[AS] alias] [, ...]];
+    [RETURNING expr [[AS] alias] [, ...]]
+    [SETTINGS name = value [, ...]];
 
 [WITH [RECURSIVE] ...]
 REPLACE [INTO] [database.]table_name [(col1, col2, ...)]
@@ -75,9 +93,11 @@ REPLACE [INTO] [database.]table_name [(col1, col2, ...)]
     [RETURNING expr [[AS] alias] [, ...]];
 
 INSERT INTO [database.]table_name [(col1, col2, ...)]
+    [SETTINGS name = value [, ...]]
     FORMAT format_name data
 
 INSERT INTO [database.]table_name [(col1, col2, ...)]
+    [SETTINGS name = value [, ...]]
     SELECT ... FROM input('col1 Type1, ...')
     FORMAT format_name data
 
@@ -131,6 +151,6 @@ WHERE amount > 0;
 - Inside `ON CONFLICT ... DO UPDATE`, reference the existing row via the table name and the proposed row via `excluded.<column>`. `CHECK`, `UNIQUE`, and `FOREIGN KEY` [constraints](../constraints.mdx) are enforced on both inserted and updated rows.
 - `RETURNING` streams the final inserted or updated rows (omitting rows skipped by `DO NOTHING`) and supports `*`, `table.*`, `* EXCLUDE (...) REPLACE (...)`, expressions, and `ALIAS` columns.
 - Cross-shard `ON CONFLICT`, `REPLACE INTO`, and `RETURNING` on distributed tables are rejected with `UNSUPPORTED_FEATURE`; temporary and standalone/replicated tables are fully supported.
-- **Batch size & atomicity**: prefer larger batches (tens to hundreds of thousands of rows) when loading into `MergeColumns`. All parts written by a single `INSERT` become visible atomically; if an error occurs partway through, staged data is discarded. When streaming seekable formats (`parquet`, `arrow_file`) over stdin or HTTP, CoordinatorDB spools to a temporary file bounded by `max_input_temp_file_bytes` (default `1 GiB`).
+- **Batch size, async buffering & atomicity**: prefer larger batches (tens to hundreds of thousands of rows) when loading into `MergeColumns`, or enable [Asynchronous Inserts](../../operations/async-inserts.mdx) (`SETTINGS async_insert = 1`) to coalesce frequent small inserts automatically. Specify `SETTINGS` either before the source (`VALUES`/`FORMAT`) or at the end of the statement (not in both positions). All parts written by a single `INSERT` become visible atomically; if an error occurs partway through, staged data is discarded. When streaming seekable formats (`parquet`, `arrow_file`) over stdin or HTTP, CoordinatorDB spools to a temporary file bounded by `max_input_temp_file_bytes` (default `1 GiB`).
 - `INSERT INTO FUNCTION s3(...)` / `r2(...)` / `s3Cluster(...)` / `r2Cluster(...)` streams query output directly into object storage (overwriting by default, or failing on collision with `SETTINGS if_not_exists = 1`). `REPLACE INTO FUNCTION`, `ON CONFLICT`, `RETURNING`, `DEFAULT VALUES`, and `OVERRIDING` are not supported on function sinks.
 - See [Data Sources](../formats/data-sources.mdx) and [Query and Export S3 and Cloudflare R2 with SQL](../../guides/cloud-storage/query-s3-and-r2-with-sql.mdx) for loading files and streaming object storage imports/exports.

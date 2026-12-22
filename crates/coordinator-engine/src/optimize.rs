@@ -4,6 +4,7 @@ use coordinator_plan::QueryParams;
 use coordinator_sql::{PartitionTarget, QualifiedName, SystemAction};
 use coordinator_types::{Error, ErrorCode, Result};
 
+use crate::async_insert::FlushTrigger;
 use crate::background::{cancel_table_maintenance, maintenance_of, merges_stopped};
 use crate::engine::SqlEngine;
 
@@ -17,9 +18,8 @@ impl SqlEngine {
     ) -> Result<()> {
         let db = self.alter_target_db(table)?;
         let name = &table.name;
-        let (catalog, session) = (&self.snapshot, &self.session);
-        let Some(def) = catalog.table_in(db, name)?.cloned() else {
-            if catalog.view_in(db, name)?.is_some() {
+        let Some(def) = self.snapshot.table_in(db, name)?.cloned() else {
+            if self.snapshot.view_in(db, name)?.is_some() {
                 return Err(Error::new(
                     ErrorCode::ReadOnly,
                     format!("view {name} may not be optimized"),
@@ -28,6 +28,10 @@ impl SqlEngine {
             return Err(no_such_table(name));
         };
         let table_id = def.storage.table_id;
+        if db != coordinator_types::DatabaseId::TEMPORARY {
+            self.flush_async_insert_table_barrier(table_id)?;
+        }
+        let (catalog, session) = (&self.snapshot, &self.session);
         let opened = session.table(catalog, db, &def)?;
         let partition_id = match partition {
             Some(target) => Some(self.resolve_partition_target(&def, opened, target, params)?),
@@ -231,6 +235,21 @@ impl SqlEngine {
                 self.session.files().sync_remote_metadata(disk.as_deref())?;
                 return Ok(());
             }
+            SystemAction::FlushAsyncInsertQueue => {
+                if let Some(table) = table {
+                    let db = self.alter_target_db(table)?;
+                    let table_id = self
+                        .snapshot
+                        .table_in(db, &table.name)?
+                        .ok_or_else(|| no_such_table(&table.name))?
+                        .storage
+                        .table_id;
+                    self.flush_async_insert_table(table_id, FlushTrigger::ManualFlush)?;
+                } else {
+                    self.flush_async_insert_all(FlushTrigger::ManualFlush)?;
+                }
+                return Ok(());
+            }
             _ => {}
         }
         if *action == SystemAction::FlushLogs {
@@ -272,6 +291,7 @@ impl SqlEngine {
                 self.plan_tables(table_id);
             }
             SystemAction::FlushLogs
+            | SystemAction::FlushAsyncInsertQueue
             | SystemAction::SyncReplica
             | SystemAction::PauseReplication
             | SystemAction::ResumeReplication

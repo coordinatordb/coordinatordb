@@ -1,8 +1,23 @@
 /*! Route parsed statements through the catalog, planner, and storage interfaces. */
+use crate::async_insert::AsyncInsertRequest;
 use crate::engine::SqlEngine;
 use coordinator_catalog::{Catalog, flatten_nested_columns};
+use coordinator_columns::BlockSchema;
+use coordinator_plan::PlanNode;
 use coordinator_sql::{CreateTableBody, Statement, parse};
-use coordinator_types::{Error, ErrorCode, QueryParams, QueryResult, Result};
+use coordinator_storage::StorageSet;
+use coordinator_types::{DataType, DatabaseId, Error, ErrorCode, QueryParams, QueryResult, Result};
+use std::sync::Arc;
+
+/** Resolved target metadata for an `INSERT` eligible for asynchronous insert buffering. */
+pub(crate) struct AsyncInsertTarget {
+    pub db_id: DatabaseId,
+    pub db_name: String,
+    pub table_id: u128,
+    pub table_name: String,
+    pub metadata_revision: u128,
+    pub schema: Arc<BlockSchema>,
+}
 impl SqlEngine {
     pub(crate) fn run_statement(
         &mut self,
@@ -85,6 +100,7 @@ impl SqlEngine {
                         self.session.tx_dropped_table(uuid, &engine_name);
                     }
                 } else {
+                    self.flush_async_insert_database_barrier(db)?;
                     // DROP SYNC must not wait for its own statement pin.
                     let dropped_mv_uuids: Vec<u128> = self
                         .snapshot
@@ -123,6 +139,12 @@ impl SqlEngine {
             }
             Statement::RenameTable { from, to } => {
                 let from_db = self.alter_target_db(from)?;
+                if from_db != DatabaseId::TEMPORARY
+                    && let Some(def) = self.snapshot.table_in(from_db, &from.name)?
+                {
+                    let table_id = def.storage.table_id;
+                    self.flush_async_insert_table_barrier(table_id)?;
+                }
                 let to_db = self.explicit_target(to)?;
                 let input_res = self.statement_input_resources();
                 if self.tx.is_active() {
@@ -333,6 +355,7 @@ impl SqlEngine {
                         "UPDATE requires WHERE (or SET allow_unfiltered_mutations = 1)",
                     ));
                 }
+                self.flush_async_insert_table_by_name(&update.table)?;
                 if self.update_needs_plan(update) {
                     self.plan_and_collect_with_params(statement, params)
                 } else {
@@ -349,6 +372,7 @@ impl SqlEngine {
                         "DELETE FROM requires WHERE (or SET allow_unfiltered_mutations = 1)",
                     ));
                 }
+                self.flush_async_insert_table_by_name(&delete.table)?;
                 if self.delete_needs_plan(delete) {
                     self.plan_and_collect_with_params(statement, params)
                 } else {
@@ -356,7 +380,10 @@ impl SqlEngine {
                     Ok(None)
                 }
             }
-            Statement::Merge(_) => self.plan_and_collect_with_params(statement, params),
+            Statement::Merge(merge) => {
+                self.flush_async_insert_table_by_name(&merge.target)?;
+                self.plan_and_collect_with_params(statement, params)
+            }
             Statement::Optimize {
                 table,
                 partition,
@@ -664,17 +691,30 @@ impl SqlEngine {
             }
             Statement::ChangeTable(change) => check(Privilege::Change, &change.name)?,
             Statement::Optimize { table, .. } => check(Privilege::Optimize, table)?,
-            Statement::System { table, .. } => {
-                if let Some(table) = table {
-                    check(Privilege::System, table)?;
-                } else {
-                    self.statement_access().check_statement(
-                        Privilege::System,
-                        &self.current_name,
-                        "*",
-                    )?;
+            Statement::System { action, table } => match action {
+                coordinator_sql::SystemAction::FlushAsyncInsertQueue => {
+                    if let Some(table) = table {
+                        check(Privilege::Insert, table)?;
+                    } else {
+                        self.statement_access().check_statement(
+                            Privilege::System,
+                            &self.current_name,
+                            "*",
+                        )?;
+                    }
                 }
-            }
+                _ => {
+                    if let Some(table) = table {
+                        check(Privilege::System, table)?;
+                    } else {
+                        self.statement_access().check_statement(
+                            Privilege::System,
+                            &self.current_name,
+                            "*",
+                        )?;
+                    }
+                }
+            },
             Statement::KillMutation { .. } => self.statement_access().check_statement(
                 Privilege::System,
                 &self.current_name,
@@ -725,6 +765,174 @@ impl SqlEngine {
         }
     }
 
+    /**
+     * Pure predicate deciding whether an `INSERT` statement is eligible for asynchronous
+     * insert buffering.
+     *
+     * Evaluates all bypass rules (settings, explicit MVCC transaction, replication replay,
+     * `TEMPORARY`/`system.*` databases, external table function targets, `INSERT ... SELECT`,
+     * `ON CONFLICT`/`REPLACE`, `RETURNING`, `INSERT` triggers, and `Memory` tables with
+     * `UNIQUE`/`FOREIGN KEY` constraints).
+     */
+    pub(crate) fn is_async_insert_eligible(
+        &self,
+        insert: &coordinator_sql::Insert,
+        plan_insert: &coordinator_plan::Insert,
+    ) -> Option<AsyncInsertTarget> {
+        if !self.rt.query_settings().async_insert || self.async_inserts.is_none() {
+            return None;
+        }
+        if self.tx.is_active() {
+            return None;
+        }
+        if self.bypass_replication_guards
+            || coordinator_files::QueryIo::current().is_some_and(|io| io.suppress_replication())
+        {
+            return None;
+        }
+        insert.target.as_table()?;
+        if matches!(insert.source, coordinator_sql::InsertSource::Select(_)) {
+            return None;
+        }
+        if insert.on_conflict.is_some() || insert.replace || plan_insert.on_conflict.is_some() {
+            return None;
+        }
+        if insert.returning.is_some() || plan_insert.returning.is_some() {
+            return None;
+        }
+        if !plan_insert.triggers.is_empty() {
+            return None;
+        }
+        let db_id = plan_insert.db;
+        if db_id == DatabaseId::TEMPORARY || db_id == DatabaseId::SYSTEM {
+            return None;
+        }
+        let def = self.snapshot.table_in(db_id, &plan_insert.table).ok()??;
+        if def.storage.relational_constraints
+            && (!def.constraints.uniques.is_empty() || !def.constraints.foreign_keys.is_empty())
+        {
+            return None;
+        }
+        let db_name = self
+            .snapshot
+            .database(db_id)
+            .map(|d| d.name.clone())
+            .unwrap_or_else(|| self.current_name.to_string());
+        let types: Vec<DataType> = def.columns.iter().map(|c| c.data_type.clone()).collect();
+        Some(AsyncInsertTarget {
+            db_id,
+            db_name,
+            table_id: def.storage.table_id,
+            table_name: def.name.clone(),
+            metadata_revision: def.storage.metadata_revision,
+            schema: Arc::new(BlockSchema::new(types)),
+        })
+    }
+
+    /**
+     * Execute a compiled [`Plan`], routing eligible `INSERT` statements through
+     * [`AsyncInsertService`] and all other statements through synchronous trigger-safe execution.
+     */
+    pub(crate) fn execute_compiled_plan(
+        &mut self,
+        statement: &Statement,
+        plan: &coordinator_plan::Plan,
+        finish: bool,
+    ) -> Result<Option<QueryResult>> {
+        if finish
+            && !self.session.has_participants()
+            && let (Statement::Insert(insert), PlanNode::Insert(plan_insert)) =
+                (statement, &plan.root)
+            && let Some(target) = self.is_async_insert_eligible(insert, plan_insert)
+        {
+            self.sync_sequence_write_guard(false);
+            let block = coordinator_exec::materialize_insert_block(
+                plan_insert,
+                &self.snapshot,
+                StorageSet {
+                    session: &self.session,
+                }
+                .view(),
+                plan,
+                &[],
+                &mut self.rt,
+            )?;
+            let Some(block) = block.filter(|b| !b.is_empty()) else {
+                return Ok(Some(QueryResult {
+                    columns: plan.result_columns.clone(),
+                    types: plan.result_types.clone(),
+                    rows: Vec::new(),
+                }));
+            };
+            let service = self
+                .async_inserts
+                .clone()
+                .expect("eligible insert requires AsyncInsertService");
+            let qs = self.rt.query_settings();
+            let wait_for_async_insert = qs.wait_for_async_insert;
+            let wait_timeout_sec = qs.wait_for_async_insert_timeout;
+            let max_data_size = qs.async_insert_max_data_size;
+            let busy_timeout_ms = qs.async_insert_busy_timeout_ms;
+            let stale_timeout_ms = qs.async_insert_stale_timeout_ms;
+            let block_bytes = block.allocated_bytes();
+            if block_bytes > service.max_queue_memory() {
+                if wait_for_async_insert {
+                    self.write_async_block_directly(
+                        target.db_id,
+                        target.table_id,
+                        target.metadata_revision,
+                        block,
+                    )?;
+                } else {
+                    return Err(Error::new(
+                        ErrorCode::AsyncInsertQueueFull,
+                        format!(
+                            "Async insert payload ({block_bytes} bytes) exceeds max_queue_memory ({} bytes)",
+                            service.max_queue_memory()
+                        ),
+                    ));
+                }
+            } else {
+                service.submit(
+                    AsyncInsertRequest {
+                        db_id: target.db_id,
+                        db_name: target.db_name,
+                        table_id: target.table_id,
+                        table_name: target.table_name,
+                        metadata_revision: target.metadata_revision,
+                        block,
+                        wait_for_async_insert,
+                        wait_timeout_sec,
+                        max_data_size,
+                        busy_timeout_ms,
+                        stale_timeout_ms,
+                    },
+                    &self.rt,
+                )?;
+            }
+            return Ok(Some(QueryResult {
+                columns: plan.result_columns.clone(),
+                types: plan.result_types.clone(),
+                rows: Vec::new(),
+            }));
+        }
+
+        let rows = self.execute_plan_with_trigger_tx(statement, plan, finish)?;
+        if plan.result_columns.is_empty()
+            && matches!(
+                statement,
+                Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_)
+            )
+        {
+            return Ok(None);
+        }
+        Ok(Some(QueryResult {
+            columns: plan.result_columns.clone(),
+            types: plan.result_types.clone(),
+            rows,
+        }))
+    }
+
     fn plan_and_collect_with_finish(
         &mut self,
         statement: &Statement,
@@ -742,20 +950,7 @@ impl SqlEngine {
             params,
             self.planner_settings(),
         )?;
-        let rows = self.execute_plan_with_trigger_tx(statement, &plan, finish)?;
-        if plan.result_columns.is_empty()
-            && matches!(
-                statement,
-                Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_)
-            )
-        {
-            return Ok(None);
-        }
-        Ok(Some(QueryResult {
-            columns: plan.result_columns,
-            types: plan.result_types,
-            rows,
-        }))
+        self.execute_compiled_plan(statement, &plan, finish)
     }
 
     /**

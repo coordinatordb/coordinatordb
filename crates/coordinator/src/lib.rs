@@ -26,11 +26,13 @@
  */
 
 pub use coordinator_engine::{
-    BootstrapCatalogExport, BootstrapSequenceInfo, BootstrapTableInfo, ClientHistoryConfig,
-    ClientInfo, ClusterStats, ConnectionSource, DEFAULT_DAG_BROADCAST_THRESHOLD_BYTES,
-    DagGroupByMode, DagJoinMode, DagPlanConfig, DagStage, DistributedDag, DistributedTableProvider,
+    AsyncInsertConfig, AsyncInsertFlushStats, BootstrapCatalogExport, BootstrapSequenceInfo,
+    BootstrapTableInfo, ClientHistoryConfig, ClientInfo, ClusterStats, ConnectionSource,
+    DEFAULT_ASYNC_INSERT_HISTORY_SIZE, DEFAULT_ASYNC_INSERT_MAX_CONCURRENT_FLUSHES,
+    DEFAULT_ASYNC_INSERT_MAX_QUEUE_MEMORY, DEFAULT_DAG_BROADCAST_THRESHOLD_BYTES, DagGroupByMode,
+    DagJoinMode, DagPlanConfig, DagStage, DistributedDag, DistributedTableProvider,
     DistributedTransactionSource, EngineConfig, ExchangeRouting, ExchangeSource, GatherSortKey,
-    INTERFACE_HTTP, INTERFACE_TCP, MAX_CLIENT_HISTORY_ENTRIES,
+    INTERFACE_HTTP, INTERFACE_TCP, MAX_ASYNC_INSERT_CONCURRENT_FLUSHES, MAX_CLIENT_HISTORY_ENTRIES,
     MIN_CLIENT_HISTORY_FLUSH_INTERVAL_MS, MetastoreAdmin, MetastoreSource, NodeSource,
     ObjectConnectionRegistry, ObjectStorageKind, OutputChannel, PlannerSettings, Privilege,
     QUERY_SETTINGS, QueryCancellation, QueryId, QueryStream, ReplicationAdmin,
@@ -39,7 +41,7 @@ pub use coordinator_engine::{
     StreamMetadata, SystemConnection, SystemDistributedTransaction, SystemMetastore, SystemNode,
     SystemReplicationStatus, TableDef, TableStatsSnapshot, format_distributed_dag,
     format_options_with_settings, hostname, is_query_setting, parse_query_setting,
-    schedule_periodic, thread_id,
+    parse_query_setting_http, schedule_periodic, thread_id,
 };
 pub use coordinator_fileformat::options::{
     ArrowCompression, FormatOptions, MessagePackUuidFormat, ParquetCompression, RegexpValueFormat,
@@ -439,6 +441,18 @@ impl Connection {
             .query_stream_prefix_with_params(prefix, params, read_only)
     }
 
+    /** Execute a validated statement prefix with request settings and bound [`QueryParams`] as a pull stream. */
+    pub fn query_stream_prefix_with_settings_and_params(
+        &mut self,
+        prefix: Option<StatementPrefix>,
+        settings: &[coordinator_engine::Setting],
+        params: &QueryParams,
+        read_only: bool,
+    ) -> Result<Box<dyn QueryStream + '_>> {
+        self.engine
+            .query_stream_prefix_with_settings_and_params(prefix, settings, params, read_only)
+    }
+
     /** Execute a validated statement prefix with bound [`QueryParams`] and a distributed provider. */
     pub fn query_stream_prefix_with_params_and_distributed_provider(
         &mut self,
@@ -450,6 +464,21 @@ impl Connection {
         self.engine
             .query_stream_prefix_with_params_and_distributed_provider(
                 prefix, params, read_only, provider,
+            )
+    }
+
+    /** Execute a validated statement prefix with request settings, bound [`QueryParams`], and a distributed provider. */
+    pub fn query_stream_prefix_with_settings_and_params_and_distributed_provider(
+        &mut self,
+        prefix: Option<StatementPrefix>,
+        settings: &[coordinator_engine::Setting],
+        params: &QueryParams,
+        read_only: bool,
+        provider: std::sync::Arc<dyn DistributedTableProvider>,
+    ) -> Result<Box<dyn QueryStream + '_>> {
+        self.engine
+            .query_stream_prefix_with_settings_and_params_and_distributed_provider(
+                prefix, settings, params, read_only, provider,
             )
     }
 
@@ -578,6 +607,11 @@ impl Connection {
     /** Active session-level cluster/shuffle `SET` overrides on this connection. */
     pub fn session_cluster_settings(&self) -> Vec<coordinator_engine::Setting> {
         self.engine.session_cluster_settings()
+    }
+
+    /** Active session-level `async_insert` `SET` overrides on this connection. */
+    pub fn session_insert_settings(&self) -> Vec<coordinator_engine::Setting> {
+        self.engine.session_insert_settings()
     }
 
     /**
@@ -745,6 +779,33 @@ impl Connection {
     /** Flush all buffered persistent system log tables synchronously. */
     pub fn flush_system_logs(&self) -> Result<()> {
         self.engine.flush_system_logs()
+    }
+
+    /**
+     * Synchronously flush pending asynchronous inserts for one `[db.]table` (`Some(name)`)
+     * or across the entire server queue (`None`).
+     *
+     * # Errors
+     *
+     * Returns `UNKNOWN_DATABASE` or `UNKNOWN_TABLE` if `table` names a missing object.
+     */
+    pub fn flush_async_insert_queue(&mut self, table: Option<&str>) -> Result<()> {
+        self.engine.flush_async_insert_queue(table)
+    }
+
+    /**
+     * Synchronously flush pending asynchronous inserts and return the flushed bucket and
+     * row counts (used by graceful server shutdown logging).
+     *
+     * # Errors
+     *
+     * Returns `UNKNOWN_DATABASE` or `UNKNOWN_TABLE` if `table` names a missing object.
+     */
+    pub fn flush_async_insert_queue_stats(
+        &mut self,
+        table: Option<&str>,
+    ) -> Result<AsyncInsertFlushStats> {
+        self.engine.flush_async_insert_queue_stats(table)
     }
 
     /**

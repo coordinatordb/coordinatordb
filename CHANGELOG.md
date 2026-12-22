@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.1.27] - 2026-12-22
+
+### Added
+
+- **Asynchronous insert buffering (`async_insert`) across embedded, Native TCP, HTTP, and multi-shard cluster modes (`coordinator-sql`, `coordinator-types`, `coordinator-storage`, `coordinator-storage-mergecolumns`, `coordinator-storage-memory`, `coordinator-exec`, `coordinator-system`, `coordinator-engine`, `coordinator-cluster`, `coordinator-cli`):**
+  - Added canonical table-order columnar `Block` coalescing (`AsyncInsertQueue` / `AsyncInsertService`) keyed by `(database, table, metadata_revision)` with synchronous caller-side authorization (`Privilege::Insert`), schema binding, defaults/identity evaluation, `Nested` checks, and `CHECK` constraint validation even in fire-and-forget mode (`wait_for_async_insert = 0`).
+  - Added columnar fast-path `StorageTable::append_block` for `MergeColumns` and `Memory` (with row-loop fallback for `VectorStore`), atomic downstream incremental Materialized View execution, semi-sync replication waits, and automatic per-entry isolation fallback on `TOO_MANY_PARTITIONS`.
+  - Added explicit queue and bucket state machines (`QueueLifecycle`, `BucketState`, `WaiterState`, `FlushTrigger`, `InputBatchMode`) backed by `coordinator-memory` (`MemoryTracker::with_parent` + `Block::with_reservation`), memory-pressure early flush, comprehensive bypass rules (explicit MVCC transactions, `TEMPORARY`/`system.*`, `INSERT INTO FUNCTION`, `INSERT ... SELECT`, `ON CONFLICT`, `REPLACE INTO`, `RETURNING`, `INSERT` triggers, constrained `Memory` tables, replication replay), and synchronous DDL/DML/shutdown flush barriers.
+  - Added SQL and protocol support:
+    - Pre-source and trailing `INSERT ... SETTINGS name = value [, ...]` syntax (including streaming `FORMAT` payloads)
+    - `SYSTEM FLUSH ASYNC INSERT QUEUE [[db.]table]` (broadcast across all online shards in cluster mode)
+    - HTTP URL query-string support for any valid query setting (for example `?query=...&async_insert=1&wait_for_async_insert=0`) and HTTP status mappings (`503` for `ASYNC_INSERT_QUEUE_FULL`, `504` for `ASYNC_INSERT_TIMEOUT`)
+    - Cluster session `async_insert` override propagation on routed `INSERT ... VALUES` and streaming `INSERT ... FORMAT`
+  - Added 6 query settings (bringing the total to 47):
+    - `async_insert` (default `0`)
+    - `wait_for_async_insert` (default `1`)
+    - `wait_for_async_insert_timeout` (default `120` seconds)
+    - `async_insert_max_data_size` (default `10485760`, 10 MiB)
+    - `async_insert_busy_timeout_ms` (default `200` ms)
+    - `async_insert_stale_timeout_ms` (default `0` ms)
+  - Added the `<async_insert>` section in `config.xml` (`<enabled>`, `<wait_for_async_insert>`, `<wait_for_async_insert_timeout_sec>`, `<max_data_size>`, `<busy_timeout_ms>`, `<stale_timeout_ms>`, `<max_queue_memory>`, `<max_concurrent_flushes>`, `<history_size>`).
+  - Added the `system.async_inserts` observability table (15 columns covering live `Collecting`/`Flushing` buckets and bounded `Completed`/`Failed` history) and error codes `ASYNC_INSERT_QUEUE_FULL` (`6008`) and `ASYNC_INSERT_TIMEOUT` (`6009`).
+
 ## [0.1.26] - 2026-12-22
 
 ### Added
@@ -1040,6 +1063,7 @@
 
 - **Documentation intro:** Fixed introductory documentation copy.
 
+[0.1.27]: https://github.com/coordinatordb/coordinatordb/compare/0.1.26...0.1.27
 [0.1.26]: https://github.com/coordinatordb/coordinatordb/compare/0.1.25...0.1.26
 [0.1.25]: https://github.com/coordinatordb/coordinatordb/compare/0.1.24...0.1.25
 [0.1.24]: https://github.com/coordinatordb/coordinatordb/compare/0.1.23...0.1.24

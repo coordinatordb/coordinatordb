@@ -1397,6 +1397,46 @@ fn system_stop_and_start_merges() {
         }
     );
     assert_eq!(
+        one("SYSTEM FLUSH ASYNC INSERT QUEUE"),
+        Statement::System {
+            action: SystemAction::FlushAsyncInsertQueue,
+            table: None
+        }
+    );
+    assert_eq!(
+        one("SYSTEM FLUSH ASYNC INSERT QUEUE db.events"),
+        Statement::System {
+            action: SystemAction::FlushAsyncInsertQueue,
+            table: Some(QualifiedName {
+                schema: Some("db".into()),
+                name: "events".into()
+            })
+        }
+    );
+    assert_eq!(
+        crate::format_statement(
+            &one("SYSTEM FLUSH ASYNC INSERT QUEUE"),
+            crate::Layout::OneLine
+        ),
+        Some("SYSTEM FLUSH ASYNC INSERT QUEUE".into())
+    );
+    assert_eq!(
+        crate::format_statement(
+            &one("SYSTEM FLUSH ASYNC INSERT QUEUE db.events"),
+            crate::Layout::OneLine
+        ),
+        Some("SYSTEM FLUSH ASYNC INSERT QUEUE db.events".into())
+    );
+    assert_eq!(parse_code("SYSTEM FLUSH ASYNC"), ErrorCode::IncompleteInput);
+    assert_eq!(
+        parse_code("SYSTEM FLUSH ASYNC INSERT"),
+        ErrorCode::IncompleteInput
+    );
+    assert_eq!(
+        parse_code("SYSTEM FLUSH ASYNC INSERT OTHER"),
+        ErrorCode::SyntaxError
+    );
+    assert_eq!(
         one("SYSTEM SYNC REPLICA"),
         Statement::System {
             action: SystemAction::SyncReplica,
@@ -1609,7 +1649,7 @@ fn a_select_statement_ends_with_its_settings() {
             ErrorCode::SyntaxError,
         ),
         (
-            "INSERT INTO t SELECT 1 SETTINGS a = 1",
+            "INSERT INTO t (SELECT 1 SETTINGS a = 1)",
             ErrorCode::SyntaxError,
         ),
         (
@@ -4160,4 +4200,98 @@ fn phase6_materialized_views_and_temporary_views_roundtrip() {
     ] {
         assert!(parse(bad).is_err(), "expected parse error for `{bad}`");
     }
+}
+
+#[test]
+fn insert_settings_parse_format_and_prefix_fallback() {
+    use crate::{Layout, StatementPrefix, format_statement, parse_statement_prefix};
+
+    let Statement::Insert(pre) =
+        one("INSERT INTO t SETTINGS async_insert = 1, wait_for_async_insert = 0 VALUES (1, 'a')")
+    else {
+        panic!("expected Insert");
+    };
+    assert_eq!(pre.settings.len(), 2);
+    assert_eq!(pre.settings[0].name, "async_insert");
+    assert_eq!(pre.settings[1].name, "wait_for_async_insert");
+
+    let Statement::Insert(post) = one("INSERT INTO t VALUES (1, 'a') SETTINGS async_insert = 1")
+    else {
+        panic!("expected Insert");
+    };
+    assert_eq!(post.settings.len(), 1);
+    assert_eq!(post.settings[0].name, "async_insert");
+
+    let Statement::Insert(fmt_stmt) =
+        one("INSERT INTO t (a, b) SETTINGS async_insert = 1 FORMAT JSONEachRow")
+    else {
+        panic!("expected Insert");
+    };
+    assert_eq!(fmt_stmt.settings.len(), 1);
+    assert_eq!(
+        format_statement(&Statement::Insert(fmt_stmt.clone()), Layout::OneLine),
+        Some("INSERT INTO t (a, b) SETTINGS async_insert = 1 FORMAT JSONEachRow".into())
+    );
+
+    // Trailing SETTINGS after VALUES must fall back to the full SQL parser in `parse_statement_prefix`.
+    let Some(StatementPrefix::Statement {
+        statement,
+        formatted_insert,
+        ..
+    }) =
+        parse_statement_prefix("INSERT INTO t VALUES (1, 'a') SETTINGS async_insert = 1;").unwrap()
+    else {
+        panic!("expected StatementPrefix::Statement");
+    };
+    assert!(formatted_insert.is_none());
+    let Statement::Insert(ins) = statement else {
+        panic!("expected Insert");
+    };
+    assert_eq!(ins.settings.len(), 1);
+    assert_eq!(ins.settings[0].name, "async_insert");
+
+    // Pre-source SETTINGS with FORMAT preserves the prefix and parses inline payload.
+    let Some(StatementPrefix::Statement {
+        statement,
+        formatted_insert: Some(fi),
+        ..
+    }) = parse_statement_prefix(
+        "INSERT INTO t (a, b) SETTINGS async_insert = 1 FORMAT json_lines\n{\"a\":1,\"b\":\"x\"}",
+    )
+    .unwrap()
+    else {
+        panic!("expected formatted insert");
+    };
+    assert_eq!(fi.format, "json_lines");
+    assert_eq!(fi.prefix, "INSERT INTO t (a, b) SETTINGS async_insert = 1");
+    assert_eq!(fi.data, "{\"a\":1,\"b\":\"x\"}");
+    let Statement::Insert(ins) = statement else {
+        panic!("expected Insert");
+    };
+    assert_eq!(ins.settings.len(), 1);
+
+    // Round-trip formatting for VALUES, DEFAULT VALUES, SELECT, and FORMAT with SETTINGS.
+    for sql in [
+        "INSERT INTO t VALUES (1, 'a') SETTINGS async_insert = 1, wait_for_async_insert = 0",
+        "INSERT INTO t DEFAULT VALUES SETTINGS async_insert = 1",
+        "INSERT INTO t SETTINGS async_insert = 1 DEFAULT VALUES",
+        "INSERT INTO t SELECT 1 SETTINGS async_insert = 1",
+        "INSERT INTO t (a, b) SETTINGS async_insert = 1 FORMAT json_lines",
+    ] {
+        let stmt = one(sql);
+        let formatted = format_statement(&stmt, Layout::OneLine).unwrap();
+        let reparsed = one(&formatted);
+        assert_eq!(
+            format_statement(&reparsed, Layout::OneLine),
+            Some(formatted)
+        );
+    }
+
+    // Specifying SETTINGS in both positions is a syntax error.
+    assert_eq!(
+        parse_code(
+            "INSERT INTO t SETTINGS async_insert = 1 VALUES (1) SETTINGS wait_for_async_insert = 0"
+        ),
+        ErrorCode::SyntaxError
+    );
 }

@@ -49,7 +49,7 @@ use coordinator_cluster::{
 };
 use coordinator_fileformat::options::FormatOptions;
 use coordinator_output::{FnBatchSource, Format, OwnedBatch, Style, schema};
-use coordinator_sql::{Statement, StatementPrefix, parse, parse_statement_prefix};
+use coordinator_sql::{Setting, Statement, StatementPrefix, parse, parse_statement_prefix};
 use futures_util::{StreamExt, stream};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener};
@@ -758,6 +758,7 @@ async fn root(
     let read_only = method == Method::GET;
     let request_database = parameters.database.clone();
     let query_params = QueryParams::named(parameters.query_params);
+    let query_settings = parameters.settings;
     let body = request.into_body();
     if parameters.session_close {
         if read_only {
@@ -904,6 +905,7 @@ async fn root(
         cancellation,
         database: request_database,
         query_params,
+        settings: query_settings,
         work,
         session: session_reservation,
         input: receiver,
@@ -929,6 +931,7 @@ struct Parameters {
     session_check: bool,
     session_close: bool,
     query_params: std::collections::HashMap<String, Value>,
+    settings: Vec<Setting>,
 }
 
 /** Parse an HTTP boolean query parameter (`1`, `0`, `true`, `false`). */
@@ -945,11 +948,12 @@ fn parse_http_bool(name: &str, value: &str) -> coordinator::Result<bool> {
     }
 }
 
-/** Decode parameters (`query`, `database`, `session_*`, `param_<name>`) and reject repeated or unsupported names. */
+/** Decode parameters (`query`, `database`, `session_*`, `param_<name>`, and query settings) and reject repeated or unsupported names. */
 fn parameters(raw: Option<&str>) -> coordinator::Result<Parameters> {
     let mut parsed = Parameters::default();
     let mut seen_session_check = false;
     let mut seen_session_close = false;
+    let mut seen_settings = std::collections::HashSet::new();
     for (name, value) in form_urlencoded::parse(raw.unwrap_or("").as_bytes()) {
         let name = name.into_owned();
         let value = value.into_owned();
@@ -1038,6 +1042,17 @@ fn parameters(raw: Option<&str>) -> coordinator::Result<Parameters> {
                 seen_session_close = true;
                 parsed.session_close = parse_http_bool("session_close", &value)?;
             }
+            _ if coordinator::is_query_setting(&name) => {
+                if !seen_settings.insert(name.clone()) {
+                    return Err(Error::new(
+                        ErrorCode::InvalidArgument,
+                        format!("HTTP parameter {name} is repeated"),
+                    ));
+                }
+                parsed
+                    .settings
+                    .push(coordinator::parse_query_setting_http(&name, &value)?);
+            }
             _ => {
                 return Err(Error::new(
                     ErrorCode::InvalidArgument,
@@ -1058,7 +1073,8 @@ fn parameters(raw: Option<&str>) -> coordinator::Result<Parameters> {
         && (parsed.query.is_some()
             || parsed.session_timeout.is_some()
             || seen_session_check
-            || !parsed.query_params.is_empty())
+            || !parsed.query_params.is_empty()
+            || !parsed.settings.is_empty())
     {
         return Err(Error::new(
             ErrorCode::InvalidArgument,
@@ -1246,6 +1262,7 @@ struct WorkerJob {
     cancellation: QueryCancellation,
     database: Option<String>,
     query_params: QueryParams,
+    settings: Vec<Setting>,
     work: RequestWork,
     session: Option<SessionReservation>,
     input: Option<async_mpsc::Receiver<InputEvent>>,
@@ -1331,6 +1348,7 @@ fn run_stateless_worker(job: WorkerJob, db: &mut Connection) {
         cancellation,
         database,
         query_params,
+        settings,
         work,
         session: _,
         input,
@@ -1372,15 +1390,25 @@ fn run_stateless_worker(job: WorkerJob, db: &mut Connection) {
             sql: _,
             prefix,
             read_only,
-        } => execute_query(db, nodes, prefix, &query_params, read_only, false, &output),
+        } => execute_query(
+            db,
+            nodes,
+            prefix,
+            &settings,
+            &query_params,
+            read_only,
+            false,
+            &output,
+        ),
         RequestWork::Transaction { sql } => {
-            execute_transaction(db, nodes, &sql, &query_params, false, &output)
+            execute_transaction(db, nodes, &sql, &settings, &query_params, false, &output)
         }
         RequestWork::Insert { prefix, format } => execute_insert(
             db,
             nodes,
             &prefix,
             &format,
+            &settings,
             input.expect("formatted INSERT has an input channel"),
             &cancellation,
         ),
@@ -1415,6 +1443,7 @@ fn run_stateful_worker(job: WorkerJob, reservation: SessionReservation) {
         cancellation,
         database,
         query_params,
+        settings,
         work,
         session: _,
         input,
@@ -1467,19 +1496,27 @@ fn run_stateful_worker(job: WorkerJob, reservation: SessionReservation) {
             &mut session,
             nodes,
             prefix,
+            &settings,
             &query_params,
             read_only,
             true,
             &output,
         ),
-        RequestWork::Transaction { sql } => {
-            execute_transaction(&mut session, nodes, &sql, &query_params, true, &output)
-        }
+        RequestWork::Transaction { sql } => execute_transaction(
+            &mut session,
+            nodes,
+            &sql,
+            &settings,
+            &query_params,
+            true,
+            &output,
+        ),
         RequestWork::Insert { prefix, format } => execute_insert(
             &mut session,
             nodes,
             &prefix,
             &format,
+            &settings,
             input.expect("formatted INSERT has an input channel"),
             &cancellation,
         ),
@@ -1512,10 +1549,12 @@ fn run_stateful_worker(job: WorkerJob, reservation: SessionReservation) {
 }
 
 /** Stream one query through the shared output renderer. */
+#[allow(clippy::too_many_arguments)]
 fn execute_query(
     db: &mut Connection,
     nodes: Option<&NodeCoordinator>,
     prefix: Option<StatementPrefix>,
+    settings: &[Setting],
     query_params: &QueryParams,
     read_only: bool,
     has_session: bool,
@@ -1542,24 +1581,25 @@ fn execute_query(
         );
         let mut local_exec = ConnectionLocalExecutor::new(db);
         if (!read_only || read_allowed) && !nodes.is_local_only_query(&local_exec, source) {
-            if nodes.is_distributed_stream_query(&local_exec, source, &[]) {
+            if nodes.is_distributed_stream_query(&local_exec, source, settings) {
                 let current_db = local_exec.current_database().to_owned();
-                let provider = nodes.distributed_table_provider(&current_db, &[]);
-                db.query_stream_prefix_with_params_and_distributed_provider(
+                let provider = nodes.distributed_table_provider(&current_db, settings);
+                db.query_stream_prefix_with_settings_and_params_and_distributed_provider(
                     prefix,
+                    settings,
                     query_params,
                     read_only,
                     provider,
                 )?
             } else {
                 let mut stream = if query_params.is_empty() {
-                    nodes.execute_query_stream(&mut local_exec, source, &[])?
+                    nodes.execute_query_stream(&mut local_exec, source, settings)?
                 } else {
                     nodes.execute_query_stream_with_params(
                         &mut local_exec,
                         source,
                         query_params,
-                        &[],
+                        settings,
                     )?
                 };
                 let format = output_format
@@ -1615,10 +1655,15 @@ fn execute_query(
                 ));
             }
         } else {
-            db.query_stream_prefix_with_params(prefix, query_params, read_only)?
+            db.query_stream_prefix_with_settings_and_params(
+                prefix,
+                settings,
+                query_params,
+                read_only,
+            )?
         }
     } else {
-        db.query_stream_prefix_with_params(prefix, query_params, read_only)?
+        db.query_stream_prefix_with_settings_and_params(prefix, settings, query_params, read_only)?
     };
     let metadata = query.metadata().clone();
     let format = metadata
@@ -1668,6 +1713,7 @@ fn execute_transaction(
     db: &mut Connection,
     nodes: Option<&NodeCoordinator>,
     sql: &str,
+    settings: &[Setting],
     query_params: &QueryParams,
     has_session: bool,
     output: &async_mpsc::Sender<OutputEvent>,
@@ -1676,19 +1722,19 @@ fn execute_transaction(
         let mut local_exec = ConnectionLocalExecutor::new(db);
         if !nodes.is_local_only_query(&local_exec, sql) {
             if query_params.is_empty() {
-                nodes.execute_query(&mut local_exec, sql, &[])
+                nodes.execute_query(&mut local_exec, sql, settings)
             } else {
-                nodes.execute_query_with_params(&mut local_exec, sql, query_params, &[])
+                nodes.execute_query_with_params(&mut local_exec, sql, query_params, settings)
             }
         } else if query_params.is_empty() {
-            db.query(sql)
+            db.query_with_settings(sql, settings)
         } else {
-            db.query_with_query_params(sql, query_params, &[])
+            db.query_with_query_params(sql, query_params, settings)
         }
     } else if query_params.is_empty() {
-        db.query(sql)
+        db.query_with_settings(sql, settings)
     } else {
-        db.query_with_query_params(sql, query_params, &[])
+        db.query_with_query_params(sql, query_params, settings)
     };
 
     let cleanup_uncommitted = |db: &mut Connection| {
@@ -1752,12 +1798,13 @@ fn execute_insert(
     nodes: Option<&NodeCoordinator>,
     prefix: &str,
     format: &str,
+    settings: &[Setting],
     mut input: async_mpsc::Receiver<InputEvent>,
     cancellation: &QueryCancellation,
 ) -> coordinator::Result<WorkerSuccess> {
     if let Some(nodes) = nodes {
         let mut local_exec = ConnectionLocalExecutor::new(db);
-        match nodes.begin_streaming_insert(&mut local_exec, prefix, format, &[])? {
+        match nodes.begin_streaming_insert(&mut local_exec, prefix, format, settings)? {
             StreamingInsertTarget::Remote { member, mut stream } => {
                 let mut total_bytes = 0u64;
                 loop {
@@ -1800,7 +1847,7 @@ fn execute_insert(
             StreamingInsertTarget::Local => {}
         }
     }
-    let result = insert_inner(db, prefix, format, &mut input, cancellation);
+    let result = insert_inner(db, prefix, format, settings, &mut input, cancellation);
     match result {
         Ok(written_bytes) => {
             if let Some(nodes) = nodes {
@@ -1824,14 +1871,15 @@ fn insert_inner(
     db: &mut Connection,
     prefix: &str,
     format: &str,
+    settings: &[Setting],
     input: &mut async_mpsc::Receiver<InputEvent>,
     cancellation: &QueryCancellation,
 ) -> coordinator::Result<u64> {
     let mut decoder = InsertDecoder::new(format)?;
     let initial = if decoder.is_binary() {
-        db.query_batch_bytes_with_settings(prefix, format, &[], &[], false)
+        db.query_batch_bytes_with_settings(prefix, format, &[], settings, false)
     } else {
-        db.query_batch_raw_records_with_settings(prefix, format, &[], &[], false)
+        db.query_batch_raw_records_with_settings(prefix, format, &[], settings, false)
     };
     match initial {
         Err(error) if error.error_code() == ErrorCode::UnsupportedFeature => {}
@@ -1849,14 +1897,14 @@ fn insert_inner(
             Some(InputEvent::Data(data)) => {
                 written_bytes = written_bytes.saturating_add(data.len() as u64);
                 if decoder.is_binary() {
-                    db.query_batch_bytes_with_settings(prefix, format, &data, &[], false)?;
+                    db.query_batch_bytes_with_settings(prefix, format, &data, settings, false)?;
                 } else {
                     let decoded = decoder.push(&data)?;
                     append_insert_rows(
                         db,
                         prefix,
                         format,
-                        &[],
+                        settings,
                         &mut rows,
                         &mut batch_bytes,
                         decoded,
@@ -1865,19 +1913,19 @@ fn insert_inner(
             }
             Some(InputEvent::End) => {
                 if decoder.is_binary() {
-                    db.query_batch_bytes_with_settings(prefix, format, &[], &[], true)?;
+                    db.query_batch_bytes_with_settings(prefix, format, &[], settings, true)?;
                 } else {
                     let decoded = decoder.finish()?;
                     append_insert_rows(
                         db,
                         prefix,
                         format,
-                        &[],
+                        settings,
                         &mut rows,
                         &mut batch_bytes,
                         decoded,
                     )?;
-                    flush_insert_rows(db, prefix, format, &[], &mut rows, true)?;
+                    flush_insert_rows(db, prefix, format, settings, &mut rows, true)?;
                 }
                 return Ok(written_bytes);
             }
@@ -2291,10 +2339,10 @@ fn error_status(error: &Error) -> StatusCode {
     match error.error_code() {
         ErrorCode::ReadOnly | ErrorCode::AccessDenied => StatusCode::FORBIDDEN,
         ErrorCode::TransactionConflict => StatusCode::CONFLICT,
-        ErrorCode::TooManyConnections | ErrorCode::TooManyQueries => {
-            StatusCode::SERVICE_UNAVAILABLE
-        }
-        ErrorCode::TimeoutExceeded => StatusCode::GATEWAY_TIMEOUT,
+        ErrorCode::TooManyConnections
+        | ErrorCode::TooManyQueries
+        | ErrorCode::AsyncInsertQueueFull => StatusCode::SERVICE_UNAVAILABLE,
+        ErrorCode::TimeoutExceeded | ErrorCode::AsyncInsertTimeout => StatusCode::GATEWAY_TIMEOUT,
         ErrorCode::IoError | ErrorCode::InternalError => StatusCode::INTERNAL_SERVER_ERROR,
         _ => StatusCode::BAD_REQUEST,
     }
@@ -2455,6 +2503,50 @@ mod tests {
                 .expect("stateless HTTP still rejects standalone BEGIN")
                 .error_code(),
             ErrorCode::InvalidTransactionState
+        );
+    }
+
+    #[test]
+    fn http_parameters_parse_query_settings_and_map_async_insert_statuses() {
+        let parsed = parameters(Some(
+            "query=INSERT+INTO+t+FORMAT+json_lines&async_insert=1&wait_for_async_insert=0&async_insert_busy_timeout_ms=50",
+        ))
+        .unwrap();
+        assert_eq!(parsed.settings.len(), 3);
+        assert_eq!(parsed.settings[0].name, "async_insert");
+        assert_eq!(parsed.settings[0].value, coordinator_sql::Literal::True);
+        assert_eq!(parsed.settings[1].name, "wait_for_async_insert");
+        assert_eq!(parsed.settings[1].value, coordinator_sql::Literal::False);
+        assert_eq!(parsed.settings[2].name, "async_insert_busy_timeout_ms");
+
+        // Duplicate query setting is rejected.
+        assert_eq!(
+            parameters(Some("async_insert=1&async_insert=0"))
+                .unwrap_err()
+                .error_code(),
+            ErrorCode::InvalidArgument
+        );
+        // Invalid value for known query setting returns InvalidSettingValue (400).
+        let err = parameters(Some("async_insert=maybe")).unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::InvalidSettingValue);
+        assert_eq!(error_status(&err), StatusCode::BAD_REQUEST);
+
+        // Combining session_close with query settings is rejected.
+        assert_eq!(
+            parameters(Some("session_id=ok&session_close=1&async_insert=1"))
+                .unwrap_err()
+                .error_code(),
+            ErrorCode::InvalidArgument
+        );
+
+        // HTTP status mappings for async insert errors.
+        assert_eq!(
+            error_status(&Error::new(ErrorCode::AsyncInsertQueueFull, "full")),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            error_status(&Error::new(ErrorCode::AsyncInsertTimeout, "timed out")),
+            StatusCode::GATEWAY_TIMEOUT
         );
     }
 }

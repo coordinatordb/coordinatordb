@@ -754,6 +754,12 @@ mod tests {
             "wait_for_mutations",
             "wait_for_deletes",
             "wait_for_alter",
+            "async_insert",
+            "wait_for_async_insert",
+            "wait_for_async_insert_timeout",
+            "async_insert_max_data_size",
+            "async_insert_busy_timeout_ms",
+            "async_insert_stale_timeout_ms",
         ] {
             let flag = format!("--{name}");
             let command = parse_client_args(&["--query", "SELECT 1", flag.as_str(), "1"]).unwrap();

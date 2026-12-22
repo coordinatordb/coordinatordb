@@ -39,10 +39,12 @@ navigation:
 ## Prevent it from happening again
 
 - **Batch writes**: insert thousands to hundreds of thousands of rows per `INSERT` instead of one row per request.
+- **Enable server-side async insert buffering**: when many producers cannot batch client-side, set `async_insert = 1` (via `SETTINGS`, `SET`, HTTP URL parameters, or `<async_insert>` in `config.xml`) so CoordinatorDB coalesces small concurrent inserts into larger columnar batches automatically.
 - **Avoid overly granular partitions**: partition by month or day rather than per user or per minute so inserts do not scatter tiny parts across hundreds of partitions.
 - **Tune background worker threads** in `config.xml` under `<background><threads>` if ingestion concurrency is high.
 
 ## Related
 
+- [Asynchronous Inserts](../../../operations/async-inserts.mdx)
 - [Troubleshooting](../../../troubleshooting.mdx)
 - [Inspect and Compact MergeColumns Data Parts](../../../guides/partitioning/inspect-and-compact-data-parts.mdx)

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use coordinator_columns::ColumnBuffer;
+use coordinator_columns::{Block as ColumnBlock, ColumnBuffer};
 use coordinator_types::{DataType, Result, Row, Value};
 
 use crate::block::BlockSchema;
@@ -36,6 +36,25 @@ impl StatementWrite {
             }
         }
         self.added += 1;
+        Ok(())
+    }
+
+    /** Append a canonical table-schema block directly into the columnar write buffers. */
+    pub fn append_block(&mut self, stored: &[usize], block: &ColumnBlock) -> Result<()> {
+        if block.is_empty() {
+            return Ok(());
+        }
+        let rows_before = self.added;
+        for (k, &position) in stored.iter().enumerate() {
+            let col = block.column(position)?;
+            if let Err(e) = self.rows[k].extend_column(col) {
+                for column in &mut self.rows[..k] {
+                    column.truncate(rows_before);
+                }
+                return Err(e);
+            }
+        }
+        self.added += block.rows();
         Ok(())
     }
 

@@ -891,6 +891,7 @@ fn builtin_system_tables_refuse_writes() {
             "SELECT object_name FROM system.table_catalog WHERE database_name = 'system' ORDER BY object_name"
         ),
         [
+            "async_inserts",
             "client_connections",
             "column_catalog",
             "data_formats",
@@ -1030,6 +1031,43 @@ fn embedded_connections_are_empty() {
     let definition = rows(&mut db, "SHOW CREATE TABLE system.client_connections");
     assert_eq!(definition.len(), 1);
     assert!(definition[0].contains("ENGINE = SystemConnections"));
+}
+
+#[test]
+fn embedded_async_inserts_have_expected_schema() {
+    let mut db = Connection::open_in_memory().expect("open");
+    let result = db
+        .query("SELECT * FROM system.async_inserts")
+        .expect("scan");
+    assert_eq!(result.columns.len(), 15);
+    assert!(result.rows.is_empty());
+    assert_eq!(
+        rows(
+            &mut db,
+            "SELECT column_name, data_type FROM system.column_catalog WHERE database_name = 'system' \
+             AND table_name = 'async_inserts' ORDER BY ordinal"
+        ),
+        [
+            "bucket_id|UInt64",
+            "database|String",
+            "table|String",
+            "table_id|UUID",
+            "metadata_revision|UInt64",
+            "status|LowCardinality(String)",
+            "entries|UInt64",
+            "rows|UInt64",
+            "bytes|UInt64",
+            "first_update|DateTime64(3)",
+            "last_update|DateTime64(3)",
+            "flush_trigger|LowCardinality(String)",
+            "flush_duration_ms|UInt64",
+            "error_code|UInt16",
+            "error_message|String",
+        ]
+    );
+    let definition = rows(&mut db, "SHOW CREATE TABLE system.async_inserts");
+    assert_eq!(definition.len(), 1);
+    assert!(definition[0].contains("ENGINE = SystemAsyncInserts"));
 }
 
 #[test]

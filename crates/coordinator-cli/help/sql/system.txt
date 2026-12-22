@@ -1,15 +1,25 @@
 name: SYSTEM
-summary: stop or start the background merges of tables
-see-also: OPTIMIZE, CREATE TABLE
+summary: control merges, log flushing, and async insert queues
+see-also: OPTIMIZE, CREATE TABLE, INSERT, SET
 
 SYNOPSIS
        SYSTEM STOP MERGES [[schema.]table-name]
        SYSTEM START MERGES [[schema.]table-name]
+       SYSTEM FLUSH LOGS [[schema.]table-name]
+       SYSTEM FLUSH ASYNC INSERT QUEUE [[schema.]table-name]
 
 DESCRIPTION
        Stops or starts background merges for a table or every table.
        The state is shared by sessions and lasts while the server is open.
        OPTIMIZE of a stopped table returns MERGES_STOPPED.
+
+       SYSTEM FLUSH LOGS flushes buffered system log tables (such as
+       system.client_history) to disk immediately.
+
+       SYSTEM FLUSH ASYNC INSERT QUEUE synchronously flushes pending
+       asynchronous insert buckets for one table (requires INSERT privilege on
+       that table) or for the entire server (requires SYSTEM privilege). In
+       cluster mode it broadcasts to all online shards.
 
 EXAMPLES
        -- Keep the parts of one table as the inserts write them.
@@ -22,3 +32,7 @@ EXAMPLES
        -- Every table of the connection's databases.
        SYSTEM STOP MERGES;
        SYSTEM START MERGES;
+
+       -- Flush buffered asynchronous inserts for one table or globally.
+       SYSTEM FLUSH ASYNC INSERT QUEUE events;
+       SYSTEM FLUSH ASYNC INSERT QUEUE;

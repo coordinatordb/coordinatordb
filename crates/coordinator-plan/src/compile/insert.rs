@@ -618,6 +618,7 @@ pub(crate) fn compile_incremental_mvs(
                 source: InsertSource::Select(mv_ast.select),
                 on_conflict: None,
                 returning: None,
+                settings: Vec::new(),
             };
             let saved_view_db = std::mem::replace(&mut ctx.view_database, mv_ast.name.schema);
             let saved_access =

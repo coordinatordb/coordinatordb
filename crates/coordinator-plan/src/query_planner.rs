@@ -729,6 +729,96 @@ impl QueryPlanner {
         let mut ctx = PlanCtx::with_access(&self.registry, catalog, input_resources, access);
         crate::compile::trigger::validate_trigger(&mut ctx, db, td, create)
     }
+
+    /**
+     * Compile incremental materialized view delta plans triggered by writes to
+     * `source_table` in `db`.
+     *
+     * Returns `Ok(None)` immediately when no incremental materialized views listen to
+     * `source_table`. Otherwise returns a fully post-processed [`Plan`] whose root is a
+     * synthetic [`PlanNode::Insert`](crate::PlanNode::Insert) carrying `capture_batch_id`
+     * and `mv_plans` alongside all compiled CTEs, subqueries, generated programs, and
+     * triggers required to execute the downstream views.
+     *
+     * # Errors
+     *
+     * Propagates materialized view cycle, catalog, or expression-binding errors.
+     */
+    pub fn plan_incremental_mvs(
+        &self,
+        catalog: &dyn Catalog,
+        db: DatabaseId,
+        source_table: &TableDef,
+        resources: Arc<coordinator_functions::TableFunctionBindResources>,
+        storage: Option<coordinator_storage::StorageView<'_>>,
+        settings: crate::PlannerSettings,
+    ) -> Result<Option<Plan>> {
+        if catalog
+            .incremental_mvs_for_source(source_table.storage.table_id)
+            .is_empty()
+        {
+            return Ok(None);
+        }
+        let storage_provider = storage.map(|view| crate::StorageStatsProvider::new(catalog, view));
+        let empty_provider = crate::EmptyStatsProvider;
+        let stats_provider: &dyn crate::PlanStatsProvider = match storage_provider.as_ref() {
+            Some(sp) => sp,
+            None => &empty_provider,
+        };
+        let mut ctx = PlanCtx::with_access(
+            &self.registry,
+            catalog,
+            resources,
+            crate::StatementAccess::allow_all(),
+        );
+        ctx.storage = storage;
+        ctx.stats_provider = Some(stats_provider);
+        ctx.settings = settings;
+        let (capture_batch_id, mv_plans) =
+            crate::compile::insert::compile_incremental_mvs(&mut ctx, source_table)?;
+        if capture_batch_id.is_none() || mv_plans.is_empty() {
+            return Ok(None);
+        }
+        let ctes = std::mem::take(&mut ctx.ctes);
+        let subqueries = std::mem::take(&mut ctx.subqueries);
+        let triggers = std::mem::take(&mut ctx.triggers);
+        drop(ctx);
+        let root = crate::PlanNode::Insert(crate::Insert {
+            table: source_table.name.clone(),
+            db,
+            column_count: source_table.columns.len(),
+            columns: None,
+            source: Box::new(crate::PlanNode::Values { rows: Vec::new() }),
+            source_width: 0,
+            checks: Vec::new(),
+            nested: Vec::new(),
+            nested_fills: Vec::new(),
+            fills: Vec::new(),
+            on_conflict: None,
+            returning: None,
+            capture_batch_id,
+            mv_plans,
+            triggers: crate::TriggerHooks::default(),
+            conflict_update_triggers: crate::TriggerHooks::default(),
+            conflict_delete_triggers: crate::TriggerHooks::default(),
+        });
+        let mut plan = Plan {
+            root,
+            result_columns: Vec::new(),
+            result_types: Vec::new(),
+            ctes,
+            subqueries,
+            mutates: true,
+            generated: Vec::new(),
+            triggers,
+        };
+        crate::compile::generated::populate_generated(&mut plan, &self.registry, catalog)?;
+        crate::compile::cte::inline_single_use(&mut plan);
+        crate::compile::select::push_filters_below_distinct(&mut plan, &self.registry);
+        crate::cbo::optimize_plan(&mut plan, catalog, stats_provider, settings);
+        crate::compile::parallel::mark_parallel(catalog, &mut plan);
+        Ok(Some(plan))
+    }
 }
 
 /** A human-readable name for a statement kind, for error messages. */

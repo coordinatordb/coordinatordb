@@ -119,6 +119,9 @@ impl SqlEngine {
         params: &QueryParams,
     ) -> Result<()> {
         let initial = self.table_now(db, &at.name)?;
+        if db != DatabaseId::TEMPORARY {
+            self.flush_async_insert_table_barrier(initial.storage.table_id)?;
+        }
         let mut first = true;
         let index_maintenance = |command: &ChangeCommand| {
             matches!(
@@ -796,6 +799,9 @@ impl SqlEngine {
             }
             Err(error) => return Err(error),
         };
+        if db != DatabaseId::TEMPORARY {
+            self.flush_async_insert_table_barrier(def.storage.table_id)?;
+        }
         if self.tx.is_active() {
             self.note_tx_dml(db, &def);
             let table = self.session.reopen(&self.snapshot, db, &def)?;
@@ -833,6 +839,9 @@ impl SqlEngine {
         }
         let db = self.alter_target_db(&update.table)?;
         let def = self.table_now(db, &update.table)?;
+        if db != DatabaseId::TEMPORARY {
+            self.flush_async_insert_table_barrier(def.storage.table_id)?;
+        }
         if !def
             .storage
             .capabilities
@@ -904,6 +913,9 @@ impl SqlEngine {
             ));
         };
         let def = self.table_now(db, &delete.table)?;
+        if db != DatabaseId::TEMPORARY {
+            self.flush_async_insert_table_barrier(def.storage.table_id)?;
+        }
         if !def
             .storage
             .capabilities

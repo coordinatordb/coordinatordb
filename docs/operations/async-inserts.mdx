@@ -1,0 +1,172 @@
+---
+title: "Asynchronous Inserts"
+description: "Coalesce frequent small INSERT statements into larger columnar storage batches with bounded memory, synchronous validation, and DDL flush barriers."
+language: en
+navigation:
+  label: "Asynchronous Inserts"
+---
+
+# Asynchronous Inserts
+
+`MergeColumns` works best with larger batches rather than thousands of tiny single-row writes. When many producers send small `INSERT` statements concurrently, **asynchronous insert buffering** (`async_insert = 1`) coalesces eligible writes targeting the same table into larger columnar batches before committing them to storage.
+
+## How It Works
+
+Unlike raw text buffering, CoordinatorDB validates and decodes every `INSERT` **synchronously on the caller's session** before admitting it to the queue:
+
+1. **Authorization and binding**: `Privilege::Insert`, target table resolution, column mapping, `DEFAULT` / `IDENTITY` / stored generated expressions, `Nested` length checks, and `CHECK` constraints run immediately on the caller. Even with `wait_for_async_insert = 0`, invalid types, constraint violations, or permission errors fail synchronously before returning.
+2. **Canonical columnar coalescing**: validated rows are packed into canonical table-order columnar blocks keyed by `(database, table, metadata_revision)`. Because defaults, column order, and input decoding are already resolved, `INSERT INTO t (a, b) VALUES ...`, `INSERT INTO t (b, a) VALUES ...`, and `INSERT INTO t FORMAT json_lines ...` coalesce into the **same** bucket.
+3. **Zero-copy batch flush**: when a bucket triggers a flush, a background worker writes all coalesced entries into one storage statement via `StorageTable::append_block`, executes any downstream incremental materialized views in the same statement, waits for semi-sync replication if configured, and notifies waiting callers with the exact commit outcome.
+
+## Waiting vs. Fire-and-Forget Modes
+
+| Mode | Setting | Behavior |
+| --- | --- | --- |
+| **Waiting (default)** | `async_insert = 1, wait_for_async_insert = 1` | The caller blocks until its bucket is durably committed to storage (bounded by `wait_for_async_insert_timeout`, `max_query_time`, and cancellation). Rows are guaranteed visible before `INSERT` returns. |
+| **Fire-and-forget** | `async_insert = 1, wait_for_async_insert = 0` | Returns as soon as rows are validated and admitted to the queue. Rows become visible once the bucket flushes or after `SYSTEM FLUSH ASYNC INSERT QUEUE`. |
+
+## Examples
+
+Per-statement `SETTINGS` (both pre-source and trailing forms are supported):
+
+```sql
+CREATE TABLE events (id UInt64, category String) ENGINE = MergeColumns ORDER BY id;
+
+-- Pre-source SETTINGS (works with VALUES and streaming FORMAT payloads)
+INSERT INTO events (id, category)
+SETTINGS async_insert = 1, wait_for_async_insert = 1
+VALUES (1, 'click'), (2, 'view');
+
+-- Trailing SETTINGS after VALUES
+INSERT INTO events VALUES (3, 'signup')
+SETTINGS async_insert = 1, wait_for_async_insert = 0;
+
+-- Pre-source SETTINGS with inline or streamed FORMAT
+INSERT INTO events (id, category)
+SETTINGS async_insert = 1, wait_for_async_insert = 0
+FORMAT json_lines
+{"id": 4, "category": "purchase"}
+```
+
+Session-wide configuration over Native TCP or stateful HTTP sessions:
+
+```sql
+SET async_insert = 1,
+    wait_for_async_insert = 0,
+    async_insert_max_data_size = 10485760,
+    async_insert_busy_timeout_ms = 200;
+
+INSERT INTO events VALUES (5, 'click');
+INSERT INTO events VALUES (6, 'view');
+
+-- Flush buffered rows for one table (or omit the table to flush the whole queue)
+SYSTEM FLUSH ASYNC INSERT QUEUE events;
+```
+
+HTTP URL query parameters:
+
+```bash
+curl -s -X POST --data-binary @events.jsonl \
+  'http://127.0.0.1:24702/?query=INSERT+INTO+events+FORMAT+json_lines&async_insert=1&wait_for_async_insert=0'
+
+curl -s -X POST \
+  'http://127.0.0.1:24702/?query=SYSTEM+FLUSH+ASYNC+INSERT+QUEUE+events'
+```
+
+## Query Settings
+
+| Setting | Type | Default | Description |
+| --- | --- | --- | --- |
+| `async_insert` | bool (`0` / `1`) | `0` | Enable asynchronous insert buffering for eligible `INSERT` statements. |
+| `wait_for_async_insert` | bool (`0` / `1`) | `1` | Wait for durable flush completion (`1`) or return immediately after validation and admission (`0`). |
+| `wait_for_async_insert_timeout` | seconds (`>= 0`) | `120` | Maximum seconds a waiting caller blocks for queue headroom or flush (`0` = unlimited, bounded by `max_query_time`). Raises `ASYNC_INSERT_TIMEOUT` (`6009`) on expiry while the validated entry stays queued. |
+| `async_insert_max_data_size` | bytes (`>= 1`) | `10485760` (10 MiB) | Per-bucket columnar byte threshold that triggers an immediate flush. |
+| `async_insert_busy_timeout_ms` | milliseconds (`>= 0`) | `200` | Maximum wall-clock time from the first entry entering a collecting bucket until flush (`0` disables the busy timer). |
+| `async_insert_stale_timeout_ms` | milliseconds (`>= 0`) | `0` | Maximum idle time since the last entry entered a collecting bucket until flush (`0` disables the stale timer). |
+
+When multiple callers coalesce into the same bucket, the bucket honors the **minimum** non-zero size and timeout thresholds across its entries so stricter latency or batching SLAs are never weakened by another caller.
+
+## Memory Budgeting and Backpressure
+
+All buffered blocks are accounted against a dedicated `MemoryTracker` bounded by `<async_insert><max_queue_memory>` (default `256M`) and parented under `<limits><max_server_memory>`.
+
+- When queue memory is saturated, CoordinatorDB seals and dispatches collecting buckets immediately (`flush_trigger = 'memory_pressure'`).
+- A fire-and-forget caller (`wait_for_async_insert = 0`) that cannot be admitted—or whose single payload exceeds `max_queue_memory`—fails immediately with `ASYNC_INSERT_QUEUE_FULL` (`6008`, HTTP `503 Service Unavailable`).
+- A waiting caller (`wait_for_async_insert = 1`) waits for in-flight flushes to release memory (up to `wait_for_async_insert_timeout`, returning `ASYNC_INSERT_TIMEOUT` / `6009`, HTTP `504 Gateway Timeout` on expiry). A single waiting batch larger than `max_queue_memory` bypasses the queue and commits directly to storage so bulk loads never fail on the queue cap.
+
+## Bypass Rules
+
+Even when `async_insert = 1`, CoordinatorDB automatically executes synchronously whenever any of the following applies:
+
+- Explicit MVCC transaction (`BEGIN ... COMMIT`)
+- `TEMPORARY` tables or `system.*` tables
+- External table-function sinks (`INSERT INTO FUNCTION s3(...)` / `r2(...)`)
+- Bulk query sources (`INSERT ... SELECT`, `CREATE TABLE ... AS SELECT`, `CREATE MATERIALIZED VIEW ... POPULATE`, `REFRESH MATERIALIZED VIEW`)
+- `ON CONFLICT`, `REPLACE INTO`, or `RETURNING`
+- Tables with any `INSERT` trigger
+- `Memory` tables declaring `UNIQUE` or `FOREIGN KEY` constraints (`Memory` tables without relational constraints still coalesce)
+- Internal replication replay on replica nodes
+- Single waiting (`wait_for_async_insert = 1`) batches larger than `max_queue_memory`
+
+`PREPARE` / `EXECUTE` statements targeting eligible `INSERT`s do use the async insert buffer.
+
+## Flush Barriers and Read Visibility
+
+- **Normal `SELECT` queries do not auto-flush** the async insert queue (auto-flushing would defeat coalescing under mixed read/write workloads). Use `wait_for_async_insert = 1` when callers need immediate read-your-writes visibility, or run `SYSTEM FLUSH ASYNC INSERT QUEUE [[db.]table]` before reading fire-and-forget writes.
+- **Automatic synchronous flush barriers** drain matching pending buckets before executing `CHANGE TABLE`, `DROP TABLE`, `DROP MATERIALIZED VIEW`, `TRUNCATE TABLE`, `RENAME TABLE`, `DROP DATABASE`, `OPTIMIZE TABLE`, `CREATE TRIGGER`, `UPDATE`, `DELETE`, `MERGE`, `REFRESH MATERIALIZED VIEW`, and graceful server shutdown (`SIGTERM` / `SIGINT` or `Connection` close).
+- **Partition safety**: if a coalesced `MergeColumns` flush exceeds `max_partitions_per_insert_block` (`TOO_MANY_PARTITIONS`), the flush worker automatically retries each queued entry individually so unrelated callers do not fail each other.
+
+## Cluster Behavior
+
+- Session-level `SET async_insert = ...` overrides propagate automatically when a coordinator routes `INSERT ... VALUES` or streaming `INSERT ... FORMAT` to a remote shard.
+- `SYSTEM FLUSH ASYNC INSERT QUEUE [[db.]table]` broadcasts to the local node and all online shards (tolerating shards that do not yet hold a lazily created table).
+
+## Observability (`system.async_inserts`)
+
+Query `system.async_inserts` to inspect live `Collecting` and `Flushing` buckets along with recent `Completed` and `Failed` flush records (bounded by `<async_insert><history_size>`):
+
+```sql
+SELECT database, table, status, entries, rows, bytes, flush_trigger, flush_duration_ms, error_code
+FROM system.async_inserts
+ORDER BY bucket_id DESC
+LIMIT 20;
+```
+
+Possible `flush_trigger` values are `''` (while `Collecting`), `'max_data_size'`, `'busy_timeout'`, `'stale_timeout'`, `'memory_pressure'`, `'manual_flush'`, `'ddl_barrier'`, and `'shutdown'`.
+
+## Server Configuration (`config.xml`)
+
+Configure server-wide session defaults and hard queue caps under `<async_insert>` in `config.xml`:
+
+```xml
+<coordinator>
+  <async_insert>
+    <enabled>false</enabled>
+    <wait_for_async_insert>true</wait_for_async_insert>
+    <wait_for_async_insert_timeout_sec>120</wait_for_async_insert_timeout_sec>
+    <max_data_size>10M</max_data_size>
+    <busy_timeout_ms>200</busy_timeout_ms>
+    <stale_timeout_ms>0</stale_timeout_ms>
+    <max_queue_memory>256M</max_queue_memory>
+    <max_concurrent_flushes>4</max_concurrent_flushes>
+    <history_size>1024</history_size>
+  </async_insert>
+</coordinator>
+```
+
+Validation rules enforced at startup (`CONFIGURATION_ERROR` on violation):
+
+- `<max_data_size>` must be at least 1 byte.
+- `<max_queue_memory>` must be at least `<max_data_size>`.
+- `<max_concurrent_flushes>` must be between `1` and `64`.
+
+## See Also
+
+- [`INSERT`](../sql/statements/insert.mdx)
+- [`SET`](../sql/statements/set.mdx)
+- [`SYSTEM`](../sql/statements/system.mdx)
+- [HTTP SQL API](../server/http-api.mdx)
+- [Bulk Insert Strategies](../guides/performance/bulk-insert-strategies.mdx)
+- [Import Performance](./performance/import.mdx)
+- [Configuration Overview](./configuration/overview.mdx)
+- [Error Codes](./error-codes.mdx)

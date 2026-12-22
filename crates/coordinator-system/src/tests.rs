@@ -174,6 +174,7 @@ struct CountingContext<'c> {
     parts: RefCell<Vec<String>>,
     sizes: RefCell<Vec<String>>,
     connections: Vec<crate::SystemConnection>,
+    async_inserts: Vec<crate::SystemAsyncInsert>,
     disks: Vec<crate::SystemDisk>,
     errors: Vec<coordinator_types::SystemError>,
     nodes: Vec<crate::SystemNode>,
@@ -188,6 +189,23 @@ impl<'c> CountingContext<'c> {
             parts: RefCell::new(Vec::new()),
             sizes: RefCell::new(Vec::new()),
             connections: vec![connection()],
+            async_inserts: vec![crate::SystemAsyncInsert {
+                bucket_id: 7,
+                database: "default".into(),
+                table: "events".into(),
+                table_id: 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10,
+                metadata_revision: 3,
+                status: "Completed".into(),
+                entries: 4,
+                rows: 42,
+                bytes: 2048,
+                first_update_ms: 1_700_000_000_123,
+                last_update_ms: 1_700_000_000_456,
+                flush_trigger: "busy_timeout".into(),
+                flush_duration_ms: 12,
+                error_code: 0,
+                error_message: String::new(),
+            }],
             disks: vec![crate::SystemDisk {
                 name: "default".into(),
                 path: "/var/lib/coordinator/".into(),
@@ -263,6 +281,9 @@ impl<'c> SystemContext<'c> for CountingContext<'c> {
     }
     fn connections(&self) -> Vec<crate::SystemConnection> {
         self.connections.clone()
+    }
+    fn async_inserts(&self) -> Vec<crate::SystemAsyncInsert> {
+        self.async_inserts.clone()
     }
     fn nodes(&self) -> Vec<crate::SystemNode> {
         self.nodes.clone()
@@ -414,6 +435,7 @@ fn schemas_parse_and_aliases_resolve() {
     assert_eq!(
         names,
         [
+            "async_inserts",
             "client_connections",
             "column_catalog",
             "data_formats",
@@ -444,8 +466,8 @@ fn schemas_parse_and_aliases_resolve() {
     assert_eq!(
         widths,
         [
-            14, 26, 17, 70, 9, 9, 11, 14, 13, 22, 3, 6, 14, 48, 16, 3, 16, 14, 14, 15, 44, 18, 10,
-            11
+            15, 14, 26, 17, 70, 9, 9, 11, 14, 13, 22, 3, 6, 14, 48, 16, 3, 16, 14, 14, 15, 44, 18,
+            10, 11
         ]
     );
     for t in all() {
@@ -626,6 +648,7 @@ fn objects_come_by_database_then_name() {
         ("default", "t1"),
         ("default", "t2"),
         ("default", "v"),
+        ("system", "async_inserts"),
         ("system", "client_connections"),
         ("system", "column_catalog"),
         ("system", "data_formats"),
@@ -1067,6 +1090,33 @@ fn nodes_expose_cluster_snapshot_columns() {
             Value::string("primary"),
             Value::string("leader"),
             Value::UInt64(3),
+        ]]
+    );
+}
+
+#[test]
+fn async_inserts_expose_snapshot_columns() {
+    let catalog = wide_catalog(0);
+    let ctx = CountingContext::new(&catalog);
+    let full = scan(&ctx, "async_inserts", &SystemFilter::all(), None);
+    assert_eq!(
+        full,
+        [vec![
+            Value::UInt64(7),
+            Value::string("default"),
+            Value::string("events"),
+            Value::from_u128(0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10),
+            Value::UInt64(3),
+            Value::string("Completed"),
+            Value::UInt64(4),
+            Value::UInt64(42),
+            Value::UInt64(2048),
+            Value::Int64(1_700_000_000_123),
+            Value::Int64(1_700_000_000_456),
+            Value::string("busy_timeout"),
+            Value::UInt64(12),
+            Value::UInt64(0),
+            Value::string(""),
         ]]
     );
 }

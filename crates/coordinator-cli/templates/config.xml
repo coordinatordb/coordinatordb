@@ -121,6 +121,21 @@
   </client_history>
   -->
 
+  <!-- Asynchronous insert buffering defaults and hard server-wide queue bounds.
+       Sessions inherit these defaults and may override per-statement or per-session
+       query settings (`async_insert`, `wait_for_async_insert`, etc.). -->
+  <async_insert>
+    <enabled>false</enabled>
+    <wait_for_async_insert>true</wait_for_async_insert>
+    <wait_for_async_insert_timeout_sec>120</wait_for_async_insert_timeout_sec>
+    <max_data_size>10M</max_data_size>
+    <busy_timeout_ms>200</busy_timeout_ms>
+    <stale_timeout_ms>0</stale_timeout_ms>
+    <max_queue_memory>256M</max_queue_memory>
+    <max_concurrent_flushes>4</max_concurrent_flushes>
+    <history_size>1024</history_size>
+  </async_insert>
+
   <!-- Optional multi-node cluster & per-shard replication configuration with shards,
        replicas, and per-server secrets. When omitted (or when no remote <node>/<replica>
        entries exist and <role> is primary), this server handles queries strictly locally.

@@ -15,6 +15,29 @@ navigation:
 
 All notable changes to CoordinatorDB are documented on this page. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). See [Installation](./get-started/installation.mdx) to download or update `coordinator-db`.
 
+<Update label="December 22, 2026" description="v0.1.27" tags={["SQL", "Performance", "Storage", "Operations"]}>
+  ## Asynchronous Insert Buffering (`async_insert`)
+
+  ### Added
+
+  - **Asynchronous insert buffering (`async_insert`) across embedded, Native TCP, HTTP, and multi-shard clusters:**
+    - Coalesces frequent small `INSERT ... VALUES`, `INSERT ... DEFAULT VALUES`, and streaming `INSERT ... FORMAT` writes targeting the same `(database, table, metadata_revision)` into larger columnar storage batches (`StorageTable::append_block`) while still executing authorization, schema binding, defaults, and `CHECK` constraints synchronously before admitting rows.
+    - Enforces bounded memory (`<async_insert><max_queue_memory>` under `<limits><max_server_memory>`), supports waiting (`wait_for_async_insert = 1`) and fire-and-forget (`wait_for_async_insert = 0`) modes, executes incremental Materialized Views atomically on flush, isolates `TOO_MANY_PARTITIONS` collisions per entry, and drains pending buckets automatically on DDL/DML barriers and graceful shutdown.
+    - Added SQL, HTTP, and cluster interfaces:
+      - Pre-source and trailing `INSERT ... SETTINGS ...` syntax (including `FORMAT` streams)
+      - `SYSTEM FLUSH ASYNC INSERT QUEUE [[db.]table]` with multi-shard broadcast in cluster mode
+      - HTTP URL query-string parameters for any query setting (such as `?query=...&async_insert=1&wait_for_async_insert=0`) with `503` / `504` status mapping
+      - Cluster session `async_insert` setting propagation for routed inserts
+    - Added 6 query settings (bringing the total to 47):
+      - `async_insert` (default `0`)
+      - `wait_for_async_insert` (default `1`)
+      - `wait_for_async_insert_timeout` (default `120` seconds)
+      - `async_insert_max_data_size` (default `10485760`, 10 MiB)
+      - `async_insert_busy_timeout_ms` (default `200` ms)
+      - `async_insert_stale_timeout_ms` (default `0` ms)
+    - Added `<async_insert>` in `config.xml`, `system.async_inserts` (15 columns), error codes `ASYNC_INSERT_QUEUE_FULL` (`6008`) and `ASYNC_INSERT_TIMEOUT` (`6009`), and the [Asynchronous Inserts](./operations/async-inserts.mdx) guide.
+</Update>
+
 <Update label="December 22, 2026" description="v0.1.26" tags={["CLI", "Operations", "Security"]}>
   ## Zero-CVE Distroless Containers, Built-in `ping`, and Native Cluster Config
 
