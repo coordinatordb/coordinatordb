@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.1.26] - 2026-12-22
+
+### Added
+
+- **Built-in `coordinator-db ping` health probe subcommand (`coordinator-cli`):**
+  - Added a blocking `std::net` `coordinator-db ping` subcommand with zero new runtime dependencies for container `HEALTHCHECK`s and Kubernetes probes without `curl` or a shell:
+    - `--url URL` for plain `http://` `2xx` status probes (default `http://127.0.0.1:24702/ping`)
+    - `--addr HOST:PORT` for HTTP (`http://HOST:PORT/ping`) or raw TCP connect probes when combined with `--tcp` (default TCP target `127.0.0.1:24700`)
+    - `--config PATH` to auto-detect the HTTP `/ping` or native TCP listener from `config.xml` (mapping wildcard `0.0.0.0` / `::` to loopback)
+    - `--timeout SECONDS` (default `5`, range `1`–`86400`) enforcing a single wall-clock deadline and mapping failures to `CONFIGURATION_ERROR`, `TIMEOUT_EXCEEDED`, `IO_ERROR`, or `PROTOCOL_ERROR`
+- **Native Kubernetes-friendly `<cluster>` XML configuration (`coordinator-cli`):**
+  - Added three backwards-compatible `<cluster>` capabilities so StatefulSet pods and bare-metal clusters can mount a single static read-only `config.xml` without shell templating or secret duplication:
+    - `<secret_file>` in `<self>`, `<node>`, and `<replica>` (resolved relative to `config.xml`, whitespace-trimmed, non-empty, mutually exclusive with `<secret>`, `<user>`, and `<password>`)
+    - Strict post-XML `${ENV_VAR}` expansion (`[A-Za-z_][A-Za-z0-9_]*`) scoped exclusively to `<self><id>` and `<self><address>`
+    - Automatic self-exclusion when a shared `<nodes>` list contains a `<node>` whose `<id>` matches `<self><id>` (validating the entry, adopting omitted `<self><address>`/`<self><replicas>`, and rejecting duplicates or address mismatches)
+
+### Security
+
+- **Zero-CVE distroless container runtime and automated Trivy release gating (`Dockerfile`, `Dockerfile.release`, `docker-compose.yml`, `.github/workflows/release.yml`):**
+  - Replaced the `debian:bookworm-slim` runtime stage (along with `curl`, `apt`, and `/bin/sh`) with `cgr.dev/chainguard/glibc-dynamic:latest` running as numeric non-root `10001:10001` with preserved Wolfi CA certificates and root-owned read-only `/usr/local/bin/coordinator-db`.
+  - Replaced `curl` shell-form container and Docker Compose health checks with exec-form `["/usr/local/bin/coordinator-db", "ping", "--config", "/etc/coordinatordb/config.xml", "--timeout", "3"]`.
+  - Added a `cgr.dev/chainguard/busybox:latest` native-platform build prep stage in `Dockerfile.release` (zero QEMU emulation) and a Trivy vulnerability scan gate (`CRITICAL,HIGH`) on published release images in `.github/workflows/release.yml`.
+
 ## [0.1.25] - 2026-12-22
 
 ### Added
@@ -21,30 +44,12 @@
     - `enable_join_reordering` (default `1`)
     - `enable_runtime_bloom_filters` (default `1`)
     - `runtime_filter_max_bytes` (default `8388608`, 8 MiB)
-- **Built-in `coordinator-db ping` health probe subcommand (`coordinator-cli`):**
-  - Added a blocking `std::net` `coordinator-db ping` subcommand with zero new runtime dependencies for container `HEALTHCHECK`s and Kubernetes probes without `curl` or a shell:
-    - `--url URL` for plain `http://` `2xx` status probes (default `http://127.0.0.1:24702/ping`)
-    - `--addr HOST:PORT` for HTTP (`http://HOST:PORT/ping`) or raw TCP connect probes when combined with `--tcp` (default TCP target `127.0.0.1:24700`)
-    - `--config PATH` to auto-detect the HTTP `/ping` or native TCP listener from `config.xml` (mapping wildcard `0.0.0.0` / `::` to loopback)
-    - `--timeout SECONDS` (default `5`, range `1`–`86400`) enforcing a single wall-clock deadline and mapping failures to `CONFIGURATION_ERROR`, `TIMEOUT_EXCEEDED`, `IO_ERROR`, or `PROTOCOL_ERROR`
-- **Native Kubernetes-friendly `<cluster>` XML configuration (`coordinator-cli`):**
-  - Added three backwards-compatible `<cluster>` capabilities so StatefulSet pods and bare-metal clusters can mount a single static read-only `config.xml` without shell templating or secret duplication:
-    - `<secret_file>` in `<self>`, `<node>`, and `<replica>` (resolved relative to `config.xml`, whitespace-trimmed, non-empty, mutually exclusive with `<secret>`, `<user>`, and `<password>`)
-    - Strict post-XML `${ENV_VAR}` expansion (`[A-Za-z_][A-Za-z0-9_]*`) scoped exclusively to `<self><id>` and `<self><address>`
-    - Automatic self-exclusion when a shared `<nodes>` list contains a `<node>` whose `<id>` matches `<self><id>` (validating the entry, adopting omitted `<self><address>`/`<self><replicas>`, and rejecting duplicates or address mismatches)
 
 ### Changed
 
 - **Modular executor architecture and window execution improvements (`coordinator-exec`):**
   - Decomposed the monolithic `ops/window.rs`, `ops/join.rs`, `ops/aggregate.rs`, and `ops/parallel.rs` files into cohesive submodule trees under `ops/window/`, `ops/join/`, `ops/aggregate/`, and `ops/parallel/`.
   - Upgraded general window ranking (`rank`, `dense_rank`, `percent_rank`, `cume_dist`) to O(N) peer-group iteration and bounded `ROWS` `Float64` `sum`/`avg` sliding frames to O(N) subtraction-free accumulation (preserving exact `NaN`, `Inf`, and magnitude semantics).
-
-### Security
-
-- **Zero-CVE distroless container runtime and automated Trivy release gating (`Dockerfile`, `Dockerfile.release`, `docker-compose.yml`, `.github/workflows/release.yml`):**
-  - Replaced the `debian:bookworm-slim` runtime stage (along with `curl`, `apt`, and `/bin/sh`) with `cgr.dev/chainguard/glibc-dynamic:latest` running as numeric non-root `10001:10001` with preserved Wolfi CA certificates and root-owned read-only `/usr/local/bin/coordinator-db`.
-  - Replaced `curl` shell-form container and Docker Compose health checks with exec-form `["/usr/local/bin/coordinator-db", "ping", "--config", "/etc/coordinatordb/config.xml", "--timeout", "3"]`.
-  - Added a `cgr.dev/chainguard/busybox:latest` native-platform build prep stage in `Dockerfile.release` (zero QEMU emulation) and a Trivy vulnerability scan gate (`CRITICAL,HIGH`) on published release images in `.github/workflows/release.yml`.
 
 ## [0.1.24] - 2026-12-19
 
@@ -1035,6 +1040,7 @@
 
 - **Documentation intro:** Fixed introductory documentation copy.
 
+[0.1.26]: https://github.com/coordinatordb/coordinatordb/compare/0.1.25...0.1.26
 [0.1.25]: https://github.com/coordinatordb/coordinatordb/compare/0.1.24...0.1.25
 [0.1.24]: https://github.com/coordinatordb/coordinatordb/compare/0.1.23...0.1.24
 [0.1.23]: https://github.com/coordinatordb/coordinatordb/compare/0.1.22...0.1.23

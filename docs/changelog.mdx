@@ -15,8 +15,33 @@ navigation:
 
 All notable changes to CoordinatorDB are documented on this page. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). See [Installation](./get-started/installation.mdx) to download or update `coordinator-db`.
 
-<Update label="December 22, 2026" description="v0.1.25" tags={["SQL", "Performance", "Storage", "Operations", "Security"]}>
-  ## Cost-Based Optimizer, Runtime Bloom Join Filters, and Distroless Container Security
+<Update label="December 22, 2026" description="v0.1.26" tags={["CLI", "Operations", "Security"]}>
+  ## Zero-CVE Distroless Containers, Built-in `ping`, and Native Cluster Config
+
+  ### Added
+
+  - **Built-in `coordinator-db ping` health probe subcommand:**
+    - Added a lightweight blocking `std::net` health probe subcommand for Docker `HEALTHCHECK`s and Kubernetes probes without requiring `curl` or a shell:
+      - `--url URL` for plain `http://` `2xx` status verification (default `http://127.0.0.1:24702/ping`)
+      - `--addr HOST:PORT` for HTTP (`http://HOST:PORT/ping`) or raw TCP connect checks when combined with `--tcp` (default `127.0.0.1:24700`)
+      - `--config PATH` for automatic HTTP/TCP endpoint detection from `config.xml` (mapping wildcard `0.0.0.0` and `::` bind hosts to loopback)
+      - `--timeout SECONDS` (default `5`, range `1`–`86400`) enforcing a single wall-clock deadline and exiting `0` (`Ok.`) or `1` with structured error codes
+  - **Native Kubernetes-friendly `<cluster>` XML configuration:**
+    - Added backwards-compatible `<cluster>` features so every StatefulSet pod or bare-metal cluster member can share one read-only `config.xml` without init-container templating:
+      - `<secret_file>` in `<self>`, `<node>`, and `<replica>` (resolved relative to `config.xml`, whitespace-trimmed, mutually exclusive with `<secret>`, `<user>`, and `<password>`)
+      - Strict post-XML `${ENV_VAR}` expansion (`[A-Za-z_][A-Za-z0-9_]*`) in `<self><id>` and `<self><address>`
+      - Automatic self-exclusion when a shared `<nodes>` peer list includes this server's own `<id>`
+
+  ### Security
+
+  - **Zero-CVE distroless container images and release Trivy scanning:**
+    - Migrated `Dockerfile` and `Dockerfile.release` runtime stages from `debian:bookworm-slim` (with `curl` and `/bin/sh`) to distroless `cgr.dev/chainguard/glibc-dynamic:latest` running as numeric non-root `10001:10001` with Wolfi CA certificates and root-owned read-only `/usr/local/bin/coordinator-db`.
+    - Switched Docker and Docker Compose health checks to exec-form `["/usr/local/bin/coordinator-db", "ping", "--config", "/etc/coordinatordb/config.xml", "--timeout", "3"]`.
+    - Added a Trivy vulnerability gate (`CRITICAL,HIGH`) in the release workflow to verify published container images automatically.
+</Update>
+
+<Update label="December 22, 2026" description="v0.1.25" tags={["SQL", "Performance", "Storage"]}>
+  ## Cost-Based Optimizer and Runtime Bloom Join Filters
 
   ### Added
 
@@ -38,30 +63,12 @@ All notable changes to CoordinatorDB are documented on this page. The format is 
       - `enable_join_reordering` (default `1`)
       - `enable_runtime_bloom_filters` (default `1`)
       - `runtime_filter_max_bytes` (default `8388608`, 8 MiB)
-  - **Built-in `coordinator-db ping` health probe subcommand:**
-    - Added a lightweight blocking `std::net` health probe subcommand for Docker `HEALTHCHECK`s and Kubernetes probes without requiring `curl` or a shell:
-      - `--url URL` for plain `http://` `2xx` status verification (default `http://127.0.0.1:24702/ping`)
-      - `--addr HOST:PORT` for HTTP (`http://HOST:PORT/ping`) or raw TCP connect checks when combined with `--tcp` (default `127.0.0.1:24700`)
-      - `--config PATH` for automatic HTTP/TCP endpoint detection from `config.xml` (mapping wildcard `0.0.0.0` and `::` bind hosts to loopback)
-      - `--timeout SECONDS` (default `5`, range `1`–`86400`) enforcing a single wall-clock deadline and exiting `0` (`Ok.`) or `1` with structured error codes
-  - **Native Kubernetes-friendly `<cluster>` XML configuration:**
-    - Added backwards-compatible `<cluster>` features so every StatefulSet pod or bare-metal cluster member can share one read-only `config.xml` without init-container templating:
-      - `<secret_file>` in `<self>`, `<node>`, and `<replica>` (resolved relative to `config.xml`, whitespace-trimmed, mutually exclusive with `<secret>`, `<user>`, and `<password>`)
-      - Strict post-XML `${ENV_VAR}` expansion (`[A-Za-z_][A-Za-z0-9_]*`) in `<self><id>` and `<self><address>`
-      - Automatic self-exclusion when a shared `<nodes>` peer list includes this server's own `<id>`
 
   ### Changed
 
   - **Modular executor architecture and window performance:**
     - Decomposed the monolithic `ops/window.rs`, `ops/join.rs`, `ops/aggregate.rs`, and `ops/parallel.rs` files into cohesive submodule trees under `ops/window/`, `ops/join/`, `ops/aggregate/`, and `ops/parallel/`.
     - Upgraded general window ranking (`rank`, `dense_rank`, `percent_rank`, `cume_dist`) to O(N) peer-group iteration and bounded `ROWS` `Float64` `sum`/`avg` sliding frames to O(N) subtraction-free accumulation.
-
-  ### Security
-
-  - **Zero-CVE distroless container images and release Trivy scanning:**
-    - Migrated `Dockerfile` and `Dockerfile.release` runtime stages from `debian:bookworm-slim` (with `curl` and `/bin/sh`) to distroless `cgr.dev/chainguard/glibc-dynamic:latest` running as numeric non-root `10001:10001` with Wolfi CA certificates and root-owned read-only `/usr/local/bin/coordinator-db`.
-    - Switched Docker and Docker Compose health checks to exec-form `["/usr/local/bin/coordinator-db", "ping", "--config", "/etc/coordinatordb/config.xml", "--timeout", "3"]`.
-    - Added a Trivy vulnerability gate (`CRITICAL,HIGH`) in the release workflow to verify published container images automatically.
 </Update>
 
 <Update label="December 19, 2026" description="v0.1.24" tags={["Storage", "Operations", "CLI"]}>

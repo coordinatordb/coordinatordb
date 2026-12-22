@@ -66,12 +66,12 @@ docker run --rm -v "$(pwd)/config:/out" ghcr.io/coordinatordb/coordinatordb:late
   init --path /out
 ```
 
-Create `./config/users.xml` with hashed credentials (see [Secure Your Server](../security/secure-your-server.mdx)), pin an exact image tag (such as `:0.1.20`), and pass memory caps via `config.xml`:
+Create `./config/users.xml` with hashed credentials (see [Secure Your Server](../security/secure-your-server.mdx)), pin an exact image tag (such as `:0.1.26`), and pass memory caps via `config.xml`:
 
 ```yaml
 services:
   coordinatordb:
-    image: ghcr.io/coordinatordb/coordinatordb:0.1.20
+    image: ghcr.io/coordinatordb/coordinatordb:0.1.26
     container_name: coordinatordb
     restart: unless-stopped
     ports:
@@ -103,7 +103,7 @@ Instead, attach an `nginx` sidecar that shares the container's network namespace
 ```yaml
 services:
   coordinatordb:
-    image: ghcr.io/coordinatordb/coordinatordb:0.1.20
+    image: ghcr.io/coordinatordb/coordinatordb:0.1.26
     restart: unless-stopped
     ports:
       - "127.0.0.1:24700:24700"
