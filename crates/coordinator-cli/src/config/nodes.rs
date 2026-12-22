@@ -1,10 +1,13 @@
 /*!
  * Scalable object-based `<cluster>` XML configuration parser.
  *
- * Parses `<self>` (local node identity, personal `<secret>`, and local `<replicas>`),
+ * Parses `<self>` (local node identity with optional `${ENV_VAR}` expansion in `<id>`
+ * and `<address>`, personal `<secret>` or `<secret_file>`, and local `<replicas>`),
  * `<defaults>` (cluster-wide placement, disk threshold, error policy, and timeouts),
  * and `<nodes>` containing repeatable `<node>` entries (each with its own `<address>`,
- * personal `<secret>` or `<user>`/`<password>`, nested `<tls>`, overrides, and `<replicas>`).
+ * personal `<secret>`, `<secret_file>`, or `<user>`/`<password>`, nested `<tls>`,
+ * overrides, and `<replicas>`). Shared `<nodes>` lists may include this server's own
+ * `<id>`; the self-matching entry is validated and excluded from `remote_shards`.
  */
 
 use super::{DEFAULT_PORT, File, name, parse_bool};
@@ -97,20 +100,17 @@ impl<'a, 'input> File<'a, 'input> {
             None => ConsensusConfig::default(),
         };
 
-        let mut seen_ids = BTreeSet::new();
-        let self_node = match self_el {
-            Some(el) => self.parse_self_node(el, &defaults, &mut seen_ids)?,
-            None => {
-                let s = SelfNodeConfig {
-                    max_disk_usage_percent: defaults.max_disk_usage_percent,
-                    ..SelfNodeConfig::default()
-                };
-                seen_ids.insert(s.id.clone());
-                s
-            }
+        let mut seen_remote_ids = BTreeSet::new();
+        let mut self_node = match self_el {
+            Some(el) => self.parse_self_node(el, &defaults, &mut seen_remote_ids)?,
+            None => SelfNodeConfig {
+                max_disk_usage_percent: defaults.max_disk_usage_percent,
+                ..SelfNodeConfig::default()
+            },
         };
 
         let mut remote_shards = Vec::new();
+        let mut seen_self_in_nodes = false;
         if let Some(el) = nodes_el {
             self.no_attributes(el)?;
             for node_el in self.elements(el)? {
@@ -120,7 +120,75 @@ impl<'a, 'input> File<'a, 'input> {
                         format_args!("expected <node> inside <nodes>, not <{}>", name(node_el)),
                     ));
                 }
-                remote_shards.push(self.parse_remote_shard(node_el, &defaults, &mut seen_ids)?);
+                let (primary, replicas_el) = self.parse_endpoint(node_el, &defaults, true)?;
+                if primary.id == self_node.id {
+                    if seen_self_in_nodes {
+                        return Err(self.invalid(
+                            node_el,
+                            format_args!("duplicate node <id> \"{}\"", primary.id),
+                        ));
+                    }
+                    seen_self_in_nodes = true;
+                    match self_node.address.as_deref() {
+                        Some(self_addr) if self_addr != primary.address => {
+                            return Err(self.invalid(
+                                node_el,
+                                format_args!(
+                                    "<node> \"{}\" address \"{}\" does not match <self><address> \"{}\"",
+                                    primary.id, primary.address, self_addr
+                                ),
+                            ));
+                        }
+                        None => {
+                            self_node.address = Some(primary.address);
+                        }
+                        Some(_) => {}
+                    }
+                    if let Some(rep_el) = replicas_el {
+                        if !self_node.replicas.is_empty() {
+                            return Err(self.invalid(
+                                rep_el,
+                                format_args!(
+                                    "<node> \"{}\" cannot declare <replicas> when <self> already declares <replicas>",
+                                    self_node.id
+                                ),
+                            ));
+                        }
+                        let replicas = self.parse_replicas(
+                            rep_el,
+                            &defaults,
+                            &self_node.id,
+                            &mut seen_remote_ids,
+                        )?;
+                        if self_node.role == NodeRoleKind::Replica && !replicas.is_empty() {
+                            return Err(self.invalid(
+                                rep_el,
+                                format_args!(
+                                    "<self> with <role>replica</role> cannot declare nested <replicas>"
+                                ),
+                            ));
+                        }
+                        self_node.replicas = replicas;
+                    }
+                    continue;
+                }
+                if !seen_remote_ids.insert(primary.id.clone()) {
+                    return Err(self.invalid(
+                        node_el,
+                        format_args!("duplicate node <id> \"{}\"", primary.id),
+                    ));
+                }
+                let replicas = match replicas_el {
+                    Some(rep_el) => {
+                        self.parse_replicas(rep_el, &defaults, &self_node.id, &mut seen_remote_ids)?
+                    }
+                    None => Vec::new(),
+                };
+                remote_shards.push(RemoteShardConfig {
+                    id: primary.id.clone(),
+                    primary,
+                    replicas,
+                });
             }
         }
 
@@ -258,7 +326,7 @@ impl<'a, 'input> File<'a, 'input> {
         &self,
         el: Node<'a, 'input>,
         defaults: &ClusterDefaults,
-        seen_ids: &mut BTreeSet<String>,
+        seen_remote_ids: &mut BTreeSet<String>,
     ) -> CliResult<SelfNodeConfig> {
         self.no_attributes(el)?;
         let mut config = SelfNodeConfig {
@@ -267,6 +335,7 @@ impl<'a, 'input> File<'a, 'input> {
         };
         let mut seen = BTreeSet::new();
         let mut replicas_el = None;
+        let mut secret_file_el = None;
 
         for option in self.elements(el)? {
             let key = option.tag_name().name();
@@ -275,15 +344,15 @@ impl<'a, 'input> File<'a, 'input> {
             }
             match key {
                 "id" => {
-                    let value = self.value(option)?;
+                    let value = self.expand_env(option, self.value(option)?)?;
                     if value.is_empty() {
                         return Err(self.invalid(option, format_args!("<id> must not be empty")));
                     }
-                    config.id = value.to_owned();
+                    config.id = value;
                 }
                 "address" => {
-                    let value = self.value(option)?;
-                    config.address = Some(normalize_node_address(self, option, value)?);
+                    let value = self.expand_env(option, self.value(option)?)?;
+                    config.address = Some(normalize_node_address(self, option, &value)?);
                 }
                 "secret" => {
                     let value = self.value(option)?;
@@ -293,6 +362,9 @@ impl<'a, 'input> File<'a, 'input> {
                         );
                     }
                     config.secret = Some(value.to_owned());
+                }
+                "secret_file" => {
+                    secret_file_el = Some(option);
                 }
                 "role" => {
                     let value = self.value(option)?;
@@ -333,11 +405,17 @@ impl<'a, 'input> File<'a, 'input> {
             }
         }
 
-        if !seen_ids.insert(config.id.clone()) {
-            return Err(self.invalid(el, format_args!("duplicate node <id> \"{}\"", config.id)));
+        if config.secret.is_some() && secret_file_el.is_some() {
+            return Err(self.invalid(
+                el,
+                format_args!("<self> cannot combine <secret> and <secret_file>"),
+            ));
+        }
+        if let Some(sf_el) = secret_file_el {
+            config.secret = Some(self.secret_file(sf_el)?);
         }
         if let Some(rep_el) = replicas_el {
-            config.replicas = self.parse_replicas(rep_el, defaults, seen_ids)?;
+            config.replicas = self.parse_replicas(rep_el, defaults, &config.id, seen_remote_ids)?;
         }
         if config.role == NodeRoleKind::Replica && !config.replicas.is_empty() {
             return Err(self.invalid(
@@ -346,6 +424,69 @@ impl<'a, 'input> File<'a, 'input> {
             ));
         }
         Ok(config)
+    }
+
+    /**
+     * Expand `${ENV_VAR}` references strictly inside `<self><id>` and `<self><address>`.
+     *
+     * Literal values without `${` pass through untouched.
+     *
+     * # Errors
+     *
+     * Returns `CONFIGURATION_ERROR` naming the tag, variable, and position when `${` is
+     * unclosed, the variable name does not match `[A-Za-z_][A-Za-z0-9_]*`, the variable
+     * is unset or whitespace-only, or the expanded result is empty.
+     */
+    fn expand_env(&self, option: Node<'a, 'input>, raw: &str) -> CliResult<String> {
+        if !raw.contains("${") {
+            return Ok(raw.to_owned());
+        }
+        let tag = name(option);
+        let mut out = String::with_capacity(raw.len());
+        let mut rest = raw;
+        while let Some(start) = rest.find("${") {
+            out.push_str(&rest[..start]);
+            let after_open = &rest[start + 2..];
+            let Some(end) = after_open.find('}') else {
+                return Err(self.invalid(
+                    option,
+                    format_args!("<{tag}> has an unclosed environment variable reference"),
+                ));
+            };
+            let var_name = &after_open[..end];
+            if !is_valid_env_var_name(var_name) {
+                return Err(self.invalid(
+                    option,
+                    format_args!(
+                        "<{tag}> has invalid environment variable name \"${{{var_name}}}\""
+                    ),
+                ));
+            }
+            let Some(val) = (self.env)(var_name) else {
+                return Err(self.invalid(
+                    option,
+                    format_args!(
+                        "<{tag}> references unset environment variable \"${{{var_name}}}\""
+                    ),
+                ));
+            };
+            if val.trim().is_empty() {
+                return Err(self.invalid(
+                    option,
+                    format_args!(
+                        "<{tag}> references empty environment variable \"${{{var_name}}}\""
+                    ),
+                ));
+            }
+            out.push_str(&val);
+            rest = &after_open[end + 1..];
+        }
+        out.push_str(rest);
+        let trimmed = out.trim();
+        if trimmed.is_empty() {
+            return Err(self.invalid(option, format_args!("<{tag}> must not be empty")));
+        }
+        Ok(trimmed.to_owned())
     }
 
     fn parse_consensus_config(&self, el: Node<'a, 'input>) -> CliResult<ConsensusConfig> {
@@ -626,29 +767,12 @@ impl<'a, 'input> File<'a, 'input> {
         Ok(cfg)
     }
 
-    fn parse_remote_shard(
-        &self,
-        el: Node<'a, 'input>,
-        defaults: &ClusterDefaults,
-        seen_ids: &mut BTreeSet<String>,
-    ) -> CliResult<RemoteShardConfig> {
-        let (primary, replicas_el) = self.parse_endpoint(el, defaults, true, seen_ids)?;
-        let replicas = match replicas_el {
-            Some(rep_el) => self.parse_replicas(rep_el, defaults, seen_ids)?,
-            None => Vec::new(),
-        };
-        Ok(RemoteShardConfig {
-            id: primary.id.clone(),
-            primary,
-            replicas,
-        })
-    }
-
     fn parse_replicas(
         &self,
         el: Node<'a, 'input>,
         defaults: &ClusterDefaults,
-        seen_ids: &mut BTreeSet<String>,
+        self_id: &str,
+        seen_remote_ids: &mut BTreeSet<String>,
     ) -> CliResult<Vec<NodeEndpoint>> {
         self.no_attributes(el)?;
         let mut replicas = Vec::new();
@@ -662,7 +786,13 @@ impl<'a, 'input> File<'a, 'input> {
                     ),
                 ));
             }
-            let (endpoint, _) = self.parse_endpoint(child, defaults, false, seen_ids)?;
+            let (endpoint, _) = self.parse_endpoint(child, defaults, false)?;
+            if endpoint.id == self_id || !seen_remote_ids.insert(endpoint.id.clone()) {
+                return Err(self.invalid(
+                    child,
+                    format_args!("duplicate node <id> \"{}\"", endpoint.id),
+                ));
+            }
             replicas.push(endpoint);
         }
         Ok(replicas)
@@ -703,13 +833,13 @@ impl<'a, 'input> File<'a, 'input> {
         el: Node<'a, 'input>,
         defaults: &ClusterDefaults,
         allow_replicas: bool,
-        seen_ids: &mut BTreeSet<String>,
     ) -> CliResult<(NodeEndpoint, Option<Node<'a, 'input>>)> {
         self.no_attributes(el)?;
         let container_tag = el.tag_name().name();
         let mut id: Option<String> = None;
         let mut address: Option<String> = None;
         let mut secret: Option<String> = None;
+        let mut secret_file_el: Option<Node<'a, 'input>> = None;
         let mut user: Option<String> = None;
         let mut password: Option<String> = None;
         let mut tls = NodeTls::default();
@@ -744,6 +874,9 @@ impl<'a, 'input> File<'a, 'input> {
                         );
                     }
                     secret = Some(value.to_owned());
+                }
+                "secret_file" => {
+                    secret_file_el = Some(option);
                 }
                 "user" => {
                     let value = self.value(option)?;
@@ -788,10 +921,19 @@ impl<'a, 'input> File<'a, 'input> {
                 format_args!("<{container_tag}> requires an <address> element"),
             )
         })?;
-        if secret.is_some() && (user.is_some() || password.is_some()) {
+        if secret.is_some() && secret_file_el.is_some() {
             return Err(self.invalid(
                 el,
-                format_args!("<{container_tag}> cannot combine <secret> with <user> or <password>"),
+                format_args!("<{container_tag}> cannot combine <secret> and <secret_file>"),
+            ));
+        }
+        if (secret.is_some() || secret_file_el.is_some()) && (user.is_some() || password.is_some())
+        {
+            return Err(self.invalid(
+                el,
+                format_args!(
+                    "<{container_tag}> cannot combine <secret> or <secret_file> with <user> or <password>"
+                ),
             ));
         }
         if password.is_some() && user.is_none() {
@@ -800,6 +942,9 @@ impl<'a, 'input> File<'a, 'input> {
                 format_args!("<{container_tag}> with <password> also requires <user>"),
             ));
         }
+        if let Some(sf_el) = secret_file_el {
+            secret = Some(self.secret_file(sf_el)?);
+        }
 
         let auth = match (secret, user) {
             (Some(s), _) => NodeAuth::Secret(s),
@@ -807,9 +952,6 @@ impl<'a, 'input> File<'a, 'input> {
             (None, None) => NodeAuth::Anonymous,
         };
         let resolved_id = id.unwrap_or_else(|| address.clone());
-        if !seen_ids.insert(resolved_id.clone()) {
-            return Err(self.invalid(el, format_args!("duplicate node <id> \"{resolved_id}\"")));
-        }
 
         Ok((
             NodeEndpoint {
@@ -824,6 +966,15 @@ impl<'a, 'input> File<'a, 'input> {
             replicas_el,
         ))
     }
+}
+
+fn is_valid_env_var_name(var_name: &str) -> bool {
+    let mut bytes = var_name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
 fn parse_disk_percent(file: &File<'_, '_>, option: Node<'_, '_>, value: &str) -> CliResult<u8> {
@@ -930,7 +1081,7 @@ fn parse_valid_port(file: &File<'_, '_>, option: Node<'_, '_>, port_str: &str) -
 
 #[cfg(test)]
 mod tests {
-    use crate::config::tests::parse_text;
+    use crate::config::tests::{parse_file_with_env, parse_text, parse_text_with_env};
     use coordinator::ErrorCode;
     use coordinator_cluster::{NodeAuth, OnNodeError, PlacementKind};
     use std::path::Path;
@@ -1120,7 +1271,10 @@ mod tests {
             "<coordinator><cluster><nodes><node><id>no-addr</id></node></nodes></cluster></coordinator>",
             "<coordinator><cluster><nodes><node><address>10.0.0.2:24700</address><secret>s</secret><user>u</user></node></nodes></cluster></coordinator>",
             "<coordinator><cluster><nodes><node><address>10.0.0.2:24700</address><tls><ca>ca.pem</ca></tls></node></nodes></cluster></coordinator>",
-            "<coordinator><cluster><self><id>dup</id></self><nodes><node><id>dup</id><address>10.0.0.2:24700</address></node></nodes></cluster></coordinator>",
+            "<coordinator><cluster><self><id>dup</id></self><nodes><node><id>dup</id><address>10.0.0.2:24700</address></node><node><id>dup</id><address>10.0.0.2:24700</address></node></nodes></cluster></coordinator>",
+            "<coordinator><cluster><self><id>node-1</id><address>10.0.0.1:24700</address></self><nodes><node><id>node-1</id><address>10.0.0.2:24700</address></node></nodes></cluster></coordinator>",
+            "<coordinator><cluster><self><id>node-1</id></self><nodes><node><id>node-2</id><address>10.0.0.2:24700</address><replicas><replica><id>node-1</id><address>10.0.0.3:24700</address></replica></replicas></node></nodes></cluster></coordinator>",
+            "<coordinator><cluster><nodes><node><id>dup</id><address>10.0.0.2:24700</address></node><node><id>dup</id><address>10.0.0.3:24700</address></node></nodes></cluster></coordinator>",
             "<coordinator><cluster><nodes><node><address>10.0.0.2:0</address></node></nodes></cluster></coordinator>",
             "<coordinator><cluster><node><address>10.0.0.2:24700</address></node></cluster></coordinator>",
         ] {
@@ -1174,6 +1328,179 @@ mod tests {
             "<coordinator><cluster><consensus><failover_timeout_ms>100</failover_timeout_ms></consensus></cluster></coordinator>",
         ] {
             let err = parse_text(bad).unwrap_err();
+            assert_eq!(err.error_code(), ErrorCode::ConfigurationError, "{bad}");
+        }
+    }
+
+    #[test]
+    fn secret_file_reads_trimmed_secrets_and_enforces_mutual_exclusion() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret_dir = dir.path().join("secrets");
+        std::fs::create_dir_all(&secret_dir).unwrap();
+        std::fs::write(secret_dir.join("shared.key"), "  s3cr&t<\"val\">! \n").unwrap();
+        std::fs::write(secret_dir.join("empty.key"), "   \n\t ").unwrap();
+        let cfg_path = dir.path().join("config.xml");
+
+        let cfg = parse_file_with_env(
+            "<coordinator>\
+               <cluster>\
+                 <self>\
+                   <id>node-0</id>\
+                   <secret_file>secrets/shared.key</secret_file>\
+                 </self>\
+                 <nodes>\
+                   <node>\
+                     <id>node-1</id>\
+                     <address>10.0.0.2:24700</address>\
+                     <secret_file>secrets/shared.key</secret_file>\
+                     <replicas>\
+                       <replica>\
+                         <id>node-1-r1</id>\
+                         <address>10.0.0.3:24700</address>\
+                         <secret_file>secrets/shared.key</secret_file>\
+                       </replica>\
+                     </replicas>\
+                   </node>\
+                 </nodes>\
+               </cluster>\
+             </coordinator>",
+            &cfg_path,
+            &|_| None,
+        )
+        .unwrap();
+
+        assert_eq!(
+            cfg.cluster.self_node.secret.as_deref(),
+            Some("s3cr&t<\"val\">!")
+        );
+        assert_eq!(
+            cfg.cluster.remote_shards[0].primary.auth,
+            NodeAuth::Secret("s3cr&t<\"val\">!".into())
+        );
+        assert_eq!(
+            cfg.cluster.remote_shards[0].replicas[0].auth,
+            NodeAuth::Secret("s3cr&t<\"val\">!".into())
+        );
+
+        let missing = parse_file_with_env(
+            "<coordinator><cluster><self><id>n</id><secret_file>secrets/missing.key</secret_file></self></cluster></coordinator>",
+            &cfg_path,
+            &|_| None,
+        )
+        .unwrap_err();
+        assert_eq!(missing.error_code(), ErrorCode::IoError);
+
+        let empty = parse_file_with_env(
+            "<coordinator><cluster><self><id>n</id><secret_file>secrets/empty.key</secret_file></self></cluster></coordinator>",
+            &cfg_path,
+            &|_| None,
+        )
+        .unwrap_err();
+        assert_eq!(empty.error_code(), ErrorCode::ConfigurationError);
+
+        for invalid in [
+            "<coordinator><cluster><self><secret>a</secret><secret_file>secrets/shared.key</secret_file></self></cluster></coordinator>",
+            "<coordinator><cluster><nodes><node><address>10.0.0.2:24700</address><secret>a</secret><secret_file>secrets/shared.key</secret_file></node></nodes></cluster></coordinator>",
+            "<coordinator><cluster><nodes><node><address>10.0.0.2:24700</address><secret_file>secrets/shared.key</secret_file><user>u</user></node></nodes></cluster></coordinator>",
+        ] {
+            let err = parse_file_with_env(invalid, &cfg_path, &|_| None).unwrap_err();
+            assert_eq!(err.error_code(), ErrorCode::ConfigurationError, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn self_id_and_address_expand_env_vars_and_exclude_self_from_shared_nodes() {
+        let env = |key: &str| match key {
+            "POD_NAME" => Some("coordinatordb-1".to_owned()),
+            "EMPTY_VAR" => Some("   ".to_owned()),
+            _ => None,
+        };
+
+        let cfg = parse_text_with_env(
+            "<coordinator>\
+               <cluster>\
+                 <self>\
+                   <id>${POD_NAME}</id>\
+                   <address>${POD_NAME}.coordinatordb-headless.default.svc.cluster.local:24700</address>\
+                   <secret>${POD_NAME}</secret>\
+                   <role>primary</role>\
+                 </self>\
+                 <nodes>\
+                   <node>\
+                     <id>coordinatordb-0</id>\
+                     <address>coordinatordb-0.coordinatordb-headless.default.svc.cluster.local:24700</address>\
+                     <secret>peer-sec</secret>\
+                   </node>\
+                   <node>\
+                     <id>coordinatordb-1</id>\
+                     <address>coordinatordb-1.coordinatordb-headless.default.svc.cluster.local:24700</address>\
+                     <secret>peer-sec</secret>\
+                     <replicas>\
+                       <replica>\
+                         <id>coordinatordb-1-r1</id>\
+                         <address>10.0.0.11:24700</address>\
+                       </replica>\
+                     </replicas>\
+                   </node>\
+                   <node>\
+                     <id>coordinatordb-2</id>\
+                     <address>coordinatordb-2.coordinatordb-headless.default.svc.cluster.local:24700</address>\
+                     <secret>peer-sec</secret>\
+                   </node>\
+                 </nodes>\
+               </cluster>\
+             </coordinator>",
+            &env,
+        )
+        .unwrap();
+
+        assert_eq!(cfg.cluster.self_node.id, "coordinatordb-1");
+        assert_eq!(
+            cfg.cluster.self_node.address.as_deref(),
+            Some("coordinatordb-1.coordinatordb-headless.default.svc.cluster.local:24700")
+        );
+        // Secrets are never environment-expanded.
+        assert_eq!(cfg.cluster.self_node.secret.as_deref(), Some("${POD_NAME}"));
+        assert_eq!(cfg.cluster.self_node.replicas.len(), 1);
+        assert_eq!(cfg.cluster.self_node.replicas[0].id, "coordinatordb-1-r1");
+        let remote_ids: Vec<&str> = cfg
+            .cluster
+            .remote_shards
+            .iter()
+            .map(|shard| shard.id.as_str())
+            .collect();
+        assert_eq!(remote_ids, ["coordinatordb-0", "coordinatordb-2"]);
+
+        // Adopting missing <self><address> from the self-matching <node> entry.
+        let adopted = parse_text_with_env(
+            "<coordinator>\
+               <cluster>\
+                 <self><id>${POD_NAME}</id></self>\
+                 <nodes>\
+                   <node><id>coordinatordb-1</id><address>10.0.0.2:24700</address></node>\
+                 </nodes>\
+               </cluster>\
+             </coordinator>",
+            &env,
+        )
+        .unwrap();
+        assert_eq!(
+            adopted.cluster.self_node.address.as_deref(),
+            Some("10.0.0.2:24700")
+        );
+        assert!(adopted.cluster.remote_shards.is_empty());
+
+        for bad in [
+            "<coordinator><cluster><self><id>${UNSET}</id></self></cluster></coordinator>",
+            "<coordinator><cluster><self><id>${EMPTY_VAR}</id></self></cluster></coordinator>",
+            "<coordinator><cluster><self><id>${POD_NAME</id></self></cluster></coordinator>",
+            "<coordinator><cluster><self><id>${}</id></self></cluster></coordinator>",
+            "<coordinator><cluster><self><id>${123}</id></self></cluster></coordinator>",
+            "<coordinator><cluster><self><id>${FOO-BAR}</id></self></cluster></coordinator>",
+            "<coordinator><cluster><self><id>n1</id><address>${UNSET}:24700</address></self></cluster></coordinator>",
+            "<coordinator><cluster><self><id>coordinatordb-1</id><replicas><replica><id>r1</id><address>10.0.0.10:24700</address></replica></replicas></self><nodes><node><id>coordinatordb-1</id><address>10.0.0.2:24700</address><replicas><replica><id>r2</id><address>10.0.0.11:24700</address></replica></replicas></node></nodes></cluster></coordinator>",
+        ] {
+            let err = parse_text_with_env(bad, &env).unwrap_err();
             assert_eq!(err.error_code(), ErrorCode::ConfigurationError, "{bad}");
         }
     }

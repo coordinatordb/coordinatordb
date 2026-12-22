@@ -319,6 +319,23 @@ pub fn load(path: &Path) -> CliResult<Config> {
  * The `CONFIGURATION_ERROR`s of [`load`].
  */
 fn parse(text: &str, path: &Path) -> CliResult<Config> {
+    parse_with_env(text, path, &|key| std::env::var(key).ok())
+}
+
+/**
+ * Parse the text of a configuration file using a custom environment lookup for
+ * `${ENV_VAR}` expansion in `<cluster><self>`.
+ *
+ * # Errors
+ *
+ * The `CONFIGURATION_ERROR`s of [`load`], plus `IO_ERROR` if a referenced
+ * `<secret_file>` cannot be read.
+ */
+pub(super) fn parse_with_env(
+    text: &str,
+    path: &Path,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> CliResult<Config> {
     let document = Document::parse(text).map_err(|error| {
         Error::new(
             ErrorCode::ConfigurationError,
@@ -328,6 +345,7 @@ fn parse(text: &str, path: &Path) -> CliResult<Config> {
     let file = File {
         path,
         document: &document,
+        env,
     };
     let root = document.root_element();
     if root.tag_name().name() != "coordinator" {
@@ -399,10 +417,11 @@ fn parse(text: &str, path: &Path) -> CliResult<Config> {
     Ok(config)
 }
 
-/** A parsed configuration file: its path for errors and relative paths, and its tree. */
+/** A parsed configuration file: its path for errors and relative paths, its tree, and env lookup. */
 struct File<'a, 'input> {
     path: &'a Path,
     document: &'a Document<'input>,
+    env: &'a dyn Fn(&str) -> Option<String>,
 }
 
 impl<'a, 'input> File<'a, 'input> {
@@ -696,6 +715,33 @@ impl<'a, 'input> File<'a, 'input> {
         Ok(self.path.parent().unwrap_or(Path::new("/")).join(relative))
     }
 
+    /**
+     * Read a trimmed non-empty shared secret from the path named by `<secret_file>`.
+     *
+     * Relative paths resolve against the directory of the configuration file.
+     *
+     * # Errors
+     *
+     * * `CONFIGURATION_ERROR` when the element value is not a valid file path or the
+     *   file contains only whitespace.
+     * * `IO_ERROR` when the file cannot be read or is not valid UTF-8.
+     */
+    pub(super) fn secret_file(&self, option: Node<'a, 'input>) -> CliResult<String> {
+        let raw = self.value(option)?;
+        let path = self.file_path(option, raw)?;
+        let contents = std::fs::read_to_string(&path).map_err(|err| {
+            Error::from(err).with_context(format!("cannot read secret file {}", path.display()))
+        })?;
+        let secret = contents.trim();
+        if secret.is_empty() {
+            return Err(self.invalid(
+                option,
+                format_args!("<secret_file> {} is empty", path.display()),
+            ));
+        }
+        Ok(secret.to_owned())
+    }
+
     /** `CONFIGURATION_ERROR` when `node` has an attribute. */
     pub(super) fn no_attributes(&self, node: Node<'a, 'input>) -> CliResult<()> {
         match node.attributes().next() {
@@ -825,6 +871,23 @@ pub(super) mod tests {
     /** Parse `text` as if it were the file at [`PATH`]. */
     pub(super) fn parse_text(text: &str) -> CliResult<Config> {
         parse(text, Path::new(PATH))
+    }
+
+    /** Parse `text` as if it were at [`PATH`] with a deterministic environment lookup. */
+    pub(super) fn parse_text_with_env(
+        text: &str,
+        env: &dyn Fn(&str) -> Option<String>,
+    ) -> CliResult<Config> {
+        parse_with_env(text, Path::new(PATH), env)
+    }
+
+    /** Parse `text` as if it were at `path` with a deterministic environment lookup. */
+    pub(super) fn parse_file_with_env(
+        text: &str,
+        path: &Path,
+        env: &dyn Fn(&str) -> Option<String>,
+    ) -> CliResult<Config> {
+        parse_with_env(text, path, env)
     }
 
     /** Parse `<coordinator><logger>{options}</logger></coordinator>`. */

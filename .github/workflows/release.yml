@@ -194,6 +194,8 @@ jobs:
           set -euo pipefail
           {
             echo "release_tag=${RELEASE_TAG}"
+            echo "version=${RELEASE_TAG#v}"
+            echo "ghcr_image=ghcr.io/${GITHUB_REPOSITORY,,}"
             if [[ "${RELEASE_TAG}" == *-* ]]; then
               echo "is_latest=false"
             else
@@ -249,6 +251,16 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+
+      - name: Scan published Docker image for vulnerabilities (Trivy)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: "${{ steps.registries.outputs.ghcr_image }}:${{ steps.registries.outputs.version }}"
+          format: "table"
+          exit-code: "1"
+          ignore-unfixed: false
+          vuln-type: "os,library"
+          severity: "CRITICAL,HIGH"
 
       # Updating repository descriptions via the Docker Hub API requires a PAT
       # with Read, Write, Delete scope on DOCKERHUB_TOKEN.

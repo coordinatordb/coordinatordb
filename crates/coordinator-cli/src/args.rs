@@ -1,6 +1,8 @@
 /*! Command-line arguments for the server, interactive client, and batch queries. */
 
+use crate::config::{DEFAULT_HOST, DEFAULT_HTTP_PORT};
 use crate::connection_string::{ConnectionString, DEFAULT_PORT};
+use crate::ping::{DEFAULT_PING_TIMEOUT_SECS, validate_ping_url};
 use coordinator::{Error, ErrorCode};
 use std::borrow::Cow;
 use std::ffi::OsString;
@@ -13,6 +15,7 @@ pub const HELP: &str = "Usage:
                        [--no-watchdog | --watchdog-interval SECONDS --watchdog-failures COUNT]
   coordinator-db stop [--path PATH] [--config PATH] [--timeout SECONDS] [--force]
   coordinator-db status [--path PATH] [--config PATH]
+  coordinator-db ping [--url URL | --addr HOST:PORT [--tcp] | --config PATH [--tcp]] [--timeout SECONDS]
   coordinator-db backup [--path PATH] [--config PATH] --to DIRECTORY
                         [--remote-prefix PREFIX] [--remote-connection NAME]
                         [--base-backup DIRECTORY]
@@ -23,12 +26,15 @@ pub const HELP: &str = "Usage:
   coordinator-db [--tcp] [CONNECTION_STRING] [--query SQL | --queries-file PATH | SQL] [client options]
 
 Options:
-  --tcp                       Use native TCP (the default)
+  --tcp                       Use native TCP (default for client/query; raw TCP connect probe for ping)
   --ask-password              Prompt for a password on the terminal without echoing it
-  --addr HOST:PORT            Native listen address for serve/start (port 0 picks a free port)
+  --addr HOST:PORT            Native listen address for serve/start (port 0 picks a free port),
+                              or target HOST:PORT for ping (port 1..=65535)
+  --url URL                   Plain http:// URL for ping (default http://127.0.0.1:24702/ping)
   --path PATH                 Target directory for init, or database directory for server/backup/restore commands
   --force                     Overwrite existing files in init, or send SIGKILL in stop (immediately, or after --timeout)
-  --timeout SECONDS           Readiness timeout for start (default 60) or graceful shutdown wait for stop (default 30)
+  --timeout SECONDS           Readiness timeout for start (default 60), graceful shutdown wait for stop (default 30),
+                              or overall probe deadline for ping (default 5)
   --no-watchdog               Disable the auto-restarting watchdog supervisor in start
   --watchdog-interval SECONDS Watchdog heartbeat interval for start (default 5)
   --watchdog-failures COUNT   Consecutive missed watchdog intervals before restarting a hung server (default 3)
@@ -87,6 +93,17 @@ pub struct ConsoleOptions {
     pub settings: Vec<coordinator_sql::Setting>,
 }
 
+/** Target endpoint resolved by `coordinator-db ping`. */
+#[derive(Debug, PartialEq, Eq)]
+pub enum PingTarget {
+    /** Plain `http://` URL probed with `GET` expecting a 2xx response status. */
+    HttpUrl(String),
+    /** Raw TCP `host:port` endpoint probed with a TCP connect handshake. */
+    TcpAddr(String),
+    /** Server XML configuration whose HTTP or native TCP endpoint is auto-detected. */
+    Config { path: PathBuf, force_tcp: bool },
+}
+
 #[derive(Debug)]
 pub enum Command {
     Help,
@@ -118,6 +135,10 @@ pub enum Command {
     Status {
         db: Option<PathBuf>,
         config: Option<PathBuf>,
+    },
+    Ping {
+        target: PingTarget,
+        timeout_secs: u64,
     },
     Backup {
         db: Option<PathBuf>,
@@ -170,6 +191,7 @@ enum Mode {
     Start,
     Stop,
     Status,
+    Ping,
     Backup,
     Restore,
     Client,
@@ -199,6 +221,7 @@ pub fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Usage
         Some("start") => Mode::Start,
         Some("stop") => Mode::Stop,
         Some("status") => Mode::Status,
+        Some("ping") => Mode::Ping,
         Some("backup") => Mode::Backup,
         Some("restore") => Mode::Restore,
         Some("client") => Mode::Client,
@@ -209,6 +232,8 @@ pub fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Usage
     }
     let is_client_mode = matches!(mode, Mode::Client | Mode::Query);
     let mut addr = None;
+    let mut ping_url = None;
+    let mut ping_tcp = false;
     let mut db = None;
     let mut force = false;
     let mut timeout = None;
@@ -234,25 +259,49 @@ pub fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Usage
         match text {
             Some("-h" | "--help") => return Ok(Command::Help),
             Some("-v" | "--version") => return Ok(Command::Version),
-            Some("--addr") if matches!(mode, Mode::Serve | Mode::Start) => {
+            Some("--addr") if matches!(mode, Mode::Serve | Mode::Start | Mode::Ping) => {
                 let value = args
                     .next()
                     .ok_or_else(|| usage("--addr requires HOST:PORT", false))?
                     .into_string()
                     .map_err(|_| usage("--addr must be UTF-8", false))?;
                 check_addr(&value)?;
+                if mode == Mode::Ping
+                    && value
+                        .rsplit_once(':')
+                        .and_then(|(_, port)| port.parse::<u16>().ok())
+                        == Some(0)
+                {
+                    return Err(usage(
+                        "--addr port must be between 1 and 65535 for ping",
+                        false,
+                    ));
+                }
                 addr = Some(value);
             }
+            Some("--url") if mode == Mode::Ping => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| usage("--url requires URL", false))?
+                    .into_string()
+                    .map_err(|_| usage("--url must be UTF-8", false))?;
+                let validated = validate_ping_url(&value).map_err(|error| UsageError {
+                    error,
+                    show_help: false,
+                })?;
+                ping_url = Some(validated);
+            }
             Some("--tcp") if is_client_mode => {}
+            Some("--tcp") if mode == Mode::Ping => ping_tcp = true,
             Some("--ask-password") if is_client_mode => ask_password = true,
-            Some("--path") if !is_client_mode => {
+            Some("--path") if !is_client_mode && mode != Mode::Ping => {
                 db = Some(PathBuf::from(
                     args.next()
                         .ok_or_else(|| usage("--path requires a path", false))?,
                 ));
             }
             Some("--force") if matches!(mode, Mode::Init | Mode::Stop) => force = true,
-            Some("--timeout") if matches!(mode, Mode::Start | Mode::Stop) => {
+            Some("--timeout") if matches!(mode, Mode::Start | Mode::Stop | Mode::Ping) => {
                 let raw = args
                     .next()
                     .ok_or_else(|| usage("--timeout requires SECONDS", false))?
@@ -264,9 +313,10 @@ pub fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Usage
                         false,
                     )
                 })?;
-                if mode == Mode::Start && secs == 0 {
+                if matches!(mode, Mode::Start | Mode::Ping) && secs == 0 {
+                    let cmd = if mode == Mode::Start { "start" } else { "ping" };
                     return Err(usage(
-                        "--timeout must be at least 1 second for start",
+                        format!("--timeout must be at least 1 second for {cmd}"),
                         false,
                     ));
                 }
@@ -334,6 +384,7 @@ pub fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Usage
                         | Mode::Start
                         | Mode::Stop
                         | Mode::Status
+                        | Mode::Ping
                         | Mode::Backup
                         | Mode::Restore
                 ) =>
@@ -539,6 +590,45 @@ pub fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Usage
             force,
         },
         Mode::Status => Command::Status { db, config },
+        Mode::Ping => {
+            if ping_url.is_some() && (addr.is_some() || config.is_some() || ping_tcp) {
+                return Err(usage(
+                    "--url cannot be combined with --addr, --config, or --tcp",
+                    false,
+                ));
+            }
+            if addr.is_some() && config.is_some() {
+                return Err(usage("--addr cannot be combined with --config", false));
+            }
+            let target = if let Some(url) = ping_url {
+                PingTarget::HttpUrl(url)
+            } else if let Some(path) = config {
+                PingTarget::Config {
+                    path,
+                    force_tcp: ping_tcp,
+                }
+            } else if let Some(host_port) = addr {
+                if ping_tcp {
+                    PingTarget::TcpAddr(host_port)
+                } else {
+                    let constructed = format!("http://{host_port}/ping");
+                    let validated =
+                        validate_ping_url(&constructed).map_err(|error| UsageError {
+                            error,
+                            show_help: false,
+                        })?;
+                    PingTarget::HttpUrl(validated)
+                }
+            } else if ping_tcp {
+                PingTarget::TcpAddr(format!("{DEFAULT_HOST}:{DEFAULT_PORT}"))
+            } else {
+                PingTarget::HttpUrl(format!("http://{DEFAULT_HOST}:{DEFAULT_HTTP_PORT}/ping"))
+            };
+            Command::Ping {
+                target,
+                timeout_secs: timeout.unwrap_or(DEFAULT_PING_TIMEOUT_SECS),
+            }
+        }
         Mode::Backup => Command::Backup {
             db,
             config,
@@ -1043,6 +1133,134 @@ mod tests {
             &["restore", "--from", "/b", "--base-backup", "/b0"][..],
             &["restore", "--from", "/b", "--remote-prefix"][..],
             &["restore", "--from", "/b", "--remote-connection"][..],
+        ] {
+            let error = parse_args(invalid.iter().copied().map(OsString::from)).unwrap_err();
+            assert_eq!(
+                error.error.error_code(),
+                ErrorCode::ConfigurationError,
+                "{invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ping_parses_defaults_targets_and_rejects_invalid_combinations() {
+        let cmd = parse_args(["ping"].into_iter().map(OsString::from)).unwrap();
+        assert!(matches!(
+            cmd,
+            Command::Ping {
+                target: PingTarget::HttpUrl(ref url),
+                timeout_secs: 5,
+            } if url == "http://127.0.0.1:24702/ping"
+        ));
+
+        let cmd = parse_args(["ping", "--tcp"].into_iter().map(OsString::from)).unwrap();
+        assert!(matches!(
+            cmd,
+            Command::Ping {
+                target: PingTarget::TcpAddr(ref addr),
+                timeout_secs: 5,
+            } if addr == "127.0.0.1:24700"
+        ));
+
+        let cmd = parse_args(
+            ["ping", "--url", "http://[::1]:24702/ping", "--timeout", "3"]
+                .into_iter()
+                .map(OsString::from),
+        )
+        .unwrap();
+        assert!(matches!(
+            cmd,
+            Command::Ping {
+                target: PingTarget::HttpUrl(ref url),
+                timeout_secs: 3,
+            } if url == "http://[::1]:24702/ping"
+        ));
+
+        let cmd = parse_args(
+            ["ping", "--addr", "[::1]:24702"]
+                .into_iter()
+                .map(OsString::from),
+        )
+        .unwrap();
+        assert!(matches!(
+            cmd,
+            Command::Ping {
+                target: PingTarget::HttpUrl(ref url),
+                timeout_secs: 5,
+            } if url == "http://[::1]:24702/ping"
+        ));
+
+        let cmd = parse_args(
+            [
+                "ping",
+                "--addr",
+                "127.0.0.1:24700",
+                "--tcp",
+                "--timeout",
+                "10",
+            ]
+            .into_iter()
+            .map(OsString::from),
+        )
+        .unwrap();
+        assert!(matches!(
+            cmd,
+            Command::Ping {
+                target: PingTarget::TcpAddr(ref addr),
+                timeout_secs: 10,
+            } if addr == "127.0.0.1:24700"
+        ));
+
+        let cmd = parse_args(
+            ["ping", "--config", "/etc/coordinatordb/config.xml", "--tcp"]
+                .into_iter()
+                .map(OsString::from),
+        )
+        .unwrap();
+        assert!(matches!(
+            cmd,
+            Command::Ping {
+                target: PingTarget::Config {
+                    ref path,
+                    force_tcp: true,
+                },
+                timeout_secs: 5,
+            } if path == Path::new("/etc/coordinatordb/config.xml")
+        ));
+
+        for invalid in [
+            &["ping", "--url", "https://127.0.0.1:24702/ping"][..],
+            &["ping", "--url", "http://user:pw@127.0.0.1:24702/ping"][..],
+            &["ping", "--url", "http://127.0.0.1:24702/ping#frag"][..],
+            &["ping", "--url", "http://127.0.0.1:0/ping"][..],
+            &["ping", "--url", "http://127.0.0.1:24702/ping", "--tcp"][..],
+            &[
+                "ping",
+                "--url",
+                "http://127.0.0.1:24702/ping",
+                "--addr",
+                "127.0.0.1:24702",
+            ][..],
+            &[
+                "ping",
+                "--url",
+                "http://127.0.0.1:24702/ping",
+                "--config",
+                "config.xml",
+            ][..],
+            &[
+                "ping",
+                "--addr",
+                "127.0.0.1:24700",
+                "--config",
+                "config.xml",
+            ][..],
+            &["ping", "--addr", "127.0.0.1:0"][..],
+            &["ping", "--timeout", "0"][..],
+            &["ping", "--timeout", "86401"][..],
+            &["ping", "--path", "/var/lib/coordinatordb"][..],
+            &["ping", "extra"][..],
         ] {
             let error = parse_args(invalid.iter().copied().map(OsString::from)).unwrap_err();
             assert_eq!(

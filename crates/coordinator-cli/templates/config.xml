@@ -124,8 +124,12 @@
   <!-- Optional multi-node cluster & per-shard replication configuration with shards,
        replicas, and per-server secrets. When omitted (or when no remote <node>/<replica>
        entries exist and <role> is primary), this server handles queries strictly locally.
-       Every server can set its own <self><secret> so incoming inter-node and replication
-       connections authenticate without sharing a cluster-wide password.
+       Every server can set its own <self><secret> (or <secret_file> pointing to a
+       mounted secret file) so incoming inter-node and replication connections
+       authenticate without sharing a cluster-wide password.
+       In <self>, <id> and <address> support strict ${ENV_VAR} expansion (for example
+       ${POD_NAME} in a Kubernetes StatefulSet), and a shared <nodes> list may include
+       this server's own <id> (it is validated and automatically excluded from peers).
        On a dedicated replica node, set <role>replica</role> and <replica_of>node-1</replica_of>.
        <replication> options:
          mode: async | semi_sync

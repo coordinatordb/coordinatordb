@@ -5,7 +5,7 @@
 **CoordinatorDB** is a high-performance **columnar SQL database written in Rust** for trillion-scale analytics, native **BM25 full-text search**, **HNSW vector & hybrid search** (`rrf_score()`), and direct **Parquet / Arrow / CSV / JSON Lines / S3 / R2** queries — shipped in one single `coordinator-db` binary with minimal RAM usage and automatic disk spilling.
 
 - **Platforms:** `linux/amd64` and `linux/arm64`
-- **Runtime:** minimal `debian:bookworm-slim`, non-root `coordinator` (`UID 10001`), built-in `HEALTHCHECK`
+- **Runtime:** minimal distroless Wolfi/glibc runtime (`cgr.dev/chainguard/glibc-dynamic`), non-root `UID 10001`, built-in `coordinator-db ping` `HEALTHCHECK` (no shell or `curl`)
 - **GHCR mirror:** `ghcr.io/coordinatordb/coordinatordb`
 
 ---
@@ -73,7 +73,7 @@ services:
       # - ./config.xml:/etc/coordinatordb/config.xml:ro
       # - ./users.xml:/etc/coordinatordb/users.xml:ro
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:24702/ping"]
+      test: ["CMD", "/usr/local/bin/coordinator-db", "ping", "--config", "/etc/coordinatordb/config.xml", "--timeout", "3"]
       interval: 15s
       timeout: 3s
       retries: 3

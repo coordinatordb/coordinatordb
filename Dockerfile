@@ -12,7 +12,7 @@ RUN npm ci
 COPY crates/coordinator-playground/web/ ./
 RUN npm run build
 
-# Stage 2: Compile the release coordinator-db binary.
+# Stage 2: Compile the release coordinator-db binary and stage runtime directories.
 FROM rust:1-bookworm AS builder
 
 RUN apt-get update \
@@ -28,33 +28,17 @@ COPY --from=frontend /src/crates/coordinator-playground/web/dist ./crates/coordi
 
 RUN cargo build --release --locked -p coordinator-cli
 
-# Stage 3: Minimal non-root runtime image.
-FROM debian:bookworm-slim AS runtime
-
-LABEL org.opencontainers.image.title="CoordinatorDB" \
-      org.opencontainers.image.description="Single-binary columnar SQL database in Rust for trillion-scale analytics, native BM25 full-text, HNSW vector, and hybrid search." \
-      org.opencontainers.image.url="https://coordinatordb.com" \
-      org.opencontainers.image.documentation="https://coordinatordb.com" \
-      org.opencontainers.image.source="https://github.com/coordinatordb/coordinatordb" \
-      org.opencontainers.image.licenses="Elastic-2.0"
-
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl \
-    && rm -rf /var/lib/apt/lists/* \
-    && groupadd --system --gid 10001 coordinator \
-    && useradd --system --uid 10001 --gid coordinator --home-dir /var/lib/coordinatordb --shell /usr/sbin/nologin coordinator \
-    && mkdir -p /var/lib/coordinatordb/data /etc/coordinatordb \
-    && chown -R coordinator:coordinator /var/lib/coordinatordb /etc/coordinatordb
-
-COPY --from=builder /src/target/release/coordinator-db /usr/local/bin/coordinator-db
-COPY crates/coordinator-cli/templates/users.xml.example /etc/coordinatordb/users.xml.example
-
-# Default container configuration:
+# Stage writable runtime directories and default container configuration:
 # - Stores database files in /var/lib/coordinatordb/data (mounted volume)
 # - Listens on 0.0.0.0:24700 for native TCP connections
 # - Keeps HTTP/Playground on loopback (127.0.0.1:24702), as enforced by design
 # - Writes logs to stderr for `docker logs`
-RUN cat <<'EOF' > /etc/coordinatordb/config.xml
+RUN mkdir -p \
+        /rootfs/var/lib/coordinatordb/data \
+        /rootfs/etc/coordinatordb \
+        /rootfs/run/coordinatordb
+COPY --chmod=0644 crates/coordinator-cli/templates/users.xml.example /rootfs/etc/coordinatordb/users.xml.example
+RUN cat <<'EOF' > /rootfs/etc/coordinatordb/config.xml
 <coordinator>
   <storage>
     <data_dir>/var/lib/coordinatordb/data</data_dir>
@@ -78,9 +62,28 @@ RUN cat <<'EOF' > /etc/coordinatordb/config.xml
   </logger>
 </coordinator>
 EOF
-RUN chown coordinator:coordinator /etc/coordinatordb/config.xml /etc/coordinatordb/users.xml.example
+RUN chmod 0644 /rootfs/etc/coordinatordb/config.xml
 
-USER coordinator
+# Stage 3: Minimal distroless non-root runtime image (Wolfi glibc + CA bundle,
+# no shell or package manager). Preserves chainguard-baselayout's /etc/passwd,
+# /etc/group, /tmp (1777), and /etc/ssl/certs/ca-certificates.crt.
+FROM cgr.dev/chainguard/glibc-dynamic:latest AS runtime
+
+LABEL org.opencontainers.image.title="CoordinatorDB" \
+      org.opencontainers.image.description="Single-binary columnar SQL database in Rust for trillion-scale analytics, native BM25 full-text, HNSW vector, and hybrid search." \
+      org.opencontainers.image.url="https://coordinatordb.com" \
+      org.opencontainers.image.documentation="https://coordinatordb.com" \
+      org.opencontainers.image.source="https://github.com/coordinatordb/coordinatordb" \
+      org.opencontainers.image.licenses="Elastic-2.0"
+
+COPY --from=builder --chmod=0755 /src/target/release/coordinator-db /usr/local/bin/coordinator-db
+COPY --from=builder --chown=10001:10001 /rootfs/var/lib/coordinatordb /var/lib/coordinatordb
+COPY --from=builder --chown=10001:10001 /rootfs/etc/coordinatordb /etc/coordinatordb
+COPY --from=builder --chown=10001:10001 /rootfs/run/coordinatordb /run/coordinatordb
+
+ENV PATH="/usr/local/bin:/usr/bin:/bin"
+
+USER 10001:10001
 WORKDIR /var/lib/coordinatordb
 
 VOLUME ["/var/lib/coordinatordb"]
@@ -89,7 +92,7 @@ VOLUME ["/var/lib/coordinatordb"]
 EXPOSE 24700
 
 HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \
-    CMD curl -fsS http://127.0.0.1:24702/ping || exit 1
+    CMD ["/usr/local/bin/coordinator-db", "ping", "--config", "/etc/coordinatordb/config.xml", "--timeout", "3"]
 
 ENTRYPOINT ["/usr/local/bin/coordinator-db"]
 CMD ["serve", "--config", "/etc/coordinatordb/config.xml"]

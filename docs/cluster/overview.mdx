@@ -112,9 +112,10 @@ ORDER BY node_id;
 
 | Tag | Default | What It Sets |
 | --- | --- | --- |
-| `<id>` | `local` | Unique name for this node across the cluster. |
-| `<address>` | none | `host:port` that other nodes use to reach this server (port defaults to `24700`). |
-| `<secret>` | none | Private shared secret checked when peer nodes connect to this server. |
+| `<id>` | `local` | Unique name for this node across the cluster. Supports strict `${ENV_VAR}` expansion (for example `${POD_NAME}`). |
+| `<address>` | none | `host:port` that other nodes use to reach this server (port defaults to `24700`). Supports strict `${ENV_VAR}` expansion. |
+| `<secret>` | none | Private shared secret checked when peer nodes connect to this server. Mutually exclusive with `<secret_file>`. |
+| `<secret_file>` | none | Path to a file containing the trimmed shared secret (resolved relative to `config.xml`). Mutually exclusive with `<secret>`. |
 | `<role>` | `primary` | `primary` (accepts writes) or `replica` (read-only copy). |
 | `<replica_of>` | none | Primary shard `<id>` to follow when `<role>replica</role>`. |
 | `<weight>` | `1` | Relative node weight (`>= 1`). |
@@ -142,10 +143,13 @@ ORDER BY node_id;
 | --- | --- | --- |
 | `<id>` | No | Unique node ID (derived from `<address>` if omitted). |
 | `<address>` | Yes | Peer `host:port` (port defaults to `24700`). |
-| `<secret>` | No | The peer's `<self><secret>`. Cannot be combined with `<user>`/`<password>`. |
+| `<secret>` | No | The peer's `<self><secret>`. Cannot be combined with `<secret_file>` or `<user>`/`<password>`. |
+| `<secret_file>` | No | Path to a file containing the peer's trimmed shared secret (resolved relative to `config.xml`). Cannot be combined with `<secret>` or `<user>`/`<password>`. |
 | `<user>` / `<password>` | No | `users.xml` credentials for connecting to this peer (`<password>` requires `<user>`). |
 | `<tls><enabled>` / `<ca>` | No | Encrypt peer traffic with TLS (`<ca>` requires `<enabled>true</enabled>`). |
 | `<weight>` | No (`1`) | Node weight (`>= 1`). |
 | `<max_disk_usage_percent>` | No | Overrides `<defaults><max_disk_usage_percent>` for this node. |
 | `<timeout_ms>` | No | Overrides `<defaults><timeout_ms>` for this node. |
 | `<replicas>` | No | Nested `<replica>` entries for a remote primary `<node>`. |
+
+Shared `<nodes>` peer lists may include this server's own `<id>`: the self-matching `<node>` is validated, supplies `<self><address>` or `<self><replicas>` if omitted in `<self>`, and is automatically excluded from remote peers.

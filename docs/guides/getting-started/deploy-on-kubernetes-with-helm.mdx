@@ -194,7 +194,7 @@ affinity:
           topologyKey: kubernetes.io/hostname
 ```
 
-An init container renders each pod's `config.xml` with stable headless DNS peer addresses (`<pod>.<release>-headless.<namespace>.svc.cluster.local:24700`) and mounts the shared inter-node secret from a Kubernetes `Secret`.
+Each pod mounts the same read-only `config.xml` directly without an init container or `emptyDir` secret copy: `<self><id>` and `<self><address>` expand `${POD_NAME}` from the Kubernetes Downward API, `<secret_file>` reads the shared inter-node secret directly from the mounted Kubernetes `Secret`, and `<nodes>` lists all headless peer addresses (`<pod>.<release>-headless.<namespace>.svc.cluster.local:24700`) with automatic self-exclusion.
 
 Check cluster health and Raft leadership:
 

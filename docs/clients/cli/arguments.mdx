@@ -19,6 +19,7 @@ coordinator-db start [--addr HOST:PORT] [--path PATH] [--config PATH] [--timeout
                      [--no-watchdog | --watchdog-interval SECONDS --watchdog-failures COUNT]
 coordinator-db stop [--path PATH] [--config PATH] [--timeout SECONDS] [--force]
 coordinator-db status [--path PATH] [--config PATH]
+coordinator-db ping [--url URL | --addr HOST:PORT [--tcp] | --config PATH [--tcp]] [--timeout SECONDS]
 coordinator-db backup [--path PATH] [--config PATH] --to DIRECTORY
                       [--remote-prefix PREFIX] [--remote-connection NAME]
                       [--base-backup DIRECTORY]
@@ -34,9 +35,10 @@ coordinator-db [--tcp] [CONNECTION_STRING] [--query SQL | --queries-file PATH | 
 | Flag | Commands | Default | Description |
 | --- | --- | --- | --- |
 | `--path PATH` | `init`, `serve`, `start`, `stop`, `status`, `backup`, `restore` | — | Target directory for `init`, or database directory (overrides `<storage><data_dir>`). |
-| `--config PATH` | `serve`, `start`, `stop`, `status`, `backup`, `restore` | — | Explicit path to `config.xml`. |
-| `--addr HOST:PORT` | `serve`, `start` | `127.0.0.1:24700` | Native TCP listen address (port `0` selects an ephemeral port). Does not override `<http>`. |
-| `--timeout SECONDS` | `start`, `stop` | `60` (`start`), `30` (`stop`) | Readiness timeout in seconds for `start` (minimum `1`), or graceful shutdown wait after `SIGTERM` for `stop`. |
+| `--config PATH` | `serve`, `start`, `stop`, `status`, `ping`, `backup`, `restore` | — | Explicit path to `config.xml`. In `ping`, auto-detects HTTP `/ping` when `<http><enabled>` is `true` or native TCP otherwise (or when `--tcp` is passed). |
+| `--addr HOST:PORT` | `serve`, `start`, `ping` | `127.0.0.1:24700` | Native TCP listen address for `serve`/`start` (port `0` selects an ephemeral port; does not override `<http>`), or target `HOST:PORT` (port `1`–`65535`) for `ping`. |
+| `--url URL` | `ping` | `http://127.0.0.1:24702/ping` | Plain `http://` URL probed with `GET` (no userinfo or `#fragment`). Mutually exclusive with `--addr`, `--config`, and `--tcp`. |
+| `--timeout SECONDS` | `start`, `stop`, `ping` | `60` (`start`), `30` (`stop`), `5` (`ping`) | Readiness timeout in seconds for `start` (minimum `1`), graceful shutdown wait after `SIGTERM` for `stop`, or overall wall-clock probe deadline (`1`–`86400`) for `ping`. |
 | `--no-watchdog` | `start` | `false` | Disable the auto-restarting watchdog supervisor and run detached `serve` directly. Cannot combine with `--watchdog-interval` or `--watchdog-failures`. |
 | `--watchdog-interval SECONDS` | `start` | `5` | Watchdog heartbeat interval in seconds (`1`–`3600`). |
 | `--watchdog-failures COUNT` | `start` | `3` | Consecutive missed watchdog intervals (`1`–`100`) before terminating and restarting a hung server. |
@@ -53,7 +55,7 @@ coordinator-db [--tcp] [CONNECTION_STRING] [--query SQL | --queries-file PATH | 
 
 | Flag | Mode | Default | Description |
 | --- | --- | --- | --- |
-| `--tcp` | `client`, query | enabled | Use native TCP transport (the default). |
+| `--tcp` | `client`, query, `ping` | enabled (`client`/query), `false` (`ping`) | Use native TCP transport for `client`/query, or perform a raw TCP connect probe for `ping` (defaulting to `127.0.0.1:24700` when no `--addr` or `--config` is given). |
 | `CONNECTION_STRING` | `client`, query | `coordinatordb://default@127.0.0.1:24700/default` | `coordinatordb://` connection URI. |
 | `--ask-password` | `client`, query | `false` | Prompt for a password on `/dev/tty` without echoing. |
 | `-q, --query SQL` | query | — | Run SQL (repeatable; cannot combine with `--queries-file` or positional SQL). |
@@ -65,6 +67,24 @@ coordinator-db [--tcp] [CONNECTION_STRING] [--query SQL | --queries-file PATH | 
 | `--format NAME` | `client`, query | `table` / `tsv` | Default output format when no `FORMAT` or `\G` is specified (alias `--output-format`). |
 | `--vertical` | `client`, query | `false` | Shorthand for `--format one_field_per_line`. |
 | `-v, --version` | global | — | Print version and exit `0` (`-h, --help` prints usage). |
+
+## Health Probes (`coordinator-db ping`)
+
+`coordinator-db ping` is a lightweight blocking health probe built for container `HEALTHCHECK`s and Kubernetes probes without requiring `curl` or a shell:
+
+```bash
+# Default HTTP probe (http://127.0.0.1:24702/ping, 5s timeout)
+coordinator-db ping
+
+# Auto-detect HTTP or native TCP listener from config.xml
+coordinator-db ping --config /etc/coordinatordb/config.xml --timeout 3
+
+# Raw TCP connect probe (useful when HTTP is disabled or native TLS is enabled)
+coordinator-db ping --tcp --addr 127.0.0.1:24700 --timeout 5
+```
+
+- **Exit code `0`**: prints `Ok.` to `stdout` when the HTTP endpoint returns a `2xx` status or the TCP connect handshake succeeds.
+- **Exit code `1`**: prints a single-line `CoordinatorDB::Exception` to `stderr` with `CONFIGURATION_ERROR` (`5002`), `TIMEOUT_EXCEEDED` (`6005`), `IO_ERROR` (`3000`), or `PROTOCOL_ERROR` (`5001`).
 
 ## Dynamic Query Setting Flags
 

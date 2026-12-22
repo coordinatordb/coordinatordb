@@ -16,6 +16,9 @@
  *   `SIGKILL` when `--force` is given (see [`daemon`]).
  * - `coordinator-db status [--path PATH] [--config PATH]` reports whether a server is
  *   running for the data directory and exits `0` when running or `1` otherwise (see [`daemon`]).
+ * - `coordinator-db ping [--url URL | --addr HOST:PORT [--tcp] | --config PATH [--tcp]] [--timeout SECONDS]`
+ *   probes an HTTP or native TCP endpoint and prints `Ok.` with exit code `0` when healthy
+ *   (see [`ping`]).
  *   It logs its startup, every client that connects and leaves, every query, and
  *   every failure in the engine log format, to stderr and to the log files the
  *   configuration file names (see [`config`] and [`log`], with the host facts from
@@ -100,6 +103,7 @@ mod init;
 mod input;
 mod log;
 mod metastore;
+mod ping;
 mod playground;
 mod protocol;
 mod render;
@@ -199,6 +203,10 @@ fn main() -> ExitCode {
             force,
         } => daemon::stop(db, config, timeout, force),
         Command::Status { db, config } => daemon::status(db, config),
+        Command::Ping {
+            target,
+            timeout_secs,
+        } => ping::ping(target, timeout_secs),
         Command::Backup {
             db,
             config,
