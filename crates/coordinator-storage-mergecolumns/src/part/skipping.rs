@@ -393,6 +393,71 @@ pub(crate) fn prune(
     )
 }
 
+/**
+ * Compute part-wide `(min, max)` from a single-column `MinMax` skipping index when the part
+ * has at most `max_blocks` index blocks and none are invalidated.
+ *
+ * # Returns
+ *
+ * `Ok(Some((min, max, blocks_read)))` when all blocks were valid and at least one non-NULL
+ * value existed; `Ok(None)` when unavailable, invalidated, or exceeding `max_blocks`.
+ */
+pub(crate) fn minmax_bounds(
+    reader: &PartReader<'_>,
+    def: &SkippingIndex,
+    revision: u128,
+    max_blocks: usize,
+) -> Result<Option<(Value, Value, usize)>> {
+    if def.kind != SkippingIndexKind::MinMax
+        || matches!(def.data_type.base(), coordinator_types::DataType::Tuple(_))
+    {
+        return Ok(None);
+    }
+    let Some(meta) =
+        reader.meta().indexes.iter().find(|index| {
+            index.id == def.id && index.default_revision.is_none_or(|r| r == revision)
+        })
+    else {
+        return Ok(None);
+    };
+    if !meta.invalid.is_empty() {
+        return Ok(None);
+    }
+    let step = (def.granularity as u64).max(1);
+    let blocks = reader.meta().granules.div_ceil(step) as usize;
+    if blocks == 0 || blocks > max_blocks {
+        return Ok(None);
+    }
+    let mut best: Option<(Value, Value)> = None;
+    for ordinal in 0..blocks as u64 {
+        if reader.is_index_block_invalid(def, ordinal) {
+            return Ok(None);
+        }
+        let decoded = load_file(reader, def, ordinal)?;
+        if let Some((lo, hi)) = crate::skip_index::decode_minmax_bounds(&def.data_type, &decoded)? {
+            best = Some(match best {
+                None => (lo, hi),
+                Some((cur_lo, cur_hi)) => {
+                    let next_lo =
+                        if crate::key::compare_key_values(&def.data_type, &lo, &cur_lo).is_lt() {
+                            lo
+                        } else {
+                            cur_lo
+                        };
+                    let next_hi =
+                        if crate::key::compare_key_values(&def.data_type, &hi, &cur_hi).is_gt() {
+                            hi
+                        } else {
+                            cur_hi
+                        };
+                    (next_lo, next_hi)
+                }
+            });
+        }
+    }
+    Ok(best.map(|(lo, hi)| (lo, hi, blocks)))
+}
+
 /** Read each checksummed index slot once and share its classification across its granules. */
 fn visit_index<T>(
     reader: &PartReader<'_>,

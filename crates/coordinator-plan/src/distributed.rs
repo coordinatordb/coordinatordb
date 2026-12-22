@@ -81,6 +81,8 @@ pub struct DagPlanConfig {
     pub join_mode: DagJoinMode,
     /** Policy for distributed `GROUP BY` planning. */
     pub group_by_mode: DagGroupByMode,
+    /** Deterministic CBO and runtime-filter planning knobs shared by all shards. */
+    pub optimizer: crate::PlannerSettings,
 }
 
 impl Default for DagPlanConfig {
@@ -90,6 +92,7 @@ impl Default for DagPlanConfig {
             broadcast_threshold_bytes: DEFAULT_DAG_BROADCAST_THRESHOLD_BYTES,
             join_mode: DagJoinMode::Auto,
             group_by_mode: DagGroupByMode::Auto,
+            optimizer: crate::PlannerSettings::default(),
         }
     }
 }
@@ -426,7 +429,9 @@ pub fn build_distributed_dag(
     // and sort stages deterministically by `(wave, id)`.
     let total_waves = assign_waves(&mut builder.stages);
 
-    // Re-apply local intra-shard parallelism inside every stage fragment.
+    // Plan intra-stage runtime filters deterministically before intra-shard parallelization
+    // so every producer (`Join`) and consumer (`Scan`) strictly live in the same `DagStage`.
+    let cluster_provider = crate::ClusterStatsProvider::new(catalog, stats);
     for stage in &mut builder.stages {
         let mut stage_plan = Plan {
             root: std::mem::replace(&mut stage.root, PlanNode::SingleRow),
@@ -438,6 +443,14 @@ pub fn build_distributed_dag(
             generated: generated.clone(),
             triggers: Vec::new(),
         };
+        let mut next_rf_id = 0u32;
+        crate::cbo::plan_runtime_filters_in_node(
+            &mut stage_plan.root,
+            catalog,
+            &cluster_provider,
+            config.optimizer,
+            &mut next_rf_id,
+        );
         crate::compile::parallel::mark_parallel(catalog, &mut stage_plan);
         stage.root = stage_plan.root;
     }
@@ -4046,11 +4059,21 @@ fn hash_node_structure(node: &PlanNode, h: &mut u64) {
             fnv_mix_str(h, "SeqScan");
             fnv_mix(h, &s.db.0.to_le_bytes());
             fnv_mix_str(h, &s.table);
+            fnv_mix(h, &(s.runtime_filters.len() as u64).to_le_bytes());
+            for rf in &s.runtime_filters {
+                fnv_mix(h, &rf.id.0.to_le_bytes());
+                fnv_mix(h, &(rf.column as u64).to_le_bytes());
+            }
         }
         PlanNode::SortingKeyScan(s) => {
             fnv_mix_str(h, "KeyScan");
             fnv_mix(h, &s.db.0.to_le_bytes());
             fnv_mix_str(h, &s.table);
+            fnv_mix(h, &(s.runtime_filters.len() as u64).to_le_bytes());
+            for rf in &s.runtime_filters {
+                fnv_mix(h, &rf.id.0.to_le_bytes());
+                fnv_mix(h, &(rf.column as u64).to_le_bytes());
+            }
         }
         PlanNode::ExchangeScan { input_idx, types } => {
             fnv_mix_str(h, "ExScan");
@@ -4173,6 +4196,11 @@ fn hash_node_structure(node: &PlanNode, h: &mut u64) {
                     },
                 ],
             );
+            fnv_mix(h, &(j.runtime_filters.len() as u64).to_le_bytes());
+            for rf in &j.runtime_filters {
+                fnv_mix(h, &rf.id.0.to_le_bytes());
+                fnv_mix(h, &(rf.build_key_index as u64).to_le_bytes());
+            }
             hash_node_structure(&j.left, h);
             hash_node_structure(&j.right, h);
         }
@@ -4308,10 +4336,28 @@ fn format_stage_node(node: &PlanNode, depth: usize, out: &mut String) {
     }
     match node {
         PlanNode::SeqScan(s) => {
-            let _ = writeln!(out, "SeqScan({})", s.table);
+            if s.runtime_filters.is_empty() {
+                let _ = writeln!(out, "SeqScan({})", s.table);
+            } else {
+                let ids: Vec<String> = s
+                    .runtime_filters
+                    .iter()
+                    .map(|rf| format!("#{}", rf.id.0))
+                    .collect();
+                let _ = writeln!(out, "SeqScan({}) [rf={}]", s.table, ids.join(","));
+            }
         }
         PlanNode::SortingKeyScan(s) => {
-            let _ = writeln!(out, "SortingKeyScan({})", s.table);
+            if s.runtime_filters.is_empty() {
+                let _ = writeln!(out, "SortingKeyScan({})", s.table);
+            } else {
+                let ids: Vec<String> = s
+                    .runtime_filters
+                    .iter()
+                    .map(|rf| format!("#{}", rf.id.0))
+                    .collect();
+                let _ = writeln!(out, "SortingKeyScan({}) [rf={}]", s.table, ids.join(","));
+            }
         }
         PlanNode::ExchangeScan { input_idx, .. } => {
             let _ = writeln!(out, "ExchangeScan(inbox #{input_idx})");
@@ -4390,7 +4436,21 @@ fn format_stage_node(node: &PlanNode, depth: usize, out: &mut String) {
                 JoinStrategy::Asof { .. } => "Asof",
                 JoinStrategy::NestedLoop => "NestedLoop",
             };
-            let _ = writeln!(out, "Join({:?}, {strat})", j.join_type);
+            if j.runtime_filters.is_empty() {
+                let _ = writeln!(out, "Join({:?}, {strat})", j.join_type);
+            } else {
+                let ids: Vec<String> = j
+                    .runtime_filters
+                    .iter()
+                    .map(|rf| format!("#{}", rf.id.0))
+                    .collect();
+                let _ = writeln!(
+                    out,
+                    "Join({:?}, {strat}) [rf_build={}]",
+                    j.join_type,
+                    ids.join(",")
+                );
+            }
             format_stage_node(&j.left, depth + 1, out);
             format_stage_node(&j.right, depth + 1, out);
         }

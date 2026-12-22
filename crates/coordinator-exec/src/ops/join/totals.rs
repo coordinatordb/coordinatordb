@@ -2,6 +2,7 @@
  * Combine exact integer sums and counts across composite `(String, UInt64)` inner joins
  * without expanding duplicate matches, probing the left input in parallel across scan workers.
  */
+use super::runtime_filter::JoinRuntimeFilters;
 use super::*;
 
 #[derive(Clone, Copy)]
@@ -151,6 +152,8 @@ pub(super) fn build<'a>(
             number: *rn,
             value: right_value,
         },
+        text_key_index: text,
+        runtime_filters: &join.runtime_filters,
         totals,
         schema,
         done: false,
@@ -281,6 +284,8 @@ struct JoinTotals<'a> {
     env: Env<'a>,
     left: Side<'a>,
     right: Side<'a>,
+    text_key_index: usize,
+    runtime_filters: &'a [coordinator_plan::RuntimeFilterProducer],
     totals: Vec<Total>,
     schema: Arc<BlockSchema>,
     done: bool,
@@ -302,11 +307,16 @@ impl BlockCursor for JoinTotals<'_> {
         let mut raw_groups: HashMap<(u32, u64), Group> = HashMap::new();
         let mut max_num: u64 = 0;
         let mut held = Reservation::batched(rt.memory());
+        let mut rf_builders = JoinRuntimeFilters::start(self.runtime_filters, rt, false, None);
 
         while let Some(block) = self.right.input.next_block(rt)? {
             rt.check_deadline()?;
             let text = block.column(self.right.text)?;
             let nums = block.column(self.right.number)?;
+            if rf_builders.is_active() {
+                rf_builders.insert_single_column(self.text_key_index, text, false);
+                rf_builders.insert_single_column(1 - self.text_key_index, nums, false);
+            }
             let value = self.right.value.map(|r| block.column(r)).transpose()?;
             let read_text = text.string_reader();
             let nullable = text.data_type().holds_null() || nums.data_type().holds_null();
@@ -376,6 +386,7 @@ impl BlockCursor for JoinTotals<'_> {
             left_number: self.left.number,
             left_value: self.left.value,
         });
+        rf_builders.publish();
 
         let (mut count, mut left, mut right) = (0u64, 0u64, 0u64);
         if let Some(states) = super::super::parallel::run_scan_workers(

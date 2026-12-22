@@ -12,6 +12,7 @@ mod scan;
 mod search;
 mod settings;
 mod snapshot;
+mod stats;
 mod store;
 mod table;
 mod ttl;

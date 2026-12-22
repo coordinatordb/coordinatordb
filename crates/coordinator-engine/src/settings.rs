@@ -190,6 +190,22 @@ pub const QUERY_SETTINGS: &[QuerySettingDescriptor] = &[
         name: "shuffle_broadcast_threshold_bytes",
         kind: INTEGER,
     },
+    QuerySettingDescriptor {
+        name: "enable_cbo",
+        kind: QuerySettingKind::Boolean,
+    },
+    QuerySettingDescriptor {
+        name: "enable_join_reordering",
+        kind: QuerySettingKind::Boolean,
+    },
+    QuerySettingDescriptor {
+        name: "enable_runtime_bloom_filters",
+        kind: QuerySettingKind::Boolean,
+    },
+    QuerySettingDescriptor {
+        name: "runtime_filter_max_bytes",
+        kind: INTEGER,
+    },
 ];
 
 /** Whether the setting is supported by this engine. */
@@ -483,6 +499,10 @@ impl SqlEngine {
         }
         changed!(system_events_show_zero_values);
         changed!(allow_unfiltered_mutations);
+        changed!(enable_cbo);
+        changed!(enable_join_reordering);
+        changed!(enable_runtime_bloom_filters);
+        changed!(runtime_filter_max_bytes);
         macro_rules! changed_format {
             ($name:ident) => {
                 if forced(stringify!($name))
@@ -670,6 +690,18 @@ pub(crate) fn with_settings(base: QuerySettings, settings: &[Setting]) -> Result
             out.allow_unfiltered_mutations = boolean(setting)?;
             continue;
         }
+        if setting.name == "enable_cbo" {
+            out.enable_cbo = boolean(setting)?;
+            continue;
+        }
+        if setting.name == "enable_join_reordering" {
+            out.enable_join_reordering = boolean(setting)?;
+            continue;
+        }
+        if setting.name == "enable_runtime_bloom_filters" {
+            out.enable_runtime_bloom_filters = boolean(setting)?;
+            continue;
+        }
         if setting.name == "vector_search_index_fetch_multiplier" {
             out.vector_search_index_fetch_multiplier = finite_float(setting, 1.0, 1000.0)?;
             continue;
@@ -740,6 +772,7 @@ pub(crate) fn with_settings(base: QuerySettings, settings: &[Setting]) -> Result
             "max_limit_for_vector_search_queries" => {
                 out.max_limit_for_vector_search_queries = value
             }
+            "runtime_filter_max_bytes" => out.runtime_filter_max_bytes = value,
             _ => unreachable!("descriptor and QuerySettings field lists diverged"),
         }
     }

@@ -29,7 +29,7 @@ pub use coordinator::{
 };
 pub use coordinator_columns::WireCompression;
 pub use coordinator_plan::{
-    ClusterStats, DagGroupByMode, DagJoinMode, DagPlanConfig, DistributedDag,
+    ClusterStats, DagGroupByMode, DagJoinMode, DagPlanConfig, DistributedDag, PlannerSettings,
     format_distributed_dag,
 };
 pub use coordinator_replication::{

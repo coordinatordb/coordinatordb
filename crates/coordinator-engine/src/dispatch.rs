@@ -714,13 +714,24 @@ impl SqlEngine {
         self.plan_and_collect_with_finish(statement, true, params)
     }
 
+    /** Extract current CBO and runtime-filter planning knobs from active query settings. */
+    pub(crate) fn planner_settings(&self) -> coordinator_plan::PlannerSettings {
+        let qs = self.rt.query_settings();
+        coordinator_plan::PlannerSettings {
+            enable_cbo: qs.enable_cbo,
+            enable_join_reordering: qs.enable_join_reordering,
+            enable_runtime_bloom_filters: qs.enable_runtime_bloom_filters,
+            runtime_filter_max_bytes: qs.runtime_filter_max_bytes,
+        }
+    }
+
     fn plan_and_collect_with_finish(
         &mut self,
         statement: &Statement,
         finish: bool,
         params: &QueryParams,
     ) -> Result<Option<QueryResult>> {
-        let plan = self.planner.plan_for_snapshot_with_params(
+        let plan = self.planner.plan_for_snapshot_with_settings(
             statement,
             &self.snapshot,
             self.statement_input_resources(),
@@ -729,6 +740,7 @@ impl SqlEngine {
                 session: &self.session,
             }),
             params,
+            self.planner_settings(),
         )?;
         let rows = self.execute_plan_with_trigger_tx(statement, &plan, finish)?;
         if plan.result_columns.is_empty()

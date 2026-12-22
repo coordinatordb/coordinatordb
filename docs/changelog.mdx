@@ -2,7 +2,7 @@
 title: "Changelog"
 description: "Release history for CoordinatorDB covering new SQL features, storage improvements, replication, and bug fixes."
 language: en
-updatedAt: "2026-12-19T00:00:00Z"
+updatedAt: "2026-12-22T00:00:00Z"
 editable: false
 rss: true
 updatesPerPage: 5
@@ -15,8 +15,39 @@ navigation:
 
 All notable changes to CoordinatorDB are documented on this page. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). See [Installation](./get-started/installation.mdx) to download or update `coordinator-db`.
 
+<Update label="December 22, 2026" description="v0.1.25" tags={["SQL", "Performance", "Storage", "Operations"]}>
+  ## Cost-Based Optimizer, Join Reordering, and Runtime Bloom Join Filters
+
+  ### Added
+
+  - **Cost-Based Optimizer (CBO) and cost-based join reordering:**
+    - Added deterministic cardinality, selectivity, and physical cost estimation using per-table and per-column statistics (`null_count`, `distinct_count`, `min_value`, `max_value`, and `avg_byte_width`) collected without full-table scans across:
+      - `MergeColumns` (part metadata, primary-key stats, partition bounds, bounded `MinMax` skipping indexes, `LowCardinality` dictionaries, and a bounded granule-0 sample)
+      - `Memory` (O(1) version metadata and bounded live-block sampling)
+      - `VectorStore` (segment metadata and bounded sampling)
+      - Multi-node distributed DAG planning (deterministic `ClusterStats` with zero local disk reads)
+    - Added exact subset Dynamic Programming (left-deep and bushy trees) for reorderable `INNER`/`CROSS` join clusters up to 10 tables and a deterministic greedy fallback above 10 tables, optimizing join order and build/probe side orientation for CPU, I/O, hash-table memory, and L3-cache pressure while preserving all outer, semi, anti, `ASOF`, `LATERAL`, aggregation, window, and limit barriers.
+  - **Runtime Bloom + Min/Max join filters:**
+    - Added lock-free, memory-tracked runtime join filters (`MinMaxEnvelope`, exact `SmallKeySet` for up to 64 distinct keys, and 256-bit `SplitBlockBloom`) built on hash-join build sides and pushed down into probe-side scans:
+      - `MergeColumns` part pruning, primary-key granule pruning, `MinMax`/`Set`/`BloomFilter` skipping indexes, and key-first columnar filtering before reading payload columns
+      - `Memory` and `VectorStore` scan pruning
+      - Distributed remote shard pushdown (`IN` and `MinMax` predicates with local residual Bloom checks)
+    - Extended `EXPLAIN` to display CBO `Estimated rows` and `RuntimeFilter: build` / `RuntimeFilter: apply` annotations.
+    - Added four query settings (`SET` / `SETTINGS`, bringing the total to 41):
+      - `enable_cbo` (default `1`)
+      - `enable_join_reordering` (default `1`)
+      - `enable_runtime_bloom_filters` (default `1`)
+      - `runtime_filter_max_bytes` (default `8388608`, 8 MiB)
+
+  ### Changed
+
+  - **Modular executor architecture and window performance:**
+    - Decomposed the monolithic `ops/window.rs`, `ops/join.rs`, `ops/aggregate.rs`, and `ops/parallel.rs` files into cohesive submodule trees under `ops/window/`, `ops/join/`, `ops/aggregate/`, and `ops/parallel/`.
+    - Upgraded general window ranking (`rank`, `dense_rank`, `percent_rank`, `cume_dist`) to O(N) peer-group iteration and bounded `ROWS` `Float64` `sum`/`avg` sliding frames to O(N) subtraction-free accumulation.
+</Update>
+
 <Update label="December 19, 2026" description="v0.1.24" tags={["Storage", "Operations", "CLI"]}>
-  ## Durable S3 / Cloudflare R2 Object-Storage Backups and Native Copy
+  ## Durable S3 & Cloudflare R2 Backups and Official Go Client Docs
 
   ### Added
 

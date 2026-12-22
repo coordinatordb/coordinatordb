@@ -51,7 +51,7 @@ SETTINGS max_query_time = 30;
 | signup | 1 |
 :::
 
-## Query Settings Reference (All 37 Settings)
+## Query Settings Reference (All 41 Settings)
 
 ### Execution, Memory, and Mutations
 
@@ -68,6 +68,15 @@ SETTINGS max_query_time = 30;
 | `wait_for_alter` | integer (`>= 0`) | `1` | Whether `CHANGE TABLE` column mutations wait for completion (`0` async). |
 | `allow_unfiltered_mutations` | bool (`0` / `1`) | `0` | Allow `UPDATE` or `DELETE` without `WHERE` (blocked with `SYNTAX_ERROR` by default). |
 | `system_events_show_zero_values` | bool (`0` / `1`) | `0` | Include error codes with `0` occurrences in `system.errors`. |
+
+### Query Optimizer and Runtime Filters
+
+| Setting | Type | Default | Description |
+| --- | --- | --- | --- |
+| `enable_cbo` | bool (`0` / `1`) | `1` | Master switch enabling the Cost-Based Optimizer (CBO) for cardinality/cost estimation, join reordering, and runtime join filters. |
+| `enable_join_reordering` | bool (`0` / `1`) | `1` | Enable cost-based DP/greedy join reordering and build/probe side selection (requires `enable_cbo = 1`). |
+| `enable_runtime_bloom_filters` | bool (`0` / `1`) | `1` | Enable planning and execution of runtime Bloom + Min/Max join filters pushed down to table scans (requires `enable_cbo = 1`). |
+| `runtime_filter_max_bytes` | bytes (`>= 0`) | `8388608` (8 MiB) | Maximum memory budget per runtime Bloom filter (`0` disables runtime filters). |
 
 ### Distributed and Cluster Execution
 

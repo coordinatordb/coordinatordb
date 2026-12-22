@@ -1573,6 +1573,7 @@ impl<'a> RankedLimit<'a> {
             return Ok(());
         };
         let ranges = prepared.ranges();
+        let runtime_filters = rt.resolve_runtime_filters(&scan.runtime_filters);
         let request = ScanRequest {
             columns: scan.columns.as_deref(),
             prewhere: scan.prewhere.as_ref(),
@@ -1580,6 +1581,7 @@ impl<'a> RankedLimit<'a> {
             projection_ranges: &prepared.projection_ranges(),
             indexes: &scan.indexes,
             partition_filter: &scan.partition_filter,
+            runtime_filters: &runtime_filters,
             ..Default::default()
         };
         let variable_bytes = if budget > 0 {

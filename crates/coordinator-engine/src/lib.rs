@@ -62,7 +62,8 @@ pub use coordinator_exec::{Executor, RowCursor};
 pub use coordinator_plan::{
     ClusterStats, DEFAULT_DAG_BROADCAST_THRESHOLD_BYTES, DagGroupByMode, DagJoinMode,
     DagPlanConfig, DagStage, DistributedDag, ExchangeRouting, GatherSortKey, OutputChannel,
-    Privilege, SelectAccess, StageInput, StageOutput, StagePlacement, format_distributed_dag,
+    PlannerSettings, Privilege, SelectAccess, StageInput, StageOutput, StagePlacement,
+    format_distributed_dag,
 };
 pub use coordinator_plan::{Plan, Planner};
 pub use coordinator_sql::{Expr, Setting, Statement, StatementPrefix, TableFunctionArg, parse};

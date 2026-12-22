@@ -26,6 +26,36 @@ pub const MAX_MV_DEPTH: usize = 16;
 /** Maximum allowed nesting depth of recursive or chained SQL triggers. */
 pub const MAX_TRIGGER_DEPTH: usize = 16;
 
+/** Default maximum memory budget in bytes for one runtime Bloom filter (8 MiB). */
+pub const DEFAULT_RUNTIME_FILTER_MAX_BYTES: u64 = 8 * 1024 * 1024;
+
+/**
+ * Cost-Based Optimizer (CBO) and runtime-filter planning knobs threaded through
+ * [`PlanCtx`], [`QueryPlanner`](crate::QueryPlanner), and [`DagPlanConfig`](crate::DagPlanConfig).
+ */
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PlannerSettings {
+    /** Master switch enabling CBO cardinality/cost estimation and optimizations. */
+    pub enable_cbo: bool,
+    /** Enable DP/greedy join reordering and build/probe side selection. */
+    pub enable_join_reordering: bool,
+    /** Enable planning runtime Bloom + Min/Max join filters pushed down to scans. */
+    pub enable_runtime_bloom_filters: bool,
+    /** Maximum byte budget per runtime Bloom filter (`0` disables runtime filters). */
+    pub runtime_filter_max_bytes: u64,
+}
+
+impl Default for PlannerSettings {
+    fn default() -> Self {
+        Self {
+            enable_cbo: true,
+            enable_join_reordering: true,
+            enable_runtime_bloom_filters: true,
+            runtime_filter_max_bytes: DEFAULT_RUNTIME_FILTER_MAX_BYTES,
+        }
+    }
+}
+
 /**
  * Active substitution state while compiling one incremental materialized view's delta query:
  * replaces the first reference to `table_uuid` with `PlanNode::InsertedBatch { batch_id, types }`.
@@ -60,6 +90,10 @@ pub struct PlanCtx<'a> {
     pub(crate) storage: Option<coordinator_storage::StorageView<'a>>,
     /** Optional deterministic cluster-wide table stats for distributed join reordering. */
     pub(crate) cluster_stats: Option<&'a crate::ClusterStats>,
+    /** Optional engine-neutral statistics provider for CBO planning. */
+    pub(crate) stats_provider: Option<&'a dyn crate::cbo::PlanStatsProvider>,
+    /** Cost-Based Optimizer and runtime filter planning settings for this statement. */
+    pub(crate) settings: PlannerSettings,
     /** The user and SELECT policy shared by every nested planning pass. */
     pub access: crate::StatementAccess<'a>,
     /**
@@ -160,6 +194,8 @@ impl<'a> PlanCtx<'a> {
             catalog,
             storage: None,
             cluster_stats: None,
+            stats_provider: None,
+            settings: PlannerSettings::default(),
             access,
             view_database: None,
             insert_source: false,

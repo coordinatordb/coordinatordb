@@ -387,6 +387,7 @@ pub(crate) fn subquery_holder(def: &TableDef, db: DatabaseId) -> PlanNode {
         db,
         column_count: def.columns.len(),
         include_row_locator: false,
+        runtime_filters: Vec::new(),
     })
 }
 

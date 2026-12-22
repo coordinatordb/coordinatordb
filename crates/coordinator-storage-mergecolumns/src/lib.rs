@@ -18,6 +18,7 @@ mod scan;
 mod selector;
 mod settings;
 mod skip_index;
+mod stats;
 mod table;
 #[cfg(test)]
 mod testfiles;

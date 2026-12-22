@@ -20,7 +20,7 @@ use crate::transport::{
     MERGED_STREAM_CHANNEL_CAPACITY, MergedStreamItem, MultiShardStream, RemoteResultStream,
 };
 use coordinator_catalog::TableDef;
-use coordinator_columns::{Block, BlockSchema};
+use coordinator_columns::{Block, BlockSchema, RowSelection};
 use coordinator_expr::eval_block_prewhere;
 use coordinator_sql::Setting;
 use coordinator_storage::{
@@ -261,23 +261,27 @@ impl StorageTable for DistributedTable {
         let local_cursor = self.local.scan(ctx, &local_req)?;
         let plan = compile_remote_scan(&self.db_name, &self.def, request);
 
-        let memo_key = format!("{}|{}", self.current_db, plan.sql);
-        let cached = self
-            .memo
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&memo_key);
+        let remote = if plan.short_circuit_empty {
+            RemoteSource::Done
+        } else {
+            let memo_key = format!("{}|{}", self.current_db, plan.sql);
+            let cached = self
+                .memo
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&memo_key);
 
-        let remote = match cached {
-            Some(blocks) => RemoteSource::Cached { blocks, next: 0 },
-            None => RemoteSource::Live(LiveRemoteReader::new(
-                Arc::clone(&self.opener).open_merged_stream(
-                    &self.current_db,
-                    &plan.sql,
-                    &self.settings,
-                ),
-                Some((Arc::clone(&self.memo), memo_key)),
-            )),
+            match cached {
+                Some(blocks) => RemoteSource::Cached { blocks, next: 0 },
+                None => RemoteSource::Live(LiveRemoteReader::new(
+                    Arc::clone(&self.opener).open_merged_stream(
+                        &self.current_db,
+                        &plan.sql,
+                        &self.settings,
+                    ),
+                    Some((Arc::clone(&self.memo), memo_key)),
+                )),
+            }
         };
 
         Ok(Box::new(DistributedScanCursor {
@@ -300,7 +304,11 @@ impl StorageTable for DistributedTable {
             return Ok(None);
         };
         let plan = compile_remote_scan(&self.db_name, &self.def, req);
-        let remote_count = self.opener.shard_count();
+        let remote_count = if plan.short_circuit_empty {
+            0
+        } else {
+            self.opener.shard_count()
+        };
         Ok(Some(Arc::new(DistributedScanMorsels {
             local_morsels,
             remote_count,
@@ -429,6 +437,15 @@ struct DistributedScanCursor<'a> {
 
 impl DistributedScanCursor<'_> {
     fn next_remote_block(&mut self, schema: &Arc<BlockSchema>) -> Result<Option<Block>> {
+        if self
+            .plan
+            .runtime_filters
+            .iter()
+            .any(|rf| rf.filter.data().is_some_and(|d| d.is_empty()))
+        {
+            self.remote = RemoteSource::Done;
+            return Ok(None);
+        }
         loop {
             let Some(incoming) = self.remote.next_block()? else {
                 return Ok(None);
@@ -566,6 +583,15 @@ struct SingleShardRemoteCursor {
 
 impl SingleShardRemoteCursor {
     fn next_remote_block(&mut self, schema: &Arc<BlockSchema>) -> Result<Option<Block>> {
+        if self
+            .plan
+            .runtime_filters
+            .iter()
+            .any(|rf| rf.filter.data().is_some_and(|d| d.is_empty()))
+        {
+            self.stream = None;
+            return Ok(None);
+        }
         loop {
             let Some(stream) = self.stream.as_mut() else {
                 return Ok(None);
@@ -638,15 +664,15 @@ impl ScanCursor for SingleShardRemoteCursor {
 }
 
 /**
- * Place columns of a remote columnar [`Block`] zero-copy into `schema` according to `plan`
- * and evaluate `plan.residual_prewhere` when present.
+ * Place columns of a remote columnar [`Block`] zero-copy into `schema` according to `plan`,
+ * evaluate `plan.residual_prewhere` when present, and apply any Ready local `runtime_filters`.
  */
 fn map_remote_block(
     schema: &Arc<BlockSchema>,
     plan: &RemoteScanPlan,
     incoming: &Block,
 ) -> Result<Block> {
-    let block = if plan.select_dummy_one {
+    let mut block = if plan.select_dummy_one {
         Block::new(
             Arc::clone(schema),
             vec![None; schema.len()],
@@ -657,7 +683,29 @@ fn map_remote_block(
     };
     if let Some(ref prewhere) = plan.residual_prewhere {
         let mask = eval_block_prewhere(prewhere, &block)?;
-        return block.selected(mask.true_selection());
+        block = block.selected(mask.true_selection())?;
+    }
+    if !plan.runtime_filters.is_empty() && block.rows() > 0 {
+        let total = block.rows();
+        let mut sel = RowSelection::All;
+        for rf in plan.runtime_filters.iter() {
+            let Some(data) = rf.filter.data() else {
+                continue;
+            };
+            if data.is_empty() {
+                sel = RowSelection::range(0..0);
+                break;
+            }
+            if let Ok(col) = block.column(rf.column) {
+                sel = data.filter_column(col, sel);
+                if sel.len(total) == 0 {
+                    break;
+                }
+            }
+        }
+        if !matches!(sel, RowSelection::All) {
+            block = block.selected(sel)?;
+        }
     }
     Ok(block)
 }
@@ -794,5 +842,105 @@ mod tests {
         }
         assert_eq!(rows_second.len(), 3);
         assert_eq!(opener.opens.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn distributed_table_applies_and_pushes_runtime_filters() {
+        use coordinator_memory::MemoryTracker;
+        use coordinator_storage::{
+            DEFAULT_RUNTIME_FILTER_MAX_BYTES, RuntimeFilter, RuntimeFilterBinding,
+            RuntimeFilterBuilder,
+        };
+
+        let def = sample_def();
+        let memory = MemoryTracker::unlimited();
+
+        // 1. SmallSet runtime filter pushes `IN (...)` into remote SQL and filters remote rows locally.
+        let rf = Arc::new(RuntimeFilter::new(1, DataType::UInt64));
+        let mut builder =
+            RuntimeFilterBuilder::new(DataType::UInt64, DEFAULT_RUNTIME_FILTER_MAX_BYTES, &memory);
+        builder.insert_u64(2);
+        builder.insert_u64(99);
+        assert!(builder.finish_into(&rf));
+
+        let bindings = [RuntimeFilterBinding {
+            column: 0,
+            filter: Arc::clone(&rf),
+        }];
+        let req = ScanRequest {
+            columns: Some(&[1]),
+            runtime_filters: &bindings,
+            ..ScanRequest::default()
+        };
+        let plan = compile_remote_scan("default", &def, &req);
+        assert!(!plan.short_circuit_empty);
+        assert!(
+            plan.sql.contains("IN (2, 99)"),
+            "unexpected SQL: {}",
+            plan.sql
+        );
+        assert!(plan.projected_columns.contains(&0));
+        assert!(plan.projected_columns.contains(&1));
+
+        // Remote mock returns unfiltered rows (id=2 and id=3); local filter must drop id=3!
+        let local = Box::new(MockLocalTable {
+            def: def.clone(),
+            rows: vec![],
+        });
+        let opener = Arc::new(MockOpener {
+            shards: vec![Ok(Some(vec![
+                vec![Value::UInt64(2), Value::Int64(20)],
+                vec![Value::UInt64(3), Value::Int64(30)],
+            ]))],
+            on_error: OnNodeError::Fail,
+            opens: AtomicUsize::new(0),
+        });
+        let provider =
+            ClusterTableProvider::new(Arc::clone(&opener) as _, "default".into(), vec![]);
+        let wrapped = provider.wrap_table("default", &def, local).unwrap();
+
+        let files: Arc<dyn coordinator_files::FileStore> = Arc::new(MemFiles::new());
+        let ctx = ReadCtx::new(&files);
+        let mut rows = Vec::new();
+        let mut cur = wrapped.scan(ctx, &req).unwrap();
+        while let Some(r) = cur.next_row().unwrap() {
+            rows.push(r);
+        }
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][0], Value::UInt64(2));
+
+        // 2. Empty runtime filter short-circuits remote shard opens completely (0 RPCs).
+        let empty_rf = Arc::new(RuntimeFilter::new(2, DataType::UInt64));
+        let empty_b =
+            RuntimeFilterBuilder::new(DataType::UInt64, DEFAULT_RUNTIME_FILTER_MAX_BYTES, &memory);
+        assert!(empty_b.finish_into(&empty_rf));
+        let empty_bindings = [RuntimeFilterBinding {
+            column: 0,
+            filter: empty_rf,
+        }];
+        let empty_req = ScanRequest {
+            runtime_filters: &empty_bindings,
+            ..ScanRequest::default()
+        };
+        let opener2 = Arc::new(MockOpener {
+            shards: vec![Ok(Some(vec![vec![Value::UInt64(2), Value::Int64(20)]]))],
+            on_error: OnNodeError::Fail,
+            opens: AtomicUsize::new(0),
+        });
+        let provider2 =
+            ClusterTableProvider::new(Arc::clone(&opener2) as _, "default".into(), vec![]);
+        let wrapped2 = provider2
+            .wrap_table(
+                "default",
+                &def,
+                Box::new(MockLocalTable {
+                    def: def.clone(),
+                    rows: vec![],
+                }),
+            )
+            .unwrap();
+        let mut cur = wrapped2.scan(ctx, &empty_req).unwrap();
+        assert!(cur.next_row().unwrap().is_none());
+        assert_eq!(opener2.opens.load(Ordering::Relaxed), 0);
     }
 }

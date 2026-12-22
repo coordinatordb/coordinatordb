@@ -761,6 +761,13 @@ impl MergeColumnsTable {
             .copied()
             .filter(|position| {
                 early.contains(position)
+                    || req.runtime_filters.iter().any(|rf| {
+                        rf.column == *position
+                            && !rf.filter.is_bypassed()
+                            && rf
+                                .filter
+                                .is_compatible_with(&self.shape.def.columns[*position].data_type)
+                    })
                     || req.columns.is_none_or(|columns| columns.contains(position))
             })
             .collect();
@@ -1168,8 +1175,23 @@ impl StorageTable for MergeColumnsTable {
             && snapshot.schema.pending.is_empty()
         {
             let schema = Arc::make_mut(&mut snapshot.schema);
-            schema.null_maps = Arc::from(req.null_maps);
-            schema.lengths = Arc::from(req.lengths);
+            if req.runtime_filters.is_empty() {
+                schema.null_maps = Arc::from(req.null_maps);
+                schema.lengths = Arc::from(req.lengths);
+            } else {
+                schema.null_maps = req
+                    .null_maps
+                    .iter()
+                    .copied()
+                    .filter(|c| !req.runtime_filters.iter().any(|rf| rf.column == *c))
+                    .collect();
+                schema.lengths = req
+                    .lengths
+                    .iter()
+                    .copied()
+                    .filter(|c| !req.runtime_filters.iter().any(|rf| rf.column == *c))
+                    .collect();
+            }
         }
         let read = self.read_columns(req);
         let ranges: Vec<_> = req
@@ -1218,6 +1240,9 @@ impl StorageTable for MergeColumnsTable {
             req.prewhere,
             &parts,
         );
+        if !req.runtime_filters.is_empty() {
+            cursor.with_runtime_filters(req.runtime_filters);
+        }
         if req.include_row_locator {
             cursor.enable_row_locator(&snapshot.parts);
         }
@@ -1420,13 +1445,38 @@ impl StorageTable for MergeColumnsTable {
         if req.qbit.is_some() || req.text.is_some() || req.include_row_locator {
             return Ok(None);
         }
+        // Short-circuit immediately when an already-ready runtime filter is provably empty.
+        if req.runtime_filters.iter().any(|rf| {
+            rf.column < self.shape.def.columns.len()
+                && rf.filter.data().is_some_and(|data| {
+                    data.is_compatible_with(&self.shape.def.columns[rf.column].data_type)
+                        && data.is_empty()
+                })
+        }) {
+            return Ok(None);
+        }
         let mut snapshot = self.snapshot(ctx.files())?;
         if (!req.null_maps.is_empty() || !req.lengths.is_empty())
             && snapshot.schema.pending.is_empty()
         {
             let schema = Arc::make_mut(&mut snapshot.schema);
-            schema.null_maps = Arc::from(req.null_maps);
-            schema.lengths = Arc::from(req.lengths);
+            if req.runtime_filters.is_empty() {
+                schema.null_maps = Arc::from(req.null_maps);
+                schema.lengths = Arc::from(req.lengths);
+            } else {
+                schema.null_maps = req
+                    .null_maps
+                    .iter()
+                    .copied()
+                    .filter(|c| !req.runtime_filters.iter().any(|rf| rf.column == *c))
+                    .collect();
+                schema.lengths = req
+                    .lengths
+                    .iter()
+                    .copied()
+                    .filter(|c| !req.runtime_filters.iter().any(|rf| rf.column == *c))
+                    .collect();
+            }
         }
         let read = self.read_columns(req);
         let ranges: Vec<_> = req
@@ -1468,6 +1518,7 @@ impl StorageTable for MergeColumnsTable {
             req.indexes,
             req.projection_ranges,
             req.prewhere,
+            req.runtime_filters,
             &parts,
             morsel_rows,
         )?;
@@ -1771,6 +1822,22 @@ impl StorageTable for MergeColumnsTable {
         *self.listed.borrow_mut() = Some((active, outdated));
         parts.sort_by_key(|(name, _)| *name);
         Ok(Some(parts.into_iter().map(|(_, info)| info).collect()))
+    }
+
+    fn statistics(
+        &self,
+        ctx: ReadCtx<'_>,
+        request: &coordinator_storage::StatsRequest,
+    ) -> Result<coordinator_storage::TableStats> {
+        let snapshot = self.snapshot(ctx.files())?;
+        crate::stats::table_statistics(
+            ctx.files(),
+            self.id(),
+            snapshot.overlay,
+            &snapshot.schema,
+            &snapshot.parts,
+            request,
+        )
     }
 
     /**

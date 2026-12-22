@@ -12,13 +12,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use coordinator_catalog::TableDef;
-use coordinator_columns::{Block, BlockSchema};
+use coordinator_columns::{Block, BlockSchema, RowSelection};
 use coordinator_expr::EvalExpr;
 use coordinator_memory::MemoryTracker;
 use coordinator_storage::{
-    AddressedRows, OwnedTextScan, OwnedVectorScan, RowAddress, RowLocator, ScanCursor, ScanMorsels,
-    VectorAddress, VectorCandidate, VectorCandidateCursor, VectorMaterialization,
-    VectorScanMorsels,
+    AddressedRows, OwnedTextScan, OwnedVectorScan, RowAddress, RowLocator, RuntimeFilterBinding,
+    ScanCursor, ScanMorsels, VectorAddress, VectorCandidate, VectorCandidateCursor,
+    VectorMaterialization, VectorScanMorsels,
 };
 use coordinator_types::{Result, Row, Value};
 
@@ -26,13 +26,69 @@ use crate::payload_index::can_evaluate_filter_inline;
 use crate::segment::{Segment, SharedCosineCutoff};
 use crate::settings::Settings;
 
-/** Sequential cursor scanning one or more segments with optional `RowLocator` and payload-index prewhere pruning. */
+/** Check whether any runtime filter in `filters` is Ready with zero matching keys. */
+fn any_runtime_filter_empty(filters: &[RuntimeFilterBinding]) -> bool {
+    filters
+        .iter()
+        .any(|rf| rf.filter.data().is_some_and(|d| d.is_empty()))
+}
+
+/** Check whether a materialized row satisfies every Ready runtime filter in `filters`. */
+fn row_passes_runtime_filters(row: &Row, filters: &[RuntimeFilterBinding]) -> bool {
+    for rf in filters {
+        if let Some(data) = rf.filter.data() {
+            if data.is_empty() {
+                return false;
+            }
+            if let Some(val) = row.get(rf.column)
+                && !data.may_contain_value(val)
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/** Apply every Ready runtime filter in `filters` to `block`, returning `None` if 0 rows survive. */
+fn filter_block_with_runtime_filters(
+    block: Block,
+    filters: &[RuntimeFilterBinding],
+) -> Result<Option<Block>> {
+    if filters.is_empty() || block.rows() == 0 {
+        return Ok(Some(block));
+    }
+    let total = block.rows();
+    let mut sel = RowSelection::All;
+    for rf in filters {
+        let Some(data) = rf.filter.data() else {
+            continue;
+        };
+        if data.is_empty() {
+            return Ok(None);
+        }
+        if let Ok(col) = block.column(rf.column) {
+            sel = data.filter_column(col, sel);
+            if sel.len(total) == 0 {
+                return Ok(None);
+            }
+        }
+    }
+    if matches!(sel, RowSelection::All) {
+        Ok(Some(block))
+    } else {
+        Ok(Some(block.selected(sel)?))
+    }
+}
+
+/** Sequential cursor scanning one or more segments with optional `RowLocator`, payload-index prewhere, and runtime filters. */
 pub struct SegmentsCursor {
     table: TableDef,
     segments: Vec<Arc<Segment>>,
     columns: Option<Vec<usize>>,
     include_row_locator: bool,
     prewhere: Option<EvalExpr>,
+    runtime_filters: Arc<[RuntimeFilterBinding]>,
     seg_idx: usize,
     seg_initialized: bool,
     /** When `prewhere` evaluates inline for the current segment, holds ONLY matching live `doc_id`s. */
@@ -49,6 +105,7 @@ impl SegmentsCursor {
         columns: Option<Vec<usize>>,
         include_row_locator: bool,
         prewhere: Option<&EvalExpr>,
+        runtime_filters: Arc<[RuntimeFilterBinding]>,
     ) -> Self {
         Self {
             table,
@@ -56,6 +113,7 @@ impl SegmentsCursor {
             columns,
             include_row_locator,
             prewhere: prewhere.cloned(),
+            runtime_filters,
             seg_idx: 0,
             seg_initialized: false,
             filtered_docs: None,
@@ -82,17 +140,24 @@ impl SegmentsCursor {
 
 impl ScanCursor for SegmentsCursor {
     fn next_row(&mut self) -> Result<Option<Row>> {
+        if any_runtime_filter_empty(&self.runtime_filters) {
+            self.seg_idx = self.segments.len();
+            return Ok(None);
+        }
         while self.seg_idx < self.segments.len() {
             if !self.seg_initialized {
                 self.init_current_segment()?;
             }
             let seg = &self.segments[self.seg_idx];
             if let Some(ref docs) = self.filtered_docs {
-                if self.filtered_pos < docs.len() {
+                while self.filtered_pos < docs.len() {
                     let d = docs[self.filtered_pos];
                     self.filtered_pos += 1;
                     let mut row =
                         seg.read_row(&self.table, d, self.columns.as_deref(), &mut self.scratch)?;
+                    if !row_passes_runtime_filters(&row, &self.runtime_filters) {
+                        continue;
+                    }
                     if self.include_row_locator {
                         let loc = RowLocator::new(seg.meta.id, u64::from(d));
                         row.push(Value::from_u128(loc.to_u128()));
@@ -108,6 +173,9 @@ impl ScanCursor for SegmentsCursor {
                     }
                     let mut row =
                         seg.read_row(&self.table, d, self.columns.as_deref(), &mut self.scratch)?;
+                    if !row_passes_runtime_filters(&row, &self.runtime_filters) {
+                        continue;
+                    }
                     if self.include_row_locator {
                         let loc = RowLocator::new(seg.meta.id, u64::from(d));
                         row.push(Value::from_u128(loc.to_u128()));
@@ -123,13 +191,17 @@ impl ScanCursor for SegmentsCursor {
 
     fn next_block(&mut self, schema: &Arc<BlockSchema>) -> Result<Option<Block>> {
         const BATCH: usize = 8_192;
+        if any_runtime_filter_empty(&self.runtime_filters) {
+            self.seg_idx = self.segments.len();
+            return Ok(None);
+        }
         while self.seg_idx < self.segments.len() {
             if !self.seg_initialized {
                 self.init_current_segment()?;
             }
             let seg = &self.segments[self.seg_idx];
             if let Some(ref docs) = self.filtered_docs {
-                if self.filtered_pos < docs.len() {
+                while self.filtered_pos < docs.len() {
                     let end = (self.filtered_pos + BATCH).min(docs.len());
                     let slice = &docs[self.filtered_pos..end];
                     self.filtered_pos = end;
@@ -140,29 +212,39 @@ impl ScanCursor for SegmentsCursor {
                         self.columns.as_deref(),
                         self.include_row_locator,
                     )?;
-                    return Ok(Some(block));
+                    if let Some(filtered) =
+                        filter_block_with_runtime_filters(block, &self.runtime_filters)?
+                    {
+                        return Ok(Some(filtered));
+                    }
                 }
             } else {
-                let mut batch = Vec::with_capacity(
-                    BATCH.min(seg.meta.row_count.saturating_sub(self.doc_id) as usize),
-                );
-                while self.doc_id < seg.meta.row_count && batch.len() < BATCH {
-                    let d = self.doc_id;
-                    self.doc_id += 1;
-                    if !seg.tombstones.is_empty() && seg.tombstones.contains(d) {
-                        continue;
+                while self.doc_id < seg.meta.row_count {
+                    let mut batch = Vec::with_capacity(
+                        BATCH.min(seg.meta.row_count.saturating_sub(self.doc_id) as usize),
+                    );
+                    while self.doc_id < seg.meta.row_count && batch.len() < BATCH {
+                        let d = self.doc_id;
+                        self.doc_id += 1;
+                        if !seg.tombstones.is_empty() && seg.tombstones.contains(d) {
+                            continue;
+                        }
+                        batch.push(d);
                     }
-                    batch.push(d);
-                }
-                if !batch.is_empty() {
-                    let block = seg.read_block(
-                        &self.table,
-                        schema,
-                        &batch,
-                        self.columns.as_deref(),
-                        self.include_row_locator,
-                    )?;
-                    return Ok(Some(block));
+                    if !batch.is_empty() {
+                        let block = seg.read_block(
+                            &self.table,
+                            schema,
+                            &batch,
+                            self.columns.as_deref(),
+                            self.include_row_locator,
+                        )?;
+                        if let Some(filtered) =
+                            filter_block_with_runtime_filters(block, &self.runtime_filters)?
+                        {
+                            return Ok(Some(filtered));
+                        }
+                    }
                 }
             }
             self.seg_idx += 1;
@@ -172,6 +254,21 @@ impl ScanCursor for SegmentsCursor {
     }
 
     fn count(&mut self) -> Result<u64> {
+        if self
+            .runtime_filters
+            .iter()
+            .any(|rf| !rf.filter.is_bypassed())
+        {
+            if any_runtime_filter_empty(&self.runtime_filters) {
+                self.seg_idx = self.segments.len();
+                return Ok(0);
+            }
+            let mut total = 0u64;
+            while self.next_row()?.is_some() {
+                total += 1;
+            }
+            return Ok(total);
+        }
         let mut total = 0u64;
         while self.seg_idx < self.segments.len() {
             if !self.seg_initialized {
@@ -208,6 +305,7 @@ pub struct SegmentRangeMorsels {
     specs: Vec<RangeMorselSpec>,
     columns: Option<Vec<usize>>,
     include_row_locator: bool,
+    runtime_filters: Arc<[RuntimeFilterBinding]>,
 }
 
 impl SegmentRangeMorsels {
@@ -218,6 +316,7 @@ impl SegmentRangeMorsels {
         include_row_locator: bool,
         morsel_rows: u64,
         prewhere: Option<&EvalExpr>,
+        runtime_filters: Arc<[RuntimeFilterBinding]>,
     ) -> Result<Self> {
         let step = morsel_rows.clamp(4_096, u32::MAX as u64) as u32;
         let use_filter = prewhere.is_some_and(|p| can_evaluate_filter_inline(&table, &segments, p));
@@ -248,6 +347,7 @@ impl SegmentRangeMorsels {
             specs,
             columns,
             include_row_locator,
+            runtime_filters,
         })
     }
 }
@@ -264,6 +364,7 @@ impl ScanMorsels for SegmentRangeMorsels {
                 seg: &self.segments[*seg_idx],
                 columns: self.columns.as_deref(),
                 include_row_locator: self.include_row_locator,
+                runtime_filters: &self.runtime_filters,
                 doc_id: *start,
                 end: *end,
                 scratch: Vec::new(),
@@ -273,6 +374,7 @@ impl ScanMorsels for SegmentRangeMorsels {
                 seg: &self.segments[*seg_idx],
                 columns: self.columns.as_deref(),
                 include_row_locator: self.include_row_locator,
+                runtime_filters: &self.runtime_filters,
                 docs: docs.as_slice(),
                 pos: 0,
                 scratch: Vec::new(),
@@ -286,6 +388,7 @@ struct DocListCursor<'a> {
     seg: &'a Segment,
     columns: Option<&'a [usize]>,
     include_row_locator: bool,
+    runtime_filters: &'a [RuntimeFilterBinding],
     docs: &'a [u32],
     pos: usize,
     scratch: Vec<u8>,
@@ -293,61 +396,19 @@ struct DocListCursor<'a> {
 
 impl ScanCursor for DocListCursor<'_> {
     fn next_row(&mut self) -> Result<Option<Row>> {
-        if self.pos >= self.docs.len() {
+        if any_runtime_filter_empty(self.runtime_filters) {
+            self.pos = self.docs.len();
             return Ok(None);
         }
-        let d = self.docs[self.pos];
-        self.pos += 1;
-        let mut row = self
-            .seg
-            .read_row(self.table, d, self.columns, &mut self.scratch)?;
-        if self.include_row_locator {
-            let loc = RowLocator::new(self.seg.meta.id, u64::from(d));
-            row.push(Value::from_u128(loc.to_u128()));
-        }
-        Ok(Some(row))
-    }
-
-    fn next_block(&mut self, schema: &Arc<BlockSchema>) -> Result<Option<Block>> {
-        const BATCH: usize = 8_192;
-        if self.pos >= self.docs.len() {
-            return Ok(None);
-        }
-        let end = (self.pos + BATCH).min(self.docs.len());
-        let slice = &self.docs[self.pos..end];
-        self.pos = end;
-        let block = self.seg.read_block(
-            self.table,
-            schema,
-            slice,
-            self.columns,
-            self.include_row_locator,
-        )?;
-        Ok(Some(block))
-    }
-}
-
-struct SingleRangeCursor<'a> {
-    table: &'a TableDef,
-    seg: &'a Segment,
-    columns: Option<&'a [usize]>,
-    include_row_locator: bool,
-    doc_id: u32,
-    end: u32,
-    scratch: Vec<u8>,
-}
-
-impl ScanCursor for SingleRangeCursor<'_> {
-    fn next_row(&mut self) -> Result<Option<Row>> {
-        while self.doc_id < self.end {
-            let d = self.doc_id;
-            self.doc_id += 1;
-            if !self.seg.tombstones.is_empty() && self.seg.tombstones.contains(d) {
-                continue;
-            }
+        while self.pos < self.docs.len() {
+            let d = self.docs[self.pos];
+            self.pos += 1;
             let mut row = self
                 .seg
                 .read_row(self.table, d, self.columns, &mut self.scratch)?;
+            if !row_passes_runtime_filters(&row, self.runtime_filters) {
+                continue;
+            }
             if self.include_row_locator {
                 let loc = RowLocator::new(self.seg.meta.id, u64::from(d));
                 row.push(Value::from_u128(loc.to_u128()));
@@ -359,27 +420,101 @@ impl ScanCursor for SingleRangeCursor<'_> {
 
     fn next_block(&mut self, schema: &Arc<BlockSchema>) -> Result<Option<Block>> {
         const BATCH: usize = 8_192;
-        let mut batch =
-            Vec::with_capacity(BATCH.min(self.end.saturating_sub(self.doc_id) as usize));
-        while self.doc_id < self.end && batch.len() < BATCH {
+        if any_runtime_filter_empty(self.runtime_filters) {
+            self.pos = self.docs.len();
+            return Ok(None);
+        }
+        while self.pos < self.docs.len() {
+            let end = (self.pos + BATCH).min(self.docs.len());
+            let slice = &self.docs[self.pos..end];
+            self.pos = end;
+            let block = self.seg.read_block(
+                self.table,
+                schema,
+                slice,
+                self.columns,
+                self.include_row_locator,
+            )?;
+            if let Some(filtered) = filter_block_with_runtime_filters(block, self.runtime_filters)?
+            {
+                return Ok(Some(filtered));
+            }
+        }
+        Ok(None)
+    }
+}
+
+struct SingleRangeCursor<'a> {
+    table: &'a TableDef,
+    seg: &'a Segment,
+    columns: Option<&'a [usize]>,
+    include_row_locator: bool,
+    runtime_filters: &'a [RuntimeFilterBinding],
+    doc_id: u32,
+    end: u32,
+    scratch: Vec<u8>,
+}
+
+impl ScanCursor for SingleRangeCursor<'_> {
+    fn next_row(&mut self) -> Result<Option<Row>> {
+        if any_runtime_filter_empty(self.runtime_filters) {
+            self.doc_id = self.end;
+            return Ok(None);
+        }
+        while self.doc_id < self.end {
             let d = self.doc_id;
             self.doc_id += 1;
             if !self.seg.tombstones.is_empty() && self.seg.tombstones.contains(d) {
                 continue;
             }
-            batch.push(d);
+            let mut row = self
+                .seg
+                .read_row(self.table, d, self.columns, &mut self.scratch)?;
+            if !row_passes_runtime_filters(&row, self.runtime_filters) {
+                continue;
+            }
+            if self.include_row_locator {
+                let loc = RowLocator::new(self.seg.meta.id, u64::from(d));
+                row.push(Value::from_u128(loc.to_u128()));
+            }
+            return Ok(Some(row));
         }
-        if batch.is_empty() {
+        Ok(None)
+    }
+
+    fn next_block(&mut self, schema: &Arc<BlockSchema>) -> Result<Option<Block>> {
+        const BATCH: usize = 8_192;
+        if any_runtime_filter_empty(self.runtime_filters) {
+            self.doc_id = self.end;
             return Ok(None);
         }
-        let block = self.seg.read_block(
-            self.table,
-            schema,
-            &batch,
-            self.columns,
-            self.include_row_locator,
-        )?;
-        Ok(Some(block))
+        while self.doc_id < self.end {
+            let mut batch =
+                Vec::with_capacity(BATCH.min(self.end.saturating_sub(self.doc_id) as usize));
+            while self.doc_id < self.end && batch.len() < BATCH {
+                let d = self.doc_id;
+                self.doc_id += 1;
+                if !self.seg.tombstones.is_empty() && self.seg.tombstones.contains(d) {
+                    continue;
+                }
+                batch.push(d);
+            }
+            if batch.is_empty() {
+                return Ok(None);
+            }
+            let block = self.seg.read_block(
+                self.table,
+                schema,
+                &batch,
+                self.columns,
+                self.include_row_locator,
+            )?;
+            if let Some(filtered) = filter_block_with_runtime_filters(block, self.runtime_filters)?
+            {
+                return Ok(Some(filtered));
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -463,6 +598,7 @@ impl ScanMorsels for SearchMorsels {
             seg: &self.segments[morsel],
             columns: None,
             include_row_locator: false,
+            runtime_filters: &[],
             doc_id: 0,
             end: self.segments[morsel].meta.row_count,
             scratch: Vec::new(),

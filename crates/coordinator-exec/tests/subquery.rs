@@ -144,6 +144,7 @@ fn seqscan(table: &str, column_count: usize) -> PlanNode {
         table: table.to_string(),
         column_count,
         include_row_locator: false,
+        runtime_filters: Vec::new(),
     })
 }
 

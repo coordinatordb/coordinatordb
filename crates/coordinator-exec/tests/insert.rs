@@ -178,6 +178,7 @@ fn self_insert_reads_the_initial_snapshot_once() {
         table: "t".into(),
         column_count: 1,
         include_row_locator: false,
+        runtime_filters: Vec::new(),
     });
     support::execute(&mut session, &catalog, &plan, &mut Runtime::new()).unwrap();
     assert_eq!(

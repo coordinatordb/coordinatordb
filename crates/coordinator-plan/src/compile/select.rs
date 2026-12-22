@@ -932,11 +932,15 @@ fn compile_core(
             // shape, and result-set-preserving (comma joins commute) -- see
             // `reorder_comma_join`. The reordered tree, when present, drives the entire
             // resolve/bind/build below so registers and bindings stay consistent.
-            let reordered_from = match (from, where_clause) {
-                (Some(tree), Some(w)) if array_joins.is_empty() => {
-                    reorder_comma_join(catalog, tree, w, base_offset).map(Some)
+            let reordered_from = if ctx.settings.enable_cbo && ctx.settings.enable_join_reordering {
+                match (from, where_clause) {
+                    (Some(tree), Some(w)) if array_joins.is_empty() => {
+                        reorder_comma_join(catalog, tree, w, base_offset).map(Some)
+                    }
+                    _ => None,
                 }
-                _ => None,
+            } else {
+                None
             };
             let from = reordered_from.as_ref().unwrap_or(from);
             // Resolving with `ctx` compiles each derived leaf (a `FROM (SELECT …)` or a view)
@@ -1231,13 +1235,6 @@ fn compile_core(
             finalize_scan_columns(&mut rel.node, &sources);
             if !shadowed_base_tables.is_empty() {
                 finalize_shadowed_scans(&mut rel.node, &shadowed_base_tables);
-            }
-            if base_offset == 0 && sources.len() >= 3 {
-                if let Some(cluster_stats) = ctx.cluster_stats {
-                    super::from::reorder_inner_joins_cluster(&mut rel.node, catalog, cluster_stats);
-                } else if let Some(storage) = ctx.storage {
-                    super::from::reorder_inner_joins(&mut rel.node, catalog, storage);
-                }
             }
             Ok(rel)
         }

@@ -197,6 +197,7 @@ fn cross_nl_join(
         strategy: JoinStrategy::NestedLoop,
         left_fill: Vec::new(),
         right_fill: Vec::new(),
+        runtime_filters: Vec::new(),
     })
 }
 

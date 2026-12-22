@@ -1058,6 +1058,7 @@ pub(crate) fn compile_merge_with_parent(
         strategy,
         left_fill,
         right_fill,
+        runtime_filters: Vec::new(),
     });
 
     let (capture_batch_id, mv_plans) = if needs_insert {
@@ -1337,6 +1338,7 @@ fn build_dml_input(
                 strategy,
                 left_fill: Vec::new(),
                 right_fill: Vec::new(),
+                runtime_filters: Vec::new(),
             }))
         }
     }

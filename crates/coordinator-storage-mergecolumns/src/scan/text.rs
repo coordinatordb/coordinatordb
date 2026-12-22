@@ -316,6 +316,7 @@ impl ScanMorsels for TextMorsels {
             ranges: Vec::new(),
             indexes: Arc::clone(&self.indexes),
             prewhere: None,
+            runtime_filters: Arc::from([]),
             parts: segments.into_iter(),
             current: None,
             emitted_row: None,

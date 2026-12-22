@@ -956,7 +956,7 @@ impl SqlEngine {
             engine.authorize_statement(statement)?;
             if batch.is_none() {
                 engine.refresh_snapshot();
-                let plan = engine.planner.plan_for_snapshot(
+                let plan = engine.planner.plan_for_snapshot_with_settings(
                     statement,
                     &engine.snapshot,
                     engine.statement_input_resources(),
@@ -967,6 +967,8 @@ impl SqlEngine {
                         }
                         .view(),
                     ),
+                    &QueryParams::empty(),
+                    engine.planner_settings(),
                 )?;
                 if plan.input_columns().is_none() {
                     return Err(Error::new(

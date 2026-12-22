@@ -283,7 +283,8 @@ fn shared_set_scan(set: &SetOp, catalog: &dyn Catalog) -> Option<(Box<PlanNode>,
             && scan.aggregate_projection.is_none()
             && scan.vector.is_none()
             && scan.text.is_none()
-            && scan.qbit.is_none())
+            && scan.qbit.is_none()
+            && scan.runtime_filters.is_empty())
         .then_some((*key, scan))
     }
 
@@ -388,8 +389,11 @@ fn small_unfiltered_limit(
     }
     limit.saturating_add(offset) < MAX_SINGLE_THREAD_ROWS
         && match node {
-            PlanNode::SortingKeyScan(scan) => scan.prewhere.is_none(),
-            PlanNode::SeqScan(_) | PlanNode::TableFunctionScan(_) => true,
+            PlanNode::SortingKeyScan(scan) => {
+                scan.prewhere.is_none() && scan.runtime_filters.is_empty()
+            }
+            PlanNode::SeqScan(scan) => scan.runtime_filters.is_empty(),
+            PlanNode::TableFunctionScan(_) => true,
             _ => false,
         }
 }
@@ -557,9 +561,19 @@ fn counts_unfiltered_rows(a: &Aggregate) -> bool {
     // still evaluate their inner pipeline and must keep parallel execution.
     matches!(
         input,
-        PlanNode::SeqScan(_)
-            | PlanNode::SortingKeyScan(SortingKeyScan { prewhere: None, .. })
-            | PlanNode::TableFunctionScan(_)
+        PlanNode::SeqScan(SeqScan {
+            runtime_filters, ..
+        }) if runtime_filters.is_empty()
+    ) || matches!(
+        input,
+        PlanNode::SortingKeyScan(SortingKeyScan {
+            prewhere: None,
+            runtime_filters,
+            ..
+        }) if runtime_filters.is_empty()
+    ) || matches!(
+        input,
+        PlanNode::TableFunctionScan(_)
             | PlanNode::SystemTableScan(_)
             | PlanNode::SingleRow
             | PlanNode::Values { .. }

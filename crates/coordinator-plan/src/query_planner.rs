@@ -452,8 +452,70 @@ impl QueryPlanner {
         storage: Option<coordinator_storage::StorageView<'_>>,
         params: &QueryParams,
     ) -> Result<Plan> {
+        self.plan_for_snapshot_with_settings(
+            statement,
+            catalog,
+            resources,
+            access,
+            storage,
+            params,
+            crate::PlannerSettings::default(),
+        )
+    }
+
+    /**
+     * Plan a statement with optional storage estimates, bound [`QueryParams`], and
+     * explicit [`crate::PlannerSettings`] for the Cost-Based Optimizer and runtime filters.
+     */
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_for_snapshot_with_settings(
+        &self,
+        statement: &Statement,
+        catalog: &dyn Catalog,
+        resources: Arc<coordinator_functions::TableFunctionBindResources>,
+        access: crate::StatementAccess,
+        storage: Option<coordinator_storage::StorageView<'_>>,
+        params: &QueryParams,
+        settings: crate::PlannerSettings,
+    ) -> Result<Plan> {
+        let storage_provider = storage.map(|view| crate::StorageStatsProvider::new(catalog, view));
+        let empty_provider = crate::EmptyStatsProvider;
+        let stats_provider: &dyn crate::PlanStatsProvider = match storage_provider.as_ref() {
+            Some(sp) => sp,
+            None => &empty_provider,
+        };
+        self.plan_with_stats_provider(
+            statement,
+            catalog,
+            resources,
+            access,
+            storage,
+            stats_provider,
+            params,
+            settings,
+        )
+    }
+
+    /**
+     * Plan a statement using an explicit engine-neutral [`crate::PlanStatsProvider`] and
+     * [`crate::PlannerSettings`].
+     */
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_with_stats_provider(
+        &self,
+        statement: &Statement,
+        catalog: &dyn Catalog,
+        resources: Arc<coordinator_functions::TableFunctionBindResources>,
+        access: crate::StatementAccess,
+        storage: Option<coordinator_storage::StorageView<'_>>,
+        stats_provider: &dyn crate::PlanStatsProvider,
+        params: &QueryParams,
+        settings: crate::PlannerSettings,
+    ) -> Result<Plan> {
         let mut ctx = PlanCtx::with_access(&self.registry, catalog, resources, access);
         ctx.storage = storage;
+        ctx.stats_provider = Some(stats_provider);
+        ctx.settings = settings;
         ctx.params = params.clone();
         let (root, result_columns, result_types, mutates) = match statement {
             Statement::Select(sel) => {
@@ -522,6 +584,10 @@ impl QueryPlanner {
         crate::compile::generated::populate_generated(&mut plan, &self.registry, catalog)?;
         crate::compile::cte::inline_single_use(&mut plan);
         crate::compile::select::push_filters_below_distinct(&mut plan, &self.registry);
+        // Cost-Based Optimizer: join reordering and runtime Bloom + Min/Max filter planning.
+        // Runs before `mark_parallel` so parallelization observes the final optimal join order
+        // and respects runtime-filtered scans.
+        crate::cbo::optimize_plan(&mut plan, catalog, stats_provider, settings);
         // Parallel post-pass: wrap each part a scan's threads may run alone in a
         // `Parallel` node. Runs last, over the final shape of every other pass.
         crate::compile::parallel::mark_parallel(catalog, &mut plan);
@@ -553,9 +619,12 @@ impl QueryPlanner {
                 "distributed DAG planning requires a SELECT statement",
             ));
         };
+        let cluster_provider = crate::ClusterStatsProvider::new(catalog, cluster_stats);
         let mut ctx = PlanCtx::with_access(&self.registry, catalog, resources, access);
         ctx.storage = None;
         ctx.cluster_stats = Some(cluster_stats);
+        ctx.stats_provider = Some(&cluster_provider);
+        ctx.settings = dag_config.optimizer;
         ctx.params = params.clone();
         let rel = compile_select(&mut ctx, sel)?;
         let ctes = std::mem::take(&mut ctx.ctes);
@@ -575,6 +644,7 @@ impl QueryPlanner {
         crate::compile::generated::populate_generated(&mut plan, &self.registry, catalog)?;
         crate::compile::cte::inline_single_use(&mut plan);
         crate::compile::select::push_filters_below_distinct(&mut plan, &self.registry);
+        crate::cbo::optimize_joins(&mut plan, catalog, &cluster_provider, dag_config.optimizer);
         crate::build_distributed_dag(plan, catalog, cluster_stats, dag_config)
     }
 

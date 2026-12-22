@@ -20,6 +20,8 @@ pub struct SeqScan {
     pub source: Option<usize>,
     /** Emit a hidden `UInt128` [`RowLocator`] column at index `column_count` for row-addressed DML. */
     pub include_row_locator: bool,
+    /** Conservative runtime join filters pushed down onto this base scan. */
+    pub runtime_filters: Vec<crate::RuntimeFilterConsumer>,
 }
 
 #[derive(Debug, Clone)]
@@ -104,6 +106,8 @@ pub struct SortingKeyScan {
     pub source: Option<usize>,
     /** Emit a hidden `UInt128` [`RowLocator`] column at index `column_count` for row-addressed DML. */
     pub include_row_locator: bool,
+    /** Conservative runtime join filters pushed down onto this base scan. */
+    pub runtime_filters: Vec<crate::RuntimeFilterConsumer>,
 }
 
 /** The common input layout for stored groups and ordinary rows from uncovered parts. */

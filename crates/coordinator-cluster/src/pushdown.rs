@@ -13,10 +13,12 @@
  *   the coordinator still enforces exact `prewhere` semantics locally.
  */
 
+use std::sync::Arc;
+
 use coordinator_catalog::TableDef;
 use coordinator_expr::{EvalExpr, column_refs};
 use coordinator_sql::quote_identifier;
-use coordinator_storage::{KeyPrefix, KeyRange, ScanRequest};
+use coordinator_storage::{KeyPrefix, KeyRange, RuntimeFilterBinding, ScanRequest};
 use coordinator_types::{
     ArithmeticOp, ComparisonOp, DataType, LogicalOp, TextStyle, UnaryOp, Value, write_text,
 };
@@ -44,14 +46,21 @@ pub(crate) struct RemoteScanPlan {
      * incoming remote blocks via `coordinator_expr::eval_block_prewhere`.
      */
     pub residual_prewhere: Option<EvalExpr>,
+    /**
+     * Active compatible runtime filters applied locally on incoming remote blocks (in addition
+     * to any `IN` / `MinMax` predicates pushed down into `sql`).
+     */
+    pub runtime_filters: Arc<[RuntimeFilterBinding]>,
+    /** `true` when an already-ready runtime filter proves zero remote rows can match. */
+    pub short_circuit_empty: bool,
 }
 
 /**
  * Compile a [`ScanRequest`] on `db_name.def` into a [`RemoteScanPlan`].
  *
- * Guarantees soundness: every row matching `request.key_ranges` and `request.prewhere` is
- * returned by the remote query (never false-negative pruned), and any unpushed `prewhere`
- * logic is preserved in [`RemoteScanPlan::residual_prewhere`].
+ * Guarantees soundness: every row matching `request.key_ranges`, `request.prewhere`, and
+ * `request.runtime_filters` is returned by the remote query (never false-negative pruned),
+ * and any unpushed `prewhere` or Bloom/late runtime filter logic is enforced locally.
  */
 pub(crate) fn compile_remote_scan(
     db_name: &str,
@@ -60,6 +69,7 @@ pub(crate) fn compile_remote_scan(
 ) -> RemoteScanPlan {
     let mut pushed_where: Vec<String> = Vec::new();
     let mut residual_conjuncts: Vec<EvalExpr> = Vec::new();
+    let mut short_circuit_empty = false;
 
     // 1. Push down primary-key ranges (including dynamic join probe points/ranges).
     if !request.key_ranges.is_empty()
@@ -71,7 +81,67 @@ pub(crate) fn compile_remote_scan(
         }
     }
 
-    // 2. Split `prewhere` by top-level AND and push every SQL-translatable conjunct.
+    // 2. Push down Ready runtime filter small sets (`IN`) or min/max envelopes (`>= AND <=`)
+    //    and preserve compatible filters for local Bloom/late-ready enforcement.
+    let mut runtime_filters = Vec::new();
+    for rf in request.runtime_filters {
+        if rf.filter.is_bypassed()
+            || rf.column >= def.columns.len()
+            || !def.stores_column(rf.column)
+        {
+            continue;
+        }
+        let col_ty = &def.columns[rf.column].data_type;
+        if !rf.filter.is_compatible_with(col_ty) {
+            continue;
+        }
+        if let Some(data) = rf.filter.data() {
+            if data.is_empty() {
+                short_circuit_empty = true;
+            } else {
+                let col_sql = quote_identifier(&def.columns[rf.column].name);
+                let mut pushed_small = false;
+                if let Some(small) = data.small_set()
+                    && let Some(vals) = small.to_column_values(data.key_type(), col_ty)
+                {
+                    if vals.is_empty() {
+                        short_circuit_empty = true;
+                        pushed_small = true;
+                    } else if vals.len() <= MAX_PUSHED_IN_LITERALS
+                        && let Some(lits) = vals
+                            .iter()
+                            .map(|v| format_value_sql(v, col_ty))
+                            .collect::<Option<Vec<_>>>()
+                    {
+                        if lits.len() == 1 {
+                            pushed_where.push(format!("({col_sql} = {})", lits[0]));
+                        } else {
+                            pushed_where.push(format!("({col_sql} IN ({}))", lits.join(", ")));
+                        }
+                        pushed_small = true;
+                    }
+                }
+                if !pushed_small && let Some(env) = data.min_max() {
+                    match env.to_column_bounds(data.key_type(), col_ty) {
+                        Some(None) => short_circuit_empty = true,
+                        Some(Some((lo, hi))) => {
+                            if let (Some(lo_sql), Some(hi_sql)) =
+                                (format_value_sql(&lo, col_ty), format_value_sql(&hi, col_ty))
+                            {
+                                pushed_where.push(format!(
+                                    "({col_sql} >= {lo_sql} AND {col_sql} <= {hi_sql})"
+                                ));
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+        runtime_filters.push(rf.clone());
+    }
+
+    // 3. Split `prewhere` by top-level AND and push every SQL-translatable conjunct.
     if let Some(prewhere) = request.prewhere {
         let mut conjuncts = Vec::new();
         flatten_and_eval(prewhere, &mut conjuncts);
@@ -86,7 +156,7 @@ pub(crate) fn compile_remote_scan(
 
     let residual_prewhere = rebuild_and_eval(residual_conjuncts);
 
-    // 3. Determine minimal set of physical table columns to project from remote shards.
+    // 4. Determine minimal set of physical table columns to project from remote shards.
     let mut cols: Vec<usize> = match request.columns {
         Some(req_cols) => req_cols
             .iter()
@@ -103,6 +173,9 @@ pub(crate) fn compile_remote_scan(
                 cols.push(col);
             }
         }
+    }
+    for rf in &runtime_filters {
+        cols.push(rf.column);
     }
     cols.sort_unstable();
     cols.dedup();
@@ -133,6 +206,8 @@ pub(crate) fn compile_remote_scan(
         projected_columns: cols,
         select_dummy_one,
         residual_prewhere,
+        runtime_filters: Arc::from(runtime_filters),
+        short_circuit_empty,
     }
 }
 

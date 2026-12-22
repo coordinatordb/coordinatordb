@@ -708,16 +708,12 @@ fn seq_scan_with_hint<'e>(
         return Ok(None);
     }
     let ctx = env.storage.read(scan.db)?;
-    let prewhere = hint.filter(|_| table.supports_inline_candidate_filter());
-    let request = ScanRequest {
-        columns: scan.columns.as_deref(),
-        prewhere,
-        include_row_locator: scan.include_row_locator,
-        ..ScanRequest::default()
-    };
-    let rows = table.scan(ctx, &request)?;
+    let probe_predicate = hint
+        .filter(|_| table.supports_inline_candidate_filter())
+        .cloned();
     Ok(Some(Box::new(NativeScan {
-        state: ScanState::Reading(rows),
+        state: ScanState::Pending,
+        seq: Some(scan),
         sorted: None,
         env,
         table,
@@ -726,7 +722,7 @@ fn seq_scan_with_hint<'e>(
         total_rows: table.total_rows(ctx)?,
         reported: false,
         probe: None,
-        probe_predicate: None,
+        probe_predicate,
         key_probe: None,
     })))
 }
@@ -760,6 +756,7 @@ fn sorting_key_scan_with_hint<'e>(
         .cloned();
     Ok(Some(Box::new(NativeScan {
         state: ScanState::Pending,
+        seq: None,
         sorted: Some(scan),
         env,
         table,
@@ -781,6 +778,7 @@ enum ScanState<'e> {
 
 struct NativeScan<'e> {
     state: ScanState<'e>,
+    seq: Option<&'e SeqScan>,
     sorted: Option<&'e SortingKeyScan>,
     env: Env<'e>,
     table: &'e dyn StorageTable,
@@ -799,6 +797,18 @@ impl NativeScan<'_> {
             rt.process_total_rows(self.total_rows);
             self.reported = true;
         }
+        if let Some(node) = self.seq {
+            let runtime_filters = rt.resolve_runtime_filters(&node.runtime_filters);
+            let request = ScanRequest {
+                columns: node.columns.as_deref(),
+                prewhere: self.probe_predicate.as_ref(),
+                include_row_locator: node.include_row_locator,
+                runtime_filters: &runtime_filters,
+                ..ScanRequest::default()
+            };
+            self.state = ScanState::Reading(self.table.scan(self.ctx, &request)?);
+            return Ok(());
+        }
         let Some(node) = self.sorted else {
             return Ok(());
         };
@@ -807,6 +817,7 @@ impl NativeScan<'_> {
             return Ok(());
         }
         let settings = rt.query_settings().clone();
+        let runtime_filters = rt.resolve_runtime_filters(&node.runtime_filters);
         let mut ctx = EvalCtx {
             rt,
             env: self.env,
@@ -832,6 +843,7 @@ impl NativeScan<'_> {
             lengths: &node.lengths,
             probe_read_ahead: false,
             include_row_locator: node.include_row_locator,
+            runtime_filters: &runtime_filters,
         };
         let intersection = self.key_probe.as_ref().and_then(|(points, held)| {
             if held.bytes().saturating_mul(ranges.len().max(1) as u64) > 512 * 1024 {
@@ -1320,7 +1332,17 @@ impl BlockCursor for BlockProject<'_> {
                     "project expression is missing its planner-supplied type",
                 )
             })?;
-            columns.push(Some(eval_block(expr, ty, &block, &mut ctx)?));
+            // Preserve sparse unmaterialized columns across pass-through register
+            // permutations (such as CBO join-reordering projections) when a base scan
+            // pruned unused columns; any downstream operator that actually reads the
+            // register will still report it as unmaterialized.
+            if let EvalExpr::Column(src) = expr
+                && block.columns().get(*src).is_some_and(Option::is_none)
+            {
+                columns.push(None);
+            } else {
+                columns.push(Some(eval_block(expr, ty, &block, &mut ctx)?));
+            }
         }
         let output = block.project(Arc::clone(&self.schema), columns)?;
         let computed = output

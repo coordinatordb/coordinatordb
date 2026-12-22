@@ -20,11 +20,11 @@ use coordinator_columns::{
 use coordinator_files::FileStore;
 use coordinator_memory::{MemoryTracker, Reservation};
 use coordinator_storage::{
-    IndexFilter, KeyRange, OwnedVectorScan, QBitScan, RowLocator, ScanCursor, ScanMorsels,
-    VectorAddress, VectorCandidate, VectorCandidateCursor, VectorMaterialization, VectorScan,
-    VectorScanMorsels,
+    IndexFilter, KeyRange, LiteralKeyRange, OwnedVectorScan, QBitScan, RowLocator,
+    RuntimeFilterBinding, ScanCursor, ScanMorsels, SkipPredicate, VectorAddress, VectorCandidate,
+    VectorCandidateCursor, VectorMaterialization, VectorScan, VectorScanMorsels,
 };
-use coordinator_types::{DataType, Result, Row, Value, VectorIndexDef, VectorMetric};
+use coordinator_types::{ComparisonOp, DataType, Result, Row, Value, VectorIndexDef, VectorMetric};
 use roaring::RoaringTreemap;
 
 mod ranked;
@@ -260,6 +260,8 @@ struct PartScan<'a> {
     part_index: u64,
     /** The selected granules, in order. */
     granules: GranuleBatches,
+    /** Effective index filters for this part (explicit scan indexes + runtime filter pruners). */
+    effective_indexes: Vec<IndexFilter>,
     /** The values of the current granule or accumulated block, one buffer per column of `columns.stored`. */
     values: Vec<Arc<ColumnBuffer>>,
     /** The number in the part of the current granule's first row. */
@@ -279,6 +281,7 @@ struct ReadStage {
     sample_index: usize,
     positions: Vec<usize>,
     predicate: Option<coordinator_expr::EvalExpr>,
+    runtime_filters: Vec<RuntimeFilterBinding>,
     opened: Option<Range<usize>>,
     bytes_per_row: f64,
     benefit: f64,
@@ -290,10 +293,16 @@ impl ReadStage {
             sample_index,
             positions,
             predicate: None,
+            runtime_filters: Vec::new(),
             opened: None,
             bytes_per_row: 0.0,
             benefit: 0.0,
         }
+    }
+
+    #[inline]
+    fn has_filter(&self) -> bool {
+        self.predicate.is_some() || !self.runtime_filters.is_empty()
     }
 }
 
@@ -555,6 +564,7 @@ fn numeric_bounds(
 fn read_stages(
     read: &[usize],
     predicate: Option<&coordinator_expr::EvalExpr>,
+    runtime_filters: &[RuntimeFilterBinding],
     meta: Option<&crate::part::meta::PartMeta>,
     point_suffix: Option<usize>,
     schema: &ReadSchema,
@@ -580,21 +590,52 @@ fn read_stages(
         flatten(expr, &mut pending);
     }
     let mut remaining = read.to_vec();
-    let mut stages: Vec<ReadStage> = Vec::with_capacity(pending.len() + 1);
+    let mut rf_groups: Vec<(usize, Vec<RuntimeFilterBinding>)> = Vec::new();
+    for rf in runtime_filters {
+        if rf.filter.is_bypassed() || rf.column >= schema.shape.def.columns.len() {
+            continue;
+        }
+        if !schema.shape.def.stores_column(rf.column) {
+            continue;
+        }
+        let col_ty = &schema.shape.def.columns[rf.column].data_type;
+        if !rf.filter.is_compatible_with(col_ty) {
+            continue;
+        }
+        if let Some((_, list)) = rf_groups.iter_mut().find(|(c, _)| *c == rf.column) {
+            list.push(rf.clone());
+        } else {
+            rf_groups.push((rf.column, vec![rf.clone()]));
+        }
+    }
+    let mut stages: Vec<ReadStage> = Vec::with_capacity(rf_groups.len() + pending.len() + 1);
+    for (col, filters) in &rf_groups {
+        let sample_index = stages.len();
+        let positions = remaining.extract_if(.., |p| *p == *col).collect();
+        stages.push(ReadStage {
+            sample_index,
+            positions,
+            predicate: None,
+            runtime_filters: filters.clone(),
+            opened: None,
+            bytes_per_row: 0.0,
+            benefit: 0.0,
+        });
+    }
     for (expr, refs) in pending {
         // Combine multiple single-column conjuncts targeting the same column (such as
-        // `v02 >= 400` and `v02 <= 800` expanded from a second `BETWEEN`) into one stage
-        // so the stage keeps its direct column fast path and independent stage sampling.
+        // `v02 >= 400` and `v02 <= 800` expanded from a second `BETWEEN`, or a conjunct on
+        // a runtime-filter key column) into one stage so the stage keeps its direct column
+        // fast path and avoids reading non-filter columns prematurely.
         if let [col] = refs.as_slice()
             && let Some(existing) = stages
                 .iter_mut()
-                .find(|stage| stage.positions.as_slice() == [*col] && stage.predicate.is_some())
+                .find(|stage| stage.positions.as_slice() == [*col] && stage.has_filter())
         {
-            let prev = existing.predicate.take().expect("checked is_some");
-            existing.predicate = Some(coordinator_expr::EvalExpr::And(
-                Box::new(prev),
-                Box::new(expr),
-            ));
+            existing.predicate = Some(match existing.predicate.take() {
+                Some(prev) => coordinator_expr::EvalExpr::And(Box::new(prev), Box::new(expr)),
+                None => expr,
+            });
             continue;
         }
         let sample_index = stages.len();
@@ -603,6 +644,7 @@ fn read_stages(
             sample_index,
             positions,
             predicate: Some(expr),
+            runtime_filters: Vec::new(),
             opened: None,
             bytes_per_row: 0.0,
             benefit: 0.0,
@@ -610,7 +652,8 @@ fn read_stages(
     }
     // Shared inputs and schema changes can tie later stages to earlier reads.
     // Keep their expression order and only rank independent, unchanged streams.
-    if stages.len() > 1
+    if rf_groups.is_empty()
+        && stages.len() > 1
         && schema.pending.is_empty()
         && let Some(meta) = meta
     {
@@ -692,6 +735,7 @@ pub struct PartsCursor<'a> {
     ranges: Vec<OwnedRange>,
     indexes: Arc<[IndexFilter]>,
     prewhere: Option<Arc<coordinator_expr::EvalExpr>>,
+    runtime_filters: Arc<[RuntimeFilterBinding]>,
     /** The block schema of the table's columns, built once for every PREWHERE evaluation. */
     block_schema: Arc<ColumnBlockSchema>,
     /**
@@ -743,6 +787,7 @@ impl<'a> PartsCursor<'a> {
             ranges,
             indexes: Arc::from(indexes),
             prewhere: prewhere.map(|expr| Arc::new(expr.clone())),
+            runtime_filters: Arc::from([]),
             block_schema,
             parts: parts.into_iter(),
             current: None,
@@ -751,6 +796,11 @@ impl<'a> PartsCursor<'a> {
             include_row_locator: false,
             part_indices: HashMap::new(),
         }
+    }
+
+    /** Attach conservative join runtime filters evaluated at part, granule, and row level. */
+    pub(crate) fn with_runtime_filters(&mut self, filters: &[RuntimeFilterBinding]) {
+        self.runtime_filters = Arc::from(filters);
     }
 
     /** Append a hidden `UInt128` [`RowLocator`] column indexed against `snapshot_parts`. */
@@ -826,6 +876,16 @@ impl<'a> PartsCursor<'a> {
             return Ok(false);
         };
         let shape = &self.schema.shape;
+        // Short-circuit empty runtime filters before opening any part files.
+        for rf in self.runtime_filters.iter() {
+            if rf.column < shape.def.columns.len()
+                && let Some(data) = rf.filter.data()
+                && data.is_compatible_with(&shape.def.columns[rf.column].data_type)
+                && data.is_empty()
+            {
+                return Ok(true);
+            }
+        }
         let sparse = !self.ranges.is_empty()
             || !self.indexes.is_empty()
             || matches!(
@@ -857,6 +917,138 @@ impl<'a> PartsCursor<'a> {
                 None => predicate,
             }
         };
+        // Apply part-level runtime filter pruning and synthesize granule-level primary-key /
+        // data skipping index pruners from Ready runtime filters.
+        let mut effective_indexes = self.indexes.to_vec();
+        if !self.runtime_filters.is_empty() {
+            let meta = reader.meta();
+            let part_clean =
+                self.schema.pending.is_empty() && !reader.has_tx_patch() && meta.patch_bytes == 0;
+            for rf in self.runtime_filters.iter() {
+                if rf.column >= shape.def.columns.len() {
+                    continue;
+                }
+                let Some(data) = rf.filter.data() else {
+                    continue;
+                };
+                let col_ty = &shape.def.columns[rf.column].data_type;
+                if !data.is_compatible_with(col_ty) {
+                    continue;
+                }
+                if data.is_empty() {
+                    return Ok(true);
+                }
+                if !part_clean {
+                    continue;
+                }
+                if let Some([lo, hi]) = column_bounds(rf.column, &self.schema, meta)
+                    && !data.may_contain_min_max(&lo, &hi)
+                {
+                    return Ok(true);
+                }
+                let unchanged = unchanged_column(rf.column, &self.schema, meta).is_some();
+                if !unchanged {
+                    continue;
+                }
+                if shape.key.primary_len > 0
+                    && rf.column == shape.key.columns[0]
+                    && !part.min_key.is_empty()
+                    && !part.max_key.is_empty()
+                    && !data.may_contain_min_max(&part.min_key[0], &part.max_key[0])
+                {
+                    return Ok(true);
+                }
+                if let Some(pk) = &shape.def.storage.partition_key
+                    && let Some(slot) = pk.columns.iter().position(|&c| c == rf.column)
+                    && part.partition.col_minmax_types.get(slot) == Some(col_ty)
+                    && let Some((Some(lo), Some(hi))) = part.partition.col_minmax.get(slot)
+                    && !data.may_contain_min_max(lo, hi)
+                {
+                    return Ok(true);
+                }
+                // Primary-key granule pruning via MinMaxEnvelope.
+                if shape.key.primary_len > 0
+                    && rf.column == shape.key.columns[0]
+                    && let Some(env) = data.min_max()
+                {
+                    match env.to_column_bounds(data.key_type(), col_ty) {
+                        Some(None) => return Ok(true),
+                        Some(Some((lo, hi))) => {
+                            effective_indexes.push(IndexFilter::Ordered {
+                                projection: None,
+                                ranges: vec![LiteralKeyRange {
+                                    low: Some((vec![lo], true)),
+                                    high: Some((vec![hi], true)),
+                                }],
+                            });
+                        }
+                        None => {}
+                    }
+                }
+                // Skipping index granule pruning (`minmax`, `set`, `bloom_filter`) on `rf.column`.
+                let col_name = &shape.def.columns[rf.column].name;
+                for index in shape.def.skipping_indexes() {
+                    if index.dependencies.as_slice() != [rf.column]
+                        || index.data_type != *col_ty
+                        || !matches!(
+                            &index.expr,
+                            coordinator_sql::Expr::Column {
+                                schema: None,
+                                table: None,
+                                name,
+                            } if name == col_name
+                        )
+                    {
+                        continue;
+                    }
+                    match index.kind {
+                        SkippingIndexKind::MinMax => {
+                            if let Some(env) = data.min_max() {
+                                match env.to_column_bounds(data.key_type(), col_ty) {
+                                    Some(None) => return Ok(true),
+                                    Some(Some((lo, hi))) => {
+                                        effective_indexes.push(IndexFilter::Probe {
+                                            id: index.id,
+                                            predicate: SkipPredicate::And(
+                                                Box::new(SkipPredicate::Compare {
+                                                    component: None,
+                                                    op: ComparisonOp::GreaterOrEquals,
+                                                    value: lo,
+                                                }),
+                                                Box::new(SkipPredicate::Compare {
+                                                    component: None,
+                                                    op: ComparisonOp::LessOrEquals,
+                                                    value: hi,
+                                                }),
+                                            ),
+                                        });
+                                    }
+                                    None => {}
+                                }
+                            }
+                        }
+                        SkippingIndexKind::Set(_) | SkippingIndexKind::BloomFilter(_) => {
+                            if let Some(small) = data.small_set()
+                                && let Some(vals) = small.to_column_values(data.key_type(), col_ty)
+                            {
+                                if vals.is_empty() {
+                                    return Ok(true);
+                                }
+                                effective_indexes.push(IndexFilter::Probe {
+                                    id: index.id,
+                                    predicate: SkipPredicate::In {
+                                        component: None,
+                                        values: vals,
+                                    },
+                                });
+                            }
+                        }
+                        SkippingIndexKind::FullText(_) | SkippingIndexKind::VectorSimilarity(_) => {
+                        }
+                    }
+                }
+            }
+        }
         let mask = self.source.mask(&part)?;
         let (chosen, selected) = match selection {
             PartSelection::Granules(range) => (range.map(|range| vec![range]), None),
@@ -876,8 +1068,9 @@ impl<'a> PartsCursor<'a> {
             mask: mask.as_deref(),
         };
         granules.reverse = reverse;
-        granules.selective = mode == ReadAhead::Selected;
-        if !granules.refill(&pruning, &self.indexes, self.observer, |_, _, _, _| {})? {
+        granules.selective =
+            mode == ReadAhead::Selected || effective_indexes.len() > self.indexes.len();
+        if !granules.refill(&pruning, &effective_indexes, self.observer, |_, _, _, _| {})? {
             return Ok(true);
         }
         let view = ColumnView {
@@ -892,6 +1085,7 @@ impl<'a> PartsCursor<'a> {
         let mut stages = read_stages(
             &self.read,
             predicate,
+            &self.runtime_filters,
             Some(reader.meta()),
             point_suffix,
             &self.schema,
@@ -904,7 +1098,8 @@ impl<'a> PartsCursor<'a> {
             stages[0].positions.retain(|&position| position != leading);
             stages.insert(0, ReadStage::payload(vec![leading], 0));
         }
-        let independent_predicates = stages.len() > 2 && stages[0].bytes_per_row > 0.0;
+        let independent_predicates =
+            self.runtime_filters.is_empty() && stages.len() > 2 && stages[0].bytes_per_row > 0.0;
         let stage_sample = independent_predicates
             .then(|| {
                 let make = || Arc::new(StageSample::new(stages.len() - 1));
@@ -950,6 +1145,7 @@ impl<'a> PartsCursor<'a> {
             part_name: part.name,
             part_index,
             granules,
+            effective_indexes,
             values,
             first: 0,
             row: 0,
@@ -1118,8 +1314,7 @@ fn prepare_granule(
         .as_ref()
         .is_some_and(|sample| sample.start());
     for stage in 0..scan.stages.len() {
-        if selection.len(physical) == 0 || (!read_payload && scan.stages[stage].predicate.is_none())
-        {
+        if selection.len(physical) == 0 || (!read_payload && !scan.stages[stage].has_filter()) {
             break;
         }
         if scan.stages[stage].opened.is_none() {
@@ -1158,17 +1353,17 @@ fn prepare_granule(
         }
         let range = scan.stages[stage].opened.clone().unwrap();
         let sparse = ((stage != 0 || rank.is_none())
-            && scan.stages[stage].predicate.is_none()
+            && !scan.stages[stage].has_filter()
             && selection.len(physical) <= physical / 16)
             .then_some(&selection);
         // A late filter or ranked leading-column stage only knows which rows survived in
         // this granule. Keep per-granule windows for ranked scans and selective filters,
         // but preserve sequential read-ahead once PREWHERE hits most granules.
-        let frequent_prewhere_hits = scan.stages[0].predicate.is_some()
+        let frequent_prewhere_hits = scan.stages[0].has_filter()
             && scan.prewhere_checked >= 2
             && scan.prewhere_hit.saturating_mul(4) >= scan.prewhere_checked;
         let through = if stage > 0
-            && (rank.is_some() || (scan.stages[0].predicate.is_some() && !frequent_prewhere_hits))
+            && (rank.is_some() || (scan.stages[0].has_filter() && !frequent_prewhere_hits))
             && (sparse.is_some() || scan.granules.selective)
         {
             Some(ReadWindow {
@@ -1228,7 +1423,47 @@ fn prepare_granule(
                 selection = selection.select(&matching, physical);
             }
         }
-        if let Some(expr) = &scan.stages[stage].predicate {
+        // Key-first runtime filter narrowing before evaluating PREWHERE or reading payload columns.
+        if !scan.stages[stage].runtime_filters.is_empty() {
+            for rf in &scan.stages[stage].runtime_filters {
+                if selection.len(physical) == 0 {
+                    break;
+                }
+                let Some(data) = rf.filter.data() else {
+                    continue;
+                };
+                if data.is_empty() {
+                    selection = RowSelection::range(0..0);
+                    break;
+                }
+                if let Some(col_idx) = scan
+                    .columns
+                    .stored
+                    .iter()
+                    .position(|c| c.position == rf.column)
+                {
+                    let col = Column::new(Arc::clone(&scan.values[col_idx]));
+                    selection = rf.filter.filter_column(&col, selection);
+                } else if let Some((_, value)) = scan
+                    .columns
+                    .constants
+                    .iter()
+                    .find(|(pos, _)| *pos == rf.column)
+                    && !data.may_contain_value(value)
+                {
+                    selection = RowSelection::range(0..0);
+                }
+            }
+            if stage == 0 && scan.stages[stage].predicate.is_none() {
+                scan.prewhere_checked = scan.prewhere_checked.saturating_add(1);
+                if selection.len(physical) > 0 {
+                    scan.prewhere_hit = scan.prewhere_hit.saturating_add(1);
+                }
+            }
+        }
+        if selection.len(physical) > 0
+            && let Some(expr) = &scan.stages[stage].predicate
+        {
             let single_direct = range.len() == 1 && scan.columns.stored[range.start].cast.is_none();
             let direct_matching = if single_direct
                 && !(schema.pending.is_empty()
@@ -1533,7 +1768,10 @@ impl PartsCursor<'_> {
                     reader: &scan.reader,
                     mask: scan.mask.as_deref(),
                 };
-                if let Some(granule) = scan.granules.next(&pruning, &self.indexes, self.observer)? {
+                if let Some(granule) =
+                    scan.granules
+                        .next(&pruning, &scan.effective_indexes, self.observer)?
+                {
                     match keep(scan, granule)? {
                         GranuleDecision::Read => {}
                         GranuleDecision::Skip => continue,
@@ -1602,7 +1840,9 @@ impl PartsCursor<'_> {
                     reader: &scan.reader,
                     mask: scan.mask.as_deref(),
                 };
-                let Some(granule) = scan.granules.next(&pruning, &self.indexes, self.observer)?
+                let Some(granule) =
+                    scan.granules
+                        .next(&pruning, &scan.effective_indexes, self.observer)?
                 else {
                     exhausted = true;
                     break;
@@ -1723,13 +1963,19 @@ impl ScanCursor for PartsCursor<'_> {
 
     /** Return the next selected rows as shared columns without assembling intermediate rows. */
     fn next_block(&mut self, schema: &Arc<ColumnBlockSchema>) -> Result<Option<ColumnBlock>> {
+        let has_runtime_filters = self
+            .runtime_filters
+            .iter()
+            .any(|rf| !rf.filter.is_bypassed());
         if !self.include_row_locator
             && self.prewhere.is_none()
+            && !has_runtime_filters
             && self.current.as_ref().is_none_or(|s| s.row >= s.rows)
         {
             return self.next_scan_block(schema);
         }
         if !self.include_row_locator
+            && !has_runtime_filters
             && self.observer.is_none()
             && self.schema.pending.is_empty()
             && self.current.as_ref().is_some_and(|scan| {
@@ -1777,7 +2023,12 @@ impl ScanCursor for PartsCursor<'_> {
      */
     fn count(&mut self) -> Result<u64> {
         let mut n = 0;
-        if self.prewhere.is_some() {
+        if self.prewhere.is_some()
+            || self
+                .runtime_filters
+                .iter()
+                .any(|rf| !rf.filter.is_bypassed())
+        {
             while self.reach_visible_granule(false)? {
                 let scan = self.current.as_mut().expect("a visible granule is ready");
                 n += (scan.rows - scan.row) as u64;
@@ -2349,6 +2600,7 @@ pub fn nearest_qbit<'a>(
         ranges,
         indexes: Arc::from(indexes),
         prewhere: None,
+        runtime_filters: Arc::from([]),
         parts: segments.into_iter(),
         current: None,
         emitted_row: None,
@@ -2494,6 +2746,7 @@ pub fn nearest<'a>(
         ranges,
         indexes: Arc::from(indexes),
         prewhere: None,
+        runtime_filters: Arc::from([]),
         parts: segments.into_iter(),
         current: None,
         emitted_row: None,
@@ -2825,6 +3078,7 @@ impl ScanMorsels for VectorMorsels {
             ranges: Vec::new(),
             indexes: Arc::clone(&self.indexes),
             prewhere: None,
+            runtime_filters: Arc::from([]),
             parts: segments.into_iter(),
             current: None,
             emitted_row: None,
@@ -3137,6 +3391,7 @@ impl<'a> AddressedCursor<'a> {
                     ranges: Vec::new(),
                     indexes,
                     prewhere: self.prewhere.clone(),
+                    runtime_filters: Arc::from([]),
                     parts: vec![(Arc::clone(&self.morsels.parts[part]), selection)].into_iter(),
                     current: None,
                     emitted_row: None,
@@ -3241,6 +3496,7 @@ pub struct PartMorsels {
     read: Vec<usize>,
     indexes: Arc<[IndexFilter]>,
     prewhere: Option<Arc<coordinator_expr::EvalExpr>>,
+    runtime_filters: Arc<[RuntimeFilterBinding]>,
     shared_files: Arc<SharedFiles>,
     spans: Arc<[PartSpan]>,
     layout: Arc<MorselLayout>,
@@ -3331,6 +3587,7 @@ impl PartMorsels {
         filters: &[IndexFilter],
         projections: &[coordinator_storage::ProjectionRange<'_>],
         prewhere: Option<&coordinator_expr::EvalExpr>,
+        runtime_filters: &[RuntimeFilterBinding],
         parts: &[Arc<PartEntry>],
         morsel_rows: u64,
     ) -> Result<Option<PartMorsels>> {
@@ -3345,7 +3602,7 @@ impl PartMorsels {
         let probe_projections = !projections.is_empty() && schema.pending.is_empty();
         let mut spans = Vec::new();
         let mut end = 0;
-        let first_column = read_stages(&read, prewhere, None, None, &schema)
+        let first_column = read_stages(&read, prewhere, runtime_filters, None, None, &schema)
             .first()
             .and_then(|s| s.positions.first().copied());
         for part in parts {
@@ -3468,6 +3725,7 @@ impl PartMorsels {
             read,
             indexes: Arc::from(filters),
             prewhere: prewhere.map(|expr| Arc::new(expr.clone())),
+            runtime_filters: Arc::from(runtime_filters),
             shared_files: Arc::new(SharedFiles::new(observer.clone(), spans.len(), last_task)),
             spans,
             layout,
@@ -3525,6 +3783,7 @@ impl ScanMorsels for PartMorsels {
             ranges: Vec::new(),
             indexes: Arc::clone(&self.indexes),
             prewhere: self.prewhere.clone(),
+            runtime_filters: Arc::clone(&self.runtime_filters),
             parts: segments.into_iter(),
             current: None,
             emitted_row: None,

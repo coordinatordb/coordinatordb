@@ -113,6 +113,14 @@ pub struct QuerySettings {
     pub cluster_compression: Option<String>,
     /** Session override for broadcast join threshold in bytes. */
     pub shuffle_broadcast_threshold_bytes: Option<u64>,
+    /** Master switch enabling the Cost-Based Optimizer (CBO). */
+    pub enable_cbo: bool,
+    /** Enable CBO join reordering and build/probe side selection. */
+    pub enable_join_reordering: bool,
+    /** Enable planning and execution of runtime Bloom + Min/Max join filters. */
+    pub enable_runtime_bloom_filters: bool,
+    /** Maximum byte budget per runtime Bloom filter (`0` disables runtime filters). */
+    pub runtime_filter_max_bytes: u64,
     /** Typed input/output format options resolved for this statement. */
     pub format_options: FormatOptions,
 }
@@ -143,6 +151,10 @@ impl Default for QuerySettings {
             distributed_group_by_mode: None,
             cluster_compression: None,
             shuffle_broadcast_threshold_bytes: None,
+            enable_cbo: true,
+            enable_join_reordering: true,
+            enable_runtime_bloom_filters: true,
+            runtime_filter_max_bytes: coordinator_plan::DEFAULT_RUNTIME_FILTER_MAX_BYTES,
             format_options: FormatOptions::default(),
         }
     }

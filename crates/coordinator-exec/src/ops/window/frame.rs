@@ -51,8 +51,8 @@ pub(crate) struct ResolvedFrame {
 }
 
 impl ResolvedFrame {
-    /** A short ROWS frame with both endpoints relative to the current row. */
-    pub(crate) fn short_rows(&self) -> Option<(i64, i64)> {
+    /** Any ROWS frame with both endpoints relative to the current row (`EXCLUDE NO OTHERS`). */
+    pub(crate) fn bounded_rows(&self) -> Option<(i64, i64)> {
         fn offset(bound: &ResolvedBound) -> Option<i64> {
             match bound {
                 ResolvedBound::Preceding(value) => Some(signed_rows(value, false)),
@@ -66,6 +66,12 @@ impl ResolvedFrame {
         }
         let start = offset(&self.start)?;
         let end = offset(&self.end)?;
+        Some((start, end))
+    }
+
+    /** A short ROWS frame with both endpoints relative to the current row. */
+    pub(crate) fn short_rows(&self) -> Option<(i64, i64)> {
+        let (start, end) = self.bounded_rows()?;
         (end.saturating_sub(start) < 32).then_some((start, end))
     }
 

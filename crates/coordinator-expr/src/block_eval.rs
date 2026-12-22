@@ -7584,7 +7584,10 @@ fn dense_arithmetic(
         };
         return Ok(Some(Column::new(Arc::new(buffer))));
     }
-    if number_kind(ty) == Some(NumberKind::Unsigned) {
+    if matches!(
+        ty,
+        DataType::Bool | DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64
+    ) {
         let (Some(left), Some(right)) = (uint_input(left), uint_input(right)) else {
             return Ok(None);
         };

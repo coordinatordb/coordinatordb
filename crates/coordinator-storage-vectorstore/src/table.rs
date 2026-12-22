@@ -347,13 +347,36 @@ impl StorageTable for VectorStoreTable {
         request: &ScanRequest<'_>,
     ) -> Result<Box<dyn ScanCursor + 'a>> {
         let version = self.pinned();
-        let cols = request.columns.map(|c| c.to_vec());
+        let def = self.def.borrow().clone();
+        let runtime_filters: Arc<[coordinator_storage::RuntimeFilterBinding]> = request
+            .runtime_filters
+            .iter()
+            .filter(|rf| {
+                !rf.filter.is_bypassed()
+                    && rf.column < def.columns.len()
+                    && def.stores_column(rf.column)
+                    && rf
+                        .filter
+                        .is_compatible_with(&def.columns[rf.column].data_type)
+            })
+            .cloned()
+            .collect();
+        let cols = request.columns.map(|c| {
+            let mut cols = c.to_vec();
+            for rf in runtime_filters.iter() {
+                if !cols.contains(&rf.column) {
+                    cols.push(rf.column);
+                }
+            }
+            cols
+        });
         Ok(Box::new(SegmentsCursor::new(
-            self.def.borrow().clone(),
+            def,
             version.segments.clone(),
             cols,
             request.include_row_locator,
             request.prewhere,
+            runtime_filters,
         )))
     }
 
@@ -364,13 +387,43 @@ impl StorageTable for VectorStoreTable {
         morsel_rows: u64,
     ) -> Result<Option<Arc<dyn ScanMorsels>>> {
         let version = self.pinned();
+        let def = self.def.borrow().clone();
+        let runtime_filters: Arc<[coordinator_storage::RuntimeFilterBinding]> = req
+            .runtime_filters
+            .iter()
+            .filter(|rf| {
+                !rf.filter.is_bypassed()
+                    && rf.column < def.columns.len()
+                    && def.stores_column(rf.column)
+                    && rf
+                        .filter
+                        .is_compatible_with(&def.columns[rf.column].data_type)
+            })
+            .cloned()
+            .collect();
+        if runtime_filters
+            .iter()
+            .any(|rf| rf.filter.data().is_some_and(|d| d.is_empty()))
+        {
+            return Ok(None);
+        }
+        let cols = req.columns.map(|c| {
+            let mut cols = c.to_vec();
+            for rf in runtime_filters.iter() {
+                if !cols.contains(&rf.column) {
+                    cols.push(rf.column);
+                }
+            }
+            cols
+        });
         let morsels = SegmentRangeMorsels::new(
-            self.def.borrow().clone(),
+            def,
             version.segments.clone(),
-            req.columns.map(|c| c.to_vec()),
+            cols,
             req.include_row_locator,
             morsel_rows,
             req.prewhere,
+            runtime_filters,
         )?;
         if morsels.len() == 0 {
             return Ok(None);
@@ -490,8 +543,54 @@ impl StorageTable for VectorStoreTable {
 
     fn statistics(&self, _ctx: ReadCtx<'_>, request: &StatsRequest) -> Result<TableStats> {
         let v = self.pinned();
+        let total_rows = v.total_rows();
+        let total_bytes = v.total_bytes();
+        let columns = if request.columns {
+            let def = self.def.borrow();
+            let mut out = Vec::with_capacity(def.columns.len());
+            for (pos, col_def) in def.columns.iter().enumerate() {
+                if total_rows == 0 {
+                    out.push(coordinator_storage::ColumnStats {
+                        column: pos,
+                        null_count: Some(0),
+                        distinct_count: Some(0),
+                        min_value: None,
+                        max_value: None,
+                        avg_byte_width: Some(0),
+                    });
+                    continue;
+                }
+                let mut byte_sum = 0u64;
+                let mut row_sum = 0u64;
+                for seg in &v.segments {
+                    if let Some(meta_col) = seg.meta.columns.iter().find(|c| c.name == col_def.name)
+                    {
+                        byte_sum = byte_sum.saturating_add(meta_col.bytes_on_disk);
+                        row_sum = row_sum.saturating_add(u64::from(seg.meta.row_count));
+                    }
+                }
+                let avg_byte_width = if row_sum > 0 && byte_sum > 0 {
+                    Some((byte_sum / row_sum).clamp(1, u32::MAX as u64) as u32)
+                } else {
+                    None
+                };
+                out.push(coordinator_storage::ColumnStats {
+                    column: pos,
+                    null_count: (!col_def.data_type.holds_null()).then_some(0),
+                    distinct_count: None,
+                    min_value: None,
+                    max_value: None,
+                    avg_byte_width,
+                });
+            }
+            out
+        } else {
+            Vec::new()
+        };
         Ok(TableStats {
-            rows: request.rows.then(|| v.total_rows()),
+            rows: request.rows.then_some(total_rows),
+            total_bytes: (request.rows || request.columns).then_some(total_bytes),
+            columns,
         })
     }
 
@@ -632,5 +731,106 @@ impl StorageTable for VectorStoreTable {
 
     fn wait_mutation(&self, _ctx: ReadCtx<'_>, _version: u64) -> Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use coordinator_catalog::{ColumnDef, ConstraintDefs, StorageBinding, TableDef};
+    use coordinator_columns::BlockSchema;
+    use coordinator_files::{FileStore, MemFiles};
+    use coordinator_memory::MemoryTracker;
+    use coordinator_storage::{
+        DEFAULT_RUNTIME_FILTER_MAX_BYTES, EngineState, ReadCtx, RuntimeFilter,
+        RuntimeFilterBinding, RuntimeFilterBuilder, ScanRequest, StatsRequest, StorageEngine,
+        WriteCtx,
+    };
+    use coordinator_types::{DataType, Value};
+
+    use crate::VectorStoreEngine;
+
+    #[test]
+    fn vectorstore_statistics_and_runtime_filters() {
+        let files: Arc<dyn FileStore> = Arc::new(MemFiles::new());
+        let engine = VectorStoreEngine::new();
+        let def = TableDef {
+            name: "vs_t".to_owned(),
+            columns: vec![
+                ColumnDef::new("id", DataType::UInt64),
+                ColumnDef::new("label", DataType::String),
+            ],
+            checks: Vec::new(),
+            constraints: ConstraintDefs::default(),
+            storage: StorageBinding {
+                engine: crate::ENGINE_NAME.to_owned(),
+                table_id: 99,
+                ..StorageBinding::default()
+            },
+        };
+        let state = EngineState::new(Arc::clone(&files));
+        let table = engine.open_table(&state, &def, &[]).unwrap();
+        let rctx = ReadCtx::new(&files);
+        for i in 0..20u64 {
+            table
+                .append(
+                    rctx,
+                    vec![
+                        Value::UInt64(i),
+                        Value::string(format!("lbl-{i}").as_bytes()),
+                    ],
+                )
+                .unwrap();
+        }
+        let mut wctx = WriteCtx::new(&files);
+        table.prepare_statement(&mut wctx).unwrap();
+        table.finish_statement(&mut wctx).unwrap();
+
+        let table = engine.open_table(&state, &def, &[]).unwrap();
+        let stats = table
+            .statistics(rctx, &StatsRequest::with_columns())
+            .unwrap();
+        assert_eq!(stats.rows, Some(20));
+        assert!(stats.total_bytes.unwrap_or(0) > 0);
+        assert_eq!(stats.columns.len(), 2);
+        assert_eq!(stats.columns[0].null_count, Some(0));
+        assert!(stats.columns[0].avg_byte_width.unwrap_or(0) >= 1);
+
+        let memory = MemoryTracker::unlimited();
+        let rf = Arc::new(RuntimeFilter::new(1, DataType::UInt64));
+        let mut builder =
+            RuntimeFilterBuilder::new(DataType::UInt64, DEFAULT_RUNTIME_FILTER_MAX_BYTES, &memory);
+        builder.insert_u64(3);
+        builder.insert_u64(17);
+        assert!(builder.finish_into(&rf));
+
+        let bindings = [RuntimeFilterBinding {
+            column: 0,
+            filter: rf,
+        }];
+        let req = ScanRequest {
+            columns: Some(&[1]),
+            runtime_filters: &bindings,
+            ..ScanRequest::default()
+        };
+        let schema = Arc::new(BlockSchema::new(
+            def.columns
+                .iter()
+                .map(|c| c.data_type.clone())
+                .collect::<Vec<_>>(),
+        ));
+        let mut cur = table.scan(rctx, &req).unwrap();
+        let mut labels = Vec::new();
+        while let Some(block) = cur.next_block(&schema).unwrap() {
+            for r in 0..block.rows() {
+                labels.push(block.column(1).unwrap().value(r).unwrap());
+            }
+        }
+        assert_eq!(
+            labels,
+            vec![Value::string(b"lbl-3"), Value::string(b"lbl-17")]
+        );
+        assert_eq!(table.scan(rctx, &req).unwrap().count().unwrap(), 2);
     }
 }

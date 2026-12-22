@@ -43,6 +43,7 @@ pub(crate) struct PreparedStmt {
 pub(crate) struct CachedPlan {
     pub catalog_version: u64,
     pub database_id: DatabaseId,
+    pub planner_settings: coordinator_plan::PlannerSettings,
     pub plan: Plan,
 }
 
@@ -357,9 +358,11 @@ impl SqlEngine {
 
         if can_cache {
             let version = self.catalog.version();
+            let planner_settings = self.planner_settings();
             if let Some(hit) = cached
                 && hit.catalog_version == version
                 && hit.database_id == self.current
+                && hit.planner_settings == planner_settings
             {
                 self.tx_check_allowed(&statement)?;
                 if let Some(outcome) = crate::system_db::system_ddl(&statement, &self.snapshot) {
@@ -376,7 +379,7 @@ impl SqlEngine {
             }
             self.check_replication_writable(&statement)?;
             self.authorize_statement(&statement)?;
-            let plan = self.planner.plan_for_snapshot_with_params(
+            let plan = self.planner.plan_for_snapshot_with_settings(
                 &statement,
                 &self.snapshot,
                 self.statement_input_resources(),
@@ -385,6 +388,7 @@ impl SqlEngine {
                     session: &self.session,
                 }),
                 params,
+                planner_settings,
             )?;
             let outcome = self.execute_cached_plan(&statement, &plan);
             if outcome.is_ok()
@@ -393,6 +397,7 @@ impl SqlEngine {
                 entry.cached_plan = Some(CachedPlan {
                     catalog_version: version,
                     database_id: self.current,
+                    planner_settings,
                     plan,
                 });
             }

@@ -70,7 +70,7 @@ use coordinator::{
 };
 use coordinator_cluster::{
     ClusterStats, DagGroupByMode, DagJoinMode, DagPlanConfig, DagStageOutputTarget,
-    DagStageScatterRequest, DagStageStreamRequest, ShuffleInputSpec, ShuffleMode,
+    DagStageScatterRequest, DagStageStreamRequest, PlannerSettings, ShuffleInputSpec, ShuffleMode,
     ShufflePrepareRequest, TxSavepointOp,
 };
 use coordinator_columns::{
@@ -1477,6 +1477,18 @@ fn append_dag_config(payload: &mut Vec<u8>, cfg: &DagPlanConfig) {
         DagGroupByMode::Auto => 0,
         DagGroupByMode::Shuffle => 1,
     });
+    let mut opt_flags = 0u8;
+    if cfg.optimizer.enable_cbo {
+        opt_flags |= 1 << 0;
+    }
+    if cfg.optimizer.enable_join_reordering {
+        opt_flags |= 1 << 1;
+    }
+    if cfg.optimizer.enable_runtime_bloom_filters {
+        opt_flags |= 1 << 2;
+    }
+    payload.push(opt_flags);
+    payload.extend_from_slice(&cfg.optimizer.runtime_filter_max_bytes.to_be_bytes());
 }
 
 fn decode_dag_config(r: &mut &[u8]) -> Result<DagPlanConfig, Error> {
@@ -1494,11 +1506,20 @@ fn decode_dag_config(r: &mut &[u8]) -> Result<DagPlanConfig, Error> {
         1 => DagGroupByMode::Shuffle,
         _ => return Err(invalid("invalid DAG group_by mode")),
     };
+    let opt_flags = take_byte(r).ok_or_else(|| invalid("invalid DAG optimizer flags"))?;
+    let runtime_filter_max_bytes =
+        take_be_u64(r).ok_or_else(|| invalid("invalid DAG runtime_filter_max_bytes"))?;
     Ok(DagPlanConfig {
         shard_count,
         broadcast_threshold_bytes,
         join_mode,
         group_by_mode,
+        optimizer: PlannerSettings {
+            enable_cbo: (opt_flags & (1 << 0)) != 0,
+            enable_join_reordering: (opt_flags & (1 << 1)) != 0,
+            enable_runtime_bloom_filters: (opt_flags & (1 << 2)) != 0,
+            runtime_filter_max_bytes,
+        },
     })
 }
 
@@ -4581,6 +4602,7 @@ mod tests {
             broadcast_threshold_bytes: 16 * 1024 * 1024,
             join_mode: DagJoinMode::Auto,
             group_by_mode: DagGroupByMode::Auto,
+            optimizer: PlannerSettings::default(),
         };
         let scatter = DagStageScatterRequest {
             exchange_id: 0xDEAD_BEEF_1234,

@@ -274,6 +274,45 @@ impl StorageSession {
         Ok(crate::TableStatsSnapshot { rows, bytes })
     }
 
+    /**
+     * Read local [`TableStats`](crate::TableStats) (rows, total bytes, and optional per-column
+     * statistics) for `def` without invoking any active [`DistributedTableProvider`] or caching
+     * the handle in `self.open`.
+     *
+     * # Errors
+     *
+     * Propagates any error from opening the local table handle or reading its metadata.
+     */
+    pub fn local_table_full_stats(
+        &self,
+        catalog: &dyn Catalog,
+        database: DatabaseId,
+        def: &TableDef,
+        request: &crate::StatsRequest,
+    ) -> Result<crate::TableStats> {
+        let table = self.reopen(catalog, database, def)?;
+        table.statistics(self.read(), request)
+    }
+
+    /**
+     * Read [`TableStats`](crate::TableStats) (rows, total bytes, and optional per-column
+     * statistics) through the session's cached table handle for `def`.
+     *
+     * # Errors
+     *
+     * Propagates any error from opening the table handle or reading its metadata.
+     */
+    pub fn table_statistics(
+        &self,
+        catalog: &dyn Catalog,
+        database: DatabaseId,
+        def: &TableDef,
+        request: &crate::StatsRequest,
+    ) -> Result<crate::TableStats> {
+        let table = self.table(catalog, database, def)?;
+        table.statistics(self.read(), request)
+    }
+
     pub fn table(
         &self,
         catalog: &dyn Catalog,

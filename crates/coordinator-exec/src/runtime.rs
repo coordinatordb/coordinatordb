@@ -1,9 +1,11 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use coordinator_columns::{Block, Column, ColumnBuffer};
+use coordinator_plan::RuntimeFilterConsumer;
+use coordinator_storage::{RuntimeFilter, RuntimeFilterBinding, RuntimeFilterData};
 use coordinator_system::{
     ClientInfo, ConnectionSource, NodeSource, ProcessList, QueryCancellation, QueryGuard, QueryId,
     QueryInfo, QueryStatus, SystemProcess,
@@ -910,6 +912,151 @@ pub(crate) struct WorkerSession {
     pub connection_id: u128,
 }
 
+/**
+ * Statement-scoped, thread-safe registry mapping planner-assigned runtime filter IDs to
+ * shared lock-free [`RuntimeFilter`] instances.
+ *
+ * Join build operators register, publish (`Ready`), or bypass (`Bypassed`) filters strictly
+ * before opening probe-side scans; scan operators (both serial and parallel morsels) resolve
+ * all `Ready` filters into [`RuntimeFilterBinding`]s and skip any `Pending` or `Bypassed`
+ * entries to preserve zero false negatives.
+ */
+#[derive(Debug, Default)]
+pub struct RuntimeFilterRegistry {
+    filters: RwLock<HashMap<u32, Arc<RuntimeFilter>>>,
+}
+
+impl RuntimeFilterRegistry {
+    /** Create an empty statement-scoped runtime filter registry. */
+    pub fn new() -> Self {
+        Self {
+            filters: RwLock::new(HashMap::new()),
+        }
+    }
+
+    /**
+     * Register a [`RuntimeFilter`] in `Pending` state for `id` if absent, returning the shared
+     * handle. If an entry already exists for `id`, returns the existing handle.
+     */
+    pub fn register(&self, id: u32, key_type: DataType) -> Arc<RuntimeFilter> {
+        let mut map = self
+            .filters
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Arc::clone(
+            map.entry(id)
+                .or_insert_with(|| Arc::new(RuntimeFilter::new(id, key_type))),
+        )
+    }
+
+    /**
+     * Store a settled [`RuntimeFilter`] under `filter.id()`, replacing any prior entry from
+     * an earlier iteration so re-executed joins never leak stale keys.
+     */
+    pub fn publish(&self, filter: Arc<RuntimeFilter>) {
+        let mut map = self
+            .filters
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.insert(filter.id(), filter);
+    }
+
+    /**
+     * Publish `data` as a `Ready` runtime filter for `id`.
+     *
+     * Transitions an existing `Pending` slot in place when present; otherwise inserts a fresh
+     * `Ready` handle (safely replacing any already-settled entry from an earlier execution).
+     */
+    pub fn publish_data(&self, id: u32, data: RuntimeFilterData) -> Arc<RuntimeFilter> {
+        let mut map = self
+            .filters
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = map.get(&id)
+            && existing.is_pending()
+        {
+            let filter = Arc::clone(existing);
+            if filter.publish(data) {
+                return filter;
+            }
+            // Raced with another settler; unreachable under write lock, but keep safe.
+            return filter;
+        }
+        let filter = Arc::new(RuntimeFilter::ready(id, data));
+        map.insert(id, Arc::clone(&filter));
+        filter
+    }
+
+    /**
+     * Mark filter `id` as `Bypassed` so consumers skip it without blocking or false negatives.
+     *
+     * Transitions an existing `Pending` slot in place when present; otherwise stores a fresh
+     * `Bypassed` handle (replacing any stale filter from an earlier execution).
+     */
+    pub fn bypass(&self, id: u32, key_type: DataType) {
+        let mut map = self
+            .filters
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = map.get(&id)
+            && existing.is_pending()
+            && existing.bypass()
+        {
+            return;
+        }
+        map.insert(id, Arc::new(RuntimeFilter::bypassed(id, key_type)));
+    }
+
+    /** Look up the shared [`RuntimeFilter`] registered for `id`, if any. */
+    pub fn get(&self, id: u32) -> Option<Arc<RuntimeFilter>> {
+        let map = self
+            .filters
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.get(&id).cloned()
+    }
+
+    /** Remove all registered filters, releasing any reserved Bloom filter memory immediately. */
+    pub fn clear(&self) {
+        let mut map = self
+            .filters
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.clear();
+    }
+
+    /**
+     * Resolve planner [`RuntimeFilterConsumer`] specs into [`RuntimeFilterBinding`]s ready to
+     * pass in [`ScanRequest::runtime_filters`](coordinator_storage::ScanRequest::runtime_filters).
+     *
+     * Only `Ready` filters are returned; missing, `Pending`, and `Bypassed` entries are skipped.
+     */
+    pub fn resolve_bindings(
+        &self,
+        consumers: &[RuntimeFilterConsumer],
+    ) -> Vec<RuntimeFilterBinding> {
+        if consumers.is_empty() {
+            return Vec::new();
+        }
+        let map = self
+            .filters
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut bindings = Vec::with_capacity(consumers.len());
+        for consumer in consumers {
+            if let Some(filter) = map.get(&consumer.id.0)
+                && filter.is_ready()
+            {
+                bindings.push(RuntimeFilterBinding {
+                    column: consumer.column,
+                    filter: Arc::clone(filter),
+                });
+            }
+        }
+        bindings
+    }
+}
+
 pub struct Runtime {
     /** The selected database captured before executing the current statement. */
     current_database: String,
@@ -934,6 +1081,8 @@ pub struct Runtime {
 
     subquery_cache: HashMap<usize, CacheEntry>,
     pub(crate) materialized_ctes: HashMap<usize, Arc<MaterializedBlocks>>,
+    /** Statement-scoped runtime join Bloom + Min/Max filter registry shared with scan workers. */
+    runtime_filters: Arc<RuntimeFilterRegistry>,
 
     correlated_subquery_cache: HashMap<usize, HashMap<Vec<CorrCell>, CacheEntry>>,
 
@@ -1040,6 +1189,7 @@ impl Runtime {
             recursive_frames: Vec::new(),
             subquery_cache: HashMap::new(),
             materialized_ctes: HashMap::new(),
+            runtime_filters: Arc::new(RuntimeFilterRegistry::new()),
             correlated_subquery_cache: HashMap::new(),
 
             correlated_cache_disabled: false,
@@ -1388,6 +1538,7 @@ impl Runtime {
     /** Mark the response sent, remove the registration, and restore local defaults. */
     pub fn finish_query(&mut self) {
         self.materialized_ctes.clear();
+        self.runtime_filters.clear();
         if let Some(guard) = self.process_guard.take() {
             guard.mark_all_data_sent();
             drop(guard);
@@ -1412,6 +1563,7 @@ impl Runtime {
         self.recursive_frames.clear();
         self.subquery_cache.clear();
         self.correlated_subquery_cache.clear();
+        self.runtime_filters = Arc::new(RuntimeFilterRegistry::new());
         self.settings = settings;
         self.memory = MemoryTracker::unlimited();
         self.deadline = None;
@@ -1495,6 +1647,28 @@ impl Runtime {
 
     pub fn query_settings(&self) -> &QuerySettings {
         &self.settings
+    }
+
+    /** Shared statement-scoped registry of runtime join filters. */
+    pub fn runtime_filters(&self) -> &Arc<RuntimeFilterRegistry> {
+        &self.runtime_filters
+    }
+
+    /**
+     * Resolve `Ready` runtime filter bindings for a base table scan, returning an empty vector
+     * immediately when runtime filters are disabled or `consumers` is empty.
+     */
+    pub(crate) fn resolve_runtime_filters(
+        &self,
+        consumers: &[RuntimeFilterConsumer],
+    ) -> Vec<RuntimeFilterBinding> {
+        if consumers.is_empty()
+            || !self.settings.enable_runtime_bloom_filters
+            || self.settings.runtime_filter_max_bytes == 0
+        {
+            return Vec::new();
+        }
+        self.runtime_filters.resolve_bindings(consumers)
     }
 
     /** Replace the bounded decoded rows available to an `input(...)` scan. */
@@ -1741,6 +1915,7 @@ impl Runtime {
         self.materialized_ctes.clear();
         self.subquery_cache.clear();
         self.correlated_subquery_cache.clear();
+        self.runtime_filters.clear();
     }
 
     /**
@@ -2382,5 +2557,104 @@ mod tests {
         );
         rt.pop_recursive_frame();
         assert!(rt.current_recursive_frame().is_err());
+    }
+
+    #[test]
+    fn runtime_filter_registry_lifecycle_and_thread_safety() {
+        use coordinator_plan::{RuntimeFilterConsumer, RuntimeFilterId};
+        use coordinator_storage::{DEFAULT_RUNTIME_FILTER_MAX_BYTES, RuntimeFilterBuilder};
+
+        let mut rt = Runtime::new();
+        let registry = Arc::clone(rt.runtime_filters());
+
+        let pending = registry.register(1, DataType::UInt64);
+        assert!(pending.is_pending());
+        assert!(
+            registry
+                .resolve_bindings(&[RuntimeFilterConsumer {
+                    id: RuntimeFilterId(1),
+                    column: 0,
+                    key_type: DataType::UInt64,
+                }])
+                .is_empty(),
+            "pending filters must be skipped when resolving scan bindings"
+        );
+
+        let mut builder = RuntimeFilterBuilder::new(
+            DataType::UInt64,
+            DEFAULT_RUNTIME_FILTER_MAX_BYTES,
+            rt.memory(),
+        );
+        builder.insert_u64(10);
+        builder.insert_u64(20);
+        registry.publish(Arc::new(builder.build(1)));
+
+        registry.bypass(2, DataType::UInt64);
+        let resolved = rt.resolve_runtime_filters(&[
+            RuntimeFilterConsumer {
+                id: RuntimeFilterId(1),
+                column: 3,
+                key_type: DataType::UInt64,
+            },
+            RuntimeFilterConsumer {
+                id: RuntimeFilterId(2),
+                column: 4,
+                key_type: DataType::UInt64,
+            },
+            RuntimeFilterConsumer {
+                id: RuntimeFilterId(99),
+                column: 5,
+                key_type: DataType::UInt64,
+            },
+        ]);
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].column, 3);
+        assert!(resolved[0].filter.is_ready());
+        assert!(resolved[0].filter.may_contain_u64(10));
+        assert!(!resolved[0].filter.may_contain_u64(999));
+
+        // Concurrent readers across worker threads share the registry safely.
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                let reg = Arc::clone(&registry);
+                std::thread::spawn(move || {
+                    let f = reg.get(1).expect("filter 1 present");
+                    assert!(f.may_contain_u64(20));
+                    assert!(!f.may_contain_u64(30));
+                })
+            })
+            .collect();
+        for handle in readers {
+            handle.join().unwrap();
+        }
+
+        // Re-publishing under the same ID replaces the old filter (safe for loops/re-runs).
+        let mut builder2 = RuntimeFilterBuilder::new(
+            DataType::UInt64,
+            DEFAULT_RUNTIME_FILTER_MAX_BYTES,
+            rt.memory(),
+        );
+        builder2.insert_u64(30);
+        registry.publish(Arc::new(builder2.build(1)));
+        let updated = registry.get(1).expect("updated filter 1");
+        assert!(updated.may_contain_u64(30));
+        assert!(!updated.may_contain_u64(10));
+
+        // Disabled settings short-circuit resolution cleanly.
+        let mut disabled = rt.query_settings().clone();
+        disabled.enable_runtime_bloom_filters = false;
+        rt.set_query_settings(disabled);
+        assert!(
+            rt.resolve_runtime_filters(&[RuntimeFilterConsumer {
+                id: RuntimeFilterId(1),
+                column: 3,
+                key_type: DataType::UInt64,
+            }])
+            .is_empty()
+        );
+
+        // `reset_for_request` replaces the registry with an empty one.
+        rt.reset_for_request(QuerySettings::default());
+        assert!(rt.runtime_filters().get(1).is_none());
     }
 }

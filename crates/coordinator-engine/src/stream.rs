@@ -114,7 +114,7 @@ impl SqlEngine {
         }
         // Plan schema directly without calling `begin_statement_settings` so deferred
         // `ProcessList` entries (e.g. distributed CTAS) are not overwritten by schema inference.
-        let planned = self.planner.plan_for_snapshot_with_params(
+        let planned = self.planner.plan_for_snapshot_with_settings(
             statement,
             &self.snapshot,
             self.statement_input_resources(),
@@ -126,6 +126,7 @@ impl SqlEngine {
                 .view(),
             ),
             &QueryParams::empty(),
+            self.planner_settings(),
         );
         self.finish_select_start(session_settings, restore_settings);
         let plan = match planned {
@@ -317,7 +318,7 @@ impl SqlEngine {
                 return Err(error);
             }
         };
-        let plan = match self.planner.plan_for_snapshot_with_params(
+        let plan = match self.planner.plan_for_snapshot_with_settings(
             statement,
             &self.snapshot,
             self.statement_input_resources(),
@@ -329,6 +330,7 @@ impl SqlEngine {
                 .view(),
             ),
             params,
+            self.planner_settings(),
         ) {
             Ok(plan) => plan,
             Err(error) => {

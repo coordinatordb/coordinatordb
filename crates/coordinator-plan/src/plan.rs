@@ -723,6 +723,8 @@ pub struct Join {
      * `FULL` joins; empty otherwise), filled as [`Self::left_fill`].
      */
     pub right_fill: Vec<Value>,
+    /** Runtime Bloom + Min/Max filters built from `right` and pushed into `left` scans. */
+    pub runtime_filters: Vec<crate::RuntimeFilterProducer>,
 }
 
 /**
@@ -1503,6 +1505,7 @@ mod tests {
             db: DatabaseId::DEFAULT,
             column_count: 2,
             include_row_locator: false,
+            runtime_filters: Vec::new(),
         });
         let root = PlanNode::Filter {
             input: Box::new(scan),

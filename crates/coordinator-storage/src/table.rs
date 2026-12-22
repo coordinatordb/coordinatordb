@@ -1,12 +1,22 @@
 /*! Engine-neutral scans, column parts, append streams, and mutations. */
 use crate::{
     MaintenanceBudget, MaintenanceTask, MutationBody, MutationInfo, NewMutation, PendingMutation,
-    ReadCtx, WriteCtx,
+    ReadCtx, RuntimeFilter, WriteCtx,
 };
 use coordinator_catalog::{Capability, IndexDef, TableDef};
 use coordinator_columns::{Block, BlockSchema};
 use coordinator_types::{DataType, Error, ErrorCode, Result, Row, Value};
 use std::sync::Arc;
+
+/** Binding of one shared [`RuntimeFilter`] to a logical column position on a table scan. */
+#[derive(Debug, Clone)]
+pub struct RuntimeFilterBinding {
+    /** 0-based column position in `TableDef::columns`. */
+    pub column: usize,
+    /** Shared lock-free filter populated by an upstream join build side. */
+    pub filter: Arc<RuntimeFilter>,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ScanRequest<'a> {
     pub columns: Option<&'a [usize]>,
@@ -30,6 +40,8 @@ pub struct ScanRequest<'a> {
      * [`RowLocator`] packed via [`RowLocator::to_u128`].
      */
     pub include_row_locator: bool,
+    /** Conservative join runtime filters evaluated at part, granule, and row level. */
+    pub runtime_filters: &'a [RuntimeFilterBinding],
 }
 
 /** One conservative predicate tested against a part's partition metadata before opening any files. */
@@ -364,13 +376,58 @@ pub struct OnReadCounts {
     pub metadata: u64,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+/** Selection of metadata statistics requested from [`StorageTable::statistics`]. */
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StatsRequest {
+    /** Populate table-level row count (and total bytes when available). */
     pub rows: bool,
+    /** Populate per-column statistics in [`TableStats::columns`]. */
+    pub columns: bool,
 }
-#[derive(Debug, Clone, Default)]
+
+impl StatsRequest {
+    /** Request only table-level row/byte counts without reading per-column metadata. */
+    #[inline]
+    pub const fn rows_only() -> Self {
+        Self {
+            rows: true,
+            columns: false,
+        }
+    }
+
+    /** Request table-level counts together with per-column statistics. */
+    #[inline]
+    pub const fn with_columns() -> Self {
+        Self {
+            rows: true,
+            columns: true,
+        }
+    }
+}
+
+/** Per-column metadata statistics returned in [`TableStats::columns`]. */
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ColumnStats {
+    /** 0-based column index in `TableDef::columns`. */
+    pub column: usize,
+    /** Observed or estimated number of NULL values in this column. */
+    pub null_count: Option<u64>,
+    /** Observed or estimated number of distinct non-NULL values (NDV). */
+    pub distinct_count: Option<u64>,
+    /** Observed minimum non-NULL value across active data. */
+    pub min_value: Option<Value>,
+    /** Observed maximum non-NULL value across active data. */
+    pub max_value: Option<Value>,
+    /** Estimated average uncompressed width of one value in bytes. */
+    pub avg_byte_width: Option<u32>,
+}
+
+/** Table-level and optional per-column metadata statistics returned by [`StorageTable::statistics`]. */
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct TableStats {
     pub rows: Option<u64>,
+    pub total_bytes: Option<u64>,
+    pub columns: Vec<ColumnStats>,
 }
 
 /** Granules admitted before and after one data skipping index in a table scan. */
@@ -683,6 +740,12 @@ pub trait StorageTable: Send {
             } else {
                 None
             },
+            total_bytes: if request.rows || request.columns {
+                self.total_bytes(ctx)?
+            } else {
+                None
+            },
+            columns: Vec::new(),
         })
     }
     fn parallel_scan(

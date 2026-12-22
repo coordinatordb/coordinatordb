@@ -209,11 +209,64 @@ impl MemoryTable {
             .collect()
     }
 
+    /** Compatible stored runtime filters and their `ReadColumn` descriptors for `req`. */
+    fn runtime_filter_columns(
+        &self,
+        req: &ScanRequest<'_>,
+    ) -> (
+        Arc<[coordinator_storage::RuntimeFilterBinding]>,
+        Arc<[ReadColumn]>,
+    ) {
+        if req.runtime_filters.is_empty() {
+            return (Arc::from([]), Arc::from([]));
+        }
+        let mut bindings = Vec::new();
+        let mut filter_read = Vec::new();
+        for rf in req.runtime_filters {
+            if rf.filter.is_bypassed() {
+                continue;
+            }
+            let Some(stored_idx) = self.stored.iter().position(|&p| p == rf.column) else {
+                continue;
+            };
+            if !rf.filter.is_compatible_with(&self.types[stored_idx]) {
+                continue;
+            }
+            bindings.push(rf.clone());
+            if !filter_read
+                .iter()
+                .any(|c: &ReadColumn| c.position == rf.column)
+            {
+                filter_read.push(ReadColumn {
+                    name: self.names[stored_idx].clone(),
+                    ty: self.types[stored_idx].clone(),
+                    position: rf.column,
+                });
+            }
+        }
+        (Arc::from(bindings), Arc::from(filter_read))
+    }
+
     /** Pin block layouts against background compaction before taking a row-locator snapshot. */
     fn ensure_locator_pin(&self) {
         if !self.tx.is_active() && self.locator_pin.borrow().is_none() {
             *self.locator_pin.borrow_mut() = Some(self.table.pin_locator_scan());
         }
+    }
+
+    /**
+     * Read the currently visible version for metadata/statistics/progress queries without
+     * locking in `self.snapshot` before the statement's real scan (and any row-locator
+     * compaction pin) has run.
+     */
+    fn peek_version(&self) -> Arc<Version> {
+        if let Some(version) = &*self.snapshot.borrow() {
+            return Arc::clone(version);
+        }
+        if let Some(version) = self.tx.version_of(self.id(), &self.table) {
+            return version;
+        }
+        self.table.current()
     }
 
     /** The version the statement reads: the tx overlay when in a tx, else the table's current one. */
@@ -501,12 +554,15 @@ impl StorageTable for MemoryTable {
         if req.include_row_locator {
             self.ensure_locator_pin();
         }
+        let (runtime_filters, filter_read) = self.runtime_filter_columns(req);
 
         Ok(Box::new(BlocksCursor::new(
             self.version(),
             self.read_columns(req),
             self.def.columns.len(),
             req.include_row_locator,
+            runtime_filters,
+            filter_read,
         )))
     }
 
@@ -528,6 +584,13 @@ impl StorageTable for MemoryTable {
         if req.include_row_locator {
             return Ok(None);
         }
+        let (runtime_filters, filter_read) = self.runtime_filter_columns(req);
+        if runtime_filters
+            .iter()
+            .any(|rf| rf.filter.data().is_some_and(|d| d.is_empty()))
+        {
+            return Ok(None);
+        }
 
         let read = self.read_columns(req);
         Ok(Some(Arc::new(BlockMorsels::new(
@@ -535,6 +598,8 @@ impl StorageTable for MemoryTable {
             read,
             self.def.columns.len(),
             morsel_rows,
+            runtime_filters,
+            filter_read,
         ))))
     }
 
@@ -813,7 +878,7 @@ impl StorageTable for MemoryTable {
      */
     fn total_rows(&self, ctx: ReadCtx<'_>) -> Result<Option<u64>> {
         let _ = ctx;
-        Ok(Some(self.version().rows))
+        Ok(Some(self.peek_version().rows))
     }
 
     /**
@@ -826,14 +891,13 @@ impl StorageTable for MemoryTable {
      */
     fn total_bytes(&self, ctx: ReadCtx<'_>) -> Result<Option<u64>> {
         let _ = ctx;
-        Ok(Some(self.version().bytes))
+        Ok(Some(self.peek_version().bytes))
     }
 
     fn statistics(&self, ctx: ReadCtx<'_>, req: &StatsRequest) -> Result<TableStats> {
         let _ = ctx;
-
-        let rows = req.rows.then(|| self.version().rows);
-        Ok(TableStats { rows })
+        let version = self.peek_version();
+        crate::stats::table_statistics(&self.def, &version, &self.all_read_columns(), req)
     }
 
     /**

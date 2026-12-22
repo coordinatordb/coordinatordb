@@ -536,6 +536,24 @@ pub(crate) fn may_match(
     Block::decode(kind, ty, bytes)?.matches(ty, predicate, &mut Vec::new())
 }
 
+/** Decode a single-column `MinMax` index block into its `(min, max)` values, or `None` if all-NULL. */
+pub(crate) fn decode_minmax_bounds(
+    ty: &DataType,
+    mut bytes: &[u8],
+) -> Result<Option<(Value, Value)>> {
+    let bounds = if read_flag(&mut bytes)? {
+        let low = read_value(ty, &mut bytes)?;
+        let high = read_value(ty, &mut bytes)?;
+        Some((low, high))
+    } else {
+        None
+    };
+    if !bytes.is_empty() {
+        return Err(malformed());
+    }
+    Ok(bounds)
+}
+
 /** Decode the optimistic scalar bound for ordered traversal. */
 pub(crate) fn rank_bound(ty: &DataType, mut bytes: &[u8], desc: bool) -> Result<Option<Value>> {
     let bound = if read_flag(&mut bytes)? {

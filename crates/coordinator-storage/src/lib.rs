@@ -3,6 +3,7 @@ mod engine;
 pub mod maintenance;
 mod mutation;
 mod registry;
+pub mod runtime_filter;
 mod session;
 mod set;
 mod skipping;
@@ -27,15 +28,20 @@ pub use mutation::{
     ttl_expiration, ttl_unix_nanos,
 };
 pub use registry::EngineRegistry;
+pub use runtime_filter::{
+    DEFAULT_RUNTIME_FILTER_MAX_BYTES, MinMaxEnvelope, RuntimeFilter, RuntimeFilterBuilder,
+    RuntimeFilterData, RuntimeFilterState, SMALL_SET_MAX_KEYS, SmallKeySet, SplitBlockBloom,
+};
 pub use session::StorageSession;
 pub use set::{StorageSet, StorageTarget, StorageView};
 pub use table::{
-    AddressedRows, ColumnSizes, DistributedTableProvider, ExchangeSource, Extremum, IndexPruning,
-    JoinKeyStats, KeyPrefix, KeyRange, OnReadCounts, OwnedTextScan, OwnedVectorScan, PartInfo,
-    PartSizes, PartitionPredicate, ProjectionBatch, ProjectionGroups, ProjectionRange, QBitScan,
-    RankTraversal, RankVisitor, RankedScan, RowAddress, RowLocator, RowUpdate, ScanCursor,
-    ScanMorsels, ScanRequest, StatsRequest, StorageTable, TableStats, TableStatsSnapshot, TextScan,
-    TtlPartInfo, TtlRangeInfo, VectorAddress, VectorCandidate, VectorCandidateCursor,
-    VectorMaterialization, VectorScan, VectorScanMorsels, supports_join_key_stats,
+    AddressedRows, ColumnSizes, ColumnStats, DistributedTableProvider, ExchangeSource, Extremum,
+    IndexPruning, JoinKeyStats, KeyPrefix, KeyRange, OnReadCounts, OwnedTextScan, OwnedVectorScan,
+    PartInfo, PartSizes, PartitionPredicate, ProjectionBatch, ProjectionGroups, ProjectionRange,
+    QBitScan, RankTraversal, RankVisitor, RankedScan, RowAddress, RowLocator, RowUpdate,
+    RuntimeFilterBinding, ScanCursor, ScanMorsels, ScanRequest, StatsRequest, StorageTable,
+    TableStats, TableStatsSnapshot, TextScan, TtlPartInfo, TtlRangeInfo, VectorAddress,
+    VectorCandidate, VectorCandidateCursor, VectorMaterialization, VectorScan, VectorScanMorsels,
+    supports_join_key_stats,
 };
 pub use tx::{ActiveTxRecord, OwnedLock, OwnedLockGuard, PreparedEngineTx, TxRegistry};

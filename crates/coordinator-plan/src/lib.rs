@@ -2,6 +2,7 @@ mod access;
 mod access_control;
 mod access_path;
 mod bind;
+pub mod cbo;
 mod colname;
 mod compile;
 mod distributed;
@@ -53,6 +54,11 @@ pub use bind::{
     Bound, ColumnTypeBinder, Grouping, ResolvedColumn, Scope, Source, bind_expr, bind_typed,
     called_user_function_names, function_is_aggregate,
 };
+pub use cbo::{
+    ClusterStatsProvider, ColStat, EmptyStatsProvider, PlanCost, PlanStatsProvider, RelationStats,
+    RuntimeFilterConsumer, RuntimeFilterId, RuntimeFilterProducer, StaticStatsProvider,
+    StorageStatsProvider,
+};
 pub use colname::result_column_name;
 pub use compile::ctas::{
     CtasColumn, ctas_columns, ctas_columns_with_access, ctas_columns_with_resources,
@@ -67,7 +73,9 @@ pub use compile::{
     compile_subquery, compile_update,
 };
 pub use coordinator_types::{ParamValue, QueryParams};
-pub use plan_ctx::{MAX_MV_DEPTH, MAX_TRIGGER_DEPTH, PlanCtx};
+pub use plan_ctx::{
+    DEFAULT_RUNTIME_FILTER_MAX_BYTES, MAX_MV_DEPTH, MAX_TRIGGER_DEPTH, PlanCtx, PlannerSettings,
+};
 
 pub use compile::default::{BoundDefault, bind_column_default, bind_default_fills};
 pub use compile::generated::bind_generated_programs;

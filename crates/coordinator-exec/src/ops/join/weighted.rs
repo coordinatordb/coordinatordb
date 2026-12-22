@@ -1,5 +1,6 @@
 /*! Count and sum a probe key using build-side multiplicities. A left join
  * contributes the probe once, plus one copy for each additional match. */
+use super::runtime_filter::JoinRuntimeFilters;
 use super::*;
 use coordinator_storage::{KeyPrefix, KeyRange, ReadCtx, ScanRequest, StorageTable};
 use coordinator_types::DataType::{String as Bytes, UInt64};
@@ -134,6 +135,7 @@ pub(super) fn build<'e>(
         label: *label,
         id_first: key.columns[0] == *id,
         outer: matches!(j.join_type, JoinType::Left),
+        runtime_filters: &j.runtime_filters,
     })))
 }
 
@@ -150,6 +152,7 @@ struct Weighted<'e> {
     label: usize,
     id_first: bool,
     outer: bool,
+    runtime_filters: &'e [coordinator_plan::RuntimeFilterProducer],
 }
 
 #[derive(Default)]
@@ -289,6 +292,7 @@ impl BlockCursor for Weighted<'_> {
         let Some(mut right) = self.right.take() else {
             return Ok(None);
         };
+        JoinRuntimeFilters::bypass_all(rt, self.runtime_filters);
         let mut keys = Counts::new();
         let mut held = Reservation::batched(rt.memory());
         while let Some(block) = right.next_block(rt)? {

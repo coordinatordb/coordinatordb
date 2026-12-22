@@ -1,5 +1,33 @@
 # Changelog
 
+## [0.1.25] - 2026-12-22
+
+### Added
+
+- **Cost-Based Optimizer (CBO), join reordering, and runtime Bloom + Min/Max join filters (`coordinator-plan`, `coordinator-exec`, `coordinator-storage`, `coordinator-storage-mergecolumns`, `coordinator-storage-memory`, `coordinator-storage-vectorstore`, `coordinator-cluster`):**
+  - Added deterministic cost-based cardinality and selectivity estimation (`coordinator-plan/src/cbo/`) backed by engine-neutral `TableStats` and `ColumnStats` (`null_count`, `distinct_count`, `min_value`, `max_value`, `avg_byte_width`) implemented without full-table scans across:
+    - `MergeColumns` (part metadata, primary-key `PrefixStats`, `PartPartitionMeta`, bounded `MinMax` skipping-index blocks, `LowCardinality` dictionaries, and a bounded granule-0 sample with Good-Turing/Haas-Stokes NDV extrapolation)
+    - `Memory` (O(1) version totals plus bounded live-block sampling)
+    - `VectorStore` (segment metadata and bounded sampling)
+    - Distributed clusters (`ClusterStatsProvider` for reproducible stage plans with zero local disk I/O)
+  - Added cost-based join reordering (`cbo/join_order.rs`) with exact subset Dynamic Programming (left-deep and bushy trees) for up to 10 tables and deterministic greedy GOO fallback beyond 10 tables, evaluating CPU, I/O, hash-build memory, L3-cache pressure, and runtime-filter savings while strictly respecting outer, semi, anti, `ASOF`, `LATERAL`, aggregation, window, limit, and `RowLocator` semantic barriers and folding pure register permutations into enclosing `Aggregate`/`Project` nodes.
+  - Added lock-free, memory-tracked runtime join filters (`RuntimeFilter`, `SplitBlockBloom`, exact `SmallKeySet` up to 64 keys, and `MinMaxEnvelope`) published via statement-scoped `RuntimeFilterRegistry` and pushed down across:
+    - `MergeColumns` part pruning, primary-key granule pruning, single-column `MinMax`/`Set`/`BloomFilter` skipping indexes, and key-first `read_stages` column filtering
+    - `Memory` and `VectorStore` scans
+    - Distributed remote shard scan pushdown (`IN` / `MinMax` remote predicates with local residual Bloom enforcement)
+  - Extended `EXPLAIN` output with CBO `Estimated rows` and `RuntimeFilter: build` / `RuntimeFilter: apply` annotations.
+  - Added four session/statement query settings (bringing the total to 41):
+    - `enable_cbo` (default `1`)
+    - `enable_join_reordering` (default `1`)
+    - `enable_runtime_bloom_filters` (default `1`)
+    - `runtime_filter_max_bytes` (default `8388608`, 8 MiB)
+
+### Changed
+
+- **Modular executor architecture and window execution improvements (`coordinator-exec`):**
+  - Decomposed the monolithic `ops/window.rs`, `ops/join.rs`, `ops/aggregate.rs`, and `ops/parallel.rs` files into cohesive submodule trees under `ops/window/`, `ops/join/`, `ops/aggregate/`, and `ops/parallel/`.
+  - Upgraded general window ranking (`rank`, `dense_rank`, `percent_rank`, `cume_dist`) to O(N) peer-group iteration and bounded `ROWS` `Float64` `sum`/`avg` sliding frames to O(N) subtraction-free accumulation (preserving exact `NaN`, `Inf`, and magnitude semantics).
+
 ## [0.1.24] - 2026-12-19
 
 ### Added
@@ -989,6 +1017,8 @@
 
 - **Documentation intro:** Fixed introductory documentation copy.
 
+[0.1.25]: https://github.com/coordinatordb/coordinatordb/compare/0.1.24...0.1.25
+[0.1.24]: https://github.com/coordinatordb/coordinatordb/compare/0.1.23...0.1.24
 [0.1.23]: https://github.com/coordinatordb/coordinatordb/compare/0.1.22...0.1.23
 [0.1.22]: https://github.com/coordinatordb/coordinatordb/compare/0.1.21...0.1.22
 [0.1.21]: https://github.com/coordinatordb/coordinatordb/compare/0.1.20...0.1.21

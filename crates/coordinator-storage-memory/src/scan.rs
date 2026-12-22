@@ -9,10 +9,11 @@ use std::sync::Arc;
 use coordinator_columns::{
     Block as ColumnBlock, BlockSchema as ColumnBlockSchema, Column, RowSelection,
 };
-use coordinator_storage::{RowLocator, ScanCursor, ScanMorsels};
+use coordinator_storage::{RowLocator, RuntimeFilterBinding, ScanCursor, ScanMorsels};
 use coordinator_types::{DataType, Error, Result, Row, Value};
 
-use crate::columns::{BlockLayout, ReadColumn};
+use crate::block::BlockRef;
+use crate::columns::{BlockLayout, ColumnSource, ReadColumn};
 use crate::version::Version;
 
 /**
@@ -43,6 +44,12 @@ pub struct BlocksCursor {
     read: Arc<[ReadColumn]>,
     /** Where the blocks of the last block's schema give them: blocks share a schema. */
     layout: Option<BlockLayout>,
+    /** Conservative join runtime filters evaluated directly on key columns before slicing payload. */
+    runtime_filters: Arc<[RuntimeFilterBinding]>,
+    /** Stored column descriptors for `runtime_filters` (aligned 1-to-1 by position). */
+    filter_read: Arc<[ReadColumn]>,
+    /** Cached block layout for `filter_read`. */
+    filter_layout: Option<BlockLayout>,
     /** The number of the table's columns, the width of a row. */
     width: usize,
     /** Whether to append a hidden `UInt128` [`RowLocator`] column at index `width`. */
@@ -59,11 +66,23 @@ impl BlocksCursor {
         read: Arc<[ReadColumn]>,
         width: usize,
         include_row_locator: bool,
+        runtime_filters: Arc<[RuntimeFilterBinding]>,
+        filter_read: Arc<[ReadColumn]>,
     ) -> BlocksCursor {
-        BlocksCursor::between(version, read, width, (0, 0, 0), END, include_row_locator)
+        BlocksCursor::between(
+            version,
+            read,
+            width,
+            (0, 0, 0),
+            END,
+            include_row_locator,
+            runtime_filters,
+            filter_read,
+        )
     }
 
     /** A scan of the rows of `version` from place `start` up to `end`, as [`BlocksCursor::new`] reads them. */
+    #[allow(clippy::too_many_arguments)]
     fn between(
         version: Arc<Version>,
         read: Arc<[ReadColumn]>,
@@ -71,6 +90,8 @@ impl BlocksCursor {
         start: Place,
         end: Place,
         include_row_locator: bool,
+        runtime_filters: Arc<[RuntimeFilterBinding]>,
+        filter_read: Arc<[ReadColumn]>,
     ) -> BlocksCursor {
         let (chunk, index, row) = start;
         BlocksCursor {
@@ -81,6 +102,9 @@ impl BlocksCursor {
             end,
             read,
             layout: None,
+            runtime_filters,
+            filter_read,
+            filter_layout: None,
             width,
             include_row_locator,
         }
@@ -89,6 +113,129 @@ impl BlocksCursor {
     /** Whether the scan is at its end place. */
     fn at_end(&self) -> bool {
         (self.chunk, self.index, self.row) >= self.end
+    }
+
+    /** Whether any attached runtime filter is already Ready with zero keys. */
+    fn has_empty_runtime_filter(&self) -> bool {
+        self.runtime_filters
+            .iter()
+            .any(|rf| rf.filter.data().is_some_and(|d| d.is_empty()))
+    }
+
+    /** Whether any attached runtime filter is Pending or Ready. */
+    fn has_active_runtime_filters(&self) -> bool {
+        self.runtime_filters
+            .iter()
+            .any(|rf| !rf.filter.is_bypassed())
+    }
+
+    /** Narrow `selection` over `block` using all Ready runtime filters without touching payload columns. */
+    fn apply_runtime_filters(
+        &mut self,
+        block: &BlockRef,
+        mut selection: RowSelection,
+    ) -> Result<RowSelection> {
+        if self.runtime_filters.is_empty() {
+            return Ok(selection);
+        }
+        let block_rows = block.block.rows as usize;
+        if selection.len(block_rows) == 0 {
+            return Ok(selection);
+        }
+        if !self
+            .filter_layout
+            .as_ref()
+            .is_some_and(|layout| Arc::ptr_eq(&layout.schema, &block.block.schema))
+        {
+            self.filter_layout = Some(BlockLayout::of(&block.block.schema, &self.filter_read)?);
+        }
+        let filter_layout = self.filter_layout.as_ref().expect("set above");
+        for rf in self.runtime_filters.iter() {
+            let Some(data) = rf.filter.data() else {
+                continue;
+            };
+            if data.is_empty() {
+                return Ok(RowSelection::range(0..0));
+            }
+            let Some(pos) = self
+                .filter_read
+                .iter()
+                .position(|c| c.position == rf.column)
+            else {
+                continue;
+            };
+            match &filter_layout.sources[pos] {
+                ColumnSource::Stored { index, cast: None } => {
+                    selection = data.filter_buffer(&block.block.columns[*index], selection);
+                }
+                ColumnSource::Stored {
+                    index,
+                    cast: Some(cast),
+                } => {
+                    let source = &block.block.columns[*index];
+                    let len = selection.len(block_rows);
+                    let mut kept = Vec::with_capacity(len.min(1024));
+                    for i in 0..len {
+                        let phys = selection.source_row(i);
+                        let val = cast.cast(source.value(phys)?)?;
+                        if data.may_contain_value(&val) {
+                            kept.push(phys as u32);
+                        }
+                    }
+                    selection = if kept.len() == len {
+                        selection
+                    } else if kept.is_empty() {
+                        RowSelection::range(0..0)
+                    } else {
+                        RowSelection::indices(kept)
+                    };
+                }
+                ColumnSource::Missing(val) => {
+                    if !data.may_contain_value(val) {
+                        return Ok(RowSelection::range(0..0));
+                    }
+                }
+            }
+            if selection.len(block_rows) == 0 {
+                break;
+            }
+        }
+        Ok(selection)
+    }
+
+    /** Check whether a single physical `row` in `block` survives all Ready runtime filters. */
+    fn row_matches_runtime_filters(&mut self, block: &BlockRef, row: usize) -> Result<bool> {
+        if self.runtime_filters.is_empty() {
+            return Ok(true);
+        }
+        if !self
+            .filter_layout
+            .as_ref()
+            .is_some_and(|layout| Arc::ptr_eq(&layout.schema, &block.block.schema))
+        {
+            self.filter_layout = Some(BlockLayout::of(&block.block.schema, &self.filter_read)?);
+        }
+        let filter_layout = self.filter_layout.as_ref().expect("set above");
+        for rf in self.runtime_filters.iter() {
+            let Some(data) = rf.filter.data() else {
+                continue;
+            };
+            if data.is_empty() {
+                return Ok(false);
+            }
+            let Some(pos) = self
+                .filter_read
+                .iter()
+                .position(|c| c.position == rf.column)
+            else {
+                continue;
+            };
+            let val = filter_layout.sources[pos].value(&block.block.columns, row)?;
+            if !data.may_contain_value(&val) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -102,6 +249,10 @@ impl ScanCursor for BlocksCursor {
      * errors of converting a value to the type `CHANGE TABLE` gave its column.
      */
     fn next_row(&mut self) -> Result<Option<Row>> {
+        if self.has_empty_runtime_filter() {
+            self.chunk = usize::MAX;
+            return Ok(None);
+        }
         loop {
             if self.at_end() {
                 return Ok(None);
@@ -109,7 +260,7 @@ impl ScanCursor for BlocksCursor {
             let Some(chunk) = self.version.blocks.chunk(self.chunk) else {
                 return Ok(None);
             };
-            let Some(block) = chunk.get(self.index) else {
+            let Some(block) = chunk.get(self.index).cloned() else {
                 self.chunk += 1;
                 self.index = 0;
                 continue;
@@ -122,6 +273,11 @@ impl ScanCursor for BlocksCursor {
             let row = self.row;
             self.row += 1;
             if block.is_removed(row) {
+                continue;
+            }
+            if !self.runtime_filters.is_empty()
+                && !self.row_matches_runtime_filters(&block, row as usize)?
+            {
                 continue;
             }
             if !self
@@ -144,8 +300,12 @@ impl ScanCursor for BlocksCursor {
         }
     }
 
-    /** Return existing immutable columns with a deletion/range selection. */
+    /** Return existing immutable columns with a deletion/range/runtime-filter selection. */
     fn next_block(&mut self, schema: &Arc<ColumnBlockSchema>) -> Result<Option<ColumnBlock>> {
+        if self.has_empty_runtime_filter() {
+            self.chunk = usize::MAX;
+            return Ok(None);
+        }
         loop {
             if self.at_end() {
                 return Ok(None);
@@ -153,7 +313,7 @@ impl ScanCursor for BlocksCursor {
             let Some(chunk) = self.version.blocks.chunk(self.chunk) else {
                 return Ok(None);
             };
-            let Some(block) = chunk.get(self.index) else {
+            let Some(block) = chunk.get(self.index).cloned() else {
                 self.chunk += 1;
                 self.index = 0;
                 continue;
@@ -163,14 +323,6 @@ impl ScanCursor for BlocksCursor {
                 self.row = 0;
                 continue;
             }
-            if !self
-                .layout
-                .as_ref()
-                .is_some_and(|layout| Arc::ptr_eq(&layout.schema, &block.block.schema))
-            {
-                self.layout = Some(BlockLayout::of(&block.block.schema, &self.read)?);
-            }
-            let layout = self.layout.as_ref().expect("set above");
             let mut stop = (self.row + 65_536).min(block.block.rows);
             if (self.chunk, self.index) == (self.end.0, self.end.1) {
                 stop = stop.min(self.end.2);
@@ -186,16 +338,28 @@ impl ScanCursor for BlocksCursor {
             } else {
                 RowSelection::range(start as u32..stop as u32)
             };
+            let selection = self.apply_runtime_filters(&block, selection)?;
             let rows = selection.len(block.block.rows as usize);
+            if rows == 0 {
+                continue;
+            }
+            if !self
+                .layout
+                .as_ref()
+                .is_some_and(|layout| Arc::ptr_eq(&layout.schema, &block.block.schema))
+            {
+                self.layout = Some(BlockLayout::of(&block.block.schema, &self.read)?);
+            }
+            let layout = self.layout.as_ref().expect("set above");
             let total_width = self.width + usize::from(self.include_row_locator);
             let mut columns = (0..total_width).map(|_| None).collect::<Vec<_>>();
             for (requested, source) in self.read.iter().zip(&layout.sources) {
                 columns[requested.position] = Some(match source {
-                    crate::columns::ColumnSource::Stored { index, cast: None } => {
+                    ColumnSource::Stored { index, cast: None } => {
                         Column::new(Arc::clone(&block.block.columns[*index]))
                             .selected(selection.clone())
                     }
-                    crate::columns::ColumnSource::Stored {
+                    ColumnSource::Stored {
                         index,
                         cast: Some(cast),
                     } => {
@@ -207,7 +371,7 @@ impl ScanCursor for BlocksCursor {
                         }
                         Column::new(Arc::new(buffer))
                     }
-                    crate::columns::ColumnSource::Missing(value) => {
+                    ColumnSource::Missing(value) => {
                         Column::constant(requested.ty.clone(), value.clone(), rows)
                     }
                 });
@@ -228,8 +392,48 @@ impl ScanCursor for BlocksCursor {
         }
     }
 
-    /** The rows in place still to come, counted from the blocks' counts without reading a row. */
+    /** The rows in place still to come, counted without slicing payload columns. */
     fn count(&mut self) -> Result<u64> {
+        if self.has_active_runtime_filters() {
+            if self.has_empty_runtime_filter() {
+                self.chunk = usize::MAX;
+                return Ok(0);
+            }
+            let mut n = 0u64;
+            while !self.at_end() {
+                let Some(chunk) = self.version.blocks.chunk(self.chunk) else {
+                    break;
+                };
+                let Some(block) = chunk.get(self.index).cloned() else {
+                    self.chunk += 1;
+                    self.index = 0;
+                    continue;
+                };
+                let stop = if (self.chunk, self.index) == (self.end.0, self.end.1) {
+                    self.end.2.min(block.block.rows)
+                } else {
+                    block.block.rows
+                };
+                if self.row < stop {
+                    let start = self.row;
+                    let selection = if let Some(removed) = &block.removed {
+                        let indices = (start..stop)
+                            .filter(|row| !removed.contains(*row))
+                            .map(|row| row as u32)
+                            .collect::<Vec<_>>();
+                        RowSelection::indices(indices)
+                    } else {
+                        RowSelection::range(start as u32..stop as u32)
+                    };
+                    let filtered = self.apply_runtime_filters(&block, selection)?;
+                    n += filtered.len(block.block.rows as usize) as u64;
+                }
+                self.index += 1;
+                self.row = 0;
+            }
+            self.chunk = usize::MAX;
+            return Ok(n);
+        }
         if (self.chunk, self.index, self.row) == (0, 0, 0) && self.end == END {
             self.chunk = usize::MAX;
             return Ok(self.version.rows);
@@ -271,6 +475,8 @@ pub struct BlockMorsels {
     version: Arc<Version>,
     read: Arc<[ReadColumn]>,
     width: usize,
+    runtime_filters: Arc<[RuntimeFilterBinding]>,
+    filter_read: Arc<[ReadColumn]>,
     /** Where each morsel starts; morsel `i` ends where `i + 1` starts, the last at [`END`]. */
     starts: Vec<Place>,
 }
@@ -285,6 +491,8 @@ impl BlockMorsels {
         read: Arc<[ReadColumn]>,
         width: usize,
         morsel_rows: u64,
+        runtime_filters: Arc<[RuntimeFilterBinding]>,
+        filter_read: Arc<[ReadColumn]>,
     ) -> BlockMorsels {
         let morsel_rows = morsel_rows.max(1);
         let mut starts = vec![(0, 0, 0)];
@@ -310,6 +518,8 @@ impl BlockMorsels {
             version,
             read,
             width,
+            runtime_filters,
+            filter_read,
             starts,
         }
     }
@@ -343,6 +553,8 @@ impl ScanMorsels for BlockMorsels {
             start,
             end,
             false,
+            Arc::clone(&self.runtime_filters),
+            Arc::clone(&self.filter_read),
         )))
     }
 }

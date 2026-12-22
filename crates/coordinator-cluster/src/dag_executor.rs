@@ -129,6 +129,7 @@ pub struct EffectiveShuffleSettings {
     pub group_by_mode: DistributedGroupByMode,
     pub compression: WireCompression,
     pub broadcast_threshold_bytes: u64,
+    pub optimizer: coordinator_plan::PlannerSettings,
 }
 
 /** Extract effective distributed execution settings from `settings` over cluster defaults. */
@@ -143,6 +144,7 @@ pub fn effective_shuffle_settings(
         group_by_mode: DistributedGroupByMode::Auto,
         compression: default_compression,
         broadcast_threshold_bytes: default_broadcast_threshold,
+        optimizer: coordinator_plan::PlannerSettings::default(),
     };
     for s in settings {
         if s.name.eq_ignore_ascii_case("distributed_execution_mode") {
@@ -176,9 +178,39 @@ pub fn effective_shuffle_settings(
             && let Ok(bytes) = n.text.parse::<u64>()
         {
             out.broadcast_threshold_bytes = bytes;
+        } else if s.name.eq_ignore_ascii_case("enable_cbo") {
+            if let Some(b) = parse_bool_setting(&s.value) {
+                out.optimizer.enable_cbo = b;
+            }
+        } else if s.name.eq_ignore_ascii_case("enable_join_reordering") {
+            if let Some(b) = parse_bool_setting(&s.value) {
+                out.optimizer.enable_join_reordering = b;
+            }
+        } else if s.name.eq_ignore_ascii_case("enable_runtime_bloom_filters") {
+            if let Some(b) = parse_bool_setting(&s.value) {
+                out.optimizer.enable_runtime_bloom_filters = b;
+            }
+        } else if s.name.eq_ignore_ascii_case("runtime_filter_max_bytes")
+            && let Literal::Number(n) = &s.value
+            && let Ok(bytes) = n.text.parse::<u64>()
+        {
+            out.optimizer.runtime_filter_max_bytes = bytes;
         }
     }
     out
+}
+
+fn parse_bool_setting(lit: &Literal) -> Option<bool> {
+    match lit {
+        Literal::True => Some(true),
+        Literal::False => Some(false),
+        Literal::Number(n) => match n.text.as_str() {
+            "0" => Some(false),
+            "1" => Some(true),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /** Explicit lifecycle state machine of one multi-stage distributed DAG execution. */
@@ -306,6 +338,7 @@ fn build_dag_plan_config(shard_count: usize, eff: EffectiveShuffleSettings) -> D
         broadcast_threshold_bytes: eff.broadcast_threshold_bytes,
         join_mode,
         group_by_mode,
+        optimizer: eff.optimizer,
     }
 }
 

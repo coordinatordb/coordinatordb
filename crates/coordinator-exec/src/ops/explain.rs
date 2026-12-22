@@ -103,6 +103,7 @@ impl RowCursor for Explanation<'_> {
                 lengths: &scan.lengths,
                 probe_read_ahead: false,
                 include_row_locator: false,
+                runtime_filters: &[],
             };
             let def = resolve_base_table(self.env.catalog, scan.db, &scan.table)?;
             let table = self.env.storage.table(self.env.catalog, scan.db, def)?;

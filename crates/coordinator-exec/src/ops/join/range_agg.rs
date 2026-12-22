@@ -27,6 +27,8 @@ use crate::memory::Reservation;
 use crate::ops::parallel::run_scan_workers;
 use crate::runtime::Runtime;
 
+use super::runtime_filter::JoinRuntimeFilters;
+
 /** Direct-indexed key span cap for the build-side CSR table. */
 const DENSE_KEY_SPAN_LIMIT: u64 = 262_144;
 
@@ -435,6 +437,8 @@ impl BlockCursor for RangeJoinAggCursor<'_> {
                 "range join aggregate lost right block cursor",
             ));
         };
+        let mut rf_builders =
+            JoinRuntimeFilters::start(&self.join.runtime_filters, rt, false, None);
         let mut held = Reservation::batched(rt.memory());
         let mut pairs: Vec<(u64, f64)> = Vec::new();
         let mut min_key = u64::MAX;
@@ -455,6 +459,9 @@ impl BlockCursor for RangeJoinAggCursor<'_> {
                     min_key = min_key.min(k);
                     max_key = max_key.max(k);
                     pairs.push((k, v));
+                    if rf_builders.is_active() {
+                        rf_builders.insert_int_bits(0, k);
+                    }
                 }
                 Ok(())
             })?;
@@ -462,6 +469,7 @@ impl BlockCursor for RangeJoinAggCursor<'_> {
                 held.grow(((pairs.capacity() - before) * size_of::<(u64, f64)>()) as u64)?;
             }
         }
+        rf_builders.publish();
 
         let mut total = ProbeTotals::default();
         if !pairs.is_empty() {

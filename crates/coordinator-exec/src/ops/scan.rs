@@ -43,18 +43,14 @@ pub(crate) fn seq_scan<'a>(
     let def: &'a TableDef = resolve_base_table(env.catalog, node.db, &node.table)?;
     // Resolve each base leaf against the database selected during planning.
     let table = env.storage.table(env.catalog, node.db, def)?;
-    // Read only the physical columns required by the projection and ALIAS expressions.
-    let request = ScanRequest {
-        columns: generated.columns.as_deref(),
-        include_row_locator: node.include_row_locator,
-        ..ScanRequest::default()
-    };
     let ctx = env.storage.read(node.db)?;
     let total_rows = table.total_rows(ctx)?;
-    let rows = table.scan(ctx, &request)?;
     Ok(Box::new(TableScanCursor {
         env,
-        rows,
+        table,
+        ctx,
+        node,
+        phase: Phase::Init,
         outer,
         generated,
         total_rows,
@@ -62,12 +58,18 @@ pub(crate) fn seq_scan<'a>(
     }))
 }
 
-/** A streaming full-table scan: one storage cursor, one row per pull. */
+/** A streaming full-table scan: opens lazily on first pull so upstream join runtime filters are visible. */
 struct TableScanCursor<'a> {
     /** Statement context used to evaluate requested ALIAS expressions. */
     env: Env<'a>,
-    /** The table's scan. */
-    rows: Box<dyn ScanCursor + 'a>,
+    /** The table, opened for the statement. */
+    table: &'a dyn StorageTable,
+    /** The read context the table is scanned through. */
+    ctx: ReadCtx<'a>,
+    /** The plan node carrying column projection and runtime filter consumers. */
+    node: &'a SeqScan,
+    /** Not started, reading, or exhausted. */
+    phase: Phase<'a>,
     /** Correlation prefix prepended to every emitted row. */
     outer: &'a [Value],
     /** Requested ALIAS programs in dependency order. */
@@ -84,24 +86,53 @@ impl TableScanCursor<'_> {
             self.reported = true;
         }
     }
+
+    fn open(&mut self, rt: &Runtime) -> Result<()> {
+        self.phase = Phase::Done;
+        let runtime_filters = rt.resolve_runtime_filters(&self.node.runtime_filters);
+        // Read only the physical columns required by the projection and ALIAS expressions.
+        let request = ScanRequest {
+            columns: self.generated.columns.as_deref(),
+            include_row_locator: self.node.include_row_locator,
+            runtime_filters: &runtime_filters,
+            ..ScanRequest::default()
+        };
+        self.phase = Phase::Range(self.table.scan(self.ctx, &request)?);
+        Ok(())
+    }
 }
 
 impl RowCursor for TableScanCursor<'_> {
     fn next_row(&mut self, rt: &mut Runtime) -> Result<Option<Row>> {
         self.report_total(rt);
-        let Some(mut local) = self.rows.next_row()? else {
-            return Ok(None);
-        };
-        rt.process_read(&local);
-        if !self.generated.is_empty() {
-            self.generated.compute(&mut local, self.env, rt)?;
+        loop {
+            match &mut self.phase {
+                Phase::Done => return Ok(None),
+                Phase::Range(rows) => {
+                    let Some(mut local) = rows.next_row()? else {
+                        self.phase = Phase::Done;
+                        return Ok(None);
+                    };
+                    rt.process_read(&local);
+                    if !self.generated.is_empty() {
+                        self.generated.compute(&mut local, self.env, rt)?;
+                    }
+                    return Ok(Some(with_outer(self.outer, local)));
+                }
+                Phase::Init => self.open(rt)?,
+            }
         }
-        Ok(Some(with_outer(self.outer, local)))
     }
 
     fn count_rows(&mut self, rt: &mut Runtime) -> Result<usize> {
         self.report_total(rt);
-        row_count(self.rows.count()?)
+        if let Phase::Init = self.phase {
+            self.open(rt)?;
+        }
+        match std::mem::replace(&mut self.phase, Phase::Done) {
+            Phase::Range(mut rows) => row_count(rows.count()?),
+            _ => Ok(0),
+        }
     }
 }
 
@@ -440,6 +471,7 @@ impl SortingKeyScanCursor<'_> {
             return Ok(());
         };
         let ranges = prepared.ranges();
+        let runtime_filters = rt.resolve_runtime_filters(&self.node.runtime_filters);
         let request = ScanRequest {
             columns: self.generated.columns.as_deref(),
             prewhere: self.node.prewhere.as_ref(),
@@ -454,6 +486,7 @@ impl SortingKeyScanCursor<'_> {
             lengths: &self.node.lengths,
             probe_read_ahead: false,
             include_row_locator: self.node.include_row_locator,
+            runtime_filters: &runtime_filters,
         };
         self.phase = Phase::Range(self.table.scan(self.ctx, &request)?);
         Ok(())

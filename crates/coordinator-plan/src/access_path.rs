@@ -48,6 +48,7 @@ pub fn plan_table_access(
             db,
             column_count: td.columns.len(),
             include_row_locator: false,
+            runtime_filters: Vec::new(),
         }),
         residual: bound_where,
     })
@@ -225,6 +226,7 @@ pub(crate) fn sorting_key_access(
         qbit: None,
         source,
         include_row_locator: false,
+        runtime_filters: Vec::new(),
     });
     TableAccess { node, residual }
 }
