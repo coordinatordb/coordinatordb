@@ -138,9 +138,12 @@ fn local_self_contained_backup_survives_live_gc_and_bucket_wipe() {
     }
 
     // Delete every file on live and run GC so every original remote blob is physically gone.
+    // `remove_dir` wakes the background GC thread immediately, so blobs may be swept by either
+    // the background worker or `run_gc_now()`.
     live.remove_dir("db/t/part_1").unwrap();
     live.remove_dir("db/t/part_1_hl").unwrap();
-    assert_eq!(live.run_gc_now(), 2);
+    let _ = live.run_gc_now();
+    assert_eq!(live.run_gc_now(), 0);
     for blob in backed_snap.blobs() {
         assert!(live.backend().head(&blob.remote_key).unwrap().is_none());
     }
@@ -228,9 +231,16 @@ fn local_incremental_backup_hard_links_unchanged_blobs_and_stays_independent() {
 
     // Delete B1 completely AND purge all live blobs via GC: B2 must remain 100% restorable.
     fs::remove_dir_all(&b1_dir).unwrap();
+    let live_snap =
+        ObjectMetadataSnapshot::load_checkpoint_file(&live_meta.join("meta.ckpt")).unwrap();
+    assert_eq!(live_snap.blobs().len(), 2);
     live.remove_dir("db/t/p1").unwrap();
     live.remove_dir("db/t/p2").unwrap();
-    assert_eq!(live.run_gc_now(), 2);
+    let _ = live.run_gc_now();
+    assert_eq!(live.run_gc_now(), 0);
+    for blob in live_snap.blobs() {
+        assert!(live.backend().head(&blob.remote_key).unwrap().is_none());
+    }
     drop(live);
 
     let fresh_mem = Arc::new(InMemory::new());
@@ -291,8 +301,15 @@ fn remote_native_copy_backup_and_restore_survive_live_gc_with_zero_host_download
     assert!(!backup_dir.join("blobs").exists());
 
     // Delete all live data and run GC.
+    let live_snap =
+        ObjectMetadataSnapshot::load_checkpoint_file(&live_meta.join("meta.ckpt")).unwrap();
+    assert_eq!(live_snap.blobs().len(), 1);
     live.remove_dir("db/t/p1").unwrap();
-    assert_eq!(live.run_gc_now(), 1);
+    let _ = live.run_gc_now();
+    assert_eq!(live.run_gc_now(), 0);
+    for blob in live_snap.blobs() {
+        assert!(live.backend().head(&blob.remote_key).unwrap().is_none());
+    }
     drop(live);
 
     // Restore into a new isolated prefix in the same bucket via server-side CopyObject.
@@ -402,9 +419,16 @@ fn remote_incremental_backup_reuses_base_keys_and_heals_missing_base_blob() {
     assert_eq!(s3.copied_blobs, 2);
 
     // Delete live data via GC and restore B3 cleanly.
+    let live_snap =
+        ObjectMetadataSnapshot::load_checkpoint_file(&live_meta.join("meta.ckpt")).unwrap();
+    assert_eq!(live_snap.blobs().len(), 2);
     live.remove_dir("db/t/p1").unwrap();
     live.remove_dir("db/t/p2").unwrap();
-    assert_eq!(live.run_gc_now(), 2);
+    let _ = live.run_gc_now();
+    assert_eq!(live.run_gc_now(), 0);
+    for blob in live_snap.blobs() {
+        assert!(live.backend().head(&blob.remote_key).unwrap().is_none());
+    }
     drop(live);
 
     let restored_meta = tmp.path().join("restored_meta");
