@@ -20,7 +20,7 @@ default> SELECT plan, count() AS members \
     ...> GROUP BY plan
 ```
 
-- **Multiline mode (`-m` / `--multiline`)**: write multi-line SQL naturally without backslashes. The console waits until the statement ends with `;`, `\G`, or `\G;`:
+- **Multiline mode (`-m` / `--multiline`)**: write multi-line SQL without backslashes; input submits on `;`, `\G`, or `\G;`:
 
 ```bash
 coordinator-db client -m

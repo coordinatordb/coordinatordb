@@ -1,0 +1,73 @@
+---
+title: "tsv"
+description: "Read and write headerless tab-separated values with backslash escaping — the default CLI batch output format."
+language: en
+navigation:
+  label: "tsv"
+---
+
+# `tsv`
+
+| Input | Output | Auto-Detected Extension |
+| :---: | :---: | --- |
+| ✅ | ✅ | `.tsv`, `.tab` |
+
+## Description
+
+The `tsv` format reads and writes tab-separated values without a header row, using backslash escape sequences (`\t`, `\n`, `\r`, `\\`, `\0`, `\b`, `\f`). It is auto-detected for `.tsv` and `.tab` files and is the default output format for non-interactive batch CLI queries.
+
+Base `tsv` output writes `NULL` and uses terminal-safe escaping so it can be printed directly to a terminal. For headered TSV files, see [`tsv_with_column_names`](./tsv-with-column-names.mdx) and [`tsv_with_column_names_and_types`](./tsv-with-column-names-and-types.mdx).
+
+## Example Usage
+
+### Reading and Parsing
+
+```sql
+SELECT *
+FROM format('tsv', 'id UInt64, name String', '1\tAda\n2\tGrace\n');
+```
+
+::: sql-output
+| id | name |
+| ---: | --- |
+| 1 | Ada |
+| 2 | Grace |
+:::
+
+```sql
+SELECT *
+FROM file('users.tsv', 'tsv', 'id UInt64, name String')
+LIMIT 10;
+```
+
+### Inserting Data
+
+```bash
+cat users.tsv | coordinator-db --query "INSERT INTO users FORMAT tsv"
+```
+
+### Exporting Data
+
+```bash
+coordinator-db --query "SELECT id, name FROM users ORDER BY id FORMAT tsv"
+```
+
+Example output:
+
+```text
+1	Ada
+2	Grace
+```
+
+## Escaping and `NULL` Rules
+
+Unlike [`csv`](../csv/csv.mdx) (which wraps fields in double quotes), TSV separates fields with literal `\t` and rows with `\n`, using backslash escape sequences:
+
+- **Escaped characters**: `\0` (NUL), `\b` (backspace), `\t` (tab), `\n` (newline), `\f` (form feed), `\r` (carriage return), `\\` (backslash), and `\'` (single quote in string/header values for the headered variants).
+- **`NULL` representation**: Base `tsv` output writes `NULL` and uses terminal-safe escaping so it can print safely to an interactive terminal. `tsv_with_column_names` and `tsv_with_column_names_and_types` write `\N` for `NULL` and preserve raw bytes outside the escaped characters above, so redirect them to a file or pipe.
+- **Line endings**: Input accepts both `\n` and `\r\n`; output writes `\n`.
+
+## Related
+
+- [`tsv_with_column_names`](./tsv-with-column-names.mdx) — TSV with column-name header row
+- [`tsv_with_column_names_and_types`](./tsv-with-column-names-and-types.mdx) — TSV with column names and SQL types

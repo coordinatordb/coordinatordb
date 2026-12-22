@@ -8,103 +8,30 @@ navigation:
 
 # Build from Source
 
-Compile `coordinator-db` directly from the Rust workspace when you need custom compiler flags, unreleased features from `main`, or an architecture without a prebuilt release binary.
+Compile `coordinator-db` from the Rust workspace for custom builds, unreleased `main` commits, or platforms without prebuilt binaries (see [Linux](./linux.mdx), [macOS](./macos.mdx), or [Docker](./docker.mdx) for prebuilt releases).
 
-<Steps>
-  <Step title="Install prerequisites">
-    Make sure the following build tools are installed on your machine:
+## Prerequisites
 
-    - **Rust toolchain** (current stable supporting the **Rust 2024 edition** via [rustup.rs](https://rustup.rs/))
-    - **`cmake`** and **`pkg-config`** (required by native build scripts)
-    - **Node.js and npm** (to bundle the embedded browser Playground UI)
-  </Step>
+- Rust stable toolchain supporting the **Rust 2024 edition** ([rustup.rs](https://rustup.rs/))
+- `cmake` and `pkg-config`
+- Node.js and npm (for bundling the embedded Playground UI)
 
-  <Step title="Clone the repository">
-    ```bash
-    git clone https://github.com/coordinatordb/coordinatordb.git
-    cd coordinatordb
-    ```
-  </Step>
+## Build and Install
 
-  <Step title="Build the release binary">
-    Install the Playground frontend dependencies once, then build the optimized release binary (with thin LTO):
+```bash
+git clone https://github.com/coordinatordb/coordinatordb.git
+cd coordinatordb
+npm --prefix crates/coordinator-playground/web ci
+./scripts/build.sh
+```
 
-    ```bash
-    npm --prefix crates/coordinator-playground/web ci
-    ./scripts/build.sh
-    ```
+This writes the optimized release binary (with thin LTO) to `target/release/coordinator-db`. To rebuild Rust changes without rebuilding Playground assets, run `cargo build --release -p coordinator-cli`.
 
-    This writes the single executable to `target/release/coordinator-db`.
+Install into `PATH` and verify:
 
-    *(If you only need to rebuild Rust changes without rebuilding Playground assets, run `cargo build --release -p coordinator-cli`.)*
-  </Step>
+```bash
+sudo mkdir -p /usr/local/bin && sudo cp target/release/coordinator-db /usr/local/bin/
+coordinator-db --version
+```
 
-  <Step title="Install into `PATH` and verify">
-    Copy the compiled binary into `/usr/local/bin` and confirm its version:
-
-    ```bash
-    sudo mkdir -p /usr/local/bin && sudo cp target/release/coordinator-db /usr/local/bin/
-    coordinator-db --version
-    ```
-  </Step>
-
-  <Step title="Start the server and connect">
-    ```bash
-    coordinator-db serve --path ./my-db
-    ```
-
-    Connect in a second terminal with `coordinator-db client` or open the browser Playground at `http://127.0.0.1:24702/play`.
-  </Step>
-
-  <Step title="Execute">
-    Now you can execute SQL statements in the interactive shell:
-
-    <AccordionGroup>
-      <Accordion title="Create a table">
-        Create a table for users:
-
-        ```sql
-        CREATE TABLE users (
-            id UInt64,
-            username String
-        ) ORDER BY id;
-        ```
-      </Accordion>
-
-      <Accordion title="Insert data">
-        Insert some data into the `users` table:
-
-        ```sql
-        INSERT INTO users VALUES
-            (1, 'alice'),
-            (2, 'bob');
-        ```
-      </Accordion>
-
-      <Accordion title="Query data">
-        Query all users from the table:
-
-        ```sql
-        SELECT id, username FROM users ORDER BY id;
-        ```
-
-        This will return:
-
-        ```text
-        +----+----------+
-        | id | username |
-        +----+----------+
-        | 1  | alice    |
-        | 2  | bob      |
-        +----+----------+
-        ```
-      </Accordion>
-    </AccordionGroup>
-  </Step>
-</Steps>
-
-## Next Steps
-
-- Run the workspace test suite, git hooks, and contributor checks in [Building & Testing](../../dev/building.mdx).
-- Walk through creating tables and running queries in the [Quickstart](../quickstart.mdx).
-- Prefer prebuilt binaries? See [Linux](./linux.mdx), [macOS](./macos.mdx), or [Docker](./docker.mdx).
+Start a server with `coordinator-db serve --path ./my-db`, then continue with the [Quickstart](../quickstart.mdx) or [Building & Testing](../../dev/building.mdx).

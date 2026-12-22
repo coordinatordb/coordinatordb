@@ -77,6 +77,57 @@ impl InSet {
         Self::U64(FastSet::default(), None)
     }
 
+    pub(crate) fn from_u64_set(values: FastSet<u64>) -> Self {
+        Self::U64(values, None)
+    }
+
+    /**
+     * Merge another partial [`InSet`] into `self`, reserving only newly added keys.
+     *
+     * # Errors
+     *
+     * * `QUERY_MEMORY_LIMIT_EXCEEDED` - growing the merged set exceeds the statement budget.
+     */
+    pub(crate) fn merge_from(&mut self, other: Self, held: &mut Reservation) -> Result<()> {
+        match (self, other) {
+            (Self::U64(dst, bits), Self::U64(src, _)) => {
+                *bits = None;
+                let before = dst.len();
+                if dst.len() < src.len() {
+                    let mut big = src;
+                    big.extend(dst.drain());
+                    *dst = big;
+                } else {
+                    dst.extend(src);
+                }
+                let added = dst.len().saturating_sub(before);
+                if added > 0 {
+                    held.grow((added * size_of::<u64>()) as u64)?;
+                }
+                Ok(())
+            }
+            (this, Self::U64(src, _)) => {
+                for key in src {
+                    let v = Value::UInt64(key);
+                    if !this.contains(&v) {
+                        held.grow(value_bytes(&v) as u64)?;
+                        this.insert(v);
+                    }
+                }
+                Ok(())
+            }
+            (this, Self::Generic(src)) => {
+                for key in src {
+                    if !this.contains(&key) {
+                        held.grow(value_bytes(&key) as u64)?;
+                        this.insert(key);
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
     pub(crate) fn insert(&mut self, key: CellKey) {
         match (self, key) {
             (Self::U64(values, bits), Value::UInt64(key)) => {
@@ -285,12 +336,324 @@ impl InSet {
 }
 
 /** Composite membership keeps binary text and integer pairs in borrowed-probe tables. */
+/** Compact bitmask + sparse fallback set for binary `(text, unsigned)` row-IN subqueries. */
+#[derive(Debug)]
+pub(crate) struct TextIntRowSet {
+    short_labels: hashbrown::HashMap<u128, usize>,
+    labels: hashbrown::HashMap<Box<[u8]>, usize>,
+    label_list: Vec<Box<[u8]>>,
+    /** Direct-mapped 128-slot L1 cache for short (<= 15 byte) labels; sentinel key is `u128::MAX`. */
+    fast_cache: Box<[(u128, u16); 128]>,
+    /** True when every label in the set lives in `fast_cache` with zero slot collisions. */
+    cache_complete: bool,
+    dense: Option<(u64, Vec<u64>)>,
+    sparse: hashbrown::HashSet<(u64, usize)>,
+}
+
+impl Default for TextIntRowSet {
+    fn default() -> Self {
+        Self {
+            short_labels: hashbrown::HashMap::new(),
+            labels: hashbrown::HashMap::new(),
+            label_list: Vec::new(),
+            fast_cache: Box::new([(u128::MAX, u16::MAX); 128]),
+            cache_complete: false,
+            dense: None,
+            sparse: hashbrown::HashSet::new(),
+        }
+    }
+}
+
+impl TextIntRowSet {
+    #[inline]
+    fn short_label(name: &[u8]) -> Option<u128> {
+        if name.len() > 15 {
+            return None;
+        }
+        let mut bytes = [0u8; 16];
+        bytes[0] = name.len() as u8;
+        bytes[1..1 + name.len()].copy_from_slice(name);
+        Some(u128::from_ne_bytes(bytes))
+    }
+
+    #[inline]
+    fn cache_slot(key: u128) -> usize {
+        let mix = ((key as u64) ^ ((key >> 64) as u64)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        (mix >> 57) as usize
+    }
+
+    #[inline]
+    fn lookup_label(&self, name: &[u8]) -> Option<usize> {
+        if let Some(key) = Self::short_label(name) {
+            let (cached_key, cached_id) = self.fast_cache[Self::cache_slot(key)];
+            if cached_key == key {
+                return Some(usize::from(cached_id));
+            }
+            if self.cache_complete {
+                return None;
+            }
+            return self.short_labels.get(&key).copied();
+        }
+        self.labels.get(name).copied()
+    }
+
+    fn finalize_cache(&mut self) {
+        self.fast_cache.fill((u128::MAX, u16::MAX));
+        let mut complete = self.labels.is_empty() && self.short_labels.len() <= 128;
+        for (&key, &id) in &self.short_labels {
+            if id >= usize::from(u16::MAX) {
+                complete = false;
+                continue;
+            }
+            let slot = Self::cache_slot(key);
+            if self.fast_cache[slot].0 != u128::MAX {
+                complete = false;
+            } else {
+                self.fast_cache[slot] = (key, id as u16);
+            }
+        }
+        self.cache_complete = complete;
+    }
+
+    fn intern_label(&mut self, name: &[u8], held: &mut Reservation) -> Result<usize> {
+        let next_id = self.label_list.len();
+        if let Some(key) = Self::short_label(name) {
+            let slot = Self::cache_slot(key);
+            let (cached_key, cached_id) = self.fast_cache[slot];
+            if cached_key == key {
+                return Ok(usize::from(cached_id));
+            }
+            if let Some(&id) = self.short_labels.get(&key) {
+                if id < usize::from(u16::MAX) {
+                    self.fast_cache[slot] = (key, id as u16);
+                }
+                return Ok(id);
+            }
+            let old = self.short_labels.capacity();
+            self.short_labels.insert(key, next_id);
+            let growth = self.short_labels.capacity() - old;
+            if growth != 0 {
+                held.grow((growth * (size_of::<(u128, usize)>() + 1)) as u64)?;
+            }
+            held.grow((name.len() + size_of::<Box<[u8]>>()) as u64)?;
+            self.label_list.push(Box::from(name));
+            if next_id < usize::from(u16::MAX) {
+                self.fast_cache[slot] = (key, next_id as u16);
+            }
+            self.cache_complete = false;
+            return Ok(next_id);
+        }
+        if let Some(&id) = self.labels.get(name) {
+            return Ok(id);
+        }
+        held.grow(
+            (name.len() * 2 + size_of::<(Box<[u8]>, usize)>() + size_of::<Box<[u8]>>() + 1) as u64,
+        )?;
+        let owned: Box<[u8]> = Box::from(name);
+        self.label_list.push(owned.clone());
+        self.labels.insert(owned, next_id);
+        self.cache_complete = false;
+        Ok(next_id)
+    }
+
+    pub(crate) fn merge_from(&mut self, mut other: Self, held: &mut Reservation) -> Result<()> {
+        if other.label_list.is_empty() {
+            return Ok(());
+        }
+        if self.label_list.is_empty() {
+            *self = other;
+            return Ok(());
+        }
+        let mut label_map = Vec::with_capacity(other.label_list.len());
+        for label in &other.label_list {
+            label_map.push(self.intern_label(label, held)?);
+        }
+        let identity = label_map.iter().enumerate().all(|(i, &m)| i == m);
+        if let Some((o_base, o_words)) = other.dense.take() {
+            if let Some((base, words)) = &mut self.dense
+                && identity
+                && *base == o_base
+                && words.len() == o_words.len()
+            {
+                for (dst, src) in words.iter_mut().zip(o_words) {
+                    *dst |= src;
+                }
+            } else {
+                for (off, mut word) in o_words.into_iter().enumerate() {
+                    let id = o_base + off as u64;
+                    while word != 0 {
+                        let bit = word.trailing_zeros() as usize;
+                        self.insert_pair(id, label_map[bit], held)?;
+                        word &= word - 1;
+                    }
+                }
+            }
+        }
+        for (id, o_label) in other.sparse.drain() {
+            self.insert_pair(id, label_map[o_label], held)?;
+        }
+        Ok(())
+    }
+
+    fn prepare_dense(&mut self, numbers: &Column, held: &mut Reservation) -> Result<()> {
+        if self.dense.is_some() || !self.sparse.is_empty() || numbers.len() < 32 {
+            return Ok(());
+        }
+        let mut lo = u64::MAX;
+        let mut hi = 0u64;
+        for row in 0..numbers.len() {
+            if let Some(id) = numbers.as_u64(row) {
+                lo = lo.min(id);
+                hi = hi.max(id);
+            }
+        }
+        if lo > hi {
+            return Ok(());
+        }
+        let span = hi - lo;
+        if span < 262_144 && span < (numbers.len() as u64).saturating_mul(32).max(16_384) {
+            held.grow((span + 1) * size_of::<u64>() as u64)?;
+            self.dense = Some((lo, vec![0u64; span as usize + 1]));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn insert_pair(&mut self, id: u64, label: usize, held: &mut Reservation) -> Result<()> {
+        if label < 64
+            && let Some((base, words)) = &mut self.dense
+            && let Some(idx) = id.checked_sub(*base).and_then(|i| usize::try_from(i).ok())
+            && let Some(word) = words.get_mut(idx)
+        {
+            *word |= 1u64 << label;
+            return Ok(());
+        }
+        let before = self.sparse.capacity();
+        self.sparse.insert((id, label));
+        if self.sparse.capacity() > before {
+            held.grow(
+                ((self.sparse.capacity() - before) * (size_of::<(u64, usize)>() + 1)) as u64,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn contains_pair(&self, id: u64, label: usize) -> bool {
+        if label < 64
+            && let Some((base, words)) = &self.dense
+            && let Some(word) = id
+                .checked_sub(*base)
+                .and_then(|i| usize::try_from(i).ok())
+                .and_then(|i| words.get(i))
+        {
+            return (word & (1u64 << label)) != 0;
+        }
+        self.sparse.contains(&(id, label))
+    }
+
+    pub(crate) fn insert_block(
+        &mut self,
+        strings: &Column,
+        numbers: &Column,
+        held: &mut Reservation,
+    ) -> Result<()> {
+        let n = numbers.len();
+        if n == 0 {
+            return Ok(());
+        }
+        let nullable = strings.data_type().holds_null() || numbers.data_type().holds_null();
+        if !nullable {
+            self.prepare_dense(numbers, held)?;
+            let ids = strings.map_string_cycles(|_, bytes| self.intern_label(bytes, held))?;
+            let read = strings.string_reader();
+            if let Some(ids) = ids {
+                crate::ops::aggregate::for_each_u64(numbers, |row, id| {
+                    self.insert_pair(id, ids[row], held)
+                })?;
+            } else {
+                crate::ops::aggregate::for_each_u64(numbers, |row, id| {
+                    let bytes = read(row)
+                        .ok_or_else(|| coordinator_types::Error::internal("expected string key"))?;
+                    let label = self.intern_label(bytes, held)?;
+                    self.insert_pair(id, label, held)
+                })?;
+            }
+            return Ok(());
+        }
+        for row in 0..n {
+            if strings.is_null(row) || numbers.is_null(row) {
+                continue;
+            }
+            if let (Some(id), Some(bytes)) = (numbers.as_u64(row), strings.as_bytes(row)) {
+                let label = self.intern_label(bytes, held)?;
+                self.insert_pair(id, label, held)?;
+            }
+        }
+        Ok(())
+    }
+
+    /**
+     * Count distinct `(id, label)` pairs in `self` that are (`!anti`) or are not (`anti`)
+     * present in `other`, returning total matches across all labels.
+     */
+    pub(crate) fn count_set_op(&self, other: &Self, anti: bool) -> u64 {
+        self.count_set_op_by_label(other, anti)
+            .into_iter()
+            .map(|(_, count)| count)
+            .sum()
+    }
+
+    /**
+     * Count distinct `(id, label)` pairs in `self` that are (`!anti`) or are not (`anti`)
+     * present in `other`, grouped by each label with at least one surviving pair.
+     */
+    pub(crate) fn count_set_op_by_label(&self, other: &Self, anti: bool) -> Vec<(Box<[u8]>, u64)> {
+        let num_labels = self.label_list.len();
+        if num_labels == 0 {
+            return Vec::new();
+        }
+        let other_label_of: Vec<Option<usize>> = self
+            .label_list
+            .iter()
+            .map(|label| other.lookup_label(label))
+            .collect();
+        let mut counts = vec![0u64; num_labels];
+        if let Some((base, words)) = &self.dense {
+            for (idx, &word) in words.iter().enumerate() {
+                if word == 0 {
+                    continue;
+                }
+                let id = *base + idx as u64;
+                let mut bits = word;
+                while bits != 0 {
+                    let l = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let matched = other_label_of[l].is_some_and(|ol| other.contains_pair(id, ol));
+                    if matched != anti {
+                        counts[l] += 1;
+                    }
+                }
+            }
+        }
+        for &(id, l) in &self.sparse {
+            let matched = other_label_of[l].is_some_and(|ol| other.contains_pair(id, ol));
+            if matched != anti {
+                counts[l] += 1;
+            }
+        }
+        self.label_list
+            .iter()
+            .zip(counts)
+            .filter(|&(_, c)| c > 0)
+            .map(|(label, c)| (label.clone(), c))
+            .collect()
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum RowSet {
-    TextInteger {
-        text: usize,
-        values: hashbrown::HashMap<u64, FastSet<Box<[u8]>>>,
-    },
+    TextInteger { text: usize, values: TextIntRowSet },
     Generic(HashSet<Vec<CellKey>>),
 }
 
@@ -307,7 +670,7 @@ impl RowSet {
                 {
                     return Self::TextInteger {
                         text,
-                        values: hashbrown::HashMap::new(),
+                        values: TextIntRowSet::default(),
                     };
                 }
             }
@@ -315,20 +678,58 @@ impl RowSet {
         Self::Generic(HashSet::new())
     }
 
-    pub(crate) fn insert(&mut self, key: Vec<CellKey>) {
+    pub(crate) fn is_text_integer(&self) -> bool {
+        matches!(self, Self::TextInteger { .. })
+    }
+
+    pub(crate) fn merge_from(&mut self, other: Self, held: &mut Reservation) -> Result<()> {
+        match (self, other) {
+            (
+                Self::TextInteger { text, values },
+                Self::TextInteger {
+                    text: o_text,
+                    values: o_values,
+                },
+            ) if *text == o_text => values.merge_from(o_values, held),
+            _ => Err(coordinator_types::Error::internal(
+                "cannot merge mismatched RowSet variants",
+            )),
+        }
+    }
+
+    pub(crate) fn finalize_cache(&mut self) {
+        if let Self::TextInteger { values, .. } = self {
+            values.finalize_cache();
+        }
+    }
+
+    pub(crate) fn insert_block(&mut self, block: &Block, held: &mut Reservation) -> Result<()> {
+        let Self::TextInteger { text, values } = self else {
+            return Err(coordinator_types::Error::internal(
+                "block insert only supported for TextInteger RowSet",
+            ));
+        };
+        let strings = block.column(*text)?;
+        let numbers = block.column(1 - *text)?;
+        values.insert_block(strings, numbers, held)
+    }
+
+    pub(crate) fn insert(&mut self, key: Vec<CellKey>, held: &mut Reservation) -> Result<()> {
         match self {
             Self::TextInteger { text, values } => {
                 let id = key[1 - *text]
                     .as_u64()
                     .expect("converted unsigned candidate");
                 let bytes = key[*text].as_bytes().expect("converted text candidate");
-                let strings = values.entry(id).or_default();
-                if !strings.contains(bytes) {
-                    strings.insert(bytes.into());
-                }
+                let label = values.intern_label(bytes, held)?;
+                values.insert_pair(id, label, held)
             }
             Self::Generic(set) => {
-                set.insert(key);
+                if !set.contains(&key) {
+                    held.grow(crate::memory::row_bytes(&key))?;
+                    set.insert(key);
+                }
+                Ok(())
             }
         }
     }
@@ -337,12 +738,8 @@ impl RowSet {
         match self {
             Self::TextInteger { text, values } => probe[1 - *text]
                 .as_u64()
-                .and_then(|n| values.get(&n))
-                .is_some_and(|strings| {
-                    probe[*text]
-                        .as_bytes()
-                        .is_some_and(|bytes| strings.contains(bytes))
-                }),
+                .zip(probe[*text].as_bytes().and_then(|b| values.lookup_label(b)))
+                .is_some_and(|(id, label)| values.contains_pair(id, label)),
             Self::Generic(set) => set.contains(probe),
         }
     }
@@ -358,19 +755,90 @@ impl RowSet {
         };
         let ids = &columns[1 - *text];
         let strings = &columns[*text];
+        let n = ids.len();
         let nullable = ids.data_type().holds_null() || strings.data_type().holds_null();
-        let bytes = (0..ids.len())
-            .map(|row| {
-                let found = (!nullable || (!ids.is_null(row) && !strings.is_null(row)))
+        let mut bytes = Vec::with_capacity(n);
+        if !nullable {
+            let label_ids = strings.map_string_cycles(|_, s| Ok(values.lookup_label(s)))?;
+            let read = strings.string_reader();
+            if let Some(label_ids) = label_ids {
+                if let Some((base, words)) = &values.dense
+                    && values.sparse.is_empty()
+                    && let Some((buf, sel)) = ids.buffer()
+                    && buf.view().nulls.is_none()
+                    && let coordinator_columns::ColumnView::UInt64(slice) = buf.view().values
+                    && let Some(dense_ids) = sel.contiguous(slice)
+                {
+                    let base = *base;
+                    let len = words.len() as u64;
+                    let hit = u8::from(!negated);
+                    let miss = u8::from(negated);
+                    for (&id, &label) in dense_ids.iter().zip(&label_ids) {
+                        let off = id.wrapping_sub(base);
+                        let found = label.is_some_and(|l| {
+                            l < 64 && off < len && (words[off as usize] & (1u64 << l)) != 0
+                        });
+                        bytes.push(if found { hit } else { miss });
+                    }
+                } else {
+                    crate::ops::aggregate::for_each_u64(ids, |row, id| {
+                        let found = label_ids[row].is_some_and(|l| values.contains_pair(id, l));
+                        bytes.push(u8::from(found != negated));
+                        Ok(())
+                    })?;
+                }
+            } else if let Some((base, words)) = &values.dense
+                && values.sparse.is_empty()
+                && let Some((id_buf, id_sel)) = ids.buffer()
+                && id_buf.view().nulls.is_none()
+                && let coordinator_columns::ColumnView::UInt64(id_vals) = id_buf.view().values
+                && let Some((str_buf, str_sel)) = strings.buffer()
+                && str_buf.view().nulls.is_none()
+                && let coordinator_columns::ColumnView::Strings {
+                    ends: str_ends,
+                    bytes: str_bytes,
+                } = str_buf.view().values
+            {
+                let base = *base;
+                let len = words.len() as u64;
+                let hit = u8::from(!negated);
+                let miss = u8::from(negated);
+                for row in 0..n {
+                    let s_row = str_sel.source_row(row);
+                    let start = if s_row == 0 {
+                        0
+                    } else {
+                        str_ends.end(s_row - 1)
+                    };
+                    let s = &str_bytes[start..str_ends.end(s_row)];
+                    let id = id_vals[id_sel.source_row(row)];
+                    let off = id.wrapping_sub(base);
+                    let found = off < len
+                        && values
+                            .lookup_label(s)
+                            .is_some_and(|l| l < 64 && (words[off as usize] & (1u64 << l)) != 0);
+                    bytes.push(if found { hit } else { miss });
+                }
+            } else {
+                crate::ops::aggregate::for_each_u64(ids, |row, id| {
+                    let found = read(row)
+                        .and_then(|s| values.lookup_label(s))
+                        .is_some_and(|l| values.contains_pair(id, l));
+                    bytes.push(u8::from(found != negated));
+                    Ok(())
+                })?;
+            }
+        } else {
+            for row in 0..n {
+                let found = !ids.is_null(row)
+                    && !strings.is_null(row)
                     && ids
                         .as_u64(row)
-                        .and_then(|id| values.get(&id))
-                        .is_some_and(|keys| {
-                            strings.as_bytes(row).is_some_and(|s| keys.contains(s))
-                        });
-                u8::from(found != negated)
-            })
-            .collect::<Vec<_>>();
+                        .zip(strings.as_bytes(row).and_then(|s| values.lookup_label(s)))
+                        .is_some_and(|(id, l)| values.contains_pair(id, l));
+                bytes.push(u8::from(found != negated));
+            }
+        }
         let buffer = if *result == DataType::UInt8 {
             ColumnBuffer::from_u8(result, bytes)?
         } else {
@@ -397,13 +865,13 @@ pub(crate) enum CachedSubquery {
      * the key ([`cell_key`](crate::keys::cell_key)) of each candidate converted to the
      * subject's type, without the NULLs, which the engine's `IN` ignores.
      */
-    InSet(InSet),
+    InSet(Arc<InSet>),
     /**
      * A row-value `(a, …) IN (subquery)` candidate set, materialized once: the keys of
      * each candidate row converted to the subject's element types, without the rows that
      * hold a NULL, which match no subject.
      */
-    InRowSet(RowSet),
+    InRowSet(Arc<RowSet>),
 }
 
 /**
@@ -1576,19 +2044,19 @@ mod tests {
         rt.cache_subquery(1, CachedSubquery::Exists(true), held(&rt));
         rt.cache_subquery(
             2,
-            CachedSubquery::InSet({
+            CachedSubquery::InSet(Arc::new({
                 let mut set = InSet::default();
                 set.insert(Value::Int64(3));
                 set
-            }),
+            })),
             held(&rt),
         );
         rt.cache_subquery(
             3,
-            CachedSubquery::InRowSet(RowSet::Generic(HashSet::from([vec![
+            CachedSubquery::InRowSet(Arc::new(RowSet::Generic(HashSet::from([vec![
                 Value::Int64(1),
                 Value::Int64(2),
-            ]]))),
+            ]])))),
             held(&rt),
         );
 

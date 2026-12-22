@@ -1054,6 +1054,7 @@ dependencies = [
  "coordinator-storage",
  "coordinator-storage-memory",
  "coordinator-storage-mergecolumns",
+ "coordinator-storage-vectorstore",
  "coordinator-system",
  "coordinator-types",
 ]
@@ -1318,6 +1319,26 @@ dependencies = [
  "siphasher",
  "tantivy",
  "usearch",
+]
+
+[[package]]
+name = "coordinator-storage-vectorstore"
+version = "0.1.24"
+dependencies = [
+ "coordinator-catalog",
+ "coordinator-columns",
+ "coordinator-expr",
+ "coordinator-fileformat",
+ "coordinator-files",
+ "coordinator-memory",
+ "coordinator-replication",
+ "coordinator-snapshot",
+ "coordinator-sql",
+ "coordinator-storage",
+ "coordinator-types",
+ "crc32c",
+ "roaring",
+ "tantivy",
 ]
 
 [[package]]

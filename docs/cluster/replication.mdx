@@ -25,7 +25,7 @@ SELECT * FROM system.replication_status;
 SELECT shard_id, node_id, role, epoch, applied_lsn, lag_ms, replication_state FROM system.nodes;
 ```
 
-Control replication manually (requires `<system>true</system>` or `<admin>true</admin>`):
+Control replication via [`SYSTEM`](../sql/statements/system.mdx) (requires `<system>true</system>` or `<admin>true</admin>`):
 
 ```sql
 -- Wait until connected replicas catch up to the latest write
@@ -78,10 +78,3 @@ SYSTEM PROMOTE REPLICA;
 | `<pin_max_bytes>` | `536870912` (512 MiB) | Soft byte budget for pinning recently replaced `MergeColumns` parts for catching-up replicas. |
 | `<max_bootstrap_bytes_per_sec>` | `104857600` (100 MiB/s) | Speed limit (bytes/sec) when copying a full snapshot to a new replica. |
 | `<max_inflight_entries>` | `16` | Maximum log entries sent to a replica at once before waiting for acknowledgments (`>= 1`). |
-
-## See Also
-
-- [Cluster Overview](./overview.mdx)
-- [Embedded Raft Metastore](./metastore.mdx)
-- [SYSTEM Statement](../sql/statements/system.mdx)
-- [System Tables](../sql/meta/overview.mdx)

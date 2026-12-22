@@ -35,11 +35,11 @@
  * [`compare_sort_keys`].
  */
 
-use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::mem::size_of;
 use std::sync::Arc;
 
-use coordinator_columns::Column;
+use coordinator_columns::{Column, ColumnView};
 use coordinator_expr::SortKey;
 #[cfg(test)]
 use coordinator_types::Value;
@@ -48,17 +48,341 @@ use coordinator_types::Value;
 use crate::keys::cell_key;
 use crate::keys::{BlockKey, compare_key_lists};
 
+/** Level of peer-group metadata required by the window function(s) sharing a layout. */
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub(super) enum PeerMode {
+    /** Functions that only depend on row positions (`ROW_NUMBER`, `NTILE`, `LAG`, `LEAD`). */
+    Skip,
+    /** Ranking functions that iterate peer groups sequentially (`RANK`, `DENSE_RANK`, `PERCENT_RANK`, `CUME_DIST`). */
+    BoundsOnly,
+    /** Frames (`RANGE`/`GROUPS`) that query `group_index(pos)` per row. */
+    Full,
+}
+
+/** Shared numeric sort-key backing that can be read across worker threads without copying. */
+pub(super) enum NumericKeySource {
+    Owned(Vec<u64>),
+    UInt8(Column),
+    UInt16(Column),
+    UInt32(Column),
+    UInt64(Column),
+    Int64(Column),
+    Float64 {
+        column: Column,
+        desc: bool,
+        nan: u64,
+    },
+}
+
+#[inline]
+fn encode_f64_order(v: f64, desc: bool, nan: u64) -> u64 {
+    const SIGN: u64 = 1 << 63;
+    let bits = v.to_bits();
+    let magnitude = bits & !SIGN;
+    let ordered = bits ^ (((bits as i64 >> 63) as u64) | SIGN);
+    let raw = if magnitude == 0 {
+        SIGN
+    } else if magnitude > f64::INFINITY.to_bits() {
+        nan
+    } else {
+        ordered
+    };
+    if desc { !raw } else { raw }
+}
+
+impl NumericKeySource {
+    /** Read the normalized `u64` sort key for input `row` (already direction-adjusted for `Float64`). */
+    #[inline]
+    pub(super) fn get(&self, row: usize) -> u64 {
+        match self {
+            Self::Owned(values) => values[row],
+            Self::UInt8(column) => {
+                let (buffer, selection) = column.buffer().expect("validated dense UInt8 key");
+                let ColumnView::UInt8(values) = buffer.view().values else {
+                    unreachable!("validated dense UInt8 key");
+                };
+                u64::from(selection.contiguous(values).expect("contiguous UInt8")[row])
+            }
+            Self::UInt16(column) => {
+                let (buffer, selection) = column.buffer().expect("validated dense UInt16 key");
+                let ColumnView::UInt16(values) = buffer.view().values else {
+                    unreachable!("validated dense UInt16 key");
+                };
+                u64::from(selection.contiguous(values).expect("contiguous UInt16")[row])
+            }
+            Self::UInt32(column) => {
+                let (buffer, selection) = column.buffer().expect("validated dense UInt32 key");
+                let ColumnView::UInt32(values) = buffer.view().values else {
+                    unreachable!("validated dense UInt32 key");
+                };
+                u64::from(selection.contiguous(values).expect("contiguous UInt32")[row])
+            }
+            Self::UInt64(column) => {
+                let (buffer, selection) = column.buffer().expect("validated dense UInt64 key");
+                let ColumnView::UInt64(values) = buffer.view().values else {
+                    unreachable!("validated dense UInt64 key");
+                };
+                selection.contiguous(values).expect("contiguous UInt64")[row]
+            }
+            Self::Int64(column) => {
+                let (buffer, selection) = column.buffer().expect("validated dense Int64 key");
+                let ColumnView::Int64(values) = buffer.view().values else {
+                    unreachable!("validated dense Int64 key");
+                };
+                (selection.contiguous(values).expect("contiguous Int64")[row] as u64) ^ (1u64 << 63)
+            }
+            Self::Float64 { column, desc, nan } => {
+                let (buffer, selection) = column.buffer().expect("validated dense Float64 key");
+                let ColumnView::Float64(values) = buffer.view().values else {
+                    unreachable!("validated dense Float64 key");
+                };
+                let v = selection.contiguous(values).expect("contiguous Float64")[row];
+                encode_f64_order(v, *desc, *nan)
+            }
+        }
+    }
+
+    /** Check whether the entire column is strictly monotone in input order (implies unique peers). */
+    pub(super) fn is_strictly_monotone(&self, desc: bool) -> bool {
+        fn check_slice<T: PartialOrd + Copy>(values: &[T], desc: bool) -> bool {
+            let ordered = |left: &[T], right: &[T]| {
+                if desc {
+                    left.iter().zip(right).fold(true, |ok, (a, b)| ok & (a > b))
+                } else {
+                    left.iter().zip(right).fold(true, |ok, (a, b)| ok & (a < b))
+                }
+            };
+            values[..values.len().saturating_sub(1)]
+                .chunks(64)
+                .zip(values.get(1..).unwrap_or_default().chunks(64))
+                .all(|(left, right)| ordered(left, right))
+        }
+        match self {
+            Self::Owned(values) => check_slice(values, desc),
+            Self::UInt8(column) => {
+                let (buffer, selection) = column.buffer().expect("validated UInt8");
+                let ColumnView::UInt8(values) = buffer.view().values else {
+                    unreachable!();
+                };
+                check_slice(selection.contiguous(values).expect("contiguous"), desc)
+            }
+            Self::UInt16(column) => {
+                let (buffer, selection) = column.buffer().expect("validated UInt16");
+                let ColumnView::UInt16(values) = buffer.view().values else {
+                    unreachable!();
+                };
+                check_slice(selection.contiguous(values).expect("contiguous"), desc)
+            }
+            Self::UInt32(column) => {
+                let (buffer, selection) = column.buffer().expect("validated UInt32");
+                let ColumnView::UInt32(values) = buffer.view().values else {
+                    unreachable!();
+                };
+                check_slice(selection.contiguous(values).expect("contiguous"), desc)
+            }
+            Self::UInt64(column) => {
+                let (buffer, selection) = column.buffer().expect("validated UInt64");
+                let ColumnView::UInt64(values) = buffer.view().values else {
+                    unreachable!();
+                };
+                check_slice(selection.contiguous(values).expect("contiguous"), desc)
+            }
+            Self::Int64(column) => {
+                let (buffer, selection) = column.buffer().expect("validated Int64");
+                let ColumnView::Int64(values) = buffer.view().values else {
+                    unreachable!();
+                };
+                check_slice(selection.contiguous(values).expect("contiguous"), desc)
+            }
+            Self::Float64 {
+                column,
+                desc: fdesc,
+                nan,
+            } => {
+                let (buffer, selection) = column.buffer().expect("validated Float64");
+                let ColumnView::Float64(values) = buffer.view().values else {
+                    unreachable!();
+                };
+                let slice = selection.contiguous(values).expect("contiguous");
+                let eff_desc = desc ^ *fdesc;
+                if slice.len() <= 1 {
+                    return true;
+                }
+                let mut prev = encode_f64_order(slice[0], *fdesc, *nan);
+                for &v in &slice[1..] {
+                    let cur = encode_f64_order(v, *fdesc, *nan);
+                    let ok = if eff_desc && !*fdesc {
+                        prev > cur
+                    } else {
+                        prev < cur
+                    };
+                    if !ok {
+                        return false;
+                    }
+                    prev = cur;
+                }
+                true
+            }
+        }
+    }
+
+    /** Extract `(sort_key, row)` pairs for `ordered` using a single slice dispatch. */
+    fn fill_pairs(&self, ordered: &[u32], desc: bool, out: &mut Vec<(u64, u32)>) {
+        let mask = if desc { u64::MAX } else { 0 };
+        macro_rules! push_unsigned {
+            ($slice:expr) => {
+                for &row in ordered {
+                    out.push((u64::from($slice[row as usize]) ^ mask, row));
+                }
+            };
+        }
+        match self {
+            Self::Owned(values) => {
+                for &row in ordered {
+                    out.push((values[row as usize] ^ mask, row));
+                }
+            }
+            Self::UInt8(column) => {
+                let (buffer, selection) = column.buffer().expect("validated UInt8");
+                let ColumnView::UInt8(values) = buffer.view().values else {
+                    unreachable!();
+                };
+                push_unsigned!(selection.contiguous(values).expect("contiguous"));
+            }
+            Self::UInt16(column) => {
+                let (buffer, selection) = column.buffer().expect("validated UInt16");
+                let ColumnView::UInt16(values) = buffer.view().values else {
+                    unreachable!();
+                };
+                push_unsigned!(selection.contiguous(values).expect("contiguous"));
+            }
+            Self::UInt32(column) => {
+                let (buffer, selection) = column.buffer().expect("validated UInt32");
+                let ColumnView::UInt32(values) = buffer.view().values else {
+                    unreachable!();
+                };
+                push_unsigned!(selection.contiguous(values).expect("contiguous"));
+            }
+            Self::UInt64(column) => {
+                let (buffer, selection) = column.buffer().expect("validated UInt64");
+                let ColumnView::UInt64(values) = buffer.view().values else {
+                    unreachable!();
+                };
+                push_unsigned!(selection.contiguous(values).expect("contiguous"));
+            }
+            Self::Int64(column) => {
+                let (buffer, selection) = column.buffer().expect("validated Int64");
+                let ColumnView::Int64(values) = buffer.view().values else {
+                    unreachable!();
+                };
+                let slice = selection.contiguous(values).expect("contiguous");
+                for &row in ordered {
+                    let k = ((slice[row as usize] as u64) ^ (1u64 << 63)) ^ mask;
+                    out.push((k, row));
+                }
+            }
+            Self::Float64 {
+                column,
+                desc: fdesc,
+                nan,
+            } => {
+                let (buffer, selection) = column.buffer().expect("validated Float64");
+                let ColumnView::Float64(values) = buffer.view().values else {
+                    unreachable!();
+                };
+                let slice = selection.contiguous(values).expect("contiguous");
+                for &row in ordered {
+                    let k = encode_f64_order(slice[row as usize], *fdesc, *nan) ^ mask;
+                    out.push((k, row));
+                }
+            }
+        }
+    }
+
+    /** Check whether `ordered` is already non-decreasing under `(self, desc)`. */
+    fn is_ordered(&self, ordered: &[u32], desc: bool) -> bool {
+        macro_rules! check {
+            ($slice:expr) => {
+                if desc {
+                    ordered
+                        .windows(2)
+                        .all(|w| $slice[w[0] as usize] >= $slice[w[1] as usize])
+                } else {
+                    ordered
+                        .windows(2)
+                        .all(|w| $slice[w[0] as usize] <= $slice[w[1] as usize])
+                }
+            };
+        }
+        match self {
+            Self::Owned(values) => check!(values),
+            Self::UInt8(column) => {
+                let (buffer, selection) = column.buffer().expect("validated UInt8");
+                let ColumnView::UInt8(values) = buffer.view().values else {
+                    unreachable!();
+                };
+                check!(selection.contiguous(values).expect("contiguous"))
+            }
+            Self::UInt16(column) => {
+                let (buffer, selection) = column.buffer().expect("validated UInt16");
+                let ColumnView::UInt16(values) = buffer.view().values else {
+                    unreachable!();
+                };
+                check!(selection.contiguous(values).expect("contiguous"))
+            }
+            Self::UInt32(column) => {
+                let (buffer, selection) = column.buffer().expect("validated UInt32");
+                let ColumnView::UInt32(values) = buffer.view().values else {
+                    unreachable!();
+                };
+                check!(selection.contiguous(values).expect("contiguous"))
+            }
+            Self::UInt64(column) => {
+                let (buffer, selection) = column.buffer().expect("validated UInt64");
+                let ColumnView::UInt64(values) = buffer.view().values else {
+                    unreachable!();
+                };
+                check!(selection.contiguous(values).expect("contiguous"))
+            }
+            Self::Int64(column) => {
+                let (buffer, selection) = column.buffer().expect("validated Int64");
+                let ColumnView::Int64(values) = buffer.view().values else {
+                    unreachable!();
+                };
+                check!(selection.contiguous(values).expect("contiguous"))
+            }
+            Self::Float64 {
+                column,
+                desc: fdesc,
+                nan,
+            } => {
+                let (buffer, selection) = column.buffer().expect("validated Float64");
+                let ColumnView::Float64(values) = buffer.view().values else {
+                    unreachable!();
+                };
+                let slice = selection.contiguous(values).expect("contiguous");
+                let mask = if desc { u64::MAX } else { 0 };
+                ordered.windows(2).all(|w| {
+                    let a = encode_f64_order(slice[w[0] as usize], *fdesc, *nan) ^ mask;
+                    let b = encode_f64_order(slice[w[1] as usize], *fdesc, *nan) ^ mask;
+                    a <= b
+                })
+            }
+        }
+    }
+}
+
 /**
  * One window partition's rows in window order, with precomputed peer groups.
  *
- * Holds only row INDICES and the (small, query-bounded) `ORDER BY` key values — never
- * a copied input row. Peer groups are computed once at construction and addressed both
- * by containing position ([`Partition::peer_bounds`]) and by group index
+ * Holds only row INDICES (`u32`) and the (small, query-bounded) `ORDER BY` key values —
+ * never a copied input row. Peer groups are computed once at construction and addressed
+ * both by containing position ([`Partition::peer_bounds`]) and by group index
  * ([`Partition::group_bounds`]).
  */
 pub(crate) struct Partition {
     /** Input row indices in window (`ORDER BY`) order. */
-    ordered: Vec<usize>,
+    ordered: Vec<u32>,
     /**
      * `order_vals[pos]` = the evaluated `ORDER BY` key values for ordered position
      * `pos` (one per `ORDER BY` term; empty when there is no `ORDER BY`).
@@ -71,9 +395,12 @@ pub(crate) struct Partition {
 enum Peers {
     All,
     Unique,
+    /** Group start offsets only (`4` bytes/group); `group_index` falls back to binary search. */
+    Starts(Vec<u32>),
+    /** Group start offsets plus O(1) `group_of` lookup for `GROUPS`/`RANGE` frames. */
     Runs {
-        bounds: Vec<(usize, usize)>,
-        group_of: Vec<usize>,
+        starts: Vec<u32>,
+        group_of: Vec<u32>,
     },
 }
 
@@ -82,19 +409,23 @@ impl Partition {
     pub(crate) fn new(rows: Vec<(usize, Vec<Value>)>, keys: &[SortKey]) -> Partition {
         Self::from_block_keys(
             rows.into_iter()
-                .map(|(row, values)| (row, values.into_iter().map(value_key).collect::<Vec<_>>()))
+                .map(|(row, values)| {
+                    (
+                        row as u32,
+                        values.into_iter().map(value_key).collect::<Vec<_>>(),
+                    )
+                })
                 .collect(),
             keys,
         )
     }
 
     pub(crate) fn from_block_keys(
-        mut rows: Vec<(usize, Vec<BlockKey>)>,
+        mut rows: Vec<(u32, Vec<BlockKey>)>,
         keys: &[SortKey],
     ) -> Partition {
         // `slice::sort_by` is a STABLE sort, which is required so that rows with equal
         // `ORDER BY` keys (peers) retain their input order within the group — the
-
         // over the default frame) is compared against.
         rows.sort_by(|a, b| compare_key_lists(&a.1, &b.1, keys));
 
@@ -106,7 +437,7 @@ impl Partition {
             order_vals.push(key_vals);
         }
 
-        let peers = Self::peers(n, |a, b| {
+        let peers = Self::peers(n, PeerMode::Full, |a, b| {
             compare_key_lists(&order_vals[a], &order_vals[b], keys).is_eq()
         });
         Partition {
@@ -117,67 +448,147 @@ impl Partition {
         }
     }
 
+    /** Exact heap memory owned by this partition's index and peer-group arrays. */
+    pub(super) fn allocated_bytes(&self) -> u64 {
+        let mut bytes = (self.ordered.capacity() * size_of::<u32>()) as u64;
+        bytes += (self.order_vals.capacity() * size_of::<Vec<BlockKey>>()) as u64;
+        for row in &self.order_vals {
+            bytes += (row.capacity() * size_of::<BlockKey>()) as u64;
+            for key in row {
+                bytes += key.bytes().saturating_sub(size_of::<BlockKey>() as u64);
+            }
+        }
+        match &self.peers {
+            Peers::Starts(starts) => {
+                bytes += (starts.capacity() * size_of::<u32>()) as u64;
+            }
+            Peers::Runs { starts, group_of } => {
+                bytes += (starts.capacity() * size_of::<u32>()
+                    + group_of.capacity() * size_of::<u32>()) as u64;
+            }
+            Peers::All | Peers::Unique => {}
+        }
+        bytes
+    }
+
     /** Sort indices against shared key columns. Equal keys retain input order. */
     pub(super) fn from_numeric(
-        mut ordered: Vec<usize>,
-        keys: &[(Cow<'_, [u64]>, bool)],
+        mut ordered: Vec<u32>,
+        keys: &[(NumericKeySource, bool)],
         unique_order: bool,
         ordered_tail: bool,
+        peer_mode: PeerMode,
         first_numeric: Option<Arc<Column>>,
     ) -> Self {
-        let compare = |a: usize, b: usize| {
-            for (values, desc) in keys {
-                let cmp = values[a].cmp(&values[b]);
+        if unique_order {
+            return Self {
+                ordered,
+                order_vals: Vec::new(),
+                first_numeric,
+                peers: Peers::Unique,
+            };
+        }
+        if keys.is_empty() {
+            return Self {
+                ordered,
+                order_vals: Vec::new(),
+                first_numeric,
+                peers: Peers::All,
+            };
+        }
+        if ordered.len() <= 1 {
+            return Self {
+                ordered,
+                order_vals: Vec::new(),
+                first_numeric,
+                peers: Peers::Unique,
+            };
+        }
+        let need_peers = !ordered_tail && peer_mode != PeerMode::Skip;
+        // Single-key fast path: materialize cache-local `(key, row)` pairs so quicksort
+        // and peer detection scan sequentially instead of chasing random indices in `values`.
+        if let [(source, desc)] = keys {
+            if source.is_ordered(&ordered, *desc) {
+                let peers = if !need_peers {
+                    Peers::Unique
+                } else {
+                    Self::peers(ordered.len(), peer_mode, |a, b| {
+                        source.get(ordered[a] as usize) == source.get(ordered[b] as usize)
+                    })
+                };
+                return Self {
+                    ordered,
+                    order_vals: Vec::new(),
+                    first_numeric,
+                    peers,
+                };
+            }
+            let mut pairs = Vec::with_capacity(ordered.len());
+            source.fill_pairs(&ordered, *desc, &mut pairs);
+            pairs.sort_unstable();
+            for (dst, &(_, row)) in ordered.iter_mut().zip(&pairs) {
+                *dst = row;
+            }
+            let peers = if !need_peers {
+                Peers::Unique
+            } else {
+                Self::peers(pairs.len(), peer_mode, |a, b| pairs[a].0 == pairs[b].0)
+            };
+            return Self {
+                ordered,
+                order_vals: Vec::new(),
+                first_numeric,
+                peers,
+            };
+        }
+        // Two-key fast path: keep both sort keys inline in cache-local tuples.
+        if let [(s0, d0), (s1, d1)] = keys {
+            let mut p0 = Vec::with_capacity(ordered.len());
+            s0.fill_pairs(&ordered, *d0, &mut p0);
+            let mut p1 = Vec::with_capacity(ordered.len());
+            s1.fill_pairs(&ordered, *d1, &mut p1);
+            let mut triples: Vec<(u64, u64, u32)> = p0
+                .into_iter()
+                .zip(p1)
+                .map(|((k0, row), (k1, _))| (k0, k1, row))
+                .collect();
+            if !triples.is_sorted_by(|a, b| (a.0, a.1) <= (b.0, b.1)) {
+                triples.sort_unstable();
+            }
+            for (dst, &(_, _, row)) in ordered.iter_mut().zip(&triples) {
+                *dst = row;
+            }
+            let peers = if !need_peers {
+                Peers::Unique
+            } else {
+                Self::peers(triples.len(), peer_mode, |a, b| {
+                    triples[a].0 == triples[b].0 && triples[a].1 == triples[b].1
+                })
+            };
+            return Self {
+                ordered,
+                order_vals: Vec::new(),
+                first_numeric,
+                peers,
+            };
+        }
+        let compare = |a: u32, b: u32| {
+            let (a, b) = (a as usize, b as usize);
+            for (source, desc) in keys {
+                let cmp = source.get(a).cmp(&source.get(b));
                 if !cmp.is_eq() {
                     return if *desc { cmp.reverse() } else { cmp };
                 }
             }
             Ordering::Equal
         };
-        if ordered_tail && let [(values, desc)] = keys {
-            if !ordered.is_sorted_by(|&a, &b| {
-                if *desc {
-                    values[a] >= values[b]
-                } else {
-                    values[a] <= values[b]
-                }
-            }) {
-                if usize::BITS == 64
-                    && values.len() <= u32::MAX as usize
-                    && first_numeric.as_ref().is_some_and(|column| {
-                        matches!(
-                            column.data_type(),
-                            coordinator_types::DataType::DateTime(_)
-                                | coordinator_types::DataType::UInt32
-                        )
-                    })
-                {
-                    // The timestamp and original row index fit in one word. Sort
-                    // those words in place, retaining physical row order on ties.
-                    for row in &mut ordered {
-                        let key = values[*row] as u32;
-                        let key = if *desc { !key } else { key };
-                        *row = ((u64::from(key) << 32) | *row as u64) as usize;
-                    }
-                    ordered.sort_unstable();
-                    for row in &mut ordered {
-                        *row = *row as u32 as usize;
-                    }
-                } else {
-                    ordered.sort_unstable_by_key(|&row| {
-                        (if *desc { !values[row] } else { values[row] }, row)
-                    });
-                }
-            }
-        } else if !unique_order && !ordered.is_sorted_by(|a, b| !compare(*a, *b).is_gt()) {
+        if !ordered.is_sorted_by(|a, b| !compare(*a, *b).is_gt()) {
             ordered.sort_unstable_by(|a, b| compare(*a, *b).then_with(|| a.cmp(b)));
         }
-        let peers = if unique_order || ordered_tail {
+        let peers = if !need_peers {
             Peers::Unique
-        } else if keys.is_empty() {
-            Peers::All
         } else {
-            Self::peers(ordered.len(), |a, b| {
+            Self::peers(ordered.len(), peer_mode, |a, b| {
                 compare(ordered[a], ordered[b]).is_eq()
             })
         };
@@ -189,33 +600,44 @@ impl Partition {
         }
     }
 
-    fn peers(n: usize, equal: impl Fn(usize, usize) -> bool) -> Peers {
+    fn peers(n: usize, mode: PeerMode, equal: impl Fn(usize, usize) -> bool) -> Peers {
+        if mode == PeerMode::Skip {
+            return Peers::Unique;
+        }
         if !(1..n).any(|i| equal(i - 1, i)) {
             return Peers::Unique;
         }
         if (1..n).all(|i| equal(i - 1, i)) {
             return Peers::All;
         }
-        let mut groups = Vec::new();
-        let mut group_of = vec![0; n];
+        if mode == PeerMode::BoundsOnly {
+            let mut starts = Vec::new();
+            starts.push(0u32);
+            for i in 1..n {
+                if !equal(i - 1, i) {
+                    starts.push(i as u32);
+                }
+            }
+            return Peers::Starts(starts);
+        }
+        let mut starts = Vec::new();
+        let mut group_of = vec![0u32; n];
         let mut start = 0;
         for end in 1..=n {
             if end == n || !equal(end - 1, end) {
-                group_of[start..end].fill(groups.len());
-                groups.push((start, end));
+                let gid = starts.len() as u32;
+                group_of[start..end].fill(gid);
+                starts.push(start as u32);
                 start = end;
             }
         }
-        Peers::Runs {
-            bounds: groups,
-            group_of,
-        }
+        Peers::Runs { starts, group_of }
     }
 
     pub(super) fn numeric_order(&self, pos: usize) -> Option<f64> {
         if let Some(column) = &self.first_numeric {
             // Offset RANGE frames use the SQL value, including its original sign and scale.
-            let row = self.ordered[pos];
+            let row = self.ordered[pos] as usize;
             if column.is_null(row) {
                 return None;
             }
@@ -253,9 +675,9 @@ impl Partition {
                 return;
             };
             let mut lo = 0;
-            let mut lower = read(first);
+            let mut lower = read(first as usize);
             let mut group = |start: usize, end: usize| {
-                let value = read(part.ordered[start]);
+                let value = read(part.ordered[start] as usize);
                 let threshold = if desc { value + offset } else { value - offset };
                 while lo < start
                     && (if desc {
@@ -265,16 +687,22 @@ impl Partition {
                     })
                 {
                     lo += 1;
-                    lower = read(part.ordered[lo]);
+                    lower = read(part.ordered[lo] as usize);
                 }
                 for &row in &part.ordered[start..end] {
-                    counts[row] = (end - lo) as u64;
+                    counts[row as usize] = (end - lo) as u64;
                 }
             };
             match &part.peers {
                 Peers::Unique => (0..part.len()).for_each(|i| group(i, i + 1)),
                 Peers::All => group(0, part.len()),
-                Peers::Runs { bounds, .. } => bounds.iter().for_each(|&(lo, hi)| group(lo, hi)),
+                Peers::Starts(starts) | Peers::Runs { starts, .. } => {
+                    let n = part.len();
+                    for (g, &lo) in starts.iter().enumerate() {
+                        let hi = starts.get(g + 1).map_or(n, |&s| s as usize);
+                        group(lo as usize, hi);
+                    }
+                }
             }
         }
         // Resolve the physical selection once for dense columns. The sweep reads
@@ -323,7 +751,7 @@ impl Partition {
      * frame's positions, which are all `< len()`.
      */
     pub(crate) fn input_index(&self, pos: usize) -> usize {
-        self.ordered[pos]
+        self.ordered[pos] as usize
     }
 
     /**
@@ -361,7 +789,10 @@ impl Partition {
         match &self.peers {
             Peers::Unique => pos,
             Peers::All => 0,
-            Peers::Runs { group_of, .. } => group_of[pos],
+            Peers::Starts(starts) => starts
+                .partition_point(|&start| (start as usize) <= pos)
+                .saturating_sub(1),
+            Peers::Runs { group_of, .. } => group_of[pos] as usize,
         }
     }
 
@@ -376,7 +807,13 @@ impl Partition {
         match &self.peers {
             Peers::Unique => (g, g + 1),
             Peers::All => (0, self.len()),
-            Peers::Runs { bounds, .. } => bounds[g],
+            Peers::Starts(starts) | Peers::Runs { starts, .. } => {
+                let lo = starts[g] as usize;
+                let hi = starts
+                    .get(g + 1)
+                    .map_or(self.ordered.len(), |&s| s as usize);
+                (lo, hi)
+            }
         }
     }
 
@@ -385,7 +822,7 @@ impl Partition {
         match &self.peers {
             Peers::Unique => self.len(),
             Peers::All => usize::from(!self.is_empty()),
-            Peers::Runs { bounds, .. } => bounds.len(),
+            Peers::Starts(starts) | Peers::Runs { starts, .. } => starts.len(),
         }
     }
 }

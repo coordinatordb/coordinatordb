@@ -71,6 +71,63 @@ pub(crate) fn dense_key_slices(columns: &[Column]) -> Option<Vec<KeySlice<'_>>> 
     columns.iter().map(dense_key_slice).collect()
 }
 
+/**
+ * Compare two rows that may reside in different dense native key batches.
+ * Returns `Ordering::Equal` when all sort keys match so the caller can apply a
+ * stability tie-breaker (`(block, row)`).
+ */
+pub(crate) fn compare_dense_block_positions(
+    left_slices: &[KeySlice<'_>],
+    left: usize,
+    right_slices: &[KeySlice<'_>],
+    right: usize,
+    keys: &[SortKey],
+) -> Ordering {
+    for ((lslice, rslice), key) in left_slices.iter().zip(right_slices).zip(keys) {
+        let order = match (lslice, rslice) {
+            (KeySlice::U8(lv), KeySlice::U8(rv)) => lv[left].cmp(&rv[right]),
+            (KeySlice::U16(lv), KeySlice::U16(rv)) => lv[left].cmp(&rv[right]),
+            (KeySlice::U32(lv), KeySlice::U32(rv)) => lv[left].cmp(&rv[right]),
+            (KeySlice::U64(lv), KeySlice::U64(rv)) => lv[left].cmp(&rv[right]),
+            (KeySlice::I8(lv), KeySlice::I8(rv)) => lv[left].cmp(&rv[right]),
+            (KeySlice::I16(lv), KeySlice::I16(rv)) => lv[left].cmp(&rv[right]),
+            (KeySlice::I32(lv), KeySlice::I32(rv)) => lv[left].cmp(&rv[right]),
+            (KeySlice::I64(lv), KeySlice::I64(rv)) => lv[left].cmp(&rv[right]),
+            (
+                KeySlice::String {
+                    ends: lends,
+                    bytes: lbytes,
+                    start: lstart,
+                },
+                KeySlice::String {
+                    ends: rends,
+                    bytes: rbytes,
+                    start: rstart,
+                },
+            ) => compare_bytes(
+                string_row(*lends, lbytes, lstart + left),
+                string_row(*rends, rbytes, rstart + right),
+                key.collation,
+            ),
+            (KeySlice::F64(lv), KeySlice::F64(rv)) => {
+                lv[left].partial_cmp(&rv[right]).unwrap_or_else(|| {
+                    let cmp = lv[left].is_nan().cmp(&rv[right].is_nan());
+                    if key.order().null_order() == NullOrder::Least {
+                        cmp.reverse()
+                    } else {
+                        cmp
+                    }
+                })
+            }
+            _ => unreachable!("key columns share the same physical representation across blocks"),
+        };
+        if !order.is_eq() {
+            return if key.desc { order.reverse() } else { order };
+        }
+    }
+    Ordering::Equal
+}
+
 /** Compare two positions of the same native key batch. Input order resolves ties. */
 pub(crate) fn compare_dense_positions(
     slices: &[KeySlice],
@@ -78,35 +135,7 @@ pub(crate) fn compare_dense_positions(
     left: usize,
     right: usize,
 ) -> Ordering {
-    for (slice, key) in slices.iter().zip(keys) {
-        let order = match slice {
-            KeySlice::U8(v) => v[left].cmp(&v[right]),
-            KeySlice::U16(v) => v[left].cmp(&v[right]),
-            KeySlice::U32(v) => v[left].cmp(&v[right]),
-            KeySlice::U64(v) => v[left].cmp(&v[right]),
-            KeySlice::I8(v) => v[left].cmp(&v[right]),
-            KeySlice::I16(v) => v[left].cmp(&v[right]),
-            KeySlice::I32(v) => v[left].cmp(&v[right]),
-            KeySlice::I64(v) => v[left].cmp(&v[right]),
-            KeySlice::String { ends, bytes, start } => compare_bytes(
-                string_row(*ends, bytes, start + left),
-                string_row(*ends, bytes, start + right),
-                key.collation,
-            ),
-            KeySlice::F64(v) => v[left].partial_cmp(&v[right]).unwrap_or_else(|| {
-                let cmp = v[left].is_nan().cmp(&v[right].is_nan());
-                if key.order().null_order() == NullOrder::Least {
-                    cmp.reverse()
-                } else {
-                    cmp
-                }
-            }),
-        };
-        if !order.is_eq() {
-            return if key.desc { order.reverse() } else { order };
-        }
-    }
-    left.cmp(&right)
+    compare_dense_block_positions(slices, left, slices, right, keys).then(left.cmp(&right))
 }
 
 /** Keep rows whose leading key could beat the initial threshold, including ties. */

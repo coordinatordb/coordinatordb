@@ -260,6 +260,11 @@ pub trait VectorScanMorsels: ScanMorsels {
         None
     }
 
+    /** Whether this candidate source has already verified the query filter predicate inline. */
+    fn inline_filter_applied(&self) -> bool {
+        false
+    }
+
     fn materialization_granules(&self, addresses: &[VectorAddress]) -> u64;
 }
 
@@ -699,6 +704,14 @@ pub trait StorageTable: Send {
     ) -> Result<Option<Arc<dyn VectorScanMorsels>>> {
         let _ = (ctx, req, morsel_rows);
         Ok(None)
+    }
+
+    /**
+     * Whether `parallel_vector_scan` can evaluate `ScanRequest::prewhere` inline using
+     * native payload indexes or filter-aware traversal without `sample_filter`.
+     */
+    fn supports_inline_candidate_filter(&self) -> bool {
+        false
     }
 
     /** Whether `SYSTEM STOP MERGES` prevents this table's explicit part merges. */

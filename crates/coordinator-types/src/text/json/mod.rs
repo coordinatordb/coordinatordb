@@ -252,6 +252,11 @@ pub fn json_array_length(text: &[u8]) -> Option<u64> {
     parse::array_length(text)
 }
 
+/** Number of top-level items in a strict JSON root array or object, or `0` otherwise. */
+pub fn json_container_length(text: &[u8]) -> u64 {
+    parse::container_length(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

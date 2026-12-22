@@ -105,6 +105,10 @@ impl AggregateFunction for Sum {
 struct SumKernel(Adder);
 
 impl AggregateKernel for SumKernel {
+    fn can_skip_group(&self) -> bool {
+        matches!(self.0, Adder::U64 | Adder::I64 | Adder::F64)
+    }
+
     fn is_unsigned_sum(&self) -> bool {
         matches!(self.0, Adder::U64)
     }
@@ -114,11 +118,17 @@ impl AggregateKernel for SumKernel {
     }
 
     fn supports_ordered_runs(&self) -> bool {
-        matches!(self.0, Adder::U64 | Adder::I64)
+        matches!(self.0, Adder::U64 | Adder::I64 | Adder::F64)
     }
 
     fn new_accumulator(&self) -> Box<dyn AggregateAccumulator> {
         Box::new(SumAcc(self.0.zero()))
+    }
+
+    fn dense_distinct_groups(&self, types: &[DataType]) -> Option<Box<dyn GroupAggregate>> {
+        matches!(self.0, Adder::U64)
+            .then(|| super::collection::unsigned_distinct_sum_groups(types))
+            .flatten()
     }
 
     fn dense_group_aggregate(&self) -> Option<Box<dyn GroupAggregate>> {
@@ -144,8 +154,12 @@ impl<const MEAN: bool> GroupAggregate for FloatGroups<MEAN> {
         self
     }
 
-    fn float_totals(&mut self) -> Option<(&mut [f64], Option<&mut [u64]>)> {
-        Some((&mut self.sums, MEAN.then_some(self.counts.as_mut_slice())))
+    fn float_totals(&mut self) -> Option<(&mut [f64], Option<&mut [u64]>, Option<&mut [bool]>)> {
+        Some((
+            &mut self.sums,
+            MEAN.then_some(self.counts.as_mut_slice()),
+            None,
+        ))
     }
 
     fn add_groups(&mut self, count: usize) {
@@ -259,13 +273,43 @@ impl<const MEAN: bool> GroupAggregate for FloatGroups<MEAN> {
                     if let Some(values) = selection.contiguous($values) {
                         for (&group, range) in ids.iter().zip(bounds.windows(2)) {
                             let group = group as usize;
-                            let values = &values[range[0] as usize..range[1] as usize];
-                            self.sums[group] = values
-                                .iter()
-                                .fold(self.sums[group], |sum, &v| sum + f64::from(v));
+                            let run = &values[range[0] as usize..range[1] as usize];
+                            let mut s0 = 0.0f64;
+                            let mut s1 = 0.0f64;
+                            let mut s2 = 0.0f64;
+                            let mut s3 = 0.0f64;
+                            let chunks = run.chunks_exact(4);
+                            let rem = chunks.remainder();
+                            for c in chunks {
+                                s0 += f64::from(c[0]);
+                                s1 += f64::from(c[1]);
+                                s2 += f64::from(c[2]);
+                                s3 += f64::from(c[3]);
+                            }
+                            let mut total = (s0 + s1) + (s2 + s3);
+                            for &v in rem {
+                                total += f64::from(v);
+                            }
+                            self.sums[group] += total;
                             if MEAN {
                                 self.counts[group] =
-                                    self.counts[group].wrapping_add(values.len() as u64);
+                                    self.counts[group].wrapping_add(run.len() as u64);
+                            }
+                        }
+                        return Ok(());
+                    }
+                    if let RowSelection::Indices(indices) = selection {
+                        for (&group, range) in ids.iter().zip(bounds.windows(2)) {
+                            let group = group as usize;
+                            let run = &indices[range[0] as usize..range[1] as usize];
+                            let mut total = 0.0f64;
+                            for &src in run {
+                                total += f64::from($values[src as usize]);
+                            }
+                            self.sums[group] += total;
+                            if MEAN {
+                                self.counts[group] =
+                                    self.counts[group].wrapping_add(run.len() as u64);
                             }
                         }
                         return Ok(());
@@ -472,6 +516,16 @@ impl AggregateAccumulator for SumAcc {
         };
         if count != 0 {
             *sum += total;
+        }
+        true
+    }
+
+    fn step_f64_sum_count(&mut self, sum: f64, count: u64) -> bool {
+        let Running::F64(total) = &mut self.0 else {
+            return false;
+        };
+        if count != 0 {
+            *total += sum;
         }
         true
     }
@@ -1002,6 +1056,10 @@ struct AvgKernel {
 }
 
 impl AggregateKernel for AvgKernel {
+    fn can_skip_group(&self) -> bool {
+        matches!(self.adder, Adder::U64 | Adder::I64 | Adder::F64)
+    }
+
     fn supports_ordered_runs(&self) -> bool {
         matches!(self.adder, Adder::F64)
     }
@@ -1128,6 +1186,17 @@ impl AggregateAccumulator for AvgAcc {
         if count != 0 {
             *sum += total;
             self.count += count as u64;
+        }
+        true
+    }
+
+    fn step_f64_sum_count(&mut self, sum: f64, count: u64) -> bool {
+        let Running::F64(total) = &mut self.sum else {
+            return false;
+        };
+        if count != 0 {
+            *total += sum;
+            self.count += count;
         }
         true
     }
@@ -1765,6 +1834,10 @@ impl AggregateFunction for SumCount {
 struct SumCountKernel(Adder);
 
 impl AggregateKernel for SumCountKernel {
+    fn can_skip_group(&self) -> bool {
+        true
+    }
+
     fn new_accumulator(&self) -> Box<dyn AggregateAccumulator> {
         Box::new(SumCountAcc {
             sum: self.0.zero(),
@@ -1920,6 +1993,10 @@ struct AvgWeightedKernel {
 }
 
 impl AggregateKernel for AvgWeightedKernel {
+    fn can_skip_group(&self) -> bool {
+        true
+    }
+
     fn new_accumulator(&self) -> Box<dyn AggregateAccumulator> {
         Box::new(AvgWeightedAcc {
             numerator_kind: self.numerator,

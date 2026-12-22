@@ -1,5 +1,9 @@
 mod asof;
+mod cooccurrence;
 mod full_keys;
+mod pair_membership;
+mod range_agg;
+mod retention;
 mod totals;
 mod weighted;
 
@@ -73,6 +77,23 @@ pub(super) fn block_join<'e>(
     block_join_projected(j, env, None)
 }
 
+/**
+ * Whether `node` is a `PlanNode::Parallel` wrapping a full pipeline breaker (`Aggregate` or
+ * `Sort`). Pipeline breakers run all their workers to completion and release their worker
+ * slots before emitting row 0, so keeping `Parallel` inside hash joins avoids serializing
+ * multi-million-row subqueries without contending with join probe workers.
+ */
+fn is_parallel_pipeline_breaker(mut node: &PlanNode) -> bool {
+    while let PlanNode::Project { input, .. } | PlanNode::Filter { input, .. } = node {
+        node = input.as_ref();
+    }
+    matches!(
+        node,
+        PlanNode::Parallel { input }
+            if matches!(input.as_ref(), PlanNode::Aggregate(_) | PlanNode::Sort { .. })
+    )
+}
+
 /** Aggregate directly over a join whose unused output registers stay unmaterialized. */
 pub(super) fn block_join_aggregate<'e>(
     a: &'e coordinator_plan::Aggregate,
@@ -81,6 +102,18 @@ pub(super) fn block_join_aggregate<'e>(
     let PlanNode::Join(join) = &*a.input else {
         return Ok(None);
     };
+    if let Some(cursor) = cooccurrence::build(a, join, env)? {
+        return Ok(Some(cursor));
+    }
+    if let Some(cursor) = pair_membership::build(a, join, env)? {
+        return Ok(Some(cursor));
+    }
+    if let Some(cursor) = retention::build(a, join, env)? {
+        return Ok(Some(cursor));
+    }
+    if let Some(cursor) = range_agg::build(a, join, env)? {
+        return Ok(Some(cursor));
+    }
     if let Some(cursor) = weighted::build(a, join, env)? {
         return Ok(Some(cursor));
     }
@@ -90,7 +123,993 @@ pub(super) fn block_join_aggregate<'e>(
     if let Some(cursor) = direct_join_aggregate(a, join, env)? {
         return Ok(Some(cursor));
     }
+    if let Some(cursor) = parallel_membership_join_aggregate(a, join, env)? {
+        return Ok(Some(cursor));
+    }
     projected_join_aggregate(a, join, env)
+}
+
+/**
+ * Compact per-worker unsigned key collector for semi/anti join build sides.
+ * Uses a flat bitset for keys below `DIRECT_LIMIT` (128 KiB max; ~1.25 KiB for 10K keys)
+ * and falls back to a hash set for larger keys.
+ */
+struct DenseKeyBits {
+    words: Vec<u64>,
+    overflow: hashbrown::HashSet<u64>,
+    held: Reservation,
+}
+
+impl DenseKeyBits {
+    const DIRECT_LIMIT: u64 = 1_048_576;
+
+    fn new(memory: &MemoryTracker) -> Self {
+        Self {
+            words: Vec::new(),
+            overflow: hashbrown::HashSet::new(),
+            held: Reservation::batched(memory),
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, key: u64) -> Result<()> {
+        if key < Self::DIRECT_LIMIT {
+            let word = (key >> 6) as usize;
+            if word >= self.words.len() {
+                let new_len = (word + 1).next_power_of_two();
+                self.held
+                    .grow(((new_len - self.words.len()) * size_of::<u64>()) as u64)?;
+                self.words.resize(new_len, 0);
+            }
+            self.words[word] |= 1u64 << (key & 63);
+            return Ok(());
+        }
+        let before = self.overflow.capacity();
+        if self.overflow.insert(key) && self.overflow.capacity() > before {
+            self.held
+                .grow(((self.overflow.capacity() - before) * (size_of::<u64>() + 1)) as u64)?;
+        }
+        Ok(())
+    }
+
+    fn ingest_column(&mut self, column: &Column) -> Result<()> {
+        if let Some((buffer, selection)) = column.buffer()
+            && let view = buffer.view()
+            && view.nulls.is_none()
+            && let ColumnView::UInt64(values) = view.values
+        {
+            if let Some(dense) = selection.contiguous(values) {
+                for &key in dense {
+                    self.insert(key)?;
+                }
+            } else {
+                for row in 0..column.len() {
+                    self.insert(values[selection.source_row(row)])?;
+                }
+            }
+            return Ok(());
+        }
+        for row in 0..column.len() {
+            if !column.is_null(row)
+                && let Some(key) = column.as_u64(row)
+            {
+                self.insert(key)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn merge_from(&mut self, mut other: Self) -> Result<()> {
+        if other.words.len() > self.words.len() {
+            self.held
+                .grow(((other.words.len() - self.words.len()) * size_of::<u64>()) as u64)?;
+            self.words.resize(other.words.len(), 0);
+        }
+        for (dst, &src) in self.words.iter_mut().zip(&other.words) {
+            *dst |= src;
+        }
+        for key in other.overflow.drain() {
+            let before = self.overflow.capacity();
+            if self.overflow.insert(key) && self.overflow.capacity() > before {
+                self.held
+                    .grow(((self.overflow.capacity() - before) * (size_of::<u64>() + 1)) as u64)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn into_inset(self, held: &mut Reservation) -> Result<(crate::runtime::InSet, bool)> {
+        let mut set = crate::runtime::InSet::u64();
+        let crate::runtime::InSet::U64(ref mut keys, _) = set else {
+            unreachable!()
+        };
+        let mut count = self.overflow.len();
+        for &w in &self.words {
+            count += w.count_ones() as usize;
+        }
+        if count == 0 {
+            return Ok((set, true));
+        }
+        keys.reserve(count);
+        held.grow((keys.capacity() * (size_of::<u64>() + 1)) as u64)?;
+        for (wi, &word_val) in self.words.iter().enumerate() {
+            let mut w = word_val;
+            let base = (wi as u64) << 6;
+            while w != 0 {
+                let tz = w.trailing_zeros() as u64;
+                keys.insert(base + tz);
+                w &= w - 1;
+            }
+        }
+        for k in self.overflow {
+            keys.insert(k);
+        }
+        set.prepare_bitmap(held)?;
+        Ok((set, false))
+    }
+}
+
+/**
+ * Parallel streaming aggregation over an unsigned-integer `SEMI`/`ANTI` join:
+ * collects unique build keys into a compact bitset (in parallel when the build side is a
+ * scan), then streams probe morsels directly into thread-local `DenseGroups` without
+ * exchange-channel block buffering.
+ */
+fn parallel_membership_join_aggregate<'e>(
+    a: &'e coordinator_plan::Aggregate,
+    j: &'e Join,
+    env: Env<'e>,
+) -> Result<Option<Box<dyn BlockCursor + 'e>>> {
+    if !matches!(
+        j.join_type,
+        JoinType::Semi | JoinType::Anti | JoinType::RightSemi | JoinType::RightAnti
+    ) || j.on.is_some()
+        || a.phase != coordinator_plan::AggregatePhase::Single
+        || !a.grouping_sets.is_empty()
+        || a.totals_set_id.is_some()
+    {
+        return Ok(None);
+    }
+    let JoinStrategy::Hash {
+        left_keys,
+        right_keys,
+        key_types,
+        key_collations,
+    } = &j.strategy
+    else {
+        return Ok(None);
+    };
+    if key_types.len() != 1
+        || key_collations[0] != Collation::Binary
+        || !matches!(
+            &key_types[0],
+            DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64
+        )
+    {
+        return Ok(None);
+    }
+    let (EvalExpr::Column(left_col), EvalExpr::Column(right_col)) = (&left_keys[0], &right_keys[0])
+    else {
+        return Ok(None);
+    };
+    let all_merges_any_order = a.aggregates.iter().all(|call| {
+        call.order_by.is_empty()
+            && call.func.merges_in_any_order_with_params(
+                &call.params,
+                &call.arg_types,
+                call.arg_collations
+                    .first()
+                    .copied()
+                    .unwrap_or(Collation::Binary),
+            )
+            && (!call.distinct
+                || (call.arg_collations.iter().all(|c| *c == Collation::Binary)
+                    && call
+                        .bound
+                        .kernel
+                        .dense_distinct_groups(&call.arg_types)
+                        .is_some()))
+    });
+    if !all_merges_any_order {
+        return Ok(None);
+    }
+    let ungrouped = a.group_by.is_empty();
+    if !ungrouped
+        && (!a.group_collations.iter().all(|c| *c == Collation::Binary)
+            || !super::aggregate::dense_grouping(a))
+    {
+        return Ok(None);
+    }
+
+    let right_side = matches!(j.join_type, JoinType::RightSemi | JoinType::RightAnti);
+    let anti = matches!(j.join_type, JoinType::Anti | JoinType::RightAnti);
+    let (probe_node, build_node, probe_col, build_col) = if right_side {
+        (j.right.as_ref(), j.left.as_ref(), *right_col, *left_col)
+    } else {
+        (j.left.as_ref(), j.right.as_ref(), *left_col, *right_col)
+    };
+
+    // Every aggregate expression must stay strictly within the probe side and be thread-safe.
+    let mut probe_agg = a.clone();
+    let check_and_shift = |expr: &mut EvalExpr| -> bool {
+        if !coordinator_plan::runs_anywhere(expr) {
+            return false;
+        }
+        let refs = coordinator_expr::column_refs(expr);
+        if right_side {
+            if refs.iter().any(|&r| r < j.left_width) {
+                return false;
+            }
+            if !refs.is_empty() {
+                coordinator_expr::shift_columns(expr, &refs, j.left_width.wrapping_neg());
+            }
+        } else if refs.iter().any(|&r| r >= j.left_width) {
+            return false;
+        }
+        true
+    };
+    for expr in &mut probe_agg.group_by {
+        if !check_and_shift(expr) {
+            return Ok(None);
+        }
+    }
+    for call in &mut probe_agg.aggregates {
+        for arg in &mut call.args {
+            if !check_and_shift(arg) {
+                return Ok(None);
+            }
+        }
+        if let Some(filter) = &mut call.filter
+            && !check_and_shift(filter)
+        {
+            return Ok(None);
+        }
+    }
+
+    let unwrap_serial = |node: &'e PlanNode| {
+        if is_parallel_pipeline_breaker(node) {
+            node
+        } else {
+            match node {
+                PlanNode::Parallel { input } => input.as_ref(),
+                other => other,
+            }
+        }
+    };
+    let build_cursor = if is_direct_parallel_scan(build_node) {
+        None
+    } else {
+        let Some(cursor) = super::block::build(unwrap_serial(build_node), env, &[])? else {
+            return Ok(None);
+        };
+        Some(cursor)
+    };
+    let probe_cursor = if is_direct_parallel_scan(probe_node) {
+        None
+    } else {
+        let Some(cursor) = super::block::build(unwrap_serial(probe_node), env, &[])? else {
+            return Ok(None);
+        };
+        Some(cursor)
+    };
+
+    Ok(Some(Box::new(ParallelMembershipJoinAggCursor {
+        a,
+        probe_agg: Arc::new(probe_agg),
+        probe_node,
+        build_node,
+        build_cursor,
+        probe_cursor,
+        env,
+        probe_col,
+        build_col,
+        anti,
+        output: None,
+        done: false,
+    })))
+}
+
+struct ParallelMembershipJoinAggCursor<'e> {
+    a: &'e coordinator_plan::Aggregate,
+    probe_agg: Arc<coordinator_plan::Aggregate>,
+    probe_node: &'e PlanNode,
+    build_node: &'e PlanNode,
+    build_cursor: Option<Box<dyn BlockCursor + 'e>>,
+    probe_cursor: Option<Box<dyn BlockCursor + 'e>>,
+    env: Env<'e>,
+    probe_col: usize,
+    build_col: usize,
+    anti: bool,
+    output: Option<super::aggregate::GroupRows<'e>>,
+    done: bool,
+}
+
+impl<'e> ParallelMembershipJoinAggCursor<'e> {
+    fn execute(&mut self, rt: &mut Runtime) -> Result<super::aggregate::GroupRows<'e>> {
+        let memory = rt.memory().clone();
+        let build_col = self.build_col;
+
+        // Stage 1: collect unique build keys into a compact bitset (in parallel when possible).
+        let make_build_worker = {
+            let memory = memory.clone();
+            move || Ok(DenseKeyBits::new(&memory))
+        };
+        let build_workers = if let Some(results) = super::parallel::run_scan_workers(
+            self.build_node,
+            self.env,
+            rt,
+            make_build_worker.clone(),
+            move |bits: &mut DenseKeyBits,
+                  block: Block,
+                  _base_first: u128,
+                  _ctx: &mut super::parallel::WorkerCtx<'_>| {
+                bits.ingest_column(block.column(build_col)?)
+            },
+        )? {
+            results
+        } else {
+            let mut bits = make_build_worker()?;
+            let serial = if is_parallel_pipeline_breaker(self.build_node) {
+                self.build_node
+            } else {
+                match self.build_node {
+                    PlanNode::Parallel { input } => input.as_ref(),
+                    other => other,
+                }
+            };
+            let cursor = match self.build_cursor.take() {
+                Some(cursor) => Some(cursor),
+                None => super::block::build(serial, self.env, &[])?,
+            };
+            if let Some(mut cursor) = cursor {
+                while let Some(block) = cursor.next_block(rt)? {
+                    rt.check_deadline()?;
+                    bits.ingest_column(block.column(build_col)?)?;
+                }
+            }
+            vec![bits]
+        };
+
+        let mut build_iter = build_workers.into_iter();
+        let mut merged_bits = build_iter
+            .next()
+            .unwrap_or_else(|| DenseKeyBits::new(&memory));
+        for w in build_iter {
+            rt.check_deadline()?;
+            merged_bits.merge_from(w)?;
+        }
+        let mut set_held = Reservation::batched(&memory);
+        let (inset, is_empty) = merged_bits.into_inset(&mut set_held)?;
+        let ungrouped = self.a.group_by.is_empty();
+        let empty_dict = Arc::new(vec![Row::new()]);
+
+        if is_empty && !self.anti {
+            drop(set_held);
+            if ungrouped {
+                let mut g =
+                    super::aggregate::DenseGroups::from_dictionary(self.a, &empty_dict, &memory)?;
+                g.note_group_first(0, u128::MAX - 1);
+                return super::aggregate::merge_dense_dictionary(
+                    self.a,
+                    &empty_dict,
+                    vec![g],
+                    self.env,
+                    rt,
+                );
+            }
+            return super::aggregate::merge_dense_groups(self.a, Vec::new(), self.env, rt);
+        }
+
+        // Stage 2: stream probe morsels in parallel, filter by membership, and aggregate directly.
+        let inset = Arc::new(inset);
+        let probe_col = self.probe_col;
+        let anti = self.anti;
+        let skip_filter = is_empty && anti;
+        let agg = Arc::clone(&self.probe_agg);
+
+        let process_block = move |groups: &mut super::aggregate::DenseGroups,
+                                  scratch: &mut Vec<Value>,
+                                  ids_buf: &mut Vec<u32>,
+                                  kept: &mut Vec<u32>,
+                                  block: Block,
+                                  base_first: u128,
+                                  ctx: &mut super::parallel::WorkerCtx<'_>|
+              -> Result<()> {
+            if block.is_empty() {
+                return Ok(());
+            }
+            let matched = if skip_filter {
+                block
+            } else {
+                let column = block.column(probe_col)?;
+                kept.clear();
+                if inset.stride_rows(column, anti, kept).is_none()
+                    && inset
+                        .visit_membership(column, anti, |row, keep| {
+                            if keep {
+                                kept.push(row as u32);
+                            }
+                        })
+                        .is_none()
+                {
+                    kept.extend(
+                        (0..block.rows())
+                            .filter(|&row| {
+                                (!column.is_null(row)
+                                    && inset
+                                        .contains_column(column, row)
+                                        .expect("unsigned membership set"))
+                                    != anti
+                            })
+                            .map(|row| row as u32),
+                    );
+                }
+                if kept.is_empty() {
+                    return Ok(());
+                }
+                if kept.len() == block.rows() {
+                    block
+                } else {
+                    block.selected(RowSelection::indices(std::mem::take(kept)))?
+                }
+            };
+            if ungrouped {
+                ids_buf.clear();
+                ids_buf.resize(matched.rows(), 0);
+                groups.note_group_first(0, 0);
+                groups.ingest_group_ids(&agg, ctx, &matched, ids_buf, scratch)?;
+            } else {
+                let created = groups.ingest(&agg, ctx, &matched, scratch, false)?;
+                groups.extend_first(created.into_iter().map(|row| base_first + row as u128));
+            }
+            Ok(())
+        };
+
+        let make_probe_worker = {
+            let agg = Arc::clone(&self.probe_agg);
+            let memory = memory.clone();
+            let empty_dict = Arc::clone(&empty_dict);
+            move || {
+                let groups = if ungrouped {
+                    super::aggregate::DenseGroups::from_dictionary(&agg, &empty_dict, &memory)?
+                } else {
+                    super::aggregate::DenseGroups::new(&agg, &memory)
+                };
+                Ok((
+                    groups,
+                    Vec::<Value>::new(),
+                    Vec::<u32>::new(),
+                    Vec::<u32>::new(),
+                ))
+            }
+        };
+
+        let mut partials: Vec<super::aggregate::DenseGroups> = if let Some(results) =
+            super::parallel::run_scan_workers(self.probe_node, self.env, rt, make_probe_worker, {
+                let process_block = process_block.clone();
+                move |(groups, scratch, ids_buf, kept): &mut (
+                    super::aggregate::DenseGroups,
+                    Vec<Value>,
+                    Vec<u32>,
+                    Vec<u32>,
+                ),
+                      block: Block,
+                      base_first: u128,
+                      ctx: &mut super::parallel::WorkerCtx<'_>| {
+                    process_block(groups, scratch, ids_buf, kept, block, base_first, ctx)
+                }
+            })? {
+            results.into_iter().map(|(g, _, _, _)| g).collect()
+        } else {
+            let mut groups = if ungrouped {
+                super::aggregate::DenseGroups::from_dictionary(
+                    &self.probe_agg,
+                    &empty_dict,
+                    &memory,
+                )?
+            } else {
+                super::aggregate::DenseGroups::new(&self.probe_agg, &memory)
+            };
+            let mut scratch = Vec::new();
+            let mut ids_buf = Vec::new();
+            let mut kept = Vec::new();
+            let serial = match self.probe_node {
+                PlanNode::Parallel { input } => input.as_ref(),
+                other => other,
+            };
+            let cursor = match self.probe_cursor.take() {
+                Some(cursor) => Some(cursor),
+                None => super::block::build(serial, self.env, &[])?,
+            };
+            if let Some(mut cursor) = cursor {
+                let session = rt.worker_session();
+                let now_ns = rt.now_ns();
+                let deadline = rt.deadline();
+                let process = rt.query_status();
+                let mut seen = 0u128;
+                while let Some(block) = cursor.next_block(rt)? {
+                    rt.check_deadline()?;
+                    let rows = block.rows() as u128;
+                    let mut ctx = super::parallel::WorkerCtx::new(0)
+                        .with_session(&session)
+                        .with_now_ns(now_ns)
+                        .with_resources(memory.clone(), deadline, process.clone());
+                    process_block(
+                        &mut groups,
+                        &mut scratch,
+                        &mut ids_buf,
+                        &mut kept,
+                        block,
+                        seen,
+                        &mut ctx,
+                    )?;
+                    seen += rows;
+                }
+            }
+            vec![groups]
+        };
+        drop(set_held);
+        if ungrouped {
+            if partials.is_empty() {
+                partials.push(super::aggregate::DenseGroups::from_dictionary(
+                    self.a,
+                    &empty_dict,
+                    &memory,
+                )?);
+            }
+            partials[0].note_group_first(0, u128::MAX - 1);
+            super::aggregate::merge_dense_dictionary(self.a, &empty_dict, partials, self.env, rt)
+        } else {
+            super::aggregate::merge_dense_groups(self.a, partials, self.env, rt)
+        }
+    }
+}
+
+impl BlockCursor for ParallelMembershipJoinAggCursor<'_> {
+    fn schema(&self) -> Option<Arc<BlockSchema>> {
+        Some(Arc::new(BlockSchema::new(
+            self.a
+                .group_types
+                .iter()
+                .cloned()
+                .chain(
+                    self.a
+                        .aggregates
+                        .iter()
+                        .map(|c| c.bound.return_type.clone()),
+                )
+                .collect::<Vec<_>>(),
+        )))
+    }
+
+    fn next_block(&mut self, rt: &mut Runtime) -> Result<Option<Block>> {
+        if self.done {
+            return Ok(None);
+        }
+        if self.output.is_none() {
+            self.output = Some(self.execute(rt)?);
+        }
+        let schema = self.schema().unwrap();
+        let block = self
+            .output
+            .as_mut()
+            .expect("membership join aggregate output built")
+            .next_block(rt, schema)?;
+        if block.is_none() {
+            self.done = true;
+        }
+        Ok(block)
+    }
+}
+
+/**
+ * Execute an inner or left single-integer-key hash join directly inside `run_scan_workers`
+ * threads without buffering joined blocks across an exchange channel.
+ *
+ * Materializes the small build side once into a shared read-only `IntegerIndex` (merging
+ * build blocks up to 262,144 rows into one block for zero-copy `RowSelection::Indices`
+ * gathers), then probes each worker's scan morsels in 8192-row chunks and delivers only the
+ * `required` columns straight into `step`.
+ *
+ * # Returns
+ *
+ * `Ok(Some(states))` when the join executed in parallel across probe scan workers, or
+ * `Ok(None)` when the plan shape or worker settings fall back to a regular cursor.
+ */
+pub(crate) fn run_join_workers<S, Init, StepFn>(
+    plan: &PlanNode,
+    required: Option<&[bool]>,
+    env: Env<'_>,
+    rt: &mut Runtime,
+    init: Init,
+    step: StepFn,
+) -> Result<Option<Vec<S>>>
+where
+    S: Send + 'static,
+    Init: Fn() -> Result<S> + Send + Sync + 'static,
+    StepFn: for<'a> Fn(&mut S, Block, u128, &mut super::parallel::WorkerCtx<'a>) -> Result<()>
+        + Send
+        + Sync
+        + 'static,
+{
+    let workers = rt
+        .query_settings()
+        .workers()
+        .min(crate::worker::WorkerPool::capacity().max(1));
+    if workers <= 1 {
+        return Ok(None);
+    }
+    let inner = match plan {
+        PlanNode::Parallel { input } => input.as_ref(),
+        other => other,
+    };
+    let PlanNode::Join(j) = inner else {
+        return Ok(None);
+    };
+    if !matches!(
+        j.join_type,
+        JoinType::Inner | JoinType::Left | JoinType::Right
+    ) || j.on.is_some()
+    {
+        return Ok(None);
+    }
+    let JoinStrategy::Hash {
+        left_keys,
+        right_keys,
+        key_types,
+        key_collations,
+    } = &j.strategy
+    else {
+        return Ok(None);
+    };
+    if key_types.len() != 1
+        || key_collations[0] != Collation::Binary
+        || !matches!(
+            &key_types[0],
+            DataType::Bool
+                | DataType::UInt8
+                | DataType::UInt16
+                | DataType::UInt32
+                | DataType::UInt64
+                | DataType::Int8
+                | DataType::Int16
+                | DataType::Int32
+                | DataType::Int64
+                | DataType::Date
+                | DataType::DateTime(_)
+        )
+    {
+        return Ok(None);
+    }
+    let (EvalExpr::Column(orig_lk), EvalExpr::Column(orig_rk)) = (&left_keys[0], &right_keys[0])
+    else {
+        return Ok(None);
+    };
+    let swap = match j.join_type {
+        JoinType::Inner => should_swap_join(j, env)?,
+        JoinType::Right => {
+            if !should_swap_join(j, env)? {
+                return Ok(None);
+            }
+            true
+        }
+        JoinType::Left => false,
+        _ => return Ok(None),
+    };
+    let effective_join_type = match j.join_type {
+        JoinType::Right => JoinType::Left,
+        ref other => other.clone(),
+    };
+    let (
+        probe_node,
+        build_node,
+        left_key,
+        right_key,
+        left_width,
+        right_width,
+        left_fill,
+        right_fill,
+    ) = if swap {
+        (
+            j.right.as_ref(),
+            j.left.as_ref(),
+            *orig_rk,
+            *orig_lk,
+            j.right_width,
+            j.left_width,
+            j.right_fill.as_slice(),
+            j.left_fill.as_slice(),
+        )
+    } else {
+        (
+            j.left.as_ref(),
+            j.right.as_ref(),
+            *orig_lk,
+            *orig_rk,
+            j.left_width,
+            j.right_width,
+            j.left_fill.as_slice(),
+            j.right_fill.as_slice(),
+        )
+    };
+    let required_mapped: Option<Arc<[bool]>> = required.map(|req| {
+        if swap {
+            req[j.left_width..]
+                .iter()
+                .chain(&req[..j.left_width])
+                .copied()
+                .collect()
+        } else {
+            Arc::from(req)
+        }
+    });
+    let build_plain = match build_node {
+        PlanNode::Parallel { input } => input.as_ref(),
+        other => other,
+    };
+    let Some(mut right_cursor) = super::block::build(build_plain, env, &[])? else {
+        return Ok(None);
+    };
+    let mut held = Reservation::batched(rt.memory());
+    let mut right_blocks: Vec<Block> = Vec::new();
+    let mut right_schema: Option<Arc<BlockSchema>> = right_cursor.schema();
+    let mut all_right_rows: Vec<(u32, u32)> = Vec::new();
+    let mut next_rows: Vec<usize> = Vec::new();
+    let mut direct_map: HashMap<u64, (usize, usize)> = HashMap::new();
+    let mut runtime_range: Option<(u64, u64)> = None;
+    while let Some(block) = right_cursor.next_block(rt)? {
+        rt.check_deadline()?;
+        if block.is_empty() {
+            continue;
+        }
+        held.grow(block.allocated_bytes())?;
+        if right_schema.is_none() {
+            right_schema = Some(Arc::clone(block.schema()));
+        }
+        let block_index = right_blocks.len() as u32;
+        let keys = block.column(right_key)?;
+        held.grow(block.rows() as u64 * (size_of::<(u32, u32)>() + size_of::<usize>()) as u64)?;
+        for row in 0..block.rows() {
+            if row % 1024 == 0 {
+                rt.check_deadline()?;
+            }
+            let right_index = all_right_rows.len();
+            all_right_rows.push((block_index, row as u32));
+            next_rows.push(usize::MAX);
+            if let Some(key) = integer_value(keys, row)? {
+                runtime_range = Some(match runtime_range {
+                    Some((lo, hi)) => (lo.min(key), hi.max(key)),
+                    None => (key, key),
+                });
+                match direct_map.entry(key) {
+                    Entry::Occupied(mut entry) => {
+                        next_rows[entry.get().1] = right_index;
+                        entry.get_mut().1 = right_index;
+                    }
+                    Entry::Vacant(entry) => {
+                        held.grow(size_of::<(u64, (usize, usize))>() as u64)?;
+                        entry.insert((right_index, right_index));
+                    }
+                }
+            }
+        }
+        right_blocks.push(block);
+    }
+    if all_right_rows.is_empty() {
+        return if matches!(effective_join_type, JoinType::Inner) {
+            Ok(Some(Vec::new()))
+        } else {
+            Ok(None)
+        };
+    }
+    let Some(right_schema) = right_schema else {
+        return Ok(None);
+    };
+    let table = Arc::new(IntegerIndex::build(direct_map, runtime_range, &mut held));
+    let total_right_rows: usize = right_blocks.iter().map(Block::rows).sum();
+    if right_blocks.len() > 1 && total_right_rows <= 262_144 {
+        let bytes: u64 = right_blocks.iter().map(Block::allocated_bytes).sum();
+        if rt.memory().limit() == 0
+            || bytes <= rt.memory().limit().saturating_sub(rt.memory().used())
+        {
+            held.grow(bytes)?;
+            let mut offsets = Vec::with_capacity(right_blocks.len());
+            let mut offset = 0u32;
+            for b in &right_blocks {
+                offsets.push(offset);
+                offset += b.rows() as u32;
+            }
+            let merged = super::block::concatenate_blocks(
+                std::mem::take(&mut right_blocks),
+                Arc::clone(&right_schema),
+            )?;
+            for (b, r) in &mut all_right_rows {
+                *r += offsets[*b as usize];
+                *b = 0;
+            }
+            right_blocks.push(merged);
+            held.shrink(bytes);
+        }
+    }
+    let mut right_schema = right_schema;
+    // For `LEFT JOIN` against a compact single-block build table, pre-wrap required build
+    // columns into `Nullable` once so every matched probe chunk reuses the build buffers
+    // through zero-copy `RowSelection::Indices` instead of copying strings per row.
+    if matches!(effective_join_type, JoinType::Left)
+        && !right_fill.is_empty()
+        && right_blocks.len() == 1
+        && total_right_rows <= 262_144
+    {
+        let block = right_blocks.pop().expect("single build block");
+        let block_rows = block.rows();
+        let mut new_types = right_schema.types().to_vec();
+        let mut new_cols = Vec::with_capacity(right_width);
+        let mut extra_bytes = 0u64;
+        for (reg, col_opt) in block.columns().iter().enumerate() {
+            let needed = required_mapped
+                .as_ref()
+                .is_none_or(|req| req[left_width + reg]);
+            let target_ty = new_types[reg].make_nullable();
+            if needed
+                && new_types[reg] != target_ty
+                && let Some(col) = col_opt
+            {
+                let mut buf = ColumnBuffer::new(&target_ty);
+                buf.reserve(block_rows);
+                buf.extend_column(col)?;
+                let promoted = Column::new(Arc::new(buf));
+                extra_bytes += promoted.allocated_bytes();
+                new_types[reg] = target_ty;
+                new_cols.push(Some(promoted));
+            } else {
+                new_cols.push(col_opt.clone());
+            }
+        }
+        held.grow(extra_bytes)?;
+        right_schema = Arc::new(BlockSchema::new(new_types));
+        right_blocks.push(Block::new(Arc::clone(&right_schema), new_cols, block_rows)?);
+    }
+    let right_blocks: Arc<[Block]> = Arc::from(right_blocks);
+    let next_rows: Arc<[usize]> = Arc::from(next_rows);
+    let all_right_rows: Arc<[(u32, u32)]> = Arc::from(all_right_rows);
+    let left_fill: Arc<[Value]> = Arc::from(left_fill);
+    let right_fill: Arc<[Value]> = Arc::from(right_fill);
+    let join_type = effective_join_type;
+    let step = Arc::new(step);
+
+    let result = super::parallel::run_scan_workers(
+        probe_node,
+        env,
+        rt,
+        move || Ok((init()?, Vec::<u32>::new(), Vec::<Option<(u32, u32)>>::new())),
+        move |(state, left_rows, right_rows), left, base, ctx| {
+            const CHUNK: usize = 8192;
+            if left.is_empty() {
+                return Ok(());
+            }
+            left_rows.clear();
+            right_rows.clear();
+            let mut emitted: u64 = 0;
+            let flush = |state: &mut S,
+                         left: &Block,
+                         left_rows: &mut Vec<u32>,
+                         right_rows: &mut Vec<Option<(u32, u32)>>,
+                         emitted: &mut u64,
+                         ctx: &mut super::parallel::WorkerCtx<'_>|
+             -> Result<()> {
+                if left_rows.is_empty() {
+                    return Ok(());
+                }
+                let block = assemble_output(
+                    &right_blocks,
+                    &right_schema,
+                    left_width,
+                    right_width,
+                    left,
+                    left_rows,
+                    right_rows,
+                    &left_fill,
+                    &right_fill,
+                    required_mapped.as_deref(),
+                )?;
+                let block = reorder_output(block, left_width, swap)?;
+                let chunk_base = base + (*emitted as u128);
+                *emitted += block.rows() as u64;
+                step(state, block, chunk_base, ctx)?;
+                left_rows.clear();
+                right_rows.clear();
+                Ok(())
+            };
+
+            let direct = left.column(left_key)?;
+            let unsigned_keys = direct.buffer().and_then(|(buffer, positions)| {
+                let view = buffer.view();
+                if let ColumnView::UInt64(values) = view.values
+                    && view.nulls.is_none()
+                {
+                    Some((values, positions))
+                } else {
+                    None
+                }
+            });
+            if matches!(join_type, JoinType::Inner)
+                && let Some((keys, positions)) = unsigned_keys
+                && let IntegerIndex::Dense {
+                    base: idx_base,
+                    heads,
+                    unique: true,
+                } = table.as_ref()
+            {
+                if let Some(dense) = positions.contiguous(keys) {
+                    for (row, &key) in dense.iter().enumerate() {
+                        let head = IntegerIndex::dense_head(*idx_base, heads, key);
+                        if head == usize::MAX {
+                            continue;
+                        }
+                        left_rows.push(row as u32);
+                        right_rows.push(Some(all_right_rows[head]));
+                        if left_rows.len() == CHUNK {
+                            flush(state, &left, left_rows, right_rows, &mut emitted, ctx)?;
+                        }
+                    }
+                } else {
+                    for row in 0..left.rows() {
+                        let key = keys[positions.source_row(row)];
+                        let head = IntegerIndex::dense_head(*idx_base, heads, key);
+                        if head == usize::MAX {
+                            continue;
+                        }
+                        left_rows.push(row as u32);
+                        right_rows.push(Some(all_right_rows[head]));
+                        if left_rows.len() == CHUNK {
+                            flush(state, &left, left_rows, right_rows, &mut emitted, ctx)?;
+                        }
+                    }
+                }
+                flush(state, &left, left_rows, right_rows, &mut emitted, ctx)?;
+                return Ok(());
+            }
+
+            let dense_keys =
+                unsigned_keys.and_then(|(values, positions)| positions.contiguous(values));
+            for row in 0..left.rows() {
+                let mut current = if let Some(keys) = dense_keys {
+                    table.first(keys[row])
+                } else {
+                    match integer_value(direct, row)? {
+                        Some(key)
+                            if runtime_range.is_none_or(|(lo, hi)| key >= lo && key <= hi) =>
+                        {
+                            table.first(key)
+                        }
+                        _ => usize::MAX,
+                    }
+                };
+                if current == usize::MAX {
+                    if matches!(join_type, JoinType::Left) {
+                        left_rows.push(row as u32);
+                        right_rows.push(None);
+                        if left_rows.len() == CHUNK {
+                            flush(state, &left, left_rows, right_rows, &mut emitted, ctx)?;
+                        }
+                    }
+                    continue;
+                }
+                while current != usize::MAX {
+                    left_rows.push(row as u32);
+                    right_rows.push(Some(all_right_rows[current]));
+                    if left_rows.len() == CHUNK {
+                        flush(state, &left, left_rows, right_rows, &mut emitted, ctx)?;
+                    }
+                    current = next_rows[current];
+                }
+            }
+            flush(state, &left, left_rows, right_rows, &mut emitted, ctx)?;
+            Ok(())
+        },
+    )?;
+    drop(held);
+    Ok(result.map(|states| states.into_iter().map(|(s, _, _)| s).collect()))
 }
 
 fn projected_join_aggregate<'e>(
@@ -144,6 +1163,33 @@ fn projected_join_aggregate<'e>(
                 .cloned()
                 .collect::<Vec<_>>(),
         ));
+        if a.phase == coordinator_plan::AggregatePhase::Single
+            && a.grouping_sets.is_empty()
+            && super::aggregate::dense_grouping(a)
+            && is_direct_parallel_scan(&join.left)
+            && a.group_by.iter().all(coordinator_plan::runs_anywhere)
+            && a.aggregates.iter().all(|call| {
+                !call.distinct
+                    && call.order_by.is_empty()
+                    && call
+                        .args
+                        .iter()
+                        .chain(&call.filter)
+                        .all(coordinator_plan::runs_anywhere)
+            })
+        {
+            return Ok(Some(Box::new(ParallelCrossAggregateCursor {
+                a,
+                left_node: &join.left,
+                right: Some(right),
+                left_width: join.left_width,
+                schema,
+                required,
+                env,
+                output: None,
+                done: false,
+            })));
+        }
         let input = CrossAggregateInput {
             left,
             right: Some(right),
@@ -165,6 +1211,222 @@ fn projected_join_aggregate<'e>(
         return Ok(None);
     };
     Ok(Some(super::aggregate::block_aggregate(a, env, input)))
+}
+
+/**
+ * Parallel block aggregation for `CROSS JOIN` grouped solely on a small build side.
+ *
+ * Materializes the small right side once, then runs `run_scan_workers` directly over the
+ * left scan in 8192-row slices, pairing each slice with constant build columns into
+ * thread-local `DenseGroups` without a single-threaded `Top::Rows` read-ahead exchange.
+ */
+struct ParallelCrossAggregateCursor<'e> {
+    a: &'e coordinator_plan::Aggregate,
+    left_node: &'e PlanNode,
+    right: Option<Box<dyn BlockCursor + 'e>>,
+    left_width: usize,
+    schema: Arc<BlockSchema>,
+    required: Vec<bool>,
+    env: Env<'e>,
+    output: Option<super::aggregate::GroupRows<'e>>,
+    done: bool,
+}
+
+impl<'e> ParallelCrossAggregateCursor<'e> {
+    fn execute(&mut self, rt: &mut Runtime) -> Result<super::aggregate::GroupRows<'e>> {
+        let mut right_cursor = self.right.take().expect("right input present");
+        let right_types: Vec<DataType> = self.schema.types()[self.left_width..].to_vec();
+        let right_required: Vec<bool> = self.required[self.left_width..].to_vec();
+        let mut right_rows: Vec<Vec<Option<Value>>> = Vec::new();
+        let mut right_held = Reservation::new(rt.memory());
+        while let Some(block) = right_cursor.next_block(rt)? {
+            rt.check_deadline()?;
+            for row in 0..block.rows() {
+                let mut vals = Vec::with_capacity(right_types.len());
+                for (col_idx, &used) in right_required.iter().enumerate() {
+                    if used {
+                        let v = block.column(col_idx)?.value(row)?;
+                        right_held.grow(row_bytes(std::slice::from_ref(&v)))?;
+                        vals.push(Some(v));
+                    } else {
+                        vals.push(None);
+                    }
+                }
+                right_rows.push(vals);
+            }
+        }
+        if right_rows.is_empty() {
+            return Ok(super::aggregate::GroupRows::dense(
+                self.a,
+                self.env,
+                vec![super::aggregate::DenseGroups::new(self.a, rt.memory())],
+            ));
+        }
+        let a_owned = Arc::new(self.a.clone());
+        let schema = Arc::clone(&self.schema);
+        let left_required: Arc<[bool]> = Arc::from(&self.required[..self.left_width]);
+        let right_types: Arc<[DataType]> = Arc::from(right_types);
+        let right_rows: Arc<[Vec<Option<Value>>]> = Arc::from(right_rows);
+        let memory = rt.memory().clone();
+        let make_state = {
+            let a = Arc::clone(&a_owned);
+            let memory = memory.clone();
+            move || {
+                Ok((
+                    super::aggregate::DenseGroups::new(&a, &memory),
+                    Vec::<Value>::new(),
+                ))
+            }
+        };
+        fn step_cross_block<C: coordinator_expr::EvalContext>(
+            groups: &mut super::aggregate::DenseGroups,
+            scratch: &mut Vec<Value>,
+            block: &Block,
+            base_first: u128,
+            ctx: &mut C,
+            a: &coordinator_plan::Aggregate,
+            schema: &Arc<BlockSchema>,
+            left_required: &[bool],
+            right_types: &[DataType],
+            right_rows: &[Vec<Option<Value>>],
+        ) -> Result<()> {
+            let total_rows = block.rows();
+            let mut start = 0;
+            while start < total_rows {
+                let end = (start + 8192).min(total_rows);
+                let slice = if start == 0 && end == total_rows {
+                    block.clone()
+                } else {
+                    block.slice(start..end)?
+                };
+                let rows = slice.rows();
+                for (r_idx, r_vals) in right_rows.iter().enumerate() {
+                    let mut cols: Vec<Option<Column>> = Vec::with_capacity(schema.len());
+                    for (col, &used) in slice.columns().iter().zip(left_required) {
+                        cols.push(if used { col.clone() } else { None });
+                    }
+                    for (val_opt, ty) in r_vals.iter().zip(right_types) {
+                        cols.push(
+                            val_opt
+                                .as_ref()
+                                .map(|v| Column::constant(ty.clone(), v.clone(), rows)),
+                        );
+                    }
+                    let combined = slice.project(Arc::clone(schema), cols)?;
+                    let created = groups.ingest_block(a, ctx, &combined, scratch)?;
+                    let arm_first = base_first
+                        .saturating_mul(right_rows.len() as u128)
+                        .saturating_add((start as u128) * (right_rows.len() as u128))
+                        .saturating_add(r_idx as u128);
+                    groups.extend_first(
+                        created
+                            .into_iter()
+                            .map(|row| arm_first + (row as u128) * (right_rows.len() as u128)),
+                    );
+                }
+                start = end;
+            }
+            Ok(())
+        }
+        let partials: Vec<super::aggregate::DenseGroups> = if let Some(worker_states) =
+            super::parallel::run_scan_workers(self.left_node, self.env, rt, make_state.clone(), {
+                let a = Arc::clone(&a_owned);
+                let schema = Arc::clone(&schema);
+                let left_required = Arc::clone(&left_required);
+                let right_types = Arc::clone(&right_types);
+                let right_rows = Arc::clone(&right_rows);
+                move |(groups, scratch): &mut (super::aggregate::DenseGroups, Vec<Value>),
+                      block: Block,
+                      base_first: u128,
+                      ctx: &mut super::parallel::WorkerCtx<'_>| {
+                    step_cross_block(
+                        groups,
+                        scratch,
+                        &block,
+                        base_first,
+                        ctx,
+                        &a,
+                        &schema,
+                        &left_required,
+                        &right_types,
+                        &right_rows,
+                    )
+                }
+            })? {
+            worker_states.into_iter().map(|(g, _)| g).collect()
+        } else {
+            let (mut groups, mut scratch) = make_state()?;
+            let serial_left = match self.left_node {
+                PlanNode::Parallel { input } => input.as_ref(),
+                other => other,
+            };
+            if let Some(mut cursor) = super::block::build(serial_left, self.env, &[])? {
+                let mut seq = 0u128;
+                while let Some(block) = cursor.next_block(rt)? {
+                    rt.check_deadline()?;
+                    let rows = block.rows() as u128;
+                    let mut ctx = EvalCtx {
+                        rt,
+                        env: self.env,
+                        outer: NO_OUTER,
+                    };
+                    step_cross_block(
+                        &mut groups,
+                        &mut scratch,
+                        &block,
+                        seq,
+                        &mut ctx,
+                        &a_owned,
+                        &schema,
+                        &left_required,
+                        &right_types,
+                        &right_rows,
+                    )?;
+                    seq += rows;
+                }
+            }
+            vec![groups]
+        };
+        drop(right_held);
+        super::aggregate::merge_dense_groups(self.a, partials, self.env, rt)
+    }
+}
+
+impl BlockCursor for ParallelCrossAggregateCursor<'_> {
+    fn schema(&self) -> Option<Arc<BlockSchema>> {
+        Some(Arc::new(BlockSchema::new(
+            self.a
+                .group_types
+                .iter()
+                .cloned()
+                .chain(
+                    self.a
+                        .aggregates
+                        .iter()
+                        .map(|c| c.bound.return_type.clone()),
+                )
+                .collect::<Vec<_>>(),
+        )))
+    }
+
+    fn next_block(&mut self, rt: &mut Runtime) -> Result<Option<Block>> {
+        if self.done {
+            return Ok(None);
+        }
+        if self.output.is_none() {
+            self.output = Some(self.execute(rt)?);
+        }
+        let schema = self.schema().unwrap();
+        let block = self
+            .output
+            .as_mut()
+            .expect("cross aggregate output built")
+            .next_block(rt, schema)?;
+        if block.is_none() {
+            self.done = true;
+        }
+        Ok(block)
+    }
 }
 
 /** For order-independent aggregates grouped on the build side, a build value
@@ -246,27 +1508,61 @@ impl BlockCursor for CrossAggregateInput<'_> {
     }
 }
 
+/** Swap register references between the left (`0..left_width`) and right (`left_width..`) sides. */
+fn swap_join_expr(expr: &mut EvalExpr, left_width: usize, right_width: usize) {
+    let refs = coordinator_expr::column_refs(expr);
+    let left_refs: Vec<usize> = refs.iter().copied().filter(|&r| r < left_width).collect();
+    let right_refs: Vec<usize> = refs.iter().copied().filter(|&r| r >= left_width).collect();
+    let total = left_width + right_width;
+    if !left_refs.is_empty() {
+        coordinator_expr::shift_columns(expr, &left_refs, total);
+    }
+    if !right_refs.is_empty() {
+        coordinator_expr::shift_columns(expr, &right_refs, left_width.wrapping_neg());
+    }
+    if !left_refs.is_empty() {
+        let temp_refs: Vec<usize> = left_refs.into_iter().map(|r| r + total).collect();
+        coordinator_expr::shift_columns(expr, &temp_refs, left_width.wrapping_neg());
+    }
+}
+
+/** Whether a grouping expression can be safely evaluated per block before join matching. */
+fn safe_direct_group_expr(expr: &EvalExpr) -> bool {
+    coordinator_plan::runs_anywhere(expr)
+        && (coordinator_plan::safe_to_defer(expr)
+            || matches!(
+                expr,
+                EvalExpr::Func { kernel, args, .. }
+                    if matches!(kernel.signature(), Some(("to_date", [DataType::DateTime(_)], _)))
+                        && args.iter().all(coordinator_plan::safe_to_defer)
+            ))
+}
+
 /** Feed integer join matches to dense aggregate states using selections on both inputs. */
 fn direct_join_aggregate<'e>(
     a: &'e coordinator_plan::Aggregate,
     j: &'e Join,
     env: Env<'e>,
 ) -> Result<Option<Box<dyn BlockCursor + 'e>>> {
-    if !matches!(j.join_type, JoinType::Inner) || j.on.is_some() {
+    if !matches!(
+        j.join_type,
+        JoinType::Inner | JoinType::Left | JoinType::Right
+    ) || j.on.is_some()
+    {
         return Ok(None);
     }
     let JoinStrategy::Hash {
         left_keys,
         right_keys,
         key_types,
-        ..
+        key_collations,
     } = &j.strategy
     else {
         return Ok(None);
     };
-    if key_types.len() != 1
-        || !matches!(
-            &key_types[0],
+    let is_int_type = |ty: &DataType| {
+        matches!(
+            ty,
             DataType::Bool
                 | DataType::Date
                 | DataType::UInt8
@@ -278,44 +1574,539 @@ fn direct_join_aggregate<'e>(
                 | DataType::Int32
                 | DataType::Int64
         )
-        || a.group_by.is_empty()
-        || a.group_collations.iter().any(|c| *c != Collation::Binary)
-        || !super::aggregate::dense_grouping(a)
-    {
-        return Ok(None);
-    }
-    let left_key = &left_keys[0];
-    let EvalExpr::Column(right_key) = &right_keys[0] else {
-        return Ok(None);
     };
-    if !matches!(left_key, EvalExpr::Column(_))
-        && !matches!(left_key, EvalExpr::Func { kernel, args, .. }
-            if matches!(kernel.signature(), Some(("to_date", [DataType::DateTime(_)], _)))
-                && matches!(args.as_slice(), [EvalExpr::Column(_)]))
+    let is_str_type = |ty: &DataType| matches!(ty, DataType::String | DataType::FixedString(_));
+    let is_float_type = |ty: &DataType| matches!(ty, DataType::Float32 | DataType::Float64);
+    let is_string_key = key_types.len() == 1
+        && is_str_type(&key_types[0])
+        && key_collations.first().copied() == Some(Collation::Binary);
+    let is_int_key = key_types.len() == 1 && is_int_type(&key_types[0]);
+    let text_int_order: Option<(usize, usize)> =
+        if key_types.len() == 2 && key_collations.iter().all(|c| *c == Collation::Binary) {
+            if is_int_type(&key_types[0]) && is_str_type(&key_types[1]) {
+                Some((0, 1))
+            } else if is_str_type(&key_types[0]) && is_int_type(&key_types[1]) {
+                Some((1, 0))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+    let float_int_order: Option<(usize, usize)> = if key_types.len() == 2
+        && key_collations.iter().all(|c| *c == Collation::Binary)
+        && matches!(j.join_type, JoinType::Inner)
+    {
+        if is_int_type(&key_types[0]) && is_float_type(&key_types[1]) {
+            Some((0, 1))
+        } else if is_float_type(&key_types[0]) && is_int_type(&key_types[1]) {
+            Some((1, 0))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let is_ungrouped = a.group_by.is_empty();
+    let supports_dense_distinct = |call: &coordinator_expr::AggregateCall| {
+        !call.distinct
+            || (call.arg_collations.iter().all(|c| *c == Collation::Binary)
+                && call
+                    .bound
+                    .kernel
+                    .dense_distinct_groups(&call.arg_types)
+                    .is_some())
+    };
+    let valid_grouping = if is_ungrouped {
+        a.phase == coordinator_plan::AggregatePhase::Single
+            && a.grouping_sets.is_empty()
+            && a.aggregates
+                .iter()
+                .all(|call| call.order_by.is_empty() && supports_dense_distinct(call))
+    } else {
+        a.group_collations.iter().all(|c| *c == Collation::Binary)
+            && super::aggregate::dense_grouping(a)
+    };
+    if (!is_int_key && !is_string_key && text_int_order.is_none() && float_int_order.is_none())
+        || !valid_grouping
     {
         return Ok(None);
     }
-    let Some(group_registers) = a
-        .group_by
+    let mut swap = should_swap_join(j, env)?;
+    // When an INNER JOIN combines a join subtree on the left with a large direct table
+    // scan on the right, swapping lets `DirectJoinAggregate` stream the large table in
+    // parallel via `run_scan_workers` instead of hashing it on a single thread.
+    if !swap
+        && matches!(j.join_type, JoinType::Inner)
+        && is_join_subtree(&j.left)
+        && is_direct_parallel_scan(&j.right)
+        && scan_table_rows(&j.right, env)?.is_some_and(|rows| rows >= 262_144)
+    {
+        swap = true;
+    } else if matches!(j.join_type, JoinType::Inner)
+        && is_int_key
+        && a.aggregates.iter().all(|c| c.filter.is_none())
+        && is_direct_parallel_scan(&j.left)
+        && is_direct_parallel_scan(&j.right)
+        && matches!(left_keys.as_slice(), [EvalExpr::Column(_)])
+        && matches!(right_keys.as_slice(), [EvalExpr::Column(_)])
+        && let (Some(left_rows), Some(right_rows)) = (
+            scan_table_rows(&j.left, env)?,
+            scan_table_rows(&j.right, env)?,
+        )
+        && left_rows >= 65_536
+        && right_rows >= 65_536
+        && left_rows <= right_rows.saturating_mul(2)
+        && right_rows <= left_rows.saturating_mul(2)
+    {
+        // For comparable-size fact-to-fact INNER JOINs, `join_cost` returns `None` whenever a
+        // side has a filter/PREWHERE, and raw row counts ignore both filters and build payload
+        // width. Prefer building the filtered or narrower side when it stays on the parallel
+        // `try_build_parallel_scan` path (and especially when zero build args unlock `DenseU8`).
+        let mut left_arg_cols = BTreeSet::new();
+        let mut right_arg_cols = BTreeSet::new();
+        for call in &a.aggregates {
+            for arg in &call.args {
+                for r in coordinator_expr::column_refs(arg) {
+                    if r < j.left_width {
+                        left_arg_cols.insert(r);
+                    } else {
+                        right_arg_cols.insert(r - j.left_width);
+                    }
+                }
+            }
+        }
+        let mut left_group_exprs: Vec<(&EvalExpr, &DataType)> = Vec::new();
+        let mut right_group_exprs: Vec<(&EvalExpr, &DataType)> = Vec::new();
+        let mut mixed_group_expr = false;
+        for (expr, ty) in a.group_by.iter().zip(&a.group_types) {
+            let refs = coordinator_expr::column_refs(expr);
+            let has_l = refs.iter().any(|&r| r < j.left_width);
+            let has_r = refs.iter().any(|&r| r >= j.left_width);
+            if has_l && has_r {
+                mixed_group_expr = true;
+                break;
+            }
+            if has_l {
+                left_group_exprs.push((expr, ty));
+            } else if has_r {
+                right_group_exprs.push((expr, ty));
+            }
+        }
+        if !mixed_group_expr {
+            let parallel_build_ok = |groups: &[(&EvalExpr, &DataType)]| match groups {
+                [] => true,
+                [(EvalExpr::Column(_), ty)] => {
+                    !ty.holds_null()
+                        && matches!(
+                            ty.remove_low_cardinality(),
+                            DataType::String | DataType::FixedString(_)
+                        )
+                }
+                _ => false,
+            };
+            let left_filtered = has_scan_filter(&j.left);
+            let right_filtered = has_scan_filter(&j.right);
+            let la = left_arg_cols.len();
+            let ra = right_arg_cols.len();
+            let lg = left_group_exprs.len();
+            let rg = right_group_exprs.len();
+            if !swap && parallel_build_ok(&left_group_exprs) {
+                if (left_filtered && !right_filtered)
+                    || (left_filtered == right_filtered && la == 0 && ra > 0)
+                    || (left_filtered == right_filtered && la < ra && la + lg < ra + rg)
+                {
+                    swap = true;
+                }
+            } else if swap && parallel_build_ok(&right_group_exprs) {
+                if (right_filtered && !left_filtered)
+                    || (left_filtered == right_filtered && ra == 0 && la > 0)
+                    || (left_filtered == right_filtered && ra < la && ra + rg < la + lg)
+                {
+                    swap = false;
+                }
+            }
+        }
+    }
+    let (probe_node, build_node, probe_width, build_width, probe_keys, build_keys) = if swap {
+        (
+            j.right.as_ref(),
+            j.left.as_ref(),
+            j.right_width,
+            j.left_width,
+            right_keys,
+            left_keys,
+        )
+    } else {
+        (
+            j.left.as_ref(),
+            j.right.as_ref(),
+            j.left_width,
+            j.right_width,
+            left_keys,
+            right_keys,
+        )
+    };
+    // Invert string join keys shaped like `concat(prefix, to_string(uint_col), suffix)` (or
+    // `prefix || to_string(uint_col) || suffix`, or plain `to_string(uint_col)`) against a plain
+    // `String` build column into an exact integer key join by parsing canonical decimal strings on
+    // the smaller build side once instead of formatting and hashing millions of probe rows.
+    let formatted_uint_key: Option<FormattedUintKey> = if is_string_key
+        && let EvalExpr::Column(build_col) = &build_keys[0]
+        && let Some(probe_schema) = super::block::plan_schema(probe_node, env)?
+        && let Some(build_schema) = super::block::plan_schema(build_node, env)?
+        && build_schema.types().get(*build_col).is_some_and(|ty| {
+            matches!(
+                ty.remove_low_cardinality_recursive().remove_nullable(),
+                DataType::String
+            )
+        }) {
+        extract_formatted_uint_key(&probe_keys[0], probe_schema.types())
+    } else {
+        None
+    };
+    let effective_int_key = is_int_key || formatted_uint_key.is_some();
+    // Outer joins are handled when either the small build side is preserved (`LEFT JOIN`
+    // swapped or `RIGHT JOIN` unswapped) or the large probe side is preserved (`LEFT JOIN`
+    // unswapped or `RIGHT JOIN` swapped, integer key without build-side aggregate measures).
+    let (preserve_build, preserve_probe) = match j.join_type {
+        JoinType::Inner => (false, false),
+        JoinType::Left if swap => (true, false),
+        JoinType::Right if !swap => (true, false),
+        JoinType::Left if !swap && effective_int_key => (false, true),
+        JoinType::Right if swap && effective_int_key => (false, true),
+        _ => return Ok(None),
+    };
+    let (mut left_key, right_key, mut key_type, text_int_keys, float_int_keys) =
+        if let Some((int_idx, text_idx)) = text_int_order {
+            let (EvalExpr::Column(build_int_col), EvalExpr::Column(build_text_col)) =
+                (&build_keys[int_idx], &build_keys[text_idx])
+            else {
+                return Ok(None);
+            };
+            let probe_int = &probe_keys[int_idx];
+            let probe_text = &probe_keys[text_idx];
+            if !coordinator_plan::runs_anywhere(probe_int)
+                || !coordinator_plan::runs_anywhere(probe_text)
+                || coordinator_expr::column_refs(probe_int)
+                    .into_iter()
+                    .any(|r| r >= probe_width)
+                || coordinator_expr::column_refs(probe_text)
+                    .into_iter()
+                    .any(|r| r >= probe_width)
+            {
+                return Ok(None);
+            }
+            (
+                probe_int.clone(),
+                *build_int_col,
+                key_types[int_idx].clone(),
+                Some((
+                    probe_text.clone(),
+                    *build_text_col,
+                    key_types[text_idx].clone(),
+                )),
+                None,
+            )
+        } else if let Some((int_idx, float_idx)) = float_int_order {
+            let (EvalExpr::Column(build_int_col), EvalExpr::Column(build_float_col)) =
+                (&build_keys[int_idx], &build_keys[float_idx])
+            else {
+                return Ok(None);
+            };
+            let probe_int = &probe_keys[int_idx];
+            let probe_float = &probe_keys[float_idx];
+            if !coordinator_plan::runs_anywhere(probe_int)
+                || !coordinator_plan::runs_anywhere(probe_float)
+                || coordinator_expr::column_refs(probe_int)
+                    .into_iter()
+                    .any(|r| r >= probe_width)
+                || coordinator_expr::column_refs(probe_float)
+                    .into_iter()
+                    .any(|r| r >= probe_width)
+            {
+                return Ok(None);
+            }
+            (
+                probe_int.clone(),
+                *build_int_col,
+                key_types[int_idx].clone(),
+                None,
+                Some((
+                    probe_float.clone(),
+                    *build_float_col,
+                    key_types[float_idx].clone(),
+                )),
+            )
+        } else {
+            let EvalExpr::Column(right_key) = &build_keys[0] else {
+                return Ok(None);
+            };
+            let left_key = &probe_keys[0];
+            if is_string_key {
+                if !coordinator_plan::runs_anywhere(left_key)
+                    || coordinator_expr::column_refs(left_key)
+                        .into_iter()
+                        .any(|r| r >= probe_width)
+                {
+                    return Ok(None);
+                }
+            } else if !matches!(left_key, EvalExpr::Column(_))
+                && !matches!(left_key, EvalExpr::Func { kernel, args, .. }
+                    if matches!(kernel.signature(), Some(("to_date", [DataType::DateTime(_)], _)))
+                        && matches!(args.as_slice(), [EvalExpr::Column(_)]))
+            {
+                return Ok(None);
+            }
+            (
+                left_key.clone(),
+                *right_key,
+                key_types[0].clone(),
+                None,
+                None,
+            )
+        };
+    let mut probe_group_by = a.group_by.clone();
+    let mut probe_aggregates = a.aggregates.clone();
+    if swap {
+        for expr in &mut probe_group_by {
+            swap_join_expr(expr, j.left_width, j.right_width);
+        }
+        for call in &mut probe_aggregates {
+            for arg in &mut call.args {
+                swap_join_expr(arg, j.left_width, j.right_width);
+            }
+            if let Some(filter) = &mut call.filter {
+                swap_join_expr(filter, j.left_width, j.right_width);
+            }
+        }
+    }
+    // For INNER JOIN against a compact build table (<= 65,536 rows), a probe-side GROUP BY key
+    // that equals the equi-join key is identical to the build-side key column. Rewriting it to
+    // the build column promotes `SplitMixed` / `LeftOnly` into zero-hash `RightOnly` dictionary
+    // aggregation and eliminates per-worker key interning and hash merges.
+    if matches!(j.join_type, JoinType::Inner)
+        && estimated_join_rows(build_node, env)?.is_some_and(|rows| rows <= 65_536)
+    {
+        for ((expr, ty), &collation) in probe_group_by
+            .iter_mut()
+            .zip(&a.group_types)
+            .zip(&a.group_collations)
+        {
+            if collation != Collation::Binary {
+                continue;
+            }
+            if coordinator_expr::same_expression(expr, &left_key) && ty == &key_type {
+                *expr = EvalExpr::Column(probe_width + right_key);
+            } else if let Some((ref probe_text, build_text_col, ref text_ty)) = text_int_keys
+                && coordinator_expr::same_expression(expr, probe_text)
+                && ty == text_ty
+            {
+                *expr = EvalExpr::Column(probe_width + build_text_col);
+            }
+        }
+    }
+    if let Some(ref fmt) = formatted_uint_key {
+        left_key = EvalExpr::Column(fmt.col);
+        key_type = fmt.col_ty.clone();
+    }
+    let total_width = probe_width + build_width;
+    let mut left_group_exprs = Vec::new();
+    let mut left_positions = Vec::new();
+    let mut left_types = Vec::new();
+    let mut left_collations = Vec::new();
+    let mut right_group_exprs = Vec::new();
+    let mut right_positions = Vec::new();
+    let mut right_types = Vec::new();
+    let mut right_collations = Vec::new();
+    for (pos, ((expr, ty), &collation)) in probe_group_by
         .iter()
-        .map(|expr| match expr {
-            EvalExpr::Column(i) if *i < j.left_width + j.right_width => Some(*i),
-            _ => None,
-        })
-        .collect::<Option<Vec<_>>>()
-    else {
+        .zip(&a.group_types)
+        .zip(&a.group_collations)
+        .enumerate()
+    {
+        if !safe_direct_group_expr(expr) {
+            return Ok(None);
+        }
+        let refs = coordinator_expr::column_refs(expr);
+        if refs.iter().any(|&r| r >= total_width) {
+            return Ok(None);
+        }
+        let has_left = refs.iter().any(|&r| r < probe_width);
+        let has_right = refs.iter().any(|&r| r >= probe_width);
+        if has_left && has_right {
+            return Ok(None);
+        }
+        if has_right {
+            let mut shifted = expr.clone();
+            coordinator_expr::shift_columns(&mut shifted, &refs, probe_width.wrapping_neg());
+            right_group_exprs.push((shifted, ty.clone()));
+            right_positions.push(pos);
+            right_types.push(ty.clone());
+            right_collations.push(collation);
+        } else {
+            left_group_exprs.push((expr.clone(), ty.clone()));
+            left_positions.push(pos);
+            left_types.push(ty.clone());
+            left_collations.push(collation);
+        }
+    }
+    let group_mode = if is_ungrouped {
+        DirectGroupMode::Ungrouped
+    } else {
+        match (left_group_exprs.is_empty(), right_group_exprs.is_empty()) {
+            (true, false) => DirectGroupMode::RightOnly,
+            (false, true) => DirectGroupMode::LeftOnly {
+                exprs: left_group_exprs,
+            },
+            (false, false) => {
+                if crate::hash_table::GroupTable::new(&left_types, &left_collations).is_none()
+                    || crate::hash_table::GroupTable::new(&right_types, &right_collations).is_none()
+                {
+                    return Ok(None);
+                }
+                DirectGroupMode::SplitMixed {
+                    left_exprs: left_group_exprs,
+                    left_positions,
+                    right_positions,
+                    left_types,
+                    left_collations,
+                }
+            }
+            (true, true) => return Ok(None),
+        }
+    };
+    fn safe_direct_argument(arg: &EvalExpr) -> bool {
+        if coordinator_plan::safe_to_defer(arg) {
+            return true;
+        }
+        match arg {
+            EvalExpr::Func { kernel, args, .. } => {
+                let safe_func = match kernel.signature() {
+                    Some((
+                        "abs" | "floor" | "ceil" | "ceiling" | "trunc" | "truncate" | "round"
+                        | "round_even" | "roundbankers",
+                        [DataType::Float64 | DataType::Float32],
+                        _,
+                    ))
+                    | Some((
+                        "to_date" | "day_of_week" | "hour" | "minute" | "second",
+                        [DataType::DateTime(_)],
+                        _,
+                    ))
+                    | Some((
+                        "length" | "char_length" | "length_utf8" | "octet_length" | "byte_size"
+                        | "lower" | "upper",
+                        [DataType::String | DataType::FixedString(_)],
+                        _,
+                    )) => true,
+                    Some((
+                        "to_uint8" | "to_uint16" | "to_uint32" | "to_uint64" | "to_int8"
+                        | "to_int16" | "to_int32" | "to_int64",
+                        [ty],
+                        _,
+                    )) => {
+                        ty.number_size().is_some()
+                            || *ty == DataType::Date
+                            || matches!(ty, DataType::DateTime(_))
+                    }
+                    Some(("to_string", [ty], _)) => {
+                        ty.number_size().is_some()
+                            || matches!(
+                                ty,
+                                DataType::Date
+                                    | DataType::Date32
+                                    | DataType::DateTime(_)
+                                    | DataType::String
+                                    | DataType::FixedString(_)
+                                    | DataType::Uuid
+                                    | DataType::IPv4
+                                    | DataType::IPv6
+                            )
+                    }
+                    Some(("concat", arg_tys, _)) => arg_tys
+                        .iter()
+                        .all(|t| matches!(t, DataType::String | DataType::FixedString(_))),
+                    Some(("left_pad" | "right_pad", arg_tys, _)) => {
+                        (2..=3).contains(&args.len())
+                            && arg_tys.first().is_some_and(|t| {
+                                matches!(t, DataType::String | DataType::FixedString(_))
+                            })
+                            && matches!(
+                                &args[1],
+                                EvalExpr::Literal(Value::UInt64(w)) if *w <= 4096
+                            )
+                            .then_some(true)
+                            .unwrap_or_else(|| {
+                                matches!(
+                                    &args[1],
+                                    EvalExpr::Literal(Value::Int64(w)) if (0..=4096).contains(w)
+                                )
+                            })
+                            && args
+                                .get(2)
+                                .is_none_or(|p| matches!(p, EvalExpr::Literal(Value::String(_))))
+                    }
+                    _ => false,
+                };
+                safe_func && args.iter().all(safe_direct_argument)
+            }
+            EvalExpr::Concat { left, right } => {
+                safe_direct_argument(left) && safe_direct_argument(right)
+            }
+            EvalExpr::Cast { caster, operand }
+                if matches!(caster.result_type(), DataType::String) =>
+            {
+                safe_direct_argument(operand)
+            }
+            EvalExpr::Arith {
+                op:
+                    coordinator_types::ArithmeticOp::Plus
+                    | coordinator_types::ArithmeticOp::Minus
+                    | coordinator_types::ArithmeticOp::Multiply,
+                left,
+                right,
+                call,
+            } => {
+                call.arg_types()
+                    .iter()
+                    .chain(std::iter::once(call.result_type()))
+                    .all(|t| t.remove_nullable().number_size().is_some())
+                    && safe_direct_argument(left)
+                    && safe_direct_argument(right)
+            }
+            EvalExpr::Tuple(items) | EvalExpr::Coalesce(items) => {
+                items.iter().all(safe_direct_argument)
+            }
+            _ => false,
+        }
+    }
+    if probe_aggregates.iter().any(|call| {
+        !call.func.merges_in_order_with_params(
+            &call.params,
+            &call.arg_types,
+            call.arg_collations
+                .first()
+                .copied()
+                .unwrap_or(Collation::Binary),
+        ) || !supports_dense_distinct(call)
+            || call.filter.as_ref().is_some_and(|expr| {
+                !coordinator_plan::safe_to_defer(expr)
+                    || coordinator_expr::column_refs(expr)
+                        .iter()
+                        .any(|&r| r >= probe_width)
+            })
+            || call.args.iter().any(|arg| {
+                !safe_direct_argument(arg)
+                    || !coordinator_plan::runs_anywhere(arg)
+                    || coordinator_expr::column_refs(arg)
+                        .into_iter()
+                        .any(|r| r >= total_width)
+            })
+    }) {
         return Ok(None);
-    };
-    let group_on_left = group_registers.iter().all(|&i| i < j.left_width);
-    let mixed = !group_on_left && group_registers.iter().any(|&i| i < j.left_width);
-    let safe_argument = |arg: &EvalExpr| {
-        coordinator_plan::safe_to_defer(arg)
-            || matches!(arg, EvalExpr::Func { kernel, args, .. }
-            if !matches!(left_key, EvalExpr::Column(_))
-                && matches!(kernel.signature(), Some(("abs", [DataType::Float64], _)))
-                && args.iter().all(coordinator_plan::safe_to_defer))
-    };
-    if a.aggregates.iter().any(|call| {
+    }
+    let ordered = probe_aggregates.iter().any(|call| {
         !call.func.merges_in_any_order_with_params(
             &call.params,
             &call.arg_types,
@@ -323,53 +2114,53 @@ fn direct_join_aggregate<'e>(
                 .first()
                 .copied()
                 .unwrap_or(Collation::Binary),
-        ) || call.distinct
-            || call.filter.as_ref().is_some_and(|expr| {
-                !coordinator_plan::safe_to_defer(expr)
-                    || coordinator_expr::column_refs(expr)
-                        .iter()
-                        .any(|&r| r >= j.left_width)
-            })
-            || call.args.iter().any(|arg| {
-                !safe_argument(arg)
-                    || !coordinator_plan::runs_anywhere(arg)
-                    || coordinator_expr::column_refs(arg)
-                        .into_iter()
-                        .any(|r| r >= j.left_width + j.right_width)
-            })
-    }) {
+        )
+    });
+    if estimated_join_rows(probe_node, env)?.is_some_and(|rows| rows < 65_536) {
         return Ok(None);
     }
-    if estimated_join_rows(&j.left, env)?.is_some_and(|rows| rows < 65_536)
-        || should_swap_join(j, env)?
-    {
-        return Ok(None);
-    }
-    let dictionary_index =
-        crate::hash_table::GroupTable::new(&a.group_types, &a.group_collations).unwrap();
+    let dictionary_index = if right_group_exprs.is_empty() {
+        None
+    } else {
+        Some(
+            crate::hash_table::GroupTable::new(&right_types, &right_collations)
+                .expect("validated right group table"),
+        )
+    };
     let build_input = |node: &'e PlanNode| {
-        let node = match node {
-            PlanNode::Parallel { input } => &**input,
-            node => node,
+        let node = if is_parallel_pipeline_breaker(node) {
+            node
+        } else {
+            match node {
+                PlanNode::Parallel { input } => &**input,
+                node => node,
+            }
         };
         super::block::build(node, env, &[])
     };
-    let Some(left) = super::block::build(&j.left, env, &[])? else {
+    let Some(left) = super::block::build(probe_node, env, &[])? else {
         return Ok(None);
     };
-    let Some(right) = build_input(&j.right)? else {
+    let Some(right) = build_input(build_node)? else {
         return Ok(None);
     };
-    let right_args = a
-        .aggregates
+    let right_args = probe_aggregates
         .iter()
         .flat_map(|call| &call.args)
         .flat_map(coordinator_expr::column_refs)
-        .chain(group_registers.iter().copied().filter(|_| mixed))
-        .filter_map(|i| i.checked_sub(j.left_width))
+        .filter_map(|i| i.checked_sub(probe_width))
         .collect::<BTreeSet<_>>();
+    if preserve_build
+        && (!matches!(group_mode, DirectGroupMode::RightOnly)
+            || ordered
+            || !right_args.is_empty()
+            || left.schema().is_none()
+            || estimated_join_rows(build_node, env)?.is_none_or(|rows| rows > 2_097_152))
+    {
+        return Ok(None);
+    }
     if !right_args.is_empty() {
-        let mut source = j.right.as_ref();
+        let mut source = build_node;
         let mut grouped = false;
         loop {
             source = match source {
@@ -381,46 +2172,130 @@ fn direct_join_aggregate<'e>(
                     grouped = true;
                     &a.input
                 }
+                // A star-join build subtree (`scan_L INNER JOIN small_R`) bounded by a small
+                // dimension table can be built directly by `try_build_star_join` or `build`.
+                PlanNode::Join(inner)
+                    if matches!(inner.join_type, JoinType::Inner)
+                        && inner.on.is_none()
+                        && is_direct_parallel_scan(&inner.left)
+                        && scan_table_rows(&inner.right, env)?
+                            .is_some_and(|rows| rows <= 1_048_576) =>
+                {
+                    &inner.left
+                }
                 _ => break,
             };
         }
-        // Build-side measures can share a small grouped payload. Keep ordinary
-        // dimension payloads on their projected join when all keys come from it.
-        if (!group_on_left && !mixed && !grouped)
+        let source_rows = estimated_join_rows(source, env)?;
+        let small_build = source_rows.is_some_and(|rows| rows <= 262_144);
+        let right_args_compact = right.schema().is_some_and(|schema| {
+            right_args.iter().all(|&col| {
+                schema.types().get(col).is_some_and(|ty| {
+                    matches!(
+                        ty.remove_nullable(),
+                        DataType::Bool
+                            | DataType::Date
+                            | DataType::Date32
+                            | DataType::DateTime(_)
+                            | DataType::DateTime64(..)
+                            | DataType::UInt8
+                            | DataType::UInt16
+                            | DataType::UInt32
+                            | DataType::UInt64
+                            | DataType::Int8
+                            | DataType::Int16
+                            | DataType::Int32
+                            | DataType::Int64
+                            | DataType::Float32
+                            | DataType::Float64
+                    ) || (small_build
+                        && matches!(
+                            ty.remove_nullable(),
+                            DataType::String | DataType::FixedString(_)
+                        ))
+                })
+            })
+        });
+        // Build-side measures can share a compact grouped, fixed-width, or small string payload.
+        if (matches!(
+            group_mode,
+            DirectGroupMode::RightOnly | DirectGroupMode::Ungrouped
+        ) && !grouped
+            && !right_args_compact)
             || right.schema().is_none()
-            || estimated_join_rows(source, env)?.is_none_or(|rows| rows >= u32::MAX as u64)
+            || source_rows.is_none_or(|rows| rows >= u32::MAX as u64)
         {
             return Ok(None);
         }
     }
+    if preserve_probe && !right_args.is_empty() {
+        return Ok(None);
+    }
+    let (left_text_key, right_text_key, text_key_type) = match text_int_keys {
+        Some((probe_text, build_text_col, text_ty)) => {
+            (Some(probe_text), Some(build_text_col), Some(text_ty))
+        }
+        None => (None, None, None),
+    };
+    let (left_float_key, right_float_key, float_key_type) = match float_int_keys {
+        Some((probe_float, build_float_col, float_ty)) => {
+            (Some(probe_float), Some(build_float_col), Some(float_ty))
+        }
+        None => (None, None, None),
+    };
+    let initial_dict = if matches!(group_mode, DirectGroupMode::Ungrouped) {
+        vec![Row::new()]
+    } else {
+        Vec::new()
+    };
+    let probe_agg = Arc::new(coordinator_plan::Aggregate {
+        phase: coordinator_plan::AggregatePhase::Single,
+        key_limit: None,
+        input: Box::new(PlanNode::SingleRow),
+        group_by: probe_group_by,
+        group_types: a.group_types.clone(),
+        group_collations: a.group_collations.clone(),
+        grouping_sets: Vec::new(),
+        totals_set_id: None,
+        aggregates: probe_aggregates,
+        having: None,
+    });
     Ok(Some(Box::new(DirectJoinAggregate {
         a,
+        probe_agg,
         join: j,
+        probe_node,
+        build_node,
         env,
         left,
         right: Some(right),
-        right_key: *right_key,
-        right_groups: if group_on_left || mixed {
-            Vec::new()
-        } else {
-            group_registers.iter().map(|&i| i - j.left_width).collect()
-        },
+        right_key,
+        right_text_key,
+        right_float_key,
+        formatted_uint_key,
+        right_groups: right_group_exprs,
         right_args,
+        ordered,
+        preserve_build,
+        preserve_probe,
         table: Some(DirectJoinTable {
-            left_key: left_key.clone(),
-            key_type: key_types[0].clone(),
-            mixed,
+            left_key,
+            key_type,
+            left_text_key,
+            text_key_type,
+            left_float_key,
+            float_key_type,
+            group_mode,
+            preserve_build,
+            preserve_probe,
+            unmatched_right_gid: None,
             index: DirectIndex::Consecutive,
             next_rows: Vec::new(),
             row_groups: Vec::new(),
+            always_unmatched_groups: Vec::new(),
             right_positions: Vec::new(),
             right_payload: None,
-            left_groups: if group_on_left {
-                group_registers
-            } else {
-                Vec::new()
-            },
-            dictionary: Vec::new(),
+            dictionary: initial_dict,
             range: None,
             cancel: Arc::new(AtomicBool::new(false)),
             deadline: None,
@@ -431,6 +2306,207 @@ fn direct_join_aggregate<'e>(
         output: None,
         done: false,
     })))
+}
+
+/** Explicit grouping ownership for a direct join aggregate. */
+enum DirectGroupMode {
+    /** Ungrouped aggregate (`GROUP BY` empty); all rows fold into dictionary slot `0`. */
+    Ungrouped,
+    /** Every GROUP BY expression comes solely from the right (build) side. */
+    RightOnly,
+    /** Every GROUP BY expression comes solely from the left (probe) side. */
+    LeftOnly { exprs: Vec<(EvalExpr, DataType)> },
+    /** Left-only and right-only GROUP BY expressions are dictionary-encoded independently
+     * and joined via compact `(left_gid, right_gid)` pair IDs without materializing right keys. */
+    SplitMixed {
+        left_exprs: Vec<(EvalExpr, DataType)>,
+        left_positions: Vec<usize>,
+        right_positions: Vec<usize>,
+        left_types: Vec<DataType>,
+        left_collations: Vec<Collation>,
+    },
+}
+
+/** Maximum dense `(left_gid, right_gid)` table entries before switching to a sparse map. */
+const MAX_SPLIT_FLAT_PAIRS: usize = 65_536;
+
+/** Per-worker state mapping `(left_gid, right_gid)` pairs into `DenseGroups`. */
+struct SplitState {
+    left_index: crate::hash_table::GroupTable,
+    left_keys: Vec<Row>,
+    left_held: Reservation,
+    flat: Vec<u32>,
+    sparse: HashMap<u64, u32>,
+    use_sparse: bool,
+    right_len: usize,
+    row_buf: Vec<Value>,
+    cnt_buf: Vec<u64>,
+    sum_buf: Vec<f64>,
+}
+
+impl SplitState {
+    fn new(
+        left_types: &[DataType],
+        left_collations: &[Collation],
+        right_len: usize,
+        total_groups_width: usize,
+        memory: &MemoryTracker,
+    ) -> Self {
+        Self {
+            left_index: crate::hash_table::GroupTable::new(left_types, left_collations)
+                .expect("validated left group table"),
+            left_keys: Vec::new(),
+            left_held: Reservation::batched(memory),
+            flat: Vec::new(),
+            sparse: HashMap::new(),
+            use_sparse: right_len == 0,
+            right_len,
+            row_buf: vec![Value::Null; total_groups_width],
+            cnt_buf: Vec::new(),
+            sum_buf: Vec::new(),
+        }
+    }
+
+    fn intern_left<C: EvalContext>(
+        &mut self,
+        exprs: &[(EvalExpr, DataType)],
+        block: &Block,
+        ctx: &mut C,
+    ) -> Result<Vec<u32>> {
+        let cols = eval_group_columns(exprs, block, ctx)?;
+        let batch =
+            self.left_index
+                .intern_block(&cols, self.left_keys.len(), &mut self.left_held)?;
+        for row in batch.created {
+            let values = cols.iter().map(|c| c.value(row)).collect::<Result<Row>>()?;
+            self.left_held.grow(row_bytes(&values))?;
+            self.left_keys.push(values);
+        }
+        if !self.use_sparse {
+            let needed = self.left_keys.len().saturating_mul(self.right_len);
+            if needed <= MAX_SPLIT_FLAT_PAIRS {
+                if needed > self.flat.len() {
+                    let grow = (needed - self.flat.len()) * size_of::<u32>();
+                    self.left_held.grow(grow as u64)?;
+                    self.flat.resize(needed, u32::MAX);
+                }
+            } else {
+                let right_len = self.right_len;
+                for (slot, &gid) in self.flat.iter().enumerate() {
+                    if gid != u32::MAX {
+                        let lg = (slot / right_len) as u64;
+                        let rg = (slot % right_len) as u64;
+                        self.sparse.insert((lg << 32) | rg, gid);
+                    }
+                }
+                self.flat = Vec::new();
+                self.use_sparse = true;
+            }
+        }
+        Ok(batch.ids)
+    }
+
+    #[inline]
+    fn resolve_pair(
+        &mut self,
+        lg: u32,
+        rg: u32,
+        first: u128,
+        table: &DirectJoinTable,
+        groups: &mut super::aggregate::DenseGroups,
+        a: &coordinator_plan::Aggregate,
+    ) -> Result<u32> {
+        if !self.use_sparse {
+            let slot = lg as usize * self.right_len + rg as usize;
+            let gid = self.flat[slot];
+            if gid != u32::MAX {
+                return Ok(gid);
+            }
+            return self.insert_pair_flat(slot, lg, rg, first, table, groups, a);
+        }
+        let key = ((lg as u64) << 32) | (rg as u64);
+        if let Some(&gid) = self.sparse.get(&key) {
+            return Ok(gid);
+        }
+        self.insert_pair_sparse(key, lg, rg, first, table, groups, a)
+    }
+
+    #[cold]
+    #[allow(clippy::too_many_arguments)]
+    fn insert_pair_flat(
+        &mut self,
+        slot: usize,
+        lg: u32,
+        rg: u32,
+        first: u128,
+        table: &DirectJoinTable,
+        groups: &mut super::aggregate::DenseGroups,
+        a: &coordinator_plan::Aggregate,
+    ) -> Result<u32> {
+        let gid = self.create_combined_group(lg, rg, first, table, groups, a)?;
+        self.flat[slot] = gid;
+        Ok(gid)
+    }
+
+    #[cold]
+    #[allow(clippy::too_many_arguments)]
+    fn insert_pair_sparse(
+        &mut self,
+        key: u64,
+        lg: u32,
+        rg: u32,
+        first: u128,
+        table: &DirectJoinTable,
+        groups: &mut super::aggregate::DenseGroups,
+        a: &coordinator_plan::Aggregate,
+    ) -> Result<u32> {
+        let gid = self.create_combined_group(lg, rg, first, table, groups, a)?;
+        self.left_held.grow(size_of::<(u64, u32)>() as u64)?;
+        self.sparse.insert(key, gid);
+        Ok(gid)
+    }
+
+    fn create_combined_group(
+        &mut self,
+        lg: u32,
+        rg: u32,
+        first: u128,
+        table: &DirectJoinTable,
+        groups: &mut super::aggregate::DenseGroups,
+        a: &coordinator_plan::Aggregate,
+    ) -> Result<u32> {
+        let DirectGroupMode::SplitMixed {
+            left_positions,
+            right_positions,
+            ..
+        } = &table.group_mode
+        else {
+            unreachable!("split state requires SplitMixed mode");
+        };
+        let left_vals = &self.left_keys[lg as usize];
+        let right_vals = &table.dictionary[rg as usize];
+        for (&pos, val) in left_positions.iter().zip(left_vals) {
+            self.row_buf[pos] = val.clone();
+        }
+        for (&pos, val) in right_positions.iter().zip(right_vals) {
+            self.row_buf[pos] = val.clone();
+        }
+        groups.push_group_row(&a.group_types, &self.row_buf, first)
+    }
+}
+
+fn eval_group_columns<C: EvalContext>(
+    exprs: &[(EvalExpr, DataType)],
+    block: &Block,
+    ctx: &mut C,
+) -> Result<Vec<Column>> {
+    exprs
+        .iter()
+        .map(|(expr, ty)| match expr {
+            EvalExpr::Column(i) => block.column(*i).cloned(),
+            _ => eval_block(expr, ty, block, ctx),
+        })
+        .collect()
 }
 
 /** Build the duplicate chains backwards so each index entry needs only its first row.
@@ -445,21 +2521,97 @@ enum DirectIndex {
     },
     Dense {
         base: u64,
-        heads: Vec<usize>,
+        heads: Vec<u32>,
+    },
+    /** Direct 1-byte group lookup (`u8::MAX` = unmatched) for unique integer keys
+     * with `<= 254` build-side groups and no build payload (`RightOnly` / `Ungrouped`). */
+    DenseU8 {
+        base: u64,
+        groups: Vec<u8>,
     },
     Sparse(HashMap<u64, usize>),
+    StringTable {
+        short: HashMap<u128, usize>,
+        long: HashMap<Box<[u8]>, usize>,
+    },
+    TextInt {
+        short_labels: HashMap<u128, u32>,
+        long_labels: HashMap<Box<[u8]>, u32>,
+        /** Packed `(label_id << 48) | int_key` table when `labels < 65536` and `int_key < 2^48`. */
+        heads_packed: HashMap<u64, usize>,
+        /** Fallback `(label_id, int_key)` table for wider label or integer ranges. */
+        heads_wide: HashMap<(u32, u64), usize>,
+    },
+    FloatInt {
+        /** Direct table for unique dense integer keys: `(canon_f64_bits, position)`,
+         * with `u64::MAX` (a quiet NaN bit pattern) marking empty slots. */
+        dense_base: u64,
+        dense_unique: Vec<(u64, usize)>,
+        /** Fallback `(int_key, canon_f64_bits) -> head position` for wide ranges or duplicates. */
+        heads: HashMap<(u64, u64), usize>,
+    },
+}
+
+/** Canonical IEEE-754 bit key for SQL float equality: `NaN` never matches (`None`),
+ * and `-0.0` normalizes to `+0.0`. Never returns `u64::MAX` (a quiet NaN). */
+#[inline]
+fn canon_f64_bits(v: f64) -> Option<u64> {
+    if v.is_nan() {
+        None
+    } else if v == 0.0 {
+        Some(0.0f64.to_bits())
+    } else {
+        Some(v.to_bits())
+    }
+}
+
+#[inline]
+fn column_f64_bits(column: &Column, row: usize) -> Result<Option<u64>> {
+    if column.is_null(row) {
+        return Ok(None);
+    }
+    let Some(v) = column.as_f64(row) else {
+        return Ok(None);
+    };
+    Ok(canon_f64_bits(v))
+}
+
+#[inline]
+fn direct_short_string_key(bytes: &[u8]) -> Option<u128> {
+    if bytes.len() > 15 {
+        return None;
+    }
+    let mut buf = [0u8; 16];
+    buf[0] = bytes.len() as u8;
+    buf[1..1 + bytes.len()].copy_from_slice(bytes);
+    Some(u128::from_ne_bytes(buf))
+}
+
+enum DirectStringKey {
+    Short(u128),
+    Long(Box<[u8]>),
 }
 
 struct DirectJoinTable {
     left_key: EvalExpr,
     key_type: DataType,
-    mixed: bool,
+    left_text_key: Option<EvalExpr>,
+    text_key_type: Option<DataType>,
+    left_float_key: Option<EvalExpr>,
+    float_key_type: Option<DataType>,
+    group_mode: DirectGroupMode,
+    preserve_build: bool,
+    /** Preserve unmatched probe rows (`LEFT JOIN` unswapped or `RIGHT JOIN` swapped). */
+    preserve_probe: bool,
+    /** Dictionary group ID for a NULL-padded right row when `preserve_probe` is true. */
+    unmatched_right_gid: Option<u32>,
     index: DirectIndex,
     next_rows: Vec<usize>,
     row_groups: Vec<u32>,
+    /** Build-side group IDs whose join key was NULL and therefore always emit an unmatched outer row. */
+    always_unmatched_groups: Vec<u32>,
     right_positions: Vec<u32>,
     right_payload: Option<Block>,
-    left_groups: Vec<usize>,
     dictionary: Vec<Row>,
     range: Option<(u64, u64)>,
     cancel: Arc<AtomicBool>,
@@ -484,17 +2636,144 @@ impl DirectJoinTable {
     }
 }
 
+/**
+ * Inverted form of a probe-side string join key shaped like
+ * `concat(prefix, to_string(uint_col), suffix)` (or `prefix || to_string(uint_col) || suffix`, or
+ * plain `to_string(uint_col)`).
+ *
+ * Base-10 formatting of unsigned integers is injective onto canonical decimal strings (no leading
+ * zeros except `"0"`, no sign), so parsing the build-side `String` column once turns the join into
+ * an exact integer key index without allocating or hashing strings on the probe side.
+ */
+struct FormattedUintKey {
+    prefix: Box<[u8]>,
+    suffix: Box<[u8]>,
+    col: usize,
+    col_ty: DataType,
+    max_val: u64,
+}
+
+fn extract_formatted_uint_key(
+    expr: &EvalExpr,
+    probe_types: &[DataType],
+) -> Option<FormattedUintKey> {
+    fn flatten<'a>(e: &'a EvalExpr, out: &mut Vec<&'a EvalExpr>) {
+        match e {
+            EvalExpr::Concat { left, right } => {
+                flatten(left, out);
+                flatten(right, out);
+            }
+            EvalExpr::Func { kernel, args, .. }
+                if kernel
+                    .signature()
+                    .is_some_and(|(name, ..)| name == "concat") =>
+            {
+                for arg in args {
+                    flatten(arg, out);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    fn uint_col_of(e: &EvalExpr, probe_types: &[DataType]) -> Option<(usize, DataType, u64)> {
+        let reg = match e {
+            EvalExpr::Func { kernel, args, .. }
+                if kernel
+                    .signature()
+                    .is_some_and(|(name, ..)| name == "to_string") =>
+            {
+                match args.as_slice() {
+                    [EvalExpr::Column(reg)] => *reg,
+                    _ => return None,
+                }
+            }
+            EvalExpr::Cast { caster, operand }
+                if matches!(caster.result_type().remove_nullable(), DataType::String) =>
+            {
+                match operand.as_ref() {
+                    EvalExpr::Column(reg) => *reg,
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        let ty = probe_types.get(reg)?.clone();
+        let max_val = match ty.remove_nullable() {
+            DataType::UInt8 => u64::from(u8::MAX),
+            DataType::UInt16 => u64::from(u16::MAX),
+            DataType::UInt32 => u64::from(u32::MAX),
+            DataType::UInt64 => u64::MAX,
+            _ => return None,
+        };
+        Some((reg, ty, max_val))
+    }
+
+    let mut parts = Vec::new();
+    flatten(expr, &mut parts);
+    let mut prefix = Vec::new();
+    let mut suffix = Vec::new();
+    let mut target: Option<(usize, DataType, u64)> = None;
+    for part in parts {
+        if let EvalExpr::Literal(Value::String(s)) = part {
+            if target.is_none() {
+                prefix.extend_from_slice(s);
+            } else {
+                suffix.extend_from_slice(s);
+            }
+        } else if target.is_none()
+            && let Some(found) = uint_col_of(part, probe_types)
+        {
+            target = Some(found);
+        } else {
+            return None;
+        }
+    }
+    let (col, col_ty, max_val) = target?;
+    Some(FormattedUintKey {
+        prefix: prefix.into_boxed_slice(),
+        suffix: suffix.into_boxed_slice(),
+        col,
+        col_ty,
+        max_val,
+    })
+}
+
+#[inline]
+fn parse_canonical_uint(bytes: &[u8], prefix: &[u8], suffix: &[u8], max_val: u64) -> Option<u64> {
+    let rest = bytes.strip_prefix(prefix)?.strip_suffix(suffix)?;
+    if rest.is_empty() || (rest.len() > 1 && rest[0] == b'0') {
+        return None;
+    }
+    let mut acc = 0u64;
+    for &b in rest {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        acc = acc.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+    }
+    (acc <= max_val).then_some(acc)
+}
+
 struct DirectJoinAggregate<'e> {
     a: &'e coordinator_plan::Aggregate,
+    probe_agg: Arc<coordinator_plan::Aggregate>,
     join: &'e Join,
+    probe_node: &'e PlanNode,
+    build_node: &'e PlanNode,
     env: Env<'e>,
     left: Box<dyn BlockCursor + 'e>,
     right: Option<Box<dyn BlockCursor + 'e>>,
     right_key: usize,
-    right_groups: Vec<usize>,
+    right_text_key: Option<usize>,
+    right_float_key: Option<usize>,
+    formatted_uint_key: Option<FormattedUintKey>,
+    right_groups: Vec<(EvalExpr, DataType)>,
     right_args: BTreeSet<usize>,
+    ordered: bool,
+    preserve_build: bool,
+    preserve_probe: bool,
     table: Option<DirectJoinTable>,
-    dictionary_index: crate::hash_table::GroupTable,
+    dictionary_index: Option<crate::hash_table::GroupTable>,
     held: Option<Reservation>,
     fallback: Option<Box<dyn BlockCursor + 'e>>,
     output: Option<super::aggregate::GroupRows<'e>>,
@@ -519,6 +2798,14 @@ impl<'e> DirectJoinAggregate<'e> {
     }
 
     fn build(&mut self, rt: &mut Runtime) -> Result<Arc<DirectJoinTable>> {
+        if let Some(built) = self.try_build_star_join(rt)? {
+            self.right = None;
+            return Ok(built);
+        }
+        if let Some(built) = self.try_build_parallel_scan(rt)? {
+            self.right = None;
+            return Ok(built);
+        }
         let mut right = self.right.take().expect("right input present");
         let table = self.table.as_mut().expect("join table present");
         table.deadline = rt.deadline();
@@ -530,22 +2817,60 @@ impl<'e> DirectJoinAggregate<'e> {
         let mut indexed_rows = 0usize;
         let mut first_key = 0u64;
         let mut tail = Vec::new();
+        let is_text_int_key = self.right_text_key.is_some();
+        let is_float_int_key = self.right_float_key.is_some();
+        let is_string_key = !is_text_int_key
+            && !is_float_int_key
+            && matches!(table.key_type, DataType::String | DataType::FixedString(_));
+        let mut string_keys: Vec<DirectStringKey> = Vec::new();
+        let mut string_key_bytes: u64 = 0;
+        let mut ti_short_labels: HashMap<u128, u32> = HashMap::new();
+        let mut ti_long_labels: HashMap<Box<[u8]>, u32> = HashMap::new();
+        let mut ti_next_label: u32 = 0;
+        let mut ti_keys: Vec<(u32, u64)> = Vec::new();
+        let mut ti_max_int: u64 = 0;
+        let mut fi_keys: Vec<(u64, u64)> = Vec::new();
+        let mut fi_min_int: u64 = u64::MAX;
+        let mut fi_max_int: u64 = 0;
+        let right_group_refs: Vec<usize> = if table.preserve_probe && !self.right_groups.is_empty()
+        {
+            let mut refs = BTreeSet::new();
+            for (expr, _) in &self.right_groups {
+                for r in coordinator_expr::column_refs(expr) {
+                    refs.insert(r);
+                }
+            }
+            refs.into_iter().collect()
+        } else {
+            Vec::new()
+        };
+        let mut observed_build_schema = payload_schema.clone();
         while let Some(block) = right.next_block(rt)? {
             rt.check_deadline()?;
+            if observed_build_schema.is_none() {
+                observed_build_schema = Some(Arc::clone(block.schema()));
+            }
             let keys = block.column(self.right_key)?;
             let group_ids = if self.right_groups.is_empty() {
                 Vec::new()
             } else {
-                let groups = self
-                    .right_groups
-                    .iter()
-                    .map(|&i| block.column(i).cloned())
-                    .collect::<Result<Vec<_>>>()?;
-                let batch = self.dictionary_index.intern_block(
-                    &groups,
-                    table.dictionary.len(),
-                    &mut held,
-                )?;
+                let mut eval_ctx = EvalCtx {
+                    rt,
+                    env: self.env,
+                    outer: NO_OUTER,
+                };
+                let promoted = if table.preserve_probe && !right_group_refs.is_empty() {
+                    promote_nullable_columns(&block, &right_group_refs)?
+                } else {
+                    None
+                };
+                let group_input = promoted.as_ref().unwrap_or(&block);
+                let groups = eval_group_columns(&self.right_groups, group_input, &mut eval_ctx)?;
+                let batch = self
+                    .dictionary_index
+                    .as_mut()
+                    .expect("right group dictionary index present")
+                    .intern_block(&groups, table.dictionary.len(), &mut held)?;
                 for row in batch.created {
                     let values = groups
                         .iter()
@@ -556,13 +2881,28 @@ impl<'e> DirectJoinAggregate<'e> {
                 }
                 batch.ids
             };
-            let valid = if keys.data_type().holds_null() {
-                (0..block.rows()).filter(|&r| !keys.is_null(r)).count()
+            let text_col_opt = self.right_text_key.map(|c| block.column(c)).transpose()?;
+            let float_col_opt = self.right_float_key.map(|c| block.column(c)).transpose()?;
+            let valid = if keys.data_type().holds_null()
+                || text_col_opt.is_some_and(|c| c.data_type().holds_null())
+                || float_col_opt.is_some_and(|c| c.data_type().holds_null())
+            {
+                (0..block.rows())
+                    .filter(|&r| {
+                        !keys.is_null(r)
+                            && text_col_opt.is_none_or(|c| !c.is_null(r))
+                            && float_col_opt.is_none_or(|c| !c.is_null(r))
+                    })
+                    .count()
             } else {
                 block.rows()
             };
             // Non-null keys retain their input row number in the payload.
-            let map_positions = !self.right_args.is_empty() && keys.data_type().holds_null();
+            let map_positions = !self.right_args.is_empty()
+                && (self.formatted_uint_key.is_some()
+                    || self.right_float_key.is_some()
+                    || keys.data_type().holds_null()
+                    || text_col_opt.is_some_and(|c| c.data_type().holds_null()));
             if !self.right_args.is_empty() && !map_positions && block.rows() != 0 {
                 u32::try_from(rows_read + block.rows() - 1).map_err(|_| {
                     coordinator_types::Error::internal("join build row exceeds block address space")
@@ -571,54 +2911,266 @@ impl<'e> DirectJoinAggregate<'e> {
             let row_bytes = (usize::from(!group_ids.is_empty()) + usize::from(map_positions))
                 * size_of::<u32>();
             held.grow((valid * row_bytes) as u64)?;
-            let native = keys.buffer().and_then(|(buffer, selection)| {
-                let view = buffer.view();
-                match view.values {
-                    ColumnView::UInt64(values) if view.nulls.is_none() => Some((values, selection)),
-                    _ => None,
-                }
-            });
-            let mut tail_charged = false;
-            let mut remaining = valid;
-            for row in 0..block.rows() {
-                if row % 256 == 0 {
-                    rt.check_deadline()?;
-                }
-                let key = match native {
-                    Some((values, selection)) => values[selection.source_row(row)],
-                    None => match integer_value(keys, row)? {
-                        Some(key) => key,
-                        None => continue,
-                    },
-                };
-                let position = indexed_rows;
-                if position == 0 {
-                    first_key = key;
-                }
-                if !tail.is_empty() || first_key.checked_add(position as u64) != Some(key) {
-                    if !tail_charged {
-                        held.grow((remaining * size_of::<u64>()) as u64)?;
-                        tail_charged = true;
+            if let Some(float_col) = float_col_opt {
+                let int_native = keys.buffer().and_then(|(buffer, selection)| {
+                    let view = buffer.view();
+                    match view.values {
+                        ColumnView::UInt64(values) if view.nulls.is_none() => {
+                            Some((values, selection))
+                        }
+                        _ => None,
                     }
-                    tail.push(key);
-                }
-                remaining -= 1;
-                table.range = Some(match table.range {
-                    Some((min, max)) => (min.min(key), max.max(key)),
-                    None => (key, key),
                 });
-                if !group_ids.is_empty() {
-                    table.row_groups.push(group_ids[row]);
+                let float_native = float_col.buffer().and_then(|(buffer, selection)| {
+                    let view = buffer.view();
+                    match view.values {
+                        ColumnView::Float64(values) if view.nulls.is_none() => {
+                            Some((values, selection))
+                        }
+                        _ => None,
+                    }
+                });
+                fi_keys.reserve(valid);
+                held.grow((valid * size_of::<(u64, u64)>()) as u64)?;
+                for row in 0..block.rows() {
+                    if row % 256 == 0 {
+                        rt.check_deadline()?;
+                    }
+                    let int_val = match int_native {
+                        Some((values, selection)) => Some(values[selection.source_row(row)]),
+                        None => integer_value(keys, row)?,
+                    };
+                    let float_bits = match float_native {
+                        Some((values, selection)) => {
+                            canon_f64_bits(values[selection.source_row(row)])
+                        }
+                        None => column_f64_bits(float_col, row)?,
+                    };
+                    let (Some(int_key), Some(fbits)) = (int_val, float_bits) else {
+                        if table.preserve_build && !group_ids.is_empty() {
+                            table.always_unmatched_groups.push(group_ids[row]);
+                        }
+                        continue;
+                    };
+                    fi_min_int = fi_min_int.min(int_key);
+                    fi_max_int = fi_max_int.max(int_key);
+                    fi_keys.push((int_key, fbits));
+                    table.range = Some((fi_min_int, fi_max_int));
+                    if !group_ids.is_empty() {
+                        table.row_groups.push(group_ids[row]);
+                    }
+                    if map_positions {
+                        let position = u32::try_from(rows_read + row).map_err(|_| {
+                            coordinator_types::Error::internal(
+                                "join build row exceeds block address space",
+                            )
+                        })?;
+                        table.right_positions.push(position);
+                    }
+                    indexed_rows += 1;
                 }
-                if map_positions {
-                    let position = u32::try_from(rows_read + row).map_err(|_| {
-                        coordinator_types::Error::internal(
-                            "join build row exceeds block address space",
-                        )
-                    })?;
-                    table.right_positions.push(position);
+            } else if let Some(text_col) = text_col_opt {
+                let read_text = text_col.string_reader();
+                let text_nullable = text_col.data_type().holds_null();
+                let int_native = keys.buffer().and_then(|(buffer, selection)| {
+                    let view = buffer.view();
+                    match view.values {
+                        ColumnView::UInt64(values) if view.nulls.is_none() => {
+                            Some((values, selection))
+                        }
+                        _ => None,
+                    }
+                });
+                ti_keys.reserve(valid);
+                held.grow((valid * size_of::<(u32, u64)>()) as u64)?;
+                for row in 0..block.rows() {
+                    if row % 256 == 0 {
+                        rt.check_deadline()?;
+                    }
+                    let int_val = match int_native {
+                        Some((values, selection)) => Some(values[selection.source_row(row)]),
+                        None => integer_value(keys, row)?,
+                    };
+                    let text_val = if text_nullable && text_col.is_null(row) {
+                        None
+                    } else {
+                        read_text(row)
+                    };
+                    let (Some(int_key), Some(bytes)) = (int_val, text_val) else {
+                        if table.preserve_build && !group_ids.is_empty() {
+                            table.always_unmatched_groups.push(group_ids[row]);
+                        }
+                        continue;
+                    };
+                    let label_id = if let Some(k) = direct_short_string_key(bytes) {
+                        if let Some(&id) = ti_short_labels.get(&k) {
+                            id
+                        } else {
+                            let id = ti_next_label;
+                            ti_next_label += 1;
+                            held.grow((size_of::<(u128, u32)>() + 1) as u64)?;
+                            ti_short_labels.insert(k, id);
+                            id
+                        }
+                    } else if let Some(&id) = ti_long_labels.get(bytes) {
+                        id
+                    } else {
+                        let id = ti_next_label;
+                        ti_next_label += 1;
+                        held.grow((bytes.len() + size_of::<(Box<[u8]>, u32)>() + 1) as u64)?;
+                        ti_long_labels.insert(Box::from(bytes), id);
+                        id
+                    };
+                    ti_max_int = ti_max_int.max(int_key);
+                    ti_keys.push((label_id, int_key));
+                    table.range = Some((0, 0));
+                    if !group_ids.is_empty() {
+                        table.row_groups.push(group_ids[row]);
+                    }
+                    if map_positions {
+                        let position = u32::try_from(rows_read + row).map_err(|_| {
+                            coordinator_types::Error::internal(
+                                "join build row exceeds block address space",
+                            )
+                        })?;
+                        table.right_positions.push(position);
+                    }
+                    indexed_rows += 1;
                 }
-                indexed_rows += 1;
+            } else if is_string_key {
+                let read = keys.string_reader();
+                let nullable = keys.data_type().holds_null();
+                string_keys.reserve(valid);
+                for row in 0..block.rows() {
+                    if row % 256 == 0 {
+                        rt.check_deadline()?;
+                    }
+                    let slice = if nullable && keys.is_null(row) {
+                        None
+                    } else {
+                        read(row)
+                    };
+                    let Some(bytes) = slice else {
+                        if table.preserve_build && !group_ids.is_empty() {
+                            table.always_unmatched_groups.push(group_ids[row]);
+                        }
+                        continue;
+                    };
+                    let key_entry = match direct_short_string_key(bytes) {
+                        Some(k) => {
+                            let b = size_of::<DirectStringKey>() as u64;
+                            held.grow(b)?;
+                            string_key_bytes += b;
+                            DirectStringKey::Short(k)
+                        }
+                        None => {
+                            let b = (size_of::<DirectStringKey>() + bytes.len()) as u64;
+                            held.grow(b)?;
+                            string_key_bytes += b;
+                            DirectStringKey::Long(Box::from(bytes))
+                        }
+                    };
+                    string_keys.push(key_entry);
+                    table.range = Some((0, 0));
+                    if !group_ids.is_empty() {
+                        table.row_groups.push(group_ids[row]);
+                    }
+                    if map_positions {
+                        let position = u32::try_from(rows_read + row).map_err(|_| {
+                            coordinator_types::Error::internal(
+                                "join build row exceeds block address space",
+                            )
+                        })?;
+                        table.right_positions.push(position);
+                    }
+                    indexed_rows += 1;
+                }
+            } else {
+                let formatted_read = self
+                    .formatted_uint_key
+                    .as_ref()
+                    .map(|fmt| (fmt, keys.string_reader(), keys.data_type().holds_null()));
+                let native = formatted_read
+                    .is_none()
+                    .then(|| {
+                        keys.buffer().and_then(|(buffer, selection)| {
+                            let view = buffer.view();
+                            match view.values {
+                                ColumnView::UInt64(values) if view.nulls.is_none() => {
+                                    Some((values, selection))
+                                }
+                                _ => None,
+                            }
+                        })
+                    })
+                    .flatten();
+                let mut tail_charged = false;
+                let mut remaining = valid;
+                for row in 0..block.rows() {
+                    if row % 256 == 0 {
+                        rt.check_deadline()?;
+                    }
+                    let key = if let Some((fmt, ref read, nullable)) = formatted_read {
+                        let slice = if nullable && keys.is_null(row) {
+                            None
+                        } else {
+                            read(row)
+                        };
+                        match slice.and_then(|b| {
+                            parse_canonical_uint(b, &fmt.prefix, &fmt.suffix, fmt.max_val)
+                        }) {
+                            Some(key) => key,
+                            None => {
+                                remaining = remaining.saturating_sub(1);
+                                if table.preserve_build && !group_ids.is_empty() {
+                                    table.always_unmatched_groups.push(group_ids[row]);
+                                }
+                                continue;
+                            }
+                        }
+                    } else {
+                        match native {
+                            Some((values, selection)) => values[selection.source_row(row)],
+                            None => match integer_value(keys, row)? {
+                                Some(key) => key,
+                                None => {
+                                    if table.preserve_build && !group_ids.is_empty() {
+                                        table.always_unmatched_groups.push(group_ids[row]);
+                                    }
+                                    continue;
+                                }
+                            },
+                        }
+                    };
+                    let position = indexed_rows;
+                    if position == 0 {
+                        first_key = key;
+                    }
+                    if !tail.is_empty() || first_key.checked_add(position as u64) != Some(key) {
+                        if !tail_charged {
+                            held.grow((remaining * size_of::<u64>()) as u64)?;
+                            tail_charged = true;
+                        }
+                        tail.push(key);
+                    }
+                    remaining -= 1;
+                    table.range = Some(match table.range {
+                        Some((min, max)) => (min.min(key), max.max(key)),
+                        None => (key, key),
+                    });
+                    if !group_ids.is_empty() {
+                        table.row_groups.push(group_ids[row]);
+                    }
+                    if map_positions {
+                        let position = u32::try_from(rows_read + row).map_err(|_| {
+                            coordinator_types::Error::internal(
+                                "join build row exceeds block address space",
+                            )
+                        })?;
+                        table.right_positions.push(position);
+                    }
+                    indexed_rows += 1;
+                }
             }
             if !self.right_args.is_empty() {
                 rows_read += block.rows();
@@ -649,7 +3201,167 @@ impl<'e> DirectJoinAggregate<'e> {
             held.grow(block.allocated_bytes())?;
             table.right_payload = Some(block);
         }
-        if !tail.is_empty() {
+        if is_float_int_key {
+            let rows = indexed_rows;
+            let fi_bytes = (fi_keys.len() * size_of::<(u64, u64)>()) as u64;
+            let mut dense_base = 0u64;
+            let mut dense_unique: Vec<(u64, usize)> = Vec::new();
+            let mut heads: HashMap<(u64, u64), usize> = HashMap::new();
+            let try_dense = rows > 0 && fi_max_int >= fi_min_int && {
+                let span = fi_max_int - fi_min_int;
+                span < 262_144 && span <= (rows as u64).saturating_mul(8) + 1024
+            };
+            let mut all_unique = false;
+            if try_dense {
+                let len = (fi_max_int - fi_min_int) as usize + 1;
+                dense_base = fi_min_int;
+                let bytes = (len * size_of::<(u64, usize)>()) as u64;
+                held.grow(bytes)?;
+                dense_unique = vec![(u64::MAX, usize::MAX); len];
+                all_unique = true;
+                for (position, &(int_key, fbits)) in fi_keys.iter().enumerate() {
+                    let slot = &mut dense_unique[(int_key - dense_base) as usize];
+                    if slot.0 != u64::MAX {
+                        all_unique = false;
+                        break;
+                    }
+                    *slot = (fbits, position);
+                }
+                if !all_unique {
+                    dense_unique = Vec::new();
+                    held.shrink(bytes);
+                }
+            }
+            if !all_unique {
+                heads.reserve(rows);
+                for (position, key) in fi_keys.into_iter().enumerate().rev() {
+                    if position % 8192 == 0 {
+                        rt.check_deadline()?;
+                    }
+                    match heads.entry(key) {
+                        Entry::Vacant(entry) => {
+                            held.grow((size_of::<((u64, u64), usize)>() + 1) as u64)?;
+                            entry.insert(position);
+                        }
+                        Entry::Occupied(mut entry) => {
+                            table.link_duplicate(
+                                position,
+                                entry.insert(position),
+                                rows,
+                                &mut held,
+                            )?;
+                        }
+                    }
+                }
+            }
+            held.shrink(fi_bytes);
+            table.index = DirectIndex::FloatInt {
+                dense_base,
+                dense_unique,
+                heads,
+            };
+        } else if is_text_int_key {
+            let rows = indexed_rows;
+            let use_packed = ti_next_label <= u16::MAX as u32 && ti_max_int < (1u64 << 48);
+            let mut heads_packed = HashMap::new();
+            let mut heads_wide = HashMap::new();
+            let ti_bytes = (ti_keys.len() * size_of::<(u32, u64)>()) as u64;
+            if use_packed {
+                heads_packed.reserve(rows);
+                for (position, (label_id, int_key)) in ti_keys.into_iter().enumerate().rev() {
+                    if position % 8192 == 0 {
+                        rt.check_deadline()?;
+                    }
+                    let packed = (u64::from(label_id) << 48) | int_key;
+                    match heads_packed.entry(packed) {
+                        Entry::Vacant(entry) => {
+                            held.grow((size_of::<(u64, usize)>() + 1) as u64)?;
+                            entry.insert(position);
+                        }
+                        Entry::Occupied(mut entry) => {
+                            table.link_duplicate(
+                                position,
+                                entry.insert(position),
+                                rows,
+                                &mut held,
+                            )?;
+                        }
+                    }
+                }
+            } else {
+                heads_wide.reserve(rows);
+                for (position, key) in ti_keys.into_iter().enumerate().rev() {
+                    if position % 8192 == 0 {
+                        rt.check_deadline()?;
+                    }
+                    match heads_wide.entry(key) {
+                        Entry::Vacant(entry) => {
+                            held.grow((size_of::<((u32, u64), usize)>() + 1) as u64)?;
+                            entry.insert(position);
+                        }
+                        Entry::Occupied(mut entry) => {
+                            table.link_duplicate(
+                                position,
+                                entry.insert(position),
+                                rows,
+                                &mut held,
+                            )?;
+                        }
+                    }
+                }
+            }
+            held.shrink(ti_bytes);
+            table.index = DirectIndex::TextInt {
+                short_labels: ti_short_labels,
+                long_labels: ti_long_labels,
+                heads_packed,
+                heads_wide,
+            };
+        } else if is_string_key {
+            let rows = indexed_rows;
+            let mut short = HashMap::new();
+            let mut long = HashMap::new();
+            for (position, key) in string_keys.into_iter().enumerate().rev() {
+                if position % 8192 == 0 {
+                    rt.check_deadline()?;
+                }
+                match key {
+                    DirectStringKey::Short(k) => match short.entry(k) {
+                        Entry::Vacant(entry) => {
+                            held.grow((size_of::<(u128, usize)>() + 1) as u64)?;
+                            entry.insert(position);
+                        }
+                        Entry::Occupied(mut entry) => {
+                            table.link_duplicate(
+                                position,
+                                entry.insert(position),
+                                rows,
+                                &mut held,
+                            )?;
+                        }
+                    },
+                    DirectStringKey::Long(k) => {
+                        let klen = k.len();
+                        match long.entry(k) {
+                            Entry::Vacant(entry) => {
+                                held.grow((size_of::<(Box<[u8]>, usize)>() + klen + 1) as u64)?;
+                                entry.insert(position);
+                            }
+                            Entry::Occupied(mut entry) => {
+                                table.link_duplicate(
+                                    position,
+                                    entry.insert(position),
+                                    rows,
+                                    &mut held,
+                                )?;
+                            }
+                        }
+                    }
+                }
+            }
+            held.shrink(string_key_bytes);
+            table.index = DirectIndex::StringTable { short, long };
+        } else if !tail.is_empty() {
             let (min, max) = table.range.expect("nonempty join keys");
             let rows = indexed_rows;
             let prefix = rows - tail.len();
@@ -684,18 +3396,19 @@ impl<'e> DirectJoinAggregate<'e> {
                     shift: step.trailing_zeros(),
                 };
             } else if let Some(span) = span
-                && span <= (rows as u64).saturating_mul(2).min(1 << 24)
-                && held.grow(span * size_of::<usize>() as u64).is_ok()
+                && rows < u32::MAX as usize
+                && span <= (rows as u64).saturating_mul(4).min(1 << 24)
+                && held.grow(span * size_of::<u32>() as u64).is_ok()
             {
-                let mut heads = vec![usize::MAX; span as usize];
+                let mut heads = vec![u32::MAX; span as usize];
                 for position in (0..rows).rev() {
                     if position % 8192 == 0 {
                         rt.check_deadline()?;
                     }
                     let slot = (key_at(position) - min) as usize;
-                    let next = std::mem::replace(&mut heads[slot], position);
-                    if next != usize::MAX {
-                        table.link_duplicate(position, next, rows, &mut held)?;
+                    let next = std::mem::replace(&mut heads[slot], position as u32);
+                    if next != u32::MAX {
+                        table.link_duplicate(position, next as usize, rows, &mut held)?;
                     }
                 }
                 table.index = DirectIndex::Dense { base: min, heads };
@@ -725,9 +3438,1266 @@ impl<'e> DirectJoinAggregate<'e> {
             held.shrink((tail.len() * size_of::<u64>()) as u64);
             drop(tail);
         }
+        if table.preserve_probe && !self.right_groups.is_empty() {
+            let build_schema = match observed_build_schema {
+                Some(schema) => schema,
+                None => super::block::plan_schema(self.build_node, self.env)?.ok_or_else(|| {
+                    coordinator_types::Error::internal(
+                        "missing build schema for outer direct join aggregate",
+                    )
+                })?,
+            };
+            let null_types: Vec<DataType> = build_schema
+                .types()
+                .iter()
+                .map(DataType::make_nullable)
+                .collect();
+            let mut null_cols: Vec<Option<Column>> = vec![None; null_types.len()];
+            for &reg in &right_group_refs {
+                if let Some(ty) = null_types.get(reg) {
+                    let mut buf = ColumnBuffer::new(ty);
+                    buf.push(Value::Null)?;
+                    null_cols[reg] = Some(Column::new(Arc::new(buf)));
+                }
+            }
+            let null_block = Block::new(Arc::new(BlockSchema::new(null_types)), null_cols, 1)?;
+            let mut eval_ctx = EvalCtx {
+                rt,
+                env: self.env,
+                outer: NO_OUTER,
+            };
+            let groups = eval_group_columns(&self.right_groups, &null_block, &mut eval_ctx)?;
+            let batch = self
+                .dictionary_index
+                .as_mut()
+                .expect("right group dictionary index present")
+                .intern_block(&groups, table.dictionary.len(), &mut held)?;
+            for row in batch.created {
+                let values = groups
+                    .iter()
+                    .map(|c| c.value(row))
+                    .collect::<Result<Row>>()?;
+                held.grow(row_bytes(&values))?;
+                table.dictionary.push(values);
+            }
+            table.unmatched_right_gid = Some(batch.ids[0]);
+        }
         held.settle();
         self.held = Some(held);
         Ok(Arc::new(self.table.take().expect("join table present")))
+    }
+
+    /**
+     * Parallel 2-stage build when `build_node` is an inner equi-join `scan_L INNER JOIN small_R`
+     * whose outer join key comes from `scan_L` and outer `GROUP BY` keys come solely from `small_R`
+     * (e.g. star-join `(events INNER JOIN users) INNER JOIN wide_events GROUP BY users.region`).
+     *
+     * Stage 1 interns `small_R` into a compact `dim_key -> group_id` table (bailing out cleanly
+     * if `small_R` has duplicate keys or exceeds 1M rows). Stage 2 streams `scan_L` in parallel
+     * via `run_scan_workers`, producing `(outer_key, group_id)` pairs. Stage 3 populates a
+     * cache-resident 1-byte `DirectIndex::DenseU8` (or falls back to `DirectIndex::Sparse` on
+     * duplicate keys / wide spans / >254 groups).
+     */
+    fn try_build_star_join(&mut self, rt: &mut Runtime) -> Result<Option<Arc<DirectJoinTable>>> {
+        enum SmallDim {
+            Dense(Vec<u32>),
+            Sparse(HashMap<u64, u32>),
+        }
+        impl SmallDim {
+            #[inline]
+            fn get(&self, key: u64) -> Option<u32> {
+                match self {
+                    Self::Dense(slots) => {
+                        slots.get(key as usize).copied().filter(|&g| g != u32::MAX)
+                    }
+                    Self::Sparse(map) => map.get(&key).copied(),
+                }
+            }
+        }
+        let table_ref = self.table.as_ref().expect("join table present");
+        if self.preserve_build
+            || self.preserve_probe
+            || self.right_text_key.is_some()
+            || self.right_float_key.is_some()
+            || self.formatted_uint_key.is_some()
+            || !matches!(
+                table_ref.group_mode,
+                DirectGroupMode::RightOnly | DirectGroupMode::Ungrouped
+            )
+            || !matches!(
+                table_ref.key_type,
+                DataType::UInt8
+                    | DataType::UInt16
+                    | DataType::UInt32
+                    | DataType::UInt64
+                    | DataType::Int8
+                    | DataType::Int16
+                    | DataType::Int32
+                    | DataType::Int64
+                    | DataType::Date
+                    | DataType::Bool
+            )
+        {
+            return Ok(None);
+        }
+        let inner_node = match self.build_node {
+            PlanNode::Parallel { input } => input.as_ref(),
+            other => other,
+        };
+        let PlanNode::Join(inner) = inner_node else {
+            return Ok(None);
+        };
+        if !matches!(inner.join_type, JoinType::Inner) || inner.on.is_some() {
+            return Ok(None);
+        }
+        let right_schema = if self.right_args.is_empty() {
+            None
+        } else {
+            if self.right_args.iter().any(|&col| col >= inner.left_width) {
+                return Ok(None);
+            }
+            let Some(schema) = self.right.as_ref().and_then(|c| c.schema()) else {
+                return Ok(None);
+            };
+            Some(schema)
+        };
+        let payload_cols: Vec<(usize, DataType)> = match &right_schema {
+            Some(schema) => self
+                .right_args
+                .iter()
+                .map(|&col| (col, schema.types()[col].clone()))
+                .collect(),
+            None => Vec::new(),
+        };
+        let JoinStrategy::Hash {
+            left_keys,
+            right_keys,
+            key_types,
+            ..
+        } = &inner.strategy
+        else {
+            return Ok(None);
+        };
+        let ([EvalExpr::Column(l_join_col)], [EvalExpr::Column(r_join_col)], [inner_kty]) = (
+            left_keys.as_slice(),
+            right_keys.as_slice(),
+            key_types.as_slice(),
+        ) else {
+            return Ok(None);
+        };
+        if !matches!(
+            inner_kty,
+            DataType::UInt8
+                | DataType::UInt16
+                | DataType::UInt32
+                | DataType::UInt64
+                | DataType::Int8
+                | DataType::Int16
+                | DataType::Int32
+                | DataType::Int64
+                | DataType::Date
+                | DataType::Bool
+        ) || !is_direct_parallel_scan(&inner.left)
+            || self.right_key >= inner.left_width
+        {
+            return Ok(None);
+        }
+        let mut shifted_groups = Vec::with_capacity(self.right_groups.len());
+        for (expr, ty) in &self.right_groups {
+            let refs = coordinator_expr::column_refs(expr);
+            if refs.iter().any(|&r| r < inner.left_width) {
+                return Ok(None);
+            }
+            let mut shifted = expr.clone();
+            if !refs.is_empty() {
+                coordinator_expr::shift_columns(
+                    &mut shifted,
+                    &refs,
+                    inner.left_width.wrapping_neg(),
+                );
+            }
+            shifted_groups.push((shifted, ty.clone()));
+        }
+        if scan_table_rows(&inner.right, self.env)?.is_some_and(|rows| rows > 1_048_576) {
+            return Ok(None);
+        }
+        let dim_node = match inner.right.as_ref() {
+            PlanNode::Parallel { input } => input.as_ref(),
+            other => other,
+        };
+        let Some(mut dim_cursor) = super::block::build(dim_node, self.env, &[])? else {
+            return Ok(None);
+        };
+        // Stage 1: Drain small dimension side and verify unique integer join keys.
+        let mut held = Reservation::batched(rt.memory());
+        let mut dim_entries: Vec<(u64, u32)> = Vec::new();
+        let mut dim_dict: Vec<Row> = if shifted_groups.is_empty() {
+            vec![Row::new()]
+        } else {
+            Vec::new()
+        };
+        let mut dim_dict_index = if shifted_groups.is_empty() {
+            None
+        } else {
+            let types: Vec<DataType> = shifted_groups.iter().map(|(_, t)| t.clone()).collect();
+            let collations = vec![Collation::Binary; types.len()];
+            crate::hash_table::GroupTable::new(&types, &collations)
+        };
+        let mut dim_max = 0u64;
+        let mut dim_rows = 0usize;
+        while let Some(block) = dim_cursor.next_block(rt)? {
+            rt.check_deadline()?;
+            if block.is_empty() {
+                continue;
+            }
+            dim_rows += block.rows();
+            if dim_rows > 1_048_576 {
+                return Ok(None);
+            }
+            let key_col = block.column(*r_join_col)?;
+            let group_ids = if shifted_groups.is_empty() {
+                Vec::new()
+            } else {
+                let mut eval_ctx = EvalCtx {
+                    rt,
+                    env: self.env,
+                    outer: NO_OUTER,
+                };
+                let groups = eval_group_columns(&shifted_groups, &block, &mut eval_ctx)?;
+                let batch = dim_dict_index
+                    .as_mut()
+                    .expect("dim dict index")
+                    .intern_block(&groups, dim_dict.len(), &mut held)?;
+                for row in batch.created {
+                    let values = groups
+                        .iter()
+                        .map(|c| c.value(row))
+                        .collect::<Result<Row>>()?;
+                    held.grow(row_bytes(&values))?;
+                    dim_dict.push(values);
+                }
+                batch.ids
+            };
+            let nullable = key_col.data_type().holds_null();
+            dim_entries.reserve(block.rows());
+            held.grow((block.rows() * size_of::<(u64, u32)>()) as u64)?;
+            for row in 0..block.rows() {
+                if nullable && key_col.is_null(row) {
+                    continue;
+                }
+                let Some(k) = integer_value(key_col, row)? else {
+                    continue;
+                };
+                dim_max = dim_max.max(k);
+                let gid = if group_ids.is_empty() {
+                    0
+                } else {
+                    group_ids[row]
+                };
+                dim_entries.push((k, gid));
+            }
+        }
+        let dim = if dim_entries.is_empty() {
+            SmallDim::Dense(Vec::new())
+        } else if dim_max <= 2_097_152 {
+            let len = dim_max as usize + 1;
+            let mut slots = vec![u32::MAX; len];
+            for &(k, gid) in &dim_entries {
+                let slot = &mut slots[k as usize];
+                if *slot != u32::MAX {
+                    return Ok(None);
+                }
+                *slot = gid;
+            }
+            SmallDim::Dense(slots)
+        } else {
+            let mut map = HashMap::with_capacity(dim_entries.len());
+            for &(k, gid) in &dim_entries {
+                if map.insert(k, gid).is_some() {
+                    return Ok(None);
+                }
+            }
+            SmallDim::Sparse(map)
+        };
+        held.shrink((dim_entries.len() * size_of::<(u64, u32)>()) as u64);
+        drop(dim_entries);
+
+        // Stage 2: Probe `inner.left` in parallel via `run_scan_workers` into `(outer_key, gid)`
+        // (plus optional `inner.left` measure columns when `payload_cols` is non-empty).
+        let dim = Arc::new(dim);
+        let outer_key_col = self.right_key;
+        let inner_key_col = *l_join_col;
+        let payload_cols = Arc::new(payload_cols);
+        let has_payload = !payload_cols.is_empty();
+        let memory = rt.memory().clone();
+        struct StarWorker {
+            keys32: Vec<u32>,
+            gids8: Vec<u8>,
+            overflow: Vec<(u64, u32)>,
+            payload: Vec<ColumnBuffer>,
+            matched_rows: Vec<u32>,
+            min_key: u64,
+            max_key: u64,
+            held: Reservation,
+        }
+        impl StarWorker {
+            #[inline]
+            fn len(&self) -> usize {
+                self.keys32.len() + self.overflow.len()
+            }
+
+            #[inline]
+            fn push(&mut self, ok: u64, gid: u32, keep_order: bool) {
+                self.min_key = self.min_key.min(ok);
+                self.max_key = self.max_key.max(ok);
+                if (!keep_order || self.overflow.is_empty())
+                    && ok <= u64::from(u32::MAX)
+                    && gid < u32::from(u8::MAX)
+                {
+                    self.keys32.push(ok as u32);
+                    self.gids8.push(gid as u8);
+                } else {
+                    // When preserving 1:1 row order with `payload`, promote any earlier compact
+                    // entries once so `overflow` holds every row in exact append order.
+                    if keep_order && !self.keys32.is_empty() {
+                        self.overflow.reserve(self.keys32.len() + 1);
+                        for (k, g) in self.keys32.drain(..).zip(self.gids8.drain(..)) {
+                            self.overflow.push((u64::from(k), u32::from(g)));
+                        }
+                    }
+                    self.overflow.push((ok, gid));
+                }
+            }
+        }
+        let step_star_block = {
+            let payload_cols = Arc::clone(&payload_cols);
+            move |state: &mut StarWorker, block: &Block, dim: &SmallDim| -> Result<()> {
+                let rows = block.rows();
+                if rows == 0 {
+                    return Ok(());
+                }
+                let outer_col = block.column(outer_key_col)?;
+                let inner_col = block.column(inner_key_col)?;
+                let before_compact = state.keys32.len();
+                let before_overflow = state.overflow.len();
+                state.matched_rows.clear();
+                let mut fast_handled = false;
+                if let (Some((ob, os)), Some((ib, is))) = (outer_col.buffer(), inner_col.buffer()) {
+                    let ov = ob.view();
+                    let iv = ib.view();
+                    if ov.nulls.is_none()
+                        && iv.nulls.is_none()
+                        && let (ColumnView::UInt64(ovals), ColumnView::UInt64(ivals)) =
+                            (ov.values, iv.values)
+                    {
+                        fast_handled = true;
+                        match (os, is) {
+                            (RowSelection::All, RowSelection::All) => {
+                                for (row, (&ok, &ik)) in ovals.iter().zip(ivals).enumerate() {
+                                    if let Some(gid) = dim.get(ik) {
+                                        state.push(ok, gid, has_payload);
+                                        if has_payload {
+                                            state.matched_rows.push(row as u32);
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {
+                                for row in 0..rows {
+                                    let ik = ivals[is.source_row(row)];
+                                    if let Some(gid) = dim.get(ik) {
+                                        let ok = ovals[os.source_row(row)];
+                                        state.push(ok, gid, has_payload);
+                                        if has_payload {
+                                            state.matched_rows.push(row as u32);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !fast_handled {
+                    let o_null = outer_col.data_type().holds_null();
+                    let i_null = inner_col.data_type().holds_null();
+                    for row in 0..rows {
+                        if (i_null && inner_col.is_null(row)) || (o_null && outer_col.is_null(row))
+                        {
+                            continue;
+                        }
+                        let Some(ik) = integer_value(inner_col, row)? else {
+                            continue;
+                        };
+                        if let Some(gid) = dim.get(ik)
+                            && let Some(ok) = integer_value(outer_col, row)?
+                        {
+                            state.push(ok, gid, has_payload);
+                            if has_payload {
+                                state.matched_rows.push(row as u32);
+                            }
+                        }
+                    }
+                }
+                let added_bytes = (state.keys32.len().saturating_sub(before_compact)) * 5
+                    + (state.overflow.len().saturating_sub(before_overflow))
+                        * size_of::<(u64, u32)>();
+                if added_bytes != 0 {
+                    state.held.grow(added_bytes as u64)?;
+                }
+                if has_payload && !state.matched_rows.is_empty() {
+                    let sel = if state.matched_rows.len() == rows {
+                        RowSelection::All
+                    } else {
+                        RowSelection::indices(std::mem::take(&mut state.matched_rows))
+                    };
+                    for (buf, (col_idx, _)) in state.payload.iter_mut().zip(payload_cols.iter()) {
+                        let before = buf.allocated_bytes();
+                        let selected = block.column(*col_idx)?.selected(sel.clone());
+                        buf.extend_column(&selected)?;
+                        let delta = buf.allocated_bytes().saturating_sub(before);
+                        if delta != 0 {
+                            state.held.grow(delta)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+        };
+        let make_worker = {
+            let memory = memory.clone();
+            let payload_cols = Arc::clone(&payload_cols);
+            move || {
+                let payload = payload_cols
+                    .iter()
+                    .map(|(_, ty)| ColumnBuffer::new(ty))
+                    .collect();
+                Ok(StarWorker {
+                    keys32: Vec::new(),
+                    gids8: Vec::new(),
+                    overflow: Vec::new(),
+                    payload,
+                    matched_rows: Vec::new(),
+                    min_key: u64::MAX,
+                    max_key: 0,
+                    held: Reservation::batched(&memory),
+                })
+            }
+        };
+        let mut workers = if let Some(results) = super::parallel::run_scan_workers(
+            inner.left.as_ref(),
+            self.env,
+            rt,
+            make_worker.clone(),
+            {
+                let dim = Arc::clone(&dim);
+                let step_star_block = step_star_block.clone();
+                move |state: &mut StarWorker,
+                      block: Block,
+                      _base_first: u128,
+                      _ctx: &mut super::parallel::WorkerCtx<'_>| {
+                    step_star_block(state, &block, &dim)
+                }
+            },
+        )? {
+            results
+        } else {
+            let mut state = make_worker()?;
+            let serial_left = match inner.left.as_ref() {
+                PlanNode::Parallel { input } => input.as_ref(),
+                other => other,
+            };
+            if let Some(mut cursor) = super::block::build(serial_left, self.env, &[])? {
+                while let Some(block) = cursor.next_block(rt)? {
+                    rt.check_deadline()?;
+                    step_star_block(&mut state, &block, &dim)?;
+                }
+            }
+            vec![state]
+        };
+        drop(dim);
+
+        // Stage 3: Build compact `DirectIndex` (`DenseU8` when payload-free, `Dense` when dense
+        // with payload, or `Sparse` fallback) plus merged `right_payload` when measures are needed.
+        let total_pairs: usize = workers.iter().map(StarWorker::len).sum();
+        let mut min_key = u64::MAX;
+        let mut max_key = 0u64;
+        for w in &workers {
+            if w.len() != 0 {
+                min_key = min_key.min(w.min_key);
+                max_key = max_key.max(w.max_key);
+            }
+        }
+        let table = self.table.as_mut().expect("join table present");
+        table.deadline = rt.deadline();
+        table.dictionary = dim_dict;
+        if total_pairs == 0 {
+            table.index = DirectIndex::DenseU8 {
+                base: 0,
+                groups: Vec::new(),
+            };
+            held.settle();
+            self.held = Some(held);
+            return Ok(Some(Arc::new(
+                self.table.take().expect("join table present"),
+            )));
+        }
+        table.range = Some((min_key, max_key));
+        let span = max_key.checked_sub(min_key).and_then(|n| n.checked_add(1));
+        let mut built_dense = false;
+        if !has_payload
+            && matches!(
+                table.group_mode,
+                DirectGroupMode::RightOnly
+                    | DirectGroupMode::Ungrouped
+                    | DirectGroupMode::LeftOnly { .. }
+            )
+            && table.dictionary.len() < u8::MAX as usize
+            && let Some(span) = span
+            && span <= 16_777_216
+            && span <= (total_pairs as u64).saturating_mul(24).max(65_536)
+            && held.grow(span).is_ok()
+        {
+            let mut slots = vec![u8::MAX; span as usize];
+            let mut duplicate = false;
+            'fill: for w in &workers {
+                for (&k, &gid) in w.keys32.iter().zip(&w.gids8) {
+                    let slot = &mut slots[(u64::from(k) - min_key) as usize];
+                    if *slot != u8::MAX {
+                        duplicate = true;
+                        break 'fill;
+                    }
+                    *slot = gid;
+                }
+                for &(k, gid) in &w.overflow {
+                    let slot = &mut slots[(k - min_key) as usize];
+                    if *slot != u8::MAX {
+                        duplicate = true;
+                        break 'fill;
+                    }
+                    *slot = gid as u8;
+                }
+            }
+            if !duplicate {
+                table.index = DirectIndex::DenseU8 {
+                    base: min_key,
+                    groups: slots,
+                };
+                built_dense = true;
+            } else {
+                held.shrink(span);
+            }
+        } else if has_payload
+            && total_pairs < u32::MAX as usize
+            && let Some(span) = span
+            && span <= 16_777_216
+            && span <= (total_pairs as u64).saturating_mul(24).max(65_536)
+            && held
+                .grow(
+                    span.saturating_mul(size_of::<u32>() as u64)
+                        .saturating_add((total_pairs * size_of::<u32>()) as u64),
+                )
+                .is_ok()
+        {
+            let mut heads = vec![u32::MAX; span as usize];
+            table.row_groups.reserve(total_pairs);
+            let mut pos = 0usize;
+            for w in &workers {
+                for (&k, &gid) in w.keys32.iter().zip(&w.gids8) {
+                    if pos % 8192 == 0 {
+                        rt.check_deadline()?;
+                    }
+                    table.row_groups.push(u32::from(gid));
+                    let slot = &mut heads[(u64::from(k) - min_key) as usize];
+                    if *slot != u32::MAX {
+                        let prev = *slot as usize;
+                        *slot = pos as u32;
+                        table.link_duplicate(pos, prev, total_pairs, &mut held)?;
+                    } else {
+                        *slot = pos as u32;
+                    }
+                    pos += 1;
+                }
+                for &(k, gid) in &w.overflow {
+                    if pos % 8192 == 0 {
+                        rt.check_deadline()?;
+                    }
+                    table.row_groups.push(gid);
+                    let slot = &mut heads[(k - min_key) as usize];
+                    if *slot != u32::MAX {
+                        let prev = *slot as usize;
+                        *slot = pos as u32;
+                        table.link_duplicate(pos, prev, total_pairs, &mut held)?;
+                    } else {
+                        *slot = pos as u32;
+                    }
+                    pos += 1;
+                }
+            }
+            table.index = DirectIndex::Dense {
+                base: min_key,
+                heads,
+            };
+            built_dense = true;
+        }
+        if !built_dense {
+            held.grow((total_pairs * size_of::<u32>()) as u64)?;
+            table.row_groups.reserve(total_pairs);
+            let mut heads = HashMap::with_capacity(total_pairs);
+            let mut pos = 0usize;
+            for w in &workers {
+                for (&k, &gid) in w.keys32.iter().zip(&w.gids8) {
+                    if pos % 8192 == 0 {
+                        rt.check_deadline()?;
+                    }
+                    table.row_groups.push(u32::from(gid));
+                    match heads.entry(u64::from(k)) {
+                        Entry::Vacant(entry) => {
+                            held.grow(size_of::<(u64, usize)>() as u64)?;
+                            entry.insert(pos);
+                        }
+                        Entry::Occupied(mut entry) => {
+                            table.link_duplicate(pos, entry.insert(pos), total_pairs, &mut held)?;
+                        }
+                    }
+                    pos += 1;
+                }
+                for &(k, gid) in &w.overflow {
+                    if pos % 8192 == 0 {
+                        rt.check_deadline()?;
+                    }
+                    table.row_groups.push(gid);
+                    match heads.entry(k) {
+                        Entry::Vacant(entry) => {
+                            held.grow(size_of::<(u64, usize)>() as u64)?;
+                            entry.insert(pos);
+                        }
+                        Entry::Occupied(mut entry) => {
+                            table.link_duplicate(pos, entry.insert(pos), total_pairs, &mut held)?;
+                        }
+                    }
+                    pos += 1;
+                }
+            }
+            table.index = DirectIndex::Sparse(heads);
+        }
+        if let Some(schema) = right_schema {
+            // Release worker key/group vectors before allocating the merged payload buffers so
+            // transient Stage-2 key memory does not overlap with the merged payload reservation.
+            for w in &mut workers {
+                let freed =
+                    (w.keys32.len() * 5 + w.overflow.len() * size_of::<(u64, u32)>()) as u64;
+                w.keys32 = Vec::new();
+                w.gids8 = Vec::new();
+                w.overflow = Vec::new();
+                w.held.shrink(freed);
+                w.held.settle();
+            }
+            let mut merged: Vec<ColumnBuffer> = payload_cols
+                .iter()
+                .map(|(_, ty)| {
+                    let mut buf = ColumnBuffer::new(ty);
+                    buf.reserve(total_pairs);
+                    buf
+                })
+                .collect();
+            for w in workers.drain(..) {
+                for (dst, src) in merged.iter_mut().zip(w.payload.into_iter()) {
+                    if src.is_empty() {
+                        continue;
+                    }
+                    let before = dst.allocated_bytes();
+                    dst.extend_column(&Column::new(Arc::new(src)))?;
+                    let delta = dst.allocated_bytes().saturating_sub(before);
+                    if delta != 0 {
+                        held.grow(delta)?;
+                    }
+                }
+                drop(w.held);
+            }
+            let mut columns: Vec<Option<Column>> = vec![None; schema.len()];
+            for ((col_idx, _), buf) in payload_cols.iter().zip(merged.into_iter()) {
+                columns[*col_idx] = Some(Column::new(Arc::new(buf)));
+            }
+            table.right_payload = Some(Block::new(schema, columns, total_pairs)?);
+        } else {
+            drop(workers);
+        }
+        held.settle();
+        self.held = Some(held);
+        Ok(Some(Arc::new(
+            self.table.take().expect("join table present"),
+        )))
+    }
+
+    /**
+     * Parallel build for large single-scan build inputs (`scan_table_rows >= 65_536`) with
+     * an integer join key (`events INNER JOIN wide_events ON e.id = w.id`, etc.).
+     *
+     * Replaces the single-threaded build loop when scanning millions of build rows:
+     * 1. Streams `build_node` in parallel via `run_scan_workers`, compacting only surviving
+     *    keys (4 B/row in `keys32` when `<= u32::MAX`) and only the needed `right_args`
+     *    payload columns (plus optional single-column binary-string `right_groups`).
+     * 2. Constructs `DirectIndex::Dense` (or `Sparse` fallback), drops worker key buffers
+     *    before allocating the merged `right_payload` so peak memory stays minimal, and
+     *    populates `table.right_payload`.
+     */
+    fn try_build_parallel_scan(
+        &mut self,
+        rt: &mut Runtime,
+    ) -> Result<Option<Arc<DirectJoinTable>>> {
+        let table_ref = self.table.as_ref().expect("join table present");
+        if self.preserve_build
+            || self.preserve_probe
+            || self.right_text_key.is_some()
+            || self.right_float_key.is_some()
+            || self.formatted_uint_key.is_some()
+            || !matches!(
+                table_ref.key_type,
+                DataType::UInt8
+                    | DataType::UInt16
+                    | DataType::UInt32
+                    | DataType::UInt64
+                    | DataType::Int8
+                    | DataType::Int16
+                    | DataType::Int32
+                    | DataType::Int64
+                    | DataType::Date
+                    | DataType::Bool
+            )
+            || !is_direct_parallel_scan(self.build_node)
+        {
+            return Ok(None);
+        }
+        // Only engage parallel build for large tables; small dimension tables (e.g. 10K `users`)
+        // are faster on the zero-overhead serial path.
+        if !scan_table_rows(self.build_node, self.env)?.is_some_and(|rows| rows >= 65_536) {
+            return Ok(None);
+        }
+        let workers_cfg = rt.query_settings().workers();
+        if workers_cfg <= 1 || !crate::worker::WorkerPool::available() {
+            return Ok(None);
+        }
+        // Support both `right_groups.is_empty()` (`LeftOnly` / `Ungrouped`) and a single
+        // non-null binary `String` group key (`RightOnly` / `SplitMixed`, e.g. swapped
+        // `wide_events INNER JOIN events GROUP BY e.event_type`).
+        let right_str_group_col = match self.right_groups.as_slice() {
+            [] => None,
+            [(EvalExpr::Column(col), ty)]
+                if !ty.holds_null()
+                    && matches!(
+                        ty.remove_low_cardinality(),
+                        DataType::String | DataType::FixedString(_)
+                    ) =>
+            {
+                Some((*col, ty.clone()))
+            }
+            _ => return Ok(None),
+        };
+        let Some(build_schema) = super::block::plan_schema(self.build_node, self.env)? else {
+            return Ok(None);
+        };
+        let payload_cols: Vec<(usize, DataType)> = self
+            .right_args
+            .iter()
+            .map(|&col| (col, build_schema.types()[col].clone()))
+            .collect();
+        let has_payload = !payload_cols.is_empty();
+        let has_group = right_str_group_col.is_some();
+        let key_col_idx = self.right_key;
+        let group_col_idx = right_str_group_col.as_ref().map(|(c, _)| *c);
+        let payload_cols_arc = Arc::new(payload_cols);
+        let memory = rt.memory().clone();
+
+        struct ScanBuildWorker {
+            keys32: Vec<u32>,
+            overflow: Vec<u64>,
+            gids: Vec<u32>,
+            short_labels: HashMap<u128, u32>,
+            long_labels: HashMap<Box<[u8]>, u32>,
+            labels: Vec<Box<[u8]>>,
+            payload: Vec<ColumnBuffer>,
+            valid_rows: Vec<u32>,
+            min_key: u64,
+            max_key: u64,
+            held: Reservation,
+        }
+        impl ScanBuildWorker {
+            #[inline]
+            fn len(&self) -> usize {
+                self.keys32.len() + self.overflow.len()
+            }
+
+            #[inline]
+            fn push_key(&mut self, k: u64) {
+                self.min_key = self.min_key.min(k);
+                self.max_key = self.max_key.max(k);
+                if self.overflow.is_empty() && k <= u64::from(u32::MAX) {
+                    self.keys32.push(k as u32);
+                } else {
+                    if !self.keys32.is_empty() {
+                        self.overflow.reserve(self.keys32.len() + 1);
+                        self.overflow.extend(self.keys32.drain(..).map(u64::from));
+                        self.keys32.shrink_to_fit();
+                    }
+                    self.overflow.push(k);
+                }
+            }
+
+            #[inline]
+            fn intern_label(&mut self, bytes: &[u8]) -> u32 {
+                if let Some(sk) = direct_short_string_key(bytes) {
+                    if let Some(&id) = self.short_labels.get(&sk) {
+                        return id;
+                    }
+                    let id = self.labels.len() as u32;
+                    self.labels.push(Box::from(bytes));
+                    self.short_labels.insert(sk, id);
+                    return id;
+                }
+                if let Some(&id) = self.long_labels.get(bytes) {
+                    return id;
+                }
+                let id = self.labels.len() as u32;
+                let boxed: Box<[u8]> = Box::from(bytes);
+                self.labels.push(boxed.clone());
+                self.long_labels.insert(boxed, id);
+                id
+            }
+        }
+
+        let make_worker = {
+            let memory = memory.clone();
+            let payload_cols = Arc::clone(&payload_cols_arc);
+            move || {
+                let payload = payload_cols
+                    .iter()
+                    .map(|(_, ty)| ColumnBuffer::new(ty))
+                    .collect();
+                Ok(ScanBuildWorker {
+                    keys32: Vec::new(),
+                    overflow: Vec::new(),
+                    gids: Vec::new(),
+                    short_labels: HashMap::new(),
+                    long_labels: HashMap::new(),
+                    labels: Vec::new(),
+                    payload,
+                    valid_rows: Vec::new(),
+                    min_key: u64::MAX,
+                    max_key: 0,
+                    held: Reservation::batched(&memory),
+                })
+            }
+        };
+
+        let step_block = {
+            let payload_cols = Arc::clone(&payload_cols_arc);
+            move |state: &mut ScanBuildWorker,
+                  block: Block,
+                  _base_first: u128,
+                  _ctx: &mut super::parallel::WorkerCtx<'_>|
+                  -> Result<()> {
+                let rows = block.rows();
+                if rows == 0 {
+                    return Ok(());
+                }
+                let key_col = block.column(key_col_idx)?;
+                let before_k32 = state.keys32.len();
+                let before_ovf = state.overflow.len();
+                let before_gids = state.gids.len();
+                let mut all_valid = true;
+                state.valid_rows.clear();
+
+                if let Some((kb, ksel)) = key_col.buffer()
+                    && let view = kb.view()
+                    && view.nulls.is_none()
+                    && let ColumnView::UInt64(kvals) = view.values
+                {
+                    if let Some(dense) = ksel.contiguous(kvals) {
+                        for &k in dense {
+                            state.push_key(k);
+                        }
+                    } else {
+                        for row in 0..rows {
+                            state.push_key(kvals[ksel.source_row(row)]);
+                        }
+                    }
+                } else {
+                    let nullable = key_col.data_type().holds_null();
+                    if !nullable {
+                        for row in 0..rows {
+                            let k = integer_value(key_col, row)?.ok_or_else(|| {
+                                coordinator_types::Error::internal(
+                                    "expected integer join build key",
+                                )
+                            })?;
+                            state.push_key(k);
+                        }
+                    } else {
+                        for row in 0..rows {
+                            if !key_col.is_null(row)
+                                && let Some(k) = integer_value(key_col, row)?
+                            {
+                                state.push_key(k);
+                                state.valid_rows.push(row as u32);
+                            } else {
+                                all_valid = false;
+                            }
+                        }
+                    }
+                }
+
+                if let Some(gcol_idx) = group_col_idx {
+                    let gcol = block.column(gcol_idx)?;
+                    if all_valid {
+                        if let Some(codes) =
+                            gcol.map_string_cycles(|_, bytes| Ok(state.intern_label(bytes)))?
+                        {
+                            state.gids.extend_from_slice(&codes);
+                        } else {
+                            let reader = gcol.string_reader();
+                            state.gids.reserve(rows);
+                            for row in 0..rows {
+                                let bytes = reader(row).unwrap_or(&[]);
+                                let id = state.intern_label(bytes);
+                                state.gids.push(id);
+                            }
+                        }
+                    } else if !state.valid_rows.is_empty() {
+                        let reader = gcol.string_reader();
+                        let valid_len = state.valid_rows.len();
+                        state.gids.reserve(valid_len);
+                        for i in 0..valid_len {
+                            let row = state.valid_rows[i] as usize;
+                            let bytes = reader(row).unwrap_or(&[]);
+                            let id = state.intern_label(bytes);
+                            state.gids.push(id);
+                        }
+                    }
+                }
+
+                let added_bytes = state.keys32.len().saturating_sub(before_k32) * size_of::<u32>()
+                    + state.overflow.len().saturating_sub(before_ovf) * size_of::<u64>()
+                    + state.gids.len().saturating_sub(before_gids) * size_of::<u32>();
+                if added_bytes != 0 {
+                    state.held.grow(added_bytes as u64)?;
+                }
+
+                if has_payload {
+                    if all_valid {
+                        for (buf, (col_idx, _)) in state.payload.iter_mut().zip(payload_cols.iter())
+                        {
+                            let before = buf.allocated_bytes();
+                            buf.extend_column(block.column(*col_idx)?)?;
+                            let delta = buf.allocated_bytes().saturating_sub(before);
+                            if delta != 0 {
+                                state.held.grow(delta)?;
+                            }
+                        }
+                    } else if !state.valid_rows.is_empty() {
+                        let sel = RowSelection::indices(std::mem::take(&mut state.valid_rows));
+                        for (buf, (col_idx, _)) in state.payload.iter_mut().zip(payload_cols.iter())
+                        {
+                            let before = buf.allocated_bytes();
+                            let selected = block.column(*col_idx)?.selected(sel.clone());
+                            buf.extend_column(&selected)?;
+                            let delta = buf.allocated_bytes().saturating_sub(before);
+                            if delta != 0 {
+                                state.held.grow(delta)?;
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+        };
+
+        let Some(mut workers) = super::parallel::run_scan_workers(
+            self.build_node,
+            self.env,
+            rt,
+            make_worker,
+            step_block,
+        )?
+        else {
+            return Ok(None);
+        };
+
+        let total_rows: usize = workers.iter().map(ScanBuildWorker::len).sum();
+        let mut min_key = u64::MAX;
+        let mut max_key = 0u64;
+        for w in &workers {
+            if w.len() != 0 {
+                min_key = min_key.min(w.min_key);
+                max_key = max_key.max(w.max_key);
+            }
+        }
+        let mut held = Reservation::batched(rt.memory());
+        let table = self.table.as_mut().expect("join table present");
+        table.deadline = rt.deadline();
+
+        if total_rows == 0 {
+            table.index = DirectIndex::Dense {
+                base: 0,
+                heads: Vec::new(),
+            };
+            held.settle();
+            self.held = Some(held);
+            return Ok(Some(Arc::new(
+                self.table.take().expect("join table present"),
+            )));
+        }
+
+        // Unify worker string group dictionaries if `right_groups` is present.
+        let mut remaps: Vec<Vec<u32>> = Vec::new();
+        if has_group {
+            let mut global_map: HashMap<Box<[u8]>, u32> = HashMap::new();
+            remaps.reserve(workers.len());
+            for w in &workers {
+                let mut remap = Vec::with_capacity(w.labels.len());
+                for label in &w.labels {
+                    if let Some(&gid) = global_map.get(label.as_ref()) {
+                        remap.push(gid);
+                    } else {
+                        let gid = table.dictionary.len() as u32;
+                        let val = Value::String(label.clone());
+                        held.grow(row_bytes(std::slice::from_ref(&val)))?;
+                        table.dictionary.push(vec![val]);
+                        global_map.insert(label.clone(), gid);
+                        remap.push(gid);
+                    }
+                }
+                remaps.push(remap);
+            }
+        }
+
+        table.range = Some((min_key, max_key));
+        let span = max_key.checked_sub(min_key).and_then(|n| n.checked_add(1));
+        let mut built_dense = false;
+        if !has_payload
+            && matches!(
+                table.group_mode,
+                DirectGroupMode::RightOnly
+                    | DirectGroupMode::Ungrouped
+                    | DirectGroupMode::LeftOnly { .. }
+            )
+            && table.dictionary.len() < u8::MAX as usize
+            && let Some(span) = span
+            && span <= 16_777_216
+            && span <= (total_rows as u64).saturating_mul(32).max(65_536)
+            && held.grow(span).is_ok()
+        {
+            let mut slots = vec![u8::MAX; span as usize];
+            let mut duplicate = false;
+            if has_group {
+                'fill_grouped: for (w, remap) in workers.iter().zip(&remaps) {
+                    for (&k, &lgid) in w.keys32.iter().zip(&w.gids) {
+                        let slot = &mut slots[(u64::from(k) - min_key) as usize];
+                        if *slot != u8::MAX {
+                            duplicate = true;
+                            break 'fill_grouped;
+                        }
+                        *slot = remap[lgid as usize] as u8;
+                    }
+                    for (&k, &lgid) in w.overflow.iter().zip(&w.gids) {
+                        let slot = &mut slots[(k - min_key) as usize];
+                        if *slot != u8::MAX {
+                            duplicate = true;
+                            break 'fill_grouped;
+                        }
+                        *slot = remap[lgid as usize] as u8;
+                    }
+                }
+            } else {
+                'fill_ungrouped: for w in &workers {
+                    for &k in &w.keys32 {
+                        let slot = &mut slots[(u64::from(k) - min_key) as usize];
+                        if *slot != u8::MAX {
+                            duplicate = true;
+                            break 'fill_ungrouped;
+                        }
+                        *slot = 0;
+                    }
+                    for &k in &w.overflow {
+                        let slot = &mut slots[(k - min_key) as usize];
+                        if *slot != u8::MAX {
+                            duplicate = true;
+                            break 'fill_ungrouped;
+                        }
+                        *slot = 0;
+                    }
+                }
+            }
+            if !duplicate {
+                table.index = DirectIndex::DenseU8 {
+                    base: min_key,
+                    groups: slots,
+                };
+                built_dense = true;
+            } else {
+                held.shrink(span);
+            }
+        } else if total_rows < u32::MAX as usize
+            && let Some(span) = span
+            && span <= 16_777_216
+            && span <= (total_rows as u64).saturating_mul(24).max(65_536)
+            && held
+                .grow(
+                    span.saturating_mul(size_of::<u32>() as u64)
+                        .saturating_add(if has_group {
+                            (total_rows * size_of::<u32>()) as u64
+                        } else {
+                            0
+                        }),
+                )
+                .is_ok()
+        {
+            let mut heads = vec![u32::MAX; span as usize];
+            if has_group {
+                table.row_groups.reserve(total_rows);
+            }
+            let mut pos = 0usize;
+            for (wi, w) in workers.iter_mut().enumerate() {
+                if has_group {
+                    let remap = &remaps[wi];
+                    for &lgid in &w.gids {
+                        table.row_groups.push(remap[lgid as usize]);
+                    }
+                }
+                for &k in &w.keys32 {
+                    if pos % 8192 == 0 {
+                        rt.check_deadline()?;
+                    }
+                    let slot = &mut heads[(u64::from(k) - min_key) as usize];
+                    if *slot != u32::MAX {
+                        let prev = *slot as usize;
+                        *slot = pos as u32;
+                        table.link_duplicate(pos, prev, total_rows, &mut held)?;
+                    } else {
+                        *slot = pos as u32;
+                    }
+                    pos += 1;
+                }
+                for &k in &w.overflow {
+                    if pos % 8192 == 0 {
+                        rt.check_deadline()?;
+                    }
+                    let slot = &mut heads[(k - min_key) as usize];
+                    if *slot != u32::MAX {
+                        let prev = *slot as usize;
+                        *slot = pos as u32;
+                        table.link_duplicate(pos, prev, total_rows, &mut held)?;
+                    } else {
+                        *slot = pos as u32;
+                    }
+                    pos += 1;
+                }
+                let freed = (w.keys32.len() * size_of::<u32>()
+                    + w.overflow.len() * size_of::<u64>()
+                    + w.gids.len() * size_of::<u32>()) as u64;
+                w.keys32 = Vec::new();
+                w.overflow = Vec::new();
+                w.gids = Vec::new();
+                w.held.shrink(freed);
+                w.held.settle();
+            }
+            table.index = DirectIndex::Dense {
+                base: min_key,
+                heads,
+            };
+            built_dense = true;
+        }
+        if !built_dense {
+            if has_group {
+                held.grow((total_rows * size_of::<u32>()) as u64)?;
+                table.row_groups.reserve(total_rows);
+            }
+            let mut heads = HashMap::with_capacity(total_rows);
+            let mut pos = 0usize;
+            for (wi, w) in workers.iter_mut().enumerate() {
+                if has_group {
+                    let remap = &remaps[wi];
+                    for &lgid in &w.gids {
+                        table.row_groups.push(remap[lgid as usize]);
+                    }
+                }
+                for &k in &w.keys32 {
+                    if pos % 8192 == 0 {
+                        rt.check_deadline()?;
+                    }
+                    match heads.entry(u64::from(k)) {
+                        Entry::Vacant(entry) => {
+                            held.grow(size_of::<(u64, usize)>() as u64)?;
+                            entry.insert(pos);
+                        }
+                        Entry::Occupied(mut entry) => {
+                            table.link_duplicate(pos, entry.insert(pos), total_rows, &mut held)?;
+                        }
+                    }
+                    pos += 1;
+                }
+                for &k in &w.overflow {
+                    if pos % 8192 == 0 {
+                        rt.check_deadline()?;
+                    }
+                    match heads.entry(k) {
+                        Entry::Vacant(entry) => {
+                            held.grow(size_of::<(u64, usize)>() as u64)?;
+                            entry.insert(pos);
+                        }
+                        Entry::Occupied(mut entry) => {
+                            table.link_duplicate(pos, entry.insert(pos), total_rows, &mut held)?;
+                        }
+                    }
+                    pos += 1;
+                }
+                let freed = (w.keys32.len() * size_of::<u32>()
+                    + w.overflow.len() * size_of::<u64>()
+                    + w.gids.len() * size_of::<u32>()) as u64;
+                w.keys32 = Vec::new();
+                w.overflow = Vec::new();
+                w.gids = Vec::new();
+                w.held.shrink(freed);
+                w.held.settle();
+            }
+            table.index = DirectIndex::Sparse(heads);
+        }
+
+        if has_payload {
+            let mut merged: Vec<ColumnBuffer> = payload_cols_arc
+                .iter()
+                .map(|(_, ty)| {
+                    let mut buf = ColumnBuffer::new(ty);
+                    buf.reserve(total_rows);
+                    buf
+                })
+                .collect();
+            for w in workers.drain(..) {
+                for (dst, src) in merged.iter_mut().zip(w.payload.into_iter()) {
+                    if src.is_empty() {
+                        continue;
+                    }
+                    let before = dst.allocated_bytes();
+                    dst.extend_column(&Column::new(Arc::new(src)))?;
+                    let delta = dst.allocated_bytes().saturating_sub(before);
+                    if delta != 0 {
+                        held.grow(delta)?;
+                    }
+                }
+                drop(w.held);
+            }
+            let mut columns: Vec<Option<Column>> = vec![None; build_schema.len()];
+            for ((col_idx, _), buf) in payload_cols_arc.iter().zip(merged.into_iter()) {
+                columns[*col_idx] = Some(Column::new(Arc::new(buf)));
+            }
+            table.right_payload = Some(Block::new(build_schema, columns, total_rows)?);
+        } else {
+            drop(workers);
+        }
+        held.settle();
+        self.held = Some(held);
+        Ok(Some(Arc::new(
+            self.table.take().expect("join table present"),
+        )))
     }
 
     fn probe(
@@ -736,55 +4706,113 @@ impl<'e> DirectJoinAggregate<'e> {
         shared: Arc<DirectJoinTable>,
     ) -> Result<super::aggregate::GroupRows<'e>> {
         let memory = rt.memory().clone();
-        let a = Arc::new(coordinator_plan::Aggregate {
-            phase: coordinator_plan::AggregatePhase::Single,
-            key_limit: None,
-            input: Box::new(PlanNode::SingleRow),
-            group_by: self.a.group_by.clone(),
-            group_types: self.a.group_types.clone(),
-            group_collations: self.a.group_collations.clone(),
-            grouping_sets: Vec::new(),
-            totals_set_id: None,
-            aggregates: self.a.aggregates.clone(),
-            having: None,
-        });
+        let a = Arc::clone(&self.probe_agg);
+        let make_worker_state = |shared: &DirectJoinTable,
+                                 a: &coordinator_plan::Aggregate,
+                                 memory: &MemoryTracker|
+         -> Result<(
+            super::aggregate::DenseGroups,
+            Vec<Value>,
+            Vec<u32>,
+            Option<SplitState>,
+            Vec<u64>,
+        )> {
+            let matched = if shared.preserve_build {
+                vec![0u64; shared.row_groups.len().div_ceil(64)]
+            } else {
+                Vec::new()
+            };
+            match &shared.group_mode {
+                DirectGroupMode::Ungrouped | DirectGroupMode::RightOnly => Ok((
+                    super::aggregate::DenseGroups::from_dictionary(a, &shared.dictionary, memory)?,
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                    matched,
+                )),
+                DirectGroupMode::LeftOnly { .. } => Ok((
+                    super::aggregate::DenseGroups::new(a, memory),
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                    matched,
+                )),
+                DirectGroupMode::SplitMixed {
+                    left_types,
+                    left_collations,
+                    ..
+                } => Ok((
+                    super::aggregate::DenseGroups::new(a, memory),
+                    Vec::new(),
+                    Vec::new(),
+                    Some(SplitState::new(
+                        left_types,
+                        left_collations,
+                        shared.dictionary.len(),
+                        a.group_by.len(),
+                        memory,
+                    )),
+                    matched,
+                )),
+            }
+        };
         let init_groups = {
             let shared = Arc::clone(&shared);
             let a = Arc::clone(&a);
             let memory = memory.clone();
-            move || -> Result<(super::aggregate::DenseGroups, Vec<Value>, Vec<u32>)> {
-                let groups = if !shared.mixed && shared.left_groups.is_empty() {
-                    super::aggregate::DenseGroups::from_dictionary(&a, &shared.dictionary, &memory)?
-                } else {
-                    super::aggregate::DenseGroups::new(&a, &memory)
-                };
-                Ok((groups, Vec::new(), Vec::new()))
-            }
+            move || make_worker_state(&shared, &a, &memory)
         };
         let step_block = {
             let shared = Arc::clone(&shared);
             let a = Arc::clone(&a);
-            move |(groups, scratch, ids_buf): &mut (
+            move |(groups, scratch, ids_buf, split, matched): &mut (
                 super::aggregate::DenseGroups,
                 Vec<Value>,
                 Vec<u32>,
+                Option<SplitState>,
+                Vec<u64>,
             ),
                   block: Block,
                   base_first: u128,
                   ctx: &mut super::parallel::WorkerCtx<'_>| {
                 probe_direct_block(
-                    &a, &shared, block, base_first, groups, scratch, ids_buf, ctx,
+                    &a, &shared, block, base_first, groups, scratch, ids_buf, split, matched, ctx,
                 )
             }
         };
-        let partials = if let Some(states) = super::parallel::run_scan_workers(
-            &self.join.left,
-            self.env,
-            rt,
-            init_groups,
-            step_block,
-        )? {
-            states.into_iter().map(|(groups, _, _)| groups).collect()
+        let worker_states = if self.ordered {
+            super::parallel::run_scan_workers_ordered(
+                self.probe_node,
+                self.env,
+                rt,
+                init_groups,
+                step_block,
+            )?
+        } else {
+            super::parallel::run_scan_workers(
+                self.probe_node,
+                self.env,
+                rt,
+                init_groups,
+                step_block,
+            )?
+        };
+        let mut combined_matched = if self.preserve_build {
+            vec![0u64; shared.row_groups.len().div_ceil(64)]
+        } else {
+            Vec::new()
+        };
+        let mut partials = if let Some(states) = worker_states {
+            let mut out = Vec::with_capacity(states.len());
+            for (groups, _, _, _, matched) in states {
+                if self.preserve_build {
+                    for (dst, src) in combined_matched.iter_mut().zip(matched) {
+                        *dst |= src;
+                    }
+                }
+                out.push(groups);
+            }
+            out
         } else {
             let workers = rt
                 .query_settings()
@@ -799,13 +4827,8 @@ impl<'e> DirectJoinAggregate<'e> {
                     .with_session(&session)
                     .with_now_ns(now_ns)
                     .with_resources(memory.clone(), shared.deadline, process);
-                let mut groups = if !shared.mixed && shared.left_groups.is_empty() {
-                    super::aggregate::DenseGroups::from_dictionary(&a, &shared.dictionary, &memory)?
-                } else {
-                    super::aggregate::DenseGroups::new(&a, &memory)
-                };
-                let mut scratch = Vec::new();
-                let mut ids_buf = Vec::new();
+                let (mut groups, mut scratch, mut ids_buf, mut split, mut matched) =
+                    make_worker_state(&shared, &a, &memory)?;
                 let mut block_sequence = 0u64;
                 while let Some(block) = self.left.next_block(rt)? {
                     rt.check_deadline()?;
@@ -817,9 +4840,16 @@ impl<'e> DirectJoinAggregate<'e> {
                         &mut groups,
                         &mut scratch,
                         &mut ids_buf,
+                        &mut split,
+                        &mut matched,
                         &mut ctx,
                     )?;
                     block_sequence += 1;
+                }
+                if self.preserve_build {
+                    for (dst, src) in combined_matched.iter_mut().zip(matched) {
+                        *dst |= src;
+                    }
                 }
                 vec![groups]
             } else {
@@ -859,17 +4889,8 @@ impl<'e> DirectJoinAggregate<'e> {
                                 .with_now_ns(now_ns)
                                 .with_resources(memory.clone(), shared.deadline, process);
                             let result = (|| {
-                                let mut groups = if !shared.mixed && shared.left_groups.is_empty() {
-                                    super::aggregate::DenseGroups::from_dictionary(
-                                        &a,
-                                        &shared.dictionary,
-                                        &memory,
-                                    )?
-                                } else {
-                                    super::aggregate::DenseGroups::new(&a, &memory)
-                                };
-                                let mut scratch = Vec::new();
-                                let mut ids_buf = Vec::new();
+                                let (mut groups, mut scratch, mut ids_buf, mut split, mut matched) =
+                                    make_worker_state(&shared, &a, &memory)?;
                                 for (offset, block) in batch.into_iter().enumerate() {
                                     probe_direct_block(
                                         &a,
@@ -879,10 +4900,12 @@ impl<'e> DirectJoinAggregate<'e> {
                                         &mut groups,
                                         &mut scratch,
                                         &mut ids_buf,
+                                        &mut split,
+                                        &mut matched,
                                         &mut ctx,
                                     )?;
                                 }
-                                Ok::<_, coordinator_types::Error>(groups)
+                                Ok::<_, coordinator_types::Error>((groups, matched))
                             })();
                             let _ = send.send(result);
                         });
@@ -891,7 +4914,14 @@ impl<'e> DirectJoinAggregate<'e> {
                     let mut failure = None;
                     for result in results {
                         match crate::worker::WorkerPool::receive(&result) {
-                            Ok(Ok(groups)) if failure.is_none() => partials.push(groups),
+                            Ok(Ok((groups, matched))) if failure.is_none() => {
+                                if self.preserve_build {
+                                    for (dst, src) in combined_matched.iter_mut().zip(matched) {
+                                        *dst |= src;
+                                    }
+                                }
+                                partials.push(groups);
+                            }
                             Ok(Ok(_)) => {}
                             Ok(Err(error)) => {
                                 cancel.store(true, Ordering::Relaxed);
@@ -916,7 +4946,64 @@ impl<'e> DirectJoinAggregate<'e> {
                 partials
             }
         };
-        if !shared.mixed && shared.left_groups.is_empty() {
+        if self.preserve_build {
+            let mut unmatched_ids = Vec::new();
+            for (pos, &gid) in shared.row_groups.iter().enumerate() {
+                if (combined_matched[pos >> 6] & (1u64 << (pos & 63))) == 0 {
+                    unmatched_ids.push(gid);
+                }
+            }
+            unmatched_ids.extend_from_slice(&shared.always_unmatched_groups);
+            if !unmatched_ids.is_empty() {
+                let probe_schema = self
+                    .left
+                    .schema()
+                    .expect("validated probe schema for outer direct join");
+                let n = unmatched_ids.len();
+                let null_types: Vec<DataType> = probe_schema
+                    .types()
+                    .iter()
+                    .map(DataType::make_nullable)
+                    .collect();
+                let null_cols: Vec<Option<Column>> = null_types
+                    .iter()
+                    .map(|ty| Some(Column::constant(ty.clone(), Value::Null, n)))
+                    .collect();
+                let null_block = Block::new(Arc::new(BlockSchema::new(null_types)), null_cols, n)?;
+                let mut groups = super::aggregate::DenseGroups::from_dictionary(
+                    &a,
+                    &shared.dictionary,
+                    &memory,
+                )?;
+                for (row, &gid) in unmatched_ids.iter().enumerate() {
+                    groups.note_group_first(gid, (u128::MAX - n as u128) + row as u128);
+                }
+                let mut scratch = Vec::new();
+                let mut eval_ctx = EvalCtx {
+                    rt,
+                    env: self.env,
+                    outer: NO_OUTER,
+                };
+                groups.ingest_group_ids(
+                    &a,
+                    &mut eval_ctx,
+                    &null_block,
+                    &unmatched_ids,
+                    &mut scratch,
+                )?;
+                partials.push(groups);
+            }
+        }
+        if matches!(shared.group_mode, DirectGroupMode::Ungrouped) {
+            if partials.is_empty() {
+                partials.push(super::aggregate::DenseGroups::from_dictionary(
+                    &a,
+                    &shared.dictionary,
+                    &memory,
+                )?);
+            }
+            // SQL ungrouped aggregates always emit one row even when zero join rows match.
+            partials[0].note_group_first(0, u128::MAX - 1);
             super::aggregate::merge_dense_dictionary(
                 self.a,
                 &shared.dictionary,
@@ -924,6 +5011,17 @@ impl<'e> DirectJoinAggregate<'e> {
                 self.env,
                 rt,
             )
+        } else if matches!(shared.group_mode, DirectGroupMode::RightOnly) {
+            super::aggregate::merge_dense_dictionary(
+                self.a,
+                &shared.dictionary,
+                partials,
+                self.env,
+                rt,
+            )
+        } else if self.ordered {
+            let merged = super::aggregate::merge_dense_flat(self.a, partials, rt)?;
+            Ok(super::aggregate::GroupRows::dense(self.a, self.env, merged))
         } else {
             super::aggregate::merge_dense_groups(self.a, partials, self.env, rt)
         }
@@ -950,6 +5048,184 @@ fn check_direct_control(table: &DirectJoinTable) -> Result<()> {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn try_ingest_fused_split_block(
+    a: &coordinator_plan::Aggregate,
+    table: &DirectJoinTable,
+    block: &Block,
+    keys: &[u64],
+    left_ids: &[u32],
+    first_key: u64,
+    last_key: u64,
+    heads: Option<&[u32]>,
+    base_first: u128,
+    groups: &mut super::aggregate::DenseGroups,
+    split: &mut SplitState,
+) -> Result<bool> {
+    if split.use_sparse || keys.len() != block.rows() || left_ids.len() != keys.len() {
+        return Ok(false);
+    }
+    let Some((_has_count, float_reg)) = groups.fused_count_float_target(a) else {
+        return Ok(false);
+    };
+    let float_vals: Option<&[f64]> = if let Some(reg) = float_reg {
+        let col = block.column(reg)?;
+        let Some((buffer, selection)) = col.buffer() else {
+            return Ok(false);
+        };
+        let view = buffer.view();
+        if view.nulls.is_some() {
+            return Ok(false);
+        }
+        let ColumnView::Float64(vals) = view.values else {
+            return Ok(false);
+        };
+        let Some(vals) = selection.contiguous(vals) else {
+            return Ok(false);
+        };
+        if vals.len() != keys.len() {
+            return Ok(false);
+        }
+        Some(vals)
+    } else {
+        None
+    };
+    let initial_groups = groups.group_count();
+    split.cnt_buf.clear();
+    split.cnt_buf.resize(initial_groups, 0);
+    if float_vals.is_some() {
+        split.sum_buf.clear();
+        split.sum_buf.resize(initial_groups, 0.0);
+    }
+    let span = last_key - first_key;
+    let right_len = split.right_len;
+    let row_groups = table.row_groups.as_slice();
+    match (heads, float_vals) {
+        (None, None) => {
+            for (row, &key) in keys.iter().enumerate() {
+                let off = key.wrapping_sub(first_key);
+                if off <= span {
+                    let rg = row_groups[off as usize];
+                    let lg = left_ids[row];
+                    let slot = lg as usize * right_len + rg as usize;
+                    let mut gid = split.flat[slot];
+                    if gid == u32::MAX {
+                        gid = split.insert_pair_flat(
+                            slot,
+                            lg,
+                            rg,
+                            base_first + row as u128,
+                            table,
+                            groups,
+                            a,
+                        )?;
+                        let g = gid as usize;
+                        if g >= split.cnt_buf.len() {
+                            split.cnt_buf.resize(g + 1, 0);
+                        }
+                    }
+                    split.cnt_buf[gid as usize] += 1;
+                }
+            }
+        }
+        (None, Some(vals)) => {
+            for (row, (&key, &val)) in keys.iter().zip(vals).enumerate() {
+                let off = key.wrapping_sub(first_key);
+                if off <= span {
+                    let rg = row_groups[off as usize];
+                    let lg = left_ids[row];
+                    let slot = lg as usize * right_len + rg as usize;
+                    let mut gid = split.flat[slot];
+                    if gid == u32::MAX {
+                        gid = split.insert_pair_flat(
+                            slot,
+                            lg,
+                            rg,
+                            base_first + row as u128,
+                            table,
+                            groups,
+                            a,
+                        )?;
+                        let g = gid as usize;
+                        if g >= split.cnt_buf.len() {
+                            split.cnt_buf.resize(g + 1, 0);
+                            split.sum_buf.resize(g + 1, 0.0);
+                        }
+                    }
+                    let g = gid as usize;
+                    split.cnt_buf[g] += 1;
+                    split.sum_buf[g] += val;
+                }
+            }
+        }
+        (Some(heads), None) => {
+            for (row, &key) in keys.iter().enumerate() {
+                let off = key.wrapping_sub(first_key);
+                if off <= span {
+                    let pos = heads[off as usize];
+                    if pos != u32::MAX {
+                        let rg = row_groups[pos as usize];
+                        let lg = left_ids[row];
+                        let slot = lg as usize * right_len + rg as usize;
+                        let mut gid = split.flat[slot];
+                        if gid == u32::MAX {
+                            gid = split.insert_pair_flat(
+                                slot,
+                                lg,
+                                rg,
+                                base_first + row as u128,
+                                table,
+                                groups,
+                                a,
+                            )?;
+                            let g = gid as usize;
+                            if g >= split.cnt_buf.len() {
+                                split.cnt_buf.resize(g + 1, 0);
+                            }
+                        }
+                        split.cnt_buf[gid as usize] += 1;
+                    }
+                }
+            }
+        }
+        (Some(heads), Some(vals)) => {
+            for (row, (&key, &val)) in keys.iter().zip(vals).enumerate() {
+                let off = key.wrapping_sub(first_key);
+                if off <= span {
+                    let pos = heads[off as usize];
+                    if pos != u32::MAX {
+                        let rg = row_groups[pos as usize];
+                        let lg = left_ids[row];
+                        let slot = lg as usize * right_len + rg as usize;
+                        let mut gid = split.flat[slot];
+                        if gid == u32::MAX {
+                            gid = split.insert_pair_flat(
+                                slot,
+                                lg,
+                                rg,
+                                base_first + row as u128,
+                                table,
+                                groups,
+                                a,
+                            )?;
+                            let g = gid as usize;
+                            if g >= split.cnt_buf.len() {
+                                split.cnt_buf.resize(g + 1, 0);
+                                split.sum_buf.resize(g + 1, 0.0);
+                            }
+                        }
+                        let g = gid as usize;
+                        split.cnt_buf[g] += 1;
+                        split.sum_buf[g] += val;
+                    }
+                }
+            }
+        }
+    }
+    groups.flush_fused_totals(&split.cnt_buf, &split.sum_buf);
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn probe_direct_block<C: EvalContext>(
     a: &coordinator_plan::Aggregate,
     table: &DirectJoinTable,
@@ -958,8 +5234,13 @@ fn probe_direct_block<C: EvalContext>(
     groups: &mut super::aggregate::DenseGroups,
     scratch: &mut Vec<Value>,
     ids_buf: &mut Vec<u32>,
+    split: &mut Option<SplitState>,
+    matched: &mut [u64],
     ctx: &mut C,
 ) -> Result<()> {
+    if (!table.preserve_probe && table.range.is_none()) || block.is_empty() {
+        return Ok(());
+    }
     let computed;
     let keys = if let EvalExpr::Column(register) = &table.left_key {
         block.column(*register)?
@@ -967,15 +5248,130 @@ fn probe_direct_block<C: EvalContext>(
         computed = eval_block(&table.left_key, &table.key_type, &block, ctx)?;
         &computed
     };
+    if let DirectIndex::FloatInt {
+        dense_base,
+        dense_unique,
+        heads,
+    } = &table.index
+    {
+        return probe_direct_float_int_block(
+            a,
+            table,
+            &block,
+            keys,
+            *dense_base,
+            dense_unique,
+            heads,
+            base_first,
+            groups,
+            scratch,
+            split,
+            matched,
+            ctx,
+        );
+    }
+    if let DirectIndex::TextInt {
+        short_labels,
+        long_labels,
+        heads_packed,
+        heads_wide,
+    } = &table.index
+    {
+        return probe_direct_text_int_block(
+            a,
+            table,
+            &block,
+            keys,
+            short_labels,
+            long_labels,
+            heads_packed,
+            heads_wide,
+            base_first,
+            groups,
+            scratch,
+            split,
+            matched,
+            ctx,
+        );
+    }
+    if let DirectIndex::StringTable { short, long } = &table.index {
+        return probe_direct_string_block(
+            a, table, &block, keys, short, long, base_first, groups, scratch, split, matched, ctx,
+        );
+    }
     if let Some((buffer, selection)) = keys.buffer() {
         let view = buffer.view();
         if view.nulls.is_none()
             && let ColumnView::UInt64(values) = view.values
         {
+            if let DirectIndex::DenseU8 {
+                base,
+                groups: slots,
+            } = &table.index
+            {
+                let mut matched_rows = Vec::new();
+                ids_buf.clear();
+                match selection {
+                    RowSelection::All => {
+                        for (row, &k) in values.iter().enumerate() {
+                            if let Some(&g) =
+                                k.checked_sub(*base).and_then(|o| slots.get(o as usize))
+                                && g != u8::MAX
+                            {
+                                matched_rows.push(row as u32);
+                                ids_buf.push(u32::from(g));
+                            }
+                        }
+                    }
+                    RowSelection::Range { start, end } => {
+                        for (row, &k) in values[*start as usize..*end as usize].iter().enumerate() {
+                            if let Some(&g) =
+                                k.checked_sub(*base).and_then(|o| slots.get(o as usize))
+                                && g != u8::MAX
+                            {
+                                matched_rows.push(row as u32);
+                                ids_buf.push(u32::from(g));
+                            }
+                        }
+                    }
+                    RowSelection::Indices(indices) => {
+                        for (row, &src) in indices.iter().enumerate() {
+                            let k = values[src as usize];
+                            if let Some(&g) =
+                                k.checked_sub(*base).and_then(|o| slots.get(o as usize))
+                                && g != u8::MAX
+                            {
+                                matched_rows.push(row as u32);
+                                ids_buf.push(u32::from(g));
+                            }
+                        }
+                    }
+                }
+                if matched_rows.is_empty() {
+                    return Ok(());
+                }
+                if matches!(table.group_mode, DirectGroupMode::LeftOnly { .. }) {
+                    let sel = RowSelection::indices(matched_rows);
+                    let selected = block.selected(sel.clone())?;
+                    let created = groups.ingest_block(a, ctx, &selected, scratch)?;
+                    groups.extend_first(
+                        created
+                            .into_iter()
+                            .map(|i| base_first + sel.source_row(i) as u128),
+                    );
+                    return Ok(());
+                }
+                if !groups.all_groups_seen() {
+                    for (&row, &gid) in matched_rows.iter().zip(ids_buf.iter()) {
+                        groups.note_group_first(gid, base_first + row as u128);
+                    }
+                }
+                let selected = block.selected(RowSelection::indices(matched_rows))?;
+                return groups.ingest_group_ids(a, ctx, &selected, ids_buf, scratch);
+            }
             // When both key sequences are consecutive, a whole probe block joins
             // to a single payload slice. Its row positions and group ids stay aligned.
             if matches!(table.index, DirectIndex::Consecutive)
-                && (table.mixed || !table.left_groups.is_empty())
                 && table.right_positions.is_empty()
                 && let (Some(payload), Some((first, last))) = (&table.right_payload, table.range)
                 && let Some(keys) = contiguous(values, selection)
@@ -1001,17 +5397,49 @@ fn probe_direct_block<C: EvalContext>(
                     let offset = (start - first) as usize;
                     let right = payload.slice(offset..offset + keys.len())?;
                     let joined = with_join_payload(&block, &right)?;
-                    let base = base_first;
-                    if table.mixed {
-                        let created = groups.ingest_block(a, ctx, &joined, scratch)?;
-                        groups.extend_first(created.into_iter().map(|row| base + row as u128));
-                        return Ok(());
+                    match &table.group_mode {
+                        DirectGroupMode::Ungrouped => {
+                            groups.note_group_first(0, base_first);
+                            ids_buf.clear();
+                            ids_buf.resize(keys.len(), 0);
+                            return groups.ingest_group_ids(a, ctx, &joined, ids_buf, scratch);
+                        }
+                        DirectGroupMode::RightOnly => {
+                            let ids = &table.row_groups[offset..offset + keys.len()];
+                            if !groups.all_groups_seen() {
+                                for (row, &id) in ids.iter().enumerate() {
+                                    groups.note_group_first(id, base_first + row as u128);
+                                }
+                            }
+                            return groups.ingest_group_ids(a, ctx, &joined, ids, scratch);
+                        }
+                        DirectGroupMode::LeftOnly { exprs } => {
+                            let ids = prepare_left_groups(exprs, &block, groups, ctx)?;
+                            for (row, &id) in ids.iter().enumerate() {
+                                groups.note_group_first(id, base_first + row as u128);
+                            }
+                            return groups.ingest_group_ids(a, ctx, &joined, &ids, scratch);
+                        }
+                        DirectGroupMode::SplitMixed { left_exprs, .. } => {
+                            let split = split.as_mut().expect("split state present");
+                            let left_ids = split.intern_left(left_exprs, &block, ctx)?;
+                            ids_buf.clear();
+                            ids_buf.reserve(keys.len());
+                            for (row, &lg) in left_ids.iter().enumerate() {
+                                let rg = table.row_groups[offset + row];
+                                let gid = split.resolve_pair(
+                                    lg,
+                                    rg,
+                                    base_first + row as u128,
+                                    table,
+                                    groups,
+                                    a,
+                                )?;
+                                ids_buf.push(gid);
+                            }
+                            return groups.ingest_group_ids(a, ctx, &joined, ids_buf, scratch);
+                        }
                     }
-                    let ids = prepare_left_groups(table, &block, groups)?;
-                    for (row, &id) in ids.iter().enumerate() {
-                        groups.note_group_first(id, base + row as u128);
-                    }
-                    return groups.ingest_group_ids(a, ctx, &joined, &ids, scratch);
                 }
             }
             // A strided build has exactly one row per matching key. Collect the
@@ -1022,9 +5450,19 @@ fn probe_direct_block<C: EvalContext>(
                 mask,
                 shift,
             } = &table.index
-                && table.left_groups.is_empty()
+                && !table.preserve_probe
+                && !matches!(table.group_mode, DirectGroupMode::LeftOnly { .. })
                 && let Some(keys) = contiguous(values, selection)
             {
+                let left_ids = match &table.group_mode {
+                    DirectGroupMode::SplitMixed { left_exprs, .. } => Some(
+                        split
+                            .as_mut()
+                            .expect("split state present")
+                            .intern_left(left_exprs, &block, ctx)?,
+                    ),
+                    _ => None,
+                };
                 let mut rows = Vec::new();
                 let mut build_rows = Vec::new();
                 let mut ids = Vec::new();
@@ -1036,12 +5474,33 @@ fn probe_direct_block<C: EvalContext>(
                         if delta > last - first || delta & mask != 0 {
                             continue;
                         }
+                        let row = chunk * 4096 + offset;
                         let slot = (delta >> shift) as usize;
-                        if !table.mixed {
-                            let group = table.row_groups[slot];
-                            groups.note_group_first(group, base + rows.len() as u128);
-                            ids.push(group);
+                        if !matched.is_empty() {
+                            matched[slot >> 6] |= 1u64 << (slot & 63);
                         }
+                        let rg = if matches!(table.group_mode, DirectGroupMode::Ungrouped) {
+                            0
+                        } else {
+                            table.row_groups[slot]
+                        };
+                        let gid = match &left_ids {
+                            None => {
+                                groups.note_group_first(rg, base + rows.len() as u128);
+                                rg
+                            }
+                            Some(left_ids) => {
+                                split.as_mut().expect("split state present").resolve_pair(
+                                    left_ids[row],
+                                    rg,
+                                    base + rows.len() as u128,
+                                    table,
+                                    groups,
+                                    a,
+                                )?
+                            }
+                        };
+                        ids.push(gid);
                         if table.right_payload.is_some() {
                             build_rows.push(if table.right_positions.is_empty() {
                                 slot as u32
@@ -1049,26 +5508,113 @@ fn probe_direct_block<C: EvalContext>(
                                 table.right_positions[slot]
                             });
                         }
-                        rows.push((chunk * 4096 + offset) as u32);
+                        rows.push(row as u32);
                     }
                 }
                 if rows.is_empty() {
                     return Ok(());
                 }
                 let selected = select_join_matches(&block, table, rows, build_rows)?;
-                if table.mixed {
-                    let created = groups.ingest_block(a, ctx, &selected, scratch)?;
-                    groups.extend_first(created.into_iter().map(|row| base + row as u128));
+                return groups.ingest_group_ids(a, ctx, &selected, &ids, scratch);
+            }
+            // Zero-allocation L1 fused path for compact `RightOnly` dictionaries (<= 128 groups)
+            // with unfiltered `count()` and/or `Float64` `sum`/`avg`, supporting both contiguous
+            // and `PREWHERE`-filtered (`RowSelection::Indices`) blocks and both `INNER` and
+            // `preserve_probe` (`LEFT`/`RIGHT`) outer joins.
+            const STACK_GROUPS: usize = 128;
+            if matches!(table.group_mode, DirectGroupMode::RightOnly)
+                && table.right_payload.is_none()
+                && table.next_rows.is_empty()
+                && groups.group_count() > 0
+                && groups.group_count() <= STACK_GROUPS
+                && matches!(
+                    table.index,
+                    DirectIndex::Consecutive | DirectIndex::Dense { .. }
+                )
+                && let Some((_has_count, float_reg)) = groups.fused_count_float_target(a)
+            {
+                let float_col: Option<(&[f64], &RowSelection)> = if let Some(reg) = float_reg {
+                    let col = block.column(reg)?;
+                    if let Some((fbuf, fsel)) = col.buffer()
+                        && fbuf.view().nulls.is_none()
+                        && let ColumnView::Float64(fvals) = fbuf.view().values
+                    {
+                        Some((fvals, fsel))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if float_reg.is_none() || float_col.is_some() {
+                    let groups_len = groups.group_count();
+                    let mut local_cnt = [0u64; STACK_GROUPS];
+                    let mut local_sum = [0.0f64; STACK_GROUPS];
+                    let all_seen = groups.all_groups_seen();
+                    let row_groups = table.row_groups.as_slice();
+                    let track_matched = !matched.is_empty();
+                    let unmatched_g = table
+                        .preserve_probe
+                        .then(|| table.unmatched_right_gid.expect("unmatched right gid") as usize);
+                    let heads_opt = match &table.index {
+                        DirectIndex::Consecutive => None,
+                        DirectIndex::Dense { heads, .. } => Some(heads.as_slice()),
+                        _ => unreachable!(),
+                    };
+                    let range_opt = table.range;
+                    for row in 0..block.rows() {
+                        let k = values[selection.source_row(row)];
+                        let g = if let Some((first, last)) = range_opt {
+                            let off = k.wrapping_sub(first);
+                            if off <= last - first {
+                                let pos = match heads_opt {
+                                    None => off as usize,
+                                    Some(heads) => {
+                                        let h = heads[off as usize];
+                                        if h == u32::MAX {
+                                            usize::MAX
+                                        } else {
+                                            h as usize
+                                        }
+                                    }
+                                };
+                                if pos != usize::MAX {
+                                    if track_matched {
+                                        matched[pos >> 6] |= 1u64 << (pos & 63);
+                                    }
+                                    row_groups[pos] as usize
+                                } else if let Some(ug) = unmatched_g {
+                                    ug
+                                } else {
+                                    continue;
+                                }
+                            } else if let Some(ug) = unmatched_g {
+                                ug
+                            } else {
+                                continue;
+                            }
+                        } else if let Some(ug) = unmatched_g {
+                            ug
+                        } else {
+                            continue;
+                        };
+                        if !all_seen {
+                            groups.note_group_first(g as u32, base_first + row as u128);
+                        }
+                        local_cnt[g] += 1;
+                        if let Some((fvals, fsel)) = float_col {
+                            local_sum[g] += fvals[fsel.source_row(row)];
+                        }
+                    }
+                    groups.flush_fused_totals(&local_cnt[..groups_len], &local_sum[..groups_len]);
                     return Ok(());
                 }
-                return groups.ingest_group_ids(a, ctx, &selected, &ids, scratch);
             }
             // A unique consecutive or dense build range maps each matching probe directly
             // to its aggregate group. No joined row addresses or payload are needed.
-            if !table.mixed
-                && table.left_groups.is_empty()
-                && table.right_payload.is_none()
+            if table.right_payload.is_none()
                 && table.next_rows.is_empty()
+                && !table.preserve_probe
                 && let Some((first, last)) = table.range
                 && let Some(keys) = contiguous(values, selection)
             {
@@ -1080,59 +5626,234 @@ fn probe_direct_block<C: EvalContext>(
                     _ => None,
                 };
                 if let Some(heads) = heads {
-                    if groups.try_ingest_fused_join_block(
-                        a,
-                        &block,
-                        keys,
-                        first,
-                        last,
-                        heads,
-                        &table.row_groups,
-                        base_first,
-                    )? {
-                        return Ok(());
-                    }
-                    if heads.is_none() {
-                        ids_buf.clear();
-                        ids_buf.reserve(keys.len());
-                        for &key in keys {
-                            if key < first || key > last {
-                                break;
+                    match &table.group_mode {
+                        DirectGroupMode::Ungrouped => {
+                            ids_buf.clear();
+                            ids_buf.reserve(keys.len());
+                            for &key in keys {
+                                if key < first || key > last {
+                                    break;
+                                }
+                                if let Some(h) = heads
+                                    && h[(key - first) as usize] == u32::MAX
+                                {
+                                    break;
+                                }
+                                ids_buf.push(0);
                             }
-                            ids_buf.push(table.row_groups[(key - first) as usize]);
+                            if ids_buf.len() == keys.len() {
+                                groups.note_group_first(0, base_first);
+                                return groups.ingest_group_ids(a, ctx, &block, ids_buf, scratch);
+                            }
                         }
-                        if ids_buf.len() == keys.len() {
-                            if !groups.all_groups_seen() {
-                                for (row, &group) in ids_buf.iter().enumerate() {
-                                    groups.note_group_first(group, base_first + row as u128);
+                        DirectGroupMode::RightOnly => {
+                            let matched_opt = if matched.is_empty() {
+                                None
+                            } else {
+                                Some(&mut *matched)
+                            };
+                            if groups.try_ingest_fused_join_block(
+                                a,
+                                &block,
+                                keys,
+                                first,
+                                last,
+                                heads,
+                                &table.row_groups,
+                                base_first,
+                                matched_opt,
+                            )? {
+                                return Ok(());
+                            }
+                            if heads.is_none() {
+                                ids_buf.clear();
+                                ids_buf.reserve(keys.len());
+                                for &key in keys {
+                                    if key < first || key > last {
+                                        break;
+                                    }
+                                    ids_buf.push(table.row_groups[(key - first) as usize]);
+                                }
+                                if ids_buf.len() == keys.len() {
+                                    if !matched.is_empty() {
+                                        for &key in keys {
+                                            let pos = (key - first) as usize;
+                                            matched[pos >> 6] |= 1u64 << (pos & 63);
+                                        }
+                                    }
+                                    if !groups.all_groups_seen() {
+                                        for (row, &group) in ids_buf.iter().enumerate() {
+                                            groups
+                                                .note_group_first(group, base_first + row as u128);
+                                        }
+                                    }
+                                    return groups
+                                        .ingest_group_ids(a, ctx, &block, ids_buf, scratch);
                                 }
                             }
-                            return groups.ingest_group_ids(a, ctx, &block, ids_buf, scratch);
                         }
+                        DirectGroupMode::SplitMixed { left_exprs, .. } => {
+                            let split = split.as_mut().expect("split state present");
+                            let left_ids = split.intern_left(left_exprs, &block, ctx)?;
+                            if try_ingest_fused_split_block(
+                                a, table, &block, keys, &left_ids, first, last, heads, base_first,
+                                groups, split,
+                            )? {
+                                return Ok(());
+                            }
+                            if heads.is_none() {
+                                ids_buf.clear();
+                                ids_buf.reserve(keys.len());
+                                let mut all_matched = true;
+                                for (row, &key) in keys.iter().enumerate() {
+                                    if key < first || key > last {
+                                        all_matched = false;
+                                        break;
+                                    }
+                                    let rg = table.row_groups[(key - first) as usize];
+                                    let gid = split.resolve_pair(
+                                        left_ids[row],
+                                        rg,
+                                        base_first + row as u128,
+                                        table,
+                                        groups,
+                                        a,
+                                    )?;
+                                    ids_buf.push(gid);
+                                }
+                                if all_matched {
+                                    return groups
+                                        .ingest_group_ids(a, ctx, &block, ids_buf, scratch);
+                                }
+                            }
+                        }
+                        DirectGroupMode::LeftOnly { .. } => {}
                     }
                 }
             }
-            return probe_direct_rows(a, table, &block, base_first, groups, scratch, ctx, |row| {
-                Ok(Some(values[selection.source_row(row)]))
-            });
+            return probe_direct_rows(
+                a,
+                table,
+                &block,
+                base_first,
+                groups,
+                scratch,
+                split,
+                matched,
+                ctx,
+                |row| Ok(Some(values[selection.source_row(row)])),
+            );
         }
     }
-    probe_direct_rows(a, table, &block, base_first, groups, scratch, ctx, |row| {
-        integer_value(keys, row)
-    })
+    probe_direct_rows(
+        a,
+        table,
+        &block,
+        base_first,
+        groups,
+        scratch,
+        split,
+        matched,
+        ctx,
+        |row| integer_value(keys, row),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn probe_direct_rows<C: EvalContext>(
+fn probe_direct_string_block<C: EvalContext>(
     a: &coordinator_plan::Aggregate,
     table: &DirectJoinTable,
     block: &Block,
+    keys: &Column,
+    short: &HashMap<u128, usize>,
+    long: &HashMap<Box<[u8]>, usize>,
     base_first: u128,
     groups: &mut super::aggregate::DenseGroups,
     scratch: &mut Vec<Value>,
+    split: &mut Option<SplitState>,
+    matched: &mut [u64],
     ctx: &mut C,
-    mut key: impl FnMut(usize) -> Result<Option<u64>>,
 ) -> Result<()> {
+    #[inline]
+    fn lookup_string(
+        bytes: &[u8],
+        short: &HashMap<u128, usize>,
+        long: &HashMap<Box<[u8]>, usize>,
+    ) -> Option<usize> {
+        if let Some(k) = direct_short_string_key(bytes) {
+            short.get(&k).copied()
+        } else {
+            long.get(bytes).copied()
+        }
+    }
+
+    // Fused zero-allocation fast path for unique string keys grouped on the build side.
+    const STACK_GROUPS: usize = 128;
+    if matches!(table.group_mode, DirectGroupMode::RightOnly)
+        && table.right_payload.is_none()
+        && table.next_rows.is_empty()
+        && groups.group_count() > 0
+        && groups.group_count() <= STACK_GROUPS
+        && let Some((str_buf, str_sel)) = keys.buffer()
+        && str_buf.view().nulls.is_none()
+        && let ColumnView::Strings {
+            ends: str_ends,
+            bytes: str_bytes,
+        } = str_buf.view().values
+        && let Some((_has_count, float_reg)) = groups.fused_count_float_target(a)
+    {
+        let float_col: Option<(&[f64], &RowSelection)> = if let Some(reg) = float_reg {
+            let col = block.column(reg)?;
+            if let Some((buf, sel)) = col.buffer()
+                && buf.view().nulls.is_none()
+                && let ColumnView::Float64(vals) = buf.view().values
+            {
+                Some((vals, sel))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if float_reg.is_none() || float_col.is_some() {
+            let groups_len = groups.group_count();
+            let mut local_cnt = [0u64; STACK_GROUPS];
+            let mut local_sum = [0.0f64; STACK_GROUPS];
+            let all_seen = groups.all_groups_seen();
+            let row_groups = table.row_groups.as_slice();
+            let track_matched = !matched.is_empty();
+            for row in 0..block.rows() {
+                if row % 1024 == 0 {
+                    check_direct_control(table)?;
+                }
+                let s_row = str_sel.source_row(row);
+                let start = if s_row == 0 {
+                    0
+                } else {
+                    str_ends.end(s_row - 1)
+                };
+                let slice = &str_bytes[start..str_ends.end(s_row)];
+                let Some(pos) = lookup_string(slice, short, long) else {
+                    continue;
+                };
+                if track_matched {
+                    matched[pos >> 6] |= 1u64 << (pos & 63);
+                }
+                let g = row_groups[pos] as usize;
+                if !all_seen {
+                    groups.note_group_first(g as u32, base_first + row as u128);
+                }
+                local_cnt[g] += 1;
+                if let Some((vals, sel)) = float_col {
+                    local_sum[g] += vals[sel.source_row(row)];
+                }
+            }
+            groups.flush_fused_totals(&local_cnt[..groups_len], &local_sum[..groups_len]);
+            return Ok(());
+        }
+    }
+
+    // General path supporting SplitMixed, LeftOnly, build-side payloads, and duplicate keys.
     const MATCH_BATCH: usize = 65_536;
     let capacity = if table.next_rows.is_empty() {
         block.rows()
@@ -1140,91 +5861,63 @@ fn probe_direct_rows<C: EvalContext>(
         block.rows().min(MATCH_BATCH)
     };
     let mut rows = Vec::with_capacity(capacity);
-    let mut group_ids = if table.mixed {
-        Vec::new()
-    } else {
-        Vec::with_capacity(capacity)
-    };
+    let mut group_ids = Vec::with_capacity(capacity);
     let mut right_rows = Vec::new();
-    let left_group_ids = prepare_left_groups(table, block, groups)?;
-    let mut ingest = |groups: &mut super::aggregate::DenseGroups,
-                      selected: &Block,
-                      ids: &[u32],
-                      end: u128|
-     -> Result<()> {
-        if table.mixed {
-            let first = base_first + (end - selected.rows() as u128);
-            let created = groups.ingest_block(a, ctx, selected, scratch)?;
-            groups.extend_first(created.into_iter().map(|r| first + r as u128));
-        } else {
-            groups.ingest_group_ids(a, ctx, selected, ids, scratch)?;
-        }
-        Ok(())
+    let left_group_ids = match &table.group_mode {
+        DirectGroupMode::Ungrouped | DirectGroupMode::RightOnly => Vec::new(),
+        DirectGroupMode::LeftOnly { exprs } => prepare_left_groups(exprs, block, groups, ctx)?,
+        DirectGroupMode::SplitMixed { left_exprs, .. } => split
+            .as_mut()
+            .expect("split state present")
+            .intern_left(left_exprs, block, ctx)?,
     };
+    let read = keys.string_reader();
+    let nullable = keys.data_type().holds_null();
     let mut sequence = 0u128;
-    #[allow(clippy::needless_range_loop)]
     for row in 0..block.rows() {
         if row % 256 == 0 {
             check_direct_control(table)?;
         }
-        let Some(key) = key(row)? else {
+        if nullable && keys.is_null(row) {
+            continue;
+        }
+        let Some(slice) = read(row) else {
             continue;
         };
-        let mut current = match &table.index {
-            DirectIndex::Consecutive => {
-                let Some((first, last)) = table.range else {
-                    continue;
-                };
-                if !(first..=last).contains(&key) {
-                    continue;
-                }
-                (key - first) as usize
-            }
-            DirectIndex::Strided {
-                first,
-                last,
-                mask,
-                shift,
-            } => {
-                if key < *first || key > *last {
-                    continue;
-                }
-                let offset = key - first;
-                if offset & mask != 0 {
-                    continue;
-                }
-                (offset >> shift) as usize
-            }
-            DirectIndex::Dense { base, heads } => {
-                let Some(offset) = key.checked_sub(*base).and_then(|i| usize::try_from(i).ok())
-                else {
-                    continue;
-                };
-                let Some(&head) = heads.get(offset) else {
-                    continue;
-                };
-                if head == usize::MAX {
-                    continue;
-                }
-                head
-            }
-            DirectIndex::Sparse(heads) => {
-                let Some(&head) = heads.get(&key) else {
-                    continue;
-                };
-                head
-            }
+        let Some(mut current) = lookup_string(slice, short, long) else {
+            continue;
         };
         loop {
-            if !table.mixed {
-                let dictionary = if table.left_groups.is_empty() {
-                    table.row_groups[current]
-                } else {
-                    left_group_ids[row]
-                };
-                groups.note_group_first(dictionary, base_first + sequence);
-                group_ids.push(dictionary);
+            if !matched.is_empty() {
+                matched[current >> 6] |= 1u64 << (current & 63);
             }
+            let gid = match &table.group_mode {
+                DirectGroupMode::Ungrouped => {
+                    groups.note_group_first(0, base_first + sequence);
+                    0
+                }
+                DirectGroupMode::RightOnly => {
+                    let dictionary = table.row_groups[current];
+                    groups.note_group_first(dictionary, base_first + sequence);
+                    dictionary
+                }
+                DirectGroupMode::LeftOnly { .. } => {
+                    let dictionary = left_group_ids[row];
+                    groups.note_group_first(dictionary, base_first + sequence);
+                    dictionary
+                }
+                DirectGroupMode::SplitMixed { .. } => {
+                    split.as_mut().expect("split state present").resolve_pair(
+                        left_group_ids[row],
+                        table.row_groups[current],
+                        base_first + sequence,
+                        table,
+                        groups,
+                        a,
+                    )?
+                }
+            };
+            group_ids.push(gid);
             rows.push(row as u32);
             if table.right_payload.is_some() {
                 right_rows.push(if table.right_positions.is_empty() {
@@ -1245,7 +5938,670 @@ fn probe_direct_rows<C: EvalContext>(
                     std::mem::take(&mut rows),
                     std::mem::take(&mut right_rows),
                 )?;
-                ingest(groups, &selected, &group_ids, sequence)?;
+                groups.ingest_group_ids(a, ctx, &selected, &group_ids, scratch)?;
+                group_ids.clear();
+            }
+            current = table.next_rows[current];
+            if current == usize::MAX {
+                break;
+            }
+        }
+    }
+    if rows.is_empty() {
+        return Ok(());
+    }
+    if table.next_rows.is_empty() && table.right_payload.is_none() && rows.len() == block.rows() {
+        return groups.ingest_group_ids(a, ctx, block, &group_ids, scratch);
+    }
+    let selected = select_join_matches(block, table, rows, right_rows)?;
+    groups.ingest_group_ids(a, ctx, &selected, &group_ids, scratch)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn probe_direct_float_int_block<C: EvalContext>(
+    a: &coordinator_plan::Aggregate,
+    table: &DirectJoinTable,
+    block: &Block,
+    int_keys: &Column,
+    dense_base: u64,
+    dense_unique: &[(u64, usize)],
+    heads: &HashMap<(u64, u64), usize>,
+    base_first: u128,
+    groups: &mut super::aggregate::DenseGroups,
+    scratch: &mut Vec<Value>,
+    split: &mut Option<SplitState>,
+    matched: &mut [u64],
+    ctx: &mut C,
+) -> Result<()> {
+    let float_expr = table
+        .left_float_key
+        .as_ref()
+        .expect("float key expr for FloatInt join");
+    let float_ty = table
+        .float_key_type
+        .as_ref()
+        .expect("float key type for FloatInt join");
+    let computed_float;
+    let float_keys = if let EvalExpr::Column(register) = float_expr {
+        block.column(*register)?
+    } else {
+        computed_float = eval_block(float_expr, float_ty, block, ctx)?;
+        &computed_float
+    };
+    let int_native = int_keys.buffer().and_then(|(buffer, selection)| {
+        let view = buffer.view();
+        match view.values {
+            ColumnView::UInt64(values) if view.nulls.is_none() => Some((values, selection)),
+            _ => None,
+        }
+    });
+    let float_native = float_keys.buffer().and_then(|(buffer, selection)| {
+        let view = buffer.view();
+        match view.values {
+            ColumnView::Float64(values) if view.nulls.is_none() => Some((values, selection)),
+            _ => None,
+        }
+    });
+    let use_dense = !dense_unique.is_empty();
+
+    // Fast selective path: for `LeftOnly` grouping with no build payload, probe `(int, float)`
+    // first and intern left group keys ONLY on the matching rows (often < 1% of the block).
+    if matches!(table.group_mode, DirectGroupMode::LeftOnly { .. })
+        && table.right_payload.is_none()
+        && matched.is_empty()
+    {
+        let mut matched_rows = Vec::new();
+        if use_dense {
+            let dense_len = dense_unique.len();
+            if let (Some((ivs, isel)), Some((fvs, fsel))) = (int_native, float_native)
+                && let (Some(ikeys), Some(fvals)) = (isel.contiguous(ivs), fsel.contiguous(fvs))
+            {
+                for (row, (&ik, &fv)) in ikeys.iter().zip(fvals).enumerate() {
+                    let idx = ik.wrapping_sub(dense_base) as usize;
+                    if idx < dense_len {
+                        let (target_bits, _) = dense_unique[idx];
+                        if let Some(fbits) = canon_f64_bits(fv)
+                            && fbits == target_bits
+                        {
+                            matched_rows.push(row as u32);
+                        }
+                    }
+                }
+            } else {
+                for row in 0..block.rows() {
+                    if row % 1024 == 0 {
+                        check_direct_control(table)?;
+                    }
+                    let Some(ik) = (match int_native {
+                        Some((v, s)) => Some(v[s.source_row(row)]),
+                        None => integer_value(int_keys, row)?,
+                    }) else {
+                        continue;
+                    };
+                    let idx = ik.wrapping_sub(dense_base) as usize;
+                    if idx >= dense_len {
+                        continue;
+                    }
+                    let (target_bits, _) = dense_unique[idx];
+                    if target_bits == u64::MAX {
+                        continue;
+                    }
+                    let Some(fbits) = (match float_native {
+                        Some((v, s)) => canon_f64_bits(v[s.source_row(row)]),
+                        None => column_f64_bits(float_keys, row)?,
+                    }) else {
+                        continue;
+                    };
+                    if fbits == target_bits {
+                        matched_rows.push(row as u32);
+                    }
+                }
+            }
+        } else {
+            for row in 0..block.rows() {
+                if row % 1024 == 0 {
+                    check_direct_control(table)?;
+                }
+                let Some(ik) = (match int_native {
+                    Some((v, s)) => Some(v[s.source_row(row)]),
+                    None => integer_value(int_keys, row)?,
+                }) else {
+                    continue;
+                };
+                let Some(fbits) = (match float_native {
+                    Some((v, s)) => canon_f64_bits(v[s.source_row(row)]),
+                    None => column_f64_bits(float_keys, row)?,
+                }) else {
+                    continue;
+                };
+                let Some(&head) = heads.get(&(ik, fbits)) else {
+                    continue;
+                };
+                let mut current = head;
+                loop {
+                    matched_rows.push(row as u32);
+                    if table.next_rows.is_empty() {
+                        break;
+                    }
+                    current = table.next_rows[current];
+                    if current == usize::MAX {
+                        break;
+                    }
+                }
+            }
+        }
+        if matched_rows.is_empty() {
+            return Ok(());
+        }
+        let selected = block.selected(RowSelection::indices(matched_rows))?;
+        let created = groups.ingest(a, ctx, &selected, scratch, false)?;
+        groups.extend_first(created.into_iter().map(|r| base_first + r as u128));
+        return Ok(());
+    }
+
+    const MATCH_BATCH: usize = 65_536;
+    let capacity = block.rows().min(MATCH_BATCH);
+    let mut rows = Vec::with_capacity(capacity);
+    let mut group_ids = Vec::with_capacity(capacity);
+    let mut right_rows = Vec::new();
+    let left_group_ids = match &table.group_mode {
+        DirectGroupMode::Ungrouped | DirectGroupMode::RightOnly => Vec::new(),
+        DirectGroupMode::LeftOnly { exprs } => prepare_left_groups(exprs, block, groups, ctx)?,
+        DirectGroupMode::SplitMixed { left_exprs, .. } => split
+            .as_mut()
+            .expect("split state present")
+            .intern_left(left_exprs, block, ctx)?,
+    };
+    let mut sequence = 0u128;
+    let dense_len = dense_unique.len();
+    for row in 0..block.rows() {
+        if row % 1024 == 0 {
+            check_direct_control(table)?;
+        }
+        let Some(ik) = (match int_native {
+            Some((v, s)) => Some(v[s.source_row(row)]),
+            None => integer_value(int_keys, row)?,
+        }) else {
+            continue;
+        };
+        let Some(fbits) = (match float_native {
+            Some((v, s)) => canon_f64_bits(v[s.source_row(row)]),
+            None => column_f64_bits(float_keys, row)?,
+        }) else {
+            continue;
+        };
+        let head = if use_dense {
+            let idx = ik.wrapping_sub(dense_base) as usize;
+            if idx < dense_len {
+                let (target_bits, pos) = dense_unique[idx];
+                (fbits == target_bits).then_some(pos)
+            } else {
+                None
+            }
+        } else {
+            heads.get(&(ik, fbits)).copied()
+        };
+        let Some(mut current) = head else {
+            continue;
+        };
+        loop {
+            if !matched.is_empty() {
+                matched[current >> 6] |= 1u64 << (current & 63);
+            }
+            let gid = match &table.group_mode {
+                DirectGroupMode::Ungrouped => {
+                    groups.note_group_first(0, base_first + sequence);
+                    0
+                }
+                DirectGroupMode::RightOnly => {
+                    let dictionary = table.row_groups[current];
+                    groups.note_group_first(dictionary, base_first + sequence);
+                    dictionary
+                }
+                DirectGroupMode::LeftOnly { .. } => {
+                    let dictionary = left_group_ids[row];
+                    groups.note_group_first(dictionary, base_first + sequence);
+                    dictionary
+                }
+                DirectGroupMode::SplitMixed { .. } => {
+                    split.as_mut().expect("split state present").resolve_pair(
+                        left_group_ids[row],
+                        table.row_groups[current],
+                        base_first + sequence,
+                        table,
+                        groups,
+                        a,
+                    )?
+                }
+            };
+            group_ids.push(gid);
+            rows.push(row as u32);
+            if table.right_payload.is_some() {
+                right_rows.push(if table.right_positions.is_empty() {
+                    current as u32
+                } else {
+                    table.right_positions[current]
+                });
+            }
+            sequence += 1;
+            if table.next_rows.is_empty() {
+                break;
+            }
+            if rows.len() == MATCH_BATCH {
+                check_direct_control(table)?;
+                let selected = select_join_matches(
+                    block,
+                    table,
+                    std::mem::take(&mut rows),
+                    std::mem::take(&mut right_rows),
+                )?;
+                groups.ingest_group_ids(a, ctx, &selected, &group_ids, scratch)?;
+                group_ids.clear();
+            }
+            current = table.next_rows[current];
+            if current == usize::MAX {
+                break;
+            }
+        }
+    }
+    if rows.is_empty() {
+        return Ok(());
+    }
+    if table.next_rows.is_empty() && table.right_payload.is_none() && rows.len() == block.rows() {
+        return groups.ingest_group_ids(a, ctx, block, &group_ids, scratch);
+    }
+    let selected = select_join_matches(block, table, rows, right_rows)?;
+    groups.ingest_group_ids(a, ctx, &selected, &group_ids, scratch)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn probe_direct_text_int_block<C: EvalContext>(
+    a: &coordinator_plan::Aggregate,
+    table: &DirectJoinTable,
+    block: &Block,
+    int_keys: &Column,
+    short_labels: &HashMap<u128, u32>,
+    long_labels: &HashMap<Box<[u8]>, u32>,
+    heads_packed: &HashMap<u64, usize>,
+    heads_wide: &HashMap<(u32, u64), usize>,
+    base_first: u128,
+    groups: &mut super::aggregate::DenseGroups,
+    scratch: &mut Vec<Value>,
+    split: &mut Option<SplitState>,
+    matched: &mut [u64],
+    ctx: &mut C,
+) -> Result<()> {
+    let text_expr = table
+        .left_text_key
+        .as_ref()
+        .expect("text key expr for TextInt join");
+    let text_ty = table
+        .text_key_type
+        .as_ref()
+        .expect("text key type for TextInt join");
+    let computed_text;
+    let text_keys = if let EvalExpr::Column(register) = text_expr {
+        block.column(*register)?
+    } else {
+        computed_text = eval_block(text_expr, text_ty, block, ctx)?;
+        &computed_text
+    };
+    let lookup_label = |bytes: &[u8]| -> u32 {
+        if let Some(k) = direct_short_string_key(bytes) {
+            short_labels.get(&k).copied().unwrap_or(u32::MAX)
+        } else {
+            long_labels.get(bytes).copied().unwrap_or(u32::MAX)
+        }
+    };
+    let mapped_labels = text_keys.map_string_cycles(|_, bytes| Ok(lookup_label(bytes)))?;
+    let text_read = mapped_labels.is_none().then(|| text_keys.string_reader());
+    let text_nullable = text_keys.data_type().holds_null();
+    let int_native = int_keys.buffer().and_then(|(buffer, selection)| {
+        let view = buffer.view();
+        match view.values {
+            ColumnView::UInt64(values) if view.nulls.is_none() => Some((values, selection)),
+            _ => None,
+        }
+    });
+    let use_packed = !heads_packed.is_empty();
+
+    const MATCH_BATCH: usize = 65_536;
+    let capacity = block.rows().min(MATCH_BATCH);
+    let mut rows = Vec::with_capacity(capacity);
+    let mut group_ids = Vec::with_capacity(capacity);
+    let mut right_rows = Vec::new();
+    let left_group_ids = match &table.group_mode {
+        DirectGroupMode::Ungrouped | DirectGroupMode::RightOnly => Vec::new(),
+        DirectGroupMode::LeftOnly { exprs } => prepare_left_groups(exprs, block, groups, ctx)?,
+        DirectGroupMode::SplitMixed { left_exprs, .. } => split
+            .as_mut()
+            .expect("split state present")
+            .intern_left(left_exprs, block, ctx)?,
+    };
+    let mut sequence = 0u128;
+    for row in 0..block.rows() {
+        if row % 1024 == 0 {
+            check_direct_control(table)?;
+        }
+        let label_id = if let Some(ids) = &mapped_labels {
+            ids[row]
+        } else {
+            if text_nullable && text_keys.is_null(row) {
+                continue;
+            }
+            let Some(slice) = text_read.as_ref().unwrap()(row) else {
+                continue;
+            };
+            lookup_label(slice)
+        };
+        if label_id == u32::MAX {
+            continue;
+        }
+        let int_key = match int_native {
+            Some((values, selection)) => values[selection.source_row(row)],
+            None => match integer_value(int_keys, row)? {
+                Some(k) => k,
+                None => continue,
+            },
+        };
+        let head = if use_packed {
+            if int_key >= (1u64 << 48) {
+                continue;
+            }
+            heads_packed
+                .get(&((u64::from(label_id) << 48) | int_key))
+                .copied()
+        } else {
+            heads_wide.get(&(label_id, int_key)).copied()
+        };
+        let Some(mut current) = head else {
+            continue;
+        };
+        loop {
+            if !matched.is_empty() {
+                matched[current >> 6] |= 1u64 << (current & 63);
+            }
+            let gid = match &table.group_mode {
+                DirectGroupMode::Ungrouped => {
+                    groups.note_group_first(0, base_first + sequence);
+                    0
+                }
+                DirectGroupMode::RightOnly => {
+                    let dictionary = table.row_groups[current];
+                    groups.note_group_first(dictionary, base_first + sequence);
+                    dictionary
+                }
+                DirectGroupMode::LeftOnly { .. } => {
+                    let dictionary = left_group_ids[row];
+                    groups.note_group_first(dictionary, base_first + sequence);
+                    dictionary
+                }
+                DirectGroupMode::SplitMixed { .. } => {
+                    split.as_mut().expect("split state present").resolve_pair(
+                        left_group_ids[row],
+                        table.row_groups[current],
+                        base_first + sequence,
+                        table,
+                        groups,
+                        a,
+                    )?
+                }
+            };
+            group_ids.push(gid);
+            rows.push(row as u32);
+            if table.right_payload.is_some() {
+                right_rows.push(if table.right_positions.is_empty() {
+                    current as u32
+                } else {
+                    table.right_positions[current]
+                });
+            }
+            sequence += 1;
+            if table.next_rows.is_empty() {
+                break;
+            }
+            if rows.len() == MATCH_BATCH {
+                check_direct_control(table)?;
+                let selected = select_join_matches(
+                    block,
+                    table,
+                    std::mem::take(&mut rows),
+                    std::mem::take(&mut right_rows),
+                )?;
+                groups.ingest_group_ids(a, ctx, &selected, &group_ids, scratch)?;
+                group_ids.clear();
+            }
+            current = table.next_rows[current];
+            if current == usize::MAX {
+                break;
+            }
+        }
+    }
+    if rows.is_empty() {
+        return Ok(());
+    }
+    if table.next_rows.is_empty() && table.right_payload.is_none() && rows.len() == block.rows() {
+        return groups.ingest_group_ids(a, ctx, block, &group_ids, scratch);
+    }
+    let selected = select_join_matches(block, table, rows, right_rows)?;
+    groups.ingest_group_ids(a, ctx, &selected, &group_ids, scratch)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn probe_direct_rows<C: EvalContext>(
+    a: &coordinator_plan::Aggregate,
+    table: &DirectJoinTable,
+    block: &Block,
+    base_first: u128,
+    groups: &mut super::aggregate::DenseGroups,
+    scratch: &mut Vec<Value>,
+    split: &mut Option<SplitState>,
+    matched: &mut [u64],
+    ctx: &mut C,
+    mut key: impl FnMut(usize) -> Result<Option<u64>>,
+) -> Result<()> {
+    const MATCH_BATCH: usize = 65_536;
+    let capacity = if table.next_rows.is_empty() {
+        block.rows()
+    } else {
+        block.rows().min(MATCH_BATCH)
+    };
+    let mut rows = Vec::with_capacity(capacity);
+    let mut group_ids = Vec::with_capacity(capacity);
+    let mut right_rows = Vec::new();
+    let left_group_ids = match &table.group_mode {
+        DirectGroupMode::Ungrouped | DirectGroupMode::RightOnly => Vec::new(),
+        DirectGroupMode::LeftOnly { exprs } => prepare_left_groups(exprs, block, groups, ctx)?,
+        DirectGroupMode::SplitMixed { left_exprs, .. } => split
+            .as_mut()
+            .expect("split state present")
+            .intern_left(left_exprs, block, ctx)?,
+    };
+    let mut sequence = 0u128;
+    macro_rules! emit_unmatched {
+        ($row:expr) => {{
+            if table.preserve_probe {
+                let gid = match &table.group_mode {
+                    DirectGroupMode::Ungrouped => {
+                        groups.note_group_first(0, base_first + sequence);
+                        0
+                    }
+                    DirectGroupMode::RightOnly => {
+                        let ug = table.unmatched_right_gid.expect("unmatched right gid");
+                        groups.note_group_first(ug, base_first + sequence);
+                        ug
+                    }
+                    DirectGroupMode::LeftOnly { .. } => {
+                        let lg = left_group_ids[$row];
+                        groups.note_group_first(lg, base_first + sequence);
+                        lg
+                    }
+                    DirectGroupMode::SplitMixed { .. } => {
+                        let ug = table.unmatched_right_gid.expect("unmatched right gid");
+                        split.as_mut().expect("split state present").resolve_pair(
+                            left_group_ids[$row],
+                            ug,
+                            base_first + sequence,
+                            table,
+                            groups,
+                            a,
+                        )?
+                    }
+                };
+                group_ids.push(gid);
+                rows.push($row as u32);
+                sequence += 1;
+                if rows.len() == MATCH_BATCH {
+                    check_direct_control(table)?;
+                    let selected = select_join_matches(
+                        block,
+                        table,
+                        std::mem::take(&mut rows),
+                        std::mem::take(&mut right_rows),
+                    )?;
+                    groups.ingest_group_ids(a, ctx, &selected, &group_ids, scratch)?;
+                    group_ids.clear();
+                }
+            }
+            continue;
+        }};
+    }
+    #[allow(clippy::needless_range_loop)]
+    for row in 0..block.rows() {
+        if row % 256 == 0 {
+            check_direct_control(table)?;
+        }
+        let Some(key) = key(row)? else {
+            emit_unmatched!(row);
+        };
+        let mut current = match &table.index {
+            DirectIndex::Consecutive => {
+                let Some((first, last)) = table.range else {
+                    emit_unmatched!(row);
+                };
+                if !(first..=last).contains(&key) {
+                    emit_unmatched!(row);
+                }
+                (key - first) as usize
+            }
+            DirectIndex::Strided {
+                first,
+                last,
+                mask,
+                shift,
+            } => {
+                if key < *first || key > *last {
+                    emit_unmatched!(row);
+                }
+                let offset = key - first;
+                if offset & mask != 0 {
+                    emit_unmatched!(row);
+                }
+                (offset >> shift) as usize
+            }
+            DirectIndex::Dense { base, heads } => {
+                let Some(offset) = key.checked_sub(*base).and_then(|i| usize::try_from(i).ok())
+                else {
+                    emit_unmatched!(row);
+                };
+                let Some(&head) = heads.get(offset) else {
+                    emit_unmatched!(row);
+                };
+                if head == u32::MAX {
+                    emit_unmatched!(row);
+                }
+                head as usize
+            }
+            DirectIndex::DenseU8 {
+                base,
+                groups: slots,
+            } => {
+                let Some(offset) = key.checked_sub(*base).and_then(|i| usize::try_from(i).ok())
+                else {
+                    emit_unmatched!(row);
+                };
+                let Some(&g) = slots.get(offset) else {
+                    emit_unmatched!(row);
+                };
+                if g == u8::MAX {
+                    emit_unmatched!(row);
+                }
+                let gid = match &table.group_mode {
+                    DirectGroupMode::LeftOnly { .. } => left_group_ids[row],
+                    _ => u32::from(g),
+                };
+                groups.note_group_first(gid, base_first + sequence);
+                rows.push(row as u32);
+                group_ids.push(gid);
+                sequence += 1;
+                continue;
+            }
+            DirectIndex::Sparse(heads) => {
+                let Some(&head) = heads.get(&key) else {
+                    emit_unmatched!(row);
+                };
+                head
+            }
+            DirectIndex::StringTable { .. }
+            | DirectIndex::TextInt { .. }
+            | DirectIndex::FloatInt { .. } => {
+                unreachable!(
+                    "string/text-int/float-int index is probed via its specialized handler"
+                )
+            }
+        };
+        loop {
+            if !matched.is_empty() {
+                matched[current >> 6] |= 1u64 << (current & 63);
+            }
+            let gid = match &table.group_mode {
+                DirectGroupMode::Ungrouped => {
+                    groups.note_group_first(0, base_first + sequence);
+                    0
+                }
+                DirectGroupMode::RightOnly => {
+                    let dictionary = table.row_groups[current];
+                    groups.note_group_first(dictionary, base_first + sequence);
+                    dictionary
+                }
+                DirectGroupMode::LeftOnly { .. } => {
+                    let dictionary = left_group_ids[row];
+                    groups.note_group_first(dictionary, base_first + sequence);
+                    dictionary
+                }
+                DirectGroupMode::SplitMixed { .. } => {
+                    split.as_mut().expect("split state present").resolve_pair(
+                        left_group_ids[row],
+                        table.row_groups[current],
+                        base_first + sequence,
+                        table,
+                        groups,
+                        a,
+                    )?
+                }
+            };
+            group_ids.push(gid);
+            rows.push(row as u32);
+            if table.right_payload.is_some() {
+                right_rows.push(if table.right_positions.is_empty() {
+                    current as u32
+                } else {
+                    table.right_positions[current]
+                });
+            }
+            sequence += 1;
+            if table.next_rows.is_empty() {
+                break;
+            }
+            if rows.len() == MATCH_BATCH {
+                check_direct_control(table)?;
+                let selected = select_join_matches(
+                    block,
+                    table,
+                    std::mem::take(&mut rows),
+                    std::mem::take(&mut right_rows),
+                )?;
+                groups.ingest_group_ids(a, ctx, &selected, &group_ids, scratch)?;
                 group_ids.clear();
             }
             current = table.next_rows[current];
@@ -1265,7 +6621,7 @@ fn probe_direct_rows<C: EvalContext>(
     } else {
         select_join_matches(block, table, rows, right_rows)?
     };
-    ingest(groups, &selected, &group_ids, sequence)
+    groups.ingest_group_ids(a, ctx, &selected, &group_ids, scratch)
 }
 
 /** Assemble the input registers the aggregate reads, sharing buffers from both sides. */
@@ -1283,19 +6639,52 @@ fn select_join_matches(
     with_join_payload(&left, &right)
 }
 
-fn prepare_left_groups(
-    table: &DirectJoinTable,
+/**
+ * Wrap any non-nullable columns referenced in `refs` into `Nullable` so build-side `GROUP BY`
+ * expressions compiled against an outer join's null-extended schema evaluate with exact types.
+ */
+fn promote_nullable_columns(block: &Block, refs: &[usize]) -> Result<Option<Block>> {
+    let types = block.schema().types();
+    let needs_promotion = refs
+        .iter()
+        .any(|&r| types.get(r).is_some_and(|ty| ty != &ty.make_nullable()));
+    if !needs_promotion {
+        return Ok(None);
+    }
+    let mut new_types = types.to_vec();
+    let mut new_cols = block.columns().to_vec();
+    for &r in refs {
+        let Some(ty) = new_types.get(r).cloned() else {
+            continue;
+        };
+        let target = ty.make_nullable();
+        if ty != target
+            && let Some(col) = &new_cols[r]
+        {
+            let mut buf = ColumnBuffer::new(&target);
+            buf.reserve(block.rows());
+            buf.extend_column(col)?;
+            new_cols[r] = Some(Column::new(Arc::new(buf)));
+            new_types[r] = target;
+        }
+    }
+    Ok(Some(Block::new(
+        Arc::new(BlockSchema::new(new_types)),
+        new_cols,
+        block.rows(),
+    )?))
+}
+
+fn prepare_left_groups<C: EvalContext>(
+    exprs: &[(EvalExpr, DataType)],
     block: &Block,
     groups: &mut super::aggregate::DenseGroups,
+    ctx: &mut C,
 ) -> Result<Vec<u32>> {
-    if table.left_groups.is_empty() {
+    if exprs.is_empty() {
         return Ok(Vec::new());
     }
-    let keys = table
-        .left_groups
-        .iter()
-        .map(|&i| block.column(i).cloned())
-        .collect::<Result<Vec<_>>>()?;
+    let keys = eval_group_columns(exprs, block, ctx)?;
     let batch = groups.prepare_group_batch(&keys, None)?;
     groups.allocate_first();
     Ok(batch.ids)
@@ -1337,10 +6726,12 @@ impl BlockCursor for DirectJoinAggregate<'_> {
                 || rt.query_settings().max_query_memory > 0;
             if has_budget
                 && (!self.right_args.is_empty()
-                    || self
-                        .table
-                        .as_ref()
-                        .is_some_and(|table| table.mixed || !table.left_groups.is_empty()))
+                    || self.table.as_ref().is_some_and(|table| {
+                        !matches!(
+                            table.group_mode,
+                            DirectGroupMode::RightOnly | DirectGroupMode::Ungrouped
+                        )
+                    }))
                 && let Some(mut fallback) = projected_join_aggregate(self.a, self.join, self.env)?
             {
                 self.right.take();
@@ -1506,9 +6897,13 @@ fn block_join_projected<'e>(
         return Ok(None);
     }
     let build_input = |node: &'e PlanNode| {
-        let node = match node {
-            PlanNode::Parallel { input } => &**input,
-            node => node,
+        let node = if is_parallel_pipeline_breaker(node) {
+            node
+        } else {
+            match node {
+                PlanNode::Parallel { input } => &**input,
+                node => node,
+            }
         };
         super::block::build(node, env, &[])
     };
@@ -1517,11 +6912,14 @@ fn block_join_projected<'e>(
     } else {
         (&j.left, &j.right)
     };
-    let parallel_input = matches!(
-        j.join_type,
-        JoinType::Left | JoinType::Right | JoinType::Full
-    ) && matches!(&**probe_node, PlanNode::Parallel { .. });
-    let left = if parallel_input {
+    let probe_breaker = is_parallel_pipeline_breaker(probe_node);
+    let parallel_input = !probe_breaker
+        && matches!(
+            j.join_type,
+            JoinType::Left | JoinType::Right | JoinType::Full
+        )
+        && matches!(&**probe_node, PlanNode::Parallel { .. });
+    let left = if parallel_input || probe_breaker {
         super::block::build(probe_node, env, &[])?
     } else {
         build_input(probe_node)?
@@ -1619,6 +7017,8 @@ fn block_join_projected<'e>(
         direct_table: IntegerIndex::default(),
         parallel_probe: None,
         parallel_input,
+        probe_breaker,
+        prefetched_probe: None,
         runtime_range: None,
         right_blocks: Vec::new(),
         right_schema,
@@ -1787,9 +7187,72 @@ fn join_cost(node: &PlanNode, env: Env<'_>) -> Result<Option<(u64, u64)>> {
     )
 }
 
+/** Whether `node` is a direct scan chain (optionally under `Parallel`/`Filter`/`Project`)
+ * that `run_scan_workers` can execute in parallel without an intermediate exchange. */
+fn is_direct_parallel_scan(mut node: &PlanNode) -> bool {
+    loop {
+        match node {
+            PlanNode::Parallel { input }
+            | PlanNode::Filter { input, .. }
+            | PlanNode::Project { input, .. } => node = input,
+            PlanNode::SortingKeyScan(_) | PlanNode::SeqScan(_) => return true,
+            _ => return false,
+        }
+    }
+}
+
+/** Whether a direct scan chain applies a row-reducing filter (`Filter`, `PREWHERE`,
+ * primary-key bounds, secondary indexes, or partition pruning). */
+fn has_scan_filter(mut node: &PlanNode) -> bool {
+    loop {
+        match node {
+            PlanNode::Parallel { input } | PlanNode::Project { input, .. } => node = input,
+            PlanNode::Filter { .. } => return true,
+            PlanNode::SortingKeyScan(s) => {
+                return s.prewhere.is_some()
+                    || !s.key.is_empty()
+                    || !s.indexes.is_empty()
+                    || !s.partition_filter.is_empty();
+            }
+            PlanNode::SeqScan(_) => return false,
+            _ => return false,
+        }
+    }
+}
+
+/** Whether `node` wraps an inner `PlanNode::Join` (possibly under `Parallel`/`Filter`/`Project`). */
+fn is_join_subtree(mut node: &PlanNode) -> bool {
+    loop {
+        match node {
+            PlanNode::Parallel { input }
+            | PlanNode::Filter { input, .. }
+            | PlanNode::Project { input, .. } => node = input,
+            PlanNode::Join(_) => return true,
+            _ => return false,
+        }
+    }
+}
+
+/** Underlying base table row count for a direct scan chain (`Parallel`/`Filter`/`Project`/`Scan`). */
+fn scan_table_rows(mut node: &PlanNode, env: Env<'_>) -> Result<Option<u64>> {
+    loop {
+        match node {
+            PlanNode::Parallel { input }
+            | PlanNode::Filter { input, .. }
+            | PlanNode::Project { input, .. } => node = input,
+            PlanNode::SeqScan(_) | PlanNode::SortingKeyScan(_) => {
+                return estimated_join_rows(node, env);
+            }
+            _ => return Ok(None),
+        }
+    }
+}
+
 fn estimated_join_rows(node: &PlanNode, env: Env<'_>) -> Result<Option<u64>> {
     match node {
-        PlanNode::Parallel { input } => estimated_join_rows(input, env),
+        PlanNode::Parallel { input }
+        | PlanNode::Filter { input, .. }
+        | PlanNode::Project { input, .. } => estimated_join_rows(input, env),
         PlanNode::SeqScan(scan) => {
             let def = crate::row::resolve_base_table(env.catalog, scan.db, &scan.table)?;
             let table = env.storage.table(env.catalog, scan.db, def)?;
@@ -2919,6 +8382,8 @@ struct BlockHashJoin<'e> {
     direct_table: IntegerIndex,
     parallel_probe: Option<ParallelProbe>,
     parallel_input: bool,
+    probe_breaker: bool,
+    prefetched_probe: Option<Block>,
     runtime_range: Option<(u64, u64)>,
     right_blocks: Vec<Block>,
     right_schema: Option<Arc<BlockSchema>>,
@@ -3364,17 +8829,30 @@ impl BlockHashJoin<'_> {
                 .collect();
             (table.clone(), inputs)
         });
-        if (packed_inputs.is_some()
-            || (self.direct.is_some()
-                && matches!(
-                    self.join_type,
-                    JoinType::Inner
-                        | JoinType::Left
-                        | JoinType::Right
-                        | JoinType::Full
-                        | JoinType::Semi
-                        | JoinType::Anti
-                )))
+        // When the probe side is a parallel pipeline breaker (e.g. `Parallel(Aggregate)`),
+        // materialize its first block BEFORE reserving `ParallelProbe` slots so the inner
+        // aggregation gets all CPU workers and releases them; small results (< 1 full block)
+        // also skip spawning probe worker threads entirely.
+        let skip_parallel_probe = if self.probe_breaker {
+            self.prefetched_probe = self.left.next_block(rt)?;
+            self.prefetched_probe
+                .as_ref()
+                .is_none_or(|b| b.rows() < 65_536)
+        } else {
+            false
+        };
+        if !skip_parallel_probe
+            && (packed_inputs.is_some()
+                || (self.direct.is_some()
+                    && matches!(
+                        self.join_type,
+                        JoinType::Inner
+                            | JoinType::Left
+                            | JoinType::Right
+                            | JoinType::Full
+                            | JoinType::Semi
+                            | JoinType::Anti
+                    )))
             && (self.residual.is_none()
                 || (matches!(self.join_type, JoinType::Inner)
                     && self.residual.is_some_and(coordinator_plan::runs_anywhere)))
@@ -3744,7 +9222,11 @@ impl BlockHashJoin<'_> {
                 let mut blocks = Vec::with_capacity(workers);
                 for _ in 0..workers {
                     rt.check_deadline()?;
-                    match self.left.next_block(rt)? {
+                    let next = match self.prefetched_probe.take() {
+                        Some(block) => Some(block),
+                        None => self.left.next_block(rt)?,
+                    };
+                    match next {
                         Some(block) => blocks.push(block),
                         None => break,
                     }
@@ -4514,7 +9996,11 @@ impl BlockCursor for BlockHashJoin<'_> {
         let mut right_rows = Vec::with_capacity(capacity);
         loop {
             if self.probe.is_none() {
-                let Some(block) = self.left.next_block(rt)? else {
+                let next = match self.prefetched_probe.take() {
+                    Some(block) => Some(block),
+                    None => self.left.next_block(rt)?,
+                };
+                let Some(block) = next else {
                     self.done = true;
                     if matches!(self.join_type, JoinType::Right | JoinType::Full)
                         && !self.right_unmatched_done
@@ -5635,6 +11121,8 @@ mod tests {
             direct_table: IntegerIndex::default(),
             parallel_probe: None,
             parallel_input: false,
+            probe_breaker: false,
+            prefetched_probe: None,
             runtime_range: None,
             right_blocks: Vec::new(),
             right_schema: Some(Arc::clone(&schema)),

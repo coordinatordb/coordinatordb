@@ -1,6 +1,6 @@
 ---
 title: "Table Engines, TTL, Projections, and Codecs"
-description: "Choose between MergeColumns and Memory tables, tune table settings, set TTL rules, add projections, and compress columns."
+description: "Choose between MergeColumns, Memory, and VectorStore tables, tune table settings, set TTL rules, add projections, and compress columns."
 language: en
 navigation:
   label: "Table Engines"
@@ -8,28 +8,31 @@ navigation:
 
 # Table Engines, TTL, Projections, and Codecs
 
-CoordinatorDB has two table engines:
+CoordinatorDB has three built-in table engines:
 
 - **`MergeColumns`** *(default for persistent tables)* — stores sorted, compressed columnar parts on disk for fast analytics, search, and large datasets.
 - **`Memory`** *(default for `TEMPORARY` tables)* — keeps column blocks in RAM (with an optional durable journal for persistent tables) and supports `UNIQUE` and `FOREIGN KEY` constraints.
+- **`VectorStore`** — disk-backed, low-RSS search engine purpose-built for high-throughput vector ANN (`vector_similarity`), BM25 full-text (`full_text`), filtered multi-tenant search, and hybrid RRF retrieval. Stores exact vectors and payload columns on disk, keeps Layer-0 HNSW graphs on disk (`pread`), and maintains automatic Roaring/range payload indexes for inline filtered search.
 
 ## Choosing an Engine
 
-| Feature | `MergeColumns` (default) | `Memory` |
-| --- | --- | --- |
-| Where data lives | Sorted compressed parts on disk | RAM + durable `memory.bin` (RAM-only for `TEMPORARY`) |
-| `ORDER BY` / `PRIMARY KEY` | Yes (sparse index, default 8,192 rows/granule) | No |
-| `PARTITION BY` and `SAMPLE BY` | Yes | No |
-| Skipping, full-text, and vector indexes | Yes | No |
-| `PROJECTION`, `TTL`, column `CODEC(...)` | Yes | No |
-| `UNIQUE` and `FOREIGN KEY` constraints | No | Yes (when row/byte caps are off) |
-| Dictionary source (`CREATE DICTIONARY`) | No | Yes (persistent `Memory` table with `UNIQUE`) |
-| Multi-disk `storage_policy` | Yes | No |
+| Feature | `MergeColumns` (default) | `Memory` | `VectorStore` |
+| --- | --- | --- | --- |
+| Where data lives | Sorted compressed parts on disk | RAM + durable `memory.bin` (RAM-only for `TEMPORARY`) | Row-addressable disk segments + on-disk Layer-0 graph + compact quantized RAM codes |
+| `ORDER BY` / `PRIMARY KEY` | Yes (sparse index, default 8,192 rows/granule) | No | No |
+| `PARTITION BY` and `SAMPLE BY` | Yes | No | No |
+| Skipping, full-text, and vector indexes | Yes | Full-text + vector | Full-text (disk Tantivy) + vector (filter-aware HNSW) + automatic Roaring/range payload indexes |
+| Inline filtered ANN / BM25 pushdown | No | No | Yes (exact SIMD bitmap prefilter + ACORN 2-hop graph traversal) |
+| `PROJECTION`, `TTL`, column `CODEC(...)` | Yes | TTL only | No |
+| `UNIQUE` and `FOREIGN KEY` constraints | No | Yes (when row/byte caps are off) | No |
+| Dictionary source (`CREATE DICTIONARY`) | No | Yes (persistent `Memory` table with `UNIQUE`) | No |
+| Multi-disk `storage_policy` | Yes | No | No |
 
 ## Expiring or Moving Old Data (`TTL`)
 
 `MergeColumns` tables can automatically clean up, summarize, recompress, or move old data during background merges (or right away with `CHANGE TABLE ... REALIZE TTL`):
 
+<CodeCallout title="ttl-lifecycle.sql">
 ```sql
 CREATE TABLE metrics (
     host String,
@@ -43,6 +46,19 @@ TTL
     ts + INTERVAL 90 DAY TO DISK 'cold',
     ts + INTERVAL 365 DAY DELETE;
 ```
+
+<Callout line={5} match="TTL">
+  Clears `debug_info` back to `''` after a week while keeping the rest of the row.
+</Callout>
+
+<Callout line={9} match="GROUP BY host" highlight>
+  After 30 days, collapses rows by `host` and averages `cpu` so old data takes much less space.
+</Callout>
+
+<Callout line={10} match="TO DISK 'cold'">
+  Moves 90-day-old parts onto the `cold` disk before they get deleted at day 365.
+</Callout>
+</CodeCallout>
 
 Supported rules:
 
@@ -132,6 +148,38 @@ Set these in `CREATE TABLE ... SETTINGS k = v` or update them with `CHANGE TABLE
 | `max_bytes` | `>= 0` | `0` (none) | Drops oldest blocks once table size exceeds this many bytes. |
 | `min_rows` | `>= 0` | `0` | Eviction never drops blocks below this many rows. |
 | `max_rows` | `>= 0` | `0` (none) | Drops oldest blocks once row count exceeds this limit. |
+
+## `VectorStore` Table Settings
+
+Create a `VectorStore` table for vector, full-text BM25, filtered multi-tenant, or hybrid RRF search:
+
+```sql
+CREATE TABLE documents (
+    id UInt64,
+    tenant_id UInt32,
+    category UInt16,
+    price Int32,
+    content String,
+    embedding Array(Float32),
+    INDEX text_idx content TYPE full_text('simple'),
+    INDEX vec_idx embedding TYPE vector_similarity('hnsw', 'cosine_distance', 384)
+)
+ENGINE = VectorStore
+SETTINGS quantization = 'sq8', auto_payload_index = 1;
+```
+
+| Setting | Range / Values | Default | What It Controls |
+| --- | --- | --- | --- |
+| `quantization` | `'auto'`, `'sq8'`/`'i8'`, `'bq'`/`'b1'`, `'f16'`, `'bf16'`, `'f32'` | `'auto'` | In-RAM vector code format (`'auto'` picks `f32` for `dims <= 16` and `sq8` for `dims > 16`; exact vectors stay on disk for rescore). |
+| `rescore_multiplier` | `1`–`64` | `4` | Candidate oversampling multiplier before exact rescoring from the on-disk vector slab. |
+| `prefilter_threshold` | `>= 0` | `8192` | Matching bitmap cardinality at or below which filtered search runs exact SIMD prefiltering without loading or traversing the graph. |
+| `auto_payload_index` | `0` or `1` | `1` | Automatically builds per-segment compact binary-searchable Roaring inverted and numeric/float metadata payload indexes for inline `WHERE` pushdown (including filtered ANN, geo bounding boxes, BM25, `DELETE`, and `UPDATE`). |
+| `max_segments` | `1`–`256` | `8` | Active segment threshold above which tiered background compaction merges small delta segments (use `OPTIMIZE TABLE ... FINAL` to merge all segments). |
+| `graph_m` | `4`–`128` | `16` | Maximum upper-layer HNSW degree (`M`; Layer 0 uses `2 * M` stored on disk). |
+| `graph_ef_construction` | `16`–`2048` | `128` | Beam width during parallel HNSW graph construction. |
+| `graph_ef_search` | `8`–`4096` | `112` | Minimum beam width during Layer-0 ANN and filter-aware ACORN search. |
+| `sync_on_insert` | `0` or `1` | `0` | `fsync` segment and manifest files before committing writes. |
+| `on_disk_vectors` | `0` or `1` | `1` | Keeps exact raw vectors on disk for low RSS, using quantized codes in RAM for candidate scoring. |
 
 ## See Also
 

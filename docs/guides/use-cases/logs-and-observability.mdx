@@ -8,7 +8,7 @@ navigation:
 
 # Store and Search Application Logs (Observability)
 
-Log search platforms get expensive fast when you store terabytes of noisy JSON events. CoordinatorDB lets you keep structured fields, flexible JSON attributes, full-text `bm25()` search, and fast trace lookups inside one compact `MergeColumns` table — with automatic `TTL` tiering to S3 or Cloudflare R2.
+Store structured fields, `JSON` attributes, `full_text` (`bm25()`) message search, and `bloom_filter` trace lookups in one `MergeColumns` table with `TTL` retention and optional S3/R2 tiering.
 
 ## 1. Design the Log Table
 

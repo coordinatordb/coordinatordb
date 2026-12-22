@@ -1,6 +1,6 @@
 ---
 title: "Clients Overview"
-description: "Connect to CoordinatorDB using the Go, JavaScript / TypeScript, Rust, or JDBC clients, the interactive CLI, the HTTP SQL API, or the browser Playground."
+description: "Connect to CoordinatorDB using official client libraries, the CLI, the HTTP SQL API, SQL IDEs, or the browser Playground."
 language: en
 navigation:
   label: "Overview"
@@ -8,50 +8,42 @@ navigation:
 
 # Clients
 
-CoordinatorDB provides client libraries for Go, JavaScript / TypeScript, Rust, and Java (JDBC), along with an interactive CLI, an HTTP SQL API, and a browser Playground. All clients execute against the same SQL engine and enforce the same `users.xml` permissions.
+CoordinatorDB provides client libraries, an interactive CLI, an HTTP SQL API, and a browser Playground.
 
 <Columns cols={2}>
-  <Card title="Go Client" icon="go" href="./go.mdx">
-    Go 1.21+ native client and `database/sql` driver with streaming reads, batch inserts, and MVCC transactions.
+  <Card title="CLI" icon="terminal" href="./cli/overview.mdx">
+    `coordinator-db` over native TCP (`:24700`). Interactive SQL console, batch scripts, and stdin streaming.
+  </Card>
+  <Card title="Go" icon="go" href="./go.mdx">
+    `github.com/coordinatordb/coordinatordb-go` over HTTP. Go 1.21+ native client and `database/sql` driver.
   </Card>
   <Card title="JavaScript / TypeScript" icon="javascript" href="./javascript.mdx">
-    Node.js 18+, browser, and edge client with zero runtime dependencies, streaming cursors, and MVCC transactions.
+    `@coordinatordb/client` over HTTP. Node.js 18+, browsers, Workers, Bun, and Deno.
   </Card>
-  <Card title="Rust Client" icon="rust" href="./rust.mdx">
-    Async Rust client on Tokio, Hyper, and Rustls with streaming reads, batch inserts, mTLS, and MVCC transactions.
+  <Card title="Rust" icon="rust" href="./rust.mdx">
+    `coordinatordb` crate over HTTP. Async Rust client built on `tokio`, `hyper`, and `rustls`.
   </Card>
   <Card title="Java (JDBC)" icon="java" href="./jdbc.mdx">
-    JDBC 4.2 driver for Java 11+, Kotlin, Scala, Apache Spark, DataGrip, DBeaver, and BI tools.
+    `coordinatordb-jdbc.jar` over HTTP. JDBC 4.2 driver for Java 11+, Kotlin, Scala, Apache Spark, and BI tools.
   </Card>
   <Card title="SQL IDEs" icon="monitor" href="./sql-ides.mdx">
-    Connect JetBrains DataGrip, PhpStorm, IntelliJ, and DBeaver to CoordinatorDB over JDBC.
-  </Card>
-  <Card title="CLI" icon="terminal" href="./cli/overview.mdx">
-    Interactive SQL console with Tab completion, batch scripts, pipes, and streaming imports.
+    JDBC 4.2 driver over HTTP for DataGrip, JetBrains IDEs, and DBeaver.
   </Card>
   <Card title="HTTP SQL API" icon="globe" href="../server/http-api.mdx">
-    HTTP/1.1 SQL endpoint for `curl`, scripts, reverse proxies, and custom clients.
+    HTTP/1.1 interface (`:24702`) for `curl`, scripts, reverse proxies, and custom clients.
   </Card>
   <Card title="Browser Playground" icon="play" href="../server/playground.mdx">
-    Built-in web UI with stateful tabs, query exploration, and file uploads.
+    Built-in web UI at `/play` over HTTP / WebSocket with stateful tabs and file uploads.
   </Card>
 </Columns>
 
-## Choosing a Connection Mode
+See [Connecting](./connecting.mdx) for `coordinatordb://` URI syntax, authentication, and TLS options.
 
-- **Native TCP** (`coordinator-db client`, batch runs, Playground tabs) maintains session state (`USE`, `SET`, `TEMPORARY` tables, prepared statements, and open transactions) for the lifetime of the connection.
-- **HTTP** is stateless per request by default: pass `database`, `param_<name>`, and `SETTINGS` with each call. For interactive transactions, `USE`, `SET`, and temporary tables over HTTP, the server provides stateful sessions (`session_id`, `session_timeout`, `session_check`, `session_close`), which the official Go, JavaScript / TypeScript, Rust, and JDBC clients manage automatically.
+## Compatibility
 
-## Pages in This Section
+All clients execute against the same SQL engine and enforce the same [`users.xml`](../operations/security/overview.mdx) permissions. The Go, JavaScript / TypeScript, Rust, and JDBC clients are licensed under the Elastic License 2.0.
 
-- [Connecting](./connecting.mdx) — `coordinatordb://` URIs, authentication, native TLS, and HTTP URLs.
-- [Go Client](./go.mdx) — Go 1.21+ native client and `database/sql` driver.
-- [JavaScript / TypeScript Client](./javascript.mdx) — Node.js 18+, browser, and edge client (`@coordinatordb/client`).
-- [Rust Client](./rust.mdx) — async Rust client (`coordinatordb`) on Tokio, Hyper, and Rustls.
-- [JDBC Driver](./jdbc.mdx) — Java 11+ JDBC 4.2 driver for applications and BI tools.
-- [SQL IDEs (DataGrip & DBeaver)](./sql-ides.mdx) — setup guides for JetBrains IDEs and DBeaver.
-- [CLI Overview](./cli/overview.mdx) — interactive console, batch execution, and exit codes.
-- [CLI Arguments](./cli/arguments.mdx) — subcommands, flags, and query setting overrides.
-- [Console Commands](./cli/console-commands.mdx) — `help`, `exit`, `import`, and `\G`.
-- [Output Formats](./cli/output-formats.mdx) — all 22 output formats, precedence, and TTY behavior.
-- [Editing and History](./cli/editing.mdx) — multiline editing, shortcuts, and `system.client_history`.
+## Connection Modes
+
+- **Native TCP** (`:24700`, used by the CLI and batch runs) maintains session state (`USE`, `SET`, `TEMPORARY` tables, prepared statements, and open transactions) for the lifetime of the connection.
+- **HTTP** (`:24702`) is stateless per request by default: pass `database`, `param_<name>`, and `SETTINGS` with each call. For interactive transactions, `USE`, `SET`, and temporary tables over HTTP, the server provides stateful sessions (`session_id`, `session_timeout`, `session_check`, `session_close`), which the Go, JavaScript / TypeScript, Rust, and JDBC clients manage automatically. Browser Playground tabs also maintain server-side session state.

@@ -1,0 +1,88 @@
+---
+title: "Regexp (regexp)"
+description: "Parse unstructured log lines and text files into typed columns using regular expression capture groups."
+language: en
+navigation:
+  label: "regexp"
+---
+
+# Regexp (`regexp`)
+
+`regexp` is an **input-only** line parser that matches each input line against a regular expression (`regexp_pattern`) and decodes its capture groups into table columns.
+
+| Input | Output | Auto-Detected Extension |
+| :---: | :---: | --- |
+| ✅ | 🚫 | — |
+
+## Parsing Lines Inline
+
+Match each line and map capture groups `1..N` positionally to the declared columns:
+
+```sql
+SELECT *
+FROM format(
+    'regexp',
+    'level String, code UInt16, msg String',
+    '[INFO] 200 ok\n[WARN] 404 missing\n'
+)
+SETTINGS
+    regexp_pattern = '^\\[(\\w+)\\] (\\d+) (.*)$',
+    regexp_value_format = 'Raw',
+    regexp_skip_unmatched_lines = 1;
+```
+
+::: sql-output
+| level | code | msg |
+| --- | ---: | --- |
+| INFO | 200 | ok |
+| WARN | 404 | missing |
+:::
+
+## Reading and Loading Log Files
+
+Query a log file directly from `user_files` (works with `.gz` and `.zst` compression too):
+
+```sql
+SELECT status, count(*) AS requests
+FROM file(
+    'access.log.gz',
+    'regexp',
+    'ip IPv4, method String, path String, status UInt16'
+)
+SETTINGS
+    regexp_pattern = '^([0-9.]+) "(GET|POST|PUT|DELETE) ([^"]+)" (\\d+)$',
+    regexp_skip_unmatched_lines = 1
+GROUP BY status
+ORDER BY requests DESC;
+```
+
+Stream log lines into a table from CLI stdin:
+
+```bash
+cat access.log | coordinator-db --query \
+  "INSERT INTO http_logs (ip, method, path, status)
+   SETTINGS regexp_pattern = '^([0-9.]+) \"(GET|POST|PUT|DELETE) ([^\"]+)\" (\\\\d+)$',
+            regexp_skip_unmatched_lines = 1
+   FORMAT regexp"
+```
+
+## Settings
+
+| Setting | Type | Default | Description |
+| --- | --- | --- | --- |
+| `regexp_pattern` | string | `''` | Required regular expression matching each full line. The number of capture groups must equal the number of columns in the schema. |
+| `regexp_value_format` | enum | `'Raw'` | Escaping grammar used to decode each captured group: `'Raw'`, `'Escaped'`, `'CSV'`, `'JSON'`, or `'Quoted'`. |
+| `regexp_skip_unmatched_lines` | bool (`0`/`1`) | `0` | When `1`, silently skip lines that do not match `regexp_pattern`. When `0`, fail with `INCORRECT_DATA`. |
+
+## Capture Escaping Modes (`regexp_value_format`)
+
+- **`Raw`** (default): Decodes the raw captured text directly (`\N` becomes `NULL`).
+- **`Escaped`**: Applies TSV-style backslash unescaping (`\t`, `\n`, `\\`, `\N`, etc.).
+- **`CSV`**: Parses each captured value as a single CSV field (strips surrounding quotes and unescapes `""`).
+- **`JSON`**: Parses each captured value as a JSON value (`null` becomes `NULL` for `Nullable` columns or the column default otherwise).
+- **`Quoted`**: Parses each captured value using SQL single-quoted literal escaping.
+
+## Notes
+
+- Input lines must be valid UTF-8 and are split on `\n` or `\r\n`.
+- `regexp_pattern` matches the **entire line** (`find_full`), and its capture group count must match the schema column count exactly.

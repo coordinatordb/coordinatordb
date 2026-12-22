@@ -39,6 +39,27 @@ use crate::compile::select::{compile_subquery, compile_value_subquery};
 use crate::compile::window::bind_window_function;
 use crate::plan_ctx::PlanCtx;
 
+/** Fast path for dense `Float64` vector literals (`[0.1, -0.2, ...]`, e.g. 128d–1536d embeddings). */
+fn try_bind_float_array(items: &[Expr]) -> Option<Bound> {
+    if items.len() < 16 {
+        return None;
+    }
+    let mut values = Vec::with_capacity(items.len());
+    for item in items {
+        let Expr::Literal(Literal::Number(n)) = item else {
+            return None;
+        };
+        let NumberValue::Float64(f) = n.value else {
+            return None;
+        };
+        values.push(Value::Float64(f));
+    }
+    Some(Bound::known(
+        Value::Array(values.into_boxed_slice()),
+        DataType::array(DataType::Float64),
+    ))
+}
+
 /**
  * Lower a scalar SQL expression to an [`EvalExpr`] against `scope`, dropping its type
  * (see [`bind_typed`]).
@@ -1271,7 +1292,13 @@ fn bind_expr_normal(scope: &Scope, ctx: &mut PlanCtx, e: &Expr) -> Result<Bound>
             [one] => bind_typed(scope, ctx, one)?,
             elems => tuple(bind_list(scope, ctx, elems)?)?,
         },
-        Expr::Array(items) => array(bind_list(scope, ctx, items)?)?,
+        Expr::Array(items) => {
+            if let Some(fast) = try_bind_float_array(items) {
+                fast
+            } else {
+                array(bind_list(scope, ctx, items)?)?
+            }
+        }
         // `a[i]` is the engine's `array_element(a, i)` (a map's value by key too).
         Expr::Subscript { expr, index } => {
             let value = bind_typed(scope, ctx, expr)?;

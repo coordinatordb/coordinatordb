@@ -29,9 +29,3 @@ TRUNCATE TABLE [IF EXISTS] [database.]table_name [SYNC];
 - `TRUNCATE TABLE` works inside `BEGIN ... COMMIT` transactions and rolls back cleanly on `ROLLBACK` or `ROLLBACK TO SAVEPOINT`.
 - In clusters, `TRUNCATE TABLE` empties the table on every shard (and runs inside an atomic 2PC transaction when `<on_node_error>fail</on_node_error>` is set).
 - Queries that were already reading the table finish safely on their pinned snapshot.
-
-## See Also
-
-- [DELETE](./delete.mdx)
-- [DROP](./drop.mdx)
-- [Transactions](./transactions.mdx)

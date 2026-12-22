@@ -118,7 +118,7 @@ ORDER BY ts;
 | pump-1 | 2026-06-15 12:25:00 | 48 | 44.33 | 3.67 |
 :::
 
-## 4. Query Mixed Raw and Downsampled History Seamlessly
+## 4. Query Mixed Raw and Downsampled History
 
 Because `TTL ... GROUP BY` updates `samples` when rolling raw rows into hourly summaries, use `avgWeighted(temp_c, samples)` whenever a query spans both recent raw data (`samples = 1`) and older rolled-up hours (`samples > 1`):
 

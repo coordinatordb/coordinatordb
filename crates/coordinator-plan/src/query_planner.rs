@@ -521,6 +521,7 @@ impl QueryPlanner {
         // dependency closure; INSERT carries its stored-value and constraint fills.
         crate::compile::generated::populate_generated(&mut plan, &self.registry, catalog)?;
         crate::compile::cte::inline_single_use(&mut plan);
+        crate::compile::select::push_filters_below_distinct(&mut plan, &self.registry);
         // Parallel post-pass: wrap each part a scan's threads may run alone in a
         // `Parallel` node. Runs last, over the final shape of every other pass.
         crate::compile::parallel::mark_parallel(catalog, &mut plan);
@@ -573,6 +574,7 @@ impl QueryPlanner {
         };
         crate::compile::generated::populate_generated(&mut plan, &self.registry, catalog)?;
         crate::compile::cte::inline_single_use(&mut plan);
+        crate::compile::select::push_filters_below_distinct(&mut plan, &self.registry);
         crate::build_distributed_dag(plan, catalog, cluster_stats, dag_config)
     }
 

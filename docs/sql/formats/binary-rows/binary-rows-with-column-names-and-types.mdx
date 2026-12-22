@@ -1,0 +1,47 @@
+---
+title: "binary_rows_with_column_names_and_types"
+description: "Read and write self-describing row-by-row binary streams prefixed with column names and exact SQL types."
+language: en
+navigation:
+  label: "binary_rows_with_column_names_and_types"
+---
+
+# `binary_rows_with_column_names_and_types`
+
+| Input | Output | Auto-Detected Extension |
+| :---: | :---: | --- |
+| ✅ | ✅ | — |
+
+## Description
+
+The `binary_rows_with_column_names_and_types` format reads and writes self-describing binary row streams prefixed by column count, column names, and exact CoordinatorDB SQL type names. Because the full schema is embedded in the stream header, CoordinatorDB reads files directly without an explicit `structure` argument.
+
+## Example Usage
+
+### Reading
+
+```sql
+SELECT *
+FROM file('rows_typed.bin', 'binary_rows_with_column_names_and_types')
+LIMIT 10;
+```
+
+### Inserting Data
+
+```bash
+cat users_typed.bin | coordinator-db --query \
+  "INSERT INTO users FORMAT binary_rows_with_column_names_and_types"
+```
+
+### Exporting Data
+
+```bash
+coordinator-db --query \
+  "SELECT id, name FROM users ORDER BY id FORMAT binary_rows_with_column_names_and_types" \
+  > users_typed.bin
+```
+
+## Related
+
+- [`binary_rows`](./binary-rows.mdx) — headerless input-only binary rows and wire encoding table
+- [`binary_rows_with_column_names`](./binary-rows-with-column-names.mdx) — binary rows with column names

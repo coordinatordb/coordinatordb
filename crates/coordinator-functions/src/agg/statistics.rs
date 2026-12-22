@@ -240,6 +240,10 @@ struct StatisticsKernel {
 }
 
 impl AggregateKernel for StatisticsKernel {
+    fn can_skip_group(&self) -> bool {
+        true
+    }
+
     fn new_accumulator(&self) -> Box<dyn AggregateAccumulator> {
         Box::new(StatisticsAcc {
             kind: self.kind,
@@ -374,7 +378,7 @@ impl GroupAggregate for DenseUnaryStats {
             .as_any()
             .downcast_ref::<Self>()
             .ok_or_else(|| Error::internal("incompatible dense statistics group state"))?;
-        for &(dst, src) in pairs {
+        for &(src, dst) in pairs {
             let d = &mut self.moments[dst as usize];
             let s = other.moments[src as usize];
             d[0] += s[0];
@@ -493,7 +497,7 @@ impl GroupAggregate for DenseBinaryStats {
             .as_any()
             .downcast_ref::<Self>()
             .ok_or_else(|| Error::internal("incompatible dense binary statistics group state"))?;
-        for &(dst, src) in pairs {
+        for &(src, dst) in pairs {
             let d = &mut self.moments[dst as usize];
             let s = other.moments[src as usize];
             for at in 0..6 {

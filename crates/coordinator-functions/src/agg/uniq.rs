@@ -109,6 +109,10 @@ impl AggregateFunction for UniqAgg {
         }
     }
 
+    fn is_duplicate_insensitive(&self) -> bool {
+        true
+    }
+
     fn merges_in_any_order_with_params(
         &self,
         _: &[AggregateParam],
@@ -127,6 +131,10 @@ struct UniqKernel {
 }
 
 impl AggregateKernel for UniqKernel {
+    fn can_skip_group(&self) -> bool {
+        true
+    }
+
     fn new_accumulator(&self) -> Box<dyn AggregateAccumulator> {
         Box::new(UniqAcc {
             kind: self.kind,
@@ -556,6 +564,10 @@ impl AggregateFunction for UniqUpTo {
                 }),
             ))
         })
+    }
+
+    fn is_duplicate_insensitive(&self) -> bool {
+        true
     }
 
     fn merges_in_any_order_with_params(

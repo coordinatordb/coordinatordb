@@ -8,174 +8,43 @@ navigation:
 
 # Install on Windows
 
-On Windows, you can run CoordinatorDB with **Docker Desktop** (recommended) or natively inside **Windows Subsystem for Linux (WSL)**.
+Run CoordinatorDB on Windows with **Docker Desktop** or inside **Windows Subsystem for Linux (WSL)**.
 
 <Tabs>
   <Tab title="Docker Desktop">
-    <Steps>
-      <Step title="Start Docker Desktop">
-        Make sure [Docker Desktop for Windows](https://www.docker.com/products/docker-desktop/) is installed and running.
-      </Step>
+    With [Docker Desktop for Windows](https://www.docker.com/products/docker-desktop/) running, start a container from PowerShell or Windows Terminal:
 
-      <Step title="Start the CoordinatorDB container">
-        Open PowerShell or Windows Terminal and run:
+    ```powershell
+    docker run -d `
+      --name coordinatordb `
+      -p 127.0.0.1:24700:24700 `
+      -v coordinatordb-data:/var/lib/coordinatordb `
+      coordinatordb/coordinatordb:latest
 
-        ```powershell
-        docker run -d `
-          --name coordinatordb `
-          -p 127.0.0.1:24700:24700 `
-          -v coordinatordb-data:/var/lib/coordinatordb `
-          coordinatordb/coordinatordb:latest
-        ```
-      </Step>
+    docker ps --filter name=coordinatordb
+    docker exec -it coordinatordb coordinator-db client
+    ```
 
-      <Step title="Verify the container is healthy">
-        ```powershell
-        docker ps --filter name=coordinatordb
-        ```
-      </Step>
-
-      <Step title="Connect with the SQL console">
-        Open the interactive SQL client inside the container:
-
-        ```powershell
-        docker exec -it coordinatordb coordinator-db client
-        ```
-      </Step>
-
-      <Step title="Execute">
-        Now you can execute SQL statements in the interactive shell:
-
-        <AccordionGroup>
-          <Accordion title="Create a table">
-            Create a table for users:
-
-            ```sql
-            CREATE TABLE users (
-                id UInt64,
-                username String
-            ) ORDER BY id;
-            ```
-          </Accordion>
-
-          <Accordion title="Insert data">
-            Insert some data into the `users` table:
-
-            ```sql
-            INSERT INTO users VALUES
-                (1, 'alice'),
-                (2, 'bob');
-            ```
-          </Accordion>
-
-          <Accordion title="Query data">
-            Query all users from the table:
-
-            ```sql
-            SELECT id, username FROM users ORDER BY id;
-            ```
-
-            This will return:
-
-            ```text
-            +----+----------+
-            | id | username |
-            +----+----------+
-            | 1  | alice    |
-            | 2  | bob      |
-            +----+----------+
-            ```
-          </Accordion>
-        </AccordionGroup>
-      </Step>
-    </Steps>
-
-    For GHCR mirrors, pinned tags, custom `config.xml`, and upgrades, see [Install with Docker](./docker.mdx).
+    See [Install with Docker](./docker.mdx) for GHCR mirrors, pinned tags, custom `config.xml`, and upgrades.
   </Tab>
 
   <Tab title="WSL (Linux Binary)">
-    <Steps>
-      <Step title="Install WSL">
-        If WSL is not set up yet, open PowerShell as Administrator and run:
+    If WSL is not installed yet, run `wsl --install` in an elevated PowerShell and restart. Inside your Linux WSL terminal:
 
-        ```powershell
-        wsl --install
-        ```
+    ```bash
+    curl -fsSL https://coordinatordb.com/install | bash
+    sudo mkdir -p /usr/local/bin && sudo mv coordinator-db /usr/local/bin/
+    coordinator-db --version
+    ```
 
-        Restart Windows if prompted, then open your Ubuntu / Linux WSL terminal.
-      </Step>
+    Start the server:
 
-      <Step title="Download `coordinator-db` inside WSL">
-        ```bash
-        curl -fsSL https://coordinatordb.com/install | bash
-        ```
-      </Step>
+    ```bash
+    coordinator-db serve --path ./my-db
+    ```
 
-      <Step title="Move to `PATH` and verify">
-        ```bash
-        sudo mkdir -p /usr/local/bin && sudo mv coordinator-db /usr/local/bin/
-        coordinator-db --version
-        ```
-      </Step>
-
-      <Step title="Start the server and open Playground">
-        ```bash
-        coordinator-db serve --path ./my-db
-        ```
-
-        Open `http://127.0.0.1:24702/play` in your Windows browser, or connect from a second WSL tab with `coordinator-db client`.
-      </Step>
-
-      <Step title="Execute">
-        Now you can execute SQL statements in the interactive shell:
-
-        <AccordionGroup>
-          <Accordion title="Create a table">
-            Create a table for users:
-
-            ```sql
-            CREATE TABLE users (
-                id UInt64,
-                username String
-            ) ORDER BY id;
-            ```
-          </Accordion>
-
-          <Accordion title="Insert data">
-            Insert some data into the `users` table:
-
-            ```sql
-            INSERT INTO users VALUES
-                (1, 'alice'),
-                (2, 'bob');
-            ```
-          </Accordion>
-
-          <Accordion title="Query data">
-            Query all users from the table:
-
-            ```sql
-            SELECT id, username FROM users ORDER BY id;
-            ```
-
-            This will return:
-
-            ```text
-            +----+----------+
-            | id | username |
-            +----+----------+
-            | 1  | alice    |
-            | 2  | bob      |
-            +----+----------+
-            ```
-          </Accordion>
-        </AccordionGroup>
-      </Step>
-    </Steps>
+    Open `http://127.0.0.1:24702/play` in Windows, or connect from another WSL tab with `coordinator-db client`.
   </Tab>
 </Tabs>
 
-## Next Steps
-
-- Run your first queries in the [Quickstart](../quickstart.mdx).
-- Learn about connection strings and CLI options in [Clients Overview](../../clients/overview.mdx).
+Continue with the [Quickstart](../quickstart.mdx) or [Clients Overview](../../clients/overview.mdx).

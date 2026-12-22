@@ -1,0 +1,77 @@
+---
+title: "csv_with_column_names"
+description: "Read and write CSV files with a column-name header row and order-independent column matching."
+language: en
+navigation:
+  label: "csv_with_column_names"
+---
+
+# `csv_with_column_names`
+
+| Input | Output | Auto-Detected Extension |
+| :---: | :---: | --- |
+| ✅ | ✅ | — |
+
+## Description
+
+The `csv_with_column_names` format reads and writes RFC 4180 CSV preceded by a single header row of column names. On input, columns can appear in any order in the file as long as header names match the target table or query schema; when no explicit schema is provided, CoordinatorDB uses the header names and infers column types automatically.
+
+## Example Usage
+
+### Reading and Parsing
+
+Query a CSV file with headers (compressed `.csv.gz` / `.csv.zst` files decompress automatically):
+
+```sql
+SELECT id, name
+FROM file('users.csv.gz', 'csv_with_column_names')
+ORDER BY id
+LIMIT 10;
+```
+
+Parse inline CSV with headers using `format()`:
+
+```sql
+SELECT *
+FROM format('csv_with_column_names', 'id,name\n1,"Ada"\n2,"Grace"\n');
+```
+
+::: sql-output
+| id | name |
+| ---: | --- |
+| 1 | Ada |
+| 2 | Grace |
+:::
+
+### Inserting Data
+
+```sql
+CREATE TABLE users (id UInt64, name String) ORDER BY id;
+
+INSERT INTO users
+SELECT id, name
+FROM file('users.csv', 'csv_with_column_names');
+```
+
+```bash
+cat users.csv | coordinator-db --query "INSERT INTO users FORMAT csv_with_column_names"
+```
+
+### Exporting Data
+
+```bash
+coordinator-db --query "SELECT id, name FROM users ORDER BY id FORMAT csv_with_column_names" > users.csv
+```
+
+Example output:
+
+```text
+"id","name"
+1,"Ada"
+2,"Grace"
+```
+
+## Related
+
+- [`csv`](./csv.mdx) — headerless CSV
+- [`csv_with_column_names_and_types`](./csv-with-column-names-and-types.mdx) — CSV with column names and SQL types

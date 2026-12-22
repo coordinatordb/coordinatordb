@@ -122,6 +122,10 @@ impl AggregateFunction for Extremum {
         })
     }
 
+    fn is_duplicate_insensitive(&self) -> bool {
+        self.arbitrary.is_none()
+    }
+
     /**
      * Whether the extreme of the runs' extremes is the value one accumulator keeps:
      * only when two values that compare equal are the same value, since of equal values
@@ -162,6 +166,14 @@ impl AggregateFunction for Extremum {
             }
         }
     }
+    /**
+     * `min` and `max` are associative for every type and collation: folding contiguous
+     * scan ranges and merging left-to-right preserves first-occurrence tie-breaking
+     * (including signed zero, NaN, and non-binary collations).
+     */
+    fn merges_in_order(&self, _args: &[DataType], _collation: Collation) -> bool {
+        self.arbitrary.is_none()
+    }
 }
 
 /** `min` or `max` bound to its argument's type and collation. */
@@ -178,6 +190,10 @@ struct ExtremumKernel {
 }
 
 impl AggregateKernel for ExtremumKernel {
+    fn can_skip_group(&self) -> bool {
+        true
+    }
+
     fn window_endpoint(&self) -> Option<bool> {
         self.arbitrary
     }
@@ -209,15 +225,22 @@ impl AggregateKernel for ExtremumKernel {
     }
 
     fn dense_group_aggregate(&self) -> Option<Box<dyn GroupAggregate>> {
+        if self.arbitrary.is_none() && self.ty == DataType::Float64 {
+            return Some(if self.max {
+                Box::new(Float64Extrema::<true>::default())
+            } else {
+                Box::new(Float64Extrema::<false>::default())
+            });
+        }
         if self.arbitrary.is_none()
-            && matches!(
+            && (matches!(
                 self.ty,
                 DataType::UInt8
                     | DataType::UInt16
                     | DataType::UInt32
                     | DataType::Date
                     | DataType::DateTime(_)
-            )
+            ) || (self.max && self.ty == DataType::UInt64))
         {
             return Some(if self.max {
                 Box::new(UnsignedExtrema::<true> {
@@ -343,6 +366,12 @@ impl<const MAX: bool> GroupAggregate for UnsignedExtrema<MAX> {
                         Ok(())
                     };
                 }
+                ColumnView::UInt64(v) => {
+                    return {
+                        self.step(ids, v, selection);
+                        Ok(())
+                    };
+                }
                 _ => {}
             }
         }
@@ -391,6 +420,12 @@ impl<const MAX: bool> GroupAggregate for UnsignedExtrema<MAX> {
                         Ok(())
                     };
                 }
+                ColumnView::UInt64(v) => {
+                    return {
+                        self.runs(ids, bounds, v, selection);
+                        Ok(())
+                    };
+                }
                 _ => {}
             }
         }
@@ -423,6 +458,198 @@ impl<const MAX: bool> GroupAggregate for UnsignedExtrema<MAX> {
     }
     fn heap_bytes(&self) -> usize {
         self.values.capacity() * size_of::<u64>()
+    }
+}
+
+/** Quiet NaN payload marking an empty `Float64Extrema` slot; any real NaN input with
+ * these exact bits is normalized to canonical `f64::NAN`, avoiding a separate bitmap. */
+const EMPTY_F64_BITS: u64 = 0x7ff8_0000_0000_0001;
+
+/** Compact 8-byte-per-group `min(Float64)` / `max(Float64)` state with columnar output. */
+#[derive(Default)]
+struct Float64Extrema<const MAX: bool> {
+    values: Vec<f64>,
+}
+
+impl<const MAX: bool> Float64Extrema<MAX> {
+    #[inline]
+    fn empty() -> f64 {
+        f64::from_bits(EMPTY_F64_BITS)
+    }
+
+    #[inline]
+    fn add(&mut self, group: u32, value: f64) {
+        let value = if value.to_bits() == EMPTY_F64_BITS {
+            f64::NAN
+        } else {
+            value
+        };
+        let slot = &mut self.values[group as usize];
+        let best = *slot;
+        let wins = if MAX { value > best } else { value < best };
+        if wins || (best.is_nan() && (!value.is_nan() || best.to_bits() == EMPTY_F64_BITS)) {
+            *slot = value;
+        }
+    }
+
+    #[inline]
+    fn value(&self, group: usize) -> f64 {
+        let value = self.values[group];
+        if value.to_bits() == EMPTY_F64_BITS {
+            0.0
+        } else {
+            value
+        }
+    }
+}
+
+impl<const MAX: bool> GroupAggregate for Float64Extrema<MAX> {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn groups(&self) -> usize {
+        self.values.len()
+    }
+    fn add_groups(&mut self, count: usize) {
+        self.values.resize(self.groups() + count, Self::empty());
+    }
+    fn step_groups_block(
+        &mut self,
+        ids: &[u32],
+        args: &[Column],
+        _: &mut dyn FnContext,
+    ) -> Result<()> {
+        let column = &args[0];
+        if let Some((buffer, selection)) = column.buffer() {
+            let view = buffer.view();
+            if view.nulls.is_none()
+                && let ColumnView::Float64(values) = view.values
+            {
+                if let Some(slice) = selection.contiguous(values) {
+                    for (&id, &v) in ids.iter().zip(slice) {
+                        self.add(id, v);
+                    }
+                } else {
+                    for (row, &id) in ids.iter().enumerate() {
+                        self.add(id, values[selection.source_row(row)]);
+                    }
+                }
+                return Ok(());
+            }
+        }
+        for (row, &id) in ids.iter().enumerate() {
+            if column.is_null(row) {
+                continue;
+            }
+            if let Some(v) = column.value(row)?.as_f64() {
+                self.add(id, v);
+            }
+        }
+        Ok(())
+    }
+    fn merge_from(&mut self, source: &dyn GroupAggregate, pairs: &[(u32, u32)]) -> Result<()> {
+        let source = source
+            .as_any()
+            .downcast_ref::<Self>()
+            .ok_or_else(|| Error::internal("float extremum group state types differ"))?;
+        for &(from, to) in pairs {
+            let v = source.values[from as usize];
+            if v.to_bits() != EMPTY_F64_BITS {
+                self.add(to, v);
+            }
+        }
+        Ok(())
+    }
+    fn step_runs(
+        &mut self,
+        ids: &[u32],
+        bounds: &[u32],
+        args: &[Column],
+        _: &mut dyn FnContext,
+    ) -> Result<()> {
+        let column = &args[0];
+        if let Some((buffer, selection)) = column.buffer() {
+            let view = buffer.view();
+            if view.nulls.is_none()
+                && let ColumnView::Float64(values) = view.values
+            {
+                if let Some(slice) = selection.contiguous(values) {
+                    for (&id, span) in ids.iter().zip(bounds.windows(2)) {
+                        let run = &slice[span[0] as usize..span[1] as usize];
+                        if let Some(v) =
+                            run.iter()
+                                .copied()
+                                .reduce(if MAX { f64::max } else { f64::min })
+                        {
+                            let v = if v == 0.0 {
+                                *run.iter().find(|&&x| x == 0.0).expect("zero extremum")
+                            } else if v.is_nan() {
+                                run[0]
+                            } else {
+                                v
+                            };
+                            self.add(id, v);
+                        }
+                    }
+                    return Ok(());
+                }
+                if let RowSelection::Indices(indices) = selection {
+                    for (&id, span) in ids.iter().zip(bounds.windows(2)) {
+                        let run = &indices[span[0] as usize..span[1] as usize];
+                        if let Some(v) = run
+                            .iter()
+                            .map(|&idx| values[idx as usize])
+                            .reduce(if MAX { f64::max } else { f64::min })
+                        {
+                            let v = if v == 0.0 {
+                                run.iter()
+                                    .map(|&idx| values[idx as usize])
+                                    .find(|&x| x == 0.0)
+                                    .expect("zero extremum")
+                            } else if v.is_nan() {
+                                values[run[0] as usize]
+                            } else {
+                                v
+                            };
+                            self.add(id, v);
+                        }
+                    }
+                    return Ok(());
+                }
+                for (&id, span) in ids.iter().zip(bounds.windows(2)) {
+                    for row in span[0]..span[1] {
+                        self.add(id, values[selection.source_row(row as usize)]);
+                    }
+                }
+                return Ok(());
+            }
+        }
+        for (&id, span) in ids.iter().zip(bounds.windows(2)) {
+            for row in span[0]..span[1] {
+                let r = row as usize;
+                if column.is_null(r) {
+                    continue;
+                }
+                if let Some(v) = column.value(r)?.as_f64() {
+                    self.add(id, v);
+                }
+            }
+        }
+        Ok(())
+    }
+    fn finalize(&mut self, group: usize, _: &mut dyn FnContext) -> Result<Value> {
+        Ok(Value::Float64(self.value(group)))
+    }
+    fn numeric_results(
+        &self,
+        range: std::ops::Range<usize>,
+    ) -> Option<coordinator_columns::ColumnBuffer> {
+        Some(coordinator_columns::ColumnBuffer::from_f64(
+            range.map(|i| self.value(i)).collect(),
+        ))
+    }
+    fn heap_bytes(&self) -> usize {
+        self.values.capacity() * size_of::<f64>()
     }
 }
 

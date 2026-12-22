@@ -8,8 +8,6 @@ navigation:
 
 # Schema Design
 
-Good schema design is the biggest performance lever in CoordinatorDB.
-
 ## 1. Design the `ORDER BY` Sorting Key Around Your Queries
 
 `MergeColumns` sorts rows inside each part by `ORDER BY` and keeps one primary-index entry per granule (`index_step = 8192` rows):
@@ -58,8 +56,3 @@ SETTINGS index_step = 8192, max_granule_bytes = 10485760;
 
 - Use **`MergeColumns`** (the default) for persistent analytical tables — compressed, sorted, indexed, and scales beyond RAM.
 - Use **`Memory`** for small hot tables that need `UNIQUE` or `FOREIGN KEY` constraints, or session-local `TEMPORARY` tables.
-
-## See Also
-
-- [CREATE TABLE](../../sql/statements/create-table.mdx)
-- [Indexing Performance](./indexing.mdx)

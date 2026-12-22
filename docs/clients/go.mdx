@@ -25,7 +25,7 @@ go get github.com/coordinatordb/coordinatordb-go
 
 ## Connecting
 
-Start a CoordinatorDB server (the HTTP listener defaults to `127.0.0.1:24702`) and open a client with `coordinatordb.Open` or `coordinatordb.OpenDSN`:
+Open a client with `coordinatordb.Open` or `coordinatordb.OpenDSN` (default HTTP listener: `127.0.0.1:24702`):
 
 ```go
 package main
@@ -237,7 +237,7 @@ defer sess.Close(ctx)
 
 ## Error Handling
 
-Server errors decode into `*coordinatordb.Error` and match numeric `coordinatordb.ErrCode*` constants via `errors.Is`:
+Server errors decode into `*coordinatordb.Error` and match numeric `coordinatordb.ErrCode*` constants via `errors.Is` (see [Error Codes](../operations/error-codes.mdx)):
 
 ```go
 if errors.Is(err, coordinatordb.ErrCodeTooManyParts) {
@@ -297,13 +297,3 @@ rows, err := db.QueryContext(ctx,
 | `Map(K, V)` | `map[K]V` |
 | `Tuple(...)`, `Nested(...)` | Go struct or `[]any` |
 | `JSON` | `json.RawMessage`, `string`, `map[string]any`, or Go struct |
-
-## See Also
-
-- [Clients Overview](./overview.mdx)
-- [JavaScript / TypeScript Client](./javascript.mdx)
-- [Rust Client](./rust.mdx)
-- [JDBC Driver](./jdbc.mdx)
-- [HTTP SQL API](../server/http-api.mdx)
-- [Error Codes Reference](../operations/error-codes.mdx)
-- [`coordinatordb/coordinatordb-go` on GitHub](https://github.com/coordinatordb/coordinatordb-go)

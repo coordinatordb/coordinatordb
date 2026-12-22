@@ -30,6 +30,86 @@ pub(crate) fn build<'e>(
         PlanNode::SeqScan(scan) => seq_scan(scan, env),
         PlanNode::SortingKeyScan(scan) => sorting_key_scan(scan, env),
         PlanNode::Filter { input, predicate } => {
+            if let PlanNode::Window(window) = input.as_ref()
+                && super::window::top_n::can_stream_row_number_top_n(window)
+                && let Some(input_schema) = plan_schema(&window.input, env)?
+                && let Some(bound) =
+                    super::window::top_n::row_number_filter_bound(predicate, input_schema.len())
+            {
+                let cursor = super::window::top_n::block_window_top_n(
+                    window,
+                    env,
+                    input_schema,
+                    super::window::top_n::RowNumberTopN {
+                        per_partition: bound,
+                        partition_limit: None,
+                        required: None,
+                    },
+                );
+                return Ok(Some(Box::new(BlockFilter {
+                    input: cursor,
+                    predicate,
+                    env,
+                })));
+            }
+            if let PlanNode::Project {
+                input: source,
+                exprs,
+                types,
+            } = input.as_ref()
+                && types.len() == exprs.len()
+                && let PlanNode::Window(window) = source.as_ref()
+                && super::window::top_n::can_stream_row_number_top_n(window)
+                && let Some(input_schema) = plan_schema(&window.input, env)?
+                && let Some(win_reg) = exprs
+                    .iter()
+                    .position(|e| matches!(e, EvalExpr::Column(c) if *c == input_schema.len()))
+                && let Some(bound) =
+                    super::window::top_n::row_number_filter_bound(predicate, win_reg)
+            {
+                let required = window_required_columns(window, exprs, input_schema.len());
+                let cursor = super::window::top_n::block_window_top_n(
+                    window,
+                    env,
+                    input_schema,
+                    super::window::top_n::RowNumberTopN {
+                        per_partition: bound,
+                        partition_limit: None,
+                        required: Some(required),
+                    },
+                );
+                let projected: Box<dyn BlockCursor + 'e> = Box::new(BlockProject {
+                    input: cursor,
+                    exprs,
+                    types,
+                    env,
+                    schema: Arc::new(BlockSchema::new(types.to_vec())),
+                });
+                return Ok(Some(Box::new(BlockFilter {
+                    input: projected,
+                    predicate,
+                    env,
+                })));
+            }
+            if let PlanNode::SortingKeyScan(scan) = input.as_ref()
+                && scan.prewhere.is_none()
+                && let Some(cursor) = sorting_key_scan_with_hint(scan, env, Some(predicate))?
+            {
+                return Ok(Some(Box::new(BlockFilter {
+                    input: cursor,
+                    predicate,
+                    env,
+                })));
+            }
+            if let PlanNode::SeqScan(scan) = input.as_ref()
+                && let Some(cursor) = seq_scan_with_hint(scan, env, Some(predicate))?
+            {
+                return Ok(Some(Box::new(BlockFilter {
+                    input: cursor,
+                    predicate,
+                    env,
+                })));
+            }
             let Some(input) = build(input, env, outer)? else {
                 return Ok(None);
             };
@@ -77,9 +157,34 @@ pub(crate) fn build<'e>(
         PlanNode::Parallel { input } => {
             if let PlanNode::Aggregate(aggregate) = input.as_ref()
                 && aggregate.phase == coordinator_plan::AggregatePhase::Single
-                && let Some(cursor) = super::projection::grouped(aggregate, env)?
             {
-                return Ok(Some(cursor));
+                if let Some(cursor) = super::projection::grouped(aggregate, env)? {
+                    return Ok(Some(cursor));
+                }
+                if let Some(cursor) = super::window::try_block_window_lag_aggregate(aggregate, env)?
+                {
+                    return Ok(Some(cursor));
+                }
+                if let Some(cursor) = super::window::try_block_window_projected(aggregate, env)? {
+                    return Ok(Some(super::aggregate::block_aggregate(
+                        aggregate, env, cursor,
+                    )));
+                }
+                if let Some(cursor) =
+                    super::window::try_block_window_filter_aggregate(aggregate, env)?
+                {
+                    return Ok(Some(cursor));
+                }
+                if let Some(cursor) =
+                    super::window::try_block_window_range_count_aggregate(aggregate, env)?
+                {
+                    return Ok(Some(cursor));
+                }
+                if let Some(cursor) =
+                    super::window::try_block_window_ntile_aggregate(aggregate, env)?
+                {
+                    return Ok(Some(cursor));
+                }
             }
             if let PlanNode::Sort {
                 input: sort_input,
@@ -225,16 +330,65 @@ pub(crate) fn build<'e>(
                 && let PlanNode::Window(window) = source.as_ref()
                 && exprs.iter().all(|expr| matches!(expr, EvalExpr::Column(_)))
                 && let Some(mapped) = map_project_order(exprs, keys)
-                && let Some(order) = super::window::ordered_window(window, &mapped, retain)
-                && let Some(input) = build(&window.input, env, outer)?
             {
-                return Ok(Some(Box::new(BlockProject {
-                    input: super::window::block_window_ordered(window, env, input, order),
-                    exprs,
-                    types,
+                if let Some(input_schema) = plan_schema(&window.input, env)?
+                    && let Some(mut top_n) = super::window::top_n::ordered_row_number_top_n(
+                        window,
+                        &mapped,
+                        retain,
+                        input_schema.len(),
+                    )
+                {
+                    top_n.required =
+                        Some(window_required_columns(window, exprs, input_schema.len()));
+                    return Ok(Some(Box::new(BlockProject {
+                        input: super::window::top_n::block_window_top_n(
+                            window,
+                            env,
+                            input_schema,
+                            top_n,
+                        ),
+                        exprs,
+                        types,
+                        env,
+                        schema: Arc::new(BlockSchema::new(types.to_vec())),
+                    })));
+                }
+                if let Some(order) = super::window::ordered_window(window, &mapped, retain)
+                    && let Some(input) = build(&window.input, env, outer)?
+                {
+                    return Ok(Some(Box::new(BlockProject {
+                        input: super::window::block_window_ordered(window, env, input, order),
+                        exprs,
+                        types,
+                        env,
+                        schema: Arc::new(BlockSchema::new(types.to_vec())),
+                    })));
+                }
+            }
+            if !with_ties
+                && let PlanNode::Window(window) = input.as_ref()
+                && let Some(input_schema) = plan_schema(&window.input, env)?
+                && let Some(top_n) = super::window::top_n::ordered_row_number_top_n(
+                    window,
+                    keys,
+                    retain,
+                    input_schema.len(),
+                )
+            {
+                return Ok(Some(super::window::top_n::block_window_top_n(
+                    window,
                     env,
-                    schema: Arc::new(BlockSchema::new(types.to_vec())),
-                })));
+                    input_schema,
+                    top_n,
+                )));
+            }
+            // Fuse `Sort(partition, rn ASC LIMIT N) -> [Project ->] Filter(rn <= K) -> [Project ->] Window(ROW_NUMBER())`
+            // into one streaming bounded Top-N pass with both per-partition and global partition cutoffs.
+            if !with_ties
+                && let Some(cursor) = try_fused_sort_filter_window_top_n(input, keys, retain, env)?
+            {
+                return Ok(Some(cursor));
             }
             let Some(input) = build(input, env, outer)? else {
                 return Ok(None);
@@ -256,6 +410,38 @@ pub(crate) fn build<'e>(
                 if let PlanNode::Join(_) = &*aggregate.input
                     && let Some(cursor) = super::join::block_join_aggregate(aggregate, env)?
                 {
+                    return Ok(Some(cursor));
+                }
+                if let Some(cursor) = super::window::try_block_window_lag_aggregate(aggregate, env)?
+                {
+                    return Ok(Some(cursor));
+                }
+                if let Some(cursor) = super::window::try_block_window_projected(aggregate, env)? {
+                    return Ok(Some(super::aggregate::block_aggregate(
+                        aggregate, env, cursor,
+                    )));
+                }
+                if let Some(cursor) =
+                    super::window::try_block_window_filter_aggregate(aggregate, env)?
+                {
+                    return Ok(Some(cursor));
+                }
+                if let Some(cursor) =
+                    super::window::try_block_window_range_count_aggregate(aggregate, env)?
+                {
+                    return Ok(Some(cursor));
+                }
+                if let Some(cursor) =
+                    super::window::try_block_window_ntile_aggregate(aggregate, env)?
+                {
+                    return Ok(Some(cursor));
+                }
+                if let Some(cursor) = super::setop::try_block_shared_set_input(aggregate, env)? {
+                    return Ok(Some(super::aggregate::block_aggregate(
+                        aggregate, env, cursor,
+                    )));
+                }
+                if let Some(cursor) = super::setop::try_block_union_all_aggregate(aggregate, env)? {
                     return Ok(Some(cursor));
                 }
             }
@@ -311,6 +497,30 @@ pub(crate) fn plan_sorted_by(node: &PlanNode, keys: &[SortKey]) -> bool {
     }
 }
 
+/** Compute the bitmask of `window.input` registers needed by the window and a direct projection. */
+fn window_required_columns(
+    window: &coordinator_plan::Window,
+    project_exprs: &[EvalExpr],
+    input_width: usize,
+) -> Vec<bool> {
+    let mut required = vec![false; input_width];
+    for expr in project_exprs
+        .iter()
+        .chain(window.functions.iter().flat_map(|wf| {
+            wf.partition_by
+                .iter()
+                .chain(wf.order_by.iter().map(|k| &k.expr))
+        }))
+    {
+        for r in coordinator_expr::column_refs(expr) {
+            if r < input_width {
+                required[r] = true;
+            }
+        }
+    }
+    required
+}
+
 fn map_project_order(exprs: &[EvalExpr], keys: &[SortKey]) -> Option<Vec<SortKey>> {
     keys.iter()
         .map(|key| {
@@ -350,7 +560,7 @@ fn ordered_columns(columns: &[usize], keys: &[SortKey]) -> bool {
         })
 }
 
-fn plan_schema(node: &PlanNode, env: Env<'_>) -> Result<Option<Arc<BlockSchema>>> {
+pub(super) fn plan_schema(node: &PlanNode, env: Env<'_>) -> Result<Option<Arc<BlockSchema>>> {
     match node {
         PlanNode::SeqScan(scan) => {
             let def = resolve_base_table(env.catalog, scan.db, &scan.table)?;
@@ -394,6 +604,43 @@ fn plan_schema(node: &PlanNode, env: Env<'_>) -> Result<Option<Arc<BlockSchema>>
                 .collect::<Vec<_>>(),
         )))),
         PlanNode::ExchangeScan { types, .. } => Ok(Some(Arc::new(BlockSchema::new(types.clone())))),
+        PlanNode::Join(join) => {
+            use coordinator_plan::JoinType;
+            let Some(left) = plan_schema(&join.left, env)? else {
+                return Ok(None);
+            };
+            match join.join_type {
+                JoinType::Semi | JoinType::Anti => Ok(Some(left)),
+                JoinType::RightSemi | JoinType::RightAnti => plan_schema(&join.right, env),
+                _ => {
+                    let Some(right) = plan_schema(&join.right, env)? else {
+                        return Ok(None);
+                    };
+                    let left_null = matches!(join.join_type, JoinType::Right | JoinType::Full)
+                        && !join.left_fill.is_empty();
+                    let right_null = matches!(
+                        join.join_type,
+                        JoinType::Left | JoinType::Full | JoinType::AsofLeft
+                    ) && !join.right_fill.is_empty();
+                    let mut types = Vec::with_capacity(left.len() + right.len());
+                    for ty in left.types() {
+                        types.push(if left_null {
+                            ty.clone().make_nullable()
+                        } else {
+                            ty.clone()
+                        });
+                    }
+                    for ty in right.types() {
+                        types.push(if right_null {
+                            ty.clone().make_nullable()
+                        } else {
+                            ty.clone()
+                        });
+                    }
+                    Ok(Some(Arc::new(BlockSchema::new(types))))
+                }
+            }
+        }
         PlanNode::SingleRow => Ok(Some(Arc::new(BlockSchema::new(Vec::new())))),
         PlanNode::Parallel { input } => plan_schema(input, env),
         _ => Ok(None),
@@ -442,6 +689,14 @@ fn schema_with_locator(
 }
 
 fn seq_scan<'e>(scan: &'e SeqScan, env: Env<'e>) -> Result<Option<Box<dyn BlockCursor + 'e>>> {
+    seq_scan_with_hint(scan, env, None)
+}
+
+fn seq_scan_with_hint<'e>(
+    scan: &'e SeqScan,
+    env: Env<'e>,
+    hint: Option<&'e EvalExpr>,
+) -> Result<Option<Box<dyn BlockCursor + 'e>>> {
     let generated = GeneratedRead::new(
         env.plan.generated_programs(scan.db, &scan.table),
         scan.columns.as_deref(),
@@ -453,8 +708,10 @@ fn seq_scan<'e>(scan: &'e SeqScan, env: Env<'e>) -> Result<Option<Box<dyn BlockC
         return Ok(None);
     }
     let ctx = env.storage.read(scan.db)?;
+    let prewhere = hint.filter(|_| table.supports_inline_candidate_filter());
     let request = ScanRequest {
         columns: scan.columns.as_deref(),
+        prewhere,
         include_row_locator: scan.include_row_locator,
         ..ScanRequest::default()
     };
@@ -478,6 +735,14 @@ fn sorting_key_scan<'e>(
     scan: &'e SortingKeyScan,
     env: Env<'e>,
 ) -> Result<Option<Box<dyn BlockCursor + 'e>>> {
+    sorting_key_scan_with_hint(scan, env, None)
+}
+
+fn sorting_key_scan_with_hint<'e>(
+    scan: &'e SortingKeyScan,
+    env: Env<'e>,
+    hint: Option<&'e EvalExpr>,
+) -> Result<Option<Box<dyn BlockCursor + 'e>>> {
     let generated = GeneratedRead::new(
         env.plan.generated_programs(scan.db, &scan.table),
         scan.columns.as_deref(),
@@ -490,6 +755,9 @@ fn sorting_key_scan<'e>(
     let def = resolve_base_table(env.catalog, scan.db, &scan.table)?;
     let table = env.storage.table(env.catalog, scan.db, def)?;
     let ctx = env.storage.read(scan.db)?;
+    let probe_predicate = hint
+        .filter(|_| table.supports_inline_candidate_filter())
+        .cloned();
     Ok(Some(Box::new(NativeScan {
         state: ScanState::Pending,
         sorted: Some(scan),
@@ -500,7 +768,7 @@ fn sorting_key_scan<'e>(
         total_rows: table.total_rows(ctx)?,
         reported: false,
         probe: None,
-        probe_predicate: None,
+        probe_predicate,
         key_probe: None,
     })))
 }
@@ -1204,8 +1472,123 @@ pub(crate) fn filtered<C: EvalContext>(
     predicate: &EvalExpr,
     ctx: &mut C,
 ) -> Result<Block> {
+    if let Some(selected) = coordinator_expr::eval_simple_filter_selection(predicate, block) {
+        return block.selected(selected);
+    }
     let predicate = eval_block_auto(predicate, block, ctx)?;
     block.selected(predicate.true_selection())
+}
+
+/**
+ * Fuse `Sort(partition, rn ASC LIMIT N) -> Project* -> Filter(rn <= K) -> Project* -> Window`
+ * into a single streaming `BlockWindowTopNCursor` combining both per-partition `K` and global
+ * partition-cutoff `N`.
+ */
+fn try_fused_sort_filter_window_top_n<'e>(
+    node: &'e PlanNode,
+    keys: &[SortKey],
+    retain: Option<usize>,
+    env: Env<'e>,
+) -> Result<Option<Box<dyn BlockCursor + 'e>>> {
+    // Derived-table filter pushdown (`inline_derived_filter`) can leave two or more stacked
+    // column-only `Project` nodes above `Filter`; peel every such layer and map sort keys through.
+    let mut outer_projs: Vec<(&'e [EvalExpr], &'e [DataType])> = Vec::new();
+    let mut cur = node;
+    let mut mapped_keys = keys.to_vec();
+    while let PlanNode::Project {
+        input,
+        exprs,
+        types,
+    } = cur
+    {
+        if !exprs.iter().all(|e| matches!(e, EvalExpr::Column(_))) {
+            return Ok(None);
+        }
+        let Some(next_keys) = map_project_order(exprs, &mapped_keys) else {
+            return Ok(None);
+        };
+        outer_projs.push((exprs.as_slice(), types.as_slice()));
+        mapped_keys = next_keys;
+        cur = input.as_ref();
+    }
+    let PlanNode::Filter {
+        input: after_filter,
+        predicate,
+    } = cur
+    else {
+        return Ok(None);
+    };
+    let mut inner_projs: Vec<(&'e [EvalExpr], &'e [DataType])> = Vec::new();
+    let mut leaf = after_filter.as_ref();
+    while let PlanNode::Project {
+        input,
+        exprs,
+        types,
+    } = leaf
+    {
+        if !exprs.iter().all(|e| matches!(e, EvalExpr::Column(_))) {
+            return Ok(None);
+        }
+        let Some(next_keys) = map_project_order(exprs, &mapped_keys) else {
+            return Ok(None);
+        };
+        inner_projs.push((exprs.as_slice(), types.as_slice()));
+        mapped_keys = next_keys;
+        leaf = input.as_ref();
+    }
+    let PlanNode::Window(window) = leaf else {
+        return Ok(None);
+    };
+    let Some(input_schema) = plan_schema(&window.input, env)? else {
+        return Ok(None);
+    };
+    let win_col = input_schema.len();
+    let mut filter_win_reg = win_col;
+    for &(exprs, _) in inner_projs.iter().rev() {
+        let Some(pos) = exprs
+            .iter()
+            .position(|e| matches!(e, EvalExpr::Column(c) if *c == filter_win_reg))
+        else {
+            return Ok(None);
+        };
+        filter_win_reg = pos;
+    }
+    let Some(k) = super::window::top_n::row_number_exact_upper_bound(predicate, filter_win_reg)
+    else {
+        return Ok(None);
+    };
+    let Some(mut top_n) =
+        super::window::top_n::ordered_row_number_top_n(window, &mapped_keys, retain, win_col)
+    else {
+        return Ok(None);
+    };
+    top_n.per_partition = top_n.per_partition.min(k);
+    if let Some(&(exprs, _)) = inner_projs.last() {
+        top_n.required = Some(window_required_columns(window, exprs, input_schema.len()));
+    } else if let Some(&(exprs, _)) = outer_projs.last() {
+        top_n.required = Some(window_required_columns(window, exprs, input_schema.len()));
+    }
+    let mut cursor: Box<dyn BlockCursor + 'e> =
+        super::window::top_n::block_window_top_n(window, env, input_schema, top_n);
+    for (exprs, types) in inner_projs.into_iter().rev() {
+        cursor = Box::new(BlockProject {
+            input: cursor,
+            exprs,
+            types,
+            env,
+            schema: Arc::new(BlockSchema::new(types.to_vec())),
+        });
+    }
+    for (exprs, types) in outer_projs.into_iter().rev() {
+        cursor = Box::new(BlockProject {
+            input: cursor,
+            exprs,
+            types,
+            env,
+            schema: Arc::new(BlockSchema::new(types.to_vec())),
+        });
+    }
+    Ok(Some(cursor))
 }
 
 /** Evaluate one expression into a column of its planner-supplied type. */

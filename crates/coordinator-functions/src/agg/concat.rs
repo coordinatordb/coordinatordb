@@ -75,6 +75,10 @@ struct ConcatKernel {
 }
 
 impl AggregateKernel for ConcatKernel {
+    fn can_skip_group(&self) -> bool {
+        true
+    }
+
     fn new_accumulator(&self) -> Box<dyn AggregateAccumulator> {
         Box::new(ConcatAcc {
             value: self.value.clone(),

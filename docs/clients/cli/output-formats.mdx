@@ -62,8 +62,3 @@ coordinator-db --format json_lines --query "SELECT id, name FROM users" | jq .
 # Vertical output in batch mode
 coordinator-db --vertical --query "SELECT 1 AS id, 'Alice' AS name"
 ```
-
-## See Also
-
-- [Import & Export Overview](../../data/overview.mdx)
-- [CLI Arguments](./arguments.mdx)

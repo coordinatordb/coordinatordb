@@ -1,12 +1,20 @@
 use std::cmp::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 
-use coordinator_columns::{Block, BlockSchema, Column, ColumnBuffer};
-use coordinator_expr::{SortKey, eval_block};
-use coordinator_types::{DataType, Error, ErrorCode, Result, Row, value_bytes};
+use coordinator_columns::{
+    Block, BlockSchema, Column, ColumnBuffer, ColumnView, OffsetsView, RowSelection,
+};
+use coordinator_expr::{EvalExpr, SortKey, eval_block};
+use coordinator_types::{
+    Collation, DataType, Error, ErrorCode, NullOrder, Result, Row, value_bytes,
+};
+use hashbrown::HashMap;
 
 /** Output chunk size emitted by `ColumnSort` to avoid monolithic >32-bit blocks and 2x peak RAM. */
 const SORT_OUTPUT_BLOCK_ROWS: usize = 65_536;
+
+/** Minimum row count before `ColumnSort` fans out packed numeric sorting across worker threads. */
+const PARALLEL_SORT_MIN_ROWS: usize = 32_768;
 
 use crate::context::EvalCtx;
 use crate::env::Env;
@@ -14,8 +22,13 @@ use crate::executor::BlockCursor;
 use crate::keys::{BlockKey, compare_key_lists};
 use crate::memory::Reservation;
 use crate::ops::sort::{SortBuffer, SortedRuns};
-use crate::ops::sortkey::{compare_column_block_keys, compare_dense_block_keys, dense_key_slices};
+use crate::ops::sortkey::{
+    KeySlice, compare_column_block_keys, compare_dense_block_keys, compare_dense_block_positions,
+    dense_key_slices,
+};
 use crate::runtime::Runtime;
+use crate::worker::WorkerPool;
+use coordinator_system::QueryStatus;
 
 pub(crate) fn block_sort<'e>(
     env: Env<'e>,
@@ -33,7 +46,7 @@ pub(crate) fn block_sort<'e>(
         with_ties,
         input: Some(input),
         arena: Vec::new(),
-        winners: Vec::new(),
+        sorted: SortResult::Empty,
         emit_schema: None,
         emit_pos: 0,
         built: false,
@@ -41,6 +54,67 @@ pub(crate) fn block_sort<'e>(
         held: None,
         done: false,
     })
+}
+
+/**
+ * Build an unbounded [`ColumnSort`] directly from pre-compacted blocks in scan order.
+ *
+ * Used by parallel `Top::Sort` when `retain` is `None` and external spilling is disabled so
+ * workers stay fully columnar and sort via parallel packed numeric keys instead of row-based
+ * `SortBuffer` / `SortedRuns`.
+ */
+pub(super) fn block_sort_from_blocks<'e>(
+    env: Env<'e>,
+    input_types: &'e [DataType],
+    keys: &'e [SortKey],
+    blocks: Vec<Block>,
+    held: Reservation,
+    rt: &mut Runtime,
+) -> Result<Box<dyn BlockCursor + 'e>> {
+    let mut sort = ColumnSort {
+        env,
+        input_types,
+        keys,
+        retain: None,
+        with_ties: false,
+        input: None,
+        arena: Vec::new(),
+        sorted: SortResult::Empty,
+        emit_schema: None,
+        emit_pos: 0,
+        built: false,
+        merged: None,
+        held: None,
+        done: false,
+    };
+    sort.sort_collected_blocks(blocks, held, rt)?;
+    Ok(Box::new(sort))
+}
+
+/**
+ * Explicit output representation of [`ColumnSort`]:
+ * - `Indices`: unbounded dense-key sort stores 8-byte `(block, row)` coordinates referencing
+ *   blocks in `arena` directly, avoiding per-row `SortItem` and cloned string/key buffers.
+ * - `Items`: bounded Top-N sort or fallback full sort over non-dense/nullable key columns.
+ */
+enum SortResult<'e> {
+    Empty,
+    Indices(Vec<(u32, u32)>),
+    Items(Vec<SortItem<'e>>),
+}
+
+impl SortResult<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Indices(v) => v.len(),
+            Self::Items(v) => v.len(),
+        }
+    }
+
+    fn clear(&mut self) {
+        *self = Self::Empty;
+    }
 }
 
 struct SortItem<'k> {
@@ -109,7 +183,7 @@ struct ColumnSort<'e> {
     with_ties: bool,
     input: Option<Box<dyn BlockCursor + 'e>>,
     arena: Vec<Block>,
-    winners: Vec<SortItem<'e>>,
+    sorted: SortResult<'e>,
     emit_schema: Option<Arc<BlockSchema>>,
     emit_pos: usize,
     built: bool,
@@ -119,8 +193,198 @@ struct ColumnSort<'e> {
 }
 
 impl<'e> ColumnSort<'e> {
+    /**
+     * Evaluate all sort-key columns for `block`, cloning direct column references in O(1)
+     * without copying any underlying buffer bytes.
+     */
+    fn eval_key_columns(&self, block: &Block, rt: &mut Runtime) -> Result<Vec<Column>> {
+        let mut key_columns = Vec::with_capacity(self.keys.len());
+        for key in self.keys {
+            if let EvalExpr::Column(reg) = &key.expr {
+                let col = block.column(*reg)?;
+                if col.data_type() == &key.ty {
+                    key_columns.push(col.clone());
+                    continue;
+                }
+            }
+            key_columns.push(eval_block(
+                &key.expr,
+                &key.ty,
+                block,
+                &mut EvalCtx {
+                    rt,
+                    env: self.env,
+                    outer: &[],
+                },
+            )?);
+        }
+        Ok(key_columns)
+    }
+
+    /**
+     * Unbounded full sort using compact 8-byte `(block, row)` indices over dense native key
+     * columns (`String`, integers, floats) without allocating per-row `SortItem` or cloned
+     * `BlockKey` buffers. Falls back to `SortItem` if any block has non-dense or nullable
+     * sort-key columns.
+     */
+    fn build_unbounded(
+        &mut self,
+        mut input: Box<dyn BlockCursor + 'e>,
+        rt: &mut Runtime,
+    ) -> Result<()> {
+        let mut held = Reservation::batched(rt.memory());
+        let mut blocks = Vec::new();
+        while let Some(raw_block) = input.next_block(rt)? {
+            rt.check_deadline()?;
+            if raw_block.rows() == 0 {
+                continue;
+            }
+            let block = compact_sparse_block(raw_block)?;
+            held.grow(block.allocated_bytes())?;
+            blocks.push(block);
+        }
+        self.sort_collected_blocks(blocks, held, rt)
+    }
+
+    fn sort_collected_blocks(
+        &mut self,
+        blocks: Vec<Block>,
+        mut held: Reservation,
+        rt: &mut Runtime,
+    ) -> Result<()> {
+        let mut first_schema = None;
+        let mut key_arena: Vec<Vec<Column>> = Vec::with_capacity(blocks.len());
+        let mut total_rows = 0usize;
+        let mut all_dense = !self.keys.is_empty();
+        for block in blocks {
+            rt.check_deadline()?;
+            if block.rows() == 0 {
+                continue;
+            }
+            let _block_index = u32::try_from(self.arena.len()).map_err(|_| {
+                Error::new(
+                    ErrorCode::SqlLimitExceeded,
+                    "In-memory sort exceeded maximum 32-bit block count; enable max_sort_memory spilling",
+                )
+            })?;
+            let _block_rows = u32::try_from(block.rows()).map_err(|_| {
+                Error::new(
+                    ErrorCode::SqlLimitExceeded,
+                    "In-memory sort block exceeded maximum 32-bit row count",
+                )
+            })?;
+            if first_schema.is_none() {
+                first_schema = Some(Arc::clone(block.schema()));
+            }
+            let key_columns = self.eval_key_columns(&block, rt)?;
+            if all_dense && dense_key_slices(&key_columns).is_none() {
+                all_dense = false;
+            }
+            total_rows += block.rows();
+            key_arena.push(key_columns);
+            self.arena.push(block);
+        }
+        let schema =
+            first_schema.unwrap_or_else(|| Arc::new(BlockSchema::new(self.input_types.to_vec())));
+        if total_rows == 0 {
+            held.settle();
+            self.held = Some(held);
+            self.sorted = SortResult::Empty;
+            self.emit_schema = Some(schema);
+            self.emit_pos = 0;
+            self.built = true;
+            return Ok(());
+        }
+        if all_dense {
+            let index_bytes = (total_rows * size_of::<(u32, u32)>()) as u64;
+            held.grow(index_bytes)?;
+            let dense_blocks: Vec<Vec<_>> = key_arena
+                .iter()
+                .map(|cols| dense_key_slices(cols).expect("verified dense key slices"))
+                .collect();
+            let indices = if let Some(sorted) = sort_packed_numeric_keys(
+                &dense_blocks,
+                &self.arena,
+                self.keys,
+                total_rows,
+                rt,
+                &mut held,
+            )? {
+                sorted
+            } else {
+                let mut indices = Vec::with_capacity(total_rows);
+                for (bi, block) in self.arena.iter().enumerate() {
+                    let b = bi as u32;
+                    for r in 0..block.rows() as u32 {
+                        indices.push((b, r));
+                    }
+                }
+                indices.sort_unstable_by(|&(b1, r1), &(b2, r2)| {
+                    compare_dense_block_positions(
+                        &dense_blocks[b1 as usize],
+                        r1 as usize,
+                        &dense_blocks[b2 as usize],
+                        r2 as usize,
+                        self.keys,
+                    )
+                    .then_with(|| (b1, r1).cmp(&(b2, r2)))
+                });
+                indices
+            };
+            drop(dense_blocks);
+            drop(key_arena);
+            held.settle();
+            self.held = Some(held);
+            self.sorted = SortResult::Indices(indices);
+            self.emit_schema = Some(schema);
+            self.emit_pos = 0;
+            self.built = true;
+            return Ok(());
+        }
+        // Fallback for non-dense / nullable / unsupported key columns: materialize SortItems
+        // from the already-collected blocks and key columns without re-scanning input.
+        let mut all = Vec::with_capacity(total_rows);
+        let mut sequence = 0u128;
+        for (bi, (block, key_columns)) in self.arena.iter().zip(key_arena.iter()).enumerate() {
+            rt.check_deadline()?;
+            let block_index = bi as u32;
+            for row in 0..block.rows() {
+                let keys = key_columns
+                    .iter()
+                    .zip(self.keys)
+                    .map(|(column, key)| crate::keys::column_key(column, row, key.collation))
+                    .collect();
+                let item = SortItem {
+                    keys,
+                    encoded: None,
+                    block: block_index,
+                    row: row as u32,
+                    seq: sequence,
+                    sort_keys: self.keys,
+                    owned: None,
+                };
+                sequence += 1;
+                held.grow(item.bytes())?;
+                all.push(item);
+            }
+        }
+        drop(key_arena);
+        all.sort_unstable_by(SortItem::output_cmp);
+        held.settle();
+        self.held = Some(held);
+        self.sorted = SortResult::Items(all);
+        self.emit_schema = Some(schema);
+        self.emit_pos = 0;
+        self.built = true;
+        Ok(())
+    }
+
     fn build(&mut self, rt: &mut Runtime) -> Result<()> {
-        let mut input = self.input.take().expect("sort input present");
+        let input = self.input.take().expect("sort input present");
+        if self.retain.is_none() {
+            return self.build_unbounded(input, rt);
+        }
+        let mut input = input;
         let mut held = Reservation::batched(rt.memory());
         let mut all = Vec::new();
         let mut top: Vec<SortItem<'e>> = Vec::new();
@@ -402,7 +666,7 @@ impl<'e> ColumnSort<'e> {
             first_schema.unwrap_or_else(|| Arc::new(BlockSchema::new(self.input_types.to_vec())));
         held.settle();
         self.held = Some(held);
-        self.winners = winners;
+        self.sorted = SortResult::Items(winners);
         self.emit_schema = Some(schema);
         self.emit_pos = 0;
         self.built = true;
@@ -410,46 +674,76 @@ impl<'e> ColumnSort<'e> {
     }
 
     fn next_chunk(&mut self, rt: &mut Runtime) -> Result<Option<Block>> {
-        if self.emit_pos >= self.winners.len() {
+        let total = self.sorted.len();
+        if self.emit_pos >= total {
             self.arena.clear();
-            self.winners.clear();
+            self.sorted.clear();
             self.held = None;
             self.done = true;
             return Ok(None);
         }
         let schema = Arc::clone(self.emit_schema.as_ref().expect("sort schema initialized"));
-        let end = (self.emit_pos + SORT_OUTPUT_BLOCK_ROWS).min(self.winners.len());
-        let slice = &self.winners[self.emit_pos..end];
+        let end = (self.emit_pos + SORT_OUTPUT_BLOCK_ROWS).min(total);
+        let chunk_len = end - self.emit_pos;
         let mut columns = (0..schema.len()).map(|_| None).collect::<Vec<_>>();
-        for register in 0..schema.len() {
-            rt.check_deadline()?;
-            let mut output = ColumnBuffer::new(&schema.types()[register]);
-            output.reserve(slice.len());
-            for winner in slice {
-                match &winner.owned {
-                    Some((values, present)) => {
-                        if present[register] {
-                            output.push(values[register].clone())?;
-                        } else {
-                            output.push_default();
-                        }
+        match &self.sorted {
+            SortResult::Empty => unreachable!("checked emit_pos < total"),
+            SortResult::Indices(indices) => {
+                let slice = &indices[self.emit_pos..end];
+                for register in 0..schema.len() {
+                    rt.check_deadline()?;
+                    let ty = &schema.types()[register];
+                    if let Some(col) = gather_dense_column(&self.arena, register, ty, slice)? {
+                        columns[register] = Some(col);
+                        continue;
                     }
-                    None => {
-                        let block = &self.arena[winner.block as usize];
+                    let mut output = ColumnBuffer::new(ty);
+                    output.reserve(chunk_len);
+                    for &(block_idx, row_idx) in slice {
+                        let block = &self.arena[block_idx as usize];
                         match block.columns()[register].as_ref() {
-                            Some(column) => output.push_column_row(column, winner.row as usize)?,
+                            Some(column) => output.push_column_row(column, row_idx as usize)?,
                             None => output.push_default(),
                         }
                     }
+                    columns[register] = Some(Column::new(Arc::new(output)));
                 }
             }
-            columns[register] = Some(Column::new(Arc::new(output)));
+            SortResult::Items(winners) => {
+                let slice = &winners[self.emit_pos..end];
+                for register in 0..schema.len() {
+                    rt.check_deadline()?;
+                    let mut output = ColumnBuffer::new(&schema.types()[register]);
+                    output.reserve(chunk_len);
+                    for winner in slice {
+                        match &winner.owned {
+                            Some((values, present)) => {
+                                if present[register] {
+                                    output.push(values[register].clone())?;
+                                } else {
+                                    output.push_default();
+                                }
+                            }
+                            None => {
+                                let block = &self.arena[winner.block as usize];
+                                match block.columns()[register].as_ref() {
+                                    Some(column) => {
+                                        output.push_column_row(column, winner.row as usize)?
+                                    }
+                                    None => output.push_default(),
+                                }
+                            }
+                        }
+                    }
+                    columns[register] = Some(Column::new(Arc::new(output)));
+                }
+            }
         }
         self.emit_pos = end;
-        let block = Block::new(schema, columns, slice.len())?;
-        if self.emit_pos >= self.winners.len() {
+        let block = Block::new(schema, columns, chunk_len)?;
+        if self.emit_pos >= total {
             self.arena.clear();
-            self.winners.clear();
+            self.sorted.clear();
             self.held = None;
             self.done = true;
         }
@@ -529,5 +823,659 @@ impl BlockCursor for ColumnSort<'_> {
             self.build(rt)?;
         }
         self.next_chunk(rt)
+    }
+}
+
+/**
+ * Compact `PREWHERE`-filtered (`RowSelection::Indices`) or sparse (`< 50%` range) columns before
+ * retaining `block` in `ColumnSort`'s arena so dead rows are neither pinned in memory nor force
+ * fallback to heap-allocating `SortItem`s.
+ */
+pub(super) fn compact_sparse_block(block: Block) -> Result<Block> {
+    let rows = block.rows();
+    let needs_compact = block.columns().iter().flatten().any(|col| match col {
+        Column::Buffer {
+            selection: RowSelection::Indices(_),
+            ..
+        } => true,
+        Column::Buffer {
+            values,
+            selection: RowSelection::Range { .. },
+        } => rows.saturating_mul(2) < values.len(),
+        _ => false,
+    });
+    if !needs_compact {
+        return Ok(block);
+    }
+    let schema = Arc::clone(block.schema());
+    let mut cols = Vec::with_capacity(block.columns().len());
+    for col in block.columns() {
+        match col {
+            Some(
+                c @ Column::Buffer {
+                    selection: RowSelection::Indices(_),
+                    ..
+                },
+            ) => {
+                cols.push(Some(Column::new(Arc::new(c.take()?))));
+            }
+            Some(
+                c @ Column::Buffer {
+                    values,
+                    selection: RowSelection::Range { .. },
+                },
+            ) if rows.saturating_mul(2) < values.len() => {
+                cols.push(Some(Column::new(Arc::new(c.take()?))));
+            }
+            Some(c) => cols.push(Some(c.clone())),
+            None => cols.push(None),
+        }
+    }
+    Block::new(schema, cols, rows)
+}
+
+#[inline]
+fn encode_f64_order(v: f64, desc: bool, least: bool) -> u64 {
+    if v.is_nan() {
+        return if least ^ desc { 0 } else { u64::MAX };
+    }
+    // Canonicalize -0.0 to +0.0 so both tie-break identically on subsequent sort keys.
+    let bits = if v == 0.0 { 0u64 } else { v.to_bits() };
+    let ordered = if (bits >> 63) != 0 {
+        !bits
+    } else {
+        bits ^ (1u64 << 63)
+    };
+    if desc { !ordered } else { ordered }
+}
+
+#[inline]
+fn encode_numeric_slice_row(slice: &KeySlice<'_>, row: usize, desc: bool, least: bool) -> u64 {
+    match slice {
+        KeySlice::U8(v) => {
+            let k = u64::from(v[row]);
+            if desc { !k } else { k }
+        }
+        KeySlice::U16(v) => {
+            let k = u64::from(v[row]);
+            if desc { !k } else { k }
+        }
+        KeySlice::U32(v) => {
+            let k = u64::from(v[row]);
+            if desc { !k } else { k }
+        }
+        KeySlice::U64(v) => {
+            let k = v[row];
+            if desc { !k } else { k }
+        }
+        KeySlice::I8(v) => {
+            let k = (i64::from(v[row]) as u64) ^ (1u64 << 63);
+            if desc { !k } else { k }
+        }
+        KeySlice::I16(v) => {
+            let k = (i64::from(v[row]) as u64) ^ (1u64 << 63);
+            if desc { !k } else { k }
+        }
+        KeySlice::I32(v) => {
+            let k = (i64::from(v[row]) as u64) ^ (1u64 << 63);
+            if desc { !k } else { k }
+        }
+        KeySlice::I64(v) => {
+            let k = (v[row] as u64) ^ (1u64 << 63);
+            if desc { !k } else { k }
+        }
+        KeySlice::F64(v) => encode_f64_order(v[row], desc, least),
+        KeySlice::String { .. } => unreachable!("validated numeric key slice"),
+    }
+}
+
+fn is_numeric_key_slice(slice: &KeySlice<'_>) -> bool {
+    !matches!(slice, KeySlice::String { .. })
+}
+
+/**
+ * Parallel sample sort for inline order-preserving numeric key tuples.
+ *
+ * Splits `items` across `p` cooperative workers using `p - 1` sampled splitters, sorts each
+ * partition in parallel, and extracts the sorted `(block, row)` coordinates without retaining
+ * the packed keys.
+ */
+fn parallel_sample_sort<T: Ord + Copy + Send + Sync + 'static>(
+    mut items: Vec<T>,
+    workers: usize,
+    process: Option<Arc<QueryStatus>>,
+    extract: impl Fn(T) -> (u32, u32) + Send + Sync,
+) -> Result<Vec<(u32, u32)>> {
+    let n = items.len();
+    let p = workers.min(n / 16_384).max(1);
+    if p <= 1 {
+        items.sort_unstable();
+        return Ok(items.into_iter().map(extract).collect());
+    }
+    let sample_count = (p * 16).min(n);
+    let step = (n / sample_count).max(1);
+    let mut samples = Vec::with_capacity(sample_count);
+    for i in 0..sample_count {
+        samples.push(items[(i * step).min(n - 1)]);
+    }
+    samples.sort_unstable();
+    let mut splitters = Vec::with_capacity(p - 1);
+    for i in 1..p {
+        splitters.push(samples[(i * samples.len()) / p]);
+    }
+    let splitters: Arc<[T]> = Arc::from(splitters);
+    let chunk_len = n.div_ceil(p);
+    let mut chunk_receivers = Vec::with_capacity(p);
+    while !items.is_empty() {
+        let take = items.len().min(chunk_len);
+        let chunk = items.drain(..take).collect::<Vec<_>>();
+        let splitters = Arc::clone(&splitters);
+        let process = process.clone();
+        let (send, recv) = mpsc::channel();
+        WorkerPool::spawn_cooperative(move || {
+            let _thread = process.as_ref().map(QueryStatus::enter_thread);
+            let mut local: Vec<Vec<T>> = (0..p).map(|_| Vec::new()).collect();
+            for item in chunk {
+                let bucket = splitters.partition_point(|s| *s < item);
+                local[bucket].push(item);
+            }
+            let _ = send.send(local);
+        });
+        chunk_receivers.push(recv);
+    }
+    drop(items);
+    let mut buckets: Vec<Vec<T>> = (0..p).map(|_| Vec::new()).collect();
+    for recv in chunk_receivers {
+        let local = WorkerPool::receive(&recv).map_err(|_| {
+            Error::internal("parallel sort partition worker stopped without a result")
+        })?;
+        for (dst, mut src) in buckets.iter_mut().zip(local) {
+            dst.append(&mut src);
+        }
+    }
+    let mut sort_receivers = Vec::with_capacity(p);
+    for mut bucket in buckets {
+        let process = process.clone();
+        let (send, recv) = mpsc::channel();
+        WorkerPool::spawn_cooperative(move || {
+            let _thread = process.as_ref().map(QueryStatus::enter_thread);
+            bucket.sort_unstable();
+            let _ = send.send(bucket);
+        });
+        sort_receivers.push(recv);
+    }
+    let mut out = Vec::with_capacity(n);
+    for recv in sort_receivers {
+        let sorted = WorkerPool::receive(&recv)
+            .map_err(|_| Error::internal("parallel sort worker stopped without a result"))?;
+        out.extend(sorted.into_iter().map(&extract));
+    }
+    Ok(out)
+}
+
+fn key_slice_len(slice: &KeySlice<'_>) -> usize {
+    match slice {
+        KeySlice::U8(v) => v.len(),
+        KeySlice::U16(v) => v.len(),
+        KeySlice::U32(v) => v.len(),
+        KeySlice::U64(v) => v.len(),
+        KeySlice::I8(v) => v.len(),
+        KeySlice::I16(v) => v.len(),
+        KeySlice::I32(v) => v.len(),
+        KeySlice::I64(v) => v.len(),
+        KeySlice::F64(v) => v.len(),
+        KeySlice::String { .. } => unreachable!("caller checks non-string key slice"),
+    }
+}
+
+#[inline]
+fn pack_short_sort_string(bytes: &[u8]) -> Option<u128> {
+    if bytes.len() > 15 {
+        return None;
+    }
+    let mut raw = [0u8; 16];
+    raw[0] = bytes.len() as u8;
+    raw[1..1 + bytes.len()].copy_from_slice(bytes);
+    Some(u128::from_ne_bytes(raw))
+}
+
+/**
+ * Dictionary-rank a low-cardinality binary `String` leading sort key (`<= 4096` unique values)
+ * into dense order-preserving `u32` ranks so multi-key sorts like `ORDER BY event_type, value DESC, id`
+ * can run through `parallel_sample_sort` instead of single-threaded indirect comparisons.
+ */
+fn rank_low_cardinality_string_key(
+    dense_blocks: &[Vec<KeySlice<'_>>],
+    arena_lens: &[usize],
+    desc: bool,
+    total_rows: usize,
+) -> Option<Vec<u32>> {
+    const MAX_DICT: usize = 4096;
+    let mut short: HashMap<u128, u32> = HashMap::new();
+    let mut long: HashMap<Box<[u8]>, u32> = HashMap::new();
+    let mut entries: Vec<Box<[u8]>> = Vec::new();
+    let mut raw_ids: Vec<u32> = Vec::with_capacity(total_rows);
+    for (bi, cols) in dense_blocks.iter().enumerate() {
+        let KeySlice::String { ends, bytes, start } = &cols[0] else {
+            return None;
+        };
+        let rows = arena_lens[bi];
+        for r in 0..rows {
+            let sr = start + r;
+            let s0 = if sr == 0 { 0 } else { ends.end(sr - 1) };
+            let slice = &bytes[s0..ends.end(sr)];
+            let id = if let Some(sk) = pack_short_sort_string(slice) {
+                if let Some(&id) = short.get(&sk) {
+                    id
+                } else {
+                    if entries.len() >= MAX_DICT {
+                        return None;
+                    }
+                    let id = entries.len() as u32;
+                    short.insert(sk, id);
+                    entries.push(Box::from(slice));
+                    id
+                }
+            } else if let Some(&id) = long.get(slice) {
+                id
+            } else {
+                if entries.len() >= MAX_DICT {
+                    return None;
+                }
+                let id = entries.len() as u32;
+                let owned: Box<[u8]> = Box::from(slice);
+                long.insert(owned.clone(), id);
+                entries.push(owned);
+                id
+            };
+            raw_ids.push(id);
+        }
+    }
+    let mut order: Vec<u32> = (0..entries.len() as u32).collect();
+    order.sort_unstable_by(|&a, &b| entries[a as usize].cmp(&entries[b as usize]));
+    let mut rank_of = vec![0u32; entries.len()];
+    let last = entries.len().saturating_sub(1);
+    for (pos, &id) in order.iter().enumerate() {
+        rank_of[id as usize] = if desc {
+            (last - pos) as u32
+        } else {
+            pos as u32
+        };
+    }
+    for id in &mut raw_ids {
+        *id = rank_of[*id as usize];
+    }
+    Some(raw_ids)
+}
+
+fn sort_packed_numeric_keys(
+    dense_blocks: &[Vec<KeySlice<'_>>],
+    arena: &[Block],
+    keys: &[SortKey],
+    total_rows: usize,
+    rt: &mut Runtime,
+    held: &mut Reservation,
+) -> Result<Option<Vec<(u32, u32)>>> {
+    if !(1..=3).contains(&keys.len()) {
+        return Ok(None);
+    }
+    let all_numeric = dense_blocks
+        .iter()
+        .all(|cols| cols.iter().all(is_numeric_key_slice));
+    let leading_binary_string = !all_numeric
+        && keys[0].collation == Collation::Binary
+        && dense_blocks.iter().all(|cols| {
+            matches!(cols[0], KeySlice::String { .. }) && cols[1..].iter().all(is_numeric_key_slice)
+        });
+    if !all_numeric && !leading_binary_string {
+        return Ok(None);
+    }
+    let workers = rt
+        .query_settings()
+        .workers()
+        .min(WorkerPool::capacity())
+        .max(1);
+    let use_parallel = total_rows >= PARALLEL_SORT_MIN_ROWS && workers > 1;
+    let process = rt.query_status();
+
+    if leading_binary_string {
+        let arena_lens: Vec<usize> = arena.iter().map(Block::rows).collect();
+        let Some(ranks) =
+            rank_low_cardinality_string_key(dense_blocks, &arena_lens, keys[0].desc, total_rows)
+        else {
+            return Ok(None);
+        };
+        if keys.len() == 1 {
+            let temp_bytes = (total_rows * size_of::<(u64, u32, u32)>()) as u64;
+            held.grow(temp_bytes)?;
+            let mut packed = Vec::with_capacity(total_rows);
+            let mut idx = 0usize;
+            for (bi, &rows) in arena_lens.iter().enumerate() {
+                rt.check_deadline()?;
+                let b = bi as u32;
+                for r in 0..rows {
+                    packed.push((u64::from(ranks[idx]), b, r as u32));
+                    idx += 1;
+                }
+            }
+            drop(ranks);
+            let sorted = if use_parallel {
+                parallel_sample_sort(packed, workers, process, |(_, b, r)| (b, r))?
+            } else {
+                packed.sort_unstable();
+                packed.into_iter().map(|(_, b, r)| (b, r)).collect()
+            };
+            held.shrink(temp_bytes);
+            return Ok(Some(sorted));
+        }
+        if keys.len() == 2 {
+            let d1 = keys[1].desc;
+            let l1 = keys[1].order().null_order() == NullOrder::Least;
+            let temp_bytes = (total_rows * size_of::<(u64, u64, u32, u32)>()) as u64;
+            held.grow(temp_bytes)?;
+            let mut packed = Vec::with_capacity(total_rows);
+            let mut idx = 0usize;
+            for (bi, cols) in dense_blocks.iter().enumerate() {
+                rt.check_deadline()?;
+                let b = bi as u32;
+                let s1 = &cols[1];
+                let rows = arena_lens[bi];
+                for r in 0..rows {
+                    packed.push((
+                        u64::from(ranks[idx]),
+                        encode_numeric_slice_row(s1, r, d1, l1),
+                        b,
+                        r as u32,
+                    ));
+                    idx += 1;
+                }
+            }
+            drop(ranks);
+            let sorted = if use_parallel {
+                parallel_sample_sort(packed, workers, process, |(_, _, b, r)| (b, r))?
+            } else {
+                packed.sort_unstable();
+                packed.into_iter().map(|(_, _, b, r)| (b, r)).collect()
+            };
+            held.shrink(temp_bytes);
+            return Ok(Some(sorted));
+        }
+        let d1 = keys[1].desc;
+        let l1 = keys[1].order().null_order() == NullOrder::Least;
+        let d2 = keys[2].desc;
+        let l2 = keys[2].order().null_order() == NullOrder::Least;
+        let temp_bytes = (total_rows * size_of::<(u64, u64, u64, u32, u32)>()) as u64;
+        held.grow(temp_bytes)?;
+        let mut packed = Vec::with_capacity(total_rows);
+        let mut idx = 0usize;
+        for (bi, cols) in dense_blocks.iter().enumerate() {
+            rt.check_deadline()?;
+            let b = bi as u32;
+            let s1 = &cols[1];
+            let s2 = &cols[2];
+            let rows = arena_lens[bi];
+            for r in 0..rows {
+                packed.push((
+                    u64::from(ranks[idx]),
+                    encode_numeric_slice_row(s1, r, d1, l1),
+                    encode_numeric_slice_row(s2, r, d2, l2),
+                    b,
+                    r as u32,
+                ));
+                idx += 1;
+            }
+        }
+        drop(ranks);
+        let sorted = if use_parallel {
+            parallel_sample_sort(packed, workers, process, |(_, _, _, b, r)| (b, r))?
+        } else {
+            packed.sort_unstable();
+            packed.into_iter().map(|(_, _, _, b, r)| (b, r)).collect()
+        };
+        held.shrink(temp_bytes);
+        return Ok(Some(sorted));
+    }
+
+    if keys.len() == 1 {
+        let d0 = keys[0].desc;
+        let l0 = keys[0].order().null_order() == NullOrder::Least;
+        // Detect already-ordered or strictly-reversed 1-key runs (e.g. `ORDER BY id DESC`
+        // over an `id ASC` scan) in O(N) without allocating packed keys or running a sort.
+        let mut is_asc = true;
+        let mut is_strict_desc = true;
+        let mut prev: Option<u64> = None;
+        for cols in dense_blocks {
+            let s0 = &cols[0];
+            let rows = key_slice_len(s0);
+            for r in 0..rows {
+                let k = encode_numeric_slice_row(s0, r, d0, l0);
+                if let Some(p) = prev {
+                    if k < p {
+                        is_asc = false;
+                    }
+                    if k >= p {
+                        is_strict_desc = false;
+                    }
+                    if !is_asc && !is_strict_desc {
+                        break;
+                    }
+                }
+                prev = Some(k);
+            }
+            if !is_asc && !is_strict_desc {
+                break;
+            }
+        }
+        if is_asc {
+            let mut out = Vec::with_capacity(total_rows);
+            for (bi, cols) in dense_blocks.iter().enumerate() {
+                let b = bi as u32;
+                for r in 0..key_slice_len(&cols[0]) as u32 {
+                    out.push((b, r));
+                }
+            }
+            return Ok(Some(out));
+        }
+        if is_strict_desc {
+            let mut out = Vec::with_capacity(total_rows);
+            for (bi, cols) in dense_blocks.iter().enumerate().rev() {
+                let b = bi as u32;
+                for r in (0..key_slice_len(&cols[0]) as u32).rev() {
+                    out.push((b, r));
+                }
+            }
+            return Ok(Some(out));
+        }
+        let temp_bytes = (total_rows * size_of::<(u64, u32, u32)>()) as u64;
+        held.grow(temp_bytes)?;
+        let mut packed: Vec<(u64, u32, u32)> = Vec::with_capacity(total_rows);
+        for (bi, cols) in dense_blocks.iter().enumerate() {
+            rt.check_deadline()?;
+            let b = bi as u32;
+            let s0 = &cols[0];
+            let rows = key_slice_len(s0);
+            for r in 0..rows {
+                packed.push((encode_numeric_slice_row(s0, r, d0, l0), b, r as u32));
+            }
+        }
+        let sorted = if use_parallel {
+            parallel_sample_sort(packed, workers, process, |(_, b, r)| (b, r))?
+        } else {
+            packed.sort_unstable();
+            packed.into_iter().map(|(_, b, r)| (b, r)).collect()
+        };
+        held.shrink(temp_bytes);
+        return Ok(Some(sorted));
+    }
+
+    if keys.len() == 2 {
+        let d0 = keys[0].desc;
+        let l0 = keys[0].order().null_order() == NullOrder::Least;
+        let d1 = keys[1].desc;
+        let l1 = keys[1].order().null_order() == NullOrder::Least;
+        let temp_bytes = (total_rows * size_of::<(u64, u64, u32, u32)>()) as u64;
+        held.grow(temp_bytes)?;
+        let mut packed: Vec<(u64, u64, u32, u32)> = Vec::with_capacity(total_rows);
+        for (bi, cols) in dense_blocks.iter().enumerate() {
+            rt.check_deadline()?;
+            let b = bi as u32;
+            let s0 = &cols[0];
+            let s1 = &cols[1];
+            let rows = key_slice_len(s0);
+            for r in 0..rows {
+                packed.push((
+                    encode_numeric_slice_row(s0, r, d0, l0),
+                    encode_numeric_slice_row(s1, r, d1, l1),
+                    b,
+                    r as u32,
+                ));
+            }
+        }
+        let sorted = if use_parallel {
+            parallel_sample_sort(packed, workers, process, |(_, _, b, r)| (b, r))?
+        } else {
+            packed.sort_unstable();
+            packed.into_iter().map(|(_, _, b, r)| (b, r)).collect()
+        };
+        held.shrink(temp_bytes);
+        return Ok(Some(sorted));
+    }
+
+    let d0 = keys[0].desc;
+    let l0 = keys[0].order().null_order() == NullOrder::Least;
+    let d1 = keys[1].desc;
+    let l1 = keys[1].order().null_order() == NullOrder::Least;
+    let d2 = keys[2].desc;
+    let l2 = keys[2].order().null_order() == NullOrder::Least;
+    let temp_bytes = (total_rows * size_of::<(u64, u64, u64, u32, u32)>()) as u64;
+    held.grow(temp_bytes)?;
+    let mut packed: Vec<(u64, u64, u64, u32, u32)> = Vec::with_capacity(total_rows);
+    for (bi, cols) in dense_blocks.iter().enumerate() {
+        rt.check_deadline()?;
+        let b = bi as u32;
+        let s0 = &cols[0];
+        let s1 = &cols[1];
+        let s2 = &cols[2];
+        let rows = key_slice_len(s0);
+        for r in 0..rows {
+            packed.push((
+                encode_numeric_slice_row(s0, r, d0, l0),
+                encode_numeric_slice_row(s1, r, d1, l1),
+                encode_numeric_slice_row(s2, r, d2, l2),
+                b,
+                r as u32,
+            ));
+        }
+    }
+    let sorted = if use_parallel {
+        parallel_sample_sort(packed, workers, process, |(_, _, _, b, r)| (b, r))?
+    } else {
+        packed.sort_unstable();
+        packed.into_iter().map(|(_, _, _, b, r)| (b, r)).collect()
+    };
+    held.shrink(temp_bytes);
+    Ok(Some(sorted))
+}
+
+/**
+ * Gather a chunk of sorted `(block, row)` coordinates for a non-null native fixed-width column
+ * without per-row dynamic dispatch through [`ColumnBuffer::push_column_row`].
+ */
+fn gather_dense_column(
+    arena: &[Block],
+    register: usize,
+    ty: &DataType,
+    slice: &[(u32, u32)],
+) -> Result<Option<Column>> {
+    if arena.is_empty() || ty.holds_null() {
+        return Ok(None);
+    }
+    macro_rules! gather_typed {
+        ($variant:ident, $ctor:expr) => {{
+            let mut slices = Vec::with_capacity(arena.len());
+            for block in arena {
+                let Some(col) = block.columns()[register].as_ref() else {
+                    return Ok(None);
+                };
+                let Some((buf, sel)) = col.buffer() else {
+                    return Ok(None);
+                };
+                let view = buf.view();
+                if view.nulls.is_some() {
+                    return Ok(None);
+                }
+                let ColumnView::$variant(vals) = view.values else {
+                    return Ok(None);
+                };
+                let Some(contig) = sel.contiguous(vals) else {
+                    return Ok(None);
+                };
+                slices.push(contig);
+            }
+            let mut out = Vec::with_capacity(slice.len());
+            for &(bi, ri) in slice {
+                out.push(slices[bi as usize][ri as usize]);
+            }
+            let buf: ColumnBuffer = $ctor(out)?;
+            Ok(Some(Column::new(Arc::new(buf))))
+        }};
+    }
+    match ty {
+        DataType::UInt64 => gather_typed!(UInt64, |v| Ok::<_, Error>(ColumnBuffer::from_u64(v))),
+        DataType::Int64 => gather_typed!(Int64, |v| Ok::<_, Error>(ColumnBuffer::from_i64(v))),
+        DataType::Float64 => gather_typed!(Float64, |v| Ok::<_, Error>(ColumnBuffer::from_f64(v))),
+        DataType::Float32 => gather_typed!(Float32, |v| Ok::<_, Error>(ColumnBuffer::from_f32(v))),
+        DataType::Int32 => gather_typed!(Int32, |v| Ok::<_, Error>(ColumnBuffer::from_i32(v))),
+        DataType::Date32 => gather_typed!(Int32, |v| Ok::<_, Error>(ColumnBuffer::from_date32(v))),
+        DataType::Int16 => gather_typed!(Int16, |v| Ok::<_, Error>(ColumnBuffer::from_i16(v))),
+        DataType::Int8 => gather_typed!(Int8, |v| Ok::<_, Error>(ColumnBuffer::from_i8(v))),
+        DataType::UInt32 | DataType::IPv4 => {
+            gather_typed!(UInt32, |v| ColumnBuffer::from_u32(ty, v))
+        }
+        DataType::DateTime(zone) => {
+            gather_typed!(UInt32, |v| Ok::<_, Error>(ColumnBuffer::from_datetime(
+                v,
+                zone.clone()
+            )))
+        }
+        DataType::UInt16 | DataType::Date => {
+            gather_typed!(UInt16, |v| ColumnBuffer::from_u16(ty, v))
+        }
+        DataType::UInt8 | DataType::Bool => {
+            gather_typed!(UInt8, |v| ColumnBuffer::from_u8(ty, v))
+        }
+        DataType::String => {
+            let mut slices: Vec<(OffsetsView<'_>, &[u8], usize)> = Vec::with_capacity(arena.len());
+            for block in arena {
+                let Some(col) = block.columns()[register].as_ref() else {
+                    return Ok(None);
+                };
+                let Some((buf, sel)) = col.buffer() else {
+                    return Ok(None);
+                };
+                let start = match sel {
+                    RowSelection::All => 0usize,
+                    RowSelection::Range { start, .. } => *start as usize,
+                    RowSelection::Indices(_) => return Ok(None),
+                };
+                let view = buf.view();
+                if view.nulls.is_some() {
+                    return Ok(None);
+                }
+                let ColumnView::Strings { ends, bytes } = view.values else {
+                    return Ok(None);
+                };
+                slices.push((ends, bytes, start));
+            }
+            let buf = ColumnBuffer::from_string_rows(slice.len(), |i, out| {
+                let (bi, ri) = slice[i];
+                let (ends, bytes, start) = slices[bi as usize];
+                let sr = start + ri as usize;
+                let s0 = if sr == 0 { 0 } else { ends.end(sr - 1) };
+                out.extend_from_slice(&bytes[s0..ends.end(sr)]);
+            });
+            Ok(Some(Column::new(Arc::new(buf))))
+        }
+        _ => Ok(None),
     }
 }

@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use coordinator_columns::{Column, ColumnBuffer};
 use coordinator_expr::FnContext;
-use coordinator_types::time::{SECONDS_PER_DAY, days_from_civil, iso_weekday};
+use coordinator_types::time::{CivilDate, SECONDS_PER_DAY, days_from_civil, iso_weekday};
 use coordinator_types::{DataType, Error, ErrorCode, Result, Value};
 
 use crate::builtin::Call;
@@ -205,19 +205,107 @@ pub(crate) fn call(
             values,
         )?))));
     }
-    if name == "to_float32"
-        && types == [DataType::Float64]
-        && *result == DataType::Float32
-        && let Some((buffer, selection)) = args[0].buffer()
-        && let coordinator_columns::ColumnView::Float64(values) = buffer.view().values
+    if matches!(
+        (name, result),
+        ("to_float64", DataType::Float64) | ("to_float32", DataType::Float32)
+    ) && types.len() == 1
+        && matches!(
+            types[0],
+            DataType::Bool
+                | DataType::UInt8
+                | DataType::UInt16
+                | DataType::UInt32
+                | DataType::UInt64
+                | DataType::Int8
+                | DataType::Int16
+                | DataType::Int32
+                | DataType::Int64
+                | DataType::Float32
+                | DataType::Float64
+        )
     {
-        let rounded = match selection.contiguous(values) {
-            Some(dense) => dense.iter().map(|&value| value as f32).collect(),
-            None => (0..rows)
-                .map(|row| values[selection.source_row(row)] as f32)
-                .collect(),
-        };
-        return Ok(Some(Column::new(Arc::new(ColumnBuffer::from_f32(rounded)))));
+        if name == "to_float64" && types[0] == DataType::Float64 {
+            return Ok(Some(args[0].clone()));
+        }
+        if name == "to_float32" && types[0] == DataType::Float32 {
+            return Ok(Some(args[0].clone()));
+        }
+        if let Some(value) = args[0].constant_value() {
+            let num = match value {
+                Value::UInt64(v) => Some(*v as f64),
+                Value::Int64(v) => Some(*v as f64),
+                Value::Float64(v) => Some(*v),
+                _ => None,
+            };
+            if let Some(num) = num {
+                let out = if *result == DataType::Float32 {
+                    f64::from(num as f32)
+                } else {
+                    num
+                };
+                return Ok(Some(Column::constant(
+                    result.clone(),
+                    Value::Float64(out),
+                    rows,
+                )));
+            }
+        }
+        if let Some((buffer, selection)) = args[0].buffer()
+            && let view = buffer.view()
+            && view.nulls.is_none()
+        {
+            if *result == DataType::Float64 {
+                macro_rules! to_f64 {
+                    ($values:expr) => {{
+                        let out = match selection.contiguous($values) {
+                            Some(dense) => dense.iter().map(|&v| v as f64).collect(),
+                            None => (0..rows)
+                                .map(|row| $values[selection.source_row(row)] as f64)
+                                .collect(),
+                        };
+                        return Ok(Some(Column::new(Arc::new(ColumnBuffer::from_f64(out)))));
+                    }};
+                }
+                match view.values {
+                    coordinator_columns::ColumnView::UInt8(v) => to_f64!(v),
+                    coordinator_columns::ColumnView::UInt16(v) => to_f64!(v),
+                    coordinator_columns::ColumnView::UInt32(v) => to_f64!(v),
+                    coordinator_columns::ColumnView::UInt64(v) => to_f64!(v),
+                    coordinator_columns::ColumnView::Int8(v) => to_f64!(v),
+                    coordinator_columns::ColumnView::Int16(v) => to_f64!(v),
+                    coordinator_columns::ColumnView::Int32(v) => to_f64!(v),
+                    coordinator_columns::ColumnView::Int64(v) => to_f64!(v),
+                    coordinator_columns::ColumnView::Float32(v) => to_f64!(v),
+                    coordinator_columns::ColumnView::Float64(v) => to_f64!(v),
+                    _ => {}
+                }
+            } else {
+                macro_rules! to_f32 {
+                    ($values:expr) => {{
+                        let out = match selection.contiguous($values) {
+                            Some(dense) => dense.iter().map(|&v| v as f32).collect(),
+                            None => (0..rows)
+                                .map(|row| $values[selection.source_row(row)] as f32)
+                                .collect(),
+                        };
+                        return Ok(Some(Column::new(Arc::new(ColumnBuffer::from_f32(out)))));
+                    }};
+                }
+                match view.values {
+                    coordinator_columns::ColumnView::UInt8(v) => to_f32!(v),
+                    coordinator_columns::ColumnView::UInt16(v) => to_f32!(v),
+                    coordinator_columns::ColumnView::UInt32(v) => to_f32!(v),
+                    coordinator_columns::ColumnView::UInt64(v) => to_f32!(v),
+                    coordinator_columns::ColumnView::Int8(v) => to_f32!(v),
+                    coordinator_columns::ColumnView::Int16(v) => to_f32!(v),
+                    coordinator_columns::ColumnView::Int32(v) => to_f32!(v),
+                    coordinator_columns::ColumnView::Int64(v) => to_f32!(v),
+                    coordinator_columns::ColumnView::Float32(v) => to_f32!(v),
+                    coordinator_columns::ColumnView::Float64(v) => to_f32!(v),
+                    _ => {}
+                }
+            }
+        }
     }
     if types == [DataType::Float64]
         && *result == DataType::Float64
@@ -256,6 +344,39 @@ pub(crate) fn call(
                 unary_float!(log2)
             }
             _ => {}
+        }
+    }
+    if name == "bit_count"
+        && *result == DataType::UInt8
+        && args.len() == 1
+        && let Some((buffer, selection)) = args[0].buffer()
+    {
+        let view = buffer.view();
+        if view.nulls.is_none() {
+            macro_rules! count_bits {
+                ($values:expr) => {{
+                    let counts = match selection.contiguous($values) {
+                        Some(dense) => dense.iter().map(|&v| v.count_ones() as u8).collect(),
+                        None => (0..rows)
+                            .map(|row| $values[selection.source_row(row)].count_ones() as u8)
+                            .collect(),
+                    };
+                    return Ok(Some(Column::new(Arc::new(ColumnBuffer::from_u8(
+                        result, counts,
+                    )?))));
+                }};
+            }
+            match view.values {
+                coordinator_columns::ColumnView::UInt8(v) => count_bits!(v),
+                coordinator_columns::ColumnView::UInt16(v) => count_bits!(v),
+                coordinator_columns::ColumnView::UInt32(v) => count_bits!(v),
+                coordinator_columns::ColumnView::UInt64(v) => count_bits!(v),
+                coordinator_columns::ColumnView::Int8(v) => count_bits!(v),
+                coordinator_columns::ColumnView::Int16(v) => count_bits!(v),
+                coordinator_columns::ColumnView::Int32(v) => count_bits!(v),
+                coordinator_columns::ColumnView::Int64(v) => count_bits!(v),
+                _ => {}
+            }
         }
     }
     if types == std::slice::from_ref(result)
@@ -325,9 +446,14 @@ pub(crate) fn call(
     }
     if matches!(
         (name, result),
-        ("to_uint16", DataType::UInt16)
+        ("to_uint8", DataType::UInt8)
+            | ("to_uint16", DataType::UInt16)
             | ("to_uint32", DataType::UInt32)
             | ("to_uint64", DataType::UInt64)
+            | ("to_int8", DataType::Int8)
+            | ("to_int16", DataType::Int16)
+            | ("to_int32", DataType::Int32)
+            | ("to_int64", DataType::Int64)
     ) && types == [DataType::Float64]
         && let Some((buffer, selection)) = args[0].buffer()
         && let coordinator_columns::ColumnView::Float64(values) = buffer.view().values
@@ -350,21 +476,56 @@ pub(crate) fn call(
                 })
                 .collect()
         }
-        let output = if *result == DataType::UInt16 {
-            let Some(output) = convert(values, selection, |v| u64::from(v as i32 as u16)) else {
-                return Ok(None);
-            };
-            ColumnBuffer::from_unsigned(result, output)?
-        } else if *result == DataType::UInt32 {
-            let Some(output) = convert(values, selection, |v| v as u32) else {
-                return Ok(None);
-            };
-            ColumnBuffer::from_u32(result, output)?
-        } else {
-            let Some(output) = convert(values, selection, |v| v as u64) else {
-                return Ok(None);
-            };
-            ColumnBuffer::from_u64(output)
+        let output = match result {
+            DataType::UInt8 => {
+                let Some(output) = convert(values, selection, |v| (v as i32) as u8) else {
+                    return Ok(None);
+                };
+                ColumnBuffer::from_u8(result, output)?
+            }
+            DataType::UInt16 => {
+                let Some(output) = convert(values, selection, |v| (v as i32) as u16) else {
+                    return Ok(None);
+                };
+                ColumnBuffer::from_u16(result, output)?
+            }
+            DataType::UInt32 => {
+                let Some(output) = convert(values, selection, |v| v as u32) else {
+                    return Ok(None);
+                };
+                ColumnBuffer::from_u32(result, output)?
+            }
+            DataType::UInt64 => {
+                let Some(output) = convert(values, selection, |v| v as u64) else {
+                    return Ok(None);
+                };
+                ColumnBuffer::from_u64(output)
+            }
+            DataType::Int8 => {
+                let Some(output) = convert(values, selection, |v| (v as i32) as i8) else {
+                    return Ok(None);
+                };
+                ColumnBuffer::from_i8(output)
+            }
+            DataType::Int16 => {
+                let Some(output) = convert(values, selection, |v| (v as i32) as i16) else {
+                    return Ok(None);
+                };
+                ColumnBuffer::from_i16(output)
+            }
+            DataType::Int32 => {
+                let Some(output) = convert(values, selection, |v| v as i32) else {
+                    return Ok(None);
+                };
+                ColumnBuffer::from_i32(output)
+            }
+            DataType::Int64 => {
+                let Some(output) = convert(values, selection, |v| v as i64) else {
+                    return Ok(None);
+                };
+                ColumnBuffer::from_i64(output)
+            }
+            _ => unreachable!(),
         };
         return Ok(Some(Column::new(Arc::new(output))));
     }
@@ -523,6 +684,37 @@ pub(crate) fn call(
         })
         && let Some(mask) = args[1].constant_value().and_then(Value::as_u64)
     {
+        if let Some((buffer, selection)) = args[0].buffer()
+            && let view = buffer.view()
+            && view.nulls.is_none()
+        {
+            match (result, view.values) {
+                (DataType::UInt64, coordinator_columns::ColumnView::UInt64(values)) => {
+                    let out = if let Some(dense) = selection.contiguous(values) {
+                        dense.iter().map(|&v| v & mask).collect()
+                    } else {
+                        (0..rows)
+                            .map(|r| values[selection.source_row(r)] & mask)
+                            .collect()
+                    };
+                    return Ok(Some(Column::new(Arc::new(ColumnBuffer::from_u64(out)))));
+                }
+                (DataType::UInt32, coordinator_columns::ColumnView::UInt32(values)) => {
+                    let mask32 = mask as u32;
+                    let out = if let Some(dense) = selection.contiguous(values) {
+                        dense.iter().map(|&v| v & mask32).collect()
+                    } else {
+                        (0..rows)
+                            .map(|r| values[selection.source_row(r)] & mask32)
+                            .collect()
+                    };
+                    return Ok(Some(Column::new(Arc::new(ColumnBuffer::from_u32(
+                        result, out,
+                    )?))));
+                }
+                _ => {}
+            }
+        }
         let values = (0..rows)
             .map(|r| args[0].as_u64(r).expect("unsigned bit operand") & mask)
             .collect();
@@ -673,6 +865,15 @@ pub(crate) fn call(
                     y
                 }
             };
+            fn float_slice(
+                column: &Column,
+            ) -> Option<(&[f64], &coordinator_columns::RowSelection)> {
+                let (buffer, selection) = column.buffer()?;
+                let coordinator_columns::ColumnView::Float64(values) = buffer.view().values else {
+                    return None;
+                };
+                Some((values, selection))
+            }
             let values = match (dense(&args[0]), dense(&args[1])) {
                 (Some(a), Some(b)) if greatest => a
                     .iter()
@@ -693,6 +894,39 @@ pub(crate) fn call(
                     if let Some(x) = args[0].constant_value().and_then(Value::as_f64) =>
                 {
                     b.iter().map(|&y| pick(x, y)).collect()
+                }
+                _ if let (Some((a, sel_a)), Some((b, sel_b))) =
+                    (float_slice(&args[0]), float_slice(&args[1])) =>
+                {
+                    use coordinator_columns::RowSelection;
+                    match (sel_a, sel_b) {
+                        (RowSelection::Indices(ia), RowSelection::Indices(ib))
+                            if std::ptr::eq(ia.as_ptr(), ib.as_ptr()) && ia.len() == ib.len() =>
+                        {
+                            if greatest {
+                                ia.iter()
+                                    .map(|&idx| {
+                                        let i = idx as usize;
+                                        let x = a[i];
+                                        let y = b[i];
+                                        if x > y { x } else { y }
+                                    })
+                                    .collect()
+                            } else {
+                                ia.iter()
+                                    .map(|&idx| {
+                                        let i = idx as usize;
+                                        let x = a[i];
+                                        let y = b[i];
+                                        if x < y { x } else { y }
+                                    })
+                                    .collect()
+                            }
+                        }
+                        _ => (0..rows)
+                            .map(|row| pick(a[sel_a.source_row(row)], b[sel_b.source_row(row)]))
+                            .collect(),
+                    }
                 }
                 _ => (0..rows)
                     .map(|row| {
@@ -1014,6 +1248,207 @@ pub(crate) fn call(
             } else {
                 zone_of(base)
             };
+            if zone.is_utc()
+                && let Some((buffer, selection)) = args[0].buffer()
+                && let view = buffer.view()
+                && view.nulls.is_none()
+            {
+                fn map_slice<T: Copy, U>(
+                    values: &[T],
+                    selection: &coordinator_columns::RowSelection,
+                    rows: usize,
+                    mut f: impl FnMut(T) -> U,
+                ) -> Vec<U> {
+                    if let Some(slice) = selection.contiguous(values) {
+                        slice.iter().copied().map(f).collect()
+                    } else if let coordinator_columns::RowSelection::Indices(indices) = selection
+                        && indices.repeated_ranges().is_none()
+                    {
+                        indices.iter().map(|&r| f(values[r as usize])).collect()
+                    } else {
+                        (0..rows)
+                            .map(|r| f(values[selection.source_row(r)]))
+                            .collect()
+                    }
+                }
+                match (call.name.as_ref(), result, view.values) {
+                    ("hour", DataType::UInt8, coordinator_columns::ColumnView::UInt32(seconds)) => {
+                        let out = map_slice(seconds, selection, rows, |s| {
+                            ((s % SECONDS_PER_DAY as u32) / 3_600) as u8
+                        });
+                        return Ok(Some(Column::new(Arc::new(ColumnBuffer::from_u8(
+                            result, out,
+                        )?))));
+                    }
+                    (
+                        "minute",
+                        DataType::UInt8,
+                        coordinator_columns::ColumnView::UInt32(seconds),
+                    ) => {
+                        let out = map_slice(seconds, selection, rows, |s| ((s / 60) % 60) as u8);
+                        return Ok(Some(Column::new(Arc::new(ColumnBuffer::from_u8(
+                            result, out,
+                        )?))));
+                    }
+                    (
+                        "second",
+                        DataType::UInt8,
+                        coordinator_columns::ColumnView::UInt32(seconds),
+                    ) => {
+                        let out = map_slice(seconds, selection, rows, |s| (s % 60) as u8);
+                        return Ok(Some(Column::new(Arc::new(ColumnBuffer::from_u8(
+                            result, out,
+                        )?))));
+                    }
+                    (
+                        "day_of_week",
+                        DataType::UInt8,
+                        coordinator_columns::ColumnView::UInt32(seconds),
+                    ) if args.len() == 1 || call.constant(1).is_some() => {
+                        let mode = if args.len() > 1 {
+                            (integer(call.constant(1).unwrap()) as u8) % 4
+                        } else {
+                            0
+                        };
+                        let out = map_slice(seconds, selection, rows, |s| {
+                            let wd = (((s / SECONDS_PER_DAY as u32) + 3) % 7 + 1) as u8;
+                            match mode {
+                                1 => wd - 1,
+                                2 => wd % 7,
+                                3 => wd % 7 + 1,
+                                _ => wd,
+                            }
+                        });
+                        return Ok(Some(Column::new(Arc::new(ColumnBuffer::from_u8(
+                            result, out,
+                        )?))));
+                    }
+                    (
+                        "day_of_week",
+                        DataType::UInt8,
+                        coordinator_columns::ColumnView::UInt16(days),
+                    ) if args.len() == 1 || call.constant(1).is_some() => {
+                        let mode = if args.len() > 1 {
+                            (integer(call.constant(1).unwrap()) as u8) % 4
+                        } else {
+                            0
+                        };
+                        let out = map_slice(days, selection, rows, |d| {
+                            let wd = ((u32::from(d) + 3) % 7 + 1) as u8;
+                            match mode {
+                                1 => wd - 1,
+                                2 => wd % 7,
+                                3 => wd % 7 + 1,
+                                _ => wd,
+                            }
+                        });
+                        return Ok(Some(Column::new(Arc::new(ColumnBuffer::from_u8(
+                            result, out,
+                        )?))));
+                    }
+                    (
+                        name @ ("quarter" | "month" | "day_of_month"),
+                        DataType::UInt8,
+                        coordinator_columns::ColumnView::UInt32(seconds),
+                    ) => {
+                        let mut cached_day = u32::MAX;
+                        let mut cached_val = 0u8;
+                        let out = map_slice(seconds, selection, rows, |s| {
+                            let d = s / SECONDS_PER_DAY as u32;
+                            if d != cached_day {
+                                cached_day = d;
+                                let date = CivilDate::from_days(i64::from(d));
+                                cached_val = match name {
+                                    "quarter" => (date.month - 1) / 3 + 1,
+                                    "month" => date.month,
+                                    _ => date.day,
+                                };
+                            }
+                            cached_val
+                        });
+                        return Ok(Some(Column::new(Arc::new(ColumnBuffer::from_u8(
+                            result, out,
+                        )?))));
+                    }
+                    (
+                        name @ ("quarter" | "month" | "day_of_month"),
+                        DataType::UInt8,
+                        coordinator_columns::ColumnView::UInt16(days),
+                    ) => {
+                        let mut cached_day = u32::MAX;
+                        let mut cached_val = 0u8;
+                        let out = map_slice(days, selection, rows, |d| {
+                            let d32 = u32::from(d);
+                            if d32 != cached_day {
+                                cached_day = d32;
+                                let date = CivilDate::from_days(i64::from(d32));
+                                cached_val = match name {
+                                    "quarter" => (date.month - 1) / 3 + 1,
+                                    "month" => date.month,
+                                    _ => date.day,
+                                };
+                            }
+                            cached_val
+                        });
+                        return Ok(Some(Column::new(Arc::new(ColumnBuffer::from_u8(
+                            result, out,
+                        )?))));
+                    }
+                    (
+                        name @ ("to_yyyymm" | "to_yyyymmdd"),
+                        DataType::UInt32,
+                        coordinator_columns::ColumnView::UInt32(seconds),
+                    ) => {
+                        let mut cached_day = u32::MAX;
+                        let mut cached_val = 0u32;
+                        let out = map_slice(seconds, selection, rows, |s| {
+                            let d = s / SECONDS_PER_DAY as u32;
+                            if d != cached_day {
+                                cached_day = d;
+                                let date = CivilDate::from_days(i64::from(d));
+                                cached_val = if name == "to_yyyymm" {
+                                    (date.year as u32) * 100 + u32::from(date.month)
+                                } else {
+                                    (date.year as u32) * 10_000
+                                        + u32::from(date.month) * 100
+                                        + u32::from(date.day)
+                                };
+                            }
+                            cached_val
+                        });
+                        return Ok(Some(Column::new(Arc::new(ColumnBuffer::from_u32(
+                            result, out,
+                        )?))));
+                    }
+                    (
+                        name @ ("to_yyyymm" | "to_yyyymmdd"),
+                        DataType::UInt32,
+                        coordinator_columns::ColumnView::UInt16(days),
+                    ) => {
+                        let mut cached_day = u32::MAX;
+                        let mut cached_val = 0u32;
+                        let out = map_slice(days, selection, rows, |d| {
+                            let d32 = u32::from(d);
+                            if d32 != cached_day {
+                                cached_day = d32;
+                                let date = CivilDate::from_days(i64::from(d32));
+                                cached_val = if name == "to_yyyymm" {
+                                    (date.year as u32) * 100 + u32::from(date.month)
+                                } else {
+                                    (date.year as u32) * 10_000
+                                        + u32::from(date.month) * 100
+                                        + u32::from(date.day)
+                                };
+                            }
+                            cached_val
+                        });
+                        return Ok(Some(Column::new(Arc::new(ColumnBuffer::from_u32(
+                            result, out,
+                        )?))));
+                    }
+                    _ => {}
+                }
+            }
             let mut output = ColumnBuffer::new(result);
             output.reserve(rows);
             for row in 0..rows {
@@ -1022,15 +1457,7 @@ pub(crate) fn call(
                     continue;
                 };
                 let parts = parts_number(base, value, &zone)?;
-                let date = civil(&parts);
-                let year = date.year as i64;
-                let month = i64::from(date.month);
-                let day = i64::from(date.day);
                 let value = match call.name.as_ref() {
-                    "year" => year as u64,
-                    "quarter" => ((month - 1) / 3 + 1) as u64,
-                    "month" => month as u64,
-                    "day_of_month" => day as u64,
                     "day_of_week" => {
                         let weekday = i64::from(iso_weekday(parts.days));
                         let mode = args
@@ -1045,21 +1472,34 @@ pub(crate) fn call(
                             _ => weekday as u64,
                         }
                     }
-                    "day_of_year" => (parts.days - days_from_civil(year, 1, 1) + 1) as u64,
                     "hour" => u64::from(parts.second_of_day / 3600),
                     "minute" => u64::from((parts.second_of_day / 60) % 60),
                     "second" => u64::from(parts.second_of_day % 60),
-                    "to_yyyymm" => (year * 100 + month) as u64,
-                    "to_yyyymmdd" => (year * 10000 + month * 100 + day) as u64,
-                    "to_yyyymmdd_hhmmss" => {
-                        (year * 10000000000
-                            + month * 100000000
-                            + day * 1000000
-                            + i64::from(parts.second_of_day / 3600) * 10000
-                            + i64::from((parts.second_of_day / 60) % 60) * 100
-                            + i64::from(parts.second_of_day % 60)) as u64
+                    other => {
+                        let date = civil(&parts);
+                        let year = date.year as i64;
+                        let month = i64::from(date.month);
+                        let day = i64::from(date.day);
+                        match other {
+                            "year" => year as u64,
+                            "quarter" => ((month - 1) / 3 + 1) as u64,
+                            "month" => month as u64,
+                            "day_of_month" => day as u64,
+                            "day_of_year" => (parts.days - days_from_civil(year, 1, 1) + 1) as u64,
+                            "to_yyyymm" => (year * 100 + month) as u64,
+                            "to_yyyymmdd" => (year * 10000 + month * 100 + day) as u64,
+                            "to_yyyymmdd_hhmmss" => {
+                                (year * 10000000000
+                                    + month * 100000000
+                                    + day * 1000000
+                                    + i64::from(parts.second_of_day / 3600) * 10000
+                                    + i64::from((parts.second_of_day / 60) % 60) * 100
+                                    + i64::from(parts.second_of_day % 60))
+                                    as u64
+                            }
+                            _ => unreachable!(),
+                        }
                     }
-                    _ => unreachable!(),
                 };
                 output.push_u64(value)?;
             }
@@ -1090,10 +1530,132 @@ pub(crate) fn call(
                 let Some(value) = call.constant(1) else {
                     return Ok(None);
                 };
-                integer(value)
+                let mode = integer(value);
+                if mode != 0 && mode != 1 {
+                    return Ok(None);
+                }
+                mode
             } else {
                 0
             };
+            if zone.is_utc()
+                && let Some((buffer, selection)) = args[0].buffer()
+                && let view = buffer.view()
+                && view.nulls.is_none()
+            {
+                fn map_days_u16(
+                    values: coordinator_columns::ColumnView<'_>,
+                    selection: &coordinator_columns::RowSelection,
+                    rows: usize,
+                    mut f: impl FnMut(u32) -> u16,
+                ) -> Option<Vec<u16>> {
+                    match values {
+                        coordinator_columns::ColumnView::UInt32(seconds) => {
+                            let secs_per_day = SECONDS_PER_DAY as u32;
+                            Some(if let Some(slice) = selection.contiguous(seconds) {
+                                slice.iter().map(|&s| f(s / secs_per_day)).collect()
+                            } else if let coordinator_columns::RowSelection::Indices(indices) =
+                                selection
+                                && indices.repeated_ranges().is_none()
+                            {
+                                indices
+                                    .iter()
+                                    .map(|&r| f(seconds[r as usize] / secs_per_day))
+                                    .collect()
+                            } else {
+                                (0..rows)
+                                    .map(|r| f(seconds[selection.source_row(r)] / secs_per_day))
+                                    .collect()
+                            })
+                        }
+                        coordinator_columns::ColumnView::UInt16(days) => {
+                            Some(if let Some(slice) = selection.contiguous(days) {
+                                slice.iter().map(|&d| f(u32::from(d))).collect()
+                            } else if let coordinator_columns::RowSelection::Indices(indices) =
+                                selection
+                                && indices.repeated_ranges().is_none()
+                            {
+                                indices
+                                    .iter()
+                                    .map(|&r| f(u32::from(days[r as usize])))
+                                    .collect()
+                            } else {
+                                (0..rows)
+                                    .map(|r| f(u32::from(days[selection.source_row(r)])))
+                                    .collect()
+                            })
+                        }
+                        _ => None,
+                    }
+                }
+                match (call.name.as_ref(), result) {
+                    ("start_of_week", DataType::Date) => {
+                        let offset: u32 = if week_mode == 1 { 3 } else { 4 };
+                        if let Some(out) = map_days_u16(view.values, selection, rows, |day| {
+                            day.saturating_sub((day + offset) % 7) as u16
+                        }) {
+                            return Ok(Some(Column::new(Arc::new(ColumnBuffer::from_dates(out)))));
+                        }
+                    }
+                    ("start_of_day", DataType::DateTime(res_zone))
+                        if let coordinator_columns::ColumnView::UInt32(seconds) = view.values =>
+                    {
+                        let secs_per_day = SECONDS_PER_DAY as u32;
+                        let out = if let Some(slice) = selection.contiguous(seconds) {
+                            slice
+                                .iter()
+                                .map(|&s| (s / secs_per_day) * secs_per_day)
+                                .collect()
+                        } else if let coordinator_columns::RowSelection::Indices(indices) =
+                            selection
+                            && indices.repeated_ranges().is_none()
+                        {
+                            indices
+                                .iter()
+                                .map(|&r| (seconds[r as usize] / secs_per_day) * secs_per_day)
+                                .collect()
+                        } else {
+                            (0..rows)
+                                .map(|r| {
+                                    (seconds[selection.source_row(r)] / secs_per_day) * secs_per_day
+                                })
+                                .collect()
+                        };
+                        return Ok(Some(Column::new(Arc::new(ColumnBuffer::from_datetime(
+                            out,
+                            res_zone.clone(),
+                        )))));
+                    }
+                    (
+                        name @ ("start_of_month" | "start_of_quarter" | "start_of_year"),
+                        DataType::Date,
+                    ) => {
+                        let mut cached_day = u32::MAX;
+                        let mut cached_out = 0u16;
+                        if let Some(out) = map_days_u16(view.values, selection, rows, |day| {
+                            if day != cached_day {
+                                cached_day = day;
+                                let date = CivilDate::from_days(i64::from(day));
+                                let start = match name {
+                                    "start_of_month" => {
+                                        days_from_civil(date.year as i64, i64::from(date.month), 1)
+                                    }
+                                    "start_of_quarter" => {
+                                        let m = (i64::from(date.month) - 1) / 3 * 3 + 1;
+                                        days_from_civil(date.year as i64, m, 1)
+                                    }
+                                    _ => days_from_civil(date.year as i64, 1, 1),
+                                };
+                                cached_out = start.clamp(0, i64::from(u16::MAX)) as u16;
+                            }
+                            cached_out
+                        }) {
+                            return Ok(Some(Column::new(Arc::new(ColumnBuffer::from_dates(out)))));
+                        }
+                    }
+                    _ => {}
+                }
+            }
             let mut output = ColumnBuffer::new(result);
             output.reserve(rows);
             for row in 0..rows {
@@ -1102,7 +1664,6 @@ pub(crate) fn call(
                     continue;
                 };
                 let parts = parts_number(base, value, &zone)?;
-                let date = civil(&parts);
                 let days = match call.name.as_ref() {
                     "start_of_day" => parts.days,
                     "start_of_week" => {
@@ -1114,13 +1675,20 @@ pub(crate) fn call(
                                 weekday % 7
                             }
                     }
-                    "start_of_month" => days_from_civil(date.year as i64, i64::from(date.month), 1),
-                    "start_of_quarter" => {
-                        let month = (i64::from(date.month) - 1) / 3 * 3 + 1;
-                        days_from_civil(date.year as i64, month, 1)
+                    other => {
+                        let date = civil(&parts);
+                        match other {
+                            "start_of_month" => {
+                                days_from_civil(date.year as i64, i64::from(date.month), 1)
+                            }
+                            "start_of_quarter" => {
+                                let month = (i64::from(date.month) - 1) / 3 * 3 + 1;
+                                days_from_civil(date.year as i64, month, 1)
+                            }
+                            "start_of_year" => days_from_civil(date.year as i64, 1, 1),
+                            _ => unreachable!(),
+                        }
                     }
-                    "start_of_year" => days_from_civil(date.year as i64, 1, 1),
-                    _ => unreachable!(),
                 };
                 if call.name.as_ref() == "start_of_day" {
                     output.push_u64(

@@ -1,0 +1,88 @@
+---
+title: "Install on Kubernetes (Helm)"
+description: "Deploy CoordinatorDB on Kubernetes using the Helm chart for standalone or multi-shard Raft clusters."
+language: en
+navigation:
+  label: "Kubernetes (Helm)"
+---
+
+# Install on Kubernetes (Helm)
+
+Deploy CoordinatorDB on Kubernetes (`>= 1.24`) as a standalone instance or as an equal-peer multi-shard cluster with an embedded Raft metastore using the Helm chart in [`coordinatordb/coordinatordb-helm`](https://github.com/coordinatordb/coordinatordb-helm).
+
+## Install the Chart
+
+<Tabs>
+  <Tab title="GHCR (OCI — Recommended)">
+    Requires Helm `>= 3.8`:
+
+    ```bash
+    helm install coordinatordb oci://ghcr.io/coordinatordb/charts/coordinatordb \
+      --namespace coordinatordb \
+      --create-namespace
+    ```
+  </Tab>
+
+  <Tab title="Helm Repository">
+    ```bash
+    helm repo add coordinatordb https://coordinatordb.github.io/coordinatordb-helm
+    helm repo update
+
+    helm install coordinatordb coordinatordb/coordinatordb \
+      --namespace coordinatordb \
+      --create-namespace
+    ```
+  </Tab>
+</Tabs>
+
+## Verify and Connect
+
+Run the built-in Helm connection test and open the SQL console inside pod `0`:
+
+```bash
+helm test coordinatordb -n coordinatordb
+kubectl exec -it -n coordinatordb coordinatordb-0 -c coordinatordb -- coordinator-db client
+```
+
+For local development, forward the native TCP port (`:24700`):
+
+```bash
+kubectl port-forward -n coordinatordb svc/coordinatordb 24700:24700
+coordinator-db --tcp 'coordinatordb://default@127.0.0.1:24700/default' --query "SELECT version()"
+```
+
+## Multi-Shard Cluster (Raft Metastore)
+
+Scale to an equal-peer cluster (3 or 5 nodes recommended for Raft quorum) with a `PodDisruptionBudget`:
+
+```bash
+helm install coordinatordb oci://ghcr.io/coordinatordb/charts/coordinatordb \
+  --namespace coordinatordb \
+  --create-namespace \
+  --set replicaCount=3 \
+  --set cluster.enabled=true \
+  --set podDisruptionBudget.enabled=true
+```
+
+Verify cluster membership and Raft status:
+
+```bash
+kubectl exec -n coordinatordb coordinatordb-0 -c coordinatordb -- \
+  coordinator-db --query "SELECT shard_id, node_id, address, role, is_alive, metastore_role FROM system.nodes ORDER BY node_id"
+```
+
+For production cluster setups with `users.xml` authentication, native TCP TLS (`cert-manager`), S3/R2 cold tiering, and the optional non-root nginx sidecar for exposing the loopback-only HTTP SQL API (`:24702`), see the ready-to-use overlays in [`coordinatordb-helm/examples`](https://github.com/coordinatordb/coordinatordb-helm/tree/main/examples).
+
+## Upgrade and Uninstall
+
+```bash
+# Upgrade to the latest chart version
+helm upgrade coordinatordb oci://ghcr.io/coordinatordb/charts/coordinatordb \
+  --namespace coordinatordb \
+  -f values.yaml
+
+# Uninstall (PersistentVolumeClaims are retained by Kubernetes)
+helm uninstall coordinatordb --namespace coordinatordb
+```
+
+For a full production walkthrough (RBAC `users.xml`, native TCP TLS, `httpProxy` nginx sidecar + Ingress, Raft clusters, and S3/R2 storage tiering), see [Deploy CoordinatorDB on Kubernetes with Helm](../../guides/getting-started/deploy-on-kubernetes-with-helm.mdx), or continue with the [Quickstart](../quickstart.mdx) and [Cluster Overview](../../cluster/overview.mdx).

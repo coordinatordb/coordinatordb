@@ -1,0 +1,64 @@
+---
+title: "parquet"
+description: "Read and write Apache Parquet columnar files (.parquet) with HTTP Range projection pushdown and zstd or gzip compression."
+language: en
+navigation:
+  label: "parquet"
+---
+
+# `parquet`
+
+| Input | Output | Auto-Detected Extension |
+| :---: | :---: | --- |
+| ✅ | ✅ | `.parquet` |
+
+## Description
+
+The `parquet` format reads and writes compressed columnar Apache Parquet files natively. CoordinatorDB infers schemas from Parquet metadata, pushes projected columns down to the reader (including remote HTTP `Range` reads via `url()`), and writes bounded row groups with `zstd`, `gzip`, or uncompressed pages.
+
+## Example Usage
+
+### Reading
+
+```sql
+SELECT customer, sum(amount) AS total
+FROM file('orders.parquet')
+GROUP BY customer
+ORDER BY total DESC
+LIMIT 10;
+```
+
+### Inserting Data
+
+```bash
+cat orders.parquet | coordinator-db --query "INSERT INTO orders FORMAT parquet"
+```
+
+### Exporting Data
+
+```bash
+coordinator-db --query "SELECT * FROM orders ORDER BY id FORMAT parquet" > orders.parquet
+```
+
+```sql
+SELECT id, customer, amount
+FROM orders
+SETTINGS parquet_compression = 'gzip', parquet_rows_per_group = 100000
+FORMAT parquet;
+```
+
+## Settings
+
+| Setting | Type | Default | Description |
+| --- | --- | --- | --- |
+| `parquet_compression` | enum | `'zstd'` | Compression codec for output pages (`'zstd'`, `'gzip'`, or `'none'`). |
+| `parquet_rows_per_group` | integer (`>= 1`) | `1000000` | Maximum rows per output row group. |
+| `parquet_bytes_per_group` | integer (`>= 1`) | `536870912` (512 MiB) | Maximum uncompressed bytes per output row group. |
+| `max_input_temp_file_bytes` | integer (`>= 0`) | `1073741824` (1 GiB) | Temporary spool limit when streaming Parquet over stdin/HTTP (`0` disables spooling). |
+
+## Tips
+
+- **Select only needed columns**: CoordinatorDB pushes your `SELECT` list down to the Parquet reader and skips unselected column chunks.
+- **Avoid double compression**: keep `.parquet` files uncompressed on the outside so readers can seek directly to the footer instead of spooling `.parquet.gz` / `.parquet.zst`.
+- **Supported codecs**: use `zstd` (default), `gzip`, or `none` — Snappy, LZ4, LZO, and Brotli fail with `UNSUPPORTED_FEATURE`.
+- **Tune row groups and spool limit**: lower `parquet_rows_per_group` (e.g., `100000`) for smaller exports, and raise `max_input_temp_file_bytes` for multi-gigabyte stdin/HTTP loads (or load via `file()` to avoid spooling).

@@ -47,7 +47,7 @@ pub use query_planner::QueryPlanner;
 
 pub use access_path::{
     PrefixEnd, TableAccess, col_reg, key_ranges_with, literal_key_ranges, plan_table_access,
-    safe_to_defer,
+    prewhere_safe, safe_to_defer,
 };
 pub use bind::{
     Bound, ColumnTypeBinder, Grouping, ResolvedColumn, Scope, Source, bind_expr, bind_typed,

@@ -87,6 +87,40 @@ INSERT INTO FUNCTION { s3 | r2 | s3Cluster | r2Cluster }(args... [, SETTINGS key
     { VALUES (expr, ...) [, ...] | SELECT ... };
 ```
 
+## Loading from Files, CLI stdin, and HTTP POST
+
+Load local files, remote URLs, or S3/R2 objects via `INSERT INTO ... SELECT`:
+
+```sql
+INSERT INTO users
+SELECT id, name
+FROM file('users.csv', 'csv_with_column_names');
+
+INSERT INTO orders
+SELECT id, customer, amount
+FROM r2('r2_lake', 'incoming/orders/*.parquet');
+```
+
+Stream text or binary formats directly from CLI stdin or HTTP POST (use `INSERT INTO ... SELECT ... FROM input(...) FORMAT ...` to transform rows while streaming):
+
+```bash
+cat orders.parquet | coordinator-db --query "INSERT INTO orders FORMAT parquet"
+```
+
+```bash
+curl -X POST --data-binary @orders.jsonl \
+  "http://127.0.0.1:24702/?query=INSERT%20INTO%20orders%20FORMAT%20json_lines"
+```
+
+Export directly to S3 or R2 with `INSERT INTO FUNCTION`:
+
+```sql
+INSERT INTO FUNCTION r2('r2_lake', 'exports/orders.parquet', 'parquet')
+SELECT id, customer, amount
+FROM orders
+WHERE amount > 0;
+```
+
 ## Notes
 
 - If you omit the column list, values must match every regular column in table order.
@@ -97,5 +131,6 @@ INSERT INTO FUNCTION { s3 | r2 | s3Cluster | r2Cluster }(args... [, SETTINGS key
 - Inside `ON CONFLICT ... DO UPDATE`, reference the existing row via the table name and the proposed row via `excluded.<column>`. `CHECK`, `UNIQUE`, and `FOREIGN KEY` [constraints](../constraints.mdx) are enforced on both inserted and updated rows.
 - `RETURNING` streams the final inserted or updated rows (omitting rows skipped by `DO NOTHING`) and supports `*`, `table.*`, `* EXCLUDE (...) REPLACE (...)`, expressions, and `ALIAS` columns.
 - Cross-shard `ON CONFLICT`, `REPLACE INTO`, and `RETURNING` on distributed tables are rejected with `UNSUPPORTED_FEATURE`; temporary and standalone/replicated tables are fully supported.
+- **Batch size & atomicity**: prefer larger batches (tens to hundreds of thousands of rows) when loading into `MergeColumns`. All parts written by a single `INSERT` become visible atomically; if an error occurs partway through, staged data is discarded. When streaming seekable formats (`parquet`, `arrow_file`) over stdin or HTTP, CoordinatorDB spools to a temporary file bounded by `max_input_temp_file_bytes` (default `1 GiB`).
 - `INSERT INTO FUNCTION s3(...)` / `r2(...)` / `s3Cluster(...)` / `r2Cluster(...)` streams query output directly into object storage (overwriting by default, or failing on collision with `SETTINGS if_not_exists = 1`). `REPLACE INTO FUNCTION`, `ON CONFLICT`, `RETURNING`, `DEFAULT VALUES`, and `OVERRIDING` are not supported on function sinks.
-- See [INSERT Statements](../../data/insert.mdx) and [Query and Export S3 and Cloudflare R2 with SQL](../../guides/cloud-storage/query-s3-and-r2-with-sql.mdx) for loading files and streaming object storage imports/exports.
+- See [Data Sources](../formats/data-sources.mdx) and [Query and Export S3 and Cloudflare R2 with SQL](../../guides/cloud-storage/query-s3-and-r2-with-sql.mdx) for loading files and streaming object storage imports/exports.

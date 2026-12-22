@@ -125,6 +125,11 @@ pub(crate) fn sorting_key_access(
             let two_valued = |e: &EvalExpr| {
                 matches!(e, EvalExpr::IsNull(_) | EvalExpr::NotNull(_))
                     || matches!(e, EvalExpr::Compare { call, .. } if !call.result_type().holds_null())
+                    || matches!(
+                        e,
+                        EvalExpr::Between { ge, le, .. }
+                            if !ge.result_type().holds_null() && !le.result_type().holds_null()
+                    )
             };
             let mut prefix = 0;
             if base == 0
@@ -1067,8 +1072,52 @@ fn safe_unsigned_remainder(e: &EvalExpr) -> bool {
             })
 }
 
+/**
+ * Return `true` when `e` is a deterministic, infallible string expression over columns and
+ * literal arguments, safe to evaluate inside storage `PREWHERE` and part-level string bounds.
+ */
+fn prewhere_safe_string_expr(e: &EvalExpr) -> bool {
+    match e {
+        EvalExpr::Column(_) | EvalExpr::Literal(_) => true,
+        EvalExpr::Func { func, kernel, args } => {
+            if !func.deterministic() {
+                return false;
+            }
+            let Some((name, types, _)) = kernel.signature() else {
+                return false;
+            };
+            let Some((first, rest)) = args.split_first() else {
+                return false;
+            };
+            if !types
+                .first()
+                .is_some_and(|ty| ty.base().is_string_or_fixed_string())
+            {
+                return false;
+            }
+            matches!(
+                name,
+                "lower"
+                    | "upper"
+                    | "left"
+                    | "right"
+                    | "length"
+                    | "length_utf8"
+                    | "octet_length"
+                    | "byte_size"
+                    | "starts_with"
+                    | "ends_with"
+                    | "position"
+                    | "position_case_insensitive"
+            ) && prewhere_safe_string_expr(first)
+                && rest.iter().all(|arg| matches!(arg, EvalExpr::Literal(_)))
+        }
+        _ => false,
+    }
+}
+
 /** Expressions safe to evaluate in storage, without a session or observable conversion errors. */
-fn prewhere_safe(e: &EvalExpr) -> bool {
+pub fn prewhere_safe(e: &EvalExpr) -> bool {
     match e {
         EvalExpr::Literal(
             Value::Null | Value::UInt64(_) | Value::Int64(_) | Value::Float64(_) | Value::String(_),
@@ -1092,6 +1141,7 @@ fn prewhere_safe(e: &EvalExpr) -> bool {
             let simple = |e: &EvalExpr| {
                 matches!(e, EvalExpr::Literal(_) | EvalExpr::Column(_))
                     || (matches!(e, EvalExpr::Arith { .. }) && prewhere_safe(e))
+                    || (matches!(e, EvalExpr::Func { .. }) && prewhere_safe_string_expr(e))
             };
             simple(left)
                 && simple(right)
@@ -1100,6 +1150,31 @@ fn prewhere_safe(e: &EvalExpr) -> bool {
                     || args
                         .iter()
                         .all(|t| t.remove_nullable().number_size().is_some()))
+        }
+        EvalExpr::Between {
+            subject,
+            low,
+            high,
+            ge,
+            le,
+            ..
+        } => {
+            let simple = |e: &EvalExpr| {
+                matches!(e, EvalExpr::Literal(_) | EvalExpr::Column(_))
+                    || (matches!(e, EvalExpr::Arith { .. }) && prewhere_safe(e))
+            };
+            let compat = |args: &[DataType]| {
+                args.len() == 2
+                    && (args[0].remove_nullable() == args[1].remove_nullable()
+                        || args
+                            .iter()
+                            .all(|t| t.remove_nullable().number_size().is_some()))
+            };
+            simple(subject)
+                && simple(low)
+                && simple(high)
+                && compat(ge.arg_types())
+                && compat(le.arg_types())
         }
         EvalExpr::And(left, right) | EvalExpr::Or(left, right) => {
             prewhere_safe(left) && prewhere_safe(right)
@@ -1114,8 +1189,16 @@ fn prewhere_safe(e: &EvalExpr) -> bool {
                 ))
                 && items.is_empty()
         }
-        EvalExpr::Func { .. } => coordinator_expr::constant_string_prefix(e)
-            .is_some_and(|(subject, _)| matches!(subject, EvalExpr::Column(_))),
+        EvalExpr::Like {
+            subject,
+            prepared: Some(_),
+            ..
+        } => prewhere_safe_string_expr(subject),
+        EvalExpr::Func { .. } => {
+            coordinator_expr::constant_string_prefix(e)
+                .is_some_and(|(subject, _)| matches!(subject, EvalExpr::Column(_)))
+                || prewhere_safe_string_expr(e)
+        }
         _ => false,
     }
 }

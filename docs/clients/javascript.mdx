@@ -31,7 +31,7 @@ npm install github:coordinatordb/coordinatordb-js
 
 ## Connecting
 
-Start a CoordinatorDB server (the HTTP listener defaults to `127.0.0.1:24702`) and open a client with `open` or `openDSN`:
+Open a client with `open` or `openDSN` (default HTTP listener: `127.0.0.1:24702`):
 
 ```ts
 import { open } from "@coordinatordb/client";
@@ -224,7 +224,7 @@ try {
 
 ## Error Handling
 
-Server errors decode into `CoordinatorError` and match numeric `ErrorCode` constants via `isErrorCode`:
+Server errors decode into `CoordinatorError` and match numeric `ErrorCode` constants via `isErrorCode` (see [Error Codes](../operations/error-codes.mdx)):
 
 ```ts
 import { CoordinatorError, ErrorCode, isErrorCode } from "@coordinatordb/client";
@@ -261,13 +261,3 @@ try {
 | `Map(K, V)` | `Map<K, V>` |
 | `Tuple(...)`, `Nested(...)` | object (named fields) or `unknown[]` |
 | `JSON` | parsed JSON value |
-
-## See Also
-
-- [Clients Overview](./overview.mdx)
-- [Go Client](./go.mdx)
-- [Rust Client](./rust.mdx)
-- [JDBC Driver](./jdbc.mdx)
-- [HTTP SQL API](../server/http-api.mdx)
-- [Error Codes Reference](../operations/error-codes.mdx)
-- [`coordinatordb/coordinatordb-js` on GitHub](https://github.com/coordinatordb/coordinatordb-js)

@@ -22,7 +22,7 @@ CoordinatorDB automatically picks the fastest execution plan for each query:
 
 ## Inspecting a Distributed Plan
 
-Run `EXPLAIN` on any clustered `SELECT` to see its stages and whether each exchange uses broadcast or hash partitioning:
+Run [`EXPLAIN`](../sql/statements/explain.mdx) on a clustered `SELECT` to inspect stages and exchange strategies (broadcast vs hash shuffle):
 
 ```sql
 EXPLAIN
@@ -38,35 +38,16 @@ LIMIT 10;
 
 - **`INSERT ... VALUES` and `INSERT ... FORMAT`**: sent as a whole to one shard chosen by `<placement>`.
 - **`INSERT ... SELECT` and `CREATE TABLE ... AS SELECT`**: streams ~1 MiB chunks from the query directly into shards without buffering the whole result in RAM.
-- **`UPDATE`, `DELETE`, and `TRUNCATE`**: run across all shards (and automatically use an atomic 2PC transaction when `<on_node_error>fail</on_node_error>` is configured).
+- **`UPDATE`, `DELETE`, and `TRUNCATE`**: run across all shards (and automatically use an atomic 2PC [transaction](../sql/statements/transactions.mdx) when `<on_node_error>fail</on_node_error>` is configured).
 
 ## Tuning Settings
 
-Change any of these per session with `SET` or per query with `SETTINGS`:
+Set per session with `SET` or per query with `SETTINGS` (see [Configuration](../operations/configuration/overview.mdx)):
 
-<ParamField name="distributed_execution_mode" type="enum" default="'auto'">
-  Chooses the distributed query engine: `'auto'` (multi-stage parallel execution with automatic fallback), `'dag'` (require multi-stage execution), or `'coordinator'` (stream raw shard scans to one coordinator).
-</ParamField>
-
-<ParamField name="distributed_join_mode" type="enum" default="'auto'">
-  Chooses how distributed joins move data: `'auto'` (pick broadcast vs hash shuffle from table sizes), `'shuffle'` (force hash shuffle), `'broadcast'` (force broadcast of the build side), or `'coordinator'`.
-</ParamField>
-
-<ParamField name="distributed_group_by_mode" type="enum" default="'auto'">
-  Chooses how distributed `GROUP BY` runs: `'auto'`, `'shuffle'` (hash-partitioned across shards), `'scatter'` (partial shard aggregation), or `'coordinator'`.
-</ParamField>
-
-<ParamField name="cluster_compression" type="enum" default="'lz4'">
-  Overrides `<cluster><defaults><compression>` for blocks sent between shards: `'lz4'`, `'zstd'`, or `'none'`.
-</ParamField>
-
-<ParamField name="shuffle_broadcast_threshold_bytes" type="integer bytes (>= 0)" default={16777216}>
-  Overrides `<cluster><defaults><shuffle_broadcast_threshold_bytes>` (16 MiB default). Join inputs at or below this size are broadcast instead of hash-shuffled; `0` disables broadcast selection.
-</ParamField>
-
-## See Also
-
-- [Cluster Overview](./overview.mdx)
-- [Transactions](../sql/statements/transactions.mdx)
-- [Configuration Overview](../operations/configuration/overview.mdx)
-- [EXPLAIN Statement](../sql/statements/explain.mdx)
+| Setting | Type | Default | Description |
+| --- | --- | --- | --- |
+| `distributed_execution_mode` | enum | `'auto'` | Distributed engine: `'auto'` (multi-stage with fallback), `'dag'` (require multi-stage), or `'coordinator'` (stream shard scans to one coordinator). |
+| `distributed_join_mode` | enum | `'auto'` | Join exchange strategy: `'auto'` (choose broadcast vs hash shuffle from table sizes), `'shuffle'`, `'broadcast'`, or `'coordinator'`. |
+| `distributed_group_by_mode` | enum | `'auto'` | Distributed `GROUP BY` strategy: `'auto'`, `'shuffle'` (hash-partitioned), `'scatter'` (partial shard aggregation), or `'coordinator'`. |
+| `cluster_compression` | enum | `'lz4'` | Overrides `<cluster><defaults><compression>` for inter-shard blocks: `'lz4'`, `'zstd'`, or `'none'`. |
+| `shuffle_broadcast_threshold_bytes` | integer (`>= 0`) | `16777216` (16 MiB) | Overrides `<cluster><defaults><shuffle_broadcast_threshold_bytes>`. Join inputs at or below this size are broadcast; `0` disables broadcast selection. |

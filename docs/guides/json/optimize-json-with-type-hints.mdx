@@ -8,9 +8,7 @@ navigation:
 
 # Optimize JSON Columns with Type Hints
 
-A plain `JSON` column is effortless to start with, because every new field is discovered automatically. On large tables, though, leaving everything dynamic costs extra CPU and disk space — especially when payloads contain noisy debug blobs or random keys.
-
-CoordinatorDB lets you tune a `JSON` column right in `CREATE TABLE` so hot paths stay typed, fast, and compact.
+An unconfigured `JSON` column discovers fields dynamically, which adds CPU and storage overhead on large tables or noisy payloads. Use typed path hints, `SKIP` rules, and dynamic caps in `CREATE TABLE` to store hot fields in fixed-type subcolumns.
 
 ## 1. Pin Types on Frequently Queried Fields
 
@@ -138,6 +136,6 @@ CHANGE TABLE events
 ## See Also
 
 - [Store Semi-Structured Data in Native JSON Columns](./store-native-json-columns.mdx)
-- [JSON Type Reference](../../data/json/json-type.mdx)
+- [JSON Type Reference](../../sql/data-types/json.mdx)
 - [CREATE TABLE Statement](../../sql/statements/create-table.mdx)
 - [CHANGE TABLE Statement](../../sql/statements/change-table.mdx)

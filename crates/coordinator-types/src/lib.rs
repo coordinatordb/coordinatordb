@@ -144,6 +144,6 @@ pub use num::{
 };
 
 pub use text::{
-    JsonNode, JsonParseFail, dynamic_json, extract_json, json_array_length, json_node_text,
-    json_valid, parse_json, write_json_node,
+    JsonNode, JsonParseFail, dynamic_json, extract_json, json_array_length, json_container_length,
+    json_node_text, json_valid, parse_json, write_json_node,
 };

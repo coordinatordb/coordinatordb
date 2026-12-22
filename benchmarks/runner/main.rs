@@ -21,6 +21,25 @@ mod hybrid;
 mod json;
 mod model;
 mod profile;
+mod qdrant_advanced;
+mod qdrant_analytics;
+mod qdrant_array_acl;
+mod qdrant_enterprise;
+mod qdrant_extreme;
+mod qdrant_filter_ops;
+mod qdrant_geo_uuid;
+mod qdrant_hard;
+mod qdrant_highcard;
+mod qdrant_json_payload;
+mod qdrant_lifecycle;
+mod qdrant_map_metadata;
+mod qdrant_nextgen;
+mod qdrant_recommend;
+mod qdrant_scale;
+mod qdrant_stress;
+mod qdrant_suite;
+mod qdrant_text_filter;
+mod qdrant_workload;
 mod report;
 mod scenario;
 mod vector;
@@ -53,7 +72,7 @@ Options:
   --duckdb           Include local DuckDB CLI in the comparative run
   --postgres         Include Dockerized PostgreSQL in the comparative run
   --questdb          Include Dockerized QuestDB in the comparative run
-  --qdrant           Include Dockerized Qdrant in vector_search / hybrid_search runs (uses ENGINE = Memory)
+  --qdrant           Include Dockerized Qdrant in vector/hybrid/qdrant_*_suite runs (uses ENGINE = VectorStore)
   --warmups N        Unmeasured validation runs per database (default: 1; at least one)
   --runs N           Measured runs per scenario (default: 5)
   --scenario NAME    Run only a scenario; may be repeated
@@ -123,9 +142,195 @@ fn run(arguments: Arguments) -> Result<bool> {
         }
         return hybrid::run(&root, config, include_qdrant);
     }
+    if config.scenarios.iter().any(|name| name == "qdrant_suite") {
+        if config.scenarios.len() != 1 {
+            return Err(invalid("qdrant_suite must be run separately"));
+        }
+        return qdrant_suite::run(&root, config, include_qdrant);
+    }
+    if config
+        .scenarios
+        .iter()
+        .any(|name| name == "qdrant_hard_suite")
+    {
+        if config.scenarios.len() != 1 {
+            return Err(invalid("qdrant_hard_suite must be run separately"));
+        }
+        return qdrant_hard::run(&root, config, include_qdrant);
+    }
+    if config
+        .scenarios
+        .iter()
+        .any(|name| name == "qdrant_scale_suite")
+    {
+        if config.scenarios.len() != 1 {
+            return Err(invalid("qdrant_scale_suite must be run separately"));
+        }
+        return qdrant_scale::run(&root, config, include_qdrant);
+    }
+    if config
+        .scenarios
+        .iter()
+        .any(|name| name == "qdrant_enterprise_suite")
+    {
+        if config.scenarios.len() != 1 {
+            return Err(invalid("qdrant_enterprise_suite must be run separately"));
+        }
+        return qdrant_enterprise::run(&root, config, include_qdrant);
+    }
+    if config
+        .scenarios
+        .iter()
+        .any(|name| name == "qdrant_workload_suite")
+    {
+        if config.scenarios.len() != 1 {
+            return Err(invalid("qdrant_workload_suite must be run separately"));
+        }
+        return qdrant_workload::run(&root, config, include_qdrant);
+    }
+    if config
+        .scenarios
+        .iter()
+        .any(|name| name == "qdrant_advanced_suite")
+    {
+        if config.scenarios.len() != 1 {
+            return Err(invalid("qdrant_advanced_suite must be run separately"));
+        }
+        return qdrant_advanced::run(&root, config, include_qdrant);
+    }
+    if config
+        .scenarios
+        .iter()
+        .any(|name| name == "qdrant_stress_suite")
+    {
+        if config.scenarios.len() != 1 {
+            return Err(invalid("qdrant_stress_suite must be run separately"));
+        }
+        return qdrant_stress::run(&root, config, include_qdrant);
+    }
+    if config
+        .scenarios
+        .iter()
+        .any(|name| name == "qdrant_recommend_suite")
+    {
+        if config.scenarios.len() != 1 {
+            return Err(invalid("qdrant_recommend_suite must be run separately"));
+        }
+        return qdrant_recommend::run(&root, config, include_qdrant);
+    }
+    if config
+        .scenarios
+        .iter()
+        .any(|name| name == "qdrant_lifecycle_suite")
+    {
+        if config.scenarios.len() != 1 {
+            return Err(invalid("qdrant_lifecycle_suite must be run separately"));
+        }
+        return qdrant_lifecycle::run(&root, config, include_qdrant);
+    }
+    if config
+        .scenarios
+        .iter()
+        .any(|name| name == "qdrant_extreme_suite")
+    {
+        if config.scenarios.len() != 1 {
+            return Err(invalid("qdrant_extreme_suite must be run separately"));
+        }
+        return qdrant_extreme::run(&root, config, include_qdrant);
+    }
+    if config
+        .scenarios
+        .iter()
+        .any(|name| name == "qdrant_nextgen_suite")
+    {
+        if config.scenarios.len() != 1 {
+            return Err(invalid("qdrant_nextgen_suite must be run separately"));
+        }
+        return qdrant_nextgen::run(&root, config, include_qdrant);
+    }
+    if config
+        .scenarios
+        .iter()
+        .any(|name| name == "qdrant_analytics_suite")
+    {
+        if config.scenarios.len() != 1 {
+            return Err(invalid("qdrant_analytics_suite must be run separately"));
+        }
+        return qdrant_analytics::run(&root, config, include_qdrant);
+    }
+    if config
+        .scenarios
+        .iter()
+        .any(|name| name == "qdrant_highcard_suite")
+    {
+        if config.scenarios.len() != 1 {
+            return Err(invalid("qdrant_highcard_suite must be run separately"));
+        }
+        return qdrant_highcard::run(&root, config, include_qdrant);
+    }
+    if config
+        .scenarios
+        .iter()
+        .any(|name| name == "qdrant_array_acl_suite")
+    {
+        if config.scenarios.len() != 1 {
+            return Err(invalid("qdrant_array_acl_suite must be run separately"));
+        }
+        return qdrant_array_acl::run(&root, config, include_qdrant);
+    }
+    if config
+        .scenarios
+        .iter()
+        .any(|name| name == "qdrant_map_metadata_suite")
+    {
+        if config.scenarios.len() != 1 {
+            return Err(invalid("qdrant_map_metadata_suite must be run separately"));
+        }
+        return qdrant_map_metadata::run(&root, config, include_qdrant);
+    }
+    if config
+        .scenarios
+        .iter()
+        .any(|name| name == "qdrant_text_filter_suite")
+    {
+        if config.scenarios.len() != 1 {
+            return Err(invalid("qdrant_text_filter_suite must be run separately"));
+        }
+        return qdrant_text_filter::run(&root, config, include_qdrant);
+    }
+    if config
+        .scenarios
+        .iter()
+        .any(|name| name == "qdrant_geo_uuid_suite")
+    {
+        if config.scenarios.len() != 1 {
+            return Err(invalid("qdrant_geo_uuid_suite must be run separately"));
+        }
+        return qdrant_geo_uuid::run(&root, config, include_qdrant);
+    }
+    if config
+        .scenarios
+        .iter()
+        .any(|name| name == "qdrant_json_payload_suite")
+    {
+        if config.scenarios.len() != 1 {
+            return Err(invalid("qdrant_json_payload_suite must be run separately"));
+        }
+        return qdrant_json_payload::run(&root, config, include_qdrant);
+    }
+    if config
+        .scenarios
+        .iter()
+        .any(|name| name == "qdrant_filter_ops_suite")
+    {
+        if config.scenarios.len() != 1 {
+            return Err(invalid("qdrant_filter_ops_suite must be run separately"));
+        }
+        return qdrant_filter_ops::run(&root, config, include_qdrant);
+    }
     if include_qdrant {
         return Err(invalid(
-            "--qdrant only applies to --scenario vector_search or --scenario hybrid_search",
+            "--qdrant only applies to --scenario vector_search, hybrid_search, qdrant_suite, qdrant_hard_suite, qdrant_scale_suite, qdrant_enterprise_suite, qdrant_workload_suite, qdrant_advanced_suite, qdrant_stress_suite, qdrant_recommend_suite, qdrant_lifecycle_suite, qdrant_extreme_suite, qdrant_nextgen_suite, qdrant_analytics_suite, qdrant_highcard_suite, qdrant_array_acl_suite, qdrant_map_metadata_suite, qdrant_text_filter_suite, qdrant_geo_uuid_suite, qdrant_json_payload_suite, or qdrant_filter_ops_suite",
         ));
     }
     let scenarios = scenario::load(&root.join("benchmarks/scenarios"), &config.scenarios)?;

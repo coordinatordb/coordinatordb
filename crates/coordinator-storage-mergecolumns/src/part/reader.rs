@@ -1038,6 +1038,13 @@ impl ColumnReader<'_> {
      */
     pub fn read_granule_into(&mut self, granule: u64, out: &mut ColumnBuffer) -> Result<()> {
         if self.patch.is_none() {
+            let cycle = &self.meta.columns[self.column].string_cycle;
+            if !cycle.is_empty() && self.ty == DataType::String && granule < self.meta.granules {
+                let layout = self.meta.layout();
+                let first = (layout.first(granule) % cycle.len() as u64) as usize;
+                let rows = layout.rows(granule);
+                return out.append_string_cycle(cycle, first, rows);
+            }
             if let [stream] = self.streams.as_mut_slice()
                 && matches!(stream.input, StreamInput::Image(_))
                 && stream.progression.is_some()

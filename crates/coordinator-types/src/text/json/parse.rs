@@ -109,6 +109,59 @@ pub(crate) fn array_length(text: &[u8]) -> Option<u64> {
     (parser.pos == text.len()).then_some(length)
 }
 
+/**
+ * Return the number of top-level items in a strict JSON root array or object without
+ * allocating a parsed tree, or `0` for malformed JSON or non-container roots.
+ */
+pub(crate) fn container_length(text: &[u8]) -> u64 {
+    if std::str::from_utf8(text).is_err() {
+        return 0;
+    }
+    let mut parser = Parser { text, pos: 0 };
+    parser.space();
+    let object = if parser.eat(b'{') {
+        true
+    } else if parser.eat(b'[') {
+        false
+    } else {
+        return 0;
+    };
+    let end = if object { b'}' } else { b']' };
+    parser.space();
+    let mut length = 0u64;
+    if !parser.eat(end) {
+        loop {
+            parser.space();
+            if object {
+                if parser.peek() != Some(b'"') {
+                    return 0;
+                }
+                if parser.skip_string().is_err() {
+                    return 0;
+                }
+                parser.space();
+                if !parser.eat(b':') {
+                    return 0;
+                }
+                parser.space();
+            }
+            if parser.skip_element(1).is_err() {
+                return 0;
+            }
+            length += 1;
+            parser.space();
+            if parser.eat(end) {
+                break;
+            }
+            if !parser.eat(b',') {
+                return 0;
+            }
+        }
+    }
+    parser.space();
+    if parser.pos == text.len() { length } else { 0 }
+}
+
 struct Parser<'a> {
     text: &'a [u8],
     pos: usize,
@@ -215,7 +268,7 @@ impl Parser<'_> {
         }
     }
 
-    /** Validate an element without retaining an object or array tree. */
+    /** Validate an element without retaining an object or array tree or allocating strings. */
     fn skip_element(&mut self, depth: usize) -> Result<(), ParseFail> {
         if depth > MAX_DEPTH {
             return Err(ParseFail::TooDeep);
@@ -223,7 +276,14 @@ impl Parser<'_> {
         match self.peek().ok_or(ParseFail::Syntax)? {
             b'[' | b'{' => {
                 let object = self.eat(b'{');
-                if !object {
+                if object {
+                    if depth + 1 >= MAX_DEPTH {
+                        return Err(ParseFail::TooDeep);
+                    }
+                } else {
+                    if depth + 1 > MAX_DEPTH {
+                        return Err(ParseFail::TooDeep);
+                    }
                     self.pos += 1;
                 }
                 let end = if object { b'}' } else { b']' };
@@ -237,7 +297,7 @@ impl Parser<'_> {
                         if self.peek() != Some(b'"') {
                             return Err(ParseFail::Syntax);
                         }
-                        self.string()?;
+                        self.skip_string()?;
                         self.space();
                         if !self.eat(b':') {
                             return Err(ParseFail::Syntax);
@@ -254,13 +314,93 @@ impl Parser<'_> {
                     }
                 }
             }
-            b'"' => self.string().map(|_| ()),
+            b'"' => self.skip_string(),
             b't' => self.word(b"true"),
             b'f' => self.word(b"false"),
             b'n' => self.word(b"null"),
-            b'-' | b'0'..=b'9' => self.number().map(|_| ()),
+            b'-' | b'0'..=b'9' => self.skip_number(),
             _ => Err(ParseFail::Syntax),
         }
+    }
+
+    /** Validate a JSON string literal at the cursor without heap allocation. */
+    fn skip_string(&mut self) -> Result<(), ParseFail> {
+        self.pos += 1;
+        let bytes = self.text;
+        while self.pos < bytes.len() {
+            let c = bytes[self.pos];
+            self.pos += 1;
+            if c == b'"' {
+                return Ok(());
+            }
+            if c >= 0x20 && c != b'\\' {
+                continue;
+            }
+            if c < 0x20 {
+                return Err(ParseFail::Syntax);
+            }
+            let e = self.peek().ok_or(ParseFail::Syntax)?;
+            self.pos += 1;
+            match e {
+                b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {}
+                b'u' => {
+                    let code = self.hex4()?;
+                    if (0xD800..0xDC00).contains(&code) {
+                        if !(self.eat(b'\\') && self.eat(b'u')) {
+                            return Err(ParseFail::Syntax);
+                        }
+                        let low = self.hex4()?;
+                        if !(0xDC00..0xE000).contains(&low) {
+                            return Err(ParseFail::Syntax);
+                        }
+                    } else if (0xDC00..0xE000).contains(&code) {
+                        return Err(ParseFail::Syntax);
+                    }
+                }
+                _ => return Err(ParseFail::Syntax),
+            }
+        }
+        Err(ParseFail::Syntax)
+    }
+
+    /** Validate a JSON number literal at the cursor without allocating or parsing short values. */
+    fn skip_number(&mut self) -> Result<(), ParseFail> {
+        let start = self.pos;
+        self.eat(b'-');
+        match self.peek() {
+            Some(b'0') => self.pos += 1,
+            Some(b'1'..=b'9') => {
+                while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err(ParseFail::Syntax),
+        }
+        let mut float = false;
+        let mut has_exp = false;
+        if self.eat(b'.') {
+            float = true;
+            self.required_digits()?;
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            float = true;
+            has_exp = true;
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            self.required_digits()?;
+        }
+        // Only exponentiated or huge decimals can overflow f64; short decimals and all integers are valid.
+        if float && (has_exp || self.pos - start > 300) {
+            let text =
+                std::str::from_utf8(&self.text[start..self.pos]).map_err(|_| ParseFail::Syntax)?;
+            let x: f64 = text.parse().map_err(|_| ParseFail::Syntax)?;
+            if !x.is_finite() {
+                return Err(ParseFail::Syntax);
+            }
+        }
+        Ok(())
     }
 
     /** A string at the cursor, its escapes decoded. */

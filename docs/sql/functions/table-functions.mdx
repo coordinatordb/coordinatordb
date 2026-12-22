@@ -76,7 +76,7 @@ SELECT * FROM generateRandom('id UInt64, name String', 42, 8, 4) LIMIT 3;
 
 ## External Files, URLs, and Streams
 
-External I/O table functions are documented in detail in [Data Sources](../../data/data-sources.mdx):
+External I/O table functions are documented in detail in [Data Sources](../formats/data-sources.mdx):
 
 <ParamField name="file(path[, format[, structure[, compression]]])" type="table function">
   Reads files (and globs) inside `<data_dir>/user_files/`. Example: `SELECT id, name FROM file('users.csv', 'csv_with_column_names')` → `rows from users.csv`.
@@ -124,7 +124,7 @@ External I/O table functions are documented in detail in [Data Sources](../../da
 
 ## See Also
 
-- [Data Sources](../../data/data-sources.mdx)
+- [Data Sources](../formats/data-sources.mdx)
 - [CREATE DICTIONARY](../statements/create-dictionary.mdx)
 - [CREATE FUNCTION (UDTF)](../statements/create-function.mdx)
 - [System Tables](../meta/overview.mdx)

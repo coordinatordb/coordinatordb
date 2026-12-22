@@ -8,9 +8,7 @@ navigation:
 
 # Read and Load CSV and TSV Files
 
-CSV and TSV files are everywhere — spreadsheets, log exports, and database dumps. CoordinatorDB lets you query them directly with SQL or load them straight into a table without writing a script first.
-
-Local files read by `file()` live inside the server's `user_files` directory.
+Query CSV and TSV files directly with `file()` (under the server's `user_files` directory) or load them into tables with `INSERT`.
 
 ## 1. Pick the Right CSV or TSV Format
 
@@ -119,5 +117,5 @@ curl -X POST --data-binary @orders.csv \
 - [Export and Convert CSV and TSV](./export-and-convert-csv.mdx)
 - [Load Multiple CSV Files](./load-multiple-csv-files.mdx)
 - [Clean Messy CSV Data](./clean-messy-csv-data.mdx)
-- [CSV Files Overview](../../data/csv/overview.mdx)
-- [Data Sources](../../data/data-sources.mdx)
+- [CSV Files Overview](../../sql/formats/csv/csv.mdx)
+- [Data Sources](../../sql/formats/data-sources.mdx)

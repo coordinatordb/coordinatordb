@@ -1,4 +1,6 @@
-use coordinator_columns::{Column, ColumnBuffer};
+use std::sync::Arc;
+
+use coordinator_columns::{Column, ColumnBuffer, ColumnView, RowSelection};
 use coordinator_expr::{EvalContext, FnContext, SubqueryId};
 use coordinator_plan::{InSetKey, Plan, SubPlan};
 use coordinator_types::{Collation, DataType, Error, ErrorCode, Result, Row, Value, value_bytes};
@@ -7,7 +9,7 @@ use crate::RowCursor;
 use crate::corr_key::{CorrCell, corr_key};
 use crate::env::Env;
 use crate::keys::{CellKey, cell_key};
-use crate::memory::{Reservation, row_bytes};
+use crate::memory::Reservation;
 use crate::runner::build_cursor;
 use crate::runtime::{CachedSubquery, InSet, RowSet, Runtime};
 
@@ -415,7 +417,8 @@ impl EvalContext for EvalCtx<'_> {
             }
             let (set, held) = materialize_in_set(self.env, sub, key, regs, self.rt)?;
             let hit = set.contains(&probe_key);
-            self.rt.cache_subquery(id, CachedSubquery::InSet(set), held);
+            self.rt
+                .cache_subquery(id, CachedSubquery::InSet(Arc::new(set)), held);
             return Ok(Some(hit));
         }
 
@@ -434,8 +437,12 @@ impl EvalContext for EvalCtx<'_> {
             }
             let (set, held) = materialize_in_set(self.env, sub, key, regs, self.rt)?;
             let hit = set.contains(&probe_key);
-            self.rt
-                .cache_correlated_subquery(id, memo, CachedSubquery::InSet(set), held)?;
+            self.rt.cache_correlated_subquery(
+                id,
+                memo,
+                CachedSubquery::InSet(Arc::new(set)),
+                held,
+            )?;
             return Ok(Some(hit));
         }
 
@@ -475,7 +482,8 @@ impl EvalContext for EvalCtx<'_> {
         if self.rt.cached_subquery(id).is_none() {
             let key = in_set_key(sub)?;
             let (set, held) = materialize_in_set(self.env, sub, key, &[], self.rt)?;
-            self.rt.cache_subquery(id, CachedSubquery::InSet(set), held);
+            self.rt
+                .cache_subquery(id, CachedSubquery::InSet(Arc::new(set)), held);
         }
         let Some(CachedSubquery::InSet(set)) = self.rt.cached_subquery(id) else {
             return Err(Error::internal(
@@ -513,7 +521,7 @@ impl EvalContext for EvalCtx<'_> {
             let (set, held) =
                 materialize_in_row_set(self.env, sub, in_set_key(sub)?, &[], self.rt)?;
             self.rt
-                .cache_subquery(id, CachedSubquery::InRowSet(set), held);
+                .cache_subquery(id, CachedSubquery::InRowSet(Arc::new(set)), held);
         }
         match self.rt.cached_subquery(id) {
             Some(CachedSubquery::InRowSet(set)) => set.probe(columns, negated, ty),
@@ -587,7 +595,7 @@ impl EvalContext for EvalCtx<'_> {
             let (set, held) = materialize_in_row_set(self.env, sub, key, regs, self.rt)?;
             let hit = set.contains(&probe_key);
             self.rt
-                .cache_subquery(id, CachedSubquery::InRowSet(set), held);
+                .cache_subquery(id, CachedSubquery::InRowSet(Arc::new(set)), held);
             return Ok(Some(hit));
         }
 
@@ -604,8 +612,12 @@ impl EvalContext for EvalCtx<'_> {
             }
             let (set, held) = materialize_in_row_set(self.env, sub, key, regs, self.rt)?;
             let hit = set.contains(&probe_key);
-            self.rt
-                .cache_correlated_subquery(id, memo, CachedSubquery::InRowSet(set), held)?;
+            self.rt.cache_correlated_subquery(
+                id,
+                memo,
+                CachedSubquery::InRowSet(Arc::new(set)),
+                held,
+            )?;
             return Ok(Some(hit));
         }
 
@@ -733,7 +745,7 @@ pub(crate) enum PreparedSubquery {
     /** The right of a one-column `IN`. */
     In {
         /** The keys of the values. */
-        set: InSet,
+        set: Arc<InSet>,
         /** Workers hold their statement's memory charge for the lifetime of the set. */
         _held: Option<Reservation>,
         /** The collation of the subject. */
@@ -744,7 +756,9 @@ pub(crate) enum PreparedSubquery {
     /** The right of a row-value `IN`. */
     InRow {
         /** The keys of the rows. */
-        set: RowSet,
+        set: Arc<RowSet>,
+        /** Workers hold their statement's memory charge for the lifetime of the set. */
+        _held: Option<Reservation>,
         /** The collation of each element of the subject. */
         collations: Vec<Collation>,
     },
@@ -774,28 +788,88 @@ impl PreparedSubquery {
         if key.casters.len() == 1 {
             let (set, _) = materialize_in_set(env, sub, key, &[], rt)?;
             return Ok(PreparedSubquery::In {
-                set,
+                set: Arc::new(set),
                 _held: None,
                 collation: key.collations[0],
             });
         }
         let (set, _) = materialize_in_row_set(env, sub, key, &[], rt)?;
         Ok(PreparedSubquery::InRow {
-            set,
+            set: Arc::new(set),
+            _held: None,
             collations: key.collations.clone(),
         })
     }
 
-    pub(crate) fn shared_set(env: Env<'_>, sub: &SubPlan, rt: &mut Runtime) -> Self {
+    pub(crate) fn shared_set(
+        id: SubqueryId,
+        env: Env<'_>,
+        sub: &SubPlan,
+        rt: &mut Runtime,
+    ) -> Self {
         let result = in_set_key(sub).and_then(|key| {
-            let (set, held) = materialize_in_set(env, sub, key, &[], rt)?;
-            Ok(Self::In {
+            if key.casters.len() == 1 {
+                if let Some(CachedSubquery::InSet(set)) = rt.cached_subquery(id) {
+                    return Ok(Self::In {
+                        set: Arc::clone(set),
+                        _held: None,
+                        collation: key.collations[0],
+                    });
+                }
+                let (set, held) = materialize_in_set(env, sub, key, &[], rt)?;
+                let set = Arc::new(set);
+                rt.cache_subquery(id, CachedSubquery::InSet(Arc::clone(&set)), held);
+                return Ok(Self::In {
+                    set,
+                    _held: None,
+                    collation: key.collations[0],
+                });
+            }
+            if let Some(CachedSubquery::InRowSet(set)) = rt.cached_subquery(id) {
+                return Ok(Self::InRow {
+                    set: Arc::clone(set),
+                    _held: None,
+                    collations: key.collations.clone(),
+                });
+            }
+            let (set, held) = materialize_in_row_set(env, sub, key, &[], rt)?;
+            let set = Arc::new(set);
+            rt.cache_subquery(id, CachedSubquery::InRowSet(Arc::clone(&set)), held);
+            Ok(Self::InRow {
                 set,
-                _held: Some(held),
-                collation: key.collations[0],
+                _held: None,
+                collations: key.collations.clone(),
             })
         });
         result.unwrap_or_else(Self::FailedSet)
+    }
+
+    pub(crate) fn contains_row_columns(
+        &self,
+        probe: &[Column],
+        negated: bool,
+        ty: &DataType,
+    ) -> Result<Option<Column>> {
+        if probe.is_empty() {
+            return Ok(None);
+        }
+        let rows = probe[0].len();
+        // NULL probes never trigger a subquery error and evaluate to false (or true when negated).
+        if rows == 0
+            || (probe.iter().any(|c| c.data_type().holds_null())
+                && !(0..rows).any(|r| probe.iter().all(|c| !c.is_null(r))))
+        {
+            return Ok(Some(Column::constant(
+                ty.clone(),
+                Value::UInt64(u64::from(negated)),
+                rows,
+            )));
+        }
+        match self {
+            Self::InRow { set, .. } => set.probe(probe, negated, ty),
+            Self::FailedSet(error) => Err(error.clone()),
+            _ => Err(Error::internal("another subquery read as a row-value IN")),
+        }
     }
 
     pub(crate) fn contains_column(
@@ -875,11 +949,13 @@ impl PreparedSubquery {
      * `INTERNAL_ERROR` for a subquery of another kind or of another width.
      */
     pub(crate) fn contains_row(&self, probe: &[Value]) -> Result<Option<bool>> {
+        if probe.iter().any(Value::is_null) {
+            return Ok(Some(false));
+        }
         match self {
-            PreparedSubquery::InRow { set, collations } if collations.len() == probe.len() => {
-                if probe.iter().any(Value::is_null) {
-                    return Ok(Some(false));
-                }
+            PreparedSubquery::InRow {
+                set, collations, ..
+            } if collations.len() == probe.len() => {
                 let key: Vec<CellKey> = probe
                     .iter()
                     .zip(collations)
@@ -887,6 +963,7 @@ impl PreparedSubquery {
                     .collect();
                 Ok(Some(set.contains(&key)))
             }
+            Self::FailedSet(error) => Err(error.clone()),
             _ => Err(Error::internal("another subquery read as a row-value IN")),
         }
     }
@@ -957,9 +1034,68 @@ fn candidate_row_key(key: &InSetKey, row: Row) -> Result<Option<Vec<CellKey>>> {
 }
 
 /**
+ * Insert every non-null `UInt64` value from `column` into `keys` using direct slice access
+ * when backed by a native `UInt64` buffer, avoiding per-row virtual dispatch.
+ *
+ * # Errors
+ *
+ * * `QUERY_MEMORY_LIMIT_EXCEEDED` - growing the set exceeds the statement memory budget.
+ */
+fn insert_u64_column(
+    keys: &mut hashbrown::HashSet<u64, foldhash::fast::FixedState>,
+    column: &Column,
+    held: &mut Reservation,
+) -> Result<()> {
+    let before = keys.len();
+    if let Some((buffer, selection)) = column.buffer() {
+        let view = buffer.view();
+        if view.nulls.is_none()
+            && let ColumnView::UInt64(values) = view.values
+        {
+            match selection {
+                RowSelection::All => {
+                    for &v in values {
+                        keys.insert(v);
+                    }
+                }
+                RowSelection::Range { start, end } => {
+                    for &v in &values[*start as usize..*end as usize] {
+                        keys.insert(v);
+                    }
+                }
+                RowSelection::Indices(indices) => {
+                    for &idx in indices.iter() {
+                        keys.insert(values[idx as usize]);
+                    }
+                }
+            }
+            let added = keys.len().saturating_sub(before);
+            if added > 0 {
+                held.grow((added * size_of::<u64>()) as u64)?;
+            }
+            return Ok(());
+        }
+    }
+    for i in 0..column.len() {
+        if let Some(v) = column.as_u64(i) {
+            keys.insert(v);
+        }
+    }
+    let added = keys.len().saturating_sub(before);
+    if added > 0 {
+        held.grow((added * size_of::<u64>()) as u64)?;
+    }
+    Ok(())
+}
+
+/**
  * Drain an `IN (subquery)` subplan into the candidate set that both the uncorrelated
  * cache and the correlated memo probe: the key of every value that can match a subject
  * ([`candidate_key`]). Memory is proportional to the distinct such values.
+ *
+ * Uncorrelated single-column subqueries over parallelizable scan chains execute via
+ * `run_scan_workers` so workers filter and deduplicate locally without ordered block
+ * exchange overhead before merging into the shared [`InSet`].
  *
  * # Returns
  *
@@ -981,35 +1117,109 @@ fn materialize_in_set<'e>(
     rt: &mut Runtime,
 ) -> Result<(InSet, Reservation)> {
     let mut set = InSet::u64();
-    let mut held = Reservation::new(rt.memory());
-    if !sub.correlated
-        && let Some(mut blocks) = crate::ops::block::build(&sub.plan, env, &[])?
-    {
-        while let Some(block) = blocks.next_block(rt)? {
-            rt.check_deadline()?;
-            let column = block.column(0)?;
-            if column.data_type() == &DataType::UInt64
-                && key.casters[0].is_identity()
-                && let InSet::U64(keys, _) = &mut set
-            {
-                let before = keys.len();
-                for i in 0..column.len() {
-                    keys.insert(column.as_u64(i).expect("unsigned candidate"));
+    let mut held = Reservation::batched(rt.memory());
+    if !sub.correlated && regs.is_empty() {
+        let is_identity_u64 =
+            key.casters[0].is_identity() && sub.result_types.first() == Some(&DataType::UInt64);
+        if is_identity_u64 {
+            let memory = rt.memory().clone();
+            if let Some(partials) = crate::ops::parallel::run_scan_workers(
+                &sub.plan,
+                env,
+                rt,
+                move || {
+                    Ok((
+                        hashbrown::HashSet::<u64, foldhash::fast::FixedState>::default(),
+                        Reservation::batched(&memory),
+                    ))
+                },
+                move |(local_keys, local_held), block, _, _| {
+                    let column = block.column(0)?;
+                    insert_u64_column(local_keys, column, local_held)
+                },
+            )? {
+                let mut merged = hashbrown::HashSet::<u64, foldhash::fast::FixedState>::default();
+                for (local_keys, mut local_held) in partials {
+                    local_held.settle();
+                    if merged.is_empty() {
+                        merged = local_keys;
+                        held.grow((merged.len() * size_of::<u64>()) as u64)?;
+                    } else {
+                        let before = merged.len();
+                        if merged.len() < local_keys.len() {
+                            let mut big = local_keys;
+                            big.extend(merged.drain());
+                            merged = big;
+                        } else {
+                            merged.extend(local_keys);
+                        }
+                        let added = merged.len().saturating_sub(before);
+                        if added > 0 {
+                            held.grow((added * size_of::<u64>()) as u64)?;
+                        }
+                    }
+                    drop(local_held);
                 }
-                held.grow(((keys.len() - before) * size_of::<Value>()) as u64)?;
-            } else {
-                for i in 0..column.len() {
-                    if let Some(k) = candidate_key(key, 0, column.value(i)?)?
-                        && !set.contains(&k)
-                    {
-                        held.grow(value_bytes(&k) as u64)?;
-                        set.insert(k);
+                let mut set = InSet::from_u64_set(merged);
+                set.prepare_bitmap(&mut held)?;
+                held.settle();
+                return Ok((set, held));
+            }
+        } else {
+            let key_clone = key.clone();
+            let memory = rt.memory().clone();
+            if let Some(partials) = crate::ops::parallel::run_scan_workers(
+                &sub.plan,
+                env,
+                rt,
+                move || Ok((InSet::u64(), Reservation::batched(&memory))),
+                move |(local_set, local_held), block, _, _| {
+                    let column = block.column(0)?;
+                    for i in 0..column.len() {
+                        if let Some(k) = candidate_key(&key_clone, 0, column.value(i)?)?
+                            && !local_set.contains(&k)
+                        {
+                            local_held.grow(value_bytes(&k) as u64)?;
+                            local_set.insert(k);
+                        }
+                    }
+                    Ok(())
+                },
+            )? {
+                for (partial, mut partial_held) in partials {
+                    partial_held.settle();
+                    set.merge_from(partial, &mut held)?;
+                    drop(partial_held);
+                }
+                set.prepare_bitmap(&mut held)?;
+                held.settle();
+                return Ok((set, held));
+            }
+        }
+        if let Some(mut blocks) = crate::ops::block::build(&sub.plan, env, &[])? {
+            while let Some(block) = blocks.next_block(rt)? {
+                rt.check_deadline()?;
+                let column = block.column(0)?;
+                if column.data_type() == &DataType::UInt64
+                    && key.casters[0].is_identity()
+                    && let InSet::U64(keys, _) = &mut set
+                {
+                    insert_u64_column(keys, column, &mut held)?;
+                } else {
+                    for i in 0..column.len() {
+                        if let Some(k) = candidate_key(key, 0, column.value(i)?)?
+                            && !set.contains(&k)
+                        {
+                            held.grow(value_bytes(&k) as u64)?;
+                            set.insert(k);
+                        }
                     }
                 }
             }
+            set.prepare_bitmap(&mut held)?;
+            held.settle();
+            return Ok((set, held));
         }
-        set.prepare_bitmap(&mut held)?;
-        return Ok((set, held));
     }
     let mut cur = open_subquery(env, sub, regs)?;
     while let Some(row) = cur.next_row(rt)? {
@@ -1021,6 +1231,7 @@ fn materialize_in_set<'e>(
         }
     }
     set.prepare_bitmap(&mut held)?;
+    held.settle();
     Ok((set, held))
 }
 
@@ -1047,15 +1258,44 @@ fn materialize_in_row_set<'e>(
     regs: &'e [Value],
     rt: &mut Runtime,
 ) -> Result<(RowSet, Reservation)> {
-    let mut cur = open_subquery(env, sub, regs)?;
     let mut set = RowSet::new(key);
-    let mut held = Reservation::new(rt.memory());
+    let mut held = Reservation::batched(rt.memory());
+    if !sub.correlated
+        && regs.is_empty()
+        && set.is_text_integer()
+        && key.casters.iter().all(|c| c.is_identity())
+    {
+        let key_clone = key.clone();
+        let memory = rt.memory().clone();
+        if let Some(partials) = crate::ops::parallel::run_scan_workers(
+            &sub.plan,
+            env,
+            rt,
+            move || Ok((RowSet::new(&key_clone), Reservation::batched(&memory))),
+            move |(local_set, local_held), block, _, _| local_set.insert_block(&block, local_held),
+        )? {
+            for (partial, mut partial_held) in partials {
+                partial_held.settle();
+                set.merge_from(partial, &mut held)?;
+            }
+            set.finalize_cache();
+            held.settle();
+            return Ok((set, held));
+        }
+        if let Some(mut cur) = crate::ops::block::build(&sub.plan, env, &[])? {
+            while let Some(block) = cur.next_block(rt)? {
+                rt.check_deadline()?;
+                set.insert_block(&block, &mut held)?;
+            }
+            set.finalize_cache();
+            held.settle();
+            return Ok((set, held));
+        }
+    }
+    let mut cur = open_subquery(env, sub, regs)?;
     while let Some(row) = cur.next_row(rt)? {
-        if let Some(k) = candidate_row_key(key, row)?
-            && !set.contains(&k)
-        {
-            held.grow(row_bytes(&k))?;
-            set.insert(k);
+        if let Some(k) = candidate_row_key(key, row)? {
+            set.insert(k, &mut held)?;
         }
     }
     Ok((set, held))

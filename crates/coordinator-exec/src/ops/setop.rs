@@ -1038,3 +1038,1264 @@ impl BlockCursor for BlockSetOp<'_> {
         Ok(Some(block.selected(RowSelection::indices(indices))?))
     }
 }
+
+/** Collect all leaf arms of a nested `UNION ALL` tree in left-to-right order. */
+pub(super) fn collect_union_all_arms<'a>(
+    node: &'a coordinator_plan::PlanNode,
+    out: &mut Vec<&'a coordinator_plan::PlanNode>,
+) {
+    let inner = match node {
+        coordinator_plan::PlanNode::Parallel { input } => input.as_ref(),
+        other => other,
+    };
+    if let coordinator_plan::PlanNode::SetOp(set) = inner
+        && matches!(set.op, SetOpKind::UnionAll)
+        && set.shared_input.is_none()
+    {
+        collect_union_all_arms(&set.left, out);
+        collect_union_all_arms(&set.right, out);
+    } else {
+        out.push(node);
+    }
+}
+
+pub(super) struct SharedUnionArm {
+    pub(super) predicate: Option<coordinator_expr::EvalExpr>,
+    pub(super) exprs: Vec<coordinator_expr::EvalExpr>,
+    pub(super) types: Vec<DataType>,
+    pub(super) schema: Arc<BlockSchema>,
+}
+
+/**
+ * When every `UNION ALL` arm is a plain `Project([Filter(]SortingKeyScan[)])` over the
+ * same table, merge them into one shared `SortingKeyScan` plus per-arm filters/projections
+ * so one parallel scan pass feeds every arm into thread-local `DenseGroups`.
+ */
+pub(super) fn try_build_shared_union_scan(
+    arms: &[&coordinator_plan::PlanNode],
+) -> Option<(coordinator_plan::PlanNode, Vec<SharedUnionArm>)> {
+    use coordinator_expr::EvalExpr;
+    use coordinator_plan::PlanNode;
+
+    let mut base_scan: Option<coordinator_plan::SortingKeyScan> = None;
+    let mut merged_cols: Option<std::collections::BTreeSet<usize>> =
+        Some(std::collections::BTreeSet::new());
+    let mut shared_prewhere_arms: Option<Vec<EvalExpr>> = Some(Vec::with_capacity(arms.len()));
+    let mut specs = Vec::with_capacity(arms.len());
+
+    for &arm in arms {
+        let node = match arm {
+            PlanNode::Parallel { input } => input.as_ref(),
+            other => other,
+        };
+        let PlanNode::Project {
+            input,
+            exprs,
+            types,
+        } = node
+        else {
+            return None;
+        };
+        if exprs.len() != types.len() || !exprs.iter().all(coordinator_plan::runs_anywhere) {
+            return None;
+        }
+        let (scan_node, filter_pred) = match input.as_ref() {
+            PlanNode::Filter { input, predicate } => {
+                if !coordinator_plan::runs_anywhere(predicate) {
+                    return None;
+                }
+                (input.as_ref(), Some(predicate.clone()))
+            }
+            other => (other, None),
+        };
+        let scan_node = match scan_node {
+            PlanNode::Parallel { input } => input.as_ref(),
+            other => other,
+        };
+        let PlanNode::SortingKeyScan(scan) = scan_node else {
+            return None;
+        };
+        if !scan.key.is_empty()
+            || !scan.indexes.is_empty()
+            || !scan.projection_keys.is_empty()
+            || scan.aggregate_projection.is_some()
+            || scan.vector.is_some()
+            || scan.text.is_some()
+            || scan.qbit.is_some()
+            || scan.include_row_locator
+            || !scan.lengths.is_empty()
+            || !scan.null_maps.is_empty()
+            || !scan.partition_filter.is_empty()
+        {
+            return None;
+        }
+        if let Some(pre) = &scan.prewhere
+            && !coordinator_plan::runs_anywhere(pre)
+        {
+            return None;
+        }
+        if let Some(prev) = &base_scan {
+            if prev.db != scan.db || prev.table != scan.table {
+                return None;
+            }
+        } else {
+            let mut merged = scan.clone();
+            merged.prewhere = None;
+            merged.columns = None;
+            base_scan = Some(merged);
+        }
+        match (&mut merged_cols, &scan.columns) {
+            (Some(set), Some(cols)) => set.extend(cols.iter().copied()),
+            _ => merged_cols = None,
+        }
+        if let Some(pre_arms) = &mut shared_prewhere_arms {
+            if let Some(pre) = &scan.prewhere {
+                pre_arms.push(pre.clone());
+            } else {
+                shared_prewhere_arms = None;
+            }
+        }
+        let combined_pred = match (scan.prewhere.clone(), filter_pred) {
+            (Some(a), Some(b)) => Some(EvalExpr::And(Box::new(a), Box::new(b))),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        specs.push(SharedUnionArm {
+            predicate: combined_pred,
+            exprs: exprs.clone(),
+            types: types.clone(),
+            schema: Arc::new(BlockSchema::new(types.clone())),
+        });
+    }
+
+    let mut scan = base_scan?;
+    let mut collapsed_disjoint = false;
+    if let Some(pre_arms) = shared_prewhere_arms
+        && !pre_arms.is_empty()
+    {
+        // Push the disjunction of planner-approved arm PREWHERE predicates into the shared scan
+        // when they touch one common column so unmatched rows never decode non-filter columns.
+        let mut pre_cols = std::collections::BTreeSet::new();
+        for p in &pre_arms {
+            for col in coordinator_expr::column_refs(p) {
+                pre_cols.insert(col);
+            }
+        }
+        if pre_cols.len() == 1 {
+            let col = *pre_cols.iter().next().expect("single prewhere column");
+            let all_only_prewhere = specs.iter().zip(&pre_arms).all(|(arm, pre)| {
+                arm.predicate
+                    .as_ref()
+                    .is_some_and(|p| coordinator_expr::same_expression(p, pre))
+            });
+            let same_projection = specs.len() >= 2
+                && specs[1..].iter().all(|arm| {
+                    arm.types == specs[0].types
+                        && arm.exprs.len() == specs[0].exprs.len()
+                        && arm
+                            .exprs
+                            .iter()
+                            .zip(&specs[0].exprs)
+                            .all(|(a, b)| coordinator_expr::same_expression(a, b))
+                });
+            if all_only_prewhere
+                && same_projection
+                && prewhere_arms_are_pairwise_disjoint(col, &pre_arms)
+            {
+                collapsed_disjoint = true;
+            }
+            // Only push the disjunction into scan PREWHERE when either all arms collapse
+            // into one pass or additional payload columns exist to skip decoding; when the
+            // scan reads only the filter column itself, per-arm filtering avoids evaluating
+            // the disjunction redundantly on every row.
+            let has_other_columns = merged_cols.as_ref().is_none_or(|cols| cols.len() > 1);
+            if collapsed_disjoint || has_other_columns {
+                let mut it = pre_arms.into_iter();
+                let first = it.next().expect("non-empty prewhere arms");
+                let disj = it.fold(first, |acc, next| {
+                    EvalExpr::Or(Box::new(acc), Box::new(next))
+                });
+                scan.prewhere = Some(disj);
+            }
+        }
+    }
+    if collapsed_disjoint {
+        let mut first = specs.into_iter().next().expect("non-empty specs");
+        first.predicate = None;
+        specs = vec![first];
+    }
+    if let Some(cols) = merged_cols {
+        scan.columns = Some(cols.into_iter().collect());
+    }
+    Some((PlanNode::SortingKeyScan(scan), specs))
+}
+
+/**
+ * Return `true` when every predicate in `arms` touches `col` and any two predicates are
+ * provably mutually exclusive (distinct binary string equalities or non-overlapping finite
+ * numeric intervals), so a single `PREWHERE` disjunction produces every row with exact
+ * multiplicity 1 without re-filtering per arm.
+ */
+fn prewhere_arms_are_pairwise_disjoint(col: usize, arms: &[coordinator_expr::EvalExpr]) -> bool {
+    use coordinator_expr::EvalExpr;
+    use coordinator_types::{Collation, ComparisonOp};
+
+    // Rule 1: distinct binary string equality literals on `col`.
+    let mut string_lits: Vec<&[u8]> = Vec::with_capacity(arms.len());
+    let mut all_str_eq = true;
+    for arm in arms {
+        let EvalExpr::Compare {
+            op: ComparisonOp::Equals,
+            null_safe: false,
+            left,
+            right,
+            call,
+        } = arm
+        else {
+            all_str_eq = false;
+            break;
+        };
+        let (r, lit, side) = match (left.as_ref(), right.as_ref()) {
+            (EvalExpr::Column(r), EvalExpr::Literal(l)) => (*r, l, 0),
+            (EvalExpr::Literal(l), EvalExpr::Column(r)) => (*r, l, 1),
+            _ => {
+                all_str_eq = false;
+                break;
+            }
+        };
+        if r != col
+            || call.arg_types()[side].remove_nullable() != &DataType::String
+            || call.arg_types()[1 - side].remove_nullable() != &DataType::String
+            || call.source().collation.whole != Collation::Binary
+            || lit.is_null()
+        {
+            all_str_eq = false;
+            break;
+        }
+        let Some(bytes) = lit.as_bytes() else {
+            all_str_eq = false;
+            break;
+        };
+        if string_lits.contains(&bytes) {
+            return false;
+        }
+        string_lits.push(bytes);
+    }
+    if all_str_eq && string_lits.len() == arms.len() {
+        return true;
+    }
+
+    // Rule 2: pairwise non-overlapping numeric intervals on `col`.
+    #[derive(Clone, Copy)]
+    struct NumInterval {
+        lo: f64,
+        lo_inc: bool,
+        hi: f64,
+        hi_inc: bool,
+    }
+    fn lit_as_f64(v: &Value) -> Option<f64> {
+        const MAX_EXACT_INT: u64 = 1u64 << 53;
+        let f = match *v {
+            Value::Float64(x) => x,
+            Value::Int64(x) if x.unsigned_abs() <= MAX_EXACT_INT => x as f64,
+            Value::UInt64(x) if x <= MAX_EXACT_INT => x as f64,
+            _ => return None,
+        };
+        f.is_finite().then_some(f)
+    }
+    fn intersect(a: NumInterval, b: NumInterval) -> NumInterval {
+        let (lo, lo_inc) = if a.lo > b.lo {
+            (a.lo, a.lo_inc)
+        } else if b.lo > a.lo {
+            (b.lo, b.lo_inc)
+        } else {
+            (a.lo, a.lo_inc && b.lo_inc)
+        };
+        let (hi, hi_inc) = if a.hi < b.hi {
+            (a.hi, a.hi_inc)
+        } else if b.hi < a.hi {
+            (b.hi, b.hi_inc)
+        } else {
+            (a.hi, a.hi_inc && b.hi_inc)
+        };
+        NumInterval {
+            lo,
+            lo_inc,
+            hi,
+            hi_inc,
+        }
+    }
+    fn extract_interval(expr: &EvalExpr, col: usize) -> Option<NumInterval> {
+        match expr {
+            EvalExpr::And(a, b) => Some(intersect(
+                extract_interval(a, col)?,
+                extract_interval(b, col)?,
+            )),
+            EvalExpr::Between {
+                negated: false,
+                subject,
+                low,
+                high,
+                ..
+            } => {
+                let (EvalExpr::Column(r), EvalExpr::Literal(lo), EvalExpr::Literal(hi)) =
+                    (subject.as_ref(), low.as_ref(), high.as_ref())
+                else {
+                    return None;
+                };
+                if *r != col {
+                    return None;
+                }
+                Some(NumInterval {
+                    lo: lit_as_f64(lo)?,
+                    lo_inc: true,
+                    hi: lit_as_f64(hi)?,
+                    hi_inc: true,
+                })
+            }
+            EvalExpr::Compare {
+                op,
+                null_safe: false,
+                left,
+                right,
+                call,
+            } => {
+                let (r, lit, eff_op, side) = match (left.as_ref(), right.as_ref()) {
+                    (EvalExpr::Column(r), EvalExpr::Literal(l)) => (*r, l, *op, 0),
+                    (EvalExpr::Literal(l), EvalExpr::Column(r)) => {
+                        let flipped = match *op {
+                            ComparisonOp::Less => ComparisonOp::Greater,
+                            ComparisonOp::LessOrEquals => ComparisonOp::GreaterOrEquals,
+                            ComparisonOp::Greater => ComparisonOp::Less,
+                            ComparisonOp::GreaterOrEquals => ComparisonOp::LessOrEquals,
+                            other => other,
+                        };
+                        (*r, l, flipped, 1)
+                    }
+                    _ => return None,
+                };
+                if r != col
+                    || call.arg_types()[side]
+                        .remove_nullable()
+                        .number_size()
+                        .is_none()
+                {
+                    return None;
+                }
+                let t = lit_as_f64(lit)?;
+                Some(match eff_op {
+                    ComparisonOp::Less => NumInterval {
+                        lo: f64::NEG_INFINITY,
+                        lo_inc: false,
+                        hi: t,
+                        hi_inc: false,
+                    },
+                    ComparisonOp::LessOrEquals => NumInterval {
+                        lo: f64::NEG_INFINITY,
+                        lo_inc: false,
+                        hi: t,
+                        hi_inc: true,
+                    },
+                    ComparisonOp::Greater => NumInterval {
+                        lo: t,
+                        lo_inc: false,
+                        hi: f64::INFINITY,
+                        hi_inc: false,
+                    },
+                    ComparisonOp::GreaterOrEquals => NumInterval {
+                        lo: t,
+                        lo_inc: true,
+                        hi: f64::INFINITY,
+                        hi_inc: false,
+                    },
+                    ComparisonOp::Equals => NumInterval {
+                        lo: t,
+                        lo_inc: true,
+                        hi: t,
+                        hi_inc: true,
+                    },
+                    ComparisonOp::NotEquals => return None,
+                })
+            }
+            _ => None,
+        }
+    }
+    let mut intervals = Vec::with_capacity(arms.len());
+    for arm in arms {
+        let Some(iv) = extract_interval(arm, col) else {
+            return false;
+        };
+        intervals.push(iv);
+    }
+    for i in 0..intervals.len() {
+        for j in (i + 1)..intervals.len() {
+            let (a, b) = (intervals[i], intervals[j]);
+            let a_before_b = a.hi < b.lo || (a.hi == b.lo && !(a.hi_inc && b.lo_inc));
+            let b_before_a = b.hi < a.lo || (b.hi == a.lo && !(b.hi_inc && a.lo_inc));
+            if !a_before_b && !b_before_a {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/**
+ * Execute a shared-scan `UNION DISTINCT` / `INTERSECT DISTINCT` / `EXCEPT DISTINCT`
+ * feeding an order-insensitive `Aggregate` directly inside `run_scan_workers`.
+ *
+ * Eliminates the single-threaded `Top::Rows` read-ahead exchange (which buffered 14–19 MiB
+ * of intermediate blocks) and merges tiny thread-local `DistinctKeys` bitsets in parallel,
+ * streaming the exact distinct `UInt64` keys in 8192-row blocks directly to `Aggregate`.
+ */
+pub(super) fn try_block_shared_set_input<'e>(
+    a: &'e coordinator_plan::Aggregate,
+    env: Env<'e>,
+) -> Result<Option<Box<dyn BlockCursor + 'e>>> {
+    use coordinator_plan::PlanNode;
+
+    if a.phase != coordinator_plan::AggregatePhase::Single {
+        return Ok(None);
+    }
+    if a.aggregates.iter().any(|call| {
+        !call.order_by.is_empty()
+            || !call.func.merges_in_any_order_with_params(
+                &call.params,
+                &call.arg_types,
+                call.arg_collations
+                    .first()
+                    .copied()
+                    .unwrap_or(Collation::Binary),
+            )
+    }) {
+        return Ok(None);
+    }
+    let inner = match a.input.as_ref() {
+        PlanNode::Parallel { input } => input.as_ref(),
+        other => other,
+    };
+    let PlanNode::SetOp(set) = inner else {
+        return Ok(None);
+    };
+    if !matches!(
+        set.op,
+        SetOpKind::UnionDistinct | SetOpKind::IntersectDistinct | SetOpKind::ExceptDistinct
+    ) {
+        return Ok(None);
+    }
+    let Some((scan_plan, split)) = &set.shared_input else {
+        return Ok(None);
+    };
+    let project_node = match scan_plan.as_ref() {
+        PlanNode::Parallel { input } => input.as_ref(),
+        other => other,
+    };
+    let PlanNode::Project {
+        input: leaf,
+        exprs,
+        types,
+    } = project_node
+    else {
+        return Ok(None);
+    };
+    if exprs.len() != types.len()
+        || *split <= 1
+        || *split >= exprs.len()
+        || !matches!(
+            leaf.as_ref(),
+            PlanNode::SortingKeyScan(_) | PlanNode::SeqScan(_)
+        )
+        || !exprs.iter().all(coordinator_plan::runs_anywhere)
+    {
+        return Ok(None);
+    }
+    Ok(Some(Box::new(ParallelSharedSetCursor {
+        leaf: leaf.as_ref(),
+        exprs: exprs.as_slice(),
+        types: types.as_slice(),
+        split: *split,
+        op: set.op.clone(),
+        env,
+        schema: Arc::new(BlockSchema::new(vec![DataType::UInt64])),
+        state: None,
+    })))
+}
+
+struct ParallelSharedSetState {
+    left: DistinctKeys,
+    right: DistinctKeys,
+    word_idx: usize,
+    overflow_keys: Vec<u64>,
+    overflow_pos: usize,
+    _held: Reservation,
+}
+
+struct ParallelSharedSetCursor<'e> {
+    leaf: &'e coordinator_plan::PlanNode,
+    exprs: &'e [coordinator_expr::EvalExpr],
+    types: &'e [DataType],
+    split: usize,
+    op: SetOpKind,
+    env: Env<'e>,
+    schema: Arc<BlockSchema>,
+    state: Option<ParallelSharedSetState>,
+}
+
+impl<'e> ParallelSharedSetCursor<'e> {
+    fn ensure_built(&mut self, rt: &mut Runtime) -> Result<&mut ParallelSharedSetState> {
+        if self.state.is_none() {
+            let exprs: Arc<[coordinator_expr::EvalExpr]> = Arc::from(self.exprs.to_vec());
+            let types: Arc<[DataType]> = Arc::from(self.types.to_vec());
+            let split = self.split;
+            let memory = rt.memory().clone();
+            let make_state = {
+                let memory = memory.clone();
+                move || {
+                    Ok((
+                        DistinctKeys::new(&[DataType::UInt64]),
+                        DistinctKeys::new(&[DataType::UInt64]),
+                        Reservation::batched(&memory),
+                        Vec::<Value>::new(),
+                    ))
+                }
+            };
+            fn ingest_shared_set_block<C: coordinator_expr::EvalContext>(
+                state: &mut (DistinctKeys, DistinctKeys, Reservation, Vec<Value>),
+                block: &Block,
+                exprs: &[coordinator_expr::EvalExpr],
+                types: &[DataType],
+                split: usize,
+                ctx: &mut C,
+            ) -> Result<()> {
+                let (left, right, held, scratch) = state;
+                let rows = block.rows();
+                let mut start = 0;
+                while start < rows {
+                    let end = (start + 8192).min(rows);
+                    let slice = if start == 0 && end == rows {
+                        block.clone()
+                    } else {
+                        block.slice(start..end)?
+                    };
+                    let keys =
+                        super::block::eval_typed_with(&exprs[0], &types[0], &slice, ctx, scratch)?;
+                    let mut preds = Vec::with_capacity(exprs.len() - 1);
+                    for i in 1..exprs.len() {
+                        preds.push(Some(super::block::eval_typed_with(
+                            &exprs[i], &types[i], &slice, ctx, scratch,
+                        )?));
+                    }
+                    let (left_preds, right_preds) = preds.split_at(split - 1);
+                    SetMask::visit_keys(&keys, left_preds, |_, key| {
+                        left.insert_unsigned(key, held).map(|_| ())
+                    })?;
+                    SetMask::visit_keys(&keys, right_preds, |_, key| {
+                        right.insert_unsigned(key, held).map(|_| ())
+                    })?;
+                    start = end;
+                }
+                Ok(())
+            }
+            let partials = if let Some(worker_states) =
+                super::parallel::run_scan_workers(self.leaf, self.env, rt, make_state.clone(), {
+                    let exprs = Arc::clone(&exprs);
+                    let types = Arc::clone(&types);
+                    move |state: &mut (DistinctKeys, DistinctKeys, Reservation, Vec<Value>),
+                          block: Block,
+                          _base_first: u128,
+                          ctx: &mut super::parallel::WorkerCtx<'_>| {
+                        ingest_shared_set_block(state, &block, &exprs, &types, split, ctx)
+                    }
+                })? {
+                worker_states
+            } else {
+                let mut state = make_state()?;
+                if let Some(mut cursor) = super::block::build(self.leaf, self.env, &[])? {
+                    while let Some(block) = cursor.next_block(rt)? {
+                        rt.check_deadline()?;
+                        let mut ctx = crate::context::EvalCtx {
+                            rt,
+                            env: self.env,
+                            outer: &[],
+                        };
+                        ingest_shared_set_block(
+                            &mut state, &block, &exprs, &types, split, &mut ctx,
+                        )?;
+                    }
+                }
+                vec![state]
+            };
+            let mut left = DistinctKeys::new(&[DataType::UInt64]);
+            let mut right = DistinctKeys::new(&[DataType::UInt64]);
+            let mut merged_held = Reservation::batched(rt.memory());
+            for (p_left, p_right, mut p_held, _) in partials {
+                p_held.settle();
+                left.union_unsigned(p_left);
+                right.union_unsigned(p_right);
+                drop(p_held);
+            }
+            let (lw, lo) = left.unsigned_parts();
+            let (rw, ro) = right.unsigned_parts();
+            let bitset_bytes = ((lw.len() + rw.len()) * size_of::<u64>()
+                + (lo.len() + ro.len()) * (size_of::<u64>() + 2))
+                as u64;
+            merged_held.grow(bitset_bytes)?;
+            let mut overflow_keys = Vec::new();
+            match self.op {
+                SetOpKind::UnionDistinct => {
+                    overflow_keys.extend(lo.iter().copied());
+                    overflow_keys.extend(ro.iter().filter(|k| !lo.contains(*k)).copied());
+                }
+                SetOpKind::IntersectDistinct => {
+                    overflow_keys.extend(lo.iter().filter(|k| ro.contains(*k)).copied());
+                }
+                SetOpKind::ExceptDistinct => {
+                    overflow_keys.extend(lo.iter().filter(|k| !ro.contains(*k)).copied());
+                }
+                _ => unreachable!("shared set requires a distinct set operation"),
+            }
+            if !overflow_keys.is_empty() {
+                merged_held.grow((overflow_keys.len() * size_of::<u64>()) as u64)?;
+            }
+            self.state = Some(ParallelSharedSetState {
+                left,
+                right,
+                word_idx: 0,
+                overflow_keys,
+                overflow_pos: 0,
+                _held: merged_held,
+            });
+        }
+        Ok(self.state.as_mut().unwrap())
+    }
+}
+
+impl BlockCursor for ParallelSharedSetCursor<'_> {
+    fn schema(&self) -> Option<Arc<BlockSchema>> {
+        Some(self.schema.clone())
+    }
+
+    fn count_rows(&mut self, rt: &mut Runtime) -> Result<usize> {
+        let op = self.op.clone();
+        let state = self.ensure_built(rt)?;
+        let both = state.left.unsigned_overlap(&state.right);
+        Ok(match op {
+            SetOpKind::IntersectDistinct => both,
+            SetOpKind::ExceptDistinct => state.left.unsigned_cardinality() - both,
+            SetOpKind::UnionDistinct => {
+                state.left.unsigned_cardinality() - both + state.right.unsigned_cardinality()
+            }
+            _ => unreachable!("shared set requires a distinct set operation"),
+        })
+    }
+
+    fn next_block(&mut self, rt: &mut Runtime) -> Result<Option<Block>> {
+        rt.check_deadline()?;
+        let op = self.op.clone();
+        let schema = self.schema.clone();
+        let state = self.ensure_built(rt)?;
+        let (lw, _) = state.left.unsigned_parts();
+        let (rw, _) = state.right.unsigned_parts();
+        let max_words = match op {
+            SetOpKind::UnionDistinct => lw.len().max(rw.len()),
+            SetOpKind::IntersectDistinct => lw.len().min(rw.len()),
+            SetOpKind::ExceptDistinct => lw.len(),
+            _ => unreachable!(),
+        };
+        let mut out = Vec::with_capacity(8192);
+        while state.word_idx < max_words && out.len() + 64 <= 8192 {
+            let l = lw.get(state.word_idx).copied().unwrap_or(0);
+            let r = rw.get(state.word_idx).copied().unwrap_or(0);
+            let mut w = match op {
+                SetOpKind::UnionDistinct => l | r,
+                SetOpKind::IntersectDistinct => l & r,
+                SetOpKind::ExceptDistinct => l & !r,
+                _ => unreachable!(),
+            };
+            let base = (state.word_idx as u64) * 64;
+            while w != 0 {
+                out.push(base + w.trailing_zeros() as u64);
+                w &= w - 1;
+            }
+            state.word_idx += 1;
+        }
+        while state.overflow_pos < state.overflow_keys.len() && out.len() < 8192 {
+            out.push(state.overflow_keys[state.overflow_pos]);
+            state.overflow_pos += 1;
+        }
+        if out.is_empty() {
+            return Ok(None);
+        }
+        let rows = out.len();
+        Block::new(
+            schema,
+            vec![Some(Column::new(Arc::new(ColumnBuffer::from_u64(out))))],
+            rows,
+        )
+        .map(Some)
+    }
+}
+
+/**
+ * Parallel aggregation directly over `UNION ALL` arms, eliminating single-threaded
+ * read-ahead buffering and fusing same-table arms into a single parallel scan pass.
+ */
+pub(super) fn try_block_union_all_aggregate<'e>(
+    a: &'e coordinator_plan::Aggregate,
+    env: Env<'e>,
+) -> Result<Option<Box<dyn BlockCursor + 'e>>> {
+    use coordinator_plan::{AggregatePhase, PlanNode};
+
+    if a.phase != AggregatePhase::Single || !a.grouping_sets.is_empty() {
+        return Ok(None);
+    }
+    let inner = match a.input.as_ref() {
+        PlanNode::Parallel { input } => input.as_ref(),
+        other => other,
+    };
+    let PlanNode::SetOp(set) = inner else {
+        return Ok(None);
+    };
+    if !matches!(set.op, SetOpKind::UnionAll) || set.shared_input.is_some() {
+        return Ok(None);
+    }
+    let is_ungrouped = a.group_by.is_empty();
+    let valid_grouping = if is_ungrouped {
+        a.aggregates
+            .iter()
+            .all(|call| call.order_by.is_empty() && !call.distinct)
+    } else {
+        a.group_collations.iter().all(|c| *c == Collation::Binary)
+            && super::aggregate::dense_grouping(a)
+    };
+    if !valid_grouping {
+        return Ok(None);
+    }
+    let mut ordered_merge = false;
+    if a.group_by
+        .iter()
+        .chain(
+            a.aggregates
+                .iter()
+                .flat_map(|c| c.args.iter().chain(c.filter.iter())),
+        )
+        .any(|e| !coordinator_plan::runs_anywhere(e))
+        || a.aggregates.iter().any(|call| {
+            if call.distinct || !call.order_by.is_empty() {
+                return true;
+            }
+            let collation = call
+                .arg_collations
+                .first()
+                .copied()
+                .unwrap_or(Collation::Binary);
+            if call
+                .func
+                .merges_in_any_order_with_params(&call.params, &call.arg_types, collation)
+            {
+                false
+            } else if call.func.merges_in_order_with_params(
+                &call.params,
+                &call.arg_types,
+                collation,
+            ) {
+                ordered_merge = true;
+                false
+            } else {
+                true
+            }
+        })
+    {
+        return Ok(None);
+    }
+    let mut arms = Vec::new();
+    collect_union_all_arms(inner, &mut arms);
+    if arms.len() < 2 {
+        return Ok(None);
+    }
+    let shared = try_build_shared_union_scan(&arms);
+    let mut arm_cursors: Vec<Option<Box<dyn BlockCursor + 'e>>> = Vec::new();
+    if shared.is_none() {
+        arm_cursors.reserve(arms.len());
+        for &arm in &arms {
+            let mut leaf = arm;
+            let direct_scan = loop {
+                match leaf {
+                    PlanNode::Parallel { input }
+                    | PlanNode::Filter { input, .. }
+                    | PlanNode::Project { input, .. } => leaf = input,
+                    PlanNode::SortingKeyScan(_) | PlanNode::SeqScan(_) => break true,
+                    _ => break false,
+                }
+            };
+            if direct_scan {
+                arm_cursors.push(None);
+            } else {
+                let Some(cursor) = super::block::build(arm, env, &[])? else {
+                    return Ok(None);
+                };
+                arm_cursors.push(Some(cursor));
+            }
+        }
+    }
+    let schema = Arc::new(BlockSchema::new(
+        a.group_types
+            .iter()
+            .cloned()
+            .chain(a.aggregates.iter().map(|c| c.bound.return_type.clone()))
+            .collect::<Vec<_>>(),
+    ));
+    Ok(Some(Box::new(UnionAllAggregateCursor {
+        a,
+        env,
+        arms,
+        arm_cursors,
+        shared,
+        is_ungrouped,
+        ordered_merge,
+        schema,
+        output: None,
+        done: false,
+    })))
+}
+
+struct UnionAllAggregateCursor<'e> {
+    a: &'e coordinator_plan::Aggregate,
+    env: Env<'e>,
+    arms: Vec<&'e coordinator_plan::PlanNode>,
+    arm_cursors: Vec<Option<Box<dyn BlockCursor + 'e>>>,
+    shared: Option<(coordinator_plan::PlanNode, Vec<SharedUnionArm>)>,
+    is_ungrouped: bool,
+    ordered_merge: bool,
+    schema: Arc<BlockSchema>,
+    output: Option<super::aggregate::GroupRows<'e>>,
+    done: bool,
+}
+
+impl<'e> UnionAllAggregateCursor<'e> {
+    fn execute(&mut self, rt: &mut Runtime) -> Result<super::aggregate::GroupRows<'e>> {
+        let memory = rt.memory().clone();
+        let a_owned = Arc::new(self.a.clone());
+        let empty_dict = vec![Row::new()];
+        let is_ungrouped = self.is_ungrouped;
+        let make_state = {
+            let a = Arc::clone(&a_owned);
+            let memory = memory.clone();
+            let empty_dict = empty_dict.clone();
+            move || -> Result<(super::aggregate::DenseGroups, Vec<Value>)> {
+                let groups = if is_ungrouped {
+                    super::aggregate::DenseGroups::from_dictionary(&a, &empty_dict, &memory)?
+                } else {
+                    super::aggregate::DenseGroups::new(&a, &memory)
+                };
+                Ok((groups, Vec::new()))
+            }
+        };
+
+        let ordered_merge = self.ordered_merge;
+        let mut partials = Vec::new();
+        if let Some((scan_node, specs)) = self.shared.take() {
+            let specs = Arc::new(specs);
+            if ordered_merge {
+                // Keep one partial state per arm per worker and merge in arm-major,
+                // worker-order so `UNION ALL` arm boundaries and scan order are preserved
+                // exactly for order-sensitive aggregates (`min`, `max`, `argMin`, `argMax`).
+                let arm_count = specs.len();
+                let make_arm_states = {
+                    let make_state = make_state.clone();
+                    move || -> Result<(Vec<super::aggregate::DenseGroups>, Vec<Value>)> {
+                        let mut per_arm = Vec::with_capacity(arm_count);
+                        for _ in 0..arm_count {
+                            per_arm.push(make_state()?.0);
+                        }
+                        Ok((per_arm, Vec::new()))
+                    }
+                };
+                let step_shared_ordered = {
+                    let a = Arc::clone(&a_owned);
+                    let specs = Arc::clone(&specs);
+                    move |(arm_groups, scratch): &mut (
+                        Vec<super::aggregate::DenseGroups>,
+                        Vec<Value>,
+                    ),
+                          block: Block,
+                          base_first: u128,
+                          ctx: &mut super::parallel::WorkerCtx<'_>| {
+                        if block.rows() == 0 {
+                            return Ok(());
+                        }
+                        let mut ids_buf = Vec::new();
+                        for (arm_idx, arm) in specs.iter().enumerate() {
+                            let filtered_block = if let Some(pred) = &arm.predicate {
+                                let fb = super::block::filtered(&block, pred, ctx)?;
+                                if fb.is_empty() {
+                                    continue;
+                                }
+                                fb
+                            } else {
+                                block.clone()
+                            };
+                            let mut cols = Vec::with_capacity(arm.exprs.len());
+                            for (expr, ty) in arm.exprs.iter().zip(&arm.types) {
+                                cols.push(Some(super::block::eval_typed_with(
+                                    expr,
+                                    ty,
+                                    &filtered_block,
+                                    ctx,
+                                    scratch,
+                                )?));
+                            }
+                            let arm_block =
+                                Block::new(Arc::clone(&arm.schema), cols, filtered_block.rows())?;
+                            let arm_first = ((arm_idx as u128) << 96) | base_first;
+                            let groups = &mut arm_groups[arm_idx];
+                            if is_ungrouped {
+                                groups.note_group_first(0, arm_first);
+                                ids_buf.clear();
+                                ids_buf.resize(arm_block.rows(), 0u32);
+                                groups.ingest_group_ids(&a, ctx, &arm_block, &ids_buf, scratch)?;
+                            } else {
+                                let created = groups.ingest_block(&a, ctx, &arm_block, scratch)?;
+                                groups.extend_first(
+                                    created.into_iter().map(|row| arm_first + row as u128),
+                                );
+                            }
+                        }
+                        Ok(())
+                    }
+                };
+                if let Some(worker_states) = super::parallel::run_scan_workers_ordered(
+                    &scan_node,
+                    self.env,
+                    rt,
+                    make_arm_states.clone(),
+                    step_shared_ordered,
+                )? {
+                    let mut per_worker: Vec<Vec<Option<super::aggregate::DenseGroups>>> =
+                        worker_states
+                            .into_iter()
+                            .map(|(gs, _)| gs.into_iter().map(Some).collect())
+                            .collect();
+                    for arm_idx in 0..arm_count {
+                        for worker in &mut per_worker {
+                            if let Some(groups) = worker[arm_idx].take() {
+                                partials.push(groups);
+                            }
+                        }
+                    }
+                } else if let Some(mut cursor) = super::block::build(&scan_node, self.env, &[])? {
+                    let (mut arm_groups, mut scratch) = make_arm_states()?;
+                    let mut ids_buf = Vec::new();
+                    while let Some(block) = cursor.next_block(rt)? {
+                        rt.check_deadline()?;
+                        if block.rows() == 0 {
+                            continue;
+                        }
+                        let mut ctx = crate::context::EvalCtx {
+                            rt,
+                            env: self.env,
+                            outer: &[],
+                        };
+                        for (arm_idx, arm) in specs.iter().enumerate() {
+                            let filtered_block = if let Some(pred) = &arm.predicate {
+                                let fb = super::block::filtered(&block, pred, &mut ctx)?;
+                                if fb.is_empty() {
+                                    continue;
+                                }
+                                fb
+                            } else {
+                                block.clone()
+                            };
+                            let mut cols = Vec::with_capacity(arm.exprs.len());
+                            for (expr, ty) in arm.exprs.iter().zip(&arm.types) {
+                                cols.push(Some(super::block::eval_typed_with(
+                                    expr,
+                                    ty,
+                                    &filtered_block,
+                                    &mut ctx,
+                                    &mut scratch,
+                                )?));
+                            }
+                            let arm_block =
+                                Block::new(Arc::clone(&arm.schema), cols, filtered_block.rows())?;
+                            let arm_first = (arm_idx as u128) << 96;
+                            let groups = &mut arm_groups[arm_idx];
+                            if is_ungrouped {
+                                groups.note_group_first(0, arm_first);
+                                ids_buf.clear();
+                                ids_buf.resize(arm_block.rows(), 0u32);
+                                groups.ingest_group_ids(
+                                    &a_owned,
+                                    &mut ctx,
+                                    &arm_block,
+                                    &ids_buf,
+                                    &mut scratch,
+                                )?;
+                            } else {
+                                let created = groups.ingest_block(
+                                    &a_owned,
+                                    &mut ctx,
+                                    &arm_block,
+                                    &mut scratch,
+                                )?;
+                                groups.extend_first(
+                                    created.into_iter().map(|row| arm_first + row as u128),
+                                );
+                            }
+                        }
+                    }
+                    partials.extend(arm_groups);
+                }
+            } else {
+                let step_shared = {
+                    let a = Arc::clone(&a_owned);
+                    let specs = Arc::clone(&specs);
+                    move |(groups, scratch): &mut (super::aggregate::DenseGroups, Vec<Value>),
+                          block: Block,
+                          base_first: u128,
+                          ctx: &mut super::parallel::WorkerCtx<'_>| {
+                        if block.rows() == 0 {
+                            return Ok(());
+                        }
+                        let mut ids_buf = Vec::new();
+                        for (arm_idx, arm) in specs.iter().enumerate() {
+                            let filtered_block = if let Some(pred) = &arm.predicate {
+                                let fb = super::block::filtered(&block, pred, ctx)?;
+                                if fb.is_empty() {
+                                    continue;
+                                }
+                                fb
+                            } else {
+                                block.clone()
+                            };
+                            let mut cols = Vec::with_capacity(arm.exprs.len());
+                            for (expr, ty) in arm.exprs.iter().zip(&arm.types) {
+                                cols.push(Some(super::block::eval_typed_with(
+                                    expr,
+                                    ty,
+                                    &filtered_block,
+                                    ctx,
+                                    scratch,
+                                )?));
+                            }
+                            let arm_block =
+                                Block::new(Arc::clone(&arm.schema), cols, filtered_block.rows())?;
+                            let arm_first = ((arm_idx as u128) << 96) | base_first;
+                            if is_ungrouped {
+                                groups.note_group_first(0, arm_first);
+                                ids_buf.clear();
+                                ids_buf.resize(arm_block.rows(), 0u32);
+                                groups.ingest_group_ids(&a, ctx, &arm_block, &ids_buf, scratch)?;
+                            } else {
+                                let created = groups.ingest_block(&a, ctx, &arm_block, scratch)?;
+                                groups.extend_first(
+                                    created.into_iter().map(|row| arm_first + row as u128),
+                                );
+                            }
+                        }
+                        Ok(())
+                    }
+                };
+                if let Some(worker_states) = super::parallel::run_scan_workers(
+                    &scan_node,
+                    self.env,
+                    rt,
+                    make_state.clone(),
+                    step_shared,
+                )? {
+                    for (groups, _) in worker_states {
+                        partials.push(groups);
+                    }
+                } else if let Some(mut cursor) = super::block::build(&scan_node, self.env, &[])? {
+                    let (mut groups, mut scratch) = make_state()?;
+                    let mut ids_buf = Vec::new();
+                    while let Some(block) = cursor.next_block(rt)? {
+                        rt.check_deadline()?;
+                        if block.rows() == 0 {
+                            continue;
+                        }
+                        let mut ctx = crate::context::EvalCtx {
+                            rt,
+                            env: self.env,
+                            outer: &[],
+                        };
+                        for (arm_idx, arm) in specs.iter().enumerate() {
+                            let filtered_block = if let Some(pred) = &arm.predicate {
+                                let fb = super::block::filtered(&block, pred, &mut ctx)?;
+                                if fb.is_empty() {
+                                    continue;
+                                }
+                                fb
+                            } else {
+                                block.clone()
+                            };
+                            let mut cols = Vec::with_capacity(arm.exprs.len());
+                            for (expr, ty) in arm.exprs.iter().zip(&arm.types) {
+                                cols.push(Some(super::block::eval_typed_with(
+                                    expr,
+                                    ty,
+                                    &filtered_block,
+                                    &mut ctx,
+                                    &mut scratch,
+                                )?));
+                            }
+                            let arm_block =
+                                Block::new(Arc::clone(&arm.schema), cols, filtered_block.rows())?;
+                            let arm_first = (arm_idx as u128) << 96;
+                            if is_ungrouped {
+                                groups.note_group_first(0, arm_first);
+                                ids_buf.clear();
+                                ids_buf.resize(arm_block.rows(), 0u32);
+                                groups.ingest_group_ids(
+                                    &a_owned,
+                                    &mut ctx,
+                                    &arm_block,
+                                    &ids_buf,
+                                    &mut scratch,
+                                )?;
+                            } else {
+                                let created = groups.ingest_block(
+                                    &a_owned,
+                                    &mut ctx,
+                                    &arm_block,
+                                    &mut scratch,
+                                )?;
+                                groups.extend_first(
+                                    created.into_iter().map(|row| arm_first + row as u128),
+                                );
+                            }
+                        }
+                    }
+                    partials.push(groups);
+                }
+            }
+        } else {
+            for (arm_idx, &arm) in self.arms.iter().enumerate() {
+                let arm_base = (arm_idx as u128) << 96;
+                let step_arm = {
+                    let a = Arc::clone(&a_owned);
+                    move |(groups, scratch): &mut (super::aggregate::DenseGroups, Vec<Value>),
+                          block: Block,
+                          base_first: u128,
+                          ctx: &mut super::parallel::WorkerCtx<'_>| {
+                        if block.rows() == 0 {
+                            return Ok(());
+                        }
+                        let first = arm_base | base_first;
+                        if is_ungrouped {
+                            groups.note_group_first(0, first);
+                            let ids = vec![0u32; block.rows()];
+                            groups.ingest_group_ids(&a, ctx, &block, &ids, scratch)?;
+                        } else {
+                            let created = groups.ingest_block(&a, ctx, &block, scratch)?;
+                            groups.extend_first(created.into_iter().map(|row| first + row as u128));
+                        }
+                        Ok(())
+                    }
+                };
+                let worker_states = if ordered_merge {
+                    super::parallel::run_scan_workers_ordered(
+                        arm,
+                        self.env,
+                        rt,
+                        make_state.clone(),
+                        step_arm,
+                    )?
+                } else {
+                    super::parallel::run_scan_workers(
+                        arm,
+                        self.env,
+                        rt,
+                        make_state.clone(),
+                        step_arm,
+                    )?
+                };
+                if let Some(worker_states) = worker_states {
+                    for (groups, _) in worker_states {
+                        partials.push(groups);
+                    }
+                } else {
+                    let cursor = match self.arm_cursors.get_mut(arm_idx).and_then(Option::take) {
+                        Some(cursor) => Some(cursor),
+                        None => super::block::build(arm, self.env, &[])?,
+                    };
+                    if let Some(mut cursor) = cursor {
+                        let (mut groups, mut scratch) = make_state()?;
+                        let mut ids_buf = Vec::new();
+                        let mut seq = 0u128;
+                        while let Some(block) = cursor.next_block(rt)? {
+                            rt.check_deadline()?;
+                            if block.rows() == 0 {
+                                continue;
+                            }
+                            let mut ctx = crate::context::EvalCtx {
+                                rt,
+                                env: self.env,
+                                outer: &[],
+                            };
+                            let first = arm_base | (seq << 32);
+                            seq += 1;
+                            if is_ungrouped {
+                                groups.note_group_first(0, first);
+                                ids_buf.clear();
+                                ids_buf.resize(block.rows(), 0u32);
+                                groups.ingest_group_ids(
+                                    &a_owned,
+                                    &mut ctx,
+                                    &block,
+                                    &ids_buf,
+                                    &mut scratch,
+                                )?;
+                            } else {
+                                let created = groups.ingest_block(
+                                    &a_owned,
+                                    &mut ctx,
+                                    &block,
+                                    &mut scratch,
+                                )?;
+                                groups.extend_first(
+                                    created.into_iter().map(|row| first + row as u128),
+                                );
+                            }
+                        }
+                        partials.push(groups);
+                    }
+                }
+            }
+        }
+
+        if is_ungrouped {
+            if partials.is_empty() {
+                partials.push(make_state()?.0);
+            }
+            partials[0].note_group_first(0, u128::MAX - 1);
+            super::aggregate::merge_dense_dictionary(self.a, &empty_dict, partials, self.env, rt)
+        } else {
+            super::aggregate::merge_dense_groups(self.a, partials, self.env, rt)
+        }
+    }
+}
+
+impl BlockCursor for UnionAllAggregateCursor<'_> {
+    fn schema(&self) -> Option<Arc<BlockSchema>> {
+        Some(Arc::clone(&self.schema))
+    }
+
+    fn next_block(&mut self, rt: &mut Runtime) -> Result<Option<Block>> {
+        rt.check_deadline()?;
+        if self.done {
+            return Ok(None);
+        }
+        if self.output.is_none() {
+            self.output = Some(self.execute(rt)?);
+        }
+        let next = self
+            .output
+            .as_mut()
+            .unwrap()
+            .next_block(rt, Arc::clone(&self.schema))?;
+        self.done = next.is_none();
+        Ok(next)
+    }
+}

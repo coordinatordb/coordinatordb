@@ -436,16 +436,28 @@ struct QuantileKernel {
 }
 
 impl AggregateKernel for QuantileKernel {
+    fn can_skip_group(&self) -> bool {
+        true
+    }
+
+    fn supports_ordered_runs(&self) -> bool {
+        self.kind == QuantileKind::Exact && self.ty == DataType::Float64
+    }
+
+    fn exact_float_quantile_level(&self) -> Option<f64> {
+        (self.kind == QuantileKind::Exact && !self.many && self.ty == DataType::Float64)
+            .then(|| self.levels[0])
+    }
+
     fn dense_group_aggregate(&self) -> Option<Box<dyn GroupAggregate>> {
-        (self.kind == QuantileKind::Exact && !self.many && self.ty == DataType::Float64).then(
-            || {
-                Box::new(ExactFloatGroups {
-                    level: self.levels[0],
-                    groups: Vec::new(),
-                    capacity: 0,
-                }) as Box<dyn GroupAggregate>
-            },
-        )
+        (self.kind == QuantileKind::Exact && self.ty == DataType::Float64).then(|| {
+            Box::new(ExactFloatGroups {
+                levels: self.levels.clone(),
+                many: self.many,
+                groups: Vec::new(),
+                capacity: 0,
+            }) as Box<dyn GroupAggregate>
+        })
     }
 
     fn new_accumulator(&self) -> Box<dyn AggregateAccumulator> {
@@ -470,21 +482,157 @@ impl AggregateKernel for QuantileKernel {
     }
 }
 
-/** Append exact samples to native group buffers. Partial merges copy contiguous
- * slices directly and retain the original floating-point representations. */
+const EXACT_FLOAT_CHUNK: usize = 8_192;
+
+/**
+ * Append exact `Float64` samples into fixed 64 KiB chunks per group so large groups avoid
+ * power-of-two `Vec` over-allocation and owned partial merges move chunks with zero copies.
+ */
 struct ExactFloatGroups {
-    level: f64,
-    groups: Vec<Vec<f64>>,
+    levels: Vec<f64>,
+    many: bool,
+    groups: Vec<Vec<Vec<f64>>>,
     capacity: usize,
+}
+
+impl ExactFloatGroups {
+    #[inline]
+    fn push_value(group: &mut Vec<Vec<f64>>, capacity: &mut usize, value: f64) {
+        if value.is_nan() {
+            return;
+        }
+        if let Some(last) = group.last_mut() {
+            if last.len() < last.capacity() {
+                last.push(value);
+                return;
+            }
+            if last.capacity() < EXACT_FLOAT_CHUNK {
+                let old_cap = last.capacity();
+                let target = (old_cap * 2).min(EXACT_FLOAT_CHUNK);
+                last.reserve_exact(target - last.len());
+                *capacity += last.capacity() - old_cap;
+                last.push(value);
+                return;
+            }
+        }
+        let cap = if group.is_empty() {
+            16
+        } else {
+            EXACT_FLOAT_CHUNK
+        };
+        let mut chunk = Vec::with_capacity(cap);
+        *capacity += chunk.capacity();
+        chunk.push(value);
+        group.push(chunk);
+    }
+
+    fn push_slice(group: &mut Vec<Vec<f64>>, capacity: &mut usize, mut slice: &[f64]) {
+        if slice.is_empty() {
+            return;
+        }
+        if slice.iter().any(|v| v.is_nan()) {
+            for &value in slice {
+                Self::push_value(group, capacity, value);
+            }
+            return;
+        }
+        while !slice.is_empty() {
+            if let Some(last) = group.last_mut() {
+                if last.capacity() < EXACT_FLOAT_CHUNK && slice.len() > last.capacity() - last.len()
+                {
+                    let old_cap = last.capacity();
+                    let target = (last.len() + slice.len()).min(EXACT_FLOAT_CHUNK);
+                    last.reserve_exact(target - last.len());
+                    *capacity += last.capacity() - old_cap;
+                }
+                let room = last.capacity() - last.len();
+                if room > 0 {
+                    let take = slice.len().min(room);
+                    last.extend_from_slice(&slice[..take]);
+                    slice = &slice[take..];
+                    continue;
+                }
+            }
+            let take = slice.len().min(EXACT_FLOAT_CHUNK);
+            let cap = if group.is_empty() && take < EXACT_FLOAT_CHUNK {
+                take.max(16)
+            } else {
+                EXACT_FLOAT_CHUNK
+            };
+            let mut chunk = Vec::with_capacity(cap);
+            *capacity += chunk.capacity();
+            chunk.extend_from_slice(&slice[..take]);
+            group.push(chunk);
+            slice = &slice[take..];
+        }
+    }
+
+    fn select_levels(chunks: &mut [Vec<f64>], levels: &[f64]) -> Vec<Value> {
+        let rows: usize = chunks.iter().map(Vec::len).sum();
+        if rows == 0 {
+            return vec![Value::Float64(f64::NAN); levels.len()];
+        }
+        let mut order: Vec<usize> = (0..levels.len()).collect();
+        order.sort_by(|&a, &b| levels[a].total_cmp(&levels[b]));
+        let mut out = vec![Value::Null; levels.len()];
+        if rows >= 65_536 {
+            let mut slices: Vec<&mut [f64]> = chunks
+                .iter_mut()
+                .filter(|c| !c.is_empty())
+                .map(Vec::as_mut_slice)
+                .collect();
+            if select_float_buckets(&mut slices, rows, levels, &order, &mut out) {
+                return out;
+            }
+            // Bucket selection returns false when all values are identical (hi == lo).
+            let first = slices[0][0];
+            if slices.iter().all(|s| s.iter().all(|&v| v == first)) {
+                return vec![Value::Float64(first); levels.len()];
+            }
+        }
+        if chunks.len() == 1 {
+            let vals = &mut chunks[0];
+            let mut start = 0;
+            for &slot in &order {
+                let index = ((levels[slot] * rows as f64) as usize).min(rows - 1);
+                let relative = index - start;
+                let (_, value, _) = vals[start..]
+                    .select_nth_unstable_by(relative, |a, b| a.partial_cmp(b).unwrap());
+                out[slot] = Value::Float64(*value);
+                start = index;
+            }
+            return out;
+        }
+        let mut flat = Vec::with_capacity(rows);
+        for chunk in chunks.iter() {
+            flat.extend_from_slice(chunk);
+        }
+        let mut start = 0;
+        for &slot in &order {
+            let index = ((levels[slot] * rows as f64) as usize).min(rows - 1);
+            let relative = index - start;
+            let (_, value, _) =
+                flat[start..].select_nth_unstable_by(relative, |a, b| a.partial_cmp(b).unwrap());
+            out[slot] = Value::Float64(*value);
+            start = index;
+        }
+        out
+    }
 }
 
 impl GroupAggregate for ExactFloatGroups {
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
+
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
     fn groups(&self) -> usize {
         self.groups.len()
     }
+
     fn add_groups(&mut self, count: usize) {
         self.groups.resize_with(self.groups.len() + count, Vec::new);
     }
@@ -496,15 +644,6 @@ impl GroupAggregate for ExactFloatGroups {
         _: &mut dyn FnContext,
     ) -> Result<()> {
         let column = &args[0];
-        let mut append = |id: u32, value: f64| {
-            if value.is_nan() {
-                return;
-            }
-            let group = &mut self.groups[id as usize];
-            let previous = group.capacity();
-            group.push(value);
-            self.capacity += group.capacity() - previous;
-        };
         if let Some((buffer, selection)) = column.buffer()
             && let view = buffer.view()
             && view.nulls.is_none()
@@ -512,12 +651,61 @@ impl GroupAggregate for ExactFloatGroups {
             && let Some(values) = selection.contiguous(values)
         {
             for (&id, &value) in ids.iter().zip(values) {
-                append(id, value);
+                Self::push_value(&mut self.groups[id as usize], &mut self.capacity, value);
             }
         } else {
             for (row, &id) in ids.iter().enumerate() {
                 if !column.is_null(row) {
-                    append(id, column.as_f64(row).expect("Float64 quantile argument"));
+                    Self::push_value(
+                        &mut self.groups[id as usize],
+                        &mut self.capacity,
+                        column.as_f64(row).expect("Float64 quantile argument"),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn step_runs(
+        &mut self,
+        ids: &[u32],
+        bounds: &[u32],
+        args: &[Column],
+        _: &mut dyn FnContext,
+    ) -> Result<()> {
+        let column = &args[0];
+        if let Some((buffer, selection)) = column.buffer()
+            && let view = buffer.view()
+            && view.nulls.is_none()
+            && let ColumnView::Float64(values) = view.values
+        {
+            if let Some(slice) = selection.contiguous(values) {
+                for (&id, range) in ids.iter().zip(bounds.windows(2)) {
+                    let run = &slice[range[0] as usize..range[1] as usize];
+                    Self::push_slice(&mut self.groups[id as usize], &mut self.capacity, run);
+                }
+                return Ok(());
+            }
+            if let RowSelection::Indices(indices) = selection {
+                for (&id, range) in ids.iter().zip(bounds.windows(2)) {
+                    let group = &mut self.groups[id as usize];
+                    for &src in &indices[range[0] as usize..range[1] as usize] {
+                        Self::push_value(group, &mut self.capacity, values[src as usize]);
+                    }
+                }
+                return Ok(());
+            }
+        }
+        for (&id, range) in ids.iter().zip(bounds.windows(2)) {
+            let group = &mut self.groups[id as usize];
+            for row in range[0] as usize..range[1] as usize {
+                if !column.is_null(row) {
+                    Self::push_value(
+                        group,
+                        &mut self.capacity,
+                        column.as_f64(row).expect("Float64 quantile argument"),
+                    );
                 }
             }
         }
@@ -529,33 +717,77 @@ impl GroupAggregate for ExactFloatGroups {
             coordinator_types::Error::internal("exact quantile group state types differ")
         })?;
         for &(from, to) in pairs {
-            let group = &mut self.groups[to as usize];
-            let previous = group.capacity();
-            group.extend_from_slice(&other.groups[from as usize]);
-            self.capacity += group.capacity() - previous;
+            let src = &other.groups[from as usize];
+            if src.is_empty() {
+                continue;
+            }
+            let dst = &mut self.groups[to as usize];
+            for chunk in src {
+                if chunk.len() == EXACT_FLOAT_CHUNK {
+                    let cloned = chunk.clone();
+                    self.capacity += cloned.capacity();
+                    dst.push(cloned);
+                } else {
+                    for &v in chunk {
+                        Self::push_value(dst, &mut self.capacity, v);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn merge_from_mut(
+        &mut self,
+        other: &mut dyn GroupAggregate,
+        pairs: &[(u32, u32)],
+    ) -> Result<()> {
+        let Some(other) = other.as_any_mut().and_then(|a| a.downcast_mut::<Self>()) else {
+            return self.merge_from(other, pairs);
+        };
+        for &(from, to) in pairs {
+            let src = std::mem::take(&mut other.groups[from as usize]);
+            if src.is_empty() {
+                continue;
+            }
+            let moved_cap: usize = src.iter().map(Vec::capacity).sum();
+            other.capacity = other.capacity.saturating_sub(moved_cap);
+            let dst = &mut self.groups[to as usize];
+            if dst.is_empty() {
+                *dst = src;
+            } else {
+                dst.extend(src);
+            }
+            self.capacity += moved_cap;
         }
         Ok(())
     }
 
     fn finalize(&mut self, group: usize, _: &mut dyn FnContext) -> Result<Value> {
-        let values = &mut self.groups[group];
-        let rows = values.len();
-        if rows == 0 {
-            return Ok(Value::Float64(f64::NAN));
+        let values = Self::select_levels(&mut self.groups[group], &self.levels);
+        if self.many {
+            Ok(Value::Array(values.into()))
+        } else {
+            Ok(values.into_iter().next().unwrap())
         }
-        if rows >= 65_536 {
-            let mut result = [Value::Null];
-            if select_float_buckets(&mut [values], rows, &[self.level], &[0], &mut result) {
-                return Ok(result.into_iter().next().unwrap());
-            }
-        }
-        let index = ((self.level * rows as f64) as usize).min(rows - 1);
-        let (_, value, _) = values.select_nth_unstable_by(index, |a, b| a.partial_cmp(b).unwrap());
-        Ok(Value::Float64(*value))
+    }
+
+    fn finalize_exact_float_quantiles(
+        &mut self,
+        group: usize,
+        levels: &[f64],
+    ) -> Option<Vec<Value>> {
+        Some(Self::select_levels(&mut self.groups[group], levels))
     }
 
     fn heap_bytes(&self) -> usize {
-        self.groups.capacity() * size_of::<Vec<f64>>() + self.capacity * size_of::<f64>()
+        self.groups.capacity() * size_of::<Vec<Vec<f64>>>()
+            + self
+                .groups
+                .iter()
+                .map(|g| g.capacity() * size_of::<Vec<f64>>())
+                .sum::<usize>()
+            + self.capacity * size_of::<f64>()
     }
 }
 

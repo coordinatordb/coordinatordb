@@ -8,23 +8,19 @@ navigation:
 
 # JDBC Driver
 
-The CoordinatorDB JDBC driver lets Java applications and JDBC tools — including DataGrip, DBeaver, Apache Spark, Metabase, and Tableau — talk to CoordinatorDB over its [HTTP SQL API](../server/http-api.mdx).
+The CoordinatorDB JDBC 4.2 driver (`coordinatordb-jdbc.jar`) connects Java 11+ applications and JDBC tools ([SQL IDEs](./sql-ides.mdx), Apache Spark, Metabase, Tableau) to CoordinatorDB over the [HTTP SQL API](../server/http-api.mdx). It ships as a single dependency-free JAR. Source code and releases are at [`coordinatordb/coordinatordb-jdbc`](https://github.com/coordinatordb/coordinatordb-jdbc).
 
-It ships as a single JAR file with no extra dependencies and works on Java 11 and newer. Source code and releases live in [`coordinatordb/coordinatordb-jdbc`](https://github.com/coordinatordb/coordinatordb-jdbc).
+## Installation
 
-## Download
-
-Download the latest JAR from [GitHub Releases](https://github.com/coordinatordb/coordinatordb-jdbc/releases/latest):
+Download the JAR from [GitHub Releases](https://github.com/coordinatordb/coordinatordb-jdbc/releases/latest) and add it to your classpath (`DriverManager` discovers it automatically):
 
 ```bash
 curl -fLO https://github.com/coordinatordb/coordinatordb-jdbc/releases/latest/download/coordinatordb-jdbc.jar
 ```
 
-Put `coordinatordb-jdbc.jar` on your application's classpath. Java's `DriverManager` discovers the driver automatically, so you do not need to call `Class.forName(...)`.
-
 ## Connecting
 
-Start a CoordinatorDB server (by default, the HTTP API listens on `127.0.0.1:24702`) and open a connection with a `jdbc:coordinatordb:` URL:
+Open a connection with a `jdbc:coordinatordb:` URL (default HTTP listener: `127.0.0.1:24702`):
 
 ```java
 import java.sql.Connection;
@@ -55,9 +51,9 @@ jdbc:coordinatordb:https://host[:port][/database][?key=value&...]
 
 ### Connection Properties
 
-You can pass options in the URL query string (such as `?readOnly=true&socketTimeout=30000`) or in a `java.util.Properties` object. Values in `Properties` take priority over URL parameters.
+Pass options in the URL query string (for example `?readOnly=true&socketTimeout=30000`) or a `java.util.Properties` object (`Properties` takes precedence). For remote HTTPS setups, place CoordinatorDB behind an [HTTPS Reverse Proxy](../server/reverse-proxy.mdx).
 
-| Property | Default | What It Controls |
+| Property | Default | Description |
 | --- | --- | --- |
 | `user` | *(empty)* | Username for HTTP Basic authentication (`users.xml`). |
 | `password` | *(empty)* | Password for HTTP Basic authentication. |
@@ -107,7 +103,7 @@ Results stream row by row over HTTP, so large queries do not need to load the en
 
 ### Batch Inserts
 
-When you insert many rows with a `PreparedStatement` (`INSERT INTO ... VALUES (?, ?, ?)`), the driver automatically groups your `addBatch()` calls into multi-row `INSERT` requests (up to 5,000 rows per request). This keeps bulk loading fast and avoids creating lots of small data parts on disk:
+`PreparedStatement` batches (`INSERT INTO ... VALUES (?, ?, ?)`) are automatically grouped into multi-row `INSERT` requests of up to 5,000 rows per request, avoiding small `MergeColumns` parts:
 
 ```java
 try (PreparedStatement ps = conn.prepareStatement(
@@ -178,11 +174,4 @@ ds.setProperty("readOnly", "true");
 | `Array(T)` | `ARRAY` | `String` |
 | `Map`, `Tuple`, `JSON`, `Variant`, `Dynamic`, `QBit`, `Bitmap`, `Geometry` | `OTHER` | `String` |
 
-You can also pass modern `java.time` classes directly to `rs.getObject(col, LocalDate.class)`, `LocalTime.class`, `LocalDateTime.class`, `OffsetDateTime.class`, `Instant.class`, and `UUID.class`.
-
-## See Also
-
-- [SQL IDEs (DataGrip & DBeaver)](./sql-ides.mdx)
-- [HTTP SQL API](../server/http-api.mdx)
-- [HTTPS Reverse Proxy](../server/reverse-proxy.mdx)
-- [`coordinatordb/coordinatordb-jdbc` on GitHub](https://github.com/coordinatordb/coordinatordb-jdbc)
+You can also pass `java.time` classes directly to `rs.getObject(col, LocalDate.class)`, `LocalTime.class`, `LocalDateTime.class`, `OffsetDateTime.class`, `Instant.class`, and `UUID.class`.

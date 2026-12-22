@@ -55,159 +55,60 @@ SETTINGS max_query_time = 30;
 
 ### Execution, Memory, and Mutations
 
-<ParamField name="max_workers" type="integer (>= 0)" default={0}>
-  Maximum worker threads for one query (`0` uses all available CPU cores).
-</ParamField>
-
-<ParamField name="max_query_memory" type="integer bytes (>= 0)" default={0}>
-  Maximum tracked RAM for one query (`0` is unlimited; exceeding raises `QUERY_MEMORY_LIMIT_EXCEEDED`).
-</ParamField>
-
-<ParamField name="max_query_time" type="integer seconds (>= 0)" default={0}>
-  Query timeout in seconds (`0` disables timeout; exceeding raises `TIMEOUT_EXCEEDED`).
-</ParamField>
-
-<ParamField name="max_sort_memory" type="integer bytes (>= 0)" default={0}>
-  Byte threshold where `ORDER BY` spills sorted runs to disk (`0` keeps sorts in RAM).
-</ParamField>
-
-<ParamField name="max_group_by_memory" type="integer bytes (>= 0)" default={0}>
-  Byte threshold where `GROUP BY` spills hash partitions to disk (`0` keeps aggregations in RAM).
-</ParamField>
-
-<ParamField name="merge_min_rows_per_task" type="integer (>= 1)" default={16384}>
-  Minimum rows per parallel scan worker task (default is 2 granules of 8,192 rows).
-</ParamField>
-
-<ParamField name="wait_for_mutations" type="integer (>= 0)" default={0}>
-  Set nonzero to wait for `CHANGE TABLE` mutations and `REALIZE` commands (`0` returns asynchronously).
-</ParamField>
-
-<ParamField name="wait_for_deletes" type="integer (>= 0)" default={2}>
-  Whether `DELETE FROM` waits for completion (`0` = async).
-</ParamField>
-
-<ParamField name="wait_for_alter" type="integer (>= 0)" default={1}>
-  Whether `CHANGE TABLE` column mutations wait for completion (`0` = async).
-</ParamField>
-
-<ParamField name="allow_unfiltered_mutations" type="boolean (0 or 1)" default={0}>
-  Allow `UPDATE` or `DELETE` without a `WHERE` clause (blocked by default with `SYNTAX_ERROR`).
-</ParamField>
-
-<ParamField name="system_events_show_zero_values" type="boolean (0 or 1)" default={0}>
-  When `1`, `system.errors` also emits registered error codes whose count is `0`.
-</ParamField>
+| Setting | Type | Default | Description |
+| --- | --- | --- | --- |
+| `max_workers` | integer (`>= 0`) | `0` | Maximum worker threads per query (`0` uses all CPU cores). |
+| `max_query_memory` | bytes (`>= 0`) | `0` | Maximum tracked RAM per query (`0` unlimited; raises `QUERY_MEMORY_LIMIT_EXCEEDED`). |
+| `max_query_time` | seconds (`>= 0`) | `0` | Query timeout in seconds (`0` unlimited; raises `TIMEOUT_EXCEEDED`). |
+| `max_sort_memory` | bytes (`>= 0`) | `0` | Spill threshold for `ORDER BY` (`0` keeps sorts in RAM). |
+| `max_group_by_memory` | bytes (`>= 0`) | `0` | Spill threshold for `GROUP BY` (`0` keeps aggregations in RAM). |
+| `merge_min_rows_per_task` | integer (`>= 1`) | `16384` | Minimum rows per parallel scan task (default: 2 granules of 8,192 rows). |
+| `wait_for_mutations` | integer (`>= 0`) | `0` | Nonzero waits for `CHANGE TABLE` mutations and `REALIZE` commands (`0` async). |
+| `wait_for_deletes` | integer (`>= 0`) | `2` | Whether `DELETE FROM` waits for completion (`0` async). |
+| `wait_for_alter` | integer (`>= 0`) | `1` | Whether `CHANGE TABLE` column mutations wait for completion (`0` async). |
+| `allow_unfiltered_mutations` | bool (`0` / `1`) | `0` | Allow `UPDATE` or `DELETE` without `WHERE` (blocked with `SYNTAX_ERROR` by default). |
+| `system_events_show_zero_values` | bool (`0` / `1`) | `0` | Include error codes with `0` occurrences in `system.errors`. |
 
 ### Distributed and Cluster Execution
 
-<ParamField name="distributed_execution_mode" type="enum" default="'auto'">
-  Distributed query engine for clustered `SELECT` statements: `'auto'` (multi-stage DAG with automatic fallback), `'dag'` (require multi-stage DAG), or `'coordinator'` (single-coordinator streaming scan).
-</ParamField>
-
-<ParamField name="distributed_join_mode" type="enum" default="'auto'">
-  Distributed `JOIN` strategy: `'auto'`, `'shuffle'`, `'broadcast'`, or `'coordinator'`.
-</ParamField>
-
-<ParamField name="distributed_group_by_mode" type="enum" default="'auto'">
-  Distributed `GROUP BY` strategy: `'auto'`, `'shuffle'`, `'scatter'`, or `'coordinator'`.
-</ParamField>
-
-<ParamField name="cluster_compression" type="enum" default="'lz4'">
-  Inter-shard columnar block compression codec: `'lz4'`, `'zstd'`, or `'none'` (overrides `<cluster><defaults><compression>`).
-</ParamField>
-
-<ParamField name="shuffle_broadcast_threshold_bytes" type="integer bytes (>= 0)" default={16777216}>
-  Override for `<cluster><defaults><shuffle_broadcast_threshold_bytes>` (16 MiB default); inputs at or below this threshold use Broadcast exchange.
-</ParamField>
+| Setting | Type | Default | Description |
+| --- | --- | --- | --- |
+| `distributed_execution_mode` | enum | `'auto'` | Distributed engine for clustered `SELECT`: `'auto'`, `'dag'`, or `'coordinator'`. |
+| `distributed_join_mode` | enum | `'auto'` | Distributed `JOIN` strategy: `'auto'`, `'shuffle'`, `'broadcast'`, or `'coordinator'`. |
+| `distributed_group_by_mode` | enum | `'auto'` | Distributed `GROUP BY` strategy: `'auto'`, `'shuffle'`, `'scatter'`, or `'coordinator'`. |
+| `cluster_compression` | enum | `'lz4'` | Inter-shard columnar block codec: `'lz4'`, `'zstd'`, or `'none'`. |
+| `shuffle_broadcast_threshold_bytes` | bytes (`>= 0`) | `16777216` (16 MiB) | Overrides `<cluster><defaults><shuffle_broadcast_threshold_bytes>`; inputs at or below threshold use Broadcast exchange. |
 
 ### Vector Search (HNSW)
 
-<ParamField name="hnsw_candidate_list_size_for_search" type="integer (>= 1)" default={256}>
-  HNSW search beam width (`efSearch`). Higher values improve recall at higher CPU cost.
-</ParamField>
-
-<ParamField name="vector_search_index_fetch_multiplier" type="float (1.0..=1000.0)" default={1.0}>
-  Over-fetch multiplier applied to `LIMIT` when gathering HNSW candidates before post-filtering and rescoring.
-</ParamField>
-
-<ParamField name="max_limit_for_vector_search_queries" type="integer (>= 1)" default={100}>
-  Maximum `LIMIT` value accelerated by `vector_similarity` HNSW search.
-</ParamField>
-
-<ParamField name="vector_search_filter_strategy" type="enum" default="'auto'">
-  Filtered vector search strategy: `'auto'` (estimates filter selectivity and switches to exact prefilter or expands candidates to fulfill `LIMIT`), `'prefilter'`, or `'postfilter'`.
-</ParamField>
+| Setting | Type | Default | Description |
+| --- | --- | --- | --- |
+| `hnsw_candidate_list_size_for_search` | integer (`>= 1`) | `256` | HNSW search beam width (`efSearch`). Higher values improve recall at higher CPU cost. |
+| `vector_search_index_fetch_multiplier` | float (`1.0`..=`1000.0`) | `1.0` | Over-fetch multiplier applied to `LIMIT` when gathering HNSW candidates before post-filtering and rescoring. |
+| `max_limit_for_vector_search_queries` | integer (`>= 1`) | `100` | Maximum `LIMIT` accelerated by `vector_similarity` HNSW search. |
+| `vector_search_filter_strategy` | enum | `'auto'` | Filtered vector search strategy: `'auto'`, `'prefilter'`, or `'postfilter'`. |
 
 ### Input and Output Formats
 
-<ParamField name="parquet_compression" type="enum" default="'zstd'">
-  Output Parquet page codec (`'zstd'`, `'gzip'`, or `'none'`).
-</ParamField>
-
-<ParamField name="parquet_rows_per_group" type="integer (>= 1)" default={1000000}>
-  Maximum rows per Parquet output row group.
-</ParamField>
-
-<ParamField name="parquet_bytes_per_group" type="integer bytes (>= 1)" default={536870912}>
-  Target uncompressed bytes per Parquet output row group (default 512 MiB).
-</ParamField>
-
-<ParamField name="arrow_compression" type="enum" default="'lz4_frame'">
-  Output Arrow IPC (`arrow_file` / `arrow_stream`) compression codec: `'none'`, `'lz4_frame'`, or `'zstd'`.
-</ParamField>
-
-<ParamField name="max_input_temp_file_bytes" type="integer bytes (>= 0)" default={1073741824}>
-  Temporary spool cap (1 GiB default) for streamed random-access inputs (`parquet`, `arrow_file`, `xlsx`, `.zip`/`.7z` fallback) and Fortran-order NumPy (`0` disables spooling).
-</ParamField>
-
-<ParamField name="xlsx_sheet" type="string" default="''">
-  Target worksheet name or 1-based sheet index for `xlsx` input (first visible worksheet when empty), or worksheet name for `FORMAT xlsx` output.
-</ParamField>
-
-<ParamField name="xlsx_range" type="string" default="''">
-  Optional A1 cell range (for example `'A1:D100'`) restricting `xlsx` input reads.
-</ParamField>
-
-<ParamField name="xlsx_header" type="boolean (0 or 1)" default={1}>
-  When `1`, uses the first non-empty row in range as column names on `xlsx` input and writes column names on `FORMAT xlsx` output.
-</ParamField>
-
-<ParamField name="xlsx_skip_empty_rows" type="boolean (0 or 1)" default={1}>
-  When `1`, skips completely empty rows while streaming an `xlsx` worksheet.
-</ParamField>
-
-<ParamField name="regexp_pattern" type="string" default="''">
-  Regular expression with capture groups used by the `regexp` input format.
-</ParamField>
-
-<ParamField name="regexp_value_format" type="enum" default="'Raw'">
-  Parser used for each captured group in `regexp` input: `'CSV'`, `'JSON'`, `'Escaped'`, `'Quoted'`, or `'Raw'`.
-</ParamField>
-
-<ParamField name="regexp_skip_unmatched_lines" type="boolean (0 or 1)" default={0}>
-  When `1`, lines that do not match `regexp_pattern` are skipped instead of failing.
-</ParamField>
-
-<ParamField name="protobuf_schema" type="string" default="''">
-  Protobuf schema file and message name (`file.proto:MessageName`) for the `protobuf` format.
-</ParamField>
-
-<ParamField name="protobuf_schema_directory" type="string" default="''">
-  Relative directory under `<data_dir>/user_files/` containing `.proto` schema files.
-</ParamField>
-
-<ParamField name="protobuf_generate_schema" type="boolean (0 or 1)" default={1}>
-  When `1`, infer a Protobuf message schema from table columns if `protobuf_schema` is empty.
-</ParamField>
-
-<ParamField name="messagepack_columns_per_row" type="integer (>= 0)" default={0}>
-  Number of columns per row when reading schema-less `message_pack` input (`0` uses the target schema).
-</ParamField>
-
-<ParamField name="messagepack_uuid_format" type="enum" default="'EXT'">
-  UUID encoding for `message_pack` output: `'EXT'` (binary extension) or `'STRING'`.
-</ParamField>
+| Setting | Type | Default | Description |
+| --- | --- | --- | --- |
+| `parquet_compression` | enum | `'zstd'` | Output Parquet page codec: `'zstd'`, `'gzip'`, or `'none'`. |
+| `parquet_rows_per_group` | integer (`>= 1`) | `1000000` | Maximum rows per Parquet output row group. |
+| `parquet_bytes_per_group` | bytes (`>= 1`) | `536870912` (512 MiB) | Target uncompressed bytes per Parquet output row group. |
+| `arrow_compression` | enum | `'lz4_frame'` | Output Arrow IPC codec: `'none'`, `'lz4_frame'`, or `'zstd'`. |
+| `max_input_temp_file_bytes` | bytes (`>= 0`) | `1073741824` (1 GiB) | Temporary spool cap for streamed random-access inputs (`parquet`, `arrow_file`, `xlsx`, `.zip`/`.7z` fallback) and Fortran-order NumPy (`0` disables spooling). |
+| `xlsx_sheet` | string | `''` | Worksheet name or 1-based sheet index for `xlsx` input (first visible when empty), or sheet name on `FORMAT xlsx` output. |
+| `xlsx_range` | string | `''` | Optional A1 cell range (e.g. `'A1:D100'`) restricting `xlsx` input reads. |
+| `xlsx_header` | bool (`0` / `1`) | `1` | Treat first non-empty row as column names on `xlsx` input and write header on output. |
+| `xlsx_skip_empty_rows` | bool (`0` / `1`) | `1` | Skip empty rows while streaming an `xlsx` worksheet. |
+| `regexp_pattern` | string | `''` | Regular expression with capture groups for `regexp` input format. |
+| `regexp_value_format` | enum | `'Raw'` | Parser for captured groups in `regexp` input: `'CSV'`, `'JSON'`, `'Escaped'`, `'Quoted'`, or `'Raw'`. |
+| `regexp_skip_unmatched_lines` | bool (`0` / `1`) | `0` | Skip lines that do not match `regexp_pattern` instead of failing. |
+| `protobuf_schema` | string | `''` | Protobuf schema file and message name (`file.proto:MessageName`). |
+| `protobuf_schema_directory` | string | `''` | Relative directory under `<data_dir>/user_files/` containing `.proto` files. |
+| `protobuf_generate_schema` | bool (`0` / `1`) | `1` | Infer a Protobuf schema from table columns when `protobuf_schema` is empty. |
+| `messagepack_columns_per_row` | integer (`>= 0`) | `0` | Columns per row for schema-less `message_pack` input (`0` uses target schema). |
+| `messagepack_uuid_format` | enum | `'EXT'` | UUID encoding for `message_pack` output: `'EXT'` (binary extension) or `'STRING'`. |
 
 ## `config.xml` Sections Map
 
@@ -216,7 +117,7 @@ All server-wide settings live under `<coordinator>` in `config.xml` (unknown tag
 | Section | Key Options | Documentation |
 | --- | --- | --- |
 | `<storage>` | `<data_dir>`, `<max_segment_size>` (1G), `<recovery_journal>`, `<default_policy>`, `<disks>`, `<volumes>`, `<policies>` | [Disks & Policies](../storage/disks-and-policies.mdx), [Backup & PITR](../storage/backup-and-restore.mdx) |
-| `<connections>` | Named `<connection>` entries (`<type>s3\|r2</type>`, `<endpoint>`, `<bucket>`, `<region>`, credentials) for `s3()` / `r2()` | [Data Sources](../../data/data-sources.mdx) |
+| `<connections>` | Named `<connection>` entries (`<type>s3\|r2</type>`, `<endpoint>`, `<bucket>`, `<region>`, credentials) for `s3()` / `r2()` | [Data Sources](../../sql/formats/data-sources.mdx) |
 | `<native>` | `<host>` (`127.0.0.1`), `<port>` (`24700`), `<max_message_size>` (`16M`), `<tls><enabled>/<certificate>/<private_key>` | [Server Setup](../../server/setup.mdx), [Security](../security/overview.mdx) |
 | `<http>` | `<enabled>` (`true`), `<host>` (`127.0.0.1`, loopback-only), `<port>` (`24702`), `<playground><enabled>/<max_upload_size>` (1G) | [HTTP API](../../server/http-api.mdx), [Playground](../../server/playground.mdx) |
 | `<security>` | `<users_file>`, `<audit_log>` | [Security](../security/overview.mdx), [Logging](../logging.mdx) |
@@ -228,11 +129,4 @@ All server-wide settings live under `<coordinator>` in `config.xml` (unknown tag
 | `<logger>` | `<level>`, `<log>`, `<errorlog>`, `<size>`, `<count>` | [Logging](../logging.mdx) |
 | `<cluster>` | `<self>`, `<defaults>` (placement, shuffle, `<replication>`), `<consensus>`, `<nodes>` | [Cluster Overview](../../cluster/overview.mdx) |
 
-Check modified settings on live queries with `SELECT query_id, query_settings FROM system.running_queries;`.
-
-## See Also
-
-- [SET Statement](../../sql/statements/set.mdx)
-- [Table Engines and Table Settings](../../sql/table-engines.mdx)
-- [Server Setup](../../server/setup.mdx)
-- [Concurrency](./concurrency.mdx)
+Check modified settings on live queries with `SELECT query_id, query_settings FROM system.running_queries;`. For table-level settings see [Table Engines](../../sql/table-engines.mdx); for session `SET` syntax see [`SET`](../../sql/statements/set.mdx).

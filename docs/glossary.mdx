@@ -147,7 +147,7 @@ related:
 
 ## J
 
-**JSON type**: Native semi-structured `JSON` column type supporting dot-path access, typed subcolumns, type hints, and skipping indexes alongside `json_lines` (NDJSON) import and export. [More info](./data/json/json-type.mdx)
+**JSON type**: Native semi-structured `JSON` column type supporting dot-path access, typed subcolumns, type hints, and skipping indexes alongside `json_lines` (NDJSON) import and export. [More info](./sql/data-types/json.mdx)
 
 ## K
 
@@ -203,7 +203,7 @@ related:
 
 ## P
 
-**Parquet**: Columnar interchange file format natively supported by CoordinatorDB for direct querying (`file('*.parquet')`), bulk loading (`INSERT ... FORMAT Parquet`), and compressed export (`zstd` or `gzip`) with projection pushdown. [More info](./data/parquet/overview.mdx)
+**Parquet**: Columnar interchange file format natively supported by CoordinatorDB for direct querying (`file('*.parquet')`), bulk loading (`INSERT ... FORMAT Parquet`), and compressed export (`zstd` or `gzip`) with projection pushdown. [More info](./sql/formats/parquet/parquet.mdx)
 
 **Partition**: Physical slice of a `MergeColumns` table created by `PARTITION BY`. Parts and merges stay isolated per partition, enabling fast partition pruning and instant `DROP`, `DETACH`, `ATTACH`, and `MOVE PARTITION` operations. [More info](./sql/partitioning.mdx)
 
@@ -293,7 +293,7 @@ related:
 
 **UNIQUE constraint**: Uniqueness constraint supported on `Memory` tables that rejects duplicate keys, enables `ON CONFLICT` / `REPLACE INTO` conflict targets, and allows the table to back a `CREATE DICTIONARY`. [More info](./sql/constraints.mdx)
 
-**user_files**: Sandboxed directory inside `<data_dir>/user_files/` from which `file()` and `filesystem()` table functions can safely read local files. [More info](./data/data-sources.mdx)
+**user_files**: Sandboxed directory inside `<data_dir>/user_files/` from which `file()` and `filesystem()` table functions can safely read local files. [More info](./sql/formats/data-sources.mdx)
 
 ## V
 

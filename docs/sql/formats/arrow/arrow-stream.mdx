@@ -1,0 +1,58 @@
+---
+title: "arrow_stream"
+description: "Read and write sequential Apache Arrow IPC streams (.arrowstream) with zero-spool piping and LZ4 or Zstd compression."
+language: en
+navigation:
+  label: "arrow_stream"
+---
+
+# `arrow_stream`
+
+| Input | Output | Auto-Detected Extension |
+| :---: | :---: | --- |
+| ✅ | ✅ | `.arrowstream` |
+
+## Description
+
+The `arrow_stream` format reads and writes sequential Apache Arrow IPC streams (`.arrowstream`) without a trailing footer. It streams record batches directly over CLI pipes, HTTP requests, and Python (`pyarrow.ipc.open_stream`) pipelines without spooling to a temporary file.
+
+For random-access Arrow files stored on disk or object storage, use [`arrow_file`](./arrow-file.mdx).
+
+## Example Usage
+
+### Reading
+
+```sql
+SELECT *
+FROM file('orders.arrowstream.zst')
+LIMIT 10;
+```
+
+### Inserting Data
+
+```bash
+cat orders.arrowstream | coordinator-db --query "INSERT INTO orders FORMAT arrow_stream"
+```
+
+```bash
+curl -X POST --data-binary @orders.arrowstream \
+  "http://127.0.0.1:24702/?query=INSERT%20INTO%20orders%20FORMAT%20arrow_stream"
+```
+
+### Exporting Data
+
+```bash
+coordinator-db --arrow_compression zstd \
+  --query "SELECT * FROM orders ORDER BY id FORMAT arrow_stream" > orders.arrowstream
+```
+
+## Settings
+
+| Setting | Type | Default | Description |
+| --- | --- | --- | --- |
+| `arrow_compression` | enum | `'lz4_frame'` | Buffer compression for output (`'lz4_frame'`, `'zstd'`, or `'none'`). |
+
+## Related
+
+- [`arrow_file`](./arrow-file.mdx) — seekable Arrow IPC file format
+- [Stream Data with Arrow IPC Files](../../../guides/parquet/stream-arrow-ipc-files.mdx)

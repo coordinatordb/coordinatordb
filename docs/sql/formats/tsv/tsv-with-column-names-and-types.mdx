@@ -1,0 +1,64 @@
+---
+title: "tsv_with_column_names_and_types"
+description: "Read and write self-describing tab-separated values with two header rows: column names and exact SQL types."
+language: en
+navigation:
+  label: "tsv_with_column_names_and_types"
+---
+
+# `tsv_with_column_names_and_types`
+
+| Input | Output | Auto-Detected Extension |
+| :---: | :---: | --- |
+| ✅ | ✅ | — |
+
+## Description
+
+The `tsv_with_column_names_and_types` format reads and writes tab-separated values preceded by two header rows: column names on line 1 and exact CoordinatorDB SQL types on line 2. Reading uses the embedded types directly without schema inference.
+
+HTTP `Content-Type` is `text/tab-separated-values; charset=UTF-8; header=present`.
+
+## Example Usage
+
+### Reading and Parsing
+
+```sql
+SELECT *
+FROM format(
+    'tsv_with_column_names_and_types',
+    'id\tname\nUInt64\tString\n1\tAda\n2\tGrace\n'
+);
+```
+
+::: sql-output
+| id | name |
+| ---: | --- |
+| 1 | Ada |
+| 2 | Grace |
+:::
+
+### Inserting Data
+
+```bash
+cat users_typed.tsv | coordinator-db --query "INSERT INTO users FORMAT tsv_with_column_names_and_types"
+```
+
+### Exporting Data
+
+```bash
+coordinator-db --query "SELECT id, name FROM users ORDER BY id FORMAT tsv_with_column_names_and_types" > users_typed.tsv
+```
+
+Example output:
+
+```text
+id	name
+UInt64	String
+1	Ada
+2	Grace
+```
+
+## Related
+
+- [`tsv`](./tsv.mdx) — headerless TSV, escaping, and `NULL` rules
+- [`tsv_with_column_names`](./tsv-with-column-names.mdx) — TSV with one column-name header row

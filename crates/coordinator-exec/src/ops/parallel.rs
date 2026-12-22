@@ -135,10 +135,48 @@ pub(super) fn ordered_lookup<'e>(
  * when `max_workers = 1`, the table does not split, or the chain holds scalar
  * subqueries); callers then fall back to pulling blocks normally.
  */
-pub(super) fn run_scan_workers<S, Init, StepFn>(
+pub(crate) fn run_scan_workers<S, Init, StepFn>(
     plan: &PlanNode,
     env: Env<'_>,
     rt: &mut Runtime,
+    init: Init,
+    step: StepFn,
+) -> Result<Option<Vec<S>>>
+where
+    S: Send + 'static,
+    Init: Fn() -> Result<S> + Send + Sync + 'static,
+    StepFn:
+        for<'a> Fn(&mut S, Block, u128, &mut WorkerCtx<'a>) -> Result<()> + Send + Sync + 'static,
+{
+    run_scan_workers_mode(plan, env, rt, false, init, step)
+}
+
+/**
+ * Contiguous-range variant of [`run_scan_workers`] that assigns each worker a disjoint
+ * ascending slice of morsels (`0..threads`) so callers can merge associative,
+ * order-sensitive states (`argMin`/`argMax`) left-to-right with exact scan tie-breaking.
+ */
+pub(super) fn run_scan_workers_ordered<S, Init, StepFn>(
+    plan: &PlanNode,
+    env: Env<'_>,
+    rt: &mut Runtime,
+    init: Init,
+    step: StepFn,
+) -> Result<Option<Vec<S>>>
+where
+    S: Send + 'static,
+    Init: Fn() -> Result<S> + Send + Sync + 'static,
+    StepFn:
+        for<'a> Fn(&mut S, Block, u128, &mut WorkerCtx<'a>) -> Result<()> + Send + Sync + 'static,
+{
+    run_scan_workers_mode(plan, env, rt, true, init, step)
+}
+
+fn run_scan_workers_mode<S, Init, StepFn>(
+    plan: &PlanNode,
+    env: Env<'_>,
+    rt: &mut Runtime,
+    ordered: bool,
     init: Init,
     step: StepFn,
 ) -> Result<Option<Vec<S>>>
@@ -161,10 +199,98 @@ where
     if threads <= 1 {
         return Ok(None);
     }
-    let Some((segment, leaf)) = Segment::split(inner) else {
+    // Unordered `UNION ALL` over same-table scans shares a single parallel table scan across
+    // all arms so callers like `DirectJoinAggregate` stream every arm on all worker threads.
+    if !ordered
+        && let PlanNode::SetOp(set) = inner
+        && matches!(set.op, coordinator_plan::SetOpKind::UnionAll)
+        && set.shared_input.is_none()
+    {
+        let mut arms = Vec::new();
+        super::setop::collect_union_all_arms(inner, &mut arms);
+        if arms.len() >= 2
+            && let Some((scan_node, specs)) = super::setop::try_build_shared_union_scan(&arms)
+        {
+            let specs = Arc::new(specs);
+            let step = Arc::new(step);
+            let shared_step = move |state: &mut S,
+                                    block: Block,
+                                    base_first: u128,
+                                    ctx: &mut WorkerCtx<'_>|
+                  -> Result<()> {
+                if block.rows() == 0 {
+                    return Ok(());
+                }
+                let mut scratch = Vec::new();
+                for (arm_idx, arm) in specs.iter().enumerate() {
+                    let filtered_block = if let Some(pred) = &arm.predicate {
+                        let fb = super::block::filtered(&block, pred, ctx)?;
+                        if fb.is_empty() {
+                            continue;
+                        }
+                        fb
+                    } else {
+                        block.clone()
+                    };
+                    let mut cols = Vec::with_capacity(arm.exprs.len());
+                    for (expr, ty) in arm.exprs.iter().zip(&arm.types) {
+                        cols.push(Some(super::block::eval_typed_with(
+                            expr,
+                            ty,
+                            &filtered_block,
+                            ctx,
+                            &mut scratch,
+                        )?));
+                    }
+                    let arm_block =
+                        Block::new(Arc::clone(&arm.schema), cols, filtered_block.rows())?;
+                    let arm_first = ((arm_idx as u128) << 96) | base_first;
+                    step(state, arm_block, arm_first, ctx)?;
+                }
+                Ok(())
+            };
+            return run_scan_workers_core(&scan_node, env, rt, false, init, shared_step);
+        }
+    }
+    run_scan_workers_core(inner, env, rt, ordered, init, step)
+}
+
+fn run_scan_workers_core<S, Init, StepFn>(
+    inner: &PlanNode,
+    env: Env<'_>,
+    rt: &mut Runtime,
+    ordered: bool,
+    init: Init,
+    step: StepFn,
+) -> Result<Option<Vec<S>>>
+where
+    S: Send + 'static,
+    Init: Fn() -> Result<S> + Send + Sync + 'static,
+    StepFn:
+        for<'a> Fn(&mut S, Block, u128, &mut WorkerCtx<'a>) -> Result<()> + Send + Sync + 'static,
+{
+    let requested = rt.query_settings().workers();
+    let threads = if requested > 1 {
+        requested.min(crate::worker::WorkerPool::capacity().max(1))
+    } else {
+        requested
+    };
+    if threads <= 1 {
+        return Ok(None);
+    }
+    let Some((mut segment, leaf)) = Segment::split(inner) else {
         return Ok(None);
     };
-    if !matches!(segment.top, Top::Rows) || !segment.scalar_subqueries().is_empty() {
+    if !matches!(segment.top, Top::Rows) {
+        return Ok(None);
+    }
+    let subquery_ids = segment.scalar_subqueries();
+    if subquery_ids.iter().any(|&id| {
+        env.plan
+            .subqueries
+            .get(id)
+            .is_none_or(|sub| sub.correlated || sub.reads_working_table)
+    }) {
         return Ok(None);
     }
     let helper = ParallelCursor {
@@ -174,14 +300,37 @@ where
         state: State::Pending,
         held: Vec::new(),
     };
+    let scalar_subqueries = helper.prepare_scalar_subqueries(&segment, rt)?;
+    if let Some(prepared) = &scalar_subqueries {
+        inline_prepared_scalars(&mut segment, prepared);
+    }
+    let inlined_prewhere = if scalar_subqueries.is_some() {
+        helper.extract_inlined_prewhere(&segment, leaf)?
+    } else {
+        None
+    };
     let target = rt.query_settings().merge_min_rows_per_task;
     let Some(ParallelScan {
         morsels,
         total_rows,
-    }) = helper.morsels(leaf, rt, target)?
+    }) = helper.morsels(
+        leaf,
+        rt,
+        target,
+        None,
+        inlined_prewhere.as_ref().map(|(expr, _)| expr),
+    )?
     else {
         return Ok(None);
     };
+    if let Some((_, residual)) = inlined_prewhere {
+        match residual {
+            Some(expr) => segment.steps[0] = Step::Filter(expr),
+            None => {
+                segment.steps.remove(0);
+            }
+        }
+    }
     if morsels.len() <= 1 {
         return Ok(None);
     }
@@ -201,11 +350,13 @@ where
     let init = Arc::new(init);
     let step = Arc::new(step);
     rt.process_total_rows(total_rows);
+    let total_morsels = morsels.len();
     let jobs = (0..threads)
         .map(|worker_id| {
             let morsels = Arc::clone(&morsels);
             let schema = Arc::clone(&schema);
             let segment = Arc::clone(&segment);
+            let scalar_subqueries = scalar_subqueries.clone();
             let session = session.clone();
             let process = process.clone();
             let memory = memory.clone();
@@ -214,20 +365,33 @@ where
             let failed_at = Arc::clone(&failed_at);
             let init = Arc::clone(&init);
             let step = Arc::clone(&step);
+            let range_start = worker_id * total_morsels / threads;
+            let range_end = (worker_id + 1) * total_morsels / threads;
             crate::pipeline::Processor::new(Vec::new(), move || {
                 let _thread = process.as_ref().map(QueryStatus::enter_thread);
                 let mut ctx = WorkerCtx::new(worker_id)
                     .with_session(&session)
                     .with_now_ns(now_ns)
-                    .with_resources(memory, deadline, process.clone());
+                    .with_resources(memory, deadline, process.clone())
+                    .with_scalar_subqueries(scalar_subqueries);
                 let mut state = init()?;
                 let mut first_err: Option<(usize, Error)> = None;
+                let mut range_cur = range_start;
                 loop {
                     if cancel.load(Atomic::Relaxed) {
                         break;
                     }
-                    let morsel = next.fetch_add(1, Atomic::Relaxed);
-                    if morsel >= morsels.len() || morsel >= failed_at.load(Atomic::Acquire) {
+                    let morsel = if ordered {
+                        if range_cur >= range_end {
+                            break;
+                        }
+                        let m = range_cur;
+                        range_cur += 1;
+                        m
+                    } else {
+                        next.fetch_add(1, Atomic::Relaxed)
+                    };
+                    if morsel >= total_morsels || morsel >= failed_at.load(Atomic::Acquire) {
                         break;
                     }
                     let run_morsel = (|| -> Result<()> {
@@ -403,6 +567,7 @@ impl crate::BlockCursor for ParallelBlocks<'_> {
             } => Self::distinct_block(rows, collations, seen, held, rt),
             State::Groups(rows) => rows.next_block(rt, schema),
             State::Sorted(runs) => runs.next_block(rt, schema),
+            State::SortedBlocks { cursor, .. } => cursor.next_block(rt),
             State::Candidates { rows, .. } => Self::collect(&schema, |_| Ok(rows.next()), rt),
         }
     }
@@ -495,6 +660,11 @@ enum State<'e> {
     Groups(GroupRows<'e>),
     /** The merge of the threads' sorted runs. */
     Sorted(SortedRuns<'e>),
+    /** Unbounded parallel columnar sort over pre-compacted blocks. */
+    SortedBlocks {
+        cursor: Box<dyn crate::BlockCursor + 'e>,
+        buffered: VecDeque<Row>,
+    },
     /** Rows materialized after the vector candidate global top-k. */
     Candidates {
         rows: std::vec::IntoIter<Row>,
@@ -531,6 +701,18 @@ impl RowCursor for ParallelCursor<'_> {
             },
             State::Groups(rows) => rows.next_row(rt),
             State::Sorted(merge) => merge.next_row(rt),
+            State::SortedBlocks { cursor, buffered } => loop {
+                if let Some(row) = buffered.pop_front() {
+                    return Ok(Some(row));
+                }
+                let Some(block) = cursor.next_block(rt)? else {
+                    return Ok(None);
+                };
+                if block.rows() == 0 {
+                    continue;
+                }
+                buffered.extend(block.to_rows()?);
+            },
             State::Candidates { rows, .. } => Ok(rows.next()),
         }
     }
@@ -653,8 +835,12 @@ impl CandidatePlan {
         }
         filter_columns.sort_unstable();
         filter_columns.dedup();
+        let score_output = (scan.text.is_some() || scan.vector.is_some()).then_some(*output);
         let mut output_columns = Vec::new();
-        for expression in project {
+        for (pos, expression) in project.iter().enumerate() {
+            if score_output == Some(pos) {
+                continue;
+            }
             output_columns.extend(column_refs(expression));
         }
         output_columns.sort_unstable();
@@ -677,7 +863,7 @@ impl CandidatePlan {
                 project: project.clone(),
                 filter_columns,
                 output_columns,
-                score_output: scan.text.is_some().then_some(*output),
+                score_output,
                 score_column,
                 retain: *retain,
                 order: SortOrder {
@@ -798,7 +984,7 @@ impl<'e> ParallelCursor<'e> {
         let Some(ParallelScan {
             morsels,
             total_rows,
-        }) = self.morsels(leaf, rt, target)?
+        }) = self.morsels(leaf, rt, target, None, None)?
         else {
             return Ok(None);
         };
@@ -898,13 +1084,39 @@ impl<'e> ParallelCursor<'e> {
             None
         };
         let target = rt.query_settings().merge_min_rows_per_task;
+        let scalar_subqueries = self.prepare_scalar_subqueries(&segment, rt)?;
+        let mut inlined_scalars = false;
+        if let Some(prepared) = scalar_subqueries.as_deref() {
+            inline_prepared_scalars(&mut segment, prepared);
+            inlined_scalars = true;
+        }
+        let pushed_prewhere = if inlined_scalars {
+            self.extract_inlined_prewhere(&segment, leaf)?
+        } else {
+            None
+        };
+        let filter_hint = segment.leaf_filter_hint();
         let Some(ParallelScan {
             morsels,
             total_rows,
-        }) = self.morsels(leaf, rt, target)?
+        }) = self.morsels(
+            leaf,
+            rt,
+            target,
+            filter_hint,
+            pushed_prewhere.as_ref().map(|(expr, _)| expr),
+        )?
         else {
             return self.single();
         };
+        if let Some((_, residual)) = pushed_prewhere {
+            match residual {
+                Some(expr) => segment.steps[0] = Step::Filter(expr),
+                None => {
+                    segment.steps.remove(0);
+                }
+            }
+        }
         // A short timestamp histogram fits in one worker's cache. Each extra
         // worker would build another group table and merge the same time buckets.
         const SERIAL_TIME_BUCKET_ROWS: u64 = 131_072;
@@ -948,9 +1160,26 @@ impl<'e> ParallelCursor<'e> {
         } else {
             None
         };
-        let scalar_subqueries = self.prepare_scalar_subqueries(&segment, rt)?;
+        let ordered_morsels = match &segment.top {
+            Top::Aggregate(a) => a.aggregates.iter().any(|call| {
+                let collation = call
+                    .arg_collations
+                    .first()
+                    .copied()
+                    .unwrap_or(Collation::Binary);
+                !call
+                    .func
+                    .merges_in_any_order_with_params(&call.params, &call.arg_types, collation)
+            }),
+            _ => false,
+        };
+        if ordered_morsels && spill.is_some() {
+            return self.single();
+        }
         let strings = match &segment.top {
-            Top::Aggregate(a) => ShortStrings::new(a, rt.memory(), budget, total_rows, threads),
+            Top::Aggregate(a) if !ordered_morsels => {
+                ShortStrings::new(a, rt.memory(), budget, total_rows, threads)
+            }
             _ => None,
         };
         let worker_space = budget.saturating_sub(strings.as_deref().map_or(0, ShortStrings::bytes));
@@ -971,6 +1200,7 @@ impl<'e> ParallelCursor<'e> {
             total_rows,
             deadline: rt.deadline(),
             ordered: matches!(self.input, PlanNode::Aggregate(a) if super::aggregate::ordered_input(a, self.env)),
+            ordered_morsels,
             routing: Default::default(),
             worker_budget: (worker_space / threads.max(1) as u64).max(1),
             spill,
@@ -1082,11 +1312,47 @@ impl<'e> ParallelCursor<'e> {
                 },
             ) => {
                 let mut runs = Vec::new();
+                let mut tagged_blocks: Vec<(usize, u64, Block)> = Vec::new();
+                let mut columnar = false;
+                let mut held = Reservation::batched(rt.memory());
                 for finished in workers.finish()? {
-                    let Outcome::SortBatch(batch) = finished else {
-                        return Err(Error::internal("sort worker returned an unexpected result"));
-                    };
-                    runs.extend(batch.into_runs(keys, input_types));
+                    match finished {
+                        Outcome::SortBatch(batch) => {
+                            runs.extend(batch.into_runs(keys, input_types));
+                        }
+                        Outcome::SortBlocks {
+                            blocks,
+                            held: worker_held,
+                        } => {
+                            columnar = true;
+                            let bytes: u64 =
+                                blocks.iter().map(|(_, _, b)| b.allocated_bytes()).sum();
+                            drop(worker_held);
+                            held.grow(bytes)?;
+                            tagged_blocks.extend(blocks);
+                        }
+                        _ => {
+                            return Err(Error::internal(
+                                "sort worker returned an unexpected result",
+                            ));
+                        }
+                    }
+                }
+                if columnar {
+                    tagged_blocks.sort_unstable_by_key(|(m, i, _)| (*m, *i));
+                    let blocks: Vec<Block> = tagged_blocks.into_iter().map(|(_, _, b)| b).collect();
+                    let cursor = super::column_sort::block_sort_from_blocks(
+                        self.env,
+                        input_types,
+                        keys,
+                        blocks,
+                        held,
+                        rt,
+                    )?;
+                    return Ok(State::SortedBlocks {
+                        cursor,
+                        buffered: VecDeque::new(),
+                    });
                 }
                 let remaining = limit
                     .as_ref()
@@ -1148,10 +1414,11 @@ impl<'e> ParallelCursor<'e> {
         let table = env.storage.table(env.catalog, scan.db, def)?;
         let total_rows = table.total_rows(env.storage.read(scan.db)?)?;
         let predicate = candidate_filter(&plan);
+        let inline_filter = table.supports_inline_candidate_filter();
         let automatic = scan.vector.is_some()
             && settings.vector_search_filter_strategy == crate::VectorFilterStrategy::Auto;
         let mut selectivity = None;
-        if automatic && !plan.filters.is_empty() {
+        if automatic && !inline_filter && !plan.filters.is_empty() {
             let ranges = prepared.ranges();
             let request = ScanRequest {
                 columns: scan.columns.as_deref(),
@@ -1185,8 +1452,10 @@ impl<'e> ParallelCursor<'e> {
             let ranges = prepared.ranges();
             let request = ScanRequest {
                 columns: scan.columns.as_deref(),
-                prewhere: if prepared.vector.as_ref().is_some_and(|probe| probe.exact) {
-                    predicate.as_ref()
+                prewhere: if inline_filter
+                    || prepared.vector.as_ref().is_some_and(|probe| probe.exact)
+                {
+                    predicate.as_ref().or(scan.prewhere.as_ref())
                 } else {
                     scan.prewhere.as_ref()
                 },
@@ -1247,6 +1516,7 @@ impl<'e> ParallelCursor<'e> {
                 deadline: rt.deadline(),
                 spill: None,
                 ordered: false,
+                ordered_morsels: false,
                 routing: Default::default(),
                 worker_budget: 0,
                 exchange: Mutex::new(Exchange {
@@ -1319,7 +1589,8 @@ impl<'e> ParallelCursor<'e> {
             let MorselSource::Vector(morsels) = &shared.morsels else {
                 unreachable!("candidate source is vector")
             };
-            let expand = automatic
+            let expand = !morsels.inline_filter_applied()
+                && automatic
                 && prepared.vector.as_ref().is_some_and(|probe| !probe.exact)
                 && winners.len() < plan.retain;
             if expand {
@@ -1466,6 +1737,8 @@ impl<'e> ParallelCursor<'e> {
         leaf: &'e PlanNode,
         rt: &mut Runtime,
         morsel_rows: u64,
+        filter_hint: Option<&EvalExpr>,
+        pushed_prewhere: Option<&EvalExpr>,
     ) -> Result<Option<ParallelScan>> {
         let env = self.env;
         let settings = rt.query_settings().clone();
@@ -1505,9 +1778,16 @@ impl<'e> ParallelCursor<'e> {
                     return Ok(None);
                 };
                 let ranges = prepared.ranges();
+                let effective_prewhere = pushed_prewhere.or(s.prewhere.as_ref());
+                let inline_filter_hint =
+                    if effective_prewhere.is_none() && table.supports_inline_candidate_filter() {
+                        filter_hint.or_else(|| leaf_filter_hint(self.input))
+                    } else {
+                        None
+                    };
                 let request = ScanRequest {
                     columns: s.columns.as_deref(),
-                    prewhere: s.prewhere.as_ref(),
+                    prewhere: effective_prewhere.or(inline_filter_hint),
                     key_ranges: &ranges,
                     projection_ranges: &prepared.projection_ranges(),
                     indexes: &s.indexes,
@@ -1521,23 +1801,36 @@ impl<'e> ParallelCursor<'e> {
                     include_row_locator: false,
                 };
                 // Keep readers open across neighboring blocks in a full reduction.
-                // Two tasks per worker leave room to rebalance unequal group costs.
+                // Two tasks per worker leave room to rebalance unequal group costs;
+                // PREWHERE reductions use four tasks per worker (capped at 256K rows)
+                // to amortize part/column opens while still balancing skewed filters.
                 let target = if matches!(self.input, PlanNode::Aggregate(_) | PlanNode::Sort { .. })
-                    && s.prewhere.is_none()
                     && ranges.is_empty()
                     && s.indexes.is_empty()
                     && s.projection_keys.is_empty()
                     && s.vector.is_none()
                 {
-                    let wide_global = matches!(self.input, PlanNode::Aggregate(a) if a.group_by.is_empty())
-                        && s.columns.as_ref().map_or(def.columns.len(), Vec::len) >= 3;
-                    let tasks =
-                        (settings.workers() as u64).saturating_mul(if wide_global { 1 } else { 2 });
-                    total_rows
-                        .unwrap_or_default()
-                        .div_ceil(tasks)
-                        .min(512 * 1024)
-                        .max(morsel_rows)
+                    if effective_prewhere.is_none() {
+                        let wide_global = matches!(self.input, PlanNode::Aggregate(a) if a.group_by.is_empty())
+                            && s.columns.as_ref().map_or(def.columns.len(), Vec::len) >= 3;
+                        let tasks = (settings.workers() as u64).saturating_mul(if wide_global {
+                            1
+                        } else {
+                            2
+                        });
+                        total_rows
+                            .unwrap_or_default()
+                            .div_ceil(tasks)
+                            .min(512 * 1024)
+                            .max(morsel_rows)
+                    } else {
+                        let tasks = (settings.workers() as u64).saturating_mul(4);
+                        total_rows
+                            .unwrap_or_default()
+                            .div_ceil(tasks)
+                            .min(256 * 1024)
+                            .max(morsel_rows)
+                    }
                 } else {
                     morsel_rows
                 };
@@ -1582,6 +1875,79 @@ impl<'e> ParallelCursor<'e> {
         Ok(Some(scan))
     }
 
+    /**
+     * After inlining uncorrelated scalar subqueries into `segment`, push storage-safe
+     * leading `Step::Filter` conjuncts into `SortingKeyScan` `PREWHERE` when the target
+     * engine enforces `PREWHERE` exactly (MergeColumns).
+     *
+     * Returns `(combined_prewhere, residual_filter)` if at least one conjunct was pushed;
+     * callers must only update `segment.steps[0]` after `morsels()` accepts the scan.
+     */
+    fn extract_inlined_prewhere(
+        &self,
+        segment: &Segment,
+        leaf: &PlanNode,
+    ) -> Result<Option<(EvalExpr, Option<EvalExpr>)>> {
+        let PlanNode::SortingKeyScan(s) = leaf else {
+            return Ok(None);
+        };
+        if s.vector.is_some()
+            || s.text.is_some()
+            || s.qbit.is_some()
+            || s.aggregate_projection.is_some()
+        {
+            return Ok(None);
+        }
+        let Some(Step::Filter(predicate)) = segment.steps.first() else {
+            return Ok(None);
+        };
+        let def = resolve_base_table(self.env.catalog, s.db, &s.table)?;
+        if !def
+            .storage
+            .capabilities
+            .contains(coordinator_catalog::Capability::SortingKey)
+            || !def
+                .storage
+                .capabilities
+                .contains(coordinator_catalog::Capability::DataSkippingIndex)
+        {
+            return Ok(None);
+        }
+        let table = self.env.storage.table(self.env.catalog, s.db, def)?;
+        if table.supports_inline_candidate_filter() {
+            return Ok(None);
+        }
+        let plain = |p: usize| {
+            def.columns.get(p).is_some_and(|col| {
+                col.generated.is_none()
+                    && !col.has_computed_default()
+                    && !col.name.contains('.')
+                    && !s.null_maps.contains(&p)
+                    && !s.lengths.contains(&p)
+            })
+        };
+        let mut conjuncts = Vec::new();
+        flatten_and_conjuncts(predicate, &mut conjuncts);
+        let mut pushed = Vec::new();
+        let mut residual = Vec::new();
+        for expr in conjuncts {
+            if coordinator_plan::prewhere_safe(&expr) && column_refs(&expr).into_iter().all(plain) {
+                pushed.push(expr);
+            } else {
+                residual.push(expr);
+            }
+        }
+        if pushed.is_empty() {
+            return Ok(None);
+        }
+        let pushed_expr = conjoin_exprs(pushed).expect("non-empty pushed conjuncts");
+        let combined = match &s.prewhere {
+            Some(existing) => EvalExpr::And(Box::new(existing.clone()), Box::new(pushed_expr)),
+            None => pushed_expr,
+        };
+        Ok(Some((combined, conjoin_exprs(residual))))
+    }
+
     /** Evaluate the segment's uncorrelated scalar inputs once before any worker starts. */
     fn prepare_scalar_subqueries(
         &self,
@@ -1607,7 +1973,7 @@ impl<'e> ParallelCursor<'e> {
                 ));
             }
             if sub.in_key.is_some() {
-                prepared[id] = Some(PreparedSubquery::shared_set(self.env, sub, rt));
+                prepared[id] = Some(PreparedSubquery::shared_set(id, self.env, sub, rt));
                 continue;
             }
             let value = EvalCtx {
@@ -1649,6 +2015,93 @@ impl<'e> ParallelCursor<'e> {
                     ),
                     _ => (n, bytes),
                 });
+        if workers > 1
+            && a.group_by.is_empty()
+            && !a.aggregates.is_empty()
+            && a.aggregates.iter().all(|c| !c.distinct)
+        {
+            let mut states: Vec<(GroupState, Reservation)> = Vec::new();
+            let mut extra_held: Vec<Reservation> = Vec::new();
+            let mut single_group_all = true;
+            for outcome in finished {
+                let Outcome::Groups {
+                    mut groups,
+                    first,
+                    held,
+                    ..
+                } = outcome
+                else {
+                    continue;
+                };
+                if groups.is_empty() {
+                    extra_held.push(held);
+                    continue;
+                }
+                if groups.len() != 1 {
+                    single_group_all = false;
+                    extra_held.push(held);
+                    continue;
+                }
+                let mut group = groups.pop().expect("len == 1");
+                group.first = first[0];
+                states.push((group, held));
+            }
+            if single_group_all {
+                if states.is_empty() {
+                    self.held.extend(extra_held);
+                    return Ok(GroupRows::generic(a, self.env, Vec::new(), true));
+                }
+                let mut iter = states.into_iter();
+                let (mut into, into_held) = iter.next().expect("non-empty");
+                let mut rest_groups = Vec::new();
+                let mut rest_held = Vec::new();
+                for (mut group, held) in iter {
+                    if group.first < into.first {
+                        into.first = group.first;
+                        into.key_vals = std::mem::take(&mut group.key_vals);
+                    }
+                    rest_groups.push(group);
+                    rest_held.push(held);
+                }
+                let mut merge_held = Reservation::batched(rt.memory());
+                if !rest_groups.is_empty() {
+                    let agg_count = into.aggs.len();
+                    let mut per_slot: Vec<Vec<Box<dyn coordinator_expr::AggregateAccumulator>>> =
+                        (0..agg_count)
+                            .map(|_| Vec::with_capacity(rest_groups.len()))
+                            .collect();
+                    for group in rest_groups {
+                        for (slot, agg) in group.aggs.into_iter().enumerate() {
+                            per_slot[slot].push(agg.acc);
+                        }
+                    }
+                    let mut state_buf = Vec::new();
+                    for (slot, mut others) in per_slot.into_iter().enumerate() {
+                        let dst = &mut into.aggs[slot];
+                        if !dst.acc.merge_parallel(&mut others, workers) {
+                            for mut from_acc in others {
+                                if !dst.acc.merge_local(from_acc.as_mut()) {
+                                    state_buf.clear();
+                                    from_acc.write_state(&mut state_buf)?;
+                                    let mut input = &state_buf[..];
+                                    dst.acc.merge_state(&mut input)?;
+                                }
+                            }
+                        }
+                        dst.track_heap(&mut merge_held)?;
+                    }
+                    drop(rest_held);
+                }
+                merge_held.settle();
+                self.held.push(into_held);
+                self.held.extend(extra_held);
+                self.held.push(merge_held);
+                return Ok(GroupRows::generic(a, self.env, vec![into], true));
+            }
+            return Err(Error::internal(
+                "ungrouped parallel aggregation produced more than one group",
+            ));
+        }
         if workers > 1
             && !a.group_by.is_empty()
             && (groups >= 1024 || (groups >= workers * 2 && bytes >= 2 * 1024 * 1024))
@@ -1921,6 +2374,14 @@ enum Step {
      * as one column batch without allocating a tuple for each expanded row. */
     TupleGroups {
         arms: Vec<Vec<EvalExpr>>,
+        schema: Arc<BlockSchema>,
+    },
+    /** Order-insensitive expansion of a literal array (optionally wrapped in a
+     * self-contained `array_filter`) whose only projected column is the expanded element.
+     * Each arm streams in bounded chunks without copying into an interleaved buffer. */
+    ArrayArms {
+        arms: Vec<EvalExpr>,
+        filter: Option<EvalExpr>,
         schema: Arc<BlockSchema>,
     },
 }
@@ -2283,6 +2744,47 @@ impl DistinctKeys {
         Self::insert_u64(direct, overflow, key, held)
     }
 
+    /**
+     * Insert a contiguous slice of non-null unsigned keys into the bitmap with one
+     * pre-flight range check and resize per block instead of per-row bounds checks.
+     *
+     * # Errors
+     *
+     * Returns memory-limit errors if growing the bitmap or overflow set exceeds budget.
+     */
+    pub(super) fn insert_unsigned_slice(
+        &mut self,
+        values: &[u64],
+        held: &mut Reservation,
+    ) -> Result<()> {
+        let Self::U64 { direct, overflow } = self else {
+            unreachable!("unsigned distinct state")
+        };
+        let Some(&max_key) = values.iter().max() else {
+            return Ok(());
+        };
+        if max_key < Self::DIRECT_KEYS {
+            let need = (max_key as usize >> 6) + 1;
+            if need > direct.len() {
+                let target = need
+                    .next_multiple_of(64)
+                    .min((Self::DIRECT_KEYS as usize) >> 6);
+                held.grow(((target - direct.len()) * size_of::<u64>()) as u64)?;
+                direct.resize(target, 0);
+            }
+            let bits = direct.as_mut_slice();
+            for &key in values {
+                let word = (key >> 6) as usize;
+                bits[word] |= 1u64 << (key & 63);
+            }
+            return Ok(());
+        }
+        for &key in values {
+            Self::insert_u64(direct, overflow, key, held)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn unsigned_cardinality(&self) -> usize {
         let Self::U64 { direct, overflow } = self else {
             unreachable!("unsigned distinct state")
@@ -2292,6 +2794,14 @@ impl DistinctKeys {
             .map(|word| word.count_ones() as usize)
             .sum::<usize>()
             + overflow.len()
+    }
+
+    /** Borrow the dense bitmap words and overflow set of an unsigned `DistinctKeys`. */
+    pub(super) fn unsigned_parts(&self) -> (&[u64], &HashSet<u64>) {
+        let Self::U64 { direct, overflow } = self else {
+            unreachable!("unsigned distinct state")
+        };
+        (direct.as_slice(), overflow)
     }
 
     /** Count common keys without materializing the distinct intersection. */
@@ -2662,7 +3172,9 @@ impl Segment {
         }
         steps.reverse();
         let mut segment = Segment { steps, top };
-        segment.project_tuple_groups(node);
+        if segment.project_tuple_groups(node).is_none() {
+            segment.project_array_arms(node);
+        }
         Some((segment, node))
     }
 
@@ -2670,23 +3182,33 @@ impl Segment {
         let Top::Aggregate(aggregate) = &mut self.top else {
             return None;
         };
-        let [
-            Step::Expand(EvalExpr::Array(items), DataType::Array(element)),
-            Step::Project { exprs, .. },
-        ] = self.steps.as_slice()
-        else {
-            return None;
-        };
         let width = match scan {
             PlanNode::SeqScan(scan) => scan.column_count,
             PlanNode::SortingKeyScan(scan) => scan.column_count,
             _ => return None,
         };
-        let DataType::Tuple(tuple) = element.as_ref() else {
-            return None;
+        // Handle both `[Expand, Project([Column(width)])]` and `[Expand]` when
+        // `fold_project_into_aggregate` already folded the single-column projection
+        // into the aggregate.
+        let (items, tuple, tuple_reg) = match self.steps.as_slice() {
+            [
+                Step::Expand(EvalExpr::Array(items), DataType::Array(element)),
+                Step::Project { exprs, .. },
+            ] if matches!(exprs.as_slice(), [EvalExpr::Column(r)] if *r == width) => {
+                let DataType::Tuple(tuple) = element.as_ref() else {
+                    return None;
+                };
+                (items, tuple, 0usize)
+            }
+            [Step::Expand(EvalExpr::Array(items), DataType::Array(element))] => {
+                let DataType::Tuple(tuple) = element.as_ref() else {
+                    return None;
+                };
+                (items, tuple, width)
+            }
+            _ => return None,
         };
-        if !matches!(exprs.as_slice(), [EvalExpr::Column(r)] if *r == width)
-            || aggregate.key_limit.is_some()
+        if aggregate.key_limit.is_some()
             || !aggregate.grouping_sets.is_empty()
             || aggregate
                 .aggregates
@@ -2700,12 +3222,15 @@ impl Segment {
                 return None;
             };
             let [
-                EvalExpr::Column(0),
+                EvalExpr::Column(reg),
                 EvalExpr::Literal(Value::UInt64(position)),
             ] = args.as_slice()
             else {
                 return None;
             };
+            if *reg != tuple_reg {
+                return None;
+            }
             let index = usize::try_from(*position).ok()?.checked_sub(1)?;
             (kernel.signature()?.0 == "tuple_element" && index < tuple.elements.len())
                 .then_some(index)
@@ -2716,30 +3241,92 @@ impl Segment {
         let key = field(key)?;
         if !matches!(
             tuple.elements[key],
-            DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64
+            DataType::UInt8
+                | DataType::UInt16
+                | DataType::UInt32
+                | DataType::UInt64
+                | DataType::Int8
+                | DataType::Int16
+                | DataType::Int32
+                | DataType::Int64
+                | DataType::String
         ) {
             return None;
+        }
+        #[derive(PartialEq, Eq, Hash)]
+        enum ArmKey {
+            U(u64),
+            I(i64),
+            S(Box<[u8]>),
+        }
+        fn const_literal(expr: &EvalExpr) -> Option<Value> {
+            match expr {
+                EvalExpr::Literal(v) => Some(v.clone()),
+                EvalExpr::Cast { operand, caster } => caster.cast(const_literal(operand)?).ok(),
+                EvalExpr::Unary { call, operand, .. } => call.apply(&const_literal(operand)?).ok(),
+                _ => None,
+            }
         }
         let mut labels = HashSet::new();
         let mut arms = Vec::with_capacity(items.len());
         for item in items {
-            let EvalExpr::Tuple(fields) = item else {
-                return None;
+            let (fields, src_elements) = match item {
+                EvalExpr::Tuple(fields) => (fields, None),
+                EvalExpr::Cast { operand, caster }
+                    if matches!(caster.mode(), coordinator_types::CastMode::Cast) =>
+                {
+                    let EvalExpr::Tuple(fields) = operand.as_ref() else {
+                        return None;
+                    };
+                    let DataType::Tuple(src_tuple) = caster.from_type() else {
+                        return None;
+                    };
+                    if src_tuple.elements.len() != tuple.elements.len() {
+                        return None;
+                    }
+                    (fields, Some(&src_tuple.elements))
+                }
+                _ => return None,
             };
-            if fields.len() != tuple.elements.len()
-                || !fields
-                    .iter()
-                    .all(|f| matches!(f, EvalExpr::Literal(_) | EvalExpr::Column(_)))
-            {
+            if fields.len() != tuple.elements.len() {
                 return None;
             }
-            let EvalExpr::Literal(Value::UInt64(label)) = &fields[key] else {
-                return None;
+            let mut normalized = Vec::with_capacity(fields.len());
+            for (idx, field_expr) in fields.iter().enumerate() {
+                let target_ty = &tuple.elements[idx];
+                let src_ty = src_elements.map(|els| &els[idx]);
+                if let EvalExpr::Column(_) = field_expr {
+                    if src_ty.is_some_and(|st| st != target_ty) {
+                        return None;
+                    }
+                    normalized.push(field_expr.clone());
+                } else if let Some(mut lit) = const_literal(field_expr) {
+                    if let Some(st) = src_ty
+                        && st != target_ty
+                    {
+                        let caster = coordinator_types::Caster::new(
+                            st,
+                            target_ty,
+                            coordinator_types::CastMode::Cast,
+                        )
+                        .ok()?;
+                        lit = caster.cast(lit).ok()?;
+                    }
+                    normalized.push(EvalExpr::Literal(lit));
+                } else {
+                    return None;
+                }
+            }
+            let arm_key = match &normalized[key] {
+                EvalExpr::Literal(Value::UInt64(v)) => ArmKey::U(*v),
+                EvalExpr::Literal(Value::Int64(v)) => ArmKey::I(*v),
+                EvalExpr::Literal(Value::String(s)) => ArmKey::S(s.as_ref().into()),
+                _ => return None,
             };
-            if !labels.insert(*label) {
+            if !labels.insert(arm_key) {
                 return None;
             }
-            arms.push(fields.clone());
+            arms.push(normalized);
         }
         // The first input row introduces groups in arm order. Each group then
         // consumes its rows in scan order, just as in row-major expansion.
@@ -2764,6 +3351,144 @@ impl Segment {
         Some(())
     }
 
+    /**
+     * Rewrite `[Step::Expand(Array(items) | array_filter(x -> pred(x), Array(items))), Step::Project([Column(width)])]`
+     * feeding an order-insensitive `Top::Aggregate` into `Step::ArrayArms`, eliminating row-major
+     * interleaving copies, `RowSelection` indirection on discarded input columns, and 65K-row
+     * temporary allocations on computed arms.
+     */
+    fn project_array_arms(&mut self, scan: &PlanNode) -> Option<()> {
+        let Top::Aggregate(aggregate) = &self.top else {
+            return None;
+        };
+        if aggregate.key_limit.is_some()
+            || !aggregate.grouping_sets.is_empty()
+            || aggregate.aggregates.iter().any(|call| {
+                let collation = call
+                    .arg_collations
+                    .first()
+                    .copied()
+                    .unwrap_or(Collation::Binary);
+                !call.order_by.is_empty()
+                    || !call.func.merges_in_any_order_with_params(
+                        &call.params,
+                        &call.arg_types,
+                        collation,
+                    )
+            })
+        {
+            return None;
+        }
+        let mut width = match scan {
+            PlanNode::SeqScan(scan) => scan.column_count,
+            PlanNode::SortingKeyScan(scan) => scan.column_count,
+            _ => return None,
+        };
+        let mut expand_idx = None;
+        for (idx, step) in self.steps.iter().enumerate() {
+            match step {
+                Step::Filter(_) => {}
+                Step::Project { types, .. } => width = types.len(),
+                Step::Expand(_, _) => {
+                    expand_idx = Some((idx, width));
+                    break;
+                }
+                Step::TupleGroups { .. } | Step::ArrayArms { .. } => return None,
+            }
+        }
+        let (idx, input_width) = expand_idx?;
+        let has_trailing_project = match self.steps.get(idx + 1) {
+            Some(Step::Project { exprs, .. }) if matches!(exprs.as_slice(), [EvalExpr::Column(r)] if *r == input_width) => {
+                true
+            }
+            None => {
+                // When `fold_project_into_aggregate` already folded `Project([Column(input_width)])`
+                // into the `Aggregate`, rewrite `Step::Expand` directly as long as the aggregate
+                // only references the expanded output register (`input_width`).
+                let only_expanded = |expr: &EvalExpr| {
+                    coordinator_expr::column_refs(expr)
+                        .into_iter()
+                        .all(|col| col == input_width)
+                };
+                if !aggregate.group_by.iter().all(only_expanded)
+                    || !aggregate.aggregates.iter().all(|call| {
+                        call.args.iter().all(only_expanded)
+                            && call.filter.as_ref().is_none_or(only_expanded)
+                    })
+                {
+                    return None;
+                }
+                false
+            }
+            _ => return None,
+        };
+        let Step::Expand(expr, DataType::Array(element)) = &self.steps[idx] else {
+            return None;
+        };
+        let (arms, filter) = match expr {
+            EvalExpr::Array(items) if !items.is_empty() => (items.clone(), None),
+            EvalExpr::HigherOrderFunc {
+                kernel,
+                args,
+                lambdas,
+                ..
+            } if kernel
+                .signature()
+                .is_some_and(|(name, _, _)| name == "array_filter")
+                && let [EvalExpr::Array(items)] = args.as_slice()
+                && !items.is_empty()
+                && let [lambda] = lambdas.as_slice()
+                && lambda.parameters == 1
+                && lambda.deterministic
+                && matches!(lambda.return_type, DataType::Bool | DataType::UInt8)
+                && coordinator_expr::column_refs(&lambda.body)
+                    .into_iter()
+                    .all(|col| col == lambda.parameter_base) =>
+            {
+                let mut predicate = lambda.body.clone();
+                coordinator_expr::replace_columns(&mut predicate, &mut |r| {
+                    (r == lambda.parameter_base).then_some(EvalExpr::Column(0))
+                });
+                (items.clone(), Some(predicate))
+            }
+            _ => return None,
+        };
+        let replacement = Step::ArrayArms {
+            arms,
+            filter,
+            schema: Arc::new(BlockSchema::new(vec![element.as_ref().clone()])),
+        };
+        if has_trailing_project {
+            self.steps
+                .splice(idx..=idx + 1, std::iter::once(replacement));
+        } else {
+            self.steps[idx] = replacement;
+            if let Top::Aggregate(aggregate) = &mut self.top {
+                let mut remap = |col: usize| (col == input_width).then_some(EvalExpr::Column(0));
+                for expr in &mut aggregate.group_by {
+                    coordinator_expr::replace_columns(expr, &mut remap);
+                }
+                for call in &mut aggregate.aggregates {
+                    for arg in &mut call.args {
+                        coordinator_expr::replace_columns(arg, &mut remap);
+                    }
+                    if let Some(filter) = &mut call.filter {
+                        coordinator_expr::replace_columns(filter, &mut remap);
+                    }
+                }
+            }
+        }
+        Some(())
+    }
+
+    /** First `Step::Filter` predicate directly above the scan leaf, if any. */
+    fn leaf_filter_hint(&self) -> Option<&EvalExpr> {
+        match self.steps.first() {
+            Some(Step::Filter(predicate)) => Some(predicate),
+            _ => None,
+        }
+    }
+
     /** Scalar subplans whose values this segment's workers need. */
     fn scalar_subqueries(&self) -> Vec<SubqueryId> {
         let mut ids = Vec::new();
@@ -2773,7 +3498,21 @@ impl Segment {
                     ids.push(*id);
                     ids.extend(scalar_subquery_refs(subject));
                 }
+                Step::Filter(EvalExpr::InSubqueryRow { subjects, id, .. }) => {
+                    ids.push(*id);
+                    for subject in subjects {
+                        ids.extend(scalar_subquery_refs(subject));
+                    }
+                }
                 Step::TupleGroups { .. } => {}
+                Step::ArrayArms { arms, filter, .. } => {
+                    for arm in arms {
+                        ids.extend(scalar_subquery_refs(arm));
+                    }
+                    if let Some(predicate) = filter {
+                        ids.extend(scalar_subquery_refs(predicate));
+                    }
+                }
                 Step::Filter(predicate) | Step::Expand(predicate, _) => {
                     ids.extend(scalar_subquery_refs(predicate))
                 }
@@ -2820,6 +3559,9 @@ impl Segment {
             match step {
                 Step::Filter(predicate) => {
                     block = super::block::filtered(&block, predicate, ctx)?;
+                    if block.rows() == 0 {
+                        return Ok(true);
+                    }
                 }
                 Step::TupleGroups { arms, schema } => {
                     for fields in arms {
@@ -2831,6 +3573,44 @@ impl Segment {
                         let arm = block.project(schema.clone(), columns)?;
                         if !Self::apply_block(&steps[i + 1..], arm, ctx, each)? {
                             return Ok(false);
+                        }
+                    }
+                    return Ok(true);
+                }
+                Step::ArrayArms {
+                    arms,
+                    filter,
+                    schema,
+                } => {
+                    let element = &schema.types()[0];
+                    for arm in arms {
+                        let chunk_rows = if matches!(arm, EvalExpr::Column(_)) && filter.is_none() {
+                            block.rows().max(1)
+                        } else {
+                            8192
+                        };
+                        let mut start = 0;
+                        while start < block.rows() {
+                            let end = (start + chunk_rows).min(block.rows());
+                            let slice = if start == 0 && end == block.rows() {
+                                block.clone()
+                            } else {
+                                block.slice(start..end)?
+                            };
+                            let col = eval_block(arm, element, &slice, ctx)?;
+                            let mut arm_block = slice.project(schema.clone(), vec![Some(col)])?;
+                            if let Some(predicate) = filter {
+                                arm_block = super::block::filtered(&arm_block, predicate, ctx)?;
+                                if arm_block.rows() == 0 {
+                                    start = end;
+                                    continue;
+                                }
+                            }
+                            coordinator_functions::TableFunctionContext::check_deadline(ctx)?;
+                            if !Self::apply_block(&steps[i + 1..], arm_block, ctx, each)? {
+                                return Ok(false);
+                            }
+                            start = end;
                         }
                     }
                     return Ok(true);
@@ -3031,6 +3811,8 @@ struct Shared {
     spill: Option<Arc<SpillManager>>,
     worker_budget: u64,
     ordered: bool,
+    /** When true, each lane scans a contiguous morsel slice so ordered merges preserve scan order. */
+    ordered_morsels: bool,
     routing: std::sync::OnceLock<Option<GroupRouting>>,
 
     /** The morsels' chunks on their way to the statement's thread (rows mode). */
@@ -3193,6 +3975,11 @@ enum Outcome {
     /** Aggregate states or evaluated arguments ready for the final merge. */
     GroupRuns(super::aggregate::external::Batch),
     SortBatch(super::sort::SortBatch),
+    /** Unbounded columnar sort blocks tagged by `(morsel, row_offset)` for scan-order tie-breaking. */
+    SortBlocks {
+        blocks: Vec<(usize, u64, Block)>,
+        held: Reservation,
+    },
     /** Exact-scored addresses retained after this worker's post-filter top-k. */
     Candidates {
         items: Vec<CandidateScore>,
@@ -3212,7 +3999,29 @@ struct Workers {
     /** Their result channels, taken by [`finish`](Workers::finish). */
     handles: Vec<mpsc::Receiver<Finished>>,
     /** The statement's reduction lane starts after its scan progress is registered. */
-    inline_lane: Option<(usize, mpsc::Sender<Finished>)>,
+    inline_lane: Option<(usize, MorselIter, mpsc::Sender<Finished>)>,
+}
+
+/** Per-lane morsel assignment: dynamic stealing or a contiguous ordered slice. */
+enum MorselIter {
+    Dynamic,
+    Range(std::ops::Range<usize>),
+}
+
+impl MorselIter {
+    fn next(&mut self, shared: &Shared) -> Option<usize> {
+        match self {
+            Self::Dynamic => shared.claim(),
+            Self::Range(range) => {
+                if shared.cancel.load(Atomic::Relaxed) {
+                    return None;
+                }
+                let m = range.next()?;
+                (m < shared.morsels.len() && m < shared.failed_at.load(Atomic::Relaxed))
+                    .then_some(m)
+            }
+        }
+    }
 }
 
 impl Workers {
@@ -3242,6 +4051,7 @@ impl Workers {
             crate::worker::WorkerPool::reserve(background)?
         };
         let threads = slots.0 + usize::from(inline);
+        let total_morsels = shared.morsels.len();
         let mut workers = Workers {
             _slots: slots,
             shared: Arc::clone(shared),
@@ -3252,14 +4062,26 @@ impl Workers {
         let mut lanes = Vec::with_capacity(threads - usize::from(inline));
         for n in 0..threads {
             let shared = Arc::clone(shared);
+            let iter = if shared.ordered_morsels {
+                let start = n * total_morsels / threads;
+                let end = (n + 1) * total_morsels / threads;
+                MorselIter::Range(start..end)
+            } else {
+                MorselIter::Dynamic
+            };
             let (send, receive) = mpsc::channel();
             workers.handles.push(receive);
             if inline && n + 1 == threads {
-                workers.inline_lane = Some((n, send));
+                workers.inline_lane = Some((n, iter, send));
                 continue;
             }
             lanes.push(move || {
-                let result = work(&shared, n, inline && std::thread::current().id() == caller);
+                let result = work(
+                    &shared,
+                    n,
+                    iter,
+                    inline && std::thread::current().id() == caller,
+                );
                 drop(shared);
                 let _ = send.send(result);
             });
@@ -3282,8 +4104,8 @@ impl Workers {
      * panic was not caught.
      */
     fn finish(mut self) -> Result<Vec<Outcome>> {
-        if let Some((lane, send)) = self.inline_lane.take() {
-            let _ = send.send(work(&self.shared, lane, true));
+        if let Some((lane, iter, send)) = self.inline_lane.take() {
+            let _ = send.send(work(&self.shared, lane, iter, true));
         }
         let mut outcomes = Vec::with_capacity(self.handles.len());
         let mut first_error: Option<(u128, Error)> = None;
@@ -3322,7 +4144,7 @@ impl Drop for Workers {
  * The body of thread `n`: claim morsels and run the part over them, in the mode of the
  * part's top.
  */
-fn work(shared: &Shared, n: usize, on_caller: bool) -> Finished {
+fn work(shared: &Shared, n: usize, mut iter: MorselIter, on_caller: bool) -> Finished {
     let _process_thread = shared
         .process
         .as_ref()
@@ -3346,7 +4168,7 @@ fn work(shared: &Shared, n: usize, on_caller: bool) -> Finished {
                     rows_worker(shared, &mut ctx);
                     (Outcome::Rows, None)
                 }
-                Top::Aggregate(a) => aggregate_worker(shared, &mut ctx, a),
+                Top::Aggregate(a) => aggregate_worker(shared, &mut ctx, &mut iter, a),
                 Top::Sort {
                     keys,
                     retain,
@@ -3471,7 +4293,12 @@ fn hand_over(shared: &Shared, m: usize, block: Block) -> Result<()> {
  * The aggregate mode of a thread: fold the rows of its morsels into groups of its own,
  * noting each group's first row.
  */
-fn aggregate_worker(shared: &Shared, ctx: &mut WorkerCtx, a: &Aggregate) -> Finished {
+fn aggregate_worker(
+    shared: &Shared,
+    ctx: &mut WorkerCtx,
+    iter: &mut MorselIter,
+    a: &Aggregate,
+) -> Finished {
     if let Some(manager) = &shared.spill {
         let mut writer = super::aggregate::external::GroupWriter::new(
             a,
@@ -3479,7 +4306,7 @@ fn aggregate_worker(shared: &Shared, ctx: &mut WorkerCtx, a: &Aggregate) -> Fini
             &shared.memory,
             shared.worker_budget,
         );
-        while let Some(m) = shared.claim() {
+        while let Some(m) = iter.next(shared) {
             if let Err((row, error)) = shared.each_block(m, ctx, |ctx, i, block| {
                 let block = if let Some(strings) = &shared.strings {
                     let Some(rest) = strings.remainder(block, place(m, i))? else {
@@ -3502,13 +4329,13 @@ fn aggregate_worker(shared: &Shared, ctx: &mut WorkerCtx, a: &Aggregate) -> Fini
         };
     }
     if super::aggregate::dense_grouping(a) {
-        return aggregate_dense_worker(shared, ctx, a);
+        return aggregate_dense_worker(shared, ctx, iter, a);
     }
     if let Some(register) = super::aggregate::string_group_column(a) {
-        return aggregate_string_worker(shared, ctx, a, register);
+        return aggregate_string_worker(shared, ctx, iter, a, register);
     }
     if super::aggregate::numeric_group(a) {
-        return aggregate_numeric_worker(shared, ctx, a);
+        return aggregate_numeric_worker(shared, ctx, iter, a);
     }
     if a.group_by.is_empty()
         && a.grouping_sets.is_empty()
@@ -3516,7 +4343,7 @@ fn aggregate_worker(shared: &Shared, ctx: &mut WorkerCtx, a: &Aggregate) -> Fini
             .iter()
             .all(|call| !call.distinct && call.filter.is_none() && call.order_by.is_empty())
     {
-        return aggregate_global_worker(shared, ctx, a);
+        return aggregate_global_worker(shared, ctx, iter, a);
     }
     let mut groups = Vec::new();
     let mut typed_index = crate::hash_table::GroupTable::new(&a.group_types, &a.group_collations);
@@ -3525,7 +4352,7 @@ fn aggregate_worker(shared: &Shared, ctx: &mut WorkerCtx, a: &Aggregate) -> Fini
     let mut held = Reservation::batched(&shared.memory);
     let mut error = None;
     let mut scratch = Vec::new();
-    while let Some(m) = shared.claim() {
+    while let Some(m) = iter.next(shared) {
         let failed = guarded(|| {
             shared.each_block(m, ctx, |ctx, i, block| {
                 let block = if let Some(strings) = &shared.strings {
@@ -3710,11 +4537,17 @@ impl GroupRouting {
     }
 }
 
-fn aggregate_dense_worker(shared: &Shared, ctx: &mut WorkerCtx, a: &Aggregate) -> Finished {
+fn aggregate_dense_worker(
+    shared: &Shared,
+    ctx: &mut WorkerCtx,
+    iter: &mut MorselIter,
+    a: &Aggregate,
+) -> Finished {
     let mut groups = DenseGroups::new(a, &shared.memory);
     let mut error = None;
     let mut scratch = Vec::new();
-    let registers = if shared.total_rows.is_some_and(|rows| rows >= 1_048_576)
+    let registers = if !shared.ordered_morsels
+        && shared.total_rows.is_some_and(|rows| rows >= 1_048_576)
         && a.aggregates.iter().all(|call| {
             call.filter.is_none()
                 // Routing can change the order of additions. Keep floating results on the
@@ -3749,7 +4582,7 @@ fn aggregate_dense_worker(shared: &Shared, ctx: &mut WorkerCtx, a: &Aggregate) -
     } else {
         None
     };
-    while let Some(m) = shared.claim() {
+    while let Some(m) = iter.next(shared) {
         let failed = guarded(|| {
             shared.each_block(m, ctx, |ctx, i, block| {
                 if let Some(registers) = &registers
@@ -3796,14 +4629,19 @@ fn aggregate_dense_worker(shared: &Shared, ctx: &mut WorkerCtx, a: &Aggregate) -
     (Outcome::DenseGroups { groups }, error)
 }
 
-fn aggregate_numeric_worker(shared: &Shared, ctx: &mut WorkerCtx, a: &Aggregate) -> Finished {
+fn aggregate_numeric_worker(
+    shared: &Shared,
+    ctx: &mut WorkerCtx,
+    iter: &mut MorselIter,
+    a: &Aggregate,
+) -> Finished {
     let mut groups = Vec::new();
     let mut numeric_index = HashMap::new();
     let mut first = Vec::new();
     let mut held = Reservation::batched(&shared.memory);
     let mut error = None;
     let mut scratch = Vec::new();
-    while let Some(m) = shared.claim() {
+    while let Some(m) = iter.next(shared) {
         let failed = guarded(|| {
             shared.each_block(m, ctx, |ctx, i, block| {
                 let keys = super::block::eval_typed_with(
@@ -3855,6 +4693,7 @@ fn aggregate_numeric_worker(shared: &Shared, ctx: &mut WorkerCtx, a: &Aggregate)
 fn aggregate_string_worker(
     shared: &Shared,
     ctx: &mut WorkerCtx,
+    iter: &mut MorselIter,
     a: &Aggregate,
     register: usize,
 ) -> Finished {
@@ -3863,7 +4702,7 @@ fn aggregate_string_worker(
     let mut first = Vec::new();
     let mut held = Reservation::batched(&shared.memory);
     let mut error = None;
-    while let Some(m) = shared.claim() {
+    while let Some(m) = iter.next(shared) {
         let failed = guarded(|| {
             shared.each_block(m, ctx, |ctx, i, block| {
                 let created = super::aggregate::ingest_string_block(
@@ -3909,7 +4748,12 @@ fn aggregate_string_worker(
     )
 }
 
-fn aggregate_global_worker(shared: &Shared, ctx: &mut WorkerCtx, a: &Aggregate) -> Finished {
+fn aggregate_global_worker(
+    shared: &Shared,
+    ctx: &mut WorkerCtx,
+    iter: &mut MorselIter,
+    a: &Aggregate,
+) -> Finished {
     let mut groups = vec![GroupState::new(Vec::new(), &a.aggregates)];
     let mut index = HashMap::new();
     index.insert(Vec::new(), 0);
@@ -3921,7 +4765,73 @@ fn aggregate_global_worker(shared: &Shared, ctx: &mut WorkerCtx, a: &Aggregate) 
     }
     let mut error = None;
     let mut scratch = Vec::new();
-    while let Some(m) = shared.claim() {
+    // For global `count()` / `count(*)` over a single `Step::Filter`, count truthy rows
+    // directly without building a `RowSelection::Indices` or projecting a filtered block.
+    if super::aggregate::is_row_count_only(a)
+        && let [Step::Filter(predicate)] = shared.segment.steps.as_slice()
+    {
+        let Some(schema) = shared.morsels.schema().cloned() else {
+            shared.failed_at.fetch_min(0, Atomic::Relaxed);
+            return (
+                Outcome::Rows,
+                Some((0, Error::internal("parallel morsel schema is unknown"))),
+            );
+        };
+        while let Some(m) = iter.next(shared) {
+            let failed = guarded(|| {
+                let mut cursor = shared.morsels.open(m).map_err(|e| (0, e))?;
+                let mut i = 0u64;
+                loop {
+                    shared.check_deadline().map_err(|e| (i, e))?;
+                    if shared.abandons(m) {
+                        return Ok(());
+                    }
+                    let block = match cursor.next_block(&schema, ctx) {
+                        Ok(Some(block)) => block,
+                        Ok(None) => return Ok(()),
+                        Err(e) => return Err((i, e)),
+                    };
+                    let rows = block.rows();
+                    if let Some(process) = &shared.process {
+                        process.add_read(rows as u64, block.estimated_bytes());
+                    }
+                    if rows > 0 {
+                        let matched = coordinator_expr::count_block_true(predicate, &block, ctx)
+                            .map_err(|e| (i, e))?;
+                        if matched > 0 {
+                            if first.is_empty() {
+                                first.push(place(m, i));
+                            }
+                            for agg in &mut groups[0].aggs {
+                                agg.acc.step_many(matched, &[], ctx).map_err(|e| (i, e))?;
+                                agg.track_heap(&mut held).map_err(|e| (i, e))?;
+                            }
+                        }
+                        i += rows as u64;
+                    }
+                }
+            });
+            if let Some((i, e)) = failed {
+                shared.failed_at.fetch_min(m, Atomic::Relaxed);
+                error = Some((place(m, i), e));
+                break;
+            }
+        }
+        if first.is_empty() {
+            first.push(0);
+        }
+        held.settle();
+        return (
+            Outcome::Groups {
+                groups,
+                index,
+                first,
+                held,
+            },
+            error,
+        );
+    }
+    while let Some(m) = iter.next(shared) {
         let failed = guarded(|| {
             shared.each_block(m, ctx, |ctx, i, block| {
                 if first.is_empty() && block.rows() > 0 {
@@ -3932,6 +4842,28 @@ fn aggregate_global_worker(shared: &Shared, ctx: &mut WorkerCtx, a: &Aggregate) 
                         groups[0].aggs[position]
                             .acc
                             .step(&[Value::UInt64(sum)], ctx)?;
+                        groups[0].aggs[position].track_heap(&mut held)?;
+                        continue;
+                    }
+                    if block.rows() != 0
+                        && let Some(sum) = super::aggregate::f64_linear_sum(call, &block)?
+                    {
+                        groups[0].aggs[position]
+                            .acc
+                            .step(&[Value::Float64(sum)], ctx)?;
+                        groups[0].aggs[position].track_heap(&mut held)?;
+                        continue;
+                    }
+                    if block.rows() != 0
+                        && !call.distinct
+                        && call.filter.is_none()
+                        && call.order_by.is_empty()
+                        && let [arg] = call.args.as_slice()
+                        && call.arg_types[0].remove_nullable() == &DataType::Float64
+                        && let Some((sum, count)) =
+                            coordinator_expr::reduce_dense_f64_sum_count(arg, &block)
+                        && groups[0].aggs[position].acc.step_f64_sum_count(sum, count)
+                    {
                         groups[0].aggs[position].track_heap(&mut held)?;
                         continue;
                     }
@@ -4170,6 +5102,32 @@ fn sort_block_worker(
     )
 }
 
+fn sort_unbounded_block_worker(shared: &Shared, ctx: &mut WorkerCtx) -> Finished {
+    let mut held = Reservation::batched(&shared.memory);
+    let mut blocks: Vec<(usize, u64, Block)> = Vec::new();
+    let mut error = None;
+    while let Some(m) = shared.claim() {
+        let failed = guarded(|| {
+            shared.each_block(m, ctx, |_, i, block| {
+                if block.rows() == 0 {
+                    return Ok(true);
+                }
+                let compacted = super::column_sort::compact_sparse_block(block)?;
+                held.grow(compacted.allocated_bytes())?;
+                blocks.push((m, i, compacted));
+                Ok(true)
+            })
+        });
+        if let Some((i, e)) = failed {
+            shared.failed_at.fetch_min(m, Atomic::Relaxed);
+            error = Some((place(m, i), e));
+            break;
+        }
+    }
+    held.settle();
+    (Outcome::SortBlocks { blocks, held }, error)
+}
+
 fn sort_worker(
     shared: &Shared,
     ctx: &mut WorkerCtx,
@@ -4177,11 +5135,11 @@ fn sort_worker(
     types: &[DataType],
     retain: Option<usize>,
 ) -> Finished {
-    if let Some(retain) = retain
-        && shared.spill.is_none()
-        && shared.morsels.schema().is_some()
-    {
-        return sort_block_worker(shared, ctx, keys, retain);
+    if shared.spill.is_none() && shared.morsels.schema().is_some() {
+        if let Some(retain) = retain {
+            return sort_block_worker(shared, ctx, keys, retain);
+        }
+        return sort_unbounded_block_worker(shared, ctx);
     }
     let mut buffer = super::sort::SortBuffer::new(
         keys,
@@ -4226,8 +5184,14 @@ fn candidate_worker(shared: &Shared, ctx: &mut WorkerCtx) -> Finished {
     let mut error = None;
     while let Some(m) = shared.claim() {
         let failed = guarded(|| {
+            let skip_filters = morsels.inline_filter_applied();
+            let filter_cols: &[usize] = if skip_filters {
+                &[]
+            } else {
+                &plan.filter_columns
+            };
             let mut cursor = morsels
-                .open_candidates(m, &plan.filter_columns, &shared.memory)
+                .open_candidates(m, filter_cols, &shared.memory)
                 .map_err(|error| (0, error))?;
             let mut position = 0u64;
             loop {
@@ -4248,13 +5212,16 @@ fn candidate_worker(shared: &Shared, ctx: &mut WorkerCtx) -> Finished {
                     );
                 }
                 let mut keep = true;
-                for predicate in &plan.filters {
-                    if truth(
-                        &eval(predicate, &candidate.row, ctx).map_err(|error| (position, error))?,
-                    ) != Some(true)
-                    {
-                        keep = false;
-                        break;
+                if !skip_filters {
+                    for predicate in &plan.filters {
+                        if truth(
+                            &eval(predicate, &candidate.row, ctx)
+                                .map_err(|error| (position, error))?,
+                        ) != Some(true)
+                        {
+                            keep = false;
+                            break;
+                        }
                     }
                 }
                 if keep {
@@ -4606,6 +5573,16 @@ impl EvalContext for WorkerCtx<'_> {
         self.prepared(id)?.contains_column(probe, negated, ty)
     }
 
+    fn eval_in_subquery_columns(
+        &mut self,
+        id: SubqueryId,
+        probe: &[Column],
+        negated: bool,
+        ty: &DataType,
+    ) -> Result<Option<Column>> {
+        self.prepared(id)?.contains_row_columns(probe, negated, ty)
+    }
+
     fn eval_in_subquery_row(
         &mut self,
         id: SubqueryId,
@@ -4613,5 +5590,127 @@ impl EvalContext for WorkerCtx<'_> {
         _: &[Value],
     ) -> Result<Option<bool>> {
         self.prepared(id)?.contains_row(probe)
+    }
+}
+
+/**
+ * Substitute already-evaluated uncorrelated scalar subqueries into a parallel segment's
+ * expressions as `EvalExpr::Literal`, folding trivial identity casts so SIMD literal
+ * filters and inline candidate pushdown fire without per-block subquery evaluation.
+ */
+fn inline_prepared_scalars(segment: &mut Segment, prepared: &[Option<PreparedSubquery>]) {
+    for step in &mut segment.steps {
+        match step {
+            Step::Filter(expr) | Step::Expand(expr, _) => inline_scalar_expr(expr, prepared),
+            Step::Project { exprs, .. } => {
+                for expr in exprs {
+                    inline_scalar_expr(expr, prepared);
+                }
+            }
+            Step::TupleGroups { arms, .. } => {
+                for arm in arms {
+                    for expr in arm {
+                        inline_scalar_expr(expr, prepared);
+                    }
+                }
+            }
+            Step::ArrayArms { arms, filter, .. } => {
+                for arm in arms {
+                    inline_scalar_expr(arm, prepared);
+                }
+                if let Some(predicate) = filter {
+                    inline_scalar_expr(predicate, prepared);
+                }
+            }
+        }
+    }
+    match &mut segment.top {
+        Top::Aggregate(a) => {
+            for expr in &mut a.group_by {
+                inline_scalar_expr(expr, prepared);
+            }
+            for call in &mut a.aggregates {
+                for expr in &mut call.args {
+                    inline_scalar_expr(expr, prepared);
+                }
+                if let Some(filter) = &mut call.filter {
+                    inline_scalar_expr(filter, prepared);
+                }
+            }
+        }
+        Top::Sort { keys, .. } => {
+            for key in keys {
+                inline_scalar_expr(&mut key.expr, prepared);
+            }
+        }
+        Top::Rows | Top::Distinct { .. } => {}
+    }
+}
+
+fn inline_scalar_expr(expr: &mut EvalExpr, prepared: &[Option<PreparedSubquery>]) {
+    coordinator_expr::replace_expr(expr, &mut |node| match node {
+        EvalExpr::ScalarSubquery(id) => match prepared.get(*id) {
+            Some(Some(PreparedSubquery::Row {
+                scalar: Ok(value), ..
+            })) => Some(EvalExpr::Literal(value.clone())),
+            _ => None,
+        },
+        EvalExpr::Cast { operand, caster } => {
+            if let EvalExpr::ScalarSubquery(id) = operand.as_ref()
+                && let Some(Some(PreparedSubquery::Row {
+                    scalar: Ok(value), ..
+                })) = prepared.get(*id)
+                && let Ok(casted) = caster.cast(value.clone())
+            {
+                Some(EvalExpr::Literal(casted))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    });
+}
+
+fn flatten_and_conjuncts(expr: &EvalExpr, out: &mut Vec<EvalExpr>) {
+    if let EvalExpr::And(left, right) = expr {
+        flatten_and_conjuncts(left, out);
+        flatten_and_conjuncts(right, out);
+    } else {
+        out.push(expr.clone());
+    }
+}
+
+fn conjoin_exprs(exprs: Vec<EvalExpr>) -> Option<EvalExpr> {
+    let mut it = exprs.into_iter();
+    let mut acc = it.next()?;
+    for expr in it {
+        acc = EvalExpr::And(Box::new(acc), Box::new(expr));
+    }
+    Some(acc)
+}
+
+/** Return a direct `Filter` predicate immediately wrapping a scan leaf as a pushdown hint. */
+fn leaf_filter_hint(mut node: &PlanNode) -> Option<&EvalExpr> {
+    loop {
+        match node {
+            PlanNode::Filter { input, predicate } => {
+                if matches!(
+                    input.as_ref(),
+                    PlanNode::SeqScan(_) | PlanNode::SortingKeyScan(_)
+                ) {
+                    return Some(predicate);
+                }
+                node = input;
+            }
+            PlanNode::Project { input, .. }
+            | PlanNode::Limit { input, .. }
+            | PlanNode::Sort { input, .. }
+            | PlanNode::Distinct { input, .. }
+            | PlanNode::Parallel { input } => node = input,
+            PlanNode::Aggregate(a) => node = &a.input,
+            PlanNode::DistinctOn(d) => node = &d.input,
+            PlanNode::LimitBy(lb) => node = &lb.input,
+            _ => return None,
+        }
     }
 }

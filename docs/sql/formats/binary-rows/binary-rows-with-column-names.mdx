@@ -1,0 +1,46 @@
+---
+title: "binary_rows_with_column_names"
+description: "Read and write row-by-row binary streams prefixed with an LEB128 column count and column names."
+language: en
+navigation:
+  label: "binary_rows_with_column_names"
+---
+
+# `binary_rows_with_column_names`
+
+| Input | Output | Auto-Detected Extension |
+| :---: | :---: | --- |
+| ✅ | ✅ | — |
+
+## Description
+
+The `binary_rows_with_column_names` format reads and writes compact binary rows prefixed by an LEB128 (`VarUInt`) column count and UTF-8 column names. It supports both input and output (redirect output to a file or pipe); on input, supply an explicit target schema.
+
+## Example Usage
+
+### Reading
+
+```sql
+SELECT *
+FROM file('users_named.bin', 'binary_rows_with_column_names', 'id UInt64, name String')
+ORDER BY id;
+```
+
+### Inserting Data
+
+```bash
+cat users_named.bin | coordinator-db --query "INSERT INTO users FORMAT binary_rows_with_column_names"
+```
+
+### Exporting Data
+
+```bash
+coordinator-db --query \
+  "SELECT id, name FROM users ORDER BY id FORMAT binary_rows_with_column_names" \
+  > users_named.bin
+```
+
+## Related
+
+- [`binary_rows`](./binary-rows.mdx) — headerless input-only binary rows and wire encoding table
+- [`binary_rows_with_column_names_and_types`](./binary-rows-with-column-names-and-types.mdx) — self-describing binary rows with types

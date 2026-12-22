@@ -1,0 +1,132 @@
+---
+title: "JSON Functions"
+description: "Validate JSON strings, extract typed values and keys, merge JSON objects, and serialize values to JSON."
+language: en
+navigation:
+  label: "JSON"
+---
+
+# JSON Functions
+
+Functions for validating JSON strings, extracting values by nested keys and 1-based array indexes, merging JSON objects, and serializing CoordinatorDB values to JSON text.
+
+## Examples
+
+Validate and extract fields from a JSON string:
+
+```sql
+SELECT
+    is_valid_json('{"user": {"name": "Ada", "age": 36}}') AS valid,
+    json_extract_string('{"user": {"name": "Ada", "age": 36}}', 'user', 'name') AS name,
+    json_extract_int('{"user": {"name": "Ada", "age": 36}}', 'user', 'age') AS age;
+```
+
+::: sql-output
+| valid | name | age |
+| ---: | --- | ---: |
+| 1 | Ada | 36 |
+:::
+
+Extract arrays, keys, lengths, and navigate 1-based or negative array indexes:
+
+```sql
+SELECT
+    json_extract('{"tags": ["sql", "fast"]}', 'tags', 'Array(String)') AS tags,
+    json_length('{"tags": ["sql", "fast"]}', 'tags') AS tag_count,
+    json_extract_keys('{"a": 1, "b": 2}') AS keys,
+    json_extract_string('{"items": [{"sku": "A1"}, {"sku": "B2"}]}', 'items', -1, 'sku') AS last_sku;
+```
+
+::: sql-output
+| tags | tag_count | keys | last_sku |
+| --- | ---: | --- | --- |
+| `['sql','fast']` | 2 | `['a','b']` | B2 |
+:::
+
+Merge JSON objects (RFC 7396) and serialize values to JSON:
+
+```sql
+SELECT
+    json_merge_patch('{"a": 1, "b": 2}', '{"b": 3, "c": 4}') AS merged,
+    to_json_string(map('k', [1, 2, 3])) AS encoded;
+```
+
+::: sql-output
+| merged | encoded |
+| --- | --- |
+| `{"a":1,"b":3,"c":4}` | `{"k":[1,2,3]}` |
+:::
+
+## Reference
+
+All functions below are case-sensitive unless marked `case-insensitive`.
+
+<ParamField name="is_valid_json(s)" type="UInt8">
+  Returns `1` if `s` is valid JSON, else `0`. Example: `is_valid_json('{"user": {"name": "Ada", "age": 36}}')` → `1`.
+</ParamField>
+
+<ParamField name="json_has_path(s[, key_or_idx, ...])" type="UInt8">
+  Returns `1` if the path exists, else `0`. Example: `json_has_path('{"user": {"name": "Ada"}}', 'user', 'name')` → `1`.
+</ParamField>
+
+<ParamField name="json_type(s[, key_or_idx, ...])" type="String">
+  JSON value kind (`Null`, `String`, `Array`, `Bool`, `Double`, `Int64`, `UInt64`, `Object`). Example: `json_type('{"a": "hello"}', 'a')` → `'String'`.
+</ParamField>
+
+<ParamField name="json_length(s[, key_or_idx, ...])" type="UInt64">
+  Element count of a JSON array or key count of a JSON object (`0` if scalar or missing). Example: `json_length('{"tags": ["sql", "fast"]}', 'tags')` → `2`.
+</ParamField>
+
+<ParamField name="json_array_length(s)" type="Nullable(UInt64)" post={["case-insensitive"]}>
+  Length of a top-level JSON array, or `NULL` if not an array. Example: `json_array_length('[10, 20, 30]')` → `3`.
+</ParamField>
+
+<ParamField name="json_extract(s[, key_or_idx, ...], 'Type')" type="Type">
+  Extracts a value converted to `'Type'` (returns `'Type'`'s default if missing). Example: `json_extract('{"tags": ["sql", "fast"]}', 'tags', 'Array(String)')` → `['sql','fast']`.
+</ParamField>
+
+<ParamField name="json_extract_string(s[, key_or_idx, ...])" type="String">
+  Extracts a string (`''` if missing or not a string). Example: `json_extract_string('{"user": {"name": "Ada", "age": 36}}', 'user', 'name')` → `'Ada'`.
+</ParamField>
+
+<ParamField name="json_extract_int(s[, key_or_idx, ...])" type="Int64">
+  Extracts `Int64` (`0` if missing or incompatible). Example: `json_extract_int('{"user": {"name": "Ada", "age": 36}}', 'user', 'age')` → `36`.
+</ParamField>
+
+<ParamField name="json_extract_float(s[, key_or_idx, ...])" type="Float64">
+  Extracts `Float64` (`0` if missing or incompatible). Example: `json_extract_float('{"price": 19.5}', 'price')` → `19.5`.
+</ParamField>
+
+<ParamField name="json_extract_bool(s[, key_or_idx, ...])" type="UInt8">
+  Extracts `1` or `0` (`0` if missing). Example: `json_extract_bool('{"active": true}', 'active')` → `1`.
+</ParamField>
+
+<ParamField name="json_extract_raw(s[, key_or_idx, ...])" type="String">
+  Extracts the raw JSON substring (`''` if missing). Example: `json_extract_raw('{"a": [1, 2]}', 'a')` → `'[1,2]'`.
+</ParamField>
+
+<ParamField name="json_extract_array_raw(s[, key_or_idx, ...])" type="Array(String)">
+  Returns each element of a JSON array as raw JSON strings. Example: `json_extract_array_raw('{"b": [-100, 200.5, "hello"]}', 'b')` → `['-100','200.5','"hello"']`.
+</ParamField>
+
+<ParamField name="json_extract_keys(s[, key_or_idx, ...])" type="Array(String)">
+  Object keys as an array of strings. Example: `json_extract_keys('{"a": 1, "b": 2}')` → `['a','b']`.
+</ParamField>
+
+<ParamField name="json_extract_keys_and_values(s[, ...], 'ValType')" type="Array(Tuple(String, ValType))">
+  Object key-value pairs as an array of tuples. Example: `json_extract_keys_and_values('{"x": {"a": 5, "b": 7}}', 'x', 'Int8')` → `[('a',5),('b',7)]`.
+</ParamField>
+
+<ParamField name="json_merge_patch(j1, j2[, ...])" type="String">
+  Merges JSON objects sequentially (RFC 7396). Example: `json_merge_patch('{"a": 1, "b": 2}', '{"b": 3, "c": 4}')` → `'{"a":1,"b":3,"c":4}'`.
+</ParamField>
+
+<ParamField name="to_json_string(val)" type="String">
+  Serializes any CoordinatorDB value to JSON text. Example: `to_json_string(map('k', [1, 2, 3]))` → `'{"k":[1,2,3]}'`.
+</ParamField>
+
+## Notes
+
+- Array indexes in path arguments are **1-based**, and negative indexes count from the end (`-1` is the last element).
+- Missing or incompatible values return the target type's default (`''`, `0`, `[]`, or `NULL` for `Nullable(...)`) instead of raising an error.
+- If you store JSON objects in a table and query fields often, prefer the native [JSON Type](../data-types/json.mdx) over storing raw JSON in a `String` column.

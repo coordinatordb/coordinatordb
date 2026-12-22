@@ -1,0 +1,52 @@
+---
+title: "Table (table)"
+description: "Format query results as an aligned Unicode box-drawn table for interactive terminals and readable text reports."
+language: en
+navigation:
+  label: "table"
+---
+
+# Table (`table`)
+
+`table` is an **output-only** format that renders query results as a compact, box-drawn Unicode table with column names embedded in the top border and type-aware column alignment. It is the default output format for interactive CLI sessions.
+
+| Input | Output | Auto-Detected Extension |
+| :---: | :---: | --- |
+| 🚫 | ✅ | — |
+
+## Usage
+
+Request `FORMAT table` explicitly in SQL, over HTTP, or in CLI batch mode (where the default is `tsv`):
+
+```sql
+SELECT 1000 AS n, 'Alice' AS name, NULL AS note
+FORMAT table;
+```
+
+```text
+┌────n─┬─name──┬─note─┐
+│ 1000 │ Alice │ ᴺᵁᴸᴸ │
+└──────┴───────┴──────┘
+```
+
+From the CLI in batch mode:
+
+```bash
+coordinator-db --format table --query "SELECT id, name, amount FROM orders ORDER BY id LIMIT 5"
+```
+
+Over HTTP:
+
+```bash
+curl "http://127.0.0.1:24702/?query=SELECT%201000%20AS%20n,%20'Alice'%20AS%20name%20FORMAT%20table"
+```
+
+## Formatting Rules
+
+- **Alignment**: Numeric types, `Decimal`, `Date`, `Date32`, `DateTime`, `DateTime64`, `Time`, and `Time64` columns (and their header names) are right-aligned. All other types (`String`, `Bool`, `UUID`, nested types, etc.) are left-aligned.
+- **Column width**: Measured in visible terminal display columns (full-width CJK characters count as 2 columns) across all result rows so borders stay aligned.
+- **`NULL` display**: Rendered as `ᴺᵁᴸᴸ` so missing values are visually distinct from the string `'NULL'`.
+- **Terminal safety**: Control characters and newlines inside strings and column names are escaped so every row occupies a single terminal line.
+- **Empty results**: Queries that return zero rows print `Ok.` without an empty box in the interactive CLI.
+
+For wide tables with many columns or long text fields, see [One Field Per Line](./one-field-per-line.mdx).

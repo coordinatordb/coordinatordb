@@ -39,11 +39,20 @@ fn memory() -> Arc<dyn StorageEngine> {
     )
 }
 
+fn vector_store() -> Arc<dyn StorageEngine> {
+    Arc::clone(
+        builtin_registry()
+            .engine("VectorStore")
+            .expect("VectorStore is built in"),
+    )
+}
+
 fn engines() -> Vec<Arc<dyn StorageEngine>> {
     vec![
         Arc::new(engine_conformance::testlog::TestLog),
         merge_columns(),
         memory(),
+        vector_store(),
     ]
 }
 
@@ -55,6 +64,7 @@ fn broken_engines() -> Vec<Arc<dyn StorageEngine>> {
         )),
         Arc::new(Broken::new(merge_columns(), Fault::LosesRow)),
         Arc::new(Broken::new(memory(), Fault::LosesRow)),
+        Arc::new(Broken::new(vector_store(), Fault::LosesRow)),
     ]
 }
 

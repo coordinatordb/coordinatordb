@@ -8,113 +8,28 @@ navigation:
 
 # Install on macOS
 
-CoordinatorDB runs on **Apple Silicon (`arm64`)** and **Intel (`x86_64`)** Macs. Choose the native single executable (`coordinator-db`), the official Docker image, or [Homebrew](https://github.com/coordinatordb/homebrew-tap).
+CoordinatorDB supports **Apple Silicon (`arm64`)** and **Intel (`x86_64`)** Macs.
 
 <Tabs>
   <Tab title="Single Binary">
-    <Steps>
-      <Step title="Download the `coordinator-db` binary">
-        Run the official installer script in your terminal. It detects your Mac architecture (`arm64` or `x86_64`), downloads the latest release, and verifies its SHA-256 checksum:
+    Download the latest release binary (auto-detects architecture and verifies SHA-256) and install it into `PATH`:
 
-        ```bash
-        curl -fsSL https://coordinatordb.com/install | bash
-        ```
-      </Step>
+    ```bash
+    curl -fsSL https://coordinatordb.com/install | bash
+    sudo mkdir -p /usr/local/bin && sudo mv coordinator-db /usr/local/bin/
+    coordinator-db --version
+    ```
 
-      <Step title="Add `coordinator-db` to your `PATH`">
-        Move the downloaded executable into `/usr/local/bin` so you can run it from any directory:
+    Start the server and connect with `coordinator-db client` (or open `http://127.0.0.1:24702/play`):
 
-        ```bash
-        sudo mkdir -p /usr/local/bin && sudo mv coordinator-db /usr/local/bin/
-        ```
-      </Step>
-
-      <Step title="Verify the installation">
-        Confirm the binary is on your `PATH` and check its version:
-
-        ```bash
-        coordinator-db --version
-        ```
-
-        You should see output similar to:
-
-        ```text
-        coordinator-db 0.1.20
-        ```
-      </Step>
-
-      <Step title="Start a local database server">
-        Start CoordinatorDB with a persistent data directory:
-
-        ```bash
-        coordinator-db serve --path ./my-db
-        ```
-
-        To run it in the background instead, use `coordinator-db start --path ./my-db` (check with `status`, stop with `stop`).
-      </Step>
-
-      <Step title="Connect and run your first query">
-        Open the interactive SQL console in a second terminal tab:
-
-        ```bash
-        coordinator-db client
-        ```
-
-        Or open the built-in browser Playground at `http://127.0.0.1:24702/play`.
-      </Step>
-
-      <Step title="Execute">
-        Now you can execute SQL statements in the interactive shell:
-
-        <AccordionGroup>
-          <Accordion title="Create a table">
-            Create a table for users:
-
-            ```sql
-            CREATE TABLE users (
-                id UInt64,
-                username String
-            ) ORDER BY id;
-            ```
-          </Accordion>
-
-          <Accordion title="Insert data">
-            Insert some data into the `users` table:
-
-            ```sql
-            INSERT INTO users VALUES
-                (1, 'alice'),
-                (2, 'bob');
-            ```
-          </Accordion>
-
-          <Accordion title="Query data">
-            Query all users from the table:
-
-            ```sql
-            SELECT id, username FROM users ORDER BY id;
-            ```
-
-            This will return:
-
-            ```text
-            +----+----------+
-            | id | username |
-            +----+----------+
-            | 1  | alice    |
-            | 2  | bob      |
-            +----+----------+
-            ```
-          </Accordion>
-        </AccordionGroup>
-      </Step>
-    </Steps>
+    ```bash
+    coordinator-db serve --path ./my-db
+    # Or background daemon: coordinator-db start|status|stop --path ./my-db
+    ```
 
     ### Update or Remove
 
-    To upgrade to the latest release, repeat steps 1 and 2 above.
-
-    To uninstall CoordinatorDB, remove the binary:
+    Re-run the download and move commands to upgrade. To uninstall:
 
     ```bash
     sudo rm /usr/local/bin/coordinator-db
@@ -122,193 +37,47 @@ CoordinatorDB runs on **Apple Silicon (`arm64`)** and **Intel (`x86_64`)** Macs.
   </Tab>
 
   <Tab title="Docker">
-    <Steps>
-      <Step title="Start Docker Desktop">
-        Make sure [Docker Desktop for Mac](https://www.docker.com/products/docker-desktop/) (or OrbStack / Colima) is running. The official image supports both Apple Silicon (`linux/arm64`) and Intel (`linux/amd64`) natively.
-      </Step>
+    With [Docker Desktop](https://www.docker.com/products/docker-desktop/) (or OrbStack / Colima) running, start a native `linux/arm64` or `linux/amd64` container from Docker Hub (or `ghcr.io/coordinatordb/coordinatordb:latest`):
 
-      <Step title="Pull and run the container">
-        Start a persistent container from Docker Hub (or replace the image with `ghcr.io/coordinatordb/coordinatordb:latest`):
+    ```bash
+    docker run -d \
+      --name coordinatordb \
+      -p 127.0.0.1:24700:24700 \
+      -v coordinatordb-data:/var/lib/coordinatordb \
+      coordinatordb/coordinatordb:latest
 
-        ```bash
-        docker run -d \
-          --name coordinatordb \
-          -p 127.0.0.1:24700:24700 \
-          -v coordinatordb-data:/var/lib/coordinatordb \
-          coordinatordb/coordinatordb:latest
-        ```
-      </Step>
+    docker ps --filter name=coordinatordb
+    docker exec -it coordinatordb coordinator-db client
+    ```
 
-      <Step title="Verify the container is healthy">
-        ```bash
-        docker ps --filter name=coordinatordb
-        ```
-      </Step>
-
-      <Step title="Connect with the interactive SQL console">
-        ```bash
-        docker exec -it coordinatordb coordinator-db client
-        ```
-      </Step>
-
-      <Step title="Execute">
-        Now you can execute SQL statements in the interactive shell:
-
-        <AccordionGroup>
-          <Accordion title="Create a table">
-            Create a table for users:
-
-            ```sql
-            CREATE TABLE users (
-                id UInt64,
-                username String
-            ) ORDER BY id;
-            ```
-          </Accordion>
-
-          <Accordion title="Insert data">
-            Insert some data into the `users` table:
-
-            ```sql
-            INSERT INTO users VALUES
-                (1, 'alice'),
-                (2, 'bob');
-            ```
-          </Accordion>
-
-          <Accordion title="Query data">
-            Query all users from the table:
-
-            ```sql
-            SELECT id, username FROM users ORDER BY id;
-            ```
-
-            This will return:
-
-            ```text
-            +----+----------+
-            | id | username |
-            +----+----------+
-            | 1  | alice    |
-            | 2  | bob      |
-            +----+----------+
-            ```
-          </Accordion>
-        </AccordionGroup>
-      </Step>
-    </Steps>
-
-    For pinned tags, GHCR mirrors, and mounting custom `config.xml` / `users.xml`, see [Install with Docker](./docker.mdx).
+    See [Install with Docker](./docker.mdx) for pinned tags, GHCR mirrors, and mounting `config.xml` / `users.xml`.
   </Tab>
 
   <Tab title="Homebrew">
-    <Steps>
-      <Step title="Install with Homebrew">
-        Install `coordinator-db` from the official [CoordinatorDB Homebrew tap](https://github.com/coordinatordb/homebrew-tap):
+    Install from the [CoordinatorDB Homebrew tap](https://github.com/coordinatordb/homebrew-tap):
 
-        ```bash
-        brew install coordinatordb/tap/coordinatordb
-        ```
-      </Step>
+    ```bash
+    brew install coordinatordb/tap/coordinatordb
+    coordinator-db --version
+    ```
 
-      <Step title="Verify the installation">
-        Confirm the binary is on your `PATH` and check its version:
+    Start in the foreground or as a `brew services` background service (data directory: `$(brew --prefix)/var/coordinatordb`):
 
-        ```bash
-        coordinator-db --version
-        ```
+    ```bash
+    coordinator-db serve --path ./my-db
+    # Or:
+    brew services start coordinatordb
+    ```
 
-        You should see output similar to:
-
-        ```text
-        coordinator-db 0.1.22
-        ```
-      </Step>
-
-      <Step title="Start a local database server">
-        Run CoordinatorDB in the foreground with a data directory:
-
-        ```bash
-        coordinator-db serve --path ./my-db
-        ```
-
-        Or run it as a managed background service with `brew services` (data is stored in `$(brew --prefix)/var/coordinatordb`):
-
-        ```bash
-        brew services start coordinatordb
-        ```
-      </Step>
-
-      <Step title="Connect and run your first query">
-        Open the interactive SQL console in a second terminal tab:
-
-        ```bash
-        coordinator-db client
-        ```
-
-        Or open the built-in browser Playground at `http://127.0.0.1:24702/play`.
-      </Step>
-
-      <Step title="Execute">
-        Now you can execute SQL statements in the interactive shell:
-
-        <AccordionGroup>
-          <Accordion title="Create a table">
-            Create a table for users:
-
-            ```sql
-            CREATE TABLE users (
-                id UInt64,
-                username String
-            ) ORDER BY id;
-            ```
-          </Accordion>
-
-          <Accordion title="Insert data">
-            Insert some data into the `users` table:
-
-            ```sql
-            INSERT INTO users VALUES
-                (1, 'alice'),
-                (2, 'bob');
-            ```
-          </Accordion>
-
-          <Accordion title="Query data">
-            Query all users from the table:
-
-            ```sql
-            SELECT id, username FROM users ORDER BY id;
-            ```
-
-            This will return:
-
-            ```text
-            +----+----------+
-            | id | username |
-            +----+----------+
-            | 1  | alice    |
-            | 2  | bob      |
-            +----+----------+
-            ```
-          </Accordion>
-        </AccordionGroup>
-      </Step>
-    </Steps>
+    Connect with `coordinator-db client` or open `http://127.0.0.1:24702/play`.
 
     ### Update or Remove
 
-    To upgrade to the latest release:
-
     ```bash
     brew update && brew upgrade coordinatordb
-    ```
+    brew services restart coordinatordb   # if using brew services
 
-    If you run CoordinatorDB via `brew services`, restart it after upgrading (`brew services restart coordinatordb`).
-
-    To uninstall CoordinatorDB:
-
-    ```bash
+    # Uninstall
     brew services stop coordinatordb
     brew uninstall coordinatordb
     brew untap coordinatordb/tap
@@ -316,7 +85,4 @@ CoordinatorDB runs on **Apple Silicon (`arm64`)** and **Intel (`x86_64`)** Macs.
   </Tab>
 </Tabs>
 
-## Next Steps
-
-- Run your first table, import, and analytical queries in the [Quickstart](../quickstart.mdx).
-- Configure production settings, TLS, and RBAC in [Server Setup](../../server/setup.mdx).
+Continue with the [Quickstart](../quickstart.mdx) or [Server Setup](../../server/setup.mdx) for `config.xml`, `users.xml`, and TLS.

@@ -8,7 +8,7 @@ navigation:
 
 # CLI Client
 
-The `coordinator-db` binary works both as an interactive SQL console (`coordinator-db client`) and as a batch command-line runner (`--query`, `--queries-file`, positional SQL, or piped stdin).
+The `coordinator-db` binary serves as both an interactive SQL console (`coordinator-db client`) and a non-interactive batch runner (`--query`, `--queries-file`, positional SQL, or piped stdin). See [CLI Arguments](./arguments.mdx), [Console Commands](./console-commands.mdx), [Output Formats](./output-formats.mdx), and [Editing and History](./editing.mdx) for details.
 
 ## Interactive Console
 
@@ -75,9 +75,3 @@ cat users.parquet | coordinator-db --query "INSERT INTO users FORMAT parquet"
 | --- | --- |
 | `0` | Success (or `--help` / `--version`, or errors ignored via `--ignore-error`). |
 | `1` | Invalid flags, connection/auth failure, or first unignored batch SQL error. |
-
-## Next Steps
-
-- [CLI Arguments](./arguments.mdx)
-- [Console Commands](./console-commands.mdx)
-- [Output Formats](./output-formats.mdx)

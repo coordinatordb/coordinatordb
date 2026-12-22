@@ -69,6 +69,10 @@ struct CountKernel {
 }
 
 impl AggregateKernel for CountKernel {
+    fn can_skip_group(&self) -> bool {
+        true
+    }
+
     fn supports_ordered_runs(&self) -> bool {
         true
     }
@@ -82,6 +86,8 @@ impl AggregateKernel for CountKernel {
 
     fn dense_distinct_groups(&self, types: &[DataType]) -> Option<Box<dyn GroupAggregate>> {
         super::collection::unsigned_distinct_groups(types)
+            .or_else(|| super::collection::binary_distinct_groups(types))
+            .or_else(|| super::collection::float_distinct_groups(types))
     }
 
     fn dense_group_aggregate(&self) -> Option<Box<dyn GroupAggregate>> {

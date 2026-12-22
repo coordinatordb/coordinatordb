@@ -39,14 +39,16 @@ pub(crate) enum GroupTable {
     Direct {
         values: Vec<u32>,
         null: Option<u32>,
-        keys: Vec<Option<u64>>,
+        keys: Vec<u16>,
     },
     U64 {
         values: HashTable<(u64, u32)>,
         direct: Option<Vec<u32>>,
         time: Option<TimeIndex>,
         null: Option<u32>,
-        keys: Vec<Option<(u64, u64)>>,
+        keys: Vec<u64>,
+        bound: Option<u64>,
+        groups_at_last_bound: usize,
     },
     U128 {
         values: HashTable<(u128, u32)>,
@@ -55,14 +57,702 @@ pub(crate) enum GroupTable {
     },
     Bytes(BytesTable),
     NumericPair(NumericPairs),
+    TextIntPair(TextIntPairs),
 }
 
-/** A short integer and a wide identifier fit in two words. A bounded rectangle
- * of observed keys uses direct addressing. Keys outside it retain their full width. */
+/**
+ * Compact group table for a non-null `(String | FixedString, unsigned integer)` pair
+ * (in either column order) under binary collation.
+ *
+ * Distinct string labels are interned once in `labels`, while pairs `(label_id, num)` are
+ * packed into a single `u64` (`(label_id << 48) | num`) inside a flat `HashTable` whenever
+ * `label_id < 65536` and `num < 2^48`, avoiding per-group bumpalo copies and byte hashing.
+ * When `batch_limited` is used for `ORDER BY text ASC, num ASC LIMIT K`, a monotonically
+ * tightening `(bound_label, bound_num)` prunes rows guaranteed to rank strictly past `K`.
+ */
+pub(crate) struct TextIntPairs {
+    pub(crate) reversed: bool,
+    unsigned_num: bool,
+    labels: Vec<Box<[u8]>>,
+    short_label_ids: HashMap<u128, u32, FixedState>,
+    label_ids: HashMap<Box<[u8]>, u32, FixedState>,
+    keys: Vec<(u32, u64)>,
+    /** Compact L1-resident direct 2D grid (`GRID_NUMS x GRID_LABELS`) for low-cardinality
+     * unsigned pairs such as `(day, event_type)` or `(hour, event_code)` — zero hashing per row. */
+    grid: Option<(u64, Vec<u32>)>,
+    packed: HashTable<(u64, u32)>,
+    overflow: HashMap<(u32, u64), u32, FixedState>,
+    bound: Option<(u32, u64)>,
+    label_gt_bound: Vec<bool>,
+    groups_at_last_bound: usize,
+}
+
+impl TextIntPairs {
+    const GRID_LABELS: usize = 64;
+    const GRID_NUMS: usize = 256;
+
+    pub(crate) fn new(reversed: bool, unsigned_num: bool) -> Self {
+        Self {
+            reversed,
+            unsigned_num,
+            labels: Vec::new(),
+            short_label_ids: HashMap::with_hasher(FixedState::default()),
+            label_ids: HashMap::with_hasher(FixedState::default()),
+            keys: Vec::new(),
+            grid: None,
+            packed: HashTable::new(),
+            overflow: HashMap::with_hasher(FixedState::default()),
+            bound: None,
+            label_gt_bound: Vec::new(),
+            groups_at_last_bound: 0,
+        }
+    }
+
+    pub(crate) fn with_labels(reversed: bool, labels: Vec<Box<[u8]>>) -> Self {
+        let mut table = Self::new(reversed, false);
+        table.labels = labels;
+        table
+    }
+
+    pub(crate) fn labels(&self) -> &[Box<[u8]>] {
+        &self.labels
+    }
+
+    pub(crate) fn keys(&self) -> &[(u32, u64)] {
+        &self.keys
+    }
+
+    pub(crate) fn reserve_groups(&mut self, additional: usize) {
+        self.keys.reserve(additional);
+        self.packed.reserve(additional, |&(k, _)| hash_value(k));
+    }
+
+    /** Current monotonic upper bound `(&[u8], u64)` if `batch_limited` pruned keys. */
+    pub(crate) fn bound_key(&self) -> Option<(&[u8], u64)> {
+        let (lid, num) = self.bound?;
+        Some((self.labels[lid as usize].as_ref(), num))
+    }
+
+    /** Check whether group `group` strictly exceeds the local monotonic bound. */
+    pub(crate) fn exceeds_bound(&self, group: usize) -> bool {
+        let Some((bl, bn)) = self.bound else {
+            return false;
+        };
+        let (lid, num) = self.keys[group];
+        if self.reversed {
+            num > bn
+                || (num == bn
+                    && self
+                        .label_gt_bound
+                        .get(lid as usize)
+                        .copied()
+                        .unwrap_or(false))
+        } else {
+            self.label_gt_bound
+                .get(lid as usize)
+                .copied()
+                .unwrap_or(false)
+                || (lid == bl && num > bn)
+        }
+    }
+
+    #[inline]
+    fn short_label_key(bytes: &[u8]) -> Option<u128> {
+        if bytes.len() > 15 {
+            return None;
+        }
+        let mut buf = [0u8; 16];
+        buf[0] = bytes.len() as u8;
+        buf[1..1 + bytes.len()].copy_from_slice(bytes);
+        Some(u128::from_ne_bytes(buf))
+    }
+
+    #[inline]
+    fn intern_label(&mut self, bytes: &[u8], pending: &mut u64) -> u32 {
+        if let Some(key) = Self::short_label_key(bytes) {
+            if let Some(&id) = self.short_label_ids.get(&key) {
+                return id;
+            }
+            let id = self.labels.len() as u32;
+            let boxed: Box<[u8]> = bytes.into();
+            *pending +=
+                (bytes.len() + size_of::<Box<[u8]>>() + size_of::<(u128, u32)>() + 1) as u64;
+            if let Some((bl, _)) = self.bound {
+                self.label_gt_bound
+                    .push(bytes > self.labels[bl as usize].as_ref());
+            }
+            self.labels.push(boxed);
+            self.short_label_ids.insert(key, id);
+            return id;
+        }
+        if let Some(&id) = self.label_ids.get(bytes) {
+            return id;
+        }
+        let id = self.labels.len() as u32;
+        let boxed: Box<[u8]> = bytes.into();
+        *pending += (bytes.len() * 2 + size_of::<Box<[u8]>>() * 2 + size_of::<u32>() + 1) as u64;
+        if let Some((bl, _)) = self.bound {
+            self.label_gt_bound
+                .push(bytes > self.labels[bl as usize].as_ref());
+        }
+        self.labels.push(boxed.clone());
+        self.label_ids.insert(boxed, id);
+        id
+    }
+
+    /**
+     * Intern `(lid, num)` where `lid` is already a valid index in `self.labels`.
+     * Returns `(group_id, created)`.
+     */
+    #[inline]
+    pub(crate) fn intern_pair_id(
+        &mut self,
+        lid: u32,
+        num: u64,
+        next: u32,
+        pending: &mut u64,
+    ) -> (u32, bool) {
+        if self.unsigned_num
+            && self.grid.is_none()
+            && self.keys.is_empty()
+            && (lid as usize) < Self::GRID_LABELS
+        {
+            let base = num.saturating_sub(32);
+            let slots = Self::GRID_NUMS * Self::GRID_LABELS;
+            *pending += (slots * size_of::<u32>()) as u64;
+            self.grid = Some((base, vec![u32::MAX; slots]));
+        }
+        if (lid as usize) < Self::GRID_LABELS
+            && let Some((base, ref mut grid)) = self.grid
+            && let Some(off) = num.checked_sub(base)
+            && (off as usize) < Self::GRID_NUMS
+        {
+            let slot = &mut grid[(off as usize) * Self::GRID_LABELS + (lid as usize)];
+            if *slot != u32::MAX {
+                return (*slot, false);
+            }
+            *slot = next;
+            *pending += size_of::<(u32, u64)>() as u64;
+            self.keys.push((lid, num));
+            return (next, true);
+        }
+        if lid < 65_536 && num < (1u64 << 48) {
+            let packed = (u64::from(lid) << 48) | num;
+            let hash = hash_value(packed);
+            if let Some(entry) = self.packed.find(hash, |&(k, _)| k == packed) {
+                return (entry.1, false);
+            }
+            self.packed
+                .insert_unique(hash, (packed, next), |&(k, _)| hash_value(k));
+            *pending += (size_of::<(u64, u32)>() + 1 + size_of::<(u32, u64)>()) as u64;
+        } else {
+            match self.overflow.entry((lid, num)) {
+                hashbrown::hash_map::Entry::Occupied(e) => return (*e.get(), false),
+                hashbrown::hash_map::Entry::Vacant(e) => {
+                    e.insert(next);
+                    *pending +=
+                        (size_of::<((u32, u64), u32)>() + 1 + size_of::<(u32, u64)>()) as u64;
+                }
+            }
+        }
+        self.keys.push((lid, num));
+        (next, true)
+    }
+
+    /** Recompute the exact `limit`-th smallest observed `(label, num)` bound monotonically. */
+    fn tighten_bound(&mut self, limit: usize) {
+        if limit == 0 || self.keys.len() < limit {
+            return;
+        }
+        let mut counts = vec![0usize; self.labels.len()];
+        let old = self.bound;
+        for &(lid, num) in &self.keys {
+            if let Some((bl, bn)) = old
+                && (self.label_gt_bound[lid as usize] || (lid == bl && num > bn))
+            {
+                continue;
+            }
+            counts[lid as usize] += 1;
+        }
+        let mut order: Vec<u32> = (0..self.labels.len() as u32).collect();
+        order.sort_unstable_by(|&a, &b| self.labels[a as usize].cmp(&self.labels[b as usize]));
+        let mut seen = 0usize;
+        let mut chosen = None;
+        for lid in order {
+            let c = counts[lid as usize];
+            if c == 0 {
+                continue;
+            }
+            if seen + c >= limit {
+                chosen = Some((lid, limit - seen));
+                break;
+            }
+            seen += c;
+        }
+        let Some((cutoff_lid, need)) = chosen else {
+            return;
+        };
+        let mut nums = Vec::with_capacity(counts[cutoff_lid as usize]);
+        for &(lid, num) in &self.keys {
+            if lid != cutoff_lid {
+                continue;
+            }
+            if let Some((bl, bn)) = old
+                && lid == bl
+                && num > bn
+            {
+                continue;
+            }
+            nums.push(num);
+        }
+        if nums.len() < need {
+            return;
+        }
+        let (_, nth, _) = nums.select_nth_unstable(need - 1);
+        let new_num = *nth;
+        let tighter = match old {
+            None => true,
+            Some((bl, bn)) => {
+                let cmp = self.labels[cutoff_lid as usize].cmp(&self.labels[bl as usize]);
+                cmp.is_lt() || (cmp.is_eq() && new_num < bn)
+            }
+        };
+        if tighter {
+            self.bound = Some((cutoff_lid, new_num));
+            let bound_bytes = self.labels[cutoff_lid as usize].as_ref();
+            self.label_gt_bound = self
+                .labels
+                .iter()
+                .map(|label| label.as_ref() > bound_bytes)
+                .collect();
+        }
+        self.groups_at_last_bound = self.keys.len();
+    }
+
+    /** Recompute the exact `limit`-th smallest observed `(num, label)` bound monotonically. */
+    fn tighten_bound_reversed(&mut self, limit: usize) {
+        if limit == 0 || self.keys.len() < limit {
+            return;
+        }
+        let old = self.bound;
+        let mut nums = Vec::with_capacity(self.keys.len());
+        for &(lid, num) in &self.keys {
+            if let Some((_, bn)) = old
+                && (num > bn || (num == bn && self.label_gt_bound[lid as usize]))
+            {
+                continue;
+            }
+            nums.push(num);
+        }
+        if nums.len() < limit {
+            return;
+        }
+        let (_, nth, _) = nums.select_nth_unstable(limit - 1);
+        let cutoff_num = *nth;
+        let mut lt_count = 0usize;
+        let mut tie_lids = Vec::new();
+        for &(lid, num) in &self.keys {
+            if let Some((_, bn)) = old
+                && (num > bn || (num == bn && self.label_gt_bound[lid as usize]))
+            {
+                continue;
+            }
+            if num < cutoff_num {
+                lt_count += 1;
+            } else if num == cutoff_num {
+                tie_lids.push(lid);
+            }
+        }
+        let need = limit.saturating_sub(lt_count);
+        if need == 0 || tie_lids.len() < need {
+            return;
+        }
+        let labels = &self.labels;
+        let (_, &mut cutoff_lid, _) = tie_lids.select_nth_unstable_by(need - 1, |&a, &b| {
+            labels[a as usize].cmp(&labels[b as usize])
+        });
+        let tighter = match old {
+            None => true,
+            Some((bl, bn)) => {
+                cutoff_num < bn
+                    || (cutoff_num == bn
+                        && self.labels[cutoff_lid as usize] < self.labels[bl as usize])
+            }
+        };
+        if tighter {
+            self.bound = Some((cutoff_lid, cutoff_num));
+            let bound_bytes = self.labels[cutoff_lid as usize].as_ref();
+            self.label_gt_bound = self
+                .labels
+                .iter()
+                .map(|label| label.as_ref() > bound_bytes)
+                .collect();
+        }
+        self.groups_at_last_bound = self.keys.len();
+    }
+
+    /** Intern a block of `(text, int)` or `(int, text)` keys without row materialization. */
+    fn batch(&mut self, keys: &[Column], next: usize, held: &mut Reservation) -> Result<KeyBatch> {
+        let (batch, _) = self.batch_inner(keys, next, None, held)?;
+        Ok(batch)
+    }
+
+    /**
+     * Intern a block for `ORDER BY text ASC, num ASC LIMIT limit` (or `ORDER BY num ASC,
+     * text ASC LIMIT limit` when `self.reversed`), skipping rows strictly past the current
+     * monotonic `limit`-th bound. Returns `(batch, kept_rows)` where `kept_rows` is `Some`
+     * when at least one row was skipped.
+     */
+    pub(crate) fn batch_limited(
+        &mut self,
+        keys: &[Column],
+        next: usize,
+        limit: usize,
+        held: &mut Reservation,
+    ) -> Result<(KeyBatch, Option<Vec<u32>>)> {
+        self.batch_inner(keys, next, Some(limit), held)
+    }
+
+    fn batch_inner(
+        &mut self,
+        keys: &[Column],
+        next: usize,
+        limit: Option<usize>,
+        held: &mut Reservation,
+    ) -> Result<(KeyBatch, Option<Vec<u32>>)> {
+        let text_col = &keys[usize::from(self.reversed)];
+        let num_col = &keys[usize::from(!self.reversed)];
+        let limit = limit.filter(|_| self.unsigned_num);
+        let rows = text_col.len();
+        let mut pending = 0u64;
+        if let Some(limit) = limit
+            && self.bound.is_none()
+            && self.keys.len() >= limit
+        {
+            if self.reversed {
+                self.tighten_bound_reversed(limit);
+            } else {
+                self.tighten_bound(limit);
+            }
+        }
+        // When `reversed` with an active numeric bound, most rows are rejected by a single
+        // `num > bn` check without ever touching `text_col`; skip eager full-block string
+        // cycle interning in that case.
+        let lazy_reversed_text = self.reversed && limit.is_some() && self.bound.is_some();
+        let codes = if lazy_reversed_text {
+            None
+        } else {
+            text_col.map_string_cycles(|_, bytes| Ok(self.intern_label(bytes, &mut pending)))?
+        };
+        enum NumSlice<'a> {
+            DenseU64(&'a [u64]),
+            IndexedU64(&'a [u64], &'a RowSelection),
+            DenseU32(&'a [u32]),
+            IndexedU32(&'a [u32], &'a RowSelection),
+            DenseU16(&'a [u16]),
+            IndexedU16(&'a [u16], &'a RowSelection),
+            DenseU8(&'a [u8]),
+            IndexedU8(&'a [u8], &'a RowSelection),
+            DenseI64(&'a [i64]),
+            IndexedI64(&'a [i64], &'a RowSelection),
+            DenseI32(&'a [i32]),
+            IndexedI32(&'a [i32], &'a RowSelection),
+            DenseI16(&'a [i16]),
+            IndexedI16(&'a [i16], &'a RowSelection),
+            DenseI8(&'a [i8]),
+            IndexedI8(&'a [i8], &'a RowSelection),
+            DenseF64(&'a [f64]),
+            IndexedF64(&'a [f64], &'a RowSelection),
+            DenseF32(&'a [f32]),
+            IndexedF32(&'a [f32], &'a RowSelection),
+            Fallback,
+        }
+        let num_slice = match num_col.buffer() {
+            Some((buffer, selection)) => match buffer.view().values {
+                ColumnView::UInt64(v) => match selection.contiguous(v) {
+                    Some(s) => NumSlice::DenseU64(s),
+                    None => NumSlice::IndexedU64(v, selection),
+                },
+                ColumnView::UInt32(v) => match selection.contiguous(v) {
+                    Some(s) => NumSlice::DenseU32(s),
+                    None => NumSlice::IndexedU32(v, selection),
+                },
+                ColumnView::UInt16(v) => match selection.contiguous(v) {
+                    Some(s) => NumSlice::DenseU16(s),
+                    None => NumSlice::IndexedU16(v, selection),
+                },
+                ColumnView::UInt8(v) => match selection.contiguous(v) {
+                    Some(s) => NumSlice::DenseU8(s),
+                    None => NumSlice::IndexedU8(v, selection),
+                },
+                ColumnView::Int64(v) => match selection.contiguous(v) {
+                    Some(s) => NumSlice::DenseI64(s),
+                    None => NumSlice::IndexedI64(v, selection),
+                },
+                ColumnView::Int32(v) => match selection.contiguous(v) {
+                    Some(s) => NumSlice::DenseI32(s),
+                    None => NumSlice::IndexedI32(v, selection),
+                },
+                ColumnView::Int16(v) => match selection.contiguous(v) {
+                    Some(s) => NumSlice::DenseI16(s),
+                    None => NumSlice::IndexedI16(v, selection),
+                },
+                ColumnView::Int8(v) => match selection.contiguous(v) {
+                    Some(s) => NumSlice::DenseI8(s),
+                    None => NumSlice::IndexedI8(v, selection),
+                },
+                ColumnView::Float64(v) => match selection.contiguous(v) {
+                    Some(s) => NumSlice::DenseF64(s),
+                    None => NumSlice::IndexedF64(v, selection),
+                },
+                ColumnView::Float32(v) => match selection.contiguous(v) {
+                    Some(s) => NumSlice::DenseF32(s),
+                    None => NumSlice::IndexedF32(v, selection),
+                },
+                _ => NumSlice::Fallback,
+            },
+            None => NumSlice::Fallback,
+        };
+        let mut dict_memo: Option<(Vec<u32>, _, _, _, _)> = None;
+        let text_view = if codes.is_none() {
+            if let Some((buffer, selection)) = text_col.buffer() {
+                let view = buffer.view();
+                if view.nulls.is_none()
+                    && let ColumnView::Dictionary {
+                        keys: ref dict_keys,
+                        codes: dict_codes,
+                        nullable: false,
+                    } = view.values
+                    && let ColumnView::Strings { ends, bytes } = **dict_keys
+                {
+                    let count = match ends {
+                        OffsetsView::U32(e) => e.len(),
+                        OffsetsView::U64(e) => e.len(),
+                    };
+                    dict_memo = Some((vec![u32::MAX; count], ends, bytes, dict_codes, selection));
+                    None
+                } else {
+                    Some((view, selection))
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let mut batch = KeyBatch {
+            ids: Vec::with_capacity(if self.bound.is_some() {
+                rows / 16
+            } else {
+                rows
+            }),
+            created: Vec::new(),
+        };
+        let mut kept: Option<Vec<u32>> =
+            self.bound.is_some().then(|| Vec::with_capacity(rows / 16));
+        let active_bound = if limit.is_some() { self.bound } else { None };
+        // Direct-mapped 256-slot L1 stack cache eliminates HashMap probes for low-cardinality
+        // `(text, float)` and `(text, signed)` pairs without allocating heap tables.
+        let use_l1_cache = !self.unsigned_num && active_bound.is_none();
+        let mut cache_lid = [0u32; 256];
+        let mut cache_num = [0u64; 256];
+        let mut cache_id = [u32::MAX; 256];
+        #[inline]
+        fn canon_f64(v: f64) -> u64 {
+            if v.is_nan() {
+                f64::NAN.to_bits()
+            } else {
+                v.to_bits()
+            }
+        }
+        for row in 0..rows {
+            let num = match num_slice {
+                NumSlice::DenseU64(s) => s[row],
+                NumSlice::IndexedU64(v, sel) => v[sel.source_row(row)],
+                NumSlice::DenseU32(s) => u64::from(s[row]),
+                NumSlice::IndexedU32(v, sel) => u64::from(v[sel.source_row(row)]),
+                NumSlice::DenseU16(s) => u64::from(s[row]),
+                NumSlice::IndexedU16(v, sel) => u64::from(v[sel.source_row(row)]),
+                NumSlice::DenseU8(s) => u64::from(s[row]),
+                NumSlice::IndexedU8(v, sel) => u64::from(v[sel.source_row(row)]),
+                NumSlice::DenseI64(s) => s[row] as u64,
+                NumSlice::IndexedI64(v, sel) => v[sel.source_row(row)] as u64,
+                NumSlice::DenseI32(s) => (s[row] as i64) as u64,
+                NumSlice::IndexedI32(v, sel) => (v[sel.source_row(row)] as i64) as u64,
+                NumSlice::DenseI16(s) => (s[row] as i64) as u64,
+                NumSlice::IndexedI16(v, sel) => (v[sel.source_row(row)] as i64) as u64,
+                NumSlice::DenseI8(s) => (s[row] as i64) as u64,
+                NumSlice::IndexedI8(v, sel) => (v[sel.source_row(row)] as i64) as u64,
+                NumSlice::DenseF64(s) => canon_f64(s[row]),
+                NumSlice::IndexedF64(v, sel) => canon_f64(v[sel.source_row(row)]),
+                NumSlice::DenseF32(s) => canon_f64(f64::from(s[row])),
+                NumSlice::IndexedF32(v, sel) => canon_f64(f64::from(v[sel.source_row(row)])),
+                NumSlice::Fallback => u64_key(num_col, row)?,
+            };
+            if self.reversed
+                && let Some((_, bn)) = active_bound
+                && num > bn
+            {
+                continue;
+            }
+            let lid = if let Some(codes) = &codes {
+                codes[row]
+            } else if let Some((memo, ends, bytes, dict_codes, selection)) = &mut dict_memo {
+                let code = dict_codes.get(selection.source_row(row));
+                let cached = memo[code];
+                if cached != u32::MAX {
+                    cached
+                } else {
+                    let start = if code == 0 { 0 } else { ends.end(code - 1) };
+                    let id = self.intern_label(&bytes[start..ends.end(code)], &mut pending);
+                    memo[code] = id;
+                    id
+                }
+            } else if let Some((view, selection)) = &text_view {
+                let bytes = view
+                    .as_bytes(selection.source_row(row))
+                    .expect("binary string group key");
+                self.intern_label(bytes, &mut pending)
+            } else {
+                let bytes = text_col.as_bytes(row).expect("binary string group key");
+                self.intern_label(bytes, &mut pending)
+            };
+            if let Some((bl, bn)) = active_bound {
+                let exceeds = if self.reversed {
+                    num == bn && self.label_gt_bound[lid as usize]
+                } else {
+                    self.label_gt_bound[lid as usize] || (lid == bl && num > bn)
+                };
+                if exceeds {
+                    continue;
+                }
+            }
+            if use_l1_cache {
+                let slot = ((u64::from(lid).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                    ^ num.wrapping_mul(0xbf58_476d_1ce4_e5b9))
+                    >> 56) as usize;
+                let cached = cache_id[slot];
+                if cached != u32::MAX && cache_lid[slot] == lid && cache_num[slot] == num {
+                    batch.ids.push(cached);
+                    continue;
+                }
+                let next_id = checked_group_id(next + batch.created.len())?;
+                let (id, created) = self.intern_pair_id(lid, num, next_id, &mut pending);
+                if created {
+                    batch.created.push(row);
+                }
+                cache_lid[slot] = lid;
+                cache_num[slot] = num;
+                cache_id[slot] = id;
+                batch.ids.push(id);
+                continue;
+            }
+            if let Some(kept_rows) = &mut kept {
+                kept_rows.push(row as u32);
+            }
+            let next_id = checked_group_id(next + batch.created.len())?;
+            let (id, created) = self.intern_pair_id(lid, num, next_id, &mut pending);
+            if created {
+                batch.created.push(row);
+            }
+            batch.ids.push(id);
+        }
+        if let Some(limit) = limit
+            && self.keys.len() >= limit
+            && (self.bound.is_none()
+                || self.keys.len().saturating_sub(self.groups_at_last_bound) >= limit.max(256))
+        {
+            if self.reversed {
+                self.tighten_bound_reversed(limit);
+            } else {
+                self.tighten_bound(limit);
+            }
+        }
+        held.grow(pending)?;
+        // If `kept` retained every row in order, callers can use the original block directly.
+        let kept = kept.filter(|rows_vec| rows_vec.len() != rows);
+        Ok((batch, kept))
+    }
+
+    /** Materialize a contiguous slice of group keys as columnar buffers. */
+    pub(crate) fn result_columns(
+        &self,
+        types: &[DataType],
+        range: std::ops::Range<usize>,
+    ) -> Result<Vec<coordinator_columns::ColumnBuffer>> {
+        use coordinator_columns::ColumnBuffer;
+        let rows = &self.keys[range];
+        let text_ty = &types[usize::from(self.reversed)];
+        let num_ty = &types[usize::from(!self.reversed)];
+        let mut text_out = ColumnBuffer::new(text_ty);
+        text_out.reserve(rows.len());
+        for &(lid, _) in rows {
+            text_out.push_bytes(&self.labels[lid as usize])?;
+        }
+        let num_out = match num_ty {
+            DataType::UInt64 => ColumnBuffer::from_u64(rows.iter().map(|&(_, n)| n).collect()),
+            DataType::UInt32 => {
+                ColumnBuffer::from_u32(num_ty, rows.iter().map(|&(_, n)| n as u32).collect())?
+            }
+            DataType::UInt16 => {
+                ColumnBuffer::from_u16(num_ty, rows.iter().map(|&(_, n)| n as u16).collect())?
+            }
+            DataType::UInt8 => {
+                ColumnBuffer::from_u8(num_ty, rows.iter().map(|&(_, n)| n as u8).collect())?
+            }
+            DataType::Int64 => {
+                ColumnBuffer::from_i64(rows.iter().map(|&(_, n)| n as i64).collect())
+            }
+            DataType::Int32 => {
+                ColumnBuffer::from_i32(rows.iter().map(|&(_, n)| n as i32).collect())
+            }
+            DataType::Int16 => {
+                ColumnBuffer::from_i16(rows.iter().map(|&(_, n)| n as i16).collect())
+            }
+            DataType::Int8 => ColumnBuffer::from_i8(rows.iter().map(|&(_, n)| n as i8).collect()),
+            DataType::Float64 => {
+                ColumnBuffer::from_f64(rows.iter().map(|&(_, n)| f64::from_bits(n)).collect())
+            }
+            DataType::Float32 => ColumnBuffer::from_f32(
+                rows.iter()
+                    .map(|&(_, n)| f64::from_bits(n) as f32)
+                    .collect(),
+            ),
+            DataType::Date => {
+                ColumnBuffer::from_dates(rows.iter().map(|&(_, n)| n as u16).collect())
+            }
+            DataType::DateTime(zone) => ColumnBuffer::from_datetime(
+                rows.iter().map(|&(_, n)| n as u32).collect(),
+                zone.clone(),
+            ),
+            _ => {
+                let mut out = ColumnBuffer::new(num_ty);
+                out.reserve(rows.len());
+                for &(_, n) in rows {
+                    out.push_u64(n)?;
+                }
+                out
+            }
+        };
+        Ok(if self.reversed {
+            vec![num_out, text_out]
+        } else {
+            vec![text_out, num_out]
+        })
+    }
+}
+
+const PACKED_NUM_MASK: u64 = (1u64 << 48) - 1;
+
+/** A short integer (`UInt16` / `Date`) and a wide `UInt64` identifier packed into a single
+ * 8-byte `u64` (`(a << 48) | b`) whenever `b < 2^48`, with an optional `PairGrid` for
+ * dense full-table rectangles and an overflow map for wide 64-bit keys `>= 2^48`. */
 pub(crate) struct NumericPairs {
-    reversed: bool,
-    keys: Vec<(u64, u64)>,
-    sparse: HashMap<(u64, u64), u32>,
+    pub(crate) reversed: bool,
+    keys: Vec<u64>,
+    overflow_keys: HashMap<u32, (u16, u64), FixedState>,
+    packed: HashTable<(u64, u32)>,
+    overflow: HashMap<(u16, u64), u32, FixedState>,
     dense: Option<PairGrid>,
 }
 
@@ -88,25 +778,107 @@ impl PairGrid {
 }
 
 impl NumericPairs {
+    pub(crate) fn new(reversed: bool) -> Self {
+        Self {
+            reversed,
+            keys: Vec::new(),
+            overflow_keys: HashMap::with_hasher(FixedState::default()),
+            packed: HashTable::new(),
+            overflow: HashMap::with_hasher(FixedState::default()),
+            dense: None,
+        }
+    }
+
+    pub(crate) fn has_overflow(&self) -> bool {
+        !self.overflow_keys.is_empty()
+    }
+
+    pub(crate) fn packed_keys(&self) -> &[u64] {
+        &self.keys
+    }
+
+    pub(crate) fn reserve_groups(&mut self, additional: usize) {
+        self.keys.reserve(additional);
+        self.packed.reserve(additional, |&(k, _)| hash_value(k));
+    }
+
+    /** Reserve only the flat packed-key vector for hash-free merged outputs. */
+    pub(crate) fn reserve_keys_only(&mut self, additional: usize) {
+        self.keys.reserve(additional);
+    }
+
+    /** Append a unique 48-bit-wide packed key without populating the lookup hash table. */
+    #[inline]
+    pub(crate) fn append_packed_direct(&mut self, packed: u64) -> u32 {
+        let id = self.keys.len() as u32;
+        self.keys.push(packed);
+        id
+    }
+
+    pub(crate) fn estimated_bytes(&self) -> u64 {
+        let dense_bytes = self
+            .dense
+            .as_ref()
+            .map_or(0, |grid| grid.slots.len() * size_of::<u32>());
+        (self.keys.len() * size_of::<u64>()
+            + self.packed.len() * size_of::<(u64, u32)>()
+            + self.overflow.len() * size_of::<((u16, u64), u32)>()
+            + self.overflow_keys.len() * size_of::<(u32, (u16, u64))>()
+            + dense_bytes) as u64
+    }
+
+    #[inline]
+    pub(crate) fn key_at(&self, group: usize) -> (u64, u64) {
+        if !self.overflow_keys.is_empty()
+            && let Some(&(a, b)) = self.overflow_keys.get(&(group as u32))
+        {
+            return (u64::from(a), b);
+        }
+        let packed = self.keys[group];
+        (packed >> 48, packed & PACKED_NUM_MASK)
+    }
+
     pub(crate) fn result_columns(
         &self,
         types: &[DataType],
         range: std::ops::Range<usize>,
     ) -> Result<Vec<coordinator_columns::ColumnBuffer>> {
         use coordinator_columns::ColumnBuffer;
-        let rows = &self.keys[range];
-        let ty = &types[usize::from(self.reversed)];
-        let narrow = if ty == &DataType::Date {
-            ColumnBuffer::from_dates(rows.iter().map(|&(a, _)| a as u16).collect())
-        } else {
-            let mut out = ColumnBuffer::new(ty);
-            out.reserve(rows.len());
-            for &(a, _) in rows {
-                out.push_u64(a)?;
+        let build_col = |ty: &DataType, wide_side: bool| -> Result<ColumnBuffer> {
+            let get = |g: usize| {
+                let (a, b) = self.key_at(g);
+                if wide_side { b } else { a }
+            };
+            match ty {
+                DataType::UInt8 | DataType::Bool => {
+                    ColumnBuffer::from_u8(ty, range.clone().map(|g| get(g) as u8).collect())
+                }
+                DataType::UInt16 => {
+                    ColumnBuffer::from_u16(ty, range.clone().map(|g| get(g) as u16).collect())
+                }
+                DataType::Date => Ok(ColumnBuffer::from_dates(
+                    range.clone().map(|g| get(g) as u16).collect(),
+                )),
+                DataType::UInt32 | DataType::IPv4 => {
+                    ColumnBuffer::from_u32(ty, range.clone().map(|g| get(g) as u32).collect())
+                }
+                DataType::DateTime(zone) => Ok(ColumnBuffer::from_datetime(
+                    range.clone().map(|g| get(g) as u32).collect(),
+                    zone.clone(),
+                )),
+                DataType::UInt64 => Ok(ColumnBuffer::from_u64(range.clone().map(get).collect())),
+                _ => {
+                    let mut out = ColumnBuffer::new(ty);
+                    out.reserve(range.len());
+                    for g in range.clone() {
+                        out.push_u64(get(g))?;
+                    }
+                    Ok(out)
+                }
             }
-            out
         };
-        let wide = ColumnBuffer::from_u64(rows.iter().map(|&(_, b)| b).collect());
+        let narrow = build_col(&types[usize::from(self.reversed)], false)?;
+        let wide = build_col(&types[usize::from(!self.reversed)], true)?;
         Ok(if self.reversed {
             vec![wide, narrow]
         } else {
@@ -115,82 +887,249 @@ impl NumericPairs {
     }
 
     pub(crate) fn covering_grid(&self) -> Option<&PairGrid> {
-        self.dense.as_ref().filter(|_| self.sparse.is_empty())
+        self.dense
+            .as_ref()
+            .filter(|_| self.packed.is_empty() && self.overflow.is_empty())
     }
 
     pub(crate) fn into_grid(self) -> Option<PairGrid> {
         self.dense
     }
 
-    pub(crate) fn append_result(&mut self, key: (u64, u64)) {
-        self.keys.push(key);
+    pub(crate) fn append_result(&mut self, (a, b): (u64, u64)) {
+        if b <= PACKED_NUM_MASK {
+            self.keys.push((a << 48) | b);
+        } else {
+            let id = self.keys.len() as u32;
+            self.keys.push(0);
+            self.overflow_keys.insert(id, (a as u16, b));
+        }
     }
 
-    fn intern(&mut self, key: (u64, u64), next: u32, pending: &mut u64) -> (u32, bool) {
-        if let Some(slot) = self.dense.as_mut().and_then(|grid| grid.slot(key)) {
+    #[inline]
+    fn intern_packed_hash(&mut self, packed: u64, next: u32, pending: &mut u64) -> (u32, bool) {
+        let hash = hash_value(packed);
+        if let Some(&(_, id)) = self.packed.find(hash, |&(k, _)| k == packed) {
+            return (id, false);
+        }
+        self.packed
+            .insert_unique(hash, (packed, next), |&(k, _)| hash_value(k));
+        self.keys.push(packed);
+        *pending += (size_of::<(u64, u32)>() + size_of::<u64>()) as u64;
+        (next, true)
+    }
+
+    #[inline]
+    pub(crate) fn intern_packed(
+        &mut self,
+        packed: u64,
+        next: u32,
+        pending: &mut u64,
+    ) -> (u32, bool) {
+        if self.dense.is_some() {
+            return self.intern((packed >> 48, packed & PACKED_NUM_MASK), next, pending);
+        }
+        self.intern_packed_hash(packed, next, pending)
+    }
+
+    #[inline]
+    fn intern(&mut self, (a, b): (u64, u64), next: u32, pending: &mut u64) -> (u32, bool) {
+        if let Some(slot) = self.dense.as_mut().and_then(|grid| grid.slot((a, b))) {
             if *slot != EMPTY {
                 return (*slot, false);
             }
             *slot = next;
-        } else {
-            match self.sparse.entry(key) {
-                hashbrown::hash_map::Entry::Occupied(e) => return (*e.get(), false),
-                hashbrown::hash_map::Entry::Vacant(e) => {
-                    e.insert(next);
-                    *pending += size_of::<((u64, u64), u32)>() as u64;
-                }
+            if b <= PACKED_NUM_MASK {
+                self.keys.push((a << 48) | b);
+                *pending += size_of::<u64>() as u64;
+            } else {
+                self.keys.push(0);
+                self.overflow_keys.insert(next, (a as u16, b));
+                *pending += (size_of::<u64>() + size_of::<(u32, (u16, u64))>()) as u64;
+            }
+            return (next, true);
+        }
+        if b <= PACKED_NUM_MASK {
+            return self.intern_packed_hash((a << 48) | b, next, pending);
+        }
+        match self.overflow.entry((a as u16, b)) {
+            hashbrown::hash_map::Entry::Occupied(e) => return (*e.get(), false),
+            hashbrown::hash_map::Entry::Vacant(e) => {
+                e.insert(next);
+                self.keys.push(0);
+                self.overflow_keys.insert(next, (a as u16, b));
+                *pending += (size_of::<((u16, u64), u32)>()
+                    + size_of::<u64>()
+                    + size_of::<(u32, (u16, u64))>()) as u64;
             }
         }
-        self.keys.push(key);
-        *pending += size_of::<(u64, u64)>() as u64;
         (next, true)
     }
 
     fn batch(&mut self, keys: &[Column], next: usize, held: &mut Reservation) -> Result<KeyBatch> {
         let narrow = &keys[usize::from(self.reversed)];
         let wide = &keys[usize::from(!self.reversed)];
+        let rows = narrow.len();
         let mut batch = KeyBatch {
-            ids: Vec::with_capacity(narrow.len()),
+            ids: Vec::with_capacity(rows),
             created: Vec::new(),
         };
         let mut pending = 0;
-        if let (Some((a, ar)), Some((b, br))) = (narrow.buffer(), wide.buffer())
-            && let (ColumnView::UInt16(a), ColumnView::UInt64(b)) =
-                (a.view().values, b.view().values)
-            && let (Some(a), Some(b)) = (ar.contiguous(a), br.contiguous(b))
+        let maybe_init_grid = |dense: &mut Option<PairGrid>,
+                               held: &mut Reservation,
+                               min_a: u16,
+                               max_a: u16,
+                               min_b: u64,
+                               max_b: u64,
+                               small_b: bool| {
+            let (lo, hi) = if small_b && max_b < 64 {
+                // Narrow second dimension (e.g. hour 0..23, minute 0..59, day_of_week):
+                // pad `a` up to 512 slots so sorted date/day scans stay inside one L2-resident
+                // direct grid across an entire year without falling back to hashing.
+                let b_mask = if max_b < 32 { 31 } else { 63 };
+                let a_lo = u64::from(min_a) & !7;
+                let a_hi = (u64::from(max_a) | 7).max(a_lo + 511);
+                ((a_lo, 0), (a_hi, b_mask))
+            } else if small_b {
+                let a_lo = u64::from(min_a) & !7;
+                let a_hi = (u64::from(max_a) | 7).max(a_lo + 255);
+                ((a_lo, 0), (a_hi, 255))
+            } else {
+                // Forward-align the short dimension (e.g. `Date`) so time-ordered morsels
+                // use their grid headroom ahead of `min_a` rather than behind it.
+                let a_lo = u64::from(min_a);
+                let a_hi = u64::from(max_a).max(a_lo.saturating_add(3));
+                ((a_lo, min_b & !255), (a_hi, max_b | 255))
+            };
+            if let Some(width) = (hi.1 - lo.1).checked_add(1)
+                && let Some(area) = (hi.0 - lo.0 + 1).checked_mul(width)
+                && area <= (rows.saturating_mul(128)).min(1 << 20) as u64
+                && held.grow(area * size_of::<u32>() as u64).is_ok()
+            {
+                *dense = Some(PairGrid {
+                    base: lo,
+                    width: width as usize,
+                    height: (hi.0 - lo.0 + 1) as usize,
+                    slots: vec![EMPTY; area as usize],
+                });
+            }
+        };
+        macro_rules! run_pair_slices {
+            ($a_vals:expr, $ar:expr, $b_vals:expr, $br:expr, $small_b:expr) => {{
+                let a_vals = $a_vals;
+                let b_vals = $b_vals;
+                if let (Some(a), Some(b)) = ($ar.contiguous(a_vals), $br.contiguous(b_vals)) {
+                    if next == 0 && rows >= 256 {
+                        let (mut min_a, mut max_a) = (a[0] as u16, a[0] as u16);
+                        let (mut min_b, mut max_b) = (u64::from(b[0]), u64::from(b[0]));
+                        for (&av, &bv) in a.iter().zip(b) {
+                            let av = av as u16;
+                            let bv = u64::from(bv);
+                            min_a = min_a.min(av);
+                            max_a = max_a.max(av);
+                            min_b = min_b.min(bv);
+                            max_b = max_b.max(bv);
+                        }
+                        maybe_init_grid(
+                            &mut self.dense,
+                            held,
+                            min_a,
+                            max_a,
+                            min_b,
+                            max_b,
+                            $small_b,
+                        );
+                    }
+                    for (row, (&a, &b)) in a.iter().zip(b).enumerate() {
+                        let next_id = checked_group_id(next + batch.created.len())?;
+                        let (id, created) =
+                            self.intern((u64::from(a), u64::from(b)), next_id, &mut pending);
+                        if created {
+                            batch.created.push(row);
+                        }
+                        batch.ids.push(id);
+                    }
+                } else {
+                    if next == 0 && rows >= 256 {
+                        let mut min_a = a_vals[$ar.source_row(0)] as u16;
+                        let mut max_a = min_a;
+                        let mut min_b = u64::from(b_vals[$br.source_row(0)]);
+                        let mut max_b = min_b;
+                        for row in 1..rows {
+                            let av = a_vals[$ar.source_row(row)] as u16;
+                            let bv = u64::from(b_vals[$br.source_row(row)]);
+                            min_a = min_a.min(av);
+                            max_a = max_a.max(av);
+                            min_b = min_b.min(bv);
+                            max_b = max_b.max(bv);
+                        }
+                        maybe_init_grid(
+                            &mut self.dense,
+                            held,
+                            min_a,
+                            max_a,
+                            min_b,
+                            max_b,
+                            $small_b,
+                        );
+                    }
+                    for row in 0..rows {
+                        let av = a_vals[$ar.source_row(row)];
+                        let bv = b_vals[$br.source_row(row)];
+                        let next_id = checked_group_id(next + batch.created.len())?;
+                        let (id, created) =
+                            self.intern((u64::from(av), u64::from(bv)), next_id, &mut pending);
+                        if created {
+                            batch.created.push(row);
+                        }
+                        batch.ids.push(id);
+                    }
+                }
+            }};
+        }
+        let mut handled = false;
+        if let (Some((a_buf, ar)), Some((b_buf, br))) = (narrow.buffer(), wide.buffer())
+            && a_buf.view().nulls.is_none()
+            && b_buf.view().nulls.is_none()
         {
-            if next == 0 && a.len() >= 256 {
-                let lo = (
-                    *a.iter().min().unwrap() as u64 & !7,
-                    *b.iter().min().unwrap() & !255,
-                );
-                let hi = (
-                    *a.iter().max().unwrap() as u64 | 7,
-                    *b.iter().max().unwrap() | 255,
-                );
-                if let Some(width) = (hi.1 - lo.1).checked_add(1)
-                    && let Some(area) = (hi.0 - lo.0 + 1).checked_mul(width)
-                    && area <= (a.len() * 64).min(1 << 20) as u64
-                    && held.grow(area * size_of::<u32>() as u64).is_ok()
-                {
-                    self.dense = Some(PairGrid {
-                        base: lo,
-                        width: width as usize,
-                        height: (hi.0 - lo.0 + 1) as usize,
-                        slots: vec![EMPTY; area as usize],
-                    });
+            match (a_buf.view().values, b_buf.view().values) {
+                (ColumnView::UInt16(a_vals), ColumnView::UInt64(b_vals)) => {
+                    run_pair_slices!(a_vals, ar, b_vals, br, false);
+                    handled = true;
                 }
-            }
-            for (row, (&a, &b)) in a.iter().zip(b).enumerate() {
-                let next_id = checked_group_id(next + batch.created.len())?;
-                let (id, created) = self.intern((u64::from(a), b), next_id, &mut pending);
-                if created {
-                    batch.created.push(row);
+                (ColumnView::UInt16(a_vals), ColumnView::UInt32(b_vals)) => {
+                    run_pair_slices!(a_vals, ar, b_vals, br, false);
+                    handled = true;
                 }
-                batch.ids.push(id);
+                (ColumnView::UInt16(a_vals), ColumnView::UInt16(b_vals)) => {
+                    run_pair_slices!(a_vals, ar, b_vals, br, false);
+                    handled = true;
+                }
+                (ColumnView::UInt16(a_vals), ColumnView::UInt8(b_vals)) => {
+                    run_pair_slices!(a_vals, ar, b_vals, br, true);
+                    handled = true;
+                }
+                (ColumnView::UInt8(a_vals), ColumnView::UInt64(b_vals)) => {
+                    run_pair_slices!(a_vals, ar, b_vals, br, false);
+                    handled = true;
+                }
+                (ColumnView::UInt8(a_vals), ColumnView::UInt32(b_vals)) => {
+                    run_pair_slices!(a_vals, ar, b_vals, br, false);
+                    handled = true;
+                }
+                (ColumnView::UInt8(a_vals), ColumnView::UInt16(b_vals)) => {
+                    run_pair_slices!(a_vals, ar, b_vals, br, false);
+                    handled = true;
+                }
+                (ColumnView::UInt8(a_vals), ColumnView::UInt8(b_vals)) => {
+                    run_pair_slices!(a_vals, ar, b_vals, br, true);
+                    handled = true;
+                }
+                _ => {}
             }
-        } else {
-            for row in 0..narrow.len() {
+        }
+        if !handled {
+            for row in 0..rows {
                 let key = (
                     narrow.as_u64(row).expect("short numeric key"),
                     wide.as_u64(row).expect("wide numeric key"),
@@ -240,9 +1179,8 @@ impl TimeIndex {
         &mut self,
         timestamp: u32,
         next: usize,
-        keys: &mut Vec<Option<(u64, u64)>>,
+        keys: &mut Vec<u64>,
         pending: &mut u64,
-        hash: impl FnOnce() -> u64,
     ) -> Result<Option<(u32, bool)>> {
         let key = u64::from(timestamp);
         let position = self.position(key);
@@ -251,8 +1189,8 @@ impl TimeIndex {
             let group = checked_group_id(next)?;
             *stored = timestamp;
             *slot = group;
-            keys.push(Some((key, hash())));
-            *pending += (size_of::<usize>() + size_of::<Option<(u64, u64)>>()) as u64;
+            keys.push(key);
+            *pending += size_of::<u64>() as u64;
             Ok(Some((group, true)))
         } else {
             Ok((*stored == timestamp).then_some((*slot, false)))
@@ -423,7 +1361,7 @@ impl PairField<'_> {
 /** Map dense narrow keys to group ids without reinterpreting each value's type. */
 fn intern_small_unsigned<T: Copy + Into<usize>>(
     values: &mut [u32],
-    keys: &mut Vec<Option<u64>>,
+    keys: &mut Vec<u16>,
     null: &mut Option<u32>,
     nulls: Option<&[u8]>,
     input: &[T],
@@ -468,7 +1406,7 @@ fn intern_small_unsigned<T: Copy + Into<usize>>(
                 None => {
                     let group = checked_group_id(next_group + batch.created.len())?;
                     *null = Some(group);
-                    keys.push(None);
+                    keys.push(0);
                     batch.created.push(row);
                     group
                 }
@@ -482,7 +1420,7 @@ fn intern_small_unsigned<T: Copy + Into<usize>>(
             .ok_or_else(|| Error::internal("a direct group key exceeds its table"))?;
         if *slot == EMPTY {
             *slot = checked_group_id(next_group + batch.created.len())?;
-            keys.push(Some(key as u64));
+            keys.push(key as u16);
             batch.created.push(row);
         }
         batch.ids.push(*slot);
@@ -544,6 +1482,8 @@ impl GroupTable {
                     time: matches!(ty, DataType::DateTime(_)).then(TimeIndex::default),
                     null: None,
                     keys: Vec::new(),
+                    bound: None,
+                    groups_at_last_bound: 0,
                 });
             }
             if matches!(ty, DataType::UInt128 | DataType::Int128) {
@@ -554,17 +1494,68 @@ impl GroupTable {
                 });
             }
         }
-        if matches!(
-            types,
-            [DataType::UInt16 | DataType::Date, DataType::UInt64]
-                | [DataType::UInt64, DataType::UInt16 | DataType::Date]
-        ) {
-            return Some(Self::NumericPair(NumericPairs {
-                reversed: types[0] == DataType::UInt64,
-                keys: Vec::new(),
-                sparse: HashMap::new(),
-                dense: None,
-            }));
+        if let [first, second] = types {
+            let is_narrow =
+                |t: &DataType| matches!(t, DataType::UInt8 | DataType::UInt16 | DataType::Date);
+            let is_unsigned_wide = |t: &DataType| {
+                matches!(
+                    t,
+                    DataType::UInt8
+                        | DataType::UInt16
+                        | DataType::UInt32
+                        | DataType::UInt64
+                        | DataType::Date
+                        | DataType::DateTime(_)
+                )
+            };
+            if is_narrow(first) && is_unsigned_wide(second) {
+                return Some(Self::NumericPair(NumericPairs::new(false)));
+            }
+            if is_unsigned_wide(first) && is_narrow(second) {
+                return Some(Self::NumericPair(NumericPairs::new(true)));
+            }
+        }
+        if let [first, second] = types {
+            let scalar64 = |t: &DataType| {
+                matches!(
+                    t,
+                    DataType::UInt8
+                        | DataType::UInt16
+                        | DataType::UInt32
+                        | DataType::UInt64
+                        | DataType::Int8
+                        | DataType::Int16
+                        | DataType::Int32
+                        | DataType::Int64
+                        | DataType::Float32
+                        | DataType::Float64
+                        | DataType::Date
+                        | DataType::DateTime(_)
+                )
+            };
+            let unsigned = |t: &DataType| {
+                matches!(
+                    t,
+                    DataType::UInt8
+                        | DataType::UInt16
+                        | DataType::UInt32
+                        | DataType::UInt64
+                        | DataType::Date
+                        | DataType::DateTime(_)
+                )
+            };
+            match (
+                first.remove_low_cardinality(),
+                second.remove_low_cardinality(),
+            ) {
+                (DataType::String | DataType::FixedString(_), t) if scalar64(t) => {
+                    return Some(Self::TextIntPair(TextIntPairs::new(false, unsigned(t))));
+                }
+                (t, DataType::String | DataType::FixedString(_)) if scalar64(t) => {
+                    return Some(Self::TextIntPair(TextIntPairs::new(true, unsigned(t))));
+                }
+                _ => {}
+            }
         }
         if types.iter().all(|ty| {
             let without_dictionary = ty.remove_low_cardinality_recursive();
@@ -603,6 +1594,9 @@ impl GroupTable {
         if let Self::NumericPair(table) = self {
             return table.batch(columns, next_group, held);
         }
+        if let Self::TextIntPair(table) = self {
+            return table.batch(columns, next_group, held);
+        }
         if let Self::Bytes(table) = self {
             if table.packed {
                 return table.intern_packed_block(columns, next_group, held);
@@ -625,6 +1619,46 @@ impl GroupTable {
                 held.grow(pending)?;
                 return Ok(batch);
             }
+            // Dictionary-encoded string columns (e.g. small-domain `concat(..., to_string(u))`)
+            // intern each distinct dictionary entry at most once instead of hashing every row.
+            if let Some((buffer, selection)) = columns[0].buffer()
+                && let view = buffer.view()
+                && view.nulls.is_none()
+                && let ColumnView::Dictionary {
+                    keys,
+                    codes,
+                    nullable: false,
+                } = view.values
+                && let ColumnView::Strings { ends, .. } = *keys
+            {
+                let count = match ends {
+                    OffsetsView::U32(e) => e.len(),
+                    OffsetsView::U64(e) => e.len(),
+                };
+                if count <= (rows / 4).max(256) {
+                    let mut memo = vec![EMPTY; count];
+                    batch.ids.reserve(rows);
+                    for row in 0..rows {
+                        let code = codes.get(selection.source_row(row));
+                        let id = memo[code];
+                        if id != EMPTY {
+                            batch.ids.push(id);
+                        } else {
+                            let id = table.intern(
+                                columns,
+                                row,
+                                next_group + batch.created.len(),
+                                &mut batch,
+                                &mut pending,
+                            )?;
+                            memo[code] = id;
+                            batch.ids.push(id);
+                        }
+                    }
+                    held.grow(pending)?;
+                    return Ok(batch);
+                }
+            }
         }
         if let Self::Direct { values, keys, null } = self
             && let Some((buffer, selection)) = columns.first().and_then(Column::buffer)
@@ -640,9 +1674,7 @@ impl GroupTable {
                 _ => None,
             };
             if let Some(batch) = batch {
-                held.grow(
-                    (batch.created.len() * (size_of::<u32>() + size_of::<Option<u64>>())) as u64,
-                )?;
+                held.grow((batch.created.len() * (size_of::<u32>() + size_of::<u16>())) as u64)?;
                 return Ok(batch);
             }
         }
@@ -657,6 +1689,7 @@ impl GroupTable {
             time,
             null,
             keys,
+            ..
         } = self
             && let Some((buffer, selection)) = columns[0].buffer()
             && let view = buffer.view()
@@ -676,6 +1709,7 @@ impl GroupTable {
                         values,
                         direct,
                         None,
+                        *null,
                         keys,
                         key,
                         hash_value(key),
@@ -742,14 +1776,13 @@ impl GroupTable {
                     let key = u64::from(timestamp);
                     let next = next_group + batch.created.len();
                     let (group, created) =
-                        match index
-                            .intern(timestamp, next, keys, &mut pending, || hash_value(key))?
-                        {
+                        match index.intern(timestamp, next, keys, &mut pending)? {
                             Some(entry) => entry,
                             None => intern_u64(
                                 values,
                                 direct,
                                 None,
+                                *null,
                                 keys,
                                 key,
                                 hash_value(key),
@@ -823,8 +1856,10 @@ impl GroupTable {
                                 outside
                             }
                         };
-                        if maximum < DIRECT_U64_KEYS {
-                            let needed = maximum as usize + 1;
+                        let needed = (maximum as usize).saturating_add(1);
+                        if maximum < DIRECT_U64_KEYS
+                            && (slots.len() >= needed || allow_direct_u64(needed, keys.len(), rows))
+                        {
                             if slots.len() < needed {
                                 held.grow(((needed - slots.len()) * size_of::<u32>()) as u64)?;
                                 slots.resize(needed, EMPTY);
@@ -845,17 +1880,13 @@ impl GroupTable {
                                     let slot = &mut slots[key as usize];
                                     if *slot == EMPTY {
                                         *slot = checked_group_id(next_group + batch.created.len())?;
-                                        keys.push(Some((key, hash_value(key))));
+                                        keys.push(key);
                                         batch.created.push(row);
                                     }
                                     *id = *slot;
                                 }
                             }
-                            held.grow(
-                                (batch.created.len()
-                                    * (size_of::<usize>() + size_of::<Option<(u64, u64)>>()))
-                                    as u64,
-                            )?;
+                            held.grow((batch.created.len() * size_of::<u64>()) as u64)?;
                             return Ok(batch);
                         }
                         batch.ids.clear();
@@ -865,7 +1896,7 @@ impl GroupTable {
                         let source = selection.source_row(row);
                         let next = next_group + batch.created.len();
                         let group = if view.nulls.is_some_and(|flags| flags[source] != 0) {
-                            intern_null(null, keys, None, next, row, &mut batch, &mut pending)?
+                            intern_null(null, keys, 0, next, row, &mut batch, &mut pending)?
                         } else {
                             let key = u64::from($input[source]);
                             if let Some((last, group)) = previous
@@ -877,6 +1908,7 @@ impl GroupTable {
                                     values,
                                     direct,
                                     time.as_mut(),
+                                    *null,
                                     keys,
                                     key,
                                     hash_value(key),
@@ -896,9 +1928,175 @@ impl GroupTable {
                     return Ok(batch);
                 }};
             }
+            macro_rules! intern_signed {
+                ($input:expr) => {{
+                    if let Some(slots) = direct.as_mut()
+                        && view.nulls.is_none()
+                        && rows >= 512
+                    {
+                        let input = $input;
+                        let dense = selection.contiguous(input);
+                        let mut maximum = 0u64;
+                        let mut any_negative = false;
+                        match dense {
+                            Some(slice) => {
+                                for &raw in slice {
+                                    let v = raw as i64;
+                                    if v < 0 {
+                                        any_negative = true;
+                                        break;
+                                    }
+                                    maximum = maximum.max(v as u64);
+                                }
+                            }
+                            None => {
+                                for row in 0..rows {
+                                    let v = input[selection.source_row(row)] as i64;
+                                    if v < 0 {
+                                        any_negative = true;
+                                        break;
+                                    }
+                                    let key = v as u64;
+                                    if key < slots.len() as u64 {
+                                        batch.ids.push(slots[key as usize]);
+                                    } else {
+                                        maximum = maximum.max(key);
+                                        batch.ids.push(EMPTY);
+                                    }
+                                }
+                            }
+                        }
+                        if !any_negative {
+                            let needed = (maximum as usize).saturating_add(1);
+                            if maximum < DIRECT_U64_KEYS
+                                && (slots.len() >= needed
+                                    || allow_direct_u64(needed, keys.len(), rows))
+                            {
+                                if slots.len() < needed {
+                                    held.grow(((needed - slots.len()) * size_of::<u32>()) as u64)?;
+                                    slots.resize(needed, EMPTY);
+                                }
+                                if let Some(slice) = dense {
+                                    batch.ids.extend(
+                                        slice.iter().map(|&raw| slots[(raw as i64) as usize]),
+                                    );
+                                }
+                                if batch.ids.contains(&EMPTY) {
+                                    for (row, id) in batch.ids.iter_mut().enumerate() {
+                                        if *id != EMPTY {
+                                            continue;
+                                        }
+                                        let key = (input[selection.source_row(row)] as i64) as u64;
+                                        let slot = &mut slots[key as usize];
+                                        if *slot == EMPTY {
+                                            *slot =
+                                                checked_group_id(next_group + batch.created.len())?;
+                                            keys.push(key);
+                                            batch.created.push(row);
+                                        }
+                                        *id = *slot;
+                                    }
+                                }
+                                held.grow((batch.created.len() * size_of::<u64>()) as u64)?;
+                                return Ok(batch);
+                            }
+                        }
+                        batch.ids.clear();
+                    }
+                    let mut previous = None;
+                    for row in 0..rows {
+                        let source = selection.source_row(row);
+                        let next = next_group + batch.created.len();
+                        let group = if view.nulls.is_some_and(|flags| flags[source] != 0) {
+                            intern_null(null, keys, 0, next, row, &mut batch, &mut pending)?
+                        } else {
+                            let key = ($input[source] as i64) as u64;
+                            if let Some((last, group)) = previous
+                                && last == key
+                            {
+                                group
+                            } else {
+                                let (id, created) = intern_u64(
+                                    values,
+                                    direct,
+                                    time.as_mut(),
+                                    *null,
+                                    keys,
+                                    key,
+                                    hash_value(key),
+                                    next,
+                                    &mut pending,
+                                )?;
+                                if created {
+                                    batch.created.push(row);
+                                }
+                                previous = Some((key, id));
+                                id
+                            }
+                        };
+                        batch.ids.push(group);
+                    }
+                    held.grow(pending)?;
+                    return Ok(batch);
+                }};
+            }
+            macro_rules! intern_float {
+                ($input:expr) => {{
+                    // Direct-mapped 64-slot L1 cache avoids HashTable probing for low-cardinality
+                    // bucketed floats (e.g. `GROUP BY floor(value / 50)`).
+                    let mut cache_key = [0u64; 64];
+                    let mut cache_id = [EMPTY; 64];
+                    for row in 0..rows {
+                        let source = selection.source_row(row);
+                        let next = next_group + batch.created.len();
+                        let group = if view.nulls.is_some_and(|nulls| nulls[source] != 0) {
+                            intern_null(null, keys, 0, next, row, &mut batch, &mut pending)?
+                        } else {
+                            let v = f64::from($input[source]);
+                            let key = if v.is_nan() {
+                                f64::NAN.to_bits()
+                            } else {
+                                v.to_bits()
+                            };
+                            let slot = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize;
+                            let cached = cache_id[slot];
+                            if cached != EMPTY && cache_key[slot] == key {
+                                cached
+                            } else {
+                                let (id, created) = intern_u64(
+                                    values,
+                                    direct,
+                                    time.as_mut(),
+                                    *null,
+                                    keys,
+                                    key,
+                                    hash_value(key),
+                                    next,
+                                    &mut pending,
+                                )?;
+                                if created {
+                                    batch.created.push(row);
+                                }
+                                cache_key[slot] = key;
+                                cache_id[slot] = id;
+                                id
+                            }
+                        };
+                        batch.ids.push(group);
+                    }
+                    held.grow(pending)?;
+                    return Ok(batch);
+                }};
+            }
             match view.values {
                 ColumnView::UInt64(input) => intern_unsigned!(input),
                 ColumnView::UInt32(input) => intern_unsigned!(input),
+                ColumnView::Int8(input) => intern_signed!(input),
+                ColumnView::Int16(input) => intern_signed!(input),
+                ColumnView::Int32(input) => intern_signed!(input),
+                ColumnView::Int64(input) => intern_signed!(input),
+                ColumnView::Float64(input) => intern_float!(input),
+                ColumnView::Float32(input) => intern_float!(input),
                 _ => {}
             }
         }
@@ -910,7 +2108,7 @@ impl GroupTable {
                         .first()
                         .ok_or_else(|| Error::internal("a direct group table has no key column"))?;
                     if column.is_null(row) {
-                        intern_null(null, keys, None, next, row, &mut batch, &mut pending)?
+                        intern_null(null, keys, 0, next, row, &mut batch, &mut pending)?
                     } else {
                         let key = column.as_u64(row).ok_or_else(|| {
                             Error::internal("a direct group key is not an unsigned integer")
@@ -920,9 +2118,9 @@ impl GroupTable {
                         })?;
                         if *slot == EMPTY {
                             let group = checked_group_id(next)?;
-                            pending += (size_of::<u32>() + size_of::<Option<u64>>()) as u64;
+                            pending += (size_of::<u32>() + size_of::<u16>()) as u64;
                             *slot = group;
-                            keys.push(Some(key as u64));
+                            keys.push(key as u16);
                             batch.created.push(row);
                         }
                         *slot
@@ -934,16 +2132,18 @@ impl GroupTable {
                     time,
                     null,
                     keys,
+                    ..
                 } => {
                     let column = &columns[0];
                     if column.is_null(row) {
-                        intern_null(null, keys, None, next, row, &mut batch, &mut pending)?
+                        intern_null(null, keys, 0, next, row, &mut batch, &mut pending)?
                     } else {
                         let key = u64_key(column, row)?;
                         let (group, created) = intern_u64(
                             values,
                             direct,
                             time.as_mut(),
+                            *null,
                             keys,
                             key,
                             hash_value(key),
@@ -979,6 +2179,7 @@ impl GroupTable {
                     }
                 }
                 Self::NumericPair(_) => unreachable!("handled by the numeric pair batch"),
+                Self::TextIntPair(_) => unreachable!("handled by the text-int pair batch"),
                 Self::Bytes(table) => table.intern(columns, row, next, &mut batch, &mut pending)?,
             };
             batch.ids.push(group);
@@ -987,10 +2188,210 @@ impl GroupTable {
         Ok(batch)
     }
 
+    /** Return the monotonically tightened ascending `u64` upper bound if `batch_limited_u64` pruned keys. */
+    pub(crate) fn bound_u64(&self) -> Option<u64> {
+        match self {
+            Self::U64 { bound, .. } => *bound,
+            _ => None,
+        }
+    }
+
+    /**
+     * Intern non-null unsigned integer keys with worker-side monotonic `ORDER BY key ASC LIMIT K`
+     * pruning. Rows strictly exceeding the local K-th smallest distinct key are dropped before
+     * allocating group state or evaluating aggregate arguments.
+     */
+    pub(crate) fn batch_limited_u64(
+        &mut self,
+        column: &Column,
+        next_group: usize,
+        limit: usize,
+        held: &mut Reservation,
+    ) -> Result<Option<(KeyBatch, Option<Vec<u32>>)>> {
+        if limit == 0 {
+            return Ok(None);
+        }
+        let Self::U64 {
+            values,
+            direct,
+            time,
+            null,
+            keys,
+            bound,
+            groups_at_last_bound,
+        } = self
+        else {
+            return Ok(None);
+        };
+        if null.is_some() {
+            return Ok(None);
+        }
+        let Some((buffer, selection)) = column.buffer() else {
+            return Ok(None);
+        };
+        let view = buffer.view();
+        if view.nulls.is_some() {
+            return Ok(None);
+        }
+        let rows = column.len();
+        macro_rules! run_limited {
+            ($slice:expr) => {{
+                let dense = selection.contiguous($slice);
+                if bound.is_none() && rows > limit {
+                    let mut sample: Vec<u64> = match dense {
+                        Some(s) => s.iter().map(|&v| u64::from(v)).collect(),
+                        None => (0..rows)
+                            .map(|r| u64::from($slice[selection.source_row(r)]))
+                            .collect(),
+                    };
+                    sample.sort_unstable();
+                    sample.dedup();
+                    if sample.len() >= limit {
+                        *bound = Some(sample[limit - 1]);
+                    }
+                }
+                let mut pending = 0u64;
+                let (batch, kept_rows) = if let Some(b) = *bound {
+                    let mut batch = KeyBatch {
+                        ids: Vec::new(),
+                        created: Vec::new(),
+                    };
+                    let mut kept = Vec::new();
+                    if let Some(s) = dense {
+                        for (row, &raw) in s.iter().enumerate() {
+                            let key = u64::from(raw);
+                            if key > b {
+                                continue;
+                            }
+                            let next = next_group + batch.created.len();
+                            let (id, created) = intern_u64(
+                                values,
+                                direct,
+                                time.as_mut(),
+                                *null,
+                                keys,
+                                key,
+                                hash_value(key),
+                                next,
+                                &mut pending,
+                            )?;
+                            if created {
+                                batch.created.push(row);
+                            }
+                            batch.ids.push(id);
+                            kept.push(row as u32);
+                        }
+                    } else {
+                        for row in 0..rows {
+                            let key = u64::from($slice[selection.source_row(row)]);
+                            if key > b {
+                                continue;
+                            }
+                            let next = next_group + batch.created.len();
+                            let (id, created) = intern_u64(
+                                values,
+                                direct,
+                                time.as_mut(),
+                                *null,
+                                keys,
+                                key,
+                                hash_value(key),
+                                next,
+                                &mut pending,
+                            )?;
+                            if created {
+                                batch.created.push(row);
+                            }
+                            batch.ids.push(id);
+                            kept.push(row as u32);
+                        }
+                    }
+                    (batch, Some(kept))
+                } else {
+                    let mut batch = KeyBatch {
+                        ids: Vec::with_capacity(rows),
+                        created: Vec::new(),
+                    };
+                    for row in 0..rows {
+                        let key = u64::from($slice[selection.source_row(row)]);
+                        let next = next_group + batch.created.len();
+                        let (id, created) = intern_u64(
+                            values,
+                            direct,
+                            time.as_mut(),
+                            *null,
+                            keys,
+                            key,
+                            hash_value(key),
+                            next,
+                            &mut pending,
+                        )?;
+                        if created {
+                            batch.created.push(row);
+                        }
+                        batch.ids.push(id);
+                    }
+                    (batch, None)
+                };
+                held.grow(pending)?;
+                if keys.len() >= limit
+                    && (bound.is_none() || keys.len() >= *groups_at_last_bound + limit.max(64))
+                {
+                    let mut copy = keys.clone();
+                    let (_, kth, _) = copy.select_nth_unstable(limit - 1);
+                    let kth = *kth;
+                    *bound = Some(bound.map_or(kth, |prev| prev.min(kth)));
+                    *groups_at_last_bound = keys.len();
+                }
+                return Ok(Some((batch, kept_rows)));
+            }};
+        }
+        match view.values {
+            ColumnView::UInt64(s) => run_limited!(s),
+            ColumnView::UInt32(s) => run_limited!(s),
+            ColumnView::UInt16(s) => run_limited!(s),
+            ColumnView::UInt8(s) => run_limited!(s),
+            _ => Ok(None),
+        }
+    }
+
     /** The group table owns complete keys for these layouts until the result is read. */
+    /** Number of interned groups when backed by `GroupTable::U64`. */
+    pub(crate) fn u64_count(&self) -> Option<usize> {
+        match self {
+            Self::U64 { keys, .. } => Some(keys.len()),
+            _ => None,
+        }
+    }
+
+    /** Borrow the stored `u64` keys and optional null group id when backed by `GroupTable::U64`. */
+    pub(crate) fn u64_keys(&self) -> Option<(&[u64], Option<u32>)> {
+        match self {
+            Self::U64 { keys, null, .. } => Some((keys.as_slice(), *null)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn direct_count(&self) -> Option<usize> {
+        match self {
+            Self::Direct { values, keys, .. } if !values.is_empty() => Some(keys.len()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn direct_keys(&self) -> Option<(&[u16], Option<u32>)> {
+        match self {
+            Self::Direct { values, keys, null } if !values.is_empty() => {
+                Some((keys.as_slice(), *null))
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn packed_pair_count(&self) -> Option<usize> {
         match self {
             Self::NumericPair(table) => Some(table.keys.len()),
+            Self::TextIntPair(table) => Some(table.keys.len()),
             Self::Bytes(table) if table.pair_layout.is_some() => Some(table.keys.len()),
             _ => None,
         }
@@ -1007,9 +2408,19 @@ impl GroupTable {
 
     pub(crate) fn packed_pair_fields(&self, group: usize) -> Option<[PairField<'_>; 2]> {
         if let Self::NumericPair(table) = self {
-            let (a, b) = table.keys[group];
+            let (a, b) = table.key_at(group);
             let (a, b) = if table.reversed { (b, a) } else { (a, b) };
             return Some([PairField::Number(a), PairField::Number(b)]);
+        }
+        if let Self::TextIntPair(table) = self {
+            let (lid, num) = table.keys[group];
+            let text = PairField::Text(&table.labels[lid as usize]);
+            let number = PairField::Number(num);
+            return Some(if table.reversed {
+                [number, text]
+            } else {
+                [text, number]
+            });
         }
         let Self::Bytes(table) = self else {
             return None;
@@ -1041,24 +2452,38 @@ impl GroupTable {
     pub(crate) fn stored_key(&self, group: usize) -> StoredGroupKey {
         match self {
             Self::NumericPair(table) => {
-                let (a, b) = table.keys[group];
+                let (a, b) = table.key_at(group);
                 let key = (u128::from(a) << 64) | u128::from(b);
                 StoredGroupKey::U128 {
                     key,
                     hash: hash_value(key),
                 }
             }
-            Self::Direct { keys, .. } => match keys[group] {
-                Some(key) => StoredGroupKey::Direct {
-                    key,
-                    hash: hash_value(key),
-                },
-                None => StoredGroupKey::Null,
-            },
-            Self::U64 { keys, .. } => match keys[group] {
-                Some((key, hash)) => StoredGroupKey::U64 { key, hash },
-                None => StoredGroupKey::Null,
-            },
+            Self::TextIntPair(_) => {
+                unreachable!("TextIntPair partials merge via merge_text_int_groups")
+            }
+            Self::Direct { keys, null, .. } => {
+                if *null == Some(group as u32) {
+                    StoredGroupKey::Null
+                } else {
+                    let key = u64::from(keys[group]);
+                    StoredGroupKey::Direct {
+                        key,
+                        hash: hash_value(key),
+                    }
+                }
+            }
+            Self::U64 { keys, null, .. } => {
+                if *null == Some(group as u32) {
+                    StoredGroupKey::Null
+                } else {
+                    let key = keys[group];
+                    StoredGroupKey::U64 {
+                        key,
+                        hash: hash_value(key),
+                    }
+                }
+            }
             Self::U128 { keys, .. } => match keys[group] {
                 Some((key, hash)) => StoredGroupKey::U128 { key, hash },
                 None => StoredGroupKey::Null,
@@ -1078,6 +2503,62 @@ impl GroupTable {
         (0..groups).map(|group| self.stored_key(group)).collect()
     }
 
+    /**
+     * Release hash/direct/time index buffers that are no longer needed once [`Self::stored_keys`]
+     * has extracted self-contained integer keys, returning the exact tracked bytes freed.
+     */
+    pub(crate) fn release_after_stored_keys(&mut self) -> u64 {
+        match self {
+            Self::U64 {
+                values,
+                direct,
+                time,
+                keys,
+                ..
+            } => {
+                let mut freed = (values.len() * (size_of::<(u64, u32)>() + size_of::<usize>()))
+                    as u64
+                    + (keys.len() * size_of::<u64>()) as u64;
+                *values = HashTable::new();
+                if let Some(slots) = direct.take() {
+                    freed += (slots.len() * size_of::<u32>()) as u64;
+                }
+                if let Some(index) = time.take() {
+                    freed += (index.slots.len() * size_of::<(u32, u32)>()) as u64;
+                }
+                *keys = Vec::new();
+                freed
+            }
+            Self::Direct { values, keys, .. } => {
+                let freed =
+                    (values.len() * size_of::<u32>() + keys.len() * size_of::<u16>()) as u64;
+                *values = Vec::new();
+                *keys = Vec::new();
+                freed
+            }
+            Self::U128 { values, keys, .. } => {
+                let freed = (values.len() * (size_of::<(u128, u32)>() + size_of::<usize>())
+                    + keys.len() * size_of::<Option<(u128, u64)>>())
+                    as u64;
+                *values = HashTable::new();
+                *keys = Vec::new();
+                freed
+            }
+            Self::NumericPair(table) => {
+                let freed = table.estimated_bytes();
+                table.packed = HashTable::new();
+                table.overflow.clear();
+                table.overflow.shrink_to_fit();
+                table.keys = Vec::new();
+                table.overflow_keys.clear();
+                table.overflow_keys.shrink_to_fit();
+                table.dense = None;
+                freed
+            }
+            _ => 0,
+        }
+    }
+
     /** Insert a previously serialized key using its saved hash. */
     pub(crate) fn intern_stored(
         &mut self,
@@ -1091,10 +2572,10 @@ impl GroupTable {
                 Ok(table.intern(((key >> 64) as u64, *key as u64), next_id, pending))
             }
             (Self::Direct { null, keys, .. }, StoredGroupKey::Null) => {
-                merge_null(null, keys, None, next, pending)
+                merge_null(null, keys, 0, next, pending)
             }
             (Self::U64 { null, keys, .. }, StoredGroupKey::Null) => {
-                merge_null(null, keys, None, next, pending)
+                merge_null(null, keys, 0, next, pending)
             }
             (Self::U128 { null, keys, .. }, StoredGroupKey::Null) => {
                 merge_null(null, keys, None, next, pending)
@@ -1110,9 +2591,9 @@ impl GroupTable {
                     return Ok((*slot, false));
                 }
                 let group = checked_group_id(next)?;
-                *pending += (size_of::<u32>() + size_of::<Option<u64>>()) as u64;
+                *pending += (size_of::<u32>() + size_of::<u16>()) as u64;
                 *slot = group;
-                keys.push(Some(*key));
+                keys.push(*key as u16);
                 Ok((group, true))
             }
             (
@@ -1120,6 +2601,7 @@ impl GroupTable {
                     values,
                     direct,
                     time,
+                    null,
                     keys,
                     ..
                 },
@@ -1129,6 +2611,7 @@ impl GroupTable {
                     values,
                     direct,
                     time.as_mut(),
+                    *null,
                     keys,
                     *key,
                     *hash,
@@ -1199,14 +2682,26 @@ impl GroupTable {
     }
 }
 
+const DIRECT_U64_SMALL: u64 = 1 << 17;
 const DIRECT_U64_KEYS: u64 = 1 << 24;
+
+/** Allow unconditional direct indexing up to 512 KiB; above that require at least 12.5% density. */
+#[inline]
+fn allow_direct_u64(needed: usize, existing_groups: usize, batch_rows: usize) -> bool {
+    if (needed as u64) <= DIRECT_U64_SMALL {
+        return true;
+    }
+    (needed as u64) <= DIRECT_U64_KEYS
+        && existing_groups.saturating_add(batch_rows).saturating_mul(8) >= needed
+}
 
 #[allow(clippy::too_many_arguments)]
 fn intern_u64(
     values: &mut HashTable<(u64, u32)>,
     direct: &mut Option<Vec<u32>>,
     time: Option<&mut TimeIndex>,
-    keys: &mut Vec<Option<(u64, u64)>>,
+    null: Option<u32>,
+    keys: &mut Vec<u64>,
     key: u64,
     hash: u64,
     next: usize,
@@ -1215,12 +2710,13 @@ fn intern_u64(
     if let Some(index) = time
         && index.active()
         && let Ok(timestamp) = u32::try_from(key)
-        && let Some(entry) = index.intern(timestamp, next, keys, pending, || hash)?
+        && let Some(entry) = index.intern(timestamp, next, keys, pending)?
     {
         return Ok(entry);
     }
     if let Some(slots) = direct.as_mut()
         && key < DIRECT_U64_KEYS
+        && (slots.len() > key as usize || allow_direct_u64(key as usize + 1, keys.len(), 1))
     {
         let position = key as usize;
         if slots.len() <= position {
@@ -1232,36 +2728,37 @@ fn intern_u64(
         }
         let group = checked_group_id(next)?;
         slots[position] = group;
-        *pending += (size_of::<usize>() + size_of::<Option<(u64, u64)>>()) as u64;
-        keys.push(Some((key, hash)));
+        *pending += (size_of::<usize>() + size_of::<u64>()) as u64;
+        keys.push(key);
         return Ok((group, true));
     }
     if let Some(slots) = direct.take() {
         drop(slots);
-        for (group, stored) in keys.iter().enumerate() {
-            let Some((key, hash)) = stored else {
+        for (group, &stored_key) in keys.iter().enumerate() {
+            if null == Some(group as u32) {
                 continue;
-            };
+            }
             let group_id = checked_group_id(group)?;
             *pending += (size_of::<(u64, u32)>() + size_of::<usize>()) as u64;
-            values.insert_unique(*hash, (*key, group_id), |(key, _)| hash_value(*key));
+            values.insert_unique(hash_value(stored_key), (stored_key, group_id), |(k, _)| {
+                hash_value(*k)
+            });
         }
     }
     if let Some(entry) = values.find(hash, |(candidate, _)| *candidate == key) {
         return Ok((entry.1, false));
     }
     let group = checked_group_id(next)?;
-    *pending +=
-        (size_of::<(u64, u32)>() + size_of::<usize>() + size_of::<Option<(u64, u64)>>()) as u64;
+    *pending += (size_of::<(u64, u32)>() + size_of::<usize>() + size_of::<u64>()) as u64;
     values.insert_unique(hash, (key, group), |(key, _)| hash_value(*key));
-    keys.push(Some((key, hash)));
+    keys.push(key);
     Ok((group, true))
 }
 
-fn merge_null<K>(
+fn merge_null<T>(
     null: &mut Option<u32>,
-    keys: &mut Vec<Option<K>>,
-    key: Option<K>,
+    keys: &mut Vec<T>,
+    key: T,
     next: usize,
     pending: &mut u64,
 ) -> Result<(u32, bool)> {
@@ -1269,16 +2766,16 @@ fn merge_null<K>(
         return Ok((group, false));
     }
     let group = checked_group_id(next)?;
-    *pending += (size_of::<u32>() + size_of::<Option<K>>()) as u64;
+    *pending += (size_of::<u32>() + size_of::<T>()) as u64;
     *null = Some(group);
     keys.push(key);
     Ok((group, true))
 }
 
-fn intern_null<K>(
+fn intern_null<T>(
     null: &mut Option<u32>,
-    keys: &mut Vec<Option<K>>,
-    key: Option<K>,
+    keys: &mut Vec<T>,
+    key: T,
     next: usize,
     row: usize,
     batch: &mut KeyBatch,
@@ -1288,7 +2785,7 @@ fn intern_null<K>(
         return Ok(group);
     }
     let group = checked_group_id(next)?;
-    *pending += (size_of::<u32>() + size_of::<Option<K>>()) as u64;
+    *pending += (size_of::<u32>() + size_of::<T>()) as u64;
     *null = Some(group);
     keys.push(key);
     batch.created.push(row);

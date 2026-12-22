@@ -1148,10 +1148,7 @@ fn compile_core(
             let where_expansion_count = windowing.expansions.borrow().len();
             windowing.where_expansions.set(where_expansion_count);
             if let Some(pred) = residual {
-                node = PlanNode::Filter {
-                    input: Box::new(node),
-                    predicate: pred,
-                };
+                node = push_filter_below_distinct(node, pred, base_offset, &ctx.subqueries);
             }
 
             // Phase 3: the projection and ORDER BY are the only sites a window function
@@ -1970,6 +1967,33 @@ fn assemble_output(
         } else {
             None
         };
+        let is_non_null_text = |t: &DataType| {
+            !t.holds_null()
+                && matches!(
+                    t.remove_low_cardinality(),
+                    DataType::String | DataType::FixedString(_)
+                )
+        };
+        let is_non_null_unsigned = |t: &DataType| {
+            !t.holds_null()
+                && matches!(
+                    t.remove_low_cardinality(),
+                    DataType::UInt8
+                        | DataType::UInt16
+                        | DataType::UInt32
+                        | DataType::UInt64
+                        | DataType::Date
+                        | DataType::DateTime(_)
+                )
+        };
+        let is_text_int_pair_types = |pair: &[DataType]| {
+            matches!(
+                pair,
+                [t0, t1]
+                    if (is_non_null_text(t0) && is_non_null_unsigned(t1))
+                        || (is_non_null_unsigned(t0) && is_non_null_text(t1))
+            )
+        };
         if sort_limit.is_some()
             && !with_ties
             && !has_with_fill
@@ -1982,22 +2006,110 @@ fn assemble_output(
         {
             final_projection = defer_array_order(exprs, &keys);
             if let PlanNode::Aggregate(aggregate) = input.as_mut()
-                && let [key] = keys.as_slice()
-                && !key.desc
-                && let EvalExpr::Column(index) = key.expr
-                && matches!(exprs.get(index), Some(EvalExpr::Column(0)))
                 && aggregate.grouping_sets.is_empty()
-                && aggregate.group_types == [DataType::UInt64]
                 && aggregate.having.is_none()
-                && exprs.iter().all(|expr| matches!(expr, EvalExpr::Column(_)))
+                && exprs.iter().all(crate::runs_anywhere)
                 && aggregate.aggregates.iter().all(|call| {
                     !call.distinct && call.order_by.is_empty() && call.bound.kernel.can_skip_group()
                 })
             {
-                aggregate.key_limit = sort_limit
-                    .as_ref()
-                    .and_then(|bound| usize::try_from(bound.retain).ok())
-                    .filter(|&n| n != 0);
+                let single_u64 = matches!(
+                    keys.as_slice(),
+                    [key]
+                        if !key.desc
+                            && matches!(key.expr, EvalExpr::Column(index) if matches!(exprs.get(index), Some(EvalExpr::Column(0))))
+                ) && aggregate.group_types == [DataType::UInt64];
+                let text_int_pair = matches!(
+                    keys.as_slice(),
+                    [k0, k1]
+                        if !k0.desc
+                            && !k1.desc
+                            && k0.collation == Collation::Binary
+                            && k1.collation == Collation::Binary
+                            && matches!(k0.expr, EvalExpr::Column(i0) if matches!(exprs.get(i0), Some(EvalExpr::Column(0))))
+                            && matches!(k1.expr, EvalExpr::Column(i1) if matches!(exprs.get(i1), Some(EvalExpr::Column(1))))
+                ) && is_text_int_pair_types(&aggregate.group_types)
+                    && aggregate
+                        .group_collations
+                        .iter()
+                        .all(|&c| c == Collation::Binary);
+                if single_u64 || text_int_pair {
+                    aggregate.key_limit = sort_limit
+                        .as_ref()
+                        .and_then(|bound| usize::try_from(bound.retain).ok())
+                        .filter(|&n| n != 0);
+                }
+            }
+        } else if let Some(retain) = sort_limit
+            .as_ref()
+            .and_then(|bound| usize::try_from(bound.retain).ok())
+            .filter(|&n| n != 0)
+            && !with_ties
+            && !has_with_fill
+            && is_distinct
+            && !is_agg
+            && !is_distinct_on
+            && limit_by.is_none()
+            && !has_hidden
+            && let PlanNode::Distinct {
+                column_types,
+                column_collations,
+                ..
+            } = &node
+            && column_collations.iter().all(|&c| c == Collation::Binary)
+        {
+            let single_u64 = matches!(
+                keys.as_slice(),
+                [key] if !key.desc && matches!(key.expr, EvalExpr::Column(0))
+            ) && column_types.as_slice() == [DataType::UInt64];
+            let text_int_pair = matches!(
+                keys.as_slice(),
+                [k0, k1]
+                    if !k0.desc
+                        && !k1.desc
+                        && k0.collation == Collation::Binary
+                        && k1.collation == Collation::Binary
+                        && matches!(k0.expr, EvalExpr::Column(0))
+                        && matches!(k1.expr, EvalExpr::Column(1))
+            ) && is_text_int_pair_types(column_types);
+            if single_u64 || text_int_pair {
+                // Lower `Sort(LIMIT K) -> Distinct(Project(base, exprs))` into a key-limited
+                // parallel `Aggregate` with no aggregate calls so workers prune keys above the
+                // monotonic K-th bound in parallel instead of materializing all distinct keys.
+                let prev = std::mem::replace(&mut node, PlanNode::SingleRow);
+                let PlanNode::Distinct {
+                    input: distinct_input,
+                    column_types,
+                    column_collations,
+                } = prev
+                else {
+                    unreachable!();
+                };
+                match *distinct_input {
+                    PlanNode::Project {
+                        input: base, exprs, ..
+                    } if exprs.len() == column_types.len() => {
+                        node = PlanNode::Aggregate(crate::Aggregate {
+                            input: base,
+                            phase: crate::AggregatePhase::Single,
+                            group_by: exprs,
+                            key_limit: Some(retain),
+                            group_types: column_types,
+                            group_collations: column_collations,
+                            grouping_sets: Vec::new(),
+                            totals_set_id: None,
+                            aggregates: Vec::new(),
+                            having: None,
+                        });
+                    }
+                    other => {
+                        node = PlanNode::Distinct {
+                            input: Box::new(other),
+                            column_types,
+                            column_collations,
+                        };
+                    }
+                }
             }
         }
         node = PlanNode::Sort {
@@ -2762,6 +2874,181 @@ pub(crate) fn limit_expr_is_constant(ctx: &PlanCtx, e: &EvalExpr) -> bool {
         E::InSubquery { subject, id, .. } => constant(subject) && uncorrelated(id),
         E::InSubqueryRow { subjects, id, .. } => subjects.iter().all(constant) && uncorrelated(id),
         E::Exists { id, .. } | E::ScalarSubquery(id) => uncorrelated(id),
+    }
+}
+
+/**
+ * Whether `expr` depends solely on its input row values and deterministic uncorrelated
+ * subqueries, so evaluating it before or after a binary-collation `Distinct` yields the
+ * exact same rows and errors.
+ */
+fn can_push_below_distinct(expr: &EvalExpr, subqueries: &[crate::SubPlan]) -> bool {
+    let sub_ready = |id: usize| {
+        subqueries
+            .get(id)
+            .is_some_and(|sub| !sub.correlated && !sub.reads_working_table && sub.deterministic)
+    };
+    match expr {
+        EvalExpr::And(left, right) | EvalExpr::Or(left, right) => {
+            can_push_below_distinct(left, subqueries) && can_push_below_distinct(right, subqueries)
+        }
+        EvalExpr::Unary { operand, .. }
+        | EvalExpr::IsNull(operand)
+        | EvalExpr::NotNull(operand) => can_push_below_distinct(operand, subqueries),
+        EvalExpr::InSubquery { subject, id, .. } => {
+            sub_ready(*id) && can_push_below_distinct(subject, subqueries)
+        }
+        EvalExpr::InSubqueryRow { subjects, id, .. } => {
+            sub_ready(*id)
+                && subjects
+                    .iter()
+                    .all(|s| can_push_below_distinct(s, subqueries))
+        }
+        other => crate::runs_anywhere(other),
+    }
+}
+
+/**
+ * Push a deterministic `WHERE` filter below a top-level binary-collation `Distinct`
+ * derived table so downstream rewrites (`rewrite_count_over_distinct`) and parallel
+ * scan filters can operate directly on the underlying scan.
+ */
+fn push_filter_below_distinct(
+    node: PlanNode,
+    predicate: EvalExpr,
+    base_offset: usize,
+    subqueries: &[crate::SubPlan],
+) -> PlanNode {
+    if base_offset == 0
+        && let PlanNode::Distinct {
+            input,
+            column_types,
+            column_collations,
+        } = node
+    {
+        if column_collations.iter().all(|c| c.is_binary())
+            && can_push_below_distinct(&predicate, subqueries)
+            && coordinator_expr::column_refs(&predicate)
+                .into_iter()
+                .all(|col| col < column_types.len())
+        {
+            return PlanNode::Distinct {
+                input: Box::new(PlanNode::Filter { input, predicate }),
+                column_types,
+                column_collations,
+            };
+        }
+        return PlanNode::Filter {
+            input: Box::new(PlanNode::Distinct {
+                input,
+                column_types,
+                column_collations,
+            }),
+            predicate,
+        };
+    }
+    PlanNode::Filter {
+        input: Box::new(node),
+        predicate,
+    }
+}
+
+/**
+ * Post-inlining cleanup pass: after single-use derived tables (`CteScan`) are inlined,
+ * push deterministic `Filter` nodes below binary-collation `Distinct` nodes and rewrite
+ * bare `count()` aggregates directly over `Distinct` into `uniqExact(...)`.
+ */
+pub(crate) fn push_filters_below_distinct(
+    plan: &mut crate::Plan,
+    registry: &coordinator_functions::FunctionRegistry,
+) {
+    let subqueries = plan.subqueries.as_slice();
+    rewrite_distinct_tree(&mut plan.root, subqueries, registry);
+    for cte in &mut plan.ctes {
+        match cte {
+            CtePlan::Materialized { body, .. } => rewrite_distinct_tree(body, subqueries, registry),
+            CtePlan::Recursive { seed, step, .. } => {
+                rewrite_distinct_tree(seed, subqueries, registry);
+                rewrite_distinct_tree(step, subqueries, registry);
+            }
+        }
+    }
+    for i in 0..plan.subqueries.len() {
+        if !plan.subqueries[i].correlated {
+            let mut body = std::mem::replace(&mut plan.subqueries[i].plan, PlanNode::SingleRow);
+            rewrite_distinct_tree(&mut body, &plan.subqueries, registry);
+            plan.subqueries[i].plan = body;
+        }
+    }
+}
+
+fn rewrite_distinct_tree(
+    node: &mut PlanNode,
+    subqueries: &[crate::SubPlan],
+    registry: &coordinator_functions::FunctionRegistry,
+) {
+    match node {
+        PlanNode::Filter { input, .. }
+        | PlanNode::Expand { input, .. }
+        | PlanNode::Project { input, .. }
+        | PlanNode::Sort { input, .. }
+        | PlanNode::Limit { input, .. }
+        | PlanNode::Distinct { input, .. }
+        | PlanNode::Loop { input, .. }
+        | PlanNode::Parallel { input } => rewrite_distinct_tree(input, subqueries, registry),
+        PlanNode::DistinctOn(d) => rewrite_distinct_tree(&mut d.input, subqueries, registry),
+        PlanNode::LimitBy(lb) => rewrite_distinct_tree(&mut lb.input, subqueries, registry),
+        PlanNode::Fill(fill) => rewrite_distinct_tree(&mut fill.input, subqueries, registry),
+        PlanNode::Unpivot(u) => rewrite_distinct_tree(&mut u.input, subqueries, registry),
+        PlanNode::Aggregate(aggregate) => {
+            rewrite_distinct_tree(&mut aggregate.input, subqueries, registry);
+            crate::compile::aggregate::rewrite_duplicate_insensitive_over_distinct(aggregate);
+            crate::compile::aggregate::rewrite_count_over_distinct(aggregate, registry);
+            crate::compile::aggregate::fold_project_into_aggregate(aggregate);
+            return;
+        }
+        PlanNode::Window(window) => rewrite_distinct_tree(&mut window.input, subqueries, registry),
+        PlanNode::Join(join) => {
+            rewrite_distinct_tree(&mut join.left, subqueries, registry);
+            rewrite_distinct_tree(&mut join.right, subqueries, registry);
+        }
+        PlanNode::LateralJoin(lj) => {
+            rewrite_distinct_tree(&mut lj.left, subqueries, registry);
+        }
+        PlanNode::SetOp(set) => {
+            rewrite_distinct_tree(&mut set.left, subqueries, registry);
+            rewrite_distinct_tree(&mut set.right, subqueries, registry);
+        }
+        PlanNode::Insert(insert) => {
+            rewrite_distinct_tree(&mut insert.source, subqueries, registry);
+        }
+        PlanNode::InsertFunction(insert) => {
+            rewrite_distinct_tree(&mut insert.source, subqueries, registry);
+        }
+        PlanNode::Update(update) => rewrite_distinct_tree(&mut update.input, subqueries, registry),
+        PlanNode::Delete(delete) => rewrite_distinct_tree(&mut delete.input, subqueries, registry),
+        PlanNode::Merge(merge) => rewrite_distinct_tree(&mut merge.input, subqueries, registry),
+        PlanNode::Explain { .. }
+        | PlanNode::CteScan { .. }
+        | PlanNode::SeqScan(_)
+        | PlanNode::SortingKeyScan(_)
+        | PlanNode::SystemTableScan(_)
+        | PlanNode::TableFunctionScan(_)
+        | PlanNode::Input { .. }
+        | PlanNode::InsertedBatch { .. }
+        | PlanNode::ExchangeScan { .. }
+        | PlanNode::Values { .. }
+        | PlanNode::SingleRow
+        | PlanNode::RecursiveScan { .. } => return,
+    }
+    if matches!(
+        node,
+        PlanNode::Filter { input, .. } if matches!(input.as_ref(), PlanNode::Distinct { .. })
+    ) {
+        let taken = std::mem::replace(node, PlanNode::SingleRow);
+        if let PlanNode::Filter { input, predicate } = taken {
+            *node = push_filter_below_distinct(*input, predicate, 0, subqueries);
+        }
     }
 }
 

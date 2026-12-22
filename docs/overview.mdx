@@ -1,6 +1,6 @@
 ---
 title: "CoordinatorDB Documentation"
-description: "Fast, strongly typed columnar SQL database in a single binary — learn how to install, query, import data, and run CoordinatorDB."
+description: "Columnar SQL database in a single Rust binary — installation, SQL reference, data import/export, client APIs, and operations."
 language: en
 navigation:
   label: "Overview"
@@ -8,7 +8,7 @@ navigation:
 
 # CoordinatorDB Documentation
 
-CoordinatorDB is a fast, strongly typed columnar SQL database written in Rust. Everything ships in one `coordinator-db` executable: the database server, native TCP and HTTP APIs, an interactive SQL console, a browser Playground, and offline backup/restore tools.
+CoordinatorDB is a strongly typed columnar SQL database written in Rust. A single `coordinator-db` executable provides the database server, native TCP and HTTP SQL interfaces, an interactive CLI, a browser <Tooltip headline="Playground" tip="The built-in web SQL console served at /play with syntax highlighting, autocomplete, and file import.">Playground</Tooltip> (`/play`), and offline backup/restore tools.
 
 ## Quick Example
 
@@ -37,25 +37,45 @@ ORDER BY kind;
 | signup | 1 | 0 |
 :::
 
-## Key Features
+## Capabilities
 
-- **Single binary**: run a server (`coordinator-db serve`), connect with the CLI (`coordinator-db client`), or open the browser <Tooltip headline="Playground" tip="The built-in web SQL console served at /play with syntax highlighting, autocomplete, and file import.">Playground</Tooltip> (`/play`).
-- **Fast columnar analytics**: <Tooltip headline="MergeColumns" tip="CoordinatorDB's default persistent table engine that stores sorted, compressed immutable column parts and merges them in the background.">`MergeColumns`</Tooltip> stores sorted, compressed column parts with parallel execution, skipping indexes, <Tooltip headline="Projection" tip="An extra physical sort order or pre-aggregated layout stored inside each data part and selected automatically by the planner.">projections</Tooltip>, full-text (<Tooltip headline="BM25" tip="Best Matching 25: a standard text relevance ranking function based on term frequency and document length.">`bm25()`</Tooltip>), and vector search (<Tooltip headline="HNSW" tip="Hierarchical Navigable Small World: a multi-layer graph index for fast approximate nearest-neighbor vector search.">HNSW</Tooltip>).
-- **Modern SQL**: window functions, <Tooltip headline="CTE (Common Table Expression)" tip="A named temporary query defined in a WITH clause that makes complex SQL easier to read and reuse.">CTEs</Tooltip>, subqueries, <Tooltip headline="MVCC Snapshot Isolation" tip="Multi-Version Concurrency Control: readers see a consistent point-in-time snapshot without blocking writers, and writers never block readers.">MVCC</Tooltip> transactions, collations, `PIVOT`/`UNPIVOT`, `QUALIFY`, `ASOF JOIN`, and user-defined SQL functions.
-- **Clustering & high availability**: connect servers into an equal-peer cluster with automatic write placement, read-only replicas, built-in Raft coordination for schema sync and failover, parallel multi-shard queries, and multi-shard ACID transactions.
-- **Direct file import and export**: read and write CSV, TSV, JSON Lines, Parquet, Arrow, Protobuf, MessagePack, and NumPy via `file()`, `url()`, and `FORMAT`.
-- **Predictable operations**: strict `config.xml` and `users.xml` (<Tooltip headline="RBAC" tip="Role-Based Access Control: grants SQL privileges to named roles assigned to users in users.xml.">RBAC</Tooltip>), native TLS, memory limits, external disk spilling, and structured logging.
+- **Columnar storage**: <Tooltip headline="MergeColumns" tip="CoordinatorDB's default persistent table engine that stores sorted, compressed immutable column parts and merges them in the background.">`MergeColumns`</Tooltip> stores sorted, compressed column parts with parallel execution, skipping indexes, <Tooltip headline="Projection" tip="An extra physical sort order or pre-aggregated layout stored inside each data part and selected automatically by the planner.">projections</Tooltip>, <Tooltip headline="BM25" tip="Best Matching 25: a standard text relevance ranking function based on term frequency and document length.">BM25</Tooltip> full-text search, and <Tooltip headline="HNSW" tip="Hierarchical Navigable Small World: a multi-layer graph index for fast approximate nearest-neighbor vector search.">HNSW</Tooltip> vector search.
+- **SQL engine**: window functions, <Tooltip headline="CTE (Common Table Expression)" tip="A named temporary query defined in a WITH clause that makes complex SQL easier to read and reuse.">CTEs</Tooltip>, subqueries, <Tooltip headline="MVCC Snapshot Isolation" tip="Multi-Version Concurrency Control: readers see a consistent point-in-time snapshot without blocking writers, and writers never block readers.">MVCC</Tooltip> transactions, collations, `PIVOT`/`UNPIVOT`, `QUALIFY`, `ASOF JOIN`, and user-defined SQL functions.
+- **Clustering**: equal-peer multi-shard clusters, read-only replicas, embedded Raft metastore for schema sync and failover, distributed queries, and multi-shard ACID transactions.
+- **Import and export**: 22 built-in formats including CSV, TSV, JSON Lines, Parquet, Arrow, Excel (`xlsx`), Protobuf, MessagePack, and NumPy via `file()`, `url()`, `s3()`, `r2()`, and `FORMAT`.
+- **Operations**: strict `config.xml` and `users.xml` (<Tooltip headline="RBAC" tip="Role-Based Access Control: grants SQL privileges to named roles assigned to users in users.xml.">RBAC</Tooltip>), native TLS, memory limits, disk spilling, and structured logging.
 
-## Explore the Documentation
+## Documentation Sections
 
-- **[Installation](./get-started/installation.mdx)** — download the `coordinator-db` binary or run the official Docker image.
-- **[Quickstart](./get-started/quickstart.mdx)** — start a server and run your first query in 2 minutes.
-- **[Agent Setup](./ai/agent-setup.mdx)** — configure your AI coding agent for CoordinatorDB in one prompt.
-- **[MCP Server](./ai/coordinator-mcp-server.mdx)** — connect Claude Code, Cursor, VS Code, or Codex directly to the documentation.
-- **[SQL Reference](./sql/introduction.mdx)** — statements, query syntax, data types, expressions, and functions.
-- **[Import & Export](./data/overview.mdx)** — CSV, JSON, Parquet, globs, and bulk `INSERT`.
-- **[Client APIs](./clients/overview.mdx)** — Go, JavaScript / TypeScript, Rust, and JDBC clients, CLI console, connection strings, HTTP API, and browser Playground.
-- **[Performance & Operations](./operations/overview.mdx)** — schema design, indexing, memory tuning, security, and limits.
-- **[Server & Remote](./server/overview.mdx)** — running `coordinator-db serve`, HTTP API, Playground, wire protocol, and HTTPS reverse proxies.
-- **[Cluster & High Availability](./cluster/overview.mdx)** — multi-shard clusters, replication, Raft metastore, and distributed queries.
-- **[Development & Internals](./dev/overview.mdx)** — building from source, architecture, benchmarks, and [Troubleshooting](./troubleshooting.mdx).
+<Columns cols={2}>
+  <Card title="Installation" icon="download" href="./get-started/installation.mdx">
+    Install the single `coordinator-db` binary, multi-arch Docker image, Kubernetes Helm chart, Homebrew package, or build from source.
+  </Card>
+  <Card title="Quickstart" icon="rocket" href="./get-started/quickstart.mdx">
+    Start a local server, create a table, insert rows, and run your first SQL queries.
+  </Card>
+  <Card title="SQL Reference" icon="book-open" href="./sql/introduction.mdx">
+    Statements, query syntax, data types, expressions, functions, and SQL dialect behavior.
+  </Card>
+  <Card title="Import & Export" icon="files" href="./sql/formats/index.mdx">
+    Local files, URLs, S3/R2, CSV, JSON, Parquet, Excel, Arrow, and bulk `INSERT`.
+  </Card>
+  <Card title="Client APIs" icon="code" href="./clients/overview.mdx">
+    Go, JavaScript / TypeScript, Rust, and JDBC clients, SQL IDEs, interactive CLI, HTTP API, and Playground.
+  </Card>
+  <Card title="Operations" icon="settings" href="./operations/overview.mdx">
+    Server setup, clustering, performance tuning, `config.xml`, RBAC security, and backups.
+  </Card>
+  <Card title="Development & Internals" icon="wrench" href="./dev/overview.mdx">
+    Building from source, storage architecture, and benchmarks.
+  </Card>
+  <Card title="Troubleshooting" icon="bug" href="./troubleshooting.mdx">
+    Diagnostics and fixes for common server, query, memory, and connection issues.
+  </Card>
+  <Card title="AI Setup" icon="sparkles" href="./ai/agent-setup.mdx">
+    Configure AI coding agents and install CoordinatorDB Agent Skills in one prompt.
+  </Card>
+  <Card title="Documentation MCP Server" icon="network" href="./ai/coordinator-mcp-server.mdx">
+    Connect Cursor, Claude Code, Codex, or VS Code to the read-only documentation MCP server.
+  </Card>
+</Columns>

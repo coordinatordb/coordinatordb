@@ -208,6 +208,10 @@ struct SkipNulls {
 }
 
 impl AggregateKernel for SkipNulls {
+    fn can_skip_group(&self) -> bool {
+        self.inner.can_skip_group()
+    }
+
     fn supports_float64_window_mean(&self) -> bool {
         self.inner.supports_float64_window_mean()
     }
@@ -244,6 +248,17 @@ impl GroupAggregate for SkipNullsGroups {
         self
     }
 
+    fn float_totals(&mut self) -> Option<(&mut [f64], Option<&mut [u64]>, Option<&mut [bool]>)> {
+        if self.nullable.len() != 1 {
+            return None;
+        }
+        let (sums, denoms, inner_seen) = self.inner.float_totals()?;
+        if inner_seen.is_some() {
+            return None;
+        }
+        Some((sums, denoms, Some(self.seen.as_mut_slice())))
+    }
+
     fn add_groups(&mut self, count: usize) {
         self.inner.add_groups(count);
         self.seen.resize(self.seen.len() + count, false);
@@ -265,7 +280,7 @@ impl GroupAggregate for SkipNullsGroups {
             && let Some((buffer, selection)) = arg.buffer()
             && let view = buffer.view()
             && let Some(nulls) = view.nulls.and_then(|flags| selection.contiguous(flags))
-            && let Some((sums, counts)) = self.inner.float_totals()
+            && let Some((sums, counts, None)) = self.inner.float_totals()
         {
             fn accumulate<T: Copy + Into<f64>>(
                 values: &[T],
@@ -480,6 +495,19 @@ impl AggregateAccumulator for SkipNullsAcc {
         self.inner.step(args, ctx)?;
         self.seen = true;
         Ok(())
+    }
+
+    fn step_f64_sum_count(&mut self, sum: f64, count: u64) -> bool {
+        if self.nullable.len() != 1 {
+            return false;
+        }
+        if !self.inner.step_f64_sum_count(sum, count) {
+            return false;
+        }
+        if count != 0 {
+            self.seen = true;
+        }
+        true
     }
 
     fn step_many(&mut self, n: usize, args: &[Value], ctx: &mut dyn FnContext) -> Result<()> {

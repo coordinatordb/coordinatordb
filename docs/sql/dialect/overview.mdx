@@ -8,7 +8,7 @@ navigation:
 
 # SQL Dialect
 
-CoordinatorDB uses a strongly typed analytical SQL dialect. Most standard SQL works out of the box, with a few explicit rules that keep schemas and queries predictable.
+CoordinatorDB uses a strongly typed analytical SQL dialect. See also [Keywords and Identifiers](./keywords-and-identifiers.mdx), [Order Preservation](./order-preservation.mdx), and [Friendly SQL](../friendly-sql.mdx).
 
 ## Key Differences from Other SQL Databases
 
@@ -76,9 +76,3 @@ SELECT qty, price, subtotal, tax FROM items ORDER BY qty;
 | 2 | 10 | 20 | 2 |
 | 5 | 10 | 50 | 5 |
 :::
-
-## Pages in This Section
-
-- [Keywords and Identifiers](./keywords-and-identifiers.mdx): quoting, case sensitivity, comments, literals, and parser limits.
-- [Order Preservation](./order-preservation.mdx): why physical table sorting does not guarantee query output order.
-- [Friendly SQL](../friendly-sql.mdx): concise SQL shortcuts supported by CoordinatorDB.

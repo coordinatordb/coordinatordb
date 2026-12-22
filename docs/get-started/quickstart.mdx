@@ -8,31 +8,25 @@ navigation:
 
 # Quickstart
 
-Start a server, create a table, add a few rows, and run your first query.
-
-## Install CoordinatorDB
-
-Follow the [installation instructions](./installation.mdx) for your platform.
+Follow the [installation instructions](./installation.mdx) first, then start a server and run your first queries.
 
 ## Start the Server
-
-In your terminal, run:
 
 ```bash
 coordinator-db serve --path ./my-db
 ```
 
-This creates a folder called `my-db` where your data is saved. Leave this terminal open (or on Linux and macOS, run `coordinator-db start --path ./my-db` to keep it running in the background and `coordinator-db stop --path ./my-db` when you want to shut it down).
+Data is stored in `./my-db`. Leave this terminal open, or run `coordinator-db start --path ./my-db` on Linux/macOS to run in the background (`coordinator-db stop --path ./my-db` to shut down).
 
 ## Connect
 
-Open a second terminal and run:
+In a second terminal:
 
 ```bash
 coordinator-db client
 ```
 
-You see the `default>` prompt. Type the queries below and press `Enter` after each one.
+Run the queries below at the `default>` prompt.
 
 ## Create a Table
 
@@ -73,10 +67,4 @@ SELECT name, price FROM fruits WHERE price > 1;
 | cherry | 3 |
 :::
 
-Enter `exit` to close the client. Your table stays in `my-db`.
-
-## Next Steps
-
-- Load a real dataset in [Sample Datasets](./sample-datasets.mdx)
-- [SQL introduction](../sql/introduction.mdx) to learn more queries
-- [How-to Guides](../guides/index.mdx) for specific tasks
+Run `exit` to close the client; data persists in `./my-db`. Continue with [Sample Datasets](./sample-datasets.mdx), [SQL Introduction](../sql/introduction.mdx), or [How-to Guides](../guides/index.mdx).

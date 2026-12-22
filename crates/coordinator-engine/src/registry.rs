@@ -10,6 +10,7 @@ use std::sync::Arc;
 use coordinator_storage::EngineRegistry;
 use coordinator_storage_memory::MemoryEngine;
 use coordinator_storage_mergecolumns::MergeColumnsEngine;
+use coordinator_storage_vectorstore::VectorStoreEngine;
 
 /**
  * The built-in engines: `MergeColumns` for sorted immutable parts, and `Memory`
@@ -47,6 +48,9 @@ pub fn builtin_registry_with_config(config: crate::EngineConfig) -> EngineRegist
         .expect("distinct engine names");
     registry
         .register(Arc::new(MemoryEngine::new()))
+        .expect("the built-in engines have distinct names");
+    registry
+        .register(Arc::new(VectorStoreEngine::new()))
         .expect("the built-in engines have distinct names");
     registry
         .set_default("MergeColumns")

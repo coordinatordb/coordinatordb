@@ -8,96 +8,50 @@ navigation:
 
 # SQL IDEs (DataGrip & DBeaver)
 
-You can browse databases, inspect table schemas, and run SQL against CoordinatorDB from **DataGrip**, **DBeaver**, or any other desktop client that supports custom JDBC drivers.
+Connect JetBrains DataGrip, IntelliJ, PhpStorm, DBeaver, Apache Spark, or other JDBC tools to CoordinatorDB using the [JDBC driver](./jdbc.mdx).
 
-## Before You Start
+## Prerequisites
 
-1. Make sure CoordinatorDB is running (`coordinator-db serve --path ./my-db`). By default, its HTTP API listens on `127.0.0.1:24702`. See [Installation](../get-started/installation.mdx) if you have not installed it yet.
-2. Download the single JDBC driver file (`coordinatordb-jdbc.jar`) from [GitHub Releases](https://github.com/coordinatordb/coordinatordb-jdbc/releases/latest):
+1. Start CoordinatorDB (`coordinator-db serve --path ./my-db`; HTTP listens on `127.0.0.1:24702`).
+2. Download `coordinatordb-jdbc.jar` from [GitHub Releases](https://github.com/coordinatordb/coordinatordb-jdbc/releases/latest):
 
 ```bash
 curl -fLO https://github.com/coordinatordb/coordinatordb-jdbc/releases/latest/download/coordinatordb-jdbc.jar
 ```
 
-## Choose Your Tool
+## Setup
 
 <Tabs>
   <Tab title="DataGrip & JetBrains IDEs">
-    These steps work in **DataGrip** as well as the Database tool window inside **IntelliJ IDEA**, **PhpStorm**, **PyCharm**, **GoLand**, and **RustRover**.
+    Applies to **DataGrip** and the Database tool window in **IntelliJ IDEA**, **PhpStorm**, **PyCharm**, **GoLand**, and **RustRover**.
 
-    <Steps>
-      <Step title="Open the Drivers list">
-        Open **File → Data Sources...** (`Cmd + ;` on macOS, `Ctrl + Alt + Shift + S` on Windows and Linux) and go to the **Drivers** tab.
-      </Step>
-
-      <Step title="Add a new driver">
-        Click **`+`** in the top-left corner and name it `CoordinatorDB`.
-      </Step>
-
-      <Step title="Attach the JAR file">
-        Under **Driver Files**, click **`+` → Custom JARs...** and pick the `coordinatordb-jdbc.jar` file you downloaded.
-      </Step>
-
-      <Step title="Pick the driver class">
-        In the **Class** dropdown, select:
-
-        ```text
-        com.coordinatordb.jdbc.CoordinatorDriver
-        ```
-      </Step>
-
-      <Step title="Set a URL template">
-        Under **URL templates**, click **`+`** and add:
-
-        ```text
-        jdbc:coordinatordb://{host::127.0.0.1}[:{port::24702}][/{database::default}]
-        ```
-
-        Click **Apply** to save the driver.
-      </Step>
-
-      <Step title="Create and test your connection">
-        Switch to the **Data Sources** tab, click **`+` → CoordinatorDB**, and fill in the URL:
-
-        - Local server: `jdbc:coordinatordb://127.0.0.1:24702/default`
-        - Remote HTTPS server: `jdbc:coordinatordb:https://db.example.com/analytics`
-
-        Leave **User** and **Password** blank if `users.xml` is not configured, or enter your `users.xml` credentials. Click **Test Connection**, then **OK**.
-      </Step>
-    </Steps>
+    1. Open **File → Data Sources...** (`Cmd + ;` on macOS, `Ctrl + Alt + Shift + S` on Windows/Linux) and select the **Drivers** tab.
+    2. Click **`+`** and name the driver `CoordinatorDB`.
+    3. Under **Driver Files**, click **`+` → Custom JARs...** and select `coordinatordb-jdbc.jar`.
+    4. Set **Class** to `com.coordinatordb.jdbc.CoordinatorDriver`.
+    5. Under **URL templates**, add `jdbc:coordinatordb://{host::127.0.0.1}[:{port::24702}][/{database::default}]` and click **Apply**.
+    6. Open the **Data Sources** tab, click **`+` → CoordinatorDB**, enter the URL (`jdbc:coordinatordb://127.0.0.1:24702/default` or `jdbc:coordinatordb:https://db.example.com/analytics`), enter [`users.xml`](../operations/security/overview.mdx) credentials if configured, and click **Test Connection** → **OK**.
   </Tab>
 
   <Tab title="DBeaver">
-    <Steps>
-      <Step title="Open Driver Manager">
-        Go to **Database → Driver Manager** and click **New**.
-      </Step>
-
-      <Step title="Enter driver settings">
-        - **Driver Name:** `CoordinatorDB`
-        - **Class Name:** `com.coordinatordb.jdbc.CoordinatorDriver`
-        - **URL Template:** `jdbc:coordinatordb://{host}:{port}/{database}`
-        - **Default Port:** `24702`
-        - **Default Database:** `default`
-      </Step>
-
-      <Step title="Attach the JAR file">
-        Open the **Libraries** tab, click **Add File**, select `coordinatordb-jdbc.jar`, and click **OK**.
-      </Step>
-
-      <Step title="Connect to CoordinatorDB">
-        Go to **Database → New Database Connection**, choose **CoordinatorDB**, enter host (`127.0.0.1`), port (`24702`), database (`default`), and credentials if needed. Click **Test Connection**, then **Finish**.
-      </Step>
-    </Steps>
+    1. Open **Database → Driver Manager** and click **New**.
+    2. Configure the driver:
+       - **Driver Name:** `CoordinatorDB`
+       - **Class Name:** `com.coordinatordb.jdbc.CoordinatorDriver`
+       - **URL Template:** `jdbc:coordinatordb://{host}:{port}/{database}`
+       - **Default Port:** `24702`
+       - **Default Database:** `default`
+    3. Open the **Libraries** tab, click **Add File**, select `coordinatordb-jdbc.jar`, and click **OK**.
+    4. Open **Database → New Database Connection**, choose **CoordinatorDB**, enter host (`127.0.0.1`), port (`24702`), database (`default`), and credentials if configured, then click **Test Connection** → **Finish**.
   </Tab>
 
   <Tab title="Apache Spark & Other Tools">
-    Any tool that accepts a standard JDBC JAR — such as **Apache Spark**, **Flyway**, **Liquibase**, **Tableau**, or **Metabase** — uses the same class name and URL:
+    Use the same driver class and URL in Apache Spark, Flyway, Liquibase, Tableau, or Metabase:
 
     - **Driver class:** `com.coordinatordb.jdbc.CoordinatorDriver`
     - **JDBC URL:** `jdbc:coordinatordb://127.0.0.1:24702/default`
 
-    For example, reading a table in PySpark:
+    PySpark example:
 
     ```python
     df = (
@@ -111,23 +65,16 @@ curl -fLO https://github.com/coordinatordb/coordinatordb-jdbc/releases/latest/do
   </Tab>
 </Tabs>
 
-## Connecting to a Remote Server
+## Remote Connections
 
-CoordinatorDB's HTTP listener only accepts local connections (`127.0.0.1:24702`) by default. To connect from your laptop to a remote server, put an HTTPS reverse proxy such as nginx or Caddy in front of it (see [HTTPS Reverse Proxy](../server/reverse-proxy.mdx)) and use `https://` in the JDBC URL:
+The HTTP listener binds to loopback (`127.0.0.1:24702`) by default. For remote access, place CoordinatorDB behind an [HTTPS Reverse Proxy](../server/reverse-proxy.mdx) and connect with `https://`:
 
 ```text
 jdbc:coordinatordb:https://db.example.com/analytics
 ```
 
-A few handy URL options for IDE sessions:
+Common URL options (see [JDBC Driver](./jdbc.mdx) for all properties):
 
-- `?readOnly=true` — blocks accidental writes; all queries run over HTTP `GET` and writes are rejected by the server.
-- `?pathPrefix=/coordinatordb` — use this if your proxy serves CoordinatorDB under a subpath.
-- `?sslCa=/path/to/ca.pem` — trust a private or self-signed CA certificate.
-
-## See Also
-
-- [JDBC Driver](./jdbc.mdx) — full list of connection options, Java examples, and data type mapping.
-- [Browser Playground](../server/playground.mdx) — built-in web SQL console at `http://127.0.0.1:24702/play` (no install needed).
-- [CLI Overview](./cli/overview.mdx) — interactive SQL console in your terminal.
-- [Security Overview](../operations/security/overview.mdx) — setting up `users.xml` users and roles.
+- `?readOnly=true` — send queries over HTTP `GET` and reject writes.
+- `?pathPrefix=/coordinatordb` — reverse-proxy subpath prefix.
+- `?sslCa=/path/to/ca.pem` — PEM CA bundle for a private or self-signed certificate.

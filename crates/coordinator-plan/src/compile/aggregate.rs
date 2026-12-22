@@ -1450,6 +1450,9 @@ fn compile_aggregate(
         aggregates: final_pass.aggregates,
         having: final_pass.having_bound,
     };
+    rewrite_duplicate_insensitive_over_distinct(&mut aggregate);
+    rewrite_count_over_distinct(&mut aggregate, ctx.registry);
+    fold_project_into_aggregate(&mut aggregate);
     if let [crate::bind::Source::BaseTable { table, base: 0, .. }] = scope.sources
         && !table.projections().is_empty()
         && let PlanNode::SortingKeyScan(scan) = &*aggregate.input
@@ -1500,6 +1503,488 @@ fn compile_aggregate(
                 .collect(),
         )),
     })
+}
+
+/**
+ * Inline a single-use pure, infallible `Project` directly into its parent `Aggregate`.
+ *
+ * Eliminates intermediate projected blocks (such as derived-table `concat(...)` / `if(...)`
+ * wrappers) and lets block-level expression fusions (`constructed_json_extract_int`,
+ * `constructed_json_has_path`, `split_element`, etc.) see the full expression tree.
+ */
+pub(crate) fn fold_project_into_aggregate(aggregate: &mut Aggregate) {
+    fn infallible_project_expr(expr: &EvalExpr) -> bool {
+        match expr {
+            EvalExpr::Column(_) | EvalExpr::Literal(_) => true,
+            EvalExpr::Concat { left, right } => {
+                infallible_project_expr(left) && infallible_project_expr(right)
+            }
+            EvalExpr::Compare { left, right, .. } => {
+                infallible_project_expr(left) && infallible_project_expr(right)
+            }
+            EvalExpr::Arith {
+                op:
+                    coordinator_types::ArithmeticOp::Plus
+                    | coordinator_types::ArithmeticOp::Minus
+                    | coordinator_types::ArithmeticOp::Multiply,
+                left,
+                right,
+                ..
+            } => infallible_project_expr(left) && infallible_project_expr(right),
+            EvalExpr::Arith {
+                op: coordinator_types::ArithmeticOp::Modulo,
+                left,
+                right,
+                ..
+            } => {
+                let nonzero = match right.as_ref() {
+                    EvalExpr::Literal(coordinator_types::Value::UInt64(v)) => *v != 0,
+                    EvalExpr::Literal(coordinator_types::Value::Int64(v)) => *v != 0,
+                    _ => false,
+                };
+                nonzero && infallible_project_expr(left)
+            }
+            EvalExpr::Case {
+                operand: None,
+                whens,
+                else_expr: Some(otherwise),
+                ..
+            } => {
+                whens.iter().all(|w| {
+                    w.cmp.is_none()
+                        && infallible_project_expr(&w.when)
+                        && infallible_project_expr(&w.then)
+                }) && infallible_project_expr(otherwise)
+            }
+            EvalExpr::Func { kernel, args, .. } => {
+                let safe = match kernel.signature() {
+                    Some((
+                        "concat" | "to_string" | "lower" | "upper" | "length" | "char_length"
+                        | "to_date" | "day_of_week" | "hour" | "minute" | "second" | "abs"
+                        | "floor" | "ceil" | "ceiling",
+                        _,
+                        _,
+                    )) => true,
+                    Some(("left_pad" | "right_pad", _, _)) if (2..=3).contains(&args.len()) => {
+                        let bounded_width = match &args[1] {
+                            EvalExpr::Literal(coordinator_types::Value::UInt64(w)) => *w <= 4096,
+                            EvalExpr::Literal(coordinator_types::Value::Int64(w)) => {
+                                (0..=4096).contains(w)
+                            }
+                            _ => false,
+                        };
+                        bounded_width
+                    }
+                    Some((
+                        "to_uint8" | "to_uint16" | "to_uint32" | "to_uint64" | "to_int8"
+                        | "to_int16" | "to_int32" | "to_int64" | "to_float32" | "to_float64",
+                        [ty],
+                        _,
+                    )) => ty.remove_nullable().number_size().is_some(),
+                    _ => false,
+                };
+                safe && args.iter().all(infallible_project_expr)
+            }
+            _ => false,
+        }
+    }
+
+    if !aggregate.grouping_sets.is_empty() {
+        return;
+    }
+    let PlanNode::Project { exprs, .. } = aggregate.input.as_ref() else {
+        return;
+    };
+    if !exprs.iter().all(infallible_project_expr) {
+        return;
+    }
+    let mut ref_counts = vec![0usize; exprs.len()];
+    let mut count_expr = |e: &EvalExpr| -> bool {
+        for r in coordinator_expr::column_refs(e) {
+            if r >= ref_counts.len() {
+                return false;
+            }
+            ref_counts[r] += 1;
+        }
+        true
+    };
+    for g in &aggregate.group_by {
+        if !count_expr(g) {
+            return;
+        }
+    }
+    for call in &aggregate.aggregates {
+        for arg in &call.args {
+            if !count_expr(arg) {
+                return;
+            }
+        }
+        if let Some(f) = &call.filter
+            && !count_expr(f)
+        {
+            return;
+        }
+        for key in &call.order_by {
+            if !count_expr(&key.expr) {
+                return;
+            }
+        }
+    }
+    // Never duplicate non-trivial computed expressions across multiple aggregate consumers.
+    if exprs
+        .iter()
+        .enumerate()
+        .any(|(i, e)| ref_counts[i] > 1 && !matches!(e, EvalExpr::Column(_) | EvalExpr::Literal(_)))
+    {
+        return;
+    }
+    let PlanNode::Project { input, exprs, .. } =
+        std::mem::replace(&mut *aggregate.input, PlanNode::SingleRow)
+    else {
+        unreachable!();
+    };
+    let subst = |e: &mut EvalExpr| {
+        coordinator_expr::replace_columns(e, &mut |r| exprs.get(r).cloned());
+    };
+    for g in &mut aggregate.group_by {
+        subst(g);
+    }
+    for call in &mut aggregate.aggregates {
+        for arg in &mut call.args {
+            subst(arg);
+        }
+        if let Some(f) = &mut call.filter {
+            subst(f);
+        }
+        for key in &mut call.order_by {
+            subst(&mut key.expr);
+        }
+    }
+    aggregate.input = input;
+}
+
+/**
+ * Eliminate a redundant `Distinct` or key-only `Aggregate` directly beneath an `Aggregate`
+ * whose aggregate calls are all duplicate-insensitive (`min`, `max`, `uniqExact`, or any
+ * order-independent `DISTINCT` aggregate) and deterministic.
+ *
+ * Dropping the deduplication lets parallel aggregation run directly over the underlying scan
+ * instead of materializing every unique intermediate tuple (e.g. `min(day), max(day)` over
+ * `SELECT DISTINCT user_id, to_date(ts) AS day FROM events`).
+ */
+pub(crate) fn rewrite_duplicate_insensitive_over_distinct(aggregate: &mut Aggregate) {
+    if aggregate.phase != crate::AggregatePhase::Single
+        || !aggregate.grouping_sets.is_empty()
+        || aggregate.totals_set_id.is_some()
+        || !aggregate.group_collations.iter().all(|c| c.is_binary())
+        || !aggregate.group_by.iter().all(crate::runs_anywhere)
+    {
+        return;
+    }
+    let duplicate_insensitive = aggregate.aggregates.iter().all(|call| {
+        let first_collation = call
+            .arg_collations
+            .first()
+            .copied()
+            .unwrap_or(coordinator_types::Collation::Binary);
+        call.order_by.is_empty()
+            && call.arg_collations.iter().all(|c| c.is_binary())
+            && call.args.iter().all(crate::runs_anywhere)
+            && call.filter.as_ref().is_none_or(crate::runs_anywhere)
+            && (call.func.is_duplicate_insensitive()
+                || (call.distinct
+                    && call.func.merges_in_any_order_with_params(
+                        &call.params,
+                        &call.arg_types,
+                        first_collation,
+                    )))
+    });
+    if !duplicate_insensitive {
+        return;
+    }
+    let is_key_only_agg = |inner: &Aggregate| {
+        inner.phase == crate::AggregatePhase::Single
+            && inner.aggregates.is_empty()
+            && inner.having.is_none()
+            && inner.grouping_sets.is_empty()
+            && inner.totals_set_id.is_none()
+            && inner.key_limit.is_none()
+            && inner.group_collations.iter().all(|c| c.is_binary())
+            && inner.group_by.iter().all(crate::runs_anywhere)
+    };
+    let can_rewrite = match aggregate.input.as_ref() {
+        PlanNode::Distinct {
+            column_collations, ..
+        } => column_collations.iter().all(|c| c.is_binary()),
+        PlanNode::Aggregate(inner) => is_key_only_agg(inner),
+        PlanNode::Project {
+            input,
+            exprs,
+            types,
+        } => match input.as_ref() {
+            PlanNode::Distinct {
+                column_collations, ..
+            } => {
+                column_collations.iter().all(|c| c.is_binary())
+                    && exprs.iter().all(crate::runs_anywhere)
+            }
+            PlanNode::Aggregate(inner) => {
+                is_key_only_agg(inner)
+                    && types.len() == exprs.len()
+                    && exprs.len() == inner.group_by.len()
+                    && exprs
+                        .iter()
+                        .enumerate()
+                        .all(|(i, e)| matches!(e, EvalExpr::Column(c) if *c == i))
+            }
+            _ => false,
+        },
+        _ => false,
+    };
+    if !can_rewrite {
+        return;
+    }
+    let old_input = std::mem::replace(&mut aggregate.input, Box::new(PlanNode::SingleRow));
+    aggregate.input = match *old_input {
+        PlanNode::Distinct { input, .. } => input,
+        PlanNode::Aggregate(inner) => Box::new(PlanNode::Project {
+            input: inner.input,
+            exprs: inner.group_by,
+            types: inner.group_types,
+        }),
+        PlanNode::Project {
+            input,
+            exprs,
+            types,
+        } => match *input {
+            PlanNode::Distinct {
+                input: distinct_in, ..
+            } => Box::new(PlanNode::Project {
+                input: distinct_in,
+                exprs,
+                types,
+            }),
+            PlanNode::Aggregate(inner) => Box::new(PlanNode::Project {
+                input: inner.input,
+                exprs: inner.group_by,
+                types: inner.group_types,
+            }),
+            other => Box::new(PlanNode::Project {
+                input: Box::new(other),
+                exprs,
+                types,
+            }),
+        },
+        other => Box::new(other),
+    };
+}
+
+/**
+ * Rewrite `SELECT g..., count() FROM (SELECT DISTINCT g..., v... FROM src) GROUP BY g...`
+ * (and the equivalent `GROUP BY g..., v...` subquery with no aggregates or HAVING) into
+ * `SELECT g..., uniqExact(v...) FROM src GROUP BY g...` when every extra distinct column
+ * is non-nullable and binary-collated.
+ *
+ * Removing the intermediate `Distinct` or key-only `Aggregate` lets parallel aggregate
+ * execution run directly over the scan with specialized distinct accumulators
+ * (`FloatDistinct`, integer bitmaps, etc.) instead of materializing every unique key tuple.
+ */
+pub(crate) fn rewrite_count_over_distinct(
+    aggregate: &mut Aggregate,
+    registry: &coordinator_functions::FunctionRegistry,
+) {
+    if aggregate.phase != crate::AggregatePhase::Single
+        || !aggregate.grouping_sets.is_empty()
+        || aggregate.totals_set_id.is_some()
+        || aggregate.aggregates.is_empty()
+        || !aggregate.group_collations.iter().all(|c| c.is_binary())
+    {
+        return;
+    }
+    let all_bare_count = aggregate.aggregates.iter().all(|call| {
+        call.func.is_row_count()
+            && call.args.is_empty()
+            && call.filter.is_none()
+            && call.order_by.is_empty()
+            && !call.distinct
+    });
+    if !all_bare_count {
+        return;
+    }
+    enum InnerKind {
+        Distinct,
+        KeyOnlyAggregate { group_by: Vec<EvalExpr> },
+    }
+    let (column_types, column_collations, kind) = match aggregate.input.as_ref() {
+        PlanNode::Distinct {
+            column_types,
+            column_collations,
+            ..
+        } => (
+            column_types.clone(),
+            column_collations.clone(),
+            InnerKind::Distinct,
+        ),
+        PlanNode::Project {
+            input: proj_in,
+            exprs: proj_exprs,
+            types: proj_types,
+        } if proj_types.len() == proj_exprs.len()
+            && matches!(
+                proj_in.as_ref(),
+                PlanNode::Aggregate(inner)
+                    if inner.phase == crate::AggregatePhase::Single
+                        && inner.aggregates.is_empty()
+                        && inner.having.is_none()
+                        && inner.grouping_sets.is_empty()
+                        && inner.totals_set_id.is_none()
+                        && inner.key_limit.is_none()
+                        && inner.group_collations.iter().all(|c| c.is_binary())
+            ) =>
+        {
+            let PlanNode::Aggregate(inner) = proj_in.as_ref() else {
+                unreachable!()
+            };
+            // Ensure the projection forwards each inner group key 1-to-1 without dropping keys.
+            if proj_exprs.len() != inner.group_by.len()
+                || !proj_exprs
+                    .iter()
+                    .enumerate()
+                    .all(|(i, e)| matches!(e, EvalExpr::Column(c) if *c == i))
+            {
+                return;
+            }
+            (
+                inner.group_types.clone(),
+                inner.group_collations.clone(),
+                InnerKind::KeyOnlyAggregate {
+                    group_by: inner.group_by.clone(),
+                },
+            )
+        }
+        PlanNode::Aggregate(inner)
+            if inner.phase == crate::AggregatePhase::Single
+                && inner.aggregates.is_empty()
+                && inner.having.is_none()
+                && inner.grouping_sets.is_empty()
+                && inner.totals_set_id.is_none()
+                && inner.key_limit.is_none()
+                && inner.group_collations.iter().all(|c| c.is_binary()) =>
+        {
+            (
+                inner.group_types.clone(),
+                inner.group_collations.clone(),
+                InnerKind::KeyOnlyAggregate {
+                    group_by: inner.group_by.clone(),
+                },
+            )
+        }
+        _ => return,
+    };
+    if !column_collations.iter().all(|c| c.is_binary()) {
+        return;
+    }
+    let mut group_cols = Vec::with_capacity(aggregate.group_by.len());
+    for expr in &aggregate.group_by {
+        let EvalExpr::Column(c) = *expr else {
+            return;
+        };
+        if c >= column_types.len() {
+            return;
+        }
+        group_cols.push(c);
+    }
+    let extra_cols: Vec<usize> = (0..column_types.len())
+        .filter(|c| !group_cols.contains(c))
+        .collect();
+    if extra_cols.is_empty() {
+        return;
+    }
+    let safe_extra = extra_cols.iter().all(|&c| {
+        let ty = &column_types[c];
+        !ty.holds_null()
+            && matches!(
+                ty.remove_low_cardinality(),
+                DataType::UInt8
+                    | DataType::UInt16
+                    | DataType::UInt32
+                    | DataType::UInt64
+                    | DataType::Int8
+                    | DataType::Int16
+                    | DataType::Int32
+                    | DataType::Int64
+                    | DataType::Float32
+                    | DataType::Float64
+                    | DataType::Date
+                    | DataType::DateTime(_)
+                    | DataType::String
+                    | DataType::FixedString(_)
+                    | DataType::Uuid
+                    | DataType::IPv4
+                    | DataType::IPv6
+            )
+    });
+    if !safe_extra {
+        return;
+    }
+    let arg_types: Vec<DataType> = extra_cols
+        .iter()
+        .map(|&c| column_types[c].clone())
+        .collect();
+    let Ok(func) = registry.resolve_aggregate("uniqExact", extra_cols.len()) else {
+        return;
+    };
+    let Ok(bound) = func.bind_with_params(
+        "uniqExact",
+        &[],
+        &arg_types,
+        coordinator_types::Collation::Binary,
+    ) else {
+        return;
+    };
+    if bound.return_type != DataType::UInt64 {
+        return;
+    }
+    let args: Vec<EvalExpr> = match &kind {
+        InnerKind::Distinct => extra_cols.iter().map(|&c| EvalExpr::Column(c)).collect(),
+        InnerKind::KeyOnlyAggregate { group_by } => {
+            extra_cols.iter().map(|&c| group_by[c].clone()).collect()
+        }
+    };
+    if let InnerKind::KeyOnlyAggregate { group_by } = &kind {
+        aggregate.group_by = group_cols.iter().map(|&c| group_by[c].clone()).collect();
+    }
+    let arg_collations = vec![coordinator_types::Collation::Binary; extra_cols.len()];
+    for call in &mut aggregate.aggregates {
+        *call = coordinator_expr::AggregateCall {
+            func: Arc::clone(&func),
+            bound: bound.clone(),
+            params: Vec::new(),
+            distinct: false,
+            args: args.clone(),
+            arg_types: arg_types.clone(),
+            filter: None,
+            arg_collations: arg_collations.clone(),
+            order_by: Vec::new(),
+        };
+    }
+    let old_input = std::mem::replace(&mut aggregate.input, Box::new(PlanNode::SingleRow));
+    match *old_input {
+        PlanNode::Distinct { input, .. } => {
+            aggregate.input = input;
+        }
+        PlanNode::Aggregate(inner) => {
+            aggregate.input = inner.input;
+        }
+        PlanNode::Project { input, .. } => {
+            if let PlanNode::Aggregate(inner) = *input {
+                aggregate.input = inner.input;
+            }
+        }
+        other => {
+            aggregate.input = Box::new(other);
+        }
+    }
 }
 
 /** The expressions and operators collected by one grouped binding pass. */

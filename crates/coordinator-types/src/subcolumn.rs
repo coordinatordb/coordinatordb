@@ -157,6 +157,25 @@ impl Subcolumn {
     }
 
     /**
+     * If this subcolumn reads a single JSON leaf path (`j.a.b` or `j.a.b.:T`), returns
+     * `(path, Some(ty))` for typed extraction `.:T` (when missing values yield `NULL`) or
+     * `(path, None)` for a declared/untyped JSON path.
+     */
+    pub fn json_leaf_path(&self) -> Option<(&str, Option<&DataType>)> {
+        match self.steps.as_ref() {
+            [Step::JsonPath(path)] => Some((path.as_ref(), None)),
+            [
+                Step::JsonPathAs {
+                    path,
+                    ty,
+                    default: Value::Null,
+                },
+            ] => Some((path.as_ref(), Some(ty))),
+            _ => None,
+        }
+    }
+
+    /**
      * Read the subcolumn from `value`, a value of the type it was resolved against.
      *
      * # Returns

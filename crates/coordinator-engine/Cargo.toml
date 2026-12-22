@@ -30,6 +30,7 @@ coordinator-system = { path = "../coordinator-system" }
 coordinator-storage = { path = "../coordinator-storage" }
 coordinator-storage-mergecolumns = { path = "../coordinator-storage-mergecolumns" }
 coordinator-storage-memory = { path = "../coordinator-storage-memory" }
+coordinator-storage-vectorstore = { path = "../coordinator-storage-vectorstore" }
 coordinator-files = { path = "../coordinator-files" }
 coordinator-object-store = { path = "../coordinator-object-store" }
 coordinator-replication = { path = "../coordinator-replication" }

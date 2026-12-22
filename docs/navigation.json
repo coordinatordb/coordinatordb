@@ -12,6 +12,7 @@
             "get-started/installation/linux",
             "get-started/installation/macos",
             "get-started/installation/docker",
+            "get-started/installation/kubernetes",
             "get-started/installation/windows",
             "get-started/installation/from-source"
           ]
@@ -119,6 +120,7 @@
           "pages": [
             "guides/getting-started/install-and-start-server",
             "guides/getting-started/run-with-docker-compose",
+            "guides/getting-started/deploy-on-kubernetes-with-helm",
             "guides/getting-started/browser-playground",
             "guides/getting-started/list-tables",
             "guides/getting-started/cli-console-tips"
@@ -381,6 +383,7 @@
       "group": "SQL",
       "pages": [
         "sql/introduction",
+        "sql/table-engines",
         "sql/friendly-sql",
         {
           "group": "Statements",
@@ -456,6 +459,7 @@
             "sql/data-types/geometry",
             "sql/data-types/interval",
             "sql/data-types/ip-addresses",
+            "sql/data-types/json",
             "sql/data-types/low-cardinality",
             "sql/data-types/map",
             "sql/data-types/nested",
@@ -481,6 +485,7 @@
             "sql/functions/date-and-time",
             "sql/functions/geospatial",
             "sql/functions/hash-and-encoding",
+            "sql/functions/json",
             "sql/functions/lambda",
             "sql/functions/map",
             "sql/functions/numeric",
@@ -508,7 +513,111 @@
             "sql/expressions/subqueries"
           ]
         },
-        "sql/table-engines",
+        {
+          "group": "Formats",
+          "page": "sql/formats/index",
+          "pages": [
+            "sql/formats/data-sources",
+            "sql/formats/archives",
+            {
+              "group": "Arrow IPC",
+              "pages": [
+                "sql/formats/arrow/arrow-file",
+                "sql/formats/arrow/arrow-stream"
+              ]
+            },
+            {
+              "group": "Binary Column Blocks",
+              "pages": [
+                "sql/formats/binary-column-blocks"
+              ]
+            },
+            {
+              "group": "Binary Rows",
+              "pages": [
+                "sql/formats/binary-rows/binary-rows",
+                "sql/formats/binary-rows/binary-rows-with-column-names",
+                "sql/formats/binary-rows/binary-rows-with-column-names-and-types"
+              ]
+            },
+            {
+              "group": "CSV",
+              "pages": [
+                "sql/formats/csv/csv",
+                "sql/formats/csv/csv-with-column-names",
+                "sql/formats/csv/csv-with-column-names-and-types"
+              ]
+            },
+            {
+              "group": "Excel (XLSX)",
+              "pages": [
+                "sql/formats/xlsx"
+              ]
+            },
+            {
+              "group": "JSON",
+              "pages": [
+                "sql/formats/json/json-lines"
+              ]
+            },
+            {
+              "group": "MessagePack",
+              "pages": [
+                "sql/formats/messagepack"
+              ]
+            },
+            {
+              "group": "NumPy",
+              "pages": [
+                "sql/formats/numpy"
+              ]
+            },
+            {
+              "group": "One Field Per Line",
+              "pages": [
+                "sql/formats/one-field-per-line"
+              ]
+            },
+            {
+              "group": "Parquet",
+              "pages": [
+                "sql/formats/parquet/parquet"
+              ]
+            },
+            {
+              "group": "Protocol Buffers",
+              "pages": [
+                "sql/formats/protobuf"
+              ]
+            },
+            {
+              "group": "Regexp",
+              "pages": [
+                "sql/formats/regexp"
+              ]
+            },
+            {
+              "group": "SQL Values",
+              "pages": [
+                "sql/formats/sql-values"
+              ]
+            },
+            {
+              "group": "Table",
+              "pages": [
+                "sql/formats/table"
+              ]
+            },
+            {
+              "group": "TSV",
+              "pages": [
+                "sql/formats/tsv/tsv",
+                "sql/formats/tsv/tsv-with-column-names",
+                "sql/formats/tsv/tsv-with-column-names-and-types"
+              ]
+            }
+          ]
+        },
         "sql/partitioning",
         "sql/meta/overview",
         "sql/constraints",
@@ -524,47 +633,10 @@
       ]
     },
     {
-      "group": "Import & Export",
-      "pages": [
-        "data/overview",
-        "data/data-sources",
-        "data/multiple-files",
-        "data/insert",
-        {
-          "group": "CSV Files",
-          "page": "data/csv/overview",
-          "pages": [
-            "data/csv/tips"
-          ]
-        },
-        {
-          "group": "JSON Files",
-          "page": "data/json/overview",
-          "pages": [
-            "data/json/json-type",
-            "data/json/json-functions"
-          ]
-        },
-        {
-          "group": "Parquet Files",
-          "page": "data/parquet/overview",
-          "pages": [
-            "data/parquet/tips"
-          ]
-        },
-        "data/other-formats"
-      ]
-    },
-    {
       "group": "Client APIs",
       "pages": [
         "clients/overview",
         "clients/connecting",
-        "clients/go",
-        "clients/javascript",
-        "clients/rust",
-        "clients/jdbc",
-        "clients/sql-ides",
         {
           "group": "CLI",
           "page": "clients/cli/overview",
@@ -574,7 +646,12 @@
             "clients/cli/output-formats",
             "clients/cli/editing"
           ]
-        }
+        },
+        "clients/go",
+        "clients/javascript",
+        "clients/rust",
+        "clients/jdbc",
+        "clients/sql-ides"
       ]
     },
     {

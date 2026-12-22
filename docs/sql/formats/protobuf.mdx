@@ -1,0 +1,101 @@
+---
+title: "Protocol Buffers (protobuf)"
+description: "Read and write length-delimited Protocol Buffers messages using external .proto definitions or auto-generated schemas."
+language: en
+navigation:
+  label: "protobuf"
+---
+
+# Protocol Buffers (`protobuf`)
+
+The `protobuf` format reads and writes **length-delimited** Protocol Buffers streams — each row is a single Protobuf message prefixed by its varint byte length.
+
+| Input | Output | Auto-Detected Extension |
+| :---: | :---: | --- |
+| ✅ | ✅ | `.pb`, `.protobuf` |
+
+## Reading Protobuf with an External `.proto` Schema
+
+Place `.proto` files inside `<data_dir>/user_files/` (or a relative subfolder inside `user_files/`). Paths escaping `user_files/` are blocked for security.
+
+Given `<data_dir>/user_files/schemas/events.proto`:
+
+```protobuf
+syntax = "proto3";
+
+message Event {
+  uint64 id = 1;
+  string customer = 2;
+  double amount = 3;
+}
+```
+
+Query a `.pb` file with `protobuf_schema` (`file.proto:MessageName`) and `protobuf_schema_directory`:
+
+```sql
+SELECT id, customer, amount
+FROM file('events.pb', 'protobuf')
+SETTINGS
+    protobuf_schema = 'events.proto:Event',
+    protobuf_schema_directory = 'schemas'
+LIMIT 10;
+```
+
+## Loading Protobuf into a Table
+
+From CLI stdin or HTTP POST:
+
+```bash
+cat events.pb | coordinator-db --query \
+  "INSERT INTO orders
+   SETTINGS protobuf_schema = 'events.proto:Event',
+            protobuf_schema_directory = 'schemas'
+   FORMAT protobuf"
+```
+
+```bash
+curl -X POST --data-binary @events.pb \
+  "http://127.0.0.1:24702/?query=INSERT%20INTO%20orders%20FORMAT%20protobuf&protobuf_schema=events.proto:Event&protobuf_schema_directory=schemas"
+```
+
+## Exporting to Protobuf
+
+Export using an external `.proto` definition:
+
+```bash
+coordinator-db --query \
+  "SELECT id, customer, amount FROM orders ORDER BY id
+   SETTINGS protobuf_schema = 'events.proto:Event',
+            protobuf_schema_directory = 'schemas'
+   FORMAT protobuf" > orders.pb
+```
+
+### Auto-Generated Schema Mode
+
+When `protobuf_schema` is empty and `protobuf_generate_schema = 1` (the default), CoordinatorDB generates a Protobuf message schema directly from the query or table columns (assigning field numbers `1, 2, 3, ...` in column order):
+
+```bash
+# Export with an auto-generated schema
+coordinator-db --query "SELECT id, customer, amount FROM orders FORMAT protobuf" > orders_auto.pb
+
+# Reload into a table with matching columns
+cat orders_auto.pb | coordinator-db --query "INSERT INTO orders FORMAT protobuf"
+```
+
+Set `protobuf_generate_schema = 0` to require an explicit `protobuf_schema` and fail if it is omitted.
+
+## Settings
+
+| Setting | Type | Default | Description |
+| --- | --- | --- | --- |
+| `protobuf_schema` | string | `''` | Schema target in `file.proto:MessageName` format. |
+| `protobuf_schema_directory` | string | `''` | Relative subfolder inside `<data_dir>/user_files/` where `.proto` files are resolved. |
+| `protobuf_generate_schema` | bool (`0`/`1`) | `1` | Automatically generate a schema from columns when `protobuf_schema` is empty. |
+
+## Notes
+
+- Columns are bound by normalized field name when using an external `.proto` schema, or by column position (`1..N`) when using an auto-generated schema.
+- Protobuf `group` definitions (deprecated proto2 syntax) are rejected.
+- Table columns not present in the Protobuf message receive their default values on input.
+
+For a full walkthrough, see [Load Protobuf and Binary Column Blocks](../../guides/binary/load-protobuf-and-column-blocks.mdx).

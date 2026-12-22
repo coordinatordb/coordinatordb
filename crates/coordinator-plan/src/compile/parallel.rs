@@ -66,7 +66,7 @@ pub(crate) fn mark_parallel(catalog: &dyn Catalog, plan: &mut Plan) {
                 && sub
                     .in_key
                     .as_ref()
-                    .is_none_or(|key| sub.deterministic && key.casters.len() == 1)
+                    .is_none_or(|key| sub.deterministic && !key.casters.is_empty())
         })
         .collect::<Vec<_>>();
     mark(&mut plan.root, catalog, &prepared_scalars);
@@ -428,9 +428,19 @@ pub(super) fn is_parallel_top(
 fn is_parallel_chain(node: &PlanNode, catalog: &dyn Catalog, prepared_scalars: &[bool]) -> bool {
     match node {
         PlanNode::Filter { input, predicate } => {
-            let shared_set = matches!(predicate, EvalExpr::InSubquery { subject, id, .. }
-                if matches!(subject.as_ref(), EvalExpr::Column(_))
-                    && prepared_scalars.get(*id) == Some(&true));
+            let shared_set = match predicate {
+                EvalExpr::InSubquery { subject, id, .. } => {
+                    matches!(subject.as_ref(), EvalExpr::Column(_))
+                        && prepared_scalars.get(*id) == Some(&true)
+                }
+                EvalExpr::InSubqueryRow { subjects, id, .. } => {
+                    subjects
+                        .iter()
+                        .all(|expr| runs_with_prepared_scalars(expr, prepared_scalars))
+                        && prepared_scalars.get(*id) == Some(&true)
+                }
+                _ => false,
+            };
             (shared_set || runs_with_prepared_scalars(predicate, prepared_scalars))
                 && is_parallel_chain(input, catalog, prepared_scalars)
         }
@@ -503,11 +513,9 @@ fn aggregate_splits(a: &Aggregate, prepared_scalars: &[bool]) -> bool {
                 .copied()
                 .unwrap_or(Collation::Binary);
             call.order_by.is_empty()
-                && call.func.merges_in_any_order_with_params(
-                    &call.params,
-                    &call.arg_types,
-                    collation,
-                )
+                && call
+                    .func
+                    .merges_in_order_with_params(&call.params, &call.arg_types, collation)
                 && call
                     .args
                     .iter()
@@ -536,17 +544,26 @@ fn counts_unfiltered_rows(a: &Aggregate) -> bool {
                 && call.order_by.is_empty()
                 && !call.distinct
         });
+    if !bare_count {
+        return false;
+    }
     let mut input = &*a.input;
     while let PlanNode::Project { input: next, .. } = input {
         input = next;
     }
-    bare_count
-        && !matches!(input, PlanNode::Filter { .. })
-        && !matches!(input, PlanNode::SortingKeyScan(scan) if scan.prewhere.is_some())
-        // Counting a distinct set operation still requires both sets of keys.
-        // Visit its inputs so compatible filters can share one table scan.
-        && !matches!(input, PlanNode::SetOp(set) if matches!(set.op,
-            SetOpKind::UnionDistinct | SetOpKind::IntersectDistinct | SetOpKind::ExceptDistinct))
+    // Only skip parallelizing below bare `count()` when the input itself is an
+    // unfiltered leaf scan that answers `count()` from stored metadata without
+    // reading columns. Subqueries such as `SELECT count() FROM (SELECT ... GROUP BY ...)`
+    // still evaluate their inner pipeline and must keep parallel execution.
+    matches!(
+        input,
+        PlanNode::SeqScan(_)
+            | PlanNode::SortingKeyScan(SortingKeyScan { prewhere: None, .. })
+            | PlanNode::TableFunctionScan(_)
+            | PlanNode::SystemTableScan(_)
+            | PlanNode::SingleRow
+            | PlanNode::Values { .. }
+    )
 }
 
 /**

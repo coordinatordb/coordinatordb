@@ -226,6 +226,20 @@ impl AggregateFunction for StateOf {
         self.inner
             .merges_in_any_order_with_params(params, args, collation)
     }
+
+    fn merges_in_order(&self, args: &[DataType], collation: Collation) -> bool {
+        self.inner.merges_in_order(args, collation)
+    }
+
+    fn merges_in_order_with_params(
+        &self,
+        params: &[coordinator_types::AggregateParam],
+        args: &[DataType],
+        collation: Collation,
+    ) -> bool {
+        self.inner
+            .merges_in_order_with_params(params, args, collation)
+    }
 }
 
 /** `fMerge`: the aggregate `f` over the rows of the states it merges. */

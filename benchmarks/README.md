@@ -2,7 +2,7 @@
 
 This directory runs identical SQL scenarios against CoordinatorDB and ClickHouse on the same deterministic CSV data. The command builds CoordinatorDB, starts an isolated CoordinatorDB server and ClickHouse Docker container, checks result equivalence, and prints time and memory comparison tables.
 
-Pass `--duckdb` to include a local persistent on-disk `duckdb` CLI adapter, `--postgres` to include a Dockerized PostgreSQL 17 adapter, and `--questdb` to include a Dockerized QuestDB 8.2 adapter alongside CoordinatorDB and ClickHouse; scenarios and report formatting remain shared. For `--scenario vector_search` and `--scenario hybrid_search`, pass `--qdrant` to run a comparative Dockerized Qdrant benchmark alongside CoordinatorDB using `ENGINE = Memory` (in-memory HNSW and BM25 indexes) over the same deterministic vectors, documents, and ground truth.
+Pass `--duckdb` to include a local persistent on-disk `duckdb` CLI adapter, `--postgres` to include a Dockerized PostgreSQL 17 adapter, and `--questdb` to include a Dockerized QuestDB 8.2 adapter alongside CoordinatorDB and ClickHouse; scenarios and report formatting remain shared. For `--scenario vector_search`, `--scenario hybrid_search`, `--scenario qdrant_suite`, `--scenario qdrant_hard_suite`, `--scenario qdrant_scale_suite`, and `--scenario qdrant_enterprise_suite`, pass `--qdrant` to run a comparative Dockerized Qdrant (`v1.13.6`) benchmark alongside CoordinatorDB using `ENGINE = VectorStore` (disk-backed HNSW + SQ8/BQ quantized vectors + inline Roaring payload indexes + disk-backed Tantivy BM25) over the same deterministic vectors, documents, and exact ground truth.
 
 ## Run
 
@@ -21,6 +21,25 @@ The default run loads 100,000 and then 1,000,000 events into each database. Ever
 ./benchmarks/run.sh --100m --duckdb --postgres --questdb
 ./benchmarks/run.sh --scenario vector_search --qdrant --rows 100_000,1_000_000 --runs 3
 ./benchmarks/run.sh --scenario hybrid_search --qdrant --rows 100_000,1_000_000 --runs 3
+./benchmarks/run.sh --scenario qdrant_suite --qdrant --rows 100_000 --runs 3
+./benchmarks/run.sh --scenario qdrant_hard_suite --qdrant --rows 50_000 --runs 3
+./benchmarks/run.sh --scenario qdrant_scale_suite --qdrant --rows 25_000 --runs 3
+./benchmarks/run.sh --scenario qdrant_enterprise_suite --qdrant --rows 10_000 --runs 3
+./benchmarks/run.sh --scenario qdrant_workload_suite --qdrant --rows 50_000 --runs 3
+./benchmarks/run.sh --scenario qdrant_advanced_suite --qdrant --rows 25_000 --runs 3
+./benchmarks/run.sh --scenario qdrant_stress_suite --qdrant --rows 250_000 --runs 3
+./benchmarks/run.sh --scenario qdrant_recommend_suite --qdrant --rows 50_000 --runs 3
+./benchmarks/run.sh --scenario qdrant_lifecycle_suite --qdrant --rows 50_000 --runs 3
+./benchmarks/run.sh --scenario qdrant_extreme_suite --qdrant --rows 50_000 --runs 3
+./benchmarks/run.sh --scenario qdrant_nextgen_suite --qdrant --rows 5_000 --runs 3
+./benchmarks/run.sh --scenario qdrant_analytics_suite --qdrant --rows 50_000 --runs 3
+./benchmarks/run.sh --scenario qdrant_highcard_suite --qdrant --rows 160_000 --runs 3
+./benchmarks/run.sh --scenario qdrant_array_acl_suite --qdrant --rows 50_000 --runs 3
+./benchmarks/run.sh --scenario qdrant_map_metadata_suite --qdrant --rows 50_000 --runs 3
+./benchmarks/run.sh --scenario qdrant_text_filter_suite --qdrant --rows 50_000 --runs 3
+./benchmarks/run.sh --scenario qdrant_geo_uuid_suite --qdrant --rows 50_000 --runs 3
+./benchmarks/run.sh --scenario qdrant_json_payload_suite --qdrant --rows 50_000 --runs 3
+./benchmarks/run.sh --scenario qdrant_filter_ops_suite --qdrant --rows 50_000 --runs 3
 ./benchmarks/run.sh --100m --scenario group_by --runs 3
 ./benchmarks/run.sh --scenario join_aggregate --scenario group_by
 ./benchmarks/run.sh --rows 100000,1000000 --warmups 2 --runs 10 --output benchmarks/results/custom.json
@@ -33,7 +52,7 @@ Options:
 - `--duckdb` includes a persistent on-disk local `duckdb` CLI session in the comparative run (requires `duckdb` on `PATH`).
 - `--postgres` includes an isolated Dockerized PostgreSQL (`postgres:17-alpine`) container loaded via streaming `COPY` with primary-key indexes on `id`.
 - `--questdb` includes an isolated Dockerized QuestDB (`questdb/questdb:8.2.3`) container loaded via chunked HTTP `/imp` CSV import and queried over `/exec`.
-- `--qdrant` includes an isolated Dockerized Qdrant (`qdrant/qdrant:v1.13.6`) container in `--scenario vector_search` or `--scenario hybrid_search` runs and switches CoordinatorDB's benchmark tables to `ENGINE = Memory` for an apples-to-apples in-memory search comparison.
+- `--qdrant` includes an isolated Dockerized Qdrant (`qdrant/qdrant:v1.13.6`) container in `--scenario vector_search`, `hybrid_search`, `qdrant_suite` (9 popular 128d queries: multi-tenant, numeric ranges, compound filters, negative exclusion, deep top-K, pagination, RAG grouping), `qdrant_hard_suite` (384d SQ8 & 1-bit BQ, multi-tenant, geo bounding box, and 20-round live mixed INSERT/DELETE/Query churn), `qdrant_scale_suite` (768d OpenAI/BGE-base SQ8 & 1-bit BQ embeddings + 8-client concurrent QPS benchmark), `qdrant_enterprise_suite` (1,536d OpenAI SQ8 & 1-bit BQ, `dot_product` MIPS, `l2_distance` Euclidean, and 20-round live vector+payload `UPDATE`), `qdrant_workload_suite` (keyword string filters, similarity `score_threshold` cutoff, 128d dense+BM25 hybrid RRF, filtered payload `/points/scroll`, and 6-reader+2-writer concurrent mixed R/W), `qdrant_advanced_suite` (named multi-vector table `title_vec` 128d + `image_vec` 256d, `Float32` range filters, cross-vector RRF fusion, and exact filtered `/points/count`), or `qdrant_stress_suite` (250K × 128d full selectivity curve: 0.1% tenant, 10% ACORN HNSW, 50% broad filter, and `OR`/`should` disjunction), `qdrant_recommend_suite` (50K × 128d half-precision `F16`, Qdrant Recommend `average_vector` positive/negative, `Nullable(String)` `IS NULL` + range filters, RAG ~400B chunk projection, and 10-query Batch Search), `qdrant_lifecycle_suite` (50K × 128d `BF16` BFloat16 quantization, sliding `created_ts` TTL window, 4-index compound filter, deep `LIMIT 256` reranker retrieval, 30% tombstone `DELETE` churn, and post-`OPTIMIZE TABLE FINAL` compaction), `qdrant_extreme_suite` (50K × 128d 64-value ACL `IN (...)` filter, 50-ID batch point retrieval vs `/points`, 3-way Geo BBox + Dense 128d + BM25 RRF, exact filtered facet counts vs `/facet`, and 16-client concurrent mixed QPS), `qdrant_nextgen_suite` (3,072d OpenAI `text-embedding-3-large` SQ8 & 1-bit BQ, multi-tenant 1% filter, exact brute-force vs `exact: true`, and `LIMIT 20 OFFSET 200` deep pagination), or `qdrant_analytics_suite` (50K × 128d `LIKE 'prefix%'`, `starts_with`, `NOT LIKE` exclusion, multi-range `OR` disjunction, and vector top-100 + `GROUP BY` analytics), `qdrant_highcard_suite` (160K × 128d high-cardinality >65K unsorted keys per segment: 72K `tenant_id` equality & `IN (32)`, 72K `org_key` string equality, unsorted `created_ts` range, and compound `IN (64) AND BETWEEN`), `qdrant_array_acl_suite` (50K × 128d `Array(String)` tags & `Array(Int64)` RBAC ACL groups: `array_contains`, `array_contains_any`, `array_contains_all`, `NOT array_contains`), `qdrant_map_metadata_suite` (50K × 128d dynamic `Map(String, String)` nested metadata vs Qdrant nested JSON `keyword` indexes: `meta['k'] = 'v'`, 3-way `AND`, `IN (...)`, `map_contains_key`, and `!=` exclusion), `qdrant_text_filter_suite` (50K × 128d case-insensitive `lower(col) = ...`, `lower(col) LIKE 'prefix%'`, `ends_with`, `position_case_insensitive > 0`, and RAG `argMin`/`GROUP BY doc_id` deduplication vs Qdrant `/points/query/groups`), `qdrant_geo_uuid_suite` (50K × 128d native Qdrant `uuid`, `bool`, `datetime`, and `geo_radius` payload indexes: `tenant_uuid = to_uuid(...)`, `tenant_uuid IN (16 UUIDs)`, `is_active AND NOT is_deleted`, `created_at BETWEEN ...`, and `great_circle_distance(lon, lat, q_lon, q_lat) <= 15000`), `qdrant_json_payload_suite` (50K × 128d native nested `JSON` payload filtering vs Qdrant nested JSON payload indexes: `payload.user.team.:String = ...`, `payload.user.region.:String IN (8)`, `payload.user.tier.:Int64 BETWEEN`, `payload.env.:String = 'prod' AND payload.flags.active.:Bool = true`, and 3-way compound with optional `payload.meta.vip.:String`), or `qdrant_filter_ops_suite` (50K × 128d Qdrant `geo_polygon`, `values_count`, `is_empty`, and `min_should`: `point_in_polygon`, `length(tags) >= 4`, `length(tags) BETWEEN 2 AND 3`, `is_empty(tags)`, and `(CAST(c1 AS UInt8) + ... + CAST(c4 AS UInt8)) >= 2`) using `ENGINE = VectorStore`.
 - `--warmups N` changes the unmeasured validation runs; at least one always runs to check results.
 - `--runs N` changes the measured repetitions; the default is five.
 - `--scenario NAME` selects a scenario and may be repeated.
@@ -151,6 +170,19 @@ Use `--scenario name_contains_digits` for a substring search or `--scenario late
 | Find the largest drop from a previous peak for each event type | `event_type_drawdown` |
 | Count shared users for each pair of event types that have users in common | `event_type_audience_overlap` |
 | Find the exact median absolute deviation of event values for each day | `daily_median_absolute_deviation` |
+| Find the top-5 highest-value events per event type, the 3 latest events for each of 500 users, distinct `(day, value)` counts per day, or the top-3 highest-value events per region after joining users | `top_events_per_type`, `latest_events_per_user_top3`, `daily_distinct_value_pairs`, `top_value_events_per_region` |
+| Find the top-5 filtered high-value events per day, filtered event-type audience overlap, or `(user_id, event_type)` tuple `NOT IN` exclusion across half-month windows | `top_value_events_per_day_filtered`, `filtered_audience_overlap`, `tuple_not_in_high_value_pairs` |
+| Compute `RANGE CURRENT ROW` peer averages by `(event_type, user_id)`, 10-bucket presorted `ntile` by day, or joined `(region, user_id)` peer range sums | `peer_avg_by_type_user`, `ntile_by_day_ordered`, `peer_sum_by_region_user` |
+| Aggregate inequality `<=` joins with prefix sums, running-minimum rally gaps per event type, or alternating `+/-` 8-column wide sums | `join_range_le_sum`, `event_type_running_min_gap`, `wide_net_change_aggregate` |
+| Aggregate split-side computed date/dimension joins (`count`/`sum`/`avg` across event day + user region in both join orders) and daily joined wide-column spreads | `regional_daily_value_stats`, `users_first_daily_region_stats`, `daily_wide_value_spread` |
+| Compute partitioned window percentiles and rankings (`dense_rank`, `percent_rank` by day/type) and sliding forward-frame extrema | `dense_rank_top_values_by_type`, `daily_value_percent_rank_tail`, `window_following_min_by_type` |
+| Compute 3-day and 7-day distinct-user retention via date-shifted CTE self-joins | `three_day_retention_counts`, `weekly_returning_users` |
+| Count root JSON array and nested object members without materializing a DOM tree | `json_array_length_counts`, `json_nested_object_lengths` |
+| Compute parallel ordered-merge `argMin`/`argMax` open/close and daily peak user aggregates | `event_type_open_close_values`, `daily_peak_user_value` |
+| Compute ungrouped filtered UUID `uniqExact`, daily `uniqExactState`/`uniqExactMerge` rollups, parallel grouped tuple-`IN` filters, pushed-down `DISTINCT` tuple-`NOT IN` counts, and exact `(user_id, event_type)` pair counts | `uuid_distinct_high_value_users`, `daily_distinct_state_rollup`, `tuple_in_high_value_by_type`, `distinct_pairs_not_in_by_type`, `uniq_exact_user_event_pairs` |
+| Compute vectorized `bitCount` grouped aggregates and ordered parallel `DirectJoinAggregate` `argMin`/`argMax` over build-side strings | `user_id_bit_counts`, `regional_first_and_last_user` |
+| Compute outer `LEFT JOIN` and `RIGHT JOIN` dimension-table aggregates via build-preserving parallel `DirectJoinAggregate` | `left_join_region_value_bounds`, `right_join_region_totals` |
+| Compute binary string-key `INNER JOIN` (including `SplitMixed` daily groups) and flipped `LEFT JOIN` aggregates via `DirectJoinAggregate` | `string_key_join_daily`, `string_key_left_join` |
 
 ### Exact distinct counts and text searches
 

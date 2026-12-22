@@ -82,6 +82,11 @@ pub trait RowExpr: Send + Sync {
     fn key_ranges(&self) -> Option<Vec<KeyRange<'_>>> {
         None
     }
+
+    /** Optional underlying bound expression for engines with inline payload-index pruning. */
+    fn eval_expr(&self) -> Option<&coordinator_expr::EvalExpr> {
+        None
+    }
 }
 
 /** A column whose value is computed per row, for a row whose part lacks the column. */

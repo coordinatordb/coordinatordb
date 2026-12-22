@@ -85,14 +85,44 @@ pub(super) fn predicate(expr: &EvalExpr, ty: &DataType, block: &Block) -> Result
     let Some(columns) = floats(items, block) else {
         return Ok(None);
     };
+    #[inline]
+    fn cmp_f64(op: ComparisonOp, value: f64, bound: f64) -> bool {
+        match op {
+            ComparisonOp::Equals => value == bound,
+            ComparisonOp::NotEquals => value != bound,
+            ComparisonOp::Less => value < bound,
+            ComparisonOp::LessOrEquals => value <= bound,
+            ComparisonOp::Greater => value > bound,
+            ComparisonOp::GreaterOrEquals => value >= bound,
+        }
+    }
     let matches = |value: f64| {
-        let first = holds(first.0, value.partial_cmp(&first.1));
+        let first_ok = cmp_f64(first.0, value, first.1);
         match other {
-            Some((true, (op, bound))) => first || holds(op, value.partial_cmp(&bound)),
-            Some((false, (op, bound))) => first && holds(op, value.partial_cmp(&bound)),
-            None => first,
+            Some((true, (op, bound))) => first_ok || cmp_f64(op, value, bound),
+            Some((false, (op, bound))) => first_ok && cmp_f64(op, value, bound),
+            None => first_ok,
         }
     };
+    if !difference && *ty == DataType::UInt8 {
+        let mut mask = vec![u8::from(all); block.rows()];
+        if all {
+            for values in &columns {
+                for (m, &value) in mask.iter_mut().zip(*values) {
+                    *m &= u8::from(matches(value));
+                }
+            }
+        } else {
+            for values in &columns {
+                for (m, &value) in mask.iter_mut().zip(*values) {
+                    *m |= u8::from(matches(value));
+                }
+            }
+        }
+        return Ok(Some(Column::new(Arc::new(ColumnBuffer::from_u8(
+            ty, mask,
+        )?))));
+    }
     let mut counts = vec![0u32; block.rows()];
     if difference {
         if !columns.is_empty() && matches(0.0) {
@@ -155,21 +185,92 @@ pub(super) fn reduce(
                 return Ok(None);
             }
             let indices = eval_block(index, index_type, block, ctx)?;
-            let length = columns.len() as i128;
-            let values = (0..block.rows())
-                .map(|row| {
-                    let index = if number_kind(index_type) == Some(NumberKind::Unsigned) {
-                        i128::from(indices.as_u64(row).expect("unsigned array index"))
+            let len = columns.len();
+            let rows = block.rows();
+            let mut values = Vec::with_capacity(rows);
+            macro_rules! gather_unsigned {
+                ($slice:expr, $sel:expr) => {
+                    if let Some(dense) = $sel.contiguous($slice) {
+                        for (row, &idx) in dense.iter().enumerate() {
+                            let i = idx as usize;
+                            values.push(if i >= 1 && i <= len {
+                                columns[i - 1][row]
+                            } else {
+                                0.0
+                            });
+                        }
                     } else {
-                        i128::from(indices.as_i64(row).expect("signed array index"))
-                    };
-                    let position = if index < 0 { length + index } else { index - 1 };
-                    usize::try_from(position)
-                        .ok()
-                        .and_then(|i| columns.get(i))
-                        .map_or(0.0, |column| column[row])
-                })
-                .collect();
+                        for row in 0..rows {
+                            let i = $slice[$sel.source_row(row)] as usize;
+                            values.push(if i >= 1 && i <= len {
+                                columns[i - 1][row]
+                            } else {
+                                0.0
+                            });
+                        }
+                    }
+                };
+            }
+            macro_rules! gather_signed {
+                ($slice:expr, $sel:expr) => {{
+                    let len_i64 = len as i64;
+                    if let Some(dense) = $sel.contiguous($slice) {
+                        for (row, &idx) in dense.iter().enumerate() {
+                            let raw = idx as i64;
+                            let pos = if raw < 0 { len_i64 + raw } else { raw - 1 };
+                            values.push(if pos >= 0 && pos < len_i64 {
+                                columns[pos as usize][row]
+                            } else {
+                                0.0
+                            });
+                        }
+                    } else {
+                        for row in 0..rows {
+                            let raw = $slice[$sel.source_row(row)] as i64;
+                            let pos = if raw < 0 { len_i64 + raw } else { raw - 1 };
+                            values.push(if pos >= 0 && pos < len_i64 {
+                                columns[pos as usize][row]
+                            } else {
+                                0.0
+                            });
+                        }
+                    }
+                }};
+            }
+            match &indices {
+                Column::Buffer {
+                    values: buf,
+                    selection,
+                } if buf.view().nulls.is_none() => match buf.view().values {
+                    ColumnView::UInt8(s) => gather_unsigned!(s, selection),
+                    ColumnView::UInt16(s) => gather_unsigned!(s, selection),
+                    ColumnView::UInt32(s) => gather_unsigned!(s, selection),
+                    ColumnView::UInt64(s) => gather_unsigned!(s, selection),
+                    ColumnView::Int8(s) => gather_signed!(s, selection),
+                    ColumnView::Int16(s) => gather_signed!(s, selection),
+                    ColumnView::Int32(s) => gather_signed!(s, selection),
+                    ColumnView::Int64(s) => gather_signed!(s, selection),
+                    _ => return Ok(None),
+                },
+                _ => {
+                    let length = len as i128;
+                    let unsigned = number_kind(index_type) == Some(NumberKind::Unsigned);
+                    for row in 0..rows {
+                        let index = if unsigned {
+                            i128::from(indices.as_u64(row).expect("unsigned array index"))
+                        } else {
+                            i128::from(indices.as_i64(row).expect("signed array index"))
+                        };
+                        let position = if index < 0 { length + index } else { index - 1 };
+                        values.push(
+                            usize::try_from(position)
+                                .ok()
+                                .and_then(|i| columns.get(i))
+                                .map_or(0.0, |column| column[row]),
+                        );
+                    }
+                }
+            }
             Ok(Some(Column::new(Arc::new(ColumnBuffer::from_f64(values)))))
         }
         (

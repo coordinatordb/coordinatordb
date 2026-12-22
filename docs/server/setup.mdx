@@ -65,6 +65,7 @@ How background management works:
 
 ## Starter Production `config.xml`
 
+<CodeCallout title="config.xml">
 ```xml
 <coordinator>
   <storage>
@@ -99,6 +100,19 @@ How background management works:
 </coordinator>
 ```
 
+<Callout line={10} match="<enabled>true</enabled>">
+  Turn TLS on before exposing port `24700` on `0.0.0.0`.
+</Callout>
+
+<Callout line={18} match="<enabled>false</enabled>">
+  Keep the web Playground off on production servers.
+</Callout>
+
+<Callout line={28} match="24G" highlight>
+  Set this to about 70–80% of host RAM so big sorts spill to disk instead of triggering OOM.
+</Callout>
+</CodeCallout>
+
 Start the server with that config:
 
 ```bash
@@ -123,7 +137,7 @@ To join or form a multi-shard cluster, add a `<cluster>` section to `config.xml`
 
 ## Health Check and `systemd`
 
-Use `/ping` for health checks. It requires no authentication and returns HTTP `200 OK` with body `Ok.`:
+`/ping` requires no authentication and returns HTTP `200 OK` with `Ok.`:
 
 ```bash
 curl -s http://127.0.0.1:24702/ping
@@ -131,7 +145,6 @@ curl -s http://127.0.0.1:24702/ping
 
 Example `/etc/systemd/system/coordinatordb.service`:
 
-<Accordion title="Example systemd unit file (`/etc/systemd/system/coordinatordb.service`)" id="systemd-unit">
 ```ini
 [Unit]
 Description=CoordinatorDB Server
@@ -151,11 +164,4 @@ LimitNOFILE=65536
 WantedBy=multi-user.target
 ```
 
-Raise `LimitNOFILE` on busy servers so CoordinatorDB has enough file descriptors for database container files, client sockets, and cluster connections.
-</Accordion>
-
-## See Also
-
-- [Reverse Proxy](./reverse-proxy.mdx)
-- [Logging](../operations/logging.mdx)
-- [Configuration](../operations/configuration/overview.mdx)
+Raise `LimitNOFILE` on busy servers for container files, client sockets, and cluster connections. See [Configuration](../operations/configuration/overview.mdx), [Logging](../operations/logging.mdx), and [Reverse Proxy](./reverse-proxy.mdx) for additional server settings.

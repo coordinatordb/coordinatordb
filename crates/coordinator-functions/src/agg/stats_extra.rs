@@ -228,7 +228,7 @@ impl GroupAggregate for DenseProduct {
             .as_any()
             .downcast_ref::<Self>()
             .ok_or_else(|| Error::internal("incompatible dense product group state"))?;
-        for &(dst, src) in pairs {
+        for &(src, dst) in pairs {
             let s = other.states[src as usize];
             if s.1 > 0 {
                 let d = &mut self.states[dst as usize];
@@ -390,6 +390,10 @@ struct MomentKernel {
 }
 
 impl AggregateKernel for MomentKernel {
+    fn can_skip_group(&self) -> bool {
+        true
+    }
+
     fn new_accumulator(&self) -> Box<dyn AggregateAccumulator> {
         Box::new(MomentAcc {
             kind: self.kind,
@@ -519,7 +523,7 @@ impl GroupAggregate for DenseMomentStats {
             .as_any()
             .downcast_ref::<Self>()
             .ok_or_else(|| Error::internal("incompatible dense moment statistics group state"))?;
-        for &(dst, src) in pairs {
+        for &(src, dst) in pairs {
             self.states[dst as usize].merge(&other.states[src as usize]);
         }
         Ok(())
@@ -825,7 +829,7 @@ impl GroupAggregate for DenseRegrStats {
             .as_any()
             .downcast_ref::<Self>()
             .ok_or_else(|| Error::internal("incompatible dense regression group state"))?;
-        for &(dst, src) in pairs {
+        for &(src, dst) in pairs {
             self.states[dst as usize].merge(&other.states[src as usize]);
         }
         Ok(())

@@ -42,8 +42,3 @@ Every data skipping index, `full_text` index, `vector_similarity` HNSW graph, an
 
 1. Load the raw data into the table first.
 2. Add indexes or projections afterward, then build them once with `CHANGE TABLE t REALIZE INDEX idx SETTINGS wait_for_mutations = 1;`.
-
-## See Also
-
-- [INSERT Statements](../../data/insert.mdx)
-- [Parquet Tips](../../data/parquet/tips.mdx)

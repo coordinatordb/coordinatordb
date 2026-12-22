@@ -31,115 +31,40 @@ coordinator-db [--tcp] [CONNECTION_STRING] [--query SQL | --queries-file PATH | 
 
 ## Server, Init, Backup, and Restore Flags
 
-<ParamField name="--path" type="PATH" post={["init", "serve", "start", "stop", "status", "backup", "restore"]}>
-  Target directory for `init`, or database directory for server, backup, and restore commands (overrides `<storage><data_dir>`).
-</ParamField>
-
-<ParamField name="--config" type="PATH" post={["serve", "start", "stop", "status", "backup", "restore"]}>
-  Explicit path to `config.xml`.
-</ParamField>
-
-<ParamField name="--addr" type="HOST:PORT" default="127.0.0.1:24700" post={["serve", "start"]}>
-  Native TCP listen address (use port `0` for an ephemeral port). Does not override `<http>`.
-</ParamField>
-
-<ParamField name="--timeout" type="SECONDS" post={["start", "stop"]}>
-  Readiness timeout in seconds for `start` (default `60`, minimum `1`), or graceful shutdown wait after `SIGTERM` for `stop` (default `30`).
-</ParamField>
-
-<ParamField name="--no-watchdog" type="flag" post={["start"]}>
-  Disable the built-in auto-restarting watchdog supervisor and run detached `serve` directly. Cannot be combined with `--watchdog-interval` or `--watchdog-failures`.
-</ParamField>
-
-<ParamField name="--watchdog-interval" type="SECONDS" default="5" post={["start"]}>
-  Watchdog heartbeat interval in seconds (`1`–`3600`).
-</ParamField>
-
-<ParamField name="--watchdog-failures" type="COUNT" default="3" post={["start"]}>
-  Consecutive missed watchdog intervals (`1`–`100`) before terminating a hung server and restarting it automatically.
-</ParamField>
-
-<ParamField name="--force" type="flag" post={["init", "stop"]}>
-  In `init`, overwrite existing `config.xml` and `users.xml.example` files. In `stop`, send `SIGKILL` immediately to terminate a hung server, or escalate to `SIGKILL` after `--timeout` seconds when `--timeout` is also supplied.
-</ParamField>
-
-<ParamField name="--to" type="DIRECTORY" required post={["backup"]}>
-  New destination directory for an offline backup image.
-</ParamField>
-
-<ParamField name="--from" type="DIRECTORY" required post={["restore"]}>
-  Existing backup directory to restore from.
-</ParamField>
-
-<ParamField name="--remote-prefix" type="PREFIX" post={["backup", "restore"]}>
-  For `backup`, copy live S3/R2 object blobs into an isolated `<PREFIX>/<disk>/blobs/...` namespace using server-side `CopyObject` instead of downloading them locally. For `restore`, override each restored S3/R2 disk's target prefix to `<PREFIX>/<disk>` for safe side-by-side restores.
-</ParamField>
-
-<ParamField name="--remote-connection" type="NAME" post={["backup", "restore"]}>
-  Named external S3/R2 `<connection>` from `config.xml` used to store (during `backup`) or read (during `restore`) remote backup blobs across buckets or accounts.
-</ParamField>
-
-<ParamField name="--base-backup" type="DIRECTORY" post={["backup"]}>
-  Previous `CDBBACKUP3` backup directory used for incremental object-blob deduplication (hard-links unchanged local blobs or reuses verified unchanged remote backup keys).
-</ParamField>
-
-<ParamField name="--journal" type="DIRECTORY" post={["restore"]}>
-  Recovery journal directory for point-in-time recovery.
-</ParamField>
-
-<ParamField name="--at" type="TIME" default="now" post={["restore"]}>
-  Restore target time as Unix nanoseconds or an RFC 3339 timestamp.
-</ParamField>
+| Flag | Commands | Default | Description |
+| --- | --- | --- | --- |
+| `--path PATH` | `init`, `serve`, `start`, `stop`, `status`, `backup`, `restore` | — | Target directory for `init`, or database directory (overrides `<storage><data_dir>`). |
+| `--config PATH` | `serve`, `start`, `stop`, `status`, `backup`, `restore` | — | Explicit path to `config.xml`. |
+| `--addr HOST:PORT` | `serve`, `start` | `127.0.0.1:24700` | Native TCP listen address (port `0` selects an ephemeral port). Does not override `<http>`. |
+| `--timeout SECONDS` | `start`, `stop` | `60` (`start`), `30` (`stop`) | Readiness timeout in seconds for `start` (minimum `1`), or graceful shutdown wait after `SIGTERM` for `stop`. |
+| `--no-watchdog` | `start` | `false` | Disable the auto-restarting watchdog supervisor and run detached `serve` directly. Cannot combine with `--watchdog-interval` or `--watchdog-failures`. |
+| `--watchdog-interval SECONDS` | `start` | `5` | Watchdog heartbeat interval in seconds (`1`–`3600`). |
+| `--watchdog-failures COUNT` | `start` | `3` | Consecutive missed watchdog intervals (`1`–`100`) before terminating and restarting a hung server. |
+| `--force` | `init`, `stop` | `false` | In `init`, overwrite existing `config.xml` and `users.xml.example`. In `stop`, send `SIGKILL` immediately, or escalate to `SIGKILL` after `--timeout` seconds when `--timeout` is also supplied. |
+| `--to DIRECTORY` | `backup` | *(required)* | New destination directory for an offline backup image. |
+| `--from DIRECTORY` | `restore` | *(required)* | Existing backup directory to restore from. |
+| `--remote-prefix PREFIX` | `backup`, `restore` | — | In `backup`, copy live S3/R2 object blobs into `<PREFIX>/<disk>/blobs/...` using server-side `CopyObject` instead of downloading locally. In `restore`, override each restored S3/R2 disk's target prefix to `<PREFIX>/<disk>`. |
+| `--remote-connection NAME` | `backup`, `restore` | — | Named external S3/R2 `<connection>` from `config.xml` for storing (`backup`) or reading (`restore`) remote backup blobs across buckets or accounts. |
+| `--base-backup DIRECTORY` | `backup` | — | Previous `CDBBACKUP3` backup directory for incremental object-blob deduplication (hard-links unchanged local blobs or reuses verified unchanged remote keys). |
+| `--journal DIRECTORY` | `restore` | — | Recovery journal directory for point-in-time recovery. |
+| `--at TIME` | `restore` | `now` | Restore target time as Unix nanoseconds or RFC 3339 timestamp. |
 
 ## Client and Query Flags
 
-<ParamField name="--tcp" type="flag">
-  Use native TCP transport (the default).
-</ParamField>
-
-<ParamField name="CONNECTION_STRING" type="URI" default="coordinatordb://default@127.0.0.1:24700/default">
-  `coordinatordb://` connection URI.
-</ParamField>
-
-<ParamField name="--ask-password" type="flag">
-  Prompt for a password on `/dev/tty` without echoing.
-</ParamField>
-
-<ParamField name="-q, --query" type="SQL" id="query" post={["Query mode"]}>
-  Run SQL (may be repeated; cannot combine with `--queries-file` or positional SQL).
-</ParamField>
-
-<ParamField name="--queries-file" type="PATH" post={["Query mode"]}>
-  Run SQL from a UTF-8 file (may be repeated).
-</ParamField>
-
-<ParamField name="-m, --multiline" type="flag" id="multiline" post={["client", "Query mode"]}>
-  Wait for `;`, `\G`, or `\G;` before submitting interactive input.
-</ParamField>
-
-<ParamField name="-n, --multiquery" type="flag" id="multiquery" post={["client", "Query mode"]}>
-  Accepted compatibility no-op flag (multi-statement SQL is always enabled).
-</ParamField>
-
-<ParamField name="--interactive" type="flag" post={["client", "Query mode"]}>
-  Run batch inputs first, then enter interactive mode on the same session.
-</ParamField>
-
-<ParamField name="--ignore-error" type="flag" post={["client", "Query mode"]}>
-  Print batch SQL errors to `stderr`, continue running, and exit with code `0`.
-</ParamField>
-
-<ParamField name="--format" type="NAME" post={["client", "Query mode"]}>
-  Default output format for queries without an explicit `FORMAT` or `\G` (alias `--output-format`).
-</ParamField>
-
-<ParamField name="--vertical" type="flag" post={["client", "Query mode"]}>
-  Shorthand for `--format one_field_per_line`.
-</ParamField>
-
-<ParamField name="-v, --version" type="flag" id="version">
-  Print version and exit `0` (use `-h, --help` for usage help).
-</ParamField>
+| Flag | Mode | Default | Description |
+| --- | --- | --- | --- |
+| `--tcp` | `client`, query | enabled | Use native TCP transport (the default). |
+| `CONNECTION_STRING` | `client`, query | `coordinatordb://default@127.0.0.1:24700/default` | `coordinatordb://` connection URI. |
+| `--ask-password` | `client`, query | `false` | Prompt for a password on `/dev/tty` without echoing. |
+| `-q, --query SQL` | query | — | Run SQL (repeatable; cannot combine with `--queries-file` or positional SQL). |
+| `--queries-file PATH` | query | — | Run SQL from a UTF-8 file (repeatable). |
+| `-m, --multiline` | `client`, query | `false` | Wait for `;`, `\G`, or `\G;` before submitting interactive input. |
+| `-n, --multiquery` | `client`, query | — | Accepted compatibility no-op (multi-statement SQL is always enabled). |
+| `--interactive` | `client`, query | `false` | Run batch inputs first, then enter interactive mode on the same session. |
+| `--ignore-error` | `client`, query | `false` | Print batch SQL errors to `stderr`, continue running, and exit `0`. |
+| `--format NAME` | `client`, query | `table` / `tsv` | Default output format when no `FORMAT` or `\G` is specified (alias `--output-format`). |
+| `--vertical` | `client`, query | `false` | Shorthand for `--format one_field_per_line`. |
+| `-v, --version` | global | — | Print version and exit `0` (`-h, --help` prints usage). |
 
 ## Dynamic Query Setting Flags
 

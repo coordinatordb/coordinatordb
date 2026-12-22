@@ -1,0 +1,78 @@
+---
+title: "binary_rows"
+description: "Input-only raw row-by-row binary format (.bin, .rowbinary) without headers."
+language: en
+navigation:
+  label: "binary_rows"
+---
+
+# `binary_rows`
+
+| Input | Output | Auto-Detected Extension |
+| :---: | :---: | --- |
+| ✅ | 🚫 | `.bin`, `.rowbinary` |
+
+## Description
+
+The `binary_rows` format is an input-only compact binary row format with no header. Because column names and types are not stored in the stream, you must supply an explicit schema via `file()`, `format()`, or an `INSERT INTO` target table.
+
+For output support or embedded headers, see [`binary_rows_with_column_names`](./binary-rows-with-column-names.mdx) and [`binary_rows_with_column_names_and_types`](./binary-rows-with-column-names-and-types.mdx).
+
+## Example Usage
+
+### Reading and Parsing
+
+```sql
+SELECT *
+FROM file('rows.bin', 'binary_rows', 'id UInt64, name String')
+LIMIT 10;
+```
+
+Decode inline binary rows with `format()` and a hex literal:
+
+```sql
+SELECT *
+FROM format(
+    'binary_rows',
+    'id Int32, name String',
+    x'010000000341646102000000054772616365'
+);
+```
+
+::: sql-output
+| id | name |
+| ---: | --- |
+| 1 | Ada |
+| 2 | Grace |
+:::
+
+### Inserting Data
+
+```bash
+cat rows.bin | coordinator-db --query "INSERT INTO users FORMAT binary_rows"
+```
+
+## Binary Wire Encoding
+
+Header strings and variable-length counts use unsigned LEB128 (`VarUInt`). Every row writes each column's value back to back:
+
+| Data Type | Wire Encoding |
+| --- | --- |
+| Integers, `Bool`, `Date` (`u16`), `Date32` (`i32`), `DateTime` (`u32`), `DateTime64` (`i64`), `Time` (`i32`), `Time64` (`i64`), `Enum`, `Interval`, `IPv4` (`u32`), `Decimal` | Native little-endian integer of the type's width |
+| `Float16`, `BFloat16`, `Float32`, `Float64` | IEEE-754 bytes, little-endian |
+| `UUID` | High 64 bits (little-endian), then low 64 bits (little-endian) |
+| `IPv6` | 16 raw bytes in network byte order |
+| `String` | `VarUInt` byte length followed by raw bytes |
+| `FixedString(N)` | Exactly `N` raw bytes |
+| `Nullable(T)` | `0x01` for `NULL`, or `0x00` followed by the encoded `T` value |
+| `Array(T)`, `QBit`, `Nested` | `VarUInt` element count followed by each element |
+| `Tuple`, `Point` | Elements encoded sequentially in order |
+| `Map(K, V)` | `VarUInt` pair count followed by alternating `K`, `V` values |
+| `Variant` | 1-byte discriminator (`255` for `NULL`), followed by the member value |
+| `LowCardinality(T)`, `SimpleAggregateFunction` | Encoded as the underlying type `T` |
+
+## Related
+
+- [`binary_rows_with_column_names`](./binary-rows-with-column-names.mdx)
+- [`binary_rows_with_column_names_and_types`](./binary-rows-with-column-names-and-types.mdx)
+- [Binary Column Blocks](../binary-column-blocks.mdx)

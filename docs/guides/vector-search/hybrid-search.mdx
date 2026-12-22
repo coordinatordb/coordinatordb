@@ -71,6 +71,7 @@ You can add a regular `WHERE` clause (such as `WHERE category = 'guides'`) along
 
 BM25 scores and cosine distances are on completely different scales, so adding them directly rarely works well. Instead, rank each branch (`1, 2, 3, ...`) and combine the ranks with **Reciprocal Rank Fusion** using `rrf_score(rank)`:
 
+<CodeCallout title="hybrid-rrf.sql">
 ```sql
 WITH
     text_hits AS (
@@ -105,6 +106,19 @@ GROUP BY d.id, d.title
 ORDER BY hybrid_score DESC
 LIMIT 3;
 ```
+
+<Callout line={5} match="bm25">
+  Keyword half: grabs the top 20 text matches from `idx_body`.
+</Callout>
+
+<Callout line={15} match="cosine_distance">
+  Vector half: grabs the 20 closest embeddings from `idx_vec`.
+</Callout>
+
+<Callout line={23} match="rrf_score(rnk)" highlight>
+  BM25 and cosine distance aren't on the same scale, so this turns each rank into `1 / (60 + rnk)` before adding them.
+</Callout>
+</CodeCallout>
 
 Documents that rank near the top of **both** keyword search and vector search float cleanly to the #1 spot.
 

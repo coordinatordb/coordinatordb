@@ -8,7 +8,7 @@ navigation:
 
 # Connecting to CoordinatorDB
 
-Native CLI clients connect with a `coordinatordb://` URI over TCP (`:24700`), while HTTP clients and Playground use `http://` (`:24702`).
+Native CLI clients connect with a `coordinatordb://` URI over TCP (`:24700`). HTTP clients and Playground use `http://` (`:24702`).
 
 ## Connection String Format
 
@@ -16,39 +16,18 @@ Native CLI clients connect with a `coordinatordb://` URI over TCP (`:24700`), wh
 coordinatordb://[user[:password]@]host[:port][/database][?tls=true[&tls_ca=PATH]]
 ```
 
-<ParamField name="scheme" type="string" default="coordinatordb://" required>
-  URI scheme. No other scheme is accepted for native TCP clients.
-</ParamField>
+| Component | Default | Description |
+| --- | --- | --- |
+| `scheme` | `coordinatordb://` | Required. No other scheme is accepted for native TCP clients. |
+| `user` | `default` | Percent-encoded UTF-8 username. |
+| `password` | *(empty)* | Percent-encoded password. Prefer `--ask-password` on the CLI. |
+| `host` | `127.0.0.1` | Required when specifying a URI. Hostname, IPv4, or bracketed IPv6 (`[::1]`). |
+| `port` | `24700` | Native TCP port (`1`–`65535`). |
+| `database` | `default` | Percent-encoded target database name. |
+| `tls` | `false` | Set `tls=true` to require native TLS (`tls=false` is rejected). |
+| `tls_ca` | Public WebPKI roots | Optional <Tooltip headline="PEM" tip="Base64-encoded X.509 certificate format framed by BEGIN/END CERTIFICATE headers.">PEM</Tooltip> CA bundle path for self-signed or private CAs (requires `tls=true`). |
 
-<ParamField name="user" type="string" default="default">
-  Percent-encoded UTF-8 username.
-</ParamField>
-
-<ParamField name="password" type="string" default="empty">
-  Percent-encoded password. Prefer `--ask-password` on the CLI instead of putting passwords in a URI.
-</ParamField>
-
-<ParamField name="host" type="string" default="127.0.0.1" required>
-  Hostname, IPv4 address, or bracketed IPv6 address (`[::1]`).
-</ParamField>
-
-<ParamField name="port" type="integer (1–65535)" default="24700">
-  Native TCP port number.
-</ParamField>
-
-<ParamField path="database" type="string" default="default">
-  Single percent-encoded target database name.
-</ParamField>
-
-<ParamField query="tls" type="boolean" default="false">
-  Set `tls=true` to require native TLS encryption (`tls=false` is rejected).
-</ParamField>
-
-<ParamField query="tls_ca" type="string" default="Public WebPKI roots">
-  Optional <Tooltip headline="PEM" tip="Base64-encoded X.509 certificate format framed by BEGIN/END CERTIFICATE headers.">PEM</Tooltip> CA bundle path for self-signed or private CAs (requires `tls=true`).
-</ParamField>
-
-When you omit the URI, `coordinator-db` connects to `coordinatordb://default@127.0.0.1:24700/default`.
+Omitting the URI connects to `coordinatordb://default@127.0.0.1:24700/default`.
 
 ## Examples
 
@@ -68,7 +47,7 @@ coordinator-db client 'coordinatordb://analyst@127.0.0.1:24700/default?tls=true&
 
 ## Connecting over HTTP
 
-The HTTP listener runs on `http://127.0.0.1:24702` by default (loopback only; use a [Reverse Proxy](../server/reverse-proxy.mdx) for remote HTTPS access):
+The HTTP listener binds to `http://127.0.0.1:24702` by default (loopback only; place behind an HTTPS [Reverse Proxy](../server/reverse-proxy.mdx) for remote access):
 
 ```bash
 # Health check (no auth required)
@@ -80,11 +59,7 @@ curl -s -u analyst "http://127.0.0.1:24702/?database=analytics&query=SELECT+1"
 
 ## Notes
 
-- **Avoid passwords in shell history**: use `--ask-password` (reads from `/dev/tty` without echoing) instead of embedding passwords in `coordinatordb://` URIs.
+- **Passwords**: use `--ask-password` (reads from `/dev/tty` without echoing) instead of putting passwords in `coordinatordb://` URIs.
 - **Percent-encoding**: encode special characters in usernames, passwords, and database names (`%40` for `@`, `%20` for space). `+` stays literal.
-- **Anonymous mode vs `users.xml`**: without `users.xml`, only `default` with an empty password is accepted. See [Security](../operations/security/overview.mdx).
-- **HTTP details**: see [HTTP SQL API](../server/http-api.mdx) and [Native Wire Protocol](../server/protocol.mdx).
-- **Go client & `database/sql`**: connect from Go 1.21+ applications — see [Go Client](./go.mdx).
-- **JavaScript / TypeScript**: connect from Node.js 18+, browsers, or edge runtimes — see [JavaScript / TypeScript Client](./javascript.mdx).
-- **Rust**: connect from async Rust applications — see [Rust Client](./rust.mdx).
-- **JDBC & SQL IDEs**: connect from Java, DataGrip, or DBeaver using `jdbc:coordinatordb://` URLs — see [JDBC Driver](./jdbc.mdx) and [SQL IDEs](./sql-ides.mdx).
+- **Authentication**: without `users.xml`, only `default` with an empty password is accepted. See [Security](../operations/security/overview.mdx).
+- **Protocol details**: see [HTTP SQL API](../server/http-api.mdx) and [Native Wire Protocol](../server/protocol.mdx).

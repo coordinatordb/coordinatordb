@@ -49,14 +49,8 @@ Every message starts with a **4-byte big-endian length**, followed by the payloa
 | Byte | Name | Meaning |
 | ---: | --- | --- |
 | `0` | `STATUS_OK` | Request succeeded (with optional payload). |
-| `1` | `STATUS_ERROR` | Request failed: 2-byte big-endian `ErrorCode` (`u16`) + UTF-8 error message. |
+| `1` | `STATUS_ERROR` | Request failed: 2-byte big-endian [`ErrorCode`](../operations/error-codes.mdx) (`u16`) + UTF-8 error message. |
 | `2` | `STATUS_STREAM_HEADER` | Column names and types starting a streamed result. |
 | `3` | `STATUS_STREAM_BATCH` | Row-encoded streaming batch (`RowBinary`). |
 | `4` | `STATUS_STREAM_END` | Clean end of a streamed result. |
 | `5` | `STATUS_STREAM_BLOCK` | Compressed columnar block frame (CRC32C + `lz4` / `zstd` / `none`) used for fast inter-shard streaming. |
-
-## See Also
-
-- [Connecting](../clients/connecting.mdx)
-- [Error Codes Reference](../operations/error-codes.mdx)
-- [Cluster Overview](../cluster/overview.mdx)

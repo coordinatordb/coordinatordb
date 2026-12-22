@@ -8,9 +8,9 @@ navigation:
 
 # Browser Playground
 
-Start `coordinator-db serve` and open `http://127.0.0.1:24702/play` in your browser to get a full interactive SQL console — built right into the `coordinator-db` binary with nothing extra to install.
+The built-in web SQL console is served at `http://127.0.0.1:24702/play` whenever `coordinator-db serve` runs with `<http>` enabled (loopback only; place behind an [HTTPS Reverse Proxy](./reverse-proxy.mdx) for remote access).
 
-## What You Can Do in Playground
+## Features
 
 - **Full SQL console in a browser**: each tab keeps its own stateful session (`USE`, `SET`, `TEMPORARY` tables, prepared statements, and history), backed by the same live autocomplete and syntax highlighting as `coordinator-db client`.
 - **Drag-and-drop file import**: upload CSV, TSV, JSON Lines, Parquet, Arrow, MessagePack, or NumPy files and Playground saves them and creates a CoordinatorDB table automatically.
@@ -58,12 +58,6 @@ Playground is on by default whenever `<http>` is enabled. Turn it off or change 
 | `DELETE /play/session/{id}` | Closes a session and its SQL connection. |
 | `GET /play/session/{id}/terminal` | WebSocket terminal stream (binary frames for terminal I/O, text frame `resize:<cols>:<rows>` to resize). |
 | `GET /play/files` | Lists uploaded files in the Playground workspace. |
-| `POST /play/files?name=<file>` | Uploads a file and returns `{id, fileName, tableName, command}` for automatic table import. |
+| `POST /play/files?name=<file>` | Uploads a file and returns `{id, fileName, tableName, command}` for table import (see [`import`](../clients/cli/console-commands.mdx)). |
 | `GET /play/files/content?name=<file>` | Downloads an uploaded file. |
 | `DELETE /play/files[?name=<file>]` | Deletes one uploaded file (or all uploaded files if `name` is omitted). |
-
-## See Also
-
-- [HTTP SQL API](./http-api.mdx)
-- [Reverse Proxy](./reverse-proxy.mdx)
-- [Console Commands (`import`)](../clients/cli/console-commands.mdx)

@@ -368,3 +368,112 @@ jobs:
           git add Formula/coordinatordb.rb
           git commit -m "coordinatordb ${FORMULA_VERSION}"
           git push origin HEAD:main
+
+  helm:
+    name: Update Helm chart
+    needs: [build, publish, docker]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+
+    steps:
+      - name: Check Helm chart update eligibility
+        id: check
+        env:
+          HELM_CHARTS_TOKEN: ${{ secrets.HELM_CHARTS_TOKEN }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          set -euo pipefail
+          {
+            echo "release_tag=${RELEASE_TAG}"
+            echo "version=${RELEASE_TAG#v}"
+            if [[ "${RELEASE_TAG}" == *-* ]]; then
+              echo "Skipping Helm chart update for prerelease ${RELEASE_TAG}." >&2
+              echo "enabled=false"
+            elif [ -z "${HELM_CHARTS_TOKEN}" ]; then
+              echo "Skipping Helm chart update because HELM_CHARTS_TOKEN is not configured." >&2
+              echo "enabled=false"
+            else
+              echo "enabled=true"
+            fi
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Checkout Helm charts repository
+        if: steps.check.outputs.enabled == 'true'
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ vars.HELM_CHARTS_REPOSITORY || 'coordinatordb/coordinatordb-helm' }}
+          ref: main
+          token: ${{ secrets.HELM_CHARTS_TOKEN }}
+          path: coordinatordb-helm
+
+      - name: Update charts/coordinatordb/Chart.yaml
+        if: steps.check.outputs.enabled == 'true'
+        env:
+          APP_VERSION: ${{ steps.check.outputs.version }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+
+          app_version = os.environ["APP_VERSION"]
+          chart_path = pathlib.Path("coordinatordb-helm/charts/coordinatordb/Chart.yaml")
+          content = chart_path.read_text(encoding="utf-8")
+
+          current_app = re.search(r'^appVersion:\s*"?([^"\n]+)"?\s*$', content, re.MULTILINE)
+          if not current_app:
+              raise SystemExit("Failed to find appVersion in Chart.yaml")
+          if current_app.group(1) == app_version:
+              print(f"Chart.yaml appVersion is already {app_version}.")
+              raise SystemExit(0)
+
+          current_ver = re.search(r'^version:\s*(\d+)\.(\d+)\.(\d+)\s*$', content, re.MULTILINE)
+          if not current_ver:
+              raise SystemExit("Failed to find semver version in Chart.yaml")
+          next_chart_ver = f"{current_ver.group(1)}.{current_ver.group(2)}.{int(current_ver.group(3)) + 1}"
+
+          content, ver_count = re.subn(
+              r'^version:\s*\d+\.\d+\.\d+\s*$',
+              f"version: {next_chart_ver}",
+              content,
+              count=1,
+              flags=re.MULTILINE,
+          )
+          content, app_count = re.subn(
+              r'^appVersion:\s*"?[^"\n]+"?\s*$',
+              f'appVersion: "{app_version}"',
+              content,
+              count=1,
+              flags=re.MULTILINE,
+          )
+          if ver_count != 1 or app_count != 1:
+              raise SystemExit("Failed to update version/appVersion in Chart.yaml")
+
+          content = re.sub(
+              r'(  artifacthub\.io/changes: \|\n)(?:    .*\n?)*',
+              f'\\1    - kind: changed\n      description: Update CoordinatorDB to {app_version}.\n',
+              content,
+              count=1,
+          )
+
+          chart_path.write_text(content, encoding="utf-8")
+          print(f"Updated Chart.yaml to version={next_chart_ver}, appVersion={app_version}.")
+          PY
+
+      - name: Commit and push updated Helm chart
+        if: steps.check.outputs.enabled == 'true'
+        env:
+          APP_VERSION: ${{ steps.check.outputs.version }}
+        working-directory: coordinatordb-helm
+        run: |
+          set -euo pipefail
+          if git diff --quiet charts/coordinatordb/Chart.yaml; then
+            echo "charts/coordinatordb/Chart.yaml is already up to date for ${APP_VERSION}."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add charts/coordinatordb/Chart.yaml
+          git commit -m "coordinatordb ${APP_VERSION}"
+          git push origin HEAD:main

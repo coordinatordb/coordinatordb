@@ -354,6 +354,55 @@ fn part_predicate(
     (necessary == possible).then_some(necessary)
 }
 
+/**
+ * Evaluate a single-column `PREWHERE` predicate over a part's verified repeating
+ * `string_cycle` values so constant-true and constant-false string filters (`=`, `!=`,
+ * `LIKE`, `ILIKE`, `right()`, `left()`, `lower()`, `upper()`, `position()`,
+ * `position_case_insensitive()`, `starts_with()`, `ends_with()`, `length()`, etc.) resolve
+ * at part granularity without reading any granules.
+ */
+fn string_cycle_predicate_bounds(
+    expr: &coordinator_expr::EvalExpr,
+    schema: &ReadSchema,
+    meta: &crate::part::meta::PartMeta,
+) -> Option<[bool; 2]> {
+    let refs = coordinator_expr::column_refs(expr);
+    let &position = refs.first()?;
+    if !refs[1..].iter().all(|&col| col == position) {
+        return None;
+    }
+    let column = unchanged_column(position, schema, meta)?;
+    if column.ty != DataType::String || column.string_cycle.is_empty() {
+        return None;
+    }
+    let rows = column.string_cycle.len().min(meta.rows as usize);
+    if rows == 0 {
+        return None;
+    }
+    let mut buffer = ColumnBuffer::new(&DataType::String);
+    buffer.reserve(rows);
+    for value in &column.string_cycle[..rows] {
+        buffer.push_bytes(value).ok()?;
+    }
+    let mut types = vec![DataType::UInt8; position + 1];
+    types[position] = DataType::String;
+    let mut columns = vec![None; position + 1];
+    columns[position] = Some(Column::new(Arc::new(buffer)));
+    let block = ColumnBlock::new(Arc::new(ColumnBlockSchema::new(types)), columns, rows).ok()?;
+    let mask = coordinator_expr::eval_block_prewhere(expr, &block).ok()?;
+    let mut all_true = true;
+    let mut any_true = false;
+    for row in 0..rows {
+        let is_true = mask.truth(row) == Some(true);
+        all_true &= is_true;
+        any_true |= is_true;
+        if !all_true && any_true {
+            return Some([false, true]);
+        }
+    }
+    Some([all_true, any_true])
+}
+
 /** Lower and upper boolean bounds for a total, non-nullable predicate. */
 fn predicate_bounds(
     expr: &coordinator_expr::EvalExpr,
@@ -363,12 +412,37 @@ fn predicate_bounds(
     use coordinator_expr::EvalExpr;
     use coordinator_types::ComparisonOp;
     if let EvalExpr::And(left, right) = expr {
-        let [always, maybe] = predicate_bounds(left, schema, meta)?;
-        if !maybe {
-            return Some([false; 2]);
+        let left_bounds = predicate_bounds(left, schema, meta);
+        if matches!(left_bounds, Some([false, false])) {
+            return Some([false, false]);
         }
-        let [rhs_always, rhs_maybe] = predicate_bounds(right, schema, meta)?;
-        return Some([always && rhs_always, rhs_maybe]);
+        let right_bounds = predicate_bounds(right, schema, meta);
+        if matches!(right_bounds, Some([false, false])) {
+            return Some([false, false]);
+        }
+        let [always, maybe] = left_bounds?;
+        let [rhs_always, rhs_maybe] = right_bounds?;
+        return Some([always && rhs_always, maybe && rhs_maybe]);
+    }
+    if let EvalExpr::Or(left, right) = expr {
+        let left_bounds = predicate_bounds(left, schema, meta);
+        if matches!(left_bounds, Some([true, true])) {
+            return Some([true, true]);
+        }
+        let right_bounds = predicate_bounds(right, schema, meta);
+        if matches!(right_bounds, Some([true, true])) {
+            return Some([true, true]);
+        }
+        if matches!(
+            (left_bounds, right_bounds),
+            (Some([false, false]), Some([false, false]))
+        ) {
+            return Some([false, false]);
+        }
+        return None;
+    }
+    if let Some(bounds) = string_cycle_predicate_bounds(expr, schema, meta) {
+        return Some(bounds);
     }
     let EvalExpr::Compare {
         op,
@@ -380,28 +454,6 @@ fn predicate_bounds(
     else {
         return None;
     };
-    if matches!(op, ComparisonOp::Equals | ComparisonOp::NotEquals)
-        && call.source().collation
-            == coordinator_types::CompareCollation::from(coordinator_types::Collation::Binary)
-        && call.arg_types() == [DataType::String, DataType::String]
-        && let (EvalExpr::Column(position), EvalExpr::Literal(literal))
-        | (EvalExpr::Literal(literal), EvalExpr::Column(position)) =
-            (left.as_ref(), right.as_ref())
-    {
-        let column = unchanged_column(*position, schema, meta)?;
-        if column.ty != DataType::String {
-            return None;
-        }
-        let literal = literal.as_bytes()?;
-        // The writer verifies this complete cycle against every row, including
-        // the final partial cycle. Mixed outcomes still need the row predicate.
-        let (first, rest) = column.string_cycle.split_first()?;
-        let equal = first.as_slice() == literal;
-        if rest.iter().any(|key| (key.as_slice() == literal) != equal) {
-            return Some([false, true]);
-        }
-        return Some([equal == (*op == ComparisonOp::Equals); 2]);
-    }
     let [left_min, left_max] = numeric_bounds(left, schema, meta)?;
     let [right_min, right_max] = numeric_bounds(right, schema, meta)?;
     if matches!(op, ComparisonOp::Equals | ComparisonOp::NotEquals)
@@ -528,8 +580,24 @@ fn read_stages(
         flatten(expr, &mut pending);
     }
     let mut remaining = read.to_vec();
-    let mut stages = Vec::with_capacity(pending.len() + 1);
-    for (sample_index, (expr, refs)) in pending.into_iter().enumerate() {
+    let mut stages: Vec<ReadStage> = Vec::with_capacity(pending.len() + 1);
+    for (expr, refs) in pending {
+        // Combine multiple single-column conjuncts targeting the same column (such as
+        // `v02 >= 400` and `v02 <= 800` expanded from a second `BETWEEN`) into one stage
+        // so the stage keeps its direct column fast path and independent stage sampling.
+        if let [col] = refs.as_slice()
+            && let Some(existing) = stages
+                .iter_mut()
+                .find(|stage| stage.positions.as_slice() == [*col] && stage.predicate.is_some())
+        {
+            let prev = existing.predicate.take().expect("checked is_some");
+            existing.predicate = Some(coordinator_expr::EvalExpr::And(
+                Box::new(prev),
+                Box::new(expr),
+            ));
+            continue;
+        }
+        let sample_index = stages.len();
         let positions = remaining.extract_if(.., |p| refs.contains(p)).collect();
         stages.push(ReadStage {
             sample_index,
@@ -1514,7 +1582,14 @@ impl PartsCursor<'_> {
             let target = if dense {
                 FILTERED_BLOCK_ROWS
             } else {
-                SCAN_BLOCK_ROWS
+                let stored_cols = scan.columns.stored.len();
+                if stored_cols >= 4 {
+                    // Keep wide multi-column scan blocks around ~1 MiB per worker so
+                    // decompressed columns stay L1/L2-resident and avoid large-slab mmap churn.
+                    ((1 << 20) / (stored_cols * 8)).clamp(8192, SCAN_BLOCK_ROWS)
+                } else {
+                    SCAN_BLOCK_ROWS
+                }
             };
             let mut rows = 0usize;
             let mut kept: Option<Vec<u32>> = None;

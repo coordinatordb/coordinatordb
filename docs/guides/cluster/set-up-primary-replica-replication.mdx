@@ -8,9 +8,9 @@ navigation:
 
 # Set Up Primary-Replica Replication
 
-Adding read-only replicas to a shard gives you two immediate wins: analytical `SELECT` traffic can offload onto replicas, and a live copy is ready to take over if the primary goes down.
+Read-only replicas offload analytical `SELECT` traffic from a primary shard and stand ready for promotion if the primary fails.
 
-CoordinatorDB streams committed inserts, updates, deletes, partition drops, truncates, and sequence advances automatically through a checksummed log under `<data_dir>/replication/`. If a brand-new replica joins (or an offline replica falls too far behind), the primary sends a verified snapshot automatically and switches back to live streaming.
+CoordinatorDB streams committed inserts, updates, deletes, partition drops, truncates, and sequence advances through a checksummed log under `<data_dir>/replication/`. New or lagging replicas receive a verified snapshot before switching to live streaming.
 
 ## 1. Configure the Primary and Replica (`config.xml`)
 

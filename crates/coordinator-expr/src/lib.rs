@@ -44,7 +44,8 @@ pub use ir::{
 
 pub use block_eval::{
     constant_string_prefix, count_block_true, eval_block, eval_block_auto, eval_block_prewhere,
-    eval_block_prewhere_selection, eval_column_prewhere_selection, expression_type, float_range,
+    eval_block_prewhere_selection, eval_column_prewhere_selection, eval_simple_filter_selection,
+    expression_type, float_range, reduce_dense_f64_sum_count,
 };
 pub use context::{EvalContext, FnContext};
 

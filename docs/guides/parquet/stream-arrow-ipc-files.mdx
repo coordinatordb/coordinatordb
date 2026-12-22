@@ -8,9 +8,9 @@ navigation:
 
 # Stream Data with Arrow IPC Files
 
-Apache Arrow IPC is designed for zero-hassle columnar data exchange between databases, Python (`pyarrow`, `polars`, `pandas`), and data-processing pipelines. Unlike Parquet, Arrow keeps data in an in-memory columnar layout with lightweight compression, so encoding and decoding are extremely fast.
+Apache Arrow IPC exchanges columnar batches directly between CoordinatorDB, Python (`pyarrow`, `polars`, `pandas`), and data pipelines with minimal encoding overhead.
 
-CoordinatorDB supports both Arrow IPC formats out of the box:
+CoordinatorDB supports both Arrow IPC formats:
 
 | Format | Auto-Detected Extension | Access Pattern | Best For |
 | --- | --- | --- | --- |
@@ -128,5 +128,5 @@ For multi-gigabyte pipes, either prefer `arrow_stream` (which reads sequentially
 - [Query and Export Parquet Files](./query-and-export-parquet.mdx)
 - [Tune Parquet Compression and Row Groups](./tune-parquet-compression-and-row-groups.mdx)
 - [Choose a Binary Format](../binary/choose-a-binary-format.mdx)
-- [Other File Formats](../../data/other-formats.mdx)
-- [INSERT Statements](../../data/insert.mdx)
+- [Arrow IPC Reference](../../sql/formats/arrow/arrow-file.mdx)
+- [INSERT Statements](../../sql/statements/insert.mdx)

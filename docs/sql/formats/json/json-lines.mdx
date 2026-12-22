@@ -1,0 +1,72 @@
+---
+title: "json_lines"
+description: "Read and write newline-delimited JSON objects (NDJSON) with automatic extension detection and schema inference."
+language: en
+navigation:
+  label: "json_lines"
+---
+
+# `json_lines`
+
+| Input | Output | Auto-Detected Extension |
+| :---: | :---: | --- |
+| ✅ | ✅ | `.json`, `.jsonl`, `.ndjson` |
+
+## Description
+
+The `json_lines` format reads and writes newline-delimited JSON objects (NDJSON) — one JSON object per line. Outer `.gz` and `.zst` compression is detected automatically.
+
+## Example Usage
+
+### Reading and Parsing
+
+```sql
+SELECT *
+FROM file('users.jsonl')
+LIMIT 10;
+```
+
+```sql
+SELECT *
+FROM format('json_lines', 'id UInt64, name String, active Bool',
+$json$
+{"id": 1, "name": "Ada", "active": true}
+{"id": 2, "name": "Grace"}
+$json$);
+```
+
+::: sql-output
+| id | name | active |
+| ---: | --- | --- |
+| 1 | Ada | true |
+| 2 | Grace | false |
+:::
+
+### Inserting Data
+
+```bash
+curl -X POST --data-binary @users.jsonl \
+  "http://127.0.0.1:24702/?query=INSERT%20INTO%20users%20FORMAT%20json_lines"
+```
+
+### Exporting Data
+
+```sql
+SELECT id, name FROM users ORDER BY id FORMAT json_lines;
+```
+
+```json
+{"id":1,"name":"Ada"}
+{"id":2,"name":"Grace"}
+```
+
+## Format Rules
+
+- Each non-empty line must be a single JSON object (blank lines are ignored; top-level JSON arrays fail with `INCORRECT_DATA`).
+- Extra keys not in the target table are ignored; missing keys fill with `NULL` for `Nullable` columns or the type's default (`0`, `''`, `false`).
+- Duplicate keys on the same line keep the last value; `NULL`, `NaN`, and `Inf` serialize as JSON `null`.
+
+## Related
+
+- [JSON Type](../../data-types/json.mdx)
+- [JSON Functions](../../functions/json.mdx)

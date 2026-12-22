@@ -14,23 +14,17 @@ Every column and value in CoordinatorDB has a fixed data type. Columns do not al
 
 | Name | Common SQL Aliases | Description |
 | --- | --- | --- |
-| `Int8` | `TINYINT`, `INT1` | Signed 1-byte integer |
-| `Int16` | `SMALLINT` | Signed 2-byte integer |
-| `Int32` | `INTEGER`, `INT` | Signed 4-byte integer |
-| `Int64` | `BIGINT` | Signed 8-byte integer |
-| `Int128`, `Int256` | | Signed 16- and 32-byte integers |
-| `UInt8` .. `UInt256` | | Unsigned integers from 1 to 32 bytes |
-| `Float16`, `BFloat16` | | Half-precision floating-point numbers |
-| `Float32` | `FLOAT`, `REAL` | Single-precision floating-point number |
-| `Float64` | `DOUBLE` | Double-precision floating-point number |
-| `Decimal(P, S)` | `NUMERIC(P, S)` | Exact fixed-point decimal with precision `P` and scale `S` |
-| `Bool` | `BOOLEAN` | Logical boolean (`true` / `false`) |
-| `String` | `VARCHAR`, `TEXT`, `BLOB` | Variable-length text or binary string |
-| `FixedString(N)` | | Fixed-length string of `N` bytes |
-| `Date`, `Date32` | | Calendar date (year, month, day) |
-| `Time`, `Time64(P)` | | Time of day |
-| `DateTime`, `DateTime64(P)` | `TIMESTAMP` | Date and time, with optional precision and time zone |
-| `Interval` | | Date or time duration |
+| [`Int8` .. `Int256`](./numeric.mdx) | `TINYINT`, `SMALLINT`, `INTEGER`, `BIGINT` | Signed 1- to 32-byte integers |
+| [`UInt8` .. `UInt256`](./numeric.mdx) | | Unsigned 1- to 32-byte integers |
+| [`Float16`, `BFloat16`, `Float32`, `Float64`](./numeric.mdx) | `FLOAT`, `REAL`, `DOUBLE` | Half-, single-, and double-precision floating-point numbers |
+| [`Decimal(P, S)`](./numeric.mdx) | `NUMERIC(P, S)` | Exact fixed-point decimal with precision `P` and scale `S` |
+| [`Bool`](./boolean.mdx) | `BOOLEAN` | Logical boolean (`true` / `false`) |
+| [`String`](./string.mdx) | `VARCHAR`, `TEXT`, `BLOB` | Variable-length text or binary string |
+| [`FixedString(N)`](./string.mdx) | | Fixed-length string of `N` bytes |
+| [`Date`, `Date32`](./date.mdx) | | Calendar date (year, month, day) |
+| [`Time`, `Time64(P)`](./time.mdx) | | Time of day |
+| [`DateTime`, `DateTime64(P)`](./datetime.mdx) | `TIMESTAMP` | Date and time, with optional precision and time zone |
+| [`Interval`](./interval.mdx) | | Date or time duration |
 | [`UUID`](./uuid.mdx) | | Universally unique identifier (128-bit) |
 | [`IPv4`, `IPv6`](./ip-addresses.mdx) | `INET4`, `INET6` | IP addresses |
 | [`Enum8`, `Enum16`](./enum.mdx) | `Enum` | Fixed set of named values |
@@ -66,7 +60,7 @@ See [Typecasting](./typecasting.mdx) for converting values between types.
 | [`Map`](./map.mdx) | Key-value pairs where all keys share a type and all values share a type | `map('a', 1, 'b', 2)` | `Map(String, Int32)` |
 | [`Tuple`](./tuple.mdx) | Fixed group of values that can have different types, positional or named | `(1, 'a')` | `Tuple(Int32, String)` |
 | [`Nested`](./nested.mdx) | Repeated group of named columns stored as parallel arrays | | `Nested(k String, v Int32)` |
-| [`JSON`](../../data/json/json-type.mdx) | Semi-structured JSON document | `'{"a": 1}'` | `JSON` |
+| [`JSON`](./json.mdx) | Semi-structured JSON document | `'{"a": 1}'` | `JSON` |
 | [`Variant`](./variant.mdx) | Holds one value from a fixed list of allowed types | `'hi'` | `Variant(Int32, String)` |
 | [`Dynamic`](./dynamic.mdx) | Holds a value of any type, chosen per row | `42` | `Dynamic` |
 
@@ -97,30 +91,4 @@ Standard SQL aliases (`integer`, `varchar`, `boolean`, `timestamp`) work in any 
 
 ## Performance
 
-Choosing smaller types (for example, `UInt16` instead of `Int64`) and skipping `Nullable` when values cannot be missing saves disk space and makes queries faster. See [Schema Performance](../../operations/performance/schema.mdx) for tips.
-
-## Pages in This Section
-
-- [Numeric](./numeric.mdx)
-- [Boolean](./boolean.mdx)
-- [String](./string.mdx)
-- [Date](./date.mdx)
-- [Time](./time.mdx)
-- [DateTime](./datetime.mdx)
-- [Interval](./interval.mdx)
-- [Enum](./enum.mdx)
-- [UUID](./uuid.mdx)
-- [IPv4 / IPv6](./ip-addresses.mdx)
-- [LowCardinality](./low-cardinality.mdx)
-- [Array](./array.mdx)
-- [Bitmap](./bitmap.mdx)
-- [Map](./map.mdx)
-- [Tuple](./tuple.mdx)
-- [Nested](./nested.mdx)
-- [Variant](./variant.mdx)
-- [Dynamic](./dynamic.mdx)
-- [NULL Values](./nulls.mdx)
-- [Geometry](./geometry.mdx)
-- [QBit](./qbit.mdx)
-- [AggregateFunction](./aggregate-function.mdx)
-- [Typecasting](./typecasting.mdx)
+Choosing smaller types (for example, `UInt16` instead of `Int64`) and skipping `Nullable` when values cannot be missing reduces disk usage and speeds up scans. See [Schema Performance](../../operations/performance/schema.mdx).

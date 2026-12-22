@@ -8,32 +8,25 @@ navigation:
 
 # Use the Browser Playground
 
-You do not even need a separate SQL client to explore your data. Every `coordinator-db serve` instance comes with a built-in web console called **Playground**.
+`coordinator-db serve` includes a built-in web SQL console at `/play`.
 
 ## 1. Open Playground
 
-Start the server if it is not running yet:
+Start the server:
 
 ```bash
 coordinator-db serve --path ./my-db
 ```
 
-Now open `http://127.0.0.1:24702/play` in your browser. You get a real interactive CoordinatorDB console with syntax highlighting, autocomplete, and command history.
+Open `http://127.0.0.1:24702/play`. Each browser tab keeps its own session (`USE`, `SET`, `TEMPORARY` tables, and command history) and reconnects across page refreshes for up to 30 minutes of inactivity.
 
-Each browser tab has its own **Playground session**:
+## 2. Upload a File into a Table
 
-- `USE my_db`, `SET ...`, and `TEMPORARY` tables stay alive between queries in that tab.
-- Refreshing the tab reconnects to your session (sessions stay open for 30 minutes of inactivity).
+1. Drag a file into Playground (or click the upload button).
+2. CoordinatorDB saves the file and runs `import` to create a table.
+3. Run `SHOW TABLES;` and query it with `SELECT`.
 
-## 2. Drag and Drop a File into a Table
-
-Want to query a CSV, JSON Lines, or Parquet file from your laptop right away?
-
-1. Drag the file into Playground (or click the upload button).
-2. CoordinatorDB saves the file and runs an `import` command to turn it into a regular table automatically.
-3. Run `SHOW TABLES;` and start querying it with `SELECT`.
-
-Playground supports `.csv`, `.tsv`, `.jsonl` / `.ndjson`, `.parquet`, `.arrow`, `.msgpack`, and `.npy` files up to `1G` by default.
+Supported formats: `.csv`, `.tsv`, `.jsonl` / `.ndjson`, `.parquet`, `.arrow`, `.msgpack`, and `.npy` (default limit: `1G`).
 
 ## 3. Change Upload Limits or Turn Playground Off
 

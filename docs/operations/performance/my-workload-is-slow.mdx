@@ -66,11 +66,5 @@ If a table has hundreds of tiny parts, batch future inserts larger or compact ex
 | High I/O on wide tables | `SELECT *` reads unused columns | Select only the columns your query needs. |
 | Slow repeated point lookups | Decompressing the same hot blocks repeatedly | Enable `<cache><uncompressed_cache_size>` (e.g., `512M`–`4G`) in `config.xml`. |
 | Slow `ORDER BY` or `GROUP BY` | Spilling to slow disk or single-threaded execution | Check `max_workers` (`0` uses all CPU cores) and point `TMPDIR` to fast SSD/NVMe. |
-| Slow text/CSV queries | Parsing text on every scan | Load into a `MergeColumns` table or convert files to [Parquet](../../data/parquet/overview.mdx). |
+| Slow text/CSV queries | Parsing text on every scan | Load into a `MergeColumns` table or convert files to [Parquet](../../sql/formats/parquet/parquet.mdx). |
 | Slow `UPDATE` / `DELETE` | Frequent row-level mutations on `MergeColumns` | Batch mutations or use `TTL` / partition drops for bulk expiration. |
-
-## See Also
-
-- [Schema Design](./schema.mdx)
-- [Indexing Performance](./indexing.mdx)
-- [Out-of-Memory Issues](./out-of-memory.mdx)

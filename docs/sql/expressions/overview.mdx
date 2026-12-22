@@ -23,15 +23,31 @@ SELECT
 | 25 | Hello SQL | 10 |
 :::
 
-## Pages in This Section
+## Expression Types
 
-| Topic | Description |
-| --- | --- |
-| [CASE](./case.mdx) | Choose a value based on conditions (`CASE WHEN ... THEN ... ELSE ... END`). |
-| [Casting](./cast.mdx) | Convert a value to another type (`CAST` and `::`). |
-| [Collations](./collations.mdx) | Compare and sort text using language rules (`COLLATE`). |
-| [Comparisons](./comparison-operators.mdx) | Compare values with `=`, `<`, `BETWEEN`, `LIKE`, `REGEXP`, and `IS NULL`. |
-| [IN Operator](./in.mdx) | Check whether a value matches a list, array column, subquery, or table. |
-| [Logical Operators](./logical-operators.mdx) | Combine conditions with `AND`, `OR`, and `NOT`. |
-| [Star Expression](./star.mdx) | Select all columns with `*`, `table.*`, `EXCLUDE`, and `REPLACE`. |
-| [Subqueries](./subqueries.mdx) | Use a query inside another query (`IN`, `EXISTS`, and scalar subqueries). |
+<Columns cols={2}>
+  <Card title="CASE" icon="git-branch" href="./case.mdx">
+    Choose a value based on conditions (`CASE WHEN ... THEN ... ELSE ... END`).
+  </Card>
+  <Card title="Casting" icon="arrow-right" href="./cast.mdx">
+    Convert a value to another type (`CAST` and `::`).
+  </Card>
+  <Card title="Collations" icon="globe" href="./collations.mdx">
+    Compare and sort text using language rules (`COLLATE`).
+  </Card>
+  <Card title="Comparisons" icon="check-circle" href="./comparison-operators.mdx">
+    Compare values with `=`, `<`, `BETWEEN`, `LIKE`, `REGEXP`, and `IS NULL`.
+  </Card>
+  <Card title="IN Operator" icon="search" href="./in.mdx">
+    Check whether a value matches a list, array column, subquery, or table.
+  </Card>
+  <Card title="Logical Operators" icon="workflow" href="./logical-operators.mdx">
+    Combine conditions with `AND`, `OR`, and `NOT`.
+  </Card>
+  <Card title="Star Expression" icon="sparkles" href="./star.mdx">
+    Select all columns with `*`, `table.*`, `EXCLUDE`, and `REPLACE`.
+  </Card>
+  <Card title="Subqueries" icon="layers" href="./subqueries.mdx">
+    Use a query inside another query (`IN`, `EXISTS`, and scalar subqueries).
+  </Card>
+</Columns>

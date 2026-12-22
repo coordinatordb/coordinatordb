@@ -8,7 +8,7 @@ navigation:
 
 # Auto-Spillover, Cold Starts, and Zero-Copy Replication
 
-Storing data on AWS S3 or Cloudflare R2 unlocks three powerful cloud-native patterns in CoordinatorDB: automatic NVMe spillover when local disks fill up, instant cold starts for replacement or read-only compute nodes, and zero-copy replication where replicas never copy gigabytes of part bytes over the network.
+Storing data on AWS S3 or Cloudflare R2 supports three patterns: automatic NVMe spillover when local volumes reach capacity, fast cold starts for replacement or read-only compute nodes via `remote_metadata_sync`, and zero-copy shared-bucket replication.
 
 ## 1. Automatic Hot NVMe -> Cold S3/R2 Spillover
 

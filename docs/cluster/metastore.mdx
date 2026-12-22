@@ -8,9 +8,9 @@ navigation:
 
 # Embedded Raft Metastore
 
-CoordinatorDB ships with a built-in Raft metastore inside the same server binary — you do not need to run ZooKeeper, etcd, or any other external coordination service. It shares the existing native TCP/TLS port and stores its compact log and snapshots in `<data_dir>/metastore/`.
+CoordinatorDB includes a built-in Raft metastore inside `coordinator-db` (no ZooKeeper or etcd required). It shares the native TCP/TLS port and persists its log and snapshots in `<data_dir>/metastore/`.
 
-## What It Does for You
+## Capabilities
 
 - **Consistent schemas everywhere**: every `CREATE`, `CHANGE`, `DROP`, and `RENAME` statement goes through Raft in one agreed order with matching table IDs. If a node was offline during schema changes, it catches up automatically when it comes back.
 - **Add and remove nodes without restarts**: grow or shrink your cluster using plain SQL commands.
@@ -20,7 +20,7 @@ CoordinatorDB ships with a built-in Raft metastore inside the same server binary
 
 ## Managing Nodes and Failover with SQL
 
-All commands below require `<system>true</system>` (or `<admin>true</admin>`) in `users.xml`:
+All [`SYSTEM`](../sql/statements/system.mdx) commands below require `<system>true</system>` or `<admin>true</admin>` in `users.xml`:
 
 ```sql
 -- Add a new primary shard online
@@ -87,9 +87,4 @@ FROM system.metastore;
 | `NOT_METASTORE_LEADER` | `5010` | A write could not reach or commit on the current Raft leader. |
 | `SHARD_FAILOVER_IN_PROGRESS` | `5011` | The shard is already failing over (or has no eligible replica). Retry shortly. |
 
-## See Also
-
-- [Cluster Overview](./overview.mdx)
-- [Replication](./replication.mdx)
-- [SYSTEM Statement](../sql/statements/system.mdx)
-- [Error Codes Reference](../operations/error-codes.mdx)
+See [Error Codes Reference](../operations/error-codes.mdx) for all codes.

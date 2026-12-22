@@ -70,7 +70,102 @@ pub(super) fn string_sum(call: &AggregateCall, block: &Block) -> Result<Option<u
     Ok(None)
 }
 
-pub(super) fn for_each_u64(
+/**
+ * Sum a linear chain of non-null `Float64` `Plus`/`Minus` column terms (`c0 + c1 - c2 + ...`)
+ * directly across dense column slices without allocating any intermediate `Vec<f64>` block.
+ */
+pub(super) fn f64_linear_sum(call: &AggregateCall, block: &Block) -> Result<Option<f64>> {
+    if !call.bound.kernel.supports_float64_window_sum()
+        || call.distinct
+        || call.filter.is_some()
+        || !call.order_by.is_empty()
+        || call.arg_types != [DataType::Float64]
+        || call.bound.return_type != DataType::Float64
+    {
+        return Ok(None);
+    }
+    let [expr] = call.args.as_slice() else {
+        return Ok(None);
+    };
+    let mut terms: Vec<(usize, bool)> = Vec::new();
+    let mut cur = expr;
+    while let EvalExpr::Arith {
+        op: op @ (coordinator_types::ArithmeticOp::Plus | coordinator_types::ArithmeticOp::Minus),
+        call: arith_call,
+        left,
+        right,
+    } = cur
+    {
+        if arith_call.arg_types() != [DataType::Float64, DataType::Float64]
+            || arith_call.result_type() != &DataType::Float64
+        {
+            return Ok(None);
+        }
+        let EvalExpr::Column(rcol) = right.as_ref() else {
+            return Ok(None);
+        };
+        terms.push((*rcol, *op == coordinator_types::ArithmeticOp::Minus));
+        cur = left.as_ref();
+    }
+    let EvalExpr::Column(first_col) = cur else {
+        return Ok(None);
+    };
+    if terms.is_empty() {
+        return Ok(None);
+    }
+    #[inline]
+    fn sum_slice(values: &[f64]) -> f64 {
+        let mut s0 = 0.0f64;
+        let mut s1 = 0.0f64;
+        let mut s2 = 0.0f64;
+        let mut s3 = 0.0f64;
+        let chunks = values.chunks_exact(4);
+        let rem = chunks.remainder();
+        for c in chunks {
+            s0 += c[0];
+            s1 += c[1];
+            s2 += c[2];
+            s3 += c[3];
+        }
+        let mut total = (s0 + s1) + (s2 + s3);
+        for &v in rem {
+            total += v;
+        }
+        total
+    }
+    let dense_f64 = |col_idx: usize| -> Result<Option<&[f64]>> {
+        let col = block.column(col_idx)?;
+        let Some((buf, sel)) = col.buffer() else {
+            return Ok(None);
+        };
+        let view = buf.view();
+        if view.nulls.is_some() {
+            return Ok(None);
+        }
+        let ColumnView::Float64(values) = view.values else {
+            return Ok(None);
+        };
+        Ok(sel.contiguous(values))
+    };
+    let Some(first) = dense_f64(*first_col)? else {
+        return Ok(None);
+    };
+    let mut total = sum_slice(first);
+    for &(col_idx, is_sub) in terms.iter().rev() {
+        let Some(slice) = dense_f64(col_idx)? else {
+            return Ok(None);
+        };
+        let s = sum_slice(slice);
+        if is_sub {
+            total -= s;
+        } else {
+            total += s;
+        }
+    }
+    Ok(Some(total))
+}
+
+pub(crate) fn for_each_u64(
     column: &coordinator_columns::Column,
     mut visit: impl FnMut(usize, u64) -> Result<()>,
 ) -> Result<()> {
@@ -139,16 +234,14 @@ pub(super) fn distinct_key(a: &Aggregate) -> bool {
         && a.grouping_sets.is_empty()
         && a.aggregates.is_empty()
         && a.having.is_none()
+        && a.key_limit.is_none()
         && (a.group_types == [DataType::UInt64]
-            || (a.key_limit.is_none()
-                && (matches!(
-                    a.group_types.as_slice(),
-                    [DataType::Float32 | DataType::Float64]
-                ) || super::parallel::text_integer_position(
-                    &a.group_types,
-                    &a.group_collations,
-                )
-                .is_some())))
+            || matches!(
+                a.group_types.as_slice(),
+                [DataType::Float32 | DataType::Float64]
+            )
+            || super::parallel::text_integer_position(&a.group_types, &a.group_collations)
+                .is_some())
 }
 
 /** A base scan bounds the number of distinct values produced by its projections
@@ -451,6 +544,20 @@ impl<'e> BlockAggregateCursor<'e> {
                         groups[0].aggs[position].track_heap(&mut held)?;
                         continue;
                     }
+                    if input_block.rows() != 0
+                        && let Some(sum) = f64_linear_sum(call, &input_block)?
+                    {
+                        groups[0].aggs[position].acc.step(
+                            &[Value::Float64(sum)],
+                            &mut EvalCtx {
+                                rt,
+                                env: self.env,
+                                outer: NO_OUTER,
+                            },
+                        )?;
+                        groups[0].aggs[position].track_heap(&mut held)?;
+                        continue;
+                    }
                     let mut args = Vec::with_capacity(call.args.len().max(1));
                     for (expr, ty) in call.args.iter().zip(&call.arg_types) {
                         args.push(super::block::eval_typed(
@@ -611,6 +718,138 @@ impl<'e> BlockAggregateCursor<'e> {
  * argument is evaluated. A filtered argument sees only surviving rows, preserving CASE's
  * lazy errors when the planner lowers a conditional sum to this representation.
  */
+/**
+ * Collect matching group IDs directly for a simple `Column <op> Literal` (or swapped)
+ * filter over contiguous non-null numeric columns, avoiding `Bool` column materialization,
+ * `RowSelection::Indices`, and `Block::selected` cloning for `countIf` / `count() FILTER`.
+ */
+fn try_collect_filtered_group_ids(
+    filter: &EvalExpr,
+    block: &Block,
+    group_ids: &[u32],
+) -> Option<Vec<u32>> {
+    use coordinator_types::ComparisonOp;
+    let EvalExpr::Compare {
+        op,
+        null_safe: false,
+        left,
+        right,
+        ..
+    } = filter
+    else {
+        return None;
+    };
+    let (col_reg, lit, op) = match (left.as_ref(), right.as_ref()) {
+        (EvalExpr::Column(c), EvalExpr::Literal(v)) => (*c, v, *op),
+        (EvalExpr::Literal(v), EvalExpr::Column(c)) => {
+            let flipped = match op {
+                ComparisonOp::Equals => ComparisonOp::Equals,
+                ComparisonOp::NotEquals => ComparisonOp::NotEquals,
+                ComparisonOp::Less => ComparisonOp::Greater,
+                ComparisonOp::LessOrEquals => ComparisonOp::GreaterOrEquals,
+                ComparisonOp::Greater => ComparisonOp::Less,
+                ComparisonOp::GreaterOrEquals => ComparisonOp::LessOrEquals,
+            };
+            (*c, v, flipped)
+        }
+        _ => return None,
+    };
+    let col = block.column(col_reg).ok()?;
+    let (buf, sel) = col.buffer()?;
+    let view = buf.view();
+    if view.nulls.is_some() {
+        return None;
+    }
+    macro_rules! scan_num {
+        ($vals:expr, $target:expr) => {{
+            let vals = sel.contiguous($vals)?;
+            let t = $target;
+            let mut out = Vec::new();
+            match op {
+                ComparisonOp::Equals => {
+                    for (&g, &v) in group_ids.iter().zip(vals) {
+                        if v == t {
+                            out.push(g);
+                        }
+                    }
+                }
+                ComparisonOp::NotEquals => {
+                    for (&g, &v) in group_ids.iter().zip(vals) {
+                        if v != t {
+                            out.push(g);
+                        }
+                    }
+                }
+                ComparisonOp::Less => {
+                    for (&g, &v) in group_ids.iter().zip(vals) {
+                        if v < t {
+                            out.push(g);
+                        }
+                    }
+                }
+                ComparisonOp::LessOrEquals => {
+                    for (&g, &v) in group_ids.iter().zip(vals) {
+                        if v <= t {
+                            out.push(g);
+                        }
+                    }
+                }
+                ComparisonOp::Greater => {
+                    for (&g, &v) in group_ids.iter().zip(vals) {
+                        if v > t {
+                            out.push(g);
+                        }
+                    }
+                }
+                ComparisonOp::GreaterOrEquals => {
+                    for (&g, &v) in group_ids.iter().zip(vals) {
+                        if v >= t {
+                            out.push(g);
+                        }
+                    }
+                }
+            }
+            Some(out)
+        }};
+    }
+    match (view.values, lit) {
+        (ColumnView::Float64(vs), Value::Float64(t)) => scan_num!(vs, *t),
+        (ColumnView::Float64(vs), Value::UInt64(t)) if *t <= (1u64 << 53) => {
+            scan_num!(vs, *t as f64)
+        }
+        (ColumnView::Float64(vs), Value::Int64(t)) if t.unsigned_abs() <= (1u64 << 53) => {
+            scan_num!(vs, *t as f64)
+        }
+        (ColumnView::UInt64(vs), Value::UInt64(t)) => scan_num!(vs, *t),
+        (ColumnView::UInt32(vs), Value::UInt64(t)) => {
+            let t = u32::try_from(*t).ok()?;
+            scan_num!(vs, t)
+        }
+        (ColumnView::UInt16(vs), Value::UInt64(t)) => {
+            let t = u16::try_from(*t).ok()?;
+            scan_num!(vs, t)
+        }
+        (ColumnView::UInt8(vs), Value::UInt64(t)) => {
+            let t = u8::try_from(*t).ok()?;
+            scan_num!(vs, t)
+        }
+        (ColumnView::Int64(vs), Value::Int64(t)) => scan_num!(vs, *t),
+        (ColumnView::Int32(vs), Value::Int64(t)) => {
+            let t = i32::try_from(*t).ok()?;
+            scan_num!(vs, t)
+        }
+        (ColumnView::Int16(vs), Value::Int64(t)) => {
+            let t = i16::try_from(*t).ok()?;
+            scan_num!(vs, t)
+        }
+        (ColumnView::Int8(vs), Value::Int64(t)) => {
+            let t = i8::try_from(*t).ok()?;
+            scan_num!(vs, t)
+        }
+        _ => None,
+    }
+}
+
 fn step_dense_call<C: EvalContext>(
     call: &AggregateCall,
     state: &mut dyn coordinator_expr::GroupAggregate,
@@ -619,6 +858,9 @@ fn step_dense_call<C: EvalContext>(
     ctx: &mut C,
     scratch: &mut Vec<Value>,
 ) -> Result<()> {
+    if state.is_noop_follower() {
+        return Ok(());
+    }
     if let Some(filter) = &call.filter
         && call.bound.kernel.is_unsigned_sum()
         && let [EvalExpr::Literal(Value::UInt64(value))] = call.args.as_slice()
@@ -636,6 +878,33 @@ fn step_dense_call<C: EvalContext>(
         }
         return Ok(());
     }
+    if let Some(filter) = &call.filter
+        && call.args.is_empty()
+    {
+        if let Some(ids) = try_collect_filtered_group_ids(filter, block, group_ids) {
+            if ids.is_empty() {
+                return Ok(());
+            }
+            let arg = Column::constant(DataType::UInt8, Value::UInt64(1), ids.len());
+            return state.step_groups_block(&ids, &[arg], ctx);
+        }
+        let condition = eval_block_auto(filter, block, ctx)?;
+        let kept = condition.true_selection();
+        let ids = match &kept {
+            RowSelection::All => Cow::Borrowed(group_ids),
+            RowSelection::Range { start, end } => {
+                Cow::Borrowed(&group_ids[*start as usize..*end as usize])
+            }
+            RowSelection::Indices(rows) => {
+                Cow::Owned(rows.iter().map(|&r| group_ids[r as usize]).collect())
+            }
+        };
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let arg = Column::constant(DataType::UInt8, Value::UInt64(1), ids.len());
+        return state.step_groups_block(&ids, &[arg], ctx);
+    }
     let (input, ids) = match &call.filter {
         Some(filter) => {
             let condition = eval_block_auto(filter, block, ctx)?;
@@ -651,6 +920,12 @@ fn step_dense_call<C: EvalContext>(
             };
             if ids.is_empty() {
                 return Ok(());
+            }
+            if let [EvalExpr::Column(col_reg)] = call.args.as_slice()
+                && block.schema().types().get(*col_reg) == call.arg_types.first()
+            {
+                let arg = block.column(*col_reg)?.selected(kept);
+                return state.step_groups_block(&ids, &[arg], ctx);
             }
             (block.selected(kept)?, ids)
         }
@@ -757,11 +1032,12 @@ pub(super) fn dense_grouping(a: &Aggregate) -> bool {
         && a.aggregates.iter().all(|call| {
             call.order_by.is_empty()
                 && (!call.distinct
-                    || call
-                        .bound
-                        .kernel
-                        .dense_distinct_groups(&call.arg_types)
-                        .is_some())
+                    || (call.arg_collations.iter().all(|c| *c == Collation::Binary)
+                        && call
+                            .bound
+                            .kernel
+                            .dense_distinct_groups(&call.arg_types)
+                            .is_some()))
         })
         && GroupTable::new(&a.group_types, &a.group_collations).is_some()
 }
@@ -1215,6 +1491,7 @@ pub(super) struct DenseGroups {
     keys: Vec<Row>,
     numeric: Option<Vec<Option<u64>>>,
     first: Vec<u128>,
+    track_first: bool,
     seen_groups: usize,
     states: Vec<Box<dyn coordinator_expr::GroupAggregate>>,
     index: Option<GroupTable>,
@@ -1238,23 +1515,201 @@ impl DenseGroups {
         }
         groups
     }
+}
 
+/** Zero-byte placeholder state for exact `Float64` quantile calls satisfied by a shared leader. */
+struct SharedQuantileFollower {
+    groups: usize,
+}
+
+impl coordinator_expr::GroupAggregate for SharedQuantileFollower {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn is_noop_follower(&self) -> bool {
+        true
+    }
+
+    fn groups(&self) -> usize {
+        self.groups
+    }
+
+    fn add_groups(&mut self, count: usize) {
+        self.groups += count;
+    }
+
+    fn step_groups_block(
+        &mut self,
+        _: &[u32],
+        _: &[Column],
+        _: &mut dyn coordinator_expr::FnContext,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn merge_from(
+        &mut self,
+        _: &dyn coordinator_expr::GroupAggregate,
+        _: &[(u32, u32)],
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn finalize(&mut self, _: usize, _: &mut dyn coordinator_expr::FnContext) -> Result<Value> {
+        Err(Error::internal(
+            "shared exact quantile follower finalized without leader",
+        ))
+    }
+
+    fn heap_bytes(&self) -> usize {
+        0
+    }
+}
+
+/** Coordinates multiple exact `Float64` quantile calls over the exact same argument and filter. */
+struct SharedQuantilePlan {
+    is_follower: Vec<bool>,
+    shared_member: Vec<bool>,
+    leaders: Vec<(usize, Vec<(usize, f64)>)>,
+}
+
+fn shared_quantile_plan(a: &Aggregate) -> Option<SharedQuantilePlan> {
+    if a.phase != AggregatePhase::Single || a.aggregates.len() < 2 {
+        return None;
+    }
+    let n = a.aggregates.len();
+    let mut is_follower = vec![false; n];
+    let mut shared_member = vec![false; n];
+    let mut leaders: Vec<(usize, Vec<(usize, f64)>)> = Vec::new();
+    let mut visited = vec![false; n];
+    for i in 0..n {
+        if visited[i] {
+            continue;
+        }
+        let call_i = &a.aggregates[i];
+        if call_i.distinct || !call_i.order_by.is_empty() {
+            continue;
+        }
+        let Some(level_i) = call_i.bound.kernel.exact_float_quantile_level() else {
+            continue;
+        };
+        let mut members = vec![(i, level_i)];
+        for j in (i + 1)..n {
+            if visited[j] {
+                continue;
+            }
+            let call_j = &a.aggregates[j];
+            if call_j.distinct || !call_j.order_by.is_empty() {
+                continue;
+            }
+            let Some(level_j) = call_j.bound.kernel.exact_float_quantile_level() else {
+                continue;
+            };
+            let same_args = call_i.args.len() == call_j.args.len()
+                && call_i
+                    .args
+                    .iter()
+                    .zip(&call_j.args)
+                    .all(|(x, y)| coordinator_expr::same_expression(x, y));
+            let same_filter = match (&call_i.filter, &call_j.filter) {
+                (None, None) => true,
+                (Some(x), Some(y)) => coordinator_expr::same_expression(x, y),
+                _ => false,
+            };
+            if same_args && same_filter {
+                visited[j] = true;
+                is_follower[j] = true;
+                members.push((j, level_j));
+            }
+        }
+        if members.len() > 1 {
+            visited[i] = true;
+            for &(idx, _) in &members {
+                shared_member[idx] = true;
+            }
+            leaders.push((i, members));
+        }
+    }
+    (!leaders.is_empty()).then_some(SharedQuantilePlan {
+        is_follower,
+        shared_member,
+        leaders,
+    })
+}
+
+fn finalize_dense_states(
+    states: &mut [Box<dyn coordinator_expr::GroupAggregate>],
+    group: usize,
+    shared: Option<&SharedQuantilePlan>,
+    ctx: &mut dyn coordinator_expr::FnContext,
+    out: &mut Vec<Value>,
+) -> Result<()> {
+    out.clear();
+    if let Some(plan) = shared {
+        out.resize(states.len(), Value::Null);
+        for (leader_idx, members) in &plan.leaders {
+            let levels: Vec<f64> = members.iter().map(|&(_, level)| level).collect();
+            let values = states[*leader_idx]
+                .finalize_exact_float_quantiles(group, &levels)
+                .ok_or_else(|| {
+                    Error::internal("expected exact float quantile leader state during finalize")
+                })?;
+            for (&(agg_idx, _), value) in members.iter().zip(values) {
+                out[agg_idx] = value;
+            }
+        }
+        for (idx, state) in states.iter_mut().enumerate() {
+            if !plan.shared_member[idx] {
+                out[idx] = state.finalize(group, ctx)?;
+            }
+        }
+    } else {
+        out.reserve(states.len());
+        for state in states.iter_mut() {
+            out.push(state.finalize(group, ctx)?);
+        }
+    }
+    Ok(())
+}
+
+impl DenseGroups {
     fn with_index(
         a: &Aggregate,
         memory: &crate::memory::MemoryTracker,
         index: Option<GroupTable>,
     ) -> Self {
-        let numeric = matches!(index, Some(GroupTable::U64 { .. })).then(Vec::new);
+        let shared = shared_quantile_plan(a);
+        // Exact binary/integer key tables (`U64`, `NumericPair`, `TextIntPair`) store canonical
+        // equal keys bit-for-bit, so `first: Vec<u128>` (16 B/group) is only needed when
+        // `key_limit` pruning or `from_dictionary`/`allocate_first` masks unseen slots.
+        let track_first = a.key_limit.is_some()
+            || !(matches!(
+                index.as_ref(),
+                Some(
+                    GroupTable::NumericPair(_)
+                        | GroupTable::U64 { .. }
+                        | GroupTable::TextIntPair(_)
+                )
+            ) || matches!(
+                index.as_ref(),
+                Some(GroupTable::Direct { values, .. }) if !values.is_empty()
+            ));
         Self {
             keys: Vec::new(),
-            numeric,
+            numeric: None,
             first: Vec::new(),
+            track_first,
             seen_groups: 0,
             states: a
                 .aggregates
                 .iter()
-                .map(|call| {
-                    if call.distinct {
+                .enumerate()
+                .map(|(idx, call)| {
+                    if shared.as_ref().is_some_and(|plan| plan.is_follower[idx]) {
+                        Box::new(SharedQuantileFollower { groups: 0 })
+                            as Box<dyn coordinator_expr::GroupAggregate>
+                    } else if call.distinct {
                         call.bound
                             .kernel
                             .dense_distinct_groups(&call.arg_types)
@@ -1272,14 +1727,43 @@ impl DenseGroups {
     fn len(&self) -> usize {
         self.index
             .as_ref()
-            .and_then(GroupTable::packed_pair_count)
-            .unwrap_or_else(|| self.numeric.as_ref().map_or(self.keys.len(), Vec::len))
+            .and_then(|index| {
+                index
+                    .packed_pair_count()
+                    .or_else(|| index.u64_count())
+                    .or_else(|| index.direct_count())
+            })
+            .unwrap_or_else(|| {
+                self.numeric
+                    .as_ref()
+                    .map_or_else(|| self.keys.len().max(self.first.len()), Vec::len)
+            })
+    }
+
+    /** Read the single numeric key for `group` from `numeric`, `GroupTable::U64`, or 1-column `GroupTable::Direct`. */
+    #[inline]
+    fn u64_key_at(&self, group: usize) -> Option<Option<u64>> {
+        if let Some(keys) = &self.numeric {
+            return Some(keys[group]);
+        }
+        let index = self.index.as_ref()?;
+        if let Some((keys, null)) = index.u64_keys() {
+            return Some((null != Some(group as u32)).then_some(keys[group]));
+        }
+        let (keys, null) = index.direct_keys()?;
+        Some((null != Some(group as u32)).then_some(u64::from(keys[group])))
     }
 
     /** Each live slot represents a distinct unsigned key. Its k-th occupied slot
      * bounds every key that can survive the final ascending sort, even in another partial. */
     fn key_ceiling(&self, limit: usize) -> Option<u64> {
-        if self.len() <= limit || limit == 0 {
+        if limit == 0 {
+            return None;
+        }
+        if let Some(bound) = self.index.as_ref().and_then(GroupTable::bound_u64) {
+            return Some(bound);
+        }
+        if self.len() <= limit {
             return None;
         }
         let Some(GroupTable::U64 {
@@ -1327,6 +1811,55 @@ impl DenseGroups {
                 expr, ty, block, ctx, scratch,
             )?);
         }
+        // When every group key is constant across the block (e.g. `UNION ALL` literal
+        // bucket tags or `Step::TupleGroups` arms), intern the single key once and feed
+        // whole-block runs directly into run-capable aggregates without hashing or building
+        // a per-row `group_ids` vector.
+        if block.rows() > 0
+            && !keys.is_empty()
+            && keys.iter().all(|k| k.constant_value().is_some())
+            && a.key_limit.is_none()
+        {
+            let bounds = [0u32, block.rows() as u32];
+            let batch = self.prepare_group_batch(&keys, Some(&bounds))?;
+            let gid = batch.ids[0];
+            let mut expanded_ids: Option<Vec<u32>> = None;
+            for (position, call) in a.aggregates.iter().enumerate() {
+                if self.states[position].is_noop_follower() {
+                    continue;
+                }
+                let before = self.states[position].heap_bytes();
+                if !call.distinct
+                    && call.filter.is_none()
+                    && call.bound.kernel.supports_ordered_runs()
+                {
+                    let args = call
+                        .args
+                        .iter()
+                        .zip(&call.arg_types)
+                        .map(|(expr, ty)| {
+                            super::block::eval_typed_with(expr, ty, block, ctx, scratch)
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    self.states[position].step_runs(&batch.ids, &bounds, &args, ctx)?;
+                } else {
+                    let ids = expanded_ids.get_or_insert_with(|| vec![gid; block.rows()]);
+                    step_dense_call(
+                        call,
+                        self.states[position].as_mut(),
+                        ids,
+                        block,
+                        ctx,
+                        scratch,
+                    )?;
+                }
+                let after = self.states[position].heap_bytes();
+                if after > before {
+                    self.held.grow((after - before) as u64)?;
+                }
+            }
+            return Ok(batch.created);
+        }
         if !ordered
             && self.index.is_some()
             && (1024..=u32::MAX as usize).contains(&block.rows())
@@ -1337,10 +1870,138 @@ impl DenseGroups {
         }
         // For a hash table each run is interned independently, including a key
         // recurring later in the block. Sampling avoids building runs for scattered keys.
-        let narrow_runs = matches!(&self.index, Some(GroupTable::Direct { .. }))
+        let narrow_runs = a.key_limit.is_none()
+            && matches!(
+                &self.index,
+                Some(GroupTable::Direct { .. } | GroupTable::U64 { .. })
+            )
             && a.aggregates.iter().all(|call| {
                 !call.distinct && call.filter.is_none() && call.bound.kernel.supports_ordered_runs()
             });
+        if !ordered
+            && let Some(limit) = a.key_limit
+            && matches!(
+                a.group_types.as_slice(),
+                [ty] if !ty.holds_null()
+                    && matches!(
+                        ty.remove_low_cardinality(),
+                        DataType::UInt8
+                            | DataType::UInt16
+                            | DataType::UInt32
+                            | DataType::UInt64
+                            | DataType::Date
+                            | DataType::DateTime(_)
+                    )
+            )
+            && let Some(index) = self.index.as_mut()
+            && matches!(index, GroupTable::U64 { .. })
+        {
+            let next_group = index.u64_count().unwrap_or(0);
+            if let Some((batch, kept_rows)) =
+                index.batch_limited_u64(&keys[0], next_group, limit, &mut self.held)?
+            {
+                for state in &mut self.states {
+                    let before = state.heap_bytes();
+                    state.add_groups(batch.created.len());
+                    let after = state.heap_bytes();
+                    if after > before {
+                        self.held.grow((after - before) as u64)?;
+                    }
+                }
+                if let Some(kept) = kept_rows {
+                    if kept.is_empty() {
+                        return Ok(batch.created);
+                    }
+                    let step_block = block.selected(RowSelection::indices(kept))?;
+                    for (position, call) in a.aggregates.iter().enumerate() {
+                        let before = self.states[position].heap_bytes();
+                        step_dense_call(
+                            call,
+                            self.states[position].as_mut(),
+                            &batch.ids,
+                            &step_block,
+                            ctx,
+                            scratch,
+                        )?;
+                        let after = self.states[position].heap_bytes();
+                        if after > before {
+                            self.held.grow((after - before) as u64)?;
+                        }
+                    }
+                } else {
+                    for (position, call) in a.aggregates.iter().enumerate() {
+                        let before = self.states[position].heap_bytes();
+                        step_dense_call(
+                            call,
+                            self.states[position].as_mut(),
+                            &batch.ids,
+                            block,
+                            ctx,
+                            scratch,
+                        )?;
+                        let after = self.states[position].heap_bytes();
+                        if after > before {
+                            self.held.grow((after - before) as u64)?;
+                        }
+                    }
+                }
+                return Ok(batch.created);
+            }
+        }
+        if !ordered
+            && let Some(limit) = a.key_limit
+            && let Some(GroupTable::TextIntPair(table)) = self.index.as_mut()
+        {
+            let next_group = table.keys().len();
+            let (batch, kept_rows) =
+                table.batch_limited(&keys, next_group, limit, &mut self.held)?;
+            for state in &mut self.states {
+                let before = state.heap_bytes();
+                state.add_groups(batch.created.len());
+                let after = state.heap_bytes();
+                if after > before {
+                    self.held.grow((after - before) as u64)?;
+                }
+            }
+            if let Some(kept) = kept_rows {
+                if kept.is_empty() {
+                    return Ok(batch.created);
+                }
+                let step_block = block.selected(RowSelection::indices(kept))?;
+                for (position, call) in a.aggregates.iter().enumerate() {
+                    let before = self.states[position].heap_bytes();
+                    step_dense_call(
+                        call,
+                        self.states[position].as_mut(),
+                        &batch.ids,
+                        &step_block,
+                        ctx,
+                        scratch,
+                    )?;
+                    let after = self.states[position].heap_bytes();
+                    if after > before {
+                        self.held.grow((after - before) as u64)?;
+                    }
+                }
+            } else {
+                for (position, call) in a.aggregates.iter().enumerate() {
+                    let before = self.states[position].heap_bytes();
+                    step_dense_call(
+                        call,
+                        self.states[position].as_mut(),
+                        &batch.ids,
+                        block,
+                        ctx,
+                        scratch,
+                    )?;
+                    let after = self.states[position].heap_bytes();
+                    if after > before {
+                        self.held.grow((after - before) as u64)?;
+                    }
+                }
+            }
+            return Ok(batch.created);
+        }
         let runs = if ordered || narrow_runs {
             run_boundaries(&keys, block.rows(), self.index.is_some())
         } else {
@@ -1355,6 +2016,9 @@ impl DenseGroups {
         }
         let batch = self.prepare_group_batch(&keys, runs.as_deref())?;
         for (position, call) in a.aggregates.iter().enumerate() {
+            if self.states[position].is_noop_follower() {
+                continue;
+            }
             let before = self.states[position].heap_bytes();
             if let Some(bounds) = &runs {
                 let args = call
@@ -1442,17 +2106,20 @@ impl DenseGroups {
                     .enumerate()
                     .find_map(|(i, v)| v.map(|values| (i, values)))
                     .unwrap();
-                let Some(GroupTable::Direct { keys: known, .. }) = &self.index else {
+                let Some(GroupTable::Direct {
+                    keys: known, null, ..
+                }) = &self.index
+                else {
                     unreachable!()
                 };
-                let (sums, _) = self.states[position]
+                let (sums, _, _) = self.states[position]
                     .float_totals()
                     .expect("validated float group state");
                 // Seed each bin with its prior running total, so floating-point
                 // addition keeps the original per-group order across blocks.
                 let mut totals = [0.0; 256];
                 for (id, &key) in known.iter().enumerate() {
-                    if let Some(key) = key {
+                    if *null != Some(id as u32) {
                         totals[key as usize] = sums[id];
                     }
                 }
@@ -1496,7 +2163,8 @@ impl DenseGroups {
                 continue;
             };
             let keys = byte_keys.as_deref().expect("validated byte group keys");
-            let (sums, mut counts) = state.float_totals().expect("validated float group state");
+            let (sums, mut counts, mut seen) =
+                state.float_totals().expect("validated float group state");
             let totals = combined.take().unwrap_or_else(|| {
                 let mut totals = [0.0; 256];
                 for (i, &id) in batch.ids.iter().enumerate() {
@@ -1509,9 +2177,14 @@ impl DenseGroups {
             });
             for (i, &id) in batch.ids.iter().enumerate() {
                 sums[id as usize] = totals[keys[first.source_row(i)] as usize];
+                let run_len = u64::from(bounds[i + 1] - bounds[i]);
                 if let Some(counts) = &mut counts {
-                    counts[id as usize] =
-                        counts[id as usize].wrapping_add(u64::from(bounds[i + 1] - bounds[i]));
+                    counts[id as usize] = counts[id as usize].wrapping_add(run_len);
+                }
+                if let Some(seen) = &mut seen
+                    && run_len > 0
+                {
+                    seen[id as usize] = true;
                 }
             }
         }
@@ -1532,28 +2205,19 @@ impl DenseGroups {
         let mut key_bytes = 0u64;
         if let Some(numeric) = &mut self.numeric {
             key_bytes += (batch.created.len() * size_of::<Option<u64>>()) as u64;
-            if let Some(GroupTable::U64 { keys: stored, .. }) = &self.index {
-                numeric.extend(
-                    stored[numeric.len()..]
-                        .iter()
-                        .map(|entry| entry.map(|(key, _)| key)),
-                );
-            } else {
-                for &row in &batch.created {
-                    let key = if keys[0].is_null(row) {
-                        None
-                    } else {
-                        Some(crate::hash_table::u64_key(&keys[0], row)?)
-                    };
-                    numeric.push(key);
-                }
+            for &row in &batch.created {
+                let key = if keys[0].is_null(row) {
+                    None
+                } else {
+                    Some(crate::hash_table::u64_key(&keys[0], row)?)
+                };
+                numeric.push(key);
             }
-        } else if self
-            .index
-            .as_ref()
-            .and_then(GroupTable::packed_pair_count)
-            .is_none()
-        {
+        } else if self.index.as_ref().is_none_or(|index| {
+            index.packed_pair_count().is_none()
+                && index.u64_count().is_none()
+                && index.direct_count().is_none()
+        }) {
             for &row in &batch.created {
                 let values = keys
                     .iter()
@@ -1625,24 +2289,146 @@ impl DenseGroups {
     }
 
     pub(super) fn extend_first(&mut self, first: impl IntoIterator<Item = u128>) {
-        self.first.extend(first);
+        if self.track_first {
+            self.first.extend(first);
+        }
     }
 
     pub(super) fn allocate_first(&mut self) {
+        self.track_first = true;
         self.first.resize(self.len(), u128::MAX);
     }
 
-    /** Allocate states directly in the fused input's dictionary order. */
+    /** Number of materialized groups currently stored in this worker state. */
+    pub(super) fn group_count(&self) -> usize {
+        self.len()
+    }
+
+    /**
+     * Intern a single materialized group key row and grow every aggregate state when new.
+     *
+     * Used by split-mixed join aggregation on rare `(left_group, right_group)` misses so
+     * the underlying `GroupTable` remains consistent for parallel merging.
+     */
+    pub(super) fn push_group_row(
+        &mut self,
+        types: &[DataType],
+        row: &[Value],
+        first: u128,
+    ) -> Result<u32> {
+        let keys = row
+            .iter()
+            .zip(types)
+            .map(|(value, ty)| Column::constant(ty.clone(), value.clone(), 1))
+            .collect::<Vec<_>>();
+        let batch = self.prepare_group_batch(&keys, None)?;
+        let gid = batch.ids[0];
+        if self.track_first {
+            if !batch.created.is_empty() {
+                self.first.push(first);
+                self.seen_groups += 1;
+            } else {
+                let slot = &mut self.first[gid as usize];
+                if first < *slot {
+                    if *slot == u128::MAX {
+                        self.seen_groups += 1;
+                    }
+                    *slot = first;
+                }
+            }
+        }
+        Ok(gid)
+    }
+
+    /**
+     * Inspect whether every aggregate in `a` can be updated via fused per-group counts
+     * and at most one shared non-null `Float64` column sum/avg.
+     */
+    pub(super) fn fused_count_float_target(
+        &mut self,
+        a: &Aggregate,
+    ) -> Option<(bool, Option<usize>)> {
+        let mut float_reg: Option<usize> = None;
+        let mut has_count = false;
+        let mut has_float = false;
+        for (pos, call) in a.aggregates.iter().enumerate() {
+            if call.filter.is_some() || call.distinct {
+                return None;
+            }
+            let col_reg = match call.args.as_slice() {
+                [EvalExpr::Column(reg)] => Some(*reg),
+                [EvalExpr::Cast { caster, operand }]
+                    if matches!(caster.result_type().remove_nullable(), DataType::Float64) =>
+                {
+                    match operand.as_ref() {
+                        EvalExpr::Column(reg) => Some(*reg),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            if self.states[pos].row_counts().is_some() {
+                has_count = true;
+            } else if let Some(reg) = col_reg
+                && self.states[pos].float_totals().is_some()
+            {
+                if let Some(prev) = float_reg
+                    && prev != reg
+                {
+                    return None;
+                }
+                float_reg = Some(reg);
+                has_float = true;
+            } else {
+                return None;
+            }
+        }
+        if !has_count && !has_float {
+            return None;
+        }
+        Some((has_count, float_reg))
+    }
+
+    /** Flush block-local fused counts and float totals into the dense group accumulators. */
+    pub(super) fn flush_fused_totals(&mut self, counts: &[u64], sums: &[f64]) {
+        let groups_len = counts.len();
+        for state in &mut self.states {
+            if let Some(target) = state.row_counts() {
+                for g in 0..groups_len {
+                    target[g] = target[g].saturating_add(counts[g]);
+                }
+            } else if let Some((target_sums, denoms, seen)) = state.float_totals() {
+                for g in 0..groups_len {
+                    target_sums[g] += sums[g];
+                }
+                if let Some(denoms) = denoms {
+                    for g in 0..groups_len {
+                        denoms[g] = denoms[g].saturating_add(counts[g]);
+                    }
+                }
+                if let Some(seen) = seen {
+                    for g in 0..groups_len {
+                        if counts[g] > 0 {
+                            seen[g] = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Allocate aggregate states directly in the fused input's dictionary order without
+     * cloning the dictionary `Row`s per worker. `merge_dense_dictionary` attaches the
+     * shared dictionary keys once on the final merged output.
+     */
     pub(super) fn from_dictionary(
         a: &Aggregate,
         dictionary: &[Row],
         memory: &crate::memory::MemoryTracker,
     ) -> Result<Self> {
         let mut groups = Self::with_index(a, memory, None);
-        for key in dictionary {
-            groups.held.grow(row_bytes(key))?;
-        }
-        groups.keys = dictionary.to_vec();
+        groups.track_first = true;
         groups.first = vec![u128::MAX; dictionary.len()];
         for state in &mut groups.states {
             let before = state.heap_bytes();
@@ -1676,6 +2462,7 @@ impl DenseGroups {
      * or `Ok(false)` when the caller should fall back to general group-ID ingestion.
      */
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn try_ingest_fused_join_block(
         &mut self,
         a: &Aggregate,
@@ -1683,13 +2470,14 @@ impl DenseGroups {
         keys: &[u64],
         first_key: u64,
         last_key: u64,
-        heads: Option<&[usize]>,
+        heads: Option<&[u32]>,
         row_groups: &[u32],
         base_first: u128,
+        mut matched: Option<&mut [u64]>,
     ) -> Result<bool> {
         const STACK_GROUPS: usize = 128;
         let groups_len = self.first.len();
-        if groups_len == 0 || groups_len > STACK_GROUPS || keys.len() != block.rows() {
+        if groups_len == 0 || keys.len() != block.rows() {
             return Ok(false);
         }
         let mut float_reg: Option<usize> = None;
@@ -1720,6 +2508,125 @@ impl DenseGroups {
         }
         let span = last_key - first_key;
         let all_seen = self.all_groups_seen();
+        // For larger dictionaries (> 128 groups, e.g. 10K user groups), update the
+        // count/float slices directly in one pass without allocating stack buffers or ids_buf.
+        if groups_len > STACK_GROUPS {
+            if heads.is_some() || matched.is_some() || self.states.len() > 2 {
+                return Ok(false);
+            }
+            let vals: Option<&[f64]> = if let Some(reg) = float_reg {
+                let col = block.column(reg)?;
+                let Some((buffer, selection)) = col.buffer() else {
+                    return Ok(false);
+                };
+                let view = buffer.view();
+                if view.nulls.is_some() {
+                    return Ok(false);
+                }
+                let coordinator_columns::ColumnView::Float64(vals) = view.values else {
+                    return Ok(false);
+                };
+                let Some(vals) = selection.contiguous(vals) else {
+                    return Ok(false);
+                };
+                if vals.len() != keys.len() {
+                    return Ok(false);
+                }
+                Some(vals)
+            } else {
+                None
+            };
+            let first = &mut self.first;
+            let seen_groups = &mut self.seen_groups;
+            macro_rules! note_first {
+                ($row:expr, $g:expr) => {
+                    if !all_seen && first[$g] == u128::MAX {
+                        first[$g] = base_first + $row as u128;
+                        *seen_groups += 1;
+                    }
+                };
+            }
+            match self.states.as_mut_slice() {
+                [s0] => {
+                    if let Some(counts) = s0.row_counts() {
+                        for (row, &key) in keys.iter().enumerate() {
+                            let off = key.wrapping_sub(first_key);
+                            if off <= span {
+                                let g = row_groups[off as usize] as usize;
+                                note_first!(row, g);
+                                counts[g] = counts[g].saturating_add(1);
+                            }
+                        }
+                    } else if let (Some(vals), Some((sums, mut denoms, mut seen))) =
+                        (vals, s0.float_totals())
+                    {
+                        for (row, (&key, &val)) in keys.iter().zip(vals).enumerate() {
+                            let off = key.wrapping_sub(first_key);
+                            if off <= span {
+                                let g = row_groups[off as usize] as usize;
+                                note_first!(row, g);
+                                sums[g] += val;
+                                if let Some(d) = denoms.as_deref_mut() {
+                                    d[g] = d[g].saturating_add(1);
+                                }
+                                if let Some(s) = seen.as_deref_mut() {
+                                    s[g] = true;
+                                }
+                            }
+                        }
+                    } else {
+                        return Ok(false);
+                    }
+                }
+                [s0, s1] => {
+                    let vals = match vals {
+                        Some(v) => v,
+                        None => return Ok(false),
+                    };
+                    if let (Some(counts), Some((sums, mut denoms, mut seen))) =
+                        (s0.row_counts(), s1.float_totals())
+                    {
+                        for (row, (&key, &val)) in keys.iter().zip(vals).enumerate() {
+                            let off = key.wrapping_sub(first_key);
+                            if off <= span {
+                                let g = row_groups[off as usize] as usize;
+                                note_first!(row, g);
+                                counts[g] = counts[g].saturating_add(1);
+                                sums[g] += val;
+                                if let Some(d) = denoms.as_deref_mut() {
+                                    d[g] = d[g].saturating_add(1);
+                                }
+                                if let Some(s) = seen.as_deref_mut() {
+                                    s[g] = true;
+                                }
+                            }
+                        }
+                    } else if let (Some((sums, mut denoms, mut seen)), Some(counts)) =
+                        (s0.float_totals(), s1.row_counts())
+                    {
+                        for (row, (&key, &val)) in keys.iter().zip(vals).enumerate() {
+                            let off = key.wrapping_sub(first_key);
+                            if off <= span {
+                                let g = row_groups[off as usize] as usize;
+                                note_first!(row, g);
+                                sums[g] += val;
+                                if let Some(d) = denoms.as_deref_mut() {
+                                    d[g] = d[g].saturating_add(1);
+                                }
+                                if let Some(s) = seen.as_deref_mut() {
+                                    s[g] = true;
+                                }
+                                counts[g] = counts[g].saturating_add(1);
+                            }
+                        }
+                    } else {
+                        return Ok(false);
+                    }
+                }
+                _ => return Ok(false),
+            }
+            return Ok(true);
+        }
         let mut local_cnt = [0u64; STACK_GROUPS];
         let mut local_sum = [0.0f64; STACK_GROUPS];
         if let Some(reg) = float_reg {
@@ -1740,8 +2647,8 @@ impl DenseGroups {
             if vals.len() != keys.len() {
                 return Ok(false);
             }
-            match (heads, all_seen) {
-                (None, true) => {
+            match (heads, all_seen, matched.as_deref_mut()) {
+                (None, true, None) => {
                     for (&key, &val) in keys.iter().zip(vals) {
                         let off = key.wrapping_sub(first_key);
                         if off <= span {
@@ -1751,11 +2658,27 @@ impl DenseGroups {
                         }
                     }
                 }
-                (None, false) => {
+                (None, true, Some(m)) => {
+                    for (&key, &val) in keys.iter().zip(vals) {
+                        let off = key.wrapping_sub(first_key);
+                        if off <= span {
+                            let pos = off as usize;
+                            m[pos >> 6] |= 1u64 << (pos & 63);
+                            let g = row_groups[pos] as usize;
+                            local_sum[g] += val;
+                            local_cnt[g] += 1;
+                        }
+                    }
+                }
+                (None, false, m) => {
                     for (row, (&key, &val)) in keys.iter().zip(vals).enumerate() {
                         let off = key.wrapping_sub(first_key);
                         if off <= span {
-                            let g = row_groups[off as usize] as usize;
+                            let pos = off as usize;
+                            if let Some(m) = m.as_deref() {
+                                let _ = m;
+                            }
+                            let g = row_groups[pos] as usize;
                             if self.first[g] == u128::MAX {
                                 self.first[g] = base_first + row as u128;
                                 self.seen_groups += 1;
@@ -1764,41 +2687,77 @@ impl DenseGroups {
                             local_cnt[g] += 1;
                         }
                     }
+                    if let Some(m) = m {
+                        for &key in keys {
+                            let off = key.wrapping_sub(first_key);
+                            if off <= span {
+                                let pos = off as usize;
+                                m[pos >> 6] |= 1u64 << (pos & 63);
+                            }
+                        }
+                    }
                 }
-                (Some(heads), true) => {
+                (Some(heads), true, None) => {
                     for (&key, &val) in keys.iter().zip(vals) {
                         let off = key.wrapping_sub(first_key);
                         if off <= span {
                             let pos = heads[off as usize];
-                            if pos != usize::MAX {
-                                let g = row_groups[pos] as usize;
+                            if pos != u32::MAX {
+                                let g = row_groups[pos as usize] as usize;
                                 local_sum[g] += val;
                                 local_cnt[g] += 1;
                             }
                         }
                     }
                 }
-                (Some(heads), false) => {
+                (Some(heads), true, Some(m)) => {
+                    for (&key, &val) in keys.iter().zip(vals) {
+                        let off = key.wrapping_sub(first_key);
+                        if off <= span {
+                            let pos = heads[off as usize];
+                            if pos != u32::MAX {
+                                let p = pos as usize;
+                                m[p >> 6] |= 1u64 << (p & 63);
+                                let g = row_groups[p] as usize;
+                                local_sum[g] += val;
+                                local_cnt[g] += 1;
+                            }
+                        }
+                    }
+                }
+                (Some(heads), false, m) => {
                     for (row, (&key, &val)) in keys.iter().zip(vals).enumerate() {
                         let off = key.wrapping_sub(first_key);
                         if off <= span {
                             let pos = heads[off as usize];
-                            if pos != usize::MAX {
-                                let g = row_groups[pos] as usize;
+                            if pos != u32::MAX {
+                                let g = row_groups[pos as usize] as usize;
                                 if self.first[g] == u128::MAX {
                                     self.first[g] = base_first + row as u128;
                                     self.seen_groups += 1;
                                 }
                                 local_sum[g] += val;
                                 local_cnt[g] += 1;
+                            }
+                        }
+                    }
+                    if let Some(m) = m {
+                        for &key in keys {
+                            let off = key.wrapping_sub(first_key);
+                            if off <= span {
+                                let pos = heads[off as usize];
+                                if pos != u32::MAX {
+                                    let p = pos as usize;
+                                    m[p >> 6] |= 1u64 << (p & 63);
+                                }
                             }
                         }
                     }
                 }
             }
         } else {
-            match (heads, all_seen) {
-                (None, true) => {
+            match (heads, all_seen, matched.as_deref_mut()) {
+                (None, true, None) => {
                     for &key in keys {
                         let off = key.wrapping_sub(first_key);
                         if off <= span {
@@ -1807,11 +2766,23 @@ impl DenseGroups {
                         }
                     }
                 }
-                (None, false) => {
+                (None, true, Some(m)) => {
+                    for &key in keys {
+                        let off = key.wrapping_sub(first_key);
+                        if off <= span {
+                            let pos = off as usize;
+                            m[pos >> 6] |= 1u64 << (pos & 63);
+                            let g = row_groups[pos] as usize;
+                            local_cnt[g] += 1;
+                        }
+                    }
+                }
+                (None, false, m) => {
                     for (row, &key) in keys.iter().enumerate() {
                         let off = key.wrapping_sub(first_key);
                         if off <= span {
-                            let g = row_groups[off as usize] as usize;
+                            let pos = off as usize;
+                            let g = row_groups[pos] as usize;
                             if self.first[g] == u128::MAX {
                                 self.first[g] = base_first + row as u128;
                                 self.seen_groups += 1;
@@ -1819,31 +2790,66 @@ impl DenseGroups {
                             local_cnt[g] += 1;
                         }
                     }
+                    if let Some(m) = m {
+                        for &key in keys {
+                            let off = key.wrapping_sub(first_key);
+                            if off <= span {
+                                let pos = off as usize;
+                                m[pos >> 6] |= 1u64 << (pos & 63);
+                            }
+                        }
+                    }
                 }
-                (Some(heads), true) => {
+                (Some(heads), true, None) => {
                     for &key in keys {
                         let off = key.wrapping_sub(first_key);
                         if off <= span {
                             let pos = heads[off as usize];
-                            if pos != usize::MAX {
-                                let g = row_groups[pos] as usize;
+                            if pos != u32::MAX {
+                                let g = row_groups[pos as usize] as usize;
                                 local_cnt[g] += 1;
                             }
                         }
                     }
                 }
-                (Some(heads), false) => {
+                (Some(heads), true, Some(m)) => {
+                    for &key in keys {
+                        let off = key.wrapping_sub(first_key);
+                        if off <= span {
+                            let pos = heads[off as usize];
+                            if pos != u32::MAX {
+                                let p = pos as usize;
+                                m[p >> 6] |= 1u64 << (p & 63);
+                                let g = row_groups[p] as usize;
+                                local_cnt[g] += 1;
+                            }
+                        }
+                    }
+                }
+                (Some(heads), false, m) => {
                     for (row, &key) in keys.iter().enumerate() {
                         let off = key.wrapping_sub(first_key);
                         if off <= span {
                             let pos = heads[off as usize];
-                            if pos != usize::MAX {
-                                let g = row_groups[pos] as usize;
+                            if pos != u32::MAX {
+                                let g = row_groups[pos as usize] as usize;
                                 if self.first[g] == u128::MAX {
                                     self.first[g] = base_first + row as u128;
                                     self.seen_groups += 1;
                                 }
                                 local_cnt[g] += 1;
+                            }
+                        }
+                    }
+                    if let Some(m) = m {
+                        for &key in keys {
+                            let off = key.wrapping_sub(first_key);
+                            if off <= span {
+                                let pos = heads[off as usize];
+                                if pos != u32::MAX {
+                                    let p = pos as usize;
+                                    m[p >> 6] |= 1u64 << (p & 63);
+                                }
                             }
                         }
                     }
@@ -1855,13 +2861,20 @@ impl DenseGroups {
                 for g in 0..groups_len {
                     counts[g] = counts[g].saturating_add(local_cnt[g]);
                 }
-            } else if let Some((sums, denoms)) = state.float_totals() {
+            } else if let Some((sums, denoms, seen)) = state.float_totals() {
                 for g in 0..groups_len {
                     sums[g] += local_sum[g];
                 }
                 if let Some(denoms) = denoms {
                     for g in 0..groups_len {
                         denoms[g] = denoms[g].saturating_add(local_cnt[g]);
+                    }
+                }
+                if let Some(seen) = seen {
+                    for g in 0..groups_len {
+                        if local_cnt[g] > 0 {
+                            seen[g] = true;
+                        }
                     }
                 }
             }
@@ -1910,11 +2923,11 @@ impl DenseGroups {
         pending: &mut u64,
     ) -> Result<u32> {
         let next_group = self.len();
-        let packed_pair = self
-            .index
-            .as_ref()
-            .and_then(GroupTable::packed_pair_count)
-            .is_some();
+        let stored_in_index = self.index.as_ref().is_some_and(|index| {
+            index.packed_pair_count().is_some()
+                || index.u64_count().is_some()
+                || index.direct_count().is_some()
+        });
         let (target, created) = self
             .index
             .as_mut()
@@ -1922,11 +2935,11 @@ impl DenseGroups {
             .intern_stored(stored, next_group, pending)?;
         let target = target as usize;
         if !created {
-            if first < self.first[target] {
+            if self.track_first && first < self.first[target] {
                 self.first[target] = first;
                 if let Some(keys) = &mut self.numeric {
                     keys[target] = numeric;
-                } else if !packed_pair {
+                } else if !stored_in_index {
                     self.keys[target] = key_vals.to_vec();
                 }
             }
@@ -1935,11 +2948,13 @@ impl DenseGroups {
         if let Some(keys) = &mut self.numeric {
             *pending += size_of::<Option<u64>>() as u64;
             keys.push(numeric);
-        } else if !packed_pair {
+        } else if !stored_in_index {
             *pending += row_bytes(key_vals);
             self.keys.push(key_vals.to_vec());
         }
-        self.first.push(first);
+        if self.track_first {
+            self.first.push(first);
+        }
         Ok(target as u32)
     }
 
@@ -1959,6 +2974,36 @@ impl DenseGroups {
                 self.held.grow((after - before) as u64)?;
             } else {
                 self.held.shrink((before - after) as u64);
+            }
+        }
+        Ok(())
+    }
+
+    /**
+     * Merge owned partial states, transferring large buffers with zero copy when supported and
+     * releasing the source reservation before growing the destination to avoid 2x memory spikes.
+     */
+    fn merge_states_mut(
+        &mut self,
+        source: &mut [Box<dyn coordinator_expr::GroupAggregate>],
+        pairs: &[(u32, u32)],
+        source_held: &mut Reservation,
+    ) -> Result<()> {
+        let groups = self.len();
+        for (target, source) in self.states.iter_mut().zip(source) {
+            let src_before = source.heap_bytes();
+            let dst_before = target.heap_bytes();
+            target.add_groups(groups - target.groups());
+            target.merge_from_mut(source.as_mut(), pairs)?;
+            let src_after = source.heap_bytes();
+            let dst_after = target.heap_bytes();
+            if src_before > src_after {
+                source_held.shrink((src_before - src_after) as u64);
+            }
+            if dst_after > dst_before {
+                self.held.grow((dst_after - dst_before) as u64)?;
+            } else {
+                self.held.shrink((dst_before - dst_after) as u64);
             }
         }
         Ok(())
@@ -2047,31 +3092,794 @@ fn merge_pair_grid(
                         unreachable!()
                     };
                     pairs.clear();
-                    let before = output.first.len();
+                    let before = table.packed_keys().len();
+                    let track_first = output.track_first;
                     for (offset, &source) in slots[start..end].iter().enumerate() {
                         if source == u32::MAX {
                             continue;
                         }
                         let target = &mut targets[offset];
                         if *target == u32::MAX {
-                            *target = output.first.len() as u32;
+                            *target = table.packed_keys().len() as u32;
                             let slot = start + offset;
                             table.append_result((
                                 base.0 + (slot / width) as u64,
                                 base.1 + (slot % width) as u64,
                             ));
-                            output.first.push(first[source as usize]);
-                        } else {
+                            if track_first {
+                                output
+                                    .first
+                                    .push(first.get(source as usize).copied().unwrap_or(0));
+                            }
+                        } else if track_first {
                             let seen = &mut output.first[*target as usize];
-                            *seen = (*seen).min(first[source as usize]);
+                            *seen = (*seen).min(first.get(source as usize).copied().unwrap_or(0));
                         }
                         pairs.push((source, *target));
                     }
-                    output.held.grow(
-                        ((output.first.len() - before)
-                            * (size_of::<u128>() + size_of::<(u64, u64)>()))
-                            as u64,
-                    )?;
+                    let added = table.packed_keys().len() - before;
+                    let per_group =
+                        size_of::<u64>() + if track_first { size_of::<u128>() } else { 0 };
+                    output.held.grow((added * per_group) as u64)?;
+                    output.merge_states(states, &pairs)?;
+                }
+                Ok(output)
+            })
+        })
+        .collect();
+    crate::pipeline::run(workers, jobs)
+}
+
+/**
+ * Merge `GroupTable::TextIntPair` partials by unifying their distinct string label dictionaries
+ * once into a sorted global dictionary and merging compact `(global_label_id, num)` keys.
+ *
+ * When `a.key_limit` is set for `(text ASC, num ASC)`, any key strictly above the tightest
+ * monotonic `(label, num)` bound observed by any worker is dropped before merging, preserving
+ * 100% exact totals for all surviving groups while skipping the pruned tail.
+ */
+fn merge_text_int_groups(
+    a: &Aggregate,
+    partials: Vec<DenseGroups>,
+    rt: &mut Runtime,
+) -> Result<Vec<DenseGroups>> {
+    let partials: Vec<DenseGroups> = partials.into_iter().filter(|p| p.len() != 0).collect();
+    if partials.is_empty() {
+        return Ok(vec![DenseGroups::new(a, rt.memory())]);
+    }
+    let reversed = match partials[0].index.as_ref() {
+        Some(GroupTable::TextIntPair(table)) => table.reversed,
+        _ => unreachable!("merge_text_int_groups requires TextIntPair partials"),
+    };
+    let mut label_set = hashbrown::HashSet::<Box<[u8]>, foldhash::fast::FixedState>::default();
+    for partial in &partials {
+        let Some(GroupTable::TextIntPair(table)) = partial.index.as_ref() else {
+            unreachable!()
+        };
+        for label in table.labels() {
+            if !label_set.contains(label.as_ref()) {
+                label_set.insert(label.clone());
+            }
+        }
+    }
+    let mut global_labels: Vec<Box<[u8]>> = label_set.into_iter().collect();
+    global_labels.sort_unstable();
+    let global_label_ids: hashbrown::HashMap<&[u8], u32, foldhash::fast::FixedState> =
+        global_labels
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.as_ref(), i as u32))
+            .collect();
+    let mut remaps = Vec::with_capacity(partials.len());
+    let mut global_bound: Option<(u32, u64)> = None;
+    for partial in &partials {
+        let Some(GroupTable::TextIntPair(table)) = partial.index.as_ref() else {
+            unreachable!()
+        };
+        let remap: Vec<u32> = table
+            .labels()
+            .iter()
+            .map(|label| global_label_ids[label.as_ref()])
+            .collect();
+        if a.key_limit.is_some()
+            && let Some((bound_bytes, bound_num)) = table.bound_key()
+        {
+            let glid = global_label_ids[bound_bytes];
+            global_bound = Some(match global_bound {
+                None => (glid, bound_num),
+                Some((cur_l, cur_n)) => {
+                    let tighter = if reversed {
+                        (bound_num, glid) < (cur_n, cur_l)
+                    } else {
+                        (glid, bound_num) < (cur_l, cur_n)
+                    };
+                    if tighter {
+                        (glid, bound_num)
+                    } else {
+                        (cur_l, cur_n)
+                    }
+                }
+            });
+        }
+        remaps.push(remap);
+    }
+    drop(global_label_ids);
+    let total_groups: usize = partials.iter().map(DenseGroups::len).sum();
+    let workers = rt.query_settings().workers();
+    if total_groups < PARTITIONED_MERGE_MIN_GROUPS || global_bound.is_some() || workers <= 1 {
+        let mut output = DenseGroups::with_index(
+            a,
+            rt.memory(),
+            Some(GroupTable::TextIntPair(
+                crate::hash_table::TextIntPairs::with_labels(reversed, global_labels),
+            )),
+        );
+        let mut pairs = Vec::new();
+        for (partial, remap) in partials.into_iter().zip(remaps) {
+            let DenseGroups {
+                first,
+                states,
+                index,
+                held,
+                ..
+            } = partial;
+            let Some(GroupTable::TextIntPair(src)) = index else {
+                unreachable!()
+            };
+            pairs.clear();
+            let mut pending = 0u64;
+            let Some(GroupTable::TextIntPair(dst)) = output.index.as_mut() else {
+                unreachable!()
+            };
+            let track_first = output.track_first;
+            for (group, &(local_lid, num)) in src.keys().iter().enumerate() {
+                if first.get(group) == Some(&u128::MAX) {
+                    continue;
+                }
+                let glid = remap[local_lid as usize];
+                if let Some((bl, bn)) = global_bound {
+                    let exceeds = if reversed {
+                        num > bn || (num == bn && glid > bl)
+                    } else {
+                        glid > bl || (glid == bl && num > bn)
+                    };
+                    if exceeds {
+                        continue;
+                    }
+                }
+                let next_id = dst.keys().len() as u32;
+                let (target, created) = dst.intern_pair_id(glid, num, next_id, &mut pending);
+                if track_first {
+                    let seq = first.get(group).copied().unwrap_or(0);
+                    if created {
+                        output.first.push(seq);
+                        pending += size_of::<u128>() as u64;
+                    } else {
+                        let slot = &mut output.first[target as usize];
+                        *slot = (*slot).min(seq);
+                    }
+                }
+                pairs.push((group as u32, target));
+            }
+            output.held.grow(pending)?;
+            if !pairs.is_empty() {
+                output.merge_states(&states, &pairs)?;
+            }
+            drop(held);
+        }
+        return Ok(vec![output]);
+    }
+    let buckets = workers.clamp(1, 64).next_power_of_two() * 4;
+    let sources: Vec<_> = partials
+        .into_iter()
+        .zip(remaps)
+        .map(|(partial, remap)| {
+            let DenseGroups {
+                first,
+                states,
+                index,
+                held,
+                ..
+            } = partial;
+            let Some(GroupTable::TextIntPair(src)) = index else {
+                unreachable!()
+            };
+            (src, remap, first, states, held)
+        })
+        .collect();
+    let prepare = sources
+        .into_iter()
+        .map(|(src, remap, first, states, mut held)| {
+            crate::pipeline::Processor::new(Vec::new(), move || {
+                let mut partitions = (0..buckets).map(|_| Vec::new()).collect::<Vec<_>>();
+                for (group, &(local_lid, num)) in src.keys().iter().enumerate() {
+                    if first.get(group) == Some(&u128::MAX) {
+                        continue;
+                    }
+                    let glid = remap[local_lid as usize];
+                    let h = crate::hash_table::hash_value((u64::from(glid) << 32) ^ num);
+                    partitions[h as usize & (buckets - 1)].push((group as u32, glid, num));
+                }
+                let bytes: usize = partitions
+                    .iter()
+                    .map(|p| p.len() * size_of::<(u32, u32, u64)>())
+                    .sum();
+                held.grow(bytes as u64)?;
+                Ok((partitions, first, states, std::sync::Mutex::new(held)))
+            })
+        })
+        .collect();
+    let prepared = Arc::new(crate::pipeline::run(workers, prepare)?);
+    let global_labels = Arc::new(global_labels);
+    let memory = rt.memory().clone();
+    let processors = (0..buckets)
+        .map(|bucket| {
+            let prepared = Arc::clone(&prepared);
+            let global_labels = Arc::clone(&global_labels);
+            let a = a.clone();
+            let memory = memory.clone();
+            crate::pipeline::Processor::new(Vec::new(), move || {
+                let mut output = DenseGroups::with_index(
+                    &a,
+                    &memory,
+                    Some(GroupTable::TextIntPair(
+                        crate::hash_table::TextIntPairs::with_labels(
+                            reversed,
+                            (*global_labels).clone(),
+                        ),
+                    )),
+                );
+                let hint = prepared
+                    .iter()
+                    .map(|(partitions, ..)| partitions[bucket].len())
+                    .max()
+                    .unwrap_or(0);
+                if hint != 0
+                    && let Some(GroupTable::TextIntPair(dst)) = output.index.as_mut()
+                {
+                    dst.reserve_groups(hint);
+                }
+                let mut pairs = Vec::new();
+                for (partitions, first, states, _) in prepared.iter() {
+                    let entries = &partitions[bucket];
+                    if entries.is_empty() {
+                        continue;
+                    }
+                    pairs.clear();
+                    pairs.reserve(entries.len());
+                    let mut pending = 0u64;
+                    let Some(GroupTable::TextIntPair(dst)) = output.index.as_mut() else {
+                        unreachable!()
+                    };
+                    let track_first = output.track_first;
+                    for &(group, glid, num) in entries {
+                        let next_id = dst.keys().len() as u32;
+                        let (target, created) =
+                            dst.intern_pair_id(glid, num, next_id, &mut pending);
+                        if track_first {
+                            let seq = first.get(group as usize).copied().unwrap_or(0);
+                            if created {
+                                output.first.push(seq);
+                                pending += size_of::<u128>() as u64;
+                            } else {
+                                let slot = &mut output.first[target as usize];
+                                *slot = (*slot).min(seq);
+                            }
+                        }
+                        pairs.push((group, target));
+                    }
+                    output.held.grow(pending)?;
+                    output.merge_states(states, &pairs)?;
+                }
+                Ok(output)
+            })
+        })
+        .collect();
+    crate::pipeline::run(workers, processors)
+}
+
+/**
+ * Merge `GroupTable::NumericPair` partials whose wide keys all fit in 48 bits by
+ * partitioning their compact 8-byte packed `(a << 48) | b` keys directly, freeing each
+ * worker's hash table before merging and skipping 32-byte `StoredGroupKey` buffers.
+ */
+fn merge_numeric_pairs(
+    a: &Aggregate,
+    partials: Vec<DenseGroups>,
+    rt: &mut Runtime,
+) -> Result<Vec<DenseGroups>> {
+    let partials: Vec<DenseGroups> = partials.into_iter().filter(|p| p.len() != 0).collect();
+    if partials.is_empty() {
+        return Ok(vec![DenseGroups::new(a, rt.memory())]);
+    }
+    if partials.len() == 1 {
+        return Ok(partials);
+    }
+    let reversed = match partials[0].index.as_ref() {
+        Some(GroupTable::NumericPair(table)) => table.reversed,
+        _ => unreachable!("merge_numeric_pairs requires NumericPair partials"),
+    };
+    let total_groups: usize = partials.iter().map(DenseGroups::len).sum();
+    let workers = rt.query_settings().workers();
+    if total_groups < PARTITIONED_MERGE_MIN_GROUPS || workers <= 1 {
+        let mut it = partials.into_iter();
+        let mut output = it.next().expect("non-empty partials");
+        let mut pairs = Vec::new();
+        for partial in it {
+            let DenseGroups {
+                mut states,
+                index,
+                mut held,
+                ..
+            } = partial;
+            let Some(GroupTable::NumericPair(src)) = index else {
+                unreachable!()
+            };
+            pairs.clear();
+            pairs.reserve(src.packed_keys().len());
+            let mut pending = 0u64;
+            let Some(GroupTable::NumericPair(dst)) = output.index.as_mut() else {
+                unreachable!()
+            };
+            for (group, &packed) in src.packed_keys().iter().enumerate() {
+                let next_id = dst.packed_keys().len() as u32;
+                let (target, _) = dst.intern_packed(packed, next_id, &mut pending);
+                pairs.push((group as u32, target));
+            }
+            output.held.grow(pending)?;
+            output.merge_states_mut(&mut states, &pairs, &mut held)?;
+            drop(held);
+        }
+        return Ok(vec![output]);
+    }
+    // Detect bounded `(a, b)` ranges (e.g. `(Date, user_id)` with 31 days × 10K users)
+    // where partitioning by `a` allows a completely hash-free direct merge: single-worker
+    // `a` values skip deduplication altogether, and shared boundary `a` values deduplicate
+    // in a tiny L1/L2-resident `Vec<u32>` without building a `HashTable` in any output shard.
+    const PACKED_MASK: u64 = (1u64 << 48) - 1;
+    let mut min_a = u64::MAX;
+    let mut max_a = 0u64;
+    let mut min_b = u64::MAX;
+    let mut max_b = 0u64;
+    for partial in &partials {
+        if let Some(GroupTable::NumericPair(src)) = partial.index.as_ref() {
+            for &packed in src.packed_keys() {
+                let a_val = packed >> 48;
+                let b_val = packed & PACKED_MASK;
+                min_a = min_a.min(a_val);
+                max_a = max_a.max(a_val);
+                min_b = min_b.min(b_val);
+                max_b = max_b.max(b_val);
+            }
+        }
+    }
+    let a_span = (max_a - min_a + 1) as usize;
+    let b_span = (max_b - min_b + 1) as usize;
+    if a_span <= 4_096 && b_span <= 262_144 {
+        let mut a_owners = vec![0u16; a_span];
+        let mut seen = vec![0u32; a_span];
+        for (p_idx, partial) in partials.iter().enumerate() {
+            let stamp = (p_idx + 1) as u32;
+            if let Some(GroupTable::NumericPair(src)) = partial.index.as_ref() {
+                for &packed in src.packed_keys() {
+                    let a_off = ((packed >> 48) - min_a) as usize;
+                    if seen[a_off] != stamp {
+                        seen[a_off] = stamp;
+                        a_owners[a_off] = a_owners[a_off].saturating_add(1);
+                    }
+                }
+            }
+        }
+        let buckets = a_span.min(workers.clamp(1, 64) * 4).max(1);
+        let prepare = partials
+            .into_iter()
+            .map(|partial| {
+                crate::pipeline::Processor::new(Vec::new(), move || {
+                    let DenseGroups {
+                        states,
+                        index,
+                        mut held,
+                        ..
+                    } = partial;
+                    let Some(GroupTable::NumericPair(src)) = index else {
+                        unreachable!()
+                    };
+                    let mut partitions: Vec<Vec<(u32, u64)>> =
+                        (0..buckets).map(|_| Vec::new()).collect();
+                    for (group, &packed) in src.packed_keys().iter().enumerate() {
+                        let a_off = ((packed >> 48) - min_a) as usize;
+                        let bucket = (a_off * buckets) / a_span;
+                        partitions[bucket].push((group as u32, packed));
+                    }
+                    let freed = src.estimated_bytes();
+                    drop(src);
+                    if freed != 0 {
+                        held.shrink(freed);
+                        held.settle();
+                    }
+                    let part_bytes: usize = partitions
+                        .iter()
+                        .map(|p| p.capacity() * size_of::<(u32, u64)>())
+                        .sum();
+                    held.grow(part_bytes as u64)?;
+                    Ok((partitions, states, std::sync::Mutex::new(held)))
+                })
+            })
+            .collect();
+        let prepared = Arc::new(crate::pipeline::run(workers, prepare)?);
+        let a_owners = Arc::new(a_owners);
+        let memory = rt.memory().clone();
+        let processors = (0..buckets)
+            .map(|bucket| {
+                let prepared = Arc::clone(&prepared);
+                let a_owners = Arc::clone(&a_owners);
+                let a = a.clone();
+                let memory = memory.clone();
+                // Contiguous `[a_start, a_end)` range mapped to this bucket by `(a_off * buckets) / a_span`.
+                let a_start = (bucket * a_span).div_ceil(buckets);
+                let a_end = ((bucket + 1) * a_span).div_ceil(buckets).min(a_span);
+                let bucket_a_span = a_end.saturating_sub(a_start);
+                let all_unique_owner = a_owners[a_start..a_end].iter().all(|&c| c <= 1);
+                let flat_slots = bucket_a_span.checked_mul(b_span);
+                let use_flat_targets = !all_unique_owner
+                    && flat_slots.is_some_and(|slots| slots > 0 && slots <= 262_144);
+                crate::pipeline::Processor::new(Vec::new(), move || {
+                    let mut output = DenseGroups::with_index(
+                        &a,
+                        &memory,
+                        Some(GroupTable::NumericPair(
+                            crate::hash_table::NumericPairs::new(reversed),
+                        )),
+                    );
+                    let total_entries: usize = prepared
+                        .iter()
+                        .map(|(partitions, ..)| partitions[bucket].len())
+                        .sum();
+                    if total_entries == 0 {
+                        return Ok(output);
+                    }
+                    if all_unique_owner {
+                        if let Some(GroupTable::NumericPair(dst)) = output.index.as_mut() {
+                            dst.reserve_keys_only(total_entries);
+                        }
+                        let mut pairs = Vec::new();
+                        for (partitions, states, _) in prepared.iter() {
+                            let entries = &partitions[bucket];
+                            if entries.is_empty() {
+                                continue;
+                            }
+                            pairs.clear();
+                            pairs.reserve(entries.len());
+                            let Some(GroupTable::NumericPair(dst)) = output.index.as_mut() else {
+                                unreachable!()
+                            };
+                            for &(group, packed) in entries {
+                                let target = dst.append_packed_direct(packed);
+                                pairs.push((group, target));
+                            }
+                            output
+                                .held
+                                .grow((entries.len() * size_of::<u64>()) as u64)?;
+                            output.merge_states(states, &pairs)?;
+                        }
+                        return Ok(output);
+                    }
+                    if use_flat_targets {
+                        let slots = flat_slots.unwrap();
+                        let mut scratch = Reservation::new(&memory);
+                        scratch.grow((slots * size_of::<u32>()) as u64)?;
+                        let mut targets = vec![u32::MAX; slots];
+                        let hint = prepared
+                            .iter()
+                            .map(|(partitions, ..)| partitions[bucket].len())
+                            .max()
+                            .unwrap_or(0);
+                        if hint != 0
+                            && let Some(GroupTable::NumericPair(dst)) = output.index.as_mut()
+                        {
+                            dst.reserve_keys_only(hint);
+                        }
+                        let mut pairs = Vec::new();
+                        for (partitions, states, _) in prepared.iter() {
+                            let entries = &partitions[bucket];
+                            if entries.is_empty() {
+                                continue;
+                            }
+                            pairs.clear();
+                            pairs.reserve(entries.len());
+                            let mut added = 0usize;
+                            let Some(GroupTable::NumericPair(dst)) = output.index.as_mut() else {
+                                unreachable!()
+                            };
+                            for &(group, packed) in entries {
+                                let a_off = ((packed >> 48) - min_a) as usize - a_start;
+                                let b_off = ((packed & PACKED_MASK) - min_b) as usize;
+                                let slot = &mut targets[a_off * b_span + b_off];
+                                let target = if *slot != u32::MAX {
+                                    *slot
+                                } else {
+                                    let id = dst.append_packed_direct(packed);
+                                    *slot = id;
+                                    added += 1;
+                                    id
+                                };
+                                pairs.push((group, target));
+                            }
+                            if added != 0 {
+                                output.held.grow((added * size_of::<u64>()) as u64)?;
+                            }
+                            output.merge_states(states, &pairs)?;
+                        }
+                        drop(targets);
+                        drop(scratch);
+                        return Ok(output);
+                    }
+                    let hint = prepared
+                        .iter()
+                        .map(|(partitions, ..)| partitions[bucket].len())
+                        .max()
+                        .unwrap_or(0);
+                    if hint != 0
+                        && let Some(GroupTable::NumericPair(dst)) = output.index.as_mut()
+                    {
+                        dst.reserve_groups(hint);
+                    }
+                    let mut pairs = Vec::new();
+                    for (partitions, states, _) in prepared.iter() {
+                        let entries = &partitions[bucket];
+                        if entries.is_empty() {
+                            continue;
+                        }
+                        pairs.clear();
+                        pairs.reserve(entries.len());
+                        let mut pending = 0u64;
+                        let Some(GroupTable::NumericPair(dst)) = output.index.as_mut() else {
+                            unreachable!()
+                        };
+                        for &(group, packed) in entries {
+                            let next_id = dst.packed_keys().len() as u32;
+                            let (target, _) = dst.intern_packed(packed, next_id, &mut pending);
+                            pairs.push((group, target));
+                        }
+                        output.held.grow(pending)?;
+                        output.merge_states(states, &pairs)?;
+                    }
+                    Ok(output)
+                })
+            })
+            .collect();
+        return crate::pipeline::run(workers, processors);
+    }
+    let buckets = (total_groups / 8_192)
+        .clamp(workers, workers.clamp(1, 64).next_power_of_two() * 4)
+        .next_power_of_two();
+    let prepare = partials
+        .into_iter()
+        .map(|partial| {
+            crate::pipeline::Processor::new(Vec::new(), move || {
+                let DenseGroups {
+                    states,
+                    index,
+                    mut held,
+                    ..
+                } = partial;
+                let Some(GroupTable::NumericPair(src)) = index else {
+                    unreachable!()
+                };
+                let mut partitions: Vec<Vec<(u32, u64)>> =
+                    (0..buckets).map(|_| Vec::new()).collect();
+                for (group, &packed) in src.packed_keys().iter().enumerate() {
+                    let h = crate::hash_table::hash_value(packed);
+                    partitions[h as usize & (buckets - 1)].push((group as u32, packed));
+                }
+                let freed = src.estimated_bytes();
+                drop(src);
+                if freed != 0 {
+                    held.shrink(freed);
+                    held.settle();
+                }
+                let part_bytes: usize = partitions
+                    .iter()
+                    .map(|p| p.capacity() * size_of::<(u32, u64)>())
+                    .sum();
+                held.grow(part_bytes as u64)?;
+                Ok((partitions, states, std::sync::Mutex::new(held)))
+            })
+        })
+        .collect();
+    let prepared = Arc::new(crate::pipeline::run(workers, prepare)?);
+    let memory = rt.memory().clone();
+    let processors = (0..buckets)
+        .map(|bucket| {
+            let prepared = Arc::clone(&prepared);
+            let a = a.clone();
+            let memory = memory.clone();
+            crate::pipeline::Processor::new(Vec::new(), move || {
+                let mut output = DenseGroups::with_index(
+                    &a,
+                    &memory,
+                    Some(GroupTable::NumericPair(
+                        crate::hash_table::NumericPairs::new(reversed),
+                    )),
+                );
+                let hint = prepared
+                    .iter()
+                    .map(|(partitions, ..)| partitions[bucket].len())
+                    .max()
+                    .unwrap_or(0);
+                if hint != 0
+                    && let Some(GroupTable::NumericPair(dst)) = output.index.as_mut()
+                {
+                    dst.reserve_groups(hint);
+                }
+                let mut pairs = Vec::new();
+                for (partitions, states, _) in prepared.iter() {
+                    let entries = &partitions[bucket];
+                    if entries.is_empty() {
+                        continue;
+                    }
+                    pairs.clear();
+                    pairs.reserve(entries.len());
+                    let mut pending = 0u64;
+                    let Some(GroupTable::NumericPair(dst)) = output.index.as_mut() else {
+                        unreachable!()
+                    };
+                    for &(group, packed) in entries {
+                        let next_id = dst.packed_keys().len() as u32;
+                        let (target, _) = dst.intern_packed(packed, next_id, &mut pending);
+                        pairs.push((group, target));
+                    }
+                    output.held.grow(pending)?;
+                    output.merge_states(states, &pairs)?;
+                }
+                Ok(output)
+            })
+        })
+        .collect();
+    crate::pipeline::run(workers, processors)
+}
+
+/**
+ * Merge `GroupTable::U64` partials whose keys all live in direct slot arrays without
+ * hashing or allocating 32-byte `StoredGroupKey` buffers. Each worker owns a contiguous
+ * key range `[start..end]` and drops source key vectors before merging.
+ */
+fn merge_direct_u64(
+    a: &Aggregate,
+    partials: Vec<DenseGroups>,
+    rt: &mut Runtime,
+    max_slots: usize,
+) -> Result<Vec<DenseGroups>> {
+    let workers = rt.query_settings().workers();
+    let sources: Vec<_> = partials
+        .into_iter()
+        .filter(|p| p.len() != 0)
+        .map(|p| {
+            let DenseGroups {
+                first,
+                states,
+                index,
+                mut held,
+                ..
+            } = p;
+            let (slots, null, freed) = match index {
+                Some(GroupTable::U64 {
+                    direct: Some(slots),
+                    null,
+                    keys,
+                    ..
+                }) => {
+                    let freed = (keys.len() * size_of::<u64>()) as u64;
+                    drop(keys);
+                    (slots, null, freed)
+                }
+                Some(GroupTable::Direct { values, null, keys }) => {
+                    let freed = (keys.len() * size_of::<u16>()) as u64;
+                    drop(keys);
+                    (values, null, freed)
+                }
+                _ => unreachable!(),
+            };
+            if freed != 0 {
+                held.shrink(freed);
+                held.settle();
+            }
+            (slots, null, first, states, held)
+        })
+        .collect();
+    if sources.is_empty() {
+        return Ok(vec![DenseGroups::new(a, rt.memory())]);
+    }
+    let sources = Arc::new(sources);
+    let chunk = max_slots.div_ceil(workers.max(1)).max(4096);
+    let jobs = (0..max_slots)
+        .step_by(chunk)
+        .map(|start| {
+            let sources = Arc::clone(&sources);
+            let memory = rt.memory().clone();
+            let a = a.clone();
+            let end = (start + chunk).min(max_slots);
+            crate::pipeline::Processor::new(Vec::new(), move || {
+                let mut output = DenseGroups::with_index(
+                    &a,
+                    &memory,
+                    Some(GroupTable::U64 {
+                        values: hashbrown::HashTable::new(),
+                        direct: None,
+                        time: None,
+                        null: None,
+                        keys: Vec::new(),
+                        bound: None,
+                        groups_at_last_bound: 0,
+                    }),
+                );
+                let mut scratch = Reservation::new(&memory);
+                scratch.grow(((end - start) * 3 * size_of::<u32>()) as u64)?;
+                let mut targets = vec![u32::MAX; end - start];
+                let mut pairs = Vec::with_capacity((end - start).min(8192));
+                for (slots, src_null, first, states, _) in sources.iter() {
+                    let Some(GroupTable::U64 { keys, null, .. }) = &mut output.index else {
+                        unreachable!()
+                    };
+                    pairs.clear();
+                    let before = keys.len();
+                    let track_first = output.track_first;
+                    if start == 0
+                        && let Some(src_gid) = *src_null
+                    {
+                        let target = match *null {
+                            Some(t) => {
+                                if track_first {
+                                    let seen = &mut output.first[t as usize];
+                                    *seen = (*seen)
+                                        .min(first.get(src_gid as usize).copied().unwrap_or(0));
+                                }
+                                t
+                            }
+                            None => {
+                                let t = keys.len() as u32;
+                                keys.push(0);
+                                *null = Some(t);
+                                if track_first {
+                                    output
+                                        .first
+                                        .push(first.get(src_gid as usize).copied().unwrap_or(0));
+                                }
+                                t
+                            }
+                        };
+                        pairs.push((src_gid, target));
+                    }
+                    let slice_end = end.min(slots.len());
+                    if start < slice_end {
+                        for (offset, &source) in slots[start..slice_end].iter().enumerate() {
+                            if source == u32::MAX {
+                                continue;
+                            }
+                            let target = &mut targets[offset];
+                            if *target == u32::MAX {
+                                *target = keys.len() as u32;
+                                keys.push((start + offset) as u64);
+                                if track_first {
+                                    output
+                                        .first
+                                        .push(first.get(source as usize).copied().unwrap_or(0));
+                                }
+                            } else if track_first {
+                                let seen = &mut output.first[*target as usize];
+                                *seen =
+                                    (*seen).min(first.get(source as usize).copied().unwrap_or(0));
+                            }
+                            pairs.push((source, *target));
+                        }
+                    }
+                    if pairs.is_empty() {
+                        continue;
+                    }
+                    let added = keys.len() - before;
+                    let per_group =
+                        size_of::<u64>() + if track_first { size_of::<u128>() } else { 0 };
+                    output.held.grow((added * per_group) as u64)?;
                     output.merge_states(states, &pairs)?;
                 }
                 Ok(output)
@@ -2100,6 +3908,13 @@ pub(super) fn merge_dense_groups<'e>(
         aggregates: a.aggregates.clone(),
         having: None,
     };
+    if partials
+        .iter()
+        .any(|p| matches!(p.index.as_ref(), Some(GroupTable::TextIntPair(_))))
+    {
+        let merged = merge_text_int_groups(&merge_plan, partials, rt)?;
+        return Ok(GroupRows::dense(a, env, merged));
+    }
     let local_groups = partials
         .iter()
         .fold(0usize, |total, partial| total.saturating_add(partial.len()));
@@ -2121,29 +3936,85 @@ pub(super) fn merge_dense_groups<'e>(
         let merged = merge_pair_grid(&merge_plan, partials, rt, base, width, size)?;
         return Ok(GroupRows::dense(a, env, merged));
     }
-    let direct_flat = local_groups <= DIRECT_FLAT_MERGE_MAX_GROUPS
+    if matches!(
+        partials.first().and_then(|p| p.index.as_ref()),
+        Some(GroupTable::NumericPair(_))
+    ) && partials.iter().all(|p| {
+        matches!(
+            &p.index,
+            Some(GroupTable::NumericPair(table)) if !table.has_overflow()
+        )
+    }) {
+        let merged = merge_numeric_pairs(&merge_plan, partials, rt)?;
+        return Ok(GroupRows::dense(a, env, merged));
+    }
+    if a.key_limit.is_none()
+        && local_groups >= PARTITIONED_MERGE_MIN_GROUPS
+        && partials.iter().all(|p| {
+            p.len() == 0
+                || matches!(
+                    &p.index,
+                    Some(GroupTable::U64 { values, direct: Some(_), .. }) if values.is_empty()
+                )
+                || matches!(&p.index, Some(GroupTable::Direct { values, .. }) if !values.is_empty())
+        })
+        && let Some(max_slots) = partials
+            .iter()
+            .filter_map(|p| match &p.index {
+                Some(GroupTable::U64 {
+                    direct: Some(slots),
+                    ..
+                }) => Some(slots.len()),
+                Some(GroupTable::Direct { values, .. }) if !values.is_empty() => Some(values.len()),
+                _ => None,
+            })
+            .max()
+        && max_slots > 0
+        && max_slots <= (1 << 18)
+        && max_slots <= local_groups.saturating_mul(2)
+    {
+        let merged = merge_direct_u64(&merge_plan, partials, rt, max_slots)?;
+        return Ok(GroupRows::dense(a, env, merged));
+    }
+    let time_direct_flat = local_groups <= DIRECT_FLAT_MERGE_MAX_GROUPS * 2
         && partials.iter().all(|partial| {
-            matches!(&partial.index, Some(GroupTable::U64 { direct, time, .. })
-                if direct.is_some() || time.as_ref().is_some_and(|index| index.active()))
+            matches!(&partial.index, Some(GroupTable::U64 { time, .. })
+                if time.as_ref().is_some_and(|index| index.active()))
         });
+    let direct_flat = time_direct_flat
+        || (local_groups <= DIRECT_FLAT_MERGE_MAX_GROUPS
+            && partials.iter().all(|partial| {
+                matches!(&partial.index, Some(GroupTable::U64 { direct, .. }) if direct.is_some())
+            }))
+        || (local_groups <= 49_152
+            && partials
+                .iter()
+                .all(|partial| matches!(&partial.index, Some(GroupTable::U64 { .. }))));
     if local_groups < PARTITIONED_MERGE_MIN_GROUPS || direct_flat {
         let merged = merge_dense_flat(&merge_plan, partials, rt)?;
         return Ok(GroupRows::dense(a, env, merged));
     }
     let workers = rt.query_settings().workers();
-    let buckets = workers.clamp(1, 64).next_power_of_two() * 4;
+    let buckets = (local_groups / 8_192)
+        .clamp(workers, workers.clamp(1, 64).next_power_of_two() * 4)
+        .next_power_of_two();
     let prepare = partials
         .into_iter()
         .map(|partial| {
             crate::pipeline::Processor::new(Vec::new(), move || {
                 let groups = partial.len();
-                let index = partial.index.expect("a dense partial has a group table");
+                let mut index = partial.index.expect("a dense partial has a group table");
                 let stored = index.stored_keys(groups);
+                let freed = index.release_after_stored_keys();
                 let mut partitions = (0..buckets).map(|_| Vec::new()).collect::<Vec<_>>();
                 for (group, key) in stored.iter().enumerate() {
                     partitions[key.partition() as usize & (buckets - 1)].push(group as u32);
                 }
                 let mut held = partial.held;
+                if freed != 0 {
+                    held.shrink(freed);
+                    held.settle();
+                }
                 held.grow(
                     (partitions.iter().map(Vec::len).sum::<usize>() * size_of::<u32>()
                         + stored.len() * size_of::<crate::hash_table::StoredGroupKey>())
@@ -2176,8 +4047,14 @@ pub(super) fn merge_dense_groups<'e>(
                     let mut pairs = Vec::new();
                     for &group in &source.partitions[bucket] {
                         let group = group as usize;
-                        let numeric = source.numeric.as_ref().and_then(|keys| keys[group]);
-                        let key_vals = if source.numeric.is_some() {
+                        let numeric = source.numeric.as_ref().map_or_else(
+                            || match source.stored[group] {
+                                crate::hash_table::StoredGroupKey::U64 { key, .. } => Some(key),
+                                _ => None,
+                            },
+                            |keys| keys[group],
+                        );
+                        let key_vals = if source.numeric.is_some() || source.keys.is_empty() {
                             &[] as &[Value]
                         } else {
                             source
@@ -2189,7 +4066,7 @@ pub(super) fn merge_dense_groups<'e>(
                             key_vals,
                             numeric,
                             &source.stored[group],
-                            source.first[group],
+                            source.first.get(group).copied().unwrap_or(0),
                             &mut pending,
                         )?;
                         pairs.push((group as u32, target));
@@ -2216,23 +4093,27 @@ pub(super) fn merge_dense_dictionary<'e>(
     env: Env<'e>,
     rt: &mut Runtime,
 ) -> Result<GroupRows<'e>> {
-    let mut output = DenseGroups::from_dictionary(a, dictionary, rt.memory())?;
-    let pairs = (0..dictionary.len() as u32)
-        .map(|group| (group, group))
-        .collect::<Vec<_>>();
-    for mut partial in partials {
-        for (target, first) in output.first.iter_mut().zip(partial.first) {
-            *target = (*target).min(first);
-        }
-        for (target, source) in output.states.iter_mut().zip(&mut partial.states) {
-            let before = target.heap_bytes();
-            target.merge_from(source.as_mut(), &pairs)?;
-            let after = target.heap_bytes();
-            if after > before {
-                output.held.grow((after - before) as u64)?;
+    let mut it = partials.into_iter();
+    let mut output = match it.next() {
+        Some(first) => first,
+        None => DenseGroups::from_dictionary(a, dictionary, rt.memory())?,
+    };
+    let mut remaining = it.peekable();
+    if remaining.peek().is_some() {
+        let pairs = (0..dictionary.len() as u32)
+            .map(|group| (group, group))
+            .collect::<Vec<_>>();
+        for mut partial in remaining {
+            for (target, first) in output.first.iter_mut().zip(partial.first) {
+                *target = (*target).min(first);
             }
+            output.merge_states_mut(&mut partial.states, &pairs, &mut partial.held)?;
         }
     }
+    for key in dictionary {
+        output.held.grow(row_bytes(key))?;
+    }
+    output.keys = dictionary.to_vec();
     Ok(GroupRows::dense(a, env, vec![output]))
 }
 
@@ -2242,6 +4123,12 @@ pub(super) fn merge_dense_flat(
     partials: Vec<DenseGroups>,
     rt: &mut Runtime,
 ) -> Result<Vec<DenseGroups>> {
+    if partials
+        .iter()
+        .any(|p| matches!(p.index.as_ref(), Some(GroupTable::TextIntPair(_))))
+    {
+        return merge_text_int_groups(a, partials, rt);
+    }
     let mut partials = partials.into_iter();
     let Some(mut output) = partials.next() else {
         return Ok(vec![DenseGroups::new(a, rt.memory())]);
@@ -2253,18 +4140,29 @@ pub(super) fn merge_dense_flat(
             keys,
             numeric,
             first,
+            track_first: _,
             seen_groups: _,
-            states,
+            mut states,
             index,
-            held,
+            mut held,
         } = partial;
         let index = index.expect("a dense partial has a group table");
         let temporary = (groups * size_of::<(u32, u32)>()) as u64;
         output.held.grow(temporary)?;
         let mut pairs = Vec::with_capacity(groups);
         let mut pending = 0u64;
+        let has_u64 =
+            numeric.is_some() || index.u64_keys().is_some() || index.direct_keys().is_some();
         for group in 0..groups {
-            let numeric_key = numeric.as_ref().and_then(|keys| keys[group]);
+            let numeric_key = if let Some(keys) = &numeric {
+                keys[group]
+            } else if let Some((keys, null)) = index.u64_keys() {
+                (null != Some(group as u32)).then_some(keys[group])
+            } else if let Some((keys, null)) = index.direct_keys() {
+                (null != Some(group as u32)).then_some(u64::from(keys[group]))
+            } else {
+                None
+            };
             if numeric_key
                 .zip(ceiling)
                 .is_some_and(|(key, bound)| key > bound)
@@ -2274,11 +4172,14 @@ pub(super) fn merge_dense_flat(
             if let Some(target) =
                 numeric_key.and_then(|key| output.index.as_ref()?.indexed_group(key))
             {
-                output.first[target as usize] = output.first[target as usize].min(first[group]);
+                if output.track_first {
+                    let seq = first.get(group).copied().unwrap_or(0);
+                    output.first[target as usize] = output.first[target as usize].min(seq);
+                }
                 pairs.push((group as u32, target));
                 continue;
             }
-            let key_vals = if numeric.is_some() {
+            let key_vals = if has_u64 {
                 &[] as &[Value]
             } else {
                 keys.get(group).map_or(&[] as &[Value], Vec::as_slice)
@@ -2287,12 +4188,12 @@ pub(super) fn merge_dense_flat(
                 key_vals,
                 numeric_key,
                 &index.stored_key(group),
-                first[group],
+                first.get(group).copied().unwrap_or(0),
                 &mut pending,
             )?;
             pairs.push((group as u32, target));
         }
-        output.merge_states(&states, &pairs)?;
+        output.merge_states_mut(&mut states, &pairs, &mut held)?;
         output.held.grow(pending)?;
         output.held.shrink(temporary);
         drop(held);
@@ -2553,6 +4454,7 @@ enum Groups {
     Dense {
         partitions: std::collections::VecDeque<DenseGroups>,
         position: usize,
+        shared_quantiles: Option<SharedQuantilePlan>,
     },
     External(external::ExternalGroups),
 }
@@ -2591,16 +4493,36 @@ impl<'e> GroupRows<'e> {
     }
 
     pub(super) fn dense(a: &'e Aggregate, env: Env<'e>, mut partitions: Vec<DenseGroups>) -> Self {
-        if let Some(limit) = a.key_limit
-            && let Some(bound) = partitions
+        if let Some(limit) = a.key_limit {
+            if let Some(bound) = partitions
                 .iter()
                 .filter_map(|part| part.key_ceiling(limit))
                 .min()
-        {
+            {
+                for part in &mut partitions {
+                    if let Some(keys) = &part.numeric {
+                        for (first, key) in part.first.iter_mut().zip(keys) {
+                            if key.is_some_and(|key| key > bound) {
+                                *first = u128::MAX;
+                            }
+                        }
+                    } else if let Some((keys, null)) =
+                        part.index.as_ref().and_then(GroupTable::u64_keys)
+                    {
+                        for (group, (first, &key)) in part.first.iter_mut().zip(keys).enumerate() {
+                            if null != Some(group as u32) && key > bound {
+                                *first = u128::MAX;
+                            }
+                        }
+                    }
+                }
+            }
             for part in &mut partitions {
-                if let Some(keys) = &part.numeric {
-                    for (first, key) in part.first.iter_mut().zip(keys) {
-                        if key.is_some_and(|key| key > bound) {
+                if let Some(GroupTable::TextIntPair(table)) = &part.index
+                    && table.bound_key().is_some()
+                {
+                    for (group, first) in part.first.iter_mut().enumerate() {
+                        if table.exceeds_bound(group) {
                             *first = u128::MAX;
                         }
                     }
@@ -2613,6 +4535,7 @@ impl<'e> GroupRows<'e> {
             Groups::Dense {
                 partitions: partitions.into(),
                 position: 0,
+                shared_quantiles: shared_quantile_plan(a),
             },
         )
     }
@@ -2642,6 +4565,7 @@ impl<'e> GroupRows<'e> {
                 Groups::Dense {
                     partitions,
                     position,
+                    shared_quantiles,
                 } => {
                     let Some(part) = partitions.front_mut() else {
                         return Ok(None);
@@ -2656,19 +4580,23 @@ impl<'e> GroupRows<'e> {
                     if part.first.get(group) == Some(&u128::MAX) {
                         continue;
                     }
-                    let mut row = match &part.numeric {
-                        Some(keys) => {
-                            vec![numeric_group_value(&self.a.group_types[0], keys[group])]
-                        }
-                        None => part
-                            .index
+                    let mut row = if let Some(key) = part.u64_key_at(group) {
+                        vec![numeric_group_value(&self.a.group_types[0], key)]
+                    } else {
+                        part.index
                             .as_ref()
                             .and_then(|index| index.packed_pair_values(group))
-                            .unwrap_or_else(|| std::mem::take(&mut part.keys[group])),
+                            .unwrap_or_else(|| std::mem::take(&mut part.keys[group]))
                     };
-                    for state in &mut part.states {
-                        row.push(state.finalize(group, &mut ctx)?);
-                    }
+                    let mut agg_vals = Vec::with_capacity(part.states.len());
+                    finalize_dense_states(
+                        &mut part.states,
+                        group,
+                        shared_quantiles.as_ref(),
+                        &mut ctx,
+                        &mut agg_vals,
+                    )?;
+                    row.extend(agg_vals);
                     row
                 }
                 Groups::Generic { .. } | Groups::External(_) => {
@@ -2762,9 +4690,11 @@ impl<'e> GroupRows<'e> {
             && let Groups::Dense {
                 partitions,
                 position,
+                shared_quantiles,
             } = &mut self.groups
         {
             let key_count = self.a.group_types.len();
+            let mut agg_vals = Vec::new();
             let mut ctx = EvalCtx {
                 rt,
                 env: self.env,
@@ -2782,6 +4712,34 @@ impl<'e> GroupRows<'e> {
                 }
                 // Plain numeric states can return their consecutive groups in one copy.
                 // A routed partition may contain holes belonging to another worker.
+                if count == 0
+                    && let Some(GroupTable::TextIntPair(table)) = &part.index
+                {
+                    let limit = (byte_limit as usize / (schema.len() * 16)).clamp(1, 8192);
+                    let range = group..part.len().min(group + limit);
+                    if part
+                        .first
+                        .get(range.clone())
+                        .is_none_or(|first| !first.contains(&u128::MAX))
+                        && let Some(results) = part
+                            .states
+                            .iter()
+                            .map(|state| state.numeric_results(range.clone()))
+                            .collect::<Option<Vec<_>>>()
+                    {
+                        ctx.rt.check_deadline()?;
+                        let keys = table.result_columns(&self.a.group_types, range.clone())?;
+                        let columns = keys
+                            .into_iter()
+                            .chain(results)
+                            .map(|values| Some(Column::new(Arc::new(values))))
+                            .collect();
+                        let block = Block::new(schema, columns, range.len())?;
+                        held.grow(block.allocated_bytes())?;
+                        *position = range.end;
+                        return Ok(Some(block.with_reservation(held)));
+                    }
+                }
                 if count == 0
                     && let Some(GroupTable::NumericPair(table)) = &part.index
                 {
@@ -2811,9 +4769,23 @@ impl<'e> GroupRows<'e> {
                     }
                 }
                 if count == 0
-                    && let [ty @ (DataType::UInt64 | DataType::DateTime(_))] =
-                        self.a.group_types.as_slice()
-                    && let Some(numeric) = &part.numeric
+                    && let [
+                        ty @ (DataType::UInt64
+                        | DataType::DateTime(_)
+                        | DataType::IPv4
+                        | DataType::UInt32
+                        | DataType::UInt16
+                        | DataType::Date
+                        | DataType::UInt8
+                        | DataType::Bool),
+                    ] = self.a.group_types.as_slice()
+                    && (part.numeric.is_some()
+                        || part.index.as_ref().and_then(GroupTable::u64_keys).is_some()
+                        || part
+                            .index
+                            .as_ref()
+                            .and_then(GroupTable::direct_keys)
+                            .is_some())
                 {
                     let limit = (byte_limit as usize / (schema.len() * 16)).clamp(1, 8192);
                     let end = part.len().min(group + limit);
@@ -2827,17 +4799,76 @@ impl<'e> GroupRows<'e> {
                             .iter()
                             .map(|state| state.numeric_results(range.clone()))
                             .collect::<Option<Vec<_>>>()
-                        && let Some(keys) = match ty {
-                            DataType::DateTime(zone) => numeric[range.clone()]
-                                .iter()
-                                .map(|key| key.map(|v| v as u32))
-                                .collect::<Option<Vec<_>>>()
-                                .map(|v| ColumnBuffer::from_datetime(v, zone.clone())),
-                            _ => numeric[range.clone()]
+                        && let Some(keys) = if let Some(numeric) = &part.numeric {
+                            match ty {
+                                DataType::DateTime(zone) => numeric[range.clone()]
+                                    .iter()
+                                    .map(|key| key.map(|v| v as u32))
+                                    .collect::<Option<Vec<_>>>()
+                                    .map(|v| ColumnBuffer::from_datetime(v, zone.clone())),
+                                DataType::IPv4 | DataType::UInt32 => numeric[range.clone()]
+                                    .iter()
+                                    .map(|key| key.map(|v| v as u32))
+                                    .collect::<Option<Vec<_>>>()
+                                    .and_then(|v| ColumnBuffer::from_u32(ty, v).ok()),
+                                DataType::Date => numeric[range.clone()]
+                                    .iter()
+                                    .map(|key| key.map(|v| v as u16))
+                                    .collect::<Option<Vec<_>>>()
+                                    .map(ColumnBuffer::from_dates),
+                                DataType::UInt16 | DataType::UInt8 | DataType::Bool => numeric
+                                    [range.clone()]
                                 .iter()
                                 .copied()
                                 .collect::<Option<Vec<_>>>()
-                                .map(ColumnBuffer::from_u64),
+                                .and_then(|v| ColumnBuffer::from_unsigned(ty, v).ok()),
+                                _ => numeric[range.clone()]
+                                    .iter()
+                                    .copied()
+                                    .collect::<Option<Vec<_>>>()
+                                    .map(ColumnBuffer::from_u64),
+                            }
+                        } else if let Some((keys, null)) =
+                            part.index.as_ref().and_then(GroupTable::u64_keys)
+                            && null.is_none_or(|gid| !range.contains(&(gid as usize)))
+                        {
+                            let slice = &keys[range.clone()];
+                            match ty {
+                                DataType::DateTime(zone) => Some(ColumnBuffer::from_datetime(
+                                    slice.iter().map(|&v| v as u32).collect(),
+                                    zone.clone(),
+                                )),
+                                DataType::IPv4 | DataType::UInt32 => ColumnBuffer::from_u32(
+                                    ty,
+                                    slice.iter().map(|&v| v as u32).collect(),
+                                )
+                                .ok(),
+                                DataType::Date => Some(ColumnBuffer::from_dates(
+                                    slice.iter().map(|&v| v as u16).collect(),
+                                )),
+                                DataType::UInt16 | DataType::UInt8 | DataType::Bool => {
+                                    ColumnBuffer::from_unsigned(ty, slice.to_vec()).ok()
+                                }
+                                _ => Some(ColumnBuffer::from_u64(slice.to_vec())),
+                            }
+                        } else if let Some((keys, null)) =
+                            part.index.as_ref().and_then(GroupTable::direct_keys)
+                            && null.is_none_or(|gid| !range.contains(&(gid as usize)))
+                        {
+                            let slice = &keys[range.clone()];
+                            match ty {
+                                DataType::Date => Some(ColumnBuffer::from_dates(slice.to_vec())),
+                                DataType::UInt16 | DataType::UInt8 | DataType::Bool => {
+                                    ColumnBuffer::from_unsigned(
+                                        ty,
+                                        slice.iter().map(|&v| u64::from(v)).collect(),
+                                    )
+                                    .ok()
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
                         }
                     {
                         ctx.rt.check_deadline()?;
@@ -2859,8 +4890,8 @@ impl<'e> GroupRows<'e> {
                     continue;
                 }
                 let (keys, results) = buffers.split_at_mut(key_count);
-                if let Some(numeric) = &part.numeric {
-                    keys[0].push(numeric_group_value(&self.a.group_types[0], numeric[group]))?;
+                if let Some(key) = part.u64_key_at(group) {
+                    keys[0].push(numeric_group_value(&self.a.group_types[0], key))?;
                 } else if let Some(pair) = part
                     .index
                     .as_ref()
@@ -2874,8 +4905,15 @@ impl<'e> GroupRows<'e> {
                         column.push(value)?;
                     }
                 }
-                for (state, column) in part.states.iter_mut().zip(results) {
-                    column.push(state.finalize(group, &mut ctx)?)?;
+                finalize_dense_states(
+                    &mut part.states,
+                    group,
+                    shared_quantiles.as_ref(),
+                    &mut ctx,
+                    &mut agg_vals,
+                )?;
+                for (value, column) in agg_vals.drain(..).zip(results) {
+                    column.push(value)?;
                 }
                 count += 1;
                 if count % 64 == 0 {
@@ -3306,7 +5344,7 @@ fn parse_record(a: &Aggregate, mut input: &[u8]) -> Result<AggRecord> {
     })
 }
 
-fn is_row_count_only(a: &Aggregate) -> bool {
+pub(super) fn is_row_count_only(a: &Aggregate) -> bool {
     // Exhaustive destructuring forces new fields to be considered before using the
     // count shortcut. The input is counted separately; collations affect neither an
     // empty grouping key nor a zero-argument count.
@@ -4703,9 +6741,18 @@ impl DistinctSet {
                 )));
             }
             if let Some(seen) = &mut self.dense_unsigned {
-                for_each_u64(&args[0], |_, key| {
-                    seen.insert_unsigned(key, held).map(|_| ())
-                })?;
+                if let Some((buffer, selection)) = args[0].buffer()
+                    && let view = buffer.view()
+                    && view.nulls.is_none()
+                    && let ColumnView::UInt64(values) = view.values
+                    && let Some(values) = selection.contiguous(values)
+                {
+                    seen.insert_unsigned_slice(values, held)?;
+                } else {
+                    for_each_u64(&args[0], |_, key| {
+                        seen.insert_unsigned(key, held).map(|_| ())
+                    })?;
+                }
                 return Ok(Vec::new());
             }
         }
@@ -4764,6 +6811,74 @@ impl DistinctSet {
                 }
             }
             DistinctValues::I64(values) => {
+                if !RETAIN
+                    && let Some((view, selection)) = &buffer
+                    && view.nulls.is_none()
+                {
+                    macro_rules! ingest_signed_distinct {
+                        ($slice:expr) => {{
+                            if let Some(contiguous) = selection.contiguous($slice) {
+                                if !contiguous.is_empty() {
+                                    let (low, high) = contiguous.iter().fold(
+                                        (i64::MAX, i64::MIN),
+                                        |(lo, hi), &n| {
+                                            let v = i64::from(n);
+                                            (lo.min(v), hi.max(v))
+                                        },
+                                    );
+                                    let span = (high as i128 - low as i128) as u128;
+                                    if span <= 262_144 {
+                                        let words = (span as usize >> 6) + 1;
+                                        let mut bits = vec![0u64; words];
+                                        for &n in contiguous {
+                                            let off = (i64::from(n) - low) as usize;
+                                            bits[off >> 6] |= 1u64 << (off & 63);
+                                        }
+                                        let mut added = 0u64;
+                                        for (w_idx, mut word) in bits.into_iter().enumerate() {
+                                            while word != 0 {
+                                                let tz = word.trailing_zeros() as usize;
+                                                let key = low + ((w_idx << 6) | tz) as i64;
+                                                if values.insert(key) {
+                                                    added += size_of::<i64>() as u64;
+                                                }
+                                                word &= word - 1;
+                                            }
+                                        }
+                                        held.grow(added)?;
+                                        return Ok(retained);
+                                    }
+                                    let mut cache_key = [0i64; 64];
+                                    let mut cache_valid = [false; 64];
+                                    let mut added = 0u64;
+                                    for &n in contiguous {
+                                        let key = i64::from(n);
+                                        let slot = ((key as u64)
+                                            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                                            >> 58) as usize;
+                                        if cache_valid[slot] && cache_key[slot] == key {
+                                            continue;
+                                        }
+                                        cache_key[slot] = key;
+                                        cache_valid[slot] = true;
+                                        if values.insert(key) {
+                                            added += size_of::<i64>() as u64;
+                                        }
+                                    }
+                                    held.grow(added)?;
+                                }
+                                return Ok(retained);
+                            }
+                        }};
+                    }
+                    match view.values {
+                        ColumnView::Int8(s) => ingest_signed_distinct!(s),
+                        ColumnView::Int16(s) => ingest_signed_distinct!(s),
+                        ColumnView::Int32(s) => ingest_signed_distinct!(s),
+                        ColumnView::Int64(s) => ingest_signed_distinct!(s),
+                        _ => {}
+                    }
+                }
                 for row in 0..rows {
                     let inserted = if is_null(row) {
                         !std::mem::replace(&mut self.null, true)
@@ -4782,6 +6897,34 @@ impl DistinctSet {
                 }
             }
             DistinctValues::F64(values) => {
+                if !RETAIN
+                    && let Some((view, selection)) = &buffer
+                    && view.nulls.is_none()
+                    && let ColumnView::Float64(slice) = view.values
+                    && let Some(contiguous) = selection.contiguous(slice)
+                {
+                    let mut cache_key = [0u64; 64];
+                    let mut cache_valid = [false; 64];
+                    let mut added = 0u64;
+                    for &v in contiguous {
+                        let bits = if v.is_nan() {
+                            f64::NAN.to_bits()
+                        } else {
+                            v.to_bits()
+                        };
+                        let slot = (bits.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize;
+                        if cache_valid[slot] && cache_key[slot] == bits {
+                            continue;
+                        }
+                        cache_key[slot] = bits;
+                        cache_valid[slot] = true;
+                        if values.insert(bits) {
+                            added += size_of::<u64>() as u64;
+                        }
+                    }
+                    held.grow(added)?;
+                    return Ok(retained);
+                }
                 for row in 0..rows {
                     let inserted = if is_null(row) {
                         !std::mem::replace(&mut self.null, true)
@@ -4804,6 +6947,28 @@ impl DistinctSet {
                 }
             }
             DistinctValues::String(values) => {
+                if !RETAIN
+                    && buffer
+                        .as_ref()
+                        .is_some_and(|(view, _)| view.nulls.is_none())
+                {
+                    let mut added = 0u64;
+                    if argument
+                        .map_string_cycles(|_, key| {
+                            if !values.contains(key) {
+                                added += (size_of::<Box<[u8]>>() + key.len()) as u64;
+                                values.insert(key.into());
+                            }
+                            Ok(())
+                        })?
+                        .is_some()
+                    {
+                        if added != 0 {
+                            held.grow(added)?;
+                        }
+                        return Ok(retained);
+                    }
+                }
                 for row in 0..rows {
                     let inserted = if is_null(row) {
                         !std::mem::replace(&mut self.null, true)

@@ -8,11 +8,9 @@ navigation:
 
 # Model Context Protocol (MCP)
 
-The CoordinatorDB Model Context Protocol (MCP) server provides tools that AI agents can use to search, browse, and read CoordinatorDB documentation. The server is hosted at `https://mcp.coordinatordb.com/mcp` over Streamable HTTP, is read-only, and requires no authentication.
+The CoordinatorDB MCP server exposes read-only tools for searching, browsing, and reading documentation over Streamable HTTP at `https://mcp.coordinatordb.com/mcp` (no authentication required).
 
-## Set up CoordinatorDB MCP
-
-Choose your MCP client below to connect to the CoordinatorDB documentation MCP server.
+## Client Setup
 
 <Tabs>
   <Tab title="Cursor">
@@ -110,19 +108,8 @@ The server exposes the following [MCP tools](https://modelcontextprotocol.io/doc
 | `get_page` | Read the clean Markdown of a documentation page or a single `#section`, together with its heading outline. |
 | `list_pages` | Browse one level of the `/docs` page tree with titles and descriptions. |
 
-## Other AI-ready resources
+## Other Resources
 
-If your workflow does not use MCP, you can also consume the documentation directly:
-
-- **[Agent Setup](./agent-setup.mdx)** — configure your coding agent for CoordinatorDB in one prompt.
-- **Ask AI** — open **Ask AI** in the header or right rail to ask questions directly on the site.
-- **Copy page / View as Markdown** — copy any page as clean Markdown from the right rail.
-- **[llms.txt](/llms.txt)** and **[llms-full.txt](/llms-full.txt)** — compact index and full Markdown bundle of the documentation.
+- **[Agent Setup](./agent-setup.mdx)** — one-prompt agent configuration.
+- **[llms.txt](/llms.txt)** and **[llms-full.txt](/llms-full.txt)** — compact index and full Markdown bundle.
 - **[MCP Server Card](/.well-known/mcp/server-card.json)** and **[Agent Skills](/.well-known/agent-skills/index.json)** — machine-readable discovery descriptors.
-
-## See also
-
-- [Agent Setup](./agent-setup.mdx)
-- [Quickstart](../get-started/quickstart.mdx)
-- [HTTP SQL API](../server/http-api.mdx)
-- [CLI Overview](../clients/cli/overview.mdx)

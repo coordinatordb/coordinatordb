@@ -8,29 +8,25 @@ navigation:
 
 # Events, Logs, and Observability
 
-These datasets mirror real production traffic and operational telemetry: public GitHub event streams, Linux system logs, the top one million web domains, e-commerce clickstreams, cluster failure traces, and developer discussions. Use them to investigate incidents, search error logs, inspect JSON feeds, and follow user journeys.
+Event streams, system logs, ranked domains, clickstreams, cluster traces, and developer Q&A archives.
 
 <Columns cols={2}>
   <Card title="GitHub Archive Events" icon="github" href="./github-archive.mdx">
-    223K real GitHub events from a single hour in compressed JSON for inspecting pushes, stars, pull requests, and active repositories.
+    223K rows. One hour of public GitHub events in compressed JSON.
   </Card>
   <Card title="Linux Server Syslog (LogHub)" icon="linux" href="./linux-syslog.mdx">
-    25.5K real Linux system log lines inside a TAR.GZ archive for parsing daemon events and hunting failed login attempts.
+    25.5K rows. Linux system log lines inside a TAR.GZ archive.
   </Card>
   <Card title="Tranco Top 1M Websites" icon="globe" href="./tranco.mdx">
-    One million ranked internet domains inside a ZIP archive for exploring web traffic rankings and top-level domain trends.
+    1M rows. Ranked internet domains inside a ZIP archive.
   </Card>
   <Card title="E-commerce User Events" icon="workflow" href="./ecommerce-events.mdx">
-    885K online store view, cart, and purchase events in Parquet for tracking shopping journeys, conversions, and top brands.
+    885K rows. Store view, cart, and purchase events in Parquet.
   </Card>
   <Card title="HDFS Distributed Logs" icon="scroll-text" href="./hdfs-logs.mdx">
-    575K labeled cluster log sequences in JSON Lines for detecting failures and searching error traces.
+    575K rows. Labeled cluster log sequences in JSON Lines.
   </Card>
   <Card title="Stack Overflow Posts" icon="code" href="./stackoverflow.mdx">
-    1M developer questions and answers in Parquet with topic tags for searching discussions and tracking technology trends.
+    1M rows. Developer questions, answers, and tags in Parquet.
   </Card>
 </Columns>
-
-## Explore Other Categories
-
-- Browse all categories on the [Sample Datasets](../sample-datasets.mdx) overview.

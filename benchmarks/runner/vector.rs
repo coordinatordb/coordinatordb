@@ -116,7 +116,7 @@ const CASES: &[Case] = &[
 
 pub fn run(root: &Path, config: Config, include_qdrant: bool) -> Result<bool> {
     let coordinator_engine = if include_qdrant {
-        "Memory"
+        "VectorStore"
     } else {
         "MergeColumns"
     };
@@ -254,9 +254,9 @@ fn start(root: &Path, directory: &Path) -> Result<Coordinator> {
     Coordinator::start(root, directory, ports[0], ports[1])
 }
 
-fn prepare(coordinator: &Coordinator, rows: u64, use_memory: bool) -> Result<()> {
-    let storage_clause = if use_memory {
-        "ENGINE = Memory"
+fn prepare(coordinator: &Coordinator, rows: u64, use_vectorstore: bool) -> Result<()> {
+    let storage_clause = if use_vectorstore {
+        "ENGINE = VectorStore"
     } else {
         "ENGINE = MergeColumns ORDER BY id SETTINGS index_step = 8192"
     };

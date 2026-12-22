@@ -361,6 +361,18 @@ pub trait AggregateFunction: std::fmt::Debug + Send + Sync {
     }
 
     /**
+     * Whether repeating identical input rows cannot change the finalized result
+     * (idempotent under row multiplicity: `min`, `max`, `uniqExact`, etc.).
+     *
+     * Defaults to `false` (fail-closed) so only aggregates whose mathematical
+     * semantics are provably invariant to duplicate rows opt in. The planner uses
+     * this to eliminate redundant `Distinct` or key-only `Aggregate` inputs.
+     */
+    fn is_duplicate_insensitive(&self) -> bool {
+        false
+    }
+
+    /**
      * Whether the result of this aggregate is a group state, a value of an
      * `AggregateFunction` type that a later `-Merge` folds with other states: the `-State`
      * combinator (`sumState`, `sumMergeState`). Such a call cannot have an aggregate
@@ -388,6 +400,29 @@ pub trait AggregateFunction: std::fmt::Debug + Send + Sync {
         let _ = params;
         self.merges_in_any_order(args, collation)
     }
+
+    /**
+     * Whether merging partial states in ascending input-partition order (`left` before
+     * `right`) produces the exact same result as folding every row sequentially.
+     *
+     * Defaults to [`Self::merges_in_any_order`]. Associative order-sensitive aggregates
+     * (such as `argMin` and `argMax`) override this so local parallel scan workers can
+     * fold contiguous morsel ranges and merge in worker order.
+     */
+    fn merges_in_order(&self, args: &[DataType], collation: Collation) -> bool {
+        self.merges_in_any_order(args, collation)
+    }
+
+    /** Whether partial states of this parameterized call may merge in ascending scan order. */
+    fn merges_in_order_with_params(
+        &self,
+        params: &[AggregateParam],
+        args: &[DataType],
+        collation: Collation,
+    ) -> bool {
+        self.merges_in_any_order_with_params(params, args, collation)
+            || (params.is_empty() && self.merges_in_order(args, collation))
+    }
 }
 
 /** An aggregate call bound to its argument types: the result type and the accumulator factory. */
@@ -407,12 +442,23 @@ pub trait TupleExtremum {
 /** State of all groups for one aggregate call, allocated independently of individual groups. */
 pub trait GroupAggregate: Send + Sync {
     fn as_any(&self) -> &dyn std::any::Any;
+    /** Optional mutable downcast for zero-copy owned partial merges. */
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        None
+    }
+    /** True when this aggregate slot is satisfied by a shared leader state in the same query. */
+    fn is_noop_follower(&self) -> bool {
+        false
+    }
     fn tuple_extremum(&mut self) -> Option<&mut dyn TupleExtremum> {
         None
     }
-    /** Native running sums, and their denominators for a mean. A caller updating
-     * these totals must preserve argument order within each group. */
-    fn float_totals(&mut self) -> Option<(&mut [f64], Option<&mut [u64]>)> {
+    /**
+     * Native running sums, optional mean denominators, and optional non-null seen flags
+     * for `Nullable` wrappers. A caller updating these totals must preserve argument order
+     * within each group and set `seen[g] = true` whenever at least one non-null value is added.
+     */
+    fn float_totals(&mut self) -> Option<(&mut [f64], Option<&mut [u64]>, Option<&mut [bool]>)> {
         None
     }
     /** Native per-group row counters for unfiltered `count()` calls that count every row. */
@@ -443,7 +489,26 @@ pub trait GroupAggregate: Send + Sync {
         self.step_groups_block(&rows, args, ctx)
     }
     fn merge_from(&mut self, other: &dyn GroupAggregate, pairs: &[(u32, u32)]) -> Result<()>;
+    /** Merge from an owned partial that may transfer large buffers without copying. */
+    fn merge_from_mut(
+        &mut self,
+        other: &mut dyn GroupAggregate,
+        pairs: &[(u32, u32)],
+    ) -> Result<()> {
+        self.merge_from(other, pairs)
+    }
     fn finalize(&mut self, group: usize, ctx: &mut dyn FnContext) -> Result<Value>;
+    /**
+     * Evaluate multiple exact `Float64` quantile levels for `group` in one pass when supported.
+     * Returns `None` for aggregates that do not store exact float samples.
+     */
+    fn finalize_exact_float_quantiles(
+        &mut self,
+        _group: usize,
+        _levels: &[f64],
+    ) -> Option<Vec<Value>> {
+        None
+    }
     /** Return consecutive finalized groups when their results already have a native column representation. */
     fn numeric_results(&self, _range: std::ops::Range<usize>) -> Option<ColumnBuffer> {
         None
@@ -563,6 +628,11 @@ pub trait AggregateKernel: std::fmt::Debug + Send + Sync {
         None
     }
 
+    /** If this kernel is a single-level exact `Float64` quantile, return its level in `[0, 1]`. */
+    fn exact_float_quantile_level(&self) -> Option<f64> {
+        None
+    }
+
     /** Whether adjacent equal keys can be reduced before merging across storage parts. */
     fn supports_ordered_runs(&self) -> bool {
         false
@@ -637,6 +707,19 @@ pub trait AggregateAccumulator: Send + Sync + std::any::Any {
     }
 
     /**
+     * Merge a batch of compatible in-memory states from parallel scan workers using up to
+     * `workers` threads. Returns `false` (leaving all states untouched) to fall back to
+     * sequential [`merge_local`](Self::merge_local) or state merging.
+     */
+    fn merge_parallel(
+        &mut self,
+        _others: &mut [Box<dyn AggregateAccumulator>],
+        _workers: usize,
+    ) -> bool {
+        false
+    }
+
+    /**
      * Fold one row's (post-FILTER, post-DISTINCT) arguments into the group state.
      *
      * # Errors
@@ -648,6 +731,15 @@ pub trait AggregateAccumulator: Send + Sync + std::any::Any {
     /** Fold a single argument under a row mask without constructing selected
      * addresses. Return false with the state untouched for unsupported inputs. */
     fn step_masked(&mut self, _value: &Column, _mask: &Column) -> bool {
+        false
+    }
+
+    /**
+     * Fold a pre-reduced non-null `Float64` `(sum, count)` batch directly into the
+     * accumulator without materializing an intermediate `Float64` column.
+     * Return `false` with state untouched for unsupported accumulators.
+     */
+    fn step_f64_sum_count(&mut self, _sum: f64, _count: u64) -> bool {
         false
     }
 

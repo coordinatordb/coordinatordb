@@ -1,6 +1,6 @@
 ---
 title: "Tutorials and Example Datasets"
-description: "Get started with CoordinatorDB using 34 real-world datasets across Excel workbooks, archives, Parquet, JSON, and CSV for search, logs, maps, finance, IoT, graphs, open data, and 100M-row benchmarks."
+description: "34 hosted sample datasets in Excel, ZIP/TAR.GZ archives, Parquet, JSON, and CSV loadable directly via url()."
 language: en
 navigation:
   label: "Sample Datasets"
@@ -8,35 +8,28 @@ navigation:
 
 # Tutorials and Example Datasets
 
-We have a lot of resources to help you get started and learn how CoordinatorDB works:
-
-- If you have not installed CoordinatorDB yet, follow the [Installation](./installation.mdx) guide or the [Quickstart](./quickstart.mdx) to start a local server in a minute.
-- Every server ships with a built-in [Browser Playground](../guides/getting-started/browser-playground.mdx), so you can load remote datasets, search records, and explore results right from your browser.
-- Every dataset below is hosted on `datasets.coordinatordb.com` and loads directly from its URL — including Excel workbooks, ZIP and TAR.GZ archives, Parquet files, compressed JSON, and CSV — with no manual downloads required.
-- If you are looking for a quick place to start, try the [New York City taxi data](./sample-datasets/nyc-taxi.mdx) tutorial or [UN World Population Prospects](./sample-datasets/un-population.mdx), or browse any category below.
-
-We have built tutorials around 34 real-world datasets covering diverse workloads inside a single database — public registries and spreadsheets, application logs, financial ticks, IoT sensors, GPS tracks, full-text search, AI benchmarks, connected graphs, and 100M+ row benchmarks. The sample dataset categories include:
+34 sample datasets hosted on `datasets.coordinatordb.com` (Parquet, CSV, JSON Lines, Excel workbooks, ZIP and TAR.GZ archives). Each loads directly from SQL with `url()` — no manual download required.
 
 <Columns cols={2}>
   <Card title="Public records & open data" icon="database" href="./sample-datasets/analytics.mdx">
-    5 datasets covering UN demographics in Excel, UK property sales, retail invoices, global climate & energy, and packaged foods.
+    5 datasets: UN World Population, UK property sales, retail invoices, CO₂ & energy, and Open Food Facts.
   </Card>
   <Card title="Events, logs & observability" icon="scroll-text" href="./sample-datasets/product-logs.mdx">
-    6 datasets covering GitHub activity feeds, Linux server logs, top 1M web domains, store clicks, cluster failures, and developer Q&A.
+    6 datasets: GitHub Archive, Linux syslog, Tranco 1M domains, e-commerce events, HDFS logs, and Stack Overflow.
   </Card>
   <Card title="Time series, finance & IoT" icon="flame" href="./sample-datasets/time-series.mdx">
-    5 datasets covering Bitcoin tick trades, European power grids, smart electricity meters, air quality sensors, and daily weather.
+    5 datasets: Binance BTC/USDT ticks, European power grid, household smart meters, air quality, and NOAA daily weather.
   </Card>
   <Card title="Maps & location data" icon="globe" href="./sample-datasets/geospatial.mdx">
-    7 datasets covering marine ship tracks, US traffic accidents, city bike rides, global power plants, world cities, taxi zones, and earthquakes.
+    7 datasets: Marine AIS, US accidents, Citi Bike, power plants, GeoNames cities, NYC Yellow Taxi, and USGS earthquakes.
   </Card>
   <Card title="Search & AI knowledge bases" icon="search" href="./sample-datasets/ai-search.mdx">
-    6 datasets covering AI chat trees, financial news, reasoning benchmarks, Wikipedia articles, biomedical Q&A, and ML papers.
+    6 datasets: OpenAssistant, financial news, MMLU-Pro, Simple Wikipedia, PubMedQA, and ML ArXiv papers.
   </Card>
   <Card title="Graphs & networks" icon="git-branch" href="./sample-datasets/graphs.mdx">
-    3 network datasets mapping global airline routes, crypto trust webs, 16.5M US patent citations, and California road intersections.
+    3 datasets: OpenFlights routes, Bitcoin trust networks, and 16.5M US patent citations & California roads.
   </Card>
   <Card title="Scale & benchmarks" icon="gauge" href="./sample-datasets/benchmarks.mdx">
-    2 large multi-file datasets with 100M+ rows for testing ingestion speed, disk compression, and low memory usage.
+    2 datasets: NOAA multi-year weather (190.2M rows) and NYC Yellow Taxi 2015 (107.5M rows).
   </Card>
 </Columns>

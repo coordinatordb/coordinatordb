@@ -138,6 +138,10 @@ impl RowExpr for CompiledRowExpr {
                 .collect()
         })
     }
+
+    fn eval_expr(&self) -> Option<&EvalExpr> {
+        Some(&self.expr)
+    }
 }
 
 /**

@@ -1,0 +1,72 @@
+---
+title: "SQL Values (sql_values)"
+description: "Ingest parenthesized SQL tuple lists like (1, 'a'), (2, 'b') directly from files, streams, or inline text."
+language: en
+navigation:
+  label: "sql_values"
+---
+
+# SQL Values (`sql_values`)
+
+`sql_values` is an **input-only** format that parses parenthesized SQL tuple rows such as `(1, 'Ada'), (2, 'Grace')`, including constant SQL expressions, SQL comments, and quoted or dollar-quoted strings.
+
+| Input | Output | Auto-Detected Extension |
+| :---: | :---: | --- |
+| ✅ | 🚫 | `.values` |
+
+## Reading SQL Values
+
+Parse inline SQL tuple lists with `format()`:
+
+```sql
+SELECT *
+FROM format(
+    'sql_values',
+    'id UInt64, name String, active Bool',
+    '(1, ''Ada'', true), (2, ''Grace'', false)'
+);
+```
+
+::: sql-output
+| id | name | active |
+| ---: | --- | --- |
+| 1 | Ada | true |
+| 2 | Grace | false |
+:::
+
+Query a `.values` file stored inside `user_files` (extension `.values` is detected automatically):
+
+```sql
+SELECT *
+FROM file('seed_rows.values')
+LIMIT 10;
+```
+
+## Loading SQL Values into a Table
+
+Stream a `.values` file or generated tuple list via CLI stdin or HTTP POST:
+
+```bash
+cat seed_rows.values | coordinator-db --query "INSERT INTO users FORMAT sql_values"
+```
+
+```bash
+curl -X POST --data-binary @seed_rows.values \
+  "http://127.0.0.1:24702/?query=INSERT%20INTO%20users%20FORMAT%20sql_values"
+```
+
+Or inline inside an `INSERT` statement (do not put a semicolon immediately after the format name):
+
+```sql
+INSERT INTO users (id, name) FORMAT sql_values
+(1, 'Ada'),
+(2, 'Grace')
+```
+
+## Parsing Rules
+
+- **Delimiters**: Tuples are enclosed in `(...)` and may be separated by commas, whitespace, or newlines. Optional trailing semicolons are ignored.
+- **Comments**: Line comments (`-- ...`, `// ...`, `# ...`, `#!...`) and nested block comments (`/* ... */`) are supported both between and inside tuples.
+- **Strings and escaping**: Supports single-quoted (`'...'`), double-quoted, backtick-quoted, and dollar-quoted (`$tag$...$tag$`) literals, as well as doubled quotes (`''`) and backslash escapes.
+- **Valid UTF-8**: Input must be valid UTF-8 and must contain at least one parenthesized row.
+- **SQL `VALUES` vs `FORMAT sql_values`**: For standard `INSERT INTO t VALUES (...)` syntax, see [`INSERT` Statement](../statements/insert.mdx).

@@ -1,0 +1,62 @@
+---
+title: "Binary Column Blocks (binary_column_blocks)"
+description: "Transfer data at full speed between CoordinatorDB servers using self-describing, uncompressed native columnar blocks."
+language: en
+navigation:
+  label: "binary_column_blocks"
+---
+
+# Binary Column Blocks (`binary_column_blocks`)
+
+`binary_column_blocks` is CoordinatorDB's native columnar interchange format. It writes a length-free sequence of self-describing, uncompressed columnar blocks carrying column names, exact SQL types, and binary column buffers — making it the fastest lossless format for moving data between CoordinatorDB servers.
+
+| Input | Output | Auto-Detected Extension |
+| :---: | :---: | --- |
+| ✅ | ✅ | `.native` |
+
+## Reading `.native` Files
+
+Query a `.native` (or `.native.zst` / `.native.gz`) file inside `user_files` without passing an explicit schema:
+
+```sql
+SELECT count(*) AS rows, sum(amount) AS total
+FROM file('orders.native');
+```
+
+## Exporting and Reloading Tables
+
+Export a table snapshot to a `.native` file and load it into another table or server:
+
+```bash
+# Export
+coordinator-db --query "SELECT * FROM orders ORDER BY id FORMAT binary_column_blocks" > orders.native
+
+# Reload
+cat orders.native | coordinator-db --query "INSERT INTO orders FORMAT binary_column_blocks"
+```
+
+Over HTTP POST:
+
+```bash
+curl -X POST --data-binary @orders.native \
+  "http://127.0.0.1:24702/?query=INSERT%20INTO%20orders%20FORMAT%20binary_column_blocks"
+```
+
+## Streaming Between Servers with Zstd
+
+Because `binary_column_blocks` is uncompressed on the wire, pipe it through `zstd` when transferring across a network:
+
+```bash
+coordinator-db --host 10.0.0.10 \
+  --query "SELECT * FROM orders WHERE order_date >= '2026-04-01' FORMAT binary_column_blocks" \
+  | zstd -3 \
+  | zstdcat \
+  | coordinator-db --host 10.0.0.20 \
+    --query "INSERT INTO orders FORMAT binary_column_blocks"
+```
+
+## Notes
+
+- **Lossless types**: Preserves every CoordinatorDB data type verbatim — including `DateTime64`, `Decimal`, `UUID`, `Nullable`, `LowCardinality`, `Array`, `Map`, `Tuple`, `JSON`, `Variant`, `Dynamic`, and `AggregateFunction` states.
+- **Concatenation**: Because the format is a sequence of self-describing blocks without a global footer, multiple `.native` streams with matching schemas can be concatenated directly.
+- **When to use Parquet instead**: Use `binary_column_blocks` for CoordinatorDB-to-CoordinatorDB transfers and backups. Use [Parquet](./parquet/parquet.mdx) or [Arrow IPC](./arrow/arrow-file.mdx) when sharing columnar files with external engines such as Spark, DuckDB, or Pandas.

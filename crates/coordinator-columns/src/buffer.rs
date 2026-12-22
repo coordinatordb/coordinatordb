@@ -1322,6 +1322,15 @@ impl Data {
                 ends.push(bytes.len());
             }
             (
+                Data::Strings { ends, bytes },
+                Data::Dictionary {
+                    nullable: false, ..
+                },
+            ) => {
+                bytes.extend_from_slice(other.bytes_of(row));
+                ends.push(bytes.len());
+            }
+            (
                 Data::Nullable { nulls, inner },
                 Data::Nullable {
                     nulls: other_nulls,
@@ -1510,6 +1519,17 @@ impl Data {
                 }
             }
             Data::Strings { .. } | Data::Bitmaps { .. } => {
+                for &row in rows {
+                    let bytes = self.bytes_of(row as usize);
+                    write_var_uint(bytes.len() as u64, out);
+                    out.extend_from_slice(bytes);
+                }
+            }
+            Data::Dictionary {
+                keys,
+                nullable: false,
+                ..
+            } if matches!(keys.as_ref(), Data::Strings { .. }) => {
                 for &row in rows {
                     let bytes = self.bytes_of(row as usize);
                     write_var_uint(bytes.len() as u64, out);
@@ -1866,7 +1886,7 @@ impl ColumnBuffer {
      * buffer; offsets record the end of each string, including empty strings. */
     pub fn from_string_rows(rows: usize, mut append: impl FnMut(usize, &mut Vec<u8>)) -> Self {
         let mut ends = Offsets::U32(Vec::with_capacity(rows));
-        let mut bytes = Vec::new();
+        let mut bytes = Vec::with_capacity(rows.saturating_mul(16));
         for row in 0..rows {
             append(row, &mut bytes);
             ends.push(bytes.len());
@@ -1927,6 +1947,16 @@ impl ColumnBuffer {
         Self {
             ty: DataType::Int32,
             data: Data::Int32(values),
+            cycles: Vec::new(),
+            low_cardinality: false,
+        }
+    }
+
+    /** Build an Int8 column from its native values. */
+    pub fn from_i8(values: Vec<i8>) -> Self {
+        Self {
+            ty: DataType::Int8,
+            data: Data::Int8(values),
             cycles: Vec::new(),
             low_cardinality: false,
         }
@@ -2011,6 +2041,76 @@ impl ColumnBuffer {
             }
         } else {
             Data::UInt8(values)
+        };
+        Ok(Self {
+            ty: ty.clone(),
+            data,
+            cycles: Vec::new(),
+            low_cardinality: false,
+        })
+    }
+
+    /**
+     * Build a plain `DataType::String` column backed by a compact `u8`-indexed dictionary.
+     *
+     * Keeps the declared `DataType::String` schema intact while avoiding per-row string byte
+     * storage when accumulating low-cardinality string inputs.
+     *
+     * # Panics
+     *
+     * Panics in debug builds if `keys` is not a plain `DataType::String` buffer.
+     */
+    pub fn from_string_dict_u8(keys: ColumnBuffer, codes: Vec<u8>) -> Self {
+        debug_assert!(matches!(keys.data, Data::Strings { .. }));
+        Self {
+            ty: DataType::String,
+            data: Data::Dictionary {
+                keys: Box::new(keys.data),
+                codes: Codes::U8(codes),
+                nullable: false,
+                index: DictionaryIndex::default(),
+            },
+            cycles: Vec::new(),
+            low_cardinality: false,
+        }
+    }
+
+    /**
+     * Build a plain `DataType::String` column backed by a compact `u16`-indexed dictionary.
+     *
+     * # Panics
+     *
+     * Panics in debug builds if `keys` is not a plain `DataType::String` buffer.
+     */
+    pub fn from_string_dict_u16(keys: ColumnBuffer, codes: Vec<u16>) -> Self {
+        debug_assert!(matches!(keys.data, Data::Strings { .. }));
+        Self {
+            ty: DataType::String,
+            data: Data::Dictionary {
+                keys: Box::new(keys.data),
+                codes: Codes::U16(codes),
+                nullable: false,
+                index: DictionaryIndex::default(),
+            },
+            cycles: Vec::new(),
+            low_cardinality: false,
+        }
+    }
+
+    /** Build a 16-bit unsigned column (`UInt16` or `Date`) from known non-NULL values. */
+    pub fn from_u16(ty: &DataType, values: Vec<u16>) -> Result<Self> {
+        if !matches!(ty.remove_nullable(), DataType::UInt16 | DataType::Date) {
+            return Err(Error::internal(format!(
+                "cannot build a 16-bit unsigned column of type {ty}"
+            )));
+        }
+        let data = if matches!(ty, DataType::Nullable(_)) {
+            Data::Nullable {
+                nulls: vec![0; values.len()],
+                inner: Box::new(Data::UInt16(values)),
+            }
+        } else {
+            Data::UInt16(values)
         };
         Ok(Self {
             ty: ty.clone(),
@@ -2285,6 +2385,84 @@ impl ColumnBuffer {
             .last()
             .filter(|cycle| cycle.end == self.len())
             .map(|_| self.cycles.as_slice())
+    }
+
+    /**
+     * Append `rows` values generated from a part-verified repeating string `cycle` starting
+     * at phase `first % cycle.len()`, recording the [`StringCycle`] metadata so downstream
+     * filters and aggregators avoid scanning or re-hashing every repeated row.
+     *
+     * # Errors
+     *
+     * Returns `INTERNAL_ERROR` if the buffer is not a plain `DataType::String` column or if
+     * `cycle` is empty when `rows > 0`.
+     */
+    pub fn append_string_cycle(
+        &mut self,
+        cycle: &[Vec<u8>],
+        first: usize,
+        rows: usize,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        if self.ty != DataType::String || cycle.is_empty() {
+            return Err(Error::internal(
+                "expected a plain string column and non-empty cycle",
+            ));
+        }
+        let start = self.len();
+        let period = rows.min(cycle.len());
+        let first = first % cycle.len();
+        for i in 0..period {
+            self.push_bytes(&cycle[(first + i) % cycle.len()])?;
+        }
+        let Data::Strings { ends, bytes } = &mut self.data else {
+            return Err(Error::internal("expected plain string storage"));
+        };
+        if period < rows {
+            let base = start.checked_sub(1).map_or(0, |row| ends.end(row));
+            let byte_count = bytes.len() - base;
+            let added = byte_count.saturating_mul(rows / period);
+            if let Some(end) = bytes.len().checked_add(added) {
+                bytes.reserve(added);
+                ends.reserve(rows - period);
+                if end > u32::MAX as usize
+                    && let Offsets::U32(offsets) = ends
+                {
+                    *ends = Offsets::U64(offsets.iter().map(|&offset| u64::from(offset)).collect());
+                }
+            }
+            let mut copied = period;
+            while copied < rows {
+                let shift = bytes.len() - base;
+                let append = copied.min(rows - copied);
+                let end = ends.end(start + append - 1);
+                bytes.extend_from_within(base..end);
+                macro_rules! repeat_ends {
+                    ($offsets:expr, $ty:ty) => {{
+                        let at = $offsets.len();
+                        $offsets.extend_from_within(start..start + append);
+                        for offset in &mut $offsets[at..] {
+                            *offset += shift as $ty;
+                        }
+                    }};
+                }
+                match ends {
+                    Offsets::U32(v) => repeat_ends!(v, u32),
+                    Offsets::U64(v) => repeat_ends!(v, u64),
+                }
+                copied += append;
+            }
+        }
+        if self.cycles.last().map_or(0, |cycle| cycle.end) == start {
+            self.cycles.push(StringCycle {
+                start,
+                period,
+                end: start + rows,
+            });
+        }
+        Ok(())
     }
 
     /** Borrow the dense column storage without constructing per-row values. */

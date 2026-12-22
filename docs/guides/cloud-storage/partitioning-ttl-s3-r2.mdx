@@ -8,9 +8,7 @@ navigation:
 
 # Scale Large Tables with Partitioning, TTL, and Tiered Storage
 
-Once a table grows into hundreds of millions or billions of rows, keeping everything uncompressed on one local NVMe drive gets expensive and slow.
-
-CoordinatorDB lets you combine four tools so recent data stays blazing fast on NVMe while older data compresses tightly, moves to AWS S3 or Cloudflare R2, and expires automatically.
+Combine monthly partitions, column compression codecs, `TTL` rules, and NVMe-to-S3/R2 tiered storage to keep recent partitions on local NVMe while moving or expiring older data automatically.
 
 ## 1. Configure Hot NVMe + Cold Object Storage (`config.xml`)
 

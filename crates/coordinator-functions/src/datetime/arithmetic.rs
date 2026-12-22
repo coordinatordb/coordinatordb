@@ -470,6 +470,29 @@ pub(crate) fn start_interval_block(
                     }
                     _ => seconds.iter().map(floor).collect(),
                 }
+            } else if let coordinator_columns::RowSelection::Indices(indices) = selection {
+                match step {
+                    60 => indices
+                        .iter()
+                        .map(|&i| seconds[i as usize] / 60 * 60)
+                        .collect(),
+                    3600 => indices
+                        .iter()
+                        .map(|&i| seconds[i as usize] / 3600 * 3600)
+                        .collect(),
+                    86400 => indices
+                        .iter()
+                        .map(|&i| seconds[i as usize] / 86400 * 86400)
+                        .collect(),
+                    step if step.is_power_of_two() => indices
+                        .iter()
+                        .map(|&i| seconds[i as usize] & !(step - 1))
+                        .collect(),
+                    _ => indices
+                        .iter()
+                        .map(|&i| floor(&seconds[i as usize]))
+                        .collect(),
+                }
             } else {
                 (0..args[0].len())
                     .map(|row| floor(&seconds[selection.source_row(row)]))

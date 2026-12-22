@@ -300,6 +300,12 @@ fn length(call: &Call, args: &[DataType]) -> Result<(Body, DataType)> {
     check_json_args(call, args, false)?;
     Ok((
         body(|values| {
+            if values.len() == 1 {
+                let n = values[0]
+                    .as_bytes()
+                    .map_or(0, coordinator_types::json_container_length);
+                return Ok(Value::UInt64(n));
+            }
             Ok(Value::UInt64(container_length(selected(
                 &values[0],
                 &values[1..],
@@ -317,10 +323,9 @@ fn container_length(node: Option<JsonNode>) -> u64 {
     }
 }
 
-/** Count root members directly from borrowed documents. Repeated documents
- * identified by the input column only need to be parsed once. */
+/** Count root members directly from borrowed documents without allocating a parsed tree. */
 pub(crate) fn root_lengths(input: &coordinator_columns::Column) -> Result<Vec<u64>> {
-    let length = |bytes: &[u8]| container_length(parse_json(bytes).ok());
+    let length = coordinator_types::json_container_length;
     if let Some(values) = input.map_string_cycles(|_, bytes| Ok(length(bytes)))? {
         return Ok(values);
     }

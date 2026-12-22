@@ -29,11 +29,4 @@ CREATE DATABASE [IF NOT EXISTS] database_name;
 - CoordinatorDB starts with two built-in databases: `default` (for your tables) and `system` (read-only metadata).
 - Database names are case-sensitive and cannot be `TEMPORARY`.
 - Creating a database requires `<create>` privilege on `<database>.*` (or `<admin>true</admin>`) when `users.xml` is enabled.
-- Remove a database and all of its tables with [`DROP DATABASE`](./drop.mdx).
-
-## See Also
-
-- [USE](./use.mdx)
-- [SHOW](./show.mdx)
-- [DROP](./drop.mdx)
-- [Files on Disk](../../operations/storage/files.mdx)
+- Remove a database and all of its tables with [`DROP DATABASE`](./drop.mdx). See [Files on Disk](../../operations/storage/files.mdx) for container layout.

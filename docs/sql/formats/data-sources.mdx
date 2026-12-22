@@ -1,0 +1,203 @@
+---
+title: "Data Sources"
+description: "Read local files with file(), object storage with s3() and r2(), remote endpoints with url(), streaming INSERT payloads with input(), and multiple tables with merge()."
+language: en
+navigation:
+  label: "Data Sources"
+---
+
+# Data Sources
+
+Table functions let you read data straight in the `FROM` clause without creating a table first.
+
+## Local Files with `file()`
+
+`file()` reads local files inside the server's `user_files` directory (relative paths only; `..` and absolute paths are rejected for security):
+
+```sql
+file(path [, format] [, structure] [, compression])
+```
+
+- `path`: relative path, glob pattern, or `Array(String)` of paths.
+- `format`: optional format name (guessed from the extension when omitted).
+- `structure`: optional SQL schema (`'id UInt64, name String'`); inferred automatically when omitted.
+- `compression`: `'auto'` (default), `'none'`, `'gzip'`, or `'zstd'`.
+
+```sql
+SELECT id, name
+FROM file('users.csv', 'csv_with_column_names')
+ORDER BY id;
+```
+
+Use `filesystem([path])` to list files and sizes inside `user_files` without reading their contents:
+
+```sql
+SELECT name, type, size
+FROM filesystem()
+WHERE type = 'regular'
+ORDER BY name;
+```
+
+### Multiple Files and Glob Patterns
+
+`file()` reads many files in a single query using shell-style glob patterns or an `Array(String)` of paths:
+
+| Pattern | Meaning | Example |
+| --- | --- | --- |
+| `*` | Any characters inside one directory name | `'logs/*.parquet'` |
+| `**` | Any number of nested subdirectories | `'logs/**/*.jsonl.gz'` |
+| `?` | Any single character (except `/`) | `'part_?.csv'` |
+| `{a,b}` | Match any item in the list | `'2026/{01,02,03}/*.parquet'` |
+| `{start..end}` | Integer range up to 100,000 values (preserves zero-padding such as `{01..03}`) | `'part_{01..10}.csv'` |
+
+```sql
+SELECT count(*) AS total_rows, sum(amount) AS total_amount
+FROM file('exports/orders_*.parquet');
+
+SELECT *
+FROM file(['exports/jan.csv', 'exports/feb.csv'], 'csv_with_column_names')
+ORDER BY id;
+```
+
+Matched files are read in lexicographical path order. When `structure` is omitted, CoordinatorDB infers the schema from the first matching file and applies it to the rest.
+
+## Remote Endpoints with `url()`
+
+`url()` reads remote datasets over `http://` and `https://` across streaming formats (with automatic `.gz` / `.zst` decompression), random-access formats (`parquet`, `arrow_file`, `xlsx`), and archives (`.zip`, `.tar`, `.tar.gz`/`.tgz`, `.tar.zst`/`.tzst`, `.7z`):
+
+```sql
+url(URL [, format] [, structure] [, compression])
+```
+
+```sql
+-- Streaming compressed JSON Lines
+SELECT id, amount
+FROM url(
+    'https://example.com/orders.jsonl.gz',
+    'json_lines',
+    'id UInt64, amount Float64'
+)
+LIMIT 10;
+
+-- Remote Parquet via HTTP Range requests with column projection pushdown
+SELECT id, amount
+FROM url('https://example.com/orders.parquet')
+WHERE amount > 100;
+
+-- Remote Excel workbook with sheet and cell range selection
+SELECT *
+FROM url('https://example.com/report.xlsx')
+SETTINGS xlsx_sheet = 'Sales', xlsx_range = 'A1:D100';
+
+-- Query matching files inside a remote archive using `::`
+SELECT *
+FROM url('https://example.com/bundle.zip :: data/part_*.csv', 'csv_with_column_names');
+
+SELECT *
+FROM url('https://example.com/logs.tar.gz :: 2026/{01..03}/*.jsonl');
+```
+
+- Pass an explicit `structure` to avoid the extra preview HTTP `GET` request used for schema inference.
+- `url()` supports all built-in input formats, including `parquet`, `arrow_file`, `arrow_stream`, and `xlsx` (using HTTP `Range` requests with column projection pushdown when supported by the server, or automatically falling back to a bounded temporary spool limited by `max_input_temp_file_bytes`), as well as `.zip`, `.tar`, `.tar.gz`/`.tgz`, `.tar.zst`/`.tzst`, and `.7z` archives via `archive_url :: member_glob` syntax (or without `::` for single-file archives).
+
+## Object Storage with `s3()`, `r2()`, `s3Cluster()`, and `r2Cluster()`
+
+Query files stored in AWS S3, S3-compatible stores (MinIO, Ceph, GCS S3 interop), or Cloudflare R2 directly inside SQL without creating tables first, and export query results back to object storage with `INSERT INTO FUNCTION`:
+
+```sql
+-- Named connection declared under <connections> in config.xml
+SELECT _file, count(*) AS rows, sum(amount) AS revenue
+FROM r2('r2_lake', 'orders/2026/{01..12}/*.parquet')
+GROUP BY _file
+ORDER BY _file;
+
+-- Inline URL with trailing SETTINGS (secrets are redacted in logs and system tables)
+SELECT *
+FROM s3(
+    's3://my-bucket/events/*.jsonl.gz',
+    SETTINGS region = 'us-east-1', access_key_id = 'AKIA...', secret_access_key = '...'
+);
+
+-- Export query results directly to Parquet on R2
+INSERT INTO FUNCTION r2('r2_lake', 'exports/summary.parquet', 'parquet')
+SELECT region, sum(amount) AS total
+FROM orders
+GROUP BY region;
+```
+
+- **All formats, spreadsheets, archives & compression**: streams CSV, TSV, JSON Lines, Protobuf, MessagePack, and NumPy with automatic `.gz` / `.zst` decompression; reads `parquet`, `arrow_file`, and `xlsx` via HTTP Range requests with footer prefetching and column projection pushdown; and extracts `.zip`, `.tar`, `.tar.gz`/`.tgz`, `.tar.zst`/`.tzst`, and `.7z` archive members via `archive_key :: member_glob` syntax.
+- **Globs & parallelism**: supports `*`, `**`, `?`, `{a,b}`, and `{N..M}` expansion with parallel multi-object reading; select hidden virtual columns `_file`, `_path`, and `_size` explicitly when needed.
+- **Cluster execution**: `s3Cluster('default', ...)` and `r2Cluster('default', ...)` list matching objects once on the coordinator, balance keys by byte size across live shards, and stream-merge results (or export in parallel with `{shard}` placeholders).
+- **Security**: inspect configured `<connections>` without credentials via `SELECT * FROM system.storage_connections;`. Inline `secret_access_key` and `session_token` values are automatically redacted to `'***'` in server logs, `system.running_queries`, and `system.client_history`; `credentials_from_env` is allowed only in `config.xml` and rejected in inline SQL.
+
+See [Query and Export S3 and Cloudflare R2 with SQL](../../guides/cloud-storage/query-s3-and-r2-with-sql.mdx) for the full configuration and usage walkthrough.
+
+## Transforming Streams with `input()`
+
+Use `input('col1 Type1, ...')` inside `INSERT INTO ... SELECT` to filter, cast, or reshape incoming formatted data on the fly without staging it in a temporary table:
+
+```sql
+CREATE TABLE orders (id UInt64, customer String, amount Int64) ORDER BY id;
+
+INSERT INTO orders (id, customer, amount)
+SELECT id, upper(raw_name), amount * 100
+FROM input('id UInt64, raw_name String, amount Int64')
+WHERE amount > 0
+FORMAT csv
+1,ada,10
+2,grace,-5
+3,linus,25
+```
+
+```sql
+SELECT id, customer, amount FROM orders ORDER BY id;
+```
+
+::: sql-output
+| id | customer | amount |
+| ---: | --- | ---: |
+| 1 | ADA | 1000 |
+| 3 | LINUS | 2500 |
+:::
+
+`input()` streams batches in one pass, so blocking operations (`ORDER BY`, `GROUP BY`, `JOIN`, `DISTINCT`, `LIMIT`, window functions) are not allowed on `input()`.
+
+## Querying Matching Tables with `merge()`
+
+`merge([database,] 'tables_regexp')` queries every table whose name matches a regular expression as one unified table and adds a `_table` column showing the source table name:
+
+```sql
+CREATE TABLE events_jan (id UInt64, amount Int64) ORDER BY id;
+CREATE TABLE events_feb (id UInt64, amount Int64) ORDER BY id;
+
+INSERT INTO events_jan VALUES (1, 100), (2, 150);
+INSERT INTO events_feb VALUES (3, 200);
+
+SELECT _table, count(*) AS rows, sum(amount) AS total
+FROM merge('^events_.*')
+GROUP BY _table
+ORDER BY _table;
+```
+
+::: sql-output
+| _table | rows | total |
+| --- | ---: | ---: |
+| events_feb | 1 | 200 |
+| events_jan | 2 | 250 |
+:::
+
+## Inline Strings with `format()`
+
+`format(format_name, [structure,] data)` parses a constant formatted string directly in SQL:
+
+```sql
+SELECT *
+FROM format('tsv_with_column_names', 'id\tname\n1\tAda\n2\tGrace\n');
+```
+
+::: sql-output
+| id | name |
+| ---: | --- |
+| 1 | Ada |
+| 2 | Grace |
+:::

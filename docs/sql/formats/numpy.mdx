@@ -1,0 +1,71 @@
+---
+title: "NumPy (numpy)"
+description: "Read and write NumPy .npy binary arrays directly for numeric columns, boolean labels, and nested vector embeddings."
+language: en
+navigation:
+  label: "numpy"
+---
+
+# NumPy (`numpy`)
+
+The `numpy` format reads and writes standard NumPy `.npy` binary array files natively, mapping 1D arrays to scalar columns and multi-dimensional arrays to nested `Array(...)` columns.
+
+| Input | Output | Auto-Detected Extension |
+| :---: | :---: | --- |
+| ✅ | ✅ | `.npy` |
+
+## Shape and Dtype Mapping
+
+The first axis of the `.npy` array becomes table rows, and remaining axes become nested `Array(...)` dimensions:
+
+| NumPy Shape & Dtype | CoordinatorDB Column Type |
+| --- | --- |
+| `(N,)` of `float64` | `Float64` |
+| `(N,)` of `bool` | `Bool` |
+| `(N, 384)` of `float32` | `Array(Float32)` |
+| `(N, 8, 8)` of `uint8` | `Array(Array(UInt8))` |
+
+Supported scalar dtypes: `Int8`, `Int16`, `Int32`, `Int64`, `UInt8`, `UInt16`, `UInt32`, `UInt64`, `Float16`, `Float32`, `Float64`, and `Bool` (little-endian, big-endian, and native byte orders are supported on read).
+
+## Reading `.npy` Files
+
+Query a `.npy` file inside `user_files` (inferred column name is `array`):
+
+```sql
+SELECT array
+FROM file('embeddings.npy')
+LIMIT 5;
+```
+
+Load a `.npy` file into a table from `user_files`, CLI stdin, or HTTP POST:
+
+```sql
+CREATE TABLE item_vectors (embedding Array(Float32)) ORDER BY tuple();
+
+INSERT INTO item_vectors
+SELECT array FROM file('embeddings.npy');
+```
+
+```bash
+cat embeddings.npy | coordinator-db --query "INSERT INTO item_vectors (embedding) FORMAT numpy"
+```
+
+## Exporting to `.npy`
+
+`FORMAT numpy` outputs **exactly one column** at a time (a numeric, `Bool`, or uniform nested `Array(...)` column):
+
+```bash
+# Export a 1D Float64 column
+coordinator-db --query "SELECT score FROM predictions ORDER BY id FORMAT numpy" > scores.npy
+
+# Export a 2D Float32 embedding matrix
+coordinator-db --query "SELECT embedding FROM item_vectors FORMAT numpy" > embeddings.npy
+```
+
+## Notes and Limits
+
+- **Single column only**: Selecting more than one column with `FORMAT numpy` fails because a `.npy` file stores a single homogeneous array.
+- **Rectangular nested arrays**: When exporting an `Array(...)` column, every row must have the same inner dimensions.
+- **Fortran-order input**: `.npy` files saved with `order='F'` are supported by spooling to a temporary file bounded by `max_input_temp_file_bytes` (default `1 GiB`). Standard C-order (`order='C'`) streams sequentially without spooling.
+
+For Python `np.save` and `np.load` examples, see [Exchange ML Data with NumPy](../../guides/binary/exchange-ml-data-with-numpy.mdx).

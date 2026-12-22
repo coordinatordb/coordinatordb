@@ -1,0 +1,79 @@
+---
+title: "csv"
+description: "Read and write headerless Comma-Separated Values (RFC 4180) with automatic .csv extension detection and schema inference."
+language: en
+navigation:
+  label: "csv"
+---
+
+# `csv`
+
+| Input | Output | Auto-Detected Extension |
+| :---: | :---: | --- |
+| ✅ | ✅ | `.csv` |
+
+## Description
+
+The `csv` format reads and writes RFC 4180 comma-separated values without a header row. When no explicit schema is provided on input, CoordinatorDB infers column types and assigns positional names (`c1`, `c2`, `...`).
+
+For files with header rows, see [`csv_with_column_names`](./csv-with-column-names.mdx) and [`csv_with_column_names_and_types`](./csv-with-column-names-and-types.mdx).
+
+## Example Usage
+
+### Reading and Parsing
+
+Query a headerless `.csv` file under `user_files` with an explicit schema:
+
+```sql
+SELECT id, name
+FROM file('users.csv', 'csv', 'id UInt64, name String')
+ORDER BY id;
+```
+
+Parse inline CSV text with `format()`:
+
+```sql
+SELECT *
+FROM format('csv', 'id UInt64, name String', '1,"Ada"\n2,"Grace"\n');
+```
+
+::: sql-output
+| id | name |
+| ---: | --- |
+| 1 | Ada |
+| 2 | Grace |
+:::
+
+### Inserting Data
+
+```bash
+cat users.csv | coordinator-db --query "INSERT INTO users FORMAT csv"
+```
+
+### Exporting Data
+
+```bash
+coordinator-db --query "SELECT id, name FROM users ORDER BY id FORMAT csv" > users.csv
+```
+
+Example output:
+
+```text
+1,"Ada"
+2,"Grace"
+```
+
+## Format Rules
+
+- Fields are separated by `,`; input accepts `\n`, `\r\n`, and `\r`, and output writes `\n`.
+- Fields containing commas, quotes, or newlines are wrapped in double quotes (`"..."`), with internal quotes doubled (`""`).
+- On input, unquoted `\N`, `NULL`, and empty fields parse as `NULL` (for non-nullable `String` columns, an unquoted empty field becomes `''`).
+- On output, `NULL` is written as `\N` and empty strings as `""`.
+
+## Tips
+
+- **Explicit schema for production loads**: auto-inference samples up to 8 MiB or 10,000 rows; pass an explicit `structure` string to avoid type mismatches on later rows.
+- **Reshape on ingest with `input()`**: use `INSERT INTO t SELECT ... FROM input(...) FORMAT csv_with_column_names` to clean or filter columns without a staging table.
+- **Compression**: `.csv.gz` and `.csv.zst` decompress automatically in `file()` and `url()`.
+- **TTY safety**: CSV output writes raw bytes inside quoted strings; redirect CLI exports to a file (`> out.csv`) or pipe.
+- **Repeated analytics**: load frequently queried CSV datasets into a `MergeColumns` table or convert to [Parquet](../parquet/parquet.mdx).

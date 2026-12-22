@@ -1,0 +1,281 @@
+---
+title: "Deploy CoordinatorDB on Kubernetes with Helm"
+description: "Run standalone or multi-shard Raft CoordinatorDB clusters on Kubernetes using Helm with persistent volumes, RBAC, TLS, an nginx HTTP proxy sidecar, and S3/R2 storage tiering."
+language: en
+navigation:
+  label: "Deploy on Kubernetes (Helm)"
+---
+
+# Deploy CoordinatorDB on Kubernetes with Helm
+
+Deploy CoordinatorDB on Kubernetes (`>= 1.24`) as a single node or as a multi-shard cluster with an embedded Raft metastore using the Helm chart in [`coordinatordb/coordinatordb-helm`](https://github.com/coordinatordb/coordinatordb-helm).
+
+The chart runs as non-root (`UID/GID 10001`) with `readOnlyRootFilesystem: true`, stores `.cdb` containers on per-pod `PersistentVolumeClaim`s, and handles CoordinatorDB's loopback-only HTTP architecture cleanly.
+
+## 1. Quick Standalone Deployment
+
+Install the chart directly from GHCR (OCI, Helm `>= 3.8`) or from the Helm repository:
+
+<Tabs>
+  <Tab title="GHCR (OCI)">
+    ```bash
+    helm install coordinatordb oci://ghcr.io/coordinatordb/charts/coordinatordb \
+      --namespace coordinatordb \
+      --create-namespace
+    ```
+  </Tab>
+
+  <Tab title="Helm Repository">
+    ```bash
+    helm repo add coordinatordb https://coordinatordb.github.io/coordinatordb-helm
+    helm repo update
+
+    helm install coordinatordb coordinatordb/coordinatordb \
+      --namespace coordinatordb \
+      --create-namespace
+    ```
+  </Tab>
+</Tabs>
+
+Verify the pod is ready and run the built-in connection test:
+
+```bash
+kubectl rollout status statefulset/coordinatordb -n coordinatordb
+helm test coordinatordb -n coordinatordb
+```
+
+Open an interactive SQL console inside pod `0`:
+
+```bash
+kubectl exec -it -n coordinatordb coordinatordb-0 -c coordinatordb -- coordinator-db client
+```
+
+## 2. Production Security: RBAC (`users.xml`), TLS, and Memory Limits
+
+Before exposing CoordinatorDB to applications or outside the cluster, enable `users.xml` authentication, native TCP TLS, and explicit memory caps (`maxServerMemory` at ~70–80% of the container memory limit so large sorts and `GROUP BY` spill to disk cleanly instead of hitting OOM).
+
+Generate a SHA-256 password hash and create a Kubernetes `Secret` holding `users.xml`:
+
+```bash
+HASH="$(printf '%s' 'strong-random-password' | shasum -a 256 | awk '{print $1}')"
+
+cat <<EOF | kubectl -n coordinatordb create secret generic coordinatordb-users --from-file=users.xml=/dev/stdin
+<coordinator>
+  <roles>
+    <role>
+      <name>reader</name>
+      <select><table>*.*</table></select>
+    </role>
+  </roles>
+  <users>
+    <user>
+      <name>admin</name>
+      <password_sha256>${HASH}</password_sha256>
+      <admin>true</admin>
+    </user>
+  </users>
+</coordinator>
+EOF
+```
+
+Reference `coordinatordb-users` (and any `cert-manager` / `kubernetes.io/tls` Secret for native TCP TLS) in `values.yaml`:
+
+```yaml
+persistence:
+  enabled: true
+  size: 100Gi
+
+resources:
+  requests:
+    cpu: "2"
+    memory: 4Gi
+  limits:
+    cpu: "4"
+    memory: 8Gi
+
+config:
+  limits:
+    maxServerMemory: 6G
+    maxQueryTimeSec: "300"
+
+auth:
+  enabled: true
+  existingSecret: coordinatordb-users
+
+tls:
+  enabled: true
+  existingSecret: coordinatordb-native-tls
+```
+
+Apply the configuration:
+
+```bash
+helm upgrade --install coordinatordb oci://ghcr.io/coordinatordb/charts/coordinatordb \
+  --namespace coordinatordb \
+  -f values.yaml
+```
+
+## 3. Expose HTTP SQL API and Playground Behind `httpProxy` and Ingress
+
+By design, CoordinatorDB binds its HTTP listener (`:24702`) strictly to loopback (`127.0.0.1`). A standard Kubernetes `Service` pointing directly to port `24702` of the database container cannot reach a loopback-only socket.
+
+To connect Go, JavaScript / TypeScript, Rust, or JDBC clients (or open `/play`) from other pods or through an HTTPS `Ingress`, enable `httpProxy.enabled: true` alongside `auth.enabled: true`. The chart injects a non-root `nginx-unprivileged` sidecar with proxy buffering disabled and WebSocket upgrade support for `/play/session/<id>/terminal`:
+
+```yaml
+auth:
+  enabled: true
+  existingSecret: coordinatordb-users
+
+config:
+  http:
+    playground:
+      enabled: true
+
+httpProxy:
+  enabled: true
+
+ingress:
+  enabled: true
+  className: nginx
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-request-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-body-size: "1g"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+  hosts:
+    - host: db.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls:
+    - secretName: coordinatordb-http-tls
+      hosts:
+        - db.example.com
+```
+
+Verify through the Ingress or from another pod:
+
+```bash
+curl -fsS https://db.example.com/ping
+curl -fsS -u admin:strong-random-password 'https://db.example.com/?query=SELECT+version()'
+```
+
+## 4. Scale to a Multi-Shard Raft Cluster
+
+Set `replicaCount` to an odd number (`3` or `5` recommended for Raft quorum), enable `cluster.enabled: true`, add a `PodDisruptionBudget`, and spread pods across Kubernetes nodes:
+
+```yaml
+replicaCount: 3
+
+cluster:
+  enabled: true
+  # For GitOps / ArgoCD, reference a pre-existing Secret via `existingSecret`.
+  defaults:
+    maxDiskUsagePercent: 80
+    placement: most_free
+    onNodeError: skip
+    compression: lz4
+  consensus:
+    maxVoters: 5
+    autoFailover: true
+
+podDisruptionBudget:
+  enabled: true
+  maxUnavailable: 1
+
+affinity:
+  podAntiAffinity:
+    preferredDuringSchedulingIgnoredDuringExecution:
+      - weight: 100
+        podAffinityTerm:
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: coordinatordb
+          topologyKey: kubernetes.io/hostname
+```
+
+An init container renders each pod's `config.xml` with stable headless DNS peer addresses (`<pod>.<release>-headless.<namespace>.svc.cluster.local:24700`) and mounts the shared inter-node secret from a Kubernetes `Secret`.
+
+Check cluster health and Raft leadership:
+
+```bash
+kubectl exec -n coordinatordb coordinatordb-0 -c coordinatordb -- \
+  coordinator-db --query "SELECT shard_id, node_id, address, role, is_alive, metastore_role FROM system.nodes ORDER BY node_id"
+```
+
+## 5. Cloud-Tiered S3 / R2 Cold Storage
+
+Combine local PVCs for hot writes with S3 or Cloudflare R2 cold disks using `config.storage.extraXml` and a `ServiceAccount` annotated for AWS IRSA (or GCP Workload Identity):
+
+```yaml
+serviceAccount:
+  create: true
+  automount: true
+  annotations:
+    eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/coordinatordb-s3-access
+
+config:
+  storage:
+    dataDir: /var/lib/coordinatordb/data
+    extraXml: |
+      <default_policy>hot_cold</default_policy>
+      <disks>
+        <disk>
+          <name>s3_cold</name>
+          <type>s3</type>
+          <endpoint>https://s3.us-east-1.amazonaws.com</endpoint>
+          <bucket>my-coordinatordb-cold-bucket</bucket>
+          <prefix>coordinatordb/</prefix>
+          <region>us-east-1</region>
+          <credentials_from_env>true</credentials_from_env>
+          <metadata_path>/var/lib/coordinatordb/s3_meta</metadata_path>
+          <cache>
+            <path>/var/lib/coordinatordb/s3_cache</path>
+            <max_size>4G</max_size>
+            <block_size>1M</block_size>
+            <write_through>true</write_through>
+          </cache>
+        </disk>
+      </disks>
+      <volumes>
+        <volume>
+          <name>hot</name>
+          <disk>default</disk>
+          <max_disk_usage_percent>85</max_disk_usage_percent>
+        </volume>
+        <volume>
+          <name>cold</name>
+          <disk>s3_cold</disk>
+        </volume>
+      </volumes>
+      <policies>
+        <policy>
+          <name>hot_cold</name>
+          <volume>hot</volume>
+          <volume>cold</volume>
+        </policy>
+      </policies>
+```
+
+## 6. Upgrades, Rollbacks, and Cleanup
+
+```bash
+# Upgrade to the newest chart release
+helm upgrade coordinatordb oci://ghcr.io/coordinatordb/charts/coordinatordb \
+  --namespace coordinatordb \
+  -f values.yaml
+
+# Roll back if needed
+helm rollback coordinatordb 1 --namespace coordinatordb
+
+# Uninstall (StatefulSet PVCs are retained by Kubernetes to protect data)
+helm uninstall coordinatordb --namespace coordinatordb
+```
+
+## Related
+
+- [Install on Kubernetes (Helm)](../../get-started/installation/kubernetes.mdx)
+- [Run CoordinatorDB with Docker Compose](./run-with-docker-compose.mdx)
+- [Cluster Overview](../../cluster/overview.mdx)
+- [Disks, S3 / Cloudflare R2, and Storage Policies](../../operations/storage/disks-and-policies.mdx)
+- [Security Overview](../../operations/security/overview.mdx)

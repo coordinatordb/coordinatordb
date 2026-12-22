@@ -210,6 +210,7 @@ impl SqlEngine {
             }
             crate::database::recover(&engine.snapshot, &engine.session)
         })?;
+        coordinator_exec::warm_worker_pool();
         engine.join_maintenance();
         Ok(engine)
     }

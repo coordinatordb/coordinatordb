@@ -1,0 +1,66 @@
+---
+title: "tsv_with_column_names"
+description: "Read and write tab-separated values with a column-name header row."
+language: en
+navigation:
+  label: "tsv_with_column_names"
+---
+
+# `tsv_with_column_names`
+
+| Input | Output | Auto-Detected Extension |
+| :---: | :---: | --- |
+| ✅ | ✅ | — |
+
+## Description
+
+The `tsv_with_column_names` format reads and writes tab-separated values preceded by a single header row of column names. It writes `\N` for `NULL` and preserves raw bytes outside standard backslash escapes, so redirect output to a file or pipe.
+
+HTTP `Content-Type` is `text/tab-separated-values; charset=UTF-8; header=present`.
+
+## Example Usage
+
+### Reading and Parsing
+
+```sql
+SELECT *
+FROM format('tsv_with_column_names', 'id\tname\n1\tAda\n2\tGrace\n');
+```
+
+::: sql-output
+| id | name |
+| ---: | --- |
+| 1 | Ada |
+| 2 | Grace |
+:::
+
+```sql
+SELECT id, name
+FROM file('users.tsv.zst', 'tsv_with_column_names', 'id UInt64, name String')
+ORDER BY id;
+```
+
+### Inserting Data
+
+```bash
+cat users.tsv | coordinator-db --query "INSERT INTO users FORMAT tsv_with_column_names"
+```
+
+### Exporting Data
+
+```bash
+coordinator-db --query "SELECT id, name FROM users ORDER BY id FORMAT tsv_with_column_names" > users.tsv
+```
+
+Example output:
+
+```text
+id	name
+1	Ada
+2	Grace
+```
+
+## Related
+
+- [`tsv`](./tsv.mdx) — headerless TSV, escaping, and `NULL` rules
+- [`tsv_with_column_names_and_types`](./tsv-with-column-names-and-types.mdx) — TSV with column names and SQL types

@@ -66,7 +66,7 @@ Only these query-string keys are accepted (unknown or repeated keys return `400 
 | --- | --- |
 | `query` | URL-encoded SQL text (required for `GET` queries; optional for `POST` if SQL is in the body). |
 | `database` | Database to run against (defaults to `default`). |
-| `param_<name>` | Value for a named SQL bind parameter (`{name:Type}`, `:name`, or `@name`). |
+| `param_<name>` | Value for a named SQL [bind parameter](../sql/query-syntax/parameters.mdx) (`{name:Type}`, `:name`, or `@name`). |
 | `session_id` | Enables a stateful server-side HTTP session (1–128 ASCII characters from `[A-Za-z0-9._-]`). Preserves open transactions, savepoints, selected database, `SET` settings, temporary tables, and `PREPARE`/`EXECUTE` across sequential requests. |
 | `session_timeout` | Optional idle timeout in seconds for the session (requires `session_id`; defaults to `60`, capped by `<sessions><max_timeout>`). Slides forward after each completed request. |
 | `session_check` | Optional boolean (`0`/`1`/`true`/`false`, requires `session_id`). When enabled, fails with `INVALID_TRANSACTION_STATE` if the session does not exist or has expired instead of silently creating a fresh one. |
@@ -83,7 +83,7 @@ Only these query-string keys are accepted (unknown or repeated keys return `400 
   - Idle sessions expire automatically after `session_timeout` seconds and roll back any uncommitted local or distributed transaction.
 - **Streaming**: responses stream in 64 KiB chunks. Headers are sent once the first chunk (or clean empty result) is ready; if an error happens mid-stream, the body aborts.
 - **CORS**: `/` sends `Access-Control-Allow-Origin: *`, `Access-Control-Allow-Methods: GET, POST, OPTIONS`, `Access-Control-Allow-Headers: Authorization, Content-Type`, and `Access-Control-Expose-Headers: X-CoordinatorDB-In-Transaction`.
-- **Auth**: when `users.xml` defines users, missing or wrong credentials return `401 Unauthorized` with `WWW-Authenticate: Basic realm="CoordinatorDB"`.
+- **Auth**: when [`users.xml`](../operations/security/overview.mdx) defines users, missing or invalid credentials return `401 Unauthorized` with `WWW-Authenticate: Basic realm="CoordinatorDB"`.
 
 ## HTTP Status Codes
 
@@ -114,14 +114,3 @@ Only these query-string keys are accepted (unknown or repeated keys return `400 
   </http>
 </coordinator>
 ```
-
-## See Also
-
-- [Go Client](../clients/go.mdx)
-- [JavaScript / TypeScript Client](../clients/javascript.mdx)
-- [Rust Client](../clients/rust.mdx)
-- [JDBC Driver](../clients/jdbc.mdx)
-- [Browser Playground](./playground.mdx)
-- [Reverse Proxy](./reverse-proxy.mdx)
-- [Parameters](../sql/query-syntax/parameters.mdx)
-- [Security](../operations/security/overview.mdx)

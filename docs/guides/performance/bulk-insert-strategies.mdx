@@ -10,7 +10,7 @@ navigation:
 
 Every `INSERT` into a `MergeColumns` table sorts the incoming rows by `ORDER BY`, compresses each column, builds index marks, and writes at least one new immutable **data part** on disk.
 
-When you insert in large batches, CoordinatorDB ingests millions of rows per second effortlessly. When you send thousands of tiny single-row `INSERT`s, background merges fall behind, queries slow down, and writes eventually hit `TOO_MANY_PARTS` (`1091`).
+Large batched inserts achieve high ingestion throughput, whereas thousands of single-row `INSERT`s cause merge backlog, slower queries, and `TOO_MANY_PARTS` (`1091`) errors.
 
 ## 1. Batch Inserts into 10,000–1,000,000 Rows
 

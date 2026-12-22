@@ -32,12 +32,12 @@ The server handles all TCP/TLS connections, HTTP and Playground requests, cluste
 
 ## Container Storage and Crash Safety
 
-Each SQL database is stored inside compact container files managed by `ContainerStore`:
+Each SQL database is stored in container files managed by `ContainerStore` (see [Files on Disk](../operations/storage/files.mdx)):
 
 - **`<db>-head.cdb`**: alternating A/B CRC32C-checksummed <Tooltip headline="Superblock" tip="A fixed-size root metadata header recording active container extents and WAL checkpoint positions for atomic crash recovery.">superblocks</Tooltip>, checkpoint index, embedded <Tooltip headline="WAL (Write-Ahead Log)" tip="An append-only crash-recovery log that records container mutations before committing a new superblock.">WAL</Tooltip>, and SQL definitions (`metadata/`). `system-head.cdb` also holds the exclusive OS <Tooltip headline="flock" tip="An operating-system advisory file lock preventing two CoordinatorDB processes from opening the same data directory at once.">`flock`</Tooltip> preventing two processes from opening the same data directory.
 - **`<db>-data-N.cdb`**: lazily created rolling table data segments (default `1 GiB` each) holding `MergeColumns` parts and `Memory` snapshots keyed by immutable table UUID.
 
-Every statement (or explicit `BEGIN ... COMMIT` transaction) pins a consistent MVCC snapshot so readers never block writers and writers never block readers.
+Every statement (or explicit `BEGIN ... COMMIT` transaction) pins a consistent MVCC snapshot so readers never block writers and writers never block readers (see [Concurrency](../operations/configuration/concurrency.mdx)).
 
 ## Clustering, Replication, and Raft Consensus
 
@@ -46,10 +46,3 @@ When `<cluster>` is configured, CoordinatorDB runs three layers over the same na
 - **Sharding & distributed queries (`coordinator-cluster`)**: routes `INSERT` batches by free disk space, runs multi-stage queries across shards with compressed columnar exchanges, and coordinates multi-shard transactions using two-phase commit (with zero-Raft fast paths for single-shard and read-only transactions).
 - **Replication (`coordinator-replication`)**: streams checksummed storage changes (`<data_dir>/replication/`) from each primary to its replicas, with automatic snapshot catch-up, epoch fencing, and `async` or `semi_sync` durability.
 - **Built-in Raft metastore (`coordinator-metastore`)**: stores a checksummed Raft log and compressed snapshots in `<data_dir>/metastore/` to keep schemas in sync across every node, manage dynamic membership, trigger automatic failover, and persist multi-shard transaction decisions.
-
-## See Also
-
-- [Files on Disk](../operations/storage/files.mdx)
-- [Concurrency](../operations/configuration/concurrency.mdx)
-- [Cluster Overview](../cluster/overview.mdx)
-- [Server Overview](../server/overview.mdx)

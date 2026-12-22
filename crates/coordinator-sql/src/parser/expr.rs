@@ -1365,9 +1365,33 @@ impl<'a> Parser<'a> {
         self.expect(&TokenKind::LBracket, "'['")?;
         let mut list = Vec::new();
         if !self.eat(&TokenKind::RBracket) {
-            list.push(self.parse_expr()?);
-            while self.eat(&TokenKind::Comma) {
-                list.push(self.parse_expr()?);
+            loop {
+                let expr = match self.kind() {
+                    TokenKind::Number(_)
+                        if matches!(self.kind_at(1), TokenKind::Comma | TokenKind::RBracket) =>
+                    {
+                        let number = self
+                            .take_number(false)
+                            .expect("the current token is a number");
+                        Expr::Literal(Literal::Number(number))
+                    }
+                    TokenKind::Minus
+                        if matches!(self.kind_at(1), TokenKind::Number(_))
+                            && matches!(
+                                self.kind_at(2),
+                                TokenKind::Comma | TokenKind::RBracket
+                            ) =>
+                    {
+                        self.bump();
+                        let number = self.take_number(true).expect("the next token is a number");
+                        Expr::Literal(Literal::Number(number))
+                    }
+                    _ => self.parse_expr()?,
+                };
+                list.push(expr);
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
             }
             self.expect(&TokenKind::RBracket, "']' after the array elements")?;
         }

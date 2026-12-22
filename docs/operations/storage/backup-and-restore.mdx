@@ -148,10 +148,4 @@ coordinator-db restore \
   --at 2026-12-19T10:15:00Z
 ```
 
-If you leave out `--journal`, `restore` checks `<backup_dir>/recovery` automatically. If you leave out `--at`, it replays every available journal entry up to now, then opens the restored database once to verify everything recovered cleanly.
-
-## See Also
-
-- [CLI Arguments](../../clients/cli/arguments.mdx)
-- [Files on Disk](./files.mdx)
-- [Disks and Storage Policies](./disks-and-policies.mdx)
+If you leave out `--journal`, `restore` checks `<backup_dir>/recovery` automatically. If you leave out `--at`, it replays every available journal entry up to now, then opens the restored database once to verify recovery.

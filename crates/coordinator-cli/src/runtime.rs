@@ -124,14 +124,24 @@ impl QueryWorkerPool {
     ) -> CliResult<Arc<Self>> {
         let count = resolve_query_workers(configured_workers);
         let jobs = Arc::new(PoolJobs::new(count));
+        let ready = Arc::new((Mutex::new(0usize), Condvar::new()));
         let mut threads = Vec::with_capacity(count);
         for id in 0..count {
             let context = Arc::clone(context);
             let work = Arc::clone(&jobs);
+            let ready_tx = Arc::clone(&ready);
             let worker = thread::Builder::new()
                 .name(format!("cdb-query-{id}"))
                 .spawn(move || {
-                    let mut stateless_conn: Option<Connection> = None;
+                    // Pre-open each worker's reusable stateless connection on thread startup so
+                    // cold HTTP requests & concurrent bursts skip connection setup on the hot path.
+                    let mut stateless_conn: Option<Connection> =
+                        Connection::open_with_context(&context).ok();
+                    {
+                        let mut done = ready_tx.0.lock().unwrap_or_else(PoisonError::into_inner);
+                        *done += 1;
+                        ready_tx.1.notify_one();
+                    }
                     while let Some(job) = work.take(id) {
                         match job {
                             PoolJob::Stateful(task) => {
@@ -169,6 +179,12 @@ impl QueryWorkerPool {
                         Error::from(error).with_context("Cannot start shared query worker thread")
                     );
                 }
+            }
+        }
+        {
+            let mut done = ready.0.lock().unwrap_or_else(PoisonError::into_inner);
+            while *done < threads.len() {
+                done = ready.1.wait(done).unwrap_or_else(PoisonError::into_inner);
             }
         }
         let internal_count = count.clamp(4, 32);

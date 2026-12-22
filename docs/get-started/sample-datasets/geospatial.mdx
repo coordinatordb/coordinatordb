@@ -8,32 +8,28 @@ navigation:
 
 # Maps and Location Data
 
-These location datasets combine GPS tracks, neighborhood boundary polygons, urban bike and taxi rides, global energy infrastructure, world cities, and live-style seismic feeds. Use them to find nearby places, check which city zone a coordinate falls into, measure real-world distances, and build hexagonal map heatmaps.
+GPS tracks, WKT polygons, bike and taxi trips, power stations, world cities, and seismic feeds for distance, point-in-polygon, and H3 queries.
 
 <Columns cols={2}>
   <Card title="NOAA Marine Vessel Tracking (AIS)" icon="compass" href="./marine-ais.mdx">
-    8.16M real ship GPS pings from 15,932 coastal vessels inside a ZIP archive for maritime corridors and fleet speed analysis.
+    8.16M rows. Coastal vessel GPS pings from 15,932 ships in a ZIP archive.
   </Card>
   <Card title="US Traffic Accidents" icon="alert-triangle" href="./us-accidents.mdx">
-    2.85M geocoded US traffic accidents with weather and visibility readings across 49 states for hotspot mapping.
+    2.85M rows. Geocoded accidents with weather and visibility across 49 states.
   </Card>
   <Card title="NYC Citi Bike 2024 Trips" icon="globe" href="./citibike.mdx">
-    1.89M January 2024 bike-share rides across two CSV files inside a single ZIP archive for trip distances and pickup heatmaps.
+    1.89M rows. January 2024 bike-share rides (two CSV files in a ZIP archive).
   </Card>
   <Card title="Global Power Plants" icon="zap" href="./power-plants.mdx">
-    34,936 power stations across 167 countries totaling 5,707 GW for fuel capacity comparisons and nearest-plant lookups.
+    34,936 rows. Power stations across 167 countries (5,707 GW total capacity).
   </Card>
   <Card title="GeoNames World Cities" icon="globe" href="./geonames-cities.mdx">
-    237.8K populated cities worldwide inside a ZIP archive for nearest-city lookup, timezone enrichment, and density maps.
+    237.8K rows. Populated cities worldwide with coordinates and timezones in ZIP.
   </Card>
   <Card title="NYC Yellow Taxi and Zones" icon="compass" href="./nyc-taxi.mdx">
-    13.1M New York City taxi trips paired with 263 neighborhood boundary polygons in Parquet for zone lookups and demand mapping.
+    13.1M trips + 263 zones. Taxi trips paired with WKT neighborhood polygons in Parquet.
   </Card>
   <Card title="USGS Earthquakes" icon="alert-circle" href="./usgs-earthquakes.mdx">
-    10.9K recent seismic events with coordinates, depth, and magnitude for tracking active regions and seismic clusters.
+    10.9K rows. Seismic events with coordinates, depth, and magnitude.
   </Card>
 </Columns>
-
-## Explore Other Categories
-
-- Browse all categories on the [Sample Datasets](../sample-datasets.mdx) overview.

@@ -17,6 +17,7 @@ CoordinatorDB separates compute from storage by letting you combine fast local N
 
 Your main `<data_dir>` is always registered as disk `default`. Define additional local, S3, or Cloudflare R2 disks under `<disks>`, group them into `<volumes>` (with optional `<max_disk_usage_percent>` on local volumes), and chain volumes in priority order inside `<policies>`:
 
+<CodeCallout title="tiered-r2-storage.xml">
 ```xml
 <coordinator>
   <storage>
@@ -77,6 +78,19 @@ Your main `<data_dir>` is always registered as disk `default`. Define additional
   </storage>
 </coordinator>
 ```
+
+<Callout line={20} match="remote_metadata_sync">
+  Syncs a small metadata snapshot to R2 so a new node can attach to the bucket without copying data.
+</Callout>
+
+<Callout line={27} match="50G">
+  Local NVMe cache for hot 1 MiB blocks so repeated reads don't keep hitting R2.
+</Callout>
+
+<Callout line={38} match="85" highlight>
+  Once the local disk hits 85% full, new parts spill straight onto `cold_r2`.
+</Callout>
+</CodeCallout>
 
 Cloudflare R2 disks automatically build the canonical R2 endpoint (`https://<account_id>.r2.cloudflarestorage.com`, or `.eu.` / `.fedramp.` by `<jurisdiction>`), configure `region = "auto"`, use path-style addressing, and upload large column files in uniform multipart chunks (`>= 5 MiB`, default `8 MiB`).
 
@@ -156,11 +170,3 @@ SYSTEM DROP FILESYSTEM CACHE 'r2_cold';
 SYSTEM SYNC STORAGE METADATA;
 SYSTEM SYNC STORAGE METADATA 'r2_cold';
 ```
-
-## See Also
-
-- [Files on Disk](./files.mdx)
-- [Backup and Restore](./backup-and-restore.mdx)
-- [Partitioning](../../sql/partitioning.mdx)
-- [Table Engines and TTL](../../sql/table-engines.mdx)
-- [Error Codes](../error-codes.mdx)

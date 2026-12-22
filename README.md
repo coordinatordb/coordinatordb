@@ -62,11 +62,15 @@ docker run -d -p 127.0.0.1:24700:24700 -v coordinatordb-data:/var/lib/coordinato
 docker compose up -d
 ```
 
-Or install via [Homebrew](https://github.com/coordinatordb/homebrew-tap) (macOS & Linux):
+Or install via [Homebrew](https://github.com/coordinatordb/homebrew-tap) (macOS & Linux), or deploy on [Kubernetes with Helm](https://github.com/coordinatordb/coordinatordb-helm):
 
 ```bash
+# Homebrew
 brew install coordinatordb/tap/coordinatordb
 coordinator-db serve --path ./my-db
+
+# Kubernetes (Helm)
+helm install coordinatordb oci://ghcr.io/coordinatordb/charts/coordinatordb --namespace coordinatordb --create-namespace
 ```
 
 Connect with the built-in SQL console (`./coordinator-db client`), open the Browser Playground at `http://127.0.0.1:24702/play`, or query over HTTP:
@@ -97,7 +101,7 @@ HTTP listens on loopback (`127.0.0.1:24702`) by default. For production deployme
 
 ### Next Steps
 
-- [Installation](https://coordinatordb.com/docs/get-started/installation) · [Homebrew Tap](https://github.com/coordinatordb/homebrew-tap)
+- [Installation](https://coordinatordb.com/docs/get-started/installation) · [Kubernetes (Helm)](https://coordinatordb.com/docs/get-started/installation/kubernetes) · [`coordinatordb-helm`](https://github.com/coordinatordb/coordinatordb-helm) · [Homebrew Tap](https://github.com/coordinatordb/homebrew-tap)
 - [Quickstart Tutorial](https://coordinatordb.com/docs/get-started/quickstart)
 - [Full Documentation](https://coordinatordb.com/docs/overview)
 - [Go Client & `database/sql` Driver](https://coordinatordb.com/docs/clients/go) · [`coordinatordb-go`](https://github.com/coordinatordb/coordinatordb-go)
@@ -240,3 +244,18 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for workspace layout, hooks, and pull req
 - **Contributing:** Read [CONTRIBUTING.md](CONTRIBUTING.md) and our [Code of Conduct](CODE_OF_CONDUCT.md).
 - **Security:** Please report security vulnerabilities privately following [SECURITY.md](SECURITY.md).
 - **License:** CoordinatorDB is source-available under the [Elastic License 2.0 (ELv2)](LICENSE) — free to use, modify, redistribute, and embed in commercial products, while prohibiting offering it to third parties as a hosted or managed service.
+
+---
+
+## Links and License
+
+- **Database Repository**: [github.com/coordinatordb/coordinatordb](https://github.com/coordinatordb/coordinatordb)
+- **Documentation**: [coordinatordb.com/docs/clients/rust](https://coordinatordb.com/docs/clients/rust)
+- **HTTP SQL API**: [coordinatordb.com/docs/server/http-api](https://coordinatordb.com/docs/server/http-api)
+- **Go Client**: [github.com/coordinatordb/coordinatordb-go](https://github.com/coordinatordb/coordinatordb-go)
+- **JavaScript / TypeScript Client**: [github.com/coordinatordb/coordinatordb-js](https://github.com/coordinatordb/coordinatordb-js)
+- **JDBC Driver**: [github.com/coordinatordb/coordinatordb-jdbc](https://github.com/coordinatordb/coordinatordb-jdbc)
+- **Helm Charts**: [github.com/coordinatordb/coordinatordb-helm](https://github.com/coordinatordb/coordinatordb-helm)
+- **Homebrew Tap**: [github.com/coordinatordb/homebrew-tap](https://github.com/coordinatordb/homebrew-tap)
+- **Agent Skills**: [github.com/coordinatordb/agent-skills](https://github.com/coordinatordb/agent-skills)
+- **License**: [Elastic License 2.0 (ELv2)](LICENSE)

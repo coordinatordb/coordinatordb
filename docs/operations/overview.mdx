@@ -8,33 +8,45 @@ navigation:
 
 # Performance and Operations
 
-This section covers how to tune query speed, control memory, configure CoordinatorDB, secure access, and understand the files stored on disk.
+CoordinatorDB runs out of the box with default settings. For production deployments, this section documents server configuration, clustering, performance tuning, security, storage, and diagnostics.
 
-## Quick Links
+<Columns cols={2}>
+  <Card title="Server & Remote" icon="server" href="../server/overview.mdx">
+    `coordinator-db serve`, HTTP SQL API, browser Playground, native wire protocol, and HTTPS reverse proxies.
+  </Card>
+  <Card title="Cluster & High Availability" icon="network" href="../cluster/overview.mdx">
+    Multi-shard clusters, primary-replica replication, embedded Raft metastore, and distributed queries.
+  </Card>
+  <Card title="Performance" icon="gauge" href="./performance/overview.mdx">
+    Bulk import, schema design, skipping indexes and projections, slow query diagnosis, and memory spilling.
+  </Card>
+  <Card title="Configuration" icon="settings" href="./configuration/overview.mdx">
+    `config.xml` sections, all 37 query settings, precedence layers, session `SET`, and statement `SETTINGS`.
+  </Card>
+  <Card title="Concurrency" icon="layers" href="./configuration/concurrency.mdx">
+    Single-process directory locks, MVCC snapshot isolation, concurrent writes, and background merges.
+  </Card>
+  <Card title="Security" icon="shield" href="./security/overview.mdx">
+    `users.xml` authentication, RBAC roles and privileges, native TCP TLS, and security audit logging.
+  </Card>
+  <Card title="Files on Disk" icon="files" href="./storage/files.mdx">
+    `<db>-head.cdb` and `<db>-data-N.cdb` container layout, storage internals, and file lifecycle.
+  </Card>
+  <Card title="Disks & S3/R2 Policies" icon="cloud" href="./storage/disks-and-policies.mdx">
+    Multi-disk tiering, S3 and Cloudflare R2 storage policies, automatic spillover, and TTL moves.
+  </Card>
+  <Card title="Backup & Restore" icon="download" href="./storage/backup-and-restore.mdx">
+    Offline local and cloud-native S3/R2 backups, incremental snapshots, and point-in-time recovery (PITR).
+  </Card>
+  <Card title="System Limits" icon="alert-triangle" href="./limits.mdx">
+    Parser, type, memory, and storage ceilings, plus how to tune server resource limits.
+  </Card>
+  <Card title="Logging & Audit" icon="scroll-text" href="./logging.mdx">
+    Server log levels, file rotation, and JSON Lines security audit logging.
+  </Card>
+  <Card title="Error Codes" icon="alert-circle" href="./error-codes.mdx">
+    Complete numeric error code registry across SQL, storage, I/O, consensus, and resource limits.
+  </Card>
+</Columns>
 
-### Performance
-
-- [Performance Overview](./performance/overview.mdx) — the fastest ways to speed up queries and loads.
-- [Import Performance](./performance/import.mdx) — batch sizing, formats, and fast bulk loading.
-- [Schema Design](./performance/schema.mdx) — sorting keys, types, `LowCardinality`, and compression.
-- [Indexing](./performance/indexing.mdx) — primary key pruning, data skipping indexes, and projections.
-- [My Workload Is Slow](./performance/my-workload-is-slow.mdx) — diagnosing slow queries with `EXPLAIN` and `system.running_queries`.
-- [Out-of-Memory Issues](./performance/out-of-memory.mdx) — memory limits, caches, and disk spilling.
-
-### Configuration and Operations
-
-- [Configuration](./configuration/overview.mdx) — `config.xml`, session `SET`, statement `SETTINGS`, and CLI flags.
-- [Concurrency](./configuration/concurrency.mdx) — snapshots, parallel reads/writes, and directory locks.
-- [Security](./security/overview.mdx) — `users.xml`, RBAC roles, native TCP TLS, and audit logs.
-- [Limits](./limits.mdx) — parser, type, memory, and storage limits.
-- [Files on Disk](./storage/files.mdx) — `<db>-head.cdb` and `<db>-data-N.cdb` container layout.
-- [Disks and Storage Policies](./storage/disks-and-policies.mdx) — multi-disk tiering, volumes, and `storage_policy`.
-- [Backup and Restore](./storage/backup-and-restore.mdx) — offline backups and point-in-time recovery (PITR).
-- [Logging](./logging.mdx) — server logs, log levels, and JSON Lines audit logs.
-- [Error Codes Reference](./error-codes.mdx) — complete registry of all stable numeric error codes.
-
-## See Also
-
-- [Server Overview](../server/overview.mdx)
-- [Cluster Overview](../cluster/overview.mdx)
-- [Troubleshooting](../troubleshooting.mdx)
+For diagnosing common runtime and startup issues, see [Troubleshooting](../troubleshooting.mdx).

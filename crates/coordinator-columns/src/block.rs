@@ -432,6 +432,42 @@ impl Column {
             }
             return Ok(Some(output));
         }
+        // A compact dictionary-encoded string column evaluates each referenced entry
+        // at most once, in first-appearance order across the visible selection.
+        let view = buffer.view();
+        if view.nulls.is_none()
+            && let crate::ColumnView::Dictionary {
+                keys,
+                codes,
+                nullable: false,
+            } = view.values
+            && let crate::ColumnView::Strings { ends, bytes } = *keys
+        {
+            let dict_len = match ends {
+                crate::OffsetsView::U32(v) => v.len(),
+                crate::OffsetsView::U64(v) => v.len(),
+            };
+            let len = selection.len(buffer.len());
+            if dict_len <= len / 4 || dict_len <= 256 {
+                let mut memo: Vec<Option<T>> = vec![None; dict_len];
+                let mut output = Vec::with_capacity(len);
+                for row in 0..len {
+                    let src = selection.source_row(row);
+                    let code = codes.get(src);
+                    let value = match memo[code] {
+                        Some(v) => v,
+                        None => {
+                            let lo = if code == 0 { 0 } else { ends.end(code - 1) };
+                            let v = map(row, &bytes[lo..ends.end(code)])?;
+                            memo[code] = Some(v);
+                            v
+                        }
+                    };
+                    output.push(value);
+                }
+                return Ok(Some(output));
+            }
+        }
         let Some(cycles) = buffer.string_cycles() else {
             return Ok(None);
         };

@@ -3626,8 +3626,7 @@ fn inline_derived_filter(
             })
         }
         PlanNode::SortingKeyScan(scan)
-            if scan.key.is_empty()
-                && scan.projection_keys.is_empty()
+            if scan.projection_keys.is_empty()
                 && scan.aggregate_projection.is_none()
                 && scan.null_maps.is_empty()
                 && scan.lengths.is_empty()
@@ -3640,6 +3639,7 @@ fn inline_derived_filter(
                 .catalog
                 .table_in(scan.db, &scan.table)?
                 .ok_or_else(|| Error::internal("an inlined scan references a missing table"))?;
+            let existing_key = scan.key;
             let existing_prewhere = scan.prewhere;
             let mut existing_partition_filter = scan.partition_filter;
             let extra_partition = super::partition::filters(ctx, table, 0, [&predicate])?;
@@ -3649,6 +3649,9 @@ fn inline_derived_filter(
                 unreachable!("sorting_key_access returns a sorting-key scan")
             };
             rewritten.columns = scan.columns;
+            if !existing_key.is_empty() {
+                rewritten.key = existing_key;
+            }
             rewritten.prewhere = match (existing_prewhere, rewritten.prewhere) {
                 (Some(left), Some(right)) => Some(EvalExpr::And(Box::new(left), Box::new(right))),
                 (left, right) => left.or(right),
@@ -4226,7 +4229,7 @@ fn push_where_into_join(
         return Ok(None);
     };
     if !eligible_for_pushdown(node) {
-        return Ok(Some(where_expr));
+        return push_where_into_outer_join(ctx, node, base_offset, where_expr, sources);
     }
     let mut conjuncts = Vec::new();
     flatten_conjuncts_owned(where_expr, &mut conjuncts);
@@ -4238,6 +4241,128 @@ fn push_where_into_join(
         .map(|(e, _)| e)
         .collect();
     Ok(rebuild_conjunction(leftover))
+}
+
+/**
+ * Whether a single-side `WHERE` conjunct is safe to evaluate before a join (cannot introduce
+ * errors or volatile side effects on rows that another conjunct might discard).
+ */
+fn is_pushable_join_side_pred(ctx: &PlanCtx, expr: &EvalExpr) -> bool {
+    if crate::safe_to_defer(expr) {
+        return true;
+    }
+    match expr {
+        EvalExpr::Compare { left, right, .. } => matches!(
+            (left.as_ref(), right.as_ref()),
+            (EvalExpr::Column(_), EvalExpr::Literal(_))
+                | (EvalExpr::Literal(_), EvalExpr::Column(_))
+                | (EvalExpr::Column(_), EvalExpr::ScalarSubquery(_))
+                | (EvalExpr::ScalarSubquery(_), EvalExpr::Column(_))
+        ),
+        EvalExpr::InSubquery { subject, id, .. } => {
+            matches!(subject.as_ref(), EvalExpr::Column(_))
+                && uncorrelated_pushable_subquery(&ctx.subqueries, *id, true)
+        }
+        EvalExpr::InSubqueryRow { subjects, id, .. } => {
+            subjects
+                .iter()
+                .all(|expr| matches!(expr, EvalExpr::Column(_)))
+                && uncorrelated_pushable_subquery(&ctx.subqueries, *id, true)
+        }
+        _ => false,
+    }
+}
+
+/**
+ * Push `WHERE` conjuncts that reference only the preserved side of a `LEFT JOIN` (`j.left`)
+ * or `RIGHT JOIN` (`j.right`) down into that preserved input (unlocking sorting-key pruning
+ * and `PREWHERE` on the probe table). Predicates touching the null-extended side stay above
+ * the outer join unchanged.
+ */
+fn push_where_into_outer_join(
+    ctx: &mut PlanCtx,
+    node: &mut PlanNode,
+    base_offset: usize,
+    where_expr: EvalExpr,
+    sources: &[Source],
+) -> Result<Option<EvalExpr>> {
+    if base_offset != 0 {
+        return Ok(Some(where_expr));
+    }
+    let PlanNode::Join(j) = node else {
+        return Ok(Some(where_expr));
+    };
+    let is_left = match j.join_type {
+        JoinType::Left => true,
+        JoinType::Right => false,
+        _ => return Ok(Some(where_expr)),
+    };
+    let mut conjuncts = Vec::new();
+    flatten_conjuncts_owned(where_expr, &mut conjuncts);
+    if !conjuncts
+        .iter()
+        .all(|expr| crate::safe_to_defer(expr) || is_pushable_join_side_pred(ctx, expr))
+    {
+        return Ok(rebuild_conjunction(conjuncts));
+    }
+    let (lo, hi) = if is_left {
+        (0, j.left_width)
+    } else {
+        (j.left_width, j.left_width + j.right_width)
+    };
+    let mut side_preds = Vec::new();
+    let mut outer_preds = Vec::new();
+    for mut expr in conjuncts {
+        if refs_only_within(&expr, lo, hi, Some(&ctx.subqueries))
+            && is_pushable_join_side_pred(ctx, &expr)
+        {
+            if lo > 0 {
+                rebase_columns(&mut expr, lo);
+            }
+            side_preds.push(expr);
+        } else {
+            outer_preds.push(expr);
+        }
+    }
+    if side_preds.is_empty() {
+        return Ok(rebuild_conjunction(outer_preds));
+    }
+    let target = if is_left { &mut j.left } else { &mut j.right };
+    match target.as_mut() {
+        PlanNode::SortingKeyScan(scan) => {
+            add_key_terms(ctx, scan, &side_preds, 0, sources)?;
+            if let Some(predicate) = rebuild_conjunction(side_preds) {
+                let input = std::mem::replace(target, Box::new(PlanNode::SingleRow));
+                **target = inline_derived_filter(ctx, *input, predicate)?;
+            }
+        }
+        PlanNode::SeqScan(_) | PlanNode::SystemTableScan(_) => {
+            if let PlanNode::SystemTableScan(scan) = target.as_mut() {
+                add_system_keys(scan, &side_preds, 0);
+            }
+            if let Some(predicate) = rebuild_conjunction(side_preds) {
+                let input = std::mem::replace(target, Box::new(PlanNode::SingleRow));
+                **target = inline_derived_filter(ctx, *input, predicate)?;
+            }
+        }
+        PlanNode::Join(_) => {
+            let nested = rebuild_conjunction(side_preds);
+            if let Some(rem) = push_where_into_join(ctx, target, 0, nested, sources)? {
+                let input = std::mem::replace(target, Box::new(PlanNode::SingleRow));
+                **target = inline_derived_filter(ctx, *input, rem)?;
+            }
+        }
+        _ => {
+            if lo > 0 {
+                for expr in &mut side_preds {
+                    let refs = coordinator_expr::column_refs(expr);
+                    coordinator_expr::shift_columns(expr, &refs, lo);
+                }
+            }
+            outer_preds.extend(side_preds);
+        }
+    }
+    Ok(rebuild_conjunction(outer_preds))
 }
 
 /**
@@ -4337,7 +4462,7 @@ fn distribute_into_spine(
             if *placed {
                 continue;
             }
-            if refs_only_within(expr, rbase, hi) {
+            if refs_only_within(expr, rbase, hi, Some(&ctx.subqueries)) {
                 *placed = true;
                 let mut rebased = expr.clone();
                 rebase_columns(&mut rebased, rbase);
@@ -4351,29 +4476,87 @@ fn distribute_into_spine(
         }
         if let Some(pred) = rebuild_conjunction(leaf_preds) {
             let inner = std::mem::replace(j.right.as_mut(), PlanNode::SingleRow);
-            *j.right = PlanNode::Filter {
-                input: Box::new(inner),
-                predicate: pred,
-            };
+            *j.right = inline_derived_filter(ctx, inner, pred)?;
         }
     }
 
-    // A literal restriction can run before either side of a plain inner equijoin.
-    // Keep potentially failing or volatile expressions in their original order.
+    // A literal, safe single-side filter (e.g. `Compare`, `InList`, `Between`), or
+    // uncorrelated subquery restriction can run before either side of a plain inner
+    // equijoin. Keep potentially failing or volatile expressions in order.
+    let pushable_left_pred = |expr: &EvalExpr| -> bool {
+        if crate::safe_to_defer(expr) {
+            return true;
+        }
+        match expr {
+            EvalExpr::Compare { left, right, .. } => matches!(
+                (left.as_ref(), right.as_ref()),
+                (EvalExpr::Column(_), EvalExpr::Literal(_))
+                    | (EvalExpr::Literal(_), EvalExpr::Column(_))
+                    | (EvalExpr::Column(_), EvalExpr::ScalarSubquery(_))
+                    | (EvalExpr::ScalarSubquery(_), EvalExpr::Column(_))
+            ),
+            EvalExpr::InSubquery { subject, id, .. } => {
+                matches!(subject.as_ref(), EvalExpr::Column(_))
+                    && uncorrelated_pushable_subquery(&ctx.subqueries, *id, true)
+            }
+            EvalExpr::InSubqueryRow { subjects, id, .. } => {
+                subjects
+                    .iter()
+                    .all(|expr| matches!(expr, EvalExpr::Column(_)))
+                    && uncorrelated_pushable_subquery(&ctx.subqueries, *id, true)
+            }
+            _ => false,
+        }
+    };
+    // Pushing a `WHERE` filter into `j.left` skips filtered rows before the join key runs.
+    // Restricting this to total/infallible join keys preserves exact error semantics when an
+    // `ON` expression could throw on a row later excluded by `WHERE`.
+    fn infallible_join_key(expr: &EvalExpr) -> bool {
+        if matches!(expr, EvalExpr::Column(_) | EvalExpr::Literal(_)) || crate::safe_to_defer(expr)
+        {
+            return true;
+        }
+        match expr {
+            EvalExpr::Concat { left, right } => {
+                infallible_join_key(left) && infallible_join_key(right)
+            }
+            EvalExpr::Func { kernel, args, .. } => {
+                matches!(
+                    kernel.signature(),
+                    Some((
+                        "concat"
+                            | "to_string"
+                            | "lower"
+                            | "upper"
+                            | "length"
+                            | "char_length"
+                            | "to_date"
+                            | "day_of_week"
+                            | "hour"
+                            | "minute"
+                            | "second",
+                        _,
+                        _,
+                    ))
+                ) && args.iter().all(infallible_join_key)
+            }
+            _ => false,
+        }
+    }
     if base_offset == 0
         && matches!(j.join_type, JoinType::Inner)
         && j.on.is_none()
-        && pending.iter().all(|(expr, _)| crate::safe_to_defer(expr))
+        && pending
+            .iter()
+            .filter(|(_, placed)| !placed)
+            .all(|(expr, _)| crate::safe_to_defer(expr) || pushable_left_pred(expr))
         && let JoinStrategy::Hash {
             left_keys,
             right_keys,
             key_types,
             ..
         } = &j.strategy
-        && left_keys
-            .iter()
-            .chain(right_keys)
-            .all(|expr| matches!(expr, EvalExpr::Column(_)))
+        && left_keys.iter().chain(right_keys).all(infallible_join_key)
     {
         for ((left, right), ty) in left_keys.iter().zip(right_keys).zip(key_types) {
             if let (EvalExpr::Column(left), EvalExpr::Column(right)) = (left, right)
@@ -4389,15 +4572,12 @@ fn distribute_into_spine(
                 limit_join_scan(&mut j.left, [*left, rbase + right], *left, pending, sources);
             }
         }
-        if matches!(*j.left, PlanNode::SortingKeyScan(_)) {
+        if matches!(*j.left, PlanNode::SortingKeyScan(_) | PlanNode::SeqScan(_)) {
             let mut predicates = Vec::new();
             for (expr, placed) in pending.iter_mut() {
                 if !*placed
-                    && refs_only_within(expr, 0, rbase)
-                    && matches!(expr, EvalExpr::Compare { left, right, .. }
-                        if matches!((left.as_ref(), right.as_ref()),
-                            (EvalExpr::Column(_), EvalExpr::Literal(_))
-                            | (EvalExpr::Literal(_), EvalExpr::Column(_))))
+                    && refs_only_within(expr, 0, rbase, Some(&ctx.subqueries))
+                    && pushable_left_pred(expr)
                 {
                     predicates.push(expr.clone());
                     *placed = true;
@@ -4405,7 +4585,7 @@ fn distribute_into_spine(
             }
             if let Some(predicate) = rebuild_conjunction(predicates) {
                 let input = std::mem::replace(&mut j.left, Box::new(PlanNode::SingleRow));
-                *j.left = PlanNode::Filter { input, predicate };
+                *j.left = inline_derived_filter(ctx, *input, predicate)?;
             }
         }
     }
@@ -4590,26 +4770,61 @@ fn covered_below(e: &EvalExpr, hi: usize) -> bool {
         right: 0..0,
     };
     let (mut saw_left, mut saw_right, mut saw_other) = (false, false, false);
-    mark_sides(e, &ranges, &mut saw_left, &mut saw_right, &mut saw_other);
+    mark_sides(
+        e,
+        &ranges,
+        None,
+        &mut saw_left,
+        &mut saw_right,
+        &mut saw_other,
+    );
     !saw_other
 }
 
 /**
- * True iff `e` references at least one column, EVERY column lies in `[lo, hi)`, and `e`
- * contains no subquery / RAISE. Used to detect a single-table filter on the right leaf
- * `[lo, hi)`: `saw_left` (≥1 column in the window) AND `!saw_other` (nothing outside it,
- * no outer/correlated reference, no subquery). A column outside `[lo, hi)` -- including an
- * outer/correlated register below `lo` -- sets `saw_other`, so such a conjunct is NOT
- * pushed to the standalone right leaf (which is built with an empty outer and could not
- * resolve it); it stays for the `on` step instead.
+ * True iff `subqueries[id]` is an uncorrelated, deterministic, non-working-table subquery
+ * that may safely be pushed to a single side of an `INNER`/`CROSS` join. When `require_in_key`
+ * is true, also requires a valid `in_key` (for `IN`/`NOT IN` subqueries).
  */
-fn refs_only_within(e: &EvalExpr, lo: usize, hi: usize) -> bool {
+fn uncorrelated_pushable_subquery(
+    subqueries: &[crate::SubPlan],
+    id: usize,
+    require_in_key: bool,
+) -> bool {
+    subqueries.get(id).is_some_and(|sub| {
+        !sub.correlated
+            && !sub.reads_working_table
+            && sub.deterministic
+            && (!require_in_key || sub.in_key.is_some())
+    })
+}
+
+/**
+ * True iff `e` references at least one column, EVERY column lies in `[lo, hi)`, and `e`
+ * contains no correlated/nondeterministic subquery. When `subqueries` is `Some`,
+ * uncorrelated deterministic `IN`/`NOT IN` and scalar subqueries are permitted so single-side
+ * anti/semi/scalar filters push down onto their join input instead of blocking direct join
+ * execution.
+ */
+fn refs_only_within(
+    e: &EvalExpr,
+    lo: usize,
+    hi: usize,
+    subqueries: Option<&[crate::SubPlan]>,
+) -> bool {
     let ranges = JoinRanges {
         left: lo..hi,
         right: 0..0,
     };
     let (mut saw_left, mut saw_right, mut saw_other) = (false, false, false);
-    mark_sides(e, &ranges, &mut saw_left, &mut saw_right, &mut saw_other);
+    mark_sides(
+        e,
+        &ranges,
+        subqueries,
+        &mut saw_left,
+        &mut saw_right,
+        &mut saw_other,
+    );
     saw_left && !saw_other
 }
 
@@ -5767,7 +5982,14 @@ fn operand_side(e: &EvalExpr, ranges: &JoinRanges) -> KeySide {
     let mut saw_left = false;
     let mut saw_right = false;
     let mut saw_other = false;
-    mark_sides(e, ranges, &mut saw_left, &mut saw_right, &mut saw_other);
+    mark_sides(
+        e,
+        ranges,
+        None,
+        &mut saw_left,
+        &mut saw_right,
+        &mut saw_other,
+    );
     match (saw_left, saw_right, saw_other) {
         (true, false, false) => KeySide::LeftOnly,
         (false, true, false) => KeySide::RightOnly,
@@ -5777,14 +5999,16 @@ fn operand_side(e: &EvalExpr, ranges: &JoinRanges) -> KeySide {
 
 /**
  * Walk `e`, setting `saw_left`/`saw_right` for each `Column` in the left/right range and
- * `saw_other` for one outside both — or for any subquery, whose correlated column refs
- * live in a separate subplan this walk cannot see or rebase (so an operand containing
- * one is never a hash key). The match is exhaustive so a new [`EvalExpr`] variant is a
- * compile error here rather than a silently-misclassified operand.
+ * `saw_other` for one outside both — or for any subquery not proven uncorrelated and
+ * deterministic via `subqueries` (a correlated subquery's refs live in a separate subplan
+ * this walk cannot see or rebase; passing `None` rejects all subqueries, e.g. for join hash
+ * keys). The match is exhaustive so a new [`EvalExpr`] variant is a compile error here
+ * rather than a silently-misclassified operand.
  */
 fn mark_sides(
     e: &EvalExpr,
     ranges: &JoinRanges,
+    subqueries: Option<&[crate::SubPlan]>,
     saw_left: &mut bool,
     saw_right: &mut bool,
     saw_other: &mut bool,
@@ -5800,65 +6024,78 @@ fn mark_sides(
             }
         }
         EvalExpr::Literal(_) | EvalExpr::Now(_) => {}
-        EvalExpr::ScalarSubquery(_) | EvalExpr::Exists { .. } => *saw_other = true,
-        EvalExpr::InSubquery { subject, .. } => {
-            *saw_other = true;
-            mark_sides(subject, ranges, saw_left, saw_right, saw_other);
+        EvalExpr::ScalarSubquery(id) => {
+            if !subqueries.is_some_and(|subs| uncorrelated_pushable_subquery(subs, *id, false)) {
+                *saw_other = true;
+            }
         }
-        EvalExpr::InSubqueryRow { subjects, .. } => {
-            *saw_other = true;
+        EvalExpr::Exists { id, .. } => {
+            if !subqueries.is_some_and(|subs| uncorrelated_pushable_subquery(subs, *id, false)) {
+                *saw_other = true;
+            }
+        }
+        EvalExpr::InSubquery { subject, id, .. } => {
+            if !subqueries.is_some_and(|subs| uncorrelated_pushable_subquery(subs, *id, true)) {
+                *saw_other = true;
+            }
+            mark_sides(subject, ranges, subqueries, saw_left, saw_right, saw_other);
+        }
+        EvalExpr::InSubqueryRow { subjects, id, .. } => {
+            if !subqueries.is_some_and(|subs| uncorrelated_pushable_subquery(subs, *id, true)) {
+                *saw_other = true;
+            }
             for s in subjects {
-                mark_sides(s, ranges, saw_left, saw_right, saw_other);
+                mark_sides(s, ranges, subqueries, saw_left, saw_right, saw_other);
             }
         }
         EvalExpr::Unary { operand, .. } => {
-            mark_sides(operand, ranges, saw_left, saw_right, saw_other)
+            mark_sides(operand, ranges, subqueries, saw_left, saw_right, saw_other)
         }
         EvalExpr::Arith { left, right, .. }
         | EvalExpr::Concat { left, right }
         | EvalExpr::Compare { left, right, .. } => {
-            mark_sides(left, ranges, saw_left, saw_right, saw_other);
-            mark_sides(right, ranges, saw_left, saw_right, saw_other);
+            mark_sides(left, ranges, subqueries, saw_left, saw_right, saw_other);
+            mark_sides(right, ranges, subqueries, saw_left, saw_right, saw_other);
         }
         EvalExpr::Logic { args: items, .. } | EvalExpr::Array(items) | EvalExpr::Tuple(items) => {
             for it in items {
-                mark_sides(it, ranges, saw_left, saw_right, saw_other);
+                mark_sides(it, ranges, subqueries, saw_left, saw_right, saw_other);
             }
         }
         EvalExpr::Map(pairs) => {
             for (k, v) in pairs {
-                mark_sides(k, ranges, saw_left, saw_right, saw_other);
-                mark_sides(v, ranges, saw_left, saw_right, saw_other);
+                mark_sides(k, ranges, subqueries, saw_left, saw_right, saw_other);
+                mark_sides(v, ranges, subqueries, saw_left, saw_right, saw_other);
             }
         }
         EvalExpr::And(a, b) | EvalExpr::Or(a, b) => {
-            mark_sides(a, ranges, saw_left, saw_right, saw_other);
-            mark_sides(b, ranges, saw_left, saw_right, saw_other);
+            mark_sides(a, ranges, subqueries, saw_left, saw_right, saw_other);
+            mark_sides(b, ranges, subqueries, saw_left, saw_right, saw_other);
         }
         EvalExpr::IsNull(x) | EvalExpr::NotNull(x) => {
-            mark_sides(x, ranges, saw_left, saw_right, saw_other)
+            mark_sides(x, ranges, subqueries, saw_left, saw_right, saw_other)
         }
         EvalExpr::Between {
             subject, low, high, ..
         } => {
-            mark_sides(subject, ranges, saw_left, saw_right, saw_other);
-            mark_sides(low, ranges, saw_left, saw_right, saw_other);
-            mark_sides(high, ranges, saw_left, saw_right, saw_other);
+            mark_sides(subject, ranges, subqueries, saw_left, saw_right, saw_other);
+            mark_sides(low, ranges, subqueries, saw_left, saw_right, saw_other);
+            mark_sides(high, ranges, subqueries, saw_left, saw_right, saw_other);
         }
         EvalExpr::InList { subject, items, .. } => {
-            mark_sides(subject, ranges, saw_left, saw_right, saw_other);
+            mark_sides(subject, ranges, subqueries, saw_left, saw_right, saw_other);
             for it in items {
-                mark_sides(it, ranges, saw_left, saw_right, saw_other);
+                mark_sides(it, ranges, subqueries, saw_left, saw_right, saw_other);
             }
         }
         EvalExpr::Coalesce(items) => {
             for it in items {
-                mark_sides(it, ranges, saw_left, saw_right, saw_other);
+                mark_sides(it, ranges, subqueries, saw_left, saw_right, saw_other);
             }
         }
         EvalExpr::NullIf { left, right, .. } => {
-            mark_sides(left, ranges, saw_left, saw_right, saw_other);
-            mark_sides(right, ranges, saw_left, saw_right, saw_other);
+            mark_sides(left, ranges, subqueries, saw_left, saw_right, saw_other);
+            mark_sides(right, ranges, subqueries, saw_left, saw_right, saw_other);
         }
         EvalExpr::Case {
             operand,
@@ -5867,18 +6104,18 @@ fn mark_sides(
             ..
         } => {
             if let Some(o) = operand {
-                mark_sides(o, ranges, saw_left, saw_right, saw_other);
+                mark_sides(o, ranges, subqueries, saw_left, saw_right, saw_other);
             }
             for w in whens {
-                mark_sides(&w.when, ranges, saw_left, saw_right, saw_other);
-                mark_sides(&w.then, ranges, saw_left, saw_right, saw_other);
+                mark_sides(&w.when, ranges, subqueries, saw_left, saw_right, saw_other);
+                mark_sides(&w.then, ranges, subqueries, saw_left, saw_right, saw_other);
             }
             if let Some(e) = else_expr {
-                mark_sides(e, ranges, saw_left, saw_right, saw_other);
+                mark_sides(e, ranges, subqueries, saw_left, saw_right, saw_other);
             }
         }
         EvalExpr::Cast { operand, .. } | EvalExpr::Subcolumn { operand, .. } => {
-            mark_sides(operand, ranges, saw_left, saw_right, saw_other)
+            mark_sides(operand, ranges, subqueries, saw_left, saw_right, saw_other)
         }
         EvalExpr::Like {
             subject,
@@ -5886,20 +6123,20 @@ fn mark_sides(
             escape,
             ..
         } => {
-            mark_sides(subject, ranges, saw_left, saw_right, saw_other);
-            mark_sides(pattern, ranges, saw_left, saw_right, saw_other);
+            mark_sides(subject, ranges, subqueries, saw_left, saw_right, saw_other);
+            mark_sides(pattern, ranges, subqueries, saw_left, saw_right, saw_other);
             if let Some(e) = escape {
-                mark_sides(e, ranges, saw_left, saw_right, saw_other);
+                mark_sides(e, ranges, subqueries, saw_left, saw_right, saw_other);
             }
         }
         EvalExpr::Func { args, .. } => {
             for a in args {
-                mark_sides(a, ranges, saw_left, saw_right, saw_other);
+                mark_sides(a, ranges, subqueries, saw_left, saw_right, saw_other);
             }
         }
         EvalExpr::HigherOrderFunc { args, lambdas, .. } => {
             for arg in args {
-                mark_sides(arg, ranges, saw_left, saw_right, saw_other);
+                mark_sides(arg, ranges, subqueries, saw_left, saw_right, saw_other);
             }
             for lambda in lambdas {
                 // Non-capturing lambdas reference only their own parameters; capturing
@@ -6724,16 +6961,41 @@ mod tests {
 
     #[test]
     fn where_over_join_folds_into_the_join() {
-        // For an INNER join a single-table WHERE `t.b = 'x'` folds into the join node (ON
-        // and WHERE are equivalent there) rather than sitting in a separate Filter above
-        // it; the `t.a = u.c` equijoin is the hash key.
+        // For an INNER join a single-table WHERE `t.b = 'x'` pushes down onto the left
+        // input (mirroring right-side pushdown), while a cross-table WHERE `t.b > u.d`
+        // folds into the join node's `ON` rather than sitting in a separate Filter above
+        // the join; the `t.a = u.c` equijoin is the hash key.
         let p = plan("SELECT * FROM t JOIN u ON t.a = u.c WHERE t.b = 'x'");
         let j = expect_join(under_project(&p.root));
-        match j.on.as_ref().expect("WHERE folded into the join's ON") {
-            EvalExpr::Compare { left, .. } => {
+        assert!(j.on.is_none(), "single-table left WHERE pushed into j.left");
+        match j.left.as_ref() {
+            PlanNode::Filter { predicate, .. } => match predicate {
+                EvalExpr::Compare { left, .. } => {
+                    assert!(
+                        matches!(left.as_ref(), EvalExpr::Column(1)),
+                        "t.b is register 1, got {left:?}"
+                    );
+                }
+                other => panic!("expected a Compare filter on j.left, got {other:?}"),
+            },
+            other => panic!("expected Filter on j.left, got {other:?}"),
+        }
+
+        let p2 = plan("SELECT * FROM t JOIN u ON t.a = u.c WHERE t.b > u.d");
+        let j2 = expect_join(under_project(&p2.root));
+        match j2
+            .on
+            .as_ref()
+            .expect("cross-table WHERE folded into the join's ON")
+        {
+            EvalExpr::Compare { left, right, .. } => {
                 assert!(
                     matches!(left.as_ref(), EvalExpr::Column(1)),
                     "t.b is register 1, got {left:?}"
+                );
+                assert!(
+                    matches!(right.as_ref(), EvalExpr::Column(3)),
+                    "u.d is register 3, got {right:?}"
                 );
             }
             other => panic!("expected a Compare ON, got {other:?}"),

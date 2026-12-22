@@ -8,21 +8,32 @@ navigation:
 
 # Cluster Overview
 
-When one machine is not enough for your data or workload, you can connect several CoordinatorDB servers into a cluster.
+CoordinatorDB nodes can form an equal-peer multi-shard cluster with no separate coordinator binary. Connect to any node over CLI or HTTP; CoordinatorDB routes reads, writes, DDL, and [multi-shard transactions](../sql/statements/transactions.mdx) across the cluster.
 
-Every server in a cluster is an equal peer — there is no separate coordinator server to install or manage. You can connect to **any** node with the CLI or HTTP API, and CoordinatorDB automatically handles routing your reads, writes, and schema changes across the cluster.
+## Architecture
 
-## How a Cluster Works
+Each <Tooltip headline="Shard" tip="One writable primary node (plus any read-only replicas attached to it) that stores a slice of the cluster's data.">shard</Tooltip> is an independent writable server; `INSERT` batches route to a healthy shard with available disk space.
 
-- **Shards store slices of your data**: each <Tooltip headline="Shard" tip="One writable primary node (plus any read-only replicas attached to it) that stores a slice of the cluster's data.">shard</Tooltip> is an independent server. When you run `INSERT`, CoordinatorDB picks one healthy shard that still has free disk space and writes the batch there.
-- **Replicas keep backup copies**: each shard can have one or more read-only <Tooltip headline="Replica" tip="A read-only copy of a shard that streams changes from its primary, serves reads, and can take over if the primary goes down.">replicas</Tooltip> that copy every change from their primary, serve read traffic, and take over if the primary goes down.
-- **Built-in coordination (Raft)**: schema changes (`CREATE`, `CHANGE`, `DROP`, `RENAME`) and automatic failover are coordinated by CoordinatorDB's built-in <Tooltip headline="Raft metastore" tip="A built-in consensus log shared across cluster nodes so every node agrees on schemas, cluster membership, and failover without ZooKeeper or etcd.">Raft metastore</Tooltip> — no ZooKeeper or etcd needed.
-- **Queries run across all shards**: when you run `SELECT`, CoordinatorDB pushes work down to every shard, combines the results in parallel, and streams them back to you.
+<Columns cols={2}>
+  <Card title="Replication" icon="layers" href="./replication.mdx">
+    Attach read-only replicas to a primary shard to stream changes, serve reads, and promote on failure.
+  </Card>
+  <Card title="Embedded Raft Metastore" icon="network" href="./metastore.mdx">
+    Coordinate DDL (`CREATE`, `CHANGE`, `DROP`, `RENAME`), membership, and automatic failover without ZooKeeper or etcd.
+  </Card>
+  <Card title="Distributed Queries" icon="workflow" href="./distributed-queries.mdx">
+    Push `SELECT` work to shards, execute parallel shuffle or broadcast joins and aggregations, and stream merged results.
+  </Card>
+  <Card title="Multi-Shard Transactions" icon="lock" href="../sql/statements/transactions.mdx">
+    Run atomic two-phase commit (2PC) `BEGIN ... COMMIT` transactions across multiple shards.
+  </Card>
+</Columns>
 
 ## Quick Example (`config.xml`)
 
 Add a `<cluster>` block to `config.xml` on each server. Here is a two-shard cluster where `shard-1` also has one replica:
 
+<CodeCallout title="cluster-config.xml">
 ```xml
 <coordinator>
   <storage>
@@ -73,6 +84,19 @@ Add a `<cluster>` block to `config.xml` on each server. Here is a two-shard clus
   </cluster>
 </coordinator>
 ```
+
+<Callout line={17} match="<replicas>">
+  Read-only copies of `shard-1` that serve `SELECT` queries and can take over if the primary goes down.
+</Callout>
+
+<Callout line={28} match="most_free">
+  Sends new inserts to whichever healthy shard has the most room left on disk.
+</Callout>
+
+<Callout line={37} match="true" highlight>
+  Built-in Raft handles failover on its own, with no ZooKeeper or etcd to run.
+</Callout>
+</CodeCallout>
 
 Check the live state of every node in the cluster with SQL:
 
@@ -125,10 +149,3 @@ ORDER BY node_id;
 | `<max_disk_usage_percent>` | No | Overrides `<defaults><max_disk_usage_percent>` for this node. |
 | `<timeout_ms>` | No | Overrides `<defaults><timeout_ms>` for this node. |
 | `<replicas>` | No | Nested `<replica>` entries for a remote primary `<node>`. |
-
-## See Also
-
-- [Replication](./replication.mdx) — keep live read-only copies of every shard.
-- [Embedded Raft Metastore](./metastore.mdx) — schema sync, adding/removing nodes online, and automatic failover.
-- [Distributed Queries](./distributed-queries.mdx) — how multi-shard `SELECT` queries run and how to tune them.
-- [Transactions](../sql/statements/transactions.mdx) — atomic transactions across multiple shards.

@@ -28,7 +28,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 ## Connecting
 
-Start a CoordinatorDB server (the HTTP listener defaults to `127.0.0.1:24702`) and open a client with `Client::open` or `Client::open_dsn`:
+Open a client with `Client::open` or `Client::open_dsn` (default HTTP listener: `127.0.0.1:24702`):
 
 ```rust
 use std::time::Duration;
@@ -229,7 +229,7 @@ sess.close().await?;
 
 ## Error Handling
 
-Server errors decode into `Error::Server(ServerError)` and match numeric `ErrorCode` constants directly:
+Server errors decode into `Error::Server(ServerError)` and match numeric `ErrorCode` constants directly (see [Error Codes](../operations/error-codes.mdx)):
 
 ```rust
 use coordinatordb::ErrorCode;
@@ -268,13 +268,3 @@ if let Err(err) = client.exec("SELECT * FROM missing_table").await {
 | `Map(K, V)` | `Value::Map(Vec<(Value, Value)>)` |
 | `Tuple(...)`, `Nested(...)` | `Value::Tuple(Vec<Value>)` / `Value::Array(...)` |
 | `JSON` | `Value::Json(String)` |
-
-## See Also
-
-- [Clients Overview](./overview.mdx)
-- [Go Client](./go.mdx)
-- [JavaScript / TypeScript Client](./javascript.mdx)
-- [JDBC Driver](./jdbc.mdx)
-- [HTTP SQL API](../server/http-api.mdx)
-- [Error Codes Reference](../operations/error-codes.mdx)
-- [`coordinatordb/coordinatordb-rs` on GitHub](https://github.com/coordinatordb/coordinatordb-rs)

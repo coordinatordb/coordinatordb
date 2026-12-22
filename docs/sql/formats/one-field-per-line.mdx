@@ -1,0 +1,58 @@
+---
+title: "One Field Per Line (one_field_per_line)"
+description: "Display query results vertically with one labeled column per line using FORMAT one_field_per_line, --vertical, or interactive \\G."
+language: en
+navigation:
+  label: "one_field_per_line"
+---
+
+# One Field Per Line (`one_field_per_line`)
+
+`one_field_per_line` is an **output-only** vertical format that prints each row as a numbered `Row N:` block with every column aligned on its own `name: value` line. It is ideal for inspecting wide tables, JSON columns, or long strings in a terminal.
+
+| Input | Output | Auto-Detected Extension |
+| :---: | :---: | --- |
+| 🚫 | ✅ | — |
+
+## Usage
+
+Use `FORMAT one_field_per_line` in SQL, `--vertical` in CLI batch mode, or `\G` in the interactive CLI console:
+
+```sql
+SELECT 1 AS id, 'Ada' AS name, NULL AS note
+FORMAT one_field_per_line;
+```
+
+```text
+Row 1:
+──────
+id  : 1
+name: Ada
+note: NULL
+```
+
+From the CLI with `--vertical`:
+
+```bash
+coordinator-db --vertical --query "SELECT * FROM system.tables LIMIT 2"
+```
+
+In the interactive CLI console, end any query with `\G` instead of `;`:
+
+```sql
+SELECT * FROM system.settings WHERE name LIKE 'xlsx_%' \G
+```
+
+Over HTTP:
+
+```bash
+curl "http://127.0.0.1:24702/?query=SELECT%201%20AS%20id,%20'Ada'%20AS%20name%20FORMAT%20one_field_per_line"
+```
+
+## Formatting Rules
+
+- **Row numbering**: Each record begins with `Row N:` (1-based across the result set) followed by a horizontal rule (`─`) matching the label column width.
+- **Label alignment**: Column names are right-padded with spaces so all `: value` separators align vertically.
+- **`NULL` display**: Written as `NULL`.
+- **Terminal safety**: Control characters and newlines inside column names and values are escaped so output is safe to print directly to an interactive terminal.
+- **Format precedence**: Interactive `\G` takes highest precedence, overriding both `FORMAT` clauses and `--format` CLI flags. See [CLI Output Formats](../../clients/cli/output-formats.mdx).

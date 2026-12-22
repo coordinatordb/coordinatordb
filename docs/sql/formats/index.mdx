@@ -1,0 +1,154 @@
+---
+title: "Formats for Input and Output"
+description: "Query local files, URLs, and object storage directly, bulk-load rows with INSERT ... FORMAT, and export results across all 22 built-in formats."
+language: en
+navigation:
+  label: "Formats"
+---
+
+# Formats for Input and Output
+
+CoordinatorDB lets you query external files directly with `SELECT`, load data into tables with `INSERT`, and export query results with `FORMAT`.
+
+## Quick Examples
+
+Export a table to Parquet or CSV from the CLI:
+
+```bash
+coordinator-db --query "SELECT * FROM orders FORMAT parquet" > orders.parquet
+coordinator-db --query "SELECT * FROM orders FORMAT csv_with_column_names" > orders.csv
+```
+
+Stream a file into a table over stdin:
+
+```bash
+cat orders.csv | coordinator-db --query "INSERT INTO orders FORMAT csv_with_column_names"
+```
+
+Query a local file directly from SQL (files live under the server's `user_files` directory):
+
+```sql
+SELECT *
+FROM file('orders.parquet')
+LIMIT 10;
+```
+
+Parse inline formatted text without creating any files:
+
+```sql
+SELECT *
+FROM format('csv', 'id UInt64, name String', '1,"Ada"\n2,"Grace"\n');
+```
+
+::: sql-output
+| id | name |
+| ---: | --- |
+| 1 | Ada |
+| 2 | Grace |
+:::
+
+## Ways to Move Data
+
+<Columns cols={2}>
+  <Card title="Data Sources" icon="globe" href="./data-sources.mdx">
+    Query local files (`file()` with glob patterns and path arrays), HTTP(S) endpoints (`url()`), S3/R2 buckets (`s3()`, `r2()`), and streaming transforms (`input()`).
+  </Card>
+  <Card title="Archive Containers" icon="package" href="./archives.mdx">
+    Query files directly inside `.zip`, `.tar`, `.tar.gz`, `.tar.zst`, and `.7z` archives using `archive :: member_glob` syntax.
+  </Card>
+  <Card title="INSERT Statement" icon="download" href="../statements/insert.mdx">
+    Load rows with `INSERT INTO t FORMAT <fmt>` or `INSERT INTO t SELECT ...`, and export via `INSERT INTO FUNCTION`.
+  </Card>
+  <Card title="Table Functions" icon="table" href="../functions/table-functions.mdx">
+    Generate synthetic series, inspect filesystems, and read formatted streams directly in `FROM`.
+  </Card>
+</Columns>
+
+## All 22 Built-In Formats
+
+Query `SELECT format_name, supports_input, supports_output FROM system.data_formats ORDER BY format_name` to inspect every built-in format (20 input, 19 output):
+
+| Format Name | Input | Output | Auto-Detected Extensions | Notes |
+| --- | :---: | :---: | --- | --- |
+| [`csv`](./csv/csv.mdx) | ✅ | ✅ | `.csv` | Comma-separated values without header |
+| [`csv_with_column_names`](./csv/csv-with-column-names.mdx) | ✅ | ✅ | — | CSV with a column-name header row |
+| [`csv_with_column_names_and_types`](./csv/csv-with-column-names-and-types.mdx) | ✅ | ✅ | — | CSV with column-name and type header rows |
+| [`tsv`](./tsv/tsv.mdx) | ✅ | ✅ | `.tsv`, `.tab` | Tab-separated values without header (batch CLI default) |
+| [`tsv_with_column_names`](./tsv/tsv-with-column-names.mdx) | ✅ | ✅ | — | TSV with a column-name header row |
+| [`tsv_with_column_names_and_types`](./tsv/tsv-with-column-names-and-types.mdx) | ✅ | ✅ | — | TSV with column-name and type header rows |
+| [`json_lines`](./json/json-lines.mdx) | ✅ | ✅ | `.json`, `.jsonl`, `.ndjson` | One JSON object per line (NDJSON) |
+| [`parquet`](./parquet/parquet.mdx) | ✅ | ✅ | `.parquet` | Apache Parquet columnar files |
+| [`xlsx`](./xlsx.mdx) | ✅ | ✅ | `.xlsx` | Excel Open XML workbook (streaming reader & exporter) |
+| [`arrow_file`](./arrow/arrow-file.mdx) | ✅ | ✅ | `.arrow` | Seekable Apache Arrow IPC file format |
+| [`arrow_stream`](./arrow/arrow-stream.mdx) | ✅ | ✅ | `.arrowstream` | Streaming Apache Arrow IPC format |
+| [`binary_column_blocks`](./binary-column-blocks.mdx) | ✅ | ✅ | `.native` | Fast native columnar binary blocks |
+| [`binary_rows`](./binary-rows/binary-rows.mdx) | ✅ | 🚫 | `.bin`, `.rowbinary` | Input-only raw binary rows (no header) |
+| [`binary_rows_with_column_names`](./binary-rows/binary-rows-with-column-names.mdx) | ✅ | ✅ | — | Binary rows with column names |
+| [`binary_rows_with_column_names_and_types`](./binary-rows/binary-rows-with-column-names-and-types.mdx) | ✅ | ✅ | — | Binary rows with column names and SQL types |
+| [`message_pack`](./messagepack.mdx) | ✅ | ✅ | `.msgpk`, `.msgpack` | Compact binary MessagePack row arrays |
+| [`protobuf`](./protobuf.mdx) | ✅ | ✅ | `.pb`, `.protobuf` | Length-delimited Protocol Buffers messages |
+| [`numpy`](./numpy.mdx) | ✅ | ✅ | `.npy` | NumPy `.npy` binary arrays |
+| [`regexp`](./regexp.mdx) | ✅ | 🚫 | — | Input-only line parser using regex capture groups |
+| [`sql_values`](./sql-values.mdx) | ✅ | 🚫 | `.values` | Input-only SQL `VALUES` tuples `(1, 'a'), (2, 'b')` |
+| [`table`](./table.mdx) | 🚫 | ✅ | — | Output-only Unicode box table (interactive CLI default) |
+| [`one_field_per_line`](./one-field-per-line.mdx) | 🚫 | ✅ | — | Output-only vertical layout (`\G` / `--vertical`) |
+
+## Supported Formats
+
+<Columns cols={2}>
+  <Card title="CSV" icon="file-text" href="./csv/csv.mdx">
+    `csv`, `csv_with_column_names`, and `csv_with_column_names_and_types` with RFC 4180 quoting and header handling.
+  </Card>
+  <Card title="TSV" icon="file" href="./tsv/tsv.mdx">
+    `tsv`, `tsv_with_column_names`, and `tsv_with_column_names_and_types` with backslash escaping.
+  </Card>
+  <Card title="JSON" icon="braces" href="./json/json-lines.mdx">
+    Read and write newline-delimited JSON objects (`json_lines` / NDJSON) with automatic extension detection.
+  </Card>
+  <Card title="Apache Parquet" icon="table" href="./parquet/parquet.mdx">
+    Columnar `parquet` files with HTTP `Range` projection pushdown and zstd or gzip page compression.
+  </Card>
+  <Card title="Excel (XLSX)" icon="table" href="./xlsx.mdx">
+    Stream `.xlsx` worksheets with sheet and A1 range selection and export query results to Excel workbooks.
+  </Card>
+  <Card title="Arrow IPC" icon="layers" href="./arrow/arrow-file.mdx">
+    Seekable `arrow_file` (`.arrow`) and streaming `arrow_stream` (`.arrowstream`) with LZ4 or Zstd compression.
+  </Card>
+  <Card title="MessagePack" icon="package" href="./messagepack.mdx">
+    Compact binary row arrays (`.msgpack`, `.msgpk`) with schema inference and configurable UUID encoding.
+  </Card>
+  <Card title="Protocol Buffers" icon="code" href="./protobuf.mdx">
+    Length-delimited `.pb` streams using external `.proto` definitions or auto-generated schemas.
+  </Card>
+  <Card title="NumPy" icon="cpu" href="./numpy.mdx">
+    Import and export 1D and multi-dimensional `.npy` numeric, boolean, and vector embedding arrays.
+  </Card>
+  <Card title="Binary Column Blocks" icon="zap" href="./binary-column-blocks.mdx">
+    Self-describing `.native` columnar blocks for lossless high-speed server-to-server transfers.
+  </Card>
+  <Card title="Binary Rows" icon="database" href="./binary-rows/binary-rows.mdx">
+    Compact row-by-row binary encoding (`binary_rows`, `*_with_column_names`, `*_with_column_names_and_types`).
+  </Card>
+  <Card title="Regexp" icon="search" href="./regexp.mdx">
+    Parse plain-text log lines into typed columns using regular expression capture groups.
+  </Card>
+  <Card title="SQL Values" icon="scroll-text" href="./sql-values.mdx">
+    Ingest parenthesized SQL tuple lists like `(1, 'Ada'), (2, 'Grace')` from `.values` files or streams.
+  </Card>
+  <Card title="Table" icon="terminal" href="./table.mdx">
+    Aligned Unicode box-drawn tables for interactive CLI queries and readable terminal reports.
+  </Card>
+  <Card title="One Field Per Line" icon="book-open" href="./one-field-per-line.mdx">
+    Vertical `Row N:` output (`\G` / `--vertical`) for wide tables, JSON columns, and long strings.
+  </Card>
+  <Card title="Archive Containers" icon="files" href="./archives.mdx">
+    Query files directly inside `.zip`, `.tar`, `.tar.gz`, `.tar.zst`, and `.7z` archives with `::` selectors.
+  </Card>
+</Columns>
+
+## Automatic Compression, Archives, and Schema Inference
+
+- **Compression**: `file()`, `url()`, `s3()`, and `r2()` automatically decompress `.gz`/`.gzip` (gzip) and `.zst`/`.zstd` (Zstandard) files based on the filename extension.
+- **Archive containers**: query files inside `.zip`, `.tar`, `.tar.gz`/`.tgz`, `.tar.zst`/`.tzst`, and `.7z` archives using `archive :: member_glob` syntax (or omit `::` when an archive contains a single file). See [Archive Containers](./archives.mdx).
+- **Format detection**: omitting the format in `file()` or `url()` guesses it from the file extension (for example, `events.jsonl.gz` → `json_lines`).
+- **Schema inference**: omitting the column list infers column names and types from a preview of up to 8 MiB or 10,000 rows. Pass an explicit schema string (`'id UInt64, name String'`) when you want exact types.
