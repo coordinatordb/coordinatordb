@@ -349,7 +349,7 @@
           ]
         },
         {
-          "group": "Security & backups",
+          "group": "Production, security & backups",
           "pages": [
             "guides/security/secure-your-server",
             "guides/security/expose-http-and-playground-behind-nginx",
@@ -445,6 +445,20 @@
           ]
         },
         {
+          "group": "Expressions",
+          "page": "sql/expressions/overview",
+          "pages": [
+            "sql/expressions/case",
+            "sql/expressions/cast",
+            "sql/expressions/collations",
+            "sql/expressions/comparison-operators",
+            "sql/expressions/in",
+            "sql/expressions/logical-operators",
+            "sql/expressions/star",
+            "sql/expressions/subqueries"
+          ]
+        },
+        {
           "group": "Data Types",
           "page": "sql/data-types/overview",
           "pages": [
@@ -497,20 +511,6 @@
             "sql/functions/type-conversion",
             "sql/functions/utility",
             "sql/functions/window-functions"
-          ]
-        },
-        {
-          "group": "Expressions",
-          "page": "sql/expressions/overview",
-          "pages": [
-            "sql/expressions/case",
-            "sql/expressions/cast",
-            "sql/expressions/collations",
-            "sql/expressions/comparison-operators",
-            "sql/expressions/in",
-            "sql/expressions/logical-operators",
-            "sql/expressions/star",
-            "sql/expressions/subqueries"
           ]
         },
         {
@@ -619,9 +619,9 @@
           ]
         },
         "sql/partitioning",
-        "sql/meta/overview",
         "sql/constraints",
         "sql/indexes",
+        "sql/meta/overview",
         {
           "group": "SQL Dialect",
           "page": "sql/dialect/overview",
@@ -707,7 +707,8 @@
           ]
         },
         "operations/logging",
-        "operations/error-codes"
+        "operations/error-codes",
+        "troubleshooting"
       ]
     },
     {
@@ -716,8 +717,7 @@
         "dev/overview",
         "dev/building",
         "dev/architecture",
-        "dev/benchmarks",
-        "troubleshooting"
+        "dev/benchmarks"
       ]
     },
     {
