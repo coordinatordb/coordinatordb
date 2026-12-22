@@ -119,8 +119,7 @@ pub(super) fn f64_linear_sum(call: &AggregateCall, block: &Block) -> Result<Opti
         let mut s1 = 0.0f64;
         let mut s2 = 0.0f64;
         let mut s3 = 0.0f64;
-        let chunks = values.chunks_exact(4);
-        let rem = chunks.remainder();
+        let (chunks, rem) = values.as_chunks::<4>();
         for c in chunks {
             s0 += c[0];
             s1 += c[1];
@@ -2473,7 +2472,7 @@ impl DenseGroups {
         heads: Option<&[u32]>,
         row_groups: &[u32],
         base_first: u128,
-        mut matched: Option<&mut [u64]>,
+        matched: Option<&mut [u64]>,
     ) -> Result<bool> {
         const STACK_GROUPS: usize = 128;
         let groups_len = self.first.len();
@@ -2647,7 +2646,7 @@ impl DenseGroups {
             if vals.len() != keys.len() {
                 return Ok(false);
             }
-            match (heads, all_seen, matched.as_deref_mut()) {
+            match (heads, all_seen, matched) {
                 (None, true, None) => {
                     for (&key, &val) in keys.iter().zip(vals) {
                         let off = key.wrapping_sub(first_key);
@@ -2756,7 +2755,7 @@ impl DenseGroups {
                 }
             }
         } else {
-            match (heads, all_seen, matched.as_deref_mut()) {
+            match (heads, all_seen, matched) {
                 (None, true, None) => {
                     for &key in keys {
                         let off = key.wrapping_sub(first_key);

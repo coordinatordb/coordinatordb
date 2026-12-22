@@ -335,6 +335,7 @@ struct ProbeTotals {
 }
 
 impl ProbeTotals {
+    #[allow(clippy::too_many_arguments)]
     fn ingest_block(
         &mut self,
         block: &Block,
@@ -356,31 +357,30 @@ impl ProbeTotals {
         if let Some((buf, sel)) = vals.buffer()
             && let coordinator_columns::ColumnView::Float64(fvals) = buf.view().values
             && buf.view().nulls.is_none()
+            && let Some(dense) = sel.contiguous(fvals)
         {
-            if let Some(dense) = sel.contiguous(fvals) {
-                super::super::aggregate::for_each_u64(keys, |row, k| {
-                    let v = dense[row];
-                    let (c, rsum) = csr.probe(k, v, op);
-                    if c != 0 {
-                        self.count += c;
-                        let lsum = (c as f64) * v;
-                        if need_l {
-                            self.sum_left += lsum;
-                        }
-                        if need_r {
-                            self.sum_right += rsum;
-                        }
-                        if need_lmr {
-                            self.sum_left_minus_right += lsum - rsum;
-                        }
-                        if need_rml {
-                            self.sum_right_minus_left += rsum - lsum;
-                        }
+            super::super::aggregate::for_each_u64(keys, |row, k| {
+                let v = dense[row];
+                let (c, rsum) = csr.probe(k, v, op);
+                if c != 0 {
+                    self.count += c;
+                    let lsum = (c as f64) * v;
+                    if need_l {
+                        self.sum_left += lsum;
                     }
-                    Ok(())
-                })?;
-                return Ok(());
-            }
+                    if need_r {
+                        self.sum_right += rsum;
+                    }
+                    if need_lmr {
+                        self.sum_left_minus_right += lsum - rsum;
+                    }
+                    if need_rml {
+                        self.sum_right_minus_left += rsum - lsum;
+                    }
+                }
+                Ok(())
+            })?;
+            return Ok(());
         }
         super::super::aggregate::for_each_u64(keys, |row, k| {
             let v = vals

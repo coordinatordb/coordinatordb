@@ -1278,6 +1278,7 @@ impl<'e> ParallelCrossAggregateCursor<'e> {
                 ))
             }
         };
+        #[allow(clippy::too_many_arguments)]
         fn step_cross_block<C: coordinator_expr::EvalContext>(
             groups: &mut super::aggregate::DenseGroups,
             scratch: &mut Vec<Value>,
@@ -1718,13 +1719,13 @@ fn direct_join_aggregate<'e>(
                 {
                     swap = true;
                 }
-            } else if swap && parallel_build_ok(&right_group_exprs) {
-                if (right_filtered && !left_filtered)
+            } else if swap
+                && parallel_build_ok(&right_group_exprs)
+                && ((right_filtered && !left_filtered)
                     || (left_filtered == right_filtered && ra == 0 && la > 0)
-                    || (left_filtered == right_filtered && ra < la && ra + rg < la + lg)
-                {
-                    swap = false;
-                }
+                    || (left_filtered == right_filtered && ra < la && ra + rg < la + lg))
+            {
+                swap = false;
             }
         }
     }
@@ -4003,7 +4004,7 @@ impl<'e> DirectJoinAggregate<'e> {
             let mut pos = 0usize;
             for w in &workers {
                 for (&k, &gid) in w.keys32.iter().zip(&w.gids8) {
-                    if pos % 8192 == 0 {
+                    if pos.is_multiple_of(8192) {
                         rt.check_deadline()?;
                     }
                     table.row_groups.push(u32::from(gid));
@@ -4018,7 +4019,7 @@ impl<'e> DirectJoinAggregate<'e> {
                     pos += 1;
                 }
                 for &(k, gid) in &w.overflow {
-                    if pos % 8192 == 0 {
+                    if pos.is_multiple_of(8192) {
                         rt.check_deadline()?;
                     }
                     table.row_groups.push(gid);
@@ -4046,7 +4047,7 @@ impl<'e> DirectJoinAggregate<'e> {
             let mut pos = 0usize;
             for w in &workers {
                 for (&k, &gid) in w.keys32.iter().zip(&w.gids8) {
-                    if pos % 8192 == 0 {
+                    if pos.is_multiple_of(8192) {
                         rt.check_deadline()?;
                     }
                     table.row_groups.push(u32::from(gid));
@@ -4062,7 +4063,7 @@ impl<'e> DirectJoinAggregate<'e> {
                     pos += 1;
                 }
                 for &(k, gid) in &w.overflow {
-                    if pos % 8192 == 0 {
+                    if pos.is_multiple_of(8192) {
                         rt.check_deadline()?;
                     }
                     table.row_groups.push(gid);
@@ -4101,7 +4102,7 @@ impl<'e> DirectJoinAggregate<'e> {
                 })
                 .collect();
             for w in workers.drain(..) {
-                for (dst, src) in merged.iter_mut().zip(w.payload.into_iter()) {
+                for (dst, src) in merged.iter_mut().zip(w.payload) {
                     if src.is_empty() {
                         continue;
                     }
@@ -4115,7 +4116,7 @@ impl<'e> DirectJoinAggregate<'e> {
                 drop(w.held);
             }
             let mut columns: Vec<Option<Column>> = vec![None; schema.len()];
-            for ((col_idx, _), buf) in payload_cols.iter().zip(merged.into_iter()) {
+            for ((col_idx, _), buf) in payload_cols.iter().zip(merged) {
                 columns[*col_idx] = Some(Column::new(Arc::new(buf)));
             }
             table.right_payload = Some(Block::new(schema, columns, total_pairs)?);
@@ -4564,7 +4565,7 @@ impl<'e> DirectJoinAggregate<'e> {
                     }
                 }
                 for &k in &w.keys32 {
-                    if pos % 8192 == 0 {
+                    if pos.is_multiple_of(8192) {
                         rt.check_deadline()?;
                     }
                     let slot = &mut heads[(u64::from(k) - min_key) as usize];
@@ -4578,7 +4579,7 @@ impl<'e> DirectJoinAggregate<'e> {
                     pos += 1;
                 }
                 for &k in &w.overflow {
-                    if pos % 8192 == 0 {
+                    if pos.is_multiple_of(8192) {
                         rt.check_deadline()?;
                     }
                     let slot = &mut heads[(k - min_key) as usize];
@@ -4621,7 +4622,7 @@ impl<'e> DirectJoinAggregate<'e> {
                     }
                 }
                 for &k in &w.keys32 {
-                    if pos % 8192 == 0 {
+                    if pos.is_multiple_of(8192) {
                         rt.check_deadline()?;
                     }
                     match heads.entry(u64::from(k)) {
@@ -4636,7 +4637,7 @@ impl<'e> DirectJoinAggregate<'e> {
                     pos += 1;
                 }
                 for &k in &w.overflow {
-                    if pos % 8192 == 0 {
+                    if pos.is_multiple_of(8192) {
                         rt.check_deadline()?;
                     }
                     match heads.entry(k) {
@@ -4672,7 +4673,7 @@ impl<'e> DirectJoinAggregate<'e> {
                 })
                 .collect();
             for w in workers.drain(..) {
-                for (dst, src) in merged.iter_mut().zip(w.payload.into_iter()) {
+                for (dst, src) in merged.iter_mut().zip(w.payload) {
                     if src.is_empty() {
                         continue;
                     }
@@ -4686,7 +4687,7 @@ impl<'e> DirectJoinAggregate<'e> {
                 drop(w.held);
             }
             let mut columns: Vec<Option<Column>> = vec![None; build_schema.len()];
-            for ((col_idx, _), buf) in payload_cols_arc.iter().zip(merged.into_iter()) {
+            for ((col_idx, _), buf) in payload_cols_arc.iter().zip(merged) {
                 columns[*col_idx] = Some(Column::new(Arc::new(buf)));
             }
             table.right_payload = Some(Block::new(build_schema, columns, total_rows)?);
@@ -4707,16 +4708,17 @@ impl<'e> DirectJoinAggregate<'e> {
     ) -> Result<super::aggregate::GroupRows<'e>> {
         let memory = rt.memory().clone();
         let a = Arc::clone(&self.probe_agg);
-        let make_worker_state = |shared: &DirectJoinTable,
-                                 a: &coordinator_plan::Aggregate,
-                                 memory: &MemoryTracker|
-         -> Result<(
+        type DirectProbeWorkerState = (
             super::aggregate::DenseGroups,
             Vec<Value>,
             Vec<u32>,
             Option<SplitState>,
             Vec<u64>,
-        )> {
+        );
+        let make_worker_state = |shared: &DirectJoinTable,
+                                 a: &coordinator_plan::Aggregate,
+                                 memory: &MemoryTracker|
+         -> Result<DirectProbeWorkerState> {
             let matched = if shared.preserve_build {
                 vec![0u64; shared.row_groups.len().div_ceil(64)]
             } else {
@@ -5874,6 +5876,7 @@ fn probe_direct_string_block<C: EvalContext>(
     let read = keys.string_reader();
     let nullable = keys.data_type().holds_null();
     let mut sequence = 0u128;
+    #[allow(clippy::needless_range_loop)]
     for row in 0..block.rows() {
         if row % 256 == 0 {
             check_direct_control(table)?;

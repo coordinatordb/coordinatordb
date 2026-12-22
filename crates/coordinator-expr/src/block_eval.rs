@@ -1093,9 +1093,7 @@ fn eval_column_or_selection(
             if targets.is_empty() {
                 return Some(RowSelection::indices(Vec::new()));
             }
-            return select_binary_strings(buffer, ends, bytes, selection, |s| {
-                targets.iter().any(|&t| s == t)
-            });
+            return select_binary_strings(buffer, ends, bytes, selection, |s| targets.contains(&s));
         }
     }
     if let ColumnView::Float64(values) = view.values {
@@ -3483,9 +3481,7 @@ fn match_padded_uint_concat<'a>(args: &'a [EvalExpr]) -> Option<PaddedUintSpec<'
         else {
             return None;
         };
-        let Some((name, _, _)) = kernel.signature() else {
-            return None;
-        };
+        let (name, _, _) = kernel.signature()?;
         found = Some(match_padded_uint_call(name, pad_args)?);
     }
     let (expr, ty, width, pad_byte, left) = found?;
@@ -9874,8 +9870,7 @@ fn run_reduce_f64_sum_count(prog: &F64Program<'_>, src: F64Src<'_>, rows: usize)
                 continue;
             }
         };
-        let chunks = slice.chunks_exact(4);
-        let rem = chunks.remainder();
+        let (chunks, rem) = slice.as_chunks::<4>();
         for c in chunks {
             s0 += c[0];
             s1 += c[1];

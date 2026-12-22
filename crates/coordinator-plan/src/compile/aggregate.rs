@@ -1566,14 +1566,13 @@ pub(crate) fn fold_project_into_aggregate(aggregate: &mut Aggregate) {
                         _,
                     )) => true,
                     Some(("left_pad" | "right_pad", _, _)) if (2..=3).contains(&args.len()) => {
-                        let bounded_width = match &args[1] {
+                        match &args[1] {
                             EvalExpr::Literal(coordinator_types::Value::UInt64(w)) => *w <= 4096,
                             EvalExpr::Literal(coordinator_types::Value::Int64(w)) => {
                                 (0..=4096).contains(w)
                             }
                             _ => false,
-                        };
-                        bounded_width
+                        }
                     }
                     Some((
                         "to_uint8" | "to_uint16" | "to_uint32" | "to_uint64" | "to_int8"
@@ -1968,21 +1967,24 @@ pub(crate) fn rewrite_count_over_distinct(
             order_by: Vec::new(),
         };
     }
-    let old_input = std::mem::replace(&mut aggregate.input, Box::new(PlanNode::SingleRow));
-    match *old_input {
-        PlanNode::Distinct { input, .. } => {
-            aggregate.input = input;
-        }
-        PlanNode::Aggregate(inner) => {
-            aggregate.input = inner.input;
-        }
-        PlanNode::Project { input, .. } => {
-            if let PlanNode::Aggregate(inner) = *input {
+    if matches!(
+        *aggregate.input,
+        PlanNode::Distinct { .. } | PlanNode::Aggregate(_) | PlanNode::Project { .. }
+    ) {
+        let old_input = std::mem::replace(&mut aggregate.input, Box::new(PlanNode::SingleRow));
+        match *old_input {
+            PlanNode::Distinct { input, .. } => {
+                aggregate.input = input;
+            }
+            PlanNode::Aggregate(inner) => {
                 aggregate.input = inner.input;
             }
-        }
-        other => {
-            aggregate.input = Box::new(other);
+            PlanNode::Project { input, .. } => {
+                if let PlanNode::Aggregate(inner) = *input {
+                    aggregate.input = inner.input;
+                }
+            }
+            _ => unreachable!(),
         }
     }
 }

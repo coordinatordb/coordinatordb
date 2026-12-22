@@ -570,7 +570,7 @@ fn extract_row(block: &Block, row: usize) -> Result<Vec<Option<Value>>> {
 }
 
 fn row_mem_bytes(row: &[Option<Value>]) -> u64 {
-    (row.len() * size_of::<Option<Value>>()) as u64
+    std::mem::size_of_val(row) as u64
         + row
             .iter()
             .filter_map(|v| v.as_ref())
@@ -754,6 +754,7 @@ impl FastHeap {
         (k1, seq) < (top.k1, top.seq)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn push_from_block(
         &mut self,
         k0: u64,
@@ -1039,9 +1040,9 @@ impl FastWorkerState {
                     let mut ids = Vec::with_capacity(count);
                     let mut start = 0usize;
                     if let Some(nulls) = view.nulls {
-                        for r in 0..count {
+                        for (r, &is_null) in nulls.iter().enumerate().take(count) {
                             let end = ends.end(r);
-                            if nulls[r] != 0 {
+                            if is_null != 0 {
                                 ids.push(NULL_STRING_LABEL);
                             } else {
                                 ids.push(self.intern_label(&bytes[start..end])?);
@@ -1505,7 +1506,7 @@ impl BlockWindowTopNCursor<'_> {
             if merged.is_empty() {
                 return Ok(None);
             }
-            let mut groups: Vec<(Option<Box<[u8]>>, Vec<FastEntry>)> = merged
+            let mut groups: Vec<_> = merged
                 .into_iter()
                 .map(|(k, h)| {
                     let mut items = h.heap.into_vec();
@@ -1875,12 +1876,8 @@ impl BlockWindowTopNCursor<'_> {
                 FastRow::Scalars(bits) => {
                     let layout = scalar_layout.expect("scalar row requires scalar layout");
                     let mut out = vec![None; in_cols];
-                    for slot in 0..layout.len {
-                        let c = layout.cols[slot];
-                        out[c] = Some(decode_scalar_value(
-                            &self.input_schema.types()[c],
-                            bits[slot],
-                        ));
+                    for (&c, &word) in layout.cols[..layout.len].iter().zip(&bits[..layout.len]) {
+                        out[c] = Some(decode_scalar_value(&self.input_schema.types()[c], word));
                     }
                     out
                 }
@@ -1979,6 +1976,7 @@ impl PartitionBlocks {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn compact(
         &mut self,
         schema: &Arc<BlockSchema>,

@@ -400,12 +400,7 @@ impl AggregateAccumulator for NumericPair {
             }
             return true;
         }
-        let mut jobs: Vec<(
-            &mut Shard<u64>,
-            Vec<Vec<u64>>,
-            &mut Shard<[u64; 2]>,
-            Vec<Vec<[u64; 2]>>,
-        )> = self
+        let mut jobs: Vec<_> = self
             .packed
             .iter_mut()
             .zip(packed_in)

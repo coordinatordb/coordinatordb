@@ -439,6 +439,9 @@ pub trait TupleExtremum {
     fn step_fields(&mut self, group_ids: &[u32], values: &Column, fields: &[Column]) -> Result<()>;
 }
 
+/** Running float sums, optional mean denominators, and optional non-null seen flags. */
+pub type FloatTotals<'a> = (&'a mut [f64], Option<&'a mut [u64]>, Option<&'a mut [bool]>);
+
 /** State of all groups for one aggregate call, allocated independently of individual groups. */
 pub trait GroupAggregate: Send + Sync {
     fn as_any(&self) -> &dyn std::any::Any;
@@ -458,7 +461,7 @@ pub trait GroupAggregate: Send + Sync {
      * for `Nullable` wrappers. A caller updating these totals must preserve argument order
      * within each group and set `seen[g] = true` whenever at least one non-null value is added.
      */
-    fn float_totals(&mut self) -> Option<(&mut [f64], Option<&mut [u64]>, Option<&mut [bool]>)> {
+    fn float_totals(&mut self) -> Option<FloatTotals<'_>> {
         None
     }
     /** Native per-group row counters for unfiltered `count()` calls that count every row. */

@@ -3300,7 +3300,8 @@ impl Segment {
                         return None;
                     }
                     normalized.push(field_expr.clone());
-                } else if let Some(mut lit) = const_literal(field_expr) {
+                } else {
+                    let mut lit = const_literal(field_expr)?;
                     if let Some(st) = src_ty
                         && st != target_ty
                     {
@@ -3313,8 +3314,6 @@ impl Segment {
                         lit = caster.cast(lit).ok()?;
                     }
                     normalized.push(EvalExpr::Literal(lit));
-                } else {
-                    return None;
                 }
             }
             let arm_key = match &normalized[key] {

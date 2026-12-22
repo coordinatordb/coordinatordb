@@ -448,12 +448,12 @@ impl BinaryDistinctGroups {
      */
     #[inline]
     fn insert_for_group(&mut self, group: usize, key: &[u8]) -> u64 {
-        if let Some(code) = self.intern_dict_code(key) {
-            if let BinaryDistinctStorage::DictMask { masks, .. } = &mut self.storage {
-                let bit = 1u64 << code;
-                masks[group] |= bit;
-                return bit;
-            }
+        if let Some(code) = self.intern_dict_code(key)
+            && let BinaryDistinctStorage::DictMask { masks, .. } = &mut self.storage
+        {
+            let bit = 1u64 << code;
+            masks[group] |= bit;
+            return bit;
         }
         if matches!(self.storage, BinaryDistinctStorage::DictMask { .. }) {
             self.spill_to_per_group();
@@ -905,7 +905,7 @@ impl GroupAggregate for BinaryDistinctGroups {
                         } else {
                             let num_bytes = other_dict.len().div_ceil(8);
                             let mut tables = [[0u64; 256]; 8];
-                            for b in 0..num_bytes {
+                            for (b, table) in tables.iter_mut().take(num_bytes).enumerate() {
                                 let base = b * 8;
                                 let limit = (other_dict.len() - base).min(8);
                                 let mut bit_targets = [0u64; 8];
@@ -914,8 +914,8 @@ impl GroupAggregate for BinaryDistinctGroups {
                                 }
                                 for byte_val in 1usize..256 {
                                     let lsb = byte_val.trailing_zeros() as usize;
-                                    tables[b][byte_val] =
-                                        tables[b][byte_val & (byte_val - 1)] | bit_targets[lsb];
+                                    table[byte_val] =
+                                        table[byte_val & (byte_val - 1)] | bit_targets[lsb];
                                 }
                             }
                             for &(from, to) in pairs {
@@ -924,9 +924,9 @@ impl GroupAggregate for BinaryDistinctGroups {
                                     continue;
                                 }
                                 let mut mapped = 0u64;
-                                for b in 0..num_bytes {
+                                for (b, table) in tables.iter().take(num_bytes).enumerate() {
                                     let byte = ((m >> (b * 8)) & 0xff) as usize;
-                                    mapped |= tables[b][byte];
+                                    mapped |= table[byte];
                                 }
                                 masks[to as usize] |= mapped;
                             }
@@ -1978,7 +1978,7 @@ impl TextIntDistinct {
 
     #[inline]
     fn insert_pair(&mut self, id: u64, label: usize) {
-        if label >= 32 && label < 64 && matches!(self.dense, TextIntDense::Bits32 { .. }) {
+        if (32..64).contains(&label) && matches!(self.dense, TextIntDense::Bits32 { .. }) {
             self.promote_to_64();
         }
         match &mut self.dense {

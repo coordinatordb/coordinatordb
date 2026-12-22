@@ -1787,6 +1787,7 @@ impl WholePartWorker {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn ingest_block(
         &mut self,
         block: &Block,
@@ -2645,9 +2646,11 @@ impl<'e> ParallelRangeCountAggCursor<'e> {
                 .collect()
         });
 
+        type RangeNarrowChunk = (usize, Vec<(u32, u32)>);
+        type RangeWideChunk = (usize, Vec<(u32, u32)>, Vec<(u64, u32)>);
         enum RangePart {
-            Narrow(Vec<(usize, Vec<(u32, u32)>)>),
-            Wide(Vec<(usize, Vec<(u32, u32)>, Vec<(u64, u32)>)>),
+            Narrow(Vec<RangeNarrowChunk>),
+            Wide(Vec<RangeWideChunk>),
         }
         let max_dense = workers.iter().map(|w| w.dense.len()).max().unwrap_or(0);
         let mut part_jobs: Vec<RangePart> = Vec::new();
@@ -3305,6 +3308,7 @@ impl WholeStatWorker {
         self.slot_mut_cold(key)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ingest_block(
         &mut self,
         block: &Block,
@@ -3520,15 +3524,14 @@ fn try_build_fused_whole_filter_plan(
                 same_col_count_sum_only = false;
             }
             ops.push(FusedWholeAggOp::Avg(src));
-        } else if let Some(is_max) = agg.bound.kernel.stored_extremum() {
+        } else {
+            let is_max = agg.bound.kernel.stored_extremum()?;
             same_col_count_sum_only = false;
             ops.push(if is_max {
                 FusedWholeAggOp::Max(src)
             } else {
                 FusedWholeAggOp::Min(src)
             });
-        } else {
-            return None;
         }
     }
     Some(FusedWholeFilterPlan {
@@ -5245,6 +5248,7 @@ impl DictLagWorker {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ingest_block(
         &mut self,
         block: &Block,
@@ -5471,9 +5475,11 @@ impl BlockCursor for ParallelDictLagFilterAggCursor<'_> {
         let use_matrix = stride <= 512;
 
         // Collect per-partition chunks tagged with worker index for dictionary remapping.
+        type NarrowPartChunk = (usize, Vec<(u32, u32, u32)>);
+        type WidePartChunk = (usize, Vec<(u32, u32, u32)>, Vec<(u32, u64, u32)>);
         enum PartPayload {
-            Narrow(Vec<(usize, Vec<(u32, u32, u32)>)>),
-            Wide(Vec<(usize, Vec<(u32, u32, u32)>, Vec<(u32, u64, u32)>)>),
+            Narrow(Vec<NarrowPartChunk>),
+            Wide(Vec<WidePartChunk>),
         }
         let max_dense = workers.iter().map(|w| w.dense.len()).max().unwrap_or(0);
         let mut part_jobs: Vec<PartPayload> = Vec::new();
@@ -6054,6 +6060,7 @@ impl KeyLagWorker {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ingest_block(&mut self, block: &Block, part_col: usize, k0_col: usize) -> Result<()> {
         let n = block.rows();
         if n == 0 {
@@ -6524,6 +6531,7 @@ impl PeerWorkerState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ingest_block(
         &mut self,
         block: &Block,
@@ -7798,8 +7806,7 @@ fn peer_range_aggregates(
     // Map partition keys into dense IDs 0..num_parts.
     scratch.grow((n * size_of::<u32>()) as u64)?;
     let mut part_ids: Vec<u32> = Vec::with_capacity(n);
-    let num_parts: usize;
-    if is_string_part {
+    let num_parts: usize = if is_string_part {
         let mut labels = hashbrown::HashMap::<Box<[u8]>, u32>::new();
         if let Some(mapped) = part_column.map_string_cycles(|_, bytes| {
             if let Some(&id) = labels.get(bytes) {
@@ -7824,7 +7831,7 @@ fn peer_range_aggregates(
                 part_ids.push(id);
             }
         }
-        num_parts = labels.len();
+        labels.len()
     } else {
         let mut map = hashbrown::HashMap::<u64, u32>::new();
         visit_unsigned_window_keys(part_column, |_, k| {
@@ -7833,8 +7840,8 @@ fn peer_range_aggregates(
             part_ids.push(id);
             Ok(())
         })?;
-        num_parts = map.len();
-    }
+        map.len()
+    };
 
     let span = if min_ord <= max_ord {
         (max_ord - min_ord).saturating_add(1) as usize
@@ -9077,11 +9084,11 @@ impl PreparedFunction {
                     for i in 0..len {
                         let row = part.input_index(i);
                         let v = read(row);
-                        if !v.is_nan() {
-                            if !have_number || (if maximum { v > best } else { v < best }) {
-                                best = v;
-                                have_number = true;
-                            }
+                        if !v.is_nan()
+                            && (!have_number || (if maximum { v > best } else { v < best }))
+                        {
+                            best = v;
+                            have_number = true;
                         }
                         output[row] = best;
                     }
@@ -10551,13 +10558,15 @@ impl NtilePartParams {
             let bucket = pos / step + 1;
             let rem = step - (pos % step);
             (bucket, rem)
-        } else if self.width > 0 {
-            let rel = pos - self.split;
-            let bucket = self.extra + rel / self.width + 1;
-            let rem = self.width - (rel % self.width);
-            (bucket, rem)
         } else {
-            (1, 0)
+            let rel = pos - self.split;
+            if let Some(q) = rel.checked_div(self.width) {
+                let bucket = self.extra + q + 1;
+                let rem = self.width - (rel % self.width);
+                (bucket, rem)
+            } else {
+                (1, 0)
+            }
         }
     }
 }
@@ -11175,15 +11184,16 @@ impl<'e> ParallelPresortedNtileAggCursor<'e> {
                 ))
             }
         };
+        type NtilePass2WorkerState = (
+            super::aggregate::DenseGroups,
+            Vec<Value>,
+            Vec<u32>,
+            Option<usize>,
+            Vec<u64>,
+            Vec<u64>,
+        );
         let p2_step =
-            move |(groups, scratch, zero_ids, last_morsel, cur_bucket, remaining): &mut (
-                super::aggregate::DenseGroups,
-                Vec<Value>,
-                Vec<u32>,
-                Option<usize>,
-                Vec<u64>,
-                Vec<u64>,
-            ),
+            move |(groups, scratch, zero_ids, last_morsel, cur_bucket, remaining): &mut NtilePass2WorkerState,
                   block: Block,
                   base: u128,
                   ctx: &mut super::parallel::WorkerCtx<'_>| {
@@ -12043,6 +12053,7 @@ impl<const HMAX: usize, const WMAX: usize> StreamPart<HMAX, WMAX> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[inline]
     fn push_and_eval(
         &mut self,
@@ -12206,6 +12217,7 @@ impl<const HMAX: usize, const WMAX: usize> StreamLagWorker<HMAX, WMAX> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ingest_block(
         &mut self,
         block: &Block,
@@ -12632,6 +12644,7 @@ impl BucketedLagWorker {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ingest_block(
         &mut self,
         block: &Block,
@@ -12868,8 +12881,8 @@ fn reduce_lag_bucket(
         part.compute_multi_values(order_spec, fn_ops, &mut outs);
         let n = outs[0].len();
         for i in 0..n {
-            for c in 0..k {
-                row_vals[c] = outs[c][i];
+            for (dst, col) in row_vals.iter_mut().zip(&outs) {
+                *dst = col[i];
             }
             acc.step_row(agg_ops, &row_vals[..k]);
         }

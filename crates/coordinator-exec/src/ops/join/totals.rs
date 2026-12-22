@@ -187,31 +187,13 @@ fn probe_totals_block(
         }
     });
     let (mut count, mut left, mut right) = *state;
-    if let (Some(labels), Some((num_vals, num_sel))) = (&labels, num_native) {
-        if let Some(num_contig) = num_sel.contiguous(num_vals) {
-            if let Some((v_vals, v_sel)) = val_native
-                && let Some(v_contig) = v_sel.contiguous(v_vals)
-            {
-                if table.use_packed {
-                    for row in 0..n {
-                        let lid = labels[row];
-                        if lid == u32::MAX {
-                            continue;
-                        }
-                        let num = num_contig[row];
-                        if num >= (1u64 << 48) {
-                            continue;
-                        }
-                        if let Some(&slot) = table.packed.get(&((u64::from(lid) << 48) | num)) {
-                            count = count.wrapping_add(slot.count);
-                            left = left.wrapping_add(v_contig[row].wrapping_mul(slot.count));
-                            right = right.wrapping_add(slot.sum);
-                        }
-                    }
-                    *state = (count, left, right);
-                    return Ok(());
-                }
-            } else if value.is_none() && table.use_packed {
+    if let (Some(labels), Some((num_vals, num_sel))) = (&labels, num_native)
+        && let Some(num_contig) = num_sel.contiguous(num_vals)
+    {
+        if let Some((v_vals, v_sel)) = val_native
+            && let Some(v_contig) = v_sel.contiguous(v_vals)
+        {
+            if table.use_packed {
                 for row in 0..n {
                     let lid = labels[row];
                     if lid == u32::MAX {
@@ -223,12 +205,30 @@ fn probe_totals_block(
                     }
                     if let Some(&slot) = table.packed.get(&((u64::from(lid) << 48) | num)) {
                         count = count.wrapping_add(slot.count);
+                        left = left.wrapping_add(v_contig[row].wrapping_mul(slot.count));
                         right = right.wrapping_add(slot.sum);
                     }
                 }
                 *state = (count, left, right);
                 return Ok(());
             }
+        } else if value.is_none() && table.use_packed {
+            for row in 0..n {
+                let lid = labels[row];
+                if lid == u32::MAX {
+                    continue;
+                }
+                let num = num_contig[row];
+                if num >= (1u64 << 48) {
+                    continue;
+                }
+                if let Some(&slot) = table.packed.get(&((u64::from(lid) << 48) | num)) {
+                    count = count.wrapping_add(slot.count);
+                    right = right.wrapping_add(slot.sum);
+                }
+            }
+            *state = (count, left, right);
+            return Ok(());
         }
     }
     let read_text = labels.is_none().then(|| text.string_reader());

@@ -690,11 +690,11 @@ impl<'e> ColumnSort<'e> {
             SortResult::Empty => unreachable!("checked emit_pos < total"),
             SortResult::Indices(indices) => {
                 let slice = &indices[self.emit_pos..end];
-                for register in 0..schema.len() {
+                for (register, col_slot) in columns.iter_mut().enumerate().take(schema.len()) {
                     rt.check_deadline()?;
                     let ty = &schema.types()[register];
                     if let Some(col) = gather_dense_column(&self.arena, register, ty, slice)? {
-                        columns[register] = Some(col);
+                        *col_slot = Some(col);
                         continue;
                     }
                     let mut output = ColumnBuffer::new(ty);
@@ -706,7 +706,7 @@ impl<'e> ColumnSort<'e> {
                             None => output.push_default(),
                         }
                     }
-                    columns[register] = Some(Column::new(Arc::new(output)));
+                    *col_slot = Some(Column::new(Arc::new(output)));
                 }
             }
             SortResult::Items(winners) => {
