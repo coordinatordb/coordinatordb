@@ -1000,6 +1000,8 @@ fn select_falls_back_to_replica_and_on_node_error_fail_works() {
     node1.query_ok(
         "CREATE TABLE catalog_items (id UInt64, val Int64) ENGINE = MergeColumns ORDER BY id",
     );
+    wait_for_object(&node2, "catalog_items");
+    wait_for_object(&node3, "catalog_items");
     node1.query_ok("INSERT INTO catalog_items VALUES (1, 10)");
     node2.query_ok("INSERT INTO catalog_items VALUES (200, 2000)");
     node2_r1.query_ok(
@@ -1698,6 +1700,11 @@ fn distributed_joins_ctes_subqueries_having_windows_setops_views_and_ctas() {
     node1.query_ok(
         "CREATE TABLE shop.categories (id UInt64, parent_id UInt64, label String) ENGINE = MergeColumns ORDER BY id",
     );
+    for peer in [&node2, &node3] {
+        wait_for_object(peer, "shop.users");
+        wait_for_object(peer, "shop.orders");
+        wait_for_object(peer, "shop.categories");
+    }
 
     // Split users across shards: id=1,2 on node1; id=3,4 on node2; id=5 on node3.
     // Note: id=5 has no orders (tests LEFT/RIGHT/FULL JOIN); order_id=106 references user_id=99 (orphan).
@@ -2010,6 +2017,8 @@ fn distributed_streaming_exceeds_single_frame_limit_and_handles_replica_fallback
         "CREATE TABLE big_payload (id UInt64, pad String) ENGINE = MergeColumns ORDER BY id",
     );
     coord.query_ok("CREATE TABLE lookup (id UInt64, tag String) ENGINE = MergeColumns ORDER BY id");
+    wait_for_object(&primary, "big_payload");
+    wait_for_object(&primary, "lookup");
     // Also create tables on standalone replica if Raft DDL has not reached it yet so fallback test
     // can serve rows when primary dies.
     replica.query_ok(
@@ -2143,6 +2152,10 @@ fn distributed_shuffle_join_and_group_by_match_coordinator_across_3_shards() {
     n1.query_ok(
         "CREATE TABLE users (id Nullable(UInt64), country String) ENGINE = MergeColumns ORDER BY country",
     );
+    for peer in [&n2, &n3] {
+        wait_for_object(peer, "orders");
+        wait_for_object(peer, "users");
+    }
 
     // Seed rows directly across all 3 shards so matching keys live on different nodes.
     n1.query_ok("INSERT INTO orders VALUES (1, 10, 100), (2, 20, 200), (3, NULL, 50)");
@@ -2180,6 +2193,8 @@ fn distributed_shuffle_join_and_group_by_match_coordinator_across_3_shards() {
     n1.query_ok(
         "CREATE TABLE events (user_id Nullable(UInt64), item_id UInt64, v Int64) ENGINE = MergeColumns ORDER BY item_id",
     );
+    wait_for_object(&n2, "events");
+    wait_for_object(&n3, "events");
     n1.query_ok("INSERT INTO events VALUES (1, 100, 10), (1, 101, 20), (2, 200, 5), (NULL, 1, 7)");
     n2.query_ok("INSERT INTO events VALUES (1, 101, 30), (2, 201, 15), (3, 300, 40), (NULL, 2, 8)");
     n3.query_ok("INSERT INTO events VALUES (2, 202, 25), (3, 300, 60), (4, 400, 90), (NULL, 1, 9)");
@@ -2230,6 +2245,10 @@ fn distributed_shuffle_join_and_group_by_match_coordinator_across_3_shards() {
     n1.query_ok(
         "CREATE TABLE set_right (id Nullable(UInt64), tag String) ENGINE = MergeColumns ORDER BY tag",
     );
+    for peer in [&n2, &n3] {
+        wait_for_object(peer, "set_left");
+        wait_for_object(peer, "set_right");
+    }
     n1.query_ok("INSERT INTO set_left VALUES (1, 'a'), (2, 'b'), (2, 'b'), (NULL, 'n')");
     n2.query_ok("INSERT INTO set_left VALUES (3, 'c'), (4, 'd')");
     n2.query_ok("INSERT INTO set_right VALUES (2, 'b'), (NULL, 'n')");
@@ -2341,6 +2360,11 @@ fn distributed_multi_stage_dag_complex_queries_match_coordinator_across_3_shards
          INNER JOIN dag_users u ON o.user_id = u.id \
          INNER JOIN dag_products p ON o.prod_id = p.id",
     );
+    for peer in [&n2, &n3] {
+        wait_for_object(peer, "dag_orders");
+        wait_for_object(peer, "dag_users");
+        wait_for_object(peer, "dag_products");
+    }
 
     n1.query_ok(
         "INSERT INTO dag_orders VALUES (1, 10, 100, 50), (2, 20, 101, 120), (3, 30, 100, 80)",
