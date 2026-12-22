@@ -43,11 +43,23 @@ pub(super) fn compute_window<I: WindowInput + Send + Sync + 'static>(
     held: &mut Reservation,
     worker_held: &mut Vec<Reservation>,
 ) -> Result<Vec<WindowColumn>> {
+    compute_window_functions(&w.functions, env, rt, all_rows, parallel, held, worker_held)
+}
+
+pub(super) fn compute_window_functions<I: WindowInput + Send + Sync + 'static>(
+    functions: &[WindowFunc],
+    env: Env<'_>,
+    rt: &mut Runtime,
+    all_rows: &Arc<I>,
+    parallel: bool,
+    held: &mut Reservation,
+    worker_held: &mut Vec<Reservation>,
+) -> Result<Vec<WindowColumn>> {
     let n = all_rows.len();
-    let mut results = Vec::with_capacity(w.functions.len());
+    let mut results = Vec::with_capacity(functions.len());
     let workers = rt.query_settings().workers();
     let mut layouts = Vec::<(usize, Arc<WindowLayout>)>::new();
-    for (column, wf) in w.functions.iter().enumerate() {
+    for (column, wf) in functions.iter().enumerate() {
         // Preparation belongs to the same sequential slot as computation: a constant or
         // key error in a later function must not hide an error in an earlier one.
         let reusable = |other: &WindowFunc| {
@@ -67,9 +79,9 @@ pub(super) fn compute_window<I: WindowInput + Send + Sync + 'static>(
                     .all(|(a, b)| a.ty == b.ty && runs_anywhere(&a.expr))
                 && crate::ops::block::same_order(&wf.order_by, &other.order_by)
         };
-        let cached = layouts.iter().position(|(i, _)| reusable(&w.functions[*i]));
-        let reuse_later = w.functions[column + 1..].iter().any(reusable);
-        let needed_peer_mode = w.functions[column..]
+        let cached = layouts.iter().position(|(i, _)| reusable(&functions[*i]));
+        let reuse_later = functions[column + 1..].iter().any(reusable);
+        let needed_peer_mode = functions[column..]
             .iter()
             .filter(|other| std::ptr::eq(*other, wf) || reusable(other))
             .map(function_peer_mode)

@@ -166,7 +166,63 @@ pub(crate) fn competitive_leading_rows(
         (KeySlice::U8(values), BlockKey::Unsigned(bound)) => select!(values, bound, u64),
         (KeySlice::U16(values), BlockKey::Unsigned(bound)) => select!(values, bound, u64),
         (KeySlice::U32(values), BlockKey::Unsigned(bound)) => select!(values, bound, u64),
-        (KeySlice::U64(values), BlockKey::Unsigned(bound)) => select!(values, bound, u64),
+        (KeySlice::U64(values), BlockKey::Unsigned(bound)) => {
+            let bound = *bound;
+            let mut out = Vec::new();
+            let (chunks, tail) = values.as_chunks::<8>();
+            if key.desc {
+                for (ci, c) in chunks.iter().enumerate() {
+                    if (c[0] >= bound)
+                        | (c[1] >= bound)
+                        | (c[2] >= bound)
+                        | (c[3] >= bound)
+                        | (c[4] >= bound)
+                        | (c[5] >= bound)
+                        | (c[6] >= bound)
+                        | (c[7] >= bound)
+                    {
+                        let base = ci * 8;
+                        for (j, &v) in c.iter().enumerate() {
+                            if v >= bound {
+                                out.push((base + j) as u32);
+                            }
+                        }
+                    }
+                }
+                let base = chunks.len() * 8;
+                for (j, &v) in tail.iter().enumerate() {
+                    if v >= bound {
+                        out.push((base + j) as u32);
+                    }
+                }
+            } else {
+                for (ci, c) in chunks.iter().enumerate() {
+                    if (c[0] <= bound)
+                        | (c[1] <= bound)
+                        | (c[2] <= bound)
+                        | (c[3] <= bound)
+                        | (c[4] <= bound)
+                        | (c[5] <= bound)
+                        | (c[6] <= bound)
+                        | (c[7] <= bound)
+                    {
+                        let base = ci * 8;
+                        for (j, &v) in c.iter().enumerate() {
+                            if v <= bound {
+                                out.push((base + j) as u32);
+                            }
+                        }
+                    }
+                }
+                let base = chunks.len() * 8;
+                for (j, &v) in tail.iter().enumerate() {
+                    if v <= bound {
+                        out.push((base + j) as u32);
+                    }
+                }
+            }
+            out
+        }
         (KeySlice::I8(values), BlockKey::Signed(bound)) => select!(values, bound, i64),
         (KeySlice::I16(values), BlockKey::Signed(bound)) => select!(values, bound, i64),
         (KeySlice::I32(values), BlockKey::Signed(bound)) => select!(values, bound, i64),
@@ -326,10 +382,42 @@ pub(crate) fn competitive_leading_rows(
         (KeySlice::String { ends, bytes, start }, BlockKey::String(bound))
             if key.collation == coordinator_types::Collation::Binary =>
         {
-            (0..rows)
-                .filter(|&row| competitive(string_row(*ends, bytes, start + row).cmp(bound)))
-                .map(|row| row as u32)
-                .collect()
+            let mut out = Vec::new();
+            let bound = bound.as_ref();
+            let desc = key.desc;
+            match *ends {
+                OffsetsView::U32(e) => {
+                    let mut prev = if *start == 0 {
+                        0usize
+                    } else {
+                        e[*start - 1] as usize
+                    };
+                    for (row, &end) in e[*start..*start + rows].iter().enumerate() {
+                        let end = end as usize;
+                        let s = &bytes[prev..end];
+                        prev = end;
+                        if if desc { s >= bound } else { s <= bound } {
+                            out.push(row as u32);
+                        }
+                    }
+                }
+                OffsetsView::U64(e) => {
+                    let mut prev = if *start == 0 {
+                        0usize
+                    } else {
+                        e[*start - 1] as usize
+                    };
+                    for (row, &end) in e[*start..*start + rows].iter().enumerate() {
+                        let end = end as usize;
+                        let s = &bytes[prev..end];
+                        prev = end;
+                        if if desc { s >= bound } else { s <= bound } {
+                            out.push(row as u32);
+                        }
+                    }
+                }
+            }
+            out
         }
         _ => return None,
     })

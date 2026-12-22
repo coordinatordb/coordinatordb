@@ -14,15 +14,24 @@ use coordinator_columns::{Block, BlockSchema, Column, ColumnBuffer, RowSelection
 use coordinator_expr::{EvalExpr, SortKey};
 use coordinator_functions::{StatementCheck, TableFunctionContext};
 use coordinator_memory::Reservation;
-use coordinator_plan::{PlanNode, RowBound, RowCount, SortingKeyScan};
+use coordinator_plan::{
+    FrameBound, FrameExclude, FrameUnits, PlanNode, RowBound, RowCount, SortingKeyScan, WindowFunc,
+    WindowFuncKind,
+};
 use coordinator_storage::{RankTraversal, RankVisitor, RankedScan, RowAddress, ScanRequest};
 use coordinator_system::QueryStatus;
-use coordinator_types::{DataType, Error, Result, Value};
+use coordinator_types::{Collation, DataType, Error, Result, Value, compare_values};
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
+use std::collections::{BTreeMap, BinaryHeap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrder};
 use std::sync::{Arc, Mutex};
+
+/** Maximum total rows (`LIMIT + OFFSET + FOLLOWING`) eligible for `RankedWindow`. */
+const MAX_RANKED_WINDOW_RETAIN: usize = 65_536;
+
+/** Maximum distinct leading keys tracked per block inside [`SharedLeadingCutoff`]. */
+const MAX_LEADING_BLOCK_KEYS: usize = 256;
 
 fn registers(exprs: &[EvalExpr]) -> Option<Vec<usize>> {
     exprs
@@ -76,6 +85,19 @@ fn ranked_limit<'a>(
     };
     if bound.with_ties {
         return Ok(None);
+    }
+    if let Some(window_ranked) = ranked_window_limit(
+        input,
+        project,
+        keys,
+        drop_hidden,
+        env,
+        limit,
+        offset,
+        *n as usize,
+        skip as usize,
+    )? {
+        return Ok(Some(window_ranked));
     }
     let PlanNode::Project {
         input: leaf,
@@ -183,6 +205,359 @@ fn ranked_limit<'a>(
         schema,
         skip: skip as usize,
         retain: n.saturating_add(skip) as usize,
+        window: None,
+        window_output: None,
+        window_pos: 0,
+        window_done: false,
+        source: None,
+        winners: None,
+        key_payload: None,
+        fallback: None,
+        charge: None,
+    }))
+}
+
+/**
+ * Match `Limit -> [Project] -> [Parallel] -> Sort -> [Project] -> Window -> [Parallel] -> [Filter] -> SortingKeyScan`
+ * when the outer sort order coincides with `(PARTITION BY, window ORDER BY)` (or `(PARTITION BY, row_number())`)
+ * and the window frame has a bounded upper offset, enabling late-materialized `RankedScan`.
+ */
+#[allow(clippy::too_many_arguments)]
+fn ranked_window_limit<'a>(
+    input: &'a PlanNode,
+    sort_input: &'a PlanNode,
+    keys: &'a [SortKey],
+    drop_hidden: Option<&'a Vec<EvalExpr>>,
+    env: Env<'a>,
+    limit: Option<&'a RowBound>,
+    offset: Option<&'a RowBound>,
+    limit_rows: usize,
+    skip: usize,
+) -> Result<Option<RankedLimit<'a>>> {
+    if keys.is_empty() || limit_rows == 0 {
+        return Ok(None);
+    }
+    let (window, post_project) = match sort_input {
+        PlanNode::Project {
+            input: source,
+            exprs,
+            types,
+        } => {
+            let PlanNode::Window(w) = source.as_ref() else {
+                return Ok(None);
+            };
+            if !exprs.iter().all(|e| matches!(e, EvalExpr::Column(_))) {
+                return Ok(None);
+            }
+            (w, Some((exprs.as_slice(), types.as_slice())))
+        }
+        PlanNode::Window(w) => (w, None),
+        _ => return Ok(None),
+    };
+    let [wf] = window.functions.as_slice() else {
+        return Ok(None);
+    };
+    let leaf = match window.input.as_ref() {
+        PlanNode::Parallel { input } => input.as_ref(),
+        node => node,
+    };
+    let (leaf, filter) = match leaf {
+        PlanNode::Filter { input, predicate } if coordinator_plan::runs_anywhere(predicate) => {
+            (input.as_ref(), Some(predicate))
+        }
+        node => (node, None),
+    };
+    let PlanNode::SortingKeyScan(scan) = leaf else {
+        return Ok(None);
+    };
+    if scan.vector.is_some() || scan.text.is_some() || scan.qbit.is_some() {
+        return Ok(None);
+    }
+    let def = resolve_base_table(env.catalog, scan.db, &scan.table)?;
+    if !def
+        .storage
+        .capabilities
+        .contains(coordinator_catalog::Capability::SortingKey)
+        || !def
+            .storage
+            .capabilities
+            .contains(coordinator_catalog::Capability::DataSkippingIndex)
+        || def.columns.iter().enumerate().any(|(i, c)| {
+            scan.columns.as_ref().is_none_or(|cols| cols.contains(&i))
+                && (c.generated.is_some() || c.has_computed_default() || c.name.contains('.'))
+        })
+    {
+        return Ok(None);
+    }
+    let in_width = def.columns.len();
+    let win_reg = in_width;
+
+    let mut mapped_keys = Vec::with_capacity(keys.len());
+    for key in keys {
+        let mapped_expr = if let Some((exprs, _)) = post_project {
+            let EvalExpr::Column(i) = key.expr else {
+                return Ok(None);
+            };
+            let Some(expr) = exprs.get(i).cloned() else {
+                return Ok(None);
+            };
+            if !coordinator_plan::runs_anywhere(&expr) {
+                return Ok(None);
+            }
+            expr
+        } else {
+            if !coordinator_plan::runs_anywhere(&key.expr) {
+                return Ok(None);
+            }
+            key.expr.clone()
+        };
+        mapped_keys.push(SortKey {
+            expr: mapped_expr,
+            ..key.clone()
+        });
+    }
+
+    let p_len = wf.partition_by.len();
+    if p_len == 0
+        || !wf.partition_by.iter().all(coordinator_plan::runs_anywhere)
+        || !wf
+            .order_by
+            .iter()
+            .all(|k| coordinator_plan::runs_anywhere(&k.expr))
+    {
+        return Ok(None);
+    }
+    if mapped_keys.len() < p_len {
+        return Ok(None);
+    }
+    for (i, key) in mapped_keys.iter().enumerate().take(p_len) {
+        if !coordinator_expr::same_expression(&key.expr, &wf.partition_by[i])
+            || key.ty != wf.partition_types[i]
+            || key.collation != wf.partition_collations[i]
+        {
+            return Ok(None);
+        }
+    }
+
+    enum MatchedWindow {
+        RowNumber,
+        RowsFrame { trailing_rows: usize },
+    }
+    let (matched, ranked_keys) = match &wf.kind {
+        WindowFuncKind::RowNumber => {
+            if mapped_keys.len() < p_len + 1 {
+                return Ok(None);
+            }
+            let rank_key = &mapped_keys[p_len];
+            if !matches!(rank_key.expr, EvalExpr::Column(r) if r == win_reg) || rank_key.desc {
+                return Ok(None);
+            }
+            let mut rk = Vec::with_capacity(p_len + wf.order_by.len());
+            rk.extend_from_slice(&mapped_keys[..p_len]);
+            rk.extend(wf.order_by.iter().cloned());
+            (MatchedWindow::RowNumber, rk)
+        }
+        WindowFuncKind::Aggregate(call) => {
+            if wf.frame.units != FrameUnits::Rows
+                || wf.frame.exclude != FrameExclude::NoOthers
+                || mapped_keys.len() != p_len + wf.order_by.len()
+                || !super::block::same_order(&mapped_keys[p_len..], &wf.order_by)
+                || !call.args.iter().all(coordinator_plan::runs_anywhere)
+                || !call.args.iter().all(coordinator_plan::safe_to_defer)
+                || !call.filter.as_ref().is_none_or(|f| {
+                    coordinator_plan::runs_anywhere(f) && coordinator_plan::safe_to_defer(f)
+                })
+            {
+                return Ok(None);
+            }
+            let bound_ok = |b: &FrameBound| match b {
+                FrameBound::UnboundedPreceding | FrameBound::CurrentRow => true,
+                FrameBound::Preceding(EvalExpr::Literal(v))
+                | FrameBound::Following(EvalExpr::Literal(v)) => {
+                    super::window::integer_value(v).is_some_and(|n| n >= 0)
+                }
+                _ => false,
+            };
+            if !bound_ok(&wf.frame.start) {
+                return Ok(None);
+            }
+            let trailing_rows = match &wf.frame.end {
+                FrameBound::CurrentRow => 0usize,
+                FrameBound::Preceding(EvalExpr::Literal(v)) => {
+                    let Some(n) = super::window::integer_value(v).filter(|&n| n >= 0) else {
+                        return Ok(None);
+                    };
+                    let _ = n;
+                    0usize
+                }
+                FrameBound::Following(EvalExpr::Literal(v)) => {
+                    let Some(n) = super::window::integer_value(v)
+                        .filter(|&n| (0..=MAX_RANKED_WINDOW_RETAIN as i64).contains(&n))
+                    else {
+                        return Ok(None);
+                    };
+                    n as usize
+                }
+                _ => return Ok(None),
+            };
+            (MatchedWindow::RowsFrame { trailing_rows }, mapped_keys)
+        }
+        _ => return Ok(None),
+    };
+
+    let trailing_rows = match matched {
+        MatchedWindow::RowNumber => 0,
+        MatchedWindow::RowsFrame { trailing_rows } => trailing_rows,
+    };
+    let retain = limit_rows
+        .saturating_add(skip)
+        .saturating_add(trailing_rows);
+    if retain == 0 || retain > MAX_RANKED_WINDOW_RETAIN {
+        return Ok(None);
+    }
+
+    let win_ty = match &wf.kind {
+        WindowFuncKind::RowNumber => DataType::UInt64,
+        WindowFuncKind::Aggregate(call) => call.bound.return_type.clone(),
+        _ => return Ok(None),
+    };
+    let (sort_exprs, sort_types): (Vec<EvalExpr>, Vec<DataType>) = match post_project {
+        Some((exprs, types)) => (exprs.to_vec(), types.to_vec()),
+        None => {
+            let mut types: Vec<DataType> =
+                def.columns.iter().map(|c| c.data_type.clone()).collect();
+            types.push(win_ty.clone());
+            let exprs = (0..=win_reg).map(EvalExpr::Column).collect();
+            (exprs, types)
+        }
+    };
+    let positions = match drop_hidden {
+        None => (0..sort_exprs.len()).collect(),
+        Some(dh) => {
+            let Some(positions) = registers(dh) else {
+                return Ok(None);
+            };
+            positions
+        }
+    };
+    let mut projections: Vec<EvalExpr> = Vec::with_capacity(positions.len());
+    let mut schema_types: Vec<DataType> = Vec::with_capacity(positions.len());
+    for &pos in &positions {
+        let Some(expr) = sort_exprs.get(pos) else {
+            return Ok(None);
+        };
+        let Some(ty) = sort_types.get(pos) else {
+            return Ok(None);
+        };
+        if !coordinator_plan::safe_to_defer(expr) {
+            return Ok(None);
+        }
+        projections.push(expr.clone());
+        schema_types.push(ty.clone());
+    }
+
+    // Collect every base-table column needed for projections and window evaluation.
+    let mut output: Vec<usize> = projections
+        .iter()
+        .flat_map(coordinator_expr::column_refs)
+        .filter(|&c| c != win_reg)
+        .collect();
+    for expr in &wf.partition_by {
+        output.extend(coordinator_expr::column_refs(expr));
+    }
+    if let WindowFuncKind::Aggregate(call) = &wf.kind {
+        for arg in &call.args {
+            output.extend(coordinator_expr::column_refs(arg));
+        }
+        if let Some(f) = &call.filter {
+            output.extend(coordinator_expr::column_refs(f));
+        }
+        for key in &wf.order_by {
+            output.extend(coordinator_expr::column_refs(&key.expr));
+        }
+    }
+    if output.iter().any(|&c| c >= in_width) {
+        return Ok(None);
+    }
+    output.sort_unstable();
+    output.dedup();
+    let out_win_reg = output.len();
+
+    let remap_col = |col: usize| -> Option<EvalExpr> {
+        if col == win_reg {
+            Some(EvalExpr::Column(out_win_reg))
+        } else {
+            output.binary_search(&col).ok().map(EvalExpr::Column)
+        }
+    };
+    for expr in &mut projections {
+        coordinator_expr::replace_columns(expr, &mut |col| remap_col(col));
+    }
+    let kind = match matched {
+        MatchedWindow::RowNumber => {
+            let mut partition = wf.partition_by.clone();
+            for expr in &mut partition {
+                coordinator_expr::replace_columns(expr, &mut |col| remap_col(col));
+            }
+            RankedWindowKind::RowNumber {
+                partition,
+                partition_types: wf.partition_types.clone(),
+                partition_collations: wf.partition_collations.clone(),
+            }
+        }
+        MatchedWindow::RowsFrame { .. } => {
+            let mut remapped_wf = wf.clone();
+            for expr in &mut remapped_wf.partition_by {
+                coordinator_expr::replace_columns(expr, &mut |col| remap_col(col));
+            }
+            for key in &mut remapped_wf.order_by {
+                coordinator_expr::replace_columns(&mut key.expr, &mut |col| remap_col(col));
+            }
+            if let WindowFuncKind::Aggregate(call) = &mut remapped_wf.kind {
+                for arg in &mut call.args {
+                    coordinator_expr::replace_columns(arg, &mut |col| remap_col(col));
+                }
+                if let Some(f) = &mut call.filter {
+                    coordinator_expr::replace_columns(f, &mut |col| remap_col(col));
+                }
+            }
+            RankedWindowKind::RowsFrame {
+                wf: Box::new(remapped_wf),
+                win_ty,
+            }
+        }
+    };
+
+    let fetch_schema = Arc::new(BlockSchema::new(
+        output
+            .iter()
+            .map(|&i| def.columns[i].data_type.clone())
+            .collect::<Vec<_>>(),
+    ));
+    let schema = Arc::new(BlockSchema::new(schema_types));
+    let early_stop = filter.is_none_or(coordinator_plan::safe_to_defer)
+        && ranked_keys
+            .iter()
+            .all(|key| coordinator_plan::safe_to_defer(&key.expr));
+    Ok(Some(RankedLimit {
+        env,
+        input,
+        limit,
+        offset,
+        scan,
+        filter,
+        early_stop,
+        keys: ranked_keys.into(),
+        output,
+        projections,
+        fetch_schema,
+        schema,
+        skip,
+        retain,
+        window: Some(RankedWindowSpec { kind, limit_rows }),
+        window_output: None,
+        window_pos: 0,
+        window_done: false,
         source: None,
         winners: None,
         key_payload: None,
@@ -210,7 +585,8 @@ pub(super) fn explain(node: &PlanNode, env: Env<'_>, rt: &Runtime) -> Result<Vec
     };
     let scan = ranked.scan;
     let def = resolve_base_table(env.catalog, scan.db, &scan.table)?;
-    if ranked.filter.is_some()
+    if ranked.window.is_some()
+        || ranked.filter.is_some()
         || scan.prewhere.is_some()
         || !scan.key.is_empty()
         || !scan.indexes.is_empty()
@@ -243,6 +619,155 @@ pub(super) fn explain(node: &PlanNode, env: Env<'_>, rt: &Runtime) -> Result<Vec
     ))
 }
 
+enum RankedWindowKind {
+    RowNumber {
+        partition: Vec<EvalExpr>,
+        partition_types: Vec<DataType>,
+        partition_collations: Vec<Collation>,
+    },
+    RowsFrame {
+        wf: Box<WindowFunc>,
+        win_ty: DataType,
+    },
+}
+
+struct RankedWindowSpec {
+    kind: RankedWindowKind,
+    limit_rows: usize,
+}
+
+/**
+ * Cross-lane leading-key count tracker for windowed `RankedScan`.
+ *
+ * Sums row counts per encoded leading key (`u64` where smaller is better for both `ASC`
+ * and `DESC`) across all scan lanes so the global leading-key cutoff tightens as soon as
+ * the collective count reaches `retain`, and simultaneously publishes the decoded `Value`
+ * into `shared_threshold` for stage-0 `MergeColumns::leading_rows` pruning.
+ */
+struct SharedLeadingCutoff {
+    retain: usize,
+    has_limit: AtomicBool,
+    limit: AtomicU64,
+    counts: Mutex<BTreeMap<u64, usize>>,
+    key0: SortKey,
+    shared_threshold: Option<Arc<Mutex<Option<Value>>>>,
+}
+
+impl SharedLeadingCutoff {
+    fn new(
+        retain: usize,
+        key0: SortKey,
+        shared_threshold: Option<Arc<Mutex<Option<Value>>>>,
+    ) -> Self {
+        Self {
+            retain,
+            has_limit: AtomicBool::new(false),
+            limit: AtomicU64::new(u64::MAX),
+            counts: Mutex::new(BTreeMap::new()),
+            key0,
+            shared_threshold,
+        }
+    }
+
+    #[inline]
+    fn current(&self) -> Option<u64> {
+        self.has_limit
+            .load(AtomicOrder::Acquire)
+            .then(|| self.limit.load(AtomicOrder::Relaxed))
+    }
+
+    fn record_block(&self, delta: &hashbrown::HashMap<u64, usize>) -> Option<u64> {
+        let mut map = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        let existing = self.current();
+        for (&k, &cnt) in delta {
+            if let Some(cut) = existing
+                && k > cut
+            {
+                continue;
+            }
+            let entry = map.entry(k).or_insert(0);
+            *entry = entry.saturating_add(cnt).min(self.retain);
+        }
+        let mut acc = 0usize;
+        let mut new_cut = None;
+        for (&k, &cnt) in map.iter() {
+            acc = acc.saturating_add(cnt);
+            if acc >= self.retain {
+                new_cut = Some(k);
+                break;
+            }
+        }
+        if let Some(cut) = new_cut {
+            let tighter = existing.is_none_or(|old| cut < old);
+            if tighter {
+                self.limit.store(cut, AtomicOrder::Relaxed);
+                self.has_limit.store(true, AtomicOrder::Release);
+                map.retain(|&k, _| k <= cut);
+                drop(map);
+                if let Some(shared) = &self.shared_threshold {
+                    let value = unpack_key(&self.key0, cut).value();
+                    let mut bound = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    let better = |current: &Value| {
+                        self.key0
+                            .order()
+                            .compare(&self.key0.ty, &value, current)
+                            .is_lt()
+                    };
+                    if bound.as_ref().is_none_or(better) {
+                        *bound = Some(value);
+                    }
+                }
+            }
+            return Some(self.limit.load(AtomicOrder::Relaxed));
+        }
+        existing
+    }
+}
+
+/**
+ * Cross-lane full-tuple upper bound (`[k0, k1, k2]`) published whenever any lane holds a
+ * full `retain`-row heap, allowing sibling lanes to discard non-competitive rows on
+ * secondary sort keys (e.g. `(event_type, ts, id)`) with zero mutex contention on the hot path.
+ */
+struct SharedTupleCutoff {
+    version: AtomicU64,
+    bound: Mutex<Option<[u64; 3]>>,
+}
+
+impl SharedTupleCutoff {
+    fn new() -> Self {
+        Self {
+            version: AtomicU64::new(0),
+            bound: Mutex::new(None),
+        }
+    }
+
+    #[inline]
+    fn refresh(&self, local_ver: &mut u64, local_bound: &mut Option<[u64; 3]>) {
+        let ver = self.version.load(AtomicOrder::Acquire);
+        if ver != *local_ver {
+            *local_bound = *self.bound.lock().unwrap_or_else(|e| e.into_inner());
+            *local_ver = ver;
+        }
+    }
+
+    fn publish(&self, keys: [u64; 3], local_ver: &mut u64, local_bound: &mut Option<[u64; 3]>) {
+        if local_bound.is_some_and(|cur| keys >= cur) {
+            return;
+        }
+        let mut guard = self.bound.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none_or(|cur| keys < cur) {
+            *guard = Some(keys);
+            let next_ver = self.version.fetch_add(1, AtomicOrder::Release) + 1;
+            *local_ver = next_ver;
+            *local_bound = Some(keys);
+        } else {
+            *local_bound = *guard;
+            *local_ver = self.version.load(AtomicOrder::Acquire);
+        }
+    }
+}
+
 struct RankedLimit<'a> {
     env: Env<'a>,
     input: &'a PlanNode,
@@ -258,6 +783,10 @@ struct RankedLimit<'a> {
     schema: Arc<BlockSchema>,
     skip: usize,
     retain: usize,
+    window: Option<RankedWindowSpec>,
+    window_output: Option<Block>,
+    window_pos: usize,
+    window_done: bool,
     source: Option<Arc<dyn RankedScan>>,
     winners: Option<std::vec::IntoIter<RowAddress>>,
     key_payload: Option<(Vec<Option<Column>>, Reservation)>,
@@ -650,6 +1179,11 @@ struct Best {
     budget: Option<(u64, Arc<AtomicBool>)>,
     shared_threshold: Option<Arc<Mutex<Option<Value>>>>,
     shared_numeric_limit: Option<Arc<AtomicU64>>,
+    shared_leading: Option<Arc<SharedLeadingCutoff>>,
+    shared_tuple: Option<Arc<SharedTupleCutoff>>,
+    local_tuple_ver: u64,
+    local_tuple_limit: Option<[u64; 3]>,
+    leading_counts: hashbrown::HashMap<u64, usize>,
     published_threshold: Option<Value>,
 }
 impl Best {
@@ -673,6 +1207,11 @@ impl Best {
             budget,
             shared_threshold: None,
             shared_numeric_limit: None,
+            shared_leading: None,
+            shared_tuple: None,
+            local_tuple_ver: 0,
+            local_tuple_limit: None,
+            leading_counts: hashbrown::HashMap::new(),
             published_threshold: None,
             ctx: super::parallel::WorkerCtx::new(lane)
                 .with_now_ns(rt.now_ns())
@@ -682,6 +1221,9 @@ impl Best {
     fn restore_heap(&mut self) -> Result<()> {
         if let Some(packed) = self.numeric.take() {
             self.shared_numeric_limit = None;
+            self.shared_leading = None;
+            self.shared_tuple = None;
+            self.local_tuple_limit = None;
             let bytes = (packed.items.capacity() * size_of::<NumericCandidate>()) as u64;
             for (keys, address) in packed.items {
                 let key = self
@@ -788,6 +1330,13 @@ impl Best {
     }
 
     fn publish_numeric_cutoff(&mut self, cutoff: NumericCandidate) {
+        if let Some(st) = &self.shared_tuple {
+            st.publish(
+                cutoff.0,
+                &mut self.local_tuple_ver,
+                &mut self.local_tuple_limit,
+            );
+        }
         if let Some(shared) = &self.shared_numeric_limit {
             let prev = shared.fetch_min(cutoff.0[0], AtomicOrder::Relaxed);
             if prev <= cutoff.0[0] {
@@ -837,13 +1386,41 @@ impl Best {
             best.items.reserve_exact(target_capacity - best.items.len());
         }
         let shared = self.shared_numeric_limit.as_ref();
+        let shared_leading = self.shared_leading.as_ref();
+        if let Some(st) = &self.shared_tuple {
+            st.refresh(&mut self.local_tuple_ver, &mut self.local_tuple_limit);
+        }
+        let tuple_limit = self.local_tuple_limit;
+        let leading_cur = shared_leading.and_then(|sl| sl.current());
         let mut cutoff = best.cutoff;
         let mut limit = cutoff
             .map_or(u64::MAX, |v| v.0[0])
-            .min(shared.map_or(u64::MAX, |a| a.load(AtomicOrder::Relaxed)));
+            .min(shared.map_or(u64::MAX, |a| a.load(AtomicOrder::Relaxed)))
+            .min(leading_cur.unwrap_or(u64::MAX))
+            .min(tuple_limit.map_or(u64::MAX, |tl| tl[0]));
+        let track_leading = shared_leading.is_some();
+        let mut leading_overflow = false;
+        let mut saw_better_leading = leading_cur.is_none();
+        if track_leading {
+            self.leading_counts.clear();
+        }
 
         macro_rules! push_candidate {
             ($row:expr, $leading:expr) => {{
+                if track_leading && !leading_overflow {
+                    if let Some(cut) = leading_cur
+                        && $leading < cut
+                    {
+                        saw_better_leading = true;
+                    }
+                    if let Some(cnt) = self.leading_counts.get_mut(&$leading) {
+                        *cnt += 1;
+                    } else if self.leading_counts.len() < MAX_LEADING_BLOCK_KEYS {
+                        self.leading_counts.insert($leading, 1);
+                    } else {
+                        leading_overflow = true;
+                    }
+                }
                 let k1 = if let Some(col) = columns.get(1) {
                     let Some(bits) = encode_single_key(&self.order[1], col, $row) else {
                         return Ok(None);
@@ -860,6 +1437,12 @@ impl Best {
                 } else {
                     0
                 };
+                let keys = [$leading, k1, k2];
+                if let Some(tl) = tuple_limit
+                    && keys > tl
+                {
+                    continue;
+                }
                 let address = RowAddress {
                     part,
                     row: contiguous_addr.map_or_else(
@@ -867,7 +1450,7 @@ impl Best {
                         |base| base + $row as u64,
                     ),
                 };
-                let item = ([$leading, k1, k2], address);
+                let item = (keys, address);
                 if cutoff.is_none_or(|threshold| item < threshold) {
                     best.items.push(item);
                     if retain > 0 && best.items.len() >= trim_at {
@@ -959,6 +1542,13 @@ impl Best {
         if best.cutoff.is_none() || best.items.len() > trim_at {
             best.trim(retain, &mut self.held);
         }
+        if let Some(sl) = &self.shared_leading
+            && !leading_overflow
+            && saw_better_leading
+            && !self.leading_counts.is_empty()
+        {
+            sl.record_block(&self.leading_counts);
+        }
         if let Some(c) = best.cutoff {
             self.publish_numeric_cutoff(c);
         }
@@ -974,6 +1564,11 @@ impl RankVisitor for Best {
     }
 
     fn threshold(&self) -> Option<Value> {
+        if let Some(sl) = &self.shared_leading
+            && let Some(limit) = sl.current()
+        {
+            return Some(unpack_key(&self.order[0], limit).value());
+        }
         if let Some(shared) = &self.shared_numeric_limit {
             let limit = shared.load(AtomicOrder::Relaxed);
             return (limit != u64::MAX).then(|| unpack_key(&self.order[0], limit).value());
@@ -1119,6 +1714,12 @@ impl RankVisitor for Best {
                         self.restore_heap()?;
                     } else {
                         let shared = self.shared_numeric_limit.as_ref();
+                        let shared_leading = self.shared_leading.as_ref();
+                        if let Some(st) = &self.shared_tuple {
+                            st.refresh(&mut self.local_tuple_ver, &mut self.local_tuple_limit);
+                        }
+                        let tuple_limit = self.local_tuple_limit;
+                        let mut leading_cur = shared_leading.and_then(|sl| sl.current());
                         let best = self.numeric.as_mut().expect("packed rank state");
                         // Bound per-lane candidate storage to the trim threshold rather than an
                         // entire morsel so small Top-N queries (e.g. LIMIT 20) keep O(retain) RAM
@@ -1131,16 +1732,55 @@ impl RankVisitor for Best {
                                 .grow((extra * size_of::<NumericCandidate>()) as u64)?;
                             best.items.reserve_exact(target_capacity - best.items.len());
                         }
+                        if let Some(sl) = shared_leading {
+                            self.leading_counts.clear();
+                            let mut overflow = false;
+                            let mut saw_better = leading_cur.is_none();
+                            let pre_limit = leading_cur.unwrap_or(u64::MAX);
+                            for &leading in encoded[0].iter() {
+                                if leading > pre_limit {
+                                    continue;
+                                }
+                                if let Some(cut) = leading_cur
+                                    && leading < cut
+                                {
+                                    saw_better = true;
+                                }
+                                if let Some(cnt) = self.leading_counts.get_mut(&leading) {
+                                    *cnt += 1;
+                                } else if self.leading_counts.len() < MAX_LEADING_BLOCK_KEYS {
+                                    self.leading_counts.insert(leading, 1);
+                                } else {
+                                    overflow = true;
+                                    break;
+                                }
+                            }
+                            if !overflow && saw_better && !self.leading_counts.is_empty() {
+                                leading_cur = sl.record_block(&self.leading_counts);
+                            }
+                        }
                         let mut cutoff = best.cutoff;
                         let mut limit = cutoff
                             .map_or(u64::MAX, |v| v.0[0])
-                            .min(shared.map_or(u64::MAX, |a| a.load(AtomicOrder::Relaxed)));
+                            .min(shared.map_or(u64::MAX, |a| a.load(AtomicOrder::Relaxed)))
+                            .min(leading_cur.unwrap_or(u64::MAX))
+                            .min(tuple_limit.map_or(u64::MAX, |tl| tl[0]));
                         let contiguous = match (visible, &kept) {
                             (RowSelection::Indices(_), _) | (_, RowSelection::Indices(_)) => None,
                             _ => Some(first + visible.source_row(kept.source_row(0)) as u64),
                         };
                         for (row, &leading) in encoded[0].iter().enumerate() {
                             if leading > limit {
+                                continue;
+                            }
+                            let keys = [
+                                leading,
+                                encoded.get(1).map_or(0, |v| v[row] ^ descending[1]),
+                                encoded.get(2).map_or(0, |v| v[row] ^ descending[2]),
+                            ];
+                            if let Some(tl) = tuple_limit
+                                && keys > tl
+                            {
                                 continue;
                             }
                             let address = RowAddress {
@@ -1150,14 +1790,7 @@ impl RankVisitor for Best {
                                     |base| base + row as u64,
                                 ),
                             };
-                            let item = (
-                                [
-                                    leading,
-                                    encoded.get(1).map_or(0, |v| v[row] ^ descending[1]),
-                                    encoded.get(2).map_or(0, |v| v[row] ^ descending[2]),
-                                ],
-                                address,
-                            );
+                            let item = (keys, address);
                             if leading < limit || cutoff.is_none_or(|threshold| item < threshold) {
                                 best.items.push(item);
                                 if self.retain > 0 && best.items.len() >= trim_at {
@@ -1343,7 +1976,12 @@ impl<'a> RankedLimit<'a> {
      * Keep at most one output block. Fetch float columns containing a canonicalized
      * zero or NaN from storage to preserve their original bit patterns. */
     fn retain_key_payload(&mut self, items: &[NumericCandidate], rt: &Runtime) -> Result<()> {
-        if items.is_empty() || items.len() > 8192 {
+        let max_inline = if self.window.is_some() {
+            MAX_RANKED_WINDOW_RETAIN
+        } else {
+            8192
+        };
+        if items.is_empty() || items.len() > max_inline {
             return Ok(());
         }
         let mut held = Reservation::batched(rt.memory());
@@ -1592,6 +2230,18 @@ impl<'a> RankedLimit<'a> {
         if budget > 0 && self.estimated_bytes(1, variable_bytes) > budget {
             return self.ordinary();
         }
+        // When primary-key pruning already narrows a `RowsFrame` scan to a small slice
+        // relative to `retain`, a single-pass window scan beats two-pass late materialization.
+        if !ranges.is_empty()
+            && matches!(
+                self.window.as_ref().map(|w| &w.kind),
+                Some(RankedWindowKind::RowsFrame { .. })
+            )
+            && let Some((est_rows, _)) = table.scan_cost(ctx, &request)?
+            && est_rows <= (self.retain as u64).saturating_mul(16)
+        {
+            return self.ordinary();
+        }
         let Some(source) = table.ranked_scan(
             ctx,
             &request,
@@ -1625,6 +2275,33 @@ impl<'a> RankedLimit<'a> {
             && self.keys.iter().all(packable_key);
         let shared_numeric_limit = (numeric && lanes > 1 && self.keys[0].ty != DataType::String)
             .then(|| Arc::new(AtomicU64::new(u64::MAX)));
+        let shared_leading = (numeric
+            && lanes > 1
+            && self.window.is_some()
+            && !self.keys[0].ty.holds_null()
+            && matches!(
+                self.keys[0].ty,
+                DataType::UInt8
+                    | DataType::UInt16
+                    | DataType::UInt32
+                    | DataType::UInt64
+                    | DataType::Int8
+                    | DataType::Int16
+                    | DataType::Int32
+                    | DataType::Int64
+                    | DataType::Date
+                    | DataType::DateTime(_)
+                    | DataType::String
+            ))
+        .then(|| {
+            Arc::new(SharedLeadingCutoff::new(
+                self.retain,
+                self.keys[0].clone(),
+                shared_threshold.clone(),
+            ))
+        });
+        let shared_tuple = (numeric && lanes > 1 && self.keys.len() >= 2)
+            .then(|| Arc::new(SharedTupleCutoff::new()));
         let mut jobs = Vec::new();
         for lane in 0..lanes {
             let source = source.clone();
@@ -1647,6 +2324,8 @@ impl<'a> RankedLimit<'a> {
             }
             best.shared_threshold = shared_threshold.clone();
             best.shared_numeric_limit = shared_numeric_limit.clone();
+            best.shared_leading = shared_leading.clone();
+            best.shared_tuple = shared_tuple.clone();
             jobs.push(Processor::new(Vec::new(), move || {
                 let _thread = best.process.as_ref().map(QueryStatus::enter_thread);
                 source.visit(lane, lanes, &memory, &mut best)?;
@@ -1709,7 +2388,11 @@ impl<'a> RankedLimit<'a> {
                 }
             }
             merged.trim(self.retain, &mut best.held);
-            let skip = self.skip.min(merged.items.len());
+            let skip = if self.window.is_some() {
+                0
+            } else {
+                self.skip.min(merged.items.len())
+            };
             if skip != 0 && skip < merged.items.len() {
                 merged.items.select_nth_unstable(skip);
             }
@@ -1760,7 +2443,11 @@ impl<'a> RankedLimit<'a> {
         rt.process_total_rows(total);
         // The retained set is complete. Partition off the skipped rows and sort
         // the output range directly, with the row address breaking ties.
-        let skip = self.skip.min(candidates.len());
+        let skip = if self.window.is_some() {
+            0
+        } else {
+            self.skip.min(candidates.len())
+        };
         if skip > 0 && skip < candidates.len() {
             candidates.select_nth_unstable(skip);
         }
@@ -1775,6 +2462,190 @@ impl<'a> RankedLimit<'a> {
         self.source = Some(source);
         Ok(())
     }
+
+    /** Materialize winners once, evaluate the bounded window function, and apply OFFSET/LIMIT. */
+    fn build_window_output(&mut self, rt: &mut Runtime) -> Result<Option<Block>> {
+        let all_rows: Vec<RowAddress> = self.winners.take().unwrap().collect();
+        if all_rows.is_empty() {
+            self.source = None;
+            self.charge = None;
+            return Ok(None);
+        }
+        let fetched = self.fetch_winners(all_rows, rt)?;
+        self.source = None;
+        self.charge = None;
+        let total = fetched.rows();
+        let spec = self.window.as_ref().expect("window spec present");
+        let emit_end = self.skip.saturating_add(spec.limit_rows).min(total);
+        if self.skip >= emit_end {
+            return Ok(None);
+        }
+        let mut held = Reservation::new(rt.memory());
+        let (win_col, win_ty) = match &spec.kind {
+            RankedWindowKind::RowNumber {
+                partition,
+                partition_types,
+                partition_collations,
+            } => {
+                let prefix = if emit_end < total {
+                    fetched.slice(0..emit_end)?
+                } else {
+                    fetched.clone()
+                };
+                let mut ctx = EvalCtx {
+                    rt,
+                    env: self.env,
+                    outer: &[],
+                };
+                let part_cols: Vec<Column> = partition
+                    .iter()
+                    .zip(partition_types)
+                    .map(|(e, ty)| coordinator_expr::eval_block(e, ty, &prefix, &mut ctx))
+                    .collect::<Result<Vec<_>>>()?;
+                let mut ranks = ColumnBuffer::new(&DataType::UInt64);
+                ranks.reserve(emit_end);
+                let mut rank = 1u64;
+                ranks.push_u64(rank)?;
+                if part_cols.len() == 1
+                    && partition_collations[0] == Collation::Binary
+                    && !partition_types[0].holds_null()
+                    && matches!(
+                        partition_types[0],
+                        DataType::UInt8
+                            | DataType::UInt16
+                            | DataType::UInt32
+                            | DataType::UInt64
+                            | DataType::Date
+                            | DataType::DateTime(_)
+                    )
+                {
+                    let col = &part_cols[0];
+                    let mut prev = col.as_u64(0).expect("unsigned partition key");
+                    for row in 1..emit_end {
+                        let cur = col.as_u64(row).expect("unsigned partition key");
+                        if cur == prev {
+                            rank += 1;
+                        } else {
+                            rank = 1;
+                            prev = cur;
+                        }
+                        ranks.push_u64(rank)?;
+                    }
+                } else if part_cols.len() == 1
+                    && partition_collations[0] == Collation::Binary
+                    && partition_types[0] == DataType::String
+                {
+                    let reader = part_cols[0].string_reader();
+                    let mut prev = reader(0).expect("string partition key");
+                    for row in 1..emit_end {
+                        let cur = reader(row).expect("string partition key");
+                        if cur == prev {
+                            rank += 1;
+                        } else {
+                            rank = 1;
+                            prev = cur;
+                        }
+                        ranks.push_u64(rank)?;
+                    }
+                } else {
+                    for row in 1..emit_end {
+                        let mut same = true;
+                        for ((col, ty), &coll) in part_cols
+                            .iter()
+                            .zip(partition_types)
+                            .zip(partition_collations)
+                        {
+                            let a = col.value(row - 1)?;
+                            let b = col.value(row)?;
+                            let eq = match (&a, &b) {
+                                (Value::Null, Value::Null) => true,
+                                (Value::Null, _) | (_, Value::Null) => false,
+                                _ => compare_values(
+                                    ty,
+                                    &a,
+                                    &b,
+                                    coordinator_types::NullOrder::Greatest,
+                                    coll,
+                                )
+                                .is_eq(),
+                            };
+                            if !eq {
+                                same = false;
+                                break;
+                            }
+                        }
+                        if same {
+                            rank += 1;
+                        } else {
+                            rank = 1;
+                        }
+                        ranks.push_u64(rank)?;
+                    }
+                }
+                held.grow(ranks.allocated_bytes())?;
+                (Column::new(Arc::new(ranks)), DataType::UInt64)
+            }
+            RankedWindowKind::RowsFrame { wf, win_ty } => {
+                let col = super::window::compute_sorted_rows_window(
+                    wf, &fetched, emit_end, self.env, rt, &mut held,
+                )?;
+                (col, win_ty.clone())
+            }
+        };
+
+        let out_rows = emit_end - self.skip;
+        let base_block = if self.skip > 0 || emit_end < total {
+            fetched.slice(self.skip..emit_end)?
+        } else {
+            fetched
+        };
+        let win_slice = if self.skip > 0 {
+            win_col.selected(RowSelection::range(self.skip as u32..emit_end as u32))
+        } else {
+            win_col
+        };
+        let mut combined_types = self.fetch_schema.types().to_vec();
+        combined_types.push(win_ty);
+        let mut combined_cols = base_block.columns().to_vec();
+        combined_cols.push(Some(win_slice));
+        let combined = Block::new(
+            Arc::new(BlockSchema::new(combined_types)),
+            combined_cols,
+            out_rows,
+        )?;
+
+        let mut ctx = EvalCtx {
+            rt,
+            env: self.env,
+            outer: &[],
+        };
+        let columns = self
+            .projections
+            .iter()
+            .zip(self.schema.types())
+            .map(|(expr, ty)| coordinator_expr::eval_block(expr, ty, &combined, &mut ctx).map(Some))
+            .collect::<Result<Vec<_>>>()?;
+        held.grow(
+            columns
+                .iter()
+                .flatten()
+                .filter(|column| {
+                    !combined
+                        .columns()
+                        .iter()
+                        .flatten()
+                        .any(|source| source.shares_buffer_with(column))
+                })
+                .map(coordinator_columns::Column::allocated_bytes)
+                .sum(),
+        )?;
+        let block = combined.project(self.schema.clone(), columns)?;
+        Ok(Some(if held.bytes() == 0 {
+            block
+        } else {
+            block.with_reservation(held)
+        }))
+    }
 }
 impl BlockCursor for RankedLimit<'_> {
     fn schema(&self) -> Option<Arc<BlockSchema>> {
@@ -1784,6 +2655,37 @@ impl BlockCursor for RankedLimit<'_> {
         rt.check_deadline()?;
         if matches!(self.limit, Some(RowBound::Known(RowCount::Head(0)))) {
             return Ok(None);
+        }
+        if self.window.is_some() {
+            if self.window_done {
+                return Ok(None);
+            }
+            if self.window_output.is_none() && self.fallback.is_none() {
+                self.start(rt)?;
+                if self.fallback.is_none() {
+                    let Some(block) = self.build_window_output(rt)? else {
+                        self.window_done = true;
+                        return Ok(None);
+                    };
+                    self.window_output = Some(block);
+                }
+            }
+            if let Some(fallback) = &mut self.fallback {
+                return fallback.next_block(rt);
+            }
+            let output = self.window_output.as_ref().expect("window output built");
+            let end = (self.window_pos + 8192).min(output.rows());
+            if self.window_pos == 0 && end == output.rows() {
+                self.window_done = true;
+                return Ok(self.window_output.take());
+            }
+            let slice = output.slice(self.window_pos..end)?;
+            self.window_pos = end;
+            self.window_done = end == output.rows();
+            if self.window_done {
+                self.window_output.take();
+            }
+            return Ok(Some(slice));
         }
         if self.winners.is_none() && self.fallback.is_none() {
             self.start(rt)?

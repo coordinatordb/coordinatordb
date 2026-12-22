@@ -20,7 +20,7 @@ pub(crate) struct RankedParts {
     projection_rows: Vec<Option<ProjectedPart>>,
     order: Option<(bool, Arc<[DataType]>)>,
     keys: Vec<usize>,
-    binary_columns: bool,
+    leading_stage_col: Option<usize>,
     threshold_index: Option<(usize, bool)>,
     filtered: bool,
     granules: u64,
@@ -119,6 +119,27 @@ impl RankedParts {
             .map(|r| OwnedRange::of(r, physical.primary_len))
             .collect();
         let granules = snapshot.parts.iter().map(|p| p.marks).sum();
+        let binary_columns =
+            positions.is_some() && keys.iter().all(|key| key.collation == Collation::Binary);
+        // Enable key-first stage-0 pruning either on unfiltered scans or when PREWHERE
+        // touches only the leading sort column (and `early_stop` proves safe deferral).
+        let leading_stage_col = if binary_columns
+            && read.len() > 1
+            && req.runtime_filters.is_empty()
+            && let Some(&leading) = positions.as_ref().and_then(|cols| cols.first())
+        {
+            let stage0_is_leading = match req.prewhere {
+                None => filter.is_none(),
+                Some(expr) if early_stop => {
+                    let refs = coordinator_expr::column_refs(expr);
+                    !refs.is_empty() && refs.iter().all(|&c| c == leading)
+                }
+                Some(_) => false,
+            };
+            stage0_is_leading.then_some(leading)
+        } else {
+            None
+        };
         Some(Self {
             ranges,
             read,
@@ -127,8 +148,7 @@ impl RankedParts {
             threshold_index,
             filtered: filter.is_some() || req.prewhere.is_some(),
             order: ordered.then(|| (desc, keys.iter().map(|k| k.ty.clone()).collect())),
-            binary_columns: positions.is_some()
-                && keys.iter().all(|key| key.collation == Collation::Binary),
+            leading_stage_col,
             keys: positions.unwrap_or_default(),
             snapshot,
             granules,
@@ -210,9 +230,7 @@ impl RankedParts {
 
     /** Return the leading sort column when two-stage reading can skip non-leading columns. */
     fn leading_stage(&self) -> Option<usize> {
-        (!self.filtered && self.binary_columns && self.read.len() > 1)
-            .then(|| self.keys.first().copied())
-            .flatten()
+        self.leading_stage_col
     }
 
     fn cursor(

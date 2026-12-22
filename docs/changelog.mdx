@@ -2,7 +2,7 @@
 title: "Changelog"
 description: "Release history for CoordinatorDB covering new SQL features, storage improvements, replication, and bug fixes."
 language: en
-updatedAt: "2026-12-22T00:00:00Z"
+updatedAt: "2026-12-23T00:00:00Z"
 editable: false
 rss: true
 updatesPerPage: 5
@@ -14,6 +14,17 @@ navigation:
 # Changelog
 
 All notable changes to CoordinatorDB are documented on this page. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). See [Installation](./get-started/installation.mdx) to download or update `coordinator-db`.
+
+<Update label="December 23, 2026" description="v0.1.28" tags={["Performance", "SQL", "Storage"]}>
+  ## Faster Ordered Window & Top-N Execution
+
+  ### Changed
+
+  - **Late-materialized Top-N execution for ordered window queries (`coordinator-exec`, `coordinator-storage-mergecolumns`):**
+    - Routed bounded `ROW_NUMBER()` and `ROWS`-frame window queries whose outer `ORDER BY ... LIMIT` aligns with `(PARTITION BY, ORDER BY)` through late-materialized `RankedScan` (`ops/ranked.rs`) with a linear O(N) post-pass for `Float64` running sums and bounded moving averages, automatically falling back to single-pass execution on small primary-key-pruned range scans.
+    - Enabled stage-0 leading-key threshold pruning in `MergeColumns` when `PREWHERE` filters exclusively on the leading partition/sort column, skipping decompression of remaining columns for pruned partitions.
+    - Added cross-lane leading-key count aggregation (`SharedLeadingCutoff`), full-tuple cutoff sharing (`SharedTupleCutoff`), and faster `UInt64` / binary `String` `competitive_leading_rows` loops, cutting 10M-row `window_moving_average` latency by ~4.3× (~2.6× less peak memory) and `window_rank` latency by ~2.0× without regressions on other queries.
+</Update>
 
 <Update label="December 22, 2026" description="v0.1.27" tags={["SQL", "Performance", "Storage", "Operations"]}>
   ## Asynchronous Insert Buffering (`async_insert`)

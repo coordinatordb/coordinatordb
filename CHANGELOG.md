@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.1.28] - 2026-12-23
+
+### Changed
+
+- **Late-materialized Top-N execution for ordered window queries (`coordinator-exec`, `coordinator-storage-mergecolumns`):**
+  - Extended `RankedLimit` (`ops/ranked.rs`) to execute bounded `ROW_NUMBER()` and bounded `ROWS`-frame window queries (`ORDER BY partition_key, row_number() LIMIT N` and `ORDER BY partition_key, window_order LIMIT N`) directly over `RankedScan` with late payload materialization and an O(N) linear pass (`compute_sorted_rows_window` in `ops/window/mod.rs`) for `Float64` running sums and bounded `avg` frames (falling back to single-pass window execution on small primary-key-pruned range scans).
+  - Enabled key-first stage-0 threshold pruning (`RankedParts::leading_stage`) in `MergeColumns` when `PREWHERE` filters exclusively on the leading sort column, avoiding decompression of secondary order and payload columns for non-winning partitions.
+  - Added cross-lane leading-key count aggregation (`SharedLeadingCutoff`) and full-tuple upper-bound sharing (`SharedTupleCutoff`) across `RankedScan` workers, plus vectorized 8-way chunk skipping for `UInt64` and running-offset scanning for binary `String` in `competitive_leading_rows` (`ops/sortkey.rs`), reducing 10M-row `window_moving_average` latency by ~4.3× (with ~2.6× lower peak query memory) and `window_rank` latency by ~2.0× with zero regressions across other Top-N and window queries.
+
 ## [0.1.27] - 2026-12-22
 
 ### Added

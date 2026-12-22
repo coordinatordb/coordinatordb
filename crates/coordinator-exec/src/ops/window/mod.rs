@@ -33,7 +33,9 @@ use crate::runtime::Runtime;
 use crate::{BlockCursor, RowCursor};
 
 use accumulate::accumulate_window_input;
-use engine::{WindowColumn, compute_window, resolve_frame};
+use engine::{
+    WindowColumn, compute_window, compute_window_functions, resolve_frame, short_mean_argument,
+};
 use fast_paths::{partition_aggregates, peer_range_aggregates, presorted_ntile};
 use frame::ResolvedFrame;
 
@@ -503,6 +505,219 @@ impl WindowCursor<'_> {
             })
             .collect();
         Ok(out.into_iter())
+    }
+}
+
+/**
+ * Compute a single `ROWS`-framed window function over a bounded block already sorted by
+ * `(partition_by, order_by)`, emitting the first `emit_end` result values while allowing
+ * rows in `emit_end..block.rows()` to supply bounded `FOLLOWING` lookahead.
+ *
+ * Uses a single linear pass with zero intermediate partitions for `Float64` running sums
+ * and bounded `avg` frames, falling back to [`compute_window_functions`] for all other
+ * `ROWS` aggregates so SQL semantics stay exact.
+ */
+pub(in crate::ops) fn compute_sorted_rows_window(
+    wf: &WindowFunc,
+    block: &Block,
+    emit_end: usize,
+    env: Env<'_>,
+    rt: &mut Runtime,
+    held: &mut Reservation,
+) -> Result<Column> {
+    let n = block.rows();
+    let emit_end = emit_end.min(n);
+    let result_ty = window_result_type(wf, block)?;
+    if emit_end == 0 {
+        return Ok(Column::new(Arc::new(ColumnBuffer::new(&result_ty))));
+    }
+    if let WindowFuncKind::Aggregate(call) = &wf.kind
+        && !call.distinct
+        && call.filter.is_none()
+        && wf.frame.exclude == coordinator_plan::FrameExclude::NoOthers
+        && let [EvalExpr::Column(part_col)] = wf.partition_by.as_slice()
+        && wf.partition_collations == [coordinator_types::Collation::Binary]
+        && !wf.partition_types[0].holds_null()
+    {
+        let running_sum = call.bound.kernel.supports_float64_window_sum()
+            && call.arg_types == [coordinator_types::DataType::Float64]
+            && call.bound.return_type == coordinator_types::DataType::Float64
+            && matches!(wf.frame.start, PlanBound::UnboundedPreceding)
+            && matches!(wf.frame.end, PlanBound::CurrentRow)
+            && matches!(call.args.as_slice(), [EvalExpr::Column(_)]);
+        let short_bounds = if !running_sum && short_mean_argument(call).is_some() {
+            let offset = |bound: &PlanBound| match bound {
+                PlanBound::CurrentRow => Some(0i64),
+                PlanBound::Preceding(expr) | PlanBound::Following(expr) => {
+                    let EvalExpr::Literal(value) = expr else {
+                        return None;
+                    };
+                    let v = integer_value(value).filter(|v| (0..32).contains(v))?;
+                    Some(if matches!(bound, PlanBound::Preceding(_)) {
+                        -v
+                    } else {
+                        v
+                    })
+                }
+                _ => None,
+            };
+            offset(&wf.frame.start)
+                .zip(offset(&wf.frame.end))
+                .filter(|(s, e)| e - s < 32)
+        } else {
+            None
+        };
+        if running_sum || short_bounds.is_some() {
+            let part_column = block.column(*part_col)?;
+            let arg_col = if running_sum {
+                let [EvalExpr::Column(arg)] = call.args.as_slice() else {
+                    unreachable!("checked direct Float64 argument");
+                };
+                *arg
+            } else {
+                short_mean_argument(call).expect("checked short mean argument")
+            };
+            let arg_column = block.column(arg_col)?;
+            // Locate contiguous partition spans in the already-sorted block.
+            let mut spans: Vec<(usize, usize)> = Vec::new();
+            let mut p_start = 0usize;
+            if wf.partition_types[0] == coordinator_types::DataType::String {
+                let reader = part_column.string_reader();
+                let mut prev = reader(0).expect("non-null string partition");
+                for row in 1..n {
+                    let cur = reader(row).expect("non-null string partition");
+                    if cur != prev {
+                        spans.push((p_start, row));
+                        p_start = row;
+                        prev = cur;
+                    }
+                }
+                spans.push((p_start, n));
+            } else if matches!(
+                wf.partition_types[0],
+                coordinator_types::DataType::UInt8
+                    | coordinator_types::DataType::UInt16
+                    | coordinator_types::DataType::UInt32
+                    | coordinator_types::DataType::UInt64
+                    | coordinator_types::DataType::Date
+                    | coordinator_types::DataType::DateTime(_)
+            ) {
+                let mut prev = part_column.as_u64(0).expect("non-null unsigned partition");
+                for row in 1..n {
+                    let cur = part_column
+                        .as_u64(row)
+                        .expect("non-null unsigned partition");
+                    if cur != prev {
+                        spans.push((p_start, row));
+                        p_start = row;
+                        prev = cur;
+                    }
+                }
+                spans.push((p_start, n));
+            } else {
+                let mut prev = part_column.value(0)?;
+                for row in 1..n {
+                    let cur = part_column.value(row)?;
+                    if cur != prev {
+                        spans.push((p_start, row));
+                        p_start = row;
+                        prev = cur;
+                    }
+                }
+                spans.push((p_start, n));
+            }
+            let nullable = result_ty.holds_null();
+            let mut result_buf = ColumnBuffer::new(&result_ty);
+            result_buf.reserve(emit_end);
+            if running_sum {
+                for (start, end) in spans {
+                    if start >= emit_end {
+                        break;
+                    }
+                    let stop = end.min(emit_end);
+                    let mut sum = 0.0f64;
+                    for row in start..stop {
+                        sum += arg_column.as_f64(row).expect("Float64 running sum");
+                        result_buf.push_f64(sum)?;
+                    }
+                }
+            } else {
+                let bounds = short_bounds.expect("checked short mean bounds");
+                if let Some((buffer, selection)) = arg_column.buffer()
+                    && let coordinator_columns::ColumnView::Float64(values) = buffer.view().values
+                {
+                    let view = buffer.view();
+                    for (start, end) in spans {
+                        if start >= emit_end {
+                            break;
+                        }
+                        let part_len = end - start;
+                        let count = part_len.min(emit_end - start);
+                        for pos in 0..count {
+                            result_buf.push(short_mean_value(
+                                pos,
+                                part_len,
+                                bounds,
+                                nullable,
+                                |i| {
+                                    let src = selection.source_row(start + i);
+                                    (!view.is_null(src)).then(|| values[src])
+                                },
+                            ))?;
+                        }
+                    }
+                } else {
+                    for (start, end) in spans {
+                        if start >= emit_end {
+                            break;
+                        }
+                        let part_len = end - start;
+                        let count = part_len.min(emit_end - start);
+                        for pos in 0..count {
+                            result_buf.push(short_mean_value(
+                                pos,
+                                part_len,
+                                bounds,
+                                nullable,
+                                |i| arg_column.as_f64(start + i),
+                            ))?;
+                        }
+                    }
+                }
+            }
+            held.grow(result_buf.allocated_bytes())?;
+            return Ok(Column::new(Arc::new(result_buf)));
+        }
+    }
+
+    // General fallback for any other ROWS-framed window aggregate over the bounded block.
+    let all_rows = Arc::new(block.clone());
+    let mut worker_held = Vec::new();
+    let mut columns = compute_window_functions(
+        std::slice::from_ref(wf),
+        env,
+        rt,
+        &all_rows,
+        false,
+        held,
+        &mut worker_held,
+    )?;
+    let col = match columns.pop().expect("single window result") {
+        WindowColumn::Native(column) => column,
+        WindowColumn::Values(values) => {
+            let mut output = ColumnBuffer::new(&result_ty);
+            output.reserve(emit_end);
+            for value in values.into_vec().into_iter().take(emit_end) {
+                output.push(value)?;
+            }
+            held.grow(output.allocated_bytes())?;
+            Column::new(Arc::new(output))
+        }
+    };
+    if col.len() > emit_end {
+        Ok(col.selected(coordinator_columns::RowSelection::range(0..emit_end as u32)))
+    } else {
+        Ok(col)
     }
 }
 
