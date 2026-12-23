@@ -8,7 +8,7 @@ navigation:
 
 # PubMedQA Biomedical Corpus
 
-This biomedical research collection contains **211,269 clinical question-answer pairs** (`pubmedqa-artificial.parquet`, 145.4 MB) derived from NIH PubMed abstracts, complete with yes/no verdicts, structured contexts, and long-form clinical summaries.
+NIH PubMed clinical question-answer corpus (`PubMedQA`) with yes/no verdicts, structured contexts, and long-form answers.
 
 | Property | Value |
 | --- | --- |
@@ -21,7 +21,7 @@ This biomedical research collection contains **211,269 clinical question-answer 
 
 <Steps>
   <Step title="Preview clinical questions directly from remote Parquet">
-    Project only the flat metadata columns — CoordinatorDB skips reading the nested `context` column over HTTP Range requests:
+    Project flat metadata columns — HTTP Range requests skip the nested `context` column:
 
     ```sql
     SELECT pubid, final_decision, question
@@ -31,7 +31,7 @@ This biomedical research collection contains **211,269 clinical question-answer 
   </Step>
 
   <Step title="Create the clinical QA table">
-    Sort by `(final_decision, pubid)` so filtered queries over `'yes'` or `'no'` verdicts prune untouched granules, and index both `question` and `long_answer`:
+    Sort by `(final_decision, pubid)` and index both `question` and `long_answer`:
 
     ```sql
     CREATE TABLE pubmed_qa (
@@ -48,8 +48,6 @@ This biomedical research collection contains **211,269 clinical question-answer 
   </Step>
 
   <Step title="Load all 211.3K QA records">
-    Project the four flat columns directly from the remote Parquet file:
-
     ```sql
     INSERT INTO pubmed_qa
     SELECT
@@ -60,7 +58,7 @@ This biomedical research collection contains **211,269 clinical question-answer 
     FROM url('https://datasets.coordinatordb.com/sample-datasets/ai-search/pubmed/pubmedqa-artificial.parquet');
     ```
 
-    Verify the verdict breakdown:
+    Verify verdict counts:
 
     ```sql
     SELECT
@@ -78,7 +76,7 @@ This biomedical research collection contains **211,269 clinical question-answer 
   </Step>
 
   <Step title="Search clinical questions by medical terms">
-    Rank clinical questions matching diabetes and insulin resistance terminology:
+    Rank clinical questions with BM25:
 
     ```sql
     SELECT
@@ -105,5 +103,5 @@ This biomedical research collection contains **211,269 clinical question-answer 
 
 ## Next Steps
 
-- Evaluate retrieval quality and reranking in SQL in [Evaluate and Rerank Retrieval Quality in SQL](../../guides/ai-agents/evaluate-and-rerank-retrieval-quality.mdx).
-- Explore another search corpus in [Simple Wikipedia](./simple-wikipedia.mdx).
+- [Evaluate and Rerank Retrieval Quality in SQL](../../guides/ai-agents/evaluate-and-rerank-retrieval-quality.mdx) — retrieval evaluation and reranking
+- [Simple Wikipedia](./simple-wikipedia.mdx) — 241.8K-article encyclopedia search corpus

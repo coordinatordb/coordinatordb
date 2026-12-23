@@ -13,7 +13,7 @@ CoordinatorDB stores timestamps in `DateTime` (1-second precision) and `DateTime
 | Type | Size | Precision | Range (UTC) | Default Value |
 | --- | --- | --- | --- | --- |
 | `DateTime(['tz'])` | 4 bytes | 1 second | `1970-01-01 00:00:00` to `2106-02-07 06:28:15` | `1970-01-01 00:00:00` |
-| `DateTime64(P[, 'tz'])` | 8 bytes | `10^-P` seconds (`P` from `0` to `9`, default `3`) | `0000-01-01` to `9999-12-31` (`P <= 7`); `1677` to `2262` at `P = 9` | `1970-01-01 00:00:00[.000...]` |
+| `DateTime64(P[, 'tz'])` | 8 bytes | `10^-P` seconds (`P` from `0` to `9`, default `3`) | `0000-01-01` to `9999-12-31` (`P <= 7`); `0000` to `4892` (`P = 8`); `1677` to `2262` (`P = 9`) | `1970-01-01 00:00:00[.000...]` |
 
 `TIMESTAMP` is an alias for `DateTime`. `DateTime(3)` is a shorthand for `DateTime64(3)` (milliseconds), and bare `DateTime64` defaults to `DateTime64(3)`.
 

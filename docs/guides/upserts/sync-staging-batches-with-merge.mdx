@@ -8,11 +8,9 @@ navigation:
 
 # Sync Staging Batches with MERGE
 
-A daily sync feed rarely does just one thing: some rows are new, some changed, some are flagged for deletion, and some old rows disappeared from the upstream export. `MERGE INTO` handles all four cases in a single atomic statement.
+`MERGE INTO` atomically applies inserts, updates, deletes, and source-missing cleanup from a staging batch in a single statement.
 
-## 1. Set Up Target and Staging Tables
-
-Create a live `catalog` table and a session-local `TEMPORARY` staging table that receives today's snapshot:
+## Setup
 
 ```sql
 CREATE TABLE catalog (
@@ -39,14 +37,14 @@ INSERT INTO staging_catalog VALUES
     ('A-100', 'USB Cable',   12.00, false), -- unchanged
     ('B-200', 'LED Lamp',    49.00, false), -- updated
     ('C-300', 'Old Adapter', 18.00, true),  -- explicitly deleted
-    ('E-500', 'Keyboard',    79.00, false); -- brand new
+    ('E-500', 'Keyboard',    79.00, false); -- new
 ```
 
-Notice that `D-400` is in `catalog` but missing from `staging_catalog`.
+`D-400` exists in `catalog` but is absent from `staging_catalog`.
 
-## 2. Run a Multi-Branch `MERGE INTO`
+## Multi-Branch `MERGE INTO`
 
-`WHEN` clauses are evaluated **from top to bottom** for each candidate match, and only the **first** matching branch runs. Put specific guards (like deletes or no-op checks) before general fallbacks:
+`WHEN` clauses are evaluated top to bottom per candidate match; only the first matching branch runs. Place deletes and no-op guards before general fallbacks:
 
 ```sql
 MERGE INTO catalog AS t
@@ -78,7 +76,7 @@ RETURNING t.sku, t.name, t.price, t.active;
 | E-500 | Keyboard | 79.00 | true |
 :::
 
-Check the final table state:
+Verify the resulting table:
 
 ```sql
 SELECT sku, name, price, active
@@ -95,20 +93,17 @@ ORDER BY sku;
 | E-500 | Keyboard | 79.00 | true |
 :::
 
-Here is what each branch did in one pass:
-- **`WHEN MATCHED AND s.is_deleted THEN DELETE`** removed `C-300`.
-- **`WHEN MATCHED AND ... THEN DO NOTHING`** skipped `A-100` because nothing changed (saving a rewrite).
-- **`WHEN MATCHED THEN UPDATE`** updated `B-200`'s name and price.
-- **`WHEN NOT MATCHED BY TARGET ... THEN INSERT`** inserted `E-500` (and skipped any row already flagged `is_deleted`).
-- **`WHEN NOT MATCHED BY SOURCE ... THEN UPDATE`** softly deactivated `D-400` instead of hard-deleting it (you can use `DELETE` here instead if you want full mirror cleanup).
+- `A-100` matched the `DO NOTHING` guard and was skipped.
+- `B-200` was updated, `C-300` was deleted, and `E-500` was inserted.
+- `D-400` matched `WHEN NOT MATCHED BY SOURCE` and was soft-deactivated (use `DELETE` there for hard mirror cleanup).
 
-## 3. Keep Daily Syncs Idempotent
+## Idempotent Retries and Source Deduplication
 
-A reliable batch job should produce the exact same result if a retry runs the same staging file twice. Three practices make `MERGE INTO` safe to re-run:
+To keep batch syncs safe to re-run:
 
-1. **Assign absolute values instead of deltas** (`price = s.price`, not `price = t.price + s.delta`) whenever your feed provides current state.
-2. **Guard no-op updates** with `DO NOTHING` (or a `WHEN ... AND t.col <> s.col` condition) so a retry touches zero rows.
-3. **Deduplicate the staging source first** inside a `WITH` CTE. If two rows in `USING` try to `UPDATE` or `DELETE` the same target row in one `MERGE`, CoordinatorDB aborts the statement with `INCORRECT_DATA` and leaves the target unchanged:
+1. Assign absolute values (`price = s.price`) rather than relative deltas (`price = t.price + s.delta`).
+2. Guard unchanged rows with `DO NOTHING` (or `t.col <> s.col`) so retries rewrite zero rows.
+3. Deduplicate the source in a `WITH` CTE. If two source rows match and modify the same target row in one `MERGE`, CoordinatorDB aborts with `INCORRECT_DATA` and leaves the target unchanged:
 
 ```sql
 WITH clean_stage AS (
@@ -128,8 +123,6 @@ WHEN MATCHED THEN
 WHEN NOT MATCHED AND NOT s.is_deleted THEN
     INSERT (sku, name, price, active) VALUES (s.sku, s.name, s.price, true);
 ```
-
-Re-running this statement on the same batch now leaves `catalog` untouched and returns zero changed rows.
 
 ## See Also
 

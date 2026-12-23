@@ -8,15 +8,15 @@ navigation:
 
 # Asynchronous Inserts
 
-`MergeColumns` works best with larger batches rather than thousands of tiny single-row writes. When many producers send small `INSERT` statements concurrently, **asynchronous insert buffering** (`async_insert = 1`) coalesces eligible writes targeting the same table into larger columnar batches before committing them to storage.
+When many producers send small `INSERT` statements concurrently, asynchronous insert buffering (`async_insert = 1`) coalesces eligible writes targeting the same table into larger columnar batches before committing them to storage.
 
 ## How It Works
 
-Unlike raw text buffering, CoordinatorDB validates and decodes every `INSERT` **synchronously on the caller's session** before admitting it to the queue:
+Every `INSERT` is validated and decoded synchronously on the caller's session before entering the queue:
 
-1. **Authorization and binding**: `Privilege::Insert`, target table resolution, column mapping, `DEFAULT` / `IDENTITY` / stored generated expressions, `Nested` length checks, and `CHECK` constraints run immediately on the caller. Even with `wait_for_async_insert = 0`, invalid types, constraint violations, or permission errors fail synchronously before returning.
-2. **Canonical columnar coalescing**: validated rows are packed into canonical table-order columnar blocks keyed by `(database, table, metadata_revision)`. Because defaults, column order, and input decoding are already resolved, `INSERT INTO t (a, b) VALUES ...`, `INSERT INTO t (b, a) VALUES ...`, and `INSERT INTO t FORMAT json_lines ...` coalesce into the **same** bucket.
-3. **Zero-copy batch flush**: when a bucket triggers a flush, a background worker writes all coalesced entries into one storage statement via `StorageTable::append_block`, executes any downstream incremental materialized views in the same statement, waits for semi-sync replication if configured, and notifies waiting callers with the exact commit outcome.
+1. **Authorization and binding**: `Privilege::Insert`, target table resolution, column mapping, `DEFAULT` / `IDENTITY` / stored generated expressions, `Nested` length checks, and `CHECK` constraints run immediately. Even with `wait_for_async_insert = 0`, type, constraint, and permission errors fail before returning.
+2. **Columnar coalescing**: validated rows are packed into canonical table-order columnar blocks keyed by `(database, table, metadata_revision)`. Because defaults, column order, and input decoding are resolved upfront, `INSERT INTO t (a, b) VALUES ...`, `INSERT INTO t (b, a) VALUES ...`, and `INSERT INTO t FORMAT json_lines ...` coalesce into the same bucket.
+3. **Batch flush**: a background worker writes all coalesced entries in one storage statement via `StorageTable::append_block`, executes incremental materialized views in the same statement, waits for semi-sync replication if configured, and notifies waiting callers with the commit outcome.
 
 ## Waiting vs. Fire-and-Forget Modes
 
@@ -162,11 +162,7 @@ Validation rules enforced at startup (`CONFIGURATION_ERROR` on violation):
 
 ## See Also
 
-- [`INSERT`](../sql/statements/insert.mdx)
-- [`SET`](../sql/statements/set.mdx)
-- [`SYSTEM`](../sql/statements/system.mdx)
-- [HTTP SQL API](../server/http-api.mdx)
+- [`INSERT`](../sql/statements/insert.mdx), [`SET`](../sql/statements/set.mdx), [`SYSTEM`](../sql/statements/system.mdx)
 - [Bulk Insert Strategies](../guides/performance/bulk-insert-strategies.mdx)
-- [Import Performance](./performance/import.mdx)
 - [Configuration Overview](./configuration/overview.mdx)
 - [Error Codes](./error-codes.mdx)

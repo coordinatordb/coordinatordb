@@ -1,6 +1,6 @@
 ---
 title: "Store Long-Term Memory for AI Agents"
-description: "Build episodic and semantic memory for AI agents in CoordinatorDB with vector recall, importance and recency ranking, automatic TTL forgetting, and transactional consolidation."
+description: "Store short-term and long-term agent memories in MergeColumns with vector recall, similarity/importance/recency ranking, conditional TTL expiration, and transactional consolidation."
 language: en
 navigation:
   label: "Long-Term Agent Memory"
@@ -8,13 +8,11 @@ navigation:
 
 # Store Long-Term Memory for AI Agents
 
-AI agents need two layers of memory: **short-term** working notes from recent turns that should expire automatically, and **long-term** facts and preferences that stay searchable across months of conversations.
+Store short-term working notes and durable long-term facts in one `MergeColumns` table, rank recalled entries by similarity, importance, and recency, and expire short-term rows automatically with conditional `TTL`.
 
-CoordinatorDB lets you store both in one table per agent/user, retrieve the best memories using similarity + importance + recency in a single SQL query, and expire stale short-term notes automatically with `TTL`.
+## 1. Create the Memory Table with Conditional TTL
 
-## 1. Create the Agent Memory Table with Conditional TTL
-
-Put `(agent_id, user_id)` at the front of `ORDER BY` so every agent turn scans only that user's memories. Use a conditional `TTL` to delete `'short_term'` scratchpad rows after 7 days while preserving `'long_term'` facts indefinitely:
+Place `(agent_id, user_id)` first in `ORDER BY` to scope scans to a single user. The conditional `TTL` deletes `'short_term'` rows after 7 days while retaining `'long_term'` rows:
 
 ```sql
 CREATE TABLE agent_memories (
@@ -48,13 +46,13 @@ INSERT INTO agent_memories VALUES
         [0.0, 1.0, 0.0, 0.0]);
 ```
 
-## 2. Recall Memories Ranked by Similarity, Importance, and Recency
+## 2. Recall Memories by Similarity, Importance, and Recency
 
-Pure vector similarity often surfaces an old low-value note ahead of a critical recent preference. Fetch top vector candidates for the user first, then blend three signals in one query:
+Retrieve the top vector candidates for `(agent_id, user_id)`, then combine three weighted signals:
 
-- **Semantic similarity (`0.60` weight):** `1.0 - cosine_distance(embedding, query_vec)`
-- **Importance (`0.25` weight):** explicit score (`0.0`–`1.0`) assigned when the agent extracted the memory
-- **Recency decay (`0.15` weight):** `1.0 / (1.0 + age_days / 30.0)` so fresher memories gently outrank older ties
+- **Similarity (`0.60`):** `1.0 - cosine_distance(embedding, query_vec)`
+- **Importance (`0.25`):** stored score (`0.0`–`1.0`)
+- **Recency (`0.15`):** `1.0 / (1.0 + age_days / 30.0)`
 
 ```sql
 WITH candidates AS (
@@ -96,9 +94,9 @@ LIMIT 3;
 
 In production, replace `to_date('2026-06-15')` with `today('UTC')`.
 
-## 3. Consolidate Short-Term Notes into Long-Term Facts
+## 3. Consolidate Memories Atomically
 
-When a background reflection job merges several short-term notes into one durable long-term memory, run the cleanup and promotion inside a single transaction so concurrent agent turns never see half-consolidated state:
+Wrap `DELETE` and `INSERT` in a single MVCC transaction when promoting short-term notes into a long-term record:
 
 ```sql
 BEGIN;
@@ -116,10 +114,10 @@ INSERT INTO agent_memories VALUES
 COMMIT;
 ```
 
-## 4. Keep Per-User Isolation Strict
+## 4. Per-User Isolation Notes
 
-- Always pass `agent_id` and `user_id` via bound query parameters (`{user_id:UInt64}`) when querying from your agent service.
-- Add `LIMIT` to every recall query so prompt token budgets stay bounded even for power users with thousands of stored memories.
+- Pass `agent_id` and `user_id` via bound query parameters (`{user_id:UInt64}`).
+- Include `LIMIT` in every recall query to bound prompt token usage.
 
 ## See Also
 

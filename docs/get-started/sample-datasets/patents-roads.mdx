@@ -8,20 +8,20 @@ navigation:
 
 # US Patents & California Road Network
 
-These two classic [Stanford SNAP](https://snap.stanford.edu/data/) large-graph datasets test high-volume edge ingestion and traversal in CoordinatorDB: **16,518,948 directed US patent citations** (`cit-Patents.tsv.gz`, 1975–1999) and **5,533,214 directed road segments** connecting nearly two million California intersections (`roadNet-CA.tsv.gz`). Both files begin with `#` comment headers that CoordinatorDB skips automatically during ingest.
+Two [Stanford SNAP](https://snap.stanford.edu/data/) directed graph datasets: US patent citations (1975–1999) and the California road network. Both files begin with `#` comment headers, which are skipped on ingest using the `regexp` format with `regexp_skip_unmatched_lines = 1`.
 
 | Property | Value |
 | --- | --- |
 | Source | Stanford Network Analysis Project (SNAP / NBER) |
 | License | Open Research Data |
-| Format | `tsv` + gzip with `#` comment headers (`cit-Patents.tsv.gz` & `roadNet-CA.tsv.gz`) |
+| Format | Tab-separated text + gzip with `#` comment headers (`cit-Patents.tsv.gz`, `roadNet-CA.tsv.gz`; parsed with `regexp`) |
 | Size | 81.2 MB (`patents`) + 17.1 MB (`roads`) compressed |
 | Rows | 16,518,948 patent citations + 5,533,214 road edges |
 | Use cases | Large-scale graph storage, citation ranking, degree histograms, breadth-first search |
 
 <Steps>
   <Step title="Create the citation and road-network tables">
-    Sort both edge lists by `(source, target)` so outgoing neighbor lookups scan compact, contiguous ranges:
+    Sort both edge lists by `(source, target)` for contiguous outgoing-neighbor scans:
 
     ```sql
     CREATE TABLE patent_citations (
@@ -41,7 +41,7 @@ These two classic [Stanford SNAP](https://snap.stanford.edu/data/) large-graph d
   </Step>
 
   <Step title="Load 22 million edges directly from the compressed URLs">
-    Use the `regexp` input format with `regexp_skip_unmatched_lines = 1` so CoordinatorDB automatically ignores the `#` comment header lines while streaming both `.tsv.gz` files:
+    Use `regexp` with `regexp_skip_unmatched_lines = 1` to ignore `#` comment headers while streaming both `.tsv.gz` files:
 
     ```sql
     SET regexp_pattern = '^(\d+)\t(\d+)\r?$', regexp_skip_unmatched_lines = 1;
@@ -63,7 +63,7 @@ These two classic [Stanford SNAP](https://snap.stanford.edu/data/) large-graph d
     );
     ```
 
-    Verify both edge counts:
+    Verify edge counts:
 
     ```sql
     SELECT
@@ -79,7 +79,7 @@ These two classic [Stanford SNAP](https://snap.stanford.edu/data/) large-graph d
   </Step>
 
   <Step title="Rank top-cited patents and traverse the California road grid">
-    Find the most heavily cited US patents across all 16.5 million citation edges:
+    Most-cited US patents:
 
     ```sql
     SELECT
@@ -104,7 +104,7 @@ These two classic [Stanford SNAP](https://snap.stanford.edu/data/) large-graph d
     | 4459600 | 613 |
     :::
 
-    Compute the intersection degree histogram of the California road network (notice how three-way T-junctions dominate with 971K intersections):
+    Out-degree distribution of California road intersections:
 
     ```sql
     SELECT
@@ -133,7 +133,7 @@ These two classic [Stanford SNAP](https://snap.stanford.edu/data/) large-graph d
     | 8 | 30 |
     :::
 
-    Run a 6-hop breadth-first expansion starting from intersection `0`:
+    6-hop breadth-first traversal from intersection `0`:
 
     ```sql
     WITH RECURSIVE bfs AS (
@@ -168,5 +168,5 @@ These two classic [Stanford SNAP](https://snap.stanford.edu/data/) large-graph d
 
 ## Next Steps
 
-- Learn cycle prevention and path tracking in [Find Shortest Paths and Avoid Cycles](../../guides/graphs/find-shortest-paths-and-cycles.mdx).
-- Explore airline connections in [OpenFlights Airline Network](./openflights.mdx).
+- [Find Shortest Paths and Avoid Cycles](../../guides/graphs/find-shortest-paths-and-cycles.mdx) — cycle prevention and path tracking
+- [OpenFlights Airline Network](./openflights.mdx) — global airline route graph

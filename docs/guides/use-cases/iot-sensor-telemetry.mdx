@@ -8,13 +8,11 @@ navigation:
 
 # Collect and Downsample IoT Sensor Telemetry
 
-IoT fleets generate continuous streams of device readings with two classic headaches: devices drop offline (leaving holes in charts) and keeping 1-second raw readings forever fills up disks fast.
+Store high-frequency device readings in one `MergeColumns` table using `DoubleDelta` and `Gorilla` codecs, `WITH FILL ... STALENESS` gap filling, and `TTL ... GROUP BY` downsampling.
 
-CoordinatorDB solves both inside one table using `DoubleDelta` + `Gorilla` compression, `WITH FILL ... STALENESS` gap filling, and automatic `TTL ... GROUP BY` downsampling.
+## 1. Create a Telemetry Table with Hourly Downsampling
 
-## 1. Create a Telemetry Table with Automatic Hourly Downsampling
-
-Include `hour_bucket` in the leading prefix of `ORDER BY (device_id, hour_bucket, ts)` so `TTL ... GROUP BY device_id, hour_bucket` can automatically collapse high-frequency raw readings older than 30 days into hourly averages, peaks, and sample counts during background merges:
+Include `hour_bucket` in the leading prefix of `ORDER BY (device_id, hour_bucket, ts)` so `TTL ... GROUP BY device_id, hour_bucket` collapses raw rows older than 30 days into hourly averages, peaks, and sample counts during background merges:
 
 ```sql
 CREATE TABLE sensor_telemetry (
@@ -48,9 +46,9 @@ INSERT INTO sensor_telemetry (device_id, hour_bucket, ts, temp_c, temp_max_c) VA
     ('pump-2', '2026-06-15 12:00:00', '2026-06-15 12:05:00', 38.5, 38.5);
 ```
 
-## 2. Fill Brief Packet Drops Without Masking Real Outages
+## 2. Fill Brief Gaps Without Masking Outages
 
-Bucket readings to 5-minute intervals, carry forward the last known temperature with `INTERPOLATE (avg_temp AS LOCF)`, and stop filling after `STALENESS INTERVAL 10 MINUTE` so a dead sensor still appears as an outage on your dashboard:
+Bucket readings to 5-minute intervals, carry forward the last known value with `INTERPOLATE (avg_temp AS LOCF)`, and stop filling after `STALENESS INTERVAL 10 MINUTE`:
 
 ```sql
 SELECT
@@ -78,11 +76,11 @@ INTERPOLATE (avg_temp AS LOCF);
 | pump-1 | 2026-06-15 12:25:00 | 48 |
 :::
 
-Notice how `12:10` and `12:15` (within 10 minutes of `12:05`) carry forward `43`, while `12:20` (15 minutes after the last real reading) stays absent until `pump-1` reconnects at `12:25`.
+`12:10` and `12:15` (within 10 minutes of `12:05`) carry forward `43`; `12:20` (15 minutes after the last real reading) is omitted until `pump-1` resumes at `12:25`.
 
-## 3. Detect Temperature Spikes with Rolling Window Baselines
+## 3. Detect Spikes with Rolling Window Baselines
 
-Compare every reading against each device's rolling window average to flag sudden overheating without an external stream processor:
+Compare each reading against the device's rolling average:
 
 ```sql
 SELECT
@@ -120,7 +118,7 @@ ORDER BY ts;
 
 ## 4. Query Mixed Raw and Downsampled History
 
-Because `TTL ... GROUP BY` updates `samples` when rolling raw rows into hourly summaries, use `avgWeighted(temp_c, samples)` whenever a query spans both recent raw data (`samples = 1`) and older rolled-up hours (`samples > 1`):
+Use `avgWeighted(temp_c, samples)` when spanning recent raw rows (`samples = 1`) and rolled-up hourly rows (`samples > 1`):
 
 ```sql
 SELECT

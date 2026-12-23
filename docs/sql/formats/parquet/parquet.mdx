@@ -56,9 +56,8 @@ FORMAT parquet;
 | `parquet_bytes_per_group` | integer (`>= 1`) | `536870912` (512 MiB) | Maximum uncompressed bytes per output row group. |
 | `max_input_temp_file_bytes` | integer (`>= 0`) | `1073741824` (1 GiB) | Temporary spool limit when streaming Parquet over stdin/HTTP (`0` disables spooling). |
 
-## Tips
+## Notes
 
-- **Select only needed columns**: CoordinatorDB pushes your `SELECT` list down to the Parquet reader and skips unselected column chunks.
 - **Avoid double compression**: keep `.parquet` files uncompressed on the outside so readers can seek directly to the footer instead of spooling `.parquet.gz` / `.parquet.zst`.
-- **Supported codecs**: use `zstd` (default), `gzip`, or `none` — Snappy, LZ4, LZO, and Brotli fail with `UNSUPPORTED_FEATURE`.
-- **Tune row groups and spool limit**: lower `parquet_rows_per_group` (e.g., `100000`) for smaller exports, and raise `max_input_temp_file_bytes` for multi-gigabyte stdin/HTTP loads (or load via `file()` to avoid spooling).
+- **Supported codecs**: only `zstd` (default), `gzip`, and `none` are supported — Snappy, LZ4, LZO, and Brotli fail with `UNSUPPORTED_FEATURE`.
+- **Avoid spooling on large loads**: load multi-gigabyte files via `file()` instead of stdin/HTTP, or raise `max_input_temp_file_bytes`.

@@ -1,6 +1,6 @@
 ---
 title: "Tune Parquet Compression and Row Groups"
-description: "Control Parquet file size, write speed, and streaming spool limits using parquet_compression, parquet_rows_per_group, parquet_bytes_per_group, and max_input_temp_file_bytes."
+description: "Configure Parquet compression, row-group sizing, and streaming spool limits via parquet_compression, parquet_rows_per_group, parquet_bytes_per_group, and max_input_temp_file_bytes."
 language: en
 navigation:
   label: "Tune Parquet Settings"
@@ -8,26 +8,22 @@ navigation:
 
 # Tune Parquet Compression and Row Groups
 
-CoordinatorDB's default Parquet settings (`zstd` compression and up to 1,000,000 rows or 512 MiB per row group) work well for most analytical exports. When you need smaller files, faster writes, tighter memory limits in downstream tools, or multi-gigabyte streamed loads, four built-in settings give you direct control.
+Control Parquet output compression, row-group flushing thresholds, and streamed-input spool limits with four query settings:
 
-## Quick Reference of Parquet Settings
-
-| Setting | Default | Allowed Values | What It Controls |
+| Setting | Default | Allowed Values | Purpose |
 | --- | --- | --- | --- |
-| `parquet_compression` | `'zstd'` | `'zstd'`, `'gzip'`, `'none'` | Compression codec for output column pages |
+| `parquet_compression` | `'zstd'` | `'zstd'`, `'gzip'`, `'none'` | Output column-page compression codec |
 | `parquet_rows_per_group` | `1000000` | Integer `>= 1` | Maximum rows per output row group |
 | `parquet_bytes_per_group` | `536870912` (512 MiB) | Integer bytes `>= 1` | Maximum uncompressed bytes per output row group |
-| `max_input_temp_file_bytes` | `1073741824` (1 GiB) | Integer bytes `>= 0` (`0` = unlimited) | Spool limit for streamed or outer-compressed Parquet input |
+| `max_input_temp_file_bytes` | `1073741824` (1 GiB) | Integer bytes `>= 0` (`0` = unlimited) | Temporary spool limit for streamed or outer-compressed Parquet input |
 
-## 1. Choose the Right Compression Codec
+## Compression Codec
 
-Pick `parquet_compression` based on where the exported file is going:
+- **`'zstd'` (default)**: high compression ratio and fast decompression for CoordinatorDB, `pyarrow`, DuckDB, and Spark.
+- **`'gzip'`**: compatibility with tools lacking Zstandard support, at higher CPU cost.
+- **`'none'`**: uncompressed pages for maximum write/read throughput on fast local storage.
 
-- **`'zstd'` (default)** — best mix of small file size and fast decompression. Ideal for CoordinatorDB, Python (`pyarrow`), DuckDB, and modern Spark.
-- **`'gzip'`** — widely supported by older tools that do not ship with Zstandard, at the cost of slower compression and decompression.
-- **`'none'`** — fastest write and read speed for short-lived scratch files on fast local SSDs where disk space does not matter.
-
-Set it per query with `SETTINGS`:
+Set via SQL `SETTINGS` or CLI flag:
 
 ```sql
 SELECT id, customer, amount
@@ -37,22 +33,18 @@ SETTINGS parquet_compression = 'gzip'
 FORMAT parquet;
 ```
 
-Or pass it as a CLI flag when exporting from the terminal:
-
 ```bash
 coordinator-db --parquet_compression zstd \
   --query "SELECT * FROM orders ORDER BY id FORMAT parquet" \
   > orders.parquet
 ```
 
-## 2. Size Row Groups for Downstream Tools
+## Row-Group Sizing
 
-A **row group** is a horizontal chunk of rows inside a Parquet file. CoordinatorDB flushes a new row group as soon as **either** `parquet_rows_per_group` or `parquet_bytes_per_group` is reached.
+CoordinatorDB flushes a new row group when **either** `parquet_rows_per_group` or `parquet_bytes_per_group` is reached.
 
-- **Larger row groups** (near the defaults of `1000000` rows / `536870912` bytes) compress better and reduce metadata overhead for big analytical scans.
-- **Smaller row groups** (for example, `100000` rows or `67108864` bytes / 64 MiB) use less memory in downstream readers and let query engines skip more data when filtering.
-
-Export smaller, memory-friendly row groups for wide tables or Python scripts:
+- **Larger row groups** (near the defaults) improve compression and lower metadata overhead for large scans.
+- **Smaller row groups** (for example, `100000` rows or `67108864` bytes / `64 MiB`) reduce downstream reader memory usage and improve row-group filtering.
 
 ```bash
 coordinator-db --query \
@@ -66,11 +58,9 @@ coordinator-db --query \
   > orders_small_groups.parquet
 ```
 
-## 3. Handle Multi-Gigabyte Streamed Parquet Loads
+## Streamed Parquet Spool Limits
 
-Parquet is a random-access format whose schema and offsets live in a footer at the end of the file. When you pipe a Parquet file over CLI stdin or HTTP POST — or read an outer-compressed `.parquet.gz` / `.parquet.zst` file — CoordinatorDB spools the incoming bytes to a temporary file before decoding.
-
-By default, that temporary spool is capped at `1 GiB` (`1073741824` bytes). If your streamed file is larger, raise `max_input_temp_file_bytes` (or set it to `0` to disable the limit):
+Because Parquet stores its schema and offsets in a trailing footer, streaming a `.parquet` file over CLI stdin or HTTP POST — or reading an outer-compressed `.parquet.gz` / `.parquet.zst` file — spools bytes to a temporary file capped at `max_input_temp_file_bytes` (default `1 GiB`). Raise the limit (or set `0` for unlimited) for larger streams:
 
 ```bash
 cat huge_orders.parquet | coordinator-db --query \
@@ -79,9 +69,7 @@ cat huge_orders.parquet | coordinator-db --query \
    FORMAT parquet"
 ```
 
-### Better Yet: Avoid Spooling Completely
-
-Whenever you load very large Parquet files, place the uncompressed `.parquet` file inside the server's `user_files` directory and read it with `file()`:
+To avoid spooling entirely, place uncompressed `.parquet` files inside `user_files` and read them with `file()`:
 
 ```sql
 INSERT INTO orders
@@ -89,11 +77,8 @@ SELECT *
 FROM file('huge_orders.parquet');
 ```
 
-Reading directly with `file()` seeks straight to the Parquet footer without copying a single byte to a temporary file.
-
 ## See Also
 
 - [Query and Export Parquet Files](./query-and-export-parquet.mdx)
 - [Stream Data with Arrow IPC Files](./stream-arrow-ipc-files.mdx)
-- [Parquet Files Overview](../../sql/formats/parquet/parquet.mdx)
-- [Parquet Tips](../../sql/formats/parquet/parquet.mdx)
+- [Parquet Files Reference](../../sql/formats/parquet/parquet.mdx)

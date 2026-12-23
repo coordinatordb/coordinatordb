@@ -454,4 +454,103 @@ impl<'a, 'input> File<'a, 'input> {
         }
         Ok(config)
     }
+
+    /** Parse `<query_log>` settings for the persistent `system.query_log` log table. */
+    pub(super) fn query_log(
+        &self,
+        section: Node<'a, 'input>,
+    ) -> CliResult<coordinator::QueryLogConfig> {
+        self.no_attributes(section)?;
+        let mut config = coordinator::QueryLogConfig::default();
+        let mut seen = BTreeSet::new();
+        for child in self.elements(section)? {
+            let key = child.tag_name().name();
+            if !seen.insert(key) {
+                return Err(self.invalid(child, format_args!("<{key}> is repeated")));
+            }
+            let value = self.value(child)?;
+            match key {
+                "enabled" => config.enabled = parse_bool(self, child, value)?,
+                "flush_interval_ms" => {
+                    config.flush_interval_ms = value
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|ms| *ms >= coordinator::MIN_QUERY_LOG_FLUSH_INTERVAL_MS)
+                        .ok_or_else(|| {
+                            self.invalid(
+                                child,
+                                format_args!(
+                                    "<flush_interval_ms> must be at least {}, not \"{value}\"",
+                                    coordinator::MIN_QUERY_LOG_FLUSH_INTERVAL_MS
+                                ),
+                            )
+                        })?;
+                }
+                "flush_batch_size" => {
+                    config.flush_batch_size =
+                        parse_count(value).filter(|n| *n > 0).ok_or_else(|| {
+                            self.invalid(
+                                child,
+                                format_args!(
+                                    "<flush_batch_size> must be a positive integer, not \"{value}\""
+                                ),
+                            )
+                        })?;
+                }
+                "max_buffer_rows" => {
+                    config.max_buffer_rows =
+                        parse_count(value).filter(|n| *n > 0).ok_or_else(|| {
+                            self.invalid(
+                                child,
+                                format_args!(
+                                    "<max_buffer_rows> must be a positive integer, not \"{value}\""
+                                ),
+                            )
+                        })?;
+                }
+                "ttl_days" => {
+                    config.ttl_days = parse_count(value)
+                        .and_then(|n| u32::try_from(n).ok())
+                        .ok_or_else(|| {
+                            self.invalid(
+                                child,
+                                format_args!(
+                                    "<ttl_days> must be a non-negative 32-bit integer, not \"{value}\""
+                                ),
+                            )
+                        })?;
+                }
+                "min_duration_ms" => {
+                    config.min_duration_ms = value.parse::<u64>().map_err(|_| {
+                        self.invalid(
+                            child,
+                            format_args!(
+                                "<min_duration_ms> must be a non-negative integer, not \"{value}\""
+                            ),
+                        )
+                    })?;
+                }
+                "log_internal_queries" => {
+                    config.log_internal_queries = parse_bool(self, child, value)?
+                }
+                "max_query_text_bytes" => {
+                    config.max_query_text_bytes = parse_count(value).ok_or_else(|| {
+                        self.invalid(
+                            child,
+                            format_args!(
+                                "<max_query_text_bytes> must be a non-negative integer, not \"{value}\""
+                            ),
+                        )
+                    })?;
+                }
+                _ => {
+                    return Err(self.invalid(
+                        child,
+                        format_args!("unknown setting <{key}> in <query_log>"),
+                    ));
+                }
+            }
+        }
+        Ok(config)
+    }
 }

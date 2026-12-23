@@ -8,13 +8,11 @@ navigation:
 
 # Transform Arrays with Lambda Functions
 
-When each row holds a list of values (like tags, prices, or sensor readings), you rarely want to explode the table into extra rows just to clean or summarize each list. Higher-order functions let you pass an arrow lambda (`x -> ...` or `(x, y) -> ...`) and transform the array right inside `SELECT` or `WHERE`.
+Higher-order array functions accept arrow lambdas (`x -> ...` or `(x, y) -> ...`) to transform arrays inline in `SELECT` or `WHERE` without unfolding rows.
 
-Remember two quick rules in CoordinatorDB: array indexes are **1-based** (`arr[1]` is the first item, `arr[-1]` is the last), and array lambda function names are **case-sensitive**.
+Array indexes are **1-based** (`arr[1]` is first, `arr[-1]` is last), and array lambda function names are **case-sensitive**.
 
 ## Sample Data
-
-Start with a small shopping-cart table where each row holds parallel arrays of item names, unit prices, and quantities:
 
 ```sql
 CREATE TABLE carts (
@@ -32,9 +30,7 @@ INSERT INTO carts VALUES
 
 ## 1. Transform and Filter Inline (`array_map`, `array_filter`)
 
-Pass one array to reshape its items, or pass multiple equal-length arrays to a multi-parameter lambda like `(p, q) -> p * q`.
-
-You can also filter one array based on values from a sibling array:
+Pass one or more equal-length arrays to `array_map` or `array_filter`:
 
 ```sql
 SELECT
@@ -53,11 +49,11 @@ ORDER BY cart_id;
 | 3 | `[]` | `[]` |
 :::
 
-Lambdas can capture outer columns from the same row too (for example, `array_filter(p -> p >= budget, prices)`), which makes row-specific thresholds easy to express.
+Lambdas can capture outer columns from the same row (for example, `array_filter(p -> p >= budget, prices)`).
 
 ## 2. Check Conditions and Find Matches (`array_any`, `array_all`, `array_count`)
 
-Use `array_any` to check whether at least one item matches, `array_all` to check every item, `array_count` to count matches, and `array_first_or_null` to grab the first match (or `NULL` when nothing matches):
+Test elements with `array_any`, `array_all`, `array_count`, and `array_first_or_null`:
 
 ```sql
 SELECT
@@ -78,11 +74,11 @@ ORDER BY cart_id;
 | 3 | 0 | 1 | 0 | NULL |
 :::
 
-Notice that `array_all` returns `1` for an empty array (`cart_id = 3`), because no element violates the rule. Pair it with `is_not_empty(qtys)` when you need at least one item.
+`array_all` returns `1` for empty arrays (`cart_id = 3`); combine it with `is_not_empty(qtys)` to require at least one element.
 
 ## 3. Sort by a Custom Key (`array_sort`, `array_sort_descending`)
 
-Both `array_sort` and `array_sort_descending` accept an optional lambda that returns the sort key. You can even sort one array using keys from a parallel array — for example, ordering item names from most expensive to cheapest:
+`array_sort` and `array_sort_descending` accept an optional key lambda, including keys from parallel arrays:
 
 ```sql
 SELECT
@@ -103,7 +99,7 @@ ORDER BY cart_id;
 
 ## 4. Reduce an Array to One Value (`array_sum`, `array_fold`)
 
-For sums, averages, mins, and maxes, pass a lambda straight to `array_sum`, `array_avg`, `array_min`, or `array_max`. When you need custom step-by-step accumulation (like building a label or running a custom formula), use `array_fold((acc, x, ...) -> next_acc, arr, ..., init)`:
+Pass a lambda to `array_sum`, `array_avg`, `array_min`, or `array_max` for numeric reductions, or use `array_fold((acc, x, ...) -> next_acc, arr, ..., init)` for custom accumulation:
 
 ```sql
 SELECT
@@ -132,7 +128,7 @@ ORDER BY cart_id;
 | 3 | 0 | 0 | |
 :::
 
-With `array_fold`, the lambda must return the **exact same type** as the initial value `init` (which is why the example writes `to_int64(0)` to match `Int64` math).
+In `array_fold`, the lambda return type must match `init` exactly (hence `to_int64(0)` for `Int64` arithmetic).
 
 ## See Also
 

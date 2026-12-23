@@ -1,6 +1,6 @@
 ---
 title: "OpenFlights Airline Network"
-description: "Load 67,663 global airline routes and 6,072 airports directly from a single remote TAR.GZ archive into CoordinatorDB for hub ranking and multi-stop paths."
+description: "Load 67,663 global airline routes and 6,072 airports from a remote TAR.GZ archive into CoordinatorDB."
 language: en
 navigation:
   label: "OpenFlights Network"
@@ -8,7 +8,7 @@ navigation:
 
 # OpenFlights Airline Network
 
-The [OpenFlights](https://openflights.org/data.html) archive models the global commercial aviation network as **67,663 directed airline routes** connecting **6,072 airports** with coordinates. Both data files (`airports.dat` and `routes.dat`) live inside a single `.tar.gz` repository snapshot (`openflights.tar.gz`), and CoordinatorDB extracts each member directly from the remote URL using `::` member selection.
+Global commercial aviation network from [OpenFlights](https://openflights.org/data.html). Both `airports.dat` and `routes.dat` are read directly from a single remote `.tar.gz` archive using `::` member selection.
 
 | Property | Value |
 | --- | --- |
@@ -21,7 +21,7 @@ The [OpenFlights](https://openflights.org/data.html) archive models the global c
 
 <Steps>
   <Step title="Create the airports and routes tables">
-    Sort `of_airports` by `iata` for fast hub lookups and `of_routes` by `(src, dst)` so recursive graph joins expand outgoing flights sequentially:
+    Sort `of_airports` by `iata` and `of_routes` by `(src, dst)` for sequential outgoing-route scans:
 
     ```sql
     CREATE TABLE of_airports (
@@ -79,7 +79,7 @@ The [OpenFlights](https://openflights.org/data.html) archive models the global c
     WHERE c3 IS NOT NULL AND c5 IS NOT NULL AND c3 != '' AND c5 != '';
     ```
 
-    Verify the loaded graph size:
+    Verify graph counts:
 
     ```sql
     SELECT
@@ -95,7 +95,7 @@ The [OpenFlights](https://openflights.org/data.html) archive models the global c
   </Step>
 
   <Step title="Rank hubs, trace 1-stop connections, and measure longest flights">
-    Rank the world's most connected airports by distinct direct destinations:
+    Top airports by distinct direct destinations:
 
     ```sql
     SELECT
@@ -124,7 +124,7 @@ The [OpenFlights](https://openflights.org/data.html) archive models the global c
     | MUC | Munich Airport | Germany | 368 | 191 |
     :::
 
-    Find 1-stop (`hops = 2`) flight paths from Keflavík (`KEF`) to Tokyo Narita (`NRT`) while preventing cycles:
+    1-stop (`hops = 2`) paths from Keflavík (`KEF`) to Tokyo Narita (`NRT`) without cycles:
 
     ```sql
     WITH RECURSIVE flights(code, hops, path) AS (
@@ -160,7 +160,7 @@ The [OpenFlights](https://openflights.org/data.html) archive models the global c
     | NRT | 2 | KEF -> EWR -> NRT |
     :::
 
-    Calculate the longest nonstop commercial routes in kilometers:
+    Longest nonstop routes (km):
 
     ```sql
     SELECT
@@ -189,5 +189,5 @@ The [OpenFlights](https://openflights.org/data.html) archive models the global c
 
 ## Next Steps
 
-- Learn shortest-path and cycle-detection patterns in [Find Shortest Paths and Avoid Cycles](../../guides/graphs/find-shortest-paths-and-cycles.mdx).
-- Scale to 16.5 million edges in [US Patents & California Road Network](./patents-roads.mdx).
+- [Find Shortest Paths and Avoid Cycles](../../guides/graphs/find-shortest-paths-and-cycles.mdx) — shortest-path and cycle-detection queries
+- [US Patents & California Road Network](./patents-roads.mdx) — 16.5M-edge graph dataset

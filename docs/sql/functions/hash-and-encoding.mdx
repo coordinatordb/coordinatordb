@@ -8,7 +8,7 @@ navigation:
 
 # Hash, Encoding, and UUID Functions
 
-CoordinatorDB provides fast 64-bit hashes for bucketing and deduplication, cryptographic digest functions, hexadecimal encoding/decoding, and UUID v4 generation.
+64-bit non-cryptographic hashes, cryptographic digests, hexadecimal encoding/decoding, and UUID v4 generation. Functions below are case-sensitive unless marked `case-insensitive`.
 
 ## Examples
 
@@ -61,7 +61,7 @@ Each digest accepts one `String`, `FixedString`, or `IPv6` argument and returns 
 ## Hex Encoding and UUID Generation
 
 <ParamField name="hex_encode(x)" type="String" post={["case-insensitive"]}>
-  Uppercase hexadecimal encoding of numbers, `String`, `FixedString`, `Date`, `DateTime`, `UUID`, `IPv4`/`IPv6`, or `AggregateFunction` states (`Date32` and `DateTime64` are not accepted). Example: `hex_encode('ABC')` → `'414243'`.
+  Uppercase hexadecimal encoding of numbers, `Bool`, `Decimal`, `String`, `FixedString`, `Date`, `DateTime`, `UUID`, `IPv4`/`IPv6`, `Bitmap`, or `AggregateFunction` states (`Date32`, `DateTime64`, `Time`, `Enum`, and composite types are not accepted). Example: `hex_encode('ABC')` → `'414243'`.
 </ParamField>
 
 <ParamField name="hex_decode(s)" type="String" post={["case-insensitive"]}>

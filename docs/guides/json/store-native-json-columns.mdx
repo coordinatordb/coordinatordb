@@ -1,6 +1,6 @@
 ---
 title: "Store Semi-Structured Data in Native JSON Columns"
-description: "Store flexible JSON objects in native JSON columns and query nested paths, typed values, and sub-objects with dot notation."
+description: "Store JSON objects in native JSON columns and query nested paths, typed values (.:Type), and sub-objects (.^path)."
 language: en
 navigation:
   label: "Native JSON Columns"
@@ -8,13 +8,11 @@ navigation:
 
 # Store Semi-Structured Data in Native JSON Columns
 
-Sometimes every row has a slightly different shape — webhook payloads, product attributes, or app telemetry where new fields show up every week. Instead of cramming JSON text into a `String` column and re-parsing it on every query, store it in a native `JSON` column.
+Native `JSON` columns split JSON objects into internal subcolumns so nested fields can be queried directly with dot notation without re-parsing text.
 
-CoordinatorDB splits JSON fields into internal subcolumns so you can query nested paths directly with dot notation.
+## Create a Table with a `JSON` Column
 
-## 1. Create a Table with a `JSON` Column
-
-Declare a column as `JSON` (or `Nullable(JSON)` when some rows have no payload at all) and insert JSON strings directly:
+Use `JSON` (or `Nullable(JSON)` when rows may omit the payload):
 
 ```sql
 CREATE TABLE orders (
@@ -28,9 +26,9 @@ INSERT INTO orders VALUES
     (3, '{"user":{"name":"Carol","plan":"free"},"price":"free"}');
 ```
 
-## 2. Read Nested Fields with Dot Paths
+## Query Nested Fields with Dot Paths
 
-Access any nested field using `column.path.to.field`. If a path is missing on a row, CoordinatorDB returns `NULL` instead of failing:
+Access nested fields with `column.path.to.field`. Missing paths return `NULL`:
 
 ```sql
 SELECT
@@ -50,7 +48,7 @@ ORDER BY id;
 | 3 | Carol | free | NULL |
 :::
 
-You can filter and group by dot paths just like regular columns:
+Filter and group directly on dot paths:
 
 ```sql
 SELECT data.user.plan AS plan, count(*) AS orders_count
@@ -67,11 +65,9 @@ ORDER BY orders_count DESC;
 | NULL | 1 |
 :::
 
-## 3. Extract Only Values of a Specific Type (`.:Type`)
+## Filter by Value Type (`col.path.:Type`)
 
-Dynamic JSON fields can hold different types across rows — look at row 3 above, where `price` is the string `"free"` instead of a number.
-
-Add `.:Type` to a path to read only values matching that exact type as `Nullable(Type)`. Values of any other type (or missing values) become `NULL`:
+When a dynamic path holds mixed types across rows (such as `price` holding `49.5` and `"free"`), append `.:Type` to read only values matching `Type` as `Nullable(Type)` (other types and missing values return `NULL`):
 
 ```sql
 SELECT
@@ -90,8 +86,6 @@ ORDER BY id;
 | 3 | NULL | free |
 :::
 
-That makes aggregations safe even when upstream producers send mixed types:
-
 ```sql
 SELECT sum(data.price.:Float64) AS total_revenue
 FROM orders;
@@ -103,9 +97,9 @@ FROM orders;
 | 68.5 |
 :::
 
-## 4. Read a Nested Sub-Object (`col.^path`)
+## Read a Sub-Object (`col.^path`)
 
-Use `^` before a path segment to pull out an entire nested branch as a `JSON` value:
+Prefix a segment with `^` to return the nested branch as `JSON`:
 
 ```sql
 SELECT id, data.^user AS user_obj
@@ -121,9 +115,9 @@ ORDER BY id;
 | 3 | `{"name":"Carol","plan":"free"}` |
 :::
 
-## 5. Read Fields from a JSON Expression
+## Read Fields from JSON Expressions
 
-Dot notation works on table columns. When you have a computed JSON expression (like a `CAST`), use `tuple_element(json_expr, 'key')`:
+For computed `JSON` expressions (rather than table columns), use `tuple_element(json_expr, 'key')`:
 
 ```sql
 SELECT tuple_element(CAST('{"user":{"name":"Ada"}}' AS JSON), 'user') AS user_obj;
@@ -135,13 +129,12 @@ SELECT tuple_element(CAST('{"user":{"name":"Ada"}}' AS JSON), 'user') AS user_ob
 | `{"name":"Ada"}` |
 :::
 
-## 6. Keep Sorting Rules in Mind
+## Key and Index Restrictions
 
-A `JSON` column cannot go directly into `ORDER BY`, `PRIMARY KEY`, `UNIQUE`, or an index. If you need fast sorting or lookups on a nested field, promote it into a stored `REALIZED` column — see [Optimize JSON Columns with Type Hints](./optimize-json-with-type-hints.mdx).
+`JSON` columns cannot be placed directly in `ORDER BY`, `PRIMARY KEY`, `UNIQUE`, or indexes. Promote frequently filtered paths to `REALIZED` columns — see [Optimize JSON Columns with Type Hints](./optimize-json-with-type-hints.mdx).
 
 ## See Also
 
-- [Optimize JSON Columns with Type Hints](./optimize-json-with-type-hints.mdx)
 - [Extract Fields with JSON Functions](./extract-fields-with-json-functions.mdx)
 - [Work with JSON, Arrays, and Maps](../arrays/json-arrays-and-maps.mdx)
 - [JSON Type Reference](../../sql/data-types/json.mdx)

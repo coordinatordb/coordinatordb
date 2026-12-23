@@ -33,7 +33,7 @@ related:
 
 **ASOF JOIN**: Inexact join (`ASOF [LEFT] JOIN`) that matches each left row with at most one nearest right row along an ordered key (`>=`, `>`, `<=`, `<`), optionally partitioned by equality keys. [More info](./sql/query-syntax/from.mdx)
 
-**Asynchronous insert (`async_insert`)**: Server-side insert buffering (`async_insert = 1`) that synchronously validates small eligible `INSERT` statements and coalesces canonical columnar blocks per `(database, table, metadata_revision)` into larger storage batches bounded by `<async_insert><max_queue_memory>`, with waiting (`wait_for_async_insert = 1`) and fire-and-forget (`0`) modes, automatic DDL/DML flush barriers, `SYSTEM FLUSH ASYNC INSERT QUEUE`, and `system.async_inserts` observability. [More info](./operations/async-inserts.mdx)
+**Asynchronous insert (`async_insert`)**: Server-side buffering (`async_insert = 1`) that validates small eligible `INSERT` statements synchronously and coalesces columnar blocks per `(database, table, metadata_revision)` within `<async_insert><max_queue_memory>`. Supports waiting (`wait_for_async_insert = 1`) and fire-and-forget (`0`) modes, automatic DDL/DML flush barriers, `SYSTEM FLUSH ASYNC INSERT QUEUE`, and `system.async_inserts`. [More info](./operations/async-inserts.mdx)
 
 **Audit log**: Optional JSON Lines security log recording authentication events, authorization denials, DDL changes, and administrative commands. [More info](./operations/logging.mdx)
 
@@ -83,7 +83,7 @@ related:
 
 **Detached partition / part**: Partition or data part removed from active query visibility via `CHANGE TABLE ... DETACH PARTITION` (or quarantined on startup) and kept in the table's virtual `detached/` folder until reattached with `ATTACH PARTITION` or `ATTACH PART`. [More info](./sql/partitioning.mdx)
 
-**Dictionary**: Named in-memory key-value lookup object (`CREATE DICTIONARY`) backed by a persistent `Memory` table with `UNIQUE` keys and queried with `dictionary_get()` and `dictionary_has()`. [More info](./sql/statements/create-dictionary.mdx)
+**Dictionary**: Named in-memory key-value lookup object (`CREATE DICTIONARY`) backed by a persistent `Memory` table with `UNIQUE` keys and queried via the `dictionary('name')` table function. [More info](./sql/statements/create-dictionary.mdx)
 
 **Disk**: Named storage backend declared under `<storage><disks>` in `config.xml` — either local (`<type>local</type>`), AWS S3 / S3-compatible (`<type>s3</type>`), or Cloudflare R2 (`<type>r2</type>`). [More info](./operations/storage/disks-and-policies.mdx)
 
@@ -105,7 +105,7 @@ related:
 
 **Event analysis aggregates**: Stateful aggregate functions for funnel, cohort, and sequence queries over event streams: `retention()`, `window_funnel()`, `sequence_match()`, `sequence_count()`, and `sequence_next_node()`. [More info](./sql/functions/aggregates.mdx)
 
-**EXPLAIN**: Diagnostic statement (`EXPLAIN [PLAN | PIPELINE | INDEXES | AST | CLUSTER]`) showing the execution plan, pruned partitions and granules, skipped index blocks, and distributed cluster stages. [More info](./sql/statements/explain.mdx)
+**EXPLAIN**: Diagnostic statement (`EXPLAIN statement`) showing the execution plan, pruned partitions and granules, skipped index blocks, and distributed cluster stages. [More info](./sql/statements/explain.mdx)
 
 ## F
 
@@ -117,7 +117,7 @@ related:
 
 **FOREIGN KEY constraint**: Referential integrity constraint supported on `Memory` tables ensuring column values reference a `UNIQUE` or `PRIMARY KEY` target in another `Memory` table. [More info](./sql/constraints.mdx)
 
-**Full-text index (`full_text`)**: `MergeColumns` search index (`TYPE full_text('simple'[, k1, b])`) on a `String` column that powers word search and `bm25()` relevance ranking. [More info](./sql/indexes.mdx)
+**Full-text index (`full_text`)**: Search index (`TYPE full_text('simple'[, k1, b])`) on a `String` column in `MergeColumns`, `Memory`, or `VectorStore` tables powering word search and `bm25()` relevance ranking. [More info](./sql/indexes.mdx)
 
 ## G
 
@@ -187,7 +187,7 @@ related:
 
 ## N
 
-**Native wire protocol**: CoordinatorDB's binary TCP/TLS protocol (v20, default port `24701`) carrying framed columnar blocks, authentication, bind parameters, distributed transactions, and Raft metastore traffic over one port. [More info](./server/protocol.mdx)
+**Native wire protocol**: CoordinatorDB's binary TCP/TLS protocol (v20, default port `24700`) carrying framed columnar blocks, authentication, bind parameters, distributed transactions, and Raft metastore traffic over one port. [More info](./server/protocol.mdx)
 
 **Nested type**: Columnar wrapper (`Nested(col1 T1, col2 T2, ...)`) storing repeating lists of named fields inside a single row as parallel arrays. [More info](./sql/data-types/nested.mdx)
 
@@ -226,6 +226,8 @@ related:
 **QBit**: Fixed-length vector data type (`QBit(element_type, dimension[, stride])`) storing bit-transposed vector elements for fast approximate distance search (`*_distance_transposed`) without maintaining a graph index. [More info](./sql/data-types/qbit.mdx)
 
 **QUALIFY**: Query clause (`QUALIFY predicate`) that filters rows immediately after window functions are evaluated, without wrapping the query in a subquery. [More info](./sql/query-syntax/qualify.mdx)
+
+**Query log (`system.query_log`)**: Persistent `MergeColumns` system table (14-day default `TTL`, configured via `<query_log>`) recording completed query telemetry (`ok`, `error`, `cancelled`, `timeout`), timing, I/O and memory counters, `used_tables`, `query_settings`, and secret-redacted SQL without `INSERT` payloads. [More info](./guides/security/monitor-coordinatordb-with-system-tables.mdx#persistent-query-history-systemquery_log)
 
 ## R
 
@@ -273,11 +275,11 @@ related:
 
 **Stored procedure**: Persistent procedural SQL program (`CREATE PROCEDURE ... AS BEGIN ... END`, called via `CALL`) supporting variables, `IF`/`WHILE`/`LOOP`/`FOR` control flow, `EXCEPTION` handling over MVCC savepoints, and `Privilege::Execute` RBAC checks. [More info](./sql/statements/create-procedure.mdx)
 
-**System tables (`system.*`)**: Built-in read-only metadata and observability tables (`system.table_catalog`, `system.data_parts`, `system.running_queries`, `system.replication_status`, `system.metastore`, `system.storage_cache`, and more). [More info](./sql/meta/overview.mdx)
+**System tables (`system.*`)**: Built-in metadata and observability tables — 25 read-only virtual tables (`system.table_catalog`, `system.data_parts`, `system.running_queries`, `system.replication_status`, `system.metastore`, `system.storage_cache`, and more) plus two persistent `MergeColumns` log tables (`system.client_history` and `system.query_log`). [More info](./sql/meta/overview.mdx)
 
 ## T
 
-**Table function**: Function callable directly in `FROM` (`file()`, `url()`, `input()`, `filesystem()`, `numbers()`, `generate_random()`, `values()`, `dictionary()`) that produces a virtual table stream. [More info](./sql/functions/table-functions.mdx)
+**Table function**: Function callable directly in `FROM` (`file()`, `url()`, `s3()`, `r2()`, `s3Cluster()`, `r2Cluster()`, `input()`, `filesystem()`, `numbers()`, `generateRandom()`, `values()`, `dictionary()`) that produces a virtual table stream. [More info](./sql/functions/table-functions.mdx)
 
 **Temporary object**: Session-scoped `TEMPORARY TABLE`, `TEMPORARY VIEW`, `TEMPORARY SEQUENCE`, or `TEMPORARY FUNCTION` that shadows persistent objects of the same name and is automatically dropped when the session ends. [More info](./sql/statements/create-table.mdx)
 
@@ -301,7 +303,9 @@ related:
 
 **Variant**: Tagged union data type (`Variant(T1, T2, ...)`) storing values from a fixed set of allowed SQL types in the same column. [More info](./sql/data-types/variant.mdx)
 
-**Vector similarity index (`vector_similarity`)**: HNSW nearest-neighbor index on `Array(Float16 | BFloat16 | Float32 | Float64)` columns in `MergeColumns` tables for fast semantic and hybrid search. [More info](./sql/indexes.mdx)
+**Vector similarity index (`vector_similarity`)**: HNSW nearest-neighbor index on `Array(Float16 | BFloat16 | Float32 | Float64)` columns in `MergeColumns`, `Memory`, or `VectorStore` tables for semantic and hybrid search. [More info](./sql/indexes.mdx)
+
+**VectorStore**: Disk-backed, low-RSS table engine for filtered vector ANN (`vector_similarity`), disk Tantivy BM25 (`full_text`), and hybrid RRF search with automatic Roaring/range payload indexes and on-disk Layer-0 HNSW graphs. [More info](./sql/table-engines.mdx)
 
 **View**: Named saved `SELECT` query (`CREATE VIEW`) evaluated dynamically on read without storing rows on disk. [More info](./sql/statements/create-view.mdx)
 

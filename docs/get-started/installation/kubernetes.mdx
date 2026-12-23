@@ -13,7 +13,7 @@ Deploy CoordinatorDB on Kubernetes (`>= 1.24`) as a standalone instance or as an
 ## Install the Chart
 
 <Tabs>
-  <Tab title="GHCR (OCI — Recommended)">
+  <Tab title="GHCR (OCI)">
     Requires Helm `>= 3.8`:
 
     ```bash
@@ -71,8 +71,6 @@ kubectl exec -n coordinatordb coordinatordb-0 -c coordinatordb -- \
   coordinator-db --query "SELECT shard_id, node_id, address, role, is_alive, metastore_role FROM system.nodes ORDER BY node_id"
 ```
 
-For production cluster setups with `users.xml` authentication, native TCP TLS (`cert-manager`), S3/R2 cold tiering, and the optional non-root nginx sidecar for exposing the loopback-only HTTP SQL API (`:24702`), see the ready-to-use overlays in [`coordinatordb-helm/examples`](https://github.com/coordinatordb/coordinatordb-helm/tree/main/examples).
-
 ## Upgrade and Uninstall
 
 ```bash
@@ -85,4 +83,4 @@ helm upgrade coordinatordb oci://ghcr.io/coordinatordb/charts/coordinatordb \
 helm uninstall coordinatordb --namespace coordinatordb
 ```
 
-For a full production walkthrough (RBAC `users.xml`, native TCP TLS, `httpProxy` nginx sidecar + Ingress, Raft clusters, and S3/R2 storage tiering), see [Deploy CoordinatorDB on Kubernetes with Helm](../../guides/getting-started/deploy-on-kubernetes-with-helm.mdx), or continue with the [Quickstart](../quickstart.mdx) and [Cluster Overview](../../cluster/overview.mdx).
+For production setups (`users.xml` RBAC, native TCP TLS with `cert-manager`, `httpProxy` nginx sidecar for the loopback-only HTTP SQL API `:24702`, Raft clusters, and S3/R2 storage tiering), see [Deploy CoordinatorDB on Kubernetes with Helm](../../guides/getting-started/deploy-on-kubernetes-with-helm.mdx) and [`coordinatordb-helm/examples`](https://github.com/coordinatordb/coordinatordb-helm/tree/main/examples). Continue with the [Quickstart](../quickstart.mdx) or [Cluster Overview](../../cluster/overview.mdx).

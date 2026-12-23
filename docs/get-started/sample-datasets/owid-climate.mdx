@@ -1,6 +1,6 @@
 ---
 title: "OWID Global CO₂ and Energy"
-description: "Load Our World in Data emissions and electricity generation tables into CoordinatorDB to compare country carbon footprints and renewable energy grids."
+description: "Load Our World in Data CO₂ emissions and energy tables into CoordinatorDB to compare national emissions and electricity mixes."
 language: en
 navigation:
   label: "OWID CO₂ & Energy"
@@ -8,7 +8,7 @@ navigation:
 
 # OWID Global CO₂ and Energy
 
-[Our World in Data](https://ourworldindata.org/) publishes two companion open datasets: **CO₂ and Greenhouse Gas Emissions** (56,269 country-year records) and **Energy Data** (23,377 country-year records). Load both tables to compare emissions by fuel source and join them to see which large economies run the cleanest electricity grids.
+Two companion [Our World in Data](https://ourworldindata.org/) datasets: national CO₂/greenhouse gas emissions and electricity generation by fuel source.
 
 | Property | Value |
 | --- | --- |
@@ -21,7 +21,7 @@ navigation:
 
 <Steps>
   <Step title="Create the emissions and energy tables">
-    Select the core emissions and electricity mix columns from each wide CSV and sort both tables by `(country, year)`:
+    Select core emissions and electricity mix columns, sorted by `(country, year)`:
 
     ```sql
     CREATE TABLE owid_co2 (
@@ -55,8 +55,6 @@ navigation:
   </Step>
 
   <Step title="Load both datasets directly from their URLs">
-    Stream both CSV files straight into CoordinatorDB:
-
     ```sql
     INSERT INTO owid_co2
     SELECT
@@ -87,7 +85,7 @@ navigation:
     WHERE year IS NOT NULL;
     ```
 
-    Verify the row counts in both tables:
+    Verify row counts:
 
     ```sql
     SELECT
@@ -103,7 +101,7 @@ navigation:
   </Step>
 
   <Step title="Compare national emissions and renewable electricity share">
-    Rank the largest emitting countries in 2023 alongside per-capita emissions and coal share:
+    Largest CO₂ emitters in 2023:
 
     ```sql
     SELECT
@@ -130,7 +128,7 @@ navigation:
     | Saudi Arabia | 613.2 | 18.43 | 0.8 |
     :::
 
-    Join both tables on ISO code and year to rank major electricity producers (≥ 100 TWh in 2023) by renewable power share:
+    Renewable electricity share among producers generating >= 100 TWh in 2023:
 
     ```sql
     SELECT
@@ -164,5 +162,5 @@ navigation:
 
 ## Next Steps
 
-- Explore hourly European wind and solar power generation in [European Power Grid (OPSD)](./eu-power-grid.mdx).
-- Map 34,936 power stations worldwide in [Global Power Plants](./power-plants.mdx).
+- [European Power Grid (OPSD)](./eu-power-grid.mdx) — hourly European wind and solar generation
+- [Global Power Plants](./power-plants.mdx) — 34,936 power stations worldwide

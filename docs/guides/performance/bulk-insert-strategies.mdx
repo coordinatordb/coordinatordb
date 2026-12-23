@@ -1,6 +1,6 @@
 ---
 title: "Choose an Insert Strategy for High Throughput"
-description: "Load millions of rows into MergeColumns tables fast by batching inserts, picking columnar formats, pre-sorting data, and deferring secondary indexes during backfills."
+description: "Optimize MergeColumns ingestion by batching inserts, using async_insert, choosing columnar formats, sorting inputs, and deferring secondary indexes during backfills."
 language: en
 navigation:
   label: "Bulk Insert Strategies"
@@ -8,19 +8,15 @@ navigation:
 
 # Choose an Insert Strategy for High Throughput
 
-Every `INSERT` into a `MergeColumns` table sorts the incoming rows by `ORDER BY`, compresses each column, builds index marks, and writes at least one new immutable **data part** on disk.
+Each `INSERT` into a `MergeColumns` table sorts rows by `ORDER BY`, compresses columns, builds index marks, and writes at least one immutable data part. Large batches maximize throughput; frequent single-row `INSERT`s cause merge backlog and `TOO_MANY_PARTS` (`1091`) errors.
 
-Large batched inserts achieve high ingestion throughput, whereas thousands of single-row `INSERT`s cause merge backlog, slower queries, and `TOO_MANY_PARTS` (`1091`) errors.
+## Batch Inserts (10,000–1,000,000 Rows)
 
-## 1. Batch Inserts into 10,000–1,000,000 Rows
+- **Target batch size**: `10,000` to `1,000,000` rows per statement (or flush every `1`–`5` seconds for low-volume streams).
+- **Automatic splitting**: large streams split automatically at `max_insert_batch_rows` (default `1,048,449` rows).
+- **Small concurrent writes**: buffer client-side or enable server-side [Asynchronous Inserts](../../operations/async-inserts.mdx) (`async_insert = 1`).
 
-Buffer rows in your application or pipeline before sending each `INSERT`:
-
-- **Target batch size:** `10,000` to `1,000,000` rows per statement (or flush every `1`–`5` seconds for low-traffic streams).
-- **Automatic splitting:** if you stream a huge file (for example, 50 million rows in one `INSERT`), CoordinatorDB automatically slices it into parts up to `max_insert_batch_rows` (default `1,048,449` rows) — you do not need to split files manually.
-- **Avoid tiny unbuffered writes:** never send one synchronous `INSERT INTO events VALUES (...)` per incoming HTTP event or webhook. Either buffer batches in your application/queue or enable server-side [Asynchronous Inserts](../../operations/async-inserts.mdx) (`async_insert = 1`) so CoordinatorDB coalesces concurrent small writes per table into larger columnar batches automatically.
-
-Check whether any table is accumulating too many small parts:
+Monitor active part counts and average part sizes:
 
 ```sql
 SELECT
@@ -44,11 +40,9 @@ LIMIT 10;
 | audit_log | 202606 | 2 | 250000 | 125000 |
 :::
 
-If `active_parts` grows into the hundreds while `avg_rows_per_part` is in the tens or hundreds, increase your batch size or enable `async_insert = 1` immediately.
+### Server-Side Coalescing (`async_insert`)
 
-### Server-Side Coalescing with `async_insert`
-
-When dozens of microservices, serverless workers, or webhooks cannot share a client-side buffer, enable asynchronous insert buffering per statement, per session, over HTTP URL parameters, or server-wide in `<async_insert>` in `config.xml`:
+Enable `async_insert` per statement, per session, via HTTP parameters, or server-wide in `<async_insert>` in `config.xml`:
 
 ```sql
 -- Wait until the coalesced batch is durably flushed (read-your-writes visibility)
@@ -56,46 +50,41 @@ INSERT INTO events (id, category)
 SETTINGS async_insert = 1, wait_for_async_insert = 1
 VALUES (1, 'click');
 
--- Or return immediately after synchronous validation and queue admission
+-- Return immediately after synchronous validation and queue admission
 INSERT INTO events (id, category)
 SETTINGS async_insert = 1, wait_for_async_insert = 0
 VALUES (2, 'view');
 ```
 
 ```bash
-# HTTP POST with per-request async insert URL settings
 curl -sS -u app:your-password -X POST \
   --data-binary @events.jsonl \
   'http://127.0.0.1:24702/?database=analytics&query=INSERT+INTO+events+FORMAT+json_lines&async_insert=1&wait_for_async_insert=0'
 ```
 
-CoordinatorDB validates authorization, column types, defaults, and `CHECK` constraints synchronously before admitting rows, coalesces matching `(database, table, metadata_revision)` payloads up to `async_insert_max_data_size` (default `10 MiB`) or `async_insert_busy_timeout_ms` (default `200 ms`), bounds RAM via `<async_insert><max_queue_memory>` (default `256M`), and drains pending buckets automatically before DDL/DML barriers or on `SYSTEM FLUSH ASYNC INSERT QUEUE`. Monitor live and completed batches in `system.async_inserts`. See [Asynchronous Inserts](../../operations/async-inserts.mdx) for bypass rules and tuning.
+CoordinatorDB validates authorization, column types, defaults, and `CHECK` constraints synchronously, coalesces matching `(database, table, metadata_revision)` payloads up to `async_insert_max_data_size` (default `10 MiB`) or `async_insert_busy_timeout_ms` (default `200 ms`), bounds RAM via `<async_insert><max_queue_memory>` (default `256M`), and drains buckets before DDL/DML barriers or on `SYSTEM FLUSH ASYNC INSERT QUEUE`. Monitor batches in `system.async_inserts`.
 
-## 2. Pick the Fastest Input Format
+## Input Format Selection
 
-Text parsing (quoting, escaping, decimal conversion) often costs more CPU than writing the columns themselves. Choose the highest-throughput format your producer can emit:
-
-| Format | Speed | Best For |
+| Format | Throughput | Use Case |
 | --- | --- | --- |
-| `parquet` | Very fast | Existing data lake files, analytics pipelines, S3/R2 imports |
-| `arrow_stream` / `arrow_file` | Fastest | In-memory columnar pipelines (Python, Rust, Go) |
-| `binary_column_blocks` | Fastest | High-throughput native batching directly into CoordinatorDB |
-| `json_lines` | Moderate | Application logs, webhooks, semi-structured `JSON` columns |
+| `arrow_stream` / `arrow_file` | Highest | In-memory columnar pipelines (Python, Rust, Go) |
+| `binary_column_blocks` | Highest | Native columnar batching directly into CoordinatorDB |
+| `parquet` | High | Data lake files, S3/R2 imports |
+| `json_lines` | Moderate | Application logs, webhooks, `JSON` columns |
 | `csv` / `tsv` | Moderate | Legacy exports and spreadsheets |
 
-Stream compressed files directly over CLI stdin or HTTP without writing intermediate SQL `VALUES`:
+Stream directly over CLI stdin or HTTP POST:
 
 ```bash
-# Stream Parquet over CLI stdin
 cat events_2026_06.parquet | coordinator-db --query "INSERT INTO events FORMAT parquet"
 
-# Stream JSON Lines over HTTP POST
 curl -sS -u app:your-password -X POST \
   --data-binary @events.jsonl \
   'http://127.0.0.1:24702/?database=analytics&query=INSERT+INTO+events+FORMAT+json_lines'
 ```
 
-For large local `.parquet` files, place them in the server's `user_files/` directory and load with `file()` instead of piping over stdin — `file()` seeks directly without spooling through a temporary file (`max_input_temp_file_bytes`, default `1 GiB`):
+For large local `.parquet` files, place them in `user_files/` and load with `file()` so CoordinatorDB seeks directly instead of spooling through a temporary file (`max_input_temp_file_bytes`, default `1 GiB`):
 
 ```sql
 INSERT INTO events
@@ -103,31 +92,14 @@ SELECT *
 FROM file('events_2026_06.parquet');
 ```
 
-## 3. Avoid Scattering One Batch Across Many Partitions
+## Partition Fan-Out and Ordering
 
-If a single `INSERT` writes rows spanning more distinct `PARTITION BY` buckets than `max_partitions_per_insert_block` (default `100` — for example, 5 years of daily partitions in one mixed file), CoordinatorDB has to open and write a separate part per partition at once and rejects the batch with `TOO_MANY_PARTITIONS` (`1126`).
+- **Partition cap**: a single `INSERT` touching more distinct partitions than `max_partitions_per_insert_block` (default `100`) fails with `TOO_MANY_PARTITIONS` (`1126`). Use coarse monthly partitions (`PARTITION BY to_yyyymm(ts)`) and load backfills per partition or pre-sorted by `(partition_key, order_by_key)`.
+- **Pre-ordered input**: feeding rows roughly ordered by `ORDER BY` reduces per-batch sort cost and narrows key overlap during subsequent merges.
 
-Two simple fixes:
+## Defer Secondary Indexes and Projections on Backfills
 
-1. **Use monthly partitions (`PARTITION BY to_yyyymm(ts)`)** instead of daily or high-cardinality partitions.
-2. **Load historical backfills one month (or one partition) at a time**, or sort the incoming file by `(partition_key, order_by_key)` first.
-
-## 4. Keep Input Roughly Ordered by `ORDER BY`
-
-Because `MergeColumns` sorts every batch by its `ORDER BY` key before writing the part:
-
-- Feeding append-only streams roughly ordered by timestamp makes in-batch sorting much faster.
-- Future background merges touch narrower key ranges and finish faster with less disk I/O.
-
-## 5. Defer Secondary Indexes and Projections During Huge Backfills
-
-Every skipping index (`bloom_filter`, `minmax`, `set`), `full_text` BM25 index, `vector_similarity` HNSW graph, and `PROJECTION` adds CPU and disk work on every inserted part.
-
-When backfilling tens of millions or billions of historical rows into a brand-new table:
-
-1. Create the table with just `ORDER BY`, `PARTITION BY`, and column `CODEC(...)`.
-2. Bulk-load all historical batches first.
-3. Add secondary indexes and projections afterward and materialize them in one pass:
+Skipping indexes (`bloom_filter`, `minmax`, `set`), `full_text` BM25 indexes, `vector_similarity` HNSW graphs, and `PROJECTION`s add write work per part. For large initial backfills, load data first, then add and materialize indexes/projections in one pass:
 
 ```sql
 CREATE INDEX idx_trace ON logs (trace_id) TYPE bloom_filter GRANULARITY 1;

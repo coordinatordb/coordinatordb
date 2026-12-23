@@ -8,11 +8,11 @@ navigation:
 
 # Build Multi-Tenant SaaS Product Analytics
 
-Customer-facing analytics dashboards inside a SaaS product share one strict rule: every chart filters by `tenant_id`, and every customer expects sub-second load times even when your shared table holds billions of events across thousands of workspaces.
+Model shared multi-tenant event tables with tenant-first sorting keys, incremental daily rollups via materialized views, conversion funnels, and parameterized HTTP queries.
 
 ## 1. Put `tenant_id` First in `ORDER BY` (Not `PARTITION BY`)
 
-Putting `tenant_id` first in `ORDER BY (tenant_id, event_type, ts)` clusters each workspace's rows into contiguous granules so a tenant dashboard reads only that tenant's blocks — while keeping `PARTITION BY to_yyyymm(ts)` coarse and healthy for merges and retention:
+Putting `tenant_id` first in `ORDER BY (tenant_id, event_type, ts)` clusters each tenant's rows into contiguous granules for fast per-tenant scans, while `PARTITION BY to_yyyymm(ts)` keeps partition counts coarse for merges and retention:
 
 ```sql
 CREATE TABLE product_events (
@@ -28,11 +28,11 @@ PARTITION BY to_yyyymm(ts)
 ORDER BY (tenant_id, event_type, ts);
 ```
 
-> Never use `PARTITION BY tenant_id` when you have thousands of workspaces — that creates thousands of tiny partitions and degrades insert throughput. Put `tenant_id` first in `ORDER BY` instead.
+> Avoid `PARTITION BY tenant_id` with thousands of workspaces; excessive partitions degrade insert throughput. Put `tenant_id` first in `ORDER BY` instead.
 
-## 2. Precompute Daily Tenant Rollups with an Incremental Materialized View
+## 2. Precompute Daily Tenant Rollups with a Materialized View
 
-For overview cards (daily events, daily active users, daily revenue), attach an incremental `MATERIALIZED VIEW` that updates automatically inside the same transaction as every `INSERT`:
+Attach an incremental `MATERIALIZED VIEW` that updates inside the same transaction as each `INSERT`:
 
 ```sql
 CREATE TABLE tenant_daily_stats (
@@ -74,9 +74,9 @@ INSERT INTO product_events VALUES
     (20, 'upgrade',  '2026-06-01 09:00:00', 100, 299.0, '{"plan":"enterprise"}');
 ```
 
-## 3. Serve Instant Overview Cards from the Rollup Table
+## 3. Query the Daily Rollup Table
 
-Query `tenant_daily_stats` with `uniqMerge(...)` so dashboards read a handful of summary rows instead of scanning raw events:
+Query `tenant_daily_stats` with `uniqMerge(...)` instead of scanning raw events:
 
 ```sql
 SELECT
@@ -97,9 +97,9 @@ ORDER BY tenant_id, day;
 | 20 | 2026-06-01 | 3 | 1 | 299 |
 :::
 
-## 4. Run Tenant-Scoped Conversion Funnels on Demand
+## 4. Tenant-Scoped Conversion Funnels
 
-For interactive funnel charts (`signup` → `activate` → `upgrade` within 24 hours), query `product_events` directly with `WHERE tenant_id = ...` and `window_funnel(86400)`:
+Compute a 24-hour funnel (`signup` → `activate` → `upgrade`) directly over `product_events` with `window_funnel(86400)`:
 
 ```sql
 WITH per_user AS (
@@ -130,9 +130,9 @@ FROM per_user;
 | 3 | 2 | 1 |
 :::
 
-## 5. Pass `tenant_id` Safely via Bound Query Parameters
+## 5. Pass `tenant_id` via Bound Query Parameters
 
-When your backend calls the HTTP SQL API on behalf of a logged-in customer, never concatenate `tenant_id` into SQL strings. Pass it as a typed bind parameter (`{tenant:UInt32}`):
+Avoid string interpolation for `tenant_id` in HTTP SQL calls; pass a typed bind parameter (`{tenant:UInt32}`):
 
 ```bash
 curl -sS -u dashboard_ro:your-password \

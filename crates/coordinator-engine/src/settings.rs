@@ -480,6 +480,12 @@ impl SqlEngine {
         } else {
             0
         };
+        if let Some(log) = self.active_query_log.as_mut() {
+            log.snapshot_runtime(&self.rt);
+        }
+        if let Some(log) = self.batch_log.active_mut() {
+            log.snapshot_runtime(&self.rt);
+        }
         context.finish(&mut self.rt, &mut self.statement_input);
         if wait_lsn > 0
             && let Some(admin) = self.replication_admin.as_ref().and_then(|a| a.upgrade())
@@ -519,6 +525,11 @@ impl SqlEngine {
         let query = process_query(stmt, source);
         let normalized = coordinator_sql::normalized_query_hash(&query)?;
         let settings = self.changed_process_settings(request, own);
+        if let Some(log) = self.active_query_log.as_mut() {
+            log.set_query_settings(settings.clone());
+        } else if let Some(log) = self.batch_log.active_mut() {
+            log.set_query_settings(settings.clone());
+        }
         if let Err(error) = self.rt.begin_query(
             query,
             normalized,
@@ -570,7 +581,7 @@ impl SqlEngine {
         })
     }
 
-    fn changed_process_settings(
+    pub(crate) fn changed_process_settings(
         &self,
         request: &[Setting],
         own: &[Setting],
@@ -766,7 +777,7 @@ impl StatementSettings {
 }
 
 /** The statement text shown in the process list, without an inline VALUES payload. */
-fn process_query(stmt: &Statement, source: &str) -> String {
+pub(crate) fn process_query(stmt: &Statement, source: &str) -> String {
     if matches!(
         stmt,
         Statement::Insert(insert)

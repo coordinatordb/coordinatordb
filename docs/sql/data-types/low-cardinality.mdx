@@ -8,9 +8,7 @@ navigation:
 
 # LowCardinality Data Type
 
-`LowCardinality(T)` stores a small dictionary of unique values alongside compact integer codes instead of repeating the same string on every row. Queries compare codes directly, which saves both disk space and CPU time.
-
-Use it for columns that repeat a limited set of values — like country codes, statuses, event types, or environment names.
+`LowCardinality(T)` dictionary-encodes repeated values as compact integer codes instead of storing the full value on every row. Use it for columns with a limited set of distinct values, such as country codes, statuses, event types, or environment names.
 
 ## Examples
 
@@ -23,13 +21,11 @@ CREATE TABLE events (
 ) ORDER BY (country, ts);
 ```
 
-## Rules and Tips
+## Rules
 
-- **Supported inner types**: `String`, `FixedString(N)`, and `UUID`, plus `Nullable(...)` wrappers around them (such as `LowCardinality(Nullable(String))`). Wrapping numeric or date/time types fails with `SUSPICIOUS_TYPE_FOR_LOW_CARDINALITY`.
-- **Transparent in SQL**: `LowCardinality` columns work just like the unwrapped type in `WHERE`, `GROUP BY`, `JOIN`, and `ORDER BY`.
+- **Supported inner types**: `String`, `FixedString(N)`, and `UUID`, plus `Nullable(...)` wrappers around them (such as `LowCardinality(Nullable(String))`). Wrapping other scalar types (numbers, `Bool`, `Date`, `Date32`, `DateTime`, `Time`, `IPv4`, `IPv6`, `Interval`) fails with `SUSPICIOUS_TYPE_FOR_LOW_CARDINALITY`; wrapping `Decimal`, `Enum`, `DateTime64`, `Time64`, or composite types fails with `INVALID_TYPE_DEFINITION`.
+- **Transparent in SQL**: `LowCardinality` columns work like the unwrapped type in `WHERE`, `GROUP BY`, `JOIN`, and `ORDER BY`.
 - **Default value**: matches the inner type (`''` for `String`, `NULL` for `Nullable(String)`).
-- **When to skip it**: avoid `LowCardinality` on mostly unique columns (like random per-row UUIDs or unique URLs), where dictionary overhead hurts instead of helping.
+- **High-cardinality columns**: avoid `LowCardinality` on mostly unique columns (such as per-row UUIDs or unique URLs), where dictionary overhead outweighs savings.
 
-## See Also
-
-- [Schema Performance](../../operations/performance/schema.mdx)
+See [Schema Performance](../../operations/performance/schema.mdx).

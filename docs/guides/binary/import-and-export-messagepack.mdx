@@ -1,6 +1,6 @@
 ---
 title: "Import and Export MessagePack"
-description: "Ingest and export compact binary MessagePack row arrays via file(), CLI stdin, and HTTP POST, and configure UUID formatting."
+description: "Ingest and export binary MessagePack row arrays via file(), CLI stdin, and HTTP POST, and configure UUID formatting."
 language: en
 navigation:
   label: "MessagePack"
@@ -8,13 +8,11 @@ navigation:
 
 # Import and Export MessagePack
 
-MessagePack gives you the flexibility of JSON in a much smaller binary form — numbers stay binary instead of turning into ASCII digits, and strings carry exact byte lengths instead of escape sequences.
+The `message_pack` format encodes one MessagePack array per row with column values in positional order (for example, `[1, "Ada", 42.5]`).
 
-In CoordinatorDB, the `message_pack` format encodes **one MessagePack array per row** with column values in positional order (for example, `[1, "Ada", 42.5]`).
+## Test Parsing Inline
 
-## 1. Test MessagePack Parsing Inline
-
-You can verify how CoordinatorDB decodes MessagePack rows without creating any files using `format()` and a hex byte literal. Here `x'9201a3416461'` is the 2-element array `[1, "Ada"]`, followed by `[2, "Grace"]`:
+Use `format()` with a hex byte literal to verify decoding without creating files (`x'9201a3416461'` is `[1, "Ada"]`, followed by `[2, "Grace"]`):
 
 ```sql
 SELECT *
@@ -32,12 +30,12 @@ FROM format(
 | 2 | Grace |
 :::
 
-## 2. Query and Load `.msgpack` Files
+## Query and Load `.msgpack` Files
 
-Files placed inside the server's `user_files` directory with `.msgpack` or `.msgpk` extensions are auto-detected as `message_pack` (and `.gz` / `.zst` compression is handled automatically):
+Files in `user_files` with `.msgpack` or `.msgpk` extensions are auto-detected as `message_pack`; `.gz` and `.zst` compression is detected automatically:
 
 ```sql
--- Peek at rows with automatic schema inference
+-- Infer schema automatically
 SELECT *
 FROM file('events.msgpack')
 LIMIT 10;
@@ -54,9 +52,9 @@ SELECT id, customer, amount
 FROM file('orders.msgpack.zst', 'message_pack', 'id UInt64, customer String, amount Float64');
 ```
 
-## 3. Stream MessagePack from Python via CLI or HTTP
+## Stream from Python, CLI, or HTTP
 
-Because each row is a positional MessagePack array, producing a stream from Python (`pip install msgpack`) takes just a few lines:
+Produce positional MessagePack arrays in Python (`pip install msgpack`) and pipe to `coordinator-db`:
 
 ```python
 import msgpack
@@ -77,20 +75,20 @@ subprocess.run(
 )
 ```
 
-You can also pipe a `.msgpack` file straight from the shell or send it over HTTP POST:
+Or stream a file via CLI stdin or HTTP POST:
 
 ```bash
-# Via CLI stdin
+# CLI stdin
 cat orders.msgpack | coordinator-db --query "INSERT INTO orders FORMAT message_pack"
 
-# Via HTTP POST
+# HTTP POST
 curl -X POST --data-binary @orders.msgpack \
   "http://127.0.0.1:24702/?query=INSERT%20INTO%20orders%20FORMAT%20message_pack"
 ```
 
-## 4. Export Query Results to MessagePack
+## Export to MessagePack
 
-Add `FORMAT message_pack` and redirect stdout to a file or pipe:
+Redirect `FORMAT message_pack` output to a file:
 
 ```bash
 coordinator-db --query \
@@ -98,7 +96,7 @@ coordinator-db --query \
   > orders.msgpack
 ```
 
-Read the exported stream back in Python with `msgpack.Unpacker`:
+Decode in Python with `msgpack.Unpacker`:
 
 ```python
 import msgpack
@@ -111,18 +109,14 @@ with open("orders.msgpack", "rb") as f:
 # [3, 'Carol', 85.25]
 ```
 
-## 5. MessagePack Settings
-
-CoordinatorDB provides two settings to tune MessagePack reading and writing:
+## Settings
 
 | Setting | Default | Values | Purpose |
 | --- | --- | --- | --- |
-| `messagepack_columns_per_row` | `0` | Integer `>= 0` | Expected number of columns per row when validating or inferring schema-less streams (`0` = auto) |
-| `messagepack_uuid_format` | `'EXT'` | `'EXT'`, `'STRING'` | How `UUID` values are written on output |
+| `messagepack_columns_per_row` | `0` | Integer `>= 0` | Expected column count per row on schema-less reads (`0` = auto) |
+| `messagepack_uuid_format` | `'EXT'` | `'EXT'`, `'STRING'` | Output encoding for `UUID` values |
 
-### Exporting `UUID` Columns as Plain Strings
-
-By default, `UUID` values are written as MessagePack extension values (`'EXT'`). If your downstream Python, Node.js, or Go consumer expects standard hyphenated UUID strings instead, set `messagepack_uuid_format = 'STRING'`:
+Export `UUID` columns as hyphenated strings instead of MessagePack extension values:
 
 ```bash
 coordinator-db --query \
@@ -134,9 +128,7 @@ coordinator-db --query \
   > sessions.msgpack
 ```
 
-### Enforcing Row Width on Schema-Less Reads
-
-If you read a `.msgpack` file without an explicit schema string and want to guarantee every row has exactly 3 columns, pass `messagepack_columns_per_row = 3`:
+Enforce a fixed column count on schema-less reads:
 
 ```sql
 SELECT *

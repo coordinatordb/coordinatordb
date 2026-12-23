@@ -1,6 +1,6 @@
 ---
 title: "NYC Yellow Taxi and Zones"
-description: "Load 13.1 million New York City Yellow Taxi trips alongside 263 neighborhood boundary polygons directly from remote Parquet into CoordinatorDB."
+description: "Load 13.1 million NYC Yellow Taxi trips and 263 WKT zone polygons from remote Parquet into CoordinatorDB."
 language: en
 navigation:
   label: "NYC Yellow Taxi"
@@ -8,7 +8,7 @@ navigation:
 
 # NYC Yellow Taxi and Zones
 
-This urban mobility dataset pairs **13,063,758 NYC Yellow Taxi trips** from April 2015 with **263 NYC taxi zone boundaries** stored as Well-Known Text (WKT) polygons. Both files are hosted as Zstd-compressed Parquet and load straight from their URLs for neighborhood demand analysis and point-in-polygon lookups.
+April 2015 NYC Yellow Taxi trips paired with 263 taxi zone boundaries stored as Well-Known Text (WKT) polygons.
 
 | Property | Value |
 | --- | --- |
@@ -21,7 +21,7 @@ This urban mobility dataset pairs **13,063,758 NYC Yellow Taxi trips** from Apri
 
 <Steps>
   <Step title="Create the zones and trips tables">
-    Sort `taxi_zones` by `location_id` for fast hash joins, and sort `nyc_taxi_trips` by `(pu_location_id, pickup_time)` with `DoubleDelta` compression on timestamps:
+    Sort `taxi_zones` by `location_id` and `nyc_taxi_trips` by `(pu_location_id, pickup_time)`:
 
     ```sql
     CREATE TABLE taxi_zones (
@@ -53,7 +53,7 @@ This urban mobility dataset pairs **13,063,758 NYC Yellow Taxi trips** from Apri
   </Step>
 
   <Step title="Load both tables directly from remote Parquet">
-    CoordinatorDB reads both Parquet files over HTTP Range requests with column projection pushdown:
+    Read both remote Parquet files over HTTP Range requests with column projection pushdown:
 
     ```sql
     INSERT INTO taxi_zones
@@ -80,7 +80,7 @@ This urban mobility dataset pairs **13,063,758 NYC Yellow Taxi trips** from Apri
     FROM url('https://datasets.coordinatordb.com/sample-datasets/maps/nyc-taxi/yellow_tripdata_2015-04.parquet');
     ```
 
-    Verify the loaded row count and gross fare volume:
+    Verify row count and gross fare volume:
 
     ```sql
     SELECT
@@ -97,7 +97,7 @@ This urban mobility dataset pairs **13,063,758 NYC Yellow Taxi trips** from Apri
   </Step>
 
   <Step title="Explore busiest neighborhoods and run point-in-polygon lookups">
-    Join trips with `taxi_zones` to find the busiest pickup neighborhoods:
+    Top pickup neighborhoods by trip count:
 
     ```sql
     SELECT
@@ -124,7 +124,7 @@ This urban mobility dataset pairs **13,063,758 NYC Yellow Taxi trips** from Apri
     | Manhattan | Union Sq | 421011 | 11.04 | 2.19 |
     :::
 
-    Parse the WKT polygons directly in SQL to find the largest taxi zones by geometric area:
+    Largest taxi zones by WKT polygon area:
 
     ```sql
     SELECT
@@ -147,7 +147,7 @@ This urban mobility dataset pairs **13,063,758 NYC Yellow Taxi trips** from Apri
     | Jamaica Bay | Queens | MultiPolygon | 0.001423 |
     :::
 
-    Find which taxi zone polygon contains the Empire State Building (`lon = -73.9857`, `lat = 40.7484`):
+    Zone containing the Empire State Building (`lon = -73.9857`, `lat = 40.7484`):
 
     ```sql
     SELECT
@@ -168,5 +168,5 @@ This urban mobility dataset pairs **13,063,758 NYC Yellow Taxi trips** from Apri
 
 ## Next Steps
 
-- Scale across nine months (107.5M trips) in [NYC Yellow Taxi 2015 (Multi-Month Benchmark)](./nyc-taxi-2015.mdx).
-- Work with polygons, WKT, and GeoJSON in [Work with WKT, GeoJSON, and Polygons](../../guides/geo/work-with-wkt-geojson-and-polygons.mdx).
+- [NYC Yellow Taxi 2015 (Multi-Month Benchmark)](./nyc-taxi-2015.mdx) — nine months (107.5M trips)
+- [Work with WKT, GeoJSON, and Polygons](../../guides/geo/work-with-wkt-geojson-and-polygons.mdx) — polygon queries and geometry functions

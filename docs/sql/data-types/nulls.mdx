@@ -37,13 +37,14 @@ The default value of a `Nullable(T)` column is `NULL`. If you insert `NULL` into
 
 ## Which Types Can Be Nullable
 
-Scalar types (numbers, `Bool`, `String`, `Date`, `Time`, `DateTime`, `Enum`, `Interval`, and so on) can be wrapped in `Nullable(T)`.
+Scalar types (numbers, `Bool`, `Decimal`, `String`, `FixedString`, `Date`, `Date32`, `Time`, `Time64`, `DateTime`, `DateTime64`, `UUID`, `IPv4`, `IPv6`, `Enum`, `Interval`), `Bitmap`, `JSON`, and `QBit` can be wrapped in `Nullable(T)`.
 
-Composite types such as `Array`, `Map`, `Tuple`, and `Variant` cannot be wrapped in `Nullable(...)` as table columns. Instead:
+`Array`, `Map`, `Tuple`, `Nested`, `Variant`, `Dynamic`, `Geometry` (and its shape types), `AggregateFunction`, and `LowCardinality` cannot be wrapped in `Nullable(...)` as table columns. Instead:
 
-- For `Array` or `Map`, use an empty `[]` or `{}` (or make the elements nullable: `Array(Nullable(Int32))`).
-- `Variant` already allows `NULL` natively.
-- `PRIMARY KEY` columns cannot contain `Nullable`.
+- For `Array` or `Map`, use `[]` or `{}` (or make elements nullable: `Array(Nullable(Int32))`).
+- For `LowCardinality`, wrap `Nullable` inside: `LowCardinality(Nullable(String))`.
+- `Variant`, `Dynamic`, and `Geometry` allow `NULL` natively.
+- Table `ORDER BY` (sorting key) and `PRIMARY KEY` columns cannot contain `Nullable` at any nesting depth.
 
 ## NULL in Expressions and Comparisons
 

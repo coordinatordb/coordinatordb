@@ -1,6 +1,6 @@
 ---
 title: "NOAA Marine Vessel Tracking (AIS)"
-description: "Load 8.16 million real ship GPS pings from 15,932 vessels directly from a remote NOAA ZIP archive into CoordinatorDB for maritime mapping and speed analysis."
+description: "Load 8.16M NOAA marine vessel GPS pings from a remote ZIP archive into CoordinatorDB for H3 shipping heatmaps and speed analysis."
 language: en
 navigation:
   label: "Marine Vessel Tracking"
@@ -8,7 +8,7 @@ navigation:
 
 # NOAA Marine Vessel Tracking (AIS)
 
-The [NOAA MarineCadastre AIS](https://marinecadastre.gov/ais/) dataset records Automatic Identification System (AIS) radio broadcasts from commercial ships, ferries, tankers, and tugs operating in US coastal waters. This single-day snapshot (`AIS_2023_01_01.zip`, 304 MB) contains **8,156,509 GPS pings** from **15,932 unique vessels** with latitude, longitude, speed over ground (knots), heading, vessel type, and dimensions.
+[NOAA MarineCadastre AIS](https://marinecadastre.gov/ais/) single-day snapshot (`AIS_2023_01_01.zip`): 8,156,509 Automatic Identification System (AIS) radio pings from 15,932 vessels in US coastal waters, including coordinates, speed over ground (knots), heading, vessel type, and dimensions.
 
 | Property | Value |
 | --- | --- |
@@ -21,8 +21,6 @@ The [NOAA MarineCadastre AIS](https://marinecadastre.gov/ais/) dataset records A
 
 <Steps>
   <Step title="Create the vessel tracking table">
-    Sort by `(mmsi, ts)` so per-ship tracks scan sequentially and compress timestamps with `DoubleDelta`:
-
     ```sql
     CREATE TABLE marine_ais (
         mmsi UInt64,
@@ -40,8 +38,8 @@ The [NOAA MarineCadastre AIS](https://marinecadastre.gov/ais/) dataset records A
     ```
   </Step>
 
-  <Step title="Load all 8.16 million GPS pings from the ZIP archive">
-    Because `AIS_2023_01_01.zip` is 304 MB compressed (836 MB uncompressed), download it once into `user_files/` for fast local loading (or replace `file(...)` with `url('https://datasets.coordinatordb.com/sample-datasets/maps/marine-ais/AIS_2023_01_01.zip', 'csv_with_column_names')` to stream directly):
+  <Step title="Load all 8.16M GPS pings from the ZIP archive">
+    Download the 304 MB archive into `user_files/` for local reads (or replace `file(...)` with `url('https://datasets.coordinatordb.com/sample-datasets/maps/marine-ais/AIS_2023_01_01.zip', 'csv_with_column_names')` to stream over HTTP):
 
     ```bash
     curl -fSL --create-dirs \
@@ -49,7 +47,7 @@ The [NOAA MarineCadastre AIS](https://marinecadastre.gov/ais/) dataset records A
       "https://datasets.coordinatordb.com/sample-datasets/maps/marine-ais/AIS_2023_01_01.zip"
     ```
 
-    CoordinatorDB opens the single-file `.zip` archive automatically and streams all 8.16 million rows into `marine_ais`:
+    Load the single-file `.zip` archive:
 
     ```sql
     INSERT INTO marine_ais
@@ -70,7 +68,7 @@ The [NOAA MarineCadastre AIS](https://marinecadastre.gov/ais/) dataset records A
     WHERE BaseDateTime IS NOT NULL;
     ```
 
-    Verify the ping count, distinct ships, and 24-hour coverage:
+    Verify ping count, distinct vessels, and time range:
 
     ```sql
     SELECT
@@ -88,8 +86,8 @@ The [NOAA MarineCadastre AIS](https://marinecadastre.gov/ais/) dataset records A
     :::
   </Step>
 
-  <Step title="Map congested maritime hexagons, fastest ferries, and traffic windows">
-    Group pings into resolution-4 H3 hexagons to find the busiest harbors and coastal shipping corridors:
+  <Step title="Map congested hexagons, fastest vessels, and traffic windows">
+    Busiest coastal areas by resolution-4 H3 hexagon:
 
     ```sql
     SELECT
@@ -114,7 +112,7 @@ The [NOAA MarineCadastre AIS](https://marinecadastre.gov/ais/) dataset records A
     | 595683419602550783 | 83757 | 339 | 1.1 |
     :::
 
-    Find the fastest continuously moving vessels (high-speed passenger ferries such as Key West Express and Halunder Jet top the list):
+    Fastest continuously moving vessels (at least 200 pings, 1–50 knots):
 
     ```sql
     SELECT
@@ -143,7 +141,7 @@ The [NOAA MarineCadastre AIS](https://marinecadastre.gov/ais/) dataset records A
     | 367145870 | IYANOUGH | 60 | 459 | 35.5 | 25.2 |
     :::
 
-    Track active vs. underway vessels (`sog >= 5` knots) in 3-hour windows across the day:
+    Active vs. underway vessels (`sog >= 5` knots) in 3-hour windows:
 
     ```sql
     SELECT
@@ -173,5 +171,5 @@ The [NOAA MarineCadastre AIS](https://marinecadastre.gov/ais/) dataset records A
 
 ## Next Steps
 
-- Build hexagonal heatmaps and radius lookups in [Build H3 Heatmaps and Proximity Search](../../guides/geo/build-h3-heatmaps-and-proximity-search.mdx).
-- Explore urban bike-share tracks in [NYC Citi Bike 2024 Trips](./citibike.mdx).
+- [Build H3 Heatmaps and Proximity Search](../../guides/geo/build-h3-heatmaps-and-proximity-search.mdx) — hexagonal heatmaps and radius lookups.
+- [NYC Citi Bike 2024 Trips](./citibike.mdx) — urban bike-share trips and H3 pickup grids.

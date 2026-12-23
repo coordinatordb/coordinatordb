@@ -8,7 +8,7 @@ navigation:
 
 # CREATE PROCEDURE, CALL, and DO
 
-CoordinatorDB supports native procedural SQL via persistent **stored procedures** (`CREATE [OR REPLACE] PROCEDURE`, invoked with `CALL`) and **anonymous procedural blocks** (`DO $$ ... $$`). Procedures execute directly inside the SQL engine with zero external runtimes, binding procedural variables through typed `QueryParams` and using MVCC transactions and `SAVEPOINT`s for atomic `BEGIN ... EXCEPTION` error handling.
+CoordinatorDB supports persistent **stored procedures** (`CREATE [OR REPLACE] PROCEDURE`, invoked with `CALL`) and **anonymous procedural blocks** (`DO`). Procedural variables bind as typed `QueryParams`, and `BEGIN ... EXCEPTION` blocks use MVCC `SAVEPOINT`s for atomic error handling.
 
 ## Examples
 
@@ -87,9 +87,9 @@ END;
 
 ```sql
 CREATE [OR REPLACE] PROCEDURE [IF NOT EXISTS] [database.]procedure_name (
-    [[IN | OUT | INOUT] param_name DataType [= default_expr], ...]
+    [[IN | OUT | INOUT] param_name DataType [{= | := | DEFAULT} default_expr], ...]
 )
-AS {
+[AS] {
     [DECLARE var_name DataType [= expr | := expr | DEFAULT expr]; ...]
     BEGIN
         statement;
@@ -103,7 +103,7 @@ AS {
   | $$ [DECLARE ...] BEGIN ... [EXCEPTION ...] END $$
 };
 
-CALL [database.]procedure_name([arg_expr, ...]);
+CALL [database.]procedure_name[([arg_expr, ...])];
 
 DO {
     $$ [DECLARE ...] BEGIN ... [EXCEPTION ...] END $$
@@ -142,7 +142,7 @@ DROP PROCEDURE [IF EXISTS] transfer;
 
 ## Notes
 
-- **Transaction atomicity**: outside an explicit `BEGIN`, a top-level `CALL` or `DO` runs inside an implicit MVCC transaction and commits or rolls back atomically. Inside an explicit `BEGIN`, it participates in the active transaction, and `BEGIN ... EXCEPTION` blocks use MVCC `SAVEPOINT` / `ROLLBACK TO SAVEPOINT`.
+- **Transaction atomicity**: outside an explicit `BEGIN`, a top-level `CALL` or `DO` runs inside an implicit MVCC transaction and commits or rolls back atomically. Inside an explicit `BEGIN`, it participates in the active transaction, and `BEGIN ... EXCEPTION` blocks use MVCC `SAVEPOINT` / `ROLLBACK TO SAVEPOINT`. `BEGIN`, `COMMIT`, and `ROLLBACK` statements are not allowed inside a procedure or `DO` block (`INVALID_TRANSACTION_STATE`).
 - **Exception matching**: `WHEN` clauses match `OTHERS`, any `ErrorCode` symbolic name (such as `UNIQUE_VIOLATION`, `CHECK_VIOLATION`, `FOREIGN_KEY_VIOLATION`, `ILLEGAL_DIVISION`, `PROCEDURE_EXCEPTION`, `PROCEDURE_RECURSION_LIMIT`), numeric error codes, and aliases `DIVISION_BY_ZERO`, `NO_DATA_FOUND`, `TOO_MANY_ROWS`, and `RAISE_EXCEPTION`. `QUERY_WAS_CANCELLED` and `TIMEOUT_EXCEEDED` cannot be caught.
 - **Recursion and timeouts**: nested `CALL` depth is capped at `MAX_CALL_DEPTH = 32` (`PROCEDURE_RECURSION_LIMIT`, code `1122`). Every statement and loop iteration checks `max_query_time` deadlines and query cancellation.
 - **RBAC (`<execute>`)**: `CALL` and `DO` require `Privilege::Execute` (configured via `<execute><procedure>db.name</procedure></execute>` or `<execute>true</execute>` in `users.xml`). Embedded SQL inside the body executes with the invoker's privileges.

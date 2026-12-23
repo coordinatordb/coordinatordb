@@ -8,9 +8,9 @@ navigation:
 
 # Upsert and Sync Tables
 
-When fresh data arrives from an app or a daily sync job, some rows are brand new and some already exist. Instead of checking every row manually, use `ON CONFLICT`, `REPLACE INTO`, or `MERGE INTO`.
+Use `ON CONFLICT`, `REPLACE INTO`, or `MERGE INTO` to insert new rows and update or delete matching rows atomically.
 
-Start with a small inventory table:
+## Setup
 
 ```sql
 CREATE TABLE inventory (
@@ -24,9 +24,9 @@ INSERT INTO inventory VALUES
     ('B-200', 'Desk Lamp', 4);
 ```
 
-## Insert or Update with `ON CONFLICT`
+## `INSERT ... ON CONFLICT DO UPDATE`
 
-Use `ON CONFLICT (key) DO UPDATE` to add new items and update matching ones in one statement. Inside `SET`, `excluded.<col>` refers to the incoming value, while `inventory.<col>` refers to the existing row:
+Inside `SET`, `excluded.<col>` references the incoming row and `<table_name>.<col>` references the existing row. `RETURNING` emits the inserted or updated rows:
 
 ```sql
 INSERT INTO inventory (sku, name, qty) VALUES
@@ -44,11 +44,9 @@ RETURNING sku, name, qty;
 | C-300 | Mouse Pad | 20 |
 :::
 
-Adding `RETURNING` hands back the exact rows that were inserted or updated — no second `SELECT` needed.
+## `INSERT ... ON CONFLICT DO NOTHING`
 
-## Skip Existing Rows with `ON CONFLICT DO NOTHING`
-
-If you only want to add missing items and leave existing ones untouched:
+Skip matching rows (skipped rows are omitted from `RETURNING`):
 
 ```sql
 INSERT INTO inventory (sku, name, qty) VALUES
@@ -64,11 +62,9 @@ RETURNING sku, name, qty;
 | D-400 | Notebook | 12 |
 :::
 
-`A-100` already existed, so it was skipped and left out of the `RETURNING` output.
+## `REPLACE INTO`
 
-## Overwrite Whole Rows with `REPLACE INTO`
-
-When you want to replace matching rows completely instead of writing out every column in `DO UPDATE`:
+Overwrite matching rows completely:
 
 ```sql
 REPLACE INTO inventory (sku, name, qty) VALUES
@@ -82,13 +78,11 @@ RETURNING sku, name, qty;
 | B-200 | LED Desk Lamp | 8 |
 :::
 
-On `MergeColumns` tables, `ON CONFLICT` and `REPLACE INTO` match conflicts using explicit `(col, ...)` columns or the table's `PRIMARY KEY`. On `Memory` tables, they match on `UNIQUE` constraints.
+On `MergeColumns` tables, `ON CONFLICT` and `REPLACE INTO` match explicit `(col, ...)` columns or the table's `PRIMARY KEY`. On `Memory` tables, they match `UNIQUE` constraints.
 
-## Sync Inserts, Updates, and Deletes with `MERGE INTO`
+## `MERGE INTO`
 
-When an incoming batch can add, update, **and** delete rows at the same time, use `MERGE INTO`.
-
-Suppose a staging batch arrives from your warehouse:
+Combine inserts, updates, and deletes from a staging table in one atomic statement:
 
 ```sql
 CREATE TEMPORARY TABLE incoming (
@@ -102,11 +96,7 @@ INSERT INTO incoming VALUES
     ('A-100', 'USB Cable', -5, 'adjust'),
     ('B-200', 'LED Desk Lamp', 0, 'delete'),
     ('E-500', 'Keyboard', 7, 'adjust');
-```
 
-Apply all three changes atomically in one statement:
-
-```sql
 MERGE INTO inventory AS t
 USING incoming AS s
 ON t.sku = s.sku
@@ -131,7 +121,7 @@ ORDER BY sku;
 | E-500 | Keyboard | 7 |
 :::
 
-You can also add a `WHEN NOT MATCHED BY SOURCE` branch if you want to clean up target rows that are missing from the source table.
+Add `WHEN NOT MATCHED BY SOURCE` to update or delete target rows absent from the source (see [Sync Staging Batches with MERGE](./sync-staging-batches-with-merge.mdx)).
 
 ## See Also
 

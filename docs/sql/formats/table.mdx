@@ -43,10 +43,10 @@ curl "http://127.0.0.1:24702/?query=SELECT%201000%20AS%20n,%20'Alice'%20AS%20nam
 
 ## Formatting Rules
 
-- **Alignment**: Numeric types, `Decimal`, `Date`, `Date32`, `DateTime`, `DateTime64`, `Time`, and `Time64` columns (and their header names) are right-aligned. All other types (`String`, `Bool`, `UUID`, nested types, etc.) are left-aligned.
+- **Alignment**: Numeric types, `Decimal`, `Date`, `Date32`, `DateTime`, `DateTime64`, `Time`, `Time64`, and `Interval` columns (and their header names) are right-aligned; all other types (`String`, `Bool`, `UUID`, nested types, etc.) are left-aligned.
 - **Column width**: Measured in visible terminal display columns (full-width CJK characters count as 2 columns) across all result rows so borders stay aligned.
-- **`NULL` display**: Rendered as `ᴺᵁᴸᴸ` so missing values are visually distinct from the string `'NULL'`.
+- **`NULL` display**: Rendered as `ᴺᵁᴸᴸ` so missing values are visually distinct from `'NULL'`.
 - **Terminal safety**: Control characters and newlines inside strings and column names are escaped so every row occupies a single terminal line.
-- **Empty results**: Queries that return zero rows print `Ok.` without an empty box in the interactive CLI.
+- **Empty results**: Queries that return zero rows print `Ok.` without an empty box.
 
 For wide tables with many columns or long text fields, see [One Field Per Line](./one-field-per-line.mdx).

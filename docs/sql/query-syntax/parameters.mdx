@@ -8,7 +8,7 @@ navigation:
 
 # Bind Parameters
 
-Bind parameters let you put placeholders in a SQL query and supply the actual values when the query runs. Bound values are typed directly instead of pasted into SQL text, which keeps queries readable and prevents SQL injection.
+Bind parameters separate SQL structure from runtime values. Bound values are typed directly rather than interpolated into SQL text, preventing SQL injection.
 
 ## Placeholder Syntax
 
@@ -65,12 +65,8 @@ Clean up when done with `DEALLOCATE find_range;` or `DEALLOCATE ALL;`.
 
 ## Passing Named Parameters over HTTP
 
-Over HTTP, pass named parameters as `param_<name>=<value>` query string parameters (use `\N` for `NULL`):
+Over HTTP, pass named parameters as `param_<name>=<value>` query string parameters (use `\N` for `NULL` on `Nullable` parameters):
 
 ```bash
 curl "http://127.0.0.1:24702/?query=SELECT+id,name+FROM+products+WHERE+id=%7Bid:Int64%7D&param_id=1"
 ```
-
-## See Also
-
-- [PREPARE and EXECUTE](../statements/prepare.mdx)

@@ -1,6 +1,6 @@
 ---
 title: "Scale and Benchmarks"
-description: "Multi-file datasets with over 100 million rows for testing ingestion speed, storage compression, and low memory usage in CoordinatorDB."
+description: "Multi-file datasets exceeding 100 million rows for testing ingestion throughput, storage compression, and memory-bounded queries."
 language: en
 navigation:
   label: "Scale & benchmarks"
@@ -10,11 +10,7 @@ navigation:
 
 Multi-file datasets exceeding 100 million rows for testing ingestion throughput, compression, and memory-bounded queries.
 
-<Columns cols={2}>
-  <Card title="NOAA Multi-Year Weather (2020–2024)" icon="gauge" href="./noaa-multiyear.mdx">
-    190.2M rows (843 MB). Five compressed yearly weather files.
-  </Card>
-  <Card title="NYC Yellow Taxi 2015 (Multi-Month)" icon="server" href="./nyc-taxi-2015.mdx">
-    107.5M rows (1.44 GB). Nine monthly Parquet files.
-  </Card>
-</Columns>
+| Dataset | Rows / Size | Format | Description |
+| --- | --- | --- | --- |
+| [NOAA Multi-Year Weather (2020–2024)](./noaa-multiyear.mdx) | 190.2M rows (843 MB compressed) | `csv` + gzip (5 files) | Five yearly weather observation files |
+| [NYC Yellow Taxi 2015 (Multi-Month)](./nyc-taxi-2015.mdx) | 107.5M rows (1.44 GB) | `parquet` (9 files) | Nine monthly yellow taxi trip files |

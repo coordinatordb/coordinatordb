@@ -1,6 +1,6 @@
 ---
 title: "Household Electric Power"
-description: "Load 2.05 million minute-level smart electricity meter readings directly from a remote ZIP archive into CoordinatorDB to inspect daily load curves."
+description: "Load 2.05M one-minute smart meter readings from a remote ZIP archive into CoordinatorDB to analyze daily load and appliance sub-meters."
 language: en
 navigation:
   label: "Household Electric Power"
@@ -8,7 +8,7 @@ navigation:
 
 # Household Electric Power
 
-The [UCI Individual Household Electric Power Consumption](https://archive.ics.uci.edu/dataset/235/individual+household+electric+power+consumption) dataset records **2,049,280 valid one-minute readings** from a home smart meter in France between December 2006 and November 2010 — total active power, voltage, current intensity, and three appliance sub-meters (kitchen, laundry, and heating/AC). The archive contains a semicolon-delimited text file with `?` missing-value markers, which CoordinatorDB parses and filters cleanly on ingest.
+[UCI Individual Household Electric Power Consumption](https://archive.ics.uci.edu/dataset/235/individual+household+electric+power+consumption): 2,049,280 valid one-minute readings from a French household smart meter (December 2006 – November 2010), including total active power, voltage, current, and three appliance sub-meters (kitchen, laundry, HVAC). The file uses `;` delimiters and `?` for missing values.
 
 | Property | Value |
 | --- | --- |
@@ -21,8 +21,6 @@ The [UCI Individual Household Electric Power Consumption](https://archive.ics.uc
 
 <Steps>
   <Step title="Create the smart-meter table">
-    Sort by `(reading_date, reading_time)` for fast date-range and hourly profile queries:
-
     ```sql
     CREATE TABLE household_power (
         reading_date Date,
@@ -40,8 +38,8 @@ The [UCI Individual Household Electric Power Consumption](https://archive.ics.uc
     ```
   </Step>
 
-  <Step title="Parse and load directly from the ZIP archive">
-    Configure a `regexp` input pattern that splits the semicolon-delimited fields and automatically skips the header row and any `?` missing-sensor rows:
+  <Step title="Parse and load from the ZIP archive">
+    Use the `regexp` input format to parse semicolon-delimited fields while skipping the header and rows containing `?`:
 
     ```sql
     SET regexp_pattern = '^(\d+)/(\d+)/(\d+);(\d\d:\d\d:\d\d);([0-9.]+);([0-9.]+);([0-9.]+);([0-9.]+);([0-9.]+);([0-9.]+);([0-9.]+)\r?$',
@@ -65,7 +63,7 @@ The [UCI Individual Household Electric Power Consumption](https://archive.ics.uc
     );
     ```
 
-    Verify the total readings and date span:
+    Verify row count and date range:
 
     ```sql
     SELECT
@@ -82,8 +80,8 @@ The [UCI Individual Household Electric Power Consumption](https://archive.ics.uc
     :::
   </Step>
 
-  <Step title="Inspect annual averages and peak hours of the day">
-    Compare average load, peak spikes, and line voltage by year:
+  <Step title="Inspect annual averages and peak hours">
+    Annual average load, peak power, and voltage:
 
     ```sql
     SELECT
@@ -107,7 +105,7 @@ The [UCI Individual Household Electric Power Consumption](https://archive.ics.uc
     | 2010 | 457394 | 1.061 | 9.72 | 241.52 |
     :::
 
-    Find the busiest hours of the day and see how kitchen, laundry, and HVAC circuits drive morning and evening peaks:
+    Peak hours of the day by average active power and sub-meter load:
 
     ```sql
     SELECT
@@ -139,5 +137,5 @@ The [UCI Individual Household Electric Power Consumption](https://archive.ics.uc
 
 ## Next Steps
 
-- Build automated downsampling pipelines for sensor feeds in [Collect and Downsample IoT Sensor Telemetry](../../guides/use-cases/iot-sensor-telemetry.mdx).
-- Explore national-scale hourly load in [European Power Grid (OPSD)](./eu-power-grid.mdx).
+- [Collect and Downsample IoT Sensor Telemetry](../../guides/use-cases/iot-sensor-telemetry.mdx) — automated downsampling pipelines for sensor feeds.
+- [European Power Grid (OPSD)](./eu-power-grid.mdx) — national-scale hourly load and renewable generation.

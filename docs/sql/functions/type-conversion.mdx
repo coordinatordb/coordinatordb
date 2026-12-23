@@ -8,7 +8,7 @@ navigation:
 
 # Type Conversion Functions
 
-Alongside SQL `CAST(expr AS Type)` and `expr::Type` (see [CAST Expression](../expressions/cast.mdx) and [Typecasting](../data-types/typecasting.mdx)), CoordinatorDB provides dedicated `to_<type>` and `checked_cast` functions with explicit error-handling modes.
+Alongside SQL `CAST(expr AS Type)` and `expr::Type` (see [CAST Expression](../expressions/cast.mdx) and [Typecasting](../data-types/typecasting.mdx)), CoordinatorDB provides dedicated `to_<type>` and `checked_cast` functions with explicit error-handling modes. All functions below are case-sensitive.
 
 ## Examples
 
@@ -25,16 +25,16 @@ SELECT
   Converts `x` to `Target`, raising an error on failure (`CANNOT_PARSE_TEXT` / type-specific parse errors, `CANNOT_CONVERT_TYPE` on overflow, or `TOO_LARGE_STRING_SIZE` for `to_fixed_string`). Example: `to_int64('42')` → `42`.
 </ParamField>
 
-<ParamField name="to_<type>_or_null(x)" type="Nullable(Target)">
-  Returns `NULL` if `x` cannot be parsed or converted. Example: `to_int64_or_null('not-a-number')` → `NULL`.
+<ParamField name="to_<type>_or_null(s)" type="Nullable(Target)">
+  Parses `String` or `FixedString` `s` as `Target`, returning `NULL` on failure. Example: `to_int64_or_null('not-a-number')` → `NULL`.
 </ParamField>
 
-<ParamField name="to_<type>_or_zero(x)" type="Target">
-  Returns the target type's zero or epoch default (`0`, `1970-01-01`, `0.0.0.0`, etc.) on failure. Example: `to_int64_or_zero('bad')` → `0`.
+<ParamField name="to_<type>_or_zero(s)" type="Target">
+  Parses `String` or `FixedString` `s` as `Target`, returning the target type's zero or epoch default (`0`, `1970-01-01`, `0.0.0.0`, etc.) on failure. Example: `to_int64_or_zero('bad')` → `0`.
 </ParamField>
 
 <ParamField name="to_<type>_or_default(x[, default])" type="Target">
-  Returns `default` if supplied, otherwise the target type's default value on failure. Example: `to_ipv4_or_default('bad', to_ipv4('127.0.0.1'))` → `127.0.0.1`.
+  Converts `x` of any supported type to `Target`, returning `default` (or the target type's default value) on failure. Example: `to_ipv4_or_default('bad', to_ipv4('127.0.0.1'))` → `127.0.0.1`.
 </ParamField>
 
 ## Full-Family Conversion Functions (`base`, `_or_null`, `_or_zero`, `_or_default`)
@@ -128,7 +128,7 @@ SELECT
 </ParamField>
 
 <ParamField name="to_datetime64(x, scale[, tz])" type="DateTime64(scale)">
-  Converts `x` to sub-second `DateTime64(scale)` (also `_or_null`, `_or_zero`, `_or_default`). Example: `to_datetime64('2026-05-01 10:11:12.345', 3, 'UTC')` → `2026-05-01 10:11:12.345`.
+  Converts `x` to sub-second `DateTime64(scale)` (also `_or_null`, `_or_zero`, `_or_default`; `scale` is optional and defaults to `3` in `_or_null`/`_or_zero`). Example: `to_datetime64('2026-05-01 10:11:12.345', 3, 'UTC')` → `2026-05-01 10:11:12.345`.
 </ParamField>
 
 <ParamField name="to_uuid(x)" type="UUID">
@@ -154,7 +154,7 @@ SELECT
 </ParamField>
 
 <ParamField name="to_time64(x, scale)" type="Time64(scale)">
-  Sub-second time-of-day conversion with `scale` fractional digits (`to_time64`, `to_time64_or_null`, `to_time64_or_zero`). Example: `to_time64('10:11:12.500', 3)` → `10:11:12.500`.
+  Sub-second time-of-day conversion with `scale` fractional digits (`to_time64`, `to_time64_or_null`, `to_time64_or_zero`; `scale` is optional and defaults to `3` in `_or_null`/`_or_zero`). Example: `to_time64('10:11:12.500', 3)` → `10:11:12.500`.
 </ParamField>
 
 ## Single-Form, Interval, and Checked Cast Functions
@@ -163,8 +163,8 @@ SELECT
   Converts numbers or strings (`'true'`/`'false'`, `'1'`/`'0'`) to `Bool`. Example: `to_bool(1)` → `true`.
 </ParamField>
 
-<ParamField name="to_string(x)" type="String">
-  Formats any value as `String`. Example: `to_string(42)` → `'42'`.
+<ParamField name="to_string(x[, tz])" type="String">
+  Formats any value as `String` (optional constant IANA time zone `tz` for `DateTime` or `DateTime64`). Example: `to_string(42)` → `'42'`.
 </ParamField>
 
 <ParamField name="to_fixed_string(x, N)" type="FixedString(N)">
@@ -193,6 +193,4 @@ SELECT
 
 ## See Also
 
-- [Typecasting](../data-types/typecasting.mdx)
-- [CAST Expression](../expressions/cast.mdx)
 - [Data Types Overview](../data-types/overview.mdx)

@@ -1,6 +1,6 @@
 ---
 title: "Load and Export JSON Lines (NDJSON)"
-description: "Query .jsonl and .ndjson files directly with file(), ingest via CLI or HTTP with FORMAT json_lines, and export query results back to JSON Lines."
+description: "Query .jsonl and .ndjson files with file(), stream via CLI or HTTP with FORMAT json_lines, and export query results to JSON Lines."
 language: en
 navigation:
   label: "Load JSON Lines"
@@ -8,28 +8,25 @@ navigation:
 
 # Load and Export JSON Lines (NDJSON)
 
-Log pipelines, webhooks, and event streams almost always write **JSON Lines** (NDJSON) — one JSON object per line. CoordinatorDB reads and writes JSON Lines natively with the `json_lines` format.
+CoordinatorDB reads and writes newline-delimited JSON objects (NDJSON) using the `json_lines` format.
 
-## 1. Query JSON Lines Files Directly
+## Query JSON Lines Files
 
-Files read with `file()` live inside the server's `user_files` directory. CoordinatorDB automatically detects `json_lines` from `.json`, `.jsonl`, and `.ndjson` extensions, and transparently decompresses `.gz` and `.zst` files:
+`file()` reads from the server's `user_files` directory, auto-detects `json_lines` from `.json`, `.jsonl`, and `.ndjson` extensions, and transparently decompresses `.gz` and `.zst`:
 
 ```sql
 SELECT *
 FROM file('events.jsonl')
 LIMIT 5;
-```
 
-Query a whole folder of compressed files at once with a glob:
-
-```sql
+-- Glob across compressed files
 SELECT event_type, count(*) AS total
 FROM file('logs/2026/*.jsonl.zst')
 GROUP BY event_type
 ORDER BY total DESC;
 ```
 
-You can also try `json_lines` inline with `format()` without creating any files:
+Test parsing inline with `format()`:
 
 ```sql
 SELECT *
@@ -52,14 +49,12 @@ $json$
 | 3 | Linus | false |
 :::
 
-Notice two handy rules from that output:
+- Unknown keys (such as `"extra"`) are ignored.
+- Missing keys become `NULL` for `Nullable(...)` columns or the type's default (`0`, `''`, `false`) for non-nullable columns.
 
-- **Extra keys** not in your schema (like `"extra"`) are ignored automatically.
-- **Missing keys** become `NULL` for `Nullable(...)` columns, or the type's default (`0`, `''`, `false`) for non-nullable columns.
+## Load into a Table
 
-## 2. Load JSON Lines into a Table
-
-Create your table with exact types, then load local files with `INSERT INTO ... SELECT`:
+Pass an explicit schema string when loading multiple files so types stay consistent across all matched files:
 
 ```sql
 CREATE TABLE events (
@@ -78,28 +73,21 @@ FROM file(
 );
 ```
 
-Passing the explicit schema string guarantees consistent types across all matched files instead of inferring types from only the first file.
-
-## 3. Stream JSON Lines via CLI or HTTP
-
-When the data comes from another program or your local machine, pipe it directly into `INSERT INTO ... FORMAT json_lines`:
+## Stream via CLI or HTTP
 
 ```bash
-# Pipe from a local file
+# CLI stdin
 cat events.jsonl | coordinator-db --query "INSERT INTO events FORMAT json_lines"
 
-# Pipe from a compressed file
+# Compressed CLI stdin
 zstdcat events.jsonl.zst | coordinator-db --query "INSERT INTO events FORMAT json_lines"
-```
 
-Or send a batch over HTTP POST with `curl`:
-
-```bash
+# HTTP POST
 curl -X POST --data-binary @events.jsonl \
   "http://127.0.0.1:24702/?query=INSERT%20INTO%20events%20FORMAT%20json_lines"
 ```
 
-Need to filter or reshape fields while streaming? Combine `input(...)` with `FORMAT json_lines`:
+Filter or transform streamed rows with `input(...)`:
 
 ```bash
 cat events.jsonl | coordinator-db --query \
@@ -110,9 +98,7 @@ cat events.jsonl | coordinator-db --query \
    FORMAT json_lines"
 ```
 
-## 4. Export Query Results to JSON Lines
-
-Add `FORMAT json_lines` to any `SELECT` query to emit one JSON object per line:
+## Export to JSON Lines
 
 ```sql
 SELECT id, event_type, amount
@@ -128,26 +114,23 @@ FORMAT json_lines;
 {"id":3,"event_type":"purchase","amount":19}
 ```
 
-Unlike CSV or Parquet, `json_lines` is terminal-friendly, so you can print it straight to your screen or pipe it directly into tools like `jq`:
+`json_lines` is terminal-friendly and can be redirected to a file or piped to `jq`:
 
 ```bash
-# Save to a file
 coordinator-db --query "SELECT * FROM events ORDER BY id FORMAT json_lines" > events.jsonl
-
-# Pretty-print in the terminal with jq
 coordinator-db --format json_lines --query "SELECT id, event_type FROM events LIMIT 5" | jq .
 ```
 
-## 5. Common Gotchas
+## Limits and Edge Cases
 
-- **One object per line**: `json_lines` expects each non-empty line to be a single JSON object. A top-level JSON array (`[{...}, {...}]`) fails with `INCORRECT_DATA`. Convert arrays to NDJSON first (for example, `jq -c '.[]' array.json | coordinator-db ...`).
-- **Duplicate keys**: if the same key appears twice on one line, CoordinatorDB keeps the last value.
-- **Special float values**: on output, `NULL`, `NaN`, and `Inf` are serialized as JSON `null`.
+- **One object per line**: a top-level JSON array (`[{...}, {...}]`) fails with `INCORRECT_DATA`. Convert arrays to NDJSON first (`jq -c '.[]' array.json | coordinator-db ...`).
+- **Duplicate keys**: when a key appears multiple times on one line, the last value wins.
+- **Special floats**: `NULL`, `NaN`, and `Inf` serialize as JSON `null` on output.
 
 ## See Also
 
 - [Store Semi-Structured Data in Native JSON Columns](./store-native-json-columns.mdx)
 - [Extract Fields with JSON Functions](./extract-fields-with-json-functions.mdx)
-- [JSON Files Overview](../../sql/formats/json/json-lines.mdx)
-- [Multiple Files](../../sql/formats/data-sources.mdx)
+- [JSON Files Reference](../../sql/formats/json/json-lines.mdx)
+- [Data Sources](../../sql/formats/data-sources.mdx)
 - [INSERT Statements](../../sql/statements/insert.mdx)

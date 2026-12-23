@@ -8,13 +8,11 @@ navigation:
 
 # Find Shortest Paths and Avoid Cycles
 
-Trees only branch downward, so every node has a single path from the root. Real-world graphs — like service calls, flight networks, or road maps — have **multiple paths** to the same destination and **cycles** that loop back to nodes you already visited.
-
-With `WITH RECURSIVE` and CoordinatorDB's array functions, you can track full paths, cap search depth, pick the shortest route, and spot cycles cleanly.
+Traverse cyclic directed graphs with `WITH RECURSIVE` and array functions to track paths, cap depth, find shortest hop counts, and detect cycles.
 
 ## Sample Data
 
-Create a directed graph with both a shortcut (`A -> C` vs `A -> B -> C`) and a cycle (`B -> C -> D -> B`):
+Directed graph with a shortcut (`A -> C`) and a cycle (`B -> C -> D -> B`):
 
 ```sql
 CREATE TABLE routes (
@@ -33,10 +31,10 @@ INSERT INTO routes VALUES
 
 ## 1. Track Paths and Cap Depth (`array_contains` + `array_append`)
 
-Carry the visited nodes in a `path Array(String)` column. Before taking an edge `r.dst`, check two guards:
+Carry visited nodes in a `path Array(String)` column and apply two guards before taking an edge `r.dst`:
 
-1. `array_contains(w.path, r.dst) = 0` — never revisit a node already in the current path (breaks loops).
-2. `w.hops < 6` — cap maximum hops so dense graphs stay bounded and never hit the 1,000-round recursion limit (`TOO_DEEP_RECURSION`).
+1. `array_contains(w.path, r.dst) = 0` — skip already-visited nodes to prevent cycles.
+2. `w.hops < 6` — cap recursion depth below the 1,000-round limit (`TOO_DEEP_RECURSION`).
 
 ```sql
 WITH RECURSIVE walks(node, hops, path) AS (
@@ -75,11 +73,9 @@ ORDER BY hops, route;
 | B | 3 | A -> C -> D -> B |
 :::
 
-Notice the query stops naturally at 3 hops: once a path has already visited `B` or `C`, `array_contains(w.path, r.dst) = 0` refuses to step into the `B -> C -> D -> B` loop again.
-
 ## 2. Find the Shortest Hop Count and Winning Route
 
-To get the minimum number of hops from `'A'` to every reachable node — along with one shortest route — group the discovered walks by `node` and pair `min(hops)` with `argMin(..., hops)`:
+Group discovered walks by `node` and pair `min(hops)` with `argMin(..., hops)` to find shortest hop counts and one shortest route:
 
 ```sql
 WITH RECURSIVE walks(node, hops, path) AS (
@@ -117,9 +113,7 @@ ORDER BY min_hops, destination;
 
 ## 3. Detect Cycles in Your Graph
 
-Want to audit a dependency graph and list every cycle? Walk simple paths starting from each edge, then join back to `routes` in the outer query to find paths whose next edge jumps back to `start_node`.
-
-Filtering with `w.start_node = array_min(w.path)` reports each loop once instead of once per node in the cycle:
+Walk simple paths starting from each edge, then join back to `routes` where `r.dst = w.start_node`. Filtering `w.start_node = array_min(w.path)` reports each cycle once:
 
 ```sql
 WITH RECURSIVE walks(start_node, node, hops, path) AS (
@@ -158,11 +152,11 @@ ORDER BY cycle_len, cycle;
 
 ## 4. Choosing Between `UNION DISTINCT` and Path Arrays
 
-| Question | Recommended Pattern | Why |
+| Goal | Pattern | Notes |
 | --- | --- | --- |
-| "Which nodes are reachable?" | `UNION DISTINCT` with only `(node)` | Deduplicates globally across rounds; fast on cyclic graphs. |
-| "How many hops / which route?" | `UNION ALL` + `array_contains(path, dst) = 0` + `WHERE hops < N` | Tracks path history safely without infinite loops. |
-| "Where are the cycles?" | `UNION ALL` + path array + outer join back to `start_node` | Finds exact closing edges and full loop paths. |
+| Reachable nodes | `UNION DISTINCT` with `(node)` only | Deduplicates globally across rounds on cyclic graphs. |
+| Shortest hops / routes | `UNION ALL` + `array_contains(path, dst) = 0` + `WHERE hops < N` | Tracks path history without infinite loops. |
+| Cycle detection | `UNION ALL` + path array + outer join to `start_node` | Returns closing edges and full cycle paths. |
 
 ## See Also
 

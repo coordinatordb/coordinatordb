@@ -8,23 +8,21 @@ navigation:
 
 # Secure Your Server (Users, RBAC, and TLS)
 
-Out of the box, CoordinatorDB runs in local anonymous mode so you can try it in seconds. Before exposing a server to teammates or production apps, lock it down in four quick steps.
+By default, CoordinatorDB allows anonymous local access as `default`. Configure password authentication, least-privilege RBAC roles, native TCP TLS, and audit logging before exposing a server.
 
-## 1. Hash Your Passwords
+## 1. Hash Passwords
 
-CoordinatorDB never stores plaintext passwords — `users.xml` only accepts 64-character lowercase SHA-256 hex digests:
+`users.xml` accepts only 64-character lowercase SHA-256 hex digests:
 
 ```bash
 printf '%s' 'replace-with-a-strong-password' | shasum -a 256
 ```
 
-Copy the 64-character hex string from the output.
+## 2. Create Roles and Users (`users.xml`)
 
-## 2. Create Least-Privilege Roles and Users (`users.xml`)
+Place `users.xml` beside `config.xml` (or set `<security><users_file>`). Users are **fail-closed**: without `<admin>true</admin>` or an assigned role, a user has no table access.
 
-Place `users.xml` next to `config.xml` (or set `<security><users_file>`). Users are **fail-closed**: without `<admin>true</admin>` or an assigned role, a user cannot touch any table.
-
-Here is a clean three-user setup (one admin, one read-only analyst, one app writer):
+Example configuration with an admin, a read-only analyst, and an app writer:
 
 ```xml
 <coordinator>
@@ -72,9 +70,9 @@ Here is a clean three-user setup (one admin, one read-only analyst, one app writ
 
 Once at least one user is listed in `users.xml`, both native TCP and HTTP (including Playground at `/play`) require a valid login.
 
-## 3. Turn On Native TCP TLS and Audit Logging (`config.xml`)
+## 3. Enable Native TCP TLS and Audit Logging (`config.xml`)
 
-Encrypt native TCP connections with your PEM certificate and key, and turn on JSON Lines audit logging to record logins and queries (without logging passwords or raw SQL):
+Configure PEM TLS certificates for native TCP and JSON Lines audit logging (records authentication and statement outcomes without passwords or SQL text):
 
 ```xml
 <coordinator>
@@ -103,9 +101,9 @@ Encrypt native TCP connections with your PEM certificate and key, and turn on JS
 
 Restart `coordinator-db serve` to load the new security settings.
 
-## 4. Connect Securely
+## 4. Connect Over TLS
 
-Connect over TLS from the CLI using `--ask-password` so your password stays out of shell history:
+Use `--ask-password` with the CLI to avoid storing passwords in shell history:
 
 ```bash
 coordinator-db client \
@@ -113,13 +111,12 @@ coordinator-db client \
   --ask-password
 ```
 
-If you use an internal CA certificate, add `&tls_ca=/path/to/ca.pem` to the connection string.
+For an internal CA, add `&tls_ca=/path/to/ca.pem` to the URI.
 
-Need remote access to the HTTP API or Browser Playground? Keep `<http><host>127.0.0.1</host></http>` as-is and terminate HTTPS in front of it with nginx — see [HTTPS Reverse Proxy](../../server/reverse-proxy.mdx).
+For remote access to the HTTP API or Browser Playground, keep `<http><host>127.0.0.1</host></http>` and terminate HTTPS in nginx (see [HTTPS Reverse Proxy](../../server/reverse-proxy.mdx)).
 
 ## See Also
 
 - [Security Overview](../../operations/security/overview.mdx)
-- [HTTPS Reverse Proxy](../../server/reverse-proxy.mdx)
 - [Logging](../../operations/logging.mdx)
 - [Server Setup](../../server/setup.mdx)

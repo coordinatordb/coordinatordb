@@ -8,7 +8,7 @@ navigation:
 
 # CREATE INDEX Statement
 
-The `CREATE INDEX` statement adds a data skipping, full-text, or vector similarity index to an existing `MergeColumns` table. It is shorthand for `CHANGE TABLE table_name ADD INDEX ...`.
+`CREATE INDEX` adds a data skipping, full-text, or vector similarity index to an existing `MergeColumns` or `VectorStore` table. It is shorthand for `CHANGE TABLE table_name ADD INDEX ...`.
 
 ## Examples
 
@@ -36,7 +36,7 @@ CREATE INDEX IF NOT EXISTS idx_status
 CHANGE TABLE orders REALIZE INDEX idx_status SETTINGS wait_for_mutations = 2;
 ```
 
-Add a full-text or vector index:
+Add full-text and vector similarity indexes:
 
 ```sql
 CREATE TABLE docs (
@@ -46,7 +46,7 @@ CREATE TABLE docs (
 ) ORDER BY id;
 
 CREATE INDEX idx_body ON docs (body) TYPE full_text('simple');
-CHANGE TABLE docs ADD INDEX idx_vec vec TYPE vector_similarity('hnsw', 'cosine_distance', 3);
+CREATE INDEX idx_vec ON docs (vec) TYPE vector_similarity('hnsw', 'cosine_distance', 3);
 ```
 
 ## Syntax
@@ -64,20 +64,20 @@ CREATE INDEX [IF NOT EXISTS] index_name
 | --- | --- |
 | `minmax` | Range filters (`<`, `>`, `BETWEEN`) on numbers and dates. |
 | `set(N)` | `=` and `IN` filters on columns with few unique values. |
-| `bloom_filter[(p)]` | `=` and `IN` filters on high-cardinality columns. |
+| `bloom_filter[(p)]` | `=` and `IN` filters on high-cardinality columns (default false-positive rate `p = 0.025`). |
 | `full_text('simple'[, k1, b])` | Word search and relevance ranking with `bm25()` on a stored `String` column (default `k1 = 1.2`, `b = 0.75`). |
 | `vector_similarity('hnsw', metric, dims[, quantization, connectivity, expansion_add])` | Disk-backed HNSW nearest-neighbor search over `Array(Float16\|BFloat16\|Float32\|Float64)` (`metric`: `'l2_distance'`, `'cosine_distance'`, `'dot_product'`; `quantization`: `'f64'`, `'f32'`, `'f16'`, `'bf16'` default, `'i8'`, `'b1'`; default `connectivity = 32`, `expansion_add = 128`). |
 
 ## Notes
 
-- `CREATE INDEX` applies to new inserts automatically. To index rows that are already in the table, run `CHANGE TABLE table_name REALIZE INDEX index_name SETTINGS wait_for_mutations = 2;`.
-- Add `vector_similarity` indexes via `CHANGE TABLE ... ADD INDEX` or inline in [`CREATE TABLE`](./create-table.mdx).
+- `CREATE INDEX` applies to new inserts automatically. To index existing rows, run `CHANGE TABLE table_name REALIZE INDEX index_name SETTINGS wait_for_mutations = 2;` (see [`CHANGE TABLE`](./change-table.mdx)).
+- `GRANULARITY` defaults to `1` (`100_000_000` for `vector_similarity`).
+- Indexes can also be declared inline in [`CREATE TABLE`](./create-table.mdx) or added with `CHANGE TABLE ... ADD INDEX`.
+- Supported on `MergeColumns` and `VectorStore` tables.
 - `CREATE UNIQUE INDEX` is not supported — use a `UNIQUE` constraint on a `Memory` table instead (see [Constraints](../constraints.mdx)).
-- Only `MergeColumns` tables support `CREATE INDEX`.
 - Remove an index with [`DROP INDEX`](./drop.mdx).
 
 ## See Also
 
 - [Indexes](../indexes.mdx)
 - [Search and Vector Functions](../functions/search-and-vector.mdx)
-- [CHANGE TABLE](./change-table.mdx)

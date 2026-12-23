@@ -8,11 +8,9 @@ navigation:
 
 # FROM and JOIN Clauses
 
-The `FROM` clause tells CoordinatorDB where to read rows from: tables, views, CTEs, subqueries, or table functions. You can omit `FROM` when running simple calculations such as `SELECT 1 + 2`.
+The `FROM` clause specifies row sources: tables, views, CTEs, subqueries, or table functions (such as `numbers()`). Omit `FROM` for constant expressions such as `SELECT 1 + 2`.
 
 ## Basic `FROM`
-
-Read from a table, a subquery, or a table function such as `numbers()`:
 
 ```sql
 CREATE TABLE users (user_id UInt64, name String);
@@ -25,7 +23,7 @@ INSERT INTO orders VALUES
     (103, 2, 'paid', 250);
 ```
 
-You can rename subquery columns right in the `FROM` clause with `AS alias(col1, col2)`:
+Rename subquery columns in `FROM` with `AS alias(col1, col2)`:
 
 ```sql
 SELECT t.user_id, t.total
@@ -130,7 +128,7 @@ ORDER BY u.user_id;
 
 ## `ASOF` Joins
 
-`ASOF JOIN` matches each row on the left to the closest row on the right on a time or numeric key. This is useful for matching events with the latest price or reading:
+`ASOF JOIN` matches each left row to the closest right row on a time or numeric key:
 
 ```sql
 SELECT t.sym, t.ts, q.price
@@ -144,7 +142,7 @@ An `ASOF` join requires one inequality (`>=`, `>`, `<=`, or `<`) between the two
 
 ## `LATERAL` Joins
 
-Add `LATERAL` before a subquery or table function on the right side of a `CROSS`, `INNER`, or `LEFT` join so it can read columns from tables earlier in `FROM`:
+Add `LATERAL` before a subquery or table function on the right side of a `CROSS`, `INNER`, `LEFT`, or comma join so it can reference columns from earlier `FROM` items:
 
 ```sql
 SELECT u.name, top.amount
@@ -169,7 +167,7 @@ ORDER BY u.user_id;
 
 ## Unfolding Arrays with `ARRAY JOIN`
 
-`ARRAY JOIN` turns each element of an [`Array`](../data-types/array.mdx) column into its own row. Use `LEFT ARRAY JOIN` to keep rows whose array is empty:
+`ARRAY JOIN` turns each element of an [`Array`](../data-types/array.mdx) column into its own row. Use `LEFT ARRAY JOIN` to keep rows whose array is empty or `NULL` (filled with the element type's default value):
 
 ```sql
 CREATE TABLE posts (id UInt64, tags Array(String));

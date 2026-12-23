@@ -316,8 +316,8 @@ impl LocalExecutor for ConnectionLocalExecutor<'_> {
             )
         })
         .and_then(|()| flush_insert_rows(self.db, prefix, "TSV", settings, &mut rows, true));
-        if res.is_err() {
-            self.db.abort_batch();
+        if let Err(ref error) = res {
+            self.db.abort_batch_with_error(prefix, "TSV", error);
         }
         res
     }
@@ -448,8 +448,9 @@ impl RemoteInsertStream for LocalStreamingInsertSink {
             )
         };
         self.finished = true;
-        if res.is_err() {
-            self.db.abort_batch();
+        if let Err(ref error) = res {
+            self.db
+                .abort_batch_with_error(&self.prefix, &self.format, error);
         }
         res
     }

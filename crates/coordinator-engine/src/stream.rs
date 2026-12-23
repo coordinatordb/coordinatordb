@@ -155,7 +155,13 @@ impl SqlEngine {
         params: &QueryParams,
         read_only: bool,
     ) -> Result<Box<dyn QueryStream + '_>> {
-        let prefix = parse_statement_prefix(sql)?;
+        let prefix = match parse_statement_prefix(sql) {
+            Ok(prefix) => prefix,
+            Err(error) => {
+                self.record_immediate_query_log_error(sql, "Unknown", &error);
+                return Err(error);
+            }
+        };
         self.query_stream_parsed_with_params(prefix, sql, settings, params, read_only)
     }
 
@@ -183,12 +189,25 @@ impl SqlEngine {
         params: &QueryParams,
         read_only: bool,
     ) -> Result<Box<dyn QueryStream + '_>> {
-        let consumed = match &prefix {
-            Some(StatementPrefix::Statement { consumed, .. }) => *consumed,
-            _ => 0,
+        let (consumed, kind) = match &prefix {
+            Some(StatementPrefix::Statement {
+                statement,
+                consumed,
+                ..
+            }) => (*consumed, coordinator_sql::query_kind(statement)),
+            _ => (0, "Unknown"),
         };
-        if !parse(&sql[consumed..])?.statements.is_empty() {
-            return Err(one_statement_error());
+        let trailing = match parse(&sql[consumed..]) {
+            Ok(ast) => ast,
+            Err(error) => {
+                self.record_immediate_query_log_error(sql, kind, &error);
+                return Err(error);
+            }
+        };
+        if !trailing.statements.is_empty() {
+            let error = one_statement_error();
+            self.record_immediate_query_log_error(sql, kind, &error);
+            return Err(error);
         }
         self.query_stream_prefix_with_params(prefix, settings, params, read_only)
     }
@@ -210,7 +229,9 @@ impl SqlEngine {
         read_only: bool,
     ) -> Result<Box<dyn QueryStream + '_>> {
         let Some(prefix) = prefix else {
-            return Err(one_statement_error());
+            let error = one_statement_error();
+            self.record_immediate_query_log_error("", "Unknown", &error);
+            return Err(error);
         };
         let StatementPrefix::Statement {
             statement,
@@ -220,7 +241,9 @@ impl SqlEngine {
             formatted_insert,
         } = prefix
         else {
-            return Err(one_statement_error());
+            let error = one_statement_error();
+            self.record_immediate_query_log_error("", "Unknown", &error);
+            return Err(error);
         };
         if read_only
             && !matches!(
@@ -235,17 +258,29 @@ impl SqlEngine {
             )
         {
             self.session.set_distributed_provider(None);
-            return Err(Error::new(
+            let error = Error::new(
                 ErrorCode::ReadOnly,
                 "Only read-only statements are allowed in this execution mode",
-            ));
+            );
+            self.record_immediate_query_log_error(
+                &source,
+                coordinator_sql::query_kind(&statement),
+                &error,
+            );
+            return Err(error);
         }
         if formatted_insert.is_some() {
             self.session.set_distributed_provider(None);
-            return Err(Error::new(
+            let error = Error::new(
                 ErrorCode::UnsupportedFeature,
                 "Formatted INSERT requires the incremental input API",
-            ));
+            );
+            self.record_immediate_query_log_error(
+                &source,
+                coordinator_sql::query_kind(&statement),
+                &error,
+            );
+            return Err(error);
         }
         if !matches!(statement, Statement::Select(_)) {
             let res = self.run_parsed_statement_with_settings_and_params(
@@ -284,25 +319,33 @@ impl SqlEngine {
         read_only: bool,
     ) -> Result<Box<dyn QueryStream + 'a>> {
         let session_settings = self.rt.query_settings().clone();
-        if let Err(error) = self.tx_check_allowed(statement) {
-            self.session.clear_distributed_provider();
-            return Err(error);
-        }
-        self.sync_sequence_write_guard(read_only);
         let request: Vec<_> = settings
             .iter()
             .filter(|setting| !self.overridden_settings.contains(&setting.name))
             .cloned()
             .collect();
+        let mut query_log =
+            crate::query_log::PendingQueryLog::start_statement(self, statement, source, &request);
+        if let Err(error) = self.tx_check_allowed(statement) {
+            self.session.clear_distributed_provider();
+            if let (Some(log), Some(logs)) = (query_log.take(), self.system_logs.as_ref()) {
+                log.finish(logs, &self.rt, Err(&error));
+            }
+            return Err(error);
+        }
+        self.sync_sequence_write_guard(read_only);
         let request_settings =
             match crate::settings::with_settings(session_settings.clone(), &request) {
                 Ok(settings) => settings,
                 Err(error) => {
                     self.session.clear_distributed_provider();
+                    if let (Some(log), Some(logs)) = (query_log.take(), self.system_logs.as_ref()) {
+                        log.finish(logs, &self.rt, Err(&error));
+                    }
                     return Err(error);
                 }
             };
-        self.flush_client_history_if_read(source);
+        self.flush_system_logs_if_read(statement, source);
         self.session.end_statement();
         self.session.pin_snapshot();
         self.refresh_snapshot();
@@ -310,14 +353,20 @@ impl SqlEngine {
         if !request.is_empty() {
             self.rt.set_query_settings(request_settings);
         }
+        self.active_query_log = query_log;
         let context = match self.begin_statement_settings(statement, source, &request) {
             Ok(context) => context,
             Err(error) => {
                 self.tx.mark_aborted(self.session.files());
+                let log = self.active_query_log.take();
                 self.finish_select_start(session_settings, !request.is_empty());
+                if let (Some(log), Some(logs)) = (log, self.system_logs.as_ref()) {
+                    log.finish(logs, &self.rt, Err(&error));
+                }
                 return Err(error);
             }
         };
+        let mut query_log = self.active_query_log.take();
         let plan = match self.planner.plan_for_snapshot_with_settings(
             statement,
             &self.snapshot,
@@ -335,11 +384,20 @@ impl SqlEngine {
             Ok(plan) => plan,
             Err(error) => {
                 self.tx.mark_aborted(self.session.files());
+                if let Some(log) = query_log.as_mut() {
+                    log.snapshot_runtime(&self.rt);
+                }
                 context.finish(&mut self.rt, &mut self.statement_input);
                 self.finish_select_start(session_settings, !request.is_empty());
+                if let (Some(log), Some(logs)) = (query_log.take(), self.system_logs.as_ref()) {
+                    log.finish(logs, &self.rt, Err(&error));
+                }
                 return Err(error);
             }
         };
+        if let Some(log) = query_log.as_mut() {
+            log.extend_used_tables(self.plan_tables_for_log(&plan));
+        }
         let metadata = StreamMetadata {
             columns: plan.result_columns.clone(),
             types: plan.result_types.clone(),
@@ -347,6 +405,7 @@ impl SqlEngine {
             format_options: self.statement_format_options(),
         };
         self.stream_plan = Some(plan);
+        let system_logs = self.system_logs.clone();
         let SqlEngine {
             stream_plan,
             executor,
@@ -367,6 +426,9 @@ impl SqlEngine {
             Ok(cursor) => cursor,
             Err(error) => {
                 tx.mark_aborted(session.files());
+                if let Some(log) = query_log.as_mut() {
+                    log.snapshot_runtime(rt);
+                }
                 context.finish(rt, statement_input);
                 if !request.is_empty() {
                     rt.set_query_settings(session_settings);
@@ -374,6 +436,9 @@ impl SqlEngine {
                 session.clear_distributed_provider();
                 session.abort_statement();
                 session.unpin_snapshot();
+                if let (Some(log), Some(logs)) = (query_log.take(), system_logs.as_ref()) {
+                    log.finish(logs, rt, Err(&error));
+                }
                 return Err(error);
             }
         };
@@ -392,6 +457,8 @@ impl SqlEngine {
             next_row: 0,
             pending: None,
             pending_row: 0,
+            query_log,
+            system_logs,
         }))
     }
 
@@ -402,13 +469,32 @@ impl SqlEngine {
         read_only: bool,
         provider: Arc<dyn coordinator_storage::DistributedTableProvider>,
     ) -> Result<Box<dyn QueryStream + '_>> {
-        let prefix = parse_statement_prefix(sql)?;
-        let consumed = match &prefix {
-            Some(StatementPrefix::Statement { consumed, .. }) => *consumed,
-            _ => 0,
+        let prefix = match parse_statement_prefix(sql) {
+            Ok(prefix) => prefix,
+            Err(error) => {
+                self.record_immediate_query_log_error(sql, "Unknown", &error);
+                return Err(error);
+            }
         };
-        if !parse(&sql[consumed..])?.statements.is_empty() {
-            return Err(one_statement_error());
+        let (consumed, kind) = match &prefix {
+            Some(StatementPrefix::Statement {
+                statement,
+                consumed,
+                ..
+            }) => (*consumed, coordinator_sql::query_kind(statement)),
+            _ => (0, "Unknown"),
+        };
+        let trailing = match parse(&sql[consumed..]) {
+            Ok(ast) => ast,
+            Err(error) => {
+                self.record_immediate_query_log_error(sql, kind, &error);
+                return Err(error);
+            }
+        };
+        if !trailing.statements.is_empty() {
+            let error = one_statement_error();
+            self.record_immediate_query_log_error(sql, kind, &error);
+            return Err(error);
         }
         self.query_stream_prefix_with_distributed_provider(prefix, settings, read_only, provider)
     }
@@ -438,7 +524,9 @@ impl SqlEngine {
         provider: Arc<dyn coordinator_storage::DistributedTableProvider>,
     ) -> Result<Box<dyn QueryStream + '_>> {
         if !matches!(prefix, Some(StatementPrefix::Statement { .. })) {
-            return Err(one_statement_error());
+            let error = one_statement_error();
+            self.record_immediate_query_log_error("", "Unknown", &error);
+            return Err(error);
         }
         self.session.set_distributed_provider(Some(provider));
         // Every error exit inside `query_stream_prefix_with_params` / `select_stream_with_params` clears the provider.
@@ -588,27 +676,57 @@ impl SqlEngine {
         expected_fingerprint: u64,
         exchange_source: Option<Arc<dyn coordinator_storage::ExchangeSource>>,
     ) -> Result<Box<dyn QueryStream + '_>> {
-        let ast = parse(sql)?;
+        let ast = match parse(sql) {
+            Ok(ast) => ast,
+            Err(error) => {
+                self.record_immediate_query_log_error(sql, "Unknown", &error);
+                return Err(error);
+            }
+        };
         if ast.statements.len() != 1 {
-            return Err(one_statement_error());
+            let error = one_statement_error();
+            self.record_immediate_query_log_error(sql, "Unknown", &error);
+            return Err(error);
         }
         let statement = &ast.statements[0];
         let Statement::Select(_) = statement else {
-            return Err(Error::new(
+            let error = Error::new(
                 ErrorCode::UnsupportedFeature,
                 "distributed DAG stage execution requires a SELECT statement",
-            ));
+            );
+            self.record_immediate_query_log_error(
+                sql,
+                coordinator_sql::query_kind(statement),
+                &error,
+            );
+            return Err(error);
         };
         let session_settings = self.rt.query_settings().clone();
-        self.tx_check_allowed(statement)?;
-        self.sync_sequence_write_guard(false);
-        self.flush_client_history_if_read(sql);
         let request: Vec<_> = settings
             .iter()
             .filter(|setting| !self.overridden_settings.contains(&setting.name))
             .cloned()
             .collect();
-        let request_settings = crate::settings::with_settings(session_settings.clone(), &request)?;
+        let mut query_log =
+            crate::query_log::PendingQueryLog::start_statement(self, statement, sql, &request);
+        if let Err(error) = self.tx_check_allowed(statement) {
+            if let (Some(log), Some(logs)) = (query_log.take(), self.system_logs.as_ref()) {
+                log.finish(logs, &self.rt, Err(&error));
+            }
+            return Err(error);
+        }
+        self.sync_sequence_write_guard(false);
+        self.flush_system_logs_if_read(statement, sql);
+        let request_settings =
+            match crate::settings::with_settings(session_settings.clone(), &request) {
+                Ok(settings) => settings,
+                Err(error) => {
+                    if let (Some(log), Some(logs)) = (query_log.take(), self.system_logs.as_ref()) {
+                        log.finish(logs, &self.rt, Err(&error));
+                    }
+                    return Err(error);
+                }
+            };
         self.session.end_statement();
         self.session.pin_snapshot();
         self.session.set_exchange_source(exchange_source);
@@ -617,14 +735,20 @@ impl SqlEngine {
         if !request.is_empty() {
             self.rt.set_query_settings(request_settings);
         }
+        self.active_query_log = query_log;
         let context = match self.begin_statement_settings(statement, sql, &request) {
             Ok(context) => context,
             Err(error) => {
                 self.tx.mark_aborted(self.session.files());
+                let log = self.active_query_log.take();
                 self.finish_select_start(session_settings, !request.is_empty());
+                if let (Some(log), Some(logs)) = (log, self.system_logs.as_ref()) {
+                    log.finish(logs, &self.rt, Err(&error));
+                }
                 return Err(error);
             }
         };
+        let mut query_log = self.active_query_log.take();
         let dag = match self.planner.plan_distributed_dag(
             statement,
             &self.snapshot,
@@ -637,29 +761,51 @@ impl SqlEngine {
             Ok(dag) => dag,
             Err(error) => {
                 self.tx.mark_aborted(self.session.files());
+                if let Some(log) = query_log.as_mut() {
+                    log.snapshot_runtime(&self.rt);
+                }
                 context.finish(&mut self.rt, &mut self.statement_input);
                 self.finish_select_start(session_settings, !request.is_empty());
+                if let (Some(log), Some(logs)) = (query_log.take(), self.system_logs.as_ref()) {
+                    log.finish(logs, &self.rt, Err(&error));
+                }
                 return Err(error);
             }
         };
         if dag.plan_fingerprint != expected_fingerprint {
-            self.tx.mark_aborted(self.session.files());
-            context.finish(&mut self.rt, &mut self.statement_input);
-            self.finish_select_start(session_settings, !request.is_empty());
-            return Err(Error::internal(format!(
+            let error = Error::internal(format!(
                 "distributed DAG plan fingerprint mismatch on stage #{stage_id}: expected {:016x}, got {:016x}",
                 expected_fingerprint, dag.plan_fingerprint
-            )));
+            ));
+            self.tx.mark_aborted(self.session.files());
+            if let Some(log) = query_log.as_mut() {
+                log.snapshot_runtime(&self.rt);
+            }
+            context.finish(&mut self.rt, &mut self.statement_input);
+            self.finish_select_start(session_settings, !request.is_empty());
+            if let (Some(log), Some(logs)) = (query_log.take(), self.system_logs.as_ref()) {
+                log.finish(logs, &self.rt, Err(&error));
+            }
+            return Err(error);
         }
         let plan = match dag.stage_plan(stage_id) {
             Ok(plan) => plan,
             Err(error) => {
                 self.tx.mark_aborted(self.session.files());
+                if let Some(log) = query_log.as_mut() {
+                    log.snapshot_runtime(&self.rt);
+                }
                 context.finish(&mut self.rt, &mut self.statement_input);
                 self.finish_select_start(session_settings, !request.is_empty());
+                if let (Some(log), Some(logs)) = (query_log.take(), self.system_logs.as_ref()) {
+                    log.finish(logs, &self.rt, Err(&error));
+                }
                 return Err(error);
             }
         };
+        if let Some(log) = query_log.as_mut() {
+            log.extend_used_tables(self.plan_tables_for_log(&plan));
+        }
         let metadata = StreamMetadata {
             columns: plan.result_columns.clone(),
             types: plan.result_types.clone(),
@@ -667,6 +813,7 @@ impl SqlEngine {
             format_options: self.statement_format_options(),
         };
         self.stream_plan = Some(plan);
+        let system_logs = self.system_logs.clone();
         let SqlEngine {
             stream_plan,
             executor,
@@ -687,6 +834,9 @@ impl SqlEngine {
             Ok(cursor) => cursor,
             Err(error) => {
                 tx.mark_aborted(session.files());
+                if let Some(log) = query_log.as_mut() {
+                    log.snapshot_runtime(rt);
+                }
                 context.finish(rt, statement_input);
                 if !request.is_empty() {
                     rt.set_query_settings(session_settings);
@@ -695,6 +845,9 @@ impl SqlEngine {
                 session.clear_exchange_source();
                 session.abort_statement();
                 session.unpin_snapshot();
+                if let (Some(log), Some(logs)) = (query_log.take(), system_logs.as_ref()) {
+                    log.finish(logs, rt, Err(&error));
+                }
                 return Err(error);
             }
         };
@@ -713,6 +866,8 @@ impl SqlEngine {
             next_row: 0,
             pending: None,
             pending_row: 0,
+            query_log,
+            system_logs,
         }))
     }
 
@@ -797,14 +952,20 @@ struct SelectStream<'a> {
     next_row: usize,
     pending: Option<Block>,
     pending_row: usize,
+    query_log: Option<Box<crate::query_log::PendingQueryLog>>,
+    system_logs: Option<Arc<crate::system_logs::SystemLogService>>,
 }
 
 impl SelectStream<'_> {
-    fn cleanup(&mut self, state: StreamState) -> Result<()> {
+    fn cleanup(&mut self, state: StreamState, error: Option<&Error>) -> Result<()> {
         if self.state != StreamState::Active {
             return Ok(());
         }
         self.cursor.take();
+        let was_cancelled = self.rt.is_cancelled();
+        if let Some(log) = self.query_log.as_mut() {
+            log.snapshot_runtime(self.rt);
+        }
         self.context
             .take()
             .expect("active stream has settings")
@@ -819,16 +980,37 @@ impl SelectStream<'_> {
         // Open table handles are reclaimed by the next statement's initial `end_statement`.
         // The cursor's storage borrow makes the shared session immutable at this boundary.
         self.state = state;
-        if self.tx.is_active() {
+        let collect = if self.tx.is_active() {
             Ok(())
         } else {
             self.catalog.collect_dropped().map(|_| ())
+        };
+        if let (Some(log), Some(logs)) = (self.query_log.take(), self.system_logs.as_ref()) {
+            match state {
+                StreamState::Finished => match &collect {
+                    Ok(()) => log.finish(logs, self.rt, Ok(())),
+                    Err(err) => log.finish(logs, self.rt, Err(err)),
+                },
+                StreamState::Failed | StreamState::Active => {
+                    if let Some(err) = error {
+                        log.finish(logs, self.rt, Err(err));
+                    } else {
+                        let msg = if was_cancelled {
+                            "Query was cancelled"
+                        } else {
+                            "Query stream dropped before completion"
+                        };
+                        log.finish_cancelled(logs, self.rt, msg);
+                    }
+                }
+            }
         }
+        collect
     }
 
     fn fail(&mut self, error: Error) -> Error {
         self.tx.mark_aborted(self.session.files());
-        let _ = self.cleanup(StreamState::Failed);
+        let _ = self.cleanup(StreamState::Failed, Some(&error));
         error
     }
 }
@@ -855,7 +1037,7 @@ impl QueryStream for SelectStream<'_> {
                         self.pending_row = 0;
                     }
                     Ok(None) => {
-                        if let Err(error) = self.cleanup(StreamState::Finished) {
+                        if let Err(error) = self.cleanup(StreamState::Finished, None) {
                             self.state = StreamState::Failed;
                             return Err(error);
                         }
@@ -877,6 +1059,12 @@ impl QueryStream for SelectStream<'_> {
                 },
                 Err(error) => return Err(self.fail(error)),
             };
+            if let Some(log) = self.query_log.as_mut() {
+                log.result_rows = log.result_rows.saturating_add(batch.block.rows() as u64);
+                log.result_bytes = log
+                    .result_bytes
+                    .saturating_add(batch.block.estimated_bytes());
+            }
             self.next_row += batch.block.rows();
             self.pending_row = end;
             return Ok(Some(batch));
@@ -900,6 +1088,6 @@ impl QueryStream for SelectStream<'_> {
 
 impl Drop for SelectStream<'_> {
     fn drop(&mut self) {
-        let _ = self.cleanup(StreamState::Failed);
+        let _ = self.cleanup(StreamState::Failed, None);
     }
 }

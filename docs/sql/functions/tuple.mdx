@@ -63,7 +63,7 @@ Both functions are case-sensitive.
 </ParamField>
 
 <ParamField name="tuple_element(val, key[, default])" type="element type">
-  Extracts element `key` (1-based integer, negative offset, or field name) from a `Tuple`, array of tuples, `JSON`, or `Dynamic` value. Returns `default` if supplied and the tuple key is missing. Example: `tuple_element(tuple(1, 'hello', 3.5), 2)` → `'hello'`.
+  Extracts element `key` (1-based integer, negative offset, or field name) from a `Tuple`, `JSON`, `QBit`, `Dynamic`, or an array of these. Returns `default` if supplied and the key is missing. Example: `tuple_element(tuple(1, 'hello', 3.5), 2)` → `'hello'`.
 </ParamField>
 
 ## Notes
@@ -73,5 +73,4 @@ Both functions are case-sensitive.
 
 ## See Also
 
-- [Tuple Type](../data-types/tuple.mdx)
 - [Array Functions](./array.mdx)

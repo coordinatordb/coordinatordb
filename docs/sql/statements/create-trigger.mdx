@@ -8,9 +8,9 @@ navigation:
 
 # CREATE TRIGGER Statement
 
-`CREATE TRIGGER` attaches a native SQL trigger to a base table (`MergeColumns`, `Memory`, or `TEMPORARY`). Triggers fire automatically before or after `INSERT`, `UPDATE` (optionally filtered to specific columns via `UPDATE OF col1, col2`), or `DELETE` — including rows affected by `INSERT ... ON CONFLICT`, `REPLACE INTO`, and `MERGE INTO`.
+`CREATE TRIGGER` attaches a SQL trigger to a base table (`MergeColumns`, `Memory`, `VectorStore`, or `TEMPORARY`). Triggers fire before or after `INSERT`, `UPDATE` (optionally scoped with `UPDATE OF col1, col2`), or `DELETE` — including rows modified by `INSERT ... ON CONFLICT`, `REPLACE INTO`, and `MERGE INTO`.
 
-Triggers run inside the statement's MVCC transaction (or an implicit MVCC transaction for autocommit statements) so multi-table trigger side effects see their own writes across rows and commit or roll back atomically as a single unit.
+Triggers run inside the statement's MVCC transaction (or an implicit transaction under autocommit), so multi-table side effects see prior writes and commit or roll back atomically.
 
 ## Examples
 
@@ -98,13 +98,14 @@ ON [database.]table_name
 [FOR EACH {ROW | STATEMENT}]
 [WHEN (condition)]
 [ENABLED | DISABLED]
-[EXECUTE] {
-    BEGIN
+{
+    [EXECUTE] BEGIN
         action;
         [action; ...]
     END
-  | $$ action; [action; ...] $$
-  | single_action
+  | EXECUTE $$ BEGIN action; [action; ...] END $$
+  | EXECUTE $$ single_action $$
+  | EXECUTE single_action
 };
 ```
 
@@ -115,7 +116,7 @@ ON [database.]table_name
 | `SET NEW.col = expr` | `BEFORE INSERT/UPDATE` (`FOR EACH ROW`) | Modifies the incoming row before `CHECK` constraints, generated columns (`REALIZED`/`ALIAS`), `RETURNING`, and storage write. |
 | `RETURN NULL` | `BEFORE` (`FOR EACH ROW`) | Cancels the write for the current row (`INSERT`, `UPDATE`, or `DELETE`); `AFTER` triggers do not fire for skipped rows. |
 | `RETURN` | Any trigger | Exits the current trigger immediately. |
-| `RAISE EXCEPTION expr` | Any trigger | Aborts the entire statement with `FUNCTION_THROW_IF_VALUE_IS_NON_ZERO` and rolls back all writes of that statement. |
+| `RAISE EXCEPTION expr` | Any trigger | Aborts the entire statement with `FUNCTION_THROW_IF_VALUE_IS_NON_ZERO` (`1102`) and rolls back all writes of that statement. |
 | `IF cond THEN ... [ELSIF cond THEN ...] [ELSE ...] END IF` | Any trigger | Conditional branching inside the trigger body. |
 | `INSERT`, `UPDATE`, `DELETE`, `MERGE` | Any trigger | Nested DML executed inside the statement's transaction with read-your-own-writes visibility. |
 
@@ -150,4 +151,4 @@ DROP TRIGGER [IF EXISTS] normalize_item ON items;
   - `CHANGE TABLE ... DROP COLUMN` refuses (`DEPENDENT_OBJECTS_EXIST`) if any trigger references that column in `UPDATE OF`.
 - **Temporary tables**: triggers attached to `TEMPORARY` tables live in the session's temporary catalog (`is_session_scoped = 1` in `system.triggers`) and are dropped when the session ends.
 - **Replication**: trigger DDL replicates to replicas and is included in bootstrap catalog exports. Triggers execute only on the primary (not re-executed during replica WAL replay) so replicated state stays deterministic.
-- **Restrictions**: triggers cannot be attached to `VIEW`, `MATERIALIZED VIEW`, or `system.*` tables.
+- **Restrictions**: triggers cannot be attached to `VIEW`, `MATERIALIZED VIEW`, or `system.*` tables, and `OR REPLACE` cannot be combined with `IF NOT EXISTS`.

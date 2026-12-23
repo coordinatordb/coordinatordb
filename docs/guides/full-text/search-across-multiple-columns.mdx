@@ -1,6 +1,6 @@
 ---
 title: "Search Across Multiple Columns"
-description: "Boost title hits over body hits by combining two full_text indexes, or index a single REALIZED search column when you want simpler queries."
+description: "Weight title matches over body matches with separate full_text indexes, or index one REALIZED concatenation column for single-query search."
 language: en
 navigation:
   label: "Multi-Column Search"
@@ -8,13 +8,11 @@ navigation:
 
 # Search Across Multiple Columns
 
-Most documents have at least two text fields — like a `title` and a `body`. A match in the title is usually a stronger signal than a passing mention in the body, while sometimes you just want one simple search across both fields.
+Multi-column full-text search in CoordinatorDB uses either separate `full_text` indexes combined via CTEs (for per-column weights) or a single `REALIZED` column combining the text fields.
 
-CoordinatorDB gives you two clean patterns for multi-column full-text search.
+## 1. Per-Column Weighting (Two `full_text` Indexes)
 
-## 1. Boost Title Hits Over Body Hits (Two `full_text` Indexes)
-
-Create a separate `full_text` index on each column you want to weight differently:
+Declare a `full_text` index on each column with field-specific BM25 parameters (for example, lower `b` on short titles):
 
 ```sql
 CREATE TABLE docs (
@@ -31,7 +29,7 @@ INSERT INTO docs VALUES
     (3, 'Restore Playbook',  'Recover a node quickly using your latest verified backup');
 ```
 
-To make sure **both** `full_text` indexes accelerate the query, run each `ORDER BY bm25(...) DESC LIMIT N` in its own CTE branch, then combine the scores with a weight (for example, `2.0` for title hits and `1.0` for body hits):
+Run each `ORDER BY bm25(...) DESC LIMIT N` in its own CTE so both indexes activate, then weight and sum the scores (`2.0` for `title`, `1.0` for `body`):
 
 ```sql
 WITH
@@ -66,18 +64,18 @@ LIMIT 3;
 ::: sql-output
 | id | title | total_score |
 | ---: | --- | ---: |
-| 1 | Backup Guide | 1.982 |
-| 3 | Restore Playbook | 0.562 |
-| 2 | Storage Internals | 0.449 |
+| 1 | Backup Guide | 1.962 |
+| 2 | Storage Internals | 0.477 |
+| 3 | Restore Playbook | 0.477 |
 :::
 
-Why two CTEs instead of `ORDER BY bm25(title, 'backup') * 2 + bm25(body, 'backup')`? Because the planner only pushes a `full_text` index scan down when `ORDER BY` sorts directly by a single `bm25(column, 'query') DESC LIMIT N`. Splitting into two CTEs lets CoordinatorDB use both `idx_title` and `idx_body` at full index speed.
+Index pushdown applies only when `ORDER BY` sorts directly on a single `bm25(column, 'query') DESC LIMIT N`, so splitting into separate CTEs is required for `idx_title` and `idx_body` to both run as index scans.
 
-If your title and body columns have very different score scales, you can also rank each CTE with `row_number() OVER ()` and combine them with `rrf_score(rnk)` (see [Hybrid Search](../vector-search/hybrid-search.mdx)).
+When columns have incompatible BM25 score scales, rank each CTE with `row_number() OVER ()` and combine ranks with `rrf_score(rnk)` (see [Hybrid Search](../vector-search/hybrid-search.mdx)).
 
-## 2. Use One `REALIZED` Column for Simple Multi-Column Search
+## 2. Single-Index Search with a `REALIZED` Column
 
-If you do not need separate per-field weights and want one index and one short query, combine the columns into a `REALIZED` column and index that instead:
+When per-field weights are not needed, concatenate the fields into a stored `REALIZED` column and attach one `full_text` index:
 
 ```sql
 CREATE TABLE knowledge_base (
@@ -94,9 +92,7 @@ INSERT INTO knowledge_base (id, title, body) VALUES
     (3, 'Restore Playbook',  'Recover a node quickly using your latest verified backup');
 ```
 
-Because `search_text` is `REALIZED`, CoordinatorDB computes and stores it automatically on `INSERT` — so `full_text` can index it just like any normal `String` column (unlike virtual `ALIAS` columns, which are not stored). `REALIZED` columns are also omitted from `SELECT *` automatically.
-
-Now search across both fields in one simple query:
+`REALIZED` columns are computed and stored on `INSERT` (unlike virtual `ALIAS` columns, which cannot be indexed with `full_text`) and are excluded from `SELECT *`.
 
 ```sql
 SELECT
@@ -111,22 +107,20 @@ LIMIT 3;
 ::: sql-output
 | id | title | score |
 | ---: | --- | ---: |
-| 3 | Restore Playbook | 1.318 |
-| 1 | Backup Guide | 1.194 |
-| 2 | Storage Internals | 0.347 |
+| 3 | Restore Playbook | 0.611 |
+| 1 | Backup Guide | 0.589 |
+| 2 | Storage Internals | 0.135 |
 :::
 
-## 3. Which Approach Should You Pick?
+## 3. Comparison
 
-| Approach | Disk & Insert Cost | Best For |
+| Approach | Storage & Write Cost | Use Case |
 | --- | --- | --- |
-| Two `full_text` indexes + weighted CTEs | Two indexes, no duplicated text column | Boosting titles, tags, or names above long body text |
-| One `REALIZED` column + one `full_text` index | Extra stored text column, single index | Simple "search everything" boxes with short queries |
+| Separate `full_text` indexes + CTEs | Two indexes, no duplicated text column | Per-field boosting (e.g., titles or tags over body text) |
+| One `REALIZED` column + one `full_text` index | Extra stored `String` column, single index | Unweighted search across multiple fields with one query |
 
 ## See Also
 
 - [Add Full-Text Search with BM25](./add-full-text-search-with-bm25.mdx)
 - [Tune BM25 Relevance and Combine with Regex](./tune-bm25-relevance-and-regex.mdx)
-- [Search Text and Embeddings (Hybrid Search)](../vector-search/hybrid-search.mdx)
 - [CREATE TABLE Statement](../../sql/statements/create-table.mdx)
-- [String Functions](../../sql/functions/string.mdx)

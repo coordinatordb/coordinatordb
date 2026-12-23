@@ -1,6 +1,6 @@
 ---
 title: "Build Live Rollups with Materialized Views"
-description: "Keep summary tables updated automatically on every insert or on a schedule using incremental and refreshable materialized views."
+description: "Precompute summaries automatically on every insert or on a schedule using incremental and refreshable materialized views."
 language: en
 navigation:
   label: "Live Rollups (Materialized Views)"
@@ -8,16 +8,14 @@ navigation:
 
 # Build Live Rollups with Materialized Views
 
-When dashboards run the same heavy `GROUP BY` over millions of raw rows all day, precomputing the summary once makes those dashboards instant.
+CoordinatorDB supports two materialized view modes for precomputed summaries:
 
-CoordinatorDB gives you two ways to do this:
+- **Incremental materialized views**: update a target summary table automatically on every `INSERT` into the source table.
+- **Refreshable materialized views**: recompute the full query on demand or on a timer (`REFRESH EVERY` / `REFRESH AFTER`) without blocking readers.
 
-- **Incremental materialized views** update a summary table automatically on every `INSERT` into the source table.
-- **Refreshable materialized views** recompute the full query on demand or on a timer (`REFRESH EVERY`) without blocking readers.
+## Create the Source and Rollup Tables
 
-## 1. Create the Raw Table and Rollup Table
-
-For metrics like averages or distinct user counts, you cannot combine plain numbers across batches — you store partial aggregate states using `AggregateFunction(...)` and merge them when querying.
+Store partial aggregate states with `AggregateFunction(...)` for non-additive metrics such as averages and distinct counts:
 
 ```sql
 CREATE TABLE requests (
@@ -34,9 +32,9 @@ CREATE TABLE daily_stats (
 ) ORDER BY day;
 ```
 
-## 2. Attach an Incremental Materialized View
+## Attach an Incremental Materialized View
 
-Create a materialized view pointing `TO daily_stats`. Every time new rows are inserted into `requests`, CoordinatorDB summarizes only the new batch and writes it into `daily_stats` inside the same transaction:
+Point the view `TO daily_stats`. Each `INSERT` into `requests` aggregates only the newly inserted batch and writes into `daily_stats` in the same transaction:
 
 ```sql
 CREATE MATERIALIZED VIEW mv_daily_stats
@@ -49,11 +47,7 @@ SELECT
     uniqState(user_id) AS unique_users
 FROM requests
 GROUP BY day;
-```
 
-Insert two separate batches of raw requests:
-
-```sql
 INSERT INTO requests VALUES
     ('2026-06-01 09:00:00', 10, 120.0),
     ('2026-06-01 09:05:00', 11, 80.0);
@@ -63,9 +57,9 @@ INSERT INTO requests VALUES
     ('2026-06-02 08:00:00', 12, 50.0);
 ```
 
-## 3. Query the Rollup Table
+## Query the Rollup Table
 
-Because each insert wrote its own partial row into `daily_stats`, always `GROUP BY day` and finish states with `-Merge` when reading:
+Because each insert writes partial rows to `daily_stats`, query with `GROUP BY day` and `-Merge` combinators:
 
 ```sql
 SELECT
@@ -85,13 +79,11 @@ ORDER BY day;
 | 2026-06-02 | 1 | 50 | 1 |
 :::
 
-Notice user `10` appeared in both batches on June 1 and was still counted only once!
+User `10` appears in both June 1 batches and is counted once. Add `POPULATE` before `AS` to backfill historical rows when creating the view on a quiet table.
 
-If `requests` already has historical rows when you create the view, add `POPULATE` before `AS` to backfill them right away.
+## Schedule Full Snapshots with Refreshable Views
 
-## 4. Schedule Full Snapshots with Refreshable Views
-
-When a summary query joins multiple tables or needs a clean full recompute (for example, after `UPDATE` or `DELETE` on the source), use a **refreshable** materialized view instead:
+Use a refreshable view when the query joins multiple tables or needs full recomputation after `UPDATE` or `DELETE`:
 
 ```sql
 CREATE MATERIALIZED VIEW mv_top_days
@@ -107,9 +99,7 @@ FROM requests
 GROUP BY day;
 ```
 
-Behind the scenes, each refresh writes into a fresh staging table and swaps it atomically — readers never see an empty or half-built table.
-
-Trigger a manual refresh without blocking readers, or pause the schedule during maintenance:
+Each refresh writes into a staging table and swaps atomically so readers never see partial state. Trigger manual refreshes or pause/resume schedules:
 
 ```sql
 REFRESH MATERIALIZED VIEW CONCURRENTLY mv_top_days;
@@ -118,7 +108,7 @@ SYSTEM PAUSE REFRESH mv_top_days;
 SYSTEM RESUME REFRESH mv_top_days;
 ```
 
-Check live refresh status, duration, and errors in `system.materialized_view_refreshes`:
+Monitor refresh status, duration, and errors in `system.materialized_view_refreshes`:
 
 ```sql
 SELECT view, status, mode, refresh_count, last_refresh_duration_ms, written_rows, exception
@@ -128,11 +118,11 @@ ORDER BY view;
 
 ## Incremental vs. Refreshable vs. Projection
 
-| Need | Best Fit |
+| Need | Tool |
 | --- | --- |
-| Live dashboards over append-only event streams | Incremental `MATERIALIZED VIEW` (`TO target`) |
-| Complex joins, `UPDATE`/`DELETE` on source, periodic snapshots | Refreshable `MATERIALIZED VIEW` (`REFRESH EVERY`) |
-| Simple `GROUP BY` or second sort order on one table | [`PROJECTION`](../../sql/table-engines.mdx#projections) inside `CREATE TABLE` |
+| Live rollups over append-only streams | Incremental `MATERIALIZED VIEW` (`TO target`) |
+| Multi-table joins, source `UPDATE`/`DELETE`, periodic snapshots | Refreshable `MATERIALIZED VIEW` (`REFRESH EVERY` / `REFRESH AFTER`) |
+| Single-table `GROUP BY` or alternate sort order | [`PROJECTION`](../../sql/table-engines.mdx#projections) inside `CREATE TABLE` |
 
 ## See Also
 

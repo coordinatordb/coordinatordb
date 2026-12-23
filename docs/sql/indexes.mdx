@@ -8,34 +8,32 @@ navigation:
 
 # Indexes
 
-Indexes help CoordinatorDB skip blocks of rows that cannot match your query, instead of reading the whole table.
+Indexes let CoordinatorDB skip blocks of rows that cannot match a query.
 
-A `MergeColumns` table stores rows in sorted blocks of 8,192 rows called <Tooltip headline="Granule" tip="The smallest block of consecutive rows in a MergeColumns part (default 8,192 rows, set by index_step) that a query can skip as a unit.">**granules**</Tooltip>. Indexes keep a small summary for each granule (or group of granules) so queries only read the blocks that might match.
+A `MergeColumns` table stores rows in sorted blocks of 8,192 rows called <Tooltip headline="Granule" tip="The smallest block of consecutive rows in a MergeColumns part (default 8,192 rows, set by index_step) that a query can skip as a unit.">**granules**</Tooltip>. Indexes store a per-granule (or multi-granule) summary so scans read only candidate blocks.
 
 ## Index Types
 
 ### Primary Key Index
 
-Created automatically from a table's `ORDER BY` (or `PRIMARY KEY`). It stores the first key value of each granule, so range and equality filters on the leading sort columns skip non-matching blocks right away.
-
-The primary key only speeds up reads — it does **not** prevent duplicate rows. See [Constraints](./constraints.mdx) if you need unique keys.
+Created automatically from `ORDER BY` (or `PRIMARY KEY`), storing the first key value of each granule for range and equality pruning on leading sort columns. It does **not** enforce uniqueness; see [Constraints](./constraints.mdx) for `UNIQUE` keys.
 
 ### Data Skipping Indexes
 
-Add these indexes to columns that are not at the front of `ORDER BY`:
+Add data skipping indexes to non-leading `MergeColumns` columns:
 
-| Type | What it stores per block | Best for |
+| Type | Stored per block | Best for |
 | --- | --- | --- |
-| `minmax` | Smallest and largest value | Range filters (`<`, `>`, `BETWEEN`) on numbers and dates |
-| `set(N)` | Up to `N` distinct values | `=` and `IN` filters on low-cardinality columns like `status` or `country` |
-| `bloom_filter` | Compact membership filter | `=` and `IN` filters on high-cardinality columns like IDs or tags |
+| `minmax` | Minimum and maximum value | Range filters (`<`, `>`, `BETWEEN`) on numbers and dates |
+| `set(N)` | Up to `N` distinct values | `=` and `IN` on low-cardinality columns (`status`, `country`) |
+| `bloom_filter([p])` | Bloom filter (default false-positive rate `p = 0.025`) | `=` and `IN` on high-cardinality columns (IDs, tags) |
 
 ### Search Indexes
 
-| Type | What It Does | Supported Column |
+| Type | Purpose | Supported Column |
 | --- | --- | --- |
-| `full_text('simple'[, k1, b])` | Word search and relevance ranking with `bm25()`. | One stored `String` column (`MergeColumns`, `Memory`, and `VectorStore`). |
-| `vector_similarity('hnsw', metric, dims[, quantization, connectivity, expansion_add])` | Fast nearest-neighbor search over embedding vectors. | One stored `Array(Float16 \| BFloat16 \| Float32 \| Float64)` column (`MergeColumns`, `Memory`, and `VectorStore`). |
+| `full_text('simple'[, k1, b])` | Term search and BM25 ranking with `bm25()`. | One stored `String` column (`MergeColumns`, `Memory`, `VectorStore`). |
+| `vector_similarity('hnsw', metric, dims[, quantization, connectivity, expansion_add])` | Nearest-neighbor search over embedding vectors. | One stored `Array(Float16 \| BFloat16 \| Float32 \| Float64)` column (`MergeColumns`, `Memory`, `VectorStore`). |
 
 #### Full-Text Search (`full_text` and `bm25`)
 
@@ -65,9 +63,9 @@ Create an HNSW vector index with `vector_similarity('hnsw', metric, dimensions[,
 - **`connectivity`** *(optional)*: graph links per node (default `32`, max `512`).
 - **`expansion_add`** *(optional)*: build-time search width (default `128`, max `3200`).
 
-Query with `ORDER BY cosine_distance(vec, [...]) ASC LIMIT k`. You can tune search recall and filtering with `hnsw_candidate_list_size_for_search` (default `256`), `vector_search_index_fetch_multiplier` (default `1.0`), `vector_search_filter_strategy` (`'auto'` default, `'prefilter'`, or `'postfilter'`), and `max_limit_for_vector_search_queries` (default `100`). In `'auto'` mode, CoordinatorDB checks how selective your `WHERE` filter is and expands candidates automatically so you still get a full `LIMIT` of matching rows.
+Query with `ORDER BY cosine_distance(vec, [...]) ASC LIMIT k`. Search recall and filtering settings: `hnsw_candidate_list_size_for_search` (default `256`), `vector_search_index_fetch_multiplier` (default `1.0`), `vector_search_filter_strategy` (`'auto'` default, `'prefilter'`, or `'postfilter'`), and `max_limit_for_vector_search_queries` (default `100`). In `'auto'` mode, CoordinatorDB estimates `WHERE` selectivity and expands candidates automatically to satisfy `LIMIT`.
 
-For fast approximate vector search without an HNSW graph index, you can also store vectors in a [`QBit`](./data-types/qbit.mdx) column and query with `*_distance_transposed`.
+For approximate vector search without an HNSW index, store vectors in a [`QBit`](./data-types/qbit.mdx) column and query with `*_distance_transposed`.
 
 #### Hybrid Search (`bm25` + `vector_similarity` + `rrf_score`)
 
@@ -153,5 +151,5 @@ Index events.idx_status: granules 1 -> 1
 
 ## Limitations
 
-- Data skipping indexes (`minmax`, `set`, `bloom_filter`) are supported on `MergeColumns` tables. Search indexes (`full_text` and `vector_similarity`) work on `MergeColumns`, `Memory`, and `VectorStore` tables (with `VectorStore` additionally providing automatic Roaring/range payload indexes and inline filter-aware ANN/BM25 execution).
-- Every extra index uses disk space and adds work on `INSERT`. Add indexes only for columns you filter on frequently. See [Indexing Performance](../operations/performance/indexing.mdx) and [Search and Vector Functions](./functions/search-and-vector.mdx) for details.
+- Data skipping indexes (`minmax`, `set`, `bloom_filter`) are used by `MergeColumns`. Search indexes (`full_text`, `vector_similarity`) work on `MergeColumns`, `Memory`, and `VectorStore` (`VectorStore` also builds automatic Roaring/range payload indexes with inline filter-aware ANN/BM25 execution).
+- Each index adds disk usage and `INSERT` overhead. See [Indexing Performance](../operations/performance/indexing.mdx) and [Search and Vector Functions](./functions/search-and-vector.mdx).

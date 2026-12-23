@@ -8,21 +8,21 @@ navigation:
 
 # Distributed Queries
 
-In a multi-shard cluster, you write normal SQL against your tables — CoordinatorDB automatically spreads the work across every shard and streams the combined answer back to you. `system.*` tables and `TEMPORARY` tables always stay local to the node you are connected to.
+In a multi-shard cluster, standard SQL statements against user tables execute across shards and stream merged results back to the client. `system.*` tables and `TEMPORARY` tables remain local to the connected node.
 
-## How CoordinatorDB Runs Clustered Queries
+## Execution Strategies
 
-CoordinatorDB automatically picks the fastest execution plan for each query:
+CoordinatorDB selects one of three execution modes per query:
 
-1. **Direct shard scatter (simple queries)**: filters, `bm25()` text search, `ORDER BY ... LIMIT`, `DISTINCT`, `UNION ALL`, and simple `GROUP BY` (`count`, `sum`, `min`, `max`, `avg`) run directly on every shard and merge as a live stream. Once `LIMIT` is reached, remaining shards stop early.
-2. **Multi-stage distributed execution (complex queries)**: joins (including multi-table `JOIN` and `ASOF JOIN`), views, CTEs, subqueries (`IN`, `EXISTS`, scalar), `GROUP BY` with `ROLLUP`/`CUBE`/`WITH TOTALS`/`COUNT(DISTINCT)`, window functions with `QUALIFY`, `DISTINCT ON`, `LIMIT BY`, `INTERSECT`/`EXCEPT`, and `WITH FILL` are split into parallel stages across shards:
-   - Small tables (at or below `shuffle_broadcast_threshold_bytes`) are **broadcast** so large tables stay completely local.
-   - Larger inputs are **hash-partitioned** directly between shards using compressed columnar blocks, spilling to disk automatically if an exchange buffer exceeds `<shuffle_buffer_bytes>`.
-3. **Coordinator fallback**: if you set `distributed_execution_mode = 'coordinator'` (or a table exists only on a subset of nodes), the node you connected to streams matching rows from each shard directly.
+1. **Direct shard scatter**: filters, `bm25()` full-text search, `ORDER BY ... LIMIT`, `DISTINCT`, `UNION ALL`, and simple `GROUP BY` (`count`, `sum`, `min`, `max`, `avg`) execute directly on each shard and merge as a stream. Reaching `LIMIT` cancels remaining shard streams early.
+2. **Multi-stage distributed execution**: joins (including multi-table `JOIN` and `ASOF JOIN`), views, CTEs, subqueries (`IN`, `EXISTS`, scalar), `GROUP BY` with `ROLLUP`/`CUBE`/`WITH TOTALS`/`COUNT(DISTINCT)`, window functions with `QUALIFY`, `DISTINCT ON`, `LIMIT BY`, `INTERSECT`/`EXCEPT`, and `WITH FILL` execute as parallel stages across shards:
+   - Join inputs at or below `shuffle_broadcast_threshold_bytes` are **broadcast** so larger inputs stay local.
+   - Larger inputs are **hash-partitioned** directly between shards as compressed columnar blocks, spilling to disk when an exchange inbox exceeds `<shuffle_buffer_bytes>`.
+3. **Coordinator fallback**: when `distributed_execution_mode = 'coordinator'` (or when a table exists only on a subset of nodes), the connected node streams matching rows from each shard directly.
 
-## Inspecting a Distributed Plan
+## Inspecting Distributed Plans
 
-Run [`EXPLAIN`](../sql/statements/explain.mdx) on a clustered `SELECT` to inspect stages and exchange strategies (broadcast vs hash shuffle):
+Use [`EXPLAIN`](../sql/statements/explain.mdx) on a clustered `SELECT` to inspect stages and exchange strategies (broadcast vs. hash shuffle):
 
 ```sql
 EXPLAIN
@@ -36,9 +36,9 @@ LIMIT 10;
 
 ## Writes Across Shards
 
-- **`INSERT ... VALUES` and `INSERT ... FORMAT`**: sent as a whole to one shard chosen by `<placement>`.
-- **`INSERT ... SELECT` and `CREATE TABLE ... AS SELECT`**: streams ~1 MiB chunks from the query directly into shards without buffering the whole result in RAM.
-- **`UPDATE`, `DELETE`, and `TRUNCATE`**: run across all shards (and automatically use an atomic 2PC [transaction](../sql/statements/transactions.mdx) when `<on_node_error>fail</on_node_error>` is configured).
+- **`INSERT ... VALUES` and `INSERT ... FORMAT`**: routed to a single shard chosen by `<placement>`.
+- **`INSERT ... SELECT` and `CREATE TABLE ... AS SELECT`**: streams ~1 MiB chunks from the query directly into target shards without buffering the full result in RAM.
+- **`UPDATE`, `DELETE`, and `TRUNCATE`**: broadcast across all shards; wrapped in an atomic 2PC [transaction](../sql/statements/transactions.mdx) when `<on_node_error>fail</on_node_error>` is configured.
 
 ## Tuning Settings
 
@@ -47,7 +47,7 @@ Set per session with `SET` or per query with `SETTINGS` (see [Configuration](../
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
 | `distributed_execution_mode` | enum | `'auto'` | Distributed engine: `'auto'` (multi-stage with fallback), `'dag'` (require multi-stage), or `'coordinator'` (stream shard scans to one coordinator). |
-| `distributed_join_mode` | enum | `'auto'` | Join exchange strategy: `'auto'` (choose broadcast vs hash shuffle from table sizes), `'shuffle'`, `'broadcast'`, or `'coordinator'`. |
+| `distributed_join_mode` | enum | `'auto'` | Join exchange strategy: `'auto'` (broadcast vs. hash shuffle from table sizes), `'shuffle'`, `'broadcast'`, or `'coordinator'`. |
 | `distributed_group_by_mode` | enum | `'auto'` | Distributed `GROUP BY` strategy: `'auto'`, `'shuffle'` (hash-partitioned), `'scatter'` (partial shard aggregation), or `'coordinator'`. |
 | `cluster_compression` | enum | `'lz4'` | Overrides `<cluster><defaults><compression>` for inter-shard blocks: `'lz4'`, `'zstd'`, or `'none'`. |
 | `shuffle_broadcast_threshold_bytes` | integer (`>= 0`) | `16777216` (16 MiB) | Overrides `<cluster><defaults><shuffle_broadcast_threshold_bytes>`. Join inputs at or below this size are broadcast; `0` disables broadcast selection. |

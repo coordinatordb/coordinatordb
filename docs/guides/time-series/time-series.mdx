@@ -8,11 +8,7 @@ navigation:
 
 # Analyze Time-Series Data
 
-Sensor readings, server metrics, and price ticks rarely arrive on a clean clock grid — measurements show up at uneven times, gaps happen when devices go quiet, and related events never share the exact same second.
-
-CoordinatorDB has built-in SQL tools for all of these without messy self-joins.
-
-Start with a few temperature readings from a sensor:
+CoordinatorDB provides built-in SQL primitives for time-series bucketing (`time_bucket`), gap filling (`WITH FILL`, `LOCF`, `STALENESS`), rolling windows (`OVER`), and nearest-timestamp joins (`ASOF JOIN`).
 
 ```sql
 CREATE TABLE readings (
@@ -30,7 +26,7 @@ INSERT INTO readings VALUES
 
 ## 1. Group Timestamps into Fixed Buckets
 
-Use `time_bucket()` to round every timestamp down to a 10-minute bucket and compute averages:
+Round timestamps down to 10-minute buckets with `time_bucket()`:
 
 ```sql
 SELECT
@@ -50,11 +46,11 @@ ORDER BY bucket;
 | 2026-06-01 10:30:00 | 25 |
 :::
 
-Notice the missing `10:20:00` bucket — no reading arrived during those 10 minutes.
+The `10:20:00` bucket is absent because no reading arrived in that interval.
 
 ## 2. Fill Missing Gaps with `WITH FILL` and `LOCF`
 
-Charts and dashboards usually need every time slot present. Add `WITH FILL STEP` to `ORDER BY` to insert the missing bucket automatically, and `INTERPOLATE (... AS LOCF)` to carry forward the last real reading:
+Insert missing buckets with `ORDER BY ... WITH FILL STEP` and carry forward the last non-`NULL` value with `INTERPOLATE (... AS LOCF)`:
 
 ```sql
 SELECT
@@ -76,11 +72,11 @@ INTERPOLATE (avg_temp AS LOCF);
 | 2026-06-01 10:30:00 | 25 |
 :::
 
-If a sensor can go offline for hours and you do not want to carry forward stale values forever, add `STALENESS INTERVAL 20 MINUTE` right after `STEP` to stop filling once a gap gets too long.
+Add `STALENESS INTERVAL 20 MINUTE` after `STEP` to stop filling long outages (see [Fill Missing Gaps with WITH FILL and STALENESS](./fill-missing-gaps-with-staleness.mdx)).
 
 ## 3. Compute a Rolling Average
 
-Use a window function (`OVER`) to smooth noisy readings across the current row and the previous row:
+Compute a rolling average across the current and previous row with `OVER`:
 
 ```sql
 SELECT
@@ -106,7 +102,7 @@ ORDER BY ts;
 
 ## 4. Match Nearest Timestamps with `ASOF JOIN`
 
-Often you want to enrich one stream of events with the latest known value from another table — like matching each trade with the most recent quote before it.
+Match each trade with the latest quote at or before its timestamp (`t.ts >= q.ts`) using `ASOF LEFT JOIN`:
 
 ```sql
 CREATE TABLE quotes (
@@ -129,8 +125,6 @@ INSERT INTO trades VALUES
     ('ACME', '2026-06-01 10:02:00', 10),
     ('ACME', '2026-06-01 10:06:00', 5);
 ```
-
-`ASOF LEFT JOIN` finds the single closest quote at or before each trade's timestamp (`t.ts >= q.ts`):
 
 ```sql
 SELECT t.sym, t.ts, t.qty, q.price AS latest_quote

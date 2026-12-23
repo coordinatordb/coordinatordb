@@ -1,6 +1,6 @@
 ---
 title: "Public Records and Open Data"
-description: "UN demographic workbooks, UK property transactions, retail orders, climate and energy records, and global food catalogs to explore in CoordinatorDB."
+description: "UN demographic workbooks, UK property transactions, retail orders, climate and energy records, and global food catalogs in CoordinatorDB."
 language: en
 navigation:
   label: "Public records & open data"
@@ -8,22 +8,12 @@ navigation:
 
 # Public Records and Open Data
 
-Open demographic spreadsheets, property registries, retail invoices, climate/energy records, and packaged food catalogs loaded directly from URLs.
+Demographic workbooks, property registries, retail invoices, climate and energy series, and packaged food catalogs loaded via `url()`.
 
-<Columns cols={2}>
-  <Card title="UN World Population Prospects 2024" icon="table" href="./un-population.mdx">
-    21,978 rows. Multi-sheet Excel workbook with 1950–2023 demographics and 2050 projections.
-  </Card>
-  <Card title="UCI Online Retail" icon="package" href="./uci-online-retail.mdx">
-    541,909 rows. UK retail invoice line items (Excel inside ZIP) across 38 countries.
-  </Card>
-  <Card title="UK Property Price Paid 2024" icon="blocks" href="./uk-property-prices.mdx">
-    932,974 rows. Residential and commercial property sales in England and Wales.
-  </Card>
-  <Card title="OWID Global CO₂ and Energy" icon="chart-bar" href="./owid-climate.mdx">
-    56K + 23K rows. Linked country-level emissions and electricity mix series.
-  </Card>
-  <Card title="Open Food Facts Products" icon="database" href="./open-food-facts.mdx">
-    1.5 GB. Global packaged food catalog for full-text search and nutrition queries.
-  </Card>
-</Columns>
+| Dataset | Rows / Size | Format | Description |
+| --- | --- | --- | --- |
+| [UN World Population Prospects 2024](./un-population.mdx) | 21,978 rows + projections (24.9 MB) | `xlsx` | Multi-sheet workbook with 1950–2023 demographics and 2050 projections |
+| [UCI Online Retail](./uci-online-retail.mdx) | 541,909 rows (22.6 MB) | `zip` (`xlsx`) | UK retail invoice line items across 38 countries |
+| [UK Property Price Paid 2024](./uk-property-prices.mdx) | 932,974 rows (155.2 MB) | `csv` | Residential and commercial property sales in England and Wales |
+| [OWID Global CO₂ and Energy](./owid-climate.mdx) | 56.3K + 23.4K rows (23.3 MB) | `csv_with_column_names` | Linked country-level emissions and electricity mix series (2 files) |
+| [Open Food Facts Products](./open-food-facts.mdx) | 1.46 GB compressed (211 cols) | `tsv_with_column_names` + gzip | Global packaged food catalog for full-text search and nutrition queries |

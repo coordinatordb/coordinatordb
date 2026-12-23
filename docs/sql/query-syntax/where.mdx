@@ -68,13 +68,9 @@ ORDER BY id;
 
 ## Rules
 
-- A `WHERE` condition must evaluate to `Bool` or a numeric value (`Int8`..`Int64`, `UInt8`..`UInt64`, `Float32`, `Float64`, or `Nullable` of one). Non-zero values are true; `0`, `false`, and `NULL` are filtered out.
-- Strings and dates cannot be used directly as a condition — compare them explicitly (for example, `WHERE status != ''`).
+- A `WHERE` condition must evaluate to `Bool` or a native numeric value (`Int8`..`Int64`, `UInt8`..`UInt64`, `Float16`, `Float32`, `Float64`, or `Nullable` / `LowCardinality` of one). Non-zero values are true; `0`, `false`, and `NULL` are filtered out.
+- Strings, dates, `Decimal`, `BFloat16`, and wide integers (`Int128`/`UInt128` and wider) cannot be used directly as a condition — compare them explicitly (for example, `WHERE status != ''`).
 - Aggregate and window functions cannot be used in `WHERE`. Use [`HAVING`](./having.mdx) to filter groups and [`QUALIFY`](./qualify.mdx) to filter window results.
 - On `MergeColumns` tables, `WHERE` filters on the `ORDER BY` key or [indexed columns](../indexes.mdx) automatically skip blocks of rows that cannot match.
 
-## See Also
-
-- [Comparisons](../expressions/comparison-operators.mdx)
-- [Logical Operators](../expressions/logical-operators.mdx)
-- [IN Operator](../expressions/in.mdx)
+See [Comparisons](../expressions/comparison-operators.mdx) and [Logical Operators](../expressions/logical-operators.mdx).

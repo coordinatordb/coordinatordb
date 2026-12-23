@@ -8,15 +8,15 @@ navigation:
 
 # Work with JSON, Arrays, and Maps
 
-Not all data fits into flat rows of numbers and strings. CoordinatorDB gives you three built-in ways to store structured values cleanly without messy string splitting:
+CoordinatorDB provides three structured column types:
 
-- **`JSON`** — flexible objects where fields can differ from row to row.
-- **`Array(T)`** — ordered lists of items of the same type.
-- **`Map(K, V)`** — typed key-value pairs (like tags or labels).
+- **`JSON`** — flexible objects whose fields vary across rows.
+- **`Array(T)`** — ordered lists of elements of type `T`.
+- **`Map(K, V)`** — typed key-value pairs.
 
 ## 1. Store and Query Native `JSON`
 
-You can query fields inside a `JSON` column directly with dot notation (`payload.user.name`). Give type hints for fields you query often, and `SKIP` noisy subtrees you do not need:
+Query `JSON` fields with dot notation (`payload.user.name`), declare typed paths for frequently queried fields, and exclude unused subtrees with `SKIP`:
 
 ```sql
 CREATE TABLE events (
@@ -44,11 +44,11 @@ ORDER BY id;
 | 2 | 102 | NULL | 19 |
 :::
 
-Need to sort or index on a JSON field? Extract it into a stored `REALIZED` column (for example, `user_id UInt64 REALIZED payload.user.id`) and put that column in `ORDER BY`.
+To sort or index on a JSON field, extract it into a stored `REALIZED` column (for example, `user_id UInt64 REALIZED payload.user.id`) and include that column in `ORDER BY`.
 
 ## 2. Transform Arrays Inline with Lambdas
 
-Instead of unpacking an array just to filter or double its items, pass an arrow lambda (`x -> ...`) to `array_map` or `array_filter`:
+Pass an arrow lambda (`x -> ...`) to `array_map` or `array_filter` to transform arrays without unfolding rows:
 
 ```sql
 CREATE TABLE posts (
@@ -80,7 +80,7 @@ ORDER BY id;
 
 ## 3. Turn Array Items into Rows with `ARRAY JOIN`
 
-When you want to count how many posts use each tag, unpack the array into one row per element with `ARRAY JOIN`:
+Unpack an array into one row per element with `ARRAY JOIN`:
 
 ```sql
 SELECT tag, count() AS posts_count
@@ -99,11 +99,11 @@ ORDER BY posts_count DESC, tag ASC;
 | tips | 1 |
 :::
 
-Use `LEFT ARRAY JOIN` instead of `ARRAY JOIN` when you want to keep rows whose array is empty (like post `3` above).
+Use `LEFT ARRAY JOIN` to retain rows with empty arrays (such as post `3`).
 
 ## 4. Store Labels in a `Map`
 
-Use `Map(String, String)` when every row has a set of typed labels (like cloud tags or HTTP headers):
+Store per-row key-value labels in `Map(String, String)`:
 
 ```sql
 CREATE TABLE servers (
@@ -130,7 +130,7 @@ ORDER BY host;
 | web-2 | staging | 0 |
 :::
 
-You can also transform maps inline with `map_filter((k, v) -> v = 'prod', labels)` or `map_apply(...)`.
+Transform maps inline with `map_filter((k, v) -> v = 'prod', labels)` or `map_apply(...)`.
 
 ## See Also
 

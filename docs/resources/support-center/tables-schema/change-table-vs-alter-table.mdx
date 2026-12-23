@@ -13,7 +13,7 @@ CoordinatorDB uses `CHANGE TABLE` to modify an existing table's columns, indexes
 
 ## Add, rename, modify, or drop columns
 
-Column operations always include the `COLUMN` keyword:
+Include `COLUMN` for `ADD COLUMN` and `MODIFY COLUMN` (`COLUMN` is optional for `RENAME` and `DROP`):
 
 ```sql
 CHANGE TABLE events

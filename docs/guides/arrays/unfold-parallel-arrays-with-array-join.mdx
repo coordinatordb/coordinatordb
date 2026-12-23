@@ -8,11 +8,9 @@ navigation:
 
 # Unfold Parallel Arrays with ARRAY JOIN
 
-Lambdas work great inside a single row, but sometimes you need to group across **all** rows by an element inside an array, or join array items to another table. `ARRAY JOIN` unfolds one or more array columns into separate rows, and collection aggregates (`groupArray`, `groupUniqArray`) pack rows right back into arrays.
+`ARRAY JOIN` unfolds one or more array columns into rows for cross-row aggregation or joins. `groupArray` and `groupUniqArray` collect rows back into arrays.
 
 ## Sample Data
-
-Here is an orders table storing parallel arrays of purchased items and their quantities. Order `103` has empty arrays so we can see how `ARRAY JOIN` and `LEFT ARRAY JOIN` treat missing items:
 
 ```sql
 CREATE TABLE orders (
@@ -30,7 +28,7 @@ INSERT INTO orders VALUES
 
 ## 1. Unfold Parallel Arrays Together
 
-List two or more equal-length arrays in the same `ARRAY JOIN` clause to zip them element by element (item 1 with qty 1, item 2 with qty 2, and so on):
+List equal-length arrays in one `ARRAY JOIN` clause to zip them element by element:
 
 ```sql
 SELECT
@@ -55,7 +53,7 @@ ORDER BY order_id, item, qty;
 | 102 | Ben | tea | 2 |
 :::
 
-Once unfolded, you can `GROUP BY item` like any normal flat table:
+Aggregate unfolded rows with `GROUP BY`:
 
 ```sql
 SELECT
@@ -77,13 +75,12 @@ ORDER BY total_units DESC, item ASC;
 | tea | 2 |
 :::
 
-Keep two rules in mind:
-- Parallel arrays in one `ARRAY JOIN` must have the same length on every row, or CoordinatorDB raises `SIZES_OF_ARRAYS_DONT_MATCH`.
-- Putting two **separate** `ARRAY JOIN` clauses back to back (`ARRAY JOIN a AS x ARRAY JOIN b AS y`) produces a Cartesian product of every combination instead of zipping them by position.
+- Parallel arrays in one `ARRAY JOIN` must have equal length per row (otherwise `SIZES_OF_ARRAYS_DONT_MATCH`).
+- Separate consecutive `ARRAY JOIN` clauses (`ARRAY JOIN a AS x ARRAY JOIN b AS y`) produce a Cartesian product instead of zipping by position.
 
 ## 2. Keep Empty Arrays with `LEFT ARRAY JOIN`
 
-Notice that order `103` (`Cara`) disappeared above because her arrays are empty. Switch to `LEFT ARRAY JOIN` when you want to keep rows with empty arrays — CoordinatorDB emits one row filled with each element type's default (`''` for `String`, `0` for numbers):
+`LEFT ARRAY JOIN` retains rows with empty arrays (order `103`), emitting one row with each element type's default (`''` for `String`, `0` for numbers):
 
 ```sql
 SELECT
@@ -111,7 +108,7 @@ ORDER BY order_id, item, qty;
 
 ## 3. Fold Rows Back into Arrays (`groupArray`, `groupUniqArray`)
 
-After filtering, joining, or deduplicating unfolded rows, you can collect them back into arrays per group using `groupArray` (keeps duplicates) or `groupUniqArray` (keeps each value once). Both names are **case-sensitive**:
+Collect rows into arrays per group with `groupArray` (keeps duplicates) or `groupUniqArray` (distinct values). Both names are **case-sensitive**:
 
 ```sql
 SELECT
@@ -134,11 +131,11 @@ ORDER BY customer;
 | Ben | `['mug','tea']` | `['mug','tea']` | 5 |
 :::
 
-You can cap the output size to keep memory bounded on huge groups by passing a parameter in the first parentheses — for example, `groupArray(10)(item)` keeps at most 10 items per group, and `groupArraySorted(3)(item)` keeps the 3 smallest sorted items.
+Bound per-group output size with a parameter: `groupArray(10)(item)` keeps at most 10 items per group, and `groupArraySorted(3)(item)` keeps the 3 smallest sorted items.
 
 ## 4. Expand a Standalone Array Expression
 
-When you do not have a table column and just want to expand an inline array expression into rows, use `array_expand_rows`:
+Expand an inline array expression into rows with `array_expand_rows`:
 
 ```sql
 SELECT array_expand_rows(['north', 'south', 'west']) AS region;

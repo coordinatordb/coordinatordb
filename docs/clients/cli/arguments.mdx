@@ -70,7 +70,7 @@ coordinator-db [--tcp] [CONNECTION_STRING] [--query SQL | --queries-file PATH | 
 
 ## Health Probes (`coordinator-db ping`)
 
-`coordinator-db ping` is a lightweight blocking health probe built for container `HEALTHCHECK`s and Kubernetes probes without requiring `curl` or a shell:
+Blocking health probe for container `HEALTHCHECK` and Kubernetes probes without `curl` or a shell:
 
 ```bash
 # Default HTTP probe (http://127.0.0.1:24702/ping, 5s timeout)
@@ -99,7 +99,7 @@ coordinator-db \
   --query "SELECT * FROM events" > events.parquet
 ```
 
-Setting names are case-sensitive and validated before connecting. See [Configuration](../../operations/configuration/overview.mdx) for the full list of all 47 query settings.
+Setting names are case-sensitive and validated before connecting. See [Configuration](../../operations/configuration/overview.mdx) for all 61 query settings.
 
 ## Environment Variables
 

@@ -47,35 +47,15 @@ ORDER BY kind;
 
 ## Documentation Sections
 
-<Columns cols={2}>
-  <Card title="Installation" icon="download" href="./get-started/installation.mdx">
-    Install the single `coordinator-db` binary, multi-arch Docker image, Kubernetes Helm chart, Homebrew package, or build from source.
-  </Card>
-  <Card title="Quickstart" icon="rocket" href="./get-started/quickstart.mdx">
-    Start a local server, create a table, insert rows, and run your first SQL queries.
-  </Card>
-  <Card title="SQL Reference" icon="book-open" href="./sql/introduction.mdx">
-    Statements, query syntax, data types, expressions, functions, and SQL dialect behavior.
-  </Card>
-  <Card title="Import & Export" icon="files" href="./sql/formats/index.mdx">
-    Local files, URLs, S3/R2, CSV, JSON, Parquet, Excel, Arrow, and bulk `INSERT`.
-  </Card>
-  <Card title="Client APIs" icon="code" href="./clients/overview.mdx">
-    Go, JavaScript / TypeScript, Rust, and JDBC clients, SQL IDEs, interactive CLI, HTTP API, and Playground.
-  </Card>
-  <Card title="Operations" icon="settings" href="./operations/overview.mdx">
-    Server setup, clustering, performance tuning, `config.xml`, RBAC security, and backups.
-  </Card>
-  <Card title="Development & Internals" icon="wrench" href="./dev/overview.mdx">
-    Building from source, storage architecture, and benchmarks.
-  </Card>
-  <Card title="Troubleshooting" icon="bug" href="./troubleshooting.mdx">
-    Diagnostics and fixes for common server, query, memory, and connection issues.
-  </Card>
-  <Card title="AI Setup" icon="sparkles" href="./ai/agent-setup.mdx">
-    Configure AI coding agents and install CoordinatorDB Agent Skills in one prompt.
-  </Card>
-  <Card title="Documentation MCP Server" icon="network" href="./ai/coordinator-mcp-server.mdx">
-    Connect Cursor, Claude Code, Codex, or VS Code to the read-only documentation MCP server.
-  </Card>
-</Columns>
+| Section | Contents |
+| --- | --- |
+| [Installation](./get-started/installation.mdx) | Single `coordinator-db` binary, multi-arch Docker image, Helm chart, Homebrew, or building from source |
+| [Quickstart](./get-started/quickstart.mdx) | Start a local server, create a table, insert rows, and run SQL queries |
+| [SQL Reference](./sql/introduction.mdx) | Statements, query syntax, data types, expressions, functions, and SQL dialect behavior |
+| [Import & Export](./sql/formats/index.mdx) | Local files, URLs, S3/R2, CSV, JSON, Parquet, Excel (`xlsx`), Arrow, and bulk `INSERT` |
+| [Client APIs](./clients/overview.mdx) | Go, JavaScript / TypeScript, Rust, and JDBC clients, SQL IDEs, CLI, HTTP API, and Playground |
+| [Operations](./operations/overview.mdx) | Server setup, clustering, performance tuning, `config.xml`, RBAC security, and backups |
+| [Development & Internals](./dev/overview.mdx) | Building from source, architecture, and benchmarks |
+| [Troubleshooting](./troubleshooting.mdx) | Diagnostics and fixes for startup, query, memory, and cluster errors |
+| [AI Setup](./ai/agent-setup.mdx) | Configure AI coding agents and install Agent Skills |
+| [Documentation MCP Server](./ai/coordinator-mcp-server.mdx) | Connect Cursor, Claude Code, Codex, or VS Code to the read-only docs MCP server |

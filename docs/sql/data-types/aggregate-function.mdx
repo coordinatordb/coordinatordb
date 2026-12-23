@@ -8,7 +8,7 @@ navigation:
 
 # AggregateFunction and SimpleAggregateFunction
 
-When you pre-aggregate data in a summary table or [materialized view](../statements/create-materialized-view.mdx), some metrics — like averages (`avg`) or distinct counts (`uniq`) — cannot be combined from plain final numbers. CoordinatorDB lets you store the intermediate state directly in a column and merge those states later.
+Store intermediate aggregate states in table columns so rollups and [materialized views](../statements/create-materialized-view.mdx) can merge non-decomposable metrics (such as `avg` or `uniq`) incrementally.
 
 ## `AggregateFunction(func[(params)], ArgType1, ...)`
 
@@ -52,11 +52,8 @@ CREATE TABLE hourly_peaks (
 
 ## Notes
 
-- Default values: empty ("no rows yet") state for `AggregateFunction`, and `ArgType`'s normal default for `SimpleAggregateFunction`.
-- Neither type can be used in `PRIMARY KEY`, `UNIQUE`, or skipping index keys.
-- You can inspect a stored `AggregateFunction` state as hex with `hex_encode(col)`.
+- Default values: empty ("no rows yet") state for `AggregateFunction`, and `ArgType`'s default for `SimpleAggregateFunction`.
+- Neither type can be used in table `ORDER BY` (sorting key), `PRIMARY KEY`, `UNIQUE`, or skipping index keys. `AggregateFunction` also cannot be used in query `ORDER BY` or wrapped in `Nullable(...)`.
+- Inspect a stored `AggregateFunction` state as hex with `hex_encode(col)`.
 
-## See Also
-
-- [Aggregate Functions and Combinators](../functions/aggregates.mdx)
-- [CREATE MATERIALIZED VIEW](../statements/create-materialized-view.mdx)
+See [Aggregate Functions and Combinators](../functions/aggregates.mdx) for `-State` and `-Merge` combinators.

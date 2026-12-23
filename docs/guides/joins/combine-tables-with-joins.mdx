@@ -8,9 +8,9 @@ navigation:
 
 # Combine Tables with Joins
 
-Real databases keep different things in separate tables — customers in one table, orders in another. A `JOIN` connects rows from two tables side by side so you can query them together.
+Combine rows across tables using `INNER`, `LEFT`, `RIGHT`, `FULL`, and `CROSS` joins, or match shared column names with `USING`.
 
-Start with a small `customers` table and an `orders` table (including one customer with no orders and one order whose customer ID is missing):
+## Setup
 
 ```sql
 CREATE TABLE customers (
@@ -37,9 +37,9 @@ INSERT INTO orders VALUES
     (104, 99, 45);
 ```
 
-## 1. Keep Only Matching Rows (`INNER JOIN`)
+## `INNER JOIN`
 
-`INNER JOIN` (or just `JOIN`) returns pairs of rows that match on both sides. Unmatched customers and unmatched orders are left out:
+Returns only pairs that match on both sides (`JOIN` is shorthand for `INNER JOIN`):
 
 ```sql
 SELECT c.name, o.order_id, o.total
@@ -57,11 +57,9 @@ ORDER BY o.order_id;
 | Bob | 103 | 250 |
 :::
 
-Alice placed two orders, so she appears twice. Carol (no orders) and order `104` (unknown customer `99`) are excluded.
+## `LEFT JOIN`
 
-## 2. Keep Every Left Row (`LEFT JOIN`)
-
-`LEFT JOIN` keeps every row from the left table (`customers`), even if there is no matching order. Missing columns on the right become `NULL`:
+Keeps every row from the left table and fills unmatched right columns with `NULL`:
 
 ```sql
 SELECT c.name, o.order_id, o.total
@@ -80,11 +78,9 @@ ORDER BY c.customer_id, o.order_id;
 | Carol | NULL | NULL |
 :::
 
-## 3. Keep Right Rows or Both Sides (`RIGHT JOIN` and `FULL JOIN`)
+## `RIGHT JOIN` and `FULL JOIN`
 
-`RIGHT JOIN` is the mirror image of `LEFT JOIN`: it keeps every row from the right table (`orders`) and fills unmatched left columns with `NULL`.
-
-`FULL JOIN` keeps **every** row from both tables — useful when auditing two tables for missing IDs on either side:
+`RIGHT JOIN` keeps every row from the right table and fills unmatched left columns with `NULL`. `FULL JOIN` keeps all rows from both tables:
 
 ```sql
 SELECT c.name, o.order_id, o.total
@@ -104,9 +100,9 @@ ORDER BY c.customer_id NULLS LAST, o.order_id NULLS LAST;
 | NULL | 104 | 45 |
 :::
 
-## 4. Shorten Equal Column Names with `USING`
+## `USING`
 
-When both tables share the same key column name (`customer_id`), replace `ON c.customer_id = o.customer_id` with `USING (customer_id)`. The join key appears once without needing a table prefix:
+When both tables share the same join key name, `USING (col)` replaces `ON a.col = b.col` and emits the key column once without requiring a table qualifier:
 
 ```sql
 SELECT customer_id, c.name, o.order_id, o.total
@@ -124,9 +120,9 @@ ORDER BY o.order_id;
 | 2 | Bob | 103 | 250 |
 :::
 
-## 5. Build Every Combination (`CROSS JOIN`)
+## `CROSS JOIN`
 
-`CROSS JOIN` pairs every row on the left with every row on the right. There is no `ON` condition — it is great for generating grids like product variants or date-by-region calendars:
+Produces the Cartesian product of both tables (no `ON` clause; output row count is `left_rows * right_rows`):
 
 ```sql
 SELECT s.size, c.color
@@ -143,8 +139,6 @@ ORDER BY s.size, c.color;
 | S | blue |
 | S | red |
 :::
-
-Watch table sizes before using `CROSS JOIN`: a 1,000-row table crossed with a 1,000-row table produces 1,000,000 rows.
 
 ## See Also
 

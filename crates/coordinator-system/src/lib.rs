@@ -57,7 +57,7 @@ pub use os::{hostname, random_bytes, thread_id};
 pub use process_list::{
     ClientInfo, INTERFACE_BACKGROUND, INTERFACE_HTTP, INTERFACE_LOCAL, INTERFACE_TCP, ProcessList,
     ProfileEvent, QueryCancellation, QueryGuard, QueryId, QueryInfo, QueryStatus, QueryThreadGuard,
-    SystemProcess,
+    SystemProcess, interface_name,
 };
 pub use registry::{DATABASE, SystemTableId, all, lookup};
 pub use scan::SystemScan;

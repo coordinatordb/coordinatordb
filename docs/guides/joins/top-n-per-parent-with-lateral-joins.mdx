@@ -8,11 +8,9 @@ navigation:
 
 # Attach Top-N Rows per Parent with LATERAL Joins
 
-A normal subquery in `FROM` cannot read columns from another table in the same `FROM` clause. Adding `LATERAL` lifts that restriction: the subquery runs with access to each row from the table before it.
+`LATERAL` allows a subquery in `FROM` to reference columns from preceding tables, enabling per-parent top-N lookups and aggregations.
 
-This makes `LATERAL` ideal for a common task: "For every customer, attach their 2 most recent orders — and still keep customers who have none."
-
-Start with `customers` and `orders`:
+## Setup
 
 ```sql
 CREATE TABLE customers (
@@ -39,9 +37,9 @@ INSERT INTO orders VALUES
     (104, 2, '2026-06-02 16:00:00', 200);
 ```
 
-## 1. Latest 2 Orders per Customer (`LEFT JOIN LATERAL`)
+## Latest N Rows per Parent (`LEFT JOIN LATERAL`)
 
-Write a subquery that filters `orders` using `c.customer_id`, sorts newest first, and takes `LIMIT 2`. Because the filtering already happens inside the subquery, finish the join with `ON true`:
+Attach up to 2 most recent orders per customer while keeping customers with zero orders (`ON true` since correlation happens in `WHERE`):
 
 ```sql
 SELECT
@@ -69,11 +67,9 @@ ORDER BY c.customer_id, recent.placed_at DESC NULLS LAST;
 | Carol | NULL | NULL | NULL |
 :::
 
-Alice has three orders, so only her two newest (`103` and `102`) are attached. Carol has zero orders, and `LEFT JOIN LATERAL` still keeps her in the output with `NULL`s.
+## Drop Parents with No Matches (`INNER JOIN LATERAL`)
 
-## 2. Drop Parents with No Matches (`INNER JOIN LATERAL`)
-
-If you only want customers who actually have at least one matching order, switch `LEFT JOIN LATERAL` to `INNER JOIN LATERAL` (or `CROSS JOIN LATERAL` without `ON true`):
+Use `INNER JOIN LATERAL ... ON true` (or `CROSS JOIN LATERAL` without `ON`) to exclude parents without matching child rows:
 
 ```sql
 SELECT
@@ -99,9 +95,9 @@ ORDER BY c.customer_id, recent.order_id DESC;
 | Bob | 104 | 200 |
 :::
 
-## 3. Aggregate Each Parent's Top-N Slice
+## Aggregate Each Parent's Top-N Slice
 
-Because a `LATERAL` subquery is a full `SELECT`, you can also summarize the top-N rows into one number per parent — for instance, each customer's average spend across their 2 most recent orders:
+Summarize each parent's top-N rows inside the `LATERAL` subquery (`avg()` over an empty group returns `nan`):
 
 ```sql
 SELECT
@@ -129,10 +125,10 @@ ORDER BY c.customer_id;
 | Carol | nan |
 :::
 
-## When to Use `LATERAL` vs `LIMIT n BY`
+## `LATERAL` vs `LIMIT n BY`
 
-- Use **`LIMIT n BY`** (or `QUALIFY row_number() ... <= n`) when you are querying a single table and want the top rows per group.
-- Use **`LEFT JOIN LATERAL`** when you start from a parent table, want to keep parents with zero child rows, or need a custom per-parent subquery.
+- Use `LIMIT n BY` (or `QUALIFY row_number() ... <= n`) for single-table top-N per group.
+- Use `LEFT JOIN LATERAL` when starting from a parent table, preserving zero-child parents, or running a per-parent subquery.
 
 ## See Also
 

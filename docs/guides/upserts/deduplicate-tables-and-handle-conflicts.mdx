@@ -8,11 +8,9 @@ navigation:
 
 # Deduplicate Tables and Handle Conflicts
 
-Because `MergeColumns` is optimized for fast bulk writes, its `PRIMARY KEY` / `ORDER BY` only sorts data — it does **not** block duplicate keys. You can deduplicate rows cleanly when querying, prevent duplicates on insert, and avoid common `ON CONFLICT` errors.
+`MergeColumns` `PRIMARY KEY` / `ORDER BY` sorts data without rejecting duplicate keys. Deduplicate rows at query time with `DISTINCT ON` or `QUALIFY`, or enforce/resolve conflicts on write with `UNIQUE`, `ON CONFLICT`, and `REPLACE INTO`.
 
-## 1. Deduplicate Rows at Query Time
-
-Suppose a raw import table has multiple versions of the same user record:
+## Query-Time Deduplication
 
 ```sql
 CREATE TABLE raw_profiles (
@@ -28,9 +26,9 @@ INSERT INTO raw_profiles VALUES
     (2, 'bob@example.com', '2026-03-02 09:30:00');
 ```
 
-### Option A: `SELECT DISTINCT ON` (Shortest)
+### `SELECT DISTINCT ON`
 
-Keep the single newest row for each `user_id`. Put the deduplication key first in `ORDER BY`, followed by the tie-breaker:
+Put the deduplication key first in `ORDER BY`, followed by the tie-breaker:
 
 ```sql
 SELECT DISTINCT ON (user_id) user_id, email, updated_at
@@ -45,9 +43,9 @@ ORDER BY user_id ASC, updated_at DESC;
 | 2 | bob@example.com | 2026-03-02 09:30:00 |
 :::
 
-### Option B: `QUALIFY row_number() ... = 1` (Flexible Tie-Breaking)
+### `QUALIFY row_number() ... = 1`
 
-Use `QUALIFY` when you want to sort the final result differently from the deduplication key, or build a clean copy with `CREATE TABLE ... AS SELECT`:
+Use `QUALIFY` when the final `ORDER BY` differs from the deduplication key:
 
 ```sql
 SELECT user_id, email, updated_at
@@ -66,20 +64,16 @@ ORDER BY updated_at DESC;
 | 2 | bob@example.com | 2026-03-02 09:30:00 |
 :::
 
-To persist the cleaned result into a new table in one step, wrap that query in `CREATE TABLE clean_profiles ORDER BY user_id AS SELECT ...`.
+To persist the deduplicated output into a new table, wrap the query in `CREATE TABLE clean_profiles ORDER BY user_id AS SELECT ...`.
 
-## 2. Prevent Duplicates on Write: `Memory` vs `MergeColumns`
+## Write-Time Conflicts: `Memory` vs `MergeColumns`
 
-How conflict detection works depends on the table engine:
-
-| Engine | Enforces Uniqueness on Plain `INSERT`? | What `ON CONFLICT` / `REPLACE INTO` Matches Against |
+| Engine | Plain `INSERT` Uniqueness | `ON CONFLICT` / `REPLACE INTO` Target |
 | --- | --- | --- |
-| `Memory` | Yes, when `UNIQUE` constraint is defined (`UNIQUE_VIOLATION`) | A `UNIQUE` constraint on the table |
-| `MergeColumns` | No (`PRIMARY KEY` is for sorting only) | Explicit `ON CONFLICT (cols)` or the table's `PRIMARY KEY` |
+| `Memory` | Enforced on `UNIQUE` constraints (`UNIQUE_VIOLATION`) | A `UNIQUE` constraint on the table |
+| `MergeColumns` | Not enforced (`PRIMARY KEY` is for sorting) | Explicit `ON CONFLICT (cols)` or the table's `PRIMARY KEY` |
 
-### `Memory` Table with `UNIQUE`
-
-When you want the database to reject accidental duplicates outright, use `ENGINE = Memory` with a `UNIQUE` constraint:
+### `Memory` with `UNIQUE`
 
 ```sql
 CREATE TABLE api_keys (
@@ -89,7 +83,6 @@ CREATE TABLE api_keys (
 
 INSERT INTO api_keys VALUES (1, 'Alice');
 
--- Safe upsert against the UNIQUE key:
 INSERT INTO api_keys VALUES (1, 'Alice Updated'), (2, 'Bob')
 ON CONFLICT (key_id) DO UPDATE SET owner = excluded.owner
 RETURNING key_id, owner;
@@ -102,11 +95,9 @@ RETURNING key_id, owner;
 | 2 | Bob |
 :::
 
-On a `Memory` table with `UNIQUE`, `ON CONFLICT DO NOTHING` and `REPLACE INTO` can omit `(cols)` because CoordinatorDB checks all `UNIQUE` constraints automatically.
+On `Memory` tables with `UNIQUE`, `ON CONFLICT DO NOTHING` and `REPLACE INTO` can omit `(cols)` to check all `UNIQUE` constraints automatically.
 
-### `MergeColumns` Table with `ON CONFLICT (cols)`
-
-For large persistent tables, keep `ENGINE = MergeColumns` and pass explicit conflict key columns when upserting or skipping duplicates:
+### `MergeColumns` with `ON CONFLICT (cols)`
 
 ```sql
 CREATE TABLE profiles (
@@ -130,16 +121,13 @@ RETURNING user_id, email;
 | 2 | bob@example.com |
 :::
 
-## 3. Avoid `CONFLICT_TARGET_REQUIRED` (`1119`)
+## Avoiding `CONFLICT_TARGET_REQUIRED` (`1119`)
 
-CoordinatorDB raises `CONFLICT_TARGET_REQUIRED` (code `1119`) whenever an `ON CONFLICT` or `REPLACE INTO` statement has no valid key to match against. Three mistakes cause it:
+`CONFLICT_TARGET_REQUIRED` (`1119`) occurs when `ON CONFLICT` or `REPLACE INTO` has no valid conflict target:
 
-1. **Omitting `(cols)` in `ON CONFLICT DO UPDATE`**: `DO UPDATE` always requires an explicit column list, on both engines.
-   - Fix: write `ON CONFLICT (id) DO UPDATE SET ...`, not `ON CONFLICT DO UPDATE SET ...`.
-2. **Using `ON CONFLICT` / `REPLACE INTO` on a `Memory` table without a matching `UNIQUE` constraint**: even if you write `ON CONFLICT (id)`, `Memory` requires a `UNIQUE` constraint on those exact columns.
-   - Fix: add `UNIQUE` (or `CONSTRAINT uq_name UNIQUE (col1, col2)`) in `CREATE TABLE ... ENGINE = Memory`.
-3. **Omitting `(cols)` on a `MergeColumns` table created without a `PRIMARY KEY` / `ORDER BY`**: `ON CONFLICT DO NOTHING` and `REPLACE INTO` fall back to the table's `PRIMARY KEY`, so a table with no `PRIMARY KEY` fails unless you pass `(cols)`.
-   - Fix: define `ORDER BY id` / `PRIMARY KEY id` on the table, or specify `ON CONFLICT (id) DO NOTHING`.
+1. **Omitting `(cols)` in `ON CONFLICT DO UPDATE`**: `DO UPDATE` always requires an explicit column list on both engines (`ON CONFLICT (id) DO UPDATE SET ...`).
+2. **Missing matching `UNIQUE` constraint on `Memory`**: `Memory` requires a `UNIQUE` constraint on the exact target columns (`UNIQUE` or `CONSTRAINT uq_name UNIQUE (col1, col2)`).
+3. **Omitting `(cols)` on a `MergeColumns` table with no `PRIMARY KEY` / `ORDER BY`**: `ON CONFLICT DO NOTHING` and `REPLACE INTO` fall back to the `PRIMARY KEY`; define `ORDER BY id` / `PRIMARY KEY id` or pass explicit `ON CONFLICT (id) DO NOTHING`.
 
 ## See Also
 

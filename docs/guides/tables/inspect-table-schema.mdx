@@ -8,9 +8,7 @@ navigation:
 
 # Inspect a Table's Schema
 
-Before querying an unfamiliar table, check what columns it has, what types they store, and how the table is sorted.
-
-Start with a small sample table:
+Sample table used below:
 
 ```sql
 CREATE TABLE orders (
@@ -23,9 +21,9 @@ CREATE TABLE orders (
 ) ORDER BY (customer, id);
 ```
 
-## List Columns and Types
+## List Columns and Types (`DESCRIBE`)
 
-Use `DESCRIBE` (or the shorter `DESC`) to see every column in order:
+Use `DESCRIBE` (or `DESC`):
 
 ```sql
 DESCRIBE orders;
@@ -42,21 +40,17 @@ DESCRIBE orders;
 | total | Float64 | REALIZED | price * qty | | | |
 :::
 
-This shows you right away which columns have default values and which ones are calculated automatically (`REALIZED`).
+## Full Table Definition (`SHOW CREATE TABLE`)
 
-## See the Full `CREATE TABLE` Statement
-
-When you also want to see the engine, `ORDER BY` key, partitions, indexes, or settings, run `SHOW CREATE TABLE`:
+Print the complete `CREATE TABLE` DDL including engine, keys, partitions, indexes, and settings:
 
 ```sql
 SHOW CREATE TABLE orders;
 ```
 
-This prints the exact `CREATE TABLE` SQL that defines `orders`, which you can copy and reuse to create a similar table.
+## Query System Catalogs
 
-## Check Sorting Keys and Storage Details
-
-For filtering across many tables — or when you want to see which columns belong to the sorting or partition key — query the built-in `system.column_catalog` and `system.table_catalog` tables:
+Inspect column key membership in `system.column_catalog`:
 
 ```sql
 SELECT column_name, data_type, used_in_sort_key, used_in_partition_key
@@ -76,7 +70,7 @@ ORDER BY ordinal;
 | total | Float64 | 0 | 0 |
 :::
 
-To check a table's engine and key expressions in one row:
+Inspect engine and key expressions in `system.table_catalog`:
 
 ```sql
 SELECT object_name, engine_name, sort_expression, partition_expression
@@ -90,9 +84,9 @@ WHERE database_name = 'default' AND object_name = 'orders';
 | orders | MergeColumns | customer, id | |
 :::
 
-## Check If a Table Exists
+## Check Table Existence (`EXISTS TABLE`)
 
-In scripts, check whether a table already exists before creating or querying it (`1` means yes, `0` means no):
+Returns `1` if the table exists, `0` otherwise:
 
 ```sql
 EXISTS TABLE orders;

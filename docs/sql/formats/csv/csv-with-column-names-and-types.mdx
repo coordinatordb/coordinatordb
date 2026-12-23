@@ -12,11 +12,9 @@ navigation:
 | :---: | :---: | --- |
 | ✅ | ✅ | — |
 
-## Description
+Reads and writes RFC 4180 CSV preceded by two header rows: column names on line 1 and CoordinatorDB SQL type names on line 2. Because the schema is embedded in the header, reading requires no type inference or `structure` parameter.
 
-The `csv_with_column_names_and_types` format reads and writes RFC 4180 CSV preceded by two header rows: column names on line 1 and exact CoordinatorDB SQL type names on line 2. Because the schema is embedded directly in the file, reading requires no type inference or explicit `structure` parameter.
-
-## Example Usage
+## Examples
 
 ### Reading and Parsing
 
@@ -34,8 +32,6 @@ FROM format(
 | 1 | Ada |
 | 2 | Grace |
 :::
-
-Query a typed CSV export directly from disk:
 
 ```sql
 SELECT *
@@ -66,5 +62,5 @@ Example output:
 
 ## Related
 
-- [`csv`](./csv.mdx) — headerless CSV
+- [`csv`](./csv.mdx) — headerless CSV and quoting/NULL rules
 - [`csv_with_column_names`](./csv-with-column-names.mdx) — CSV with one column-name header row

@@ -327,6 +327,32 @@ impl ServerContext {
         Arc::clone(&self.shared.files)
     }
 
+    /**
+     * Record a pre-execution request error (for example, an HTTP parse failure rejected
+     * before acquiring a query worker) directly into `system.query_log`.
+     */
+    pub fn record_query_log_error(
+        &self,
+        id: coordinator_system::QueryId,
+        client: &coordinator_system::ClientInfo,
+        database_name: &str,
+        sql: &str,
+        statement_kind: &'static str,
+        error: &coordinator_types::Error,
+    ) {
+        if let Some(logs) = self.shared.system_logs.as_ref() {
+            crate::query_log::record_direct_error(
+                logs,
+                id,
+                client,
+                database_name,
+                sql,
+                statement_kind,
+                error,
+            );
+        }
+    }
+
     /** Shared external S3/R2 connection registry (`<connections>`). */
     pub fn object_connection_registry(
         &self,

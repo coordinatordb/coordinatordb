@@ -12,15 +12,11 @@ navigation:
 | :---: | :---: | --- |
 | ✅ | ✅ | — |
 
-## Description
+Reads and writes RFC 4180 CSV preceded by a single header row of column names. On input, columns may appear in any order as long as header names match the target schema; without an explicit schema, CoordinatorDB uses the header names and infers column types.
 
-The `csv_with_column_names` format reads and writes RFC 4180 CSV preceded by a single header row of column names. On input, columns can appear in any order in the file as long as header names match the target table or query schema; when no explicit schema is provided, CoordinatorDB uses the header names and infers column types automatically.
-
-## Example Usage
+## Examples
 
 ### Reading and Parsing
-
-Query a CSV file with headers (compressed `.csv.gz` / `.csv.zst` files decompress automatically):
 
 ```sql
 SELECT id, name
@@ -28,8 +24,6 @@ FROM file('users.csv.gz', 'csv_with_column_names')
 ORDER BY id
 LIMIT 10;
 ```
-
-Parse inline CSV with headers using `format()`:
 
 ```sql
 SELECT *
@@ -73,5 +67,5 @@ Example output:
 
 ## Related
 
-- [`csv`](./csv.mdx) — headerless CSV
+- [`csv`](./csv.mdx) — headerless CSV and quoting/NULL rules
 - [`csv_with_column_names_and_types`](./csv-with-column-names-and-types.mdx) — CSV with column names and SQL types

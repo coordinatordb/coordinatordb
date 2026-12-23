@@ -8,7 +8,7 @@ navigation:
 
 # Search and Vector Functions
 
-Functions for nearest-neighbor vector search (exact arrays, HNSW `vector_similarity` indexes, and `QBit` columns), BM25 full-text relevance ranking, and hybrid search fusion.
+Functions for nearest-neighbor vector search (exact arrays, HNSW `vector_similarity` indexes, and `QBit` columns), BM25 full-text relevance ranking, and hybrid search fusion. All functions below are case-sensitive.
 
 ## Examples
 
@@ -30,16 +30,16 @@ LIMIT 10;
 
 Accept equal-length numeric `Array(T)` or `Tuple(...)` operands (when a `vector_similarity` HNSW index matches the column and metric in `ORDER BY ... ASC LIMIT k`, the planner accelerates the query automatically):
 
-<ParamField name="l2_distance(a, b)" type="Float64">
-  Euclidean (L2) distance between equal-length vectors `a` and `b`. Example: `l2_distance([0.0, 0.0], [3.0, 4.0])` → `5`.
+<ParamField name="l2_distance(a, b)" type="Float32 | Float64">
+  Euclidean (L2) distance between equal-length vectors `a` and `b` (`Float32` for `Float16`/`Float32`/`BFloat16` arrays, `Float64` otherwise). Example: `l2_distance([0.0, 0.0], [3.0, 4.0])` → `5`.
 </ParamField>
 
-<ParamField name="cosine_distance(a, b)" type="Float64">
-  Cosine distance `1 - cos(a, b)` between equal-length vectors `a` and `b`. Example: `cosine_distance([1.0, 0.0], [1.0, 0.0])` → `0`.
+<ParamField name="cosine_distance(a, b)" type="Float32 | Float64">
+  Cosine distance `1 - cos(a, b)` between equal-length vectors `a` and `b` (`Float32` for `Float16`/`Float32`/`BFloat16` arrays, `Float64` otherwise). Example: `cosine_distance([1.0, 0.0], [1.0, 0.0])` → `0`.
 </ParamField>
 
-<ParamField name="dot_product(a, b)" type="Float64">
-  Inner (dot) product `sum(a_i * b_i)` of equal-length vectors `a` and `b`. Example: `dot_product([1.0, 2.0], [3.0, 4.0])` → `11`.
+<ParamField name="dot_product(a, b)" type="numeric">
+  Inner (dot) product `sum(a_i * b_i)` of equal-length vectors `a` and `b` (`Float32` for `Float16`/`Float32`/`BFloat16` arrays, `Float64` for `Float64`/mixed float arrays, widened numeric type for integer or decimal vectors). Example: `dot_product([1.0, 2.0], [3.0, 4.0])` → `11`.
 </ParamField>
 
 ## `QBit` Transposed Vector Distance Functions
@@ -71,5 +71,4 @@ Operate directly on [`QBit(element_type, dimension[, stride])`](../data-types/qb
 ## See Also
 
 - [Indexes (Full-Text, Vector, and Hybrid Search)](../indexes.mdx)
-- [QBit Data Type](../data-types/qbit.mdx)
 - [Configuration Overview](../../operations/configuration/overview.mdx) (for HNSW search settings)

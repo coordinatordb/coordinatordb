@@ -8,7 +8,7 @@ navigation:
 
 # UN World Population Prospects 2024
 
-The United Nations [World Population Prospects 2024](https://population.un.org/wpp/) workbook tracks annual demographic indicators — population, density, median age, fertility, and life expectancy — across 295 countries and regions from 1950 to 2023 on the `Estimates` sheet, plus future projections on the `Medium variant` sheet. CoordinatorDB reads the remote `.xlsx` workbook directly with sheet and cell-range selection.
+Annual demographic indicators (population, density, median age, fertility, life expectancy) from the UN [World Population Prospects 2024](https://population.un.org/wpp/) workbook across 295 countries and regions (`Estimates` 1950–2023 and `Medium variant` projections).
 
 | Property | Value |
 | --- | --- |
@@ -21,7 +21,7 @@ The United Nations [World Population Prospects 2024](https://population.un.org/w
 
 <Steps>
   <Step title="Preview the workbook directly from its URL">
-    The `Estimates` worksheet starts its column headers on row 17. Select the sheet and cell range to inspect the first rows without downloading the file:
+    Headers on `Estimates` start at row 17. Select the sheet and cell range directly over HTTP:
 
     ```sql
     SELECT
@@ -43,7 +43,7 @@ The United Nations [World Population Prospects 2024](https://population.un.org/w
   </Step>
 
   <Step title="Create the demographics table">
-    Store the key demographic indicators sorted by `(location_type, region, year)` for fast country and time-range filtering:
+    Sort by `(location_type, region, year)`:
 
     ```sql
     CREATE TABLE un_population (
@@ -63,7 +63,7 @@ The United Nations [World Population Prospects 2024](https://population.un.org/w
   </Step>
 
   <Step title="Load historical estimates from the Excel sheet">
-    Set the worksheet and header range for the session, then stream the `Estimates` sheet directly into `un_population`:
+    Set the worksheet and range for the session, then load `Estimates`:
 
     ```sql
     SET xlsx_sheet = 'Estimates', xlsx_header = 1, xlsx_range = 'A17:AI25000';
@@ -83,7 +83,7 @@ The United Nations [World Population Prospects 2024](https://population.un.org/w
     WHERE to_uint16_or_zero(to_string(Year)) > 0;
     ```
 
-    Verify the loaded row count and year coverage:
+    Verify row count and year coverage:
 
     ```sql
     SELECT
@@ -102,7 +102,7 @@ The United Nations [World Population Prospects 2024](https://population.un.org/w
   </Step>
 
   <Step title="Compare countries, decades, and 2050 projections">
-    Rank the most populous countries in 2023 alongside median age and life expectancy:
+    Most populous countries in 2023:
 
     ```sql
     SELECT
@@ -129,7 +129,7 @@ The United Nations [World Population Prospects 2024](https://population.un.org/w
     | Bangladesh | 171.47 | 25.3 | 74.7 |
     :::
 
-    Track global population, fertility, and life expectancy across decades:
+    Global population, fertility, and life expectancy by decade:
 
     ```sql
     SELECT
@@ -154,7 +154,7 @@ The United Nations [World Population Prospects 2024](https://population.un.org/w
     | 2023 | 8.09 | 2.25 | 73.2 |
     :::
 
-    Query the second worksheet (`Medium variant`) directly over HTTP to see projected top countries in 2050:
+    Query the `Medium variant` sheet directly over HTTP for 2050 projections:
 
     ```sql
     SELECT
@@ -183,5 +183,5 @@ The United Nations [World Population Prospects 2024](https://population.un.org/w
 
 ## Next Steps
 
-- Learn more about reading and exporting Excel workbooks in [Excel (XLSX)](../../sql/formats/xlsx.mdx).
-- Combine demographic records with energy and emissions in [OWID Global CO₂ and Energy](./owid-climate.mdx).
+- [Excel (XLSX)](../../sql/formats/xlsx.mdx) — reading and exporting Excel workbooks
+- [OWID Global CO₂ and Energy](./owid-climate.mdx) — national emissions and energy dataset

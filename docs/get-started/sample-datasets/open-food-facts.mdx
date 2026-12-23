@@ -8,10 +8,10 @@ navigation:
 
 # Open Food Facts Products
 
-[Open Food Facts](https://world.openfoodfacts.org/) is an open catalog of millions of packaged food products worldwide with ingredients, brands, countries, Nutri-Score grades, and nutrition facts per 100 g.
+Open catalog of packaged food products from [Open Food Facts](https://world.openfoodfacts.org/), including ingredients, brands, Nutri-Score grades, and nutrition facts per 100 g.
 
 <Note>
-  Although the upstream filename ends in `.csv.gz`, the file is **tab-separated**. Pass `'tsv_with_column_names'` to `url()` or `file()`, and CoordinatorDB decompresses the `.gz` stream automatically.
+  Although the filename ends in `.csv.gz`, the file is tab-separated. Pass `'tsv_with_column_names'` to `url()` or `file()`; `.gz` decompression is automatic.
 </Note>
 
 | Property | Value |
@@ -25,7 +25,7 @@ navigation:
 
 <Steps>
   <Step title="Preview the stream directly from the URL">
-    Preview three rows straight over HTTP without creating a table or downloading the 1.46 GB file:
+    Preview three rows over HTTP without downloading the file:
 
     ```sql
     SELECT code, product_name, brands, countries_en
@@ -46,7 +46,7 @@ navigation:
   </Step>
 
   <Step title="Create the product table">
-    Project the 8 analytical and search columns you need instead of storing all 211 raw fields, and attach a full-text index to `product_name`:
+    Store 8 columns from the 211 raw fields, with a full-text index on `product_name`:
 
     ```sql
     CREATE TABLE food_products (
@@ -66,7 +66,7 @@ navigation:
   </Step>
 
   <Step title="Load a 200K-row sample (or the full catalog)">
-    Start with `LIMIT 200000` to stream a fast working sample directly from the URL; remove `LIMIT` (or download once to `user_files/` for repeated loads) to ingest the entire catalog:
+    Load a 200,000-row sample with `LIMIT 200000` (remove `LIMIT`, or download to `user_files/`, to load the full catalog):
 
     ```sql
     INSERT INTO food_products
@@ -86,7 +86,7 @@ navigation:
     LIMIT 200000;
     ```
 
-    Verify the loaded row count:
+    Verify row count:
 
     ```sql
     SELECT count() AS rows FROM food_products;
@@ -100,7 +100,7 @@ navigation:
   </Step>
 
   <Step title="Explore nutrition grades and search products">
-    Compare average sugar and protein content across Nutri-Score grades `a` through `e`:
+    Average sugar and protein by Nutri-Score grade (`a`–`e`):
 
     ```sql
     SELECT
@@ -124,7 +124,7 @@ navigation:
     | e | 53352 | 48.9 | 11 |
     :::
 
-    Search product names with relevance ranking:
+    Rank products by BM25 relevance:
 
     ```sql
     SELECT
@@ -151,5 +151,5 @@ navigation:
 
 ## Next Steps
 
-- Tune relevance parameters and filter text search in [Add Full-Text Search with BM25](../../guides/full-text/add-full-text-search-with-bm25.mdx).
-- Clean messy delimiters and columns on ingest in [Clean Messy CSV Data on Import](../../guides/csv/clean-messy-csv-data.mdx).
+- [Add Full-Text Search with BM25](../../guides/full-text/add-full-text-search-with-bm25.mdx) — relevance tuning and filtered text search
+- [Clean Messy CSV Data on Import](../../guides/csv/clean-messy-csv-data.mdx) — delimiter and column cleanup on ingest

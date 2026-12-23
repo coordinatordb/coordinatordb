@@ -89,8 +89,11 @@ INSERT INTO [database.]table_name [(col1, col2, ...)]
 
 [WITH [RECURSIVE] ...]
 REPLACE [INTO] [database.]table_name [(col1, col2, ...)]
+    [OVERRIDING { SYSTEM | USER } VALUE]
+    [SETTINGS name = value [, ...]]
     { DEFAULT VALUES | VALUES (expr, ...) [, ...] | SELECT ... }
-    [RETURNING expr [[AS] alias] [, ...]];
+    [RETURNING expr [[AS] alias] [, ...]]
+    [SETTINGS name = value [, ...]];
 
 INSERT INTO [database.]table_name [(col1, col2, ...)]
     [SETTINGS name = value [, ...]]

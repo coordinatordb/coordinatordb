@@ -1,6 +1,6 @@
 ---
 title: "Architecture"
-description: "Inside CoordinatorDB: single-binary standalone and clustered server, async runtime, columnar block execution, MergeColumns and Memory engines, Raft metastore, and container storage."
+description: "Inside CoordinatorDB: single-binary standalone and clustered server, async runtime, columnar block execution, MergeColumns/Memory/VectorStore engines, Raft metastore, and container storage."
 language: en
 navigation:
   label: "Architecture"
@@ -16,7 +16,7 @@ The server handles all TCP/TLS connections, HTTP and Playground requests, cluste
 
 ## Query Lifecycle
 
-1. **Ingress**: clients connect over native TCP (`:24700`, stateful sessions, optional TLS), loopback HTTP (`:24702/`, stateless), or the browser Playground (`:24702/play`).
+1. **Ingress**: clients connect over native TCP (`:24700`, stateful sessions, optional TLS), loopback HTTP (`:24702/`, stateless by default with optional `session_id` sessions), or the browser Playground (`:24702/play`).
 2. **Authentication & RBAC**: requests authenticate against `users.xml` and check per-table or system role privileges.
 3. **Parsing & Static Binding**: SQL is parsed into an AST and statically type-checked before execution starts. Incompatible types fail at bind time.
 4. **Planning & Pruning**: the planner pushes filters down to `MergeColumns` primary keys, <Tooltip headline="PREWHERE" tip="A MergeColumns optimization that evaluates selective filter columns first and reads the remaining columns only for matching granules.">`PREWHERE`</Tooltip>, data skipping indexes (`minmax`, `set`, `bloom_filter`, `full_text`, `vector_similarity`), and table projections.
@@ -27,8 +27,9 @@ The server handles all TCP/TLS connections, HTTP and Playground requests, cluste
 | Engine | Storage Model | Best For | Key Features |
 | --- | --- | --- | --- |
 | `MergeColumns` *(default)* | Immutable sorted columnar parts on disk | Analytical workloads, logs, time series, full-text and vector search | Sparse primary index (8,192-row <Tooltip headline="Granule" tip="The smallest block of consecutive rows in a MergeColumns part that a scan can read or skip as a unit.">granules</Tooltip>), skipping indexes, projections, compression codecs, TTL, background merges |
-| `Memory` | In-RAM column blocks + durable journal | Small lookup tables, dictionaries, relational entities | `UNIQUE` and `FOREIGN KEY` constraints, fast updates |
-| `TEMPORARY` (`Memory`) | Session-local RAM only | Staging inside a native TCP session | Dropped automatically on disconnect |
+| `Memory` | In-RAM column blocks + durable journal | Small lookup tables, dictionaries, relational entities | `UNIQUE` and `FOREIGN KEY` constraints, in-RAM `full_text` and `vector_similarity` indexes, fast updates |
+| `VectorStore` | Row-addressable disk segments + on-disk Layer-0 HNSW graph | Filtered ANN vector search, BM25 full-text, hybrid RRF retrieval | Quantized vectors (`SQ8`/`BQ`/`F32`), ACORN 2-hop filtered HNSW, automatic Roaring/range payload indexes, disk Tantivy BM25 |
+| `TEMPORARY` (`Memory`) | Session-local RAM only | Staging inside a session | Dropped automatically when the session closes |
 
 ## Container Storage and Crash Safety
 

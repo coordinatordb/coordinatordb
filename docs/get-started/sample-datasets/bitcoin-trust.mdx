@@ -1,6 +1,6 @@
 ---
 title: "Bitcoin Trust Networks"
-description: "Load 59,778 signed peer-to-peer trader trust ratings from Bitcoin OTC and Bitcoin Alpha into CoordinatorDB to rank reputable traders and trace trust webs."
+description: "Load 59,778 signed Bitcoin OTC and Bitcoin Alpha trust ratings into CoordinatorDB for reputation ranking and multi-hop graph queries."
 language: en
 navigation:
   label: "Bitcoin Trust Networks"
@@ -8,7 +8,7 @@ navigation:
 
 # Bitcoin Trust Networks
 
-The Stanford [SNAP Bitcoin OTC and Bitcoin Alpha](https://snap.stanford.edu/data/soc-sign-bitcoin-otc.html) datasets capture **59,778 signed, timestamped trust ratings** (from `-10` for total distrust to `+10` for complete trust) given by anonymous traders to each other on two peer-to-peer Bitcoin exchanges. Combine both compressed graphs in one table to rank reputable traders and walk multi-hop circles of trust.
+Stanford [SNAP Bitcoin OTC and Bitcoin Alpha](https://snap.stanford.edu/data/soc-sign-bitcoin-otc.html) signed trust graphs: 59,778 timestamped ratings (`-10` to `+10`) between traders on two peer-to-peer Bitcoin exchanges.
 
 | Property | Value |
 | --- | --- |
@@ -21,8 +21,6 @@ The Stanford [SNAP Bitcoin OTC and Bitcoin Alpha](https://snap.stanford.edu/data
 
 <Steps>
   <Step title="Create the trust edges table">
-    Store both exchanges in one table sorted by `(network, rater_id, rated_id)` so outgoing trust traversals read sequentially:
-
     ```sql
     CREATE TABLE bitcoin_trust (
         network LowCardinality(String),
@@ -36,8 +34,8 @@ The Stanford [SNAP Bitcoin OTC and Bitcoin Alpha](https://snap.stanford.edu/data
     ```
   </Step>
 
-  <Step title="Load both compressed trust graphs directly from their URLs">
-    Stream both `.csv.gz` files into `bitcoin_trust` while tagging each network and converting Unix timestamps:
+  <Step title="Load both compressed trust graphs from URLs">
+    Stream both `.csv.gz` files into `bitcoin_trust`, tagging each network and converting Unix timestamps:
 
     ```sql
     INSERT INTO bitcoin_trust
@@ -67,7 +65,7 @@ The Stanford [SNAP Bitcoin OTC and Bitcoin Alpha](https://snap.stanford.edu/data
     );
     ```
 
-    Compare the size and average trust score across both exchanges:
+    Verify edge counts and average ratings per network:
 
     ```sql
     SELECT
@@ -90,7 +88,7 @@ The Stanford [SNAP Bitcoin OTC and Bitcoin Alpha](https://snap.stanford.edu/data
   </Step>
 
   <Step title="Rank top-rated traders and trace 3-hop trust reach">
-    Find the highest-rated Bitcoin OTC traders with at least 50 reviews:
+    Highest-rated Bitcoin OTC traders with at least 50 reviews:
 
     ```sql
     SELECT
@@ -120,7 +118,7 @@ The Stanford [SNAP Bitcoin OTC and Bitcoin Alpha](https://snap.stanford.edu/data
     | 1217 | 81 | 81 | 0 | 2.7 |
     :::
 
-    Measure how many traders are reachable within 1, 2, and 3 hops of strong trust (`rating >= 5`) starting from trader `1`:
+    Traders reachable within 1 to 3 hops of strong trust (`rating >= 5`) from trader `1`:
 
     ```sql
     WITH RECURSIVE trust_reach AS (
@@ -153,5 +151,5 @@ The Stanford [SNAP Bitcoin OTC and Bitcoin Alpha](https://snap.stanford.edu/data
 
 ## Next Steps
 
-- Explore graph modeling techniques in [Work with Trees and Graphs](../../guides/graphs/trees-and-graphs.mdx).
-- Try 16.5M citation edges and 5.5M road links in [US Patents & California Road Network](./patents-roads.mdx).
+- [Work with Trees and Graphs](../../guides/graphs/trees-and-graphs.mdx) — recursive graph traversal patterns.
+- [US Patents & California Road Network](./patents-roads.mdx) — 16.5M citation edges and 5.5M road links.

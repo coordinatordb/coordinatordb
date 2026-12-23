@@ -116,9 +116,24 @@
     <enabled>true</enabled>
     <flush_interval_ms>7500</flush_interval_ms>
     <flush_batch_size>256</flush_batch_size>
-    <ttl_days>30</ttl_days>
+    <ttl_days>180</ttl_days>
     <max_entries_per_user>10000</max_entries_per_user>
   </client_history>
+  -->
+
+  <!-- Persistent completed-query telemetry stored as a MergeColumns table
+       (`system.query_log`) with automatic TTL retention, RAM backpressure cap, and
+       periodic background flush.
+  <query_log>
+    <enabled>true</enabled>
+    <flush_interval_ms>7500</flush_interval_ms>
+    <flush_batch_size>1024</flush_batch_size>
+    <max_buffer_rows>16384</max_buffer_rows>
+    <ttl_days>14</ttl_days>
+    <min_duration_ms>0</min_duration_ms>
+    <log_internal_queries>false</log_internal_queries>
+    <max_query_text_bytes>65536</max_query_text_bytes>
+  </query_log>
   -->
 
   <!-- Asynchronous insert buffering defaults and hard server-wide queue bounds.

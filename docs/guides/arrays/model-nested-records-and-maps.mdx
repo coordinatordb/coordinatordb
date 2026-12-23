@@ -8,15 +8,15 @@ navigation:
 
 # Model Nested Records and Maps
 
-When data belongs together inside one row — like a shipping address, invoice line items, or per-service counters — pick the type that matches its shape:
+Choose the composite type matching the per-row structure:
 
-- **`Tuple(...)`** — one fixed record per row with known field types (like an address).
-- **`Nested(...)`** — a repeating list of structured items per row (like line items on an invoice).
-- **`Map(K, V)`** — open-ended key-value pairs where keys vary from row to row (like metrics or tags).
+- **`Tuple(...)`** — a fixed record per row with known field types.
+- **`Nested(...)`** — a repeating list of structured items per row.
+- **`Map(K, V)`** — key-value pairs where keys vary across rows.
 
 ## 1. Group Fixed Fields with Named `Tuple`
 
-A named `Tuple` bundles related fields into one column while letting you read them by name (`shipping.city`) or 1-based position (`shipping.2`):
+Access named `Tuple` fields by name (`shipping.city`), `tuple_element`, or 1-based position (`shipping.2`):
 
 ```sql
 CREATE TABLE shipments (
@@ -45,7 +45,7 @@ ORDER BY shipment_id;
 
 ## 2. Store Repeating Line Items with `Nested(...)`
 
-Use `Nested(col1 Type1, col2 Type2, ...)` when each row holds a variable-length list of structured items. Under the hood, CoordinatorDB stores each field as its own `Array` column named `` `nested_name.field` ``, so scanning `items.sku` never reads `items.price` from disk:
+`Nested(col1 Type1, col2 Type2, ...)` stores each field as a separate `Array` column named `` `nested_name.field` ``, so scanning `items.sku` does not read `items.price` from disk:
 
 ```sql
 CREATE TABLE invoices (
@@ -62,7 +62,7 @@ INSERT INTO invoices (invoice_id, `items.sku`, `items.qty`, `items.price`) VALUE
     (2, ['book', 'lamp'], [2, 1], [20.0, 45.0]);
 ```
 
-All sibling arrays in a `Nested` column must have the same length on each row (`SIZES_OF_ARRAYS_DONT_MATCH` otherwise). Unfold them cleanly with `ARRAY JOIN`:
+Sibling arrays in a `Nested` column must have equal length per row (otherwise `SIZES_OF_ARRAYS_DONT_MATCH`). Unfold them with `ARRAY JOIN`:
 
 ```sql
 SELECT
@@ -89,9 +89,7 @@ ORDER BY invoice_id, sku;
 
 ## 3. Transform and Merge `Map(K, V)` Columns
 
-Use `Map(K, V)` when every row carries a different set of keys (keys cannot be `Nullable`, and looking up a missing key returns the value type's default such as `0` or `''`).
-
-Use `map_filter` to drop entries, `map_apply` to reshape `(k, v)` pairs into a new `(k2, v2)` tuple, and `map_update` or `map_add` to combine two maps per row:
+`Map(K, V)` keys cannot be `Nullable`; looking up a missing key returns the value type's default (`0`, `''`). Use `map_filter` to drop entries, `map_apply` to return new `(k, v)` tuples, and `map_update` or `map_add` to combine maps:
 
 ```sql
 CREATE TABLE service_metrics (
@@ -119,11 +117,11 @@ ORDER BY service;
 | auth | `{'ok':80,'err':1}` | `{'OK':800,'ERR':10}` | `{'ok':80,'err':0,'region_eu':1}` |
 :::
 
-`map_update(m1, m2)` overwrites matching keys with `m2`'s values, while `map_add(m1, m2)` adds numeric values for matching keys together.
+`map_update(m1, m2)` overwrites matching keys from `m2`; `map_add(m1, m2)` sums numeric values for matching keys.
 
 ## 4. Sum Maps and Nested Counters Across Rows
 
-To sum key-value counters across many rows without unfolding them first, pass the key and value arrays to `sumMapWithOverflow(keys, vals)`. It returns a sorted `(keys, summed_values)` tuple that you can turn back into a `Map` with `map_from_arrays`:
+Aggregate key-value counters across rows without unfolding them using `sumMapWithOverflow(keys, vals)`. It returns a sorted `(keys, summed_values)` tuple convertible back to a `Map` with `map_from_arrays`:
 
 ```sql
 WITH summed AS (
@@ -140,7 +138,7 @@ FROM summed;
 | `{'err':4,'ok':200}` |
 :::
 
-Keys whose summed value equals `0` (like `'timeout'`) are omitted from the result. The same aggregate works directly on `Nested` subcolumns too — for example, ``SELECT sumMapWithOverflow(`items.sku`, `items.qty`) FROM invoices;`` returns `(['book','lamp','pen'],[3,1,3])`. Because `sumMapWithOverflow` keeps the input integer width, use `Int64` or `UInt64` values when totals can grow large.
+Keys summing to `0` (such as `'timeout'`) are omitted. The same aggregate works on `Nested` subcolumns — ``SELECT sumMapWithOverflow(`items.sku`, `items.qty`) FROM invoices;`` returns `(['book','lamp','pen'],[3,1,3])`. Because `sumMapWithOverflow` preserves the input integer width, use `Int64` or `UInt64` values when totals can grow large.
 
 ## See Also
 

@@ -8,11 +8,9 @@ navigation:
 
 # Approximate Distinct Counts and Top-K
 
-Counting unique users (`COUNT(DISTINCT user_id)`) or finding the top 10 busiest pages seems simple until a table grows to billions of rows. Exact counting has to remember every distinct value it sees, which can eat gigabytes of RAM.
+Use sketch-based aggregates (`uniq`, `uniqCombined`, `topK`, `topKWeighted`) to compute distinct counts and frequent values with bounded memory.
 
-CoordinatorDB includes fast sketch-based aggregates — `uniq`, `uniqCombined`, `topK`, and `topKWeighted` — that answer these questions in a fraction of the memory and time.
-
-Start with a small page-view log:
+## Setup
 
 ```sql
 CREATE TABLE page_views (
@@ -32,9 +30,7 @@ INSERT INTO page_views VALUES
     ('2026-06-02', 4, '/home',    10);
 ```
 
-## 1. Fast Distinct Counts (`uniq`, `uniqCombined`, `uniqExact`)
-
-Compare CoordinatorDB's main distinct-count functions per day:
+## Distinct Counts (`uniq`, `uniqCombined`, `uniqExact`, `uniqUpTo`)
 
 ```sql
 SELECT
@@ -54,14 +50,9 @@ ORDER BY day;
 | 2026-06-02 | 2 | 2 | 2 |
 :::
 
-On small groups they return the exact same number. On millions of distinct values, here is how they differ:
+All `uniq*` functions accept multiple columns to count distinct tuples (e.g., `uniq(user_id, page)`). `uniqCombined` accepts an optional precision parameter `12`–`20` (default `17`, e.g., `uniqCombined(14)(user_id)`).
 
-- **`uniq(x)`** — fast general-purpose approximate distinct count (great default for dashboards).
-- **`uniqCombined(x)`** — hybrid HyperLogLog sketch that uses very little memory (optional precision parameter `12`–`20`, default `17`, such as `uniqCombined(14)(user_id)`). Use `uniqCombined64` when counting billions of keys with 64-bit hashes.
-- **`uniqExact(x)`** — exact count (same as `COUNT(DISTINCT x)`). Use it for billing or financial reports where every single ID matters.
-- **`uniqUpTo(N)(x)`** — exact up to `N`, and returns `N + 1` once a group exceeds `N`. Handy when you only care whether a user visited 1, 2, or 3+ distinct pages.
-
-All `uniq*` functions accept multiple columns to count distinct combinations, such as `uniq(user_id, page)` for unique user-page pairs:
+Use `uniqUpTo(N)(col)` for exact counts up to `N`, returning `N + 1` once a group exceeds `N`:
 
 ```sql
 SELECT
@@ -81,11 +72,9 @@ ORDER BY user_id;
 | 4 | 1 |
 :::
 
-User `1` visited 3 distinct pages (`/home`, `/pricing`, `/docs`), so `uniqUpTo(2)` stops tracking and reports `3`.
+## Most Frequent Values (`topK`)
 
-## 2. Find Most Frequent Values with `topK`
-
-Instead of grouping by `page` and sorting the entire table just to see the top few items, call `topK(N)(col)`. It uses a bounded Space-Saving sketch to track the `N` most frequent values in a single pass:
+`topK(N)(col)` uses a Space-Saving sketch to return the `N` most frequent values in one pass. An optional second parameter sets the load factor (more slots for higher accuracy on skewed data), and `'counts'` returns `(item, count, error)` tuples:
 
 ```sql
 SELECT
@@ -100,13 +89,9 @@ FROM page_views;
 | `['/home','/docs']` | `[('/home',4,0),('/docs',2,0)]` |
 :::
 
-The optional second parameter (`3` above) is the load factor — increasing it reserves more sketch slots for higher accuracy on skewed data. Adding `'counts'` as the third parameter returns `(item, count, error)` tuples instead of plain values.
+## Weighted Top-K (`topKWeighted`)
 
-## 3. Weight Top-K by Revenue or Time (`topKWeighted`)
-
-Sometimes the most frequent item is not the most important one. `/home` has the most views, but `/docs` holds the most total reading time.
-
-Use `topKWeighted(N)(col, weight)` with an integer weight column to rank by total weight instead of raw row count:
+`topKWeighted(N)(col, weight)` ranks values by the sum of an integer weight column instead of row count:
 
 ```sql
 SELECT
@@ -121,18 +106,18 @@ FROM page_views;
 | `['/home','/docs']` | `['/docs','/pricing']` |
 :::
 
-## Quick Cheat Sheet
+## Function Summary
 
-| Goal | Function |
+| Function | Behavior |
 | --- | --- |
-| Fast approximate distinct count | `uniq(x)` |
-| Low-memory HyperLogLog distinct count | `uniqCombined(x)` / `uniqCombined64(x)` / `uniqHLL12(x)` |
-| Exact distinct count | `uniqExact(x)` (or `COUNT(DISTINCT x)`) |
-| Exact count up to a small cap | `uniqUpTo(N)(x)` |
-| Top `N` frequent items (with optional counts) | `topK(N)(x)` / `topK(N, load, 'counts')(x)` |
-| Top `N` items weighted by an integer metric | `topKWeighted(N)(x, weight)` |
+| `uniq(x)` | Fast approximate distinct count |
+| `uniqCombined(x)` / `uniqCombined64(x)` / `uniqHLL12(x)` | Low-memory HyperLogLog sketch (`uniqCombined64` uses 64-bit hashes for billion-scale cardinalities) |
+| `uniqExact(x)` | Exact distinct count (equivalent to `COUNT(DISTINCT x)`) |
+| `uniqUpTo(N)(x)` | Exact count up to `N`; returns `N + 1` above `N` |
+| `topK(N)(x)` / `topK(N, load, 'counts')(x)` | Top `N` frequent values (optionally with `(item, count, error)` tuples) |
+| `topKWeighted(N)(x, weight)` | Top `N` values ranked by an integer weight |
 
-Note that all `uniq*` and `topK*` names are case-sensitive, and every one of them supports `-If`, `-State`, and `-Merge` combinators for live rollups.
+All `uniq*` and `topK*` names are case-sensitive and support `-If`, `-State`, and `-Merge` combinators.
 
 ## See Also
 

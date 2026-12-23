@@ -8,7 +8,7 @@ navigation:
 
 # USGS Earthquakes
 
-The [USGS Earthquake Hazards Program](https://earthquake.usgs.gov/earthquakes/feed/) publishes global seismic feeds with millisecond timestamps, epicenters, depths, and magnitudes. This 30-day snapshot (`all_month.csv`, 2.0 MB) contains **10,888 seismic events** up to magnitude `7.4` for rapid location queries and spatial heatmaps.
+30-day global seismic snapshot from the [USGS Earthquake Hazards Program](https://earthquake.usgs.gov/earthquakes/feed/) with millisecond timestamps, epicenters, depths, and magnitudes up to `7.4`.
 
 | Property | Value |
 | --- | --- |
@@ -21,7 +21,7 @@ The [USGS Earthquake Hazards Program](https://earthquake.usgs.gov/earthquakes/fe
 
 <Steps>
   <Step title="Create the earthquakes table">
-    Sort by `(event_type, event_time, event_id)` and compress millisecond timestamps with `DoubleDelta`:
+    Sort by `(event_type, event_time, event_id)` with `DoubleDelta` timestamp compression:
 
     ```sql
     CREATE TABLE earthquakes (
@@ -40,8 +40,6 @@ The [USGS Earthquake Hazards Program](https://earthquake.usgs.gov/earthquakes/fe
   </Step>
 
   <Step title="Load all 10,888 seismic events directly from the URL">
-    Stream `all_month.csv` straight into `earthquakes`:
-
     ```sql
     INSERT INTO earthquakes
     SELECT
@@ -60,7 +58,7 @@ The [USGS Earthquake Hazards Program](https://earthquake.usgs.gov/earthquakes/fe
     WHERE time IS NOT NULL;
     ```
 
-    Verify the event count, peak magnitude, and time span:
+    Verify event count, peak magnitude, and time span:
 
     ```sql
     SELECT
@@ -79,7 +77,7 @@ The [USGS Earthquake Hazards Program](https://earthquake.usgs.gov/earthquakes/fe
   </Step>
 
   <Step title="Find the strongest earthquakes and active seismic clusters">
-    Rank the six strongest seismic events in the 30-day window:
+    Six strongest events:
 
     ```sql
     SELECT
@@ -103,7 +101,7 @@ The [USGS Earthquake Hazards Program](https://earthquake.usgs.gov/earthquakes/fe
     | 2026-11-23 02:40:58.268 | 6.5 | 598 | Vanuatu region |
     :::
 
-    Group earthquakes into resolution-3 H3 hexagons to spot the most active seismic zones:
+    Most active seismic clusters using resolution-3 H3 hexagons:
 
     ```sql
     SELECT
@@ -133,5 +131,5 @@ The [USGS Earthquake Hazards Program](https://earthquake.usgs.gov/earthquakes/fe
 
 ## Next Steps
 
-- Build spatial clusters and proximity lookups in [Build H3 Heatmaps and Proximity Search](../../guides/geo/build-h3-heatmaps-and-proximity-search.mdx).
-- Explore global cities in [GeoNames World Cities](./geonames-cities.mdx).
+- [Build H3 Heatmaps and Proximity Search](../../guides/geo/build-h3-heatmaps-and-proximity-search.mdx) — spatial clustering and proximity queries
+- [GeoNames World Cities](./geonames-cities.mdx) — global cities dataset

@@ -14,9 +14,9 @@ The `message_pack` format encodes each row as a positional MessagePack array of 
 | :---: | :---: | --- |
 | ✅ | ✅ | `.msgpk`, `.msgpack` |
 
-## Reading MessagePack Files
+## Reading
 
-Query a local `.msgpack` or `.msgpk` file (under `user_files`) with automatic schema inference:
+Query a `.msgpack` or `.msgpk` file under `user_files` with automatic schema inference (outer `.gz` and `.zst` compression are detected automatically):
 
 ```sql
 SELECT *
@@ -24,7 +24,7 @@ FROM file('events.msgpack')
 LIMIT 10;
 ```
 
-Or specify an explicit schema (outer `.gz` and `.zst` compression are detected automatically):
+With an explicit schema:
 
 ```sql
 SELECT id, customer, amount
@@ -32,7 +32,7 @@ FROM file('orders.msgpack.zst', 'message_pack', 'id UInt64, customer String, amo
 ORDER BY id;
 ```
 
-Parse inline MessagePack bytes with `format()` and a hex literal:
+Inline hex bytes with `format()`:
 
 ```sql
 SELECT *
@@ -50,7 +50,7 @@ FROM format(
 | 2 | Grace |
 :::
 
-## Loading MessagePack into a Table
+## Loading into a Table
 
 From CLI stdin or HTTP POST:
 
@@ -63,9 +63,9 @@ curl -X POST --data-binary @orders.msgpack \
   "http://127.0.0.1:24702/?query=INSERT%20INTO%20orders%20FORMAT%20message_pack"
 ```
 
-## Exporting to MessagePack
+## Exporting
 
-Redirect `FORMAT message_pack` output to a file or pipe:
+Redirect output to a file or pipe (binary output is blocked on interactive terminals):
 
 ```bash
 coordinator-db --query "SELECT id, customer, amount FROM orders ORDER BY id FORMAT message_pack" > orders.msgpack
@@ -84,7 +84,7 @@ coordinator-db --query \
 
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
-| `messagepack_columns_per_row` | integer (`>= 0`) | `0` | Expected number of columns per row for schema-less MessagePack reads (`0` infers width from the data). |
+| `messagepack_columns_per_row` | integer (`>= 0`) | `0` | Expected columns per row (`0` infers width on schema-less reads; when non-zero, must match an explicit schema). |
 | `messagepack_uuid_format` | enum | `'EXT'` | Output encoding for `UUID` columns: `'EXT'` (MessagePack extension type `2`) or `'STRING'` (hyphenated ASCII string). |
 
 ## Notes

@@ -14,28 +14,16 @@ Each row can have an array of a different length, including an empty array `[]`.
 
 ## Creating Arrays
 
-Write an array with square brackets `[...]` or the `array()` function:
+Write an array with square brackets `[...]` or `array()`. Arrays can be nested and can hold composite values such as tuples:
 
 ```sql
 SELECT [1, 2, 3];
 SELECT array(1, 2, 3);
-```
-
-Arrays can be nested:
-
-```sql
 SELECT [[1, 2], [3, 4]];
-```
-
-Arrays can also store tuples:
-
-```sql
 SELECT [(1, 'a'), (2, 'b')];
 ```
 
 ## Defining an Array Column
-
-Write `Array(T)` as the column type, where `T` is the type of each item:
 
 ```sql
 CREATE TABLE articles (
@@ -134,7 +122,3 @@ Arrays are compared item by item from left to right. A shorter array comes befor
 ```text
 []  <  [1]  <  [1, 1]  <  [1, 2]  <  [1, NULL]
 ```
-
-## See Also
-
-- [Array Functions](../functions/array.mdx) for transforming arrays

@@ -8,11 +8,7 @@ navigation:
 
 # Fill Missing Gaps with WITH FILL and STALENESS
 
-Devices drop packets, sensors reboot, and quiet periods leave holes in your time-series tables. When you chart those tables or feed them into alerts, you usually want every time slot present — while still stopping if a device goes offline for too long.
-
-CoordinatorDB handles gap filling right inside `ORDER BY` with `WITH FILL`, `STALENESS`, and `INTERPOLATE`.
-
-Start with two temperature sensors (`A` has a 40-second outage; `B` records a `NULL` reading at `12:00:10` and skips `12:00:20`):
+Fill missing time-series intervals inside `ORDER BY` using `WITH FILL`, `INTERPOLATE`, and `STALENESS`. Example table (`A` has a 40-second gap; `B` has a real `NULL` at `12:00:10` and a missing slot at `12:00:20`):
 
 ```sql
 CREATE TABLE sensors (
@@ -32,9 +28,7 @@ INSERT INTO sensors VALUES
 
 ## 1. Fill Missing Timestamps per Sensor
 
-Put the partition column (`sensor ASC`) **before** the filled timestamp column (`ts ASC WITH FILL ...`). CoordinatorDB resets the fill range and interpolation state for every new sensor, so sensor `A`'s readings never leak into sensor `B`.
-
-`FROM` and `TO` form a half-open range `[FROM, TO)` (inclusive of `FROM`, stopping before `TO`):
+Place partition columns (`sensor ASC`) before the `WITH FILL` column to reset fill bounds and interpolation state per partition. `FROM` and `TO` define a half-open range `[FROM, TO)`:
 
 ```sql
 SELECT sensor, ts, temp
@@ -60,16 +54,16 @@ INTERPOLATE (temp AS LOCF);
 | B | 2026-06-01 12:00:10 | NULL |
 :::
 
-Notice sensor `B`'s leading slot at `11:59:50` is `NULL` — it does **not** inherit `15` from sensor `A`.
+Sensor `B`'s leading slot at `11:59:50` stays `NULL` instead of inheriting `15` from sensor `A`.
 
 ## 2. Carry Values Forward: `INTERPOLATE (col)` vs `AS LOCF`
 
-When `WITH FILL` inserts a synthetic row, `INTERPOLATE` controls what goes into non-key columns:
+`INTERPOLATE` sets non-key column values on synthetic rows:
 
-- **`INTERPOLATE (temp)`** copies the value from the **immediately preceding row** (even if that row was `NULL`).
-- **`INTERPOLATE (temp AS LOCF)`** (Last Observation Carried Forward) copies the most recent **non-`NULL` real reading** in that sensor's partition.
+- **`INTERPOLATE (temp)`** — copies the immediately preceding row's value (including `NULL`).
+- **`INTERPOLATE (temp AS LOCF)`** — carries forward the last non-`NULL` real observation in the partition.
 
-Compare both on sensor `B`, which has a real `NULL` row at `12:00:10` and a missing slot at `12:00:20`:
+On sensor `B` (`NULL` at `12:00:10`, missing `12:00:20`):
 
 ```sql
 SELECT ts, temp
@@ -88,9 +82,9 @@ INTERPOLATE (temp AS LOCF);
 | 2026-06-01 12:00:30 | 120 |
 :::
 
-The real row at `12:00:10` keeps its actual `NULL`, while the synthetic row at `12:00:20` receives `100` (the last real non-`NULL` observation). With plain `INTERPOLATE (temp)` instead of `AS LOCF`, `12:00:20` would have copied `NULL` from `12:00:10`.
+The real row at `12:00:10` retains `NULL`, while the synthetic row at `12:00:20` gets `100` (plain `INTERPOLATE (temp)` would copy `NULL`).
 
-You can also supply a custom expression — for instance, stepping a counter forward on each synthetic row:
+Custom expressions are also supported:
 
 ```sql
 SELECT ts, temp
@@ -113,9 +107,7 @@ INTERPOLATE (temp AS coalesce(temp, 0) + 1);
 
 ## 3. Stop Filling Offline Sensors with `STALENESS`
 
-Carrying forward the last reading for 20 seconds is helpful; carrying it forward for 5 hours makes a dead sensor look healthy.
-
-Add `STALENESS INTERVAL 20 SECOND` right after `STEP`. CoordinatorDB stops emitting synthetic rows once a slot is more than 20 seconds past the last real observation — both inside a mid-stream outage and after the final reading:
+Add `STALENESS` after `STEP` to stop emitting synthetic rows once a slot exceeds the given duration past the last real observation (both mid-stream and trailing):
 
 ```sql
 SELECT sensor, ts, temp
@@ -142,10 +134,8 @@ INTERPOLATE (temp AS LOCF);
 | A | 2026-06-01 12:01:10 | 20 |
 :::
 
-Look at both places `STALENESS` protected the chart:
-
-- At `12:00:40` (30 seconds after `12:00:10`), filling paused until the real reading arrived at `12:00:50`.
-- After `12:01:10` (20 seconds after `12:00:50`), filling stopped instead of stretching all the way to `12:05:00`.
+- `12:00:40` (30 s after `12:00:10`) is skipped until the real row at `12:00:50`.
+- Filling stops after `12:01:10` (20 s after `12:00:50`) instead of continuing to `12:05:00`.
 
 ## See Also
 

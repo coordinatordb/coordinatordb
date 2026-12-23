@@ -67,8 +67,8 @@ All map functions are case-sensitive.
   Creates a map from equal-length key and value arrays. Example: `map_from_arrays(['a'], [1])` → `{'a':1}`.
 </ParamField>
 
-<ParamField name="map_from_string(s[, kv[, pair[, q]]])" type="Map(String, String)">
-  Parses `k:v` pairs from text (defaults: `kv=':'`, `pair=' ,;'`). Example: `map_from_string('a:1,b:2')` → `{'a':'1','b':'2'}`.
+<ParamField name="map_from_string(s[, kv[, pair[, quote[, strategy]]]])" type="Map(String, String)">
+  Parses `k:v` pairs from text (defaults: `kv=':'`, `pair=' ,;'`, `quote='"'`, `strategy='INVALID'`). Example: `map_from_string('a:1,b:2')` → `{'a':'1','b':'2'}`.
 </ParamField>
 
 <ParamField name="map_keys(m)" type="Array(K)">
@@ -115,8 +115,4 @@ All map functions are case-sensitive.
 
 - Looking up a missing key with `m[key]` returns the value type's default (`0`, `''`, or `NULL` if `Nullable`).
 - `map_update(m1, m2)` automatically coerces compatible key and value types to a common supertype, matching `map_concat()`.
-
-## See Also
-
-- [Map Type](../data-types/map.mdx)
-- [Lambda Functions](./lambda.mdx)
+- For higher-order lambda syntax with `map_filter` and `map_apply`, see [Lambda Functions](./lambda.mdx).

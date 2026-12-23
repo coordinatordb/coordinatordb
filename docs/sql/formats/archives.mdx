@@ -8,7 +8,7 @@ navigation:
 
 # Archive Containers
 
-CoordinatorDB reads files directly inside `.zip`, `.tar`, `.tar.gz` / `.tgz`, `.tar.zst` / `.tzst`, and `.7z` archive containers across `file()`, `url()`, `s3()`, and `r2()` without manual extraction.
+CoordinatorDB reads files inside `.zip`, `.tar`, `.tar.gz`/`.tgz`, `.tar.zst`/`.tzst`, and `.7z` archives across `file()`, `url()`, `s3()`, and `r2()`.
 
 | Container | Extensions | Outer Access Pattern |
 | --- | --- | --- |
@@ -20,10 +20,10 @@ CoordinatorDB reads files directly inside `.zip`, `.tar`, `.tar.gz` / `.tgz`, `.
 
 ## Selecting Members with `::`
 
-Use `archive_path :: member_glob` to select one or more files inside an archive. Member selectors support shell-style globs (`*`, `?`, `**`), alternation (`{a,b}`), and numeric ranges (`{N..M}`):
+Use `archive_path :: member_glob` to select one or more files inside an archive. Member selectors support globs (`*`, `?`, `**`), alternation (`{a,b}`), and numeric ranges (`{N..M}`):
 
 ```sql
--- Read all matching CSV files from a remote ZIP via HTTP Range
+-- Read matching CSV files from a remote ZIP via HTTP Range
 SELECT *
 FROM url('https://example.com/data.zip :: 2026/part_*.csv', 'csv_with_column_names');
 
@@ -35,7 +35,7 @@ FROM url('https://example.com/logs.tar.gz :: logs/*.jsonl');
 SELECT *
 FROM file('bundle.7z :: part_{1..3}.parquet');
 
--- Query multiple compressed archives on S3 or R2
+-- Query compressed archives on S3 or R2
 SELECT _file, count(*) AS rows
 FROM r2('r2_lake', 'drops/2026.tar.zst :: events/{01..03}/*.jsonl')
 GROUP BY _file
@@ -44,7 +44,7 @@ ORDER BY _file;
 
 ## Single-File Auto-Open
 
-When an archive contains **exactly one** regular file, you can omit `::` and CoordinatorDB opens that member automatically and detects its format from the inner filename:
+When an archive contains exactly one regular file, omit `::` to open that member automatically and detect its format from the inner filename:
 
 ```sql
 SELECT *
@@ -54,10 +54,10 @@ LIMIT 10;
 
 Multi-file archives require an explicit `::` member selector (for example, `archive.zip :: *.csv`).
 
-## Streaming vs. Spooling Behavior
+## Streaming vs. Spooling
 
-- **Sequential members** (`csv`, `tsv`, `json_lines`, `arrow_stream`, `message_pack`, `protobuf`, `binary_rows*`, `binary_column_blocks`, `regexp`, `sql_values`): streamed through a bounded pipe directly into the decoder without buffering the full member in memory or on disk.
+- **Sequential members** (`csv`, `tsv`, `json_lines`, `arrow_stream`, `message_pack`, `protobuf`, `binary_rows*`, `binary_column_blocks`, `numpy`, `regexp`, `sql_values`): streamed through a bounded pipe directly into the decoder without buffering the full member in memory or on disk.
 - **Random-access members** (`parquet`, `arrow_file`, `xlsx`): spooled one member at a time into a temporary file bounded by `max_input_temp_file_bytes` (default `1 GiB`) and deleted immediately after reading.
-- **7-Zip dictionary limit**: `.7z` extraction enforces a bounded dictionary memory limit (`256 MiB`) to protect server memory.
+- **7-Zip dictionary limit**: `.7z` extraction enforces a `256 MiB` dictionary memory limit.
 
-For single-file compression (`.gz` / `.gzip`, `.zst` / `.zstd`) and glob patterns outside archives, see [Data Sources](./data-sources.mdx).
+For single-file compression (`.gz`/`.gzip`, `.zst`/`.zstd`) and glob patterns outside archives, see [Data Sources](./data-sources.mdx).

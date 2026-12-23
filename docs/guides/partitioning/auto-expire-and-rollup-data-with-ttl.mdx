@@ -1,6 +1,6 @@
 ---
 title: "Auto-Expire, Roll Up, and Recompress Data with TTL"
-description: "Automate data lifecycle in MergeColumns tables with column TTL, conditional DELETE, GROUP BY rollups, RECOMPRESS codecs, and immediate REALIZE TTL execution."
+description: "Configure MergeColumns lifecycle rules with column TTL, conditional DELETE, GROUP BY rollups, RECOMPRESS codecs, and REALIZE TTL."
 language: en
 navigation:
   label: "Expire & Roll Up with TTL"
@@ -8,11 +8,11 @@ navigation:
 
 # Auto-Expire, Roll Up, and Recompress Data with TTL
 
-Instead of running nightly cron jobs to prune or summarize old rows, define **TTL (Time-to-Live)** rules directly on your `MergeColumns` table. CoordinatorDB automatically clears heavy columns, rolls up old metrics, tightens compression, and deletes expired rows during background merges.
+`MergeColumns` TTL (Time-to-Live) rules clear columns, aggregate aged rows, recompress parts, and delete expired rows automatically during background merges.
 
-## 1. Combine Column TTL, Conditional Delete, and Recompression
+## Column TTL, Conditional Delete, and Recompression
 
-A single table can stack multiple TTL rules at different ages. Here is a practical logs table:
+A table can combine column-level and table-level TTL rules at different ages:
 
 ```sql
 CREATE TABLE app_logs (
@@ -31,16 +31,14 @@ TTL
     ts + INTERVAL 180 DAY DELETE;
 ```
 
-What each rule does automatically once rows cross its age threshold:
+- **Column TTL (`debug_payload`)**: resets the column to its type default (`''`, `0`, or `NULL` for `Nullable`) after 7 days while keeping the rest of the row.
+- **Conditional delete (`DELETE WHERE`)**: removes matching `debug` rows after 14 days.
+- **Recompression (`RECOMPRESS CODEC`)**: rewrites fully expired parts with `ZSTD(6)` after 60 days.
+- **Full delete (`DELETE`)**: removes all remaining rows older than 180 days.
 
-- **Column TTL (`debug_payload`)**: after 7 days, CoordinatorDB resets `debug_payload` to the column's type default (`''` for `String`, `0` for numbers, `NULL` for `Nullable`), keeping the rest of the row intact.
-- **Conditional row delete (`DELETE WHERE`)**: after 14 days, noisy `debug` rows disappear while `info`, `warn`, and `error` logs stay.
-- **Part recompression (`RECOMPRESS CODEC`)**: after 60 days, fully expired parts rewrite with stronger `ZSTD(6)` compression to save disk space.
-- **Full row delete (`DELETE`)**: after 180 days, all remaining old rows are removed.
+## Roll Up Aged Rows with `TTL ... GROUP BY`
 
-## 2. Roll Up High-Resolution Metrics with `TTL ... GROUP BY`
-
-For metrics tables, you often want 1-second resolution for the last month and rolled-up summaries after that. Use `TTL ... GROUP BY` with a **leading prefix of your `PRIMARY KEY` / `ORDER BY`**:
+Collapse high-resolution rows into coarser summaries by grouping on a leading prefix of `PRIMARY KEY` / `ORDER BY`:
 
 ```sql
 CREATE TABLE host_metrics (
@@ -63,14 +61,12 @@ TTL
     ts + INTERVAL 365 DAY DELETE;
 ```
 
-Once rows are older than 30 days, CoordinatorDB collapses every `(host, day)` group into a single rolled-up row during merges — shrinking storage dramatically while keeping daily history queryable in the same table.
+After 30 days, merges collapse each `(host, day)` group into a single rolled-up row.
 
-## 3. Update or Remove TTL Rules Later
-
-You can add, replace, or remove TTL rules on an existing table anytime with `CHANGE TABLE`:
+## Modify or Remove TTL Rules
 
 ```sql
--- Replace the table-level TTL rules
+-- Replace table-level TTL rules
 CHANGE TABLE app_logs
 MODIFY TTL
     ts + INTERVAL 7 DAY DELETE WHERE level = 'debug',
@@ -84,17 +80,15 @@ MODIFY COLUMN IF EXISTS debug_payload REMOVE TTL;
 CHANGE TABLE app_logs REMOVE TTL;
 ```
 
-## 4. Run TTL Immediately with `REALIZE TTL`
+## Run TTL Immediately with `REALIZE TTL`
 
-Normally, TTL rules run lazily during background merges (throttled by `merge_ttl_delay` and `merge_recompress_delay`, both `14400` seconds / 4 hours by default) so old parts are not rewritten over and over.
-
-When you just added a new TTL rule — or want to reclaim disk space right away — force immediate execution with `REALIZE TTL`:
+Background TTL runs lazily during merges, throttled by `merge_ttl_delay` and `merge_recompress_delay` (both `14400` seconds / 4 hours by default). Force immediate execution with `REALIZE TTL`:
 
 ```sql
 CHANGE TABLE app_logs REALIZE TTL SETTINGS wait_for_mutations = 2;
 ```
 
-Setting `wait_for_mutations = 2` waits until the rewrite finishes instead of returning immediately in the background. You can also check active or completed TTL mutations in `system.table_changes`:
+`wait_for_mutations = 2` blocks until the mutation finishes. Track active or completed TTL mutations in `system.table_changes`:
 
 ```sql
 SELECT table_name, mutation_id, pending_part_count, is_complete
@@ -111,9 +105,7 @@ LIMIT 5;
 | app_logs | 0000000001 | 0 | 1 |
 :::
 
-## 5. Check Next Expiration Windows in `system.data_parts`
-
-Every active part tracks the earliest and latest delete-TTL timestamps of its rows, so you can verify when parts become eligible for cleanup:
+## Inspect Expiration Windows in `system.data_parts`
 
 ```sql
 SELECT
@@ -129,11 +121,10 @@ WHERE database_name = 'default'
 ORDER BY partition_id, data_part_name;
 ```
 
-Want to automatically move aging parts from NVMe to AWS S3 or Cloudflare R2 using `TTL ... TO DISK`? See [Scale Large Tables with Partitioning, TTL, and Tiered Storage](../cloud-storage/partitioning-ttl-s3-r2.mdx).
+For tiered storage moves (`TTL ... TO DISK`) to AWS S3 or Cloudflare R2, see [Scale Large Tables with Partitioning, TTL, and Tiered Storage](../cloud-storage/partitioning-ttl-s3-r2.mdx).
 
 ## See Also
 
 - [Drop, Detach, and Attach Partitions](./drop-detach-and-attach-partitions.mdx)
-- [Scale Large Tables with Partitioning, TTL, and Tiered Storage](../cloud-storage/partitioning-ttl-s3-r2.mdx)
 - [Table Engines, TTL, Projections, and Codecs](../../sql/table-engines.mdx)
-- [CHANGE TABLE Statement](../../sql/statements/change-table.mdx)
+- [CHANGE TABLE](../../sql/statements/change-table.mdx)

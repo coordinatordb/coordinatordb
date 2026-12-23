@@ -8,9 +8,9 @@ navigation:
 
 # Build Pivot Tables and Subtotals
 
-Spreadsheet-style reports usually need two things: turning row values into side-by-side columns, and adding subtotals plus a grand total at the bottom. CoordinatorDB lets you build both in one clean SQL query.
+Reshape rows and columns with `PIVOT` and `UNPIVOT`, and compute subtotals and grand totals in one scan using `ROLLUP`, `CUBE`, `WITH TOTALS`, and `FILTER`.
 
-Start with a small sales table:
+## Setup
 
 ```sql
 CREATE TABLE quarterly_sales (
@@ -31,9 +31,7 @@ INSERT INTO quarterly_sales VALUES
     ('DE', 'Games', 'Q2', 110);
 ```
 
-## 1. Turn Rows into Columns with `PIVOT`
-
-Show Q1 and Q2 side by side for each region and category:
+## Rows to Columns (`PIVOT`)
 
 ```sql
 SELECT *
@@ -53,9 +51,7 @@ ORDER BY region, category;
 | US | Games | 80 | 90 |
 :::
 
-## 2. Turn Columns Back into Rows with `UNPIVOT`
-
-If you have a wide table with separate `q1` and `q2` columns and want tall rows for charting or joining, use `UNPIVOT`:
+## Columns to Rows (`UNPIVOT`)
 
 ```sql
 WITH wide AS (
@@ -81,11 +77,9 @@ ORDER BY category, quarter;
 | US | Games | Q2 | 90 |
 :::
 
-## 3. Add Subtotals and Grand Totals with `ROLLUP`
+## Subtotals and Grand Totals (`ROLLUP` and `CUBE`)
 
-Instead of running three separate `GROUP BY` queries and gluing them together with `UNION ALL`, use `GROUP BY ROLLUP (region, category)` to get per-category rows, per-region subtotals, and the grand total in one pass.
-
-Use `grouping(...)` to label subtotal rows cleanly instead of showing `NULL`:
+`GROUP BY ROLLUP (region, category)` computes detail rows, per-region subtotals, and the grand total in one scan. Use `grouping(...)` to label rolled-up rows instead of showing `NULL`:
 
 ```sql
 SELECT
@@ -109,11 +103,11 @@ ORDER BY grouping(region), region, grouping(category), category;
 | ALL REGIONS | ALL CATEGORIES | 1030 |
 :::
 
-Need totals by category across all regions too? Swap `ROLLUP` for `CUBE`, or list exact combinations with `GROUPING SETS ((region, category), (region), (category), ())`.
+Use `CUBE` to also include per-category subtotals across regions, or `GROUPING SETS` for custom combinations (see [Multi-Level Subtotals with GROUPING SETS](./multi-level-grouping-sets.mdx)).
 
-## 4. Keep a Grand Total Even After `HAVING`
+## Grand Total After `HAVING` (`WITH TOTALS`)
 
-If you filter out small regions with `HAVING` but still want the grand total of **everything** at the bottom, add `WITH TOTALS`:
+`WITH TOTALS` appends a grand total row computed across all rows, even when `HAVING` filters out groups:
 
 ```sql
 SELECT region, sum(revenue) AS total
@@ -129,9 +123,7 @@ HAVING sum(revenue) >= 500;
 | NULL | 1030 |
 :::
 
-## 5. Conditional Columns with `FILTER` or `-If`
-
-For quick side-by-side totals without `PIVOT`, attach `FILTER (WHERE ...)` (or the shorter `sumIf`) directly to any aggregate:
+## Conditional Columns (`FILTER` / `-If`)
 
 ```sql
 SELECT

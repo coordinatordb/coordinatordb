@@ -76,6 +76,12 @@ pub struct SqlEngine {
     pub(crate) proc_call_depth: usize,
     /** Monotonic per-session sequence for unique internal `BEGIN ... EXCEPTION` savepoints. */
     pub(crate) proc_savepoint_seq: u64,
+    /** In-flight single-statement query-log accumulator (consumed once at statement end). */
+    pub(crate) active_query_log: Option<Box<crate::query_log::PendingQueryLog>>,
+    /** Explicit lifecycle state of an in-flight streaming batch's `system.query_log` row. */
+    pub(crate) batch_log: crate::query_log::BatchLogState,
+    /** When `true`, suppress per-statement `system.query_log` emission (used by coordinator fan-outs). */
+    pub(crate) suppress_query_log: bool,
 }
 
 /** Explicit streaming input mode for `run_input_batch`. */
@@ -128,6 +134,16 @@ fn binary_input(format: &str) -> Result<bool> {
     Ok(coordinator_fileformat::format::InputFormat::resolve(format)?.uses_binary_input())
 }
 
+fn contains_ascii_icase(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return false;
+    }
+    h.windows(n.len())
+        .any(|window| window.eq_ignore_ascii_case(n))
+}
+
 impl SqlEngine {
     pub fn open_in_memory() -> Result<Self> {
         Self::open_in_memory_with(Arc::new(builtin_registry()))
@@ -135,7 +151,7 @@ impl SqlEngine {
     pub fn open_in_memory_with(registry: Arc<EngineRegistry>) -> Result<Self> {
         let config = crate::EngineConfig::default();
         Self::configure(&config)?;
-        Self::open_files(Arc::new(MemFiles::new()), None, registry, config)
+        Self::open_files(Arc::new(MemFiles::new()), None, registry, config, false)
     }
     pub fn open(path: &Path) -> Result<Self> {
         Self::open_with(path, Arc::new(builtin_registry()))
@@ -173,8 +189,13 @@ impl SqlEngine {
     ) -> Result<Self> {
         Self::configure(&config)?;
         let has_root = root.is_some();
-        let mut engine =
-            Self::open_files(files, root, Arc::new(crate::builtin_registry()), config)?;
+        let mut engine = Self::open_files(
+            files,
+            root,
+            Arc::new(crate::builtin_registry()),
+            config,
+            true,
+        )?;
         if has_root {
             engine.join_maintenance();
         }
@@ -182,6 +203,7 @@ impl SqlEngine {
     }
     fn configure(config: &crate::EngineConfig) -> Result<()> {
         config.client_history.validate()?;
+        config.query_log.validate()?;
         config.async_insert.validate()?;
         crate::background::configure_pool(
             config.background_threads,
@@ -245,6 +267,7 @@ impl SqlEngine {
             Some(directory.dir().to_path_buf()),
             registry,
             config,
+            true,
         )?;
         directory.recover_once(|| {
             let scratch = coordinator_types::database_temp_dir(directory.dir(), "tmp");
@@ -262,6 +285,7 @@ impl SqlEngine {
         root: Option<std::path::PathBuf>,
         registry: Arc<EngineRegistry>,
         config: crate::EngineConfig,
+        persist_logs_on_shutdown: bool,
     ) -> Result<Self> {
         let planner = QueryPlanner::new();
         let files: Arc<dyn FileStore> = match config.recovery_journal.clone() {
@@ -300,6 +324,8 @@ impl SqlEngine {
         );
         let system_logs = SystemLogService::new(
             config.client_history.clone(),
+            config.query_log.clone(),
+            persist_logs_on_shutdown,
             &catalog,
             &files,
             &registry,
@@ -365,7 +391,7 @@ impl SqlEngine {
             stream_plan: None,
             statement_input: None,
             async_inserts: Some(async_inserts),
-            system_logs: Some(system_logs),
+            system_logs,
             mv_scheduler: Some(mv_scheduler),
             object_storage,
             block_private_url_networks: config.block_private_url_networks,
@@ -377,6 +403,9 @@ impl SqlEngine {
             prepared: HashMap::new(),
             proc_call_depth: 0,
             proc_savepoint_seq: 0,
+            active_query_log: None,
+            batch_log: crate::query_log::BatchLogState::Idle,
+            suppress_query_log: false,
         };
         engine.install_compilers();
         if root.is_none() {
@@ -468,6 +497,9 @@ impl SqlEngine {
             prepared: HashMap::new(),
             proc_call_depth: 0,
             proc_savepoint_seq: 0,
+            active_query_log: None,
+            batch_log: crate::query_log::BatchLogState::Idle,
+            suppress_query_log: false,
         })
     }
 
@@ -533,18 +565,63 @@ impl SqlEngine {
             prepared: HashMap::new(),
             proc_call_depth: 0,
             proc_savepoint_seq: 0,
+            active_query_log: None,
+            batch_log: crate::query_log::BatchLogState::Idle,
+            suppress_query_log: false,
         };
         engine.install_compilers();
         Ok(engine)
     }
 
-    /** Flush buffered `system.client_history` rows when `source` references the table. */
-    pub(crate) fn flush_client_history_if_read(&self, source: &str) {
-        if let Some(logs) = self.system_logs.as_ref()
-            && logs.has_pending()
-            && source.contains(crate::system_logs::CLIENT_HISTORY_TABLE)
+    /**
+     * Flush buffered rows for any persistent system log table (`client_history`, `query_log`)
+     * referenced by `source` (resolving `EXECUTE <prepared>` to its prepared inner statement)
+     * so authorized readers observe freshly completed entries immediately.
+     */
+    pub(crate) fn flush_system_logs_if_read(
+        &self,
+        statement: &coordinator_sql::Statement,
+        source: &str,
+    ) {
+        if let coordinator_sql::Statement::Execute { name, .. } = statement {
+            if let Some(prep) = self.prepared.get(name) {
+                self.flush_system_logs_if_read(&prep.statement, &prep.source);
+            }
+            return;
+        }
+        if self.should_skip_read_flush(statement) {
+            return;
+        }
+        let Some(logs) = self.system_logs.as_ref() else {
+            return;
+        };
+        let user = self.rt.user();
+        if logs.has_pending_client_history()
+            && contains_ascii_icase(source, crate::system_logs::CLIENT_HISTORY_TABLE)
+            && self.access.table_allowed(
+                user,
+                coordinator_system::DATABASE,
+                crate::system_logs::CLIENT_HISTORY_TABLE,
+            )
         {
             let _ = logs.flush_with_components(
+                crate::system_logs::SystemLogTarget::ClientHistory,
+                &self.catalog,
+                self.session.shared_files(),
+                &self.registry,
+                false,
+            );
+        }
+        if logs.has_pending_query_log()
+            && contains_ascii_icase(source, crate::system_logs::QUERY_LOG_TABLE)
+            && self.access.table_allowed(
+                user,
+                coordinator_system::DATABASE,
+                crate::system_logs::QUERY_LOG_TABLE,
+            )
+        {
+            let _ = logs.flush_with_components(
+                crate::system_logs::SystemLogTarget::QueryLog,
                 &self.catalog,
                 self.session.shared_files(),
                 &self.registry,
@@ -555,8 +632,18 @@ impl SqlEngine {
 
     /** Flush all buffered system logs synchronously, optionally ensuring tables exist. */
     pub(crate) fn flush_system_logs_now(&self, ensure_empty_table: bool) -> Result<()> {
+        self.flush_system_logs_target(crate::system_logs::SystemLogTarget::All, ensure_empty_table)
+    }
+
+    /** Flush one targeted system log table (or all) synchronously. */
+    pub(crate) fn flush_system_logs_target(
+        &self,
+        target: crate::system_logs::SystemLogTarget,
+        ensure_empty_table: bool,
+    ) -> Result<()> {
         if let Some(logs) = self.system_logs.as_ref() {
             logs.flush_with_components(
+                target,
                 &self.catalog,
                 self.session.shared_files(),
                 &self.registry,
@@ -894,7 +981,13 @@ impl SqlEngine {
         settings: &[coordinator_sql::Setting],
         params: &QueryParams,
     ) -> Result<Option<QueryResult>> {
-        let ast = parse(sql)?;
+        let ast = match parse(sql) {
+            Ok(ast) => ast,
+            Err(error) => {
+                self.record_immediate_query_log_error(sql, "Unknown", &error);
+                return Err(error);
+            }
+        };
         let mut last = None;
         for (statement, source) in ast.statements.iter().zip(&ast.statement_sources) {
             if let Some(result) = self.run_parsed_statement_with_settings_and_params(
@@ -919,8 +1012,21 @@ impl SqlEngine {
             .filter(|setting| !self.overridden_settings.contains(&setting.name))
             .cloned()
             .collect();
-        let request_settings = crate::settings::with_settings(session_settings.clone(), &request)?;
-        self.flush_client_history_if_read(source);
+        self.active_query_log =
+            crate::query_log::PendingQueryLog::start_statement(self, statement, source, &request);
+        let request_settings =
+            match crate::settings::with_settings(session_settings.clone(), &request) {
+                Ok(settings) => settings,
+                Err(error) => {
+                    if let (Some(log), Some(logs)) =
+                        (self.active_query_log.take(), self.system_logs.as_ref())
+                    {
+                        log.finish(logs, &self.rt, Err(&error));
+                    }
+                    return Err(error);
+                }
+            };
+        self.flush_system_logs_if_read(statement, source);
         self.session.end_statement();
         self.session.pin_snapshot();
         self.refresh_snapshot();
@@ -933,13 +1039,14 @@ impl SqlEngine {
             engine.rt.check_deadline()?;
             Ok(result)
         });
+        let mut settings_err = None;
         if !settings.is_empty() {
             match statement {
                 coordinator_sql::Statement::Set(changes) if ran.is_ok() => {
-                    self.rt.set_query_settings(crate::settings::with_settings(
-                        session_settings,
-                        changes,
-                    )?);
+                    match crate::settings::with_settings(session_settings, changes) {
+                        Ok(updated) => self.rt.set_query_settings(updated),
+                        Err(error) => settings_err = Some(error),
+                    }
                 }
                 _ if !request.is_empty() => self.rt.set_query_settings(session_settings),
                 _ => {}
@@ -947,11 +1054,12 @@ impl SqlEngine {
         }
         if let coordinator_sql::Statement::Set(changes) = statement
             && ran.is_ok()
+            && settings_err.is_none()
         {
             self.overridden_settings
                 .extend(changes.iter().map(|setting| setting.name.clone()));
         }
-        if ran.is_err() {
+        if ran.is_err() || settings_err.is_some() {
             self.tx.mark_aborted(self.session.files());
         }
         self.session.abort_statement();
@@ -965,9 +1073,25 @@ impl SqlEngine {
         } else {
             self.catalog.collect_dropped()
         };
-        let result = ran?;
-        cleanup?;
-        Ok(result)
+        let final_result = match (ran, settings_err, cleanup) {
+            (Err(error), _, _) => Err(error),
+            (Ok(_), Some(error), _) => Err(error),
+            (Ok(_), None, Err(error)) => Err(error),
+            (Ok(result), None, Ok(_)) => Ok(result),
+        };
+        if let (Some(mut log), Some(logs)) =
+            (self.active_query_log.take(), self.system_logs.as_ref())
+        {
+            match &final_result {
+                Ok(Some(qr)) => {
+                    log.add_query_result(qr);
+                    log.finish(logs, &self.rt, Ok(()));
+                }
+                Ok(None) => log.finish(logs, &self.rt, Ok(())),
+                Err(error) => log.finish(logs, &self.rt, Err(error)),
+            }
+        }
+        final_result
     }
     fn run_batch_with_settings(
         &mut self,
@@ -975,19 +1099,50 @@ impl SqlEngine {
         settings: &[coordinator_sql::Setting],
         finish: bool,
     ) -> Result<QueryResult> {
-        let ast = parse(sql)?;
+        let ast = match parse(sql) {
+            Ok(ast) => ast,
+            Err(error) => {
+                self.finish_batch_log_with_error(sql, "Unknown", &error);
+                return Err(error);
+            }
+        };
         if ast.statements.len() != 1 {
-            return Err(Error::new(
-                ErrorCode::SyntaxError,
-                "Multi-statements are not allowed",
-            ));
+            let error = Error::new(ErrorCode::SyntaxError, "Multi-statements are not allowed");
+            self.finish_batch_log_with_error(sql, "Unknown", &error);
+            return Err(error);
         }
         let statement = &ast.statements[0];
         let source = &ast.statement_sources[0];
-        self.tx_check_allowed(statement)?;
-        self.check_replication_writable(statement)?;
+        self.start_batch_log_if_needed(statement, source, settings);
+        if let Err(error) = self.tx_check_allowed(statement) {
+            self.finish_batch_log_with_error(
+                source,
+                coordinator_sql::query_kind(statement),
+                &error,
+            );
+            return Err(error);
+        }
+        if let Err(error) = self.check_replication_writable(statement) {
+            self.finish_batch_log_with_error(
+                source,
+                coordinator_sql::query_kind(statement),
+                &error,
+            );
+            return Err(error);
+        }
         let session_settings = self.rt.query_settings().clone();
-        let request_settings = crate::settings::with_settings(session_settings.clone(), settings)?;
+        let request_settings =
+            match crate::settings::with_settings(session_settings.clone(), settings) {
+                Ok(settings) => settings,
+                Err(error) => {
+                    self.finish_batch_log_with_error(
+                        source,
+                        coordinator_sql::query_kind(statement),
+                        &error,
+                    );
+                    return Err(error);
+                }
+            };
         self.session.pin_snapshot();
         self.refresh_snapshot();
         self.rt.set_current_database(&self.current_name);
@@ -1020,8 +1175,26 @@ impl SqlEngine {
         } else {
             self.catalog.collect_dropped()
         };
-        let result = ran?;
-        cleanup?;
+        let final_result = match (ran, cleanup) {
+            (Err(error), _) => Err(error),
+            (Ok(_), Err(error)) => Err(error),
+            (Ok(result), Ok(_)) => Ok(result),
+        };
+        if let Ok(Some(qr)) = &final_result
+            && let Some(log) = self.batch_log.active_mut()
+        {
+            log.add_query_result(qr);
+        }
+        if (final_result.is_err() || finish)
+            && let (Some(log), Some(logs)) =
+                (self.batch_log.take_for_emit(), self.system_logs.as_ref())
+        {
+            match &final_result {
+                Ok(_) => log.finish(logs, &self.rt, Ok(())),
+                Err(error) => log.finish(logs, &self.rt, Err(error)),
+            }
+        }
+        let result = final_result?;
         Ok(result.unwrap_or_else(|| QueryResult {
             columns: Vec::new(),
             types: Vec::new(),
@@ -1066,12 +1239,17 @@ impl SqlEngine {
         finish: bool,
     ) -> Result<QueryResult> {
         let sql = format!("{prefix} FORMAT {format}");
-        let ast = parse(&sql)?;
+        let ast = match parse(&sql) {
+            Ok(ast) => ast,
+            Err(error) => {
+                self.finish_batch_log_with_error(&sql, "Unknown", &error);
+                return Err(error);
+            }
+        };
         if ast.statements.len() != 1 {
-            return Err(Error::new(
-                ErrorCode::SyntaxError,
-                "Multi-statements are not allowed",
-            ));
+            let error = Error::new(ErrorCode::SyntaxError, "Multi-statements are not allowed");
+            self.finish_batch_log_with_error(&sql, "Unknown", &error);
+            return Err(error);
         }
         let statement = &ast.statements[0];
         if matches!(
@@ -1085,7 +1263,7 @@ impl SqlEngine {
                 self.input_batch = None;
                 let records = match records {
                     BatchRecords::Text(records) => records.to_vec(),
-                    BatchRecords::Raw(records) => records
+                    BatchRecords::Raw(records) => match records
                         .iter()
                         .map(|record| match record {
                             InputRecord::Text(record) => Ok(record.clone()),
@@ -1096,11 +1274,32 @@ impl SqlEngine {
                                 "line records reached the sql_values protocol adapter",
                             )),
                         })
-                        .collect::<Result<Vec<_>>>()?,
+                        .collect::<Result<Vec<_>>>()
+                    {
+                        Ok(records) => records,
+                        Err(error) => {
+                            self.finish_batch_log_with_error(
+                                &sql,
+                                coordinator_sql::query_kind(statement),
+                                &error,
+                            );
+                            return Err(error);
+                        }
+                    },
                 };
                 if records.is_empty() {
                     if !finish {
-                        self.tx_check_allowed(statement)?;
+                        if let Err(error) = self.tx_check_allowed(statement) {
+                            self.finish_batch_log_with_error(
+                                &sql,
+                                coordinator_sql::query_kind(statement),
+                                &error,
+                            );
+                            return Err(error);
+                        }
+                        // Pre-flight probe used by TCP/HTTP streaming INSERTs to check whether
+                        // an empty `sql_values` batch starts an `input(...)` pipeline; not a
+                        // failed user query (real `VALUES` chunks follow immediately).
                         return Err(Error::new(
                             ErrorCode::UnsupportedFeature,
                             "sql_values streaming INSERT expects row records",
@@ -1111,7 +1310,17 @@ impl SqlEngine {
                 let values = format!("{prefix} VALUES {}", records.join(","));
                 return self.run_batch_with_settings(&values, settings, finish);
             }
-            let statement = self.native_input_statement(statement, prefix, format)?;
+            let statement = match self.native_input_statement(statement, prefix, format) {
+                Ok(stmt) => stmt,
+                Err(error) => {
+                    self.finish_batch_log_with_error(
+                        &sql,
+                        coordinator_sql::query_kind(statement),
+                        &error,
+                    );
+                    return Err(error);
+                }
+            };
             self.run_input_batch(&statement, prefix, format, records, None, settings, finish)
         }
     }
@@ -1194,12 +1403,17 @@ impl SqlEngine {
         finish: bool,
     ) -> Result<QueryResult> {
         let sql = format!("{prefix} FORMAT {format}");
-        let ast = parse(&sql)?;
+        let ast = match parse(&sql) {
+            Ok(ast) => ast,
+            Err(error) => {
+                self.finish_batch_log_with_error(&sql, "Unknown", &error);
+                return Err(error);
+            }
+        };
         if ast.statements.len() != 1 {
-            return Err(Error::new(
-                ErrorCode::SyntaxError,
-                "Multi-statements are not allowed",
-            ));
+            let error = Error::new(ErrorCode::SyntaxError, "Multi-statements are not allowed");
+            self.finish_batch_log_with_error(&sql, "Unknown", &error);
+            return Err(error);
         }
         let statement = &ast.statements[0];
         if matches!(
@@ -1217,7 +1431,17 @@ impl SqlEngine {
                 finish,
             )
         } else {
-            let statement = self.native_input_statement(statement, prefix, format)?;
+            let statement = match self.native_input_statement(statement, prefix, format) {
+                Ok(stmt) => stmt,
+                Err(error) => {
+                    self.finish_batch_log_with_error(
+                        &sql,
+                        coordinator_sql::query_kind(statement),
+                        &error,
+                    );
+                    return Err(error);
+                }
+            };
             self.run_input_batch(
                 &statement,
                 prefix,
@@ -1241,18 +1465,51 @@ impl SqlEngine {
         settings: &[coordinator_sql::Setting],
         finish: bool,
     ) -> Result<QueryResult> {
+        let source = format!("{prefix} FORMAT {format}");
         if let Some(batch) = &self.input_batch
             && (batch.prefix != prefix || !batch.format.eq_ignore_ascii_case(format))
         {
-            return Err(Error::new(
+            let error = Error::new(
                 ErrorCode::InvalidArgument,
                 "Cannot change the statement or format during a streaming INSERT",
-            ));
+            );
+            self.finish_batch_log_with_error(
+                &source,
+                coordinator_sql::query_kind(statement),
+                &error,
+            );
+            return Err(error);
         }
-        self.tx_check_allowed(statement)?;
-        self.check_replication_writable(statement)?;
+        self.start_batch_log_if_needed(statement, &source, settings);
+        if let Err(error) = self.tx_check_allowed(statement) {
+            self.finish_batch_log_with_error(
+                &source,
+                coordinator_sql::query_kind(statement),
+                &error,
+            );
+            return Err(error);
+        }
+        if let Err(error) = self.check_replication_writable(statement) {
+            self.finish_batch_log_with_error(
+                &source,
+                coordinator_sql::query_kind(statement),
+                &error,
+            );
+            return Err(error);
+        }
         let session_settings = self.rt.query_settings().clone();
-        let request_settings = crate::settings::with_settings(session_settings.clone(), settings)?;
+        let request_settings =
+            match crate::settings::with_settings(session_settings.clone(), settings) {
+                Ok(settings) => settings,
+                Err(error) => {
+                    self.finish_batch_log_with_error(
+                        &source,
+                        coordinator_sql::query_kind(statement),
+                        &error,
+                    );
+                    return Err(error);
+                }
+            };
         self.session.pin_snapshot();
         self.refresh_snapshot();
         self.rt.set_current_database(&self.current_name);
@@ -1260,7 +1517,6 @@ impl SqlEngine {
             self.rt.set_query_settings(request_settings);
         }
         let mut batch = self.input_batch.take();
-        let source = format!("{prefix} FORMAT {format}");
         self.rt.defer_query_completion(!finish);
         let ran = self.run_with_statement_settings(statement, &source, settings, |engine| {
             engine.authorize_statement(statement)?;
@@ -1292,6 +1548,7 @@ impl SqlEngine {
                         "Streaming input currently supports row-wise INSERT SELECT only",
                     ));
                 }
+                engine.note_plan_tables(&plan);
                 let decoder = coordinator_functions::NativeInputDecoder::with_resources(
                     format,
                     plan.input_columns().expect("input plan was checked"),
@@ -1353,6 +1610,8 @@ impl SqlEngine {
                 if block.is_empty() {
                     return Ok(());
                 }
+                let written_rows = block.rows() as u64;
+                let written_bytes = block.estimated_bytes();
                 let service = engine
                     .async_inserts
                     .clone()
@@ -1360,12 +1619,16 @@ impl SqlEngine {
                 let block_bytes = block.allocated_bytes();
                 if block_bytes > service.max_queue_memory() {
                     if acc.settings.wait_for_async_insert {
-                        return engine.write_async_block_directly(
+                        engine.write_async_block_directly(
                             acc.db_id,
                             acc.table_id,
                             acc.metadata_revision,
                             block,
-                        );
+                        )?;
+                        if let Some(process) = engine.rt.query_status() {
+                            process.add_written(written_rows, written_bytes);
+                        }
+                        return Ok(());
                     }
                     return Err(Error::new(
                         ErrorCode::AsyncInsertQueueFull,
@@ -1390,6 +1653,9 @@ impl SqlEngine {
                 };
                 if let Some(waiter) = service.submit_enqueued(req, wait_deadline, &engine.rt)? {
                     acc.mid_stream_waiters.push(waiter);
+                }
+                if let Some(process) = engine.rt.query_status() {
+                    process.add_written(written_rows, written_bytes);
                 }
                 Ok(())
             };
@@ -1557,13 +1823,69 @@ impl SqlEngine {
         } else {
             self.catalog.collect_dropped()
         };
-        let result = ran?;
-        cleanup?;
+        let final_result = match (ran, cleanup) {
+            (Err(error), _) => Err(error),
+            (Ok(_), Err(error)) => Err(error),
+            (Ok(result), Ok(_)) => Ok(result),
+        };
+        if let Ok(Some(qr)) = &final_result
+            && let Some(log) = self.batch_log.active_mut()
+        {
+            log.add_query_result(qr);
+        }
+        if (final_result.is_err() || finish)
+            && let (Some(log), Some(logs)) =
+                (self.batch_log.take_for_emit(), self.system_logs.as_ref())
+        {
+            match &final_result {
+                Ok(_) => log.finish(logs, &self.rt, Ok(())),
+                Err(error) => log.finish(logs, &self.rt, Err(error)),
+            }
+        }
+        let result = final_result?;
         Ok(result.unwrap_or_else(|| QueryResult {
             columns: Vec::new(),
             types: Vec::new(),
             rows: Vec::new(),
         }))
+    }
+
+    fn start_batch_log_if_needed(
+        &mut self,
+        statement: &coordinator_sql::Statement,
+        source: &str,
+        settings: &[coordinator_sql::Setting],
+    ) {
+        if !self.batch_log.needs_start() {
+            return;
+        }
+        if self.suppress_query_log || self.should_suppress_query_log(statement) {
+            self.batch_log = crate::query_log::BatchLogState::Suppressed;
+            return;
+        }
+        self.batch_log = match crate::query_log::PendingQueryLog::start_statement(
+            self, statement, source, settings,
+        ) {
+            Some(log) => crate::query_log::BatchLogState::Active(log),
+            None => crate::query_log::BatchLogState::Idle,
+        };
+    }
+
+    fn finish_batch_log_with_error(
+        &mut self,
+        sql: &str,
+        statement_kind: &'static str,
+        error: &Error,
+    ) {
+        if let (Some(mut log), Some(logs)) =
+            (self.batch_log.take_for_emit(), self.system_logs.as_ref())
+        {
+            log.snapshot_runtime(&self.rt);
+            log.finish(logs, &self.rt, Err(error));
+        } else if self.batch_log.is_idle() {
+            self.batch_log = crate::query_log::BatchLogState::Emitted;
+            self.record_immediate_query_log_error(sql, statement_kind, error);
+        }
     }
 
     fn finish_batch(&mut self) -> Result<()> {
@@ -1580,7 +1902,10 @@ impl SqlEngine {
                 .map(|_| ());
         }
         self.input_batch = None;
-        let result = self.session.finish_statement();
+        let mut result = self.session.finish_statement();
+        if let Some(log) = self.batch_log.active_mut() {
+            log.snapshot_runtime(&self.rt);
+        }
         self.rt.finish_batch_query();
         if result.is_ok()
             && !self.tx.is_active()
@@ -1590,8 +1915,10 @@ impl SqlEngine {
                 coordinator_replication::ReplicationHookSlot::of(self.session.files()).sink()
         {
             let (_, head_lsn) = sink.head_lsn();
-            if head_lsn > 0 {
-                admin.wait_semi_sync(head_lsn)?;
+            if head_lsn > 0
+                && let Err(error) = admin.wait_semi_sync(head_lsn)
+            {
+                result = Err(error);
             }
         }
         if result.is_err() {
@@ -1605,16 +1932,62 @@ impl SqlEngine {
         }
         self.session.end_statement();
         self.session.unpin_snapshot();
+        if let (Some(log), Some(logs)) = (self.batch_log.take_for_emit(), self.system_logs.as_ref())
+        {
+            match &result {
+                Ok(()) => log.finish(logs, &self.rt, Ok(())),
+                Err(error) => log.finish(logs, &self.rt, Err(error)),
+            }
+        }
         result
     }
 
     fn abort_batch(&mut self) {
         self.input_batch = None;
+        let was_cancelled = self.rt.is_cancelled();
+        if let Some(log) = self.batch_log.active_mut() {
+            log.snapshot_runtime(&self.rt);
+        }
         self.rt.finish_batch_query();
         self.session.abort_statement();
         self.settle_maintenance();
         self.session.end_statement();
         self.session.unpin_snapshot();
+        if let (Some(log), Some(logs)) = (self.batch_log.take_for_emit(), self.system_logs.as_ref())
+        {
+            let msg = if was_cancelled {
+                "Query was cancelled"
+            } else {
+                "Streaming INSERT batch aborted"
+            };
+            log.finish_cancelled(logs, &self.rt, msg);
+        }
+        self.batch_log = crate::query_log::BatchLogState::Idle;
+    }
+
+    fn abort_batch_with_error(&mut self, prefix: &str, format: &str, error: &Error) {
+        self.input_batch = None;
+        if let Some(log) = self.batch_log.active_mut() {
+            log.snapshot_runtime(&self.rt);
+        }
+        self.rt.finish_batch_query();
+        self.session.abort_statement();
+        self.settle_maintenance();
+        self.session.end_statement();
+        self.session.unpin_snapshot();
+        match std::mem::take(&mut self.batch_log) {
+            crate::query_log::BatchLogState::Active(log) => {
+                if let Some(logs) = self.system_logs.as_ref() {
+                    log.finish(logs, &self.rt, Err(error));
+                }
+            }
+            crate::query_log::BatchLogState::Idle => {
+                let sql = format!("{prefix} FORMAT {format}");
+                self.record_immediate_query_log_error(&sql, "Insert", error);
+            }
+            crate::query_log::BatchLogState::Suppressed
+            | crate::query_log::BatchLogState::Emitted => {}
+        }
     }
 
     /** Return whether persistent sequence mutations (`nextval`/`setval`) must be blocked right now. */
@@ -1715,6 +2088,9 @@ impl SqlEngine {
         self.session.unpin_snapshot();
         self.rt.reset_for_request(self.request_defaults.clone());
         self.input_batch = None;
+        self.active_query_log = None;
+        self.batch_log = crate::query_log::BatchLogState::Idle;
+        self.suppress_query_log = false;
         self.stream_plan = None;
         self.statement_input = None;
         self.overridden_settings.clear();
@@ -1736,6 +2112,9 @@ impl SqlEngine {
 
 impl Drop for SqlEngine {
     fn drop(&mut self) {
+        self.active_query_log = None;
+        self.batch_log = crate::query_log::BatchLogState::Idle;
+        self.suppress_query_log = false;
         self.rollback_active_tx();
         self.active_dtx_id = None;
         if let Some(async_inserts) = self.async_inserts.take() {
@@ -1806,12 +2185,16 @@ impl Engine for SqlEngine {
         client: coordinator_system::ClientInfo,
         cancellation: coordinator_system::QueryCancellation,
     ) {
+        self.batch_log = crate::query_log::BatchLogState::Idle;
+        self.suppress_query_log = false;
         self.rt.set_query_context(id, client, cancellation);
         self.rt.defer_query_completion(true);
         self.sync_system_user_scope();
     }
 
     fn finish_query(&mut self) {
+        self.batch_log = crate::query_log::BatchLogState::Idle;
+        self.suppress_query_log = false;
         self.rt.finish_query();
     }
 
@@ -1853,7 +2236,20 @@ impl Engine for SqlEngine {
     }
 
     fn deallocate_prepared(&mut self, name: Option<&str>) -> Result<()> {
-        self.exec_deallocate(name)
+        let log_sql = match name {
+            Some(target) => format!("DEALLOCATE {target}"),
+            None => "DEALLOCATE ALL".to_owned(),
+        };
+        let query_log = crate::query_log::PendingQueryLog::start_raw(self, &log_sql, "Deallocate");
+        let res = self.exec_deallocate(name);
+        if let (Some(log), Some(logs)) = (query_log, self.system_logs.as_ref()) {
+            let outcome = match &res {
+                Ok(()) => Ok(()),
+                Err(error) => Err(error),
+            };
+            log.finish(logs, &self.rt, outcome);
+        }
+        res
     }
 
     fn query_with_params(&mut self, sql: &str, params: &QueryParams) -> Result<QueryResult> {
@@ -2253,6 +2649,42 @@ impl Engine for SqlEngine {
         self.abort_batch();
     }
 
+    fn abort_batch_with_error(&mut self, prefix: &str, format: &str, error: &Error) {
+        self.abort_batch_with_error(prefix, format, error);
+    }
+
+    fn set_suppress_query_log(&mut self, suppress: bool) {
+        self.suppress_query_log = suppress;
+    }
+
+    fn record_external_query_log(
+        &mut self,
+        duration: Duration,
+        sql: &str,
+        statement_kind: &'static str,
+        settings: &[coordinator_sql::Setting],
+        result_rows: u64,
+        result_bytes: u64,
+        extra_bytes_written: u64,
+        outcome: std::result::Result<(), &Error>,
+    ) {
+        let duration_ms = duration.as_millis().min(u128::from(u64::MAX)) as u64;
+        let started_at_ms = crate::query_log::now_unix_ms()
+            .saturating_sub(i64::try_from(duration_ms).unwrap_or(i64::MAX));
+        SqlEngine::record_external_query_log(
+            self,
+            started_at_ms,
+            duration_ms,
+            sql,
+            statement_kind,
+            settings,
+            result_rows,
+            result_bytes,
+            extra_bytes_written,
+            outcome,
+        );
+    }
+
     fn ensure_system_logs(&mut self) -> Result<()> {
         if let Some(logs) = self.system_logs.clone() {
             logs.ensure_tables(self)?;
@@ -2262,6 +2694,16 @@ impl Engine for SqlEngine {
 
     fn flush_system_logs(&self) -> Result<()> {
         self.flush_system_logs_now(false)
+    }
+
+    fn record_query_log_error(&mut self, sql: &str, statement_kind: &'static str, error: &Error) {
+        self.record_immediate_query_log_error(sql, statement_kind, error);
+    }
+
+    fn query_log_dropped_rows(&self) -> u64 {
+        self.system_logs
+            .as_ref()
+            .map_or(0, |logs| logs.dropped_query_log_rows())
     }
 
     fn flush_async_insert_queue(&mut self, table: Option<&str>) -> Result<()> {

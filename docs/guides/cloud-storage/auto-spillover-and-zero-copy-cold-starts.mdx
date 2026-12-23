@@ -1,6 +1,6 @@
 ---
 title: "Auto-Spillover, Cold Starts, and Zero-Copy Replication"
-description: "Automatically drain full NVMe volumes to S3 or Cloudflare R2, hydrate new or read-only compute nodes in seconds via remote_metadata_sync, and replicate zero-copy over a shared bucket."
+description: "Configure NVMe-to-S3/R2 spillover, metadata hydration via remote_metadata_sync, read-only compute nodes, and shared-bucket zero-copy replication."
 language: en
 navigation:
   label: "Spillover & Zero-Copy Cloud"
@@ -8,11 +8,11 @@ navigation:
 
 # Auto-Spillover, Cold Starts, and Zero-Copy Replication
 
-Storing data on AWS S3 or Cloudflare R2 supports three patterns: automatic NVMe spillover when local volumes reach capacity, fast cold starts for replacement or read-only compute nodes via `remote_metadata_sync`, and zero-copy shared-bucket replication.
+Object-storage disks on AWS S3 or Cloudflare R2 support automatic NVMe spillover, metadata hydration for cold starts and read-only compute nodes (`remote_metadata_sync`), and zero-copy shared-bucket replication.
 
-## 1. Automatic Hot NVMe -> Cold S3/R2 Spillover
+## Automatic NVMe-to-S3/R2 Spillover
 
-Attach `<max_disk_usage_percent>` (`1`–`100`) to your local NVMe `<volume>` and list a remote object-storage volume right after it inside `<policies>`:
+Set `<max_disk_usage_percent>` (`1`–`100`) on a local NVMe `<volume>` and list a remote object-storage volume after it in `<policies>`:
 
 ```xml
 <coordinator>
@@ -64,38 +64,38 @@ Attach `<max_disk_usage_percent>` (`1`–`100`) to your local NVMe `<volume>` an
 </coordinator>
 ```
 
-Once `hot_nvme` passes `85%` full:
+When `hot_nvme` exceeds `85%` usage:
 
-- New inserts automatically route straight to `cold_r2` so writes never fail with disk-full errors.
-- Background maintenance drains the oldest active parts from `default` onto `r2_shared` until local usage drops safely back under the threshold.
+- New inserts route directly to `cold_r2`.
+- Background maintenance moves the oldest active parts from `default` to `r2_shared` until local usage drops below the threshold.
 
-You can also move any partition manually without waiting for spillover or TTL:
+To move a partition manually:
 
 ```sql
 CHANGE TABLE events MOVE PARTITION 202604 TO DISK 'r2_shared';
--- Or target a volume name:
+-- Or target a volume:
 CHANGE TABLE events MOVE PARTITION 202604 TO VOLUME 'cold_r2';
 ```
 
-Every move is crash-safe: CoordinatorDB copies the part first, records a durable move intent, publishes the new copy, and only then removes the original.
+Moves are crash-safe: CoordinatorDB copies the part, records a durable move intent, publishes the new copy, and removes the original.
 
-## 2. Instant Cold Starts with `remote_metadata_sync`
+## Cold Starts with `remote_metadata_sync`
 
-Object storage disks keep a fast local metadata index at `<metadata_path>` (`meta.ckpt` + `meta.wal`). Enabling `<remote_metadata_sync>true</remote_metadata_sync>` automatically uploads compact, CRC32C-verified snapshots of that metadata index to `<prefix>/_meta/latest.json` in your bucket.
+Object-storage disks maintain a local metadata index at `<metadata_path>` (`meta.ckpt` + `meta.wal`). With `<remote_metadata_sync>true</remote_metadata_sync>`, CoordinatorDB uploads CRC32C-verified snapshots to `<prefix>/_meta/latest.json`.
 
-When you want to force an immediate metadata upload (for example, right before snapshotting a node or launching a fresh reader), run:
+Force an immediate metadata upload before snapshotting or launching a new node:
 
 ```sql
 SYSTEM SYNC STORAGE METADATA 'r2_shared';
--- Or omit the disk name to sync all object-storage disks:
+-- Or sync all object-storage disks:
 SYSTEM SYNC STORAGE METADATA;
 ```
 
-If a machine dies and a replacement starts with an **empty** `<metadata_path>`, CoordinatorDB downloads `_meta/latest.json` and hydrates its full disk layout in seconds — without copying a single data blob out of S3 or R2.
+When a replacement node starts with an empty `<metadata_path>`, it downloads `_meta/latest.json` and reconstructs the disk layout without copying data blobs from S3 or R2.
 
-## 3. Attach Stateless Read-Only Compute Nodes (`<read_only>true</read_only>`)
+## Read-Only Compute Nodes
 
-Because metadata hydrates from `_meta/`, you can spin up extra read-only nodes pointing at the same bucket and prefix for burst reporting or isolated BI queries:
+Attach stateless read-only nodes to the same bucket and prefix using `<read_only>true</read_only>`:
 
 ```xml
 <disk>
@@ -115,7 +115,7 @@ Because metadata hydrates from `_meta/`, you can spin up extra read-only nodes p
 </disk>
 ```
 
-Verify the read-only flag in `system.storage_targets`:
+Verify in `system.storage_targets`:
 
 ```sql
 SELECT disk_name, disk_type, object_store_kind, read_only, uses_network
@@ -129,14 +129,14 @@ WHERE disk_name = 'r2_shared';
 | r2_shared | object_storage | r2 | 1 | 1 |
 :::
 
-## 4. Zero-Copy Shared-Bucket Replication
+## Zero-Copy Shared-Bucket Replication
 
-In a replicated shard, you normally stream every new part's bytes from primary to replica. When both the primary and its replicas point to the **same** S3/R2 `<bucket>` and `<prefix>` and set `<shared_bucket>true</shared_bucket>`:
+When a primary and its replicas share the same `<bucket>` and `<prefix>` with `<shared_bucket>true</shared_bucket>`:
 
-- Live replication and new-replica bootstrap send tiny ~80-byte blob pointers instead of gigabytes of part bytes — replicas catch up almost instantaneously and cost zero cross-AZ data transfer.
-- **Safe remote garbage collection**: replicas never delete objects from the shared bucket. Only the shard primary runs remote batch GC, and it waits `<gc_grace_period_sec>` (for example, `3600` seconds) after parts become inactive so active queries on replicas finish cleanly.
+- Live replication and replica bootstrap transfer compact blob pointers instead of part bytes.
+- Only the shard primary runs remote garbage collection, waiting `<gc_grace_period_sec>` (for example, `3600` seconds) after parts become inactive so in-flight replica queries complete safely. Replicas never delete objects from the shared bucket.
 
-Check where each partition currently lives across local NVMe and shared object storage:
+Inspect part placement across local and shared disks:
 
 ```sql
 SELECT partition_id, storage_disk, count() AS parts, sum(compressed_bytes) AS bytes

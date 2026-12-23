@@ -8,13 +8,9 @@ navigation:
 
 # Track Dimension History with SCD Type 2 and MERGE
 
-When a product changes price or a customer switches plans, overwriting the row erases history — past revenue reports suddenly show today's price instead of what was true last month.
+Slowly Changing Dimension Type 2 (SCD Type 2) preserves historical row versions by closing changed rows (`valid_to`, `is_current = false`) and inserting new current rows (`valid_from`, `valid_to = '9999-12-31'`, `is_current = true`) inside an atomic MVCC transaction.
 
-**Slowly Changing Dimension Type 2 (SCD Type 2)** solves this by closing the old row (`valid_to`, `is_current = false`) and inserting a brand-new current row (`valid_from`, `valid_to = '9999-12-31'`, `is_current = true`). Using an explicit MVCC transaction with `MERGE INTO` makes each daily sync atomic and safe to retry.
-
-## 1. Create the Dimension History Table and Staging Batch
-
-Store every version in `product_history` sorted by `(sku, valid_from)`, and load today's upstream snapshot into a session-local `TEMPORARY` table:
+## Setup
 
 ```sql
 CREATE TABLE product_history (
@@ -34,7 +30,7 @@ INSERT INTO product_history VALUES
     ('B-200', 'Desk Lamp', 45.00, '2026-06-01', '9999-12-31', true);
 
 -- Incoming snapshot on June 15:
--- A-100 unchanged, B-200 price raised to 49.00, C-300 brand new
+-- A-100 unchanged, B-200 price raised to 49.00, C-300 new
 CREATE TEMPORARY TABLE staging_products (
     sku String,
     name String,
@@ -47,12 +43,9 @@ INSERT INTO staging_products VALUES
     ('C-300', 'Keyboard',  79.00);
 ```
 
-## 2. Apply SCD Type 2 Atomically Inside a Transaction
+## Atomic SCD Type 2 Sync
 
-Wrap two steps inside `BEGIN ... COMMIT` so readers never see a moment where `B-200` has zero current rows or two current rows:
-
-1. **`MERGE INTO`** expires any current row whose `name` or `price` changed.
-2. **`INSERT ... LEFT ANTI JOIN`** inserts new current rows for every brand-new SKU **and** every SKU whose previous current row was just closed in step 1.
+Wrap the close (`MERGE INTO`) and insert (`INSERT ... LEFT ANTI JOIN`) steps in `BEGIN ... COMMIT` so concurrent readers always see exactly one current row per SKU:
 
 ```sql
 BEGIN;
@@ -66,7 +59,7 @@ WHEN MATCHED AND (t.name <> s.name OR t.price <> s.price) THEN
         valid_to = to_date32('2026-06-14'),
         is_current = false;
 
--- Step 2: Insert new versions for changed SKUs and newly added SKUs
+-- Step 2: Insert new current versions for changed and newly added SKUs
 INSERT INTO product_history (sku, name, price, valid_from, valid_to, is_current)
 SELECT
     s.sku,
@@ -81,8 +74,6 @@ LEFT ANTI JOIN product_history AS t
 
 COMMIT;
 ```
-
-Inspect the full version history:
 
 ```sql
 SELECT sku, name, price, valid_from, valid_to, is_current
@@ -99,11 +90,11 @@ ORDER BY sku, valid_from;
 | C-300 | Keyboard | 79.00 | 2026-06-15 | 9999-12-31 | true |
 :::
 
-Why this pattern is **idempotent**: if your ETL job retries the exact same June 15 batch, step 1 finds zero rows with `t.price <> s.price` and step 2's `LEFT ANTI JOIN` skips every SKU that already has `is_current = true`.
+Retrying the same batch is idempotent: step 1 finds no changed rows, and step 2's `LEFT ANTI JOIN` skips all SKUs that already have `is_current = true`.
 
-## 3. Query Current State or Any Historical Date
+## Point-in-Time Queries
 
-Get the current catalog simply by filtering on `is_current = true`, or reconstruct the exact catalog as it existed on **June 10** using `BETWEEN valid_from AND valid_to`:
+Filter by `is_current = true` for current state, or `BETWEEN valid_from AND valid_to` for any historical date:
 
 ```sql
 -- Catalog as of June 10, 2026
@@ -120,11 +111,11 @@ ORDER BY sku;
 | B-200 | Desk Lamp | 45.00 |
 :::
 
-To enrich an `orders` table with each product's exact price on the day the order was placed, join on `o.sku = h.sku AND o.order_date BETWEEN h.valid_from AND h.valid_to`.
+To join facts (e.g., `orders`) against the historical dimension price on the order date, join on `o.sku = h.sku AND o.order_date BETWEEN h.valid_from AND h.valid_to`.
 
-## 4. Handle Soft Deletions from Upstream
+## Soft Deletions from Full Snapshots
 
-If your staging export is a full daily snapshot and missing SKUs mean "discontinued", add one branch to step 1's `MERGE INTO`:
+When missing SKUs in a full daily snapshot indicate discontinuation, add a `WHEN NOT MATCHED BY SOURCE` branch to step 1:
 
 ```sql
 WHEN NOT MATCHED BY SOURCE AND t.is_current = true THEN
@@ -132,8 +123,6 @@ WHEN NOT MATCHED BY SOURCE AND t.is_current = true THEN
         valid_to = to_date32('2026-06-14'),
         is_current = false
 ```
-
-Discontinued items stay queryable for historical dates before June 15 while disappearing from `WHERE is_current = true`.
 
 ## See Also
 

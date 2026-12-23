@@ -8,11 +8,9 @@ navigation:
 
 # Match Nearest Timestamps with ASOF JOIN
 
-In time-series data, two tables rarely share the exact same timestamp. A stock trade happens at `10:02:00`, while the last price quote arrived at `10:00:00`. A regular `=` join finds nothing.
+`ASOF JOIN` matches each row on the left to the **single closest** row on the right using one inequality (`>=`, `>`, `<=`, or `<`) plus optional equality keys.
 
-`ASOF JOIN` solves this by matching each row on the left to the **single closest** row on the right using one inequality (`>=`, `>`, `<=`, or `<`) plus any equality keys (like symbol or sensor ID).
-
-Start with market `quotes` and executed `trades`:
+## Setup
 
 ```sql
 CREATE TABLE quotes (
@@ -39,9 +37,9 @@ INSERT INTO trades VALUES
     (3, 'BETA', '2026-06-01 10:04:00', 20);
 ```
 
-## 1. Latest Quote at or Before Each Trade (`ASOF LEFT JOIN`)
+## Latest Match at or Before (`ASOF LEFT JOIN`)
 
-Use `t.ts >= q.ts` to find the most recent quote whose timestamp is less than or equal to the trade's timestamp:
+`t.ts >= q.ts` picks the most recent quote at or before each trade, keeping unmatched trades as `NULL`:
 
 ```sql
 SELECT
@@ -64,11 +62,7 @@ ORDER BY t.trade_id;
 | 3 | BETA | 2026-06-01 10:04:00 | NULL | NULL |
 :::
 
-Trade `3` happened before BETA's first quote at `10:10:00`, so `ASOF LEFT JOIN` keeps the trade with `NULL` quote columns.
-
-## 2. Drop Unmatched Rows (`ASOF JOIN`)
-
-Swap `ASOF LEFT JOIN` for `ASOF JOIN` when you only want trades that have a valid prior quote:
+## Drop Unmatched Rows (`ASOF JOIN`)
 
 ```sql
 SELECT t.trade_id, t.sym, q.price
@@ -85,9 +79,7 @@ ORDER BY t.trade_id;
 | 2 | ACME | 102.5 |
 :::
 
-## 3. Pick the Right Inequality Operator
-
-The inequality in `ON` decides both the direction (past vs future) and whether exact timestamp ties are allowed:
+## Inequality Operators
 
 | Condition | Match Chosen |
 | --- | --- |
@@ -96,7 +88,7 @@ The inequality in `ON` decides both the direction (past vs future) and whether e
 | `t.ts <= q.ts` | Earliest right row at or after `t.ts` |
 | `t.ts < q.ts` | Earliest right row strictly after `t.ts` |
 
-For example, switching to `t.ts > q.ts` forces trade `2` (at `10:05:00`) to pick the earlier `10:00:00` quote instead of the same-second quote:
+Using `t.ts > q.ts` excludes exact timestamp ties (trade `2` at `10:05:00` matches the `10:00:00` quote):
 
 ```sql
 SELECT t.trade_id, t.ts AS trade_ts, q.ts AS quote_ts, q.price
@@ -113,11 +105,9 @@ ORDER BY t.trade_id;
 | 2 | 2026-06-01 10:05:00 | 2026-06-01 10:00:00 | 100 |
 :::
 
-And switching to `t.ts <= q.ts` looks **forward** to the next quote — now trade `3` (`10:04:00`) matches BETA's `10:10:00` quote (`50`).
+## Reject Stale Matches
 
-## 4. Reject Stale Matches by Age
-
-`ASOF JOIN` matches the closest row even if it is hours old. To ignore stale quotes older than 3 minutes (`180` seconds), check `time_diff_seconds(q.ts, t.ts)` right after the join:
+`ASOF JOIN` matches regardless of elapsed time. Filter stale matches with `time_diff_seconds(q.ts, t.ts)` (for example, ignoring quotes older than `180` seconds):
 
 ```sql
 SELECT

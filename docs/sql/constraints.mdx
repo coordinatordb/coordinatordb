@@ -8,16 +8,16 @@ navigation:
 
 # Constraints
 
-Constraints enforce rules on the data stored in a table. You define them inside [`CREATE TABLE`](./statements/create-table.mdx).
+Constraints enforce data rules inside [`CREATE TABLE`](./statements/create-table.mdx).
 
-| Constraint | `MergeColumns` | `Memory` | Purpose |
-| --- | --- | --- | --- |
-| `NOT NULL` / `NULL` | Yes | Yes | Controls whether a column can store `NULL`. |
-| `CHECK` | Yes | Yes | Rejects inserted or updated rows that fail a condition. |
-| `UNIQUE` | No | Yes | Prevents duplicate values. |
-| `FOREIGN KEY` | No | Yes | Requires a matching key in another table. |
+| Constraint | `MergeColumns` | `Memory` | `VectorStore` | Purpose |
+| --- | --- | --- | --- | --- |
+| `NOT NULL` / `NULL` | Yes | Yes | Yes | Controls whether a column can store `NULL`. |
+| `CHECK` | Yes | Yes | Yes | Rejects inserted or updated rows that fail a condition. |
+| `UNIQUE` | No | Yes | No | Prevents duplicate values. |
+| `FOREIGN KEY` | No | Yes | No | Requires a matching `UNIQUE` key in another `Memory` table. |
 
-> `PRIMARY KEY` on a `MergeColumns` table only sets the sorting order for faster queries — it does **not** enforce uniqueness. To prevent duplicate rows, use `UNIQUE` on a `Memory` table.
+> `PRIMARY KEY` on a `MergeColumns` table only sets the sorting order for index pruning — it does **not** enforce uniqueness. Use `UNIQUE` on a `Memory` table to prevent duplicate rows.
 
 ## Check Constraint
 

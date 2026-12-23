@@ -385,6 +385,7 @@ pub fn serve(
         max_segment_size: values.storage.max_segment_size,
         recovery_journal: values.storage.recovery_journal.clone(),
         client_history: values.client_history.clone(),
+        query_log: values.query_log.clone(),
         async_insert: values.async_insert.clone(),
         block_private_url_networks: true,
     };
@@ -1490,14 +1491,13 @@ async fn greet_async(
                                             open_db_path.display()
                                         ))
                                     })?;
-                                if !authenticated_as_node {
-                                    let access: Arc<dyn coordinator::SelectAccess> = open_users;
-                                    db.set_select_access(access);
-                                }
-                                db.execute(&format!(
-                                    "USE {}",
-                                    coordinator_sql::quote_identifier(&current_for_open)
-                                ))?;
+                                let access: Arc<dyn coordinator::SelectAccess> =
+                                    if authenticated_as_node {
+                                        Arc::new(crate::users::Users::default())
+                                    } else {
+                                        open_users
+                                    };
+                                db.reset_for_request(Some(&current_for_open), access)?;
                                 Ok(db)
                             })
                             .await
@@ -1543,6 +1543,7 @@ async fn greet_async(
                                         || QueryId::random().bits(),
                                         ConnectionGuard::id,
                                     ));
+                                process_client.is_internal = local_only || is_replication;
                                 return Ok(Some(GreetOutcome::Sql(Box::new(ClientSession {
                                     db,
                                     context,
@@ -1894,15 +1895,13 @@ async fn dispatch_native_request(
         }
         RouteKind::StreamQuery { sql, settings } => {
             let Some(permit) = admission.queries.acquire() else {
-                let payload = refuse(
+                let kind = statement_kind_from_sql(&sql);
+                let payload = refuse_too_many_queries(
                     peer,
-                    &Error::new(
-                        ErrorCode::TooManyQueries,
-                        format!(
-                            "Too many simultaneous queries. Maximum: {}",
-                            admission.queries.limit
-                        ),
-                    ),
+                    &mut client,
+                    &sql,
+                    kind,
+                    admission,
                     max_message_size,
                 );
                 if let Err(err) =
@@ -2263,15 +2262,13 @@ async fn dispatch_native_request(
                         result: Err(err.into()),
                     };
                 }
-                let payload = refuse(
+                let sql = format!("{prefix} FORMAT {format}");
+                let payload = refuse_too_many_queries(
                     peer,
-                    &Error::new(
-                        ErrorCode::TooManyQueries,
-                        format!(
-                            "Too many simultaneous queries. Maximum: {}",
-                            admission.queries.limit
-                        ),
-                    ),
+                    &mut client,
+                    &sql,
+                    "Insert",
+                    admission,
                     max_message_size,
                 );
                 if let Err(err) =
@@ -2623,6 +2620,49 @@ async fn dispatch_native_request(
     }
 }
 
+/** Best-effort statement kind for pre-execution native TCP rejections. */
+fn statement_kind_from_sql(sql: &str) -> &'static str {
+    coordinator_sql::parse_statement_prefix(sql)
+        .ok()
+        .flatten()
+        .and_then(|prefix| match prefix {
+            coordinator_sql::StatementPrefix::Statement { statement, .. } => {
+                Some(coordinator_sql::query_kind(&statement))
+            }
+            _ => None,
+        })
+        .unwrap_or("Unknown")
+}
+
+/** Reject a native TCP query on `TooManyQueries` admission limit and record it in `system.query_log`. */
+fn refuse_too_many_queries(
+    peer: &str,
+    client: &mut ClientSession,
+    sql: &str,
+    statement_kind: &'static str,
+    admission: &Admission,
+    max_message_size: usize,
+) -> Vec<u8> {
+    let error = Error::new(
+        ErrorCode::TooManyQueries,
+        format!(
+            "Too many simultaneous queries. Maximum: {}",
+            admission.queries.limit
+        ),
+    );
+    let id = QueryId::random();
+    client.db.begin_query(
+        id,
+        client.process_client.clone(),
+        QueryCancellation::default(),
+    );
+    client
+        .db
+        .record_query_log_error(sql, statement_kind, &error);
+    client.db.finish_query();
+    refuse(peer, &error, max_message_size)
+}
+
 /** Execute one request-response frame synchronously on a [`QueryWorkerPool`] thread. */
 fn execute_worker_request(
     peer: &str,
@@ -2643,15 +2683,12 @@ fn execute_worker_request(
                 &permit,
                 cancellation,
             ),
-            None => refuse(
+            None => refuse_too_many_queries(
                 peer,
-                &Error::new(
-                    ErrorCode::TooManyQueries,
-                    format!(
-                        "Too many simultaneous queries. Maximum: {}",
-                        admission.queries.limit
-                    ),
-                ),
+                client,
+                sql,
+                statement_kind_from_sql(sql),
+                admission,
                 max_message_size,
             ),
         },
@@ -2665,15 +2702,12 @@ fn execute_worker_request(
                 &permit,
                 cancellation,
             ),
-            None => refuse(
+            None => refuse_too_many_queries(
                 peer,
-                &Error::new(
-                    ErrorCode::TooManyQueries,
-                    format!(
-                        "Too many simultaneous queries. Maximum: {}",
-                        admission.queries.limit
-                    ),
-                ),
+                client,
+                sql,
+                statement_kind_from_sql(sql),
+                admission,
                 max_message_size,
             ),
         },
@@ -2692,15 +2726,12 @@ fn execute_worker_request(
                 &permit,
                 cancellation,
             ),
-            None => refuse(
+            None => refuse_too_many_queries(
                 peer,
-                &Error::new(
-                    ErrorCode::TooManyQueries,
-                    format!(
-                        "Too many simultaneous queries. Maximum: {}",
-                        admission.queries.limit
-                    ),
-                ),
+                client,
+                sql,
+                statement_kind_from_sql(sql),
+                admission,
                 max_message_size,
             ),
         },
@@ -2712,12 +2743,25 @@ fn execute_worker_request(
             Some(_permit) => {
                 let id = QueryId::random();
                 let started = Instant::now();
+                client
+                    .db
+                    .begin_query(id, client.process_client.clone(), cancellation);
                 let parsed_types: coordinator::Result<Vec<coordinator::DataType>> = param_types
                     .iter()
                     .map(|ty| coordinator::DataType::from_name(ty))
                     .collect();
-                let outcome =
-                    parsed_types.and_then(|types| client.db.prepare_typed(name, &types, sql));
+                let outcome = match parsed_types {
+                    Ok(types) => client.db.prepare_typed(name, &types, sql),
+                    Err(error) => {
+                        client.db.record_query_log_error(
+                            &format!("PREPARE {name} AS {sql}"),
+                            "Prepare",
+                            &error,
+                        );
+                        Err(error)
+                    }
+                };
+                client.db.finish_query();
                 let elapsed = started.elapsed();
                 crate::audit::query(
                     "native",
@@ -2734,15 +2778,12 @@ fn execute_worker_request(
                     Err(error) => refuse(peer, &error, max_message_size),
                 }
             }
-            None => refuse(
+            None => refuse_too_many_queries(
                 peer,
-                &Error::new(
-                    ErrorCode::TooManyQueries,
-                    format!(
-                        "Too many simultaneous queries. Maximum: {}",
-                        admission.queries.limit
-                    ),
-                ),
+                client,
+                &format!("PREPARE {name} AS {sql}"),
+                "Prepare",
+                admission,
                 max_message_size,
             ),
         },
@@ -2756,15 +2797,12 @@ fn execute_worker_request(
                 &permit,
                 cancellation,
             ),
-            None => refuse(
+            None => refuse_too_many_queries(
                 peer,
-                &Error::new(
-                    ErrorCode::TooManyQueries,
-                    format!(
-                        "Too many simultaneous queries. Maximum: {}",
-                        admission.queries.limit
-                    ),
-                ),
+                client,
+                &format!("EXECUTE {name}"),
+                "Execute",
+                admission,
                 max_message_size,
             ),
         },
@@ -2772,10 +2810,14 @@ fn execute_worker_request(
             Some(_permit) => {
                 let id = QueryId::random();
                 let started = Instant::now();
+                client
+                    .db
+                    .begin_query(id, client.process_client.clone(), cancellation);
                 let outcome = match name {
                     Some(name) => client.db.deallocate(name),
                     None => client.db.deallocate_all(),
                 };
+                client.db.finish_query();
                 let elapsed = started.elapsed();
                 crate::audit::query(
                     "native",
@@ -2792,31 +2834,31 @@ fn execute_worker_request(
                     Err(error) => refuse(peer, &error, max_message_size),
                 }
             }
-            None => refuse(
-                peer,
-                &Error::new(
-                    ErrorCode::TooManyQueries,
-                    format!(
-                        "Too many simultaneous queries. Maximum: {}",
-                        admission.queries.limit
-                    ),
-                ),
-                max_message_size,
-            ),
+            None => {
+                let sql = match name {
+                    Some(name) => format!("DEALLOCATE {name}"),
+                    None => "DEALLOCATE ALL".to_owned(),
+                };
+                refuse_too_many_queries(
+                    peer,
+                    client,
+                    &sql,
+                    "Deallocate",
+                    admission,
+                    max_message_size,
+                )
+            }
         },
         Ok(Request::Import(upload)) => match admission.queries.acquire() {
             Some(permit) => {
                 run_import(peer, client, upload, max_message_size, permit, cancellation)
             }
-            None => refuse(
+            None => refuse_too_many_queries(
                 peer,
-                &Error::new(
-                    ErrorCode::TooManyQueries,
-                    format!(
-                        "Too many simultaneous queries. Maximum: {}",
-                        admission.queries.limit
-                    ),
-                ),
+                client,
+                &format!("IMPORT {upload}"),
+                "Create",
+                admission,
                 max_message_size,
             ),
         },
@@ -3212,16 +3254,21 @@ fn run_insert(
     db.begin_query(id, process_client.clone(), cancellation);
     let started = Instant::now();
 
+    let insert_sql = format!("{prefix} FORMAT {format}");
     if *local_only
         && let Some(nodes) = nodes.as_ref()
         && let Err(err) = nodes.ensure_catalog_caught_up()
     {
+        db.record_query_log_error(&insert_sql, "Insert", &err);
         return Ok(refuse(peer, &err, max_message_size));
     }
 
     if !*local_only && let Some(nodes) = nodes.as_ref() {
-        let mut local_exec = ConnectionLocalExecutor::new(db);
-        match nodes.begin_streaming_insert(&mut local_exec, prefix, format, settings) {
+        let target = {
+            let mut local_exec = ConnectionLocalExecutor::new(db);
+            nodes.begin_streaming_insert(&mut local_exec, prefix, format, settings)
+        };
+        match target {
             Ok(StreamingInsertTarget::Remote {
                 member,
                 stream: remote,
@@ -3231,6 +3278,20 @@ fn run_insert(
                 let mut total_bytes = 0u64;
                 loop {
                     let Some(frame) = frames.blocking_recv() else {
+                        let cancelled = Error::new(
+                            ErrorCode::QueryWasCancelled,
+                            "client closed the connection during INSERT",
+                        );
+                        db.record_external_query_log(
+                            started.elapsed(),
+                            &insert_sql,
+                            "Insert",
+                            settings,
+                            0,
+                            0,
+                            total_bytes,
+                            Err(&cancelled),
+                        );
                         return Err(io::Error::new(
                             io::ErrorKind::UnexpectedEof,
                             "client closed the connection during INSERT",
@@ -3270,19 +3331,23 @@ fn run_insert(
                             {
                                 nodes.dtx_manager().mark_aborted(gtx);
                             }
+                            let elapsed = started.elapsed();
+                            db.record_external_query_log(
+                                elapsed,
+                                &insert_sql,
+                                "Insert",
+                                settings,
+                                0,
+                                0,
+                                total_bytes,
+                                failure.as_ref().map_or(Ok(()), Err),
+                            );
                             let (success, error_code) = match &failure {
                                 Some(error) => (false, Some(error.error_code())),
                                 None => (true, None),
                             };
                             crate::audit::query(
-                                "native",
-                                user,
-                                peer,
-                                id,
-                                "Insert",
-                                success,
-                                error_code,
-                                started.elapsed(),
+                                "native", user, peer, id, "Insert", success, error_code, elapsed,
                             );
                             return Ok(match failure {
                                 Some(error) => reject(&error, max_message_size, |_| {}),
@@ -3311,6 +3376,7 @@ fn run_insert(
             Ok(StreamingInsertTarget::Local) => {}
             Err(error) => {
                 drain_insert_channel(frames);
+                db.record_query_log_error(&insert_sql, "Insert", &error);
                 crate::audit::query(
                     "native",
                     user,
@@ -3425,8 +3491,8 @@ fn run_insert(
                         }
                     }
                 }
-                if failure.is_some() {
-                    db.abort_batch();
+                if let Some(error) = failure.as_ref() {
+                    db.abort_batch_with_error(prefix, format, error);
                     if !*local_only
                         && let Some(nodes) = nodes.as_ref()
                         && let Some(gtx) = db.active_dtx_id()
@@ -3609,21 +3675,70 @@ fn run_query(
     let outcome = match parsed {
         Ok(ast) if ast.statements.len() == 1 => {
             if !*local_only && let Some(nodes) = nodes.as_ref() {
-                let mut local_exec = ConnectionLocalExecutor::new(db);
-                nodes.execute_query(&mut local_exec, sql, settings)
+                let local_direct = {
+                    let local_exec = ConnectionLocalExecutor::new(db);
+                    nodes.is_local_only_query(&local_exec, sql) && !nodes.has_metastore()
+                };
+                if local_direct {
+                    match nodes.ensure_catalog_caught_up() {
+                        Ok(()) => db.query_with_settings(sql, settings),
+                        Err(error) => {
+                            db.record_query_log_error(sql, statement, &error);
+                            Err(error)
+                        }
+                    }
+                } else {
+                    db.set_suppress_query_log(true);
+                    let res = {
+                        let mut local_exec = ConnectionLocalExecutor::new(db);
+                        nodes.execute_query(&mut local_exec, sql, settings)
+                    };
+                    db.set_suppress_query_log(false);
+                    match &res {
+                        Ok(qr) => db.record_external_query_log(
+                            started.elapsed(),
+                            sql,
+                            statement,
+                            settings,
+                            qr.rows.len() as u64,
+                            0,
+                            0,
+                            Ok(()),
+                        ),
+                        Err(error) => db.record_external_query_log(
+                            started.elapsed(),
+                            sql,
+                            statement,
+                            settings,
+                            0,
+                            0,
+                            0,
+                            Err(error),
+                        ),
+                    }
+                    res
+                }
             } else if let Some(nodes) = nodes.as_ref() {
-                nodes
-                    .ensure_catalog_caught_up()
-                    .and_then(|()| db.query_with_settings(sql, settings))
+                match nodes.ensure_catalog_caught_up() {
+                    Ok(()) => db.query_with_settings(sql, settings),
+                    Err(error) => {
+                        db.record_query_log_error(sql, statement, &error);
+                        Err(error)
+                    }
+                }
             } else {
                 db.query_with_settings(sql, settings)
             }
         }
-        Ok(_) => Err(Error::new(
-            ErrorCode::SyntaxError,
-            "Multi-statements are not allowed",
-        )),
-        Err(error) => Err(error),
+        Ok(_) => {
+            let error = Error::new(ErrorCode::SyntaxError, "Multi-statements are not allowed");
+            db.record_query_log_error(sql, statement, &error);
+            Err(error)
+        }
+        Err(error) => {
+            db.record_query_log_error(sql, statement, &error);
+            Err(error)
+        }
     }
     .and_then(|result| {
         let rows = result.rows.len();
@@ -3703,21 +3818,70 @@ fn run_query_params(
     let outcome = match parsed {
         Ok(ast) if ast.statements.len() == 1 => {
             if !*local_only && let Some(nodes) = nodes.as_ref() {
-                let mut local_exec = ConnectionLocalExecutor::new(db);
-                nodes.execute_query_with_params(&mut local_exec, sql, params, settings)
+                let local_direct = {
+                    let local_exec = ConnectionLocalExecutor::new(db);
+                    nodes.is_local_only_query(&local_exec, sql) && !nodes.has_metastore()
+                };
+                if local_direct {
+                    match nodes.ensure_catalog_caught_up() {
+                        Ok(()) => db.query_with_query_params(sql, params, settings),
+                        Err(error) => {
+                            db.record_query_log_error(sql, statement, &error);
+                            Err(error)
+                        }
+                    }
+                } else {
+                    db.set_suppress_query_log(true);
+                    let res = {
+                        let mut local_exec = ConnectionLocalExecutor::new(db);
+                        nodes.execute_query_with_params(&mut local_exec, sql, params, settings)
+                    };
+                    db.set_suppress_query_log(false);
+                    match &res {
+                        Ok(qr) => db.record_external_query_log(
+                            started.elapsed(),
+                            sql,
+                            statement,
+                            settings,
+                            qr.rows.len() as u64,
+                            0,
+                            0,
+                            Ok(()),
+                        ),
+                        Err(error) => db.record_external_query_log(
+                            started.elapsed(),
+                            sql,
+                            statement,
+                            settings,
+                            0,
+                            0,
+                            0,
+                            Err(error),
+                        ),
+                    }
+                    res
+                }
             } else if let Some(nodes) = nodes.as_ref() {
-                nodes
-                    .ensure_catalog_caught_up()
-                    .and_then(|()| db.query_with_query_params(sql, params, settings))
+                match nodes.ensure_catalog_caught_up() {
+                    Ok(()) => db.query_with_query_params(sql, params, settings),
+                    Err(error) => {
+                        db.record_query_log_error(sql, statement, &error);
+                        Err(error)
+                    }
+                }
             } else {
                 db.query_with_query_params(sql, params, settings)
             }
         }
-        Ok(_) => Err(Error::new(
-            ErrorCode::SyntaxError,
-            "Multi-statements are not allowed",
-        )),
-        Err(error) => Err(error),
+        Ok(_) => {
+            let error = Error::new(ErrorCode::SyntaxError, "Multi-statements are not allowed");
+            db.record_query_log_error(sql, statement, &error);
+            Err(error)
+        }
+        Err(error) => {
+            db.record_query_log_error(sql, statement, &error);
+            Err(error)
+        }
     }
     .and_then(|result| {
         let rows = result.rows.len();
@@ -3787,12 +3951,43 @@ fn run_execute_prepared(
     );
     let started = Instant::now();
     let outcome = if !*local_only && let Some(nodes) = nodes.as_ref() {
-        let mut local_exec = ConnectionLocalExecutor::new(db);
-        nodes.execute_prepared_with_params(&mut local_exec, name, params, &[])
+        db.set_suppress_query_log(true);
+        let res = {
+            let mut local_exec = ConnectionLocalExecutor::new(db);
+            nodes.execute_prepared_with_params(&mut local_exec, name, params, &[])
+        };
+        db.set_suppress_query_log(false);
+        match &res {
+            Ok(qr) => db.record_external_query_log(
+                started.elapsed(),
+                &logged,
+                "Execute",
+                &[],
+                qr.rows.len() as u64,
+                0,
+                0,
+                Ok(()),
+            ),
+            Err(error) => db.record_external_query_log(
+                started.elapsed(),
+                &logged,
+                "Execute",
+                &[],
+                0,
+                0,
+                0,
+                Err(error),
+            ),
+        }
+        res
     } else if let Some(nodes) = nodes.as_ref() {
-        nodes
-            .ensure_catalog_caught_up()
-            .and_then(|()| db.execute_prepared_params(name, params))
+        match nodes.ensure_catalog_caught_up() {
+            Ok(()) => db.execute_prepared_params(name, params),
+            Err(error) => {
+                db.record_query_log_error(&logged, "Execute", &error);
+                Err(error)
+            }
+        }
     } else {
         db.execute_prepared_params(name, params)
     }
@@ -3890,12 +4085,14 @@ fn run_query_stream(
         match parsed {
             Ok(ast) if ast.statements.len() == 1 => {}
             Ok(_) => {
-                return Err(Error::new(
-                    ErrorCode::SyntaxError,
-                    "Multi-statements are not allowed",
-                ));
+                let error = Error::new(ErrorCode::SyntaxError, "Multi-statements are not allowed");
+                db.record_query_log_error(sql, statement, &error);
+                return Err(error);
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                db.record_query_log_error(sql, statement, &error);
+                return Err(error);
+            }
         }
 
         let default_comp = nodes
@@ -3906,25 +4103,56 @@ fn run_query_stream(
         let compression = effective_shuffle_settings(&eff_settings, default_comp, 0).compression;
 
         if !*local_only && let Some(nodes) = nodes.as_ref() {
-            let mut local_exec = ConnectionLocalExecutor::new(db);
-            let mut stream = nodes.execute_query_stream(&mut local_exec, sql, settings)?;
-            let header =
-                stream_header_response(stream.columns(), stream.types(), max_message_size)?;
-            send_frame(header)?;
-            while let Some(block) = stream.next_block()? {
-                if block.rows() == 0 {
-                    continue;
-                }
-                total_rows = total_rows.saturating_add(block.rows());
-                emit_stream_block_frames(&block, compression, max_message_size, |frame| {
-                    send_frame(frame.to_vec())
-                })?;
+            let local_direct = {
+                let local_exec = ConnectionLocalExecutor::new(db);
+                nodes.is_local_only_query(&local_exec, sql) && !nodes.has_metastore()
+            };
+            if !local_direct {
+                db.set_suppress_query_log(true);
+                let mut result_bytes = 0u64;
+                let stream_res: Result<(), Error> = (|| {
+                    let mut local_exec = ConnectionLocalExecutor::new(db);
+                    let mut stream = nodes.execute_query_stream(&mut local_exec, sql, settings)?;
+                    let header =
+                        stream_header_response(stream.columns(), stream.types(), max_message_size)?;
+                    send_frame(header)?;
+                    while let Some(block) = stream.next_block()? {
+                        if block.rows() == 0 {
+                            continue;
+                        }
+                        total_rows = total_rows.saturating_add(block.rows());
+                        result_bytes = result_bytes.saturating_add(block.estimated_bytes());
+                        emit_stream_block_frames(&block, compression, max_message_size, |frame| {
+                            send_frame(frame.to_vec())
+                        })?;
+                    }
+                    Ok(())
+                })();
+                db.set_suppress_query_log(false);
+                db.record_external_query_log(
+                    started.elapsed(),
+                    sql,
+                    statement,
+                    settings,
+                    total_rows as u64,
+                    result_bytes,
+                    0,
+                    stream_res.as_ref().map(|_| ()),
+                );
+                return stream_res;
             }
-            return Ok(());
+            if let Err(error) = nodes.ensure_catalog_caught_up() {
+                db.record_query_log_error(sql, statement, &error);
+                return Err(error);
+            }
         }
 
-        if *local_only && let Some(nodes) = nodes.as_ref() {
-            nodes.ensure_catalog_caught_up()?;
+        if *local_only
+            && let Some(nodes) = nodes.as_ref()
+            && let Err(error) = nodes.ensure_catalog_caught_up()
+        {
+            db.record_query_log_error(sql, statement, &error);
+            return Err(error);
         }
 
         let mut query = db.query_stream_with_settings(sql, settings)?;
@@ -4384,7 +4612,7 @@ fn run_tx_insert(
                         }
                     }
                     if let Some(error) = failure {
-                        db.abort_batch();
+                        db.abort_batch_with_error(prefix, format, &error);
                         break Err(error);
                     }
                     break Ok(());

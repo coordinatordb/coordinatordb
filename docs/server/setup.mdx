@@ -8,13 +8,11 @@ navigation:
 
 # Server Setup
 
-Generate starter configuration files in your target directory with `coordinator-db init`:
+Generate starter `config.xml` and `users.xml.example` files with `coordinator-db init`:
 
 ```bash
 coordinator-db init --path /etc/coordinatordb
 ```
-
-This creates `config.xml` and `users.xml.example`.
 
 ## Command-Line Options
 
@@ -24,48 +22,49 @@ coordinator-db serve [--addr HOST:PORT] [--path PATH] [--config PATH]
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `--config PATH` | Auto-discovered `config.xml` | Path to `config.xml`. Without `--config`, the server checks the current working directory first, then the directory next to the `coordinator-db` binary. |
-| `--path PATH` | `<storage><data_dir>` in XML (or binary directory) | Data directory. Created automatically if its parent exists. Overrides `<storage><data_dir>`. |
-| `--addr HOST:PORT` | `127.0.0.1:24700` (or `<native>` in XML) | Native TCP listen address. Use port `0` to pick any free port. HTTP is configured separately under `<http>`. |
+| `--config PATH` | Auto-discovered `config.xml` | Path to `config.xml`. Checks the current working directory first, then the directory containing `coordinator-db`. |
+| `--path PATH` | `<storage><data_dir>` (or binary directory) | Data directory. Created automatically if its parent exists. Overrides `<storage><data_dir>`. |
+| `--addr HOST:PORT` | `127.0.0.1:24700` (or `<native>` in XML) | Native TCP listen address. Port `0` selects any free port. HTTP is configured independently under `<http>`. |
 
-Relative paths inside `config.xml` resolve against the directory containing `config.xml`, not your shell's current directory.
+Relative paths in `config.xml` resolve against the directory containing `config.xml`.
 
-## Running in the Background (`start`, `stop`, `status`)
+## Background Daemon (`start`, `stop`, `status`)
 
-If you want CoordinatorDB to keep running after you close your terminal or SSH session without setting up `systemd` or Docker, use `start`, `status`, and `stop` (supported on Linux and macOS):
+Manage a detached background server on Linux and macOS without `systemd` or Docker:
 
 ```bash
-# Start in the background and wait until the server is ready
+# Start in the background and wait until ready
 coordinator-db start --path ./my-db
 
-# Check whether the server is running and show its PID, ports, and log path
+# Show running status, PID, ports, and log path
 coordinator-db status --path ./my-db
 
-# Stop gracefully (sends SIGTERM and waits up to 30 seconds by default)
+# Stop gracefully (SIGTERM; waits up to 30 seconds by default)
 coordinator-db stop --path ./my-db
 ```
 
-If a server is hung and does not respond to `SIGTERM`, use `--force`:
+Force termination with `--force` if the server does not respond to `SIGTERM`:
 
 ```bash
-# Terminate immediately with SIGKILL
+# Immediate SIGKILL
 coordinator-db stop --path ./my-db --force
 
 # Wait up to 10 seconds for graceful shutdown, then escalate to SIGKILL
 coordinator-db stop --path ./my-db --timeout 10 --force
 ```
 
-How background management works:
+Daemon behavior:
 
-- **Detached startup with readiness check**: `start` spawns a detached background supervisor (`setsid`) that starts `coordinator-db serve` and waits up to `--timeout` seconds (default `60`) for the server to finish recovery and bind its listeners. Startup errors (such as a port conflict or invalid `config.xml`) are returned immediately with a nonzero exit code.
-- **Built-in auto-recovery watchdog**: by default, the lightweight supervisor monitors `serve` over a non-blocking internal heartbeat pipe (zero sockets, works even when HTTP is disabled or TLS/RBAC are enabled, and is unaffected by heavy SQL queries). If `serve` crashes, the supervisor restarts it automatically with capped exponential backoff (`1s` to `30s`). If `serve` hangs and misses `--watchdog-failures` consecutive `--watchdog-interval` intervals (default `3` intervals of `5s` = `15s`), the supervisor sends `SIGTERM`, escalates to `SIGKILL` after `3s` if still frozen, and immediately starts a fresh `serve`. Pass `--no-watchdog` to run detached `serve` directly without supervision.
-- **OS-locked PID files**: the supervisor holds an exclusive OS lock on `<data_dir>/coordinator-db.supervisor.pid` continuously across restarts, and every `serve` process holds an exclusive lock on `<data_dir>/coordinator-db.pid`. If a process crashes or the host reboots, the OS releases the locks automatically so stale PID files never signal unrelated processes.
-- **Logs**: if `<logger><log>` is configured in `config.xml`, both server and supervisor write there; otherwise `start` writes stderr and supervisor events to `<data_dir>/coordinator-server.log` (unless `<logger><level>` is `none`).
-- **Reboot persistence**: `start` recovers from crashes and hangs while the host is running, but does not automatically restart after a host reboot. For unattended production servers that must survive reboots, use [`systemd`](#health-check-and-systemd) or Docker.
+- **Detached startup with readiness check**: `start` launches a detached supervisor (`setsid`) that starts `coordinator-db serve` and waits up to `--timeout` seconds (default `60`) for recovery and listener bind. Startup failures return immediately with a nonzero exit code.
+- **Auto-recovery watchdog**: the supervisor monitors `serve` over a non-blocking internal heartbeat pipe (no sockets; independent of HTTP, TLS, RBAC, or SQL worker load). Crashed `serve` processes restart with capped exponential backoff (`1s`–`30s`). If `serve` misses `--watchdog-failures` consecutive `--watchdog-interval` intervals (default `3` × `5s` = `15s`), the supervisor sends `SIGTERM`, escalates to `SIGKILL` after `3s`, and spawns a new `serve`. Pass `--no-watchdog` to run detached `serve` without supervision.
+- **OS-locked PID files**: the supervisor holds an exclusive OS lock on `<data_dir>/coordinator-db.supervisor.pid` across restarts, and `serve` holds an exclusive lock on `<data_dir>/coordinator-db.pid`. The kernel releases locks on crash or reboot, preventing stale PID signaling.
+- **Logs**: writes to `<logger><log>` if configured; otherwise writes stderr and supervisor events to `<data_dir>/coordinator-server.log` (unless `<logger><level>` is `none`).
+- **Reboot persistence**: `start` does not auto-start after a host reboot. Use [`systemd`](#health-check-and-systemd) or Docker for reboot persistence.
 
-## Starter Production `config.xml`
+## Production `config.xml` Example
 
-<CodeCallout title="config.xml">
+Enable TLS before binding `<native>` to `0.0.0.0`, disable Playground in production, and set `<max_server_memory>` to 70%–80% of host RAM so large sorts and aggregations spill to disk before OOM:
+
 ```xml
 <coordinator>
   <storage>
@@ -100,20 +99,7 @@ How background management works:
 </coordinator>
 ```
 
-<Callout line={10} match="<enabled>true</enabled>">
-  Turn TLS on before exposing port `24700` on `0.0.0.0`.
-</Callout>
-
-<Callout line={18} match="<enabled>false</enabled>">
-  Keep the web Playground off on production servers.
-</Callout>
-
-<Callout line={28} match="24G" highlight>
-  Set this to about 70–80% of host RAM so big sorts spill to disk instead of triggering OOM.
-</Callout>
-</CodeCallout>
-
-Start the server with that config:
+Start with:
 
 ```bash
 coordinator-db serve --config /etc/coordinatordb/config.xml
@@ -121,21 +107,21 @@ coordinator-db serve --config /etc/coordinatordb/config.xml
 
 ## Key Server Limits
 
-| XML Setting | Default | What It Controls |
+| XML Setting | Default | Description |
 | --- | --- | --- |
-| `<limits><max_server_memory>` | `0` (unlimited) | Process-wide memory cap for query buffers and caches (typically 70%–80% of host RAM). |
+| `<limits><max_server_memory>` | `0` (unlimited) | Process-wide tracked memory cap for query buffers and caches. |
 | `<limits><max_clients>` | `4096` | Maximum simultaneous TCP connections and HTTP requests. |
 | `<limits><max_running_queries>` | `0` (unlimited) | Maximum concurrent running queries across TCP and HTTP. |
 | `<limits><max_query_time_sec>` | `0` (unlimited) | Default per-query timeout in seconds. |
-| `<limits><io_threads>` | `0` (auto) | Worker threads in the shared async I/O runtime (native TCP/TLS, HTTP, and inter-shard RPCs). |
-| `<limits><query_workers>` | `0` (auto) | Bounded SQL execution worker pool shared by native TCP and HTTP requests. |
+| `<limits><io_threads>` | `0` (auto) | Worker threads in the shared async I/O runtime (native TCP/TLS, HTTP, inter-shard RPCs). |
+| `<limits><query_workers>` | `0` (auto) | Bounded SQL execution worker pool shared by native TCP and HTTP. |
 | `<background><threads>` | `16` | Worker threads for background merges, mutations, and TTL cleanup. |
 | `<background><tasks_per_thread>` | `2` | Maximum queued background maintenance tasks per worker thread. |
 | `<async_insert><max_queue_memory>` | `256M` | Hard memory cap for buffered asynchronous inserts (parented under `<max_server_memory>`). |
 | `<async_insert><max_concurrent_flushes>` | `4` | Maximum parallel storage flush tasks draining the async insert queue (`1`–`64`). |
 | `<metrics><collect_connections>` | `true` | Track active client connections in `system.client_connections`. |
 
-To join or form a multi-shard cluster, add a `<cluster>` section to `config.xml` (see [Cluster Overview](../cluster/overview.mdx)). To configure multiple disks or a point-in-time recovery journal, see [Disks and Storage Policies](../operations/storage/disks-and-policies.mdx) and [Backup and Restore](../operations/storage/backup-and-restore.mdx).
+See [Cluster Overview](../cluster/overview.mdx) for `<cluster>`, [Disks and Storage Policies](../operations/storage/disks-and-policies.mdx) for multi-disk layouts, and [Backup and Restore](../operations/storage/backup-and-restore.mdx) for PITR journals.
 
 ## Health Check and `systemd`
 
@@ -166,4 +152,4 @@ LimitNOFILE=65536
 WantedBy=multi-user.target
 ```
 
-Raise `LimitNOFILE` on busy servers for container files, client sockets, and cluster connections. See [Configuration](../operations/configuration/overview.mdx), [Logging](../operations/logging.mdx), and [Reverse Proxy](./reverse-proxy.mdx) for additional server settings.
+Raise `LimitNOFILE` on busy servers for container files, client sockets, and cluster connections. See [Configuration](../operations/configuration/overview.mdx), [Logging](../operations/logging.mdx), and [Reverse Proxy](./reverse-proxy.mdx) for additional settings.

@@ -8,11 +8,9 @@ navigation:
 
 # Multi-Level Subtotals with GROUPING SETS
 
-`ROLLUP` and `CUBE` are convenient when you want standard hierarchies, but real reports often need a custom set of totals — for instance, totals by region and totals by channel without every detailed pair in between.
+Use `GROUPING SETS` to compute arbitrary subtotal combinations in a single scan, and `grouping()` to distinguish rolled-up subtotal `NULL`s from real `NULL` values.
 
-`GROUPING SETS` lets you list the exact groupings you want in one scan, and `grouping()` tells you which `NULL` values are rolled-up subtotals versus real missing values in your data.
-
-Start with a sales table where `channel` can be `NULL` (an order with no tracked channel):
+## Setup
 
 ```sql
 CREATE TABLE sales (
@@ -29,11 +27,9 @@ INSERT INTO sales VALUES
     ('DE', 'mobile', 100);
 ```
 
-## 1. Choose Exact Subtotal Combinations
+## Custom Grouping Combinations
 
-Pass a comma-separated list of grouping tuples inside `GROUP BY GROUPING SETS (...)`. An empty tuple `()` adds the grand total across the whole table.
-
-Here we compute region totals, channel totals, and the grand total — without computing the `(region, channel)` detail rows:
+List grouping tuples in `GROUP BY GROUPING SETS (...)`. An empty tuple `()` adds the grand total:
 
 ```sql
 SELECT
@@ -56,27 +52,18 @@ ORDER BY region NULLS LAST, channel NULLS LAST;
 | NULL | NULL | 540 |
 :::
 
-Look closely at the last two rows: both show `NULL | NULL`, yet one is `40` (the real missing channel across all regions) and the other is `540` (the grand total).
+Both final rows display `NULL | NULL`: `40` is the real `NULL` channel across regions, while `540` is the grand total.
 
-## 2. Tell Real `NULL`s Apart from Subtotals with `grouping()`
+## Distinguish Real `NULL`s from Subtotals with `grouping()`
 
-Whenever a column is rolled up in a subtotal row, CoordinatorDB outputs `NULL` for it. If the column itself can hold real `NULL` values, `coalesce(channel, 'ALL')` would mislabel missing data as a subtotal.
-
-Use `grouping(col1, col2, ...)` instead. It returns a bitmask where each bit is:
-
-- **`0`** when that column is actively grouped (even if its value is a real `NULL`),
-- **`1`** when that column is rolled up into a subtotal.
-
-With two arguments `grouping(region, channel)`:
+`grouping(col1, col2, ...)` returns a bitmask where each bit is `0` when the column is actively grouped (even if its value is `NULL`) and `1` when rolled up into a subtotal:
 
 | `grouping(region, channel)` | Binary | Meaning |
 | ---: | --- | --- |
-| `0` | `00` | Detail row (`region` and `channel` both active) |
+| `0` | `00` | Detail row (`region` and `channel` active) |
 | `1` | `01` | Region subtotal (`channel` rolled up) |
 | `2` | `10` | Channel subtotal (`region` rolled up) |
 | `3` | `11` | Grand total (both rolled up) |
-
-Now label both rolled-up rows and real missing channels cleanly:
 
 ```sql
 SELECT
@@ -108,11 +95,7 @@ ORDER BY grouping(region), region_label, grouping(channel), channel_label;
 | ALL REGIONS | ALL CHANNELS | 3 | 540 |
 :::
 
-Notice how `US | (unknown)` (`gid = 0`, total `40`) stays cleanly separated from `US | ALL CHANNELS` (`gid = 1`, total `240`).
-
-## 3. Filter Specific Levels with `HAVING`
-
-You can use `grouping()` inside `HAVING` or `ORDER BY`. For example, return only the summary rows (region subtotals and the grand total) while keeping `grouping(region, channel)` as a clear level code:
+## Filter Specific Levels with `HAVING`
 
 ```sql
 SELECT
@@ -133,10 +116,10 @@ ORDER BY gid, region_label;
 | ALL REGIONS | 3 | 540 |
 :::
 
-## Notes
+## Limits and Shorthands
 
-- A single `GROUP BY` clause can expand to at most 64 grouping sets.
-- `ROLLUP(a, b)` is shorthand for `GROUPING SETS ((a, b), (a), ())`, and `CUBE(a, b)` is shorthand for `GROUPING SETS ((a, b), (a), (b), ())`.
+- A single `GROUP BY` expands to at most `64` grouping sets (`TOO_MANY_GROUPING_SETS`).
+- `ROLLUP(a, b)` is shorthand for `GROUPING SETS ((a, b), (a), ())`; `CUBE(a, b)` is shorthand for `GROUPING SETS ((a, b), (a), (b), ())`.
 
 ## See Also
 

@@ -87,6 +87,6 @@ SELECT
 ## Notes
 
 - In `WHERE` and `HAVING`, only `true` (non-zero, non-`NULL`) rows pass; both `false` and `NULL` are filtered out.
-- Logical operators accept `Bool`, 8- to 64-bit integers (`0` is false, non-zero is true), `Float32`, `Float64`, and their `Nullable` forms. Strings and composite types are not accepted.
+- Logical operators accept `Bool`, 8- to 64-bit integers (`0` is false, non-zero is true), `Float16`, `Float32`, `Float64`, and their `Nullable` or `LowCardinality` wrappers. Wide integers (`Int128`+/`UInt128`+), `BFloat16`, strings, and composite types are not accepted.
 - The return type is `Bool` if any operand is `Bool`, and `UInt8` otherwise.
 - There is no `XOR` operator — write `(a != 0) != (b != 0)` or `NOT (a <=> b)` on `Bool` values instead.

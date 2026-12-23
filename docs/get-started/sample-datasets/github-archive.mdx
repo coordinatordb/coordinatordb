@@ -1,6 +1,6 @@
 ---
 title: "GitHub Archive Events"
-description: "Stream 223,540 real public GitHub events from compressed JSON Lines directly into CoordinatorDB to inspect repositories, contributors, and event rates."
+description: "Load 223,540 public GitHub events from compressed JSON Lines into CoordinatorDB to inspect repositories, contributors, and event rates."
 language: en
 navigation:
   label: "GitHub Archive"
@@ -8,7 +8,7 @@ navigation:
 
 # GitHub Archive Events
 
-[GH Archive](https://www.gharchive.org/) records the public GitHub event timeline as hourly compressed JSON Lines files. This snapshot (`2025-01-01-12.json.gz`, 72.6 MB) captures **223,540 events** across **103,217 repositories** and **37,297 accounts** — pushes, repository creations, pull requests, stars, issue comments, and forks.
+[GH Archive](https://www.gharchive.org/) hourly public GitHub timeline snapshot (`2025-01-01-12.json.gz`): 223,540 events across 103,217 repositories and 37,297 accounts.
 
 | Property | Value |
 | --- | --- |
@@ -21,8 +21,6 @@ navigation:
 
 <Steps>
   <Step title="Create the events table">
-    Sort by `(event_type, created_at, repo_name)` so event-type breakdowns and time-window queries scan sequentially:
-
     ```sql
     CREATE TABLE github_events (
         event_id String,
@@ -36,8 +34,8 @@ navigation:
     ```
   </Step>
 
-  <Step title="Stream and extract fields directly from the compressed JSON URL">
-    CoordinatorDB decompresses the `.json.gz` stream on the fly while extracting nested `actor.login` and `repo.name` fields into typed columns:
+  <Step title="Extract fields from the compressed JSON URL">
+    Extract nested `actor.login` and `repo.name` fields while streaming `.json.gz` over HTTP:
 
     ```sql
     INSERT INTO github_events
@@ -54,7 +52,7 @@ navigation:
     );
     ```
 
-    Verify the loaded event, repository, and contributor counts:
+    Verify event, repository, and actor counts:
 
     ```sql
     SELECT
@@ -72,7 +70,7 @@ navigation:
   </Step>
 
   <Step title="Inspect event types, active repositories, and 10-minute volume">
-    Break down activity across GitHub event types:
+    Events by type:
 
     ```sql
     SELECT
@@ -98,7 +96,7 @@ navigation:
     | ForkEvent | 1712 | 1523 |
     :::
 
-    Find the most active repositories in this hour (automated mirror and CI bots stand out immediately by having 1 contributor):
+    Most active repositories in the hour:
 
     ```sql
     SELECT
@@ -124,7 +122,7 @@ navigation:
     | SoliSpirit/proxy-list | 614 | 1 |
     :::
 
-    Bucket pushes and stars into 10-minute intervals across the hour:
+    Pushes and stars in 10-minute buckets:
 
     ```sql
     SELECT
@@ -152,5 +150,5 @@ navigation:
 
 ## Next Steps
 
-- Store semi-structured payloads natively in [Store Native JSON Columns](../../guides/json/store-native-json-columns.mdx).
-- Build real-time log pipelines in [Store and Search Application Logs](../../guides/use-cases/logs-and-observability.mdx).
+- [Store Native JSON Columns](../../guides/json/store-native-json-columns.mdx) — store semi-structured payloads natively.
+- [Store and Search Application Logs](../../guides/use-cases/logs-and-observability.mdx) — log ingestion and search schemas.

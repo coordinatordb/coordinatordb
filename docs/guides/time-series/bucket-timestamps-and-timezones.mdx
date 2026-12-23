@@ -8,9 +8,7 @@ navigation:
 
 # Bucket Timestamps and Time Zones
 
-Raw event logs record exact timestamps down to the second, which is too noisy for charts and reports. Usually you want to snap timestamps onto clean 5-minute, hourly, or daily buckets — often in a customer's local time zone rather than UTC.
-
-Start with a few UTC metric samples near midnight in New York (`America/New_York` is UTC-4 in June):
+Group timestamps into fixed, shifted, tumbling, or hopping intervals and apply IANA time zones. Example UTC samples near midnight in `America/New_York` (UTC-4 in June):
 
 ```sql
 CREATE TABLE events (
@@ -28,7 +26,7 @@ INSERT INTO events VALUES
 
 ## 1. Group into Fixed Buckets with `time_bucket`
 
-`time_bucket(interval, ts)` rounds each timestamp down to the start of its bucket. You can pass an `INTERVAL` expression (such as `INTERVAL 5 MINUTE`) or a string shorthand (such as `'5 minutes'`):
+`time_bucket(interval, ts)` rounds `ts` down to its bucket start, accepting an `INTERVAL` expression (such as `INTERVAL 5 MINUTE`) or a string shorthand (such as `'5 minutes'`):
 
 ```sql
 SELECT
@@ -48,7 +46,7 @@ ORDER BY bucket;
 | 2026-06-01 04:05:00 | 70 |
 :::
 
-Need buckets that do not start on `:00` — for example, 10-minute windows anchored at `:05` (`02:55`, `03:05`, `03:15`)? Pass an `origin` timestamp as the third argument:
+Pass an `origin` timestamp as the third argument to shift bucket alignment (for example, 10-minute windows anchored at `:05`):
 
 ```sql
 SELECT
@@ -73,9 +71,7 @@ ORDER BY shifted_bucket;
 
 ## 2. Bucket by Local Day in a Time Zone
 
-In UTC, all four rows belong to `2026-06-01`. In `America/New_York`, the first three rows happened between `23:02` and `23:12` on **May 31**, and only the fourth row happened on **June 1**.
-
-Pass an IANA time zone string to `time_bucket` so day boundaries follow local midnight:
+Pass an IANA time zone string to `time_bucket` so day boundaries follow local midnight (in `America/New_York`, the first three UTC rows fall on May 31):
 
 ```sql
 SELECT
@@ -94,13 +90,11 @@ ORDER BY ny_day;
 | 2026-06-01 00:00:00 | 1 | 70 |
 :::
 
-You can pass both an `origin` and a time zone together: `time_bucket(INTERVAL 1 HOUR, ts, origin_ts, 'America/New_York')`.
+Pass both `origin` and a time zone as `time_bucket(INTERVAL 1 HOUR, ts, origin_ts, 'America/New_York')`.
 
 ## 3. Tumbling and Hopping Windows
 
-When you want both the start and end bounds of a window, use `tumble_start`/`tumble_end` for non-overlapping tumbling windows, or `hop_start`/`hop_end` for sliding (overlapping) windows.
-
-Notice the argument order: unlike `time_bucket(interval, ts)`, tumbling and hopping functions take the **timestamp first**:
+Use `tumble_start`/`tumble_end` for non-overlapping windows and `hop_start`/`hop_end` for sliding windows. Unlike `time_bucket(interval, ts)`, these functions take `ts` first:
 
 ```sql
 SELECT
@@ -121,7 +115,7 @@ ORDER BY win_start;
 | 2026-06-01 03:10:00 | 2026-06-01 03:20:00 | 1 | 60 |
 :::
 
-For overlapping windows — say a 10-minute window that slides every 5 minutes — `hop_start(ts, hop, window)` and `hop_end(ts, hop, window)` return the earliest window containing `ts`:
+`hop_start(ts, hop, window)` and `hop_end(ts, hop, window)` return the bounds of the earliest sliding window containing `ts`:
 
 ```sql
 SELECT
@@ -145,7 +139,7 @@ SELECT
 
 ## 4. Convert and Format Timestamps for Display
 
-Use `to_timezone(ts, tz)` to display the same instant in another time zone, or `format_datetime(ts, fmt[, tz])` to turn it into a custom label. Remember that minutes use `%i` (not `%M`, which is the month name):
+Convert display time zones with `to_timezone(ts, tz)` and format strings with `format_datetime(ts, fmt[, tz])` (`%i` is minutes; `%M` is the full month name):
 
 ```sql
 SELECT

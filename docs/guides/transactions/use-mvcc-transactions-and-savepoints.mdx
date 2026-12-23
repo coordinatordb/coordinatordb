@@ -1,6 +1,6 @@
 ---
 title: "Use MVCC Transactions and Savepoints"
-description: "Run consistent read-only reports with Snapshot Isolation, undo partial work with SAVEPOINT, retry TRANSACTION_CONFLICT errors, and monitor system.transactions."
+description: "Run consistent read-only snapshots, undo partial work with SAVEPOINT, retry TRANSACTION_CONFLICT errors, and monitor system.transactions."
 language: en
 navigation:
   label: "MVCC Transactions & Savepoints"
@@ -8,13 +8,13 @@ navigation:
 
 # Use MVCC Transactions and Savepoints
 
-CoordinatorDB runs transactions under **MVCC Snapshot Isolation** across `MergeColumns` tables, `Memory` tables, single-node DDL, and multi-shard clusters. When you start a transaction with `BEGIN`, CoordinatorDB pins a point-in-time snapshot:
+CoordinatorDB executes transactions under **MVCC Snapshot Isolation** across `MergeColumns`, `Memory`, single-node DDL, and multi-shard clusters:
 
-- Readers never block writers, and writers never block readers.
-- Your own uncommitted changes are visible to later queries inside the same transaction, and invisible to everyone else until `COMMIT`.
-- If a client disconnects before `COMMIT`, the transaction rolls back automatically.
+- Readers do not block writers, and writers do not block readers.
+- Uncommitted writes are visible only inside the same transaction until `COMMIT`.
+- Client disconnect before `COMMIT` rolls back the transaction automatically.
 
-## 1. Set Up Sample Tables
+## Sample Schema
 
 ```sql
 CREATE TABLE invoices (
@@ -35,9 +35,9 @@ INSERT INTO invoices VALUES
     (2, 'Beta', 'open', 150);
 ```
 
-## 2. Run Consistent Reports with `BEGIN TRANSACTION READ ONLY`
+## Read-Only Snapshots (`BEGIN TRANSACTION READ ONLY`)
 
-Suppose you want to print both a summary total and a per-customer breakdown that add up to the exact same number, even while other sessions are adding or updating invoices. Start a `READ ONLY` transaction so every `SELECT` reads the exact same snapshot:
+Pin one snapshot across multiple `SELECT` statements so summary and detail queries stay consistent:
 
 ```sql
 BEGIN TRANSACTION READ ONLY;
@@ -61,11 +61,9 @@ COMMIT;
 | Beta | 150 |
 :::
 
-`READ ONLY` is also a safety rail for reporting jobs: any accidental `INSERT`, `UPDATE`, `DELETE`, or DDL fails immediately with `READ_ONLY` (`1017`). You can also switch an active transaction before its first write using `SET TRANSACTION READ ONLY`.
+Any write or DDL in a `READ ONLY` transaction fails with `READ_ONLY` (`1017`). You can also switch an open transaction before its first write using `SET TRANSACTION READ ONLY`.
 
-## 3. Undo Part of a Transaction with `SAVEPOINT`
-
-Sometimes an optional step fails or changes its mind midway through a multi-step update. Use `SAVEPOINT` to mark a checkpoint, `ROLLBACK TO SAVEPOINT` to undo only the work after that mark, and `RELEASE SAVEPOINT` when you no longer need it:
+## Partial Rollback with `SAVEPOINT`
 
 ```sql
 BEGIN;
@@ -76,7 +74,7 @@ INSERT INTO ledger_entries VALUES (1, 'payment', 300);
 SAVEPOINT optional_fee;
 INSERT INTO ledger_entries VALUES (1, 'late_fee', 25);
 
--- Fee was waived: undo only the fee insert
+-- Undo only the work after optional_fee
 ROLLBACK TO SAVEPOINT optional_fee;
 RELEASE SAVEPOINT optional_fee;
 
@@ -91,16 +89,13 @@ SELECT invoice_id, kind, amount FROM ledger_entries ORDER BY invoice_id, kind;
 | 1 | payment | 300 |
 :::
 
-If a statement fails inside an explicit transaction (for example, a constraint error), the transaction enters the `aborted` state and rejects further SQL until you run `ROLLBACK` or `ROLLBACK TO SAVEPOINT <name>` to recover to an earlier checkpoint.
+If a statement fails inside a transaction, the transaction enters the `aborted` state and rejects further SQL until `ROLLBACK` or `ROLLBACK TO SAVEPOINT <name>`.
 
-## 4. Handle `TRANSACTION_CONFLICT` with a Retry Loop
+## Retry `TRANSACTION_CONFLICT`
 
-CoordinatorDB uses **First-Committer-Wins** conflict detection. If two concurrent transactions modify the same row (or collide on DDL):
+CoordinatorDB uses **First-Committer-Wins** conflict detection. When two concurrent transactions modify the same row or collide on DDL, the first `COMMIT` succeeds and the second fails with `TRANSACTION_CONFLICT` (`1110`, HTTP `409 Conflict`) and rolls back automatically.
 
-1. The first transaction to reach `COMMIT` succeeds.
-2. The second fails with `TRANSACTION_CONFLICT` (code `1110`, HTTP `409 Conflict`) and rolls back automatically.
-
-Treat `TRANSACTION_CONFLICT` as a normal, retryable error in application code — re-run the whole transaction from `BEGIN` with fresh reads and a short backoff:
+Retry the full transaction from `BEGIN`:
 
 ```rust
 use coordinator::{Connection, ErrorCode};
@@ -121,7 +116,6 @@ fn mark_invoice_paid(db: &mut Connection, invoice_id: u64) -> coordinator::Resul
         match step {
             Ok(()) => return Ok(()),
             Err(err) if err.error_code() == ErrorCode::TransactionConflict && attempt < 2 => {
-                // Transaction already rolled back on conflict; retry with a fresh snapshot
                 continue;
             }
             Err(err) => {
@@ -134,9 +128,7 @@ fn mark_invoice_paid(db: &mut Connection, invoice_id: u64) -> coordinator::Resul
 }
 ```
 
-## 5. Inspect Open Transactions in `system.transactions`
-
-While a transaction is open, query `system.transactions` from another session (or the same session) to see active transactions, access modes, snapshot LSNs, savepoint counts, and how long each transaction has been open:
+## Monitor Transactions in `system.transactions`
 
 ```sql
 SELECT
@@ -158,11 +150,12 @@ ORDER BY tx_id;
 | 14 | default | default | active | READ WRITE | 1 | 2 | 0.42 |
 :::
 
-A few practical limits to keep in mind:
+### Operational Limits
 
-- Keep transactions short so old MVCC snapshots do not hold back background cleanup.
-- Maintenance commands (`OPTIMIZE TABLE`, `SYSTEM ...`, `KILL MUTATION`, and `CHANGE TABLE` partition or `REALIZE`/`CLEAR INDEX` commands) cannot run inside an open transaction.
-- In a multi-shard cluster, inspect cluster-wide 2PC transactions in `system.distributed_transactions`. Over stateless HTTP, an entire `BEGIN; ...; COMMIT;` must finish inside one `POST` request.
+- Keep transactions short so old snapshots do not delay background cleanup.
+- Maintenance commands (`OPTIMIZE TABLE`, `SYSTEM ...`, `KILL MUTATION`, and `CHANGE TABLE` partition, `REALIZE`, or `CLEAR INDEX` commands) cannot run inside an open transaction.
+- Inspect cluster-wide 2PC transactions in `system.distributed_transactions`.
+- Over HTTP, either send `BEGIN; ...; COMMIT;` in a single stateless `POST` request or use a stateful HTTP session (`session_id`).
 
 ## See Also
 

@@ -27,7 +27,7 @@ pub use distributed::{
     ClusterStats, DEFAULT_DAG_BROADCAST_THRESHOLD_BYTES, DagGroupByMode, DagJoinMode,
     DagPlanConfig, DagStage, DistributedDag, Distribution, ExchangeRouting, GatherSortKey,
     OutputChannel, PartitionKeySpec, StageInput, StageOutput, StagePlacement,
-    build_distributed_dag, collect_plan_user_tables, format_distributed_dag,
+    build_distributed_dag, collect_plan_tables, collect_plan_user_tables, format_distributed_dag,
 };
 pub use limit::{RowBound, RowCount, check_row_counts, slice};
 pub use plan::{

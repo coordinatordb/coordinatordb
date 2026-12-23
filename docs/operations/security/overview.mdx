@@ -63,7 +63,7 @@ Users are **fail-closed by default**: a user without `<admin>true</admin>` or as
 | Privilege Tag | Allows |
 | --- | --- |
 | `<select>` | `SELECT` on tables, views, and `<dictionary>` objects |
-| `<insert>` | `INSERT INTO` |
+| `<insert>` | `INSERT INTO` (and table-scoped `SYSTEM FLUSH ASYNC INSERT QUEUE [db.]table`) |
 | `<update>` | `UPDATE` |
 | `<delete>` | `DELETE FROM` and `TRUNCATE TABLE` |
 | `<create>` | `CREATE` DDL (and `RENAME TABLE` target) |
@@ -71,13 +71,13 @@ Users are **fail-closed by default**: a user without `<admin>true</admin>` or as
 | `<change>` | `CHANGE TABLE` (and `RENAME TABLE` source) |
 | `<optimize>` | `OPTIMIZE TABLE` |
 | `<execute>` | `CALL` stored procedures (`<procedure>db.name</procedure>`, `<procedure>db.*</procedure>`, `<procedure>*.*</procedure>`, `<table>...</table>`, or `true`/`false`) and anonymous `DO` blocks |
-| `<system>` | `true`/`false`: `SYSTEM`, `KILL MUTATION`, `file()`, `url()`, `filesystem()` |
+| `<system>` | `true`/`false`: `SYSTEM` (including server-wide `SYSTEM FLUSH ASYNC INSERT QUEUE`), `KILL MUTATION`, `file()`, `url()`, `filesystem()`, `s3()`, `r2()`, `s3Cluster()`, `r2Cluster()` |
 
 ### `users.xml` Validation and Visibility Rules
 
 - **Admin vs roles**: a `<user>` cannot set both `<admin>true</admin>` and `<roles>` (fails startup with `CONFIGURATION_ERROR`).
 - **Wildcards**: `*.*` and `database.*` are supported, while `*.table` is rejected.
-- **`system.*` visibility**: public `system.*` catalog tables remain readable to authenticated users even without explicit table grants; `system.running_queries`, `system.transactions`, and `system.client_connections` filter rows to the current user unless `<system>true</system>` is granted; `system.client_history` requires `<system>true</system>` or an explicit `<select><table>system.client_history</table></select>` grant.
+- **`system.*` visibility**: public `system.*` catalog tables remain readable to authenticated users even without explicit table grants; `system.running_queries`, `system.transactions`, and `system.client_connections` filter rows to the current user unless `<system>true</system>` is granted; `system.client_history` and `system.query_log` require `<system>true</system>` or an explicit `<select><table>system.client_history</table></select>` / `<select><table>system.query_log</table></select>` grant.
 - **SSRF & sandbox limits**: in server mode, `url()` blocks loopback and private networks (link-local and cloud metadata addresses are always blocked), and `protobuf_schema_directory` is restricted to `<data_dir>/user_files/`.
 
 Restart the server after editing `users.xml`. Invalid XML or unknown tags fail startup immediately with `CONFIGURATION_ERROR`.
@@ -112,8 +112,8 @@ coordinator-db client 'coordinatordb://alice@db.example.com:24700/default?tls=tr
 
 Inter-shard, replication, and Raft metastore connections authenticate independently of client logins:
 
-- Configure a unique `<cluster><self><secret>` on each node and place that remote node's secret in peer `<node><secret>` (or `<replica><secret>`) entries; secrets are verified in constant time under the internal `__node__` identity.
-- Alternatively, peers can authenticate with `<user>`/`<password>` from `users.xml` (cannot be combined with `<secret>`). When `<self><secret>` is unset, incoming replication and Raft metastore connections require `<system>true</system>` privilege.
+- Configure a unique `<cluster><self><secret>` (or `<secret_file>`) on each node and place that remote node's secret in peer `<node><secret>` / `<replica><secret>` (or `<secret_file>`) entries; secrets are verified in constant time under the internal `__node__` identity.
+- Alternatively, peers can authenticate with `<user>`/`<password>` from `users.xml` (cannot be combined with `<secret>` or `<secret_file>`). When `<self><secret>` is unset, incoming replication and Raft metastore connections require `<system>true</system>` privilege.
 - Enable per-peer TLS via `<tls><enabled>true</enabled><ca>certs/ca.pem</ca></tls>` inside each `<node>` or `<replica>` entry.
 
 ### HTTP over HTTPS

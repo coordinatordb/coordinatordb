@@ -8,7 +8,7 @@ navigation:
 
 # FILTER Clause
 
-The `FILTER (WHERE ...)` clause limits which rows are included in a specific aggregate or window aggregate call, without filtering out rows for the rest of the query. It is a cleaner alternative to `CASE WHEN` inside `sum()` or `count()`.
+`FILTER (WHERE ...)` restricts which rows enter a specific aggregate or window aggregate call without filtering rows for the rest of the query.
 
 ## Syntax
 
@@ -89,5 +89,5 @@ ORDER BY id;
 
 ## Rules
 
-- `FILTER` works on aggregate functions and aggregate window functions (including `first_value` and `last_value`). It cannot be used on ranking or offset window functions such as `row_number()` or `lag()`.
+- `FILTER` works on aggregate functions and aggregate window functions (including `first_value` and `last_value` without `IGNORE NULLS` / `RESPECT NULLS`). It cannot be used on ranking or offset window functions such as `row_number()` or `lag()`.
 - If no rows match the `FILTER` condition, the aggregate returns its normal empty-group value (for example, `0` for `count()` or `sum()` on integers, `NULL` for nullable aggregates).

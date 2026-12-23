@@ -146,7 +146,7 @@ impl Users {
  * (`running_queries` and `client_connections` enforce row-level user scoping in `StorageSystem`.)
  */
 fn is_private_system_table(object: &str) -> bool {
-    object == "client_history"
+    matches!(object, "client_history" | "query_log")
 }
 
 impl coordinator::SelectAccess for Users {
@@ -1092,5 +1092,37 @@ mod tests {
         config.users_file_explicit = true;
         let error = load(&config).unwrap_err();
         assert_eq!(error.error_code(), ErrorCode::IoError);
+    }
+
+    #[test]
+    fn query_log_requires_system_or_explicit_select_grant() {
+        let hash = "a".repeat(64);
+        let users = parse_text(&format!(
+            "<coordinator>\
+               <roles>\
+                 <role><name>reader</name><select><table>default.*</table></select></role>\
+                 <role><name>log_reader</name><select><table>system.query_log</table></select></role>\
+                 <role><name>sys_ops</name><system>true</system></role>\
+               </roles>\
+               <users>\
+                 <user><name>admin</name><password_sha256>{hash}</password_sha256><admin>true</admin></user>\
+                 <user><name>plain</name><password_sha256>{hash}</password_sha256><roles><role>reader</role></roles></user>\
+                 <user><name>auditor</name><password_sha256>{hash}</password_sha256><roles><role>log_reader</role></roles></user>\
+                 <user><name>ops</name><password_sha256>{hash}</password_sha256><roles><role>sys_ops</role></roles></user>\
+               </users>\
+             </coordinator>"
+        ))
+        .unwrap();
+
+        use coordinator::SelectAccess;
+        // Anonymous mode allows access.
+        assert!(Users::default().table_allowed("default", "system", "query_log"));
+        // Admin, <system>true</system>, and explicit <select><table>system.query_log</table></select> are allowed.
+        assert!(users.table_allowed("admin", "system", "query_log"));
+        assert!(users.table_allowed("ops", "system", "query_log"));
+        assert!(users.table_allowed("auditor", "system", "query_log"));
+        // Ordinary users without explicit grant are denied, while public system tables remain readable.
+        assert!(!users.table_allowed("plain", "system", "query_log"));
+        assert!(users.table_allowed("plain", "system", "table_catalog"));
     }
 }

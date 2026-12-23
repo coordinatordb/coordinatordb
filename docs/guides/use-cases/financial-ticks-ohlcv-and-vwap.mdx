@@ -8,11 +8,11 @@ navigation:
 
 # Analyze Financial Ticks, OHLCV Bars, and VWAP
 
-Market data combines high ingest rates, millisecond timestamps, and strict chronological queries: aggregating raw trades into OHLCV candlestick bars, calculating Volume-Weighted Average Price (VWAP), and matching each fill against the latest order-book quote to measure slippage.
+Store millisecond trades and quotes, compute OHLCV bars and Volume-Weighted Average Price (VWAP), and measure execution slippage against order-book quotes with `ASOF LEFT JOIN`.
 
-## 1. Create Compact `trades` and `quotes` Tables
+## 1. Create `trades` and `quotes` Tables
 
-Sort both tables by `(symbol, ts)` so per-symbol time ranges prune cleanly, and pair `DoubleDelta` on timestamps with `Gorilla` on prices for tight compression:
+Sort by `(symbol, ts)` for per-symbol time-range pruning, with `DoubleDelta` on timestamps and `Gorilla` on prices:
 
 ```sql
 CREATE TABLE trades (
@@ -80,11 +80,11 @@ ORDER BY bar_start;
 | ACME | 2026-06-15 10:01:00.000 | 101.5 | 103 | 101.5 | 103 | 400 | 102.25 |
 :::
 
-Change `INTERVAL 1 MINUTE` to `INTERVAL 5 MINUTE`, `INTERVAL 15 MINUTE`, or `INTERVAL 1 HOUR` to switch bar granularity with zero schema changes.
+Change `INTERVAL 1 MINUTE` to `INTERVAL 5 MINUTE`, `INTERVAL 15 MINUTE`, or `INTERVAL 1 HOUR` for other bar granularities.
 
-## 3. Measure Execution Slippage Against Quotes (`ASOF LEFT JOIN`)
+## 3. Measure Execution Slippage (`ASOF LEFT JOIN`)
 
-Trades rarely land on the exact millisecond a quote updated. Pair each trade with the latest quote at or before the trade (`t.ts >= q.ts`) using `ASOF LEFT JOIN` and compare the fill price against the quote mid-price `(bid + ask) / 2`:
+Match each trade with the latest quote at or before the trade timestamp (`t.ts >= q.ts`) and compare the fill price to the mid-price `(bid + ask) / 2`:
 
 ```sql
 SELECT
@@ -109,9 +109,9 @@ ORDER BY t.trade_id;
 | 3 | 2026-06-15 10:00:50.000 | 101 | 101.7 | -0.7 |
 :::
 
-## 4. Precompute Live 1-Minute Bars for Real-Time Charts
+## 4. Precompute 1-Minute Bars with a Materialized View
 
-For charting screens queried by hundreds of users, store partial candle states in an incremental `MATERIALIZED VIEW` using `argMinState`, `argMaxState`, `minState`, `maxState`, and `avgWeightedState`:
+Store partial candle states in an incremental `MATERIALIZED VIEW` using `argMinState`, `argMaxState`, `minState`, `maxState`, and `avgWeightedState`:
 
 ```sql
 CREATE TABLE bars_1m (
@@ -144,7 +144,7 @@ FROM trades
 GROUP BY symbol, bar_start;
 ```
 
-Query `bars_1m` with `argMinMerge(open_state)`, `maxMerge(high_state)`, `minMerge(low_state)`, `argMaxMerge(close_state)`, `sum(volume)`, and `avgWeightedMerge(vwap_state)` to render historical charts in milliseconds.
+Query `bars_1m` with `argMinMerge(open_state)`, `maxMerge(high_state)`, `minMerge(low_state)`, `argMaxMerge(close_state)`, `sum(volume)`, and `avgWeightedMerge(vwap_state)`.
 
 ## See Also
 

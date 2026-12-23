@@ -8,22 +8,22 @@ navigation:
 
 # Run CoordinatorDB in Production
 
-Once you have locked down users and TLS (see [Secure Your Server](./secure-your-server.mdx)) and configured backups (see [Back Up Data and Recover to Any Point in Time](./backup-and-pitr.mdx)), use this checklist to deploy CoordinatorDB reliably on a Linux production host.
+Checklist for deploying CoordinatorDB on a Linux host after configuring users/TLS ([Secure Your Server](./secure-your-server.mdx)) and backups ([Back Up Data and Recover to Any Point in Time](./backup-and-pitr.mdx)).
 
 ## 1. Bootstrap Config Files with `coordinator-db init`
 
-Generate starter `config.xml` and `users.xml.example` files in `/etc/coordinatordb`:
+Generate starter `config.xml` and `users.xml.example` in `/etc/coordinatordb`:
 
 ```bash
 sudo mkdir -p /etc/coordinatordb /var/lib/coordinatordb/data /var/log/coordinatordb
 sudo coordinator-db init --path /etc/coordinatordb
 ```
 
-Relative paths inside `config.xml` resolve against the directory containing `config.xml`. Use absolute paths in production so nothing depends on the shell's working directory.
+Relative paths in `config.xml` resolve against the directory containing `config.xml`. Use absolute paths in production.
 
 ## 2. Set Production Limits and Logging (`config.xml`)
 
-Configure explicit memory, query, connection, and worker limits so a traffic spike degrades cleanly instead of exhausting RAM or file descriptors:
+Configure explicit memory, query, connection, and worker limits:
 
 ```xml
 <coordinator>
@@ -86,17 +86,17 @@ Configure explicit memory, query, connection, and worker limits so a traffic spi
 </coordinator>
 ```
 
-Key limits to understand:
+Key settings:
 
-- **`<max_server_memory>`**: set to 70%–80% of host RAM.
+- **`<max_server_memory>`**: 70%–80% of host RAM.
 - **`<max_clients>`** (default `4096`): caps total TCP + HTTP connections.
-- **`<max_running_queries>`** (default `0`, unlimited): cap concurrent queries so bursts return `TOO_MANY_QUERIES` (`6003`) instead of causing OOMs.
-- **`<io_threads>`** and **`<query_workers>`**: leave at `0` (auto) unless you are pinning CoordinatorDB to a subset of CPU cores (`io_threads` defaults to `min(cpus, 8).max(2)`; `query_workers` defaults to `(cpus * 2).clamp(8, 128)`).
-- **`<logger>`**: `<level>information</level>` avoids logging every SQL query body to disk while `<errorlog>` captures errors separately and rotates automatically (`<size>` / `<count>`). Remember `<audit_log>` is append-only — rotate it with `logrotate`.
+- **`<max_running_queries>`** (default `0`, unlimited): caps concurrent queries; excess requests return `TOO_MANY_QUERIES` (`6003`).
+- **`<io_threads>`** and **`<query_workers>`**: `0` enables auto-sizing (`io_threads = min(cpus, 8).max(2)`; `query_workers = (cpus * 2).clamp(8, 128)`).
+- **`<logger>`**: `<level>information</level>` avoids per-query debug logs; `<errorlog>` captures errors separately and rotates by `<size>` / `<count>`. `<audit_log>` is append-only; rotate it with `logrotate`.
 
 ## 3. Run Under `systemd` and Wire Health Checks
 
-Create a dedicated `coordinatordb` service account, lock down permissions on `/etc/coordinatordb/users.xml` and private keys (`chmod 600`), and install `/etc/systemd/system/coordinatordb.service`:
+Create a `coordinatordb` service account, restrict `/etc/coordinatordb/users.xml` and private keys (`chmod 600`), and install `/etc/systemd/system/coordinatordb.service`:
 
 ```ini
 [Unit]
@@ -144,7 +144,7 @@ ORDER BY occurrences DESC, error_code;
 | 6003 | TOO_MANY_QUERIES | 1 | 2026-06-14 10:05:03 | Maximum running queries exceeded |
 :::
 
-Check open client sessions and currently executing queries anytime:
+Check open sessions and running queries:
 
 ```sql
 SELECT connection_protocol, user_name, connection_state, count() AS conns
@@ -158,8 +158,6 @@ ORDER BY elapsed_seconds DESC;
 
 ## See Also
 
-- [Secure Your Server (Users, RBAC, and TLS)](./secure-your-server.mdx)
-- [Back Up Data and Recover to Any Point in Time](./backup-and-pitr.mdx)
 - [Server Setup Reference](../../server/setup.mdx)
 - [Logging](../../operations/logging.mdx)
 - [System Limits](../../operations/limits.mdx)

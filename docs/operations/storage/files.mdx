@@ -13,7 +13,7 @@ CoordinatorDB stores each SQL database in compact binary container files inside 
 ```text
 <data_dir>/
 ├── system-head.cdb       # System metadata, global catalog state, WAL, and OS flock lock
-├── system-data-1.cdb     # Data segments for system tables (such as system.client_history)
+├── system-data-1.cdb     # Data segments for system tables (system.client_history, system.query_log)
 ├── default-head.cdb      # Metadata, A/B superblocks, checkpoint index, and WAL for `default`
 ├── default-data-1.cdb    # Table data segment 1 for `default` (rolls over at max_segment_size)
 ├── analytics-head.cdb    # Metadata and WAL for database `analytics`
@@ -24,24 +24,24 @@ CoordinatorDB stores each SQL database in compact binary container files inside 
 └── user_files/           # Sandbox directory for file() and filesystem() queries
 ```
 
-When extra `<storage><disks>` or `<storage><recovery_journal>` are configured in `config.xml`, each extra disk stores its own `.cdb` container files at its configured path (coordinated via durable `.disk_moves` intents on the primary disk), and the recovery journal stores committed PITR groups under `<recovery_journal>/recovery/groups/`.
+When extra local `<storage><disks>` are configured in `config.xml`, each disk stores its own `.cdb` container files at its configured path (coordinated via `.disk_moves` intents on the primary disk).
 
-## What Each File Does
+## File Layout
 
-| File or Folder | Purpose |
+| File or Directory | Purpose |
 | --- | --- |
-| `<db>-head.cdb` | Stores alternating A/B CRC32C-checksummed superblocks, checkpoint index, embedded WAL, and SQL definitions (`metadata/`). `system-head.cdb` also holds the exclusive OS process lock (`flock`). |
-| `<db>-data-N.cdb` | Created lazily on the first write in `<db>`. Stores `MergeColumns` data parts and persistent `Memory` journals, rolling over to `-data-2.cdb`, `-data-3.cdb`, ... once a segment reaches `<storage><max_segment_size>` (default `1 GiB`). |
-| `user_files/` | Local file sandbox read by [`file()` and `filesystem()`](../../sql/formats/data-sources.mdx). |
-| `metastore/` | Created on clustered servers: holds the built-in Raft metastore log (`raft-log-*.wal`), vote/commit state (`vote.bin`, `committed.bin`, `purged.bin`), compressed snapshots, and `applied_catalog_version.bin`. |
-| `replication/` | Created on replicated shards: holds checksummed replication logs (`repl-*.log`) and `replica.meta`. |
-| `<recovery_journal>/recovery/groups/` | Optional point-in-time recovery journal enabled by `<storage><recovery_journal>` in `config.xml`. |
-| `$TMPDIR/coordinatordb-tmp-<hash>/` | Temporary folder in your OS temp directory for `ORDER BY` / `GROUP BY` disk spills and streamed Parquet/Arrow spools (cluster shuffle spills use `$TMPDIR/cdb-shuffle-*.spill`). Cleaned up automatically when queries finish or on startup. |
+| `<db>-head.cdb` | Alternating A/B CRC32C-checksummed superblocks, checkpoint index, embedded WAL, and SQL definitions (`metadata/`). `system-head.cdb` also holds the exclusive OS process lock (`flock`). |
+| `<db>-data-N.cdb` | Created on first write in `<db>`. Stores `MergeColumns` data parts and persistent `Memory` journals, rolling over to `-data-2.cdb`, `-data-3.cdb`, ... at `<storage><max_segment_size>` (default `1 GiB`). |
+| `user_files/` | Local file sandbox for [`file()` and `filesystem()`](../../sql/formats/data-sources.mdx). |
+| `metastore/` | Clustered servers only: Raft metastore WAL (`raft-log-*.wal`), vote/commit state (`vote.bin`, `committed.bin`, `purged.bin`), snapshots, and `applied_catalog_version.bin`. |
+| `replication/` | Replicated shards only: checksummed replication logs (`repl-*.log`) and `replica.meta`. |
+| `<recovery_journal>/recovery/groups/` | Optional PITR journal enabled by `<storage><recovery_journal>` in `config.xml`. |
+| `$TMPDIR/coordinatordb-tmp-<hash>/` | Temporary directory for `ORDER BY` / `GROUP BY` disk spills and streamed Parquet/Arrow spools (cluster shuffle spills use `$TMPDIR/cdb-shuffle-*.spill`). Cleaned up when queries finish or on startup. |
 
-## Inside a Table's Container Storage
+## Container Contents
 
-- **`MergeColumns` tables**: each table stores immutable sorted parts (`<partition_id>_<min>_<max>_<level>[_<mutation>]`; `all` for unpartitioned tables) containing column `.bin` streams, granule mark files (`.mrk`), `primary.idx`, optional delete masks, projections, and data skipping indexes. Detached partitions/parts (`CHANGE TABLE ... DETACH PARTITION`) and startup-quarantined broken parts live in `store/<3hex>/<table-uuid>/detached/`. Temporary staging folders (`tmp_insert_*`, `tmp_merge_*`) are cleaned up on error or restart.
-- **Persistent `Memory` tables**: each table stores `memory.bin` (base snapshot plus append-only delta journal), compacted automatically or via `OPTIMIZE TABLE`. `TEMPORARY` tables live in session RAM only and never write to `.cdb` files.
+- **`MergeColumns` tables:** immutable sorted parts (`<partition_id>_<min>_<max>_<level>[_<mutation>]`; `all` for unpartitioned tables) containing column `.bin` streams, granule mark files (`.mrk`), `primary.idx`, optional delete masks, sparse update patches, projections, and skipping indexes. Detached parts (`CHANGE TABLE ... DETACH PARTITION`) and startup-quarantined parts live in `store/<3hex>/<table-uuid>/detached/`. Staging folders (`tmp_insert_*`, `tmp_merge_*`, `tmp_mutate_*`, `tmp_delete_*`) are removed on error or restart.
+- **Persistent `Memory` tables:** `memory.bin` (base snapshot plus append-only delta journal), compacted automatically or via `OPTIMIZE TABLE`. `TEMPORARY` tables live in session RAM only.
 
 ## Lifecycle Notes
 

@@ -1,6 +1,6 @@
 ---
 title: "Partition Tables by Month"
-description: "Split MergeColumns tables into monthly partitions with PARTITION BY to_yyyymm(ts), combine composite partition keys, verify pruning in EXPLAIN, and avoid too many tiny partitions."
+description: "Partition MergeColumns tables by month with PARTITION BY to_yyyymm(ts), use composite keys, verify pruning in EXPLAIN, and manage max_partitions_per_insert_block."
 language: en
 navigation:
   label: "Partition Tables by Month"
@@ -8,11 +8,11 @@ navigation:
 
 # Partition Tables by Month
 
-When an events or logs table grows past tens of millions of rows, keeping all data in one undivided bucket makes retention slow and forces background merges to touch old history. Partitioning splits a `MergeColumns` table into independent chunks on disk — usually one per month — so queries skip irrelevant months and old data can be dropped instantly.
+Partitioning divides a `MergeColumns` table into independent on-disk part groups (typically monthly) so queries prune irrelevant ranges, merges stay scoped per partition, and old data can be dropped by partition.
 
-## 1. Create a Monthly Partitioned Table
+## Create a Monthly Partitioned Table
 
-Use `PARTITION BY to_yyyymm(ts)` to group rows into compact `YYYYMM` integer partitions (such as `202605`, `202606`):
+Use `PARTITION BY to_yyyymm(ts)` to create `YYYYMM` integer partitions (`202605`, `202606`, ...):
 
 ```sql
 CREATE TABLE events (
@@ -31,13 +31,13 @@ INSERT INTO events VALUES
     ('2026-06-02 18:15:00', 'billing',  101, 29.0);
 ```
 
-Each month gets its own isolated parts on disk. Parts from different partitions never merge together.
+Parts from different partitions never merge together.
 
-> Only `MergeColumns` tables support `PARTITION BY` (using it on `Memory` raises `PARTITIONING_NOT_SUPPORTED_BY_ENGINE`, `1127`). The expression must be deterministic and cannot reference `ALIAS` columns.
+> Only `MergeColumns` supports `PARTITION BY` (`Memory` raises `PARTITIONING_NOT_SUPPORTED_BY_ENGINE`, `1127`). The expression must be deterministic and cannot reference `ALIAS` columns.
 
-## 2. Inspect Partitions in System Tables
+## Inspect Partitions
 
-Check a table's partition expression in `system.table_catalog` and inspect the active parts per month in `system.data_parts`:
+Check the partition expression in `system.table_catalog` and active parts in `system.data_parts`:
 
 ```sql
 SELECT object_name, partition_expression
@@ -69,9 +69,9 @@ ORDER BY partition_id, data_part_name;
 | 202606 | 202606 | 202606_3_3_0 | 1 |
 :::
 
-## 3. Use Composite Partition Keys Carefully
+## Composite Partition Keys
 
-You can partition by a tuple when you also need to drop or isolate data by a small, fixed dimension like region:
+Partition by a tuple when isolating data by a small fixed dimension such as region:
 
 ```sql
 CREATE TABLE regional_events (
@@ -84,11 +84,11 @@ PARTITION BY (to_yyyymm(event_date), region)
 ORDER BY (event_date, region);
 ```
 
-Keep the total number of active partitions small (dozens to a few hundred, not tens of thousands). Prefer **months** (`to_yyyymm(ts)`) over days (`to_yyyymmdd(ts)`), and never partition by high-cardinality columns like `user_id` or raw timestamps — thousands of tiny partitions slow down inserts, reads, and background merges.
+Keep active partitions in the dozens to low hundreds. Prefer months (`to_yyyymm(ts)`) over days (`to_yyyymmdd(ts)`), and avoid high-cardinality keys such as `user_id` or raw timestamps.
 
-## 4. Verify Partition Pruning with `EXPLAIN`
+## Verify Partition Pruning with `EXPLAIN`
 
-Whenever your `WHERE` clause filters on the partition column (`=`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `IN`, `OR`, `IS [NOT] NULL`), CoordinatorDB skips non-matching partitions before opening their column files. Confirm pruning with `EXPLAIN`:
+Filters on the partition column (`=`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `IN`, `OR`, `IS [NOT] NULL`) prune non-matching partitions before reading column files:
 
 ```sql
 EXPLAIN
@@ -99,26 +99,22 @@ WHERE ts >= '2026-06-01 00:00:00'
 GROUP BY service;
 ```
 
-If a query filters directly on `ts`, CoordinatorDB only reads parts from partition `202606` and skips `202604` and `202605` completely.
+## Handle `max_partitions_per_insert_block` During Backfills
 
-## 5. Handle `max_partitions_per_insert_block` During Backfills
+Each `INSERT` is capped at **`100` distinct partitions** by default (`max_partitions_per_insert_block`). Exceeding it raises `TOO_MANY_PARTITIONS` (`1126`).
 
-To protect you from accidentally fanning one batch across thousands of tiny partitions, CoordinatorDB limits each `INSERT` to **`100` distinct partitions** by default (`max_partitions_per_insert_block`). Hitting that limit raises `TOO_MANY_PARTITIONS` (`1126`).
-
-When running a multi-year historical backfill:
-
-- **Preferred**: split your backfill into batches per month or per year so each `INSERT` touches only a few partitions.
-- **If you must load many months in one statement**: raise the limit on the table (or set `0` for unlimited) temporarily:
+- **Preferred**: batch historical backfills by month or year.
+- **Override**: raise the per-table cap (or set `0` for unlimited) temporarily:
 
 ```sql
 CHANGE TABLE events MODIFY SETTING max_partitions_per_insert_block = 500;
 ```
 
-Also note that if you `UPDATE` a row's `ts` column into a different month, CoordinatorDB moves the row to its new partition automatically.
+Updating a row's partition column (`ts`) moves the row to its new partition automatically.
 
 ## See Also
 
 - [Drop, Detach, and Attach Partitions](./drop-detach-and-attach-partitions.mdx)
 - [Inspect and Compact MergeColumns Data Parts](./inspect-and-compact-data-parts.mdx)
 - [Partitioning Reference](../../sql/partitioning.mdx)
-- [CREATE TABLE Statement](../../sql/statements/create-table.mdx)
+- [CREATE TABLE](../../sql/statements/create-table.mdx)

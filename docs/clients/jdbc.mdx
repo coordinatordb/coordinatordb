@@ -8,7 +8,7 @@ navigation:
 
 # JDBC Driver
 
-The CoordinatorDB JDBC 4.2 driver (`coordinatordb-jdbc.jar`) connects Java 11+ applications and JDBC tools ([SQL IDEs](./sql-ides.mdx), Apache Spark, Metabase, Tableau) to CoordinatorDB over the [HTTP SQL API](../server/http-api.mdx). It ships as a single dependency-free JAR. Source code and releases are at [`coordinatordb/coordinatordb-jdbc`](https://github.com/coordinatordb/coordinatordb-jdbc).
+The dependency-free JDBC 4.2 driver ([`coordinatordb-jdbc.jar`](https://github.com/coordinatordb/coordinatordb-jdbc)) connects Java 11+ applications and JDBC tools ([SQL IDEs](./sql-ides.mdx), Apache Spark, Metabase, Tableau) to CoordinatorDB over the [HTTP SQL API](../server/http-api.mdx).
 
 ## Installation
 
@@ -66,7 +66,7 @@ Pass options in the URL query string (for example `?readOnly=true&socketTimeout=
 | `sessionTimeout` | `60` | Idle timeout in seconds for transactional HTTP sessions opened by `setAutoCommit(false)`. |
 | `readOnly` | `false` | Send queries via HTTP `GET` (and `BEGIN READ ONLY` in transactions) so the server blocks writes with `READ_ONLY`. |
 | `pathPrefix` | *(empty)* | URL path prefix if CoordinatorDB sits behind a reverse proxy subpath, such as `/coordinatordb`. |
-| `clientName` | `coordinatordb-jdbc/<version>` | `User-Agent` value shown in `system.client_connections`. |
+| `clientName` | `coordinatordb-jdbc/<version>` | `User-Agent` header recorded in `system.running_queries` (`user_agent`). |
 
 ## Running Queries and Inserts
 
@@ -146,13 +146,13 @@ ds.setProperty("readOnly", "true");
 
 ### Databases and Transactions
 
-- Calling `conn.setSchema("analytics")` or running `USE analytics` switches the target database for subsequent queries on that connection.
-- **ACID MVCC transactions & savepoints**: calling `conn.setAutoCommit(false)` opens a dedicated stateful HTTP session (`session_id`) on CoordinatorDB and begins a real MVCC Snapshot Isolation (`TRANSACTION_REPEATABLE_READ`) transaction.
-  - `conn.commit()`, `conn.rollback()`, `conn.setSavepoint()`, `conn.rollback(Savepoint)`, and `conn.releaseSavepoint(Savepoint)` execute real `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `ROLLBACK TO SAVEPOINT`, and `RELEASE SAVEPOINT` statements on the server.
-  - Closing a connection (`conn.close()`) with an uncommitted transaction immediately closes the server session and rolls back uncommitted changes.
-  - Strictly enforces JDBC 4.2 rules: `commit()`, `rollback()`, and `setSavepoint()` throw `SQLException` (`25000`) when `autoCommit == true`, and `setAutoCommit(false)` throws `SQLFeatureNotSupportedException` (`0A000`) if connected to an older CoordinatorDB server without HTTP session support.
+- `conn.setSchema("analytics")` or `USE analytics` switches the target database for subsequent queries on that connection.
+- `conn.setAutoCommit(false)` opens a stateful HTTP session (`session_id`) and starts an MVCC Snapshot Isolation (`TRANSACTION_REPEATABLE_READ`) transaction:
+  - `commit()`, `rollback()`, `setSavepoint()`, `rollback(Savepoint)`, and `releaseSavepoint(Savepoint)` execute `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `ROLLBACK TO SAVEPOINT`, and `RELEASE SAVEPOINT` on the server.
+  - `conn.close()` with an uncommitted transaction closes the server session and rolls back uncommitted changes.
+  - `commit()`, `rollback()`, and `setSavepoint()` throw `SQLException` (`25000`) when `autoCommit == true`; `setAutoCommit(false)` throws `SQLFeatureNotSupportedException` (`0A000`) if the server does not support HTTP sessions.
   - Compatible with Spring `@Transactional`, Flyway, Liquibase, and DataGrip / DBeaver manual transaction mode.
-- Single-request `BEGIN; ...; COMMIT;` SQL blocks remain supported in stateless `autoCommit=true` mode as well.
+- Single-request `BEGIN; ...; COMMIT;` SQL blocks remain supported in stateless `autoCommit=true` mode.
 
 ## Data Type Mapping
 

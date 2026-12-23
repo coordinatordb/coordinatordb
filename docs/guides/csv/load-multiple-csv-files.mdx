@@ -1,6 +1,6 @@
 ---
 title: "Load Multiple CSV Files at Once"
-description: "Read whole folders of CSV files using globs, brace ranges, explicit path arrays, and automatic .gz or .zst decompression."
+description: "Read directories of CSV files using globs, brace ranges, explicit path arrays, and automatic .gz or .zst decompression."
 language: en
 navigation:
   label: "Load Multiple CSV Files"
@@ -8,11 +8,11 @@ navigation:
 
 # Load Multiple CSV Files at Once
 
-Real exports rarely arrive as one giant file. Usually you get one CSV per day, per region, or per shard — often compressed as `.csv.gz` or `.csv.zst`. Instead of looping in a shell script, let `file()` read all matching files in a single query.
+Use `file()` with glob patterns, brace expansions, or path arrays to query and load multiple CSV files (including `.gz` and `.zst` archives) in a single statement.
 
-## 1. Check Which Files Are Available
+## List Files in `user_files`
 
-All paths in `file()` stay inside the server's `user_files` directory. Use `filesystem()` to inspect what is there before running a query:
+`file()` paths are relative to the server's `user_files` directory. Inspect available files with `filesystem()`:
 
 ```sql
 SELECT name, size
@@ -29,54 +29,40 @@ ORDER BY name;
 | exports/orders_2026_03.csv.zst | 49880 |
 :::
 
-## 2. Match Files with Glob Patterns
+## Glob Patterns and Brace Ranges
 
-`file()` supports standard glob patterns and reads matching files in alphabetical path order:
+`file()` reads matched paths in alphabetical order:
 
-| Pattern | What It Matches | Example |
+| Pattern | Matches | Example |
 | --- | --- | --- |
-| `*` | Any characters inside one folder | `'exports/orders_*.csv'` |
-| `**` | Any number of nested subfolders | `'exports/**/*.csv.gz'` |
-| `?` | Any single character (except `/`) | `'exports/shard_?.csv'` |
-| `{a,b}` | Any listed option | `'exports/orders_2026_{01,02,03}.csv'` |
-| `{start..end}` | Integer range (up to 100,000 values, unpadded) | `'exports/part_{1..12}.csv'` |
-
-Query every monthly CSV in a folder:
+| `*` | Any characters within one directory | `'exports/orders_*.csv'` |
+| `**` | Any number of nested subdirectories | `'exports/**/*.csv.gz'` |
+| `?` | Single character (except `/`) | `'exports/shard_?.csv'` |
+| `{a,b}` | Any listed alternative | `'exports/orders_2026_{01,02,03}.csv'` |
+| `{start..end}` | Integer range (up to 100,000 expanded paths; preserves leading zeros when `start` is zero-padded) | `'exports/orders_2026_{01..12}.csv'` |
 
 ```sql
+-- All monthly CSV files in a directory
 SELECT count(*) AS total_rows, sum(amount) AS total_amount
 FROM file('exports/orders_2026_*.csv', 'csv_with_column_names');
-```
 
-Walk nested subfolders recursively with `**`:
-
-```sql
+-- Recursive subdirectory scan
 SELECT count(*)
 FROM file('exports/2026/**/*.csv', 'csv_with_column_names');
 ```
 
-### Watch Out for Zero-Padded Ranges
+Zero-padding in `{start..end}` follows the start bound: `{01..12}` expands to `01`..`12`, while `{1..12}` expands to `1`..`12`.
 
-Numeric brace ranges like `{01..12}` strip leading zeros and expand to `1`, `2`, ..., `12`.
+## Automatic `.gz` and `.zst` Decompression
 
-- If your files are named `part_1.csv` through `part_12.csv`, use `'exports/part_{1..12}.csv'`.
-- If your files are zero-padded (`orders_01.csv`, `orders_02.csv`, `orders_03.csv`), list the values with `{01,02,03}` or use a wildcard like `'exports/orders_??.csv'`.
-
-## 3. Read Compressed `.gz` and `.zst` Files Automatically
-
-You do not need to decompress files before querying or loading them. `file()` inspects the filename extension and transparently decompresses:
-
-- `.gz` and `.gzip` (gzip)
-- `.zst` and `.zstd` (Zstandard)
+`file()` automatically decompresses `.gz`, `.gzip`, `.zst`, and `.zstd` files based on extension:
 
 ```sql
 SELECT count(*) AS rows, sum(amount) AS total
-FROM file('exports/orders_2026_{01,02,03}.csv.zst', 'csv_with_column_names');
+FROM file('exports/orders_2026_{01..03}.csv.zst', 'csv_with_column_names');
 ```
 
-Zstandard (`.zst`) usually decompresses much faster than gzip while keeping files small.
-
-If a compressed file does not have a standard extension, pass the fourth argument (`compression`) explicitly — `'auto'` (default), `'none'`, `'gzip'`, or `'zstd'`:
+For files without a standard compression suffix, pass the fourth argument (`'auto'`, `'none'`, `'gzip'`, or `'zstd'`):
 
 ```sql
 SELECT *
@@ -89,9 +75,9 @@ FROM file(
 LIMIT 10;
 ```
 
-## 4. Load an Explicit List of Files
+## Explicit File List
 
-When your target files do not share a neat glob pattern, pass an `Array(String)` of paths:
+Pass an `Array(String)` when target files do not share a glob pattern:
 
 ```sql
 SELECT *
@@ -102,11 +88,9 @@ FROM file(
 ORDER BY id;
 ```
 
-## 5. Pass an Explicit Schema When Loading Many Files
+## Pass an Explicit Schema for Multi-File Loads
 
-When you omit the schema string, CoordinatorDB infers column types from the **first** matching file and reuses that schema for the rest. If file 1 has no `NULL` values in a column or only whole numbers like `10`, while file 5 has `NULL` or `10.5`, inference from file 1 can be too narrow.
-
-Pass an explicit schema string when loading a batch of files into a table:
+Without a schema argument, CoordinatorDB infers column types from the first matched file and reuses that schema for the remaining files. If later files introduce `NULL` values or wider types (such as floats after integers), pass an explicit schema string:
 
 ```sql
 CREATE TABLE orders (
@@ -129,6 +113,5 @@ FROM file(
 
 - [Read and Load CSV and TSV Files](./read-and-load-csv.mdx)
 - [Clean Messy CSV Data](./clean-messy-csv-data.mdx)
-- [Multiple Files](../../sql/formats/data-sources.mdx)
 - [Data Sources](../../sql/formats/data-sources.mdx)
-- [CSV Tips](../../sql/formats/csv/csv.mdx)
+- [CSV Files](../../sql/formats/csv/csv.mdx)

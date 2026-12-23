@@ -13,7 +13,7 @@ Both skipping indexes and projections live inside each immutable `MergeColumns` 
 
 ## Use a skipping index when filtering a secondary column
 
-Skipping indexes (`minmax`, `set`, `bloom_filter`, `tokenbf_v1`, `ngrambf_v1`) store small per-granule summaries so CoordinatorDB can skip granules that cannot match your `WHERE` predicate. They add minimal storage overhead and work best when matching values are clustered or rare:
+Skipping indexes (`minmax`, `set(N)`, `bloom_filter`) store small per-granule summaries so CoordinatorDB can skip granules that cannot match your `WHERE` predicate. They add minimal storage overhead and work best when matching values are clustered or rare:
 
 ```sql
 CHANGE TABLE orders ADD INDEX IF NOT EXISTS idx_customer customer_id TYPE bloom_filter;

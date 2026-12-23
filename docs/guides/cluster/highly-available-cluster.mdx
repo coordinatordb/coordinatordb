@@ -8,19 +8,17 @@ navigation:
 
 # Run a Multi-Shard Cluster with Replication and Failover
 
-When your dataset outgrows a single server — or when you need the database to stay online if a machine goes down — connect multiple CoordinatorDB servers into a cluster.
+Connect multiple `coordinator-db` instances into an equal-peer cluster with built-in Raft coordination (no external ZooKeeper or etcd).
 
-Every server runs the same `coordinator-db` binary with built-in Raft coordination, so there is no separate coordinator service, ZooKeeper, or etcd to manage.
+## 1. Topology
 
-## 1. Plan the Topology
+This example connects three nodes:
 
-In this guide we connect three servers:
+- **`shard-1`** (`10.0.0.11:24700`): primary for shard 1
+- **`shard-1-rep-1`** (`10.0.0.21:24700`): read-only replica of `shard-1`
+- **`shard-2`** (`10.0.0.12:24700`): primary for shard 2
 
-- **`shard-1`** (`10.0.0.11:24700`) — primary for shard 1
-- **`shard-1-rep-1`** (`10.0.0.21:24700`) — read-only replica of `shard-1`
-- **`shard-2`** (`10.0.0.12:24700`) — primary for shard 2
-
-Three nodes also give the built-in Raft metastore a healthy odd-sized quorum (survives 1 node going down).
+Three nodes give the built-in Raft metastore an odd-sized quorum (tolerates 1 node failure).
 
 ## 2. Configure Each Node (`config.xml`)
 
@@ -131,7 +129,7 @@ Once `quorum_healthy = 1` and every node shows `is_alive = 1`, the cluster is re
 
 ## 4. Create Tables and Run Distributed Queries
 
-Run normal SQL on any node — Raft automatically syncs `CREATE TABLE` across every node with matching table IDs:
+Run normal SQL on any node; Raft syncs `CREATE TABLE` across all nodes with matching table IDs:
 
 ```sql
 CREATE TABLE events (
@@ -146,7 +144,7 @@ INSERT INTO events VALUES
     ('2026-06-01 10:05:00', 2, 'DE', 29.0);
 ```
 
-Run `EXPLAIN` on a multi-shard `SELECT` to see how CoordinatorDB splits the query into parallel stages across shards:
+Run `EXPLAIN` on a multi-shard `SELECT` to inspect how CoordinatorDB splits the query into parallel stages:
 
 ```sql
 EXPLAIN
@@ -159,7 +157,7 @@ LIMIT 10;
 
 ## 5. Run Multi-Shard ACID Transactions
 
-`BEGIN`, `COMMIT`, `ROLLBACK`, and `SAVEPOINT` work across shards too. `BEGIN` starts locally with zero network round trips and enlists remote shards only when your statements touch them:
+`BEGIN`, `COMMIT`, `ROLLBACK`, and `SAVEPOINT` work across shards. `BEGIN` starts locally with zero network round trips and enlists remote shards only when statements touch them:
 
 ```sql
 BEGIN;
@@ -175,11 +173,11 @@ SELECT gtx_id, state, mode, participants, dirty_participants
 FROM system.distributed_transactions;
 ```
 
-Remember: permanent schema changes (`CREATE`, `CHANGE`, `DROP`) cannot run inside `BEGIN ... COMMIT` on a cluster — run DDL as standalone statements.
+Permanent schema changes (`CREATE`, `CHANGE`, `DROP`) cannot run inside `BEGIN ... COMMIT` on a cluster; execute DDL as standalone statements.
 
 ## 6. Grow the Cluster and Perform Planned Failover
 
-All cluster admin commands run directly over SQL (requires `<system>true</system>` or `<admin>true</admin>` in `users.xml`):
+Cluster admin commands run over SQL and require a role with `<system>true</system>` (or `<admin>true</admin>` on the user) in `users.xml`:
 
 ```sql
 -- Add a third primary shard online without restarting existing nodes

@@ -8,8 +8,6 @@ navigation:
 
 # Keywords and Identifiers
 
-Rules for naming tables and columns, quoting special names, writing comments and literals, and case sensitivity in CoordinatorDB SQL.
-
 ## Identifiers and Quoting
 
 Unquoted identifiers start with an ASCII letter (`a`–`z`, `A`–`Z`), `_`, `$`, or a non-ASCII UTF-8 character, followed by letters, digits, `_`, or `$`.
@@ -46,7 +44,7 @@ SELECT `select`, "full name", `a.b` FROM "user events";
 | Database names | Yes | User databases and `default` / `system` match exact case. |
 | Tables, views, columns, indexes | No (preserves case) | Lookups are case-insensitive; original casing is kept in metadata and output headers. |
 | `system.*` tables | Yes | Must be lowercase (for example, `system.table_catalog`). |
-| Table engines | Yes | `MergeColumns` and `Memory` must match exact case. |
+| Table engines | Yes | `MergeColumns`, `Memory`, and `VectorStore` must match exact case. |
 | Query settings (`SET` / `SETTINGS`) | Yes | Lowercase `snake_case` (for example, `max_workers`). |
 | Data types and functions | Mixed | Core types (`UInt64`, `String`, `DateTime`) and many specialized functions are case-sensitive; standard SQL aliases (`INT`, `TEXT`, `SUM`, `UPPER`) are case-insensitive. |
 
@@ -56,7 +54,7 @@ Only structural SQL keywords must be quoted when used as identifiers:
 
 `ADD`, `ALL`, `AND`, `AS`, `AUTOINCREMENT`, `BETWEEN`, `CASE`, `CHANGE`, `CHECK`, `COLLATE`, `COMMIT`, `CONSTRAINT`, `CREATE`, `DEFERRABLE`, `DELETE`, `DISTINCT`, `DROP`, `ELSE`, `ESCAPE`, `EXCEPT`, `EXISTS`, `FOREIGN`, `FROM`, `GROUP`, `HAVING`, `IN`, `INDEX`, `INSERT`, `INTERSECT`, `INTO`, `IS`, `JOIN`, `LIMIT`, `NOT`, `NULL`, `ON`, `OR`, `PRIMARY`, `REFERENCES`, `RETURNING`, `SELECT`, `SET`, `THEN`, `TO`, `TRANSACTION`, `UNION`, `UNIQUE`, `UPDATE`, `USING`, `VALUES`, `WHEN`, `WHERE`, `WITH`.
 
-Non-reserved keywords (such as `TABLE`, `KEY`, `ORDER`, `OVER`, `FILTER`, `WINDOW`, `FIRST`, `LAST`) can be used directly without quotes. Join keywords (`LEFT`, `RIGHT`, `INNER`, `OUTER`, `CROSS`, `FULL`, `NATURAL`, `SEMI`, `ANTI`) require `AS` when used as a table alias (`FROM users AS left`).
+Non-reserved keywords (such as `TABLE`, `KEY`, `ORDER`, `OVER`, `FILTER`, `WINDOW`, `FIRST`, `LAST`) can be used directly without quotes. Join keywords (`LEFT`, `RIGHT`, `INNER`, `OUTER`, `CROSS`, `FULL`, `NATURAL`, `SEMI`, `ANTI`, `ASOF`) require `AS` when used as a table alias (`FROM users AS left`).
 
 ## Comments
 

@@ -8,7 +8,7 @@ navigation:
 
 # UCI Online Retail
 
-The [UCI Online Retail](https://archive.ics.uci.edu/dataset/352/online+retail) dataset contains **541,909 real invoice line items** from a UK-based online giftware retailer between December 2010 and December 2011. The remote file is a `.zip` archive containing a single Excel workbook (`Online Retail.xlsx`), which CoordinatorDB opens and decodes automatically in one query.
+Invoice line items from a UK online retailer (December 2010–December 2011) from the [UCI Machine Learning Repository](https://archive.ics.uci.edu/dataset/352/online+retail). The remote `.zip` contains a single Excel workbook (`Online Retail.xlsx`), which CoordinatorDB opens automatically.
 
 | Property | Value |
 | --- | --- |
@@ -21,7 +21,7 @@ The [UCI Online Retail](https://archive.ics.uci.edu/dataset/352/online+retail) d
 
 <Steps>
   <Step title="Preview the zipped Excel workbook">
-    Because `online-retail.zip` contains a single workbook, CoordinatorDB automatically detects and reads `Online Retail.xlsx` straight from the URL. Passing an explicit schema string skips the extra schema-inference pass:
+    Pass an explicit schema string to skip schema inference:
 
     ```sql
     SELECT InvoiceNo, StockCode, Description, Quantity, UnitPrice, Country
@@ -42,7 +42,7 @@ The [UCI Online Retail](https://archive.ics.uci.edu/dataset/352/online+retail) d
   </Step>
 
   <Step title="Create the invoices table">
-    Sort by `(country, invoice_date, invoice_no)` so regional and time-window queries scan minimal data:
+    Sort by `(country, invoice_date, invoice_no)`:
 
     ```sql
     CREATE TABLE online_retail (
@@ -61,8 +61,6 @@ The [UCI Online Retail](https://archive.ics.uci.edu/dataset/352/online+retail) d
   </Step>
 
   <Step title="Load all 541,909 line items">
-    Stream every row from the remote ZIP archive into `online_retail`:
-
     ```sql
     INSERT INTO online_retail
     SELECT
@@ -81,7 +79,7 @@ The [UCI Online Retail](https://archive.ics.uci.edu/dataset/352/online+retail) d
     );
     ```
 
-    Confirm the total line items, distinct invoices, and countries:
+    Verify line items, invoices, and countries:
 
     ```sql
     SELECT
@@ -99,7 +97,7 @@ The [UCI Online Retail](https://archive.ics.uci.edu/dataset/352/online+retail) d
   </Step>
 
   <Step title="Analyze revenue by country, product, and month">
-    Rank the top countries by gross sales (filtering out cancellations with negative quantities):
+    Top countries by gross sales (excluding negative-quantity cancellations):
 
     ```sql
     SELECT
@@ -126,7 +124,7 @@ The [UCI Online Retail](https://archive.ics.uci.edu/dataset/352/online+retail) d
     | Switzerland | 54 | 57089.9 |
     :::
 
-    Find the highest-grossing stock codes:
+    Top stock codes by revenue:
 
     ```sql
     SELECT
@@ -152,7 +150,7 @@ The [UCI Online Retail](https://archive.ics.uci.edu/dataset/352/online+retail) d
     | 85099B | JUMBO BAG RED RETROSPOT | 48474 | 94340.05 |
     :::
 
-    Track monthly orders, active buyers, and revenue:
+    Monthly orders, active buyers, and revenue:
 
     ```sql
     SELECT
@@ -184,5 +182,5 @@ The [UCI Online Retail](https://archive.ics.uci.edu/dataset/352/online+retail) d
 
 ## Next Steps
 
-- Track click-to-purchase funnels in [E-commerce User Events](./ecommerce-events.mdx).
-- Explore archives and spreadsheets in [Data Sources](../../sql/formats/data-sources.mdx).
+- [E-commerce User Events](./ecommerce-events.mdx) — click-to-purchase funnel dataset
+- [Data Sources](../../sql/formats/data-sources.mdx) — archives, URLs, and spreadsheet sources

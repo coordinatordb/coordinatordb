@@ -8,12 +8,10 @@ navigation:
 
 # CREATE MATERIALIZED VIEW Statement
 
-A materialized view stores the output of a `SELECT` query in a physical table so downstream reads run directly against stored data (with full sorting-key pruning, `PREWHERE`, and skipping/vector/text indexes).
+`CREATE MATERIALIZED VIEW` stores the output of a `SELECT` query in a physical table supporting sorting-key pruning, `PREWHERE`, and indexes. Two execution models are supported:
 
-CoordinatorDB supports two execution models:
-
-1. **Incremental materialized views** — trigger automatically whenever rows are inserted into the leftmost source table (`INSERT`, `ON CONFLICT`, `REPLACE INTO`, and `MERGE INTO` inserts), transforming only the newly inserted batch inside the same transaction.
-2. **Refreshable materialized views** — recompute their full result on demand via `REFRESH MATERIALIZED VIEW [CONCURRENTLY]` or automatically on a periodic schedule (`REFRESH EVERY` / `REFRESH AFTER`).
+- **Incremental** — fires on inserts into the leftmost source table (`INSERT`, `ON CONFLICT`, `REPLACE INTO`, `MERGE INTO`), transforming the inserted batch inside the same transaction.
+- **Refreshable** — recomputes on demand (`REFRESH MATERIALIZED VIEW [CONCURRENTLY]`) or on a schedule (`REFRESH EVERY` / `REFRESH AFTER`).
 
 ## Examples
 
@@ -115,7 +113,7 @@ CREATE [OR REPLACE] MATERIALIZED VIEW [IF NOT EXISTS] [database.]mv_name
 [REFRESH {EVERY | AFTER} n UNIT [OFFSET m UNIT] [APPEND | REPLACE]]
 [POPULATE]
 [WITH [NO] DATA]
-AS SELECT ...;
+AS SELECT ... [WITH [NO] DATA];
 
 REFRESH MATERIALIZED VIEW [CONCURRENTLY] [database.]mv_name [WITH [NO] DATA];
 
@@ -130,6 +128,7 @@ SYSTEM {PAUSE | RESUME} REFRESH [[database.]mv_name];
 
 ## Notes
 
+- `OR REPLACE` and `IF NOT EXISTS` cannot be combined.
 - Direct `INSERT`, `UPDATE`, `DELETE`, and `MERGE` against a materialized view are rejected; write to its source table (incremental) or run `REFRESH MATERIALIZED VIEW` (refreshable).
 - Incremental materialized views can be chained (`source -> mv1 -> mv2`). Direct or transitive trigger cycles and chains deeper than 16 levels are rejected with `MATERIALIZED_VIEW_CYCLE` (`1120`).
 - Incremental writes execute inside the caller's statement and MVCC transaction (`BEGIN`/`COMMIT`/`ROLLBACK`/`SAVEPOINT`): a constraint failure in an MV target rolls back the source write atomically.

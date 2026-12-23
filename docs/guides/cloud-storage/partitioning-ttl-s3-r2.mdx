@@ -1,6 +1,6 @@
 ---
 title: "Scale Large Tables with Partitioning, TTL, and Tiered Storage"
-description: "Keep multi-billion-row tables fast and affordable using monthly partitions, compression codecs, automatic TTL rules, and NVMe-to-S3/R2 tiered storage."
+description: "Combine monthly partitions, column codecs, TTL rules, and NVMe-to-S3/R2 tiered storage."
 language: en
 navigation:
   label: "Large Tables, TTL & S3/R2"
@@ -8,11 +8,11 @@ navigation:
 
 # Scale Large Tables with Partitioning, TTL, and Tiered Storage
 
-Combine monthly partitions, column compression codecs, `TTL` rules, and NVMe-to-S3/R2 tiered storage to keep recent partitions on local NVMe while moving or expiring older data automatically.
+Combine monthly partitions, column codecs, `TTL` rules, and NVMe-to-S3/R2 tiered storage to keep recent data on local NVMe while moving, recompressing, or deleting older parts automatically.
 
-## 1. Configure Hot NVMe + Cold Object Storage (`config.xml`)
+## Configure Hot NVMe + Cold Object Storage (`config.xml`)
 
-Your main `<data_dir>` is always registered as the `default` disk. Add a remote object-storage disk (`r2` for Cloudflare R2, or `s3` for AWS S3 / MinIO / Ceph) with a local NVMe block cache, and pair both volumes in a tiered policy:
+`<data_dir>` is always registered as disk `default`. Add an `r2` or `s3` disk with a local NVMe `<cache>` and pair both volumes in a policy:
 
 ```xml
 <coordinator>
@@ -60,11 +60,9 @@ Your main `<data_dir>` is always registered as the `default` disk. Add a remote 
 </coordinator>
 ```
 
-When `hot_nvme` passes `85%` full, new inserts automatically spill over to `cold_r2` and background maintenance drains the oldest parts to R2. Hot reads from R2 stay fast because the local 50 GiB block cache serves repeated queries directly from NVMe.
+Above `85%` usage on `hot_nvme`, new inserts spill to `cold_r2` and background maintenance drains the oldest parts to `r2_cold`.
 
-## 2. Design the Table with Partitions, Codecs, and TTL
-
-Split the table by month (`PARTITION BY to_yyyymm(ts)`), compress numeric/timestamp columns with `CODEC(...)`, add a `TTL` lifecycle, and attach the `hot_to_r2` policy:
+## Define Partitions, Codecs, and TTL
 
 ```sql
 CREATE TABLE service_logs (
@@ -85,16 +83,16 @@ TTL
 SETTINGS storage_policy = 'hot_to_r2';
 ```
 
-What each rule does automatically in the background:
+Background TTL actions:
 
-- **After 7 days**: `debug_trace` resets to `''` to save disk space while keeping the rest of the row.
-- **After 30 days**: whole parts move off NVMe onto `r2_cold`.
-- **After 180 days**: cold parts rewrite with stronger `ZSTD(6)` compression.
-- **After 365 days**: expired rows are deleted.
+- **7 days**: clears `debug_trace` to `''`.
+- **30 days**: moves parts from NVMe to `r2_cold`.
+- **180 days**: recompresses cold parts with `ZSTD(6)`.
+- **365 days**: deletes expired rows.
 
-## 3. Verify Partition Pruning with `EXPLAIN`
+## Verify Partition Pruning
 
-Whenever a query filters on `ts`, CoordinatorDB skips non-matching monthly partitions before opening their files. Check it with `EXPLAIN`:
+Use `EXPLAIN` to confirm non-matching partitions are skipped:
 
 ```sql
 EXPLAIN
@@ -106,32 +104,30 @@ WHERE ts >= '2026-06-01 00:00:00'
 GROUP BY service;
 ```
 
-Prefer coarse partitions like months (`to_yyyymm(ts)`) rather than individual days or user IDs — too many tiny partitions slow down writes and merges.
+Use coarse partitions such as months (`to_yyyymm(ts)`); high-cardinality partitions increase write and merge overhead.
 
-## 4. Manage Partitions Instantly
-
-Because every month lives in its own isolated parts, maintenance commands finish quickly without rewriting the rest of the table:
+## Partition Operations
 
 ```sql
--- Move a specific month to object storage right now
+-- Move a partition to object storage immediately
 CHANGE TABLE service_logs MOVE PARTITION 202604 TO DISK 'r2_cold';
 
--- Hide a month safely without deleting files (moves it to detached/)
+-- Detach a partition into detached/ without deleting files
 CHANGE TABLE service_logs DETACH PARTITION 202603;
 
--- Bring it back if you still need it
+-- Re-attach a detached partition
 CHANGE TABLE service_logs ATTACH PARTITION 202603;
 
--- Or drop an expired month completely
+-- Drop an expired partition
 CHANGE TABLE service_logs DROP PARTITION 202501;
 
--- Compact just one busy month
+-- Compact one partition
 OPTIMIZE TABLE service_logs PARTITION 202606 FINAL;
 ```
 
-## 5. Monitor Parts, Disks, and Cache Hit Rate
+## Monitor Parts and Cache
 
-Check where each month's parts currently live:
+Check part distribution by partition and disk:
 
 ```sql
 SELECT
@@ -148,7 +144,7 @@ GROUP BY partition_id, storage_disk
 ORDER BY partition_id, storage_disk;
 ```
 
-Check your local NVMe block cache hit rate and remote S3/R2 traffic:
+Check NVMe block cache hit rate and remote I/O:
 
 ```sql
 SELECT
@@ -162,7 +158,7 @@ SELECT
 FROM system.storage_cache;
 ```
 
-If you ever need to clear the local cache (for example, during a cold-read benchmark), run `SYSTEM DROP FILESYSTEM CACHE 'r2_cold';`.
+Clear the local block cache when needed with `SYSTEM DROP FILESYSTEM CACHE 'r2_cold';`.
 
 ## See Also
 

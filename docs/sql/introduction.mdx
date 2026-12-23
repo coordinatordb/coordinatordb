@@ -8,68 +8,41 @@ navigation:
 
 # SQL Introduction
 
-This page shows the basic SQL operations in CoordinatorDB: creating a table, adding rows, querying, joining, and changing data. It is a short introduction, not a complete SQL course.
+Core SQL operations in CoordinatorDB: creating tables, inserting rows, querying, joining, aggregating, updating, and deleting.
 
-The examples assume the server is running and you are connected with the client, as in the [Quickstart](../get-started/quickstart.mdx). Some queries span several lines. Start the client with `coordinator-db client -m` to type them line by line; a query runs when you end it with `;`.
+Examples assume a running server connected via `coordinator-db client -m` (multiline mode; queries execute on `;`). See [Quickstart](../get-started/quickstart.mdx) for setup.
 
-## Concepts
-
-A database holds **tables**. A table has named **columns**, and each column has a **type**, such as text or number. Data is stored as **rows**: one value for each column.
-
-## Creating a Table
-
-Create a table by giving its name and its columns with their types:
+## Creating and Dropping Tables
 
 ```sql
 CREATE TABLE books (
     title  String,
     author String,
-    year   UInt16,   -- year the book came out
+    year   UInt16,   -- 0 to 65535
     price  Float64
 );
-```
 
-- `String` stores text.
-- `UInt16` stores whole numbers from 0 to 65535.
-- `Float64` stores numbers with a decimal point.
-
-Two dashes (`--`) start a comment. Everything after them on that line is ignored.
-
-Create a second table for the authors:
-
-```sql
 CREATE TABLE authors (name String, country String);
 ```
 
-To remove a table you no longer need, use `DROP TABLE`:
+Remove a table with `DROP TABLE`:
 
 ```sql
 DROP TABLE table_name;
 ```
 
-## Adding Rows
-
-Add a row with `INSERT`. Put text in single quotes:
+## Inserting Rows
 
 ```sql
 INSERT INTO books VALUES ('The Hobbit', 'J. R. R. Tolkien', 1937, 9.99);
-```
 
-You can also name the columns. Then the order is up to you:
-
-```sql
+-- Explicit column order
 INSERT INTO books (title, author, year, price) VALUES ('Dune', 'Frank Herbert', 1965, 12.50);
-```
 
-If you leave a column out, it gets a default value. Here `price` becomes `0`:
-
-```sql
+-- Omitted columns use their type default (price = 0)
 INSERT INTO books (author, title, year) VALUES ('J. R. R. Tolkien', 'The Silmarillion', 1977);
-```
 
-Add one more book and the authors. One `INSERT` can add several rows:
-
-```sql
+-- Multiple rows in one INSERT
 INSERT INTO books VALUES ('Emma', 'Jane Austen', 1815, 7.25);
 
 INSERT INTO authors VALUES
@@ -78,9 +51,9 @@ INSERT INTO authors VALUES
     ('Jane Austen', 'United Kingdom');
 ```
 
-## Querying a Table
+## Querying
 
-Read data with `SELECT`. The `*` means "all columns":
+Select all columns with `*`:
 
 ```sql
 SELECT * FROM books;
@@ -95,7 +68,7 @@ SELECT * FROM books;
 | Emma | Jane Austen | 1815 | 7.25 |
 :::
 
-You can calculate new values. `AS` gives the result a name:
+Compute expressions and alias columns with `AS`:
 
 ```sql
 SELECT title, price * 0.9 AS sale_price FROM books;
@@ -110,7 +83,7 @@ SELECT title, price * 0.9 AS sale_price FROM books;
 | Emma | 6.525 |
 :::
 
-Keep only some rows with `WHERE`. Combine conditions with `AND`, `OR`, and `NOT`:
+Filter rows with `WHERE`:
 
 ```sql
 SELECT title, year FROM books WHERE year > 1900 AND price < 10;
@@ -123,7 +96,7 @@ SELECT title, year FROM books WHERE year > 1900 AND price < 10;
 | The Silmarillion | 1977 |
 :::
 
-Sort the result with `ORDER BY`. Without it, rows can come back in any order:
+Sort results with `ORDER BY` (row order is unspecified without it):
 
 ```sql
 SELECT title, year FROM books ORDER BY year;
@@ -138,7 +111,7 @@ SELECT title, year FROM books ORDER BY year;
 | The Silmarillion | 1977 |
 :::
 
-Remove repeated values with `DISTINCT`:
+Deduplicate rows with `DISTINCT`:
 
 ```sql
 SELECT DISTINCT author FROM books ORDER BY author;
@@ -153,8 +126,6 @@ SELECT DISTINCT author FROM books ORDER BY author;
 :::
 
 ## Joining Tables
-
-A join combines rows from two tables. This query finds the country of each book's author by matching `books.author` with `authors.name`:
 
 ```sql
 SELECT books.title, authors.country
@@ -172,9 +143,7 @@ ORDER BY books.title;
 | The Silmarillion | United Kingdom |
 :::
 
-## Aggregate Functions
-
-An aggregate function turns many rows into one value. `count()` counts rows and `max()` finds the largest value:
+## Aggregations
 
 ```sql
 SELECT count() AS books, max(year) AS newest FROM books;
@@ -186,7 +155,7 @@ SELECT count() AS books, max(year) AS newest FROM books;
 | 4 | 1977 |
 :::
 
-Add `GROUP BY` to get one result for each group, here for each author:
+Group rows with `GROUP BY` and filter groups with `HAVING`:
 
 ```sql
 SELECT author, count() AS books FROM books GROUP BY author ORDER BY author;
@@ -200,8 +169,6 @@ SELECT author, count() AS books FROM books GROUP BY author ORDER BY author;
 | Jane Austen | 1 |
 :::
 
-Keep only some groups with `HAVING`. It works like `WHERE`, but on groups:
-
 ```sql
 SELECT author, count() AS books FROM books GROUP BY author HAVING count() > 1;
 ```
@@ -212,15 +179,13 @@ SELECT author, count() AS books FROM books GROUP BY author HAVING count() > 1;
 | J. R. R. Tolkien | 2 |
 :::
 
-## Updates
+## Updating and Deleting Rows
 
-Change existing rows with `UPDATE`. Give "The Silmarillion" a price:
+Both `UPDATE` and `DELETE` require a `WHERE` clause (use `TRUNCATE TABLE books;` to remove all rows):
 
 ```sql
 UPDATE books SET price = 14.99 WHERE title = 'The Silmarillion';
-```
 
-```sql
 SELECT title, price FROM books WHERE author = 'J. R. R. Tolkien' ORDER BY title;
 ```
 
@@ -231,15 +196,9 @@ SELECT title, price FROM books WHERE author = 'J. R. R. Tolkien' ORDER BY title;
 | The Silmarillion | 14.99 |
 :::
 
-## Deletions
-
-Remove rows with `DELETE`. Delete the books published before 1900:
-
 ```sql
 DELETE FROM books WHERE year < 1900;
-```
 
-```sql
 SELECT title FROM books ORDER BY title;
 ```
 
@@ -250,5 +209,3 @@ SELECT title FROM books ORDER BY title;
 | The Hobbit |
 | The Silmarillion |
 :::
-
-`DELETE` always needs a `WHERE`, so you cannot remove every row by accident. To empty a table, use `TRUNCATE TABLE books;`.

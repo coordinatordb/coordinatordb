@@ -14,7 +14,7 @@ DESCRIPTION
        OPTIMIZE of a stopped table returns MERGES_STOPPED.
 
        SYSTEM FLUSH LOGS flushes buffered system log tables (such as
-       system.client_history) to disk immediately.
+       system.client_history and system.query_log) to disk immediately.
 
        SYSTEM FLUSH ASYNC INSERT QUEUE synchronously flushes pending
        asynchronous insert buckets for one table (requires INSERT privilege on

@@ -8,11 +8,7 @@ navigation:
 
 # Rolling Windows and Period Comparisons
 
-Single-day numbers jump around. To spot real trends, you usually want three things side by side: a running total, a moving average, and the change compared to the previous period.
-
-Window functions (`OVER (...)`) compute all three without collapsing your rows the way `GROUP BY` does.
-
-Start with daily revenue for one store — including one `NULL` day (missed report) and a 3-day gap before June 7:
+Compute running totals, moving averages, and period-over-period diffs with window functions (`OVER (...)`). Example table with a `NULL` day (`2026-06-03`) and a 3-day gap before `2026-06-07`:
 
 ```sql
 CREATE TABLE daily_revenue (
@@ -31,7 +27,7 @@ INSERT INTO daily_revenue VALUES
 
 ## 1. Running Totals and Moving Averages
 
-Define a reusable base window with `WINDOW w AS (PARTITION BY store ORDER BY day)` so you do not have to repeat `PARTITION BY` and `ORDER BY` for every metric:
+Define a reusable window with `WINDOW w AS (...)`:
 
 ```sql
 SELECT
@@ -56,13 +52,11 @@ ORDER BY day;
 | 2026-06-07 | 190 | 580 | 175 |
 :::
 
-Aggregates like `sum()` and `avg()` automatically skip `NULL` rows inside the window frame. On June 4, the 3-row window is `[130, NULL, 160]`, so `moving_avg_3` averages the two non-`NULL` numbers (`145`).
+Window aggregates (`sum`, `avg`) skip `NULL` values: on `2026-06-04`, `moving_avg_3` averages `[130, NULL, 160]` to `145`.
 
 ## 2. Day-Over-Day Diffs with `lag` and `IGNORE NULLS`
 
-Use `lag(col, offset)` to read an earlier row in the same partition, or `lead(col, offset)` to peek ahead at a later row.
-
-Normally, `lag(revenue, 1)` returns `NULL` on June 4 because the row right before it (June 3) is `NULL`. Add `IGNORE NULLS` to skip `NULL` rows and compare against the last real day instead:
+`lag(col, offset)` and `lead(col, offset)` read earlier or later rows in the partition. Add `IGNORE NULLS` to skip `NULL` rows instead of returning `NULL`:
 
 ```sql
 SELECT
@@ -86,16 +80,12 @@ ORDER BY day;
 | 2026-06-07 | 190 | 160 | 160 | 30 |
 :::
 
-If you pass a fallback default to `lag(expr, offset, default)` or `lead(expr, offset, default)`, make sure `default` has the same type as `expr` (for example, `lag(coalesce(revenue, 0), 1, 0)`).
+When passing a fallback `default` to `lag(expr, offset, default)` or `lead(expr, offset, default)`, `default` must convert to `expr`'s type without widening it (otherwise `ILLEGAL_TYPE_OF_ARGUMENT`; for example, `lag(coalesce(revenue, 0), 1, 0)`).
 
 ## 3. `ROWS` vs `RANGE`: Row Count vs Calendar Span
 
-When your table has missing dates, `ROWS` and `RANGE` give very different answers:
-
-- **`ROWS BETWEEN 2 PRECEDING AND CURRENT ROW`** always counts the **2 previous physical rows**, even if they happened days or weeks ago.
-- **`RANGE BETWEEN 2 PRECEDING AND CURRENT ROW`** measures the **value distance** on the `ORDER BY` column. On a `Date` column, `2` means 2 calendar days; on a `DateTime` column (stored in seconds), `3600` means 1 hour.
-
-Compare both on June 7 (after our 3-day gap from June 4):
+- **`ROWS BETWEEN 2 PRECEDING AND CURRENT ROW`** counts the **2 previous physical rows**, regardless of date gaps.
+- **`RANGE BETWEEN 2 PRECEDING AND CURRENT ROW`** measures **value distance** on the `ORDER BY` column (`2` = 2 days on `Date`; `3600` = 1 hour on `DateTime`).
 
 ```sql
 SELECT
@@ -125,14 +115,11 @@ ORDER BY day;
 | 2026-06-07 | 190 | 350 | 190 |
 :::
 
-On `2026-06-07`:
-
-- `last_3_rows` reaches back across the gap to grab June 3 (`NULL`) and June 4 (`160`), totaling `350`.
-- `last_3_days` only looks at June 5 through June 7, so only June 7 (`190`) falls inside the 3-day calendar window.
+On `2026-06-07`, `last_3_rows` spans across the gap (`[NULL, 160, 190]` → `350`), while `last_3_days` includes only June 5–7 (`190`).
 
 ## 4. Filter Window Results with `QUALIFY`
 
-If you only want days where revenue grew by at least `30` over the previous real day, add `QUALIFY` instead of wrapping the query in a subquery:
+Filter window expressions directly without a subquery using `QUALIFY`:
 
 ```sql
 SELECT

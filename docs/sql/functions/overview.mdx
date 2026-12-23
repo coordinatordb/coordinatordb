@@ -8,11 +8,31 @@ navigation:
 
 # Functions
 
-CoordinatorDB includes hundreds of built-in functions for text, numbers, dates, arrays, JSON, aggregates, window calculations, and reading data. You can also write your own SQL functions.
+CoordinatorDB provides built-in scalar, aggregate, window, and table functions, plus user-defined SQL functions via [`CREATE FUNCTION`](../statements/create-function.mdx).
+
+| Category | Description |
+| --- | --- |
+| [Aggregates](./aggregates.mdx) | `count`, `sum`, `avg`, statistics, quantiles, `topK`, collections, funnels, and combinators |
+| [Array](./array.mdx) | Creation, slicing, searching, set operations, sorting, math, and `array_expand_rows` |
+| [Bit](./bit.mdx) | Bitwise logic (`bit_and`, `bit_or`, `bit_xor`, `bit_not`), shifts, and `bit_count` |
+| [Bitmap](./bitmap.mdx) | 64-bit Roaring Bitmap scalar and aggregate functions |
+| [Date & Time](./date-and-time.mdx) | Clocks, calendar extraction, time buckets, arithmetic, formatting, and parsing |
+| [Geospatial](./geospatial.mdx) | Geodesic/planar metrics, OGC predicates, constructive ops, WKT/GeoJSON, and H3 cells |
+| [Hash & Encoding](./hash-and-encoding.mdx) | 64-bit non-cryptographic hashes, MD5/SHA digests, hex encoding, and UUID v4 |
+| [JSON](./json.mdx) | JSON string validation, typed path extraction, RFC 7396 merge patch, and serialization |
+| [Lambda](./lambda.mdx) | Higher-order arrow-lambda functions over arrays and maps |
+| [Map](./map.mdx) | Map construction, inspection, filtering, transformation, merging, and arithmetic |
+| [Numeric](./numeric.mdx) | Arithmetic, rounding, powers, logarithms, trigonometry, float checks, and RNG |
+| [Regular Expressions](./regular-expressions.mdx) | Regex matching, capture extraction, regex splitting, and `like` |
+| [Search & Vector](./search-and-vector.mdx) | Exact and `QBit` vector distances, `bm25`, and `rrf_score` |
+| [String](./string.mdx) | Byte and UTF-8 inspection, case, slicing, padding, trimming, searching, splitting, Base64 |
+| [Table Functions](./table-functions.mdx) | Generators (`numbers`, `generate_series`, `generateRandom`), inline relations, and external I/O |
+| [Tuple](./tuple.mdx) | `tuple` construction and positional or named `tuple_element` access |
+| [Type Conversion](./type-conversion.mdx) | `to_<type>`, `*_or_null`, `*_or_zero`, `*_or_default`, and `checked_cast` |
+| [Utility](./utility.mdx) | Conditionals (`if`, `multiIf`), `NULL` helpers, type/variant inspection, sequences, and session info |
+| [Window Functions](./window-functions.mdx) | Ranking, `lag`/`lead`, frame navigation, `nonNegativeDerivative`, and `OVER (...)` |
 
 ## Calling Functions
-
-Call a function by its name followed by its arguments in parentheses.
 
 Scalar functions return one value per row:
 
@@ -96,4 +116,4 @@ LIMIT 4;
 | bit_or | Performs bitwise OR operation between two values. |
 :::
 
-To list table functions used in `FROM`, query `system.source_functions` (see [System Tables](../meta/overview.mdx) and [Data Sources](../formats/data-sources.mdx)). JSON and sequence functions are documented under [JSON Functions](./json.mdx) and [`CREATE SEQUENCE`](../statements/create-sequence.mdx).
+To list table functions used in `FROM`, query `system.source_functions` (see [System Tables](../meta/overview.mdx) and [Data Sources](../formats/data-sources.mdx)). Sequence functions (`nextval`, `currval`, `lastval`, `setval`) are documented under [Utility Functions](./utility.mdx) and [`CREATE SEQUENCE`](../statements/create-sequence.mdx).

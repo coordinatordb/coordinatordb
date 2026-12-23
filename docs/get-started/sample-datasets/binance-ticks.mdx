@@ -1,6 +1,6 @@
 ---
 title: "Binance BTC/USDT Market Ticks"
-description: "Load 3.49 million Bitcoin spot trades, 1.68 million futures trades, and 1-minute mark prices directly from remote ZIP archives into CoordinatorDB."
+description: "Load 3.49M BTC/USDT spot trades, 1.68M futures trades, and 1-minute mark prices from remote ZIP archives into CoordinatorDB."
 language: en
 navigation:
   label: "Binance BTC/USDT Ticks"
@@ -8,7 +8,7 @@ navigation:
 
 # Binance BTC/USDT Market Ticks
 
-This single-day tick-level market snapshot from [Binance Public Data](https://data.binance.vision/) (2025-01-15) pairs **3,487,945 BTC/USDT spot trades**, **1,681,098 USD-M perpetual futures aggregated trades**, and **1,440 one-minute mark-price candles** across three `.zip` archives. CoordinatorDB streams each `.zip` archive straight from its URL for hourly VWAP, order-flow balance, and spot-to-futures basis calculations.
+Single-day market snapshot from [Binance Public Data](https://data.binance.vision/) (2025-01-15): 3,487,945 BTC/USDT spot trades, 1,681,098 USD-M perpetual futures aggregated trades, and 1,440 one-minute mark-price candles across three `.zip` archives.
 
 | Property | Value |
 | --- | --- |
@@ -21,8 +21,6 @@ This single-day tick-level market snapshot from [Binance Public Data](https://da
 
 <Steps>
   <Step title="Create the spot, futures, and mark-price tables">
-    Sort every table by timestamp and compress monotonic timestamps with `DoubleDelta`:
-
     ```sql
     CREATE TABLE btc_spot_trades (
         trade_id UInt64,
@@ -57,8 +55,8 @@ This single-day tick-level market snapshot from [Binance Public Data](https://da
     ```
   </Step>
 
-  <Step title="Load all three ZIP archives directly from their URLs">
-    CoordinatorDB opens each single-file `.zip` archive over HTTP and converts microsecond and millisecond Unix epochs into `DateTime` values on ingest:
+  <Step title="Load all three ZIP archives from URLs">
+    Single-file `.zip` archives open automatically over HTTP. Convert microsecond and millisecond Unix timestamps to `DateTime` on ingest:
 
     ```sql
     INSERT INTO btc_spot_trades
@@ -101,7 +99,7 @@ This single-day tick-level market snapshot from [Binance Public Data](https://da
     );
     ```
 
-    Verify the row counts across all three feeds:
+    Verify row counts:
 
     ```sql
     SELECT
@@ -118,7 +116,7 @@ This single-day tick-level market snapshot from [Binance Public Data](https://da
   </Step>
 
   <Step title="Compute hourly VWAP, spot-to-futures basis, and taker flow">
-    Build hourly volume-weighted average price (VWAP) and high/low range across 3.49 million spot ticks:
+    Hourly VWAP and price range across spot trades:
 
     ```sql
     SELECT
@@ -147,7 +145,7 @@ This single-day tick-level market snapshot from [Binance Public Data](https://da
     | 2025-01-15 07:00:00 | 102484 | 666.95 | 97365.7 | 97105.47 | 97600.31 |
     :::
 
-    Align every spot trade with the most recent futures mark price using `ASOF JOIN` to track the hourly spot-to-mark basis:
+    Hourly spot-to-mark basis using `ASOF JOIN`:
 
     ```sql
     SELECT
@@ -176,7 +174,7 @@ This single-day tick-level market snapshot from [Binance Public Data](https://da
     | 2025-01-15 07:00:00 | 97326.96 | 97282.92 | -44.04 |
     :::
 
-    Compare aggressive buyer vs. seller volume across the full 24-hour session:
+    Aggressive buyer vs. seller volume across the 24-hour session:
 
     ```sql
     SELECT
@@ -200,5 +198,5 @@ This single-day tick-level market snapshot from [Binance Public Data](https://da
 
 ## Next Steps
 
-- Build OHLCV rollups and live VWAP materialized views in [Financial Ticks, OHLCV, and VWAP](../../guides/use-cases/financial-ticks-ohlcv-and-vwap.mdx).
-- Run nearest-timestamp joins in [Match Nearest Timestamps with ASOF JOIN](../../guides/joins/match-nearest-timestamps-with-asof-join.mdx).
+- [Financial Ticks, OHLCV, and VWAP](../../guides/use-cases/financial-ticks-ohlcv-and-vwap.mdx) — OHLCV rollups and live VWAP materialized views.
+- [Match Nearest Timestamps with ASOF JOIN](../../guides/joins/match-nearest-timestamps-with-asof-join.mdx) — nearest-timestamp joins.

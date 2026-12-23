@@ -8,15 +8,7 @@ navigation:
 
 # Build Funnels and Retention Reports
 
-Product analytics usually asks three questions about user events:
-
-1. How many users completed steps A → B → C within a time window? (**funnel**)
-2. How many users who signed up came back on day 1 and day 7? (**retention**)
-3. Did a user trigger a specific sequence of events? (**sequence matching**)
-
-CoordinatorDB ships with built-in aggregate functions for all three so you do not have to write complex self-joins.
-
-Start with a small event log:
+CoordinatorDB provides built-in aggregate functions for conversion funnels (`window_funnel`), cohort retention (`retention`), and event-sequence matching (`sequence_match`), avoiding self-joins.
 
 ```sql
 CREATE TABLE app_events (
@@ -38,9 +30,7 @@ INSERT INTO app_events VALUES
 
 ## 1. Conversion Funnel with `window_funnel`
 
-`window_funnel(window)(ts, step1, step2, ...)` returns the furthest step a user reached in order within `window` seconds.
-
-Here we use a 1-hour window (`3600` seconds) for `view` → `cart` → `buy`:
+`window_funnel(window)(ts, step1, step2, ...)` returns the furthest ordered step reached within `window` seconds. Example with a 1-hour (`3600` s) `view` → `cart` → `buy` funnel:
 
 ```sql
 WITH per_user AS (
@@ -68,13 +58,11 @@ FROM per_user;
 | 3 | 2 | 1 |
 :::
 
-User `3` added to cart 3 hours after viewing, which is outside the 1-hour window, so they only counted at step `1`.
+User `3` added to cart 3 hours after viewing (outside the 1-hour window) and stopped at step `1`.
 
 ## 2. Cohort Retention with `retention`
 
-`retention(cond1, cond2, ...)` returns an array of `1`s and `0`s per user. Each entry after the first is `1` only if **both** the first condition and that condition were true for the user.
-
-Check how many users active on June 1 came back on June 2:
+`retention(cond1, cond2, ...)` returns an `Array(UInt8)` of `1`/`0` per user; every slot after the first is `1` only if both `cond1` and that slot's condition held:
 
 ```sql
 WITH user_ret AS (
@@ -99,11 +87,11 @@ FROM user_ret;
 | 3 | 1 |
 :::
 
-Array indexes in CoordinatorDB start at `1`, so `r[1]` is Day 0 and `r[2]` is Day 1.
+Array indexes are 1-based (`r[1]` is Day 0, `r[2]` is Day 1).
 
 ## 3. Match Specific Event Patterns with `sequence_match`
 
-Use `sequence_match(pattern)(ts, c1, c2, ...)` when you want pattern rules like "event 1 happened, then later event 2 happened" (`'(?1).*(?2)'`) or "directly followed by" (`'(?1)(?2)'`):
+`sequence_match(pattern)(ts, c1, c2, ...)` matches ordered event patterns such as `'(?1).*(?2)'` (eventually followed by) or `'(?1)(?2)'` (immediately followed by):
 
 ```sql
 SELECT
@@ -128,7 +116,7 @@ ORDER BY user_id;
 
 ## 4. Pick Each User's Latest Event with `QUALIFY`
 
-When you want the most recent (or first) event per user without nesting a subquery, combine `row_number()` with `QUALIFY`:
+Filter window function output directly without a subquery using `QUALIFY`:
 
 ```sql
 SELECT user_id, ts, event

@@ -8,9 +8,9 @@ navigation:
 
 # QUALIFY Clause
 
-The `QUALIFY` clause filters rows based on [window function](../functions/window-functions.mdx) results, just as [`HAVING`](./having.mdx) filters groups after `GROUP BY`. It lets you avoid wrapping the query in a subquery or CTE.
+`QUALIFY` filters rows after [window functions](../functions/window-functions.mdx) are evaluated, analogous to [`HAVING`](./having.mdx) after `GROUP BY`.
 
-`QUALIFY` goes after `HAVING` and [`WINDOW`](./window.mdx), and before [`ORDER BY`](./orderby.mdx).
+`QUALIFY` is placed after `HAVING` (before or after [`WINDOW`](./window.mdx)) and before [`ORDER BY`](./orderby.mdx).
 
 ## Syntax
 
@@ -73,9 +73,3 @@ ORDER BY team;
 | A | 30 |
 | B | 25 |
 :::
-
-## See Also
-
-- [WINDOW Clause](./window.mdx)
-- [Window Functions](../functions/window-functions.mdx)
-- [HAVING Clause](./having.mdx)

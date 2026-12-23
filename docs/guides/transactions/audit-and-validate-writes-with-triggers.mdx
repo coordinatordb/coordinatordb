@@ -1,6 +1,6 @@
 ---
 title: "Audit and Validate Writes with Triggers"
-description: "Normalize incoming rows with BEFORE triggers, skip rows with RETURN NULL, scope updates with UPDATE OF and WHEN, and toggle triggers with CHANGE TABLE."
+description: "Normalize incoming rows with BEFORE triggers, skip rows with RETURN NULL, scope updates with UPDATE OF and WHEN, and manage triggers with CHANGE TABLE."
 language: en
 navigation:
   label: "Audit & Validate with Triggers"
@@ -8,17 +8,13 @@ navigation:
 
 # Audit and Validate Writes with Triggers
 
-Triggers let CoordinatorDB run SQL automatically whenever rows are inserted, updated, or deleted on a `MergeColumns`, `Memory`, or `TEMPORARY` table — including writes from `INSERT ... ON CONFLICT`, `REPLACE INTO`, and `MERGE INTO`.
+Triggers execute SQL automatically on `INSERT`, `UPDATE`, or `DELETE` against `MergeColumns`, `Memory`, or `TEMPORARY` tables (including `INSERT ... ON CONFLICT`, `REPLACE INTO`, and `MERGE INTO`).
 
-Pick the timing and level based on what you need:
+- **`BEFORE ... FOR EACH ROW`**: modify incoming values (`SET NEW.col = ...`), skip rows (`RETURN NULL`), or abort the statement (`RAISE EXCEPTION`). Runs before `CHECK` constraints, `REALIZED`/`ALIAS` columns, and storage writes.
+- **`AFTER ... FOR EACH ROW`**: audit or propagate changes after rows are staged. Skipped rows do not fire `AFTER` triggers.
+- **`FOR EACH STATEMENT`**: runs once per statement (even when zero rows match); `OLD` and `NEW` are unavailable.
 
-- **`BEFORE ... FOR EACH ROW`**: clean up incoming values (`SET NEW.col = ...`), silently skip unwanted rows (`RETURN NULL`), or abort the whole statement (`RAISE EXCEPTION`). Runs before `CHECK` constraints, `REALIZED`/`ALIAS` columns, and storage writes.
-- **`AFTER ... FOR EACH ROW`**: log changes or sync another table after rows are staged. Skipped rows do not fire `AFTER` triggers.
-- **`FOR EACH STATEMENT`**: fire once per statement (even when zero rows match). `OLD` and `NEW` are not available at statement level.
-
-## 1. Set Up Sample Tables
-
-Create a `tickets` table, a row-level audit table, and a statement-level batch log:
+## Sample Schema
 
 ```sql
 CREATE TABLE tickets (
@@ -42,9 +38,9 @@ CREATE TABLE batch_log (
 ) ORDER BY event_time;
 ```
 
-## 2. Clean Up and Filter Rows with a `BEFORE INSERT` Trigger
+## Normalize and Filter Rows with `BEFORE INSERT`
 
-Use `SET NEW.col = ...` to normalize fields before they are stored, and `RETURN NULL` to quietly drop invalid rows without aborting the rest of the batch:
+Use `SET NEW.col = ...` to rewrite values and `RETURN NULL` to skip invalid rows without aborting the batch (use `RAISE EXCEPTION 'message';` to abort and roll back the entire statement instead):
 
 ```sql
 CREATE TRIGGER clean_new_ticket
@@ -61,11 +57,7 @@ EXECUTE BEGIN
         SET NEW.priority = 1;
     END IF;
 END;
-```
 
-Test it with three rows — one negative priority (skipped), one zero priority with extra spaces (cleaned), and one normal row:
-
-```sql
 INSERT INTO tickets (id, title, priority) VALUES
     (1, '  Login fails  ', 0),
     (2, 'Spam entry', -5),
@@ -81,11 +73,9 @@ SELECT id, title, priority, rev FROM tickets ORDER BY id;
 | 3 | Export timeout | 3 | 1 |
 :::
 
-If you want a bad row to abort the entire statement and roll back all writes instead of skipping just that row, use `RAISE EXCEPTION 'message';` instead of `RETURN NULL;`.
+## Scope Updates with `UPDATE OF` and `WHEN`
 
-## 3. Target Specific Columns with `UPDATE OF` and `WHEN`
-
-Avoid running trigger logic on unrelated edits by listing columns in `UPDATE OF` and adding a `WHEN (...)` filter:
+Restrict an update trigger to specific columns and conditions:
 
 ```sql
 CREATE TRIGGER bump_ticket_rev
@@ -93,11 +83,7 @@ BEFORE UPDATE OF priority, status ON tickets
 FOR EACH ROW
 WHEN (OLD.priority != NEW.priority OR OLD.status != NEW.status)
 EXECUTE SET NEW.rev = OLD.rev + 1;
-```
 
-Now updating only `title` never fires `bump_ticket_rev`, and updating `priority` to the same value skips the trigger body. Changing `priority` bumps `rev` automatically:
-
-```sql
 UPDATE tickets SET priority = 2 WHERE id = 1;
 
 SELECT id, title, priority, rev FROM tickets WHERE id = 1;
@@ -109,11 +95,11 @@ SELECT id, title, priority, rev FROM tickets WHERE id = 1;
 | 1 | Login fails | 2 | 2 |
 :::
 
-> Because `bump_ticket_rev` names `priority` and `status` in `UPDATE OF`, CoordinatorDB protects those columns: `CHANGE TABLE tickets DROP COLUMN priority` fails with `DEPENDENT_OBJECTS_EXIST` until you drop or replace the trigger.
+> Because `bump_ticket_rev` references `priority` and `status` in `UPDATE OF`, `CHANGE TABLE tickets DROP COLUMN priority` fails with `DEPENDENT_OBJECTS_EXIST` (`1035`) until the trigger is dropped or replaced.
 
-## 4. Record Audits with `AFTER` Row and Statement Triggers
+## Audit with `AFTER` Row and Statement Triggers
 
-In a multi-event trigger (`INSERT OR UPDATE OR DELETE`), both `OLD` and `NEW` are exposed as `Nullable(...)` (with `NULL` on the absent side):
+In multi-event triggers (`INSERT OR UPDATE OR DELETE`), `OLD` and `NEW` are `Nullable(...)` with `NULL` on the absent side:
 
 ```sql
 CREATE TRIGGER audit_ticket_changes
@@ -136,24 +122,22 @@ FOR EACH STATEMENT
 EXECUTE INSERT INTO batch_log VALUES (now(), 'tickets_insert_batch');
 ```
 
-All triggers run inside the statement's MVCC transaction (or an implicit transaction for autocommit statements). If the outer transaction rolls back, every row written to `ticket_audit` and `batch_log` rolls back with it.
+- Triggers run inside the caller's MVCC transaction (or an implicit transaction for autocommit statements) and roll back with it on failure.
+- Multiple triggers on the same table and timing execute alphabetically by `trigger_name`.
+- Nested trigger chains are capped at depth `16` (`TRIGGER_RECURSION_LIMIT`, `1121`).
 
-When multiple triggers share the same table and timing (`BEFORE` or `AFTER`), they run in **alphabetical order by `trigger_name`**. Nested trigger chains are capped at depth `16` (`TRIGGER_RECURSION_LIMIT`, code `1121`).
-
-## 5. Pause, Inspect, and Drop Triggers with `CHANGE TABLE`
-
-During a bulk backfill or schema migration, temporarily disable one trigger or all triggers on a table — then turn them back on when you finish:
+## Disable, Inspect, and Drop Triggers
 
 ```sql
 CHANGE TABLE tickets DISABLE TRIGGER bump_ticket_rev;
 CHANGE TABLE tickets DISABLE TRIGGER ALL;
 
--- Run bulk import here...
+-- Run bulk import...
 
 CHANGE TABLE tickets ENABLE TRIGGER ALL;
 ```
 
-Inspect active triggers in `system.triggers` or drop ones you no longer need:
+Inspect or drop triggers:
 
 ```sql
 SELECT trigger_name, timing, events, level, enabled

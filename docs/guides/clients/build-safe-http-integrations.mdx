@@ -1,6 +1,6 @@
 ---
 title: "Build Safe HTTP Integrations"
-description: "Use GET vs POST safely, send parameterized queries with param_<name>, stream bulk INSERT uploads, run single-request transactions, and handle HTTP status codes."
+description: "Use GET vs POST safely, send parameterized queries with param_<name>, stream bulk INSERT uploads, manage transactions and sessions, and handle HTTP status codes."
 language: en
 navigation:
   label: "Safe HTTP Integrations"
@@ -8,20 +8,18 @@ navigation:
 
 # Build Safe HTTP Integrations
 
-CoordinatorDB's built-in HTTP/1.1 interface (`http://127.0.0.1:24702` by default) lets any language talk to the database with plain HTTP requests — no client driver required. For safety, the listener binds only to loopback; place an HTTPS [Reverse Proxy](../../server/reverse-proxy.mdx) in front of it before exposing it to remote networks.
+The HTTP/1.1 interface (`http://127.0.0.1:24702` by default) binds to loopback only. Place an HTTPS [Reverse Proxy](../../server/reverse-proxy.mdx) in front of it before exposing it to remote networks.
 
-## 1. Use `GET` for Read-Only Queries and `POST` for Writes
+## Use `GET` for Reads and `POST` for Writes
 
-First, check that the server is healthy (`GET /ping` never requires authentication):
+Check server health (`GET /ping` never requires authentication):
 
 ```bash
 curl -s http://127.0.0.1:24702/ping
 # Ok.
 ```
 
-For SQL queries on `/`, the HTTP method enforces safety:
-
-- **`GET /?query=...`** is strictly **read-only**. Sending a write (`INSERT`, `UPDATE`, `DELETE`, DDL) fails with `403 Forbidden` (`READ_ONLY`), and sending a non-empty request body fails with `400 Bad Request` (`INVALID_ARGUMENT`).
+- **`GET /?query=...`** is read-only. Writes (`INSERT`, `UPDATE`, `DELETE`, DDL) fail with `403 Forbidden` (`READ_ONLY`), and non-empty request bodies fail with `400 Bad Request` (`INVALID_ARGUMENT`).
 - **`POST /`** allows reads, writes, DDL, and bulk uploads.
 
 When `users.xml` defines users, pass HTTP Basic Auth (`-u user:password`) on every request except `/ping` and `OPTIONS /`:
@@ -32,9 +30,9 @@ curl -s -u analyst:secret --get "http://127.0.0.1:24702/" \
   --data-urlencode "query=SELECT count() AS total FROM orders FORMAT json_lines"
 ```
 
-## 2. Pass User Input Safely with `param_<name>`
+## Parameterize Queries with `param_<name>`
 
-Never build SQL strings by pasting user input into the query text. Instead, use named placeholders (`{name:Type}`, `:name`, or `@name`) and pass values as `param_<name>` query-string parameters:
+Use named placeholders (`{name:Type}`, `:name`, or `@name`) and pass values as `param_<name>` query parameters instead of interpolating user input into SQL:
 
 ```bash
 curl -s -u analyst:secret --get "http://127.0.0.1:24702/" \
@@ -44,15 +42,13 @@ curl -s -u analyst:secret --get "http://127.0.0.1:24702/" \
   --data-urlencode "query=SELECT id, total FROM orders WHERE region = {region:String} AND total >= {min_total:Float64} ORDER BY id FORMAT json_lines"
 ```
 
-Pass `\N` to bind a `NULL` value (for example, `param_note=\N`).
+Pass `\N` to bind `NULL` (for example, `param_note=\N`).
 
-Only three query-string parameter kinds are accepted on `/`: `query`, `database`, and `param_<name>`. Any unknown or repeated key is rejected with `400 Bad Request`.
+`/` accepts `query`, `database`, `param_<name>`, stateful session parameters (`session_id`, `session_timeout`, `session_check`, `session_close`), and any engine query setting (`<setting>=<value>`). Unknown or repeated keys return `400 Bad Request`.
 
-> Every HTTP request runs in a fresh, stateless session — `USE`, `SET`, and `TEMPORARY` tables reset between requests, and stateful `PREPARE`/`EXECUTE`/`DEALLOCATE` statements are rejected over HTTP. Always use `param_<name>` over HTTP.
+## Stream Bulk `INSERT ... FORMAT` Uploads
 
-## 3. Stream Bulk `INSERT ... FORMAT` Uploads
-
-To load CSV, JSON Lines, or Parquet files without wrapping rows in SQL `VALUES`, put `INSERT INTO ... FORMAT <fmt>` in the `query` parameter and stream the file in the `POST` body:
+Put `INSERT INTO ... FORMAT <fmt>` in `query` and stream the payload in the `POST` body:
 
 ```bash
 curl -s -u writer:secret -X POST \
@@ -60,11 +56,11 @@ curl -s -u writer:secret -X POST \
   "http://127.0.0.1:24702/?database=analytics&query=INSERT+INTO+orders+FORMAT+json_lines"
 ```
 
-CoordinatorDB reads the upload in bounded chunks so large files do not exhaust server memory.
+Uploads are read in bounded chunks so large files do not exhaust server memory.
 
-## 4. Run Atomic Single-Request Transactions
+## Transactions and Stateful Sessions
 
-Because HTTP sessions do not persist across requests, a multi-statement transaction (`BEGIN; ...; COMMIT;`) must start and finish inside a single `POST` request:
+HTTP requests are **stateless by default**: `USE`, `SET`, and `TEMPORARY` tables reset between requests, `PREPARE`/`EXECUTE`/`DEALLOCATE` are rejected, and transactions must start and finish in a single `POST` request:
 
 ```bash
 curl -s -u writer:secret -X POST \
@@ -75,35 +71,33 @@ curl -s -u writer:secret -X POST \
   "http://127.0.0.1:24702/?database=default"
 ```
 
-If a request ends while a transaction is still open, CoordinatorDB automatically rolls it back and returns an error.
+If a stateless request ends with an open transaction, CoordinatorDB rolls it back and returns an error.
 
-## 5. Handle HTTP Status Codes, Headers, and Streaming
+To keep `USE`, `SET`, `TEMPORARY` tables, prepared statements, or multi-request transactions across HTTP calls, pass `session_id` (optionally with `session_timeout`, `session_check`, and `POST /?session_id=<id>&session_close=1` to close). Stateful responses include `X-CoordinatorDB-In-Transaction: 0` or `1`. See [HTTP SQL API](../../server/http-api.mdx) for session details.
 
-Check the HTTP status code first to decide whether to retry, re-authenticate, or fail fast:
+## Status Codes, Headers, and Streaming
 
-| Status | Cause | Recommended Action |
+| Status | Cause | Action |
 | ---: | --- | --- |
 | `200` / `204` | Success / CORS preflight | Read response body according to `Content-Type`. |
 | `400` | Bad URL params, SQL syntax/type error, constraint violation | Fix request; do not retry unchanged. |
 | `401` | `AUTHENTICATION_REQUIRED` or `AUTHENTICATION_FAILED` | Send valid Basic Auth (`WWW-Authenticate: Basic realm="CoordinatorDB"`). |
 | `403` | `READ_ONLY` (e.g., write over `GET`) or `ACCESS_DENIED` | Switch to `POST` or check RBAC permissions. |
-| `409` | `TRANSACTION_CONFLICT` | Retry the whole transaction with a short backoff. |
+| `409` | `TRANSACTION_CONFLICT` | Retry the transaction with backoff. |
 | `500` | `IO_ERROR` or `INTERNAL_ERROR` | Log error body and alert. |
-| `503` | `TOO_MANY_CONNECTIONS` or `TOO_MANY_QUERIES` | Back off and retry. |
-| `504` | `TIMEOUT_EXCEEDED` | Simplify query or raise `max_query_time`. |
+| `503` | `TOO_MANY_CONNECTIONS`, `TOO_MANY_QUERIES`, or `ASYNC_INSERT_QUEUE_FULL` | Back off and retry. |
+| `504` | `TIMEOUT_EXCEEDED` or `ASYNC_INSERT_TIMEOUT` | Simplify query or raise `max_query_time`. |
 
-On errors before streaming starts, the response has `Content-Type: text/plain; charset=utf-8` and a body containing the structured exception line:
+Pre-stream errors return `Content-Type: text/plain; charset=utf-8` with a structured exception line:
 
 ```text
 CoordinatorDB::Exception [code=1110 name=TRANSACTION_CONFLICT]: ...
 ```
 
-On success, `Content-Type` matches the requested output format and `/` includes CORS headers (`Access-Control-Allow-Origin: *`, `Access-Control-Allow-Methods: GET, POST, OPTIONS`, `Access-Control-Allow-Headers: Authorization, Content-Type`). Responses stream in 64 KiB chunks once the first chunk is ready — if a failure happens mid-stream, the server aborts the response body so your client can detect truncated output.
+Successful responses set `Content-Type` from the output format and include CORS headers (`Access-Control-Allow-Origin: *`, `Access-Control-Allow-Methods: GET, POST, OPTIONS`, `Access-Control-Allow-Headers: Authorization, Content-Type`, `Access-Control-Expose-Headers: X-CoordinatorDB-In-Transaction`). Output streams in 64 KiB chunks after the first chunk is ready; mid-stream errors abort the response body so clients can detect truncation.
 
 ## See Also
 
-- [Connect from HTTP and CLI Scripts](./connect-http-and-cli.mdx)
 - [HTTP SQL API](../../server/http-api.mdx)
 - [Bind Parameters](../../sql/query-syntax/parameters.mdx)
-- [Reverse Proxy](../../server/reverse-proxy.mdx)
 - [Error Codes Reference](../../operations/error-codes.mdx)

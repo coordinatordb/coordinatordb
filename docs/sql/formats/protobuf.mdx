@@ -14,9 +14,9 @@ The `protobuf` format reads and writes **length-delimited** Protocol Buffers str
 | :---: | :---: | --- |
 | ✅ | ✅ | `.pb`, `.protobuf` |
 
-## Reading Protobuf with an External `.proto` Schema
+## Reading with an External `.proto` Schema
 
-Place `.proto` files inside `<data_dir>/user_files/` (or a relative subfolder inside `user_files/`). Paths escaping `user_files/` are blocked for security.
+Place `.proto` files inside `<data_dir>/user_files/` (or a relative subfolder inside it); paths escaping `user_files/` fail with `ACCESS_DENIED`.
 
 Given `<data_dir>/user_files/schemas/events.proto`:
 
@@ -35,13 +35,13 @@ Query a `.pb` file with `protobuf_schema` (`file.proto:MessageName`) and `protob
 ```sql
 SELECT id, customer, amount
 FROM file('events.pb', 'protobuf')
+LIMIT 10
 SETTINGS
     protobuf_schema = 'events.proto:Event',
-    protobuf_schema_directory = 'schemas'
-LIMIT 10;
+    protobuf_schema_directory = 'schemas';
 ```
 
-## Loading Protobuf into a Table
+## Loading into a Table
 
 From CLI stdin or HTTP POST:
 
@@ -58,9 +58,9 @@ curl -X POST --data-binary @events.pb \
   "http://127.0.0.1:24702/?query=INSERT%20INTO%20orders%20FORMAT%20protobuf&protobuf_schema=events.proto:Event&protobuf_schema_directory=schemas"
 ```
 
-## Exporting to Protobuf
+## Exporting
 
-Export using an external `.proto` definition:
+With an external `.proto` definition:
 
 ```bash
 coordinator-db --query \

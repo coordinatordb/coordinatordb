@@ -1,6 +1,6 @@
 ---
 title: "Optimize JSON Columns with Type Hints"
-description: "Keep native JSON columns fast and compact at scale using typed path hints, SKIP rules, dynamic limits, and REALIZED sort columns."
+description: "Optimize native JSON columns using typed path hints, SKIP rules, dynamic limits, and REALIZED sort columns."
 language: en
 navigation:
   label: "Optimize JSON Columns"
@@ -8,11 +8,11 @@ navigation:
 
 # Optimize JSON Columns with Type Hints
 
-An unconfigured `JSON` column discovers fields dynamically, which adds CPU and storage overhead on large tables or noisy payloads. Use typed path hints, `SKIP` rules, and dynamic caps in `CREATE TABLE` to store hot fields in fixed-type subcolumns.
+An unconfigured `JSON` column infers and stores subcolumns dynamically. Add typed path hints, `SKIP` rules, dynamic caps, and `REALIZED` columns to reduce storage and query overhead.
 
-## 1. Pin Types on Frequently Queried Fields
+## Pin Types on Frequent Paths
 
-When you declare a path with a concrete type inside `JSON(...)`, CoordinatorDB stores that path in a fixed-type subcolumn instead of a `Dynamic` column. Reads skip runtime type checks and return the exact SQL type you asked for:
+Declaring concrete path types inside `JSON(...)` stores those paths as fixed-type subcolumns instead of `Dynamic` columns:
 
 ```sql
 CREATE TABLE events (
@@ -43,11 +43,11 @@ ORDER BY id;
 | 102 | signup | 0 |
 :::
 
-Fields you do not list (like `user.plan`) still work automatically as dynamic paths.
+Undeclared fields (such as `user.plan`) remain accessible as dynamic paths.
 
-## 2. Drop Noisy Subtrees on Ingest with `SKIP`
+## Drop Paths on Ingest with `SKIP`
 
-Webhook and telemetry payloads often include giant `debug`, `trace`, or temporary keys you never query. Tell CoordinatorDB to discard them on write with `SKIP` or `SKIP REGEXP`:
+Discard unused subtrees or matching keys during `INSERT` with `SKIP` or `SKIP REGEXP`:
 
 ```sql
 CREATE TABLE api_logs (
@@ -62,11 +62,9 @@ CREATE TABLE api_logs (
 ) ORDER BY id;
 ```
 
-Skipped paths are dropped during `INSERT`, saving both storage space and background merge work.
+## Cap Dynamic Paths and Types
 
-## 3. Cap Dynamic Paths and Types
-
-If upstream producers accidentally put UUIDs or timestamps as JSON keys (creating thousands of unique paths), cap dynamic subcolumns directly in the `JSON(...)` definition:
+Bound dynamic subcolumn growth for payloads with high-cardinality keys:
 
 ```sql
 CREATE TABLE telemetry (
@@ -81,16 +79,14 @@ CREATE TABLE telemetry (
 ) ORDER BY id;
 ```
 
-| Option | Default | Allowed Range | What It Controls |
+| Option | Default | Allowed Range | Purpose |
 | --- | ---: | --- | --- |
-| `max_dynamic_paths` | `1024` | `0`–`10000` | Maximum number of dynamic subcolumns stored separately |
-| `max_dynamic_types` | `32` | `0`–`254` | Maximum distinct data types tracked per dynamic path |
+| `max_dynamic_paths` | `1024` | `0`–`10000` | Maximum dynamic subcolumns stored separately |
+| `max_dynamic_types` | `32` | `0`–`254` | Maximum distinct types tracked per dynamic path |
 
-Lowering `max_dynamic_paths` prevents unbounded subcolumn growth when keys are high-cardinality or unpredictable.
+## Promote Hot Paths to `REALIZED` Columns
 
-## 4. Promote Hot Paths to `REALIZED` Columns for `ORDER BY`
-
-A `JSON` column cannot be placed directly in `ORDER BY`, `PRIMARY KEY`, `UNIQUE`, or an index. When you filter by `user_id` or `event_time` in almost every query, extract those paths into `REALIZED` generated columns and put them in `ORDER BY`:
+`JSON` columns cannot be used directly in `ORDER BY`, `PRIMARY KEY`, `UNIQUE`, or indexes. Extract frequently filtered paths into `REALIZED` generated columns:
 
 ```sql
 CREATE TABLE fast_events (
@@ -110,7 +106,7 @@ INSERT INTO fast_events (id, payload) VALUES
     (3, '{"user":{"id":101},"event":{"type":"purchase"},"amount":19.0}');
 ```
 
-Notice you only pass `(id, payload)` in `INSERT` — CoordinatorDB computes and stores `user_id` and `event_type` automatically on write. Queries filtering on `event_type` and `user_id` now use the table's primary sort key:
+`user_id` and `event_type` are computed automatically on write and participate in the table's sort key:
 
 ```sql
 SELECT id, user_id, payload.amount.:Float64 AS amount
@@ -126,7 +122,7 @@ ORDER BY id;
 | 3 | 101 | 19 |
 :::
 
-If you already have a table and discover a new hot JSON path later, you can add a `REALIZED` column with `CHANGE TABLE`:
+Add a `REALIZED` column to an existing table with `CHANGE TABLE`:
 
 ```sql
 CHANGE TABLE events

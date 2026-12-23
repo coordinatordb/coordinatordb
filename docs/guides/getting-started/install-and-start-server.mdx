@@ -8,24 +8,24 @@ navigation:
 
 # Install and Start Your First Server
 
-Install `coordinator-db`, start a local server, connect with the CLI, and create a table.
+Install `coordinator-db`, start a local server, connect with the CLI, and run your first queries.
 
 ## 1. Install `coordinator-db`
 
-Download the single binary for macOS or Linux:
+macOS / Linux binary:
 
 ```bash
 curl -fsSL https://coordinatordb.com/install | bash
 sudo mkdir -p /usr/local/bin && sudo mv coordinator-db /usr/local/bin/
 ```
 
-Or install via [Homebrew](https://github.com/coordinatordb/homebrew-tap) (macOS and Linux):
+Or via [Homebrew](https://github.com/coordinatordb/homebrew-tap):
 
 ```bash
 brew install coordinatordb/tap/coordinatordb
 ```
 
-Verify the installation:
+Verify:
 
 ```bash
 coordinator-db --version
@@ -33,15 +33,15 @@ coordinator-db --version
 
 ## 2. Start a Local Server
 
-Pick a folder where CoordinatorDB should store its files and start the server:
+Run in the foreground:
 
 ```bash
 coordinator-db serve --path ./my-db
 ```
 
-This creates the `./my-db` folder if it does not exist and listens on `127.0.0.1:24700` by default. Leave this terminal window open while you work.
+This initializes `./my-db` and listens on `127.0.0.1:24700` (native TCP) and `127.0.0.1:24702` (HTTP SQL API and `/play` Playground).
 
-If you prefer to keep the server running in the background after closing the terminal (Linux and macOS), use `start`, `status`, and `stop` instead:
+To run in the background (Linux and macOS):
 
 ```bash
 coordinator-db start --path ./my-db
@@ -51,15 +51,13 @@ coordinator-db stop --path ./my-db
 
 ## 3. Connect with the CLI Client
 
-Open a second terminal window and connect to your running server:
+In another terminal:
 
 ```bash
 coordinator-db client
 ```
 
-You should see the `default>` prompt, meaning you are connected to the `default` database.
-
-Run a quick check to confirm the server responds:
+Verify the connection at the `default>` prompt:
 
 ```sql
 SELECT 1;
@@ -71,9 +69,7 @@ SELECT 1;
 | 1 |
 :::
 
-## 4. Create a Tiny Table and Query It
-
-Create a small table, insert a few rows, and read them back:
+## 4. Create a Table and Query It
 
 ```sql
 CREATE TABLE notes (
@@ -100,7 +96,7 @@ ORDER BY id;
 | 3 | Write first query | false |
 :::
 
-Filter for the items that are still open:
+Filter open items:
 
 ```sql
 SELECT id, title
@@ -114,7 +110,7 @@ WHERE done = false;
 | 3 | Write first query |
 :::
 
-Type `exit` to close the client. Your `notes` table stays saved on disk inside `./my-db` until you stop the server or remove that folder.
+Type `exit` to close the client. Data persists in `./my-db`.
 
 ## See Also
 
@@ -122,4 +118,4 @@ Type `exit` to close the client. Your `notes` table stays saved on disk inside `
 - [Quickstart](../../get-started/quickstart.mdx)
 - [List Tables](./list-tables.mdx)
 - [CLI Console Tips](./cli-console-tips.mdx)
-- [Try the Browser Playground](./browser-playground.mdx)
+- [Browser Playground](./browser-playground.mdx)

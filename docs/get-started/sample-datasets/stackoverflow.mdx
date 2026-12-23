@@ -1,6 +1,6 @@
 ---
 title: "Stack Overflow Posts"
-description: "Load Stack Overflow developer questions directly from remote Parquet into CoordinatorDB to analyze popular programming tags and search questions."
+description: "Load Stack Overflow posts from remote Parquet into CoordinatorDB to analyze programming tags and search questions."
 language: en
 navigation:
   label: "Stack Overflow Posts"
@@ -8,7 +8,7 @@ navigation:
 
 # Stack Overflow Posts
 
-This shard of the public [Stack Overflow](https://archive.org/details/stackexchange) corpus contains **1,000,000 developer questions and answers** in Zstd-compressed Parquet, including tag lists, scores, view counts, titles, and post bodies. CoordinatorDB reads only the requested columns over HTTP Range requests.
+1,000,000-post shard from the public [Stack Exchange Data Dump](https://archive.org/details/stackexchange) with tags, scores, view counts, titles, and bodies.
 
 | Property | Value |
 | --- | --- |
@@ -21,7 +21,7 @@ This shard of the public [Stack Overflow](https://archive.org/details/stackexcha
 
 <Steps>
   <Step title="Preview questions directly from the remote Parquet file">
-    Project only the metadata columns you want to inspect — CoordinatorDB skips the large `Body` column over HTTP Range requests:
+    Project metadata columns — HTTP Range requests skip `Body`:
 
     ```sql
     SELECT Id, Score, ViewCount, Title, Tags
@@ -32,7 +32,7 @@ This shard of the public [Stack Overflow](https://archive.org/details/stackexcha
   </Step>
 
   <Step title="Create the questions table">
-    Store tags natively as `Array(String)` and add a full-text index on `title` for instant question search:
+    Store tags as `Array(String)` with a full-text index on `title`:
 
     ```sql
     CREATE TABLE so_posts (
@@ -54,7 +54,7 @@ This shard of the public [Stack Overflow](https://archive.org/details/stackexcha
   </Step>
 
   <Step title="Load all 246,346 questions">
-    Filter to `PostTypeId = 1` (questions, which always include a non-null `Tags` array and `Title`):
+    Filter to `PostTypeId = 1` (questions, which carry `Tags` and `Title`):
 
     ```sql
     INSERT INTO so_posts
@@ -73,7 +73,7 @@ This shard of the public [Stack Overflow](https://archive.org/details/stackexcha
     WHERE PostTypeId = 1;
     ```
 
-    Verify the loaded question count and engagement stats:
+    Verify question count and engagement stats:
 
     ```sql
     SELECT
@@ -91,7 +91,7 @@ This shard of the public [Stack Overflow](https://archive.org/details/stackexcha
   </Step>
 
   <Step title="Analyze popular tags and search questions">
-    Expand the `tags` array to rank the most popular programming tags and their average scores:
+    Unnest `tags` with `ARRAY JOIN` to rank popular tags:
 
     ```sql
     SELECT
@@ -116,7 +116,7 @@ This shard of the public [Stack Overflow](https://archive.org/details/stackexcha
     | php | 11999 | 13.4 |
     :::
 
-    Search question titles with relevance ranking:
+    Search question titles with BM25:
 
     ```sql
     SELECT
@@ -144,5 +144,5 @@ This shard of the public [Stack Overflow](https://archive.org/details/stackexcha
 
 ## Next Steps
 
-- Learn array transformations and lambdas in [Unfold Parallel Arrays with ARRAY JOIN](../../guides/arrays/unfold-parallel-arrays-with-array-join.mdx).
-- Combine keyword search with embeddings in [Search Text and Embeddings (Hybrid Search)](../../guides/vector-search/hybrid-search.mdx).
+- [Unfold Parallel Arrays with ARRAY JOIN](../../guides/arrays/unfold-parallel-arrays-with-array-join.mdx) — array transformations and lambdas
+- [Search Text and Embeddings (Hybrid Search)](../../guides/vector-search/hybrid-search.mdx) — combined keyword and vector search

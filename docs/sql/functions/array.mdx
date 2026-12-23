@@ -186,8 +186,8 @@ These functions take an arrow lambda (`x -> expr`) as their first argument. See 
   Keeps items where `fn` is true. Example: `array_filter(x -> x > 2, [1, 2, 3, 4])` → `[3,4]`.
 </ParamField>
 
-<ParamField name="array_fold(fn, arr, init)" type="Acc">
-  Reduces the array to one value starting at `init`. Example: `array_fold((acc, x) -> acc + x, [1, 2, 3], to_int64(0))` → `6`.
+<ParamField name="array_fold(fn, arr, ..., init)" type="Acc">
+  Reduces one or more equal-length arrays to one value starting at `init`. Example: `array_fold((acc, x) -> acc + x, [1, 2, 3], to_int64(0))` → `6`.
 </ParamField>
 
 <ParamField name="array_count(fn, arr, ...)" type="UInt64">
@@ -243,8 +243,3 @@ SELECT array_expand_rows(['a', 'b', 'c']) AS item;
 :::
 
 You can also expand arrays in the `FROM` clause with `ARRAY JOIN`.
-
-## See Also
-
-- [Array Type](../data-types/array.mdx)
-- [Lambda Functions](./lambda.mdx)

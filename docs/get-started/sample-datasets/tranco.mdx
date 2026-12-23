@@ -8,7 +8,7 @@ navigation:
 
 # Tranco Top 1M Websites
 
-[Tranco](https://tranco-list.eu/) publishes a research-oriented, manipulation-resistant ranking of the **top 1,000,000 domains on the web** averaged across multiple DNS and web traffic lists. Use this compact `.zip` dataset to enrich security logs, classify hostnames, and inspect top-level domain (TLD) distributions.
+Top 1,000,000 internet domains ranked by [Tranco](https://tranco-list.eu/) across multiple DNS and web traffic lists.
 
 | Property | Value |
 | --- | --- |
@@ -21,7 +21,7 @@ navigation:
 
 <Steps>
   <Step title="Create the domains table">
-    Sort by `rank` so top-N lookups and range filters return instantaneously:
+    Sort by `rank` for ordered top-N and range queries:
 
     ```sql
     CREATE TABLE tranco_domains (
@@ -35,7 +35,7 @@ navigation:
   </Step>
 
   <Step title="Load all 1 million domains directly from the ZIP archive">
-    CoordinatorDB opens the single-file `.zip` archive over HTTP and extracts the top-level domain from each hostname during ingest:
+    Read the single-file `.zip` archive over HTTP and extract each domain's TLD on ingest:
 
     ```sql
     INSERT INTO tranco_domains
@@ -50,7 +50,7 @@ navigation:
     );
     ```
 
-    Confirm the total domain and TLD counts:
+    Verify domain and TLD counts:
 
     ```sql
     SELECT
@@ -67,7 +67,7 @@ navigation:
   </Step>
 
   <Step title="Explore the top domains and TLD rankings">
-    List the ten highest-ranked domains worldwide:
+    Top 10 domains:
 
     ```sql
     SELECT rank, domain
@@ -91,7 +91,7 @@ navigation:
     | 10 | microsoft.com |
     :::
 
-    Count domains per top-level domain along with the highest rank in each extension:
+    Domain counts and top rank by TLD:
 
     ```sql
     SELECT
@@ -119,7 +119,7 @@ navigation:
     | br | 14719 | 568 |
     :::
 
-    Filter for the highest-ranked developer `.dev` domains:
+    Highest-ranked `.dev` domains:
 
     ```sql
     SELECT rank, domain
@@ -146,5 +146,5 @@ navigation:
 
 ## Next Steps
 
-- Accelerate domain enrichment lookups with in-memory dictionaries in [Accelerate Lookups with Projections and Dictionaries](../../guides/performance/accelerate-lookups-with-projections-and-dictionaries.mdx).
-- Explore developer activity streams in [GitHub Archive Events](./github-archive.mdx).
+- [Accelerate Lookups with Projections and Dictionaries](../../guides/performance/accelerate-lookups-with-projections-and-dictionaries.mdx) — in-memory dictionary enrichment
+- [GitHub Archive Events](./github-archive.mdx) — developer activity event stream

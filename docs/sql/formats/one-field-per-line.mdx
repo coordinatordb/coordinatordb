@@ -8,7 +8,7 @@ navigation:
 
 # One Field Per Line (`one_field_per_line`)
 
-`one_field_per_line` is an **output-only** vertical format that prints each row as a numbered `Row N:` block with every column aligned on its own `name: value` line. It is ideal for inspecting wide tables, JSON columns, or long strings in a terminal.
+`one_field_per_line` is an **output-only** vertical format that prints each row as a numbered `Row N:` block with each column on its own aligned `name: value` line.
 
 | Input | Output | Auto-Detected Extension |
 | :---: | :---: | --- |
@@ -51,8 +51,8 @@ curl "http://127.0.0.1:24702/?query=SELECT%201%20AS%20id,%20'Ada'%20AS%20name%20
 
 ## Formatting Rules
 
-- **Row numbering**: Each record begins with `Row N:` (1-based across the result set) followed by a horizontal rule (`─`) matching the label column width.
+- **Row numbering**: Each record begins with `Row N:` (1-based across the result set) followed by a horizontal rule (`─`, at least 4 characters wide and 2 wider than the longest column label).
 - **Label alignment**: Column names are right-padded with spaces so all `: value` separators align vertically.
 - **`NULL` display**: Written as `NULL`.
-- **Terminal safety**: Control characters and newlines inside column names and values are escaped so output is safe to print directly to an interactive terminal.
-- **Format precedence**: Interactive `\G` takes highest precedence, overriding both `FORMAT` clauses and `--format` CLI flags. See [CLI Output Formats](../../clients/cli/output-formats.mdx).
+- **Terminal safety**: Control characters and newlines inside column names and values are escaped for interactive terminal output.
+- **Format precedence**: Interactive `\G` (or `\G;`) overrides `--format` / `--output-format` CLI flags, but combining `\G` with a `FORMAT` clause in the same query fails with `SYNTAX_ERROR`. See [CLI Output Formats](../../clients/cli/output-formats.mdx).

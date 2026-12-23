@@ -1,6 +1,6 @@
 ---
 title: "NYC Citi Bike 2024 Trips"
-description: "Load 1.89 million January 2024 New York City Citi Bike rides across two CSV files inside a single ZIP archive into CoordinatorDB for distance and heatmap queries."
+description: "Load 1.89M January 2024 NYC Citi Bike rides from two CSV shards inside a ZIP archive into CoordinatorDB for distance and H3 heatmap queries."
 language: en
 navigation:
   label: "NYC Citi Bike 2024"
@@ -8,7 +8,7 @@ navigation:
 
 # NYC Citi Bike 2024 Trips
 
-This urban mobility dataset from [Citi Bike System Data](https://citibikenyc.com/system-data) captures **1,888,085 bike-share rides** across **2,129 stations** in January 2024, distinguishing classic vs. electric bikes and annual members vs. casual riders. The ZIP archive bundles two CSV shards (`202401-citibike-tripdata_1.csv` and `202401-citibike-tripdata_2.csv`); CoordinatorDB reads both shards in one query with `:: *.csv` archive glob syntax.
+[Citi Bike System Data](https://citibikenyc.com/system-data) for January 2024: 1,888,085 rides across 2,129 stations, covering classic and electric bikes for members and casual riders. The archive contains two CSV shards (`202401-citibike-tripdata_1.csv` and `202401-citibike-tripdata_2.csv`) read together via `:: *.csv` archive glob syntax.
 
 | Property | Value |
 | --- | --- |
@@ -21,8 +21,6 @@ This urban mobility dataset from [Citi Bike System Data](https://citibikenyc.com
 
 <Steps>
   <Step title="Create the bike trips table">
-    Sort by `(member_casual, started_at)` and compress millisecond timestamps with `DoubleDelta`:
-
     ```sql
     CREATE TABLE citibike_trips (
         ride_id String,
@@ -43,7 +41,7 @@ This urban mobility dataset from [Citi Bike System Data](https://citibikenyc.com
   </Step>
 
   <Step title="Load both CSV shards from the ZIP archive">
-    Because the archive is 352 MB, download it once into `user_files/` for fast repeated loads (or replace `file(...)` with `url('https://datasets.coordinatordb.com/sample-datasets/maps/citibike-2024/202401-citibike-tripdata.zip :: *.csv', ...)` to stream directly):
+    Download the 352 MB archive into `user_files/` for local reads (or replace `file(...)` with `url('https://datasets.coordinatordb.com/sample-datasets/maps/citibike-2024/202401-citibike-tripdata.zip :: *.csv', ...)` to stream over HTTP):
 
     ```bash
     curl -fSL --create-dirs \
@@ -51,7 +49,7 @@ This urban mobility dataset from [Citi Bike System Data](https://citibikenyc.com
       "https://datasets.coordinatordb.com/sample-datasets/maps/citibike-2024/202401-citibike-tripdata.zip"
     ```
 
-    Read both CSV members in a single query using `:: *.csv`:
+    Read both CSV shards with `:: *.csv`:
 
     ```sql
     INSERT INTO citibike_trips
@@ -74,7 +72,7 @@ This urban mobility dataset from [Citi Bike System Data](https://citibikenyc.com
     );
     ```
 
-    Verify the loaded trip and station counts:
+    Verify trip and station counts:
 
     ```sql
     SELECT
@@ -90,8 +88,8 @@ This urban mobility dataset from [Citi Bike System Data](https://citibikenyc.com
     :::
   </Step>
 
-  <Step title="Compare e-bikes vs. classic bikes, top stations, and pickup heatmaps">
-    Compare ride counts and average trip duration across rider and bike types:
+  <Step title="Compare bike types, top stations, and pickup heatmaps">
+    Trips and average duration by rider and bike type:
 
     ```sql
     SELECT
@@ -113,7 +111,7 @@ This urban mobility dataset from [Citi Bike System Data](https://citibikenyc.com
     | casual | classic_bike | 49437 | 25.7 |
     :::
 
-    Find the busiest departure stations and average straight-line ride distance in kilometers:
+    Busiest departure stations and average straight-line distance (km):
 
     ```sql
     SELECT
@@ -138,7 +136,7 @@ This urban mobility dataset from [Citi Bike System Data](https://citibikenyc.com
     | Ave A & E 14 St | 5876 | 1.11 |
     :::
 
-    Group departures into resolution-7 H3 hexagons to map New York's densest bike pickup neighborhoods:
+    Densest pickup areas by resolution-7 H3 hexagon:
 
     ```sql
     SELECT
@@ -167,5 +165,5 @@ This urban mobility dataset from [Citi Bike System Data](https://citibikenyc.com
 
 ## Next Steps
 
-- Combine neighborhood polygons with 13.1M rides in [NYC Yellow Taxi and Zones](./nyc-taxi.mdx).
-- Build hexagonal heatmaps and radius lookups in [Build H3 Heatmaps and Proximity Search](../../guides/geo/build-h3-heatmaps-and-proximity-search.mdx).
+- [NYC Yellow Taxi and Zones](./nyc-taxi.mdx) — 13.1M rides joined with neighborhood polygons.
+- [Build H3 Heatmaps and Proximity Search](../../guides/geo/build-h3-heatmaps-and-proximity-search.mdx) — hexagonal heatmaps and radius lookups.

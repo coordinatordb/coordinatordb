@@ -8,18 +8,18 @@ navigation:
 
 # HTTP SQL API
 
-CoordinatorDB includes a simple HTTP/1.1 SQL interface on `http://127.0.0.1:24702` by default. For safety, it only binds to loopback (`127.0.0.1`, `::1`, or `localhost`). Put an HTTPS [Reverse Proxy](./reverse-proxy.mdx) in front of it for remote clients, or turn it off with `<http><enabled>false</enabled></http>`.
+CoordinatorDB exposes an HTTP/1.1 SQL interface on `http://127.0.0.1:24702` by default. It binds to loopback (`127.0.0.1`, `::1`, or `localhost`) only. Terminate HTTPS in a [Reverse Proxy](./reverse-proxy.mdx) for remote access, or disable the listener with `<http><enabled>false</enabled></http>`.
 
 ## Examples
 
-Run a read-only query with `GET` and a bind parameter:
+Read-only `GET` query with a bind parameter:
 
 ```bash
 curl -s -u analyst:secret \
   'http://127.0.0.1:24702/?database=analytics&param_min=100&query=SELECT+id+FROM+orders+WHERE+amount+%3E%3D+%7Bmin%3AInt64%7D+FORMAT+json_lines'
 ```
 
-Stream a file into a table with `POST` (optionally passing per-request query settings such as `async_insert=1&wait_for_async_insert=0`):
+Stream a file into a table with `POST` and per-request query settings:
 
 ```bash
 curl -s -u writer:secret -X POST \
@@ -27,7 +27,7 @@ curl -s -u writer:secret -X POST \
   'http://127.0.0.1:24702/?query=INSERT+INTO+orders+FORMAT+json_lines&async_insert=1&wait_for_async_insert=0'
 ```
 
-Send SQL in the `POST` body (including a full single-request transaction):
+Single-request transaction in a `POST` body:
 
 ```bash
 curl -s -u writer:secret -X POST \
@@ -35,7 +35,7 @@ curl -s -u writer:secret -X POST \
   'http://127.0.0.1:24702/?database=analytics'
 ```
 
-Run a multi-request ACID transaction using a stateful HTTP session (`session_id`):
+Multi-request ACID transaction using a stateful HTTP session (`session_id`):
 
 ```bash
 curl -s -u writer:secret -X POST -d 'BEGIN' \
@@ -50,48 +50,48 @@ curl -s -u writer:secret -X POST \
 
 ## Endpoints
 
-| Request | Auth (`users.xml`) | What It Does |
+| Request | Auth (`users.xml`) | Behavior |
 | --- | --- | --- |
 | `GET /ping` | Never | Health check — returns `200 OK` with `Ok.\n`. |
 | `OPTIONS /` | Never | CORS preflight — returns `204 No Content`. |
 | `GET /` (no `query`) | Yes | Authenticated liveness check — returns `200 OK` with `Ok.\n`. |
-| `GET /?query=...` | Yes | Runs a **read-only** query. Non-empty request bodies return `400` (`INVALID_ARGUMENT`); writes or DDL return `403` (`READ_ONLY`). |
-| `POST /` | Yes | Runs SQL from the request body, or runs `?query=INSERT ... FORMAT <fmt>` with data streamed in the body. |
+| `GET /?query=...` | Yes | Executes a **read-only** query. Non-empty request bodies return `400` (`INVALID_ARGUMENT`); writes or DDL return `403` (`READ_ONLY`). |
+| `POST /` | Yes | Executes SQL from the request body, `?query=<SQL>` with an empty body, or `?query=INSERT ... FORMAT <fmt>` with formatted data streamed in the body. |
 
 ## Query Parameters
 
-Only these query-string keys are accepted (unknown or repeated keys return `400 Bad Request`):
+Unknown or repeated query-string keys return `400 Bad Request`:
 
-| Parameter | Purpose |
+| Parameter | Description |
 | --- | --- |
-| `query` | URL-encoded SQL text (required for `GET` queries; optional for `POST` if SQL is in the body). |
-| `database` | Database to run against (defaults to `default`). |
+| `query` | URL-encoded SQL text (required for `GET` queries; optional for `POST` when SQL is in the body). |
+| `database` | Target database (defaults to `default`). |
 | `param_<name>` | Value for a named SQL [bind parameter](../sql/query-syntax/parameters.mdx) (`{name:Type}`, `:name`, or `@name`). |
 | `session_id` | Enables a stateful server-side HTTP session (1–128 ASCII characters from `[A-Za-z0-9._-]`). Preserves open transactions, savepoints, selected database, `SET` settings, temporary tables, and `PREPARE`/`EXECUTE` across sequential requests. |
-| `session_timeout` | Optional idle timeout in seconds for the session (requires `session_id`; defaults to `60`, capped by `<sessions><max_timeout>`). Slides forward after each completed request. |
-| `session_check` | Optional boolean (`0`/`1`/`true`/`false`, requires `session_id`). When enabled, fails with `INVALID_TRANSACTION_STATE` if the session does not exist or has expired instead of silently creating a fresh one. |
-| `session_close` | Optional boolean (`1`/`true` on `POST` with an empty body, requires `session_id`). Immediately closes the session and rolls back any uncommitted transaction. |
-| `<setting_name>` | Any valid [query setting](../operations/configuration/overview.mdx) (for example `async_insert=1`, `wait_for_async_insert=0`, `max_query_time=30`). Boolean settings accept `0`, `1`, `true`, or `false`. Repeated or unknown names return `400 Bad Request`. |
+| `session_timeout` | Idle timeout in seconds (requires `session_id`; defaults to `<sessions><default_timeout>`, `60`). Values above `<sessions><max_timeout>` (`3600`) return `400` (`INVALID_ARGUMENT`). Resets after each completed request. |
+| `session_check` | Boolean (`0`/`1`/`true`/`false`, requires `session_id`). Fails with `INVALID_TRANSACTION_STATE` if the session does not exist or has expired instead of creating a new one. |
+| `session_close` | Boolean (`1`/`true` on `POST` with an empty body, requires `session_id`; cannot be combined with `query` or other session parameters). Closes the session and rolls back any uncommitted transaction. |
+| `<setting_name>` | Any valid [query setting](../operations/configuration/overview.mdx) (for example `async_insert=1`, `wait_for_async_insert=0`, `max_query_time=30`). Boolean settings accept `0`, `1`, `true`, or `false`. |
 
-## How HTTP Requests Behave
+## Request Behavior
 
-- **Single statement per request**: `GET` and `POST` execute one SQL statement per request (multi-statement bodies are rejected with `SYNTAX_ERROR`), except for a single-request `BEGIN; ...; COMMIT;` transaction over `POST`.
-- **Stateless by default**: without `session_id`, `USE`, `SET`, temporary tables, and `PREPARE` reset on every request, and transactions must start and finish inside one `POST` request.
-- **Stateful HTTP sessions (`session_id`)**:
+- **Single statement per request**: `GET` and `POST` execute one SQL statement per request (multi-statement bodies return `SYNTAX_ERROR`), except for a single-request `BEGIN; ...; COMMIT;` transaction over `POST`.
+- **Stateless by default**: without `session_id`, `USE`, `SET`, and temporary tables reset on every request; transactions must complete inside one `POST` request; and `PREPARE`/`EXECUTE`/`DEALLOCATE` return `UNSUPPORTED_FEATURE`.
+- **Stateful sessions (`session_id`)**:
   - Bound to the authenticated user (`403 ACCESS_DENIED` if another user supplies the same `session_id`).
-  - Exclusive per session: concurrent requests targeting the same `session_id` fail with `INVALID_TRANSACTION_STATE` while another request is in flight.
-  - Every session response includes the `X-CoordinatorDB-In-Transaction` header (`1` when an explicit transaction is open, `0` when idle).
-  - Idle sessions expire automatically after `session_timeout` seconds and roll back any uncommitted local or distributed transaction.
-- **Streaming**: responses stream in 64 KiB chunks. Headers are sent once the first chunk (or clean empty result) is ready; if an error happens mid-stream, the body aborts.
+  - Exclusive per session: concurrent requests targeting the same `session_id` return `INVALID_TRANSACTION_STATE` while another request is in flight.
+  - Responses include `X-CoordinatorDB-In-Transaction` (`1` when a transaction is open, `0` when idle).
+  - Idle sessions expire after `session_timeout` seconds and roll back any uncommitted local or distributed transaction.
+- **Streaming**: responses stream in 64 KiB chunks. Headers are sent once the first chunk or clean empty result is ready; mid-stream errors abort the response body.
 - **CORS**: `/` sends `Access-Control-Allow-Origin: *`, `Access-Control-Allow-Methods: GET, POST, OPTIONS`, `Access-Control-Allow-Headers: Authorization, Content-Type`, and `Access-Control-Expose-Headers: X-CoordinatorDB-In-Transaction`.
-- **Auth**: when [`users.xml`](../operations/security/overview.mdx) defines users, missing or invalid credentials return `401 Unauthorized` with `WWW-Authenticate: Basic realm="CoordinatorDB"`.
+- **Authentication**: when [`users.xml`](../operations/security/overview.mdx) defines users, missing or invalid credentials return `401 Unauthorized` with `WWW-Authenticate: Basic realm="CoordinatorDB"`.
 
 ## HTTP Status Codes
 
-| Status | When It Is Returned |
+| Status | Condition |
 | --- | --- |
 | `200` / `204` | Success / CORS preflight |
-| `400` | Bad URL parameters, non-empty `GET` body, SQL/format error, or any error not listed below |
+| `400` | Invalid URL parameters, non-empty `GET` body, SQL/format error, or any error not listed below |
 | `401` | `AUTHENTICATION_REQUIRED` or `AUTHENTICATION_FAILED` |
 | `403` | `ACCESS_DENIED` or `READ_ONLY` (for example, a write on `GET`) |
 | `409` | `TRANSACTION_CONFLICT` |

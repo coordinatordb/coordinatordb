@@ -77,7 +77,7 @@ CREATE [TEMPORARY] TABLE [IF NOT EXISTS] [database.]table_name (
 [SETTINGS setting_name = literal [, ...]];
 ```
 
-`MergeColumns` tables also support physical `PARTITION BY`, sort or aggregate `PROJECTION` definitions (`PROJECTION name (SELECT ...)`), column `CODEC(...)` pipelines (`Delta`, `DoubleDelta`, `Gorilla`, `T64` with `NONE`, `LZ4`, or `ZSTD(level)`), and table/column `TTL` rules (`DELETE [WHERE ...]`, `GROUP BY ... SET ...`, `TO DISK '...'`, `TO VOLUME '...'`, `RECOMPRESS CODEC(...)`). See [Partitioning](../partitioning.mdx) and [Table Engines, TTL, Projections, and Codecs](../table-engines.mdx) for complete examples and engine settings.
+`MergeColumns` tables also support physical `PARTITION BY`, sort or aggregate `PROJECTION` definitions (`PROJECTION name (SELECT ...)`), column `CODEC(...)` pipelines, and table/column `TTL` rules (`DELETE [WHERE ...]`, `GROUP BY ... SET ...`, `TO DISK '...'`, `TO VOLUME '...'`, `RECOMPRESS CODEC(...)`). See [Partitioning](../partitioning.mdx) and [Table Engines, TTL, Projections, and Codecs](../table-engines.mdx) for details.
 
 ## Column Options
 
@@ -94,9 +94,6 @@ CREATE [TEMPORARY] TABLE [IF NOT EXISTS] [database.]table_name (
 
 ## See Also
 
-- [Table Engines, TTL, Projections, and Codecs](../table-engines.mdx)
-- [Partitioning](../partitioning.mdx)
 - [Data Types](../data-types/overview.mdx)
-- [Constraints](../constraints.mdx)
 - [CHANGE TABLE](./change-table.mdx)
 - [DROP](./drop.mdx)

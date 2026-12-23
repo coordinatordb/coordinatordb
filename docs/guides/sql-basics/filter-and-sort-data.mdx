@@ -8,9 +8,7 @@ navigation:
 
 # Filter, Sort, and Page Through Data
 
-Most day-to-day queries ask for a slice of a table: matching rows, sorted cleanly, one page at a time.
-
-Start with a small product catalog:
+Sample table used below:
 
 ```sql
 CREATE TABLE products (
@@ -32,7 +30,7 @@ INSERT INTO products VALUES
 
 ## Filter Rows with `WHERE`
 
-Combine comparisons with `AND`, `OR`, `BETWEEN`, and `IN`:
+Combine predicates with `AND`, `OR`, `BETWEEN`, and `IN`:
 
 ```sql
 SELECT id, name, price
@@ -50,7 +48,7 @@ ORDER BY price;
 | 2 | SQL Pocket Guide | 24 |
 :::
 
-For text matching, use `LIKE` (case-sensitive) or `lower(...) LIKE ...` for case-insensitive matching. `%` matches any characters:
+Use `LIKE` (case-sensitive) or `lower(...) LIKE ...` for pattern matching (`%` matches any sequence of characters):
 
 ```sql
 SELECT id, name
@@ -66,9 +64,9 @@ ORDER BY id;
 | 4 | Hollow Knight |
 :::
 
-## Check for Missing Values (`NULL`)
+## Filter and Sort `NULL` Values
 
-You cannot compare `NULL` with `=` or `!=`. Use `IS NULL` or `IS NOT NULL` instead:
+`=` and `!=` against `NULL` return `NULL`; use `IS NULL` or `IS NOT NULL`:
 
 ```sql
 SELECT id, name
@@ -82,7 +80,7 @@ WHERE rating IS NULL;
 | 3 | Old Manual |
 :::
 
-When sorting nullable columns, `NULL` values go last by default. Use `NULLS FIRST` or `NULLS LAST` to be explicit:
+`NULL` sorts last by default for both `ASC` and `DESC`. Override or make placement explicit with `NULLS FIRST` or `NULLS LAST`:
 
 ```sql
 SELECT name, rating
@@ -99,22 +97,18 @@ ORDER BY rating DESC NULLS LAST, name ASC;
 | Old Manual | NULL |
 :::
 
-## Page Through Results
+## Paginate with `LIMIT` and `OFFSET`
 
-Always add `ORDER BY` when using `LIMIT` and `OFFSET`, otherwise page order can change between runs.
-
-Get page 1 (first 2 rows):
+Always include `ORDER BY` for deterministic pages:
 
 ```sql
+-- Page 1
 SELECT id, name, price
 FROM products
 ORDER BY id
 LIMIT 2 OFFSET 0;
-```
 
-Get page 2 (skip 2 rows, take the next 2):
-
-```sql
+-- Page 2
 SELECT id, name, price
 FROM products
 ORDER BY id
@@ -128,7 +122,7 @@ LIMIT 2 OFFSET 2;
 | 4 | Hollow Knight | 15 |
 :::
 
-If two rows tie at the cutoff and you want to keep all tied winners, add `WITH TIES`:
+Add `WITH TIES` to include all rows tied at the cutoff:
 
 ```sql
 SELECT name, rating
@@ -144,9 +138,7 @@ LIMIT 1 WITH TIES;
 | Celeste | 4.9 |
 :::
 
-## Pick the Top Items per Group
-
-Instead of writing a subquery just to get the top item in each category, use `LIMIT n BY`:
+## Top-N per Group (`LIMIT n BY`)
 
 ```sql
 SELECT category, name, price

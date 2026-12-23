@@ -8,11 +8,9 @@ navigation:
 
 # Write Reusable SQL Table Functions
 
-When several dashboards or teammates run the same `SELECT` query with slightly different filter values, a regular `VIEW` is not enough because a view cannot take arguments. A **SQL table function (UDTF)** lets you save a parameterized query once and call it in `FROM` just like a table.
+A SQL table function (UDTF) saves a parameterized `SELECT` query that can be called directly in `FROM`.
 
-## 1. Set Up Sample Data
-
-Create a `MergeColumns` orders table sorted by `id`:
+## Setup
 
 ```sql
 CREATE TABLE orders (
@@ -30,9 +28,9 @@ INSERT INTO orders VALUES
     (5, 30, 'EU', 45.0);
 ```
 
-## 2. Create a Parameterized Table Function
+## Create a Parameterized Table Function
 
-Define the input parameters, the output columns inside `RETURNS TABLE (...)`, and the `SELECT` body wrapped in `$$ ... $$`:
+Declare input parameters, output schema in `RETURNS TABLE (...)`, and the `SELECT` body in `$$ ... $$`:
 
 ```sql
 CREATE OR REPLACE FUNCTION high_value_orders(target_region String, min_total Float64)
@@ -55,11 +53,11 @@ ORDER BY id;
 | 4 | 10 | 340 |
 :::
 
-Unqualified table names inside a UDTF are automatically bound to the database active when the function was created. Calling `high_value_orders(...)` still reads the right `orders` table even after you run `USE` to switch databases.
+Unqualified table names inside a UDTF bind to the database active at creation time and remain bound even after `USE` changes the current database.
 
-## 3. Filter Results with Full Predicate Pushdown
+## Predicate and Column Pushdown
 
-CoordinatorDB inlines SQL table functions directly into the query plan instead of materializing an intermediate copy. That means outer `WHERE` filters and column pruning push straight down into the `MergeColumns` scan:
+CoordinatorDB inlines SQL table functions into the query plan rather than materializing an intermediate result, pushing outer `WHERE` filters and column pruning directly into the `MergeColumns` scan:
 
 ```sql
 SELECT id, total
@@ -73,15 +71,15 @@ WHERE id = 4;
 | 4 | 340 |
 :::
 
-Run `EXPLAIN` to confirm the query reads directly from `orders` using its sorting key without buffering the whole function output:
+Inspect the inlined plan with `EXPLAIN`:
 
 ```sql
 EXPLAIN SELECT id FROM high_value_orders('US', 100.0) WHERE id = 4;
 ```
 
-## 4. Call a Table Function Per Row with `LATERAL`
+## Per-Row Calls with `LATERAL`
 
-Need to pass column values from another table into your table function? Use `JOIN LATERAL`:
+Pass column values from another table into a table function with `JOIN LATERAL`:
 
 ```sql
 CREATE TABLE region_targets (
@@ -106,11 +104,11 @@ ORDER BY o.id;
 | US | 4 | 340 |
 :::
 
-For each row in `region_targets`, CoordinatorDB calls `high_value_orders` with that row's `region` and `min_total`. Switch to `LEFT JOIN LATERAL ... ON true` if you want to keep target rows that have no matching orders.
+Use `LEFT JOIN LATERAL ... ON true` to preserve target rows with no matching orders.
 
-## 5. Prototype Safely with `TEMPORARY` Functions
+## Session-Scoped `TEMPORARY` Functions
 
-When you are experimenting or writing a one-off script, add `TEMPORARY` so the function lives only in your current session:
+Add `TEMPORARY` to keep a table function scoped to the current session:
 
 ```sql
 CREATE OR REPLACE TEMPORARY FUNCTION region_totals()
@@ -131,11 +129,9 @@ SELECT region, revenue FROM region_totals() ORDER BY region;
 | US | 640 |
 :::
 
-A `TEMPORARY` function shadows any persistent function with the same name in your session, participates in `BEGIN` / `ROLLBACK` / `SAVEPOINT`, and disappears automatically when your session closes. Persistent functions cannot reference session-local `TEMPORARY` tables, views, or functions.
+A `TEMPORARY` function shadows any persistent function with the same name in the current session, participates in `BEGIN` / `ROLLBACK` / `SAVEPOINT`, and is dropped when the session ends. Persistent functions cannot reference `TEMPORARY` tables, views, or functions.
 
-## 6. Inspect and Clean Up
-
-Check existing table functions in `system.source_functions`, print a function's definition, or drop it when you no longer need it:
+## Inspect and Drop
 
 ```sql
 SHOW CREATE FUNCTION high_value_orders;

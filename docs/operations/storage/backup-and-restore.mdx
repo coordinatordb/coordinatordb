@@ -1,6 +1,6 @@
 ---
 title: "Backup, Restore, and Point-in-Time Recovery (PITR)"
-description: "Back up a stopped CoordinatorDB server (local disks and S3 / Cloudflare R2 object storage), run incremental or server-side remote backups, enable the recovery journal, and restore to an exact timestamp."
+description: "Create offline backups for local and S3 / Cloudflare R2 disks, run incremental or remote backups, and restore to a point in time."
 language: en
 navigation:
   label: "Backup & Restore"
@@ -8,23 +8,21 @@ navigation:
 
 # Backup, Restore, and Point-in-Time Recovery (PITR)
 
-CoordinatorDB has built-in `backup` and `restore` commands for offline backups across local disks and AWS S3 / Cloudflare R2 object storage disks, plus an optional recovery journal so you can roll a database back to any exact point in time.
-
-Every backup captures **both** checkpointed `.cdb` container files and durable copies of every live object-storage blob alongside a GC-clean metadata checkpoint (`meta.ckpt`), so subsequent background merges, mutations, `DROP TABLE`, or remote garbage collection on the live server can never invalidate an existing backup.
+CoordinatorDB provides offline `backup` and `restore` commands for local disks and AWS S3 / Cloudflare R2 object storage, plus an optional recovery journal for point-in-time recovery. Every backup captures checkpointed `.cdb` container files and durable copies of all live object-storage blobs alongside a GC-clean metadata checkpoint (`meta.ckpt`), isolating backups from subsequent merges, mutations, `DROP TABLE`, and remote garbage collection.
 
 ## Creating an Offline Backup
 
-Stop `coordinator-db serve` first — `backup` locks `system-head.cdb` so no writes happen mid-copy. The target folder (`--to`) must not exist yet:
+Stop `coordinator-db serve` first — `backup` locks `system-head.cdb`. The `--to` directory must not exist:
 
 ```bash
 # Single-disk database
 coordinator-db backup --path /var/lib/coordinatordb/data --to /backups/2026-12-19
 
-# Multi-disk or S3/R2 database (self-contained local backup: downloads live S3/R2 blobs with CRC32C verification)
+# Multi-disk or S3/R2 database (local self-contained backup: downloads live blobs with CRC32C verification)
 coordinator-db backup --config /etc/coordinatordb/config.xml --to /backups/2026-12-19
 ```
 
-In default **local self-contained mode**, `backup` writes a fully portable `CDBBACKUP3` folder:
+By default, `backup` writes a self-contained `CDBBACKUP3` directory:
 
 ```text
 /backups/2026-12-19/
@@ -36,16 +34,16 @@ In default **local self-contained mode**, `backup` writes a fully portable `CDBB
 ```
 
 <Note>
-  `backup` refuses symbolic links inside your data directory and cleans up both the partial destination folder and any newly created remote backup objects automatically if anything fails.
+  `backup` rejects symlinks in the data directory and deletes the partial destination directory and any newly created remote backup objects on failure.
 </Note>
 
-## Fast Cloud-Native S3 / R2 Backups (Server-Side Copy & Cross-Bucket DR)
+## Remote S3 / R2 Backups
 
-Downloading hundreds of gigabytes of cold S3/R2 blobs to a local disk is slow when you only want fast recovery inside cloud storage. CoordinatorDB supports two cloud-native remote backup modes that keep backups completely isolated from live garbage collection:
+To avoid downloading object-storage blobs to the local host, copy them remotely into an isolated namespace:
 
-### 1. Same-Bucket Server-Side Copy (`--remote-prefix`)
+### Same-Bucket Server-Side Copy (`--remote-prefix`)
 
-Pass `--remote-prefix` to copy live blobs inside the same S3/R2 bucket into an isolated namespace (`<prefix>/<disk>/blobs/...`) using native server-side `CopyObject` — **zero blob bytes pass through the CoordinatorDB host**:
+Pass `--remote-prefix` to copy live blobs within the same S3/R2 bucket to `<prefix>/<disk>/blobs/...` using server-side `CopyObject` without transferring blob bytes through the host:
 
 ```bash
 coordinator-db backup \
@@ -54,11 +52,11 @@ coordinator-db backup \
   --remote-prefix backups/2026-12-19
 ```
 
-The chosen `--remote-prefix` must not overlap with any live object disk's `<prefix>`. The local `--to` folder stays small (containing `manifest`, local `.cdb` files, and each object disk's rewritten `meta.ckpt`).
+`--remote-prefix` must not overlap with any live object disk's `<prefix>`. The local `--to` directory stores only `manifest`, local `.cdb` files, and each object disk's rewritten `meta.ckpt`.
 
-### 2. Cross-Bucket / Cross-Account DR Backup (`--remote-connection`)
+### Cross-Bucket Backup (`--remote-connection`)
 
-To survive accidental deletion or compromise of the production bucket, configure a separate writable `<connection>` in `config.xml` (for example `dr_r2` or `dr_s3`) and pass `--remote-connection`:
+Configure a writable `<connection>` in `config.xml` (for example `dr_r2`) and pass `--remote-connection`:
 
 ```bash
 coordinator-db backup \
@@ -68,20 +66,20 @@ coordinator-db backup \
   --remote-prefix daily/2026-12-19
 ```
 
-CoordinatorDB streams blobs directly from the source disk to the target connection with bounded memory and end-to-end CRC32C verification (or uses server-side `CopyObject` automatically if the connection points to the same bucket).
+CoordinatorDB streams blobs to the target connection with bounded memory and end-to-end CRC32C verification (or uses server-side `CopyObject` if the connection targets the same bucket).
 
-### 3. Incremental Backups (`--base-backup`)
+### Incremental Backups (`--base-backup`)
 
-Because object-storage blobs are immutable UUID-addressed files, passing `--base-backup` skips re-downloading or re-copying unchanged blobs from a previous `CDBBACKUP3` backup:
+Object-storage blobs are immutable and UUID-addressed. Passing `--base-backup` skips re-downloading or re-copying unchanged blobs from an earlier `CDBBACKUP3` backup:
 
 ```bash
-# Incremental local backup: hard-links unchanged blobs on disk (each backup folder remains self-contained)
+# Incremental local backup: hard-links unchanged blobs on disk
 coordinator-db backup \
   --config /etc/coordinatordb/config.xml \
   --to /backups/2026-12-20 \
   --base-backup /backups/2026-12-19
 
-# Incremental remote backup: verifies and reuses unchanged remote backup keys (0 CopyObject calls for unchanged parts)
+# Incremental remote backup: verifies and reuses unchanged remote backup keys
 coordinator-db backup \
   --config /etc/coordinatordb/config.xml \
   --to /backups/2026-12-20 \
@@ -90,28 +88,28 @@ coordinator-db backup \
 ```
 
 <Note>
-  For incremental **local** backups, unchanged blobs are hard-linked, so deleting an older local backup folder never breaks newer ones. For incremental **remote** backups, unchanged blobs reference keys under the base backup's remote prefix — keep the base backup's remote prefix intact while incremental backups depend on it.
+  Local incremental backups hard-link unchanged blobs, so deleting an older local backup does not affect newer ones. Remote incremental backups reference keys under the base backup's remote prefix — keep that prefix intact while dependent backups exist.
 </Note>
 
 ## Restoring a Backup
 
-Restore into a fresh directory (one that does not already have a `system-head.cdb` file):
+Restore into a directory that does not already contain `system-head.cdb`:
 
 ```bash
 # Single-disk restore
 coordinator-db restore --from /backups/2026-12-19 --path /var/lib/coordinatordb/restored
 
-# Multi-disk / S3 / R2 restore (restores local files and uploads or server-side copies object blobs into configured disk prefixes)
+# Multi-disk / S3 / R2 restore
 coordinator-db restore \
   --from /backups/2026-12-19 \
   --path /var/lib/coordinatordb/restored \
   --config /etc/coordinatordb/restored.xml
 ```
 
-- When restoring a **local** backup, `restore` verifies every local blob's CRC32C and uploads it to the target disk's configured S3/R2 `<prefix>` (skipping objects already present with matching size).
-- When restoring a **same-bucket remote** backup, `restore` uses fast server-side `CopyObject` into the target disk's `<prefix>` without downloading bytes through the host.
-- When restoring a **cross-bucket** backup, `restore` reads from the named `<connection>` recorded in the manifest (or overridden via `--remote-connection NAME`).
-- To test-restore side by side using your production `config.xml` without touching the live S3/R2 prefix, pass `--remote-prefix`:
+- **Local backup:** verifies each blob's CRC32C and uploads it to the target disk's configured S3/R2 `<prefix>` (skipping objects already present with matching size).
+- **Same-bucket remote backup:** copies blobs into the target disk's `<prefix>` via server-side `CopyObject`.
+- **Cross-bucket remote backup:** reads from the `<connection>` recorded in `manifest` (overridable with `--remote-connection NAME`).
+- **Side-by-side restore:** pass `--remote-prefix PREFIX` to override each object disk's target prefix to `<PREFIX>/<disk>` without touching live prefixes:
 
 ```bash
 coordinator-db restore \
@@ -121,11 +119,11 @@ coordinator-db restore \
   --remote-prefix cluster-a/shard-1-restored
 ```
 
-`restore` rewrites every restored object disk's `meta.ckpt` with the target prefix and an empty `gc_queue`, and opens the restored database once (with remote `_meta/` sync disabled during verification) to confirm everything recovered cleanly.
+`restore` rewrites each object disk's `meta.ckpt` with the target prefix and an empty `gc_queue`, then opens the restored database once (with remote `_meta/` sync disabled) to verify recovery.
 
 ## Point-in-Time Recovery (PITR)
 
-By default, the recovery journal is off. To restore to any timestamp after a base backup, turn on `<storage><recovery_journal>` in `config.xml`:
+The recovery journal is disabled by default. Enable `<storage><recovery_journal>` in `config.xml` to record every committed storage change in `<recovery_journal>/recovery/groups/`:
 
 ```xml
 <coordinator>
@@ -136,9 +134,7 @@ By default, the recovery journal is off. To restore to any timestamp after a bas
 </coordinator>
 ```
 
-CoordinatorDB then records every committed storage change in `<recovery_journal>/recovery/groups/`.
-
-To restore up to an exact moment, pass `--journal` and `--at` (an RFC 3339 timestamp or Unix timestamp in nanoseconds, at or after the base backup time):
+Pass `--journal` and `--at` (RFC 3339 or Unix nanoseconds, at or after the backup timestamp) to restore to a specific point in time:
 
 ```bash
 coordinator-db restore \
@@ -148,4 +144,4 @@ coordinator-db restore \
   --at 2026-12-19T10:15:00Z
 ```
 
-If you leave out `--journal`, `restore` checks `<backup_dir>/recovery` automatically. If you leave out `--at`, it replays every available journal entry up to now, then opens the restored database once to verify recovery.
+Omitting `--journal` defaults to `<backup_dir>/recovery`. Omitting `--at` replays all journal entries up to now.

@@ -52,7 +52,7 @@ Pasting multiple semicolon-separated statements runs them in order. If one fails
 
 ## Persistent Command History
 
-Interactive history is stored on the server in `system.client_history` (a `MergeColumns` table with a 30-day TTL by default), so CLI sessions and browser Playground tabs share history for the same user.
+Interactive history is stored on the server in `system.client_history` (a `MergeColumns` table with a 180-day TTL by default), so CLI sessions and browser Playground tabs share history for the same user.
 
 Inspect, flush, or clear history with regular SQL:
 
@@ -72,7 +72,7 @@ Tune history behavior under `<client_history>` in `config.xml`:
 | `<enabled>` | `true` | Turn persistent history on or off. |
 | `<flush_interval_ms>` | `7500` | Background flush interval in milliseconds. |
 | `<flush_batch_size>` | `256` | Buffered entries triggering an early flush. |
-| `<ttl_days>` | `30` | Retention window in days (`0` disables auto-deletion). |
+| `<ttl_days>` | `180` | Retention window in days (`0` disables auto-deletion). |
 | `<max_entries_per_user>` | `10000` | Maximum recent entries loaded at session startup. |
 
 Batch runs (`--query`, `--queries-file`, piped stdin) never read or write `system.client_history`.

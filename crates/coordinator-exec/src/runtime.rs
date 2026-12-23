@@ -1439,6 +1439,25 @@ impl Runtime {
         &self.client.user
     }
 
+    /** Immutable client metadata attached to the active query, or local defaults. */
+    pub fn client_info(&self) -> &ClientInfo {
+        &self.client
+    }
+
+    /** Server-supplied query identifier if [`set_query_context`](Self::set_query_context) is active. */
+    pub fn current_query_id(&self) -> Option<QueryId> {
+        self.query_id
+    }
+
+    /** Whether cancellation has been requested via transport or active [`QueryStatus`]. */
+    pub fn is_cancelled(&self) -> bool {
+        self.cancellation.is_cancelled()
+            || self
+                .process
+                .as_ref()
+                .is_some_and(|status| status.is_cancelled())
+    }
+
     /** Restrict `system.client_connections` and `system.running_queries` to one user, or `None` for full visibility. */
     pub fn set_system_user_scope(&mut self, user: Option<String>) {
         self.system_user_scope = user;

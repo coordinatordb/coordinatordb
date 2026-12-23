@@ -63,6 +63,6 @@ DEALLOCATE [PREPARE] ALL;
 
 ## Notes
 
-- Prepared statements belong to the current connection and disappear when you disconnect.
-- Over stateless HTTP, stateful `PREPARE`/`EXECUTE` is not supported — pass named parameters with `param_<name>=<value>` instead. See [Bind Parameters](../query-syntax/parameters.mdx).
+- Prepared statements belong to the current session and are discarded when the session closes.
+- Over stateless HTTP, `PREPARE`, `EXECUTE`, and `DEALLOCATE` are rejected — use a stateful HTTP session (`session_id`), pass named parameters with `param_<name>=<value>`, or connect over native TCP. See [Bind Parameters](../query-syntax/parameters.mdx).
 - If a table's schema changes after `PREPARE`, CoordinatorDB recompiles the prepared statement automatically on the next `EXECUTE`.

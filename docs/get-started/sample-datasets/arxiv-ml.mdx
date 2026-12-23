@@ -1,6 +1,6 @@
 ---
 title: "ML ArXiv Papers"
-description: "Load 117,592 machine learning ArXiv titles and abstracts directly into CoordinatorDB and search across paper titles and summaries."
+description: "Load 117,592 arXiv machine learning titles and abstracts into CoordinatorDB and run full-text BM25 search."
 language: en
 navigation:
   label: "ML ArXiv Papers"
@@ -8,7 +8,7 @@ navigation:
 
 # ML ArXiv Papers
 
-This academic corpus collects **117,592 machine learning research papers** from [arXiv](https://arxiv.org/) with full titles and abstracts. Use it to search abstracts or rank papers by combining weighted title and summary relevance.
+[arXiv](https://arxiv.org/) machine learning corpus with 117,592 paper titles and abstracts.
 
 | Property | Value |
 | --- | --- |
@@ -20,8 +20,8 @@ This academic corpus collects **117,592 machine learning research papers** from 
 | Use cases | Literature search, weighted title-and-abstract ranking, research datasets |
 
 <Steps>
-  <Step title="Preview the CSV stream directly from its URL">
-    Because the raw CSV starts with an unnamed index column (`,Unnamed: 0,title,abstract`), read it with `'csv'` and an explicit schema string while skipping the header row with `WHERE title != 'title'`:
+  <Step title="Preview the CSV from URL">
+    The CSV starts with an unnamed index column (`,Unnamed: 0,title,abstract`). Pass `'csv'` with an explicit schema and skip the header row with `WHERE title != 'title'`:
 
     ```sql
     SELECT idx, title, substring(abstract, 1, 90) AS snippet
@@ -36,7 +36,7 @@ This academic corpus collects **117,592 machine learning research papers** from 
   </Step>
 
   <Step title="Create the papers table">
-    Create independent full-text indexes on `title` and `abstract` so you can boost title matches over abstract matches at index speed:
+    Define separate `full_text` indexes on `title` and `abstract`:
 
     ```sql
     CREATE TABLE arxiv_ml (
@@ -52,8 +52,6 @@ This academic corpus collects **117,592 machine learning research papers** from 
   </Step>
 
   <Step title="Load all 117.6K papers">
-    Stream all papers directly from the URL into `arxiv_ml`:
-
     ```sql
     INSERT INTO arxiv_ml
     SELECT
@@ -68,7 +66,7 @@ This academic corpus collects **117,592 machine learning research papers** from 
     WHERE title != 'title';
     ```
 
-    Verify the paper count and average abstract length:
+    Verify paper count and average abstract length:
 
     ```sql
     SELECT
@@ -84,8 +82,8 @@ This academic corpus collects **117,592 machine learning research papers** from 
     :::
   </Step>
 
-  <Step title="Search paper abstracts and boost title matches">
-    Search across all 117.6K abstracts by relevance:
+  <Step title="Search abstracts and weight title matches">
+    Rank abstracts with `bm25()`:
 
     ```sql
     SELECT
@@ -107,7 +105,7 @@ This academic corpus collects **117,592 machine learning research papers** from 
     | 99908 | VAQF: Fully Automatic Software-Hardware Co-Design Framework for Low-Bit Vision Transformer | 13.523065636551138 |
     :::
 
-    Boost `title` matches (`2.0x`) over `abstract` matches (`1.0x`) by running each search in its own CTE so both indexes fire:
+    Weight `title` matches (`2.0x`) above `abstract` matches (`1.0x`) using separate CTEs so both indexes are used:
 
     ```sql
     WITH
@@ -153,5 +151,5 @@ This academic corpus collects **117,592 machine learning research papers** from 
 
 ## Next Steps
 
-- Learn multi-column scoring and `REALIZED` search columns in [Search Across Multiple Columns](../../guides/full-text/search-across-multiple-columns.mdx).
-- Combine keyword search with vector embeddings in [Search Text and Embeddings (Hybrid Search)](../../guides/vector-search/hybrid-search.mdx).
+- [Search Across Multiple Columns](../../guides/full-text/search-across-multiple-columns.mdx) — multi-column scoring and `REALIZED` search columns.
+- [Search Text and Embeddings (Hybrid Search)](../../guides/vector-search/hybrid-search.mdx) — combine keyword search with vector embeddings.

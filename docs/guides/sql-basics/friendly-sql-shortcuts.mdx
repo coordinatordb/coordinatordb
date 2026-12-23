@@ -8,9 +8,7 @@ navigation:
 
 # Friendly SQL Shortcuts
 
-Standard SQL often makes you repeat long column lists or wrap simple queries in subqueries. CoordinatorDB includes practical shortcuts that cut out that boilerplate.
-
-Start with a small orders table:
+Sample table used below:
 
 ```sql
 CREATE TABLE orders (
@@ -28,9 +26,9 @@ INSERT INTO orders VALUES
     (4, 'Carol', 'eu', 180.0, 'promo');
 ```
 
-## Drop or Transform Columns Inline with `* EXCLUDE` and `* REPLACE`
+## `* EXCLUDE` and `* REPLACE`
 
-When you want almost every column from a table, skip listing them all by hand. Use `EXCLUDE` to drop columns and `REPLACE` to transform values in place:
+Drop or transform columns inline without listing every column:
 
 ```sql
 SELECT * EXCLUDE (internal_note) REPLACE (upper(region) AS region)
@@ -47,11 +45,11 @@ ORDER BY id;
 | 4 | Carol | EU | 180 |
 :::
 
-Use `EXCLUDE`, not `EXCEPT`. On wide tables with dozens of columns you do not need, listing explicit columns is still faster than `*` because `MergeColumns` only reads the columns you ask for.
+Use `EXCLUDE`, not `EXCEPT`. On wide tables, selecting explicit columns is still faster than `*` because `MergeColumns` reads only requested columns.
 
-## Reuse `SELECT` Aliases Across the Query
+## Reusable `SELECT` Aliases
 
-You do not need a subquery just to build on an expression you already named. You can reference an earlier alias right inside the same `SELECT` list:
+Reference earlier aliases in the same `SELECT` list:
 
 ```sql
 SELECT
@@ -71,7 +69,7 @@ ORDER BY id;
 | 4 | 18 | 198 |
 :::
 
-You can also reuse `SELECT` aliases directly in `GROUP BY`, `HAVING`, `QUALIFY`, and `ORDER BY`:
+`SELECT` aliases are also visible in `GROUP BY`, `HAVING`, `QUALIFY`, and `ORDER BY`:
 
 ```sql
 SELECT
@@ -91,13 +89,10 @@ ORDER BY revenue DESC;
 | standard | 2 | 280 |
 :::
 
-Keep two rules in mind:
-- `WHERE` runs before `SELECT`, so write the underlying table column or expression in `WHERE` rather than a `SELECT` alias.
-- If an alias shares a name with a real column in the table, the real column wins in `GROUP BY`.
+- `WHERE` runs before `SELECT`, so `WHERE` cannot reference `SELECT` aliases.
+- If an alias has the same name as a table column, the table column takes precedence in `GROUP BY`.
 
-## Keep One Row per Group with `DISTINCT ON`
-
-Instead of writing a window subquery just to pick the latest or largest row per customer, use `SELECT DISTINCT ON (...)` paired with `ORDER BY`:
+## One Row per Group (`DISTINCT ON`)
 
 ```sql
 SELECT DISTINCT ON (customer) customer, id, amount
@@ -113,11 +108,11 @@ ORDER BY customer ASC, amount DESC;
 | Carol | 4 | 180 |
 :::
 
-`ORDER BY` must start with the same columns listed in `DISTINCT ON`; the trailing sort keys decide which row wins for each group.
+`ORDER BY` must begin with the `DISTINCT ON` columns; trailing sort keys choose the winning row per group.
 
-## Keep Tied Winners with `LIMIT ... WITH TIES`
+## Keep Ties (`LIMIT ... WITH TIES`)
 
-A plain `LIMIT 1` drops ties arbitrarily. Add `WITH TIES` to include every row that ties with the cutoff on the `ORDER BY` key:
+Include all rows tied with the cutoff value on the `ORDER BY` key:
 
 ```sql
 SELECT id, customer, amount
@@ -133,9 +128,9 @@ LIMIT 1 WITH TIES;
 | 3 | Bob | 250 |
 :::
 
-## Shorter Row Counts with `count()`
+## `count()` and `-If` Combinators
 
-You can write `count()` instead of `count(*)` whenever you want the number of rows in a table or group, and combine it with `FILTER (WHERE ...)` or `-If` combinators to avoid `CASE WHEN` inside sums:
+`count()` is equivalent to `count(*)`; `-If` combinators (or `FILTER (WHERE ...)`) replace `CASE WHEN` inside aggregates:
 
 ```sql
 SELECT
@@ -156,4 +151,3 @@ FROM orders;
 - [Star Expression](../../sql/expressions/star.mdx)
 - [SELECT Clause](../../sql/query-syntax/select.mdx)
 - [LIMIT and OFFSET Clauses](../../sql/query-syntax/limit.mdx)
-- [GROUP BY Clause](../../sql/query-syntax/groupby.mdx)

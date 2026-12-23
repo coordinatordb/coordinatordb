@@ -42,4 +42,4 @@ USE database_name;
 
 - Database names are case-sensitive.
 - Every new connection starts in `default` unless a database is specified in the [connection string](../../clients/connecting.mdx).
-- `USE` applies only to the current session. Over stateless HTTP, pass `?database=name` or use qualified `db.table` names instead.
+- `USE` applies only to the current session (or HTTP session when using `session_id`). Over stateless HTTP, pass `?database=name` or use qualified `db.table` names.

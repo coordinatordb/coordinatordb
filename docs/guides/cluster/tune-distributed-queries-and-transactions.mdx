@@ -8,17 +8,17 @@ navigation:
 
 # Tune Distributed Queries and Multi-Shard Transactions
 
-In a CoordinatorDB cluster, you write standard SQL against any node and the engine spreads the work across every shard automatically. Understanding how CoordinatorDB chooses distributed plans — and how multi-shard ACID transactions commit — helps you keep cross-shard joins and aggregations fast.
+Inspect and tune distributed execution plans, inter-shard shuffle settings, and multi-shard two-phase commit (2PC) transactions.
 
 ## 1. Read a Distributed `EXPLAIN` Plan
 
-CoordinatorDB picks between three execution strategies automatically:
+CoordinatorDB selects one of three execution strategies:
 
-- **Direct shard scatter**: simple filters, `ORDER BY ... LIMIT`, `DISTINCT`, `UNION ALL`, `bm25()` search, and simple `GROUP BY` run directly on each shard and stream back immediately.
-- **Multi-stage DAG execution**: joins, CTEs, subqueries, `COUNT(DISTINCT)`, `ROLLUP`/`CUBE`, and window functions split into parallel stages with **broadcast** (small table copied to every shard) or **hash-shuffle** (rows repartitioned between shards by join/group key).
-- **Coordinator fallback**: streams matching rows from each shard to the node you connected to.
+- **Direct shard scatter**: simple filters, `ORDER BY ... LIMIT`, `DISTINCT`, `UNION ALL`, `bm25()` search, and simple `GROUP BY` execute directly on each shard and stream back.
+- **Multi-stage DAG execution**: joins, CTEs, subqueries, `COUNT(DISTINCT)`, `ROLLUP`/`CUBE`, and window functions run in parallel stages using **broadcast** (copying the smaller table to every shard) or **hash-shuffle** (repartitioning rows by join/group key).
+- **Coordinator fallback**: streams matching rows from each shard to the receiving node.
 
-Always inspect a slow multi-shard query with `EXPLAIN` first:
+Inspect a multi-shard query with `EXPLAIN`:
 
 ```sql
 EXPLAIN
@@ -30,11 +30,11 @@ ORDER BY revenue DESC
 LIMIT 10;
 ```
 
-Check whether the smaller side (`users`) is **broadcast** (so the huge `orders` table stays local to each shard) or **hash-shuffled** across the network.
+Verify whether the smaller table (`users`) is **broadcast** (keeping `orders` local to each shard) or **hash-shuffled** across nodes.
 
-## 2. Tune Distributed Execution Settings
+## 2. Distributed Execution Settings
 
-Override any distributed execution choice for a session with `SET` or for a single query with `SETTINGS`:
+Override execution settings per session (`SET`) or per query (`SETTINGS`):
 
 ```sql
 SELECT u.country, count() AS orders, sum(o.amount) AS revenue
@@ -51,17 +51,17 @@ SETTINGS
     shuffle_broadcast_threshold_bytes = 33554432;
 ```
 
-| Setting | Default | Options & When to Change It |
+| Setting | Default | Values and Behavior |
 | --- | --- | --- |
-| `distributed_execution_mode` | `'auto'` | `'auto'` (DAG with fallback), `'dag'` (require multi-stage DAG), or `'coordinator'` (stream scans to one node for debugging or small partial tables). |
-| `distributed_join_mode` | `'auto'` | `'auto'`, `'broadcast'` (force copying the smaller build table to all shards), `'shuffle'` (force hash-partitioned join when both sides are huge), or `'coordinator'`. |
-| `distributed_group_by_mode` | `'auto'` | `'auto'`, `'scatter'` (partial aggregation on each shard — great for low-cardinality keys like `country`), `'shuffle'` (hash-repartition — better for millions of unique groups like `user_id`), or `'coordinator'`. |
-| `cluster_compression` | `'lz4'` | `'lz4'` (fast default), `'zstd'` (smaller wire payload over slower networks), or `'none'` (lowest CPU on fast local networks). |
-| `shuffle_broadcast_threshold_bytes` | `16777216` (16 MiB) | Raise (for example, `33554432` = 32 MiB) so medium dimension tables broadcast instead of shuffling a huge fact table; set `0` to disable broadcast selection. |
+| `distributed_execution_mode` | `'auto'` | `'auto'` (DAG with fallback), `'dag'` (require multi-stage DAG), or `'coordinator'` (stream scans to one node). |
+| `distributed_join_mode` | `'auto'` | `'auto'`, `'broadcast'` (copy smaller build side to all shards), `'shuffle'` (hash-partition both sides), or `'coordinator'`. |
+| `distributed_group_by_mode` | `'auto'` | `'auto'`, `'scatter'` (partial aggregation per shard for low-cardinality keys), `'shuffle'` (hash-repartition for high-cardinality keys), or `'coordinator'`. |
+| `cluster_compression` | `'lz4'` | `'lz4'`, `'zstd'` (smaller payload, higher CPU), or `'none'` (lowest CPU on fast local networks). |
+| `shuffle_broadcast_threshold_bytes` | `16777216` (16 MiB) | Maximum build-side size eligible for broadcast; `0` disables broadcast selection. |
 
-## 3. Set Cluster-Wide Shuffle Defaults (`config.xml`)
+## 3. Cluster-Wide Shuffle Defaults (`config.xml`)
 
-You can configure permanent defaults for every node under `<cluster><defaults>`:
+Set cluster-wide defaults under `<cluster><defaults>`:
 
 ```xml
 <cluster>
@@ -75,15 +75,15 @@ You can configure permanent defaults for every node under `<cluster><defaults>`:
 </cluster>
 ```
 
-If an incoming hash-shuffle stream exceeds `<shuffle_buffer_bytes>` (default `32 MiB`), CoordinatorDB automatically spills overflow blocks to `$TMPDIR/cdb-shuffle-*.spill` and cleans them up when the exchange finishes. Point `TMPDIR` to fast local NVMe on every node.
+When an incoming hash-shuffle stream exceeds `<shuffle_buffer_bytes>` (default `32 MiB`), CoordinatorDB spills overflow blocks to `$TMPDIR/cdb-shuffle-*.spill` and deletes them when the exchange ends. Point `TMPDIR` to local NVMe on each node.
 
-## 4. Run and Monitor Multi-Shard 2PC Transactions
+## 4. Multi-Shard 2PC Transactions
 
-`BEGIN`, `COMMIT`, `ROLLBACK`, and `SAVEPOINT` work across multiple shards with full snapshot isolation:
+`BEGIN`, `COMMIT`, `ROLLBACK`, and `SAVEPOINT` provide snapshot isolation across shards:
 
-- **Lazy enlistment**: `BEGIN` starts locally with zero network round trips and enlists remote shards only when a statement touches them.
-- **Fast single-shard path**: read-only transactions and writes touching only one shard finish directly without Raft overhead.
-- **Atomic two-phase commit (2PC)**: when a transaction writes to two or more shards, CoordinatorDB runs 2PC and records the final commit/abort decision in the built-in Raft metastore. Setting `<on_node_error>fail</on_node_error>` also wraps standalone autocommit `UPDATE`, `DELETE`, and `TRUNCATE` across shards in an atomic 2PC transaction.
+- **Lazy enlistment**: `BEGIN` starts locally with zero network round trips and enlists remote shards only when accessed.
+- **Single-shard fast path**: read-only transactions and single-shard writes commit without Raft coordination.
+- **Two-phase commit (2PC)**: multi-shard writes commit via 2PC with the commit/abort decision recorded in the Raft metastore. With `<on_node_error>fail</on_node_error>`, standalone autocommit `UPDATE`, `DELETE`, and `TRUNCATE` across shards also execute inside 2PC.
 
 ```sql
 BEGIN;
@@ -94,9 +94,9 @@ INSERT INTO ledger VALUES (10, 9001, 250);
 COMMIT;
 ```
 
-> Permanent DDL (`CREATE`, `CHANGE`, `DROP`, `RENAME`) cannot run inside `BEGIN ... COMMIT` on a cluster — run schema changes as standalone statements.
+> Permanent DDL (`CREATE`, `CHANGE`, `DROP`, `RENAME`) cannot run inside `BEGIN ... COMMIT` on a cluster; run schema changes as standalone statements.
 
-Inspect active distributed transactions anytime via `system.distributed_transactions`:
+Inspect active distributed transactions in `system.distributed_transactions`:
 
 ```sql
 SELECT

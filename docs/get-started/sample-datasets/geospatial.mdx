@@ -10,26 +10,12 @@ navigation:
 
 GPS tracks, WKT polygons, bike and taxi trips, power stations, world cities, and seismic feeds for distance, point-in-polygon, and H3 queries.
 
-<Columns cols={2}>
-  <Card title="NOAA Marine Vessel Tracking (AIS)" icon="compass" href="./marine-ais.mdx">
-    8.16M rows. Coastal vessel GPS pings from 15,932 ships in a ZIP archive.
-  </Card>
-  <Card title="US Traffic Accidents" icon="alert-triangle" href="./us-accidents.mdx">
-    2.85M rows. Geocoded accidents with weather and visibility across 49 states.
-  </Card>
-  <Card title="NYC Citi Bike 2024 Trips" icon="globe" href="./citibike.mdx">
-    1.89M rows. January 2024 bike-share rides (two CSV files in a ZIP archive).
-  </Card>
-  <Card title="Global Power Plants" icon="zap" href="./power-plants.mdx">
-    34,936 rows. Power stations across 167 countries (5,707 GW total capacity).
-  </Card>
-  <Card title="GeoNames World Cities" icon="globe" href="./geonames-cities.mdx">
-    237.8K rows. Populated cities worldwide with coordinates and timezones in ZIP.
-  </Card>
-  <Card title="NYC Yellow Taxi and Zones" icon="compass" href="./nyc-taxi.mdx">
-    13.1M trips + 263 zones. Taxi trips paired with WKT neighborhood polygons in Parquet.
-  </Card>
-  <Card title="USGS Earthquakes" icon="alert-circle" href="./usgs-earthquakes.mdx">
-    10.9K rows. Seismic events with coordinates, depth, and magnitude.
-  </Card>
-</Columns>
+| Dataset | Rows / Size | Format | Description |
+| --- | --- | --- | --- |
+| [NOAA Marine Vessel Tracking (AIS)](./marine-ais.mdx) | 8.16M rows (304.3 MB compressed) | `zip` (`csv_with_column_names`) | Coastal vessel GPS pings from 15,932 ships |
+| [US Traffic Accidents](./us-accidents.mdx) | 2.85M rows (1.10 GB) | `csv_with_column_names` | Geocoded accidents with weather and visibility across 49 states |
+| [NYC Citi Bike 2024 Trips](./citibike.mdx) | 1.89M rows (351.9 MB) | `zip` (`csv_with_column_names`, 2 shards) | January 2024 bike-share rides across 2,129 stations |
+| [Global Power Plants](./power-plants.mdx) | 34,936 rows (11.4 MB) | `csv_with_column_names` | Power stations across 167 countries (5,707 GW total capacity) |
+| [GeoNames World Cities](./geonames-cities.mdx) | 237.8K rows (13.3 MB compressed) | `zip` (`tsv`) | Populated cities worldwide with coordinates and timezones |
+| [NYC Yellow Taxi and Zones](./nyc-taxi.mdx) | 13.1M trips + 263 zones (173.4 MB) | `parquet` (2 files) | Taxi trips paired with WKT neighborhood polygons |
+| [USGS Earthquakes](./usgs-earthquakes.mdx) | 10,888 rows (2.0 MB) | `csv_with_column_names` | Seismic events with coordinates, depth, and magnitude |

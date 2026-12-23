@@ -12,11 +12,9 @@ navigation:
 | :---: | :---: | --- |
 | ✅ | ✅ | — |
 
-## Description
+Reads and writes self-describing binary row streams prefixed by column count, column names, and CoordinatorDB SQL type names. Because the schema is embedded in the stream header, reading requires no `structure` argument.
 
-The `binary_rows_with_column_names_and_types` format reads and writes self-describing binary row streams prefixed by column count, column names, and exact CoordinatorDB SQL type names. Because the full schema is embedded in the stream header, CoordinatorDB reads files directly without an explicit `structure` argument.
-
-## Example Usage
+## Examples
 
 ### Reading
 

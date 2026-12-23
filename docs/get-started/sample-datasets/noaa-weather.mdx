@@ -1,6 +1,6 @@
 ---
 title: "NOAA Daily Weather (GHCN-Daily)"
-description: "Load 38.5 million daily weather observations from 44,869 global NOAA stations directly from compressed CSV into CoordinatorDB and explore climate extremes."
+description: "Load 38.5M 2024 NOAA GHCN-Daily observations from compressed CSV into CoordinatorDB to query measurement coverage and temperature extremes."
 language: en
 navigation:
   label: "NOAA Weather (2024)"
@@ -8,7 +8,7 @@ navigation:
 
 # NOAA Daily Weather (GHCN-Daily)
 
-The [NOAA Global Historical Climatology Network (GHCN-Daily)](https://www.ncei.noaa.gov/products/land-based-station/global-historical-climatology-network-daily) records daily weather measurements from stations worldwide. The 2024 file holds **38,456,072 observations** across **44,869 stations**.
+[NOAA Global Historical Climatology Network (GHCN-Daily)](https://www.ncei.noaa.gov/products/land-based-station/global-historical-climatology-network-daily) 2024 snapshot: 38,456,072 daily weather observations across 44,869 stations.
 
 | Property | Value |
 | --- | --- |
@@ -21,7 +21,7 @@ The [NOAA Global Historical Climatology Network (GHCN-Daily)](https://www.ncei.n
 
 <Steps>
   <Step title="Preview the compressed CSV stream">
-    Because GHCN-Daily files have no header row, pass an explicit schema string to inspect rows directly over HTTP while CoordinatorDB decompresses `.csv.gz` on the fly:
+    GHCN-Daily files have no header row; pass an explicit schema to query the `.csv.gz` file over HTTP:
 
     ```sql
     SELECT station, date_str, element, value, q_flag
@@ -35,7 +35,7 @@ The [NOAA Global Historical Climatology Network (GHCN-Daily)](https://www.ncei.n
   </Step>
 
   <Step title="Create the weather observations table">
-    Partition by observation month, compress integer readings with `CODEC(T64, ZSTD(3))`, and sort by `(element, station, obs_date)` so queries filtering on `element = 'TMAX'` skip unrelated metrics:
+    Partition by month and sort by `(element, station, obs_date)` so single-metric queries skip unrelated granules:
 
     ```sql
     CREATE TABLE noaa_2024 (
@@ -52,7 +52,7 @@ The [NOAA Global Historical Climatology Network (GHCN-Daily)](https://www.ncei.n
   </Step>
 
   <Step title="Load all 38.5M observations">
-    Convert `YYYYMMDD` strings to `Date` values while streaming straight from the compressed URL:
+    Parse `YYYYMMDD` strings into `Date` values on ingest:
 
     ```sql
     INSERT INTO noaa_2024
@@ -69,7 +69,7 @@ The [NOAA Global Historical Climatology Network (GHCN-Daily)](https://www.ncei.n
     );
     ```
 
-    Verify the total observations and distinct stations:
+    Verify observation and station counts:
 
     ```sql
     SELECT
@@ -85,8 +85,8 @@ The [NOAA Global Historical Climatology Network (GHCN-Daily)](https://www.ncei.n
     :::
   </Step>
 
-  <Step title="Explore measurement coverage and 2024 heat extremes">
-    Count valid quality-checked observations (`q_flag = ''`) by measurement element (`PRCP` precipitation, `SNOW`, `TMAX`/`TMIN` in tenths of °C):
+  <Step title="Inspect measurement coverage and 2024 temperature extremes">
+    Quality-checked observations (`q_flag = ''`) by element (`TMAX`/`TMIN` are in tenths of °C):
 
     ```sql
     SELECT
@@ -111,7 +111,7 @@ The [NOAA Global Historical Climatology Network (GHCN-Daily)](https://www.ncei.n
     | TAVG | 2192121 | 108.4 |
     :::
 
-    Find the five hottest daily maximum temperatures recorded in 2024 (`TMAX` is stored in tenths of a degree Celsius):
+    Five hottest daily maximum temperatures in 2024:
 
     ```sql
     SELECT
@@ -138,5 +138,5 @@ The [NOAA Global Historical Climatology Network (GHCN-Daily)](https://www.ncei.n
 
 ## Next Steps
 
-- Scale this exact schema to five years (190M+ rows) in [NOAA Multi-Year Weather (2020–2024)](./noaa-multiyear.mdx).
-- Explore IoT sensor downsampling patterns in [Collect and Downsample IoT Sensor Telemetry](../../guides/use-cases/iot-sensor-telemetry.mdx).
+- [NOAA Multi-Year Weather (2020–2024)](./noaa-multiyear.mdx) — five-year (190M+ row) benchmark using the same schema.
+- [Collect and Downsample IoT Sensor Telemetry](../../guides/use-cases/iot-sensor-telemetry.mdx) — sensor downsampling patterns.

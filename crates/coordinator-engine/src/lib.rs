@@ -20,6 +20,7 @@ mod object_storage;
 mod optimize;
 mod prepared;
 mod procedure;
+mod query_log;
 mod registry;
 mod resolve;
 mod scheduler;
@@ -57,7 +58,11 @@ pub use system_logs::{
     DEFAULT_CLIENT_HISTORY_FLUSH_INTERVAL_MS, DEFAULT_CLIENT_HISTORY_TTL_DAYS,
     DEFAULT_MAX_CLIENT_HISTORY_ENTRIES,
     DEFAULT_MAX_CLIENT_HISTORY_ENTRIES as MAX_CLIENT_HISTORY_ENTRIES,
-    MIN_CLIENT_HISTORY_FLUSH_INTERVAL_MS,
+    DEFAULT_QUERY_LOG_FLUSH_BATCH_SIZE, DEFAULT_QUERY_LOG_FLUSH_INTERVAL_MS,
+    DEFAULT_QUERY_LOG_MAX_BUFFER_ROWS, DEFAULT_QUERY_LOG_MAX_QUERY_TEXT_BYTES,
+    DEFAULT_QUERY_LOG_MIN_DURATION_MS, DEFAULT_QUERY_LOG_TTL_DAYS,
+    MIN_CLIENT_HISTORY_FLUSH_INTERVAL_MS, MIN_QUERY_LOG_FLUSH_INTERVAL_MS, QUERY_LOG_TABLE,
+    QueryLogConfig,
 };
 
 // The owned component seams the engine routes through, re-exported so the whole
@@ -110,6 +115,14 @@ pub struct EngineConfig {
     pub recovery_journal: Option<std::path::PathBuf>,
     /** Configuration for the persistent `system.client_history` `MergeColumns` log table. */
     pub client_history: ClientHistoryConfig,
+    /**
+     * Configuration for the persistent `system.query_log` `MergeColumns` log table.
+     *
+     * Defaults to disabled in embedded `EngineConfig::default()` so library callers do not
+     * get unexpected background log tables on disk; server mode (`coordinator-db serve`)
+     * defaults to `QueryLogConfig::default()` (`enabled: true`).
+     */
+    pub query_log: QueryLogConfig,
     /** Configuration and default session settings for asynchronous insert buffering. */
     pub async_insert: AsyncInsertConfig,
     /**
@@ -135,6 +148,7 @@ impl Default for EngineConfig {
             max_segment_size: coordinator_files::DEFAULT_MAX_SEGMENT_SIZE,
             recovery_journal: None,
             client_history: ClientHistoryConfig::default(),
+            query_log: QueryLogConfig::disabled(),
             async_insert: AsyncInsertConfig::default(),
             block_private_url_networks: false,
         }
@@ -500,6 +514,44 @@ pub trait Engine: Send {
     fn abort_batch(&mut self);
 
     /**
+     * Discard all unpublished batches of a streaming `INSERT` because of a concrete `error`,
+     * recording that error into `system.query_log` without double-logging or misclassifying it
+     * as `cancelled`.
+     */
+    fn abort_batch_with_error(
+        &mut self,
+        _prefix: &str,
+        _format: &str,
+        _error: &coordinator_types::Error,
+    ) {
+        self.abort_batch();
+    }
+
+    /**
+     * Suppress or re-enable per-statement `system.query_log` emission on this session (used
+     * by distributed coordinator paths that emit one outer query-log row for the client query).
+     */
+    fn set_suppress_query_log(&mut self, _suppress: bool) {}
+
+    /**
+     * Record a single completed coordinator-level query (such as Raft metastore DDL, remote
+     * streaming INSERT, or multi-shard coordinator execution) into `system.query_log`.
+     */
+    #[allow(clippy::too_many_arguments)]
+    fn record_external_query_log(
+        &mut self,
+        _duration: std::time::Duration,
+        _sql: &str,
+        _statement_kind: &'static str,
+        _settings: &[coordinator_sql::Setting],
+        _result_rows: u64,
+        _result_bytes: u64,
+        _extra_bytes_written: u64,
+        _outcome: std::result::Result<(), &coordinator_types::Error>,
+    ) {
+    }
+
+    /**
      * Ensure configured system log tables (such as `system.client_history`) exist and
      * start their periodic background flush schedule.
      */
@@ -510,6 +562,23 @@ pub trait Engine: Send {
     /** Flush all buffered system log tables to disk synchronously. */
     fn flush_system_logs(&self) -> Result<()> {
         Ok(())
+    }
+
+    /**
+     * Record an error that failed in a transport layer before reaching SQL execution
+     * (for example, a syntax error rejected during pre-routing parsing).
+     */
+    fn record_query_log_error(
+        &mut self,
+        _sql: &str,
+        _statement_kind: &'static str,
+        _error: &coordinator_types::Error,
+    ) {
+    }
+
+    /** Total `system.query_log` rows dropped because the in-memory buffer reached `max_buffer_rows`. */
+    fn query_log_dropped_rows(&self) -> u64 {
+        0
     }
 
     /** Flush pending async inserts for `table` (`[db.]table`) or the entire queue (`None`). */

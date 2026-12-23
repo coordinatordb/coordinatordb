@@ -8,17 +8,15 @@ navigation:
 
 # Generate Sequences and Date Calendars
 
-Real datasets often have gaps: days with zero orders, hours with no traffic, or months with no signups. If you chart raw rows directly, missing dates simply vanish.
-
-Instead of maintaining a manual calendar table, CoordinatorDB lets you generate sequences and calendars on the fly with `numbers()`, `generate_series()`, or `WITH RECURSIVE`, then `LEFT JOIN` your real data onto them.
+Generate integer sequences and date calendars inline with `numbers()`, `generate_series()`, or `WITH RECURSIVE`, then `LEFT JOIN` sparse data onto them to fill gaps.
 
 ## 1. Generate Number Sequences (`numbers` and `generate_series`)
 
-For plain integer sequences, built-in table functions are the fastest option and have no recursion depth limit:
+Built-in table functions have no recursion depth limit:
 
-- `numbers(N)` generates `0` through `N - 1` in column `number`.
-- `numbers(start, length[, step])` starts at `start`, spans width `length`, and steps by `step` (use `numbers_mt(...)` for huge parallel ranges).
-- `generate_series(start, stop[, step])` generates an **inclusive** sequence from `start` through `stop` in column `generate_series`.
+- `numbers(N)` — `0` through `N - 1` in column `number` (`numbers()` is unbounded; pair with `LIMIT`).
+- `numbers(start, length[, step])` — values in `[start, start + length)` stepping by `step` (use `numbers_mt(...)` for parallel generation).
+- `generate_series(start, stop[, step])` — inclusive range from `start` through `stop` in column `generate_series`.
 
 ```sql
 SELECT number
@@ -52,7 +50,7 @@ FROM generate_series(10, 50, 10);
 
 ## 2. Build a Continuous Date Calendar with `numbers()`
 
-Combine `numbers()` with `add_days()` (or `add_months()` / `add_weeks()`) to create a calendar of any length. Because `numbers()` is not recursive, it easily builds multi-year calendars without hitting the 1,000-round recursion cap:
+Combine `numbers()` with `add_days()` (or `add_weeks()` / `add_months()`) for calendars of any length without hitting the 1,000-round recursion limit:
 
 ```sql
 WITH bounds AS (
@@ -78,7 +76,7 @@ ORDER BY day;
 
 ## 3. Generate Custom Sequences with `WITH RECURSIVE`
 
-When the next value depends on the previous value (like doubling retry delays or stepping through irregular intervals), use `WITH RECURSIVE` with `UNION ALL` and a clear `WHERE` stop condition (or an outer `LIMIT`):
+Use `WITH RECURSIVE ... UNION ALL` with a `WHERE` stop condition (or outer `LIMIT`) when each value depends on the previous one:
 
 ```sql
 WITH RECURSIVE backoff(attempt, delay_sec) AS (
@@ -103,11 +101,11 @@ ORDER BY attempt;
 | 5 | 32 |
 :::
 
-Keep in mind that `WITH RECURSIVE ... UNION ALL` stops after 1,000 rounds with `TOO_DEEP_RECURSION`. For sequences longer than 1,000 rows, prefer `numbers()` or `generate_series()`.
+`WITH RECURSIVE` stops after 1,000 rounds with `TOO_DEEP_RECURSION`. Use `numbers()` or `generate_series()` for longer sequences.
 
 ## 4. Fill Missing Days with `LEFT JOIN`
 
-Suppose you track daily revenue, but June 2 and June 4 had no sales at all:
+Generate a date calendar, `LEFT JOIN` sparse data, and replace `NULL` with `0` using `ifNull`:
 
 ```sql
 CREATE TABLE daily_sales (
@@ -120,8 +118,6 @@ INSERT INTO daily_sales VALUES
     ('2026-06-03', 250),
     ('2026-06-05', 180);
 ```
-
-Generate every day in the window, `LEFT JOIN` your sales table, and wrap the metric in `ifNull(..., 0)` so quiet days show `0` instead of `NULL`:
 
 ```sql
 WITH calendar AS (
@@ -145,8 +141,6 @@ ORDER BY c.day;
 | 2026-06-04 | 0 |
 | 2026-06-05 | 180 |
 :::
-
-Now moving averages, line charts, and day-over-day comparisons stay aligned on every date.
 
 ## See Also
 

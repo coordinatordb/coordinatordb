@@ -1,6 +1,6 @@
 ---
 title: "NYC Yellow Taxi 2015 (Multi-Month Benchmark)"
-description: "Scan and load 107.5 million NYC Yellow Taxi trips across nine monthly files in CoordinatorDB to test large-scale queries, storage compression, and memory limits."
+description: "Scan and load 107.5 million NYC Yellow Taxi trips across nine Parquet files in CoordinatorDB to test multi-file queries, compression, and memory limits."
 language: en
 navigation:
   label: "NYC Taxi 2015 (107M)"
@@ -8,7 +8,7 @@ navigation:
 
 # NYC Yellow Taxi 2015 (Multi-Month Benchmark)
 
-This large-scale benchmark spans **nine consecutive months** (April–December 2015) of NYC Yellow Taxi trip records — **107,512,851 rows** across **1.44 GB** of data files.
+Nine monthly files (April–December 2015) of NYC Yellow Taxi trip records from the TLC.
 
 | Property | Value |
 | --- | --- |
@@ -21,7 +21,7 @@ This large-scale benchmark spans **nine consecutive months** (April–December 2
 
 <Steps>
   <Step title="Download all nine Parquet files">
-    Download months `04` through `12` into `user_files/benchmarks/nyc-taxi-2015/`:
+    Download months `04`–`12` into `user_files/benchmarks/nyc-taxi-2015/`:
 
     ```bash
     for m in 04 05 06 07 08 09 10 11 12; do
@@ -33,7 +33,7 @@ This large-scale benchmark spans **nine consecutive months** (April–December 2
   </Step>
 
   <Step title="Query all 107.5M rows directly with a Parquet glob">
-    Before loading anything into a table, run a monthly aggregation directly over all nine Parquet files using a wildcard glob (projection pushdown reads only the three referenced columns):
+    Aggregate all nine files directly with a wildcard glob (projection pushdown reads only the three referenced columns):
 
     ```sql
     SELECT
@@ -62,7 +62,7 @@ This large-scale benchmark spans **nine consecutive months** (April–December 2
   </Step>
 
   <Step title="Create the table">
-    Create a compact table partitioned by pickup month (`to_yyyymm(pickup_time)`) with `DoubleDelta` timestamp codecs:
+    Partition by pickup month with `DoubleDelta` timestamp codecs:
 
     ```sql
     CREATE TABLE taxi_bench_2015 (
@@ -84,8 +84,6 @@ This large-scale benchmark spans **nine consecutive months** (April–December 2
   </Step>
 
   <Step title="Load all nine months">
-    Ingest all 107.5M rows in a single glob `INSERT`:
-
     ```sql
     INSERT INTO taxi_bench_2015
     SELECT
@@ -104,7 +102,7 @@ This large-scale benchmark spans **nine consecutive months** (April–December 2
   </Step>
 
   <Step title="Benchmark 100M-row queries under strict memory budgets">
-    Test high-cardinality route grouping (`pu_location_id`, `do_location_id`) with an explicit `max_group_by_memory` budget to observe automatic disk spill without OOM:
+    Group by `(pu_location_id, do_location_id)` under a 64 MiB `max_group_by_memory` budget to trigger disk spill:
 
     ```sql
     SELECT
@@ -120,7 +118,7 @@ This large-scale benchmark spans **nine consecutive months** (April–December 2
     SETTINGS max_group_by_memory = 67108864;
     ```
 
-    Check compressed vs. uncompressed on-disk size per monthly partition in `system.data_parts`:
+    Inspect compressed vs. uncompressed size per monthly partition in `system.data_parts`:
 
     ```sql
     SELECT
@@ -138,5 +136,5 @@ This large-scale benchmark spans **nine consecutive months** (April–December 2
 
 ## Next Steps
 
-- Learn how memory limits and automatic disk spill work in [Prevent Out-of-Memory Errors and Spill to Disk](../../guides/performance/prevent-out-of-memory-and-spill-to-disk.mdx).
-- Explore another 100M+ row benchmark in [NOAA Multi-Year Weather (2020–2024)](./noaa-multiyear.mdx).
+- [Prevent Out-of-Memory Errors and Spill to Disk](../../guides/performance/prevent-out-of-memory-and-spill-to-disk.mdx) — memory limits and disk spill
+- [NOAA Multi-Year Weather (2020–2024)](./noaa-multiyear.mdx) — 100M+ row weather benchmark

@@ -8,11 +8,11 @@ navigation:
 
 # Back Up Data and Recover to Any Point in Time
 
-Regular backups protect you from disk failure, bad migrations, and accidental `DROP TABLE`. Turning on the **recovery journal** goes one step further: if someone accidentally drops a table at `10:15:30`, you can rewind the whole database back to `10:15:00`.
+Create offline base backups across local disks and S3/R2 object storage, and replay the physical **recovery journal** to restore to a specific timestamp.
 
-## 1. Turn On the Recovery Journal (`config.xml`)
+## 1. Enable the Recovery Journal (`config.xml`)
 
-Add `<recovery_journal>` inside `<storage>` so CoordinatorDB saves every committed storage change to a separate directory (ideally on another disk):
+Set `<recovery_journal>` inside `<storage>` (ideally on a separate disk) so CoordinatorDB records every committed storage change under `<recovery_journal>/recovery/`:
 
 ```xml
 <coordinator>
@@ -23,37 +23,38 @@ Add `<recovery_journal>` inside `<storage>` so CoordinatorDB saves every committ
 </coordinator>
 ```
 
-Restart the server once after editing `config.xml`.
+Restart the server after editing `config.xml`.
 
 ## 2. Take a Base Backup
 
-Stop `coordinator-db serve` briefly so the backup captures a clean checkpointed copy, then run `coordinator-db backup` into a new folder:
+Stop `coordinator-db serve` so the backup captures a checkpointed image, then run `coordinator-db backup` into a new directory:
 
 ```bash
-# Simple single-disk server
+# Single-disk server
 coordinator-db backup \
   --path /var/lib/coordinatordb/data \
   --to /backups/2026-12-19
 
-# Multi-disk or S3/R2 server — self-contained local backup (downloads all live S3/R2 blobs with CRC32C checks)
+# Multi-disk or S3/R2 server (self-contained local backup; downloads live blobs with CRC32C checks)
 coordinator-db backup \
   --config /etc/coordinatordb/config.xml \
   --to /backups/2026-12-19
 
-# Large S3/R2 server — fast server-side CopyObject into an isolated prefix (zero host blob traffic)
+# Large S3/R2 server (server-side CopyObject into an isolated prefix, zero host blob traffic)
 coordinator-db backup \
   --config /etc/coordinatordb/config.xml \
   --to /backups/2026-12-19 \
   --remote-prefix backups/2026-12-19
 ```
 
-For daily backups, add `--base-backup /backups/2026-12-18` to hard-link (local mode) or reuse (remote mode) unchanged immutable blobs. For cross-bucket disaster recovery, pass `--remote-connection <connection_name>` referencing a writable `<connection>` in `config.xml`.
+- **Incremental backups**: pass `--base-backup /backups/2026-12-18` to hard-link (local mode) or reuse (remote mode) unchanged immutable blobs.
+- **Cross-bucket backups**: pass `--remote-connection <connection_name>` referencing a writable `<connection>` in `config.xml`.
 
-Start `coordinator-db serve` again right after the backup finishes. Subsequent background merges, `DROP TABLE`, or remote garbage collection cannot affect your backup because every live blob has been durably copied out of the live prefix.
+Restart `coordinator-db serve` after the backup completes. Subsequent merges, `DROP TABLE`, or remote GC do not affect the backup because live blobs are copied out of the live prefix.
 
 ## 3. Restore from a Backup
 
-To restore a backup onto a fresh directory (or a brand-new machine):
+Restore onto an empty directory:
 
 ```bash
 coordinator-db restore \
@@ -61,7 +62,7 @@ coordinator-db restore \
   --path /var/lib/coordinatordb/restored
 ```
 
-If the backup came from a multi-disk or S3/R2 config, pass `--config` too. When testing a restore side by side with a running S3/R2 server, pass `--remote-prefix` (or point `--config` at a fresh `<prefix>`) so restored blobs go into an isolated prefix and never touch live data:
+For multi-disk or S3/R2 backups, pass `--config`. When restoring alongside a running S3/R2 server, pass `--remote-prefix` (or a config with a distinct `<prefix>`) so restored blobs stay isolated from live data:
 
 ```bash
 coordinator-db restore \
@@ -71,11 +72,9 @@ coordinator-db restore \
   --remote-prefix cluster-a/shard-1-restored
 ```
 
-## 4. Rewind to an Exact Timestamp (PITR)
+## 4. Point-in-Time Recovery (PITR)
 
-Suppose a bad script ran `DROP TABLE orders;` at `10:15:30 UTC` on December 19.
-
-Restore your base backup and replay the recovery journal up to `10:15:00 UTC` — 30 seconds before the accident:
+To recover to `2026-12-19T10:15:00Z` (for example, 30 seconds before an accidental `DROP TABLE orders`), pass the `<recovery_journal>/recovery` directory via `--journal` and the target timestamp via `--at`:
 
 ```bash
 coordinator-db restore \
@@ -85,24 +84,24 @@ coordinator-db restore \
   --at 2026-12-19T10:15:00Z
 ```
 
-`restore` copies the base backup, restores all object-storage blobs (uploading local backup blobs or using server-side `CopyObject`), replays every committed change up to `--at`, and opens the database once to verify that everything recovered cleanly.
+`restore` copies the base backup, restores object-storage blobs (uploading local blobs or using server-side `CopyObject`), replays committed journal groups up to `--at`, and opens the database once to verify recovery.
 
-## 5. Verify the Restored Data Before Switching Over
+## 5. Verify Before Cutover
 
-Start a temporary server on a different port to check that `orders` is back and complete (if your database uses S3/R2 disks, pass a temporary `restored.xml` whose `<prefix>` matches the restored prefix):
+Start a temporary server on another port (for S3/R2 disks, pass a temporary `restored.xml` whose `<prefix>` matches the restored prefix):
 
 ```bash
 coordinator-db serve --path /var/lib/coordinatordb/restored --addr 127.0.0.1:24799
 ```
 
-In a second terminal:
+Query the restored table:
 
 ```bash
 coordinator-db client 'coordinatordb://default@127.0.0.1:24799/default' \
   --query "SELECT count() FROM orders"
 ```
 
-Once verified, stop the temporary server and point your production config at the restored directory (and restored S3/R2 prefix if applicable).
+Stop the temporary server and point production config to the restored directory (and restored S3/R2 prefix, if used).
 
 ## See Also
 

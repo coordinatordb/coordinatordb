@@ -1,6 +1,6 @@
 ---
 title: "Search and AI Knowledge Bases"
-description: "AI chat conversation trees, financial news articles, LLM reasoning benchmarks, Wikipedia, biomedical Q&A, and ML research papers in CoordinatorDB."
+description: "AI conversation trees, financial news, LLM reasoning benchmarks, Wikipedia, biomedical Q&A, and ML research papers in CoordinatorDB."
 language: en
 navigation:
   label: "Search & AI knowledge bases"
@@ -8,25 +8,13 @@ navigation:
 
 # Search and AI Knowledge Bases
 
-Text corpora in Parquet for BM25 full-text search, conversation trees, evaluation benchmarks, and RAG retrieval.
+Text corpora in Parquet and CSV for BM25 full-text search, conversation trees, evaluation benchmarks, and RAG retrieval.
 
-<Columns cols={2}>
-  <Card title="OpenAssistant Conversations (oasst1)" icon="sparkles" href="./openassistant.mdx">
-    84.4K rows. Multilingual human-assistant messages across 9,846 dialogue trees.
-  </Card>
-  <Card title="Financial News Articles" icon="file-text" href="./financial-news.mdx">
-    153K rows. Reuters and market news articles in Parquet.
-  </Card>
-  <Card title="MMLU-Pro Reasoning Benchmark" icon="puzzle" href="./mmlu-pro.mdx">
-    12K rows. Multiple-choice reasoning questions across 14 subjects.
-  </Card>
-  <Card title="Simple Wikipedia" icon="book-open" href="./simple-wikipedia.mdx">
-    241.8K rows. Simple English Wikipedia articles in Parquet.
-  </Card>
-  <Card title="PubMedQA Biomedical Corpus" icon="search" href="./pubmed.mdx">
-    211.3K rows. Clinical Q&A records with structured abstracts and MeSH tags.
-  </Card>
-  <Card title="ML ArXiv Papers" icon="book" href="./arxiv-ml.mdx">
-    117.6K rows. Machine learning paper titles and abstracts.
-  </Card>
-</Columns>
+| Dataset | Rows / Size | Format | Description |
+| --- | --- | --- | --- |
+| [OpenAssistant Conversations (oasst1)](./openassistant.mdx) | 84.4K rows (25.6 MB) | `parquet` | Multilingual human-assistant messages across 9,846 dialogue trees and 24 languages |
+| [Financial News Articles](./financial-news.mdx) | 153.1K rows (159.3 MB) | `parquet` | Reuters and market news articles |
+| [MMLU-Pro Reasoning Benchmark](./mmlu-pro.mdx) | 12.0K rows (2.6 MB) | `parquet` | Multiple-choice reasoning questions across 14 subjects |
+| [Simple Wikipedia](./simple-wikipedia.mdx) | 241.8K rows (104.0 MB) | `parquet` | Simple English Wikipedia articles |
+| [PubMedQA Biomedical Corpus](./pubmed.mdx) | 211.3K rows (145.4 MB) | `parquet` | Clinical Q&A records with structured abstracts and MeSH tags |
+| [ML ArXiv Papers](./arxiv-ml.mdx) | 117.6K rows (140.1 MB) | `csv` | Machine learning paper titles and abstracts |

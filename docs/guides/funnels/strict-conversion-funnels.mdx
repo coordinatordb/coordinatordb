@@ -8,11 +8,7 @@ navigation:
 
 # Build Strict Conversion Funnels
 
-By default, `window_funnel` is forgiving: it ignores out-of-order jumps, allows repeated steps, and accepts two steps that happen at the exact same second. That is fine for rough exploration, but strict product funnels often need tighter rules so noisy logs do not inflate conversion numbers.
-
-`window_funnel` supports four strict modes you can pass right after the time window: `'strict_order'`, `'strict_deduplication'`, `'strict_increase'`, and `'strict_once'`.
-
-Start with four users walking through a `view` → `cart` → `buy` funnel:
+By default, `window_funnel` ignores out-of-order steps, allows repeated steps, and accepts equal timestamps. Pass one or more mode strings after the window size to tighten matching: `'strict_order'`, `'strict_deduplication'`, `'strict_increase'`, and `'strict_once'`.
 
 ```sql
 CREATE TABLE funnel_events (
@@ -45,7 +41,7 @@ INSERT INTO funnel_events VALUES
 
 ## 1. Compare Default vs Strict Modes
 
-Pass one or more mode strings inside the first set of parentheses, right after the window size (`3600` seconds = 1 hour):
+Compare default behavior against strict modes over a 1-hour (`3600` s) window:
 
 ```sql
 SELECT
@@ -76,16 +72,14 @@ ORDER BY user_id;
 | 4 | 3 | 3 | 3 | 1 |
 :::
 
-Here is why each user stopped at step `1` under its strict mode:
-
-- **`'strict_order'`** — stops the funnel if a later step fires out of order while the chain is active. User `2` triggered `buy` before `cart`, so the chain stopped at step `1`.
-- **`'strict_deduplication'`** — stops the funnel if any already-reached step repeats. User `3` fired `view` twice, so the chain stopped at step `1`.
-- **`'strict_increase'`** — requires every step to have a strictly newer timestamp (`ts > prev_ts`). User `4` had `view` and `cart` at `10:00:00`, so `cart` did not advance the funnel.
-- **`'strict_once'`** — prevents a single row from advancing more than one step when two step conditions could both be true on the same row (for example, overlapping `event IN (...)` rules).
+- **`'strict_order'`** — halts the funnel if a later step fires out of order while a chain is active (User `2`).
+- **`'strict_deduplication'`** — halts the funnel if an already-reached step repeats (User `3`).
+- **`'strict_increase'`** — requires strictly increasing timestamps (`ts > prev_ts`) between steps (User `4`).
+- **`'strict_once'`** — prevents one row from advancing multiple steps when conditions overlap.
 
 ## 2. Combine Multiple Strict Modes
 
-You can pass several modes in the same call when you want all of them enforced at once:
+Pass multiple mode strings in one call to enforce all of them together:
 
 ```sql
 SELECT
@@ -110,11 +104,9 @@ ORDER BY user_id;
 | 4 | 1 |
 :::
 
-Only User `1` followed a completely clean, strictly ordered, non-duplicated path with increasing timestamps.
-
 ## 3. Break Conversion Rates Down by Channel
 
-In real reporting, you usually want to compare funnels across segments like marketing channel, country, or device. Group by `(channel, user_id)` in a CTE first, then aggregate counts and conversion percentages per channel:
+Group by `(channel, user_id)` in a CTE, then aggregate step counts and conversion percentages per channel:
 
 ```sql
 WITH per_user AS (

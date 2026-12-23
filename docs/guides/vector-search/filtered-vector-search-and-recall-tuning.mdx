@@ -1,6 +1,6 @@
 ---
 title: "Filter Vector Search and Tune HNSW Recall"
-description: "Combine HNSW vector search with WHERE metadata filters, tune recall versus latency settings, and choose the right index quantization."
+description: "Combine HNSW vector search with WHERE filters, configure recall and fetch-multiplier query settings, and choose HNSW quantization and graph parameters."
 language: en
 navigation:
   label: "Filtering & Recall Tuning"
@@ -8,11 +8,9 @@ navigation:
 
 # Filter Vector Search and Tune HNSW Recall
 
-Finding the nearest vectors across an entire table is only step one. In production, you usually filter by tenant, category, or stock status — and you want to balance search speed against recall and disk usage.
+Combine `WHERE` metadata predicates with HNSW nearest-neighbor search, tune recall versus latency per query without rebuilding the index, and select quantization and graph build parameters.
 
 ## 1. Filter Vector Results with `WHERE`
-
-Add regular `WHERE` predicates directly to your vector query:
 
 ```sql
 CREATE TABLE listings (
@@ -43,23 +41,19 @@ LIMIT 2;
 ::: sql-output
 | id | price | dist |
 | ---: | ---: | ---: |
-| 3 | 110.00 | 0.0077 |
-| 1 | 89.00 | 0.0129 |
+| 3 | 110 | 0.0077 |
+| 1 | 89 | 0.0129 |
 :::
 
-Notice row `2` (out of stock) and row `4` (wrong category) were excluded, and you still got a full `LIMIT 2` of valid matches.
+### Filter Strategy (`vector_search_filter_strategy`)
 
-### Control How Filtering Runs (`vector_search_filter_strategy`)
-
-Choose how CoordinatorDB combines `WHERE` filters with the HNSW graph using `vector_search_filter_strategy`:
-
-| Value | Behavior | When to Use |
+| Value | Behavior | Use Case |
 | --- | --- | --- |
-| `'auto'` *(default)* | Estimates filter selectivity, switches to exact prefilter when very few rows match, or expands HNSW candidates to fill `LIMIT`. | Almost all workloads. |
-| `'prefilter'` | Applies `WHERE` first, then computes exact distances on surviving rows. | Very selective filters (e.g., one small tenant) or when you want 100% exact ground-truth recall. |
-| `'postfilter'` | Fetches HNSW candidates first, then filters them with `WHERE`. | Broad filters where most rows match and you want strict graph speed. |
+| `'auto'` *(default)* | Estimates filter selectivity; switches to exact prefiltering when selectivity is very low, or expands HNSW candidates to fill `LIMIT`. | Default for mixed workloads. |
+| `'prefilter'` | Evaluates `WHERE` first, then computes exact distances on surviving rows. | Highly selective filters or exact ground-truth recall. |
+| `'postfilter'` | Fetches HNSW candidates first, then applies `WHERE`. | Broad filters where most rows match. |
 
-Override it per query when benchmarking or debugging recall:
+Override per query with `SETTINGS`:
 
 ```sql
 SELECT id
@@ -70,18 +64,16 @@ LIMIT 2
 SETTINGS vector_search_filter_strategy = 'prefilter';
 ```
 
-## 2. Tune Search Recall vs. Speed at Query Time
+## 2. Query-Time Recall Settings
 
-You do not need to rebuild your index to trade speed for higher recall. Four query settings let you tune each query or session on the fly:
+Adjust recall and candidate oversampling per query (`SETTINGS`) or per session (`SET`) without rebuilding the index:
 
-| Setting | Default | What It Controls |
+| Setting | Default | Description |
 | --- | --- | --- |
-| `hnsw_candidate_list_size_for_search` | `256` | HNSW search beam width (`efSearch`). Raise for higher recall; lower for lower latency. |
-| `vector_search_index_fetch_multiplier` | `1.0` | Over-fetch multiplier (`1.0`–`1000.0`) applied to `LIMIT` before post-filtering and exact rescoring. |
+| `hnsw_candidate_list_size_for_search` | `256` | HNSW search beam width (`efSearch`). Higher values increase recall and latency. |
+| `vector_search_index_fetch_multiplier` | `1.0` | Candidate oversampling multiplier (`1.0`–`1000.0`) applied to `LIMIT` before post-filtering and exact rescoring. |
 | `vector_search_filter_strategy` | `'auto'` | `'auto'`, `'prefilter'`, or `'postfilter'`. |
-| `max_limit_for_vector_search_queries` | `100` | Maximum `LIMIT` accelerated by HNSW. Raise if you need top-200 or top-500 retrieval. |
-
-For a high-recall filtered query with a larger `LIMIT`:
+| `max_limit_for_vector_search_queries` | `100` | Maximum `LIMIT` accelerated by HNSW. |
 
 ```sql
 SELECT id, price
@@ -95,25 +87,21 @@ SETTINGS
     max_limit_for_vector_search_queries = 200;
 ```
 
-Or apply settings for the whole session with `SET hnsw_candidate_list_size_for_search = 512;`.
+Apply across a session with `SET hnsw_candidate_list_size_for_search = 512;`.
 
-## 3. Pick Index Quantization and Graph Parameters
-
-When creating an HNSW index, you can optionally set `quantization`, `connectivity`, and `expansion_add`:
+## 3. Index Quantization and Graph Parameters
 
 ```sql
 vector_similarity('hnsw', metric, dims[, quantization, connectivity, expansion_add])
 ```
 
-- **`quantization`** shrinks the vectors stored inside the HNSW graph. Final candidates are **always rescored at full column precision**, so quantization mainly affects candidate recall and index size:
-  - `'f64'` / `'f32'`: Highest candidate fidelity, largest graph on disk.
-  - `'bf16'` *(default)* / `'f16'`: Half the graph vector size of `f32` with almost identical recall.
-  - `'i8'`: 1 byte per dimension — good balance for large 768–1536D collections.
-  - `'b1'`: 1 bit per dimension (binary quantization) — smallest graph; pair with a higher `vector_search_index_fetch_multiplier` (such as `4.0`) so exact rescoring recovers top matches.
-- **`connectivity`** *(default `32`, max `512`)*: Links per graph node. Higher values improve recall on clustered high-dimensional data at higher build time and disk size.
-- **`expansion_add`** *(default `128`, max `3200`)*: Build-time search width. Higher values build a cleaner graph at slower `INSERT` speed.
-
-Example using compact `'i8'` quantization with stronger graph connectivity:
+- **`quantization`**: controls the representation stored inside the HNSW graph. Candidates are always rescored at full column precision.
+  - `'f64'` / `'f32'`: full precision, largest graph.
+  - `'bf16'` *(default)* / `'f16'`: half the vector size of `f32` with near-identical recall.
+  - `'i8'`: 1 byte per dimension for large 768–1536D collections.
+  - `'b1'`: 1 bit per dimension (binary); pair with a higher `vector_search_index_fetch_multiplier` (such as `4.0`) for exact rescoring.
+- **`connectivity`** *(default `32`, max `512`)*: links per graph node. Higher values improve recall at higher build cost and disk size.
+- **`expansion_add`** *(default `128`, max `3200`)*: build-time candidate list size. Higher values improve graph quality at slower insert speed.
 
 ```sql
 CREATE TABLE large_corpus (
@@ -124,11 +112,9 @@ CREATE TABLE large_corpus (
 ) ORDER BY (tenant_id, id);
 ```
 
-Putting `tenant_id` first in `ORDER BY` lets the primary key skip other tenants' granules before vector search even starts.
+Placing `tenant_id` first in `ORDER BY` prunes other tenants' granules via the primary key before HNSW search runs.
 
-## 4. Inspect the Plan with `EXPLAIN`
-
-Run `EXPLAIN` to see whether CoordinatorDB used the HNSW index or switched to an exact scan:
+## 4. Inspect Execution with `EXPLAIN`
 
 ```sql
 EXPLAIN
@@ -142,16 +128,19 @@ LIMIT 2;
 ```text
 Output: id
 
+Sort
+Filter
+  Filter column: category = 'shoes'
 Read from listings
-Vector index listings.idx_emb: candidates 2 (from 1 granules)
+  Estimated rows: 4
+Vector index listings.idx_emb: candidates 4, rescored 4, rows after post-filter 3, materialization granules 1, search rounds 2
 ```
 
-When `'prefilter'` (or `'auto'` on a very selective filter) chooses an exact scan, `EXPLAIN` reports `Exact vector scan ...` instead of `Vector index ...`.
+When `'prefilter'` (or `'auto'` under low selectivity) chooses an exact scan, `EXPLAIN` prints `Exact vector scan ...` instead of `Vector index ...`.
 
 ## See Also
 
 - [Nearest-Neighbor Vector Search with HNSW](./nearest-neighbor-search-with-hnsw.mdx)
 - [Shrink Embeddings with Float16 and QBit](./compact-embeddings-with-qbit-and-float16.mdx)
-- [Configuration Overview](../../operations/configuration/overview.mdx)
 - [EXPLAIN Statement](../../sql/statements/explain.mdx)
 - [Indexes](../../sql/indexes.mdx)

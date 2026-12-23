@@ -29,10 +29,10 @@ navigation:
 3. **Check active part counts**:
 
    ```sql
-   SELECT partition, count() AS active_parts, sum(rows) AS total_rows
-   FROM system.parts
-   WHERE table = 'events' AND active = 1
-   GROUP BY partition
+   SELECT partition_id, count() AS active_parts, sum(row_count) AS total_rows
+   FROM system.data_parts
+   WHERE table_name = 'events' AND is_active = 1
+   GROUP BY partition_id
    ORDER BY active_parts DESC;
    ```
 

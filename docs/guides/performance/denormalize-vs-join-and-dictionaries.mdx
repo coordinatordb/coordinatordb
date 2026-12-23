@@ -1,6 +1,6 @@
 ---
 title: "Choose Between Denormalization, JOINs, Dictionaries, and Projections"
-description: "Decide when to flatten attributes into a wide table, enrich lookups with an in-memory dictionary, add a projection, or keep a normalized JOIN in CoordinatorDB."
+description: "Decide when to denormalize attributes into a wide table, enrich lookups with a dictionary, add a projection, or keep a normalized JOIN."
 language: en
 navigation:
   label: "Denormalize vs JOIN"
@@ -8,22 +8,20 @@ navigation:
 
 # Choose Between Denormalization, JOINs, Dictionaries, and Projections
 
-In transactional row databases, you split every entity into separate tables and join them on read. In a columnar analytical database like CoordinatorDB, reading extra columns is cheap while repeatedly shuffling millions of rows through a `JOIN` costs CPU and RAM.
+Columnar scans read only referenced columns, whereas joining large tables requires hash build memory and CPU. Choose the data layout that matches your mutability and query patterns.
 
-You have four ways to combine or reshape data — picking the right one makes dashboards orders of magnitude faster.
+## Decision Matrix
 
-## 1. Quick Decision Matrix
-
-| Pattern | Best For | Storage Cost | Freshness on Attribute Change |
+| Pattern | Use Case | Storage Cost | Attribute Updates |
 | --- | --- | --- | --- |
-| **Denormalized wide table** | Immutable event facts (price paid, country at purchase, plan at event time) | Low (repeating values compress tightly with `LowCardinality(String)`) | Snapshot at insert time (historical truth) |
-| **`CREATE DICTIONARY`** | Small, mutable reference tables (countries, SKUs, feature flags, tenant tiers) | Lives in RAM (`Memory` source table) | Instant (reads live MVCC snapshot) |
-| **`PROJECTION`** | Same table queried by two different `ORDER BY` keys or repeated `GROUP BY` | Extra sorted/aggregated copy inside each part | Automatic on every insert and merge |
-| **Standard `JOIN`** | Ad-hoc queries, large-to-large joins, or infrequent reports | None | Always live |
+| **Denormalized wide table** | Immutable event facts (price paid, country at purchase, plan at event time) | Low (repeating strings compress well with `LowCardinality(String)`) | Snapshot at insert time |
+| **`CREATE DICTIONARY`** | Small mutable reference tables (countries, SKUs, feature flags, tenant tiers) | In RAM (`Memory` source table) | Live (reads current MVCC snapshot) |
+| **`PROJECTION`** | Same table queried by a second `ORDER BY` key or repeated `GROUP BY` | Extra sorted/aggregated copy inside each part | Automatic on insert and merge |
+| **Standard `JOIN`** | Ad-hoc queries, large-to-large joins, `ASOF JOIN` | None | Live |
 
-## 2. Denormalize Immutable Fact Attributes
+## Denormalize Immutable Fact Attributes
 
-If an order's country, currency, or customer plan at checkout should never change retroactively, store those fields right inside the fact table. With columnar compression and `LowCardinality(String)`, storing them costs almost nothing on disk and completely eliminates query-time joins:
+Store attributes that represent point-in-time facts directly in the fact table. Queries touching 3 columns of a 100-column table read only those 3 columns:
 
 ```sql
 CREATE TABLE order_events (
@@ -61,13 +59,9 @@ ORDER BY revenue DESC;
 | US | pro | 2 | 98 |
 :::
 
-Because CoordinatorDB only reads the columns referenced in `SELECT` and `WHERE`, wide tables with 40–100 columns do **not** slow down queries that touch 3 columns.
+## Use `CREATE DICTIONARY` for Mutable Reference Data
 
-## 3. Use `CREATE DICTIONARY` for Mutable Reference Data
-
-What if a customer changes their account name or region and every dashboard should immediately show the **new** value — without rewriting billions of historical event rows?
-
-Keep the mutable reference table in a persistent `Memory` table with a `UNIQUE` key, wrap it in a `DICTIONARY`, and join against `dictionary('...')`:
+When attribute updates (such as renamed accounts or changed tiers) must reflect immediately without rewriting historical rows, store the dimension in a persistent `Memory` table with a `UNIQUE` key and join against `dictionary('...')`:
 
 ```sql
 CREATE TABLE tenant_dim (
@@ -101,11 +95,9 @@ ORDER BY revenue DESC;
 | Acme Corp | enterprise | 3 | 297 |
 :::
 
-When `Acme Corp` upgrades or renames itself in `tenant_dim`, every subsequent query sees the updated name immediately — zero backfills, zero `UPDATE` mutations on `order_events`.
+## Use `PROJECTION` for Alternate Access Patterns
 
-## 4. Use a `PROJECTION` Instead of Maintaining a Second Table
-
-When one dashboard queries `order_events` by `(tenant_id, ts)` and another always looks up individual rows by `order_id` (or aggregates totals by `country`), add a `PROJECTION` on the same table instead of duplicating pipelines:
+Add a `PROJECTION` instead of maintaining a second table when queries access the same rows by a different key (e.g., `WHERE order_id = 1002`):
 
 ```sql
 CHANGE TABLE order_events
@@ -118,16 +110,12 @@ REALIZE PROJECTION by_order_id
 SETTINGS wait_for_mutations = 2;
 ```
 
-The planner automatically switches to `by_order_id` whenever a query filters by `WHERE order_id = 1002`.
+## Optimize Standard `JOIN`s
 
-## 5. Optimize Remaining `JOIN`s When You Really Need Them
-
-Sometimes a real table-to-table `JOIN` is the cleanest answer (for example, joining two large datasets or matching nearest timestamps with `ASOF JOIN`). Keep those joins fast:
-
-- **Filter both sides early** inside CTEs or `WHERE` clauses so the hash build table stays small.
-- **Put the smaller table on the right side** of an `INNER`/`LEFT` join so less RAM goes into the hash table.
-- **Use `SEMI JOIN` / `ANTI JOIN`** instead of `INNER JOIN` + `DISTINCT` when you only need to test membership.
-- **Keep join key types identical** (`UInt32 = UInt32`) to avoid implicit casting on every row.
+- Filter both sides early in `WHERE` or CTEs to shrink the hash build table.
+- Place the smaller table on the right side of `INNER`/`LEFT` joins.
+- Use `SEMI JOIN` / `ANTI JOIN` instead of `INNER JOIN` + `DISTINCT` for membership checks.
+- Match join key types (`UInt32 = UInt32`) to avoid per-row casts.
 
 ## See Also
 

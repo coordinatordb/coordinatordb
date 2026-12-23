@@ -1,6 +1,6 @@
 ---
 title: "Simple Wikipedia"
-description: "Load 241,787 Simple English Wikipedia articles directly from remote Parquet into CoordinatorDB to search encyclopedia entries and build a local knowledge base."
+description: "Load 241,787 Simple English Wikipedia articles from remote Parquet into CoordinatorDB for full-text search."
 language: en
 navigation:
   label: "Simple Wikipedia"
@@ -8,7 +8,7 @@ navigation:
 
 # Simple Wikipedia
 
-This official [Wikimedia Foundation](https://dumps.wikimedia.org/) dump contains **241,787 Simple English Wikipedia articles** in Zstd-compressed Parquet with titles, URLs, and full plain text averaging about 1.1 KB per article.
+Plain-text dump of Simple English Wikipedia articles from the [Wikimedia Foundation](https://dumps.wikimedia.org/), averaging ~1.1 KB per article.
 
 | Property | Value |
 | --- | --- |
@@ -21,7 +21,7 @@ This official [Wikimedia Foundation](https://dumps.wikimedia.org/) dump contains
 
 <Steps>
   <Step title="Preview articles directly from the remote Parquet file">
-    Inspect the first rows straight over HTTP without downloading the file:
+    Inspect five rows over HTTP without downloading the file:
 
     ```sql
     SELECT id, title, substring(text, 1, 100) AS snippet
@@ -31,7 +31,7 @@ This official [Wikimedia Foundation](https://dumps.wikimedia.org/) dump contains
   </Step>
 
   <Step title="Create the encyclopedia table">
-    Attach separate full-text indexes to `title` and `body` so you can query either field independently or combine them with weighted scores:
+    Index `title` and `body` separately for independent or weighted full-text queries:
 
     ```sql
     CREATE TABLE simple_wiki (
@@ -48,8 +48,6 @@ This official [Wikimedia Foundation](https://dumps.wikimedia.org/) dump contains
   </Step>
 
   <Step title="Load all 241.8K articles">
-    Stream the articles directly from the remote Parquet URL into `simple_wiki`:
-
     ```sql
     INSERT INTO simple_wiki
     SELECT
@@ -60,7 +58,7 @@ This official [Wikimedia Foundation](https://dumps.wikimedia.org/) dump contains
     FROM url('https://datasets.coordinatordb.com/sample-datasets/ai-search/simple-wikipedia/simple-wiki.parquet');
     ```
 
-    Verify the corpus size and average article length:
+    Verify article count and average length:
 
     ```sql
     SELECT
@@ -77,7 +75,7 @@ This official [Wikimedia Foundation](https://dumps.wikimedia.org/) dump contains
   </Step>
 
   <Step title="Search articles and inspect corpus length">
-    Search across all 241.8K article bodies with relevance ranking:
+    Search article bodies with BM25:
 
     ```sql
     SELECT
@@ -100,7 +98,7 @@ This official [Wikimedia Foundation](https://dumps.wikimedia.org/) dump contains
     | 531806 | H.264/MPEG-4 AVC | 14.093534017012832 |
     :::
 
-    Find the longest articles in the corpus:
+    Longest articles by character count:
 
     ```sql
     SELECT
@@ -126,5 +124,5 @@ This official [Wikimedia Foundation](https://dumps.wikimedia.org/) dump contains
 
 ## Next Steps
 
-- Add an `Array(Float16)` embedding column and HNSW index for hybrid search in [Build a RAG Knowledge Base with Hybrid Search](../../guides/ai-agents/build-a-rag-knowledge-base.mdx).
-- Compress high-dimensional embeddings in [Shrink Embeddings with Float16 and QBit](../../guides/vector-search/compact-embeddings-with-qbit-and-float16.mdx).
+- [Build a RAG Knowledge Base with Hybrid Search](../../guides/ai-agents/build-a-rag-knowledge-base.mdx) — add `Array(Float16)` embeddings and an HNSW index
+- [Shrink Embeddings with Float16 and QBit](../../guides/vector-search/compact-embeddings-with-qbit-and-float16.mdx) — compact vector storage

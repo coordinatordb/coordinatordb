@@ -1,6 +1,6 @@
 ---
 title: "Global Power Plants"
-description: "Load 34,936 power plants across 167 countries into CoordinatorDB to compare fuel capacity worldwide and locate major stations near any coordinates."
+description: "Load 34,936 global power plants across 167 countries into CoordinatorDB to analyze fuel capacity and station proximity."
 language: en
 navigation:
   label: "Global Power Plants"
@@ -8,7 +8,7 @@ navigation:
 
 # Global Power Plants
 
-The [World Resources Institute Global Power Plant Database](https://datasets.wri.org/dataset/globalpowerplantdatabase) catalogs **34,936 power stations across 167 countries** totaling **5,707 GW** of installed generating capacity, complete with GPS coordinates, primary fuel type, commissioning year, and owner.
+The [World Resources Institute Global Power Plant Database](https://datasets.wri.org/dataset/globalpowerplantdatabase) lists power stations worldwide (5,707 GW total capacity) with coordinates, primary fuel, commissioning year, and owner.
 
 | Property | Value |
 | --- | --- |
@@ -21,7 +21,7 @@ The [World Resources Institute Global Power Plant Database](https://datasets.wri
 
 <Steps>
   <Step title="Create the power plants table">
-    Sort by `(country_code, primary_fuel, capacity_mw)` for fast national and fuel-level summaries:
+    Sort by `(country_code, primary_fuel, capacity_mw)`:
 
     ```sql
     CREATE TABLE power_plants (
@@ -41,8 +41,6 @@ The [World Resources Institute Global Power Plant Database](https://datasets.wri
   </Step>
 
   <Step title="Load all 34,936 stations directly from the URL">
-    Stream `global_power_plants.csv` straight into `power_plants`:
-
     ```sql
     INSERT INTO power_plants
     SELECT
@@ -61,7 +59,7 @@ The [World Resources Institute Global Power Plant Database](https://datasets.wri
     );
     ```
 
-    Verify the global station count and total installed gigawatts:
+    Verify station count and total capacity (GW):
 
     ```sql
     SELECT
@@ -79,7 +77,7 @@ The [World Resources Institute Global Power Plant Database](https://datasets.wri
   </Step>
 
   <Step title="Compare fuel capacity, national grids, and nearest gigawatt plants">
-    Rank global generating capacity by primary fuel alongside plant count and average plant size:
+    Global capacity by primary fuel:
 
     ```sql
     SELECT
@@ -106,7 +104,7 @@ The [World Resources Institute Global Power Plant Database](https://datasets.wri
     | Biomass | 1430 | 34.3 | 24 |
     :::
 
-    Compare total vs. renewable capacity across the top eight countries:
+    Total vs. renewable capacity for the top eight countries:
 
     ```sql
     SELECT
@@ -136,7 +134,7 @@ The [World Resources Institute Global Power Plant Database](https://datasets.wri
     | Germany | 1309 | 112 | 21.8 |
     :::
 
-    Find the closest gigawatt-scale (`>= 1000 MW`) power stations to Paris (`lon = 2.3522`, `lat = 48.8566`):
+    Closest power stations (`>= 1000 MW`) to Paris (`lon = 2.3522`, `lat = 48.8566`):
 
     ```sql
     SELECT
@@ -166,5 +164,5 @@ The [World Resources Institute Global Power Plant Database](https://datasets.wri
 
 ## Next Steps
 
-- Explore hourly European renewable output in [European Power Grid (OPSD)](./eu-power-grid.mdx).
-- Measure real-world distances and areas in [Calculate Distances and Areas](../../guides/geo/calculate-distances-and-areas.mdx).
+- [European Power Grid (OPSD)](./eu-power-grid.mdx) — hourly European renewable generation
+- [Calculate Distances and Areas](../../guides/geo/calculate-distances-and-areas.mdx) — geospatial distance and area functions

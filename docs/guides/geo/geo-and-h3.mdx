@@ -1,6 +1,6 @@
 ---
 title: "Run Location and Map Queries (Geo & H3)"
-description: "Measure distances between coordinates, check delivery zones with polygons, parse GeoJSON/WKT, and group points into H3 hexagonal map tiles."
+description: "Measure WGS84 distances, test polygon containment with GeoJSON/WKT, and index coordinates into H3 hexagonal cells."
 language: en
 navigation:
   label: "Geo & H3 Location Queries"
@@ -8,11 +8,11 @@ navigation:
 
 # Run Location and Map Queries (Geo & H3)
 
-Whether you are finding nearby stores, checking if a drop-off falls inside a delivery zone, or building a map heatmap, CoordinatorDB has 44 built-in geospatial and H3 hexagonal indexing functions — no plugins required.
+CoordinatorDB includes 44 built-in geospatial and H3 hexagonal indexing functions for distance calculations, polygon predicates, WKT/GeoJSON parsing, and spatial bucketing.
 
-## 1. Measure Real-World Distance Between Coordinates
+## 1. Measure Distance Between Coordinates
 
-`geo_distance(lon1, lat1, lon2, lat2)` computes the WGS84 distance in meters (notice **longitude first, latitude second**):
+`geo_distance(lon1, lat1, lon2, lat2)` computes WGS84 ellipsoidal distance in meters (**longitude first, latitude second**):
 
 ```sql
 CREATE TABLE stores (
@@ -38,13 +38,13 @@ ORDER BY km_away ASC;
 | name | km_away |
 | --- | ---: |
 | Downtown | 1.16 |
-| Westside | 4.30 |
+| Westside | 4.3 |
 | Airport | 18.21 |
 :::
 
-## 2. Check If a Point Falls Inside a Delivery Zone
+## 2. Test Point-in-Polygon Containment
 
-Use `point_in_polygon(point, polygon)` (or `st_contains` with `st_geom_from_wkt` / `st_geom_from_geojson`) to check whether a coordinate is inside a zone:
+Parse GeoJSON or WKT with `st_geom_from_geojson` / `st_geom_from_wkt` and test containment with `st_contains` (or `point_in_polygon`):
 
 ```sql
 WITH zone AS (
@@ -68,14 +68,11 @@ ORDER BY s.name;
 | Westside | 1 |
 :::
 
-## 3. Group Coordinates into H3 Map Hexagons
+## 3. Bucket Coordinates into H3 Hexagons
 
-When you have millions of GPS pings, exact distance scans get slow. **H3** divides the whole Earth into neat hexagonal cells at resolutions `0` (huge continents) to `15` (tiny spots). Resolution `7` is roughly neighborhood-sized (~5 km²).
-
-Note that H3 functions take **`(lat, lng)`** (latitude first):
+H3 maps coordinates to `UInt64` hexagonal cell IDs at resolutions `0` through `15` (resolution `7` is ~5 km²). H3 functions take **`(lat, lng)`** (latitude first):
 
 ```sql
--- Assign each store to a resolution-7 H3 hexagon
 SELECT
     name,
     h3_lat_lng_to_cell(lat, lon, 7) AS h3_cell
@@ -83,7 +80,7 @@ FROM stores
 ORDER BY name;
 ```
 
-You can store `h3_cell UInt64` directly in your table and put it in `ORDER BY`! Then counting activity per map tile is just a fast `GROUP BY h3_cell`:
+Group by cell ID to aggregate points per map tile (or store `h3_cell UInt64` in `ORDER BY` for indexed lookups):
 
 ```sql
 SELECT
@@ -94,9 +91,9 @@ GROUP BY h3_cell
 ORDER BY store_count DESC;
 ```
 
-## 4. Find Nearby Points Fast with `h3_grid_disk`
+## 4. Proximity Filtering with `h3_grid_disk`
 
-To search all hexagons within `k` rings around a user's location, expand their H3 cell with `h3_grid_disk(cell, k)` and filter with `IN` (or `array_contains`), then refine the few matching rows with exact `geo_distance()`:
+Expand a user's H3 cell into `k` surrounding rings with `h3_grid_disk(cell, k)`, filter candidates by cell membership, and sort matches by exact `geo_distance()`:
 
 ```sql
 WITH
@@ -115,10 +112,12 @@ WHERE array_contains(n.ring, h3_lat_lng_to_cell(s.lat, s.lon, 7))
 ORDER BY km_away ASC;
 ```
 
-Because `h3_cell` is a plain `UInt64`, filtering on a stored `h3_cell` column uses `MergeColumns` primary-key and skipping indexes automatically.
+When `h3_cell` is stored as a `UInt64` column, filtering on it uses `MergeColumns` primary-key and skipping indexes automatically.
 
 ## See Also
 
+- [Build H3 Heatmaps and Fast Proximity Search](./build-h3-heatmaps-and-proximity-search.mdx)
+- [Calculate Distances, Lengths, and Areas](./calculate-distances-and-areas.mdx)
+- [Work with WKT, GeoJSON, and Polygons](./work-with-wkt-geojson-and-polygons.mdx)
 - [Geospatial and H3 Functions](../../sql/functions/geospatial.mdx)
 - [Geometry Data Types](../../sql/data-types/geometry.mdx)
-- [Indexes](../../sql/indexes.mdx)

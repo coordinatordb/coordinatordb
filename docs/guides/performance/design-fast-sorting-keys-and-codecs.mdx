@@ -1,6 +1,6 @@
 ---
 title: "Design Fast Sorting Keys and Column Codecs"
-description: "Order MergeColumns sorting keys around your filters, shrink string columns with LowCardinality, add column CODEC pipelines, and inspect sizes in system.column_catalog."
+description: "Design MergeColumns ORDER BY and PRIMARY KEY clauses, size column types with LowCardinality, apply column CODEC pipelines, and inspect compression in system.column_catalog."
 language: en
 navigation:
   label: "Sorting Keys & Codecs"
@@ -8,17 +8,15 @@ navigation:
 
 # Design Fast Sorting Keys and Column Codecs
 
-Two schema choices decide most of your query speed and disk bill in CoordinatorDB: how you order `ORDER BY`, and how tightly your columns compress. Getting both right when you create a table pays off on every query afterward.
+`MergeColumns` query latency and disk footprint depend primarily on the `ORDER BY` sorting key, column types, and `CODEC(...)` settings.
 
-## 1. Put Your Most Common Filter First in `ORDER BY`
+## Order Columns in `ORDER BY` and `PRIMARY KEY`
 
-Every `MergeColumns` part sorts its rows by `ORDER BY` and keeps one primary-index mark per granule (`index_step = 8192` rows by default). That lets CoordinatorDB jump straight to matching granules instead of scanning the whole table.
+Each `MergeColumns` part sorts rows by `ORDER BY` and stores one primary-index mark per granule (`index_step = 8192` rows by default).
 
-Follow three simple rules when picking `ORDER BY`:
-
-1. **Put frequent equality filters first** (`=`, `IN`), ordered from lower to higher cardinality (for example, `tenant_id`, then `service`).
-2. **Put your time or range column last** (`ts >= ... AND ts < ...`), so equality filters narrow the scan before the range check runs.
-3. **Only list stored columns**: `ORDER BY` does not accept expressions or `ALIAS` columns. If you want to sort by a computed date, store it in a `REALIZED` column first:
+1. Place frequent equality filters (`=`, `IN`) first, ordered from lower to higher cardinality (`tenant_id`, then `service`).
+2. Place time or range filters (`ts >= ... AND ts < ...`) last.
+3. List stored columns only: `ORDER BY` does not accept expressions or `ALIAS` columns. Materialize computed keys in a `REALIZED` column first:
 
 ```sql
 CREATE TABLE api_requests (
@@ -36,34 +34,30 @@ PRIMARY KEY (tenant_id, service, day)
 ORDER BY (tenant_id, service, day, ts);
 ```
 
-Notice `PRIMARY KEY (tenant_id, service, day)` is a shorter prefix of `ORDER BY`. Keeping `PRIMARY KEY` compact shrinks the in-memory primary index while `ts` still stays sorted inside each granule for better compression.
+Specifying `PRIMARY KEY (tenant_id, service, day)` as a prefix of `ORDER BY` shrinks the in-memory primary index while keeping `ts` sorted inside each granule.
 
-## 2. Shrink Types and Use `LowCardinality(String)`
+## Right-Size Types and Use `LowCardinality(String)`
 
-Smaller column values mean less disk I/O and faster CPU scans:
+- Use the narrowest integer that fits (`UInt16` for HTTP status codes, `UInt32` for tenant IDs).
+- Use `Date` instead of `DateTime` when time-of-day is unnecessary.
+- Avoid `Nullable(T)` unless `NULL` is needed; non-nullable columns omit the per-row null mask.
+- Wrap repeating short strings (under ~10,000 distinct values) in `LowCardinality(String)` for per-block dictionary encoding.
 
-- Pick the smallest integer that fits (`UInt16` for HTTP status codes, `UInt32` for tenant IDs instead of `UInt64`).
-- Use `Date` instead of `DateTime` when you do not need time-of-day.
-- Skip `Nullable(T)` unless `NULL` really happens — non-nullable columns avoid storing and checking a separate null-mask byte per row.
-- Wrap repeating short strings (fewer than ~10,000 unique values, like `service`, `country`, or `status`) in `LowCardinality(String)`. CoordinatorDB dictionary-encodes them per block so filtering and grouping compare small integer IDs instead of full strings.
+## Add `CODEC(...)` to Fixed-Width Columns
 
-## 3. Add `CODEC(...)` to Fixed-Width Columns
+By default, blocks compress with `LZ4`. On fixed-width `MergeColumns` columns (integers, floats, dates/timestamps, `FixedString`, `UUID`, `IPv4`/`IPv6`, and `Nullable` wrappers around them), combine a transform with `LZ4` or `ZSTD(level)`:
 
-By default, CoordinatorDB compresses column blocks with fast `LZ4`. On fixed-width `MergeColumns` columns (integers, floats, dates/timestamps, `FixedString`, `UUID`, `IPv4`/`IPv6`, and `Nullable` wrappers around them), you can add a specialized transform before `LZ4` or `ZSTD(level)` to shrink files much further:
-
-| Column Pattern | Recommended `CODEC(...)` | Why It Helps |
+| Column Pattern | Recommended `CODEC(...)` | Effect |
 | --- | --- | --- |
-| Regular timestamps (`DateTime`, `DateTime64`) | `CODEC(DoubleDelta, LZ4)` | Stores second-order differences between consecutive ticks — tiny and fast to read. |
-| Monotonic counters / IDs (`UInt64`) | `CODEC(Delta, ZSTD(1))` | Stores small step differences instead of full 64-bit numbers. |
-| Narrow integers (`status_code`, percentages) | `CODEC(T64, ZSTD(3))` | Bit-packs unused upper bits before `ZSTD` compression. |
-| Smooth floats (`latency_ms`, CPU, temperature) | `CODEC(Gorilla, ZSTD(3))` | XOR-encodes adjacent IEEE-754 floats so slowly changing numbers collapse to a few bits. |
-| Random UUIDs / hashes (`FixedString`) | `CODEC(NONE)` | Random bytes do not compress — skipping compression saves CPU on writes and reads. |
+| Regular timestamps (`DateTime`, `DateTime64`) | `CODEC(DoubleDelta, LZ4)` | Encodes second-order differences between consecutive timestamps. |
+| Monotonic counters / IDs (`UInt64`) | `CODEC(Delta, ZSTD(1))` | Encodes step deltas instead of full 64-bit values. |
+| Narrow integers (`status_code`, percentages) | `CODEC(T64, ZSTD(3))` | Bit-packs unused upper bits before `ZSTD`. |
+| Smooth floats (`latency_ms`, CPU, temperature) | `CODEC(Gorilla, ZSTD(3))` | XOR-encodes adjacent IEEE-754 floats. |
+| Random UUIDs / hashes (`FixedString`) | `CODEC(NONE)` | Skips compression on incompressible bytes to save CPU. |
 
-> Variable-width `String` columns do not accept `CODEC(...)`. Use `LowCardinality(String)` for repeating strings, or table-level `TTL ... RECOMPRESS CODEC(ZSTD(6))` to tighten older parts later.
+> Variable-width `String` columns do not accept `CODEC(...)`. Use `LowCardinality(String)` for repeating strings, or table-level `TTL ... RECOMPRESS CODEC(ZSTD(6))` to recompress older parts.
 
-## 4. Measure Real Column Sizes in `system.column_catalog`
-
-Insert a realistic sample and inspect how much space each column actually uses on disk:
+## Measure Compression in `system.column_catalog`
 
 ```sql
 INSERT INTO api_requests (tenant_id, service, ts, status_code, latency_ms, request_id, path)
@@ -104,11 +98,9 @@ ORDER BY compressed_bytes DESC;
 | day | Date | 1 | 1 | 200000 | 1900 | 105.26 |
 :::
 
-Sorting first by `(tenant_id, service, day, ts)` groups identical values next to each other, so compression ratios jump dramatically on every leading key column too.
+## Cap Granule Byte Size for Wide Rows
 
-## 5. Tune Granule Size for Wide Rows
-
-If a table stores large text blobs, JSON payloads, or big arrays, 8,192 rows can make a single granule tens of megabytes. Cap uncompressed granule size with `max_granule_bytes` so point lookups read less data:
+On tables with large text, `JSON`, or array columns, cap uncompressed granule size with `max_granule_bytes` (default `0`, row-limit only) so point lookups read less data:
 
 ```sql
 CHANGE TABLE api_requests MODIFY SETTING max_granule_bytes = 10485760;

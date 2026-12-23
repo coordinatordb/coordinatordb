@@ -8,7 +8,7 @@ navigation:
 
 # UK Property Price Paid 2024
 
-The [HM Land Registry Price Paid](https://www.gov.uk/government/statistical-data-sets/price-paid-data-downloads) dataset records **932,974 residential and commercial property sales** completed in England and Wales during 2024. Each record includes the sale price in GBP, transfer date, postcode, property type (`D` detached, `S` semi-detached, `T` terraced, `F` flat, `O` other), town, district, and county.
+2024 residential and commercial property sales in England and Wales from the [HM Land Registry Price Paid](https://www.gov.uk/government/statistical-data-sets/price-paid-data-downloads) dataset. Property types: `D` (detached), `S` (semi-detached), `T` (terraced), `F` (flat), `O` (other).
 
 | Property | Value |
 | --- | --- |
@@ -21,7 +21,7 @@ The [HM Land Registry Price Paid](https://www.gov.uk/government/statistical-data
 
 <Steps>
   <Step title="Create the property sales table">
-    Partition by month and sort by `(county, town, transfer_date)` for fast regional lookups and time-range scans:
+    Partition by month and sort by `(county, town, transfer_date)`:
 
     ```sql
     CREATE TABLE uk_property_sales (
@@ -43,7 +43,7 @@ The [HM Land Registry Price Paid](https://www.gov.uk/government/statistical-data
   </Step>
 
   <Step title="Load all 2024 transactions directly from the URL">
-    Because `pp-2024.csv` ships without a header row, pass an explicit schema string so CoordinatorDB maps all 16 columns in a single streaming pass:
+    `pp-2024.csv` has no header row; pass an explicit 16-column schema:
 
     ```sql
     INSERT INTO uk_property_sales
@@ -65,7 +65,7 @@ The [HM Land Registry Price Paid](https://www.gov.uk/government/statistical-data
     );
     ```
 
-    Verify the loaded row count, date coverage, and average sale price:
+    Verify row count, date span, and average sale price:
 
     ```sql
     SELECT
@@ -84,7 +84,7 @@ The [HM Land Registry Price Paid](https://www.gov.uk/government/statistical-data
   </Step>
 
   <Step title="Compare towns, property types, and monthly medians">
-    Find the highest-priced major towns (at least 5,000 transactions) ranked by median price:
+    Highest-priced towns (>= 5,000 sales) by median price:
 
     ```sql
     SELECT
@@ -112,7 +112,7 @@ The [HM Land Registry Price Paid](https://www.gov.uk/government/statistical-data
     | LEICESTER | 7402 | 333916 | 261130 |
     :::
 
-    Compare volume and prices across property types (`S` semi-detached, `T` terraced, `D` detached, `F` flat, `O` other):
+    Volume and median price by property type (`S`, `T`, `D`, `F`, `O`):
 
     ```sql
     SELECT
@@ -135,7 +135,7 @@ The [HM Land Registry Price Paid](https://www.gov.uk/government/statistical-data
     | O | 54349 | 1093646 | 290000 |
     :::
 
-    Track monthly sales volume and median price across all 12 months of 2024:
+    Monthly sales volume and median price across 2024:
 
     ```sql
     SELECT
@@ -168,5 +168,5 @@ The [HM Land Registry Price Paid](https://www.gov.uk/government/statistical-data
 
 ## Next Steps
 
-- Partition larger tables by month in [Partition Tables by Month](../../guides/partitioning/partition-tables-by-month.mdx).
-- Compute percentiles and conditional totals in [Conditional Aggregates and Percentiles](../../guides/pivots/conditional-aggregates-and-percentiles.mdx).
+- [Partition Tables by Month](../../guides/partitioning/partition-tables-by-month.mdx) — monthly partitioning patterns
+- [Conditional Aggregates and Percentiles](../../guides/pivots/conditional-aggregates-and-percentiles.mdx) — percentiles and conditional totals

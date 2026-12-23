@@ -1,6 +1,6 @@
 ---
 title: "Monitor CoordinatorDB with System Tables"
-description: "Build a complete operational health dashboard using SQL queries against system.running_queries, system.errors, system.data_parts, system.storage_targets, system.storage_cache, and cluster system tables."
+description: "Build a complete operational health dashboard using SQL queries against system.running_queries, system.query_log, system.errors, system.data_parts, system.storage_targets, system.storage_cache, and cluster system tables."
 language: en
 navigation:
   label: "Monitor with System Tables"
@@ -8,13 +8,13 @@ navigation:
 
 # Monitor CoordinatorDB with System Tables
 
-CoordinatorDB exposes live query execution, error counters, disk utilization, part fragmentation, object-storage cache hit rates, replication lag, and Raft quorum health directly through SQL tables in the `system` database. You can poll these queries from any cron script, health probe, or monitoring agent over HTTP or CLI.
+CoordinatorDB exposes live queries, error counters, disk usage, part fragmentation, object-storage cache metrics, replication lag, and Raft quorum state through `system.*` tables. Poll them over HTTP or CLI from scripts or monitoring agents.
 
-> Remember that `system` and all `system.*` table names are lowercase and case-sensitive. Grant monitoring accounts `<system>true</system>` in `users.xml` to see all connections and cluster state.
+> `system` and all `system.*` table names are lowercase and case-sensitive. Assign monitoring accounts a role with `<system>true</system>` (or `<admin>true</admin>` on the user) in `users.xml` so `system.running_queries` and `system.client_connections` show all users instead of only the caller's own sessions, and so `system.query_log` and `system.client_history` are readable. For least-privilege query telemetry access without full `<system>` privileges, grant `<select><table>system.query_log</table></select>` explicitly.
 
-## 1. Check Live Queries and Memory Spikes
+## 1. Live Queries and Memory Usage
 
-Spot slow or memory-hungry queries currently running on the server via `system.running_queries`:
+Inspect currently executing queries in `system.running_queries`:
 
 ```sql
 SELECT
@@ -30,11 +30,108 @@ ORDER BY elapsed_seconds DESC
 LIMIT 10;
 ```
 
-**Red flags:** queries running longer than your SLA, `memory_bytes` approaching `max_query_memory`, or `reclaimable_memory_bytes = 0` on huge sorts/aggregations (which means external disk spilling is not enabled).
+**Check for:** queries exceeding SLA, `memory_bytes` approaching `max_query_memory`, or `reclaimable_memory_bytes = 0` on large sorts/aggregations (external disk spilling is disabled).
 
-## 2. Track Error Spikes Since Startup
+### Persistent Query History (`system.query_log`)
 
-Inspect non-zero error counters in `system.errors` to catch recurring client bugs, auth failures, or resource limits (`TOO_MANY_PARTS`, `TOO_MANY_QUERIES`, `QUERY_MEMORY_LIMIT_EXCEEDED`):
+Every completed query (`ok`, `error`, `cancelled`, or `timeout`) is recorded once in memory and flushed into the persistent `MergeColumns` table `system.query_log` (`ORDER BY (finished_at, query_id)`, 14-day default `TTL`). That covers regular statements, streaming `SELECT`s (including early client disconnects), multi-chunk streaming `INSERT`s, prepared statements, and transport parse errors.
+
+Find the slowest or highest-memory queries over the last hour:
+
+```sql
+SELECT
+    finished_at,
+    duration_ms,
+    status,
+    user_name,
+    statement_kind,
+    rows_read,
+    result_rows,
+    peak_memory_bytes,
+    used_tables,
+    query_text
+FROM system.query_log
+WHERE finished_at >= now64(3) - INTERVAL 1 HOUR
+ORDER BY duration_ms DESC
+LIMIT 10;
+```
+
+Group recurring slow or failing query patterns by `query_fingerprint`:
+
+```sql
+SELECT
+    query_fingerprint,
+    any(statement_kind) AS kind,
+    count() AS executions,
+    count_if(status <> 'ok') AS failures,
+    round(avg(duration_ms), 1) AS avg_ms,
+    max(peak_memory_bytes) AS max_mem_bytes,
+    any(query_text) AS sample_query
+FROM system.query_log
+WHERE finished_at >= now64(3) - INTERVAL 24 HOUR
+GROUP BY query_fingerprint
+ORDER BY avg_ms DESC
+LIMIT 10;
+```
+
+#### `system.query_log` Columns
+
+| Column | Type | Description |
+| --- | --- | --- |
+| `finished_at` | `DateTime64(3)` | UTC timestamp (ms precision) when the query finished. Leading sort and `TTL` column. |
+| `started_at` | `DateTime64(3)` | UTC timestamp (ms precision) when the query started. |
+| `duration_ms` | `UInt64` | Wall-clock execution duration in milliseconds. |
+| `status` | `LowCardinality(String)` | Final outcome: `'ok'`, `'error'`, `'cancelled'`, or `'timeout'`. |
+| `error_code` | `UInt32` | Numeric CoordinatorDB error code (`0` on success). |
+| `error_name` | `LowCardinality(String)` | Symbolic error code name (empty on success). |
+| `error_message` | `String` | Secret-redacted error message (empty on success). |
+| `query_id` | `String` | UUIDv4 identifying this query execution (matches server logs). |
+| `initial_query_id` | `String` | Root client query UUIDv4 propagated across distributed subqueries. |
+| `statement_kind` | `LowCardinality(String)` | Statement classification (for example `Select`, `Insert`, `Create`, `Drop`). |
+| `query_fingerprint` | `UInt64` | Normalized structural hash for grouping queries that differ only in literal values. |
+| `query_text` | `String` | Sanitized SQL: inline secrets redacted to `'***'`, `INSERT` payloads stripped, truncated safely on a UTF-8 boundary at `<max_query_text_bytes>`. |
+| `user_name` | `LowCardinality(String)` | Authenticated user who ran the query. |
+| `database_name` | `LowCardinality(String)` | Active session database when the query started. |
+| `client_interface` | `LowCardinality(String)` | Client interface (`TCP`, `HTTP`, `Local`, `Background`, etc.). |
+| `client_application` | `LowCardinality(String)` | Client application name reported during handshake. |
+| `invoking_agent` | `LowCardinality(String)` | Optional invoking agent identifier reported by the client. |
+| `peer_ip` | `IPv6` | Client IP address (IPv4 stored in IPv4-mapped IPv6 form). |
+| `is_internal_query` | `UInt8` | `1` for inter-node or replication queries, `0` for user queries. |
+| `rows_read` | `UInt64` | Total storage rows scanned by the query. |
+| `bytes_read` | `UInt64` | Total uncompressed storage bytes read. |
+| `rows_written` | `UInt64` | Total rows written to storage (including flushed async inserts). |
+| `bytes_written` | `UInt64` | Total bytes written to storage. |
+| `result_rows` | `UInt64` | Total result rows returned to the client. |
+| `result_bytes` | `UInt64` | Approximate uncompressed result bytes returned to the client. |
+| `peak_memory_bytes` | `Int64` | Peak tracked query memory in bytes. |
+| `peak_thread_count` | `UInt64` | Peak worker threads used concurrently by the query. |
+| `used_tables` | `Array(String)` | Sorted unique `database.table` names referenced by the query (including views, CTEs, subqueries, and incremental materialized view targets). |
+| `query_settings` | `Map(LowCardinality(String), LowCardinality(String))` | Non-default query settings active for the statement. |
+
+#### Configuring `<query_log>` in `config.xml`
+
+Tune buffering, retention, filtering, and memory protection under `<query_log>` in `config.xml`:
+
+| XML Tag | Default | Description |
+| --- | --- | --- |
+| `<enabled>` | `true` | Turn persistent recording into `system.query_log` on or off. |
+| `<flush_interval_ms>` | `7500` | Background flush interval in milliseconds (minimum `100`). |
+| `<flush_batch_size>` | `1024` | Buffered entries triggering an early background flush (must be `> 0`). |
+| `<max_buffer_rows>` | `16384` | Hard RAM cap on buffered rows (must be `> 0`); incoming entries are dropped rather than growing memory unboundedly. |
+| `<ttl_days>` | `14` | Automatic `MergeColumns` TTL retention window in days (`0` disables automatic deletion). |
+| `<min_duration_ms>` | `0` | Skip successful (`'ok'`) queries faster than this threshold in milliseconds (`0` logs all). Errors, timeouts, and cancellations are always recorded. |
+| `<log_internal_queries>` | `false` | Record inter-node and replication queries (`is_internal_query = 1`). Internal log flushes, `SYSTEM FLUSH LOGS`, and DDL/writes targeting `system.query_log` never log themselves. |
+| `<max_query_text_bytes>` | `65536` | Maximum UTF-8 byte length stored in `query_text` (`0` disables truncation). |
+
+Operational notes:
+
+- **Immediate visibility and flushing:** reading `system.query_log` automatically flushes buffered rows first, and clean server shutdown flushes remaining rows to disk. You can also flush explicitly with `SYSTEM FLUSH LOGS system.query_log;` (or `SYSTEM FLUSH LOGS;`).
+- **Retention and cleanup:** `system.query_log` is a regular `MergeColumns` table and supports `CHANGE TABLE system.query_log MODIFY TTL ...`, `OPTIMIZE TABLE system.query_log`, `TRUNCATE TABLE system.query_log`, and `DROP TABLE system.query_log` (buffer contents are cleared safely on `TRUNCATE` and `DROP`).
+- **RBAC:** grant read-only monitoring roles `<select><table>system.query_log</table></select>` or `<system>true</system>` in `users.xml`.
+
+## 2. Error Counters Since Startup
+
+Inspect non-zero counters in `system.errors` for recurring client errors, auth failures, or resource limits (`TOO_MANY_PARTS`, `TOO_MANY_QUERIES`, `QUERY_MEMORY_LIMIT_EXCEEDED`):
 
 ```sql
 SELECT
@@ -49,9 +146,9 @@ ORDER BY occurrences DESC, error_code
 LIMIT 15;
 ```
 
-## 3. Watch Part Fragmentation and Pending Mutations
+## 3. Part Fragmentation and Pending Mutations
 
-Healthy `MergeColumns` tables keep a small number of large active parts per partition. Check `system.data_parts` for partitions creeping toward `part_limit` (default `3000`):
+Check `system.data_parts` for partitions approaching `part_limit` (default `3000`):
 
 ```sql
 SELECT
@@ -83,9 +180,9 @@ WHERE is_complete = 0
 ORDER BY created_at ASC;
 ```
 
-## 4. Check Disk Free Space and Object-Storage Cache Hit Rate
+## 4. Disk Space and Object-Storage Cache Hit Rate
 
-Verify local and remote disks in `system.storage_targets`:
+Check local and remote disks in `system.storage_targets`:
 
 ```sql
 SELECT
@@ -99,7 +196,7 @@ FROM system.storage_targets
 ORDER BY disk_name;
 ```
 
-If you use AWS S3 or Cloudflare R2 disks with a local NVMe cache, watch cache hit ratio and remote GET traffic in `system.storage_cache`:
+For AWS S3 or Cloudflare R2 disks with a local NVMe cache, monitor cache hit rate and remote GET traffic in `system.storage_cache`:
 
 ```sql
 SELECT
@@ -116,11 +213,11 @@ FROM system.storage_cache
 ORDER BY disk_name;
 ```
 
-**Red flags:** `has_failed = 1`, `available_gb` dropping below 20% of `capacity_gb`, or a falling `hit_rate_pct` accompanied by high `evictions` (increase `<cache><max_size>`).
+**Check for:** `has_failed = 1`, `available_gb` below 20% of `capacity_gb`, or dropping `hit_rate_pct` with high `evictions` (increase `<cache><max_size>`).
 
-## 5. Monitor Open Transactions, Connections, and Refreshable Views
+## 5. Open Transactions, Connections, Views, and Async Inserts
 
-Long-lived open transactions pin MVCC snapshots and delay cleanup of old data parts. Watch for forgotten transactions in `system.transactions`:
+Long-lived transactions pin MVCC snapshots and delay old part cleanup. Inspect `system.transactions`:
 
 ```sql
 SELECT
@@ -135,7 +232,7 @@ FROM system.transactions
 ORDER BY elapsed_seconds DESC;
 ```
 
-Check connection counts by protocol and user, plus refreshable materialized view errors:
+Check connection counts, refreshable materialized view errors, and async insert flushes:
 
 ```sql
 SELECT connection_protocol, user_name, connection_state, count() AS conns
@@ -153,9 +250,9 @@ ORDER BY bucket_id DESC
 LIMIT 15;
 ```
 
-## 6. Monitor Cluster Nodes, Replication Lag, and Raft Quorum
+## 6. Cluster Nodes, Replication Lag, and Raft Quorum
 
-On a multi-node cluster, poll three tables continuously:
+On a multi-node cluster, poll:
 
 ```sql
 -- 1. Node liveness and disk usage across shards
@@ -173,7 +270,7 @@ FROM system.replication_status
 ORDER BY shard_id, peer_id;
 ```
 
-**Red flags:** any node with `is_alive = 0`, `quorum_healthy = 0`, `applied_catalog_version < committed_catalog_version`, or growing `lag_ms` / non-empty `last_error` in `system.replication_status`.
+**Check for:** `is_alive = 0`, `quorum_healthy = 0`, `applied_catalog_version < committed_catalog_version`, or growing `lag_ms` / non-empty `last_error` in `system.replication_status`.
 
 ## See Also
 

@@ -8,9 +8,7 @@ navigation:
 
 # User Journey Paths with sequence_next_node
 
-Funnels tell you **where** users drop off, but not **why**. To see what actually happens next — where users go after visiting pricing, or what happened right before they cancelled — CoordinatorDB gives you `sequence_next_node`, `sequence_match`, and `sequence_count`.
-
-Start with a small clickstream table for four users:
+Use `sequence_next_node`, `sequence_match`, and `sequence_count` to inspect events immediately before or after target steps and count timed event patterns.
 
 ```sql
 CREATE TABLE clickstream (
@@ -49,9 +47,7 @@ INSERT INTO clickstream VALUES
 
 ## 1. Find What Happens Next (`'forward'`)
 
-`sequence_next_node(direction, base)(ts, event, c1, c2, ...)` sorts a user's events by `ts`, finds where the consecutive condition chain `c1, c2, ...` matches, and returns the very next `event` (or `NULL` if none exists).
-
-Compare `'first_match'` and `'last_match'` after each user visits `'pricing'`:
+`sequence_next_node(direction, base)(ts, event, c1, c2, ...)` orders events by `ts`, matches the consecutive chain `c1, c2, ...`, and returns the adjacent `event` (or `NULL`). Compare `'first_match'` and `'last_match'` after `'pricing'`:
 
 ```sql
 SELECT
@@ -76,7 +72,7 @@ ORDER BY user_id;
 | 4 | checkout | checkout |
 :::
 
-To build a path-summary chart, wrap the per-user query in a CTE and count how many users went to each next page:
+Aggregate per-user next pages in an outer query:
 
 ```sql
 WITH next_step AS (
@@ -103,14 +99,14 @@ ORDER BY users DESC, next_page ASC;
 | error | 1 |
 :::
 
-You can also pass multiple consecutive conditions — for example, `sequence_next_node('forward', 'first_match')(ts, page, page = 'home', page = 'pricing')` matches users who went directly `home` → `pricing` and returns what they opened third.
+Pass multiple consecutive conditions (for example, `page = 'home', page = 'pricing'`) to match a multi-step sequence and return the event after it.
 
 ## 2. Look Backward Before an Event (`'backward'`)
 
-Switch `direction` to `'backward'` to scan events in reverse time order and see what happened **immediately before** a target event like `'cancel'`.
+Use `'backward'` to scan in reverse time order and return the event immediately before a match:
 
-- **`'first_match'`** with `'backward'` finds the most recent `'cancel'` and returns the page right before it.
-- **`'tail'`** only matches when `'cancel'` is the user's **very last** event (similarly, `'head'` only works with `'forward'` and requires the chain to start at the user's very first event).
+- **`'first_match'`** — matches the most recent `'cancel'` and returns the preceding page.
+- **`'tail'`** — matches only when `'cancel'` is the user's final event (`'tail'` requires `'backward'`; `'head'` requires `'forward'` and anchors at the first event).
 
 ```sql
 SELECT
@@ -135,11 +131,11 @@ ORDER BY user_id;
 | 4 | NULL | NULL |
 :::
 
-Both Users `2` and `3` hit `'error'` right before cancelling. User `3` kept browsing afterwards, so `'tail'` returns `NULL` for them while `'first_match'` still catches it.
+User `3` kept browsing after cancelling, so `'tail'` returns `NULL` while `'first_match'` returns `'error'`.
 
 ## 3. Match Timed Patterns and Count Repeats (`sequence_match`, `sequence_count`)
 
-When you want flexible pattern rules — wildcards (`.*`), single-event skips (`.`), or time-gap checks (`(?t<=120)` in seconds) — use `sequence_match` (returns `1` or `0`) and `sequence_count` (counts non-overlapping matches):
+Use `sequence_match` (returns `1` or `0`) and `sequence_count` (counts non-overlapping matches) for patterns with wildcards (`.*`), single-event skips (`.`), or time constraints (`(?t<=120)` in seconds):
 
 ```sql
 SELECT
@@ -167,8 +163,6 @@ ORDER BY user_id;
 | 3 | 0 | 2 |
 | 4 | 1 | 1 |
 :::
-
-Users `1`, `2`, and `4` moved directly from `pricing` to `checkout` within 120 seconds, while Users `2` and `3` entered and left the pricing page twice.
 
 ## See Also
 

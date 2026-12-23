@@ -10,14 +10,8 @@ navigation:
 
 Directed and undirected edge lists for hub ranking, degree distributions, and recursive CTE path traversal.
 
-<Columns cols={2}>
-  <Card title="OpenFlights Airline Network" icon="git-branch" href="./openflights.mdx">
-    67.7K routes, 6,072 airports. Commercial airline routes loaded from a TAR.GZ archive.
-  </Card>
-  <Card title="Bitcoin Trust Networks" icon="shield" href="./bitcoin-trust.mdx">
-    59.8K ratings. Signed peer-to-peer trust edges across two Bitcoin exchanges.
-  </Card>
-  <Card title="US Patents & California Road Network" icon="network" href="./patents-roads.mdx">
-    16.5M citations + 5.5M road edges. Large-scale citation and road intersection graphs.
-  </Card>
-</Columns>
+| Dataset | Rows / Size | Format | Description |
+| --- | --- | --- | --- |
+| [OpenFlights Airline Network](./openflights.mdx) | 67.7K routes, 6,072 airports (38.8 MB) | `tar.gz` (`csv`) | Commercial airline routes and IATA airports |
+| [Bitcoin Trust Networks](./bitcoin-trust.mdx) | 59.8K ratings (520 KB compressed) | `csv` + gzip (2 files) | Signed peer-to-peer trust edges across two Bitcoin exchanges |
+| [US Patents & California Road Network](./patents-roads.mdx) | 16.5M citations + 5.5M road edges (98.3 MB compressed) | `tsv` + gzip (2 files) | Citation graph and road intersection network |

@@ -1,6 +1,6 @@
 ---
 title: "Schedule Snapshots and Append History with Refreshable Views"
-description: "Schedule periodic materialized view refreshes with REFRESH EVERY and REFRESH AFTER, choose REPLACE vs APPEND, run CONCURRENTLY, and pause or resume jobs."
+description: "Schedule materialized view refreshes with REFRESH EVERY and REFRESH AFTER, choose REPLACE or APPEND, refresh CONCURRENTLY, and pause or resume jobs."
 language: en
 navigation:
   label: "Scheduled Snapshots & History"
@@ -8,20 +8,18 @@ navigation:
 
 # Schedule Snapshots and Append History with Refreshable Views
 
-Incremental views only fire on `INSERT` into a single source table. When your summary joins multiple tables, reflects `UPDATE` or `DELETE` changes, or captures periodic snapshots over time, use a **refreshable materialized view** instead.
+Refreshable materialized views recompute queries involving multi-table joins, source `UPDATE`/`DELETE` changes, or periodic snapshots on a schedule or on demand.
 
-## 1. Pick `REFRESH EVERY` vs. `REFRESH AFTER`
+## `REFRESH EVERY` vs. `REFRESH AFTER`
 
-Both clauses run a background refresh automatically, but they time the next run differently:
-
-| Schedule Clause | How Timing Works | Best For |
+| Schedule Clause | Timing | Use Case |
 | --- | --- | --- |
-| `REFRESH EVERY 5 MINUTE [OFFSET 1 MINUTE]` | Aligns to fixed wall-clock boundaries (`k * period + offset`). | Predictable dashboard updates (for example, at `:01`, `:06`, `:11` every hour). |
-| `REFRESH AFTER 10 MINUTE` | Waits 10 minutes **after the previous refresh finishes**. | Heavy or variable-duration queries where you never want runs to pile up. |
+| `REFRESH EVERY 5 MINUTE [OFFSET 1 MINUTE]` | Aligns to wall-clock boundaries (`k * period + offset`). | Fixed-cadence updates (e.g., `:01`, `:06`, `:11`). |
+| `REFRESH AFTER 10 MINUTE` | Waits 10 minutes after the previous refresh finishes. | Heavy or variable-duration queries to prevent overlapping runs. |
 
-## 2. Keep a Current Snapshot (`REPLACE` Mode)
+## Current Snapshots (`REPLACE` Mode)
 
-`REPLACE` is the default mode. Each refresh recomputes the full query and replaces the previous snapshot atomically so readers never see an empty or half-written table:
+`REPLACE` is the default mode. Each refresh recomputes the query and replaces the previous snapshot atomically:
 
 ```sql
 CREATE TABLE accounts (
@@ -67,12 +65,12 @@ ORDER BY plan;
 | pro | 2 | 198 |
 :::
 
-- Add `WITH DATA` to compute the initial snapshot during `CREATE MATERIALIZED VIEW`, or `WITH NO DATA` to create it empty and populate on the first refresh.
-- For owned inner tables (no `TO target`), CoordinatorDB builds a fresh staging table and swaps the pointer atomically. For `TO target` views in `REPLACE` mode, `TRUNCATE` and `INSERT` run inside a transaction.
+- `WITH DATA` computes the initial snapshot during `CREATE MATERIALIZED VIEW`; `WITH NO DATA` creates the view empty until the first refresh.
+- Owned inner tables (without `TO target`) build a staging table and swap atomically. `TO target` views in `REPLACE` mode execute `TRUNCATE` and `INSERT` inside a transaction.
 
-## 3. Record Historical Snapshots (`APPEND` Mode)
+## Historical Snapshots (`APPEND` Mode)
 
-Add `APPEND` when you want each refresh to **keep** older snapshots and append new rows — useful for tracking queue depth, active users, or revenue growth over time:
+Use `APPEND` to retain prior snapshots and append a new batch on every refresh:
 
 ```sql
 CREATE TABLE revenue_history (
@@ -95,11 +93,9 @@ WHERE i.paid = true
 GROUP BY a.plan;
 ```
 
-Every time `mv_revenue_history` refreshes, it appends one timestamped batch to `revenue_history` without touching earlier snapshots.
+## Manual Refreshes, Pause, and Monitoring
 
-## 4. Trigger Manual Refreshes and Pause During Maintenance
-
-You can refresh any refreshable view on demand without waiting for its next scheduled tick:
+Run a manual refresh or clear stored rows on demand:
 
 ```sql
 -- Recompute into a staging table and swap without blocking readers
@@ -109,18 +105,18 @@ REFRESH MATERIALIZED VIEW CONCURRENTLY mv_revenue_by_plan;
 REFRESH MATERIALIZED VIEW mv_revenue_by_plan WITH NO DATA;
 ```
 
-During bulk loads or maintenance windows, pause one scheduled view (or all scheduled views on the server) and resume when done (`SYSTEM` commands require `<system>true</system>` or `<admin>true</admin>` in `users.xml`):
+Pause and resume scheduled refreshes (`SYSTEM` commands require `<system>true</system>` or `<admin>true</admin>` in `users.xml`):
 
 ```sql
 SYSTEM PAUSE REFRESH mv_revenue_by_plan;
 SYSTEM RESUME REFRESH mv_revenue_by_plan;
 
--- Pause or resume every scheduled view on the server
+-- Pause or resume all scheduled views on the server
 SYSTEM PAUSE REFRESH;
 SYSTEM RESUME REFRESH;
 ```
 
-Check live schedule state, durations, and errors in `system.materialized_view_refreshes`:
+Inspect schedule state, durations, and errors in `system.materialized_view_refreshes`:
 
 ```sql
 SELECT
@@ -144,12 +140,12 @@ ORDER BY view;
 | default | mv_revenue_history | Scheduled | Append | 900000 | 3 | 1 | 1 |  |
 :::
 
-On replicas in a cluster, background refresh schedulers pause automatically and receive refreshed snapshots through replication.
+On cluster replicas, background refresh schedulers pause automatically and receive refreshed snapshots via replication.
 
 ## See Also
 
 - [Build Live Rollups with Materialized Views](./live-rollups.mdx)
 - [Chain Materialized Views and Monitor Health](./chain-materialized-views-and-monitor-health.mdx)
-- [CREATE MATERIALIZED VIEW Statement](../../sql/statements/create-materialized-view.mdx)
+- [CREATE MATERIALIZED VIEW](../../sql/statements/create-materialized-view.mdx)
 - [SYSTEM Statements](../../sql/statements/system.mdx)
 - [System Tables and Metadata](../../sql/meta/overview.mdx)

@@ -105,4 +105,4 @@ JSON(
 ## Notes
 
 - `Nullable(JSON)` is supported.
-- A `JSON` column cannot be placed directly in `ORDER BY`, `PRIMARY KEY`, `UNIQUE`, or an index. To sort or index on a JSON field, extract it into a <Tooltip headline="REALIZED column" tip="A generated column evaluated at INSERT time and stored on disk so it can participate in sorting keys and indexes.">`REALIZED`</Tooltip> generated column or regular typed column.
+- A `JSON` column cannot be placed directly in table `ORDER BY` (sorting key), `PRIMARY KEY`, `UNIQUE`, or an index. To sort or index on a JSON field, extract it into a <Tooltip headline="REALIZED column" tip="A generated column evaluated at INSERT time and stored on disk so it can participate in sorting keys and indexes.">`REALIZED`</Tooltip> generated column or regular typed column.

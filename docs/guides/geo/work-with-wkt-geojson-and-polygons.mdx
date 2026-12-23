@@ -1,6 +1,6 @@
 ---
 title: "Work with WKT, GeoJSON, and Polygons"
-description: "Parse and export WKT and GeoJSON geometries, test spatial relationships, combine or subtract polygons, and simplify dense tracks."
+description: "Parse and serialize WKT and GeoJSON geometries, evaluate OGC spatial predicates, run polygon set operations, and simplify LineStrings."
 language: en
 navigation:
   label: "WKT, GeoJSON & Polygons"
@@ -8,11 +8,11 @@ navigation:
 
 # Work with WKT, GeoJSON, and Polygons
 
-Map libraries and GIS tools usually exchange shapes as **Well-Known Text (WKT)** or **GeoJSON**. CoordinatorDB parses and exports both formats natively into its `Geometry` type (which can hold any point, line, ring, polygon, or multi-shape, or `NULL`), and lets you run spatial predicates and shape math directly in SQL.
+CoordinatorDB parses and serializes Well-Known Text (WKT) and GeoJSON directly into the `Geometry` type (which holds any point, line, ring, polygon, multi-geometry, or `NULL`) and supports OGC spatial predicates, boolean set operations, and line simplification.
 
-## 1. Load and Export WKT and GeoJSON
+## 1. Parse and Export WKT and GeoJSON
 
-Parse incoming strings with `st_geom_from_wkt` or `st_geom_from_geojson`, validate them with `st_is_valid`, and format them back out with `st_as_wkt` or `st_as_geojson`:
+Load geometries with `st_geom_from_wkt` or `st_geom_from_geojson`, validate with `st_is_valid`, and export with `st_as_wkt` or `st_as_geojson`:
 
 ```sql
 CREATE TABLE zones (
@@ -45,16 +45,16 @@ ORDER BY name;
 | north | Polygon | 1 | `POINT(1 1)` | `{"type":"Point","coordinates":[1.0,1.0]}` |
 :::
 
-## 2. Check Spatial Relationships
+## 2. Evaluate Spatial Predicates
 
-CoordinatorDB provides OGC predicates returning `1` (true) or `0` (false):
+OGC predicates return `1` (true) or `0` (false):
 
-- `st_intersects(a, b)` — shapes share at least one point (interior or boundary).
-- `st_contains(a, b)` / `st_within(b, a)` — one shape lies strictly inside the other.
-- `st_touches(a, b)` — shapes touch on their boundary without overlapping interiors.
-- `st_disjoint(a, b)` — shapes share no points at all.
+- `st_intersects(a, b)` — geometries share at least one interior or boundary point.
+- `st_contains(a, b)` / `st_within(b, a)` — one geometry lies strictly inside the other.
+- `st_touches(a, b)` — boundaries meet without overlapping interiors.
+- `st_disjoint(a, b)` — no points in common.
 
-Watch how `depot` at `(2, 1)` sits right on the outer edge of `north` (`x = 2`) while lying strictly inside `central`:
+Here `depot` at `(2, 1)` lies on the outer boundary of `north` (`x = 2`) and strictly inside `central`:
 
 ```sql
 WITH
@@ -78,15 +78,13 @@ CROSS JOIN d;
 | 1 | 1 | 0 | 1 | 0 |
 :::
 
-Notice the difference: a boundary point **touches** a polygon (`st_touches = 1`) and **intersects** it, while `st_contains` requires the point to lie in the interior. If you want points on the boundary to count as "inside", use `point_in_polygon` or `st_intersects`.
+A boundary point satisfies `st_touches` and `st_intersects` but not `st_contains`. To treat boundary points as inside, use `point_in_polygon` or `st_intersects`.
 
-## 3. Combine and Subtract Polygons
+## 3. Polygon Set Operations
 
-Use boolean set operations to inspect overlapping territories:
-
-- `st_intersection(a, b)` — only the shared overlap.
-- `st_union(a, b)` — total combined coverage.
-- `st_difference(a, b)` — parts of `a` not covered by `b`.
+- `st_intersection(a, b)` — shared overlap.
+- `st_union(a, b)` — combined coverage.
+- `st_difference(a, b)` — portion of `a` outside `b`.
 
 ```sql
 WITH
@@ -107,11 +105,11 @@ CROSS JOIN c;
 | 2 | 6 | 2 | `POLYGON((3 0,3 2,0 2,0 0,3 0))` |
 :::
 
-Need a tighter outline than a bounding box? Call `st_convex_hull(g)` (or `polygon_convex_hull(g)`).
+For a convex hull instead of a bounding box, use `st_convex_hull(g)` (or `polygon_convex_hull(g)`).
 
-## 4. Simplify Dense Tracks with `st_simplify`
+## 4. Simplify Tracks with `st_simplify`
 
-Raw GPS tracks often contain tiny zig-zags that bloat GeoJSON responses. `st_simplify(g, tolerance)` applies Ramer-Douglas-Peucker simplification to drop points within `tolerance` of the straight line:
+`st_simplify(g, tolerance)` applies Ramer-Douglas-Peucker simplification, dropping vertices within `tolerance` (in geometry coordinate units) of the simplified segment:
 
 ```sql
 WITH track AS (
@@ -131,8 +129,6 @@ FROM track;
 | ---: | ---: | --- |
 | 5 | 2 | `LINESTRING(0 0,4 0)` |
 :::
-
-Pick `tolerance` in the same units as your geometry coordinates, and export the simplified shape directly with `st_as_geojson(...)` for lighter map payloads.
 
 ## See Also
 

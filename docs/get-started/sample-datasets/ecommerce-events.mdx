@@ -1,6 +1,6 @@
 ---
 title: "E-commerce User Events"
-description: "Load 885,129 online store clickstream events directly from remote Parquet into CoordinatorDB and measure shopping conversion funnels and brand revenue."
+description: "Load 885,129 e-commerce clickstream events from remote Parquet into CoordinatorDB to compute conversion funnels and brand revenue."
 language: en
 navigation:
   label: "E-commerce Events"
@@ -8,7 +8,7 @@ navigation:
 
 # E-commerce User Events
 
-This behavioral clickstream dataset captures **885,129 user events** (`view`, `cart`, `purchase`) from an electronics store across 407,283 unique users and 53,453 products. Use it to measure shopping conversion funnels and rank top-selling brands.
+Electronics store clickstream dataset with 885,129 events (`view`, `cart`, `purchase`) across 407,283 users and 53,453 products.
 
 | Property | Value |
 | --- | --- |
@@ -21,8 +21,6 @@ This behavioral clickstream dataset captures **885,129 user events** (`view`, `c
 
 <Steps>
   <Step title="Preview the remote Parquet file">
-    Inspect the first rows directly from `datasets.coordinatordb.com` over HTTP without downloading the file:
-
     ```sql
     SELECT event_time, event_type, product_id, brand, price, user_id
     FROM url('https://datasets.coordinatordb.com/sample-datasets/events-logs/ecommerce-events/events.parquet')
@@ -31,8 +29,6 @@ This behavioral clickstream dataset captures **885,129 user events** (`view`, `c
   </Step>
 
   <Step title="Create the events table">
-    Sort by `(user_id, event_time)` so funnel and session queries read each user's timeline sequentially:
-
     ```sql
     CREATE TABLE ecommerce_events (
         event_time DateTime,
@@ -50,8 +46,8 @@ This behavioral clickstream dataset captures **885,129 user events** (`view`, `c
     ```
   </Step>
 
-  <Step title="Load all 885,129 events directly from the URL">
-    Parse the string timestamps (stripping the trailing ` UTC`) and numeric fields on ingest:
+  <Step title="Load all 885,129 events from URL">
+    Strip the trailing ` UTC` from timestamp strings and cast numeric fields on ingest:
 
     ```sql
     INSERT INTO ecommerce_events
@@ -67,7 +63,7 @@ This behavioral clickstream dataset captures **885,129 user events** (`view`, `c
     FROM url('https://datasets.coordinatordb.com/sample-datasets/events-logs/ecommerce-events/events.parquet');
     ```
 
-    Verify the table size:
+    Verify event, user, and product counts:
 
     ```sql
     SELECT
@@ -85,7 +81,7 @@ This behavioral clickstream dataset captures **885,129 user events** (`view`, `c
   </Step>
 
   <Step title="Run funnel and revenue queries">
-    Count events and unique users per funnel stage:
+    Events and unique users per funnel stage:
 
     ```sql
     SELECT
@@ -105,7 +101,7 @@ This behavioral clickstream dataset captures **885,129 user events** (`view`, `c
     | purchase | 37346 | 21304 |
     :::
 
-    Compute a strict 1-hour conversion funnel (`view` → `cart` → `purchase`):
+    1-hour conversion funnel (`view` → `cart` → `purchase`):
 
     ```sql
     WITH per_user AS (
@@ -134,7 +130,7 @@ This behavioral clickstream dataset captures **885,129 user events** (`view`, `c
     | 406863 | 36666 | 19600 | 4.82 |
     :::
 
-    Rank the top five brands by purchase revenue:
+    Top five brands by purchase revenue:
 
     ```sql
     SELECT
@@ -162,5 +158,5 @@ This behavioral clickstream dataset captures **885,129 user events** (`view`, `c
 
 ## Next Steps
 
-- Build cohort retention tables and user journey paths in [Build Funnels and Retention Reports](../../guides/funnels/funnels-and-retention.mdx).
-- Explore multi-tenant product event design in [Build Multi-Tenant SaaS Product Analytics](../../guides/use-cases/multi-tenant-saas-analytics.mdx).
+- [Build Funnels and Retention Reports](../../guides/funnels/funnels-and-retention.mdx) — cohort retention tables and user journey paths.
+- [Build Multi-Tenant SaaS Product Analytics](../../guides/use-cases/multi-tenant-saas-analytics.mdx) — multi-tenant product event schemas.

@@ -1,6 +1,6 @@
 ---
 title: "MMLU-Pro Reasoning Benchmark"
-description: "Load 12,032 graduate-level MMLU-Pro reasoning questions directly from remote Parquet into CoordinatorDB for AI evaluation and topic search."
+description: "Load 12,032 MMLU-Pro reasoning questions from remote Parquet into CoordinatorDB for array storage and BM25 topic search."
 language: en
 navigation:
   label: "MMLU-Pro Benchmark"
@@ -8,7 +8,7 @@ navigation:
 
 # MMLU-Pro Reasoning Benchmark
 
-[MMLU-Pro](https://huggingface.co/datasets/TIGER-Lab/MMLU-Pro) is an MIT-licensed language model evaluation benchmark containing **12,032 challenging multiple-choice questions** across **14 academic subjects** (math, physics, chemistry, law, engineering, economics, health, and more), with up to 10 candidate answers stored as a native array per question.
+[MMLU-Pro](https://huggingface.co/datasets/TIGER-Lab/MMLU-Pro) language model evaluation benchmark: 12,032 multiple-choice questions across 14 subjects, with up to 10 answer choices stored as an array per question.
 
 | Property | Value |
 | --- | --- |
@@ -21,8 +21,6 @@ navigation:
 
 <Steps>
   <Step title="Create the benchmark table">
-    Store answer choices in a native `Array(Nullable(String))` column, sort by `(category, question_id)`, and index `question` for fast keyword lookup:
-
     ```sql
     CREATE TABLE mmlu_pro (
         question_id Int64,
@@ -38,9 +36,7 @@ navigation:
     ```
   </Step>
 
-  <Step title="Load all 12,032 questions directly from remote Parquet">
-    Stream the Parquet file straight into `mmlu_pro` in seconds:
-
+  <Step title="Load all 12,032 questions from remote Parquet">
     ```sql
     INSERT INTO mmlu_pro
     SELECT
@@ -53,7 +49,7 @@ navigation:
     FROM url('https://datasets.coordinatordb.com/sample-datasets/ai-search/mmlu-pro/test.parquet');
     ```
 
-    Verify the question count, subjects, and average number of answer options:
+    Verify question count, subject count, and average answer choices:
 
     ```sql
     SELECT
@@ -70,8 +66,8 @@ navigation:
     :::
   </Step>
 
-  <Step title="Inspect subject distribution and search questions by topic">
-    Compare question counts and average choice counts across the largest academic categories:
+  <Step title="Inspect subject distribution and search by topic">
+    Question counts and average choices for the top 10 subjects:
 
     ```sql
     SELECT
@@ -99,7 +95,7 @@ navigation:
     | business | 789 | 9.9 |
     :::
 
-    Search the benchmark for linear algebra and matrix determinant problems:
+    Search questions with `bm25()`:
 
     ```sql
     SELECT
@@ -127,5 +123,5 @@ navigation:
 
 ## Next Steps
 
-- Measure retrieval precision and reranking scores in [Evaluate and Rerank Retrieval Quality in SQL](../../guides/ai-agents/evaluate-and-rerank-retrieval-quality.mdx).
-- Track LLM costs, latency, and evaluation runs in [LLM Observability, Costs, and Latency](../../guides/ai-agents/llm-observability-costs-and-latency.mdx).
+- [Evaluate and Rerank Retrieval Quality in SQL](../../guides/ai-agents/evaluate-and-rerank-retrieval-quality.mdx) — precision and reranking metrics.
+- [LLM Observability, Costs, and Latency](../../guides/ai-agents/llm-observability-costs-and-latency.mdx) — track LLM costs, latency, and evaluation runs.

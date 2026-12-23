@@ -130,6 +130,27 @@ pub const INTERFACE_LOCAL: i64 = 6;
 /** An auxiliary background query. */
 pub const INTERFACE_BACKGROUND: i64 = 9;
 
+/**
+ * Map a numeric [`ClientInfo::interface`] code to its canonical display name matching
+ * `system.running_queries.client_interface`.
+ */
+pub fn interface_name(interface: i64) -> &'static str {
+    match interface {
+        1 => "TCP",
+        2 => "HTTP",
+        3 => "gRPC",
+        4 => "MySQL",
+        5 => "PostgreSQL",
+        6 => "Local",
+        7 => "TCP_Interserver",
+        8 => "Prometheus",
+        9 => "Background",
+        10 => "ArrowFlight",
+        11 => "IcebergRESTCatalog",
+        _ => "Unknown",
+    }
+}
+
 /** Immutable client and query-chain metadata shown by `system.running_queries`. */
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientInfo {
@@ -307,6 +328,70 @@ impl QueryStatus {
     /** The immutable SQL text without an INSERT payload. */
     pub fn query(&self) -> &str {
         &self.info.query
+    }
+
+    /** The normalized SipHash-2-4 fingerprint of this query. */
+    pub fn normalized_query_hash(&self) -> u64 {
+        self.info.normalized_query_hash
+    }
+
+    /** The canonical statement kind (e.g., `"Select"`, `"Insert"`). */
+    pub fn query_kind(&self) -> &'static str {
+        self.info.query_kind
+    }
+
+    /** The client metadata attached to this query. */
+    pub fn client(&self) -> &ClientInfo {
+        &self.info.client
+    }
+
+    /** The query's initial query id (falling back to its own `id`). */
+    pub fn initial_query_id(&self) -> String {
+        if self.info.client.initial_query_id.is_empty() {
+            self.info.id.to_string()
+        } else {
+            self.info.client.initial_query_id.clone()
+        }
+    }
+
+    /** The database selected when the statement began. */
+    pub fn current_database(&self) -> &str {
+        &self.info.current_database
+    }
+
+    /** Non-default and overridden query settings captured at statement start. */
+    pub fn settings(&self) -> &BTreeMap<String, String> {
+        &self.info.settings
+    }
+
+    /** Physical rows read by scan sources so far. */
+    pub fn read_rows(&self) -> u64 {
+        self.read_rows.load(Ordering::Relaxed)
+    }
+
+    /** Uncompressed value bytes read by scan sources so far. */
+    pub fn read_bytes(&self) -> u64 {
+        self.read_bytes.load(Ordering::Relaxed)
+    }
+
+    /** Rows successfully appended to storage so far. */
+    pub fn written_rows(&self) -> u64 {
+        self.written_rows.load(Ordering::Relaxed)
+    }
+
+    /** Uncompressed value bytes successfully appended to storage so far. */
+    pub fn written_bytes(&self) -> u64 {
+        self.written_bytes.load(Ordering::Relaxed)
+    }
+
+    /** Peak tracked statement memory in bytes. */
+    pub fn peak_memory_bytes(&self) -> i64 {
+        signed(self.info.memory.peak())
+    }
+
+    /** Peak concurrent thread count observed for this query. */
+    pub fn peak_threads(&self) -> u64 {
+        self.peak_threads.load(Ordering::Acquire) as u64
     }
 
     /** Attach all worker threads to one physical recovery group. */

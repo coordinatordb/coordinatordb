@@ -3684,6 +3684,124 @@ fn node_touches_user_table(
     }
 }
 
+/**
+ * Collect every table (`"db.table"`, sorted and deduplicated) accessed by `plan`, including
+ * user tables, system tables, temporary tables, DML targets, CTEs, subqueries, and
+ * materialized view delta plans.
+ *
+ * # Returns
+ *
+ * Sorted unique `"database.table"` strings referenced anywhere in `plan`.
+ */
+pub fn collect_plan_tables(plan: &Plan, catalog: &dyn Catalog) -> Vec<String> {
+    let mut set = BTreeSet::new();
+    collect_node_all_tables(&plan.root, catalog, &mut set);
+    for cte in &plan.ctes {
+        match cte {
+            CtePlan::Materialized { body, .. } => collect_node_all_tables(body, catalog, &mut set),
+            CtePlan::Recursive { seed, step, .. } => {
+                collect_node_all_tables(seed, catalog, &mut set);
+                collect_node_all_tables(step, catalog, &mut set);
+            }
+        }
+    }
+    for sub in &plan.subqueries {
+        collect_node_all_tables(&sub.plan, catalog, &mut set);
+    }
+    set.into_iter().collect()
+}
+
+fn format_plan_table(db: DatabaseId, table: &str, catalog: &dyn Catalog) -> String {
+    let db_name = if db == DatabaseId::SYSTEM {
+        "system"
+    } else if db == DatabaseId::TEMPORARY {
+        "_temporary_and_external_tables"
+    } else {
+        catalog.database_name(db).unwrap_or("default")
+    };
+    format!("{db_name}.{table}")
+}
+
+fn collect_insert_tables(ins: &crate::Insert, catalog: &dyn Catalog, out: &mut BTreeSet<String>) {
+    out.insert(format_plan_table(ins.db, &ins.table, catalog));
+    collect_node_all_tables(&ins.source, catalog, out);
+    for mv in &ins.mv_plans {
+        collect_insert_tables(&mv.insert, catalog, out);
+    }
+}
+
+fn collect_node_all_tables(node: &PlanNode, catalog: &dyn Catalog, out: &mut BTreeSet<String>) {
+    match node {
+        PlanNode::SeqScan(s) => {
+            out.insert(format_plan_table(s.db, &s.table, catalog));
+        }
+        PlanNode::SortingKeyScan(s) => {
+            out.insert(format_plan_table(s.db, &s.table, catalog));
+        }
+        PlanNode::SystemTableScan(s) => {
+            out.insert(format!("system.{}", s.table.table().name()));
+        }
+        PlanNode::Insert(ins) => {
+            collect_insert_tables(ins, catalog, out);
+        }
+        PlanNode::InsertFunction(ins) => {
+            collect_node_all_tables(&ins.source, catalog, out);
+        }
+        PlanNode::Update(upd) => {
+            out.insert(format_plan_table(upd.db, &upd.table, catalog));
+            collect_node_all_tables(&upd.input, catalog, out);
+        }
+        PlanNode::Delete(del) => {
+            out.insert(format_plan_table(del.db, &del.table, catalog));
+            collect_node_all_tables(&del.input, catalog, out);
+        }
+        PlanNode::Merge(m) => {
+            out.insert(format_plan_table(m.db, &m.table, catalog));
+            collect_node_all_tables(&m.input, catalog, out);
+            for mv in &m.mv_plans {
+                collect_insert_tables(&mv.insert, catalog, out);
+            }
+        }
+        PlanNode::Explain { scans, probes, .. } => {
+            for scan in scans {
+                out.insert(format_plan_table(scan.db, &scan.table, catalog));
+            }
+            for probe in probes {
+                collect_node_all_tables(probe, catalog, out);
+            }
+        }
+        PlanNode::Filter { input, .. }
+        | PlanNode::Expand { input, .. }
+        | PlanNode::Project { input, .. }
+        | PlanNode::Sort { input, .. }
+        | PlanNode::Limit { input, .. }
+        | PlanNode::Distinct { input, .. }
+        | PlanNode::Loop { input, .. }
+        | PlanNode::Parallel { input } => collect_node_all_tables(input, catalog, out),
+        PlanNode::DistinctOn(d) => collect_node_all_tables(&d.input, catalog, out),
+        PlanNode::LimitBy(lb) => collect_node_all_tables(&lb.input, catalog, out),
+        PlanNode::Fill(f) => collect_node_all_tables(&f.input, catalog, out),
+        PlanNode::Unpivot(u) => collect_node_all_tables(&u.input, catalog, out),
+        PlanNode::Aggregate(a) => collect_node_all_tables(&a.input, catalog, out),
+        PlanNode::Window(w) => collect_node_all_tables(&w.input, catalog, out),
+        PlanNode::Join(j) => {
+            collect_node_all_tables(&j.left, catalog, out);
+            collect_node_all_tables(&j.right, catalog, out);
+        }
+        PlanNode::LateralJoin(lj) => {
+            collect_node_all_tables(&lj.left, catalog, out);
+            if let LateralRight::Subquery(sub) = &lj.right {
+                collect_node_all_tables(sub, catalog, out);
+            }
+        }
+        PlanNode::SetOp(s) => {
+            collect_node_all_tables(&s.left, catalog, out);
+            collect_node_all_tables(&s.right, catalog, out);
+        }
+        _ => {}
+    }
+}
+
 /** Collect every user base table `(db_name, table_name)` referenced in `plan` (lowercase, sorted). */
 pub fn collect_plan_user_tables(plan: &Plan, catalog: &dyn Catalog) -> Vec<(String, String)> {
     let mut set = BTreeSet::new();

@@ -99,20 +99,20 @@ COMMIT;
 - **Snapshot Isolation**: `BEGIN` pins a consistent snapshot so readers never block writers and writers never block readers. Your own uncommitted changes are visible inside the same transaction and hidden from other sessions until `COMMIT`.
 - **Conflict detection**: if two transactions change the same row concurrently, the first to commit wins and the second fails with `TRANSACTION_CONFLICT` and rolls back automatically.
 - **Disconnects**: if a client disconnects before `COMMIT`, the transaction rolls back automatically.
-- **HTTP**: over stateless HTTP, a full transaction (`BEGIN; ...; COMMIT;`) must finish inside one `POST` request.
+- **HTTP**: multi-request transactions require a stateful HTTP session (`session_id`). Over stateless HTTP, `BEGIN; ...; COMMIT;` must complete within a single `POST` request.
 - Maintenance commands (`OPTIMIZE TABLE`, `SYSTEM ...`, `KILL MUTATION`, and `CHANGE TABLE` partition or `REALIZE` / `CLEAR INDEX` commands) cannot run inside an open transaction.
 
 ## Multi-Shard Cluster Transactions
 
-In a cluster, `BEGIN`, `COMMIT`, `ROLLBACK`, `SET TRANSACTION`, and `SAVEPOINT` work across multiple shards just like on a single server. You see your own uncommitted writes across every query, while other sessions see nothing until `COMMIT`:
+In a cluster, `BEGIN`, `COMMIT`, `ROLLBACK`, `SET TRANSACTION`, and `SAVEPOINT` span shards with snapshot isolation:
 
-- **Lazy shard enlistment**: `BEGIN` starts only the local MVCC transaction in O(1) with zero remote RPCs and pins the cluster topology snapshot. Remote shard primaries are enlisted on demand when a statement first touches them (replaying any active `SAVEPOINT`s and applying the current `READ ONLY` / `READ WRITE` access mode). Each remote shard pins its MVCC snapshot on first access and holds it for the remainder of the transaction; unreachable shards that a transaction never touches do not block `BEGIN` or `COMMIT`.
-- **Fast paths when possible**: read-only transactions and writes touching only one shard finish directly without Raft overhead and without contacting untouched shards.
-- **Atomic commits across shards**: when a transaction modifies multiple shards, CoordinatorDB runs a two-phase commit (2PC) and saves the final commit/abort decision in the built-in Raft metastore. If a shard crashes mid-commit, it automatically checks the metastore on startup and finishes or rolls back cleanly.
-- **Autocommit multi-shard writes**: when `<cluster><defaults><on_node_error>fail</on_node_error></defaults></cluster>` is set, standalone `UPDATE`, `DELETE`, and `TRUNCATE` statements across shards automatically run inside an atomic 2PC transaction.
-- **No persistent DDL inside cluster transactions**: in a cluster, permanent `CREATE`, `CHANGE`, `DROP`, and `RENAME` statements cannot run inside `BEGIN ... COMMIT` (`INVALID_TRANSACTION_STATE`). Session `TEMPORARY` tables and views still work.
-- **If Raft quorum is lost during commit**: `COMMIT` returns `DISTRIBUTED_TX_OUTCOME_UNKNOWN` (`5012`); once quorum is restored, shards automatically resolve the transaction from the metastore.
-- **Monitoring**: view active cluster transactions and their currently enlisted participants with `SELECT * FROM system.distributed_transactions;`.
+- **Lazy shard enlistment**: `BEGIN` starts the local MVCC transaction in O(1) with zero remote RPCs and pins the cluster topology snapshot. Remote shard primaries are enlisted on first access (replaying active `SAVEPOINT`s and `READ ONLY` / `READ WRITE` mode) and pin their MVCC snapshot for the transaction. Untouched unreachable shards do not block `BEGIN` or `COMMIT`.
+- **Fast paths**: read-only transactions and single-shard writes commit without Raft overhead or contacting untouched shards.
+- **Atomic multi-shard commits**: multi-shard writes use two-phase commit (2PC) with the commit/abort decision persisted in the Raft metastore. Recovering shards resolve in-flight transactions from the metastore on startup.
+- **Autocommit multi-shard writes**: when `<cluster><defaults><on_node_error>fail</on_node_error></defaults></cluster>` is set, standalone `UPDATE`, `DELETE`, and `TRUNCATE` statements across shards run inside an atomic 2PC transaction.
+- **DDL restriction**: persistent `CREATE`, `CHANGE`, `DROP`, and `RENAME` statements cannot run inside a cluster transaction (`INVALID_TRANSACTION_STATE`). Session `TEMPORARY` tables and views are allowed.
+- **Quorum loss during commit**: `COMMIT` returns `DISTRIBUTED_TX_OUTCOME_UNKNOWN` (`5012`); shards resolve the transaction from the metastore once quorum returns.
+- **Monitoring**: query `SELECT * FROM system.distributed_transactions;` to inspect active cluster transactions and enlisted participants.
 
 ## See Also
 

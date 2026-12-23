@@ -8,18 +8,14 @@ navigation:
 
 # Create Custom Aggregate Functions
 
-Built-in aggregates like `sum` and `avg` cover most reporting, but sometimes you need a domain-specific rollup — like a weighted score, a missing-value counter, or a custom bounded metric. CoordinatorDB lets you write **SQL aggregate functions (UDAFs)** directly in SQL with no external runtime.
+Define native SQL user-defined aggregate functions (UDAFs) with four clauses:
 
-Every custom aggregate is built from four small pieces:
+- **`INIT`**: constant initial accumulator value for an empty group.
+- **`STEP`**: folds one input row into the accumulator.
+- **`MERGE`**: combines two accumulators (for parallel workers and external spill).
+- **`FINALIZE`** (optional): converts the final accumulator into the return value (defaults to `state`).
 
-- **`INIT`** — the starting accumulator value for an empty group (must be a constant).
-- **`STEP`** — how to fold one input row into the accumulator.
-- **`MERGE`** — how to combine two accumulators (used when running in parallel across worker threads or spilling to disk).
-- **`FINALIZE`** (optional) — how to turn the final accumulator into the return value.
-
-## 1. Set Up Sample Data
-
-Create a small product reviews table with one missing (`NULL`) rating:
+## Setup
 
 ```sql
 CREATE TABLE reviews (
@@ -37,9 +33,9 @@ INSERT INTO reviews VALUES
     ('Mouse',  2, 5.0, 3.0);
 ```
 
-## 2. Write a Simple Aggregate Using Direct Expressions
+## Direct-Expression Aggregate
 
-For a single-value accumulator, you can use the built-in names `state`, `state1`, `state2`, and your parameter name directly. If `FINALIZE` just returns `state`, you can leave it out:
+For a single-value accumulator, reference `state`, `state1`, `state2`, and the parameter names directly. Omit `FINALIZE` when returning `state` unchanged:
 
 ```sql
 CREATE OR REPLACE FUNCTION total_votes(x Float64)
@@ -63,9 +59,9 @@ ORDER BY product;
 | Mouse | 4 |
 :::
 
-## 3. Track Multiple Values with a `Tuple` State
+## Multi-Field State with `Tuple`
 
-When an aggregate needs more than one running number — such as a weighted average that tracks both `sum(value * weight)` and `sum(weight)` — store a `Tuple` as the state and use lambda syntax (`acc.1`, `acc.2`):
+Use a `Tuple` accumulator with lambda syntax (`acc.1`, `acc.2`) to track multiple running values:
 
 ```sql
 CREATE OR REPLACE FUNCTION weighted_rating(val Float64, wt Float64)
@@ -90,16 +86,12 @@ ORDER BY product;
 | Mouse | 4.5 |
 :::
 
-Notice that Laptop's `NULL` rating on day 3 was ignored automatically (`(4.0 * 2 + 5.0 * 6) / (2 + 6) = 4.75`), without breaking the calculation.
+Laptop's `NULL` rating on day 3 is skipped automatically (`(4.0 * 2 + 5.0 * 6) / (2 + 6) = 4.75`).
 
-## 4. Control `NULL` Handling with `Nullable` Parameters
+## `NULL` Handling with `Nullable` Parameters
 
-How a UDAF reacts to `NULL` inputs depends on its parameter types:
-
-- **Non-`Nullable` parameter (like `val Float64`)**: rows where that argument is `NULL` are skipped before `STEP` runs, matching standard SQL aggregates.
-- **`Nullable(T)` parameter**: `STEP` is called for every row, including `NULL`s, so you can count or handle them yourself.
-
-Here is a session-temporary aggregate that explicitly counts missing ratings:
+- **Non-`Nullable` parameter (e.g., `val Float64`)**: rows with a `NULL` argument are skipped before `STEP`.
+- **`Nullable(T)` parameter**: `STEP` receives every row, including `NULL`s.
 
 ```sql
 CREATE OR REPLACE TEMPORARY FUNCTION count_missing(x Nullable(Float64))
@@ -124,11 +116,11 @@ ORDER BY product;
 | Mouse | 0 |
 :::
 
-If an empty group should return `NULL` instead of `0`, declare `RETURNS Nullable(T)` and start with `INIT = NULL`, then guard `is_null(state)` inside `STEP` and `MERGE`.
+To return `NULL` for an empty group, declare `RETURNS Nullable(T)`, set `INIT = NULL`, and guard `is_null(state)` in `STEP` and `MERGE`.
 
-## 5. Use Custom Aggregates with `FILTER` and `OVER (...)` Windows
+## `FILTER` and `OVER (...)` Windows
 
-Custom aggregates work everywhere built-in aggregates work — including `FILTER (WHERE ...)`, `DISTINCT`, `ROLLUP`, parallel workers, external spill, and window `OVER (...)` frames:
+UDAFs work with `FILTER (WHERE ...)`, `DISTINCT`, `ROLLUP`, parallel workers, external spill, and window `OVER (...)` frames:
 
 ```sql
 SELECT
@@ -154,9 +146,7 @@ ORDER BY product, day;
 | Mouse | 2 | 5 | 4.5 |
 :::
 
-You can also attach `FILTER (WHERE votes >= 2.0)` to narrow which rows feed into the aggregate.
-
-## 6. Inspect and Manage Your Aggregates
+## Inspect and Drop
 
 SQL UDAFs appear in `system.sql_functions` with `function_origin = 'SQLUserDefined'` and `is_aggregate_or_window = 1`:
 

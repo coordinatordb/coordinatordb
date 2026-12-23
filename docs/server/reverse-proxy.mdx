@@ -8,19 +8,16 @@ navigation:
 
 # HTTPS Reverse Proxy
 
-CoordinatorDB's HTTP listener binds only to loopback addresses (`127.0.0.1`, `::1`, or `localhost`). It refuses non-loopback addresses at startup so plaintext HTTP and credentials are never exposed to the network by mistake.
-
-To access HTTP SQL or Playground remotely, terminate HTTPS in a reverse proxy (such as nginx or Caddy) on the same host and forward traffic to `http://127.0.0.1:24702`.
+CoordinatorDB's HTTP listener binds to loopback (`127.0.0.1`, `::1`, or `localhost`) only and rejects non-loopback addresses at startup. To expose HTTP SQL or Playground remotely, terminate HTTPS in a reverse proxy (such as nginx or Caddy) on the same host and forward to `http://127.0.0.1:24702`.
 
 ## Prerequisites
 
-1. **Enable authentication**: configure `<security><users_file>` in `config.xml` first (see [Security](../operations/security/overview.mdx)). Without `users.xml`, loopback requests run as anonymous `default` with full privileges.
-2. **Disable proxy buffering**: disable request and response buffering so streaming `SELECT` downloads and large `INSERT` uploads do not stall or fill proxy disk.
-3. **Allow WebSockets (for Playground)**: Playground tabs connect over WebSocket on `/play/session/<id>/terminal`.
+1. **Enable authentication**: configure `<security><users_file>` in `config.xml` (see [Security](../operations/security/overview.mdx)). Without `users.xml`, loopback requests run as anonymous `default` with full privileges.
+2. **Disable proxy buffering**: turn off request and response buffering so streaming `SELECT` responses and large `INSERT` bodies do not stall or buffer to disk.
+3. **Proxy WebSockets (for Playground)**: forward `Upgrade` and `Connection` headers on `/play/session/<id>/terminal`.
 
 ## Example nginx Configuration
 
-<CodeCallout title="nginx-coordinatordb.conf">
 ```nginx
 server {
     listen 443 ssl http2;
@@ -47,36 +44,23 @@ server {
 }
 ```
 
-<Callout line={9} match="proxy_buffering off" highlight>
-  Don't skip this. With buffering on, large uploads pile up on nginx's disk and streaming queries stall.
-</Callout>
+## Verification
 
-<Callout line={16} match="Upgrade $http_upgrade">
-  Needed for the `/play` Playground terminal, which talks over WebSockets.
-</Callout>
-
-<Callout line={21} match="127.0.0.1:24702">
-  CoordinatorDB refuses non-loopback HTTP binds, so nginx handles HTTPS on `:443` and forwards here.
-</Callout>
-</CodeCallout>
-
-## Verifying the Proxy
-
-Check health without credentials:
+Health check without credentials:
 
 ```bash
 curl -s https://db.example.com/ping
 ```
 
-Run an authenticated query over HTTPS:
+Authenticated query over HTTPS:
 
 ```bash
 curl -s -u alice:secret 'https://db.example.com/?query=SELECT+1'
 ```
 
-## Disable Playground (SQL Only)
+## SQL-Only Mode (Disable Playground)
 
-To expose only the SQL API and `/ping` without `/play`:
+To expose only `/` and `/ping` without `/play`:
 
 ```xml
 <coordinator>

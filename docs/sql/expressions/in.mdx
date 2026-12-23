@@ -8,13 +8,9 @@ navigation:
 
 # IN Operator
 
-The `IN` operator checks whether a value matches any item in a list, an array column, a subquery, or a table.
-
-It returns `1` for a match and `0` when there is no match.
+The `IN` operator checks whether a value matches any item in a list, array column, subquery, or table. It returns `1` for a match and `0` otherwise.
 
 ## IN Value List
-
-Check whether a value is in a list of values:
 
 ```sql
 SELECT 'apple' IN ('apple', 'banana');
@@ -54,7 +50,7 @@ SELECT (1, 'US') IN ((1, 'US'), (2, 'DE'));
 
 ## IN Array Column
 
-You can check whether a value is inside an [`Array`](../data-types/array.mdx) column:
+Check whether a value appears in an [`Array`](../data-types/array.mdx) column:
 
 ```sql
 CREATE TABLE articles (title String, tags Array(String));
@@ -87,7 +83,7 @@ The subquery must return the same number of columns as the left-hand side (1 col
 
 ## IN Table or CTE
 
-You can pass a table or CTE name directly as shorthand for `IN (SELECT * FROM name)`:
+Pass a table or CTE name directly as shorthand for `IN (SELECT * FROM name)`:
 
 ```sql
 CREATE TABLE fruits (name String, price Float64);

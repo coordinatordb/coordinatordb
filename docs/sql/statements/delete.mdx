@@ -8,30 +8,28 @@ navigation:
 
 # DELETE Statement
 
-The `DELETE` statement removes rows from a table.
+`DELETE` removes rows matching a `WHERE` condition. Rows where `WHERE` evaluates to `false` or `NULL` are left untouched.
 
-Only rows where the `WHERE` condition is true are removed. Rows where the condition is false or `NULL` stay in the table.
-
-`WHERE` is always required, so you cannot empty a table by accident.
+`WHERE` is required by default to prevent accidental full-table deletes; set `allow_unfiltered_mutations = 1` to allow `DELETE FROM table_name` without `WHERE`.
 
 ## Examples
 
 The examples below use the `books` and `authors` tables from [SQL Introduction](../introduction.mdx).
 
-Remove one book by title:
+Remove one row:
 
 ```sql
 DELETE FROM books WHERE title = 'Emma';
 ```
 
-Remove rows using another table in a subquery:
+Remove rows using a subquery:
 
 ```sql
 DELETE FROM books
 WHERE author IN (SELECT name FROM authors WHERE country = 'United States');
 ```
 
-Remove rows by joining another table (`USING`) and returning the deleted rows:
+Remove rows by joining another table (`USING`) and return the deleted rows:
 
 ```sql
 DELETE FROM books AS b
@@ -42,7 +40,7 @@ RETURNING b.title, b.author;
 
 ### Deleting in the Background
 
-By default, `DELETE` waits until the rows are removed before returning. On a large table, you can set `wait_for_deletes = 0` to return right away while the server finishes in the background:
+By default, single-table lightweight deletes wait for completion (`wait_for_deletes = 2`). Set `wait_for_deletes = 0` to return immediately while the server finishes in the background (applies to single-table `DELETE` without `WITH`, `USING`, alias, `RETURNING`, subqueries, or active `DELETE` triggers):
 
 ```sql
 DELETE FROM books
@@ -61,28 +59,26 @@ DELETE FROM [database.]table_name [[AS] alias]
 [SETTINGS setting_name = value [, ...]];
 ```
 
-- `table_name [[AS] alias]` — the target table and optional alias.
-- `USING from_item [, ...]` — optional auxiliary tables or subqueries joined to select rows to delete. Each matching target row is deleted at most once.
-- `WHERE condition` — required by default. To run `DELETE FROM table_name` without `WHERE`, explicitly enable `SET allow_unfiltered_mutations = 1` (or pass `SETTINGS allow_unfiltered_mutations = 1`).
-- `RETURNING` — optional projection returning the deleted rows (and any joined `USING` columns).
-- `SETTINGS` — optional per-statement settings such as `wait_for_deletes = 0` or `allow_unfiltered_mutations = 1`.
+- `table_name [[AS] alias]` — target table and optional alias.
+- `USING from_item [, ...]` — auxiliary tables or subqueries joined to select rows to delete. Each matching target row is deleted at most once.
+- `WHERE condition` — required unless `allow_unfiltered_mutations = 1` is enabled (via `SET` or `SETTINGS`).
+- `RETURNING` — returns the deleted rows (and any joined `USING` columns).
+- `SETTINGS` — per-statement settings such as `wait_for_deletes = 0` or `allow_unfiltered_mutations = 1`.
 - Cross-shard `DELETE` with `USING`, `WITH`, alias, or `RETURNING` on distributed tables is rejected with `UNSUPPORTED_FEATURE`.
 
-## Delete All Rows
+## Deleting All Rows
 
-Because `DELETE` always requires `WHERE`, use `TRUNCATE TABLE` to remove every row from a table:
+Prefer `TRUNCATE TABLE` to remove all rows from a table:
 
 ```sql
 TRUNCATE TABLE books;
 ```
 
-You can also run `DELETE FROM books WHERE true;`, though `TRUNCATE TABLE` is faster because it clears the table at once.
+You can also run `DELETE FROM books WHERE true;` or `DELETE FROM books SETTINGS allow_unfiltered_mutations = 1;`, though `TRUNCATE TABLE` is faster.
 
 ## Reclaiming Disk Space
 
-Running `DELETE` does not free disk space right away. CoordinatorDB marks the rows as deleted and hides them from new queries.
-
-Space is freed later when the server merges table files in the background. To free it right away, run `OPTIMIZE TABLE ... FINAL`:
+`DELETE` marks rows as deleted and hides them from new queries without immediately freeing disk space. Space is reclaimed during background part merges, or immediately with `OPTIMIZE TABLE ... FINAL`:
 
 ```sql
 OPTIMIZE TABLE books FINAL;

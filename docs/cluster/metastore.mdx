@@ -8,17 +8,17 @@ navigation:
 
 # Embedded Raft Metastore
 
-CoordinatorDB includes a built-in Raft metastore inside `coordinator-db` (no ZooKeeper or etcd required). It shares the native TCP/TLS port and persists its log and snapshots in `<data_dir>/metastore/`.
+CoordinatorDB embeds a Raft metastore inside `coordinator-db` with no external ZooKeeper or etcd dependency. It shares the native TCP/TLS port and stores its WAL and snapshots in `<data_dir>/metastore/`.
 
 ## Capabilities
 
-- **Consistent schemas everywhere**: every `CREATE`, `CHANGE`, `DROP`, and `RENAME` statement goes through Raft in one agreed order with matching table IDs. If a node was offline during schema changes, it catches up automatically when it comes back.
-- **Add and remove nodes without restarts**: grow or shrink your cluster using plain SQL commands.
-- **Stays fast in large clusters**: only up to `<max_voters>` nodes (default `5`) vote in Raft elections; any extra nodes automatically run as non-voting learners so adding dozens of shards does not slow down consensus.
-- **Automatic failover**: when `<auto_failover>true</auto_failover>` is enabled and a shard primary stops responding for `<failover_timeout_ms>`, the metastore leader promotes the most up-to-date replica automatically.
-- **Safe multi-shard transactions**: stores the final commit/abort decision for multi-shard transactions so recovering nodes always agree on the outcome.
+- **Linearizable catalog DDL**: `CREATE`, `CHANGE`, `DROP`, and `RENAME` statements commit through Raft in a single total order with matching table UUIDs. Offline nodes replay missed entries or install a snapshot upon reconnect.
+- **Online membership changes**: add or remove primary shards and replicas via SQL without restarting existing nodes.
+- **Bounded voting quorum**: at most `<max_voters>` nodes (default `5`) vote in Raft; additional nodes join as non-voting learners.
+- **Automatic failover**: when `<auto_failover>true</auto_failover>` is enabled and a shard primary stops heartbeating for `<failover_timeout_ms>`, the Raft leader promotes the most up-to-date eligible replica.
+- **2PC decision log**: persists final commit/abort outcomes for multi-shard transactions so recovering participants converge on the same decision.
 
-## Managing Nodes and Failover with SQL
+## Managing Nodes and Failover
 
 All [`SYSTEM`](../sql/statements/system.mdx) commands below require `<system>true</system>` or `<admin>true</admin>` in `users.xml`:
 
@@ -32,15 +32,15 @@ SYSTEM ADD NODE 'shard-3-rep-1' ADDRESS '10.0.0.23:24700' SHARD 'shard-3' ROLE R
 -- Remove a node from the cluster
 SYSTEM REMOVE NODE 'shard-3-rep-1';
 
--- Fail over a shard on purpose (auto-pick best replica, or name one explicitly)
+-- Trigger planned shard failover (auto-select best replica, or specify one)
 SYSTEM FAILOVER SHARD 'shard-1';
 SYSTEM FAILOVER SHARD 'shard-1' TO 'shard-1-rep-1';
 
--- Hand Raft leadership to another voting node (useful before maintenance)
+-- Transfer Raft leadership to another voter (for example before maintenance)
 SYSTEM STEP DOWN METASTORE;
 ```
 
-Check the current Raft leader, term, quorum health, and catalog version at any time:
+Inspect Raft leader, term, quorum health, and catalog version via `system.metastore`:
 
 ```sql
 SELECT node_id, role, leader_id, current_term,
@@ -66,25 +66,25 @@ FROM system.metastore;
 </cluster>
 ```
 
-| Tag | Default | Allowed Range | What It Controls |
+| Tag | Default | Allowed Range | Description |
 | --- | --- | --- | --- |
 | `<election_timeout_min_ms>` | `300` | `>= 50` | Minimum wait (ms) before starting a leader election. |
 | `<election_timeout_max_ms>` | `600` | `>= 100`, `> min` | Maximum wait (ms) before starting a leader election. |
-| `<heartbeat_interval_ms>` | `100` | `>= 20` | How often (ms) the leader sends heartbeats. |
-| `<failover_timeout_ms>` | `5000` | `>= 500` | How long (ms) a primary must stay unreachable before automatic failover triggers. |
-| `<max_voters>` | `5` | `>= 1` | Maximum number of voting Raft nodes (extra nodes become non-voting learners). |
-| `<auto_failover>` | `true` | `true` / `false` | Automatically promote the best replica when a shard primary goes down. |
-| `<snapshot_threshold_logs>` | `1000` | `>= 10` | How many Raft log entries trigger a compressed snapshot. |
-| `<rpc_timeout_ms>` | `5000` | `>= 100` | Timeout (ms) for Raft network calls between nodes. |
+| `<heartbeat_interval_ms>` | `100` | `>= 20` | Leader heartbeat interval (ms). |
+| `<failover_timeout_ms>` | `5000` | `>= 500` | Duration (ms) a primary must remain unreachable before automatic failover triggers. |
+| `<max_voters>` | `5` | `>= 1` | Maximum voting Raft members (extra nodes join as non-voting learners). |
+| `<auto_failover>` | `true` | `true` / `false` | Automatically promote the best eligible replica when a shard primary times out. |
+| `<snapshot_threshold_logs>` | `1000` | `>= 10` | Committed Raft log entries before taking a compressed snapshot. |
+| `<rpc_timeout_ms>` | `5000` | `>= 100` | Timeout (ms) for inter-node Raft RPCs. |
 
 ## Related Error Codes
 
-| Error Code | Number | When It Happens |
+| Error Code | Number | Condition |
 | --- | --- | --- |
-| `UNKNOWN_NODE` | `1129` | The node or shard ID does not exist in the cluster. |
-| `NODE_ALREADY_EXISTS` | `1130` | `SYSTEM ADD NODE` used a node ID that is already registered. |
-| `NO_METASTORE_QUORUM` | `5009` | Fewer than half of voting nodes are online, so cluster changes cannot commit. |
-| `NOT_METASTORE_LEADER` | `5010` | A write could not reach or commit on the current Raft leader. |
-| `SHARD_FAILOVER_IN_PROGRESS` | `5011` | The shard is already failing over (or has no eligible replica). Retry shortly. |
+| `UNKNOWN_NODE` | `1129` | Node or shard ID does not exist in the metastore. |
+| `NODE_ALREADY_EXISTS` | `1130` | `SYSTEM ADD NODE` supplied an already registered node ID. |
+| `NO_METASTORE_QUORUM` | `5009` | Fewer than half of voting nodes are online; cluster mutations cannot commit. |
+| `NOT_METASTORE_LEADER` | `5010` | Write could not reach or commit on the current Raft leader. |
+| `SHARD_FAILOVER_IN_PROGRESS` | `5011` | Shard is already failing over or has no eligible replica. |
 
-See [Error Codes Reference](../operations/error-codes.mdx) for all codes.
+See [Error Codes Reference](../operations/error-codes.mdx) for the complete registry.

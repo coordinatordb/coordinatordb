@@ -8,7 +8,7 @@ navigation:
 
 # Benchmarks
 
-CoordinatorDB ships with an end-to-end SQL benchmark runner (`benchmarks/`) plus Criterion microbenchmarks inside individual crates.
+CoordinatorDB includes an end-to-end SQL benchmark runner (`benchmarks/`) and standalone Rust microbenchmarks inside individual crates.
 
 ## Running End-to-End Scenarios
 
@@ -43,7 +43,10 @@ By default, the runner loads 100,000 and 1,000,000 deterministic event rows, per
 | --- | --- | --- |
 | `--rows N[,N...]` | `100000,1000000` | Comma-separated event row counts to benchmark (underscores such as `100_000_000` are accepted). |
 | `--100m` | Off | Run the `100,000,000`-row preset over the seven core scenarios unless `--scenario` is passed. Cannot be combined with `--rows`. |
-| `--duckdb` | Off | Include a persistent on-disk local `duckdb` CLI session in the comparative run (requires `duckdb` on `PATH`). |
+| `--duckdb` | Off | Include a local persistent on-disk `duckdb` CLI session (requires `duckdb` on `PATH`). |
+| `--postgres` | Off | Include a Dockerized PostgreSQL 17 container. |
+| `--questdb` | Off | Include a Dockerized QuestDB 8.2 container. |
+| `--qdrant` | Off | Include a Dockerized Qdrant container for vector and hybrid search suites. |
 | `--warmups N` | `1` | Unmeasured validation runs per scenario (at least `1`). |
 | `--runs N` | `5` | Measured repetitions per scenario. |
 | `--scenario NAME` | All scenarios | Run only named scenario(s); repeatable. |
@@ -51,11 +54,11 @@ By default, the runner loads 100,000 and 1,000,000 deterministic event rows, per
 | `--profile DIR` | Off | Profile scenarios on an isolated CoordinatorDB release server and write profiles to `DIR`. |
 | `--profile-seconds N` | `10` | Sampling duration per profiled scenario. |
 
-For large scales such as `100_000_000` rows, the runner streams deterministic CSV batches (`1,000,000` rows per batch for `events` and `250,000` rows per batch for `wide_events`) using reusable buffers rather than materializing multi-gigabyte CSV files on disk, and skips populating large tables not referenced by the selected scenarios.
+For large scales such as `100_000_000` rows, the runner streams deterministic CSV chunks (`1,000,000` rows per batch for `events`, `250,000` for `wide_events`) without materializing multi-gigabyte CSV files on disk, and skips populating tables unused by the selected scenarios.
 
 ## Profiling CoordinatorDB Directly
 
-Use `--profile` to sample CPU profiles on an isolated CoordinatorDB release server without needing any external containers:
+Sample CPU profiles on an isolated CoordinatorDB release server without external containers:
 
 ```bash
 ./benchmarks/run.sh --profile /tmp/cdb-profiles --scenario group_by --profile-seconds 15

@@ -8,7 +8,7 @@ navigation:
 
 # System Tables and Metadata
 
-CoordinatorDB exposes live metadata and server state through tables in the `system` database. You query them with ordinary SQL `SELECT` statements.
+CoordinatorDB exposes live metadata and server state through 25 read-only virtual tables plus two persistent `MergeColumns` log tables (`system.client_history` and `system.query_log`) in the `system` database.
 
 ## Examples
 
@@ -79,15 +79,15 @@ LIMIT 4;
 | Table | Purpose |
 | --- | --- |
 | `system.database_catalog` | Persistent databases, engines, UUIDs, and paths. |
-| `system.table_catalog` | Tables, views, materialized views (with `destination_*`, `dependent_*`, `definer_name`), and system tables with DDL, keys, and storage totals. |
-| `system.materialized_view_refreshes` | Refresh status, mode, schedule period, timestamps, duration, row counts, retries, and last error for materialized views. |
+| `system.table_catalog` | Tables, views, materialized views, and system tables with DDL, keys, dependencies, and storage totals. |
+| `system.materialized_view_refreshes` | Materialized view refresh mode, schedule, status, row counts, duration, retries, and last error. |
 | `system.column_catalog` | Columns, data types, defaults, collations, sizes, and key flags. |
-| `system.sequences` | Persistent and temporary sequences, bounds, and current counter state. |
-| `system.triggers` | Persistent and session-scoped SQL triggers attached to tables, with timing, events, granularity, and enabled state. |
-| `system.procedures` | Persistent SQL stored procedures with parameter signatures, parameter counts, and canonical `CREATE PROCEDURE` definitions. |
+| `system.sequences` | Persistent and temporary sequences, bounds, and counter state. |
+| `system.triggers` | Persistent and session-scoped SQL triggers with timing, events, granularity, and enabled state. |
+| `system.procedures` | Persistent SQL stored procedures, parameter signatures, and `CREATE PROCEDURE` definitions. |
 | `system.sql_functions` | Built-in and user-defined SQL functions with summaries. |
 | `system.source_functions` | Built-in table functions used in `FROM` (`file`, `url`, `numbers`, etc.). |
-| `system.data_formats` | Built-in input and output data formats and their capabilities. |
+| `system.data_formats` | Built-in input and output data formats and capabilities. |
 
 ### Storage and Mutations
 
@@ -95,29 +95,30 @@ LIMIT 4;
 | --- | --- |
 | `system.data_parts` | Active and inactive `MergeColumns` disk parts, row counts, byte sizes, and marks. |
 | `system.table_changes` | Pending, running, finished, and failed `CHANGE TABLE` mutations. |
-| `system.storage_cache` | Live local NVMe/SSD block cache and remote S3 / Cloudflare R2 I/O counters (`hits`, `misses`, `evictions`, `remote_get_*`, `remote_put_*`, `single_flight_dedups`). |
-| `system.storage_connections` | Named external AWS S3 and Cloudflare R2 connections declared under `<connections>` in `config.xml` (endpoint, bucket, prefix, region/account, auth mode, read-only flag, and concurrency/timeout limits; secrets are never exposed). |
-| `system.storage_targets` | Configured local and remote object-storage (`S3`, `R2`) disks, URIs/paths, metadata store kinds, cache directories, and capacity. |
-| `system.placement_policies` | Configured storage placement policies and their ordered volume tiers (`hot -> cold`). |
+| `system.storage_cache` | Local block cache and remote S3 / Cloudflare R2 I/O counters (`hits`, `misses`, `evictions`, `remote_get_*`, `remote_put_*`). |
+| `system.storage_connections` | Named external S3 / R2 connections from `<connections>` in `config.xml` (secrets are never exposed). |
+| `system.storage_targets` | Configured local and remote object-storage (`S3`, `R2`) disks, paths/URIs, cache directories, and capacity. |
+| `system.placement_policies` | Configured storage placement policies and volume tiers (`hot -> cold`). |
 
 ### Sessions, Queries, and Cluster State
 
 | Table | Purpose |
 | --- | --- |
-| `system.async_inserts` | Live `Collecting`/`Flushing` async insert buckets and recent `Completed`/`Failed` flush history (`bucket_id`, `database`, `table`, `table_id`, `metadata_revision`, `status`, `entries`, `rows`, `bytes`, `first_update`, `last_update`, `flush_trigger`, `flush_duration_ms`, `error_code`, `error_message`). |
-| `system.running_queries` | Currently running queries, elapsed time, memory use, and progress. |
-| `system.transactions` | Currently open local explicit transactions, access modes, and savepoints. |
-| `system.distributed_transactions` | Currently active cluster-wide 2PC transactions (`gtx_id`, coordinator, state, mode, participants, dirty participants, savepoints). |
-| `system.client_connections` | Active native TCP and HTTP client connections (scoped to the current user without `<system>` privilege). |
-| `system.client_history` | Persistent interactive CLI command history (a writable `MergeColumns` log table). |
-| `system.errors` | Error counters and last error messages since server start (set `system_events_show_zero_values = 1` to include zero-count codes). |
-| `system.nodes` | Configured and dynamic cluster nodes, shards, replicas, disk usage, epoch, `metastore_role`, `catalog_version`, and health status. |
-| `system.metastore` | Embedded Raft metastore consensus state: `node_id`, `raft_id`, `role`, `leader_id`, `current_term`, log/commit indexes, catalog/topology versions, voters/learners counts, and `quorum_healthy`. |
-| `system.replication_status` | Live primary-to-replica replication streams, epoch/LSN progress, lag, and errors. |
+| `system.async_inserts` | Active `Collecting`/`Flushing` async insert buckets and recent `Completed`/`Failed` flush history. |
+| `system.running_queries` | Currently executing queries, elapsed time, memory use, and progress. |
+| `system.transactions` | Open local explicit transactions, access modes, and savepoints. |
+| `system.distributed_transactions` | Active cluster-wide 2PC transactions, coordinators, participants, states, and savepoints. |
+| `system.client_connections` | Active native TCP and HTTP connections (scoped to current user without `<system>` privilege). |
+| `system.client_history` | Persistent interactive CLI command history (writable `MergeColumns` table). |
+| `system.query_log` | Persistent completed-query telemetry (`status`, duration, errors, I/O counters, peak memory/threads, `used_tables`, `query_settings`) stored as a `MergeColumns` table with `TTL`. |
+| `system.errors` | Error counters and last messages since server start (`system_events_show_zero_values = 1` includes zeros). |
+| `system.nodes` | Cluster nodes, shards, replicas, disk usage, epoch, metastore role, catalog version, and health. |
+| `system.metastore` | Embedded Raft metastore state: node/leader IDs, role, term, log/commit indexes, catalog/topology versions, and `quorum_healthy`. |
+| `system.replication_status` | Primary-to-replica replication streams, epoch/LSN progress, lag, and errors. |
 
 ## Notes
 
 - Both `system` and every `system.*` table name are **lowercase and case-sensitive** (`system.table_catalog`, not `SYSTEM.TABLE_CATALOG`).
-- All virtual system tables are read-only; only `system.client_history` is a persistent `MergeColumns` log table.
+- All virtual system tables are read-only; `system.client_history` and `system.query_log` are persistent `MergeColumns` log tables that support `TRUNCATE`, `DROP`, `OPTIMIZE`, `CHANGE TABLE ... MODIFY TTL`, and `SYSTEM FLUSH LOGS`.
 - Filter by `database_name` and `table_name` (or `object_name`) when querying catalog or part tables so CoordinatorDB only inspects matching tables.
 - For quick schema checks, you can also use [`SHOW`](../statements/show.mdx) and [`DESCRIBE`](../statements/describe.mdx).

@@ -1,6 +1,6 @@
 ---
 title: "Tune a Slow Query Step by Step"
-description: "Walk through a practical optimization workflow: read EXPLAIN, fix your ORDER BY key, add skipping indexes and projections, and cap memory safely."
+description: "Optimize slow queries using EXPLAIN, ORDER BY key alignment, skipping indexes, projections, part compaction, and memory spill limits."
 language: en
 navigation:
   label: "Tune a Slow Query"
@@ -8,11 +8,7 @@ navigation:
 
 # Tune a Slow Query Step by Step
 
-When a query takes seconds instead of milliseconds, you do not have to guess why. Follow this five-step checklist from cheapest check to biggest win.
-
-## Step 1. See What the Query Actually Scans (`EXPLAIN`)
-
-Suppose we have an events table sorted only by `id`, and a dashboard filters by `tenant_id` and `status`:
+## Step 1. Inspect the Plan with `EXPLAIN`
 
 ```sql
 CREATE TABLE events (
@@ -30,14 +26,12 @@ WHERE tenant_id = 42 AND status = 'paid'
 GROUP BY status;
 ```
 
-Look closely at the `EXPLAIN` output:
+- If `tenant_id` is not at the front of `ORDER BY`, the scan reads every granule.
+- Replace `SELECT *` with only the columns needed so unread columns are skipped.
 
-- If `tenant_id` is **not** at the start of `ORDER BY`, CoordinatorDB has to scan every granule in the table.
-- If you see `SELECT *` in your app's query, replace it with just the columns you actually display — reading 3 columns instead of 40 cuts disk I/O dramatically.
+## Step 2. Align `ORDER BY` with Frequent Filters
 
-## Step 2. Put Your Most Common Filter First in `ORDER BY`
-
-In `MergeColumns`, the primary key index comes straight from `ORDER BY`. Put your most frequent equality filter first, and your time range second:
+In `MergeColumns`, the primary index follows `ORDER BY`. Place frequent equality filters first and range columns second:
 
 ```sql
 CREATE TABLE events_fast (
@@ -49,11 +43,9 @@ CREATE TABLE events_fast (
 ) ORDER BY (tenant_id, created_at, id);
 ```
 
-Now any query with `WHERE tenant_id = 42 AND created_at >= ...` jumps straight to the matching granules.
+## Step 3. Add Skipping Indexes for Secondary Filters
 
-## Step 3. Add a Skipping Index for Secondary Filter Columns
-
-What if you cannot change `ORDER BY`, or queries also filter on `status` or `created_at`? Add a data skipping index and build it for existing rows with `REALIZE INDEX`:
+Add skipping indexes for non-leading filter columns and backfill existing parts with `REALIZE INDEX`:
 
 ```sql
 CREATE INDEX idx_status ON events_fast (status) TYPE set(16) GRANULARITY 1;
@@ -63,15 +55,15 @@ CHANGE TABLE events_fast REALIZE INDEX idx_status SETTINGS wait_for_mutations = 
 CHANGE TABLE events_fast REALIZE INDEX idx_created SETTINGS wait_for_mutations = 2;
 ```
 
-Run `EXPLAIN` again and confirm `Index ...: granules X -> Y` actually shrinks `Y` well below `X`.
+Verify pruning in `EXPLAIN` (`Index ...: granules X -> Y`):
 
-- Use `minmax` for dates and numbers (`<`, `>`, `BETWEEN`).
-- Use `set(N)` for low-cardinality columns (`status`, `country`).
-- Use `bloom_filter` for high-cardinality exact lookups (`request_id`, `email`).
+- `minmax`: dates and numbers (`<`, `>`, `BETWEEN`).
+- `set(N)`: low-cardinality columns (`status`, `country`).
+- `bloom_filter`: high-cardinality exact lookups (`request_id`, `email`).
 
-## Step 4. Add a `PROJECTION` for a Second Access Pattern
+## Step 4. Add a `PROJECTION` for Alternate Access Patterns
 
-If one dashboard queries by `(tenant_id, created_at)` while another always sums totals by `status`, add a `PROJECTION` so CoordinatorDB keeps a pre-aggregated copy inside every part and picks it automatically:
+For repeated aggregations or secondary sort orders, add and materialize a `PROJECTION`:
 
 ```sql
 CHANGE TABLE events_fast
@@ -85,7 +77,7 @@ CHANGE TABLE events_fast REALIZE PROJECTION by_status SETTINGS wait_for_mutation
 
 ## Step 5. Check Part Fragmentation and Memory Caps
 
-Too many tiny parts (from thousands of single-row `INSERT`s) slow down every scan. Check active part counts:
+Inspect active part counts:
 
 ```sql
 SELECT table_name, count() AS active_parts, sum(row_count) AS rows
@@ -95,13 +87,13 @@ GROUP BY table_name
 ORDER BY active_parts DESC;
 ```
 
-If a table has hundreds of tiny parts, batch future inserts (thousands of rows per `INSERT`) and compact existing parts once:
+If active parts are fragmented from small inserts, batch future writes and compact existing parts once:
 
 ```sql
 OPTIMIZE TABLE events_fast FINAL;
 ```
 
-And if a huge `ORDER BY` or `GROUP BY` runs out of RAM, cap query memory and let CoordinatorDB spill to fast disk cleanly instead of failing:
+Cap per-query RAM and enable external disk spilling for large `ORDER BY` or `GROUP BY` queries:
 
 ```sql
 SET max_query_memory = 2147483648;    -- 2 GiB cap per query
@@ -109,7 +101,7 @@ SET max_sort_memory = 536870912;      -- spill ORDER BY above 512 MiB
 SET max_group_by_memory = 536870912;  -- spill GROUP BY above 512 MiB
 ```
 
-Check live slow queries and their current memory usage anytime:
+Monitor active slow queries in `system.running_queries`:
 
 ```sql
 SELECT query_id, elapsed_seconds, memory_bytes

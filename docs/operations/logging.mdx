@@ -98,3 +98,26 @@ Example records:
 | `error_code` | Errors only | Error code name (for example `UNKNOWN_TABLE` or `ACCESS_DENIED`). |
 
 `<audit_log>` is append-only and does not rotate automatically. Use a system tool such as `logrotate` if audit logs grow large.
+
+## Query Telemetry Table (`system.query_log`)
+
+For SQL-queryable performance and error history, CoordinatorDB also records every completed query into the persistent `MergeColumns` table `system.query_log` (enabled by default with a 14-day `TTL`). Unlike `<logger>` text files or `<audit_log>` (which omits SQL), `system.query_log` stores timing, outcome (`ok`, `error`, `cancelled`, `timeout`), secret-redacted SQL without `INSERT` payloads, I/O and memory metrics, `used_tables`, and non-default `query_settings`.
+
+Configure buffering, retention, slow-query filtering, and memory bounds under `<query_log>` in `config.xml`:
+
+```xml
+<coordinator>
+  <query_log>
+    <enabled>true</enabled>
+    <flush_interval_ms>7500</flush_interval_ms>
+    <flush_batch_size>1024</flush_batch_size>
+    <max_buffer_rows>16384</max_buffer_rows>
+    <ttl_days>14</ttl_days>
+    <min_duration_ms>0</min_duration_ms>
+    <log_internal_queries>false</log_internal_queries>
+    <max_query_text_bytes>65536</max_query_text_bytes>
+  </query_log>
+</coordinator>
+```
+
+See [Monitor CoordinatorDB with System Tables](../guides/security/monitor-coordinatordb-with-system-tables.mdx#persistent-query-history-systemquery_log) for the full 29-column schema, example queries, and RBAC rules.

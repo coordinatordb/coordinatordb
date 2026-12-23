@@ -1,6 +1,6 @@
 ---
 title: "Tune BM25 Relevance and Combine with Regex"
-description: "Adjust BM25 k1 and b parameters on full_text indexes and combine full-text search with regex functions to match SKUs, error codes, and patterns."
+description: "Configure BM25 k1 and b parameters on full_text indexes and pair bm25() with regex functions to match and extract structured codes."
 language: en
 navigation:
   label: "Tune BM25 & Regex"
@@ -8,20 +8,18 @@ navigation:
 
 # Tune BM25 Relevance and Combine with Regex
 
-Default BM25 settings work well for blog posts and documentation, but short product titles, log messages, and SKU codes behave differently. You can tune BM25's `k1` and `b` parameters directly in your `full_text` index, and pair `bm25()` with regex functions when exact code patterns matter.
+Tune BM25's `k1` and `b` parameters on `full_text` indexes for short or variable-length fields, and combine `bm25()` with regex functions when filtering or extracting structured patterns such as SKUs or error codes.
 
-## 1. How `k1` and `b` Shape BM25 Scores
+## 1. BM25 `k1` and `b` Parameters
 
-The `full_text` index accepts two optional tuning numbers: `full_text('simple', k1, b)` (requires `k1 >= 0` and `0 <= b <= 1`).
+`full_text('simple', k1, b)` accepts `k1 >= 0` and `0 <= b <= 1`:
 
-| Parameter | Default | What It Controls | When to Raise or Lower It |
+| Parameter | Default | Effect | Tuning Guidance |
 | --- | ---: | --- | --- |
-| `k1` | `1.2` | Term frequency saturation (how much repeating a word helps) | **Lower** (`0.5`–`1.0`) for short fields where one mention is enough. **Raise** (`1.5`–`2.0`) for long docs where repeated mentions signal stronger relevance. |
-| `b` | `0.75` | Document length normalization (how much longer text is penalized) | **Lower** (`0.0`–`0.4`) for titles, tags, or logs where length should not penalize a match. **Keep high** (`0.75`–`0.9`) for long articles. |
+| `k1` | `1.2` | Term-frequency saturation | Lower (`0.5`–`1.0`) for short fields; raise (`1.5`–`2.0`) for long documents where repeated terms add relevance. |
+| `b` | `0.75` | Document-length normalization | Lower (`0.0`–`0.4`) for titles, tags, or logs where length should not penalize matches; keep `0.75`–`0.9` for long articles. |
 
-## 2. Create a Tuned `full_text` Index
-
-For a support-ticket table with short, uneven messages, lowering `b` prevents a helpful detailed ticket from losing to a one-line message just because it is longer:
+## 2. Create or Reconfigure a Tuned `full_text` Index
 
 ```sql
 CREATE TABLE tickets (
@@ -38,7 +36,7 @@ INSERT INTO tickets VALUES
     (4, 'Login issue',    'Password reset link expired before login with code ERR-4010');
 ```
 
-To change `k1` or `b` on an existing index, drop it, recreate it with the new parameters, and backfill existing parts:
+To change `k1` or `b` on an existing index, drop it, recreate it, and backfill existing parts:
 
 ```sql
 DROP INDEX idx_details ON tickets;
@@ -46,11 +44,9 @@ CREATE INDEX idx_details ON tickets (details) TYPE full_text('simple', 1.5, 0.25
 CHANGE TABLE tickets REALIZE INDEX idx_details SETTINGS wait_for_mutations = 2;
 ```
 
-## 3. Combine Full-Text Search with Regex for Codes and SKUs
+## 3. Combine `bm25()` with Regex Filtering
 
-Keyword search is fast for human words like `"checkout"` or `"timeout"`, while regular expressions shine for structured patterns like `ERR-5042`, `ORD-9910`, or version numbers.
-
-Use `bm25()` to narrow and rank candidates by keywords, and add `regex_matches()` (or `REGEXP`) in `WHERE` to enforce an exact code pattern:
+Use `bm25()` to retrieve and rank keyword candidates, and filter by regex pattern with `regex_matches()` or `REGEXP`:
 
 ```sql
 SELECT
@@ -66,11 +62,11 @@ LIMIT 5;
 ::: sql-output
 | id | subject | score |
 | ---: | --- | ---: |
-| 2 | Timeout alert | 1.294 |
-| 1 | Checkout error | 0.471 |
+| 2 | Timeout alert | 1.913 |
+| 1 | Checkout error | 0.676 |
 :::
 
-Need case-insensitive regex matching? Add `(?i)` at the start of the pattern:
+Prefix the pattern with `(?i)` for case-insensitive matching:
 
 ```sql
 SELECT id, subject
@@ -80,9 +76,9 @@ ORDER BY bm25(details, 'checkout refund') DESC
 LIMIT 5;
 ```
 
-## 4. Extract Matched Codes from Search Results
+## 4. Extract Matched Patterns
 
-Once you find the relevant rows, pull the exact SKU, order ID, or error code straight into its own column using `regex_extract()` or `regex_extract_all()`:
+Extract structured codes from matching rows with `regex_extract()` or `regex_extract_all()`:
 
 ```sql
 SELECT
@@ -99,10 +95,11 @@ LIMIT 5;
 ::: sql-output
 | id | error_code | order_id | score |
 | ---: | --- | --- | ---: |
-| 1 | ERR-5042 | ORD-9910 | 0.618 |
-| 2 | ERR-5042 |  | 0.542 |
-| 4 | ERR-4010 |  | 0.105 |
+| 2 | ERR-5042 |  | 0.699 |
+| 1 | ERR-5042 | ORD-9910 | 0.676 |
 :::
+
+Row `4` matches `REGEXP 'ERR-\d+'` but is excluded because its `details` text contains neither `'checkout'` nor `'error'`.
 
 ## See Also
 
@@ -110,4 +107,3 @@ LIMIT 5;
 - [Search Across Multiple Columns](./search-across-multiple-columns.mdx)
 - [Regular Expression Functions](../../sql/functions/regular-expressions.mdx)
 - [Indexes](../../sql/indexes.mdx)
-- [CREATE INDEX Statement](../../sql/statements/create-index.mdx)

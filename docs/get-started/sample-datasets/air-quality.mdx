@@ -1,6 +1,6 @@
 ---
 title: "Urban Air Quality Sensors"
-description: "Select and load an Excel worksheet directly from inside a multi-file remote ZIP archive into CoordinatorDB to analyze urban pollution cycles."
+description: "Load an Excel worksheet from a remote ZIP archive into CoordinatorDB and analyze hourly urban pollution readings."
 language: en
 navigation:
   label: "Urban Air Quality"
@@ -8,7 +8,7 @@ navigation:
 
 # Urban Air Quality Sensors
 
-The [UCI Air Quality](https://archive.ics.uci.edu/dataset/360/air+quality) dataset records **9,357 hourly readings** from a multi-sensor gas analyzer deployed near a busy Italian road between March 2004 and April 2005 — measuring carbon monoxide (CO), benzene, nitrogen oxides (NOx / NO₂), temperature, and humidity. The remote `.zip` archive bundles both `AirQualityUCI.csv` and `AirQualityUCI.xlsx`; CoordinatorDB selects the Excel workbook inside the archive using the `::` archive member syntax.
+[UCI Air Quality](https://archive.ics.uci.edu/dataset/360/air+quality) contains 9,357 hourly multi-sensor gas readings (CO, benzene, NOx, NO₂, temperature, humidity) recorded in Italy from March 2004 to April 2005. The `.zip` archive bundles `AirQualityUCI.csv` and `AirQualityUCI.xlsx`; CoordinatorDB selects the Excel file with `::` archive member syntax.
 
 | Property | Value |
 | --- | --- |
@@ -21,8 +21,6 @@ The [UCI Air Quality](https://archive.ics.uci.edu/dataset/360/air+quality) datas
 
 <Steps>
   <Step title="Create the air quality table">
-    Sort readings chronologically by `(reading_date, reading_hour)`:
-
     ```sql
     CREATE TABLE air_quality (
         reading_date Date32,
@@ -39,8 +37,8 @@ The [UCI Air Quality](https://archive.ics.uci.edu/dataset/360/air+quality) datas
     ```
   </Step>
 
-  <Step title="Load the Excel workbook from inside the ZIP archive">
-    Use `archive_url :: member_name` to read `AirQualityUCI.xlsx` directly out of `air-quality.zip` without downloading or extracting:
+  <Step title="Load the Excel workbook from the ZIP archive">
+    Select `AirQualityUCI.xlsx` from `air-quality.zip` with `archive_url :: member_name`:
 
     ```sql
     INSERT INTO air_quality
@@ -57,7 +55,7 @@ The [UCI Air Quality](https://archive.ics.uci.edu/dataset/360/air+quality) datas
     WHERE Date IS NOT NULL;
     ```
 
-    Verify the loaded hours and date coverage:
+    Verify row count and date range:
 
     ```sql
     SELECT
@@ -74,8 +72,8 @@ The [UCI Air Quality](https://archive.ics.uci.edu/dataset/360/air+quality) datas
     :::
   </Step>
 
-  <Step title="Filter missing sensor sentinels and find peak rush hours">
-    Missing readings in this dataset are encoded as `-200`. Filter them out per metric with `FILTER (WHERE ...)` to track monthly averages:
+  <Step title="Filter missing sentinels and rank peak hours">
+    Missing readings are encoded as `-200`. Exclude them per metric with `FILTER (WHERE ...)` for monthly averages:
 
     ```sql
     SELECT
@@ -103,7 +101,7 @@ The [UCI Air Quality](https://archive.ics.uci.edu/dataset/360/air+quality) datas
     | 2004-10-01 | 744 | 2.72 | 89.8 | 20.5 |
     :::
 
-    Rank the hours of the day with the highest carbon monoxide, benzene, and NO₂ levels — evening and morning commuter rush hours stand out immediately:
+    Rank hours of the day by average CO, benzene, and NO₂:
 
     ```sql
     SELECT
@@ -134,5 +132,5 @@ The [UCI Air Quality](https://archive.ics.uci.edu/dataset/360/air+quality) datas
 
 ## Next Steps
 
-- Learn more about querying files inside `.zip`, `.tar.gz`, and `.7z` archives in [Data Sources](../../sql/formats/data-sources.mdx).
-- Handle sensor gaps and interpolation in [Fill Missing Gaps with Staleness Limits](../../guides/time-series/fill-missing-gaps-with-staleness.mdx).
+- [Data Sources](../../sql/formats/data-sources.mdx) — query files inside `.zip`, `.tar.gz`, and `.7z` archives.
+- [Fill Missing Gaps with Staleness Limits](../../guides/time-series/fill-missing-gaps-with-staleness.mdx) — sensor gap filling and interpolation.

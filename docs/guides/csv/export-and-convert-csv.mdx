@@ -1,6 +1,6 @@
 ---
 title: "Export and Convert CSV and TSV"
-description: "Export query results to CSV or TSV with headers, pipe output through shell tools, and convert CSV files straight to Parquet."
+description: "Export query results to CSV or TSV, stream through compression pipes, and convert CSV files to Parquet."
 language: en
 navigation:
   label: "Export & Convert CSV"
@@ -8,25 +8,25 @@ navigation:
 
 # Export and Convert CSV and TSV
 
-Exporting data from CoordinatorDB is as simple as adding a `FORMAT` clause to any `SELECT` query. You can write spreadsheets for teammates, pipe rows into command-line tools, or convert bulky CSV files into compact Parquet files in one step.
+Add a `FORMAT` clause (or `--format`) to any `SELECT` query to write CSV or TSV output, pipe through shell compressors, or convert CSV files directly to Parquet.
 
-## 1. Export a Query to CSV or TSV
+## Export to CSV or TSV
 
-Add `FORMAT csv_with_column_names` (or `tsv_with_column_names` for tab-separated output) and redirect stdout to a file:
+Redirect `csv_with_column_names` or `tsv_with_column_names` output to a file:
 
 ```bash
-# Export to CSV with a header row
+# CSV with header row
 coordinator-db --query \
   "SELECT id, customer, amount FROM orders ORDER BY id FORMAT csv_with_column_names" \
   > orders.csv
 
-# Export to TSV with a header row
+# TSV with header row
 coordinator-db --query \
   "SELECT id, customer, amount FROM orders ORDER BY id FORMAT tsv_with_column_names" \
   > orders.tsv
 ```
 
-The resulting `orders.csv` quotes text fields cleanly and uses `\N` for `NULL` values:
+Output quotes strings and writes `\N` for `NULL`:
 
 ```text
 "id","customer","amount"
@@ -35,7 +35,7 @@ The resulting `orders.csv` quotes text fields cleanly and uses `\N` for `NULL` v
 3,"Carol",85.25
 ```
 
-You can also choose the output format with the CLI flag `--format` instead of writing `FORMAT` inside the SQL string:
+Or specify the format via CLI `--format`:
 
 ```bash
 coordinator-db --format csv_with_column_names \
@@ -43,11 +43,11 @@ coordinator-db --format csv_with_column_names \
   > orders.csv
 ```
 
-> Redirect CSV and headered TSV exports to a file or pipe. CoordinatorDB blocks raw CSV and headered TSV output on interactive terminals so embedded control characters or raw bytes do not scramble your screen.
+> Redirect CSV and headered TSV outputs to a file or pipe. The CLI rejects `csv`, `csv_with_column_names`, `csv_with_column_names_and_types`, `tsv_with_column_names`, and `tsv_with_column_names_and_types` on interactive terminals.
 
-## 2. Export with Exact Column Types for Round-Trips
+## Export with Column Types
 
-If you plan to load an exported CSV back into CoordinatorDB later, use `csv_with_column_names_and_types` (or `tsv_with_column_names_and_types`). It writes the SQL type of every column on row 2 so nothing needs to be guessed on reload:
+Use `csv_with_column_names_and_types` or `tsv_with_column_names_and_types` to write SQL types on row 2 for lossless reloads:
 
 ```bash
 coordinator-db --query \
@@ -62,38 +62,31 @@ coordinator-db --query \
 2,"Bob",19
 ```
 
-## 3. Stream Through Terminal Pipes
-
-Because `coordinator-db` writes results to stdout and reads `INSERT` payloads from stdin, you can chain it with standard shell tools without creating uncompressed temporary files.
-
-Compress a large export on the fly with `zstd` or `gzip`:
+## Stream Through Compression Pipes
 
 ```bash
-# Export directly to a Zstandard-compressed CSV
+# Zstandard-compressed CSV
 coordinator-db --query "SELECT * FROM orders ORDER BY id FORMAT csv_with_column_names" \
   | zstd > orders.csv.zst
 
-# Export directly to a gzip-compressed TSV
+# Gzip-compressed TSV
 coordinator-db --query "SELECT * FROM orders ORDER BY id FORMAT tsv_with_column_names" \
   | gzip > orders.tsv.gz
-```
 
-Stream a compressed file straight into a table on another machine:
-
-```bash
+# Reload compressed CSV via stdin
 zstdcat orders.csv.zst \
   | coordinator-db --query "INSERT INTO orders FORMAT csv_with_column_names"
 ```
 
-Preview the first few rows of a tab-separated export directly in your terminal with `tsv` (which is allowed on interactive terminals) or pipe through `head`:
+`tsv` (without headers) is terminal-friendly and can be previewed directly or piped to `head`:
 
 ```bash
 coordinator-db --query "SELECT id, customer, amount FROM orders ORDER BY id FORMAT tsv" | head -n 5
 ```
 
-## 4. Convert CSV Straight to Parquet
+## Convert CSV to Parquet
 
-CSV is great for sharing small files, but slow to scan repeatedly because every read parses text. You can convert a CSV in `user_files` into a compressed Parquet file in one command — no table needed:
+Convert a CSV in `user_files` to `zstd`-compressed Parquet without creating a table:
 
 ```bash
 coordinator-db --query \
@@ -101,7 +94,7 @@ coordinator-db --query \
   > orders.parquet
 ```
 
-Need to control types during conversion? Pass an explicit schema string to `file()`:
+Pass an explicit schema string to enforce exact column types:
 
 ```bash
 coordinator-db --query \
@@ -111,12 +104,10 @@ coordinator-db --query \
   > orders.parquet
 ```
 
-The resulting Parquet file uses `zstd` compression by default and supports column pruning on future reads.
-
 ## See Also
 
 - [Read and Load CSV and TSV Files](./read-and-load-csv.mdx)
 - [Import and Export CSV, JSON, and Parquet](../parquet/import-and-export-files.mdx)
 - [Tune Parquet Compression and Row Groups](../parquet/tune-parquet-compression-and-row-groups.mdx)
-- [CSV Tips](../../sql/formats/csv/csv.mdx)
+- [CSV Files](../../sql/formats/csv/csv.mdx)
 - [CLI Output Formats](../../clients/cli/output-formats.mdx)

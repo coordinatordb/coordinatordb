@@ -1,6 +1,6 @@
 ---
 title: "European Power Grid (OPSD)"
-description: "Load 50,401 hourly European electricity load, solar, and wind generation records into CoordinatorDB to track renewable energy growth and peak hours."
+description: "Load 50,401 hourly European electricity load, solar, and wind records into CoordinatorDB to analyze renewable share and peak hours."
 language: en
 navigation:
   label: "European Power Grid"
@@ -8,7 +8,7 @@ navigation:
 
 # European Power Grid (OPSD)
 
-The [Open Power System Data (OPSD)](https://data.open-power-system-data.org/time_series/) time series dataset aggregates **50,401 hourly readings** (2015–2020) of electricity demand, solar output, wind generation, and day-ahead prices across 37 European countries from ENTSO-E. Project only the columns you care about to study renewable penetration and grid peaks.
+[Open Power System Data (OPSD)](https://data.open-power-system-data.org/time_series/) hourly time series (2015–2020) from ENTSO-E: 50,401 rows across 300 columns covering electricity demand, solar and wind generation, and day-ahead prices for 37 European countries.
 
 | Property | Value |
 | --- | --- |
@@ -21,7 +21,7 @@ The [Open Power System Data (OPSD)](https://data.open-power-system-data.org/time
 
 <Steps>
   <Step title="Create the power grid table">
-    Project load, solar, and wind generation columns for Germany, France, Spain, and Great Britain, sorted by `ts` with `DoubleDelta` compression:
+    Project load, solar, and wind columns for Germany, France, Spain, and Great Britain:
 
     ```sql
     CREATE TABLE eu_power_grid (
@@ -45,8 +45,6 @@ The [Open Power System Data (OPSD)](https://data.open-power-system-data.org/time
   </Step>
 
   <Step title="Load six years of hourly grid data">
-    Stream `time_series_60min.csv` directly from its URL and select the 13 columns into `eu_power_grid`:
-
     ```sql
     INSERT INTO eu_power_grid
     SELECT
@@ -70,7 +68,7 @@ The [Open Power System Data (OPSD)](https://data.open-power-system-data.org/time
     WHERE utc_timestamp IS NOT NULL;
     ```
 
-    Verify the hourly span:
+    Verify row count and time span:
 
     ```sql
     SELECT
@@ -87,8 +85,8 @@ The [Open Power System Data (OPSD)](https://data.open-power-system-data.org/time
     :::
   </Step>
 
-  <Step title="Measure annual renewable growth and peak hours">
-    Track Germany's annual average load and combined solar + wind output from 2015 to 2019:
+  <Step title="Measure annual renewable share and peak hours">
+    Germany's annual average load and combined solar + wind output (2015–2019):
 
     ```sql
     SELECT
@@ -113,7 +111,7 @@ The [Open Power System Data (OPSD)](https://data.open-power-system-data.org/time
     | 2019 | 55.99 | 41.91 | 123.8 | 33.8 |
     :::
 
-    Find the single hours where solar and wind met the highest share of Germany's total electricity demand:
+    Hours with the highest solar + wind share of German load:
 
     ```sql
     SELECT
@@ -143,5 +141,5 @@ The [Open Power System Data (OPSD)](https://data.open-power-system-data.org/time
 
 ## Next Steps
 
-- Smooth noisy series and compute rolling averages in [Rolling Windows and Period Comparisons](../../guides/time-series/rolling-windows-and-period-comparisons.mdx).
-- Explore individual power plants by fuel and coordinates in [Global Power Plants](./power-plants.mdx).
+- [Rolling Windows and Period Comparisons](../../guides/time-series/rolling-windows-and-period-comparisons.mdx) — moving averages and period-over-period comparisons.
+- [Global Power Plants](./power-plants.mdx) — individual power plants by fuel and coordinates.

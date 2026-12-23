@@ -1,6 +1,6 @@
 ---
 title: "Query and Export S3 and Cloudflare R2 with SQL"
-description: "Declare named S3 and R2 connections in config.xml, query Parquet, CSV, and JSON files with s3() and r2(), export with INSERT INTO FUNCTION, and scale reads across a cluster."
+description: "Configure named S3 and R2 connections in config.xml, query files with s3() and r2(), export with INSERT INTO FUNCTION, and scale with s3Cluster() and r2Cluster()."
 language: en
 navigation:
   label: "Query & Export S3 / R2"
@@ -8,14 +8,12 @@ navigation:
 
 # Query and Export S3 and Cloudflare R2 with SQL
 
-CoordinatorDB lets you read and write data directly in AWS S3, S3-compatible stores (MinIO, Ceph, GCS S3 interop), and Cloudflare R2 using SQL table functions — without first creating tables or copying files onto local disk.
+Read and write files directly in AWS S3, S3-compatible stores (MinIO, Ceph, GCS S3 interop), and Cloudflare R2 using SQL table functions.
 
-- Use `<storage><disks>` when you want `MergeColumns` tables to store their internal parts on S3 or R2 (see [Store Tables Directly on Cloudflare R2](./store-tables-on-cloudflare-r2.mdx)).
-- Use `<connections>` together with `s3()`, `r2()`, `s3Cluster()`, and `r2Cluster()` when you want to **query existing Parquet/CSV/JSON datasets** in buckets or **export query results** back to object storage.
+- Use `<storage><disks>` to store `MergeColumns` table parts on S3 or R2 ([Store Tables Directly on Cloudflare R2](./store-tables-on-cloudflare-r2.mdx)).
+- Use `<connections>` with `s3()`, `r2()`, `s3Cluster()`, and `r2Cluster()` to query external datasets or export query results.
 
-## 1. Declare Named `<connections>` in `config.xml`
-
-Keep credentials out of SQL queries by defining reusable external connections under `<connections>` in `config.xml`:
+## Declare Named `<connections>` in `config.xml`
 
 ```xml
 <coordinator>
@@ -52,14 +50,14 @@ Keep credentials out of SQL queries by defining reusable external connections un
 
 Provider rules:
 
-- **`<type>r2</type>`**: requires `<account_id>` and `<bucket>`, automatically builds the canonical Cloudflare R2 endpoint from `<account_id>` and `<jurisdiction>` (`default`, `eu`, or `fedramp`), sets `region = "auto"`, and uses path-style addressing. Do not set `<region>`, `<endpoint>`, `<force_path_style>`, or `<allow_http>` on an R2 connection.
-- **`<type>s3</type>`**: requires `<bucket>` (and `<region>` unless implied by a custom `<endpoint>`). Supports `<endpoint>`, `<force_path_style>`, and `<allow_http>` for MinIO and other S3-compatible services.
-- **Credentials**: set `<credentials_from_env>true</credentials_from_env>` to load `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` (for R2, falling back to `AWS_*`) or `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN` (for S3). Static `<access_key_id>`, `<secret_access_key>`, and `<session_token>` are also supported, or omit credentials completely for public/anonymous buckets.
-- **Read-only guard**: set `<read_only>true</read_only>` to reject any `INSERT INTO FUNCTION` write against that connection with `OBJECT_STORAGE_READ_ONLY` (`3004`).
+- **`<type>r2</type>`**: requires `<bucket>` and `<account_id>` (or custom `<endpoint>`). Builds the canonical R2 endpoint from `<account_id>` and `<jurisdiction>` (`default`, `eu`, or `fedramp`), sets `region = "auto"`, and uses path-style addressing. Do not set `<region>` or `<force_path_style>` on an R2 connection.
+- **`<type>s3</type>`**: requires `<bucket>` (`<region>` defaults to `us-east-1`). Supports `<endpoint>`, `<force_path_style>`, and `<allow_http>` for S3-compatible services.
+- **Credentials**: `<credentials_from_env>true</credentials_from_env>` loads `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` (for R2, falling back to `AWS_*`) or `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN` (for S3). Static `<access_key_id>`, `<secret_access_key>`, and `<session_token>` are supported; omit credentials for anonymous/public buckets.
+- **Read-only guard**: `<read_only>true</read_only>` rejects `INSERT INTO FUNCTION` writes with `OBJECT_STORAGE_READ_ONLY` (`3004`).
 
-## 2. Inspect Connections with `system.storage_connections`
+## Inspect Connections
 
-Verify registered connections at runtime — secrets are never exposed:
+`system.storage_connections` lists registered connections without exposing secrets:
 
 ```sql
 SELECT
@@ -82,23 +80,21 @@ ORDER BY connection_name;
 | s3_minio | s3 | events | | http://127.0.0.1:9000 | us-east-1 | env | 0 |
 :::
 
-## 3. Query Files and Globs with `r2()` and `s3()`
-
-Both functions share the same signature when referencing a named connection:
+## Query Files and Globs with `r2()` and `s3()`
 
 ```sql
 s3(connection_name, path_or_glob [, format] [, structure] [, compression])
 r2(connection_name, path_or_glob [, format] [, structure] [, compression])
 ```
 
-- **`path_or_glob`**: object key (relative to the connection `<prefix>`), glob pattern (`*`, `**`, `?`, `{a,b}`, `{N..M}`), or `Array(String)` of keys.
-- **`format`**: optional input format (`parquet`, `arrow_file`, `arrow_stream`, `csv`, `csv_with_column_names`, `tsv`, `json_lines`, `protobuf`, `msgpack`, `npy`, etc.). Omitted or `''` infers the format from the file extension.
-- **`structure`**: optional SQL schema (`'id UInt64, event String, amount Float64'`). When omitted, CoordinatorDB infers and caches the schema automatically.
+- **`path_or_glob`**: key relative to `<prefix>`, glob (`*`, `**`, `?`, `{a,b}`, `{N..M}`), or `Array(String)` of keys.
+- **`format`**: input format name (`parquet`, `arrow_file`, `arrow_stream`, `csv`, `csv_with_column_names`, `tsv`, `json_lines`, `protobuf`, `message_pack`, `numpy`, etc.). Omitted or `''` infers from extension.
+- **`structure`**: optional SQL schema (`'id UInt64, event String, amount Float64'`). Omitted infers and caches the schema automatically.
 - **`compression`**: `'auto'` (default), `'none'`, `'gzip'`, or `'zstd'`.
 
-### Query Parquet with HTTP Range Reads and Column Projection
+### Parquet with HTTP Range Reads and Column Projection
 
-Parquet and Arrow IPC files are read over HTTP Range requests with footer prefetching (`128 KiB` tail read + forward read-ahead). Only the columns referenced by your query are fetched from the object:
+Parquet and Arrow IPC files read over HTTP `Range` requests with `128 KiB` tail prefetch and forward read-ahead, fetching only referenced columns:
 
 ```sql
 SELECT
@@ -111,7 +107,7 @@ GROUP BY region
 ORDER BY revenue DESC;
 ```
 
-### Query Compressed JSON Lines or CSV
+### Compressed JSON Lines or CSV
 
 ```sql
 SELECT id, customer, amount
@@ -121,12 +117,12 @@ ORDER BY id
 LIMIT 20;
 ```
 
-### Virtual Metadata Columns (`_file`, `_path`, `_size`)
+### Virtual Columns (`_file`, `_path`, `_size`)
 
-Every `s3()` and `r2()` scan provides three hidden virtual columns that are excluded from `SELECT *` unless you request them by name:
+Hidden virtual columns (excluded from `SELECT *` unless named explicitly):
 
 - `_file` (`String`): object basename (for example, `part-0001.parquet`).
-- `_path` (`String`): full key inside the bucket (including any connection `<prefix>`).
+- `_path` (`String`): full key inside the bucket (including `<prefix>`).
 - `_size` (`UInt64`): object size in bytes.
 
 ```sql
@@ -139,9 +135,9 @@ GROUP BY _file
 ORDER BY _file;
 ```
 
-## 4. Inline URLs and Credential Redaction
+## Inline URLs and Security Safeguards
 
-When you do not want to edit `config.xml` for a one-off query, pass a URL directly (`s3://bucket/key`, `r2://bucket/key`, `https://...`, or `http://...`) and supply connection options in trailing `SETTINGS`:
+For ad-hoc queries without editing `config.xml`, pass a URL (`s3://bucket/key`, `r2://bucket/key`, `https://...`, or `http://...`) with trailing `SETTINGS`:
 
 ```sql
 SELECT count(*)
@@ -155,24 +151,20 @@ FROM r2(
 );
 ```
 
-Security safeguards for inline URLs:
+- **Secret redaction**: `secret_access_key` and `session_token` literals are replaced with `'***'` in server logs, `system.running_queries`, `system.client_history`, and `system.query_log`.
+- **Environment isolation**: `credentials_from_env = 1` is rejected in inline SQL with `ACCESS_DENIED` (`1106`); use named `<connections>` in `config.xml` instead.
+- **SSRF protection**: inline custom endpoints targeting loopback, private networks, link-local, or cloud metadata addresses are blocked in server mode; configure private endpoints in `config.xml`.
 
-- **Automatic secret redaction**: `secret_access_key` and `session_token` literals are automatically replaced with `'***'` in server logs, `system.running_queries`, and `system.client_history`.
-- **No server env leakage**: `credentials_from_env = 1` is forbidden in inline SQL (`ACCESS_DENIED`, code `1106`). Declare a named `<connection>` in `config.xml` to use server environment variables safely.
-- **SSRF protection**: inline custom endpoints pointing to loopback, private networks, link-local, or cloud metadata addresses are blocked in server mode. Configure private MinIO/S3 endpoints under `<connections>` in `config.xml` instead.
-
-## 5. Export Data with `INSERT INTO FUNCTION`
-
-Write query results straight back to S3 or R2 using any supported output format:
+## Export with `INSERT INTO FUNCTION`
 
 ```sql
--- Export a summary table to Parquet on R2
+-- Export Parquet to R2
 INSERT INTO FUNCTION r2('r2_lake', 'exports/2026-summary.parquet', 'parquet')
 SELECT region, count(*) AS orders, sum(amount) AS revenue
 FROM orders
 GROUP BY region;
 
--- Export compressed CSV with explicit column types
+-- Export gzip-compressed CSV with explicit schema
 INSERT INTO FUNCTION s3(
     's3_minio',
     'exports/top_customers.csv.gz',
@@ -187,19 +179,15 @@ ORDER BY sum(amount) DESC
 LIMIT 100;
 ```
 
-Write behavior:
+- **Overwrite by default**: existing keys are replaced atomically on upload completion.
+- **Prevent overwrites**: pass `SETTINGS if_not_exists = 1` inside `s3(...)` / `r2(...)` to fail with `OBJECT_STORAGE_ERROR` (`3003`) if the key exists.
+- **Multipart uploads**: stream in `<multipart_chunk_size>` parts (default `8 MiB`) and abort automatically on error or cancellation.
 
-- **Overwrite by default**: writing to an existing key replaces it atomically once the upload completes.
-- **Prevent overwrites**: pass `SETTINGS if_not_exists = 1` as the trailing argument inside `s3(...)` / `r2(...)` to fail with `OBJECT_STORAGE_ERROR` (`3003`) if the target object already exists.
-- **Streaming multipart upload**: large outputs stream in fixed-size parts (`<multipart_chunk_size>`, default `8 MiB`). If the query fails or is cancelled mid-export, the in-progress multipart upload is automatically aborted so incomplete objects are never published.
+## Distributed Reads and Exports (`s3Cluster()` / `r2Cluster()`)
 
-## 6. Scale Across Shards with `s3Cluster()` and `r2Cluster()`
-
-In a multi-node CoordinatorDB cluster, `s3Cluster(cluster_name, ...)` and `r2Cluster(cluster_name, ...)` distribute object I/O across every live shard (and also work in single-node mode with cluster `'default'`):
+`s3Cluster(cluster_name, ...)` and `r2Cluster(cluster_name, ...)` distribute object I/O across live shards (and work on single-node servers with `'default'`):
 
 ```sql
--- Distributed read: coordinator lists matching objects once, balances keys
--- across live shards by byte size, and stream-merges the results
 SELECT
     region,
     count(*) AS orders,
@@ -209,9 +197,7 @@ GROUP BY region
 ORDER BY revenue DESC;
 ```
 
-### Parallel Per-Shard Export
-
-Export a distributed table in parallel from every live shard by including `{shard}` in the output path (if omitted, CoordinatorDB appends `_<shard_id>` before the file extension automatically):
+Parallel per-shard export using `{shard}` (if omitted, CoordinatorDB appends `_<shard_id>` before the extension):
 
 ```sql
 INSERT INTO FUNCTION r2Cluster(
@@ -224,7 +210,7 @@ SELECT id, region, amount
 FROM orders;
 ```
 
-To export a distributed table into a **single** combined file instead, run `INSERT INTO FUNCTION r2(...)` (non-cluster function) — the coordinator streams rows from all shards into one output object.
+Use non-cluster `INSERT INTO FUNCTION r2(...)` to merge all shards into one output file.
 
 ## See Also
 

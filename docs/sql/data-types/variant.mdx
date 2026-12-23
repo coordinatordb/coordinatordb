@@ -8,7 +8,7 @@ navigation:
 
 # Variant Type
 
-A `Variant(T1, T2, ...)` column stores one value from a fixed list of up to 255 allowed types in each row, or `NULL`. Use it when one column can legitimately hold different types, such as a `String` or an `Int64`.
+A `Variant(T1, T2, ...)` column stores one value from a fixed list of up to 255 allowed types in each row, or `NULL`.
 
 ## Examples
 
@@ -56,5 +56,5 @@ If a member type name contains parentheses or spaces, wrap it in backticks (for 
 - Because `Variant` already holds `NULL`, you cannot write `Nullable(Variant(...))` or put `Nullable(T)` inside a `Variant`.
 - Member order does not matter: `Variant(Int64, String)` and `Variant(String, Int64)` are the same type.
 - Two members cannot share a lossless common supertype (for example, `Variant(Int32, Int64)` is not allowed; `Variant(Bool, Int64)` is allowed).
-- `Variant` columns cannot be used in `PRIMARY KEY`, `UNIQUE`, or index keys.
+- `Variant` columns cannot be used in table `ORDER BY` (sorting key), `PRIMARY KEY`, `UNIQUE`, or index keys.
 - Expressions such as `[1, 'a']` or `CASE` branches with mixed types automatically produce a `Variant`. See [Typecasting](./typecasting.mdx).

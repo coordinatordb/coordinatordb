@@ -8,59 +8,42 @@ navigation:
 
 # Choose the Right Table Engine and Data Types
 
-Two choices you make in `CREATE TABLE` shape your database's speed and disk footprint more than anything else: the **table engine** and the **column data types**.
+## `MergeColumns` vs `Memory`
 
-## Pick `MergeColumns` vs `Memory`
-
-CoordinatorDB gives you two table engines:
-
-| Need | `MergeColumns` (default) | `Memory` |
+| Capability | `MergeColumns` (default) | `Memory` |
 | --- | --- | --- |
 | Best for | Analytics, logs, events, large persistent tables | Small hot lookup tables, `TEMPORARY` scratch tables |
 | Storage | Sorted, compressed columnar parts on disk | Column blocks in RAM (+ `memory.bin` if persistent) |
 | `ORDER BY` / `PRIMARY KEY` sparse index | Yes | No |
-| `PARTITION BY`, `SAMPLE BY`, `TTL`, `PROJECTION`, `CODEC` | Yes | No |
+| `PARTITION BY`, `SAMPLE BY`, `PROJECTION`, `CODEC` | Yes | No |
+| `TTL` | Full (`DELETE`, `TO DISK` / `TO VOLUME`, `RECOMPRESS`, `GROUP BY`) | Row `DELETE` and column expiration only (not with `UNIQUE` / `FOREIGN KEY`) |
 | `UNIQUE` and `FOREIGN KEY` constraints | No | Yes |
 | Dictionary source (`CREATE DICTIONARY`) | No | Yes (persistent `Memory` with `UNIQUE`) |
 
-**Rule of thumb:** use `MergeColumns` for almost every persistent table. Reach for `Memory` only when a small table needs `UNIQUE` / `FOREIGN KEY` checks, acts as a dictionary source, or is a session-local `TEMPORARY` table (which uses `Memory` automatically).
+Use `MergeColumns` for persistent analytical tables. Use `Memory` for small tables that require `UNIQUE` / `FOREIGN KEY` constraints, serve as `CREATE DICTIONARY` sources, or are session-local `TEMPORARY` tables (which default to `Memory`).
 
-## Why Smaller Types Make Queries Faster
+## Compact Column Types
 
-`MergeColumns` stores each column separately on disk and reads them in blocks. Narrower column types mean:
+Narrower types read fewer bytes from disk, fit more values in CPU cache, and compress better.
 
-- **Fewer bytes read from disk** on every scan.
-- **More values fit in CPU cache** while filtering, grouping, and aggregating.
-- **Better compression** because fixed-width binary values compress far more tightly than long strings.
+### Integers, Dates, Decimals, and Nullability
 
-## Pick Compact Column Types
+- Use `UInt8` (`0`–`255`), `UInt16` (`0`–`65,535`), or `UInt32` (`0`–`4.29B`) instead of defaulting to `Int64`.
+- Use `Date` instead of `DateTime` when time-of-day is not needed.
+- Use `Decimal(10, 2)` (or `Decimal64(2)`) instead of `Float64` for exact monetary values.
+- Omit `Nullable(T)` unless missing values are meaningful; non-nullable columns avoid a per-row null mask.
 
-### 1. Right-Sized Integers and Dates
+### Repeating Text: `LowCardinality(String)` vs `Enum`
 
-Do not default every number to `Int64` or `String`:
+- **`LowCardinality(String)`** — dictionary-encoded strings. Best for columns with fewer than ~10,000 distinct values (`country`, `event_type`, `service_name`) where new values may appear. Avoid on high-cardinality strings such as random URLs.
+- **`Enum8` / `Enum16`** — `1` or `2` bytes per row for a fixed set of values. Unknown values fail on insert (`UNKNOWN_ELEMENT_OF_ENUM`). Values sort by integer code, not alphabetically.
 
-- Use `UInt8` (`0`–`255`), `UInt16` (`0`–`65,535`), or `UInt32` (`0`–`4.29B`) for non-negative IDs, status codes, and counters that fit.
-- Use `Date` (calendar day) instead of `DateTime` when you do not need time of day.
-- Use `Decimal(10, 2)` (or `Decimal64(2)`) for exact money amounts instead of `Float64`.
-- Skip `Nullable(T)` unless missing values are genuinely meaningful — non-nullable columns skip storing and checking a null-mask byte on every row.
+### Identifiers: `UUID`, `IPv4`, and `IPv6`
 
-### 2. Repeating Text: `LowCardinality(String)` vs `Enum`
+- **`UUID`** — `16` bytes (vs 36-byte string), validated on insert; generate values with `generate_uuid_v4()`.
+- **`IPv4`** (`INET4`, `4` bytes) and **`IPv6`** (`INET6`, `16` bytes) — compact storage with direct range comparisons (`>= to_ipv4(...)`).
 
-When a text column repeats a small set of values, avoid storing the full string on every row:
-
-- **`LowCardinality(String)`** — builds a compact dictionary automatically. Ideal when a column has fewer than ~10,000 distinct values (like `country`, `event_type`, or `service_name`) and new values may appear over time. Avoid it on high-cardinality columns like random URLs.
-- **`Enum8` / `Enum16`** — stores `1` or `2` bytes per row for a **fixed, strict** set of states (like order statuses). CoordinatorDB rejects unknown values on insert (`UNKNOWN_ELEMENT_OF_ENUM`), and `Enum` values sort by their integer code rather than alphabetically.
-
-### 3. Structured Identifiers: `UUID`, `IPv4`, and `IPv6`
-
-Never store UUIDs or IP addresses as `String`:
-
-- **`UUID`** takes `16` bytes instead of a 36-character string, validates format on insert, and generates random values with `generate_uuid_v4()`.
-- **`IPv4`** (alias `INET4`) takes `4` bytes and **`IPv6`** (alias `INET6`) takes `16` bytes, with direct range comparisons (`>= to_ipv4(...)`).
-
-## Putting It Together
-
-Compare a loose schema against a compact `MergeColumns` schema for an access log:
+## Example
 
 ```sql
 CREATE TABLE request_logs (
@@ -93,8 +76,6 @@ ORDER BY ts;
 | api | GET | 200 | 192.0.2.15 |
 | api | POST | 201 | 192.0.2.20 |
 :::
-
-Every column is as narrow as the data allows, validated on insert, and ordered around how queries filter it.
 
 ## See Also
 

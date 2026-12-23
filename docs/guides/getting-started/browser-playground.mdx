@@ -10,9 +10,7 @@ navigation:
 
 `coordinator-db serve` includes a built-in web SQL console at `/play`.
 
-## 1. Open Playground
-
-Start the server:
+## Open Playground
 
 ```bash
 coordinator-db serve --path ./my-db
@@ -20,17 +18,17 @@ coordinator-db serve --path ./my-db
 
 Open `http://127.0.0.1:24702/play`. Each browser tab keeps its own session (`USE`, `SET`, `TEMPORARY` tables, and command history) and reconnects across page refreshes for up to 30 minutes of inactivity.
 
-## 2. Upload a File into a Table
+## Upload a File into a Table
 
 1. Drag a file into Playground (or click the upload button).
 2. CoordinatorDB saves the file and runs `import` to create a table.
 3. Run `SHOW TABLES;` and query it with `SELECT`.
 
-Supported formats: `.csv`, `.tsv`, `.jsonl` / `.ndjson`, `.parquet`, `.arrow`, `.msgpack`, and `.npy` (default limit: `1G`).
+Supported formats: `.csv`, `.tsv`, `.json` / `.jsonl` / `.ndjson`, `.parquet`, `.arrow`, `.arrowstream`, `.msgpack`, and `.npy` (with optional `.gz` or `.zst` compression; default upload limit: `1G`).
 
-## 3. Change Upload Limits or Turn Playground Off
+## Configure or Disable Playground
 
-Playground is enabled automatically whenever HTTP is on. You can change the file size limit — or disable Playground completely on locked-down production servers — in `config.xml`:
+Playground is enabled whenever HTTP is enabled. Adjust the upload limit or disable `/play` in `config.xml`:
 
 ```xml
 <coordinator>
@@ -46,14 +44,12 @@ Playground is enabled automatically whenever HTTP is on. You can change the file
 </coordinator>
 ```
 
-## 4. Access Playground Safely
+## Security
 
-- When `users.xml` has users configured, opening `/play` prompts for your username and password (HTTP Basic Auth) and uses your user's normal role permissions.
-- The HTTP listener binds only to `127.0.0.1` on purpose. To share Playground over a network, put it behind HTTPS using a reverse proxy like nginx.
+- When `users.xml` defines users, `/play` prompts for HTTP Basic Auth and enforces that user's roles.
+- HTTP binds to loopback (`127.0.0.1`) only. To expose `/play` over a network, place it behind an HTTPS [Reverse Proxy](../../server/reverse-proxy.mdx).
 
 ## See Also
 
 - [Browser Playground Reference](../../server/playground.mdx)
-- [HTTPS Reverse Proxy](../../server/reverse-proxy.mdx)
-- [Import and Export Files](../parquet/import-and-export-files.mdx)
 - [Secure Your Server](../security/secure-your-server.mdx)

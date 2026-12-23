@@ -8,7 +8,7 @@ navigation:
 
 # US Traffic Accidents
 
-This nationwide traffic safety dataset records **2,845,342 motor vehicle accidents** across **49 US states** from January 2016 through December 2021, enriched with GPS coordinates, road impact distance, severity (`1`–`4`), temperature, visibility, and weather conditions.
+US motor vehicle accidents (January 2016–December 2021) with GPS coordinates, road impact distance, severity (`1`–`4`), temperature, visibility, and weather conditions.
 
 | Property | Value |
 | --- | --- |
@@ -21,7 +21,7 @@ This nationwide traffic safety dataset records **2,845,342 motor vehicle acciden
 
 <Steps>
   <Step title="Create the traffic accidents table">
-    Project the 12 core location, severity, and weather columns instead of storing all 47 raw fields, partitioned by month and sorted by `(state, severity, start_time)`:
+    Project 12 core columns from the 47 raw fields, partitioned by month and sorted by `(state, severity, start_time)`:
 
     ```sql
     CREATE TABLE us_accidents (
@@ -45,15 +45,13 @@ This nationwide traffic safety dataset records **2,845,342 motor vehicle acciden
   </Step>
 
   <Step title="Load all 2.85 million accidents">
-    Because `us_accidents.csv` is 1.10 GB, download it once into `user_files/` for fast local loading (or replace `file(...)` with `url('https://datasets.coordinatordb.com/sample-datasets/maps/us-accidents/us_accidents.csv', 'csv_with_column_names')` to stream directly over HTTP):
+    Download the 1.10 GB CSV into `user_files/` for local loading (or replace `file(...)` with `url('https://datasets.coordinatordb.com/sample-datasets/maps/us-accidents/us_accidents.csv', 'csv_with_column_names')` to stream over HTTP):
 
     ```bash
     curl -fSL --create-dirs \
       -o ./my-db/user_files/maps/us-accidents/us_accidents.csv \
       "https://datasets.coordinatordb.com/sample-datasets/maps/us-accidents/us_accidents.csv"
     ```
-
-    Ingest all 2.85 million records into `us_accidents`:
 
     ```sql
     INSERT INTO us_accidents
@@ -74,7 +72,7 @@ This nationwide traffic safety dataset records **2,845,342 motor vehicle acciden
     WHERE Start_Time IS NOT NULL;
     ```
 
-    Verify the total count, state coverage, and date span:
+    Verify row count, state coverage, and date span:
 
     ```sql
     SELECT
@@ -93,7 +91,7 @@ This nationwide traffic safety dataset records **2,845,342 motor vehicle acciden
   </Step>
 
   <Step title="Rank states, weather conditions, and metro accident hotspots">
-    Compare total accidents, level-4 severe incidents, and average road blockage distance across the top eight states:
+    Top states by accident count, level-4 incidents, and average road blockage distance:
 
     ```sql
     SELECT
@@ -120,7 +118,7 @@ This nationwide traffic safety dataset records **2,845,342 motor vehicle acciden
     | MN | 97185 | 627 | 0.77 |
     :::
 
-    Compare average severity and visibility across common weather conditions (≥ 10,000 incidents):
+    Average severity and visibility by weather condition (>= 10,000 incidents):
 
     ```sql
     SELECT
@@ -149,7 +147,7 @@ This nationwide traffic safety dataset records **2,845,342 motor vehicle acciden
     | Rain | 31044 | 2.13 | 4.1 |
     :::
 
-    Group all 2.85 million coordinates into resolution-5 H3 hexagons to surface the highest-density metro accident clusters:
+    Top accident clusters using resolution-5 H3 hexagons:
 
     ```sql
     SELECT
@@ -178,5 +176,5 @@ This nationwide traffic safety dataset records **2,845,342 motor vehicle acciden
 
 ## Next Steps
 
-- Build hexagonal heatmaps and radius searches in [Build H3 Heatmaps and Proximity Search](../../guides/geo/build-h3-heatmaps-and-proximity-search.mdx).
-- Explore coastal vessel tracking in [NOAA Marine Vessel Tracking (AIS)](./marine-ais.mdx).
+- [Build H3 Heatmaps and Proximity Search](../../guides/geo/build-h3-heatmaps-and-proximity-search.mdx) — hexagonal heatmaps and radius searches
+- [NOAA Marine Vessel Tracking (AIS)](./marine-ais.mdx) — coastal vessel tracking dataset

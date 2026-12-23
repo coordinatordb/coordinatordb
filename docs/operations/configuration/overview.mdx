@@ -8,7 +8,7 @@ navigation:
 
 # Configuration
 
-CoordinatorDB organizes settings into four layers. Every setting name is case-sensitive and validated strictly so typos fail loudly instead of being ignored.
+Settings are organized into four layers. All setting names are case-sensitive and strictly validated (`UNKNOWN_SETTING` / `CONFIGURATION_ERROR` on typos).
 
 ## Configuration Layers
 
@@ -153,15 +153,16 @@ All server-wide settings live under `<coordinator>` in `config.xml` (unknown tag
 | `<storage>` | `<data_dir>`, `<max_segment_size>` (1G), `<recovery_journal>`, `<default_policy>`, `<disks>`, `<volumes>`, `<policies>` | [Disks & Policies](../storage/disks-and-policies.mdx), [Backup & PITR](../storage/backup-and-restore.mdx) |
 | `<connections>` | Named `<connection>` entries (`<type>s3\|r2</type>`, `<endpoint>`, `<bucket>`, `<region>`, credentials) for `s3()` / `r2()` | [Data Sources](../../sql/formats/data-sources.mdx) |
 | `<native>` | `<host>` (`127.0.0.1`), `<port>` (`24700`), `<max_message_size>` (`16M`), `<tls><enabled>/<certificate>/<private_key>` | [Server Setup](../../server/setup.mdx), [Security](../security/overview.mdx) |
-| `<http>` | `<enabled>` (`true`), `<host>` (`127.0.0.1`, loopback-only), `<port>` (`24702`), `<playground><enabled>/<max_upload_size>` (1G) | [HTTP API](../../server/http-api.mdx), [Playground](../../server/playground.mdx) |
+| `<http>` | `<enabled>` (`true`), `<host>` (`127.0.0.1`, loopback-only), `<port>` (`24702`), `<playground><enabled>/<max_upload_size>` (`1G`), `<sessions><default_timeout>/<max_timeout>/<max_sessions>` (`60`/`3600`/`1024`) | [HTTP API](../../server/http-api.mdx), [Playground](../../server/playground.mdx) |
 | `<security>` | `<users_file>`, `<audit_log>` | [Security](../security/overview.mdx), [Logging](../logging.mdx) |
 | `<limits>` | `<max_server_memory>`, `<max_clients>`, `<max_running_queries>`, `<max_query_time_sec>`, `<max_sort_memory>`, `<max_group_by_memory>`, `<io_threads>`, `<query_workers>` | [Limits](../limits.mdx), [Server Setup](../../server/setup.mdx) |
 | `<cache>` | `<part_cache_size>` (`64M`), `<uncompressed_cache_size>` (`0`) | [Out-of-Memory](../performance/out-of-memory.mdx) |
 | `<background>` | `<threads>` (`16`), `<tasks_per_thread>` (`2`) | [Server Setup](../../server/setup.mdx) |
 | `<metrics>` | `<collect_connections>` (`true`) | [Server Setup](../../server/setup.mdx) |
 | `<client_history>` | `<enabled>`, `<flush_interval_ms>`, `<flush_batch_size>`, `<ttl_days>`, `<max_entries_per_user>` | [CLI Editing](../../clients/cli/editing.mdx) |
+| `<query_log>` | `<enabled>`, `<flush_interval_ms>`, `<flush_batch_size>`, `<max_buffer_rows>`, `<ttl_days>`, `<min_duration_ms>`, `<log_internal_queries>`, `<max_query_text_bytes>` | [Monitor with System Tables](../../guides/security/monitor-coordinatordb-with-system-tables.mdx#persistent-query-history-systemquery_log) |
 | `<async_insert>` | `<enabled>`, `<wait_for_async_insert>`, `<wait_for_async_insert_timeout_sec>`, `<max_data_size>`, `<busy_timeout_ms>`, `<stale_timeout_ms>`, `<max_queue_memory>` (`256M`), `<max_concurrent_flushes>` (`4`), `<history_size>` (`1024`) | [Asynchronous Inserts](../async-inserts.mdx) |
 | `<logger>` | `<level>`, `<log>`, `<errorlog>`, `<size>`, `<count>` | [Logging](../logging.mdx) |
 | `<cluster>` | `<self>`, `<defaults>` (placement, shuffle, `<replication>`), `<consensus>`, `<nodes>` | [Cluster Overview](../../cluster/overview.mdx) |
 
-Check modified settings on live queries with `SELECT query_id, query_settings FROM system.running_queries;`. For table-level settings see [Table Engines](../../sql/table-engines.mdx); for session `SET` syntax see [`SET`](../../sql/statements/set.mdx).
+Check modified settings on live queries with `SELECT query_id, query_settings FROM system.running_queries;` or on completed queries in `system.query_log`. For table-level settings see [Table Engines](../../sql/table-engines.mdx); for session `SET` syntax see [`SET`](../../sql/statements/set.mdx).

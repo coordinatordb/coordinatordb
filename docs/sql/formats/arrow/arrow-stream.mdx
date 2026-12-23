@@ -12,13 +12,9 @@ navigation:
 | :---: | :---: | --- |
 | ✅ | ✅ | `.arrowstream` |
 
-## Description
+Reads and writes sequential Apache Arrow IPC streams (`.arrowstream`) without a trailing footer. Record batches stream directly over CLI pipes, HTTP requests, and Python (`pyarrow.ipc.open_stream`) pipelines without spooling to a temporary file.
 
-The `arrow_stream` format reads and writes sequential Apache Arrow IPC streams (`.arrowstream`) without a trailing footer. It streams record batches directly over CLI pipes, HTTP requests, and Python (`pyarrow.ipc.open_stream`) pipelines without spooling to a temporary file.
-
-For random-access Arrow files stored on disk or object storage, use [`arrow_file`](./arrow-file.mdx).
-
-## Example Usage
+## Examples
 
 ### Reading
 
@@ -50,9 +46,9 @@ coordinator-db --arrow_compression zstd \
 
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
-| `arrow_compression` | enum | `'lz4_frame'` | Buffer compression for output (`'lz4_frame'`, `'zstd'`, or `'none'`). |
+| `arrow_compression` | enum | `'lz4_frame'` | Output buffer compression (`'lz4_frame'`, `'zstd'`, or `'none'`). |
 
 ## Related
 
-- [`arrow_file`](./arrow-file.mdx) — seekable Arrow IPC file format
+- [`arrow_file`](./arrow-file.mdx) — seekable Arrow IPC file format for random-access disk and object storage reads
 - [Stream Data with Arrow IPC Files](../../../guides/parquet/stream-arrow-ipc-files.mdx)

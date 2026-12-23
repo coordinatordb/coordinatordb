@@ -1,6 +1,6 @@
 ---
 title: "Bitmap Data Type"
-description: "Store compressed 64-bit Roaring bitmaps for exact distinct counts, cohort retention, and fast set operations."
+description: "Store compressed 64-bit Roaring bitmaps for exact distinct counts, cohort retention, and set operations."
 language: en
 navigation:
   label: "Bitmap"
@@ -8,9 +8,7 @@ navigation:
 
 # Bitmap Data Type
 
-`Bitmap` (case-insensitive alias `BITMAP`) stores a compressed set of unsigned 64-bit integers (`0` to `2^64 - 1`) using the portable 64-bit Roaring bitmap format.
-
-Use `Bitmap` when you need exact distinct counts (`DAU`/`MAU`), cohort retention, audience intersections, or tag filtering across billions of IDs without expensive self-joins.
+`Bitmap` (case-insensitive alias `BITMAP`) stores a compressed set of unsigned 64-bit integers (`0` to `2^64 - 1`) in the portable 64-bit Roaring bitmap format, suited for exact distinct counts (`DAU`/`MAU`), cohort retention, and set operations.
 
 ## Characteristics
 
@@ -83,7 +81,7 @@ WHERE day BETWEEN '2026-12-01' AND '2026-12-07';
 ## Text Representation and Conversions
 
 - **Output (`SELECT`, CSV, TSV, JSON):** `Bitmap` values serialize as compact standard Base64 of their portable 64-bit Roaring bytes (empty bitmap is `""`), keeping text exports lossless and bounded even for millions of dense IDs.
-- **Input (`CAST`, `INSERT` from text):** Accepts Base64 payloads as well as human-readable integer/range lists such as `'[1, 2, 3]'`, `'1,2,3'`, or `'[1..100, 500]'`.
+- **Input (`CAST`, `INSERT` from text):** Accepts Base64 payloads as well as integer/range lists such as `'[1, 2, 3]'`, `'1,2,3'`, half-open `'[1..100, 500]'`, or inclusive `'[1..=100, 500]'`.
 - **Array conversions:** `CAST([1, 2, 3] AS Bitmap)` and `CAST(b AS Array(UInt64))` convert directly (bounded by a 10,000,000-element safety cap on expansion).
 - **Human inspection:** Use `bitmap_to_array(b)`, `bitmap_to_string(b)`, `bitmap_cardinality(b)`, or `b.cardinality`.
 

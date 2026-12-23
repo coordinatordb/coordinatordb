@@ -1,6 +1,6 @@
 ---
 title: "Extract Fields with JSON Functions"
-description: "Validate JSON strings, extract typed values and array items, list keys, merge objects, and encode SQL values to JSON text."
+description: "Validate JSON strings, extract typed scalars and array items, inspect keys, merge objects, and encode SQL values to JSON."
 language: en
 navigation:
   label: "JSON Functions"
@@ -8,9 +8,9 @@ navigation:
 
 # Extract Fields with JSON Functions
 
-When JSON arrives inside a `String` column — for example from a raw log table or a CSV field — CoordinatorDB's JSON functions let you validate, inspect, extract, merge, and serialize JSON right inside SQL.
+Use JSON functions to validate, extract, inspect, merge, and serialize JSON stored in `String` columns.
 
-Start with a small raw-payload table:
+Example table:
 
 ```sql
 CREATE TABLE webhooks (
@@ -24,9 +24,9 @@ INSERT INTO webhooks VALUES
     (3, 'not-valid-json');
 ```
 
-## 1. Validate JSON and Check Paths
+## Validate JSON and Check Paths
 
-Check whether a string is valid JSON with `is_valid_json()`, check whether a nested key exists with `json_has_path()`, and inspect the JSON value kind with `json_type()`:
+Check validity with `is_valid_json()`, path existence with `json_has_path()`, and value kind with `json_type()`:
 
 ```sql
 SELECT
@@ -46,14 +46,14 @@ ORDER BY id;
 | 3 | 0 | 0 | |
 :::
 
-## 2. Extract Typed Scalar Values
+## Extract Typed Scalar Values
 
-Pass the JSON string first, followed by each nested key as a separate argument:
+Pass the JSON string followed by nested keys as separate arguments. Missing or incompatible fields return the type's default without failing the query:
 
-- `json_extract_string(s, ...)` — returns `String` (`''` if missing or not a string)
-- `json_extract_int(s, ...)` — returns `Int64` (`0` if missing or incompatible)
-- `json_extract_float(s, ...)` — returns `Float64` (`0` if missing or incompatible)
-- `json_extract_bool(s, ...)` — returns `UInt8` (`1` or `0`)
+- `json_extract_string(s, ...)` — `String` (`''` on mismatch/missing)
+- `json_extract_int(s, ...)` — `Int64` (`0` on mismatch/missing)
+- `json_extract_float(s, ...)` — `Float64` (`0` on mismatch/missing)
+- `json_extract_bool(s, ...)` — `UInt8` (`1` or `0`)
 
 ```sql
 SELECT
@@ -74,13 +74,9 @@ ORDER BY id;
 | 2 | Bob | 28 | 19 | 0 |
 :::
 
-Because missing or incompatible fields return the type's default instead of raising an error, a single unusual payload will not fail your query.
+## Extract Arrays and Index Elements
 
-## 3. Extract Arrays and Navigate by Index
-
-Use `json_extract(s, ..., 'Type')` to extract directly into any CoordinatorDB type — including `Array(String)`, `Nullable(Int64)`, or tuples.
-
-Array indexes in path arguments are **1-based**, and negative indexes count from the end (`-1` is the last element):
+`json_extract(s, ..., 'Type')` extracts into any CoordinatorDB type (`Array(String)`, `Nullable(Int64)`, tuples, etc.). Array indexes are **1-based**, with negative indexes counting from the end (`-1` is the last element):
 
 ```sql
 SELECT
@@ -98,15 +94,13 @@ WHERE id = 1;
 | `['vip','eu']` | 2 | vip | eu |
 :::
 
-You also have raw and top-level array helpers:
+Additional array and raw helpers:
 
-- `json_array_length('[10, 20, 30]')` → `3` (returns `NULL` if the input is not a top-level array).
+- `json_array_length('[10, 20, 30]')` → `3` (`NULL` if not a top-level array).
 - `json_extract_raw(s, ...)` → raw JSON substring (for example, `'["vip","eu"]'`).
-- `json_extract_array_raw(s, ...)` → `Array(String)` where each item is kept as raw JSON text.
+- `json_extract_array_raw(s, ...)` → `Array(String)` of raw JSON items.
 
-## 4. List Object Keys and Key-Value Pairs
-
-Inspect keys dynamically when you do not know every field name up front:
+## Inspect Object Keys and Pairs
 
 ```sql
 SELECT
@@ -120,9 +114,9 @@ SELECT
 | `['a','b']` | `[('cpu',42),('mem',68)]` |
 :::
 
-## 5. Merge JSON Objects and Encode SQL Values
+## Merge Objects and Serialize SQL Values
 
-Combine two or more JSON objects with RFC 7396 merge patch using `json_merge_patch()`, and turn any CoordinatorDB value into JSON text with `to_json_string()`:
+Merge objects using RFC 7396 merge patch (`json_merge_patch()`) and encode SQL values to JSON text (`to_json_string()`):
 
 ```sql
 SELECT
@@ -136,13 +130,12 @@ SELECT
 | `{"plan":"pro","region":"eu","seats":1}` | `{"service":"api","status":"ok"}` |
 :::
 
-## When to Switch to Native `JSON` Columns
+## Native `JSON` Alternative
 
-JSON functions re-parse the JSON text on every query. If you query the same fields repeatedly on a large table, store the column as the native `JSON` type instead — see [Store Semi-Structured Data in Native JSON Columns](./store-native-json-columns.mdx).
+JSON functions re-parse `String` payloads on every query. For repeated queries on the same fields over large tables, use [native `JSON` columns](./store-native-json-columns.mdx).
 
 ## See Also
 
-- [Store Semi-Structured Data in Native JSON Columns](./store-native-json-columns.mdx)
 - [Load and Export JSON Lines (NDJSON)](./load-json-lines.mdx)
 - [JSON Functions Reference](../../sql/functions/json.mdx)
 - [JSON Type Reference](../../sql/data-types/json.mdx)

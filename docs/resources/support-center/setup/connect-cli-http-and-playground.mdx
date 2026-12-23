@@ -27,7 +27,7 @@ curl -s http://127.0.0.1:24702/ping
 Run a quick SQL query from the CLI:
 
 ```bash
-coordinator-db client --addr 127.0.0.1:24700 --query "SELECT 1"
+coordinator-db coordinatordb://127.0.0.1:24700 --query "SELECT 1"
 ```
 
 Open the Browser Playground locally at `http://127.0.0.1:24702/play` (disable it in production via `<http><playground><enabled>false</enabled></playground></http>`).

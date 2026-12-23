@@ -8,9 +8,7 @@ navigation:
 
 # SELECT Clause
 
-The `SELECT` clause chooses which columns a query returns. Even though it comes first in the query, it runs after `FROM`, `WHERE`, and `GROUP BY`.
-
-You can select plain columns, calculations, aggregate functions, and window functions.
+The `SELECT` clause defines the columns, expressions, aggregates, and window functions a query returns. It is written first, but evaluated after `FROM`, `WHERE`, and `GROUP BY`.
 
 ## Examples
 
@@ -127,7 +125,7 @@ ORDER BY author;
 | Jane Austen |
 :::
 
-`SELECT ALL` is the default and keeps duplicate rows. Checking for duplicates takes extra work, so use `DISTINCT` only when you need it.
+`SELECT ALL` is the default and keeps duplicate rows.
 
 ### DISTINCT ON
 

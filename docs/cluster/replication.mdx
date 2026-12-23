@@ -8,17 +8,17 @@ navigation:
 
 # Replication
 
-Each primary shard can stream its changes to one or more read-only replicas. Replicas serve read queries, act as a fallback when a primary is busy or unreachable, and can take over as the new primary if the old one fails.
+Each primary shard can stream committed writes to one or more read-only replicas. Replicas serve read queries, act as read fallbacks when a primary is unreachable, and can be promoted to primary on failover.
 
-## How Replication Works
+## Mechanism
 
-- **Automatic change streaming**: every committed insert, update, delete, partition drop, truncate, and sequence advance is written to a checksummed log (`<data_dir>/replication/`) and streamed to replicas in order.
-- **Automatic catch-up for new replicas**: if a brand-new replica joins (or an offline replica falls too far behind the log), the primary sends a verified full snapshot and then switches smoothly back to streaming live changes.
-- **Safe failover with no split-brain**: every time a replica is promoted to primary, its generation number (`epoch`) goes up by 1. If the old primary comes back online later, it automatically steps down into a read-only replica instead of accepting conflicting writes.
+- **Ordered change streaming**: committed inserts, updates, deletes, partition drops, truncates, and sequence advances are appended to a checksummed log (`<data_dir>/replication/`) and streamed to replicas in LSN order.
+- **Snapshot bootstrap**: when a new replica joins or an offline replica falls behind retained log segments, the primary transfers a verified full snapshot and resumes live streaming from the snapshot LSN.
+- **Epoch fencing**: each promotion increments the shard `epoch` by 1. A returning former primary with a lower epoch automatically steps down to a read-only replica and rejects writes.
 
-## Checking and Managing Replication
+## Monitoring and Control
 
-Check live lag and status from SQL:
+Inspect live replication lag and state:
 
 ```sql
 SELECT * FROM system.replication_status;
@@ -28,14 +28,14 @@ SELECT shard_id, node_id, role, epoch, applied_lsn, lag_ms, replication_state FR
 Control replication via [`SYSTEM`](../sql/statements/system.mdx) (requires `<system>true</system>` or `<admin>true</admin>`):
 
 ```sql
--- Wait until connected replicas catch up to the latest write
+-- Block until connected replicas catch up to the primary head LSN
 SYSTEM SYNC REPLICA;
 
--- Pause or resume streaming from this primary
+-- Pause or resume outgoing streaming from this primary
 SYSTEM PAUSE REPLICATION;
 SYSTEM RESUME REPLICATION;
 
--- Promote a standalone replica to primary (in Raft clusters, use SYSTEM FAILOVER SHARD instead)
+-- Promote a standalone replica to primary (use SYSTEM FAILOVER SHARD in Raft clusters)
 SYSTEM PROMOTE REPLICA;
 ```
 
@@ -63,18 +63,18 @@ SYSTEM PROMOTE REPLICA;
 </cluster>
 ```
 
-| Tag | Default | What It Controls |
+| Tag | Default | Description |
 | --- | --- | --- |
-| `<mode>` | `async` | `async` returns as soon as the primary commits; `semi_sync` waits for `<min_sync_replicas>` replicas to confirm each write. |
-| `<min_sync_replicas>` | `1` | How many replicas must confirm a write in `semi_sync` mode. |
-| `<ack_level>` | `durable` | When a replica confirms a write: `received` (in memory) or `durable` (saved to disk). |
-| `<sync_timeout_ms>` | `2000` | How long (in milliseconds, `>= 50`) to wait for replica confirmation before timing out. |
-| `<on_sync_timeout>` | `fail` | What happens on semi-sync timeout: `fail` (return an error) or `degrade_to_async` (finish asynchronously). |
-| `<read_preference>` | `primary_first` | Where reads go first: `primary_first`, `prefer_replica`, or `round_robin`. |
-| `<max_replication_lag_ms>` | `5000` | Maximum lag in milliseconds for a replica to count as fresh for reads. |
-| `<allow_stale_fallback>` | `true` | Allow reading from a lagging replica if no fresh node is reachable. |
-| `<max_log_bytes>` | `2147483648` (2 GiB) | Maximum total size of retained replication log files on the primary. |
-| `<log_retention_sec>` | `86400` (24 h) | How long (in seconds) old replication log files are kept on disk. |
+| `<mode>` | `async` | `async` returns after local commit; `semi_sync` waits for `<min_sync_replicas>` replica ACKs. |
+| `<min_sync_replicas>` | `1` | Required replica ACKs per write in `semi_sync` mode. |
+| `<ack_level>` | `durable` | Replica ACK condition: `received` (validated in memory) or `durable` (flushed to replica storage). |
+| `<sync_timeout_ms>` | `2000` | Wait timeout in milliseconds (`>= 50`) for semi-sync ACKs. |
+| `<on_sync_timeout>` | `fail` | Semi-sync timeout behavior: `fail` (`TIMEOUT_EXCEEDED`) or `degrade_to_async` (return success and finish asynchronously). |
+| `<read_preference>` | `primary_first` | Remote shard read routing: `primary_first`, `prefer_replica`, or `round_robin`. |
+| `<max_replication_lag_ms>` | `5000` | Maximum lag in milliseconds for a replica to serve normal reads (`0` = unlimited). |
+| `<allow_stale_fallback>` | `true` | Allow reading a lagging replica when the primary is unreachable. |
+| `<max_log_bytes>` | `2147483648` (2 GiB) | Maximum retained replication log bytes on the primary. |
+| `<log_retention_sec>` | `86400` (24 h) | Maximum retention age in seconds for old log segments (`0` = size-based only). |
 | `<pin_max_bytes>` | `536870912` (512 MiB) | Soft byte budget for pinning recently replaced `MergeColumns` parts for catching-up replicas. |
-| `<max_bootstrap_bytes_per_sec>` | `104857600` (100 MiB/s) | Speed limit (bytes/sec) when copying a full snapshot to a new replica. |
-| `<max_inflight_entries>` | `16` | Maximum log entries sent to a replica at once before waiting for acknowledgments (`>= 1`). |
+| `<max_bootstrap_bytes_per_sec>` | `104857600` (100 MiB/s) | Bandwidth ceiling (bytes/sec) during snapshot bootstrap (`0` = unlimited). |
+| `<max_inflight_entries>` | `16` | Maximum unacknowledged log entries in flight per replica stream (`>= 1`). |

@@ -8,11 +8,11 @@ navigation:
 
 # Scale and Fail Over with the Built-In Raft Metastore
 
-Every CoordinatorDB cluster includes a built-in Raft metastore inside the `coordinator-db` binary — there is no ZooKeeper or etcd to deploy. It shares your existing native TCP/TLS port, stores its compact WAL and snapshots in `<data_dir>/metastore/`, and keeps every node in agreement on schemas, cluster membership, and failover.
+Every CoordinatorDB cluster runs an embedded Raft metastore inside `coordinator-db` (no external ZooKeeper or etcd). It shares the native TCP/TLS port, stores its WAL and snapshots in `<data_dir>/metastore/`, and synchronizes schemas, cluster membership, and failover state across nodes.
 
 ## 1. Configure `<consensus>` (`config.xml`)
 
-Place the same `<consensus>` tuning block inside `<cluster>` on every node:
+Add the same `<consensus>` block inside `<cluster>` on every node:
 
 ```xml
 <cluster>
@@ -29,14 +29,12 @@ Place the same `<consensus>` tuning block inside `<cluster>` on every node:
 </cluster>
 ```
 
-How voters and learners keep large clusters fast:
-
-- **Voters**: pick an odd `<max_voters>` (`3` for small clusters, `5` for larger ones). A 3-voter group survives 1 failure; a 5-voter group survives 2 failures.
-- **Learners**: when your cluster grows beyond `<max_voters>` nodes, additional shards and replicas automatically join as **non-voting learners**. They receive every catalog and topology update in real time without slowing down Raft election or commit quorums, and can be promoted to voters if a voter is removed.
+- **Voters**: use an odd `<max_voters>` (`3` tolerates 1 failure; `5` tolerates 2 failures).
+- **Learners**: nodes beyond `<max_voters>` join as non-voting learners. They receive catalog and topology updates without adding election or commit quorum overhead, and can be promoted if a voter is removed.
 
 ## 2. Check Quorum and Catalog Sync in `system.metastore`
 
-Connect to any node and check the Raft leader, term, voters/learners count, and quorum health:
+Query `system.metastore` on any node:
 
 ```sql
 SELECT
@@ -60,11 +58,11 @@ FROM system.metastore;
 | shard-1 | 1 | leader | shard-1 | 4 | 18 | 18 | 6 | 3 | 1 | 1 |
 :::
 
-A healthy cluster shows `quorum_healthy = 1` and `applied_catalog_version = committed_catalog_version`. Every `CREATE`, `CHANGE`, `DROP`, and `RENAME` advances `committed_catalog_version` atomically across all nodes — any node that was offline catches up automatically on reconnect.
+A synchronized node reports `quorum_healthy = 1` and `applied_catalog_version = committed_catalog_version`. Every `CREATE`, `CHANGE`, `DROP`, and `RENAME` advances `committed_catalog_version` atomically; offline nodes catch up on reconnect.
 
-## 3. Add and Remove Nodes Online (Zero Restarts)
+## 3. Add and Remove Nodes Online
 
-All cluster topology commands run directly over SQL (requires `<system>true</system>` or `<admin>true</admin>` in `users.xml`):
+Cluster topology commands run over SQL and require a role with `<system>true</system>` (or `<admin>true</admin>` on the user) in `users.xml`:
 
 ```sql
 -- Add a new primary shard online
@@ -78,11 +76,11 @@ SYSTEM ADD NODE 'shard-3-rep-1' ADDRESS '10.0.0.23:24700'
     ROLE REPLICA
     TLS;
 
--- Retire and remove a node cleanly
+-- Retire and remove a node
 SYSTEM REMOVE NODE 'shard-3-rep-1';
 ```
 
-Verify the updated membership immediately in `system.nodes`:
+Verify membership in `system.nodes`:
 
 ```sql
 SELECT shard_id, node_id, role, is_alive, metastore_role, catalog_version
@@ -90,30 +88,30 @@ FROM system.nodes
 ORDER BY shard_id, node_id;
 ```
 
-## 4. Run Planned Failover and Leader Step-Down
+## 4. Planned Failover and Leader Step-Down
 
-With `<auto_failover>true</auto_failover>`, if a shard primary stays unreachable for `<failover_timeout_ms>` (default `5000` ms), the metastore leader automatically promotes its most up-to-date replica.
+With `<auto_failover>true</auto_failover>`, if a shard primary is unreachable for `<failover_timeout_ms>` (default `5000` ms), the metastore leader promotes its most up-to-date replica.
 
-Before planned OS patching or hardware maintenance, trigger a clean handoff yourself:
+Before planned maintenance, run manual handoffs:
 
 ```sql
 -- Promote a specific replica (or omit TO '...' to auto-pick the freshest replica)
 SYSTEM FAILOVER SHARD 'shard-1' TO 'shard-1-rep-1';
 
--- If the node you are rebooting is also the Raft leader, transfer leadership first
+-- If the node being rebooted is the Raft leader, transfer leadership first
 SYSTEM STEP DOWN METASTORE;
 ```
 
-What happens when the old `shard-1` comes back online after maintenance? Because failover bumped the shard's fencing `epoch` in Raft, the returning node sees the higher epoch immediately and rejoins as a read-only replica — never as a conflicting second primary.
+Failover increments the shard's fencing `epoch` in Raft. When `shard-1` restarts, it sees the higher epoch and rejoins as a read-only replica, preventing split-brain.
 
-## 5. Common Raft Error Codes
+## 5. Raft Error Codes
 
-| Error Code | Number | What It Means and What to Do |
+| Error Code | Number | Meaning and Action |
 | --- | ---: | --- |
 | `NO_METASTORE_QUORUM` | `5009` | Fewer than half of voting nodes are online; restore unreachable voters before retrying DDL or topology changes. |
-| `NOT_METASTORE_LEADER` | `5010` | Write could not commit on the current Raft leader; check `system.metastore` and retry once leader election settles. |
+| `NOT_METASTORE_LEADER` | `5010` | Write could not commit on the current Raft leader; check `system.metastore` and retry once election settles. |
 | `SHARD_FAILOVER_IN_PROGRESS` | `5011` | A shard failover is already running (or no eligible replica exists); check `system.nodes` and `system.replication_status`. |
-| `UNKNOWN_NODE` / `NODE_ALREADY_EXISTS` | `1129` / `1130` | Verify exact node and shard IDs in `system.nodes` before running `SYSTEM ADD/REMOVE NODE`. |
+| `UNKNOWN_NODE` / `NODE_ALREADY_EXISTS` | `1129` / `1130` | Verify node and shard IDs in `system.nodes` before running `SYSTEM ADD/REMOVE NODE`. |
 
 ## See Also
 

@@ -53,13 +53,10 @@ CREATE [OR REPLACE] [TEMPORARY] VIEW [IF NOT EXISTS] [database.]view_name [(col1
 AS SELECT ...;
 ```
 
-## Temporary Views and Replacement
-
-- Add `OR REPLACE` to update an existing view's definition in place (circular references are rejected before metadata is updated).
-- Add `TEMPORARY` to create a session-scoped view that shadows persistent tables or views of the same name and is automatically dropped when the session ends. Temporary views can read both persistent and temporary tables, participate in explicit transactions (`BEGIN`/`ROLLBACK`/`SAVEPOINT`), and cannot be qualified with a database name.
-
 ## Notes
 
-- Views are read-only — you cannot run `INSERT`, `UPDATE`, `DELETE`, or `CHANGE TABLE` on a view.
+- `OR REPLACE` updates an existing view's definition in place (circular references are rejected before metadata is updated). `OR REPLACE` and `IF NOT EXISTS` cannot be combined.
+- `TEMPORARY` creates a session-scoped view that shadows persistent tables or views of the same name and is dropped when the session ends. Temporary views can read both persistent and temporary tables, participate in explicit transactions (`BEGIN`/`ROLLBACK`/`SAVEPOINT`), and cannot be qualified with a database name.
+- Views are read-only — `INSERT`, `UPDATE`, `DELETE`, and `CHANGE TABLE` are rejected.
 - For precomputed stored results, see [`CREATE MATERIALIZED VIEW`](./create-materialized-view.mdx).
 - Inspect a view with [`SHOW CREATE [TEMPORARY] VIEW`](./show.mdx), `EXISTS [TEMPORARY] VIEW`, or [`DESCRIBE`](./describe.mdx), and remove it with [`DROP [TEMPORARY] VIEW`](./drop.mdx).

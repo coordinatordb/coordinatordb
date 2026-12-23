@@ -1,6 +1,6 @@
 ---
 title: "Build a Semantic Cache for LLM Responses"
-description: "Cut LLM API costs and latency with a two-tier exact and HNSW semantic response cache in CoordinatorDB, automatic TTL expiration, and cache hit-rate analytics."
+description: "Implement a two-tier exact hash and HNSW semantic LLM response cache in CoordinatorDB with TTL expiration and hit-rate tracking."
 language: en
 navigation:
   label: "Semantic LLM Cache"
@@ -8,13 +8,11 @@ navigation:
 
 # Build a Semantic Cache for LLM Responses
 
-Users ask AI assistants the same questions phrased slightly differently ("How do I reset my API key?" vs "Where can I rotate my API token?"). Calling an LLM every time wastes latency and money.
+Use a two-tier cache in `MergeColumns` to check exact prompt hashes before running an HNSW nearest-neighbor lookup within a cosine distance threshold, with automatic `TTL` expiration.
 
-A **semantic cache** checks exact prompt hashes first, then runs a fast HNSW vector lookup for semantically equivalent prompts within a strict cosine distance threshold — expiring stale answers automatically with `TTL`.
+## 1. Create the Cache Table
 
-## 1. Create the Cache Table with Auto-Expiration
-
-Sort by `(model, created_at)` so lookups stay scoped to the exact LLM model version, add a `bloom_filter` on `prompt_hash` for exact matches, add an HNSW index on `embedding` for semantic matches, and expire entries automatically after 24 hours:
+Sort by `(model, created_at)` to isolate entries by model version, index `prompt_hash` with `bloom_filter`, index `embedding` with HNSW, and expire rows after 24 hours:
 
 ```sql
 CREATE TABLE llm_cache (
@@ -33,7 +31,7 @@ ORDER BY (model, created_at)
 TTL created_at + INTERVAL 24 HOUR DELETE;
 ```
 
-Populate two cached answers:
+Insert two cached responses:
 
 ```sql
 INSERT INTO llm_cache VALUES
@@ -49,9 +47,9 @@ INSERT INTO llm_cache VALUES
         [0.0, 1.0, 0.0, 0.0]);
 ```
 
-## 2. Tier 1: Exact Prompt Hash Lookup (Zero Embedding Cost)
+## 2. Tier 1: Exact Prompt Hash Lookup
 
-Before generating an embedding for a new prompt, check whether the exact normalized prompt hash already exists:
+Check for an exact normalized prompt hash before computing an embedding:
 
 ```sql
 SELECT response_text, est_cost_usd
@@ -68,9 +66,9 @@ LIMIT 1;
 | Open Settings -> API Keys and click Rotate Key. | 0.0045 |
 :::
 
-## 3. Tier 2: Semantic Nearest-Neighbor Lookup with Distance Threshold
+## 3. Tier 2: Semantic Lookup with Distance Threshold
 
-If the exact hash misses, embed the incoming prompt and query the nearest cached entry for the same `model`. Accept the cached response **only** when `cosine_distance` is below a tight threshold (for example, `<= 0.08`):
+On a hash miss, embed the prompt and return the closest cached entry only when `cosine_distance` is within a threshold (such as `<= 0.08`):
 
 ```sql
 WITH nearest AS (
@@ -95,13 +93,13 @@ WHERE dist <= 0.08;
 | How do I reset my API key? | Open Settings -> API Keys and click Rotate Key. | 0.04 |
 :::
 
-If this query returns zero rows (distance `> 0.08`), call the LLM, return the fresh answer to the user, and insert the new entry into `llm_cache`.
+When this query returns zero rows, call the LLM and insert the new entry into `llm_cache`.
 
-> Keep the distance threshold conservative (`0.05`–`0.10` depending on your embedding model) and always include `tenant_id` in `ORDER BY` and `WHERE` if responses contain tenant-specific data.
+> Keep the distance threshold conservative (`0.05`–`0.10` depending on the embedding model), and include `tenant_id` in `ORDER BY` and `WHERE` whenever responses contain tenant-specific data.
 
-## 4. Measure Cache Hit Rate and Dollars Saved
+## 4. Track Cache Hit Rate and Savings
 
-Log each lookup outcome in a lightweight `llm_cache_events` table so you can measure exact ROI per model:
+Log lookup outcomes in `llm_cache_events` to measure hit rates and savings per model:
 
 ```sql
 CREATE TABLE llm_cache_events (
@@ -140,5 +138,4 @@ ORDER BY model;
 
 - [Nearest-Neighbor Vector Search with HNSW](../vector-search/nearest-neighbor-search-with-hnsw.mdx)
 - [Track LLM Costs, Latency, and Traces (AI Observability)](./llm-observability-costs-and-latency.mdx)
-- [Build a RAG Knowledge Base with Hybrid Search](./build-a-rag-knowledge-base.mdx)
 - [Auto-Expire, Roll Up, and Recompress Data with TTL](../partitioning/auto-expire-and-rollup-data-with-ttl.mdx)

@@ -8,7 +8,7 @@ navigation:
 
 # EXPLAIN Statement
 
-`EXPLAIN` shows the execution plan for a query without actually running it. Use it to verify that your query skips partitions, uses your primary key or skipping indexes, picks a projection, or distributes cleanly across cluster shards.
+`EXPLAIN` prints the execution plan for a statement without running it.
 
 ## Examples
 
@@ -21,7 +21,7 @@ ORDER BY id
 LIMIT 10;
 ```
 
-You can also query an `EXPLAIN` output like a table:
+Query `EXPLAIN` output as a table:
 
 ```sql
 SELECT * FROM (EXPLAIN SELECT * FROM events WHERE id = 42);
@@ -36,15 +36,15 @@ EXPLAIN statement;
 ## What `EXPLAIN` Shows
 
 - **Execution steps**: scans, filters, joins (hash, merge, ASOF, lateral), aggregations, window functions, sorts, limits, and `WITH FILL`.
-- **Primary key and `PREWHERE`**: which filters narrow the primary key scan or run early as `PREWHERE`.
-- **Partitions, indexes, and projections**: how many parts/granules are skipped by `PARTITION BY`, `minmax`, `set`, `bloom_filter`, and whether a `PROJECTION` was chosen automatically.
+- **Primary key and `PREWHERE`**: filters that narrow the primary key scan or run early as `PREWHERE`.
+- **Partitions, indexes, and projections**: parts/granules skipped by `PARTITION BY`, `minmax`, `set`, `bloom_filter`, and any automatically selected `PROJECTION`.
 - **Full-text and vector search**: HNSW filter strategy (`prefilter` vs `auto`), `bm25()` text search, and hybrid `rrf_score()` branches.
-- **Cluster stages**: on clustered tables, prints the multi-stage execution waves and broadcast/hash exchanges.
+- **Cluster stages**: multi-stage execution waves and broadcast/hash exchanges on distributed tables.
 
 ## Notes
 
-- Write plain `EXPLAIN <statement>` (`EXPLAIN QUERY PLAN` is not accepted).
-- For step-by-step performance debugging, see [My Workload Is Slow](../../operations/performance/my-workload-is-slow.mdx).
+- Write `EXPLAIN <statement>` (`EXPLAIN QUERY PLAN` is rejected).
+- For performance troubleshooting, see [My Workload Is Slow](../../operations/performance/my-workload-is-slow.mdx).
 
 ## See Also
 

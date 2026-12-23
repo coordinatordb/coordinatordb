@@ -1,6 +1,6 @@
 ---
 title: "Calculate Distances, Lengths, and Areas"
-description: "Compare WGS84 geodesic, Haversine, and planar distances, measure LineString route lengths with st_length, and compute polygon areas and perimeters."
+description: "Compute WGS84 geodesic, Haversine, and planar Euclidean distances, measure LineString lengths with st_length, and compute polygon areas and perimeters."
 language: en
 navigation:
   label: "Distances, Lengths & Areas"
@@ -8,18 +8,18 @@ navigation:
 
 # Calculate Distances, Lengths, and Areas
 
-CoordinatorDB gives you two families of spatial measurement functions — picking the right one depends on your coordinate system:
+Spatial measurement functions fall into two coordinate families:
 
-- **Earth coordinates (longitude / latitude)**: `geo_distance`, `great_circle_distance`, and `great_circle_angle` work on the curved Earth and return **meters** (or **degrees**). They expect **longitude first, latitude second** — or two `Point` values.
-- **Flat 2D coordinates (local grids, floorplans, projected meters)**: `st_distance`, `st_length`, `st_area`, and `st_perimeter` use flat Euclidean math in whatever units your coordinates use.
+- **Geographic `(lon, lat)` coordinates:** `geo_distance`, `great_circle_distance`, and `great_circle_angle` compute curved-Earth meters or degrees. Arguments take `(lon1, lat1, lon2, lat2)` or two `Point` values.
+- **Planar 2D coordinates:** `st_distance`, `st_length`, `st_area`, and `st_perimeter` compute Euclidean values in the input coordinate units.
 
-All geospatial function names are **case-insensitive**.
+All geospatial function names are case-insensitive.
 
-## 1. Earth Distances: `geo_distance` vs `great_circle_distance`
+## 1. Geographic Distances: `geo_distance` vs. `great_circle_distance`
 
-`geo_distance` models Earth as the WGS84 ellipsoid (most accurate). `great_circle_distance` uses a sphere (Haversine formula), which runs slightly faster and usually differs by less than 0.3%. `great_circle_angle` returns the central angle in degrees (`0`–`180`).
-
-You can pass either four numbers `(lon1, lat1, lon2, lat2)` or two `Point` values:
+- `geo_distance` computes WGS84 ellipsoidal distance in meters.
+- `great_circle_distance` computes spherical Haversine distance in meters (faster, typically within 0.3% of WGS84).
+- `great_circle_angle` returns the central angle in degrees (`0`–`180`).
 
 ```sql
 CREATE TABLE cities (
@@ -52,7 +52,7 @@ ORDER BY wgs84_km ASC;
 
 ## 2. Planar Distances with `st_distance`
 
-Use `st_distance(g1, g2)` when your coordinates are on a flat 2D plane (such as a warehouse grid in meters or projected map coordinates). It works on any combination of `Point`, `LineString`, `Polygon`, and `Geometry` — returning `0` when two shapes touch or overlap:
+`st_distance(g1, g2)` computes flat Euclidean distance between any combination of `Point`, `LineString`, `Polygon`, and `Geometry`, returning `0` when geometries touch or overlap:
 
 ```sql
 SELECT
@@ -70,9 +70,9 @@ SELECT
 | 5 | 3 | 0 |
 :::
 
-## 3. Measure Route Length with `st_length`
+## 3. Route Length with `st_length`
 
-`st_length(g)` sums the Euclidean length of every segment in a `LineString`, `MultiLineString`, or `Ring` (it returns `0` for points and polygons). Pair it with `st_num_points(g)` to inspect vertex counts:
+`st_length(g)` sums planar segment lengths for `LineString`, `MultiLineString`, or `Ring` (and returns `0` for points and polygons). Pass projected coordinates (such as meters) rather than `(lon, lat)` degrees for physical distances:
 
 ```sql
 CREATE TABLE robot_paths (
@@ -99,11 +99,9 @@ ORDER BY route_id;
 | beta | 3 | 140 |
 :::
 
-Because `st_length` is planar, pass projected coordinates (like meters) rather than raw `(lon, lat)` degrees if you want real-world distances.
+## 4. Polygon Area and Perimeter (`st_area`, `st_perimeter`)
 
-## 4. Measure Polygon Area and Perimeter (`st_area`, `st_perimeter`)
-
-A `Polygon` is an array of rings: the first ring is the outer boundary, and any extra rings are holes cut out of it. `st_area` subtracts hole areas, while `st_perimeter` adds the length of both the outer boundary and any inner hole boundaries:
+A `Polygon` is an array of rings where the first ring is the exterior boundary and subsequent rings are interior holes. `st_area` subtracts hole areas; `st_perimeter` sums both exterior and hole ring lengths:
 
 ```sql
 CREATE TABLE plots (
@@ -133,7 +131,7 @@ ORDER BY name;
 | courtyard_with_pond | 72 | 48 |
 :::
 
-For polygon columns you can also call `polygon_area(shape)` and `polygon_perimeter(shape)` for the same result.
+`polygon_area(shape)` and `polygon_perimeter(shape)` are equivalent aliases for polygon inputs.
 
 ## See Also
 

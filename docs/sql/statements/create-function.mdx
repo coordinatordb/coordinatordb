@@ -8,13 +8,11 @@ navigation:
 
 # CREATE FUNCTION Statement
 
-`CREATE FUNCTION` registers a SQL user-defined function in the catalog (persistent across restarts) or for the current session (`TEMPORARY`).
+`CREATE FUNCTION` defines a persistent or session-scoped (`TEMPORARY`) SQL user-defined function:
 
-CoordinatorDB supports three SQL function kinds — all executed natively inside the query engine without external runtimes:
-
-1. **Scalar lambda functions (UDF)** — pure SQL expressions parameterized by positional arguments.
-2. **Table-valued functions (UDTF)** — parameterized `SELECT` queries returning a typed table (`RETURNS TABLE (...)`) with full predicate pushdown, column pruning, and `LATERAL` support.
-3. **Aggregate functions (UDAF)** — custom folds over typed accumulator states (`INIT`, `STEP`, `MERGE`, `FINALIZE`) supporting `GROUP BY`, `FILTER`, `DISTINCT`, `ORDER BY`, `GROUPING SETS`, `ROLLUP`, `WITH TOTALS`, window `OVER (...)`, parallel execution, and external spill.
+- **Scalar UDF** — lambda expression parameterized by positional arguments.
+- **Table-valued function (UDTF)** — parameterized `SELECT` query (`RETURNS TABLE (...)`) supporting predicate pushdown, column pruning, and `LATERAL`.
+- **Aggregate function (UDAF)** — custom accumulator (`INIT`, `STEP`, `MERGE`, optional `FINALIZE`) supporting `GROUP BY`, `FILTER`, `DISTINCT`, `ORDER BY`, `GROUPING SETS`, `ROLLUP`, `WITH TOTALS`, window `OVER (...)`, parallel execution, and external spill.
 
 ## Examples
 
@@ -116,4 +114,4 @@ AGGREGATE (
   - SQL UDTFs appear in `system.source_functions` (`allowed_in_read_only_mode = 1`).
   - Use `SHOW CREATE [TEMPORARY] FUNCTION name`, `EXISTS [TEMPORARY] FUNCTION name`, and `DROP [TEMPORARY] FUNCTION [IF EXISTS] name` to inspect and manage functions.
 - **Table qualification & isolation**: unqualified table references in a UDTF `SELECT` body are automatically qualified to the creation session's current database so calls work consistently across `USE` switches, restarts, and replication. Persistent functions cannot depend on session-local `TEMPORARY` tables, views, or functions.
-- **Validation**: function names are case-sensitive, cannot collide with built-in functions, and cannot form direct or indirect recursion cycles (`CIRCULAR_REFERENCE`).
+- **Validation**: function names are case-sensitive, cannot be database-qualified, cannot collide with built-in functions, and cannot form direct or indirect recursion cycles (`CIRCULAR_REFERENCE`). `OR REPLACE` and `IF NOT EXISTS` cannot be combined.

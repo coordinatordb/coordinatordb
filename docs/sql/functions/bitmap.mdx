@@ -26,14 +26,14 @@ CoordinatorDB provides 27 scalar functions and 5 aggregate functions for working
 
 | Function | Return Type | Description |
 | --- | --- | --- |
-| `bitmap_and(a, b)` | `Bitmap` | Intersection ($a \cap b$). |
-| `bitmap_or(a, b)` | `Bitmap` | Union ($a \cup b$). |
-| `bitmap_xor(a, b)` | `Bitmap` | Symmetric difference ($a \oplus b$). |
-| `bitmap_andnot(a, b)` | `Bitmap` | Difference ($a \setminus b$). |
-| `bitmap_and_cardinality(a, b)` | `UInt64` | Exact cardinality of $a \cap b$ without allocating an intermediate bitmap. |
-| `bitmap_or_cardinality(a, b)` | `UInt64` | Exact cardinality of $a \cup b$ without allocating an intermediate bitmap. |
-| `bitmap_xor_cardinality(a, b)` | `UInt64` | Exact cardinality of $a \oplus b$ without allocating an intermediate bitmap. |
-| `bitmap_andnot_cardinality(a, b)` | `UInt64` | Exact cardinality of $a \setminus b$ without allocating an intermediate bitmap. |
+| `bitmap_and(a, b)` | `Bitmap` | Intersection (`a ∩ b`). |
+| `bitmap_or(a, b)` | `Bitmap` | Union (`a ∪ b`). |
+| `bitmap_xor(a, b)` | `Bitmap` | Symmetric difference (`a ⊕ b`). |
+| `bitmap_andnot(a, b)` | `Bitmap` | Difference (`a \ b`). |
+| `bitmap_and_cardinality(a, b)` | `UInt64` | Exact cardinality of `a ∩ b` without allocating an intermediate bitmap. |
+| `bitmap_or_cardinality(a, b)` | `UInt64` | Exact cardinality of `a ∪ b` without allocating an intermediate bitmap. |
+| `bitmap_xor_cardinality(a, b)` | `UInt64` | Exact cardinality of `a ⊕ b` without allocating an intermediate bitmap. |
+| `bitmap_andnot_cardinality(a, b)` | `UInt64` | Exact cardinality of `a \ b` without allocating an intermediate bitmap. |
 
 ## Inspection, Mutation, and Slicing
 
@@ -42,7 +42,7 @@ CoordinatorDB provides 27 scalar functions and 5 aggregate functions for working
 | `bitmap_cardinality(b)` | `UInt64` | Number of distinct elements (also accessible as `b.cardinality`). |
 | `bitmap_is_empty(b)` | `Bool` | `true` when `b` has zero elements. |
 | `bitmap_contains(b, x)` | `Bool` | `true` if integer `x` is in `b` (negative integers return `false`). |
-| `bitmap_has_all(a, b)` | `Bool` | `true` if every element of `b` is in `a` ($b \subseteq a$). |
+| `bitmap_has_all(a, b)` | `Bool` | `true` if every element of `b` is in `a` (`b ⊆ a`). |
 | `bitmap_has_any(a, b)` | `Bool` | `true` if `a` and `b` share at least one element. |
 | `bitmap_min(b)` | `Nullable(UInt64)` | Smallest element, or `NULL` if empty. |
 | `bitmap_max(b)` | `Nullable(UInt64)` | Largest element, or `NULL` if empty. |

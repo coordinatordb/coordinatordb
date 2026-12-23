@@ -29,19 +29,22 @@ pub use coordinator_engine::{
     AsyncInsertConfig, AsyncInsertFlushStats, BootstrapCatalogExport, BootstrapSequenceInfo,
     BootstrapTableInfo, ClientHistoryConfig, ClientInfo, ClusterStats, ConnectionSource,
     DEFAULT_ASYNC_INSERT_HISTORY_SIZE, DEFAULT_ASYNC_INSERT_MAX_CONCURRENT_FLUSHES,
-    DEFAULT_ASYNC_INSERT_MAX_QUEUE_MEMORY, DEFAULT_DAG_BROADCAST_THRESHOLD_BYTES, DagGroupByMode,
-    DagJoinMode, DagPlanConfig, DagStage, DistributedDag, DistributedTableProvider,
+    DEFAULT_ASYNC_INSERT_MAX_QUEUE_MEMORY, DEFAULT_DAG_BROADCAST_THRESHOLD_BYTES,
+    DEFAULT_QUERY_LOG_FLUSH_BATCH_SIZE, DEFAULT_QUERY_LOG_FLUSH_INTERVAL_MS,
+    DEFAULT_QUERY_LOG_MAX_BUFFER_ROWS, DEFAULT_QUERY_LOG_MAX_QUERY_TEXT_BYTES,
+    DEFAULT_QUERY_LOG_MIN_DURATION_MS, DEFAULT_QUERY_LOG_TTL_DAYS, DagGroupByMode, DagJoinMode,
+    DagPlanConfig, DagStage, DistributedDag, DistributedTableProvider,
     DistributedTransactionSource, EngineConfig, ExchangeRouting, ExchangeSource, GatherSortKey,
     INTERFACE_HTTP, INTERFACE_TCP, MAX_ASYNC_INSERT_CONCURRENT_FLUSHES, MAX_CLIENT_HISTORY_ENTRIES,
-    MIN_CLIENT_HISTORY_FLUSH_INTERVAL_MS, MetastoreAdmin, MetastoreSource, NodeSource,
-    ObjectConnectionRegistry, ObjectStorageKind, OutputChannel, PlannerSettings, Privilege,
-    QUERY_SETTINGS, QueryCancellation, QueryId, QueryStream, ReplicationAdmin,
-    ReplicationBootstrapMode, ReplicationSource, ScheduledHandle, SelectAccess, ServerContext,
-    StageInput, StageOutput, StagePlacement, StatementPrefix, StreamBatch, StreamBlock,
-    StreamMetadata, SystemConnection, SystemDistributedTransaction, SystemMetastore, SystemNode,
-    SystemReplicationStatus, TableDef, TableStatsSnapshot, format_distributed_dag,
-    format_options_with_settings, hostname, is_query_setting, parse_query_setting,
-    parse_query_setting_http, schedule_periodic, thread_id,
+    MIN_CLIENT_HISTORY_FLUSH_INTERVAL_MS, MIN_QUERY_LOG_FLUSH_INTERVAL_MS, MetastoreAdmin,
+    MetastoreSource, NodeSource, ObjectConnectionRegistry, ObjectStorageKind, OutputChannel,
+    PlannerSettings, Privilege, QUERY_LOG_TABLE, QUERY_SETTINGS, QueryCancellation, QueryId,
+    QueryLogConfig, QueryStream, ReplicationAdmin, ReplicationBootstrapMode, ReplicationSource,
+    ScheduledHandle, SelectAccess, ServerContext, StageInput, StageOutput, StagePlacement,
+    StatementPrefix, StreamBatch, StreamBlock, StreamMetadata, SystemConnection,
+    SystemDistributedTransaction, SystemMetastore, SystemNode, SystemReplicationStatus, TableDef,
+    TableStatsSnapshot, format_distributed_dag, format_options_with_settings, hostname,
+    is_query_setting, parse_query_setting, parse_query_setting_http, schedule_periodic, thread_id,
 };
 pub use coordinator_fileformat::options::{
     ArrowCompression, FormatOptions, MessagePackUuidFormat, ParquetCompression, RegexpValueFormat,
@@ -769,6 +772,50 @@ impl Connection {
     }
 
     /**
+     * Discard all unpublished batches of a streaming `INSERT` because of `error`, recording
+     * that error into `system.query_log` once with its real status and error code.
+     */
+    pub fn abort_batch_with_error(&mut self, prefix: &str, format: &str, error: &Error) {
+        self.engine.abort_batch_with_error(prefix, format, error);
+    }
+
+    /**
+     * Suppress or re-enable per-statement `system.query_log` emission on this session (used
+     * by distributed coordinator paths that record one outer row for the client query).
+     */
+    pub fn set_suppress_query_log(&mut self, suppress: bool) {
+        self.engine.set_suppress_query_log(suppress);
+    }
+
+    /**
+     * Record a single completed coordinator-level query (such as Raft metastore DDL, remote
+     * streaming INSERT, or multi-shard coordinator execution) into `system.query_log`.
+     */
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_external_query_log(
+        &mut self,
+        duration: std::time::Duration,
+        sql: &str,
+        statement_kind: &'static str,
+        settings: &[coordinator_engine::Setting],
+        result_rows: u64,
+        result_bytes: u64,
+        extra_bytes_written: u64,
+        outcome: std::result::Result<(), &Error>,
+    ) {
+        self.engine.record_external_query_log(
+            duration,
+            sql,
+            statement_kind,
+            settings,
+            result_rows,
+            result_bytes,
+            extra_bytes_written,
+            outcome,
+        );
+    }
+
+    /**
      * Ensure configured persistent system log tables (such as `system.client_history`)
      * exist and start their periodic background flush schedule.
      */
@@ -779,6 +826,25 @@ impl Connection {
     /** Flush all buffered persistent system log tables synchronously. */
     pub fn flush_system_logs(&self) -> Result<()> {
         self.engine.flush_system_logs()
+    }
+
+    /**
+     * Record a transport-level pre-execution error (such as a syntax error rejected before
+     * SQL execution starts) into `system.query_log`.
+     */
+    pub fn record_query_log_error(
+        &mut self,
+        sql: &str,
+        statement_kind: &'static str,
+        error: &Error,
+    ) {
+        self.engine
+            .record_query_log_error(sql, statement_kind, error);
+    }
+
+    /** Total `system.query_log` rows dropped because the in-memory buffer reached `max_buffer_rows`. */
+    pub fn query_log_dropped_rows(&self) -> u64 {
+        self.engine.query_log_dropped_rows()
     }
 
     /**

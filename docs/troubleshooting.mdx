@@ -86,7 +86,8 @@ A single `INSERT` touched more distinct `PARTITION BY` partitions than `max_part
 The asynchronous insert queue hit `<async_insert><max_queue_memory>` (default `256M`) or a waiting caller exceeded `wait_for_async_insert_timeout` (default `120` seconds).
 
 - Inspect live `Collecting` and `Flushing` buckets plus recent errors in `SELECT * FROM system.async_inserts ORDER BY bucket_id DESC LIMIT 20;`.
-- Raise `<async_insert><max_queue_memory>` or `<max_concurrent_flushes>` in `config.xml`, lower `async_insert_max_data_size` / `async_insert_busy_timeout_ms` to flush sooner, or use `wait_for_async_insert = 1` for large payloads that exceed `max_queue_memory`. See [Asynchronous Inserts](./operations/async-inserts.mdx).
+- Raise `<async_insert><max_queue_memory>` or `<max_concurrent_flushes>` in `config.xml`, or lower `async_insert_max_data_size` / `async_insert_busy_timeout_ms` to flush sooner.
+- Use `wait_for_async_insert = 1` to wait for in-flight flushes when the queue is temporarily full; for a single payload larger than `max_queue_memory`, insert synchronously with `async_insert = 0` (oversized payloads fail immediately even when waiting is enabled). See [Asynchronous Inserts](./operations/async-inserts.mdx).
 
 ## Cluster, Raft Metastore, and Distributed Transactions
 

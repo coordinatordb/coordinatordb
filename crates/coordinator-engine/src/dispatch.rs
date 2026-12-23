@@ -296,15 +296,30 @@ impl SqlEngine {
                 Ok(None)
             }
             Statement::Drop(drop) => {
-                if !drop.temporary
+                let (client_buf, query_buf) = if !drop.temporary
                     && drop.kind == coordinator_sql::DropKind::Table
                     && target_database(&self.current_name, &drop.name)
                         == coordinator_system::DATABASE
-                    && drop.name.name == crate::system_logs::CLIENT_HISTORY_TABLE
                     && let Some(logs) = self.system_logs.as_ref()
                 {
-                    logs.clear_client_history_buffer();
-                }
+                    if drop.name.name == crate::system_logs::CLIENT_HISTORY_TABLE {
+                        (logs.client_history_buffer(), None)
+                    } else if drop.name.name == crate::system_logs::QUERY_LOG_TABLE {
+                        (None, logs.query_log_buffer())
+                    } else {
+                        (None, None)
+                    }
+                } else {
+                    (None, None)
+                };
+                // Hold `flush_lock` across `exec_drop` so no concurrent background flush
+                // can recreate or append stale rows into the table mid-DROP.
+                let _client_guard = client_buf
+                    .as_deref()
+                    .map(crate::system_logs::ClientHistoryBuffer::lock_and_clear);
+                let _query_guard = query_buf
+                    .as_deref()
+                    .map(crate::system_logs::QueryLogBuffer::lock_and_clear);
                 self.exec_drop(drop)?;
                 Ok(None)
             }
@@ -337,12 +352,28 @@ impl SqlEngine {
                 Ok(None)
             }
             Statement::Truncate { table, if_exists } => {
-                if target_database(&self.current_name, table) == coordinator_system::DATABASE
-                    && table.name == crate::system_logs::CLIENT_HISTORY_TABLE
+                let (client_buf, query_buf) = if target_database(&self.current_name, table)
+                    == coordinator_system::DATABASE
                     && let Some(logs) = self.system_logs.as_ref()
                 {
-                    logs.clear_client_history_buffer();
-                }
+                    if table.name == crate::system_logs::CLIENT_HISTORY_TABLE {
+                        (logs.client_history_buffer(), None)
+                    } else if table.name == crate::system_logs::QUERY_LOG_TABLE {
+                        (None, logs.query_log_buffer())
+                    } else {
+                        (None, None)
+                    }
+                } else {
+                    (None, None)
+                };
+                // Hold `flush_lock` across `exec_truncate` so no concurrent background flush
+                // can resurrect pre-TRUNCATE buffered rows after truncation completes.
+                let _client_guard = client_buf
+                    .as_deref()
+                    .map(crate::system_logs::ClientHistoryBuffer::lock_and_clear);
+                let _query_guard = query_buf
+                    .as_deref()
+                    .map(crate::system_logs::QueryLogBuffer::lock_and_clear);
                 self.exec_truncate(table, *if_exists)?;
                 Ok(None)
             }
@@ -703,6 +734,31 @@ impl SqlEngine {
                         )?;
                     }
                 }
+                coordinator_sql::SystemAction::FlushLogs => {
+                    if let Some(table) = table {
+                        let is_unqualified_log = table.schema.is_none()
+                            && matches!(
+                                table.name.as_str(),
+                                crate::system_logs::CLIENT_HISTORY_TABLE
+                                    | crate::system_logs::QUERY_LOG_TABLE
+                            );
+                        if is_unqualified_log {
+                            self.statement_access().check_statement(
+                                Privilege::System,
+                                coordinator_system::DATABASE,
+                                &table.name,
+                            )?;
+                        } else {
+                            check(Privilege::System, table)?;
+                        }
+                    } else {
+                        self.statement_access().check_statement(
+                            Privilege::System,
+                            &self.current_name,
+                            "*",
+                        )?;
+                    }
+                }
                 _ => {
                     if let Some(table) = table {
                         check(Privilege::System, table)?;
@@ -839,6 +895,7 @@ impl SqlEngine {
         plan: &coordinator_plan::Plan,
         finish: bool,
     ) -> Result<Option<QueryResult>> {
+        self.note_plan_tables(plan);
         if finish
             && !self.session.has_participants()
             && let (Statement::Insert(insert), PlanNode::Insert(plan_insert)) =
@@ -864,6 +921,8 @@ impl SqlEngine {
                     rows: Vec::new(),
                 }));
             };
+            let written_rows = block.rows() as u64;
+            let written_bytes = block.estimated_bytes();
             let service = self
                 .async_inserts
                 .clone()
@@ -909,6 +968,9 @@ impl SqlEngine {
                     },
                     &self.rt,
                 )?;
+            }
+            if let Some(process) = self.rt.query_status() {
+                process.add_written(written_rows, written_bytes);
             }
             return Ok(Some(QueryResult {
                 columns: plan.result_columns.clone(),

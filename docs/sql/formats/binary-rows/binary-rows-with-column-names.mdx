@@ -12,11 +12,9 @@ navigation:
 | :---: | :---: | --- |
 | ✅ | ✅ | — |
 
-## Description
+Reads and writes binary rows prefixed by an unsigned LEB128 (`VarUInt`) column count and UTF-8 column names. Redirect output to a file or pipe (not terminal-friendly); on input, supply an explicit target schema.
 
-The `binary_rows_with_column_names` format reads and writes compact binary rows prefixed by an LEB128 (`VarUInt`) column count and UTF-8 column names. It supports both input and output (redirect output to a file or pipe); on input, supply an explicit target schema.
-
-## Example Usage
+## Examples
 
 ### Reading
 

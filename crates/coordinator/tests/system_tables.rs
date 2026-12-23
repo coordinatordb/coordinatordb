@@ -1128,7 +1128,7 @@ fn client_history_is_a_mergecolumns_log_table_with_ttl_and_flush() {
         "{definition:?}"
     );
     assert!(
-        definition[0].contains("TTL recorded_at + to_interval_day(30) DELETE"),
+        definition[0].contains("TTL recorded_at + to_interval_day(180) DELETE"),
         "{definition:?}"
     );
 

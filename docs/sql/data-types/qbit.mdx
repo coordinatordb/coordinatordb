@@ -1,6 +1,6 @@
 ---
 title: "QBit Data Type"
-description: "Store fixed-length vectors with QBit(element_type, dimension[, stride]) for fast approximate vector search."
+description: "Store fixed-length bit-plane transposed vectors with QBit(element_type, dimension[, stride]) for approximate vector search."
 language: en
 navigation:
   label: "QBit"
@@ -39,16 +39,13 @@ QBit(element_type, dimension, stride)
 
 - **`element_type`**: `Int8`, `Float16`, `BFloat16`, `Float32`, or `Float64`.
 - **`dimension`**: fixed positive number of values in every vector.
-- **`stride`** *(optional)*: bit-group stride used for subcolumn layout.
+- **`stride`** *(optional)*: bit-group stride used for subcolumn layout (defaults to `dimension`; must be a positive divisor of `dimension`, a multiple of `8` when smaller than `dimension`, and produce at most `1024` stride groups).
 
 ## Notes
 
-- Access individual bit planes as subcolumns (`vec.1` .. `vec.N`).
-- Use `l2_distance_transposed`, `cosine_distance_transposed`, or `dot_product_transposed` to query `QBit` columns (see [Search and Vector Functions](../functions/search-and-vector.mdx)).
+- Access individual bit planes as subcolumns (`vec.1` .. `vec.N`, where `N` is the element bit width: `8`, `16`, `32`, or `64`).
+- Query `QBit` columns with `l2_distance_transposed`, `cosine_distance_transposed`, or `dot_product_transposed` (see [Search and Vector Functions](../functions/search-and-vector.mdx)).
 - The default value of `QBit` is a vector of zeros of length `dimension`.
-- `QBit` columns cannot be used in `PRIMARY KEY`, `UNIQUE`, or skipping index keys.
+- `QBit` supports equality (`=`, `!=`) but cannot be used in `ORDER BY`, `PRIMARY KEY`, `UNIQUE`, or skipping index keys.
 
-## See Also
-
-- [Search and Vector Functions](../functions/search-and-vector.mdx)
-- [Indexes](../indexes.mdx)
+See also [Indexes](../indexes.mdx).

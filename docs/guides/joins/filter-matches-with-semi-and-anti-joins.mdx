@@ -8,11 +8,9 @@ navigation:
 
 # Filter Matches with SEMI and ANTI Joins
 
-Sometimes you do not want columns from a second table — you only want to ask: "Does a matching row exist, or not?"
+`SEMI JOIN` and `ANTI JOIN` filter rows based on whether a match exists in another table, without duplicating rows or exposing columns from the probe side.
 
-If you use a regular `INNER JOIN` for that, every extra match in the second table duplicates the row from the first table. `SEMI JOIN` and `ANTI JOIN` solve this cleanly in one step.
-
-Start with a `customers` table and an `orders` table:
+## Setup
 
 ```sql
 CREATE TABLE customers (
@@ -39,11 +37,9 @@ INSERT INTO orders VALUES
     (104, 99, 'paid', 40);
 ```
 
-## 1. Keep Rows That Have a Match (`LEFT SEMI JOIN`)
+## `LEFT SEMI JOIN`
 
-A `LEFT SEMI JOIN` (or simply `SEMI JOIN`) returns each row from the left table **at most once** if at least one matching row exists on the right.
-
-Find all customers who have at least one paid order:
+Returns each left row **at most once** if at least one matching right row exists (`SEMI JOIN` is equivalent):
 
 ```sql
 SELECT c.customer_id, c.name
@@ -59,13 +55,11 @@ ORDER BY c.customer_id;
 | 1 | Alice |
 :::
 
-Even though Alice has two paid orders (`101` and `102`), she appears only once — no `SELECT DISTINCT` needed.
+Alice appears once despite having two paid orders (`101` and `102`).
 
-## 2. Keep Rows with No Match (`LEFT ANTI JOIN`)
+## `LEFT ANTI JOIN`
 
-A `LEFT ANTI JOIN` (or simply `ANTI JOIN`) does the exact opposite: it returns each left row that has **zero** matching rows on the right.
-
-Find customers who have never placed an order:
+Returns each left row that has **zero** matching rows on the right (`ANTI JOIN` is equivalent, and avoids `NULL` pitfalls of `NOT IN`):
 
 ```sql
 SELECT c.customer_id, c.name
@@ -81,7 +75,7 @@ ORDER BY c.customer_id;
 | 3 | Carol |
 :::
 
-You can also add a condition inside `ON` to narrow what counts as a match. For example, find customers who have **no paid orders** (this includes both Carol with no orders and Bob whose only order was refunded):
+Add predicates to `ON` to narrow what counts as a match (for example, customers with no paid orders):
 
 ```sql
 SELECT c.customer_id, c.name
@@ -98,11 +92,11 @@ ORDER BY c.customer_id;
 | 3 | Carol |
 :::
 
-## 3. Flip the Direction (`RIGHT SEMI JOIN` and `RIGHT ANTI JOIN`)
+## `RIGHT SEMI JOIN` and `RIGHT ANTI JOIN`
 
-`RIGHT SEMI JOIN` and `RIGHT ANTI JOIN` work the same way, except they keep rows from the **right** table instead of the left table.
+`RIGHT SEMI JOIN` and `RIGHT ANTI JOIN` keep rows from the **right** table instead of the left.
 
-For example, find orphan orders whose `customer_id` does not exist in `customers`:
+Find orphan orders with no matching customer:
 
 ```sql
 SELECT o.order_id, o.customer_id, o.total
@@ -118,7 +112,7 @@ ORDER BY o.order_id;
 | 104 | 99 | 40 |
 :::
 
-And use `RIGHT SEMI JOIN` to keep only orders that belong to a known customer:
+Keep only orders belonging to an existing customer:
 
 ```sql
 SELECT o.order_id, o.customer_id, o.total
@@ -136,11 +130,7 @@ ORDER BY o.order_id;
 | 103 | 2 | 50 |
 :::
 
-## Quick Rule of Thumb
-
-- Use `LEFT SEMI JOIN` when you want left rows that **match** something on the right, without duplicates.
-- Use `LEFT ANTI JOIN` when you want left rows that are **missing** from the right (cleaner and safer with `NULL` values than `NOT IN`).
-- Remember that `SEMI` and `ANTI` joins only expose columns from the side being kept.
+`SEMI` and `ANTI` joins only expose columns from the kept side.
 
 ## See Also
 

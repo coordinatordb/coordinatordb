@@ -69,7 +69,7 @@ All functions below are case-sensitive unless marked `case-insensitive`.
   Returns `1` if the path exists, else `0`. Example: `json_has_path('{"user": {"name": "Ada"}}', 'user', 'name')` → `1`.
 </ParamField>
 
-<ParamField name="json_type(s[, key_or_idx, ...])" type="String">
+<ParamField name="json_type(s[, key_or_idx, ...])" type="Enum8">
   JSON value kind (`Null`, `String`, `Array`, `Bool`, `Double`, `Int64`, `UInt64`, `Object`). Example: `json_type('{"a": "hello"}', 'a')` → `'String'`.
 </ParamField>
 

@@ -57,6 +57,6 @@ SET setting_name = value [, setting_name = value ...];
 
 - Setting names are case-sensitive.
 - If any setting name is unknown or out of range, the whole `SET` statement fails and nothing changes.
-- `SET` applies only to the current connection. To override a setting for a single statement, add `SETTINGS name = value` to that statement (at the end of `SELECT`, `CHANGE TABLE`, or `DELETE`, or either before the source or at the end of `INSERT`).
+- `SET` applies only to the current session (or HTTP session when using `session_id`). To override a setting for one statement, add `SETTINGS name = value` at the end of `SELECT`, `UPDATE`, `DELETE`, `MERGE`, or `CHANGE TABLE`, or either before the source or at the end of `INSERT`. Over stateless HTTP, pass settings as URL query parameters.
 - To change table settings (not session settings), use `CREATE TABLE ... SETTINGS` or `CHANGE TABLE ... MODIFY SETTING`.
 - See [Configuration Overview](../../operations/configuration/overview.mdx) for server and session settings.

@@ -1,6 +1,6 @@
 ---
 title: "Linux Server Syslog (LogHub)"
-description: "Stream real Linux server syslog lines directly from a remote TAR.GZ archive into CoordinatorDB to inspect daemon activity and hunt failed logins."
+description: "Load 25,549 Linux syslog lines from a remote TAR.GZ archive into CoordinatorDB to inspect daemon volume and failed logins."
 language: en
 navigation:
   label: "Linux Server Syslog"
@@ -8,7 +8,7 @@ navigation:
 
 # Linux Server Syslog (LogHub)
 
-The [LogHub](https://github.com/logpai/loghub) Linux dataset captures **25,549 real syslog messages** from a production Linux host (`Linux.log`) packaged inside a compact `.tar.gz` archive. CoordinatorDB opens the remote `.tar.gz` archive automatically, parses raw syslog lines into structured columns, and indexes message bodies for instant security triage.
+[LogHub](https://github.com/logpai/loghub) Linux dataset: 25,549 syslog lines (`Linux.log`) packaged in a `.tar.gz` archive.
 
 | Property | Value |
 | --- | --- |
@@ -21,8 +21,6 @@ The [LogHub](https://github.com/logpai/loghub) Linux dataset captures **25,549 r
 
 <Steps>
   <Step title="Create the syslog table">
-    Sort by `(service, month, day, log_time)` and attach a full-text index to `message` for fast log search:
-
     ```sql
     CREATE TABLE linux_syslog (
         month LowCardinality(String),
@@ -38,8 +36,8 @@ The [LogHub](https://github.com/logpai/loghub) Linux dataset captures **25,549 r
     ```
   </Step>
 
-  <Step title="Parse and load directly from the TAR.GZ archive">
-    Because `Linux.tar.gz` contains a single log file (`Linux.log`), CoordinatorDB opens it automatically from the URL while extracting timestamp, host, daemon, and message fields with a regular expression:
+  <Step title="Parse and load from the TAR.GZ archive">
+    `Linux.tar.gz` contains a single file (`Linux.log`), so CoordinatorDB opens it automatically. Extract timestamp, host, daemon, and message fields with `regex_extract_groups()`:
 
     ```sql
     INSERT INTO linux_syslog
@@ -64,7 +62,7 @@ The [LogHub](https://github.com/logpai/loghub) Linux dataset captures **25,549 r
     WHERE length(g) = 6;
     ```
 
-    Verify the total log lines and unique service entries:
+    Verify line and service counts:
 
     ```sql
     SELECT
@@ -80,8 +78,8 @@ The [LogHub](https://github.com/logpai/loghub) Linux dataset captures **25,549 r
     :::
   </Step>
 
-  <Step title="Rank noisy daemons and investigate failed logins">
-    Strip process IDs (such as `[19993]`) to see which system daemons generate the most log volume:
+  <Step title="Rank daemons and inspect failed logins">
+    Strip process IDs (such as `[19993]`) to rank daemons by log volume:
 
     ```sql
     SELECT
@@ -106,7 +104,7 @@ The [LogHub](https://github.com/logpai/loghub) Linux dataset captures **25,549 r
     | telnetd | 179 |
     :::
 
-    Search log messages for authentication failures using relevance ranking:
+    Search log messages for authentication failures with `bm25()`:
 
     ```sql
     SELECT
@@ -131,7 +129,7 @@ The [LogHub](https://github.com/logpai/loghub) Linux dataset captures **25,549 r
     | Aug | 8 | 06:26:26 | login[2831] | 3.8769277504393393 | FAILED LOGIN 1 FROM (null) FOR root, Authentication failure |
     :::
 
-    Extract `rhost=` IP addresses from failed SSH authentication attempts to spot brute-force sources:
+    Extract `rhost=` IP addresses from failed SSH authentication attempts:
 
     ```sql
     SELECT
@@ -160,5 +158,5 @@ The [LogHub](https://github.com/logpai/loghub) Linux dataset captures **25,549 r
 
 ## Next Steps
 
-- Explore distributed cluster anomaly traces in [HDFS Distributed Logs](./hdfs-logs.mdx).
-- Design production log schemas with retention policies in [Store and Search Application Logs](../../guides/use-cases/logs-and-observability.mdx).
+- [HDFS Distributed Logs](./hdfs-logs.mdx) — labeled cluster anomaly traces.
+- [Store and Search Application Logs](../../guides/use-cases/logs-and-observability.mdx) — log schemas with retention policies.

@@ -1,6 +1,6 @@
 ---
 title: "Financial News Articles"
-description: "Load 153,121 full-length financial news articles from remote Parquet into CoordinatorDB to search headlines and article bodies by relevance."
+description: "Load 153,121 financial news articles from remote Parquet into CoordinatorDB and run BM25 full-text search on headlines and bodies."
 language: en
 navigation:
   label: "Financial News"
@@ -8,7 +8,7 @@ navigation:
 
 # Financial News Articles
 
-This financial journalism corpus contains **153,121 full-length Reuters and market news articles** averaging 2,466 characters each, covering central bank policy, corporate earnings, mergers and acquisitions, and commodities. Index both headlines and full article bodies independently for fast financial search and RAG retrieval.
+Reuters and market news corpus with 153,121 full-length articles (averaging 2,466 characters) covering central bank policy, corporate earnings, mergers and acquisitions, and commodities.
 
 | Property | Value |
 | --- | --- |
@@ -21,8 +21,6 @@ This financial journalism corpus contains **153,121 full-length Reuters and mark
 
 <Steps>
   <Step title="Create the news articles table">
-    Attach separate full-text indexes to `title` and `body` so you can search crisp headlines or deep article text independently:
-
     ```sql
     CREATE TABLE financial_news (
         title String,
@@ -36,9 +34,7 @@ This financial journalism corpus contains **153,121 full-length Reuters and mark
     ```
   </Step>
 
-  <Step title="Load all 153K articles directly from remote Parquet">
-    Stream `news-0.parquet` straight from its URL into `financial_news`:
-
+  <Step title="Load all 153K articles from remote Parquet">
     ```sql
     INSERT INTO financial_news
     SELECT
@@ -48,7 +44,7 @@ This financial journalism corpus contains **153,121 full-length Reuters and mark
     FROM url('https://datasets.coordinatordb.com/sample-datasets/ai-search/financial-news/news-0.parquet');
     ```
 
-    Verify the article count and average body length:
+    Verify article count and average body length:
 
     ```sql
     SELECT
@@ -64,8 +60,8 @@ This financial journalism corpus contains **153,121 full-length Reuters and mark
     :::
   </Step>
 
-  <Step title="Search monetary policy and M&A coverage">
-    Rank full article bodies for Federal Reserve interest-rate and inflation coverage:
+  <Step title="Search article bodies and headlines">
+    Search full article bodies for interest-rate and inflation coverage:
 
     ```sql
     SELECT
@@ -87,7 +83,7 @@ This financial journalism corpus contains **153,121 full-length Reuters and mark
     | DIARY-Top Economic Events to Feb 27 | 23.105544950535453 |
     :::
 
-    Search headlines directly for billion-dollar acquisitions and mergers:
+    Search headlines for billion-dollar mergers and acquisitions:
 
     ```sql
     SELECT
@@ -113,5 +109,5 @@ This financial journalism corpus contains **153,121 full-length Reuters and mark
 
 ## Next Steps
 
-- Build a hybrid keyword-and-vector knowledge base in [Build a RAG Knowledge Base with Hybrid Search](../../guides/ai-agents/build-a-rag-knowledge-base.mdx).
-- Pair market news with live-style crypto tick streams in [Binance BTC/USDT Market Ticks](./binance-ticks.mdx).
+- [Build a RAG Knowledge Base with Hybrid Search](../../guides/ai-agents/build-a-rag-knowledge-base.mdx) — keyword and vector retrieval.
+- [Binance BTC/USDT Market Ticks](./binance-ticks.mdx) — high-frequency market ticks and VWAP.

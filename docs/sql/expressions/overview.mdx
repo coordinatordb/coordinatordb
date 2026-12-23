@@ -8,7 +8,7 @@ navigation:
 
 # Expressions
 
-An expression combines values, columns, operators, and functions to produce a result. You can use expressions in `SELECT`, `WHERE`, `GROUP BY`, `ORDER BY`, and most other SQL clauses.
+Expressions combine values, columns, operators, and functions inside `SELECT`, `WHERE`, `GROUP BY`, `ORDER BY`, and other SQL clauses.
 
 ```sql
 SELECT
@@ -23,31 +23,15 @@ SELECT
 | 25 | Hello SQL | 10 |
 :::
 
-## Expression Types
+## Expression Reference
 
-<Columns cols={2}>
-  <Card title="CASE" icon="git-branch" href="./case.mdx">
-    Choose a value based on conditions (`CASE WHEN ... THEN ... ELSE ... END`).
-  </Card>
-  <Card title="Casting" icon="arrow-right" href="./cast.mdx">
-    Convert a value to another type (`CAST` and `::`).
-  </Card>
-  <Card title="Collations" icon="globe" href="./collations.mdx">
-    Compare and sort text using language rules (`COLLATE`).
-  </Card>
-  <Card title="Comparisons" icon="check-circle" href="./comparison-operators.mdx">
-    Compare values with `=`, `<`, `BETWEEN`, `LIKE`, `REGEXP`, and `IS NULL`.
-  </Card>
-  <Card title="IN Operator" icon="search" href="./in.mdx">
-    Check whether a value matches a list, array column, subquery, or table.
-  </Card>
-  <Card title="Logical Operators" icon="workflow" href="./logical-operators.mdx">
-    Combine conditions with `AND`, `OR`, and `NOT`.
-  </Card>
-  <Card title="Star Expression" icon="sparkles" href="./star.mdx">
-    Select all columns with `*`, `table.*`, `EXCLUDE`, and `REPLACE`.
-  </Card>
-  <Card title="Subqueries" icon="layers" href="./subqueries.mdx">
-    Use a query inside another query (`IN`, `EXISTS`, and scalar subqueries).
-  </Card>
-</Columns>
+| Expression | Purpose |
+| --- | --- |
+| [CASE](./case.mdx) | Conditional branching (`CASE WHEN ... THEN ... ELSE ... END`). |
+| [Casting](./cast.mdx) | Explicit type conversion (`CAST` and `::`). |
+| [Collations](./collations.mdx) | Locale-aware string comparison and sorting (`COLLATE`). |
+| [Comparisons](./comparison-operators.mdx) | Value comparisons (`=`, `<`, `<=>`, `BETWEEN`, `LIKE`, `REGEXP`, `IS NULL`). |
+| [IN Operator](./in.mdx) | Membership checks against lists, array columns, subqueries, and tables. |
+| [Logical Operators](./logical-operators.mdx) | Three-valued boolean logic (`AND`, `OR`, `NOT`). |
+| [Star Expression](./star.mdx) | Column expansion with `*`, `table.*`, `EXCLUDE`, and `REPLACE`. |
+| [Subqueries](./subqueries.mdx) | Derived tables, scalar subqueries, `IN`, `EXISTS`, and correlated subqueries. |

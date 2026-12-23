@@ -12,13 +12,9 @@ navigation:
 | :---: | :---: | --- |
 | ✅ | ✅ | `.arrow` |
 
-## Description
+Reads and writes seekable Apache Arrow IPC files (`.arrow`). Because the Arrow footer stores the schema and record-batch offsets, CoordinatorDB infers schemas from file metadata and pushes column projections down during reads.
 
-The `arrow_file` format reads and writes seekable Apache Arrow IPC files (`.arrow`). Because the Arrow footer records schema and record-batch offsets, CoordinatorDB infers schemas directly from file metadata and pushes selected column projections down during reads.
-
-For sequential streaming over CLI pipes or HTTP without spooling, use [`arrow_stream`](./arrow-stream.mdx).
-
-## Example Usage
+## Examples
 
 ### Reading
 
@@ -57,10 +53,10 @@ FORMAT arrow_file;
 
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
-| `arrow_compression` | enum | `'lz4_frame'` | Buffer compression for output (`'lz4_frame'`, `'zstd'`, or `'none'`). |
+| `arrow_compression` | enum | `'lz4_frame'` | Output buffer compression (`'lz4_frame'`, `'zstd'`, or `'none'`). |
 | `max_input_temp_file_bytes` | integer (`>= 0`) | `1073741824` (1 GiB) | Temporary spool limit when streaming seekable `arrow_file` over stdin/HTTP or reading compressed `.arrow.gz`/`.arrow.zst` (`0` disables spooling). |
 
 ## Related
 
-- [`arrow_stream`](./arrow-stream.mdx) — sequential streaming Arrow IPC
+- [`arrow_stream`](./arrow-stream.mdx) — sequential streaming Arrow IPC without spooling
 - [Stream Data with Arrow IPC Files](../../../guides/parquet/stream-arrow-ipc-files.mdx)

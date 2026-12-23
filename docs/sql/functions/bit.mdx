@@ -8,7 +8,7 @@ navigation:
 
 # Bit Functions
 
-Bit functions run bitwise logic (`bit_and`, `bit_or`, `bit_xor`, `bit_not`), left and right shifts (`bit_shift_left`, `bit_shift_right`), and set-bit counting (`bit_count`) on integers (plus byte-string shifts on `String` and `FixedString`).
+Bitwise logic, bit shifts, and set-bit counting on integers (plus byte-string shifts on `String` and `FixedString`).
 
 ## Examples
 
@@ -67,8 +67,8 @@ All bit functions are case-sensitive.
   Shifts bits right by `n` (sign-extending for signed integers, zero-filling for unsigned). Example: `bit_shift_right(to_int8(-8), 2)` → `-2`.
 </ParamField>
 
-<ParamField name="bit_count(x)" type="UInt8">
-  Counts `1` bits in integer `x`. Example: `bit_count(255)` → `8`.
+<ParamField name="bit_count(x)" type="UInt8 | UInt16">
+  Counts `1` bits in integer `x` (`UInt16` for `Int256`/`UInt256`, `UInt8` for narrower integers and `Bool`). Example: `bit_count(255)` → `8`.
 </ParamField>
 
 ## Notes

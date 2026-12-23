@@ -1,6 +1,6 @@
 ---
 title: "HDFS Distributed Logs"
-description: "Load 115,012 labeled HDFS cluster log sequences directly from JSON Lines into CoordinatorDB to measure anomaly rates and search failure traces."
+description: "Load 115,012 labeled HDFS log sequences from JSON Lines into CoordinatorDB to measure anomaly rates and search failure traces."
 language: en
 navigation:
   label: "HDFS Logs"
@@ -8,7 +8,7 @@ navigation:
 
 # HDFS Distributed Logs
 
-This JSON Lines dataset contains **115,012 labeled Hadoop Distributed File System (HDFS) block-level log sequences** (`hdfs-test.jsonl`, 103.6 MB), where `label = 1` marks confirmed anomalous cluster activity. Use it to index verbose cluster traces and rank failure patterns by relevance.
+Labeled Hadoop Distributed File System (HDFS) block-level log sequences (`hdfs-test.jsonl`), where `label = 1` indicates an anomalous sequence.
 
 | Property | Value |
 | --- | --- |
@@ -21,8 +21,6 @@ This JSON Lines dataset contains **115,012 labeled Hadoop Distributed File Syste
 
 <Steps>
   <Step title="Preview the JSON Lines stream">
-    Inspect the first rows directly from `datasets.coordinatordb.com` over HTTP:
-
     ```sql
     SELECT label, length(text) AS chars, substring(text, 1, 90) AS preview
     FROM url(
@@ -34,8 +32,6 @@ This JSON Lines dataset contains **115,012 labeled Hadoop Distributed File Syste
   </Step>
 
   <Step title="Create the log table">
-    Order rows by `(label, seq_id)` so anomaly scans touch only the anomalous granules, and index `text` for instant keyword search:
-
     ```sql
     CREATE TABLE hdfs_logs (
         seq_id UInt64,
@@ -49,8 +45,6 @@ This JSON Lines dataset contains **115,012 labeled Hadoop Distributed File Syste
   </Step>
 
   <Step title="Load all 115,012 log sequences">
-    Assign a sequential ID while streaming `hdfs-test.jsonl` directly from the URL into `hdfs_logs`:
-
     ```sql
     INSERT INTO hdfs_logs
     SELECT
@@ -65,7 +59,7 @@ This JSON Lines dataset contains **115,012 labeled Hadoop Distributed File Syste
   </Step>
 
   <Step title="Analyze anomaly rates and search failure traces">
-    Check the total number of sequences and the anomaly rate:
+    Total sequences and anomaly rate:
 
     ```sql
     SELECT
@@ -81,7 +75,7 @@ This JSON Lines dataset contains **115,012 labeled Hadoop Distributed File Syste
     | 115012 | 3407 | 2.96 |
     :::
 
-    Rank the most relevant error sequences across the entire corpus:
+    Rank error sequences with `bm25()`:
 
     ```sql
     SELECT
@@ -104,11 +98,11 @@ This JSON Lines dataset contains **115,012 labeled Hadoop Distributed File Syste
     | 4330 | 1 | 1345 | 7.656531181504733 |
     :::
 
-    Every top hit for `'exception timeout error'` carries `label = 1` (confirmed anomaly).
+    Every top result has `label = 1` (confirmed anomaly).
   </Step>
 </Steps>
 
 ## Next Steps
 
-- Build a production observability schema in [Store and Search Application Logs](../../guides/use-cases/logs-and-observability.mdx).
-- Parse raw server syslog streams in [Linux Server Syslog (LogHub)](./linux-syslog.mdx).
+- [Store and Search Application Logs](../../guides/use-cases/logs-and-observability.mdx) — observability schema and retention policies.
+- [Linux Server Syslog (LogHub)](./linux-syslog.mdx) — parse raw server syslog streams.

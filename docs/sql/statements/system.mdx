@@ -17,7 +17,8 @@ navigation:
 SYSTEM STOP MERGES [[database.]table_name];
 SYSTEM START MERGES [[database.]table_name];
 
--- Flush buffered system log tables (such as system.client_history) to disk now
+-- Flush all buffered system log tables (system.client_history and system.query_log) to disk now,
+-- or target a single log table (for example SYSTEM FLUSH LOGS system.query_log or SYSTEM FLUSH LOGS query_log)
 SYSTEM FLUSH LOGS [[database.]table_name];
 
 -- Synchronously flush pending asynchronous insert buckets (globally or for one table;
@@ -28,9 +29,9 @@ SYSTEM FLUSH ASYNC INSERT QUEUE [[database.]table_name];
 ## Materialized View Refreshes
 
 ```sql
--- Pause or resume scheduled REFRESH EVERY / REFRESH AFTER jobs
-SYSTEM PAUSE REFRESH [database.]mv_name;
-SYSTEM RESUME REFRESH [database.]mv_name;
+-- Pause or resume scheduled REFRESH EVERY / REFRESH AFTER jobs (globally or for one view)
+SYSTEM PAUSE REFRESH [[database.]mv_name];
+SYSTEM RESUME REFRESH [[database.]mv_name];
 ```
 
 See [CREATE MATERIALIZED VIEW](./create-materialized-view.mdx) for refresh schedules.
@@ -84,8 +85,8 @@ See [Disks, S3 / Cloudflare R2, and Storage Policies](../../operations/storage/d
 
 ## See Also
 
+- [Monitor with System Tables](../../guides/security/monitor-coordinatordb-with-system-tables.mdx)
 - [Asynchronous Inserts](../../operations/async-inserts.mdx)
 - [Replication](../../cluster/replication.mdx)
 - [Embedded Raft Metastore](../../cluster/metastore.mdx)
-- [CREATE MATERIALIZED VIEW](./create-materialized-view.mdx)
 - [Security and RBAC](../../operations/security/overview.mdx)

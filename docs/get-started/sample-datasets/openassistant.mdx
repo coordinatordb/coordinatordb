@@ -1,6 +1,6 @@
 ---
 title: "OpenAssistant Conversations (oasst1)"
-description: "Load 84,437 multilingual human-assistant conversation messages from OpenAssistant into CoordinatorDB to search dialogues and traverse conversation trees."
+description: "Load 84,437 multilingual OpenAssistant (oasst1) conversation messages into CoordinatorDB for full-text search and tree traversal."
 language: en
 navigation:
   label: "OpenAssistant (oasst1)"
@@ -8,7 +8,7 @@ navigation:
 
 # OpenAssistant Conversations (oasst1)
 
-[OpenAssistant (`oasst1`)](https://huggingface.co/datasets/OpenAssistant/oasst1) is an Apache-2.0 licensed corpus of **84,437 human-written prompt and assistant messages** organized into **9,846 branching conversation trees** across **24 languages**. Each message links to its parent via `parent_id`, making it ideal for combining full-text search with recursive tree traversal in a single table.
+Multilingual prompt-and-assistant conversation corpus from [OpenAssistant (`oasst1`)](https://huggingface.co/datasets/OpenAssistant/oasst1). Each message references its parent via `parent_id`, supporting both full-text search and recursive tree traversal.
 
 | Property | Value |
 | --- | --- |
@@ -21,7 +21,7 @@ navigation:
 
 <Steps>
   <Step title="Create the conversations table">
-    Sort by `(lang, role, tree_id, message_id)` for fast language filtering and index `text` for instant keyword ranking:
+    Sort by `(lang, role, tree_id, message_id)` and index `text` for full-text search:
 
     ```sql
     CREATE TABLE oasst_messages (
@@ -40,7 +40,7 @@ navigation:
   </Step>
 
   <Step title="Load all 84.4K messages directly from remote Parquet">
-    CoordinatorDB reads only the requested columns from the remote Parquet file over HTTP Range requests:
+    Read selected columns from remote Parquet over HTTP Range requests:
 
     ```sql
     INSERT INTO oasst_messages
@@ -55,7 +55,7 @@ navigation:
     FROM url('https://datasets.coordinatordb.com/sample-datasets/ai-search/openassistant/oasst1-train.parquet');
     ```
 
-    Verify the message, tree, and language counts:
+    Verify message, tree, and language counts:
 
     ```sql
     SELECT
@@ -73,7 +73,7 @@ navigation:
   </Step>
 
   <Step title="Break down languages, search messages, and measure tree depth">
-    Compare prompt and assistant reply volume across the top languages:
+    Prompt and reply counts by language:
 
     ```sql
     SELECT
@@ -100,7 +100,7 @@ navigation:
     | pt-BR | 1165 | 430 | 735 |
     :::
 
-    Search across all 84,437 messages with relevance ranking:
+    Search messages with BM25:
 
     ```sql
     SELECT
@@ -124,7 +124,7 @@ navigation:
     | 51d1f697-1614-4a80-a601-b5f26e56e49d | assistant | en | 25.379432825177815 | Quantum entanglement is a phenomenon that occurs when two particles become |
     :::
 
-    Walk every conversation tree from its root prompt (`parent_id IS NULL`) using `WITH RECURSIVE` to measure turn depth across the entire corpus:
+    Compute turn depth from root prompts (`parent_id IS NULL`) using `WITH RECURSIVE`:
 
     ```sql
     WITH RECURSIVE tree_depth AS (
@@ -162,5 +162,5 @@ navigation:
 
 ## Next Steps
 
-- Store persistent conversational memory for AI agents in [Long-Term Memory for AI Agents](../../guides/ai-agents/long-term-memory-for-ai-agents.mdx).
-- Explore hierarchical queries in [Roll Up Totals Across a Hierarchy](../../guides/graphs/roll-up-totals-across-a-hierarchy.mdx).
+- [Long-Term Memory for AI Agents](../../guides/ai-agents/long-term-memory-for-ai-agents.mdx) — persistent conversational memory
+- [Roll Up Totals Across a Hierarchy](../../guides/graphs/roll-up-totals-across-a-hierarchy.mdx) — recursive hierarchical queries

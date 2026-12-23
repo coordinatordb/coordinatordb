@@ -14,9 +14,7 @@ navigation:
 
 ## Description
 
-The `tsv` format reads and writes tab-separated values without a header row, using backslash escape sequences (`\t`, `\n`, `\r`, `\\`, `\0`, `\b`, `\f`). It is auto-detected for `.tsv` and `.tab` files and is the default output format for non-interactive batch CLI queries.
-
-Base `tsv` output writes `NULL` and uses terminal-safe escaping so it can be printed directly to a terminal. For headered TSV files, see [`tsv_with_column_names`](./tsv-with-column-names.mdx) and [`tsv_with_column_names_and_types`](./tsv-with-column-names-and-types.mdx).
+The `tsv` format reads and writes headerless tab-separated values with backslash escaping (`\t`, `\n`, `\r`, `\\`, `\0`, `\b`, `\f`). It is auto-detected for `.tsv` and `.tab` files and is the default output format for non-interactive batch CLI queries.
 
 ## Example Usage
 

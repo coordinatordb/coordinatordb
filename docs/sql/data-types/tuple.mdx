@@ -55,7 +55,7 @@ ORDER BY id;
 
 ## Rules and Ordering
 
-- In a named tuple, every field must have a unique name (you cannot mix named and unnamed fields).
+- In a named tuple, every field must have a unique, non-empty name other than `'null'` (reserved), and you cannot mix named and unnamed fields.
 - Individual fields can be `Nullable(T)`, while an entire `Tuple(...)` cannot be wrapped in `Nullable` as a table column.
 - The default value of a tuple is a tuple of each field's default value.
 - Tuples of the same length compare field by field from left to right.

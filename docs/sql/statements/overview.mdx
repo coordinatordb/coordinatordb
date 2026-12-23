@@ -8,120 +8,56 @@ navigation:
 
 # Statements Overview
 
-Every SQL statement supported by CoordinatorDB.
+SQL statements supported by CoordinatorDB.
 
 ## Querying Data
 
-<Columns cols={2}>
-  <Card title="SELECT" icon="search" href="./select.mdx">
-    Read, filter, join, group, and sort rows.
-  </Card>
-  <Card title="PIVOT" icon="table" href="./pivot.mdx">
-    Turn rows into columns.
-  </Card>
-  <Card title="UNPIVOT" icon="layers" href="./unpivot.mdx">
-    Turn columns into rows.
-  </Card>
-  <Card title="EXPLAIN" icon="compass" href="./explain.mdx">
-    Inspect physical execution plans, index/partition pruning, and distributed DAG waves.
-  </Card>
-</Columns>
+| Statement | Description |
+| --- | --- |
+| [`SELECT`](./select.mdx) | Read, filter, join, group, window, and sort rows |
+| [`PIVOT`](./pivot.mdx) | Turn row values into columns |
+| [`UNPIVOT`](./unpivot.mdx) | Turn columns into rows |
+| [`EXPLAIN`](./explain.mdx) | Inspect physical execution plans, index/partition pruning, and distributed DAG waves |
 
 ## Modifying Data
 
-<Columns cols={2}>
-  <Card title="INSERT" icon="download" href="./insert.mdx">
-    Add or upsert rows (`VALUES`, `DEFAULT VALUES`, `SELECT`, `FORMAT`, `ON CONFLICT`, `REPLACE`, `RETURNING`, `SETTINGS`).
-  </Card>
-  <Card title="UPDATE" icon="wrench" href="./update.mdx">
-    Change existing rows (`SET`, `FROM`, `WITH`, `WHERE`, `RETURNING`).
-  </Card>
-  <Card title="DELETE" icon="alert-triangle" href="./delete.mdx">
-    Remove rows (`USING`, `WITH`, `WHERE`, `RETURNING`).
-  </Card>
-  <Card title="MERGE" icon="git-branch" href="./merge.mdx">
-    Conditionally insert, update, or delete rows from a source relation (`RETURNING`).
-  </Card>
-  <Card title="TRUNCATE TABLE" icon="flame" href="./truncate.mdx">
-    Remove all rows from a table immediately while preserving its schema.
-  </Card>
-</Columns>
+| Statement | Description |
+| --- | --- |
+| [`INSERT`](./insert.mdx) | Insert or upsert rows (`VALUES`, `DEFAULT VALUES`, `SELECT`, `FORMAT`, `ON CONFLICT`, `REPLACE`, `RETURNING`, `SETTINGS`) |
+| [`UPDATE`](./update.mdx) | Modify existing rows (`SET`, `FROM`, `WITH`, `WHERE`, `RETURNING`) |
+| [`DELETE`](./delete.mdx) | Delete rows (`USING`, `WITH`, `WHERE`, `RETURNING`) |
+| [`MERGE`](./merge.mdx) | Conditionally insert, update, or delete rows from a source relation (`RETURNING`) |
+| [`TRUNCATE TABLE`](./truncate.mdx) | Remove all rows from a table immediately while keeping its schema |
 
 ## Creating and Changing Objects
 
-<Columns cols={2}>
-  <Card title="CREATE DATABASE" icon="database" href="./create-database.mdx">
-    Create a named SQL database.
-  </Card>
-  <Card title="CREATE TABLE" icon="table" href="./create-table.mdx">
-    Create a persistent or temporary table (`MergeColumns` or `Memory`).
-  </Card>
-  <Card title="CREATE VIEW" icon="file-text" href="./create-view.mdx">
-    Save a query under a name (`OR REPLACE`, `TEMPORARY`).
-  </Card>
-  <Card title="CREATE MATERIALIZED VIEW" icon="layers" href="./create-materialized-view.mdx">
-    Store incremental or periodically refreshable query results (`TO`, `POPULATE`, `REFRESH MATERIALIZED VIEW`).
-  </Card>
-  <Card title="CREATE DICTIONARY" icon="book-open" href="./create-dictionary.mdx">
-    Create a persistent lookup dictionary backed by a `Memory` table with `UNIQUE` keys.
-  </Card>
-  <Card title="CREATE FUNCTION" icon="function" href="./create-function.mdx">
-    Define persistent or temporary SQL scalar UDFs, table-valued UDTFs (`RETURNS TABLE`), and aggregate UDAFs (`AGGREGATE`).
-  </Card>
-  <Card title="CREATE TRIGGER" icon="zap" href="./create-trigger.mdx">
-    Attach `BEFORE` or `AFTER` SQL triggers to `INSERT`, `UPDATE`, and `DELETE` events on tables.
-  </Card>
-  <Card title="CREATE PROCEDURE / CALL / DO" icon="code" href="./create-procedure.mdx">
-    Define and run procedural SQL stored procedures and anonymous `DO` blocks with control flow and MVCC exception savepoints.
-  </Card>
-  <Card title="CREATE INDEX" icon="search" href="./create-index.mdx">
-    Add a data skipping, full-text, or vector index to a table.
-  </Card>
-  <Card title="CREATE SEQUENCE" icon="arrow-right" href="./create-sequence.mdx">
-    Create or alter (`CHANGE SEQUENCE`) a number generator.
-  </Card>
-  <Card title="CHANGE TABLE" icon="wrench" href="./change-table.mdx">
-    Add, change, or drop columns, indexes, projections, partitions, TTL rules, and settings.
-  </Card>
-  <Card title="RENAME TABLE" icon="files" href="./rename.mdx">
-    Rename a table or move it across databases without copying data.
-  </Card>
-  <Card title="DROP" icon="alert-circle" href="./drop.mdx">
-    Delete a table, view, dictionary, database, or other object.
-  </Card>
-</Columns>
+| Statement | Description |
+| --- | --- |
+| [`CREATE DATABASE`](./create-database.mdx) | Create a named SQL database |
+| [`CREATE TABLE`](./create-table.mdx) | Create a persistent or temporary table (`MergeColumns`, `Memory`, or `VectorStore`) |
+| [`CREATE VIEW`](./create-view.mdx) | Save a query under a name (`OR REPLACE`, `TEMPORARY`) |
+| [`CREATE MATERIALIZED VIEW`](./create-materialized-view.mdx) | Store incremental or periodically refreshable query results (`TO`, `POPULATE`, `REFRESH MATERIALIZED VIEW`) |
+| [`CREATE DICTIONARY`](./create-dictionary.mdx) | Create a persistent lookup dictionary backed by a `Memory` table with `UNIQUE` keys |
+| [`CREATE FUNCTION`](./create-function.mdx) | Define persistent or temporary SQL scalar UDFs, table-valued UDTFs (`RETURNS TABLE`), and aggregate UDAFs (`AGGREGATE`) |
+| [`CREATE TRIGGER`](./create-trigger.mdx) | Attach `BEFORE` or `AFTER` SQL triggers to `INSERT`, `UPDATE`, and `DELETE` events |
+| [`CREATE PROCEDURE` / `CALL` / `DO`](./create-procedure.mdx) | Define and run procedural SQL stored procedures and anonymous `DO` blocks with control flow and MVCC exception savepoints |
+| [`CREATE INDEX`](./create-index.mdx) | Add a data skipping, full-text, or vector index to a table |
+| [`CREATE SEQUENCE`](./create-sequence.mdx) | Create or modify (`CHANGE SEQUENCE`) a number generator |
+| [`CHANGE TABLE`](./change-table.mdx) | Add, modify, or drop columns, indexes, projections, partitions, TTL rules, and settings |
+| [`RENAME TABLE`](./rename.mdx) | Rename a table or move it across databases without copying data |
+| [`DROP`](./drop.mdx) | Delete a table, view, dictionary, database, or other object |
 
 ## Sessions and Inspection
 
-<Columns cols={2}>
-  <Card title="USE" icon="database" href="./use.mdx">
-    Switch the current database.
-  </Card>
-  <Card title="SET" icon="settings" href="./set.mdx">
-    Change a setting for the current session.
-  </Card>
-  <Card title="Transactions" icon="lock" href="./transactions.mdx">
-    Group statements with `BEGIN`, `COMMIT`, `ROLLBACK`, and savepoints.
-  </Card>
-  <Card title="PREPARE and EXECUTE" icon="play" href="./prepare.mdx">
-    Save a query once and run it with different parameters.
-  </Card>
-  <Card title="SHOW" icon="scroll-text" href="./show.mdx">
-    List databases, tables, or an object's `CREATE` statement.
-  </Card>
-  <Card title="EXISTS" icon="check-circle" href="./exists.mdx">
-    Return `1` or `0` depending on whether a catalog object exists.
-  </Card>
-  <Card title="DESCRIBE" icon="info" href="./describe.mdx">
-    List the columns and types of a table.
-  </Card>
-  <Card title="OPTIMIZE TABLE" icon="gauge" href="./optimize.mdx">
-    Compact `MergeColumns` parts (or a single partition) or `Memory` journals.
-  </Card>
-  <Card title="KILL MUTATION" icon="alert-triangle" href="./kill-mutation.mdx">
-    Cancel or preview background `MergeColumns` mutations.
-  </Card>
-  <Card title="SYSTEM" icon="server" href="./system.mdx">
-    Administer merges, logs, async insert queue, refreshes, replication, and Raft cluster topology.
-  </Card>
-</Columns>
+| Statement | Description |
+| --- | --- |
+| [`USE`](./use.mdx) | Switch the active database for the current session |
+| [`SET`](./set.mdx) | Change query settings for the current session |
+| [Transactions](./transactions.mdx) | Group statements atomically with `BEGIN`, `COMMIT`, `ROLLBACK`, and savepoints |
+| [`PREPARE` and `EXECUTE`](./prepare.mdx) | Save a parameterized statement and run it repeatedly |
+| [`SHOW`](./show.mdx) | List databases, tables, or an object's `CREATE` statement |
+| [`EXISTS`](./exists.mdx) | Return `1` or `0` depending on whether a catalog object exists |
+| [`DESCRIBE`](./describe.mdx) | List the columns and types of a table or view |
+| [`OPTIMIZE TABLE`](./optimize.mdx) | Compact `MergeColumns` parts (or a single partition) or `Memory` journals |
+| [`KILL MUTATION`](./kill-mutation.mdx) | Cancel or preview background `MergeColumns` mutations |
+| [`SYSTEM`](./system.mdx) | Administer merges, logs, async insert queue, refreshes, replication, cache, and Raft cluster topology |

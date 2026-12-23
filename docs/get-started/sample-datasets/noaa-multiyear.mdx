@@ -1,6 +1,6 @@
 ---
 title: "NOAA Multi-Year Weather (2020–2024)"
-description: "Scan and load 190.2 million daily weather observations across five yearly files in CoordinatorDB to test multi-file speed, compression, and memory limits."
+description: "Scan and load 190.2M NOAA daily weather observations (2020–2024) in CoordinatorDB to test multi-file globs, compression, and memory limits."
 language: en
 navigation:
   label: "NOAA 5-Year (190M)"
@@ -8,7 +8,7 @@ navigation:
 
 # NOAA Multi-Year Weather (2020–2024)
 
-This five-year [NOAA GHCN-Daily](https://www.ncei.noaa.gov/products/land-based-station/global-historical-climatology-network-daily) benchmark spans **190,233,913 daily station observations** across five compressed yearly files (`2020.csv.gz` through `2024.csv.gz`, 843 MB total).
+Five-year [NOAA GHCN-Daily](https://www.ncei.noaa.gov/products/land-based-station/global-historical-climatology-network-daily) dataset: 190,233,913 daily station observations across five compressed yearly files (`2020.csv.gz`–`2024.csv.gz`, 843 MB total).
 
 | Property | Value |
 | --- | --- |
@@ -21,8 +21,6 @@ This five-year [NOAA GHCN-Daily](https://www.ncei.noaa.gov/products/land-based-s
 
 <Steps>
   <Step title="Download all five yearly files">
-    Download `2020.csv.gz` through `2024.csv.gz` into `user_files/benchmarks/noaa-multiyear/`:
-
     ```bash
     for y in 2020 2021 2022 2023 2024; do
       curl -fSL --create-dirs \
@@ -32,8 +30,8 @@ This five-year [NOAA GHCN-Daily](https://www.ncei.noaa.gov/products/land-based-s
     ```
   </Step>
 
-  <Step title="Query all 190.2M rows directly with a glob">
-    Aggregate observations and unique stations per year straight from the five compressed files without pre-loading into a table:
+  <Step title="Query all 190.2M rows with a file glob">
+    Aggregate observations and distinct stations per year directly from the five compressed files:
 
     ```sql
     SELECT
@@ -61,7 +59,7 @@ This five-year [NOAA GHCN-Daily](https://www.ncei.noaa.gov/products/land-based-s
   </Step>
 
   <Step title="Create the table">
-    Partition by `year(obs_date)` and sort by `(element, station, obs_date)` so queries over a single metric such as `TMAX` or `PRCP` skip unrelated granules:
+    Partition by year and sort by `(element, station, obs_date)` so single-metric queries skip unrelated granules:
 
     ```sql
     CREATE TABLE noaa_multiyear (
@@ -78,8 +76,6 @@ This five-year [NOAA GHCN-Daily](https://www.ncei.noaa.gov/products/land-based-s
   </Step>
 
   <Step title="Load all five years">
-    Load all 190.2M rows in a single `INSERT` from the glob:
-
     ```sql
     INSERT INTO noaa_multiyear
     SELECT
@@ -97,7 +93,7 @@ This five-year [NOAA GHCN-Daily](https://www.ncei.noaa.gov/products/land-based-s
   </Step>
 
   <Step title="Benchmark high-cardinality grouping and inspect compression">
-    Compute five-year station temperature summaries under a 64 MiB `GROUP BY` memory cap to exercise automatic disk spill:
+    Five-year station temperature summaries with a 64 MiB `GROUP BY` memory cap to exercise disk spill:
 
     ```sql
     SELECT
@@ -113,7 +109,7 @@ This five-year [NOAA GHCN-Daily](https://www.ncei.noaa.gov/products/land-based-s
     SETTINGS max_group_by_memory = 67108864;
     ```
 
-    Inspect compressed vs. uncompressed bytes per yearly partition in `system.data_parts`:
+    Compressed vs. uncompressed partition sizes in `system.data_parts`:
 
     ```sql
     SELECT
@@ -131,5 +127,5 @@ This five-year [NOAA GHCN-Daily](https://www.ncei.noaa.gov/products/land-based-s
 
 ## Next Steps
 
-- Compare against a 107.5M-row Parquet workload in [NYC Yellow Taxi 2015 (Multi-Month Benchmark)](./nyc-taxi-2015.mdx).
-- Tune codecs, sorting keys, and memory limits in [Design Fast Sorting Keys and Column Codecs](../../guides/performance/design-fast-sorting-keys-and-codecs.mdx).
+- [NYC Yellow Taxi 2015 (Multi-Month Benchmark)](./nyc-taxi-2015.mdx) — 107.5M-row Parquet workload.
+- [Design Fast Sorting Keys and Column Codecs](../../guides/performance/design-fast-sorting-keys-and-codecs.mdx) — codec selection, sorting keys, and memory limits.

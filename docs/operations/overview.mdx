@@ -8,48 +8,21 @@ navigation:
 
 # Performance and Operations
 
-CoordinatorDB runs out of the box with default settings. For production deployments, this section documents server configuration, clustering, performance tuning, security, storage, and diagnostics.
+Server configuration, clustering, performance tuning, security, storage management, and runtime diagnostics.
 
-<Columns cols={2}>
-  <Card title="Server & Remote" icon="server" href="../server/overview.mdx">
-    `coordinator-db serve`, HTTP SQL API, browser Playground, native wire protocol, and HTTPS reverse proxies.
-  </Card>
-  <Card title="Cluster & High Availability" icon="network" href="../cluster/overview.mdx">
-    Multi-shard clusters, primary-replica replication, embedded Raft metastore, and distributed queries.
-  </Card>
-  <Card title="Performance" icon="gauge" href="./performance/overview.mdx">
-    Bulk import, schema design, skipping indexes and projections, slow query diagnosis, and memory spilling.
-  </Card>
-  <Card title="Configuration" icon="settings" href="./configuration/overview.mdx">
-    `config.xml` sections, all 47 query settings, precedence layers, session `SET`, and statement `SETTINGS`.
-  </Card>
-  <Card title="Concurrency" icon="layers" href="./configuration/concurrency.mdx">
-    Single-process directory locks, MVCC snapshot isolation, concurrent writes, and background merges.
-  </Card>
-  <Card title="Security" icon="shield" href="./security/overview.mdx">
-    `users.xml` authentication, RBAC roles and privileges, native TCP TLS, and security audit logging.
-  </Card>
-  <Card title="Asynchronous Inserts" icon="zap" href="./async-inserts.mdx">
-    Coalesce frequent small `INSERT` statements into larger columnar batches with bounded memory and DDL flush barriers.
-  </Card>
-  <Card title="Files on Disk" icon="files" href="./storage/files.mdx">
-    `<db>-head.cdb` and `<db>-data-N.cdb` container layout, storage internals, and file lifecycle.
-  </Card>
-  <Card title="Disks & S3/R2 Policies" icon="cloud" href="./storage/disks-and-policies.mdx">
-    Multi-disk tiering, S3 and Cloudflare R2 storage policies, automatic spillover, and TTL moves.
-  </Card>
-  <Card title="Backup & Restore" icon="download" href="./storage/backup-and-restore.mdx">
-    Offline local and cloud-native S3/R2 backups, incremental snapshots, and point-in-time recovery (PITR).
-  </Card>
-  <Card title="System Limits" icon="alert-triangle" href="./limits.mdx">
-    Parser, type, memory, and storage ceilings, plus how to tune server resource limits.
-  </Card>
-  <Card title="Logging & Audit" icon="scroll-text" href="./logging.mdx">
-    Server log levels, file rotation, and JSON Lines security audit logging.
-  </Card>
-  <Card title="Error Codes" icon="alert-circle" href="./error-codes.mdx">
-    Complete numeric error code registry across SQL, storage, I/O, consensus, and resource limits.
-  </Card>
-</Columns>
-
-For diagnosing common runtime and startup issues, see [Troubleshooting](../troubleshooting.mdx).
+| Topic | Summary |
+| --- | --- |
+| [Server & Remote](../server/overview.mdx) | `coordinator-db serve`, HTTP SQL API, browser Playground, native wire protocol, and reverse proxies |
+| [Cluster & High Availability](../cluster/overview.mdx) | Multi-shard clusters, primary-replica replication, embedded Raft metastore, and distributed queries |
+| [Performance](./performance/overview.mdx) | Bulk import, schema design, skipping indexes and projections, slow query diagnosis, and memory spilling |
+| [Configuration](./configuration/overview.mdx) | `config.xml` sections, all 61 query settings, precedence layers, session `SET`, and statement `SETTINGS` |
+| [Concurrency](./configuration/concurrency.mdx) | Single-process directory locks, MVCC snapshot isolation, concurrent writes, and background merges |
+| [Security](./security/overview.mdx) | `users.xml` authentication, RBAC roles and privileges, native TCP TLS, and audit logging |
+| [Asynchronous Inserts](./async-inserts.mdx) | Coalesce small `INSERT` statements into larger columnar batches with bounded memory and DDL barriers |
+| [Files on Disk](./storage/files.mdx) | `<db>-head.cdb` and `<db>-data-N.cdb` container layout, storage internals, and file lifecycle |
+| [Disks & S3/R2 Policies](./storage/disks-and-policies.mdx) | Multi-disk tiering, S3 and Cloudflare R2 storage policies, automatic spillover, and TTL moves |
+| [Backup & Restore](./storage/backup-and-restore.mdx) | Offline local and cloud-native S3/R2 backups, incremental snapshots, and point-in-time recovery (PITR) |
+| [System Limits](./limits.mdx) | Parser, type, memory, and storage ceilings, plus configurable server resource limits |
+| [Logging & Audit](./logging.mdx) | Server log levels, file rotation, and JSON Lines security audit logging |
+| [Error Codes](./error-codes.mdx) | Numeric error code registry across SQL, format, I/O, constraint, server, and resource limit categories |
+| [Troubleshooting](../troubleshooting.mdx) | Diagnosing startup, connectivity, memory, and runtime errors |

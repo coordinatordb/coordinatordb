@@ -1,6 +1,6 @@
 ---
 title: "Evaluate and Rerank Retrieval Quality in SQL"
-description: "Run two-stage coarse-to-fine QBit vector reranking and measure Recall@K and Mean Reciprocal Rank (MRR) over golden RAG evaluation sets directly in CoordinatorDB SQL."
+description: "Run two-stage QBit vector reranking and compute Recall@K and Mean Reciprocal Rank (MRR) over retrieval evaluation sets in CoordinatorDB SQL."
 language: en
 navigation:
   label: "RAG Evals & Reranking"
@@ -8,13 +8,11 @@ navigation:
 
 # Evaluate and Rerank Retrieval Quality in SQL
 
-Tuning a RAG pipeline — changing chunk sizes, switching embedding models, or adjusting hybrid weights — is guesswork unless you measure retrieval quality on a golden test set.
+Use `QBit` bit-sliced vectors for two-stage coarse-to-fine reranking, and compute Recall@K and Mean Reciprocal Rank (MRR) directly in SQL over stored evaluation runs.
 
-CoordinatorDB lets you run fast two-stage **coarse-to-fine reranking** with `QBit` vectors and compute **Recall@K** and **Mean Reciprocal Rank (MRR)** right inside SQL.
+## 1. Two-Stage Reranking with `QBit`
 
-## 1. Two-Stage Coarse-to-Fine Reranking with `QBit`
-
-With a bit-sliced `QBit(Float16, dims)` column, you can scan millions of embeddings cheaply at low bit precision (reading only the top 6 bit planes), then rerank the top 50 candidates at full 16-bit precision — with **no** HNSW graph index to maintain:
+A `QBit(Float16, dims)` column supports coarse candidate retrieval at low bit precision (such as 6 bit planes) followed by exact 16-bit rescoring, without maintaining an HNSW index:
 
 ```sql
 CREATE TABLE eval_corpus (
@@ -32,7 +30,7 @@ INSERT INTO eval_corpus VALUES
     (4, 'Partition Pruning Basics',   [0.7, 0.7, 0.1, 0.0]);
 ```
 
-Fetch coarse top-50 candidates using 6 bits, then rescore them at full 16-bit precision:
+Select the top 50 coarse candidates at 6-bit precision, then rerank at 16-bit precision:
 
 ```sql
 WITH coarse AS (
@@ -59,9 +57,9 @@ LIMIT 3;
 | 1 | Columnar Storage Internals | 0.0862 |
 :::
 
-## 2. Store Golden Eval Questions and Retrieval Runs
+## 2. Store Evaluation Questions and Retrieval Runs
 
-Keep a small table of labeled benchmark questions (`eval_questions`) and log the top-K results returned by each retrieval experiment (`eval_runs`):
+Store labeled queries in `eval_questions` and top-K outputs per experiment in `eval_runs`:
 
 ```sql
 CREATE TABLE eval_questions (
@@ -105,12 +103,10 @@ INSERT INTO eval_runs VALUES
     ('hybrid_rrf', 3, 3, 1);
 ```
 
-## 3. Compute Recall@3 and MRR Across Experiments
+## 3. Compute Recall@3 and MRR
 
-Compare every retrieval experiment side by side in a single SQL query:
-
-- **Recall@3:** fraction of questions where `expected_doc_id` appeared in the top 3.
-- **MRR (Mean Reciprocal Rank):** average of `1 / rank` for the first matching hit (`0` on a miss), rewarding experiments that put the right answer at rank 1.
+- **Recall@3:** fraction of queries where `expected_doc_id` appears in ranks 1–3.
+- **MRR:** mean of `1 / rank` for the first matching hit (`0` on a miss).
 
 ```sql
 WITH per_query AS (
@@ -142,9 +138,9 @@ ORDER BY mrr DESC;
 | vec_only | 3 | 0.6667 | 0.5 |
 :::
 
-## 4. Spot Which Questions Failed
+## 4. List Missed Queries
 
-Drill into misses from any experiment to see why a retrieval strategy underperformed:
+Find queries where an experiment missed `expected_doc_id` in its top 3 results:
 
 ```sql
 SELECT
@@ -167,11 +163,8 @@ ORDER BY q.query_id;
 | 3 | How does partition pruning work? | 4 | `[1,2,3]` |
 :::
 
-Store every CI evaluation run in `eval_runs` so you can catch retrieval regressions before deploying a new embedding model or chunker to production.
-
 ## See Also
 
 - [Build a RAG Knowledge Base with Hybrid Search](./build-a-rag-knowledge-base.mdx)
 - [Shrink Embeddings with Float16 and QBit](../vector-search/compact-embeddings-with-qbit-and-float16.mdx)
 - [Filter Vector Search and Tune HNSW Recall](../vector-search/filtered-vector-search-and-recall-tuning.mdx)
-- [Track LLM Costs, Latency, and Traces (AI Observability)](./llm-observability-costs-and-latency.mdx)

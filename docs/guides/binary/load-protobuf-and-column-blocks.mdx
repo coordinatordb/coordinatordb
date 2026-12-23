@@ -1,6 +1,6 @@
 ---
 title: "Load Protobuf and Binary Column Blocks"
-description: "Transfer tables at full speed between servers with binary_column_blocks and load length-delimited Protobuf messages with .proto schemas."
+description: "Transfer tables between servers with binary_column_blocks and read or write length-delimited Protobuf messages."
 language: en
 navigation:
   label: "Protobuf & Column Blocks"
@@ -8,16 +8,14 @@ navigation:
 
 # Load Protobuf and Binary Column Blocks
 
-When you move large tables between CoordinatorDB servers or ingest strictly typed event streams from microservices, two binary formats stand out:
+- **`binary_column_blocks` (`.native`)**: lossless self-describing columnar blocks for CoordinatorDB-to-CoordinatorDB transfers.
+- **`protobuf` (`.pb` / `.protobuf`)**: length-delimited Protocol Buffers messages with an external `.proto` schema or an auto-generated schema.
 
-- **`binary_column_blocks` (`.native`)** — fastest lossless columnar format for CoordinatorDB-to-CoordinatorDB transfers.
-- **`protobuf` (`.pb` / `.protobuf`)** — length-delimited Protocol Buffers messages backed by an external `.proto` schema or an auto-generated schema.
+## Server-to-Server Transfers with `binary_column_blocks`
 
-## 1. Fast Server-to-Server Transfers with `binary_column_blocks`
+`binary_column_blocks` writes uncompressed columnar blocks with embedded column names and SQL types.
 
-`binary_column_blocks` writes a self-describing sequence of uncompressed columnar blocks. Because each block already carries its column names, SQL types, and columnar buffers, reloading it takes almost no parsing CPU.
-
-### Export and Reload a Snapshot File
+### Export and Reload a File
 
 ```bash
 # Export from the source server
@@ -25,42 +23,46 @@ coordinator-db --query \
   "SELECT * FROM orders ORDER BY id FORMAT binary_column_blocks" \
   > orders.native
 
-# Load into the target server
-cat orders.native | coordinator-db --host 10.0.0.20 --query \
+# Load into a target server
+cat orders.native | coordinator-db coordinatordb://10.0.0.20 --query \
   "INSERT INTO orders FORMAT binary_column_blocks"
 ```
 
-### Stream Directly Between Two Servers
+### Stream Directly Between Servers
 
-Over a network link, pipe `binary_column_blocks` through `zstd` so you get both columnar speed and low bandwidth without saving an intermediate file on disk:
+Pipe directly between two servers without writing an intermediate file:
 
 ```bash
-coordinator-db --host 10.0.0.10 \
+coordinator-db coordinatordb://10.0.0.10 \
   --query "SELECT * FROM orders WHERE order_date >= '2026-04-01' FORMAT binary_column_blocks" \
-  | zstd -3 \
-  | zstdcat \
-  | coordinator-db --host 10.0.0.20 \
+  | coordinator-db coordinatordb://10.0.0.20 \
     --query "INSERT INTO orders FORMAT binary_column_blocks"
 ```
 
-You can also place `.native` files (or `.native.zst`) inside `user_files` and query them directly with `file()` — no explicit schema needed:
+Over slower WAN links, compress with `zstd` across SSH:
+
+```bash
+coordinator-db --query "SELECT * FROM orders WHERE order_date >= '2026-04-01' FORMAT binary_column_blocks" \
+  | zstd -3 \
+  | ssh 10.0.0.20 'zstdcat | coordinator-db --query "INSERT INTO orders FORMAT binary_column_blocks"'
+```
+
+Files with `.native` (or `.native.zst`) inside `user_files` can be queried directly with `file()` without an explicit schema:
 
 ```sql
 SELECT count(*) AS rows, sum(amount) AS total
 FROM file('orders.native.zst');
 ```
 
-> Need a row-by-row binary dump instead of columnar blocks? Use `binary_rows_with_column_names_and_types`, which also embeds column names and SQL types for lossless round-trips.
+For row-by-row binary dumps with embedded names and types, use `binary_rows_with_column_names_and_types`.
 
-## 2. Load Length-Delimited Protobuf with an External Schema
+## Load Protobuf with an External Schema
 
-CoordinatorDB reads and writes **length-delimited** Protocol Buffers streams — each row is a single Protobuf message prefixed by its varint byte length.
+CoordinatorDB reads and writes length-delimited Protobuf streams (each message prefixed by its varint byte length).
 
-### Step 1: Place Your `.proto` Schema Inside `user_files`
+External `.proto` files must reside under `<data_dir>/user_files/`; paths escaping `user_files/` are rejected.
 
-For security, external `.proto` files must live inside the server's `<data_dir>/user_files/` folder (paths escaping `user_files/` are rejected).
-
-Suppose you save `<data_dir>/user_files/schemas/events.proto`:
+Save `<data_dir>/user_files/schemas/events.proto`:
 
 ```protobuf
 syntax = "proto3";
@@ -72,9 +74,7 @@ message Event {
 }
 ```
 
-### Step 2: Query or Load `.pb` Files
-
-Point CoordinatorDB to the file and message name using `protobuf_schema` (`file.proto:MessageName`) and `protobuf_schema_directory` (subfolder inside `user_files`):
+Query `.pb` files with `protobuf_schema` (`file.proto:MessageName`) and `protobuf_schema_directory`:
 
 ```sql
 SELECT id, customer, amount
@@ -93,7 +93,7 @@ LIMIT 5;
 | 3 | Carol | 85.25 |
 :::
 
-Load a Protobuf file into a table over CLI stdin or HTTP POST:
+Load via CLI stdin:
 
 ```bash
 cat events.pb | coordinator-db --query \
@@ -103,9 +103,9 @@ cat events.pb | coordinator-db --query \
    FORMAT protobuf"
 ```
 
-## 3. Export to Protobuf (External or Auto-Generated Schema)
+## Export to Protobuf
 
-Export query results using your `.proto` schema so downstream Go, Rust, Java, or Python services can decode them directly:
+Export using an external `.proto` schema:
 
 ```bash
 coordinator-db --query \
@@ -120,19 +120,16 @@ coordinator-db --query \
 
 ### Auto-Generated Schema Mode
 
-If you omit `protobuf_schema`, CoordinatorDB automatically generates a Protobuf message definition from your table or query columns (field numbers `1, 2, 3, ...` in column order) whenever `protobuf_generate_schema` is enabled (`1`, the default):
+When `protobuf_schema` is empty and `protobuf_generate_schema = 1` (default), CoordinatorDB generates a schema from column order (field numbers `1, 2, 3, ...`):
 
 ```bash
-# Export using an auto-generated Protobuf schema
 coordinator-db --query "SELECT id, customer, amount FROM orders FORMAT protobuf" > orders_auto.pb
-
-# Reload into a table with matching columns
 cat orders_auto.pb | coordinator-db --query "INSERT INTO orders FORMAT protobuf"
 ```
 
-Set `protobuf_generate_schema = 0` when you want queries to fail loudly if `protobuf_schema` was accidentally left empty.
+Set `protobuf_generate_schema = 0` to require an explicit `protobuf_schema`.
 
-## Protobuf Settings Summary
+## Protobuf Settings
 
 | Setting | Default | Description |
 | --- | --- | --- |

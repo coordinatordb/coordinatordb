@@ -8,20 +8,20 @@ navigation:
 
 # Connect from HTTP and CLI Scripts
 
-Query CoordinatorDB without a language driver using the HTTP SQL API or the `coordinator-db` CLI. For typed application drivers, see [Clients Overview](../../clients/overview.mdx) (Go, JavaScript / TypeScript, Rust, and JDBC).
+Query CoordinatorDB without a language driver using the HTTP SQL API or the `coordinator-db` CLI. For language drivers (Go, JavaScript / TypeScript, Rust, JDBC), see [Clients Overview](../../clients/overview.mdx).
 
-## 1. Query from Any Language Over HTTP
+## Query Over HTTP
 
-By default, `coordinator-db serve` listens on `http://127.0.0.1:24702`.
+`coordinator-db serve` listens on `http://127.0.0.1:24702` by default.
 
-Check that the server is alive:
+Health check:
 
 ```bash
 curl -s http://127.0.0.1:24702/ping
 # Ok.
 ```
 
-Run a safe parameterized `SELECT` returning JSON Lines (pass named parameters as `param_<name>`):
+Parameterized `SELECT` returning JSON Lines (`param_<name>`):
 
 ```bash
 curl -s --get "http://127.0.0.1:24702/" \
@@ -30,30 +30,30 @@ curl -s --get "http://127.0.0.1:24702/" \
   --data-urlencode "query=SELECT id, name FROM products WHERE price >= {min_price:Float64} ORDER BY id FORMAT json_lines"
 ```
 
-Write data or run a complete single-request transaction with `POST`:
+Single-request transaction over `POST`:
 
 ```bash
 curl -s -X POST "http://127.0.0.1:24702/?database=default" \
   -d "BEGIN; INSERT INTO events VALUES (1, 'signup'); COMMIT;"
 ```
 
-If `users.xml` is enabled, add `-u username:password` (HTTP Basic Auth) to every request except `/ping`.
+If `users.xml` is configured, add `-u username:password` (HTTP Basic Auth) to every request except `/ping`.
 
-## 2. Automate Tasks in Shell Scripts with the CLI
+## Run Batch Queries with the CLI
 
-Run a single query and print JSON Lines or CSV:
+Single query with an explicit output format:
 
 ```bash
 coordinator-db --query "SELECT count() AS total FROM events" --format json_lines
 ```
 
-Run a `.sql` script file with multiple statements (`-n` / `--multiquery`):
+Execute a multi-statement `.sql` file:
 
 ```bash
-coordinator-db -n --queries-file ./migrations/001_init.sql
+coordinator-db --queries-file ./migrations/001_init.sql
 ```
 
-Connect to a remote server over encrypted native TCP using a connection string:
+Connect to a remote server over TLS native TCP:
 
 ```bash
 coordinator-db client \
@@ -65,5 +65,6 @@ coordinator-db client \
 ## See Also
 
 - [HTTP SQL API](../../server/http-api.mdx)
+- [Build Safe HTTP Integrations](./build-safe-http-integrations.mdx)
+- [Automate Pipelines with the CLI](./automate-pipelines-with-the-cli.mdx)
 - [Connection Strings](../../clients/connecting.mdx)
-- [CLI Arguments](../../clients/cli/arguments.mdx)

@@ -29,8 +29,8 @@ Every column and value in CoordinatorDB has a fixed data type. Columns do not al
 | [`IPv4`, `IPv6`](./ip-addresses.mdx) | `INET4`, `INET6` | IP addresses |
 | [`Enum8`, `Enum16`](./enum.mdx) | `Enum` | Fixed set of named values |
 | [`Geometry`](./geometry.mdx) | | Points, lines, rings, and polygons |
-| [`QBit(T, dim[, stride])`](./qbit.mdx) | | Bit-plane transposed vector column for fast approximate distance search |
-| [`Bitmap`](./bitmap.mdx) | `BITMAP` | Compressed 64-bit Roaring bitmap set of unsigned integers for fast set ops and exact distinct counts |
+| [`QBit(T, dim[, stride])`](./qbit.mdx) | | Bit-plane transposed fixed-length vector column for approximate distance search |
+| [`Bitmap`](./bitmap.mdx) | `BITMAP` | Compressed 64-bit Roaring bitmap of `UInt64` values for set operations and exact distinct counts |
 | [`AggregateFunction`, `SimpleAggregateFunction`](./aggregate-function.mdx) | | Stored intermediate aggregate states for `-State`/`-Merge` rollups |
 | `Nothing` | | Empty sentinel type for untyped `NULL` literals (default `NULL`) |
 
@@ -66,17 +66,10 @@ See [Typecasting](./typecasting.mdx) for converting values between types.
 
 ### Nesting
 
-Composite types can be nested inside each other.
-
-A tuple containing an array and a map:
+Composite types can be nested inside each other:
 
 ```sql
 SELECT ([1, 2], map('x', 10));
-```
-
-An array of maps:
-
-```sql
 SELECT [map('a', 1), map('b', 2)];
 ```
 

@@ -36,17 +36,16 @@ Dynamic
 Dynamic(max_types = N)
 ```
 
-`max_types` limits how many separate native types get their own fast typed subcolumn before additional types fall back to shared storage.
+`max_types` (default `32`, range `0`–`254`) limits how many distinct native types get their own typed subcolumn before additional types fall back to shared storage.
 
 ## Notes
 
-- The default value of `Dynamic` is `NULL`.
+- The default value of `Dynamic` is `NULL`. Because `Dynamic` already holds `NULL`, `Nullable(Dynamic)` is not allowed.
 - Call `dynamic_type(col)` to see the actual type stored in each row (`'None'` for `NULL`).
-- `Dynamic` columns cannot be used in `PRIMARY KEY`, `UNIQUE`, or skipping index keys.
-- If you already know the exact list of allowed types, prefer [`Variant(T1, T2, ...)`](./variant.mdx).
+- `Dynamic` columns cannot be used in table `ORDER BY` (sorting key), `PRIMARY KEY`, `UNIQUE`, or skipping index keys.
+- If the allowed types are known upfront, use [`Variant(T1, T2, ...)`](./variant.mdx).
 
 ## See Also
 
-- [Variant Data Type](./variant.mdx)
 - [JSON Data Type](./json.mdx)
 - [Utility Functions](../functions/utility.mdx)

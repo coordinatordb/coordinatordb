@@ -12,13 +12,9 @@ navigation:
 | :---: | :---: | --- |
 | ✅ | ✅ | `.csv` |
 
-## Description
+Reads and writes RFC 4180 comma-separated values without a header row. When no explicit schema is provided on input, CoordinatorDB infers column types from up to 8 MiB or 10,000 rows and assigns positional names (`c1`, `c2`, `...`).
 
-The `csv` format reads and writes RFC 4180 comma-separated values without a header row. When no explicit schema is provided on input, CoordinatorDB infers column types and assigns positional names (`c1`, `c2`, `...`).
-
-For files with header rows, see [`csv_with_column_names`](./csv-with-column-names.mdx) and [`csv_with_column_names_and_types`](./csv-with-column-names-and-types.mdx).
-
-## Example Usage
+## Examples
 
 ### Reading and Parsing
 
@@ -66,14 +62,18 @@ Example output:
 ## Format Rules
 
 - Fields are separated by `,`; input accepts `\n`, `\r\n`, and `\r`, and output writes `\n`.
-- Fields containing commas, quotes, or newlines are wrapped in double quotes (`"..."`), with internal quotes doubled (`""`).
-- On input, unquoted `\N`, `NULL`, and empty fields parse as `NULL` (for non-nullable `String` columns, an unquoted empty field becomes `''`).
-- On output, `NULL` is written as `\N` and empty strings as `""`.
+- On input, fields containing commas, quotes, or newlines must be wrapped in double quotes (`"..."`), with internal quotes doubled (`""`). Unquoted `\N`, `NULL`, and empty fields parse as `NULL` (for non-nullable `String` columns, an unquoted empty field becomes `''`).
+- On output, strings, temporal values, enums, and composite values are double-quoted (`"..."`) with internal quotes doubled (`""`); booleans, numbers, decimals, and intervals are written unquoted, tuples flatten into separate fields, `NULL` is written as `\N`, and empty strings as `""`.
 
-## Tips
+## Notes
 
-- **Explicit schema for production loads**: auto-inference samples up to 8 MiB or 10,000 rows; pass an explicit `structure` string to avoid type mismatches on later rows.
-- **Reshape on ingest with `input()`**: use `INSERT INTO t SELECT ... FROM input(...) FORMAT csv_with_column_names` to clean or filter columns without a staging table.
-- **Compression**: `.csv.gz` and `.csv.zst` decompress automatically in `file()` and `url()`.
-- **TTY safety**: CSV output writes raw bytes inside quoted strings; redirect CLI exports to a file (`> out.csv`) or pipe.
+- **Schema inference**: auto-inference samples up to 8 MiB or 10,000 rows; pass an explicit `structure` string to avoid type mismatches on later rows.
+- **Reshape on ingest**: use `INSERT INTO t SELECT ... FROM input(...) FORMAT csv_with_column_names` to filter or cast columns without a staging table.
+- **Compression**: `.csv.gz` and `.csv.zst` decompress automatically in `file()`, `url()`, `s3()`, and `r2()`.
+- **TTY redirection**: CSV output writes raw bytes inside quoted strings (`terminal_friendly = 0`), so redirect CLI exports to a file (`> out.csv`) or pipe.
 - **Repeated analytics**: load frequently queried CSV datasets into a `MergeColumns` table or convert to [Parquet](../parquet/parquet.mdx).
+
+## Related
+
+- [`csv_with_column_names`](./csv-with-column-names.mdx) — CSV with a column-name header row
+- [`csv_with_column_names_and_types`](./csv-with-column-names-and-types.mdx) — CSV with column-name and SQL-type header rows

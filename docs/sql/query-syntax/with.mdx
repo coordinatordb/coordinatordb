@@ -16,10 +16,10 @@ The `WITH` clause defines one or more **common table expressions (CTEs)** — na
 WITH [RECURSIVE]
     cte_name [(col1, col2, ...)] AS [REALIZED] (select_stmt)
     [, ...]
-SELECT | INSERT | UPDATE | DELETE | MERGE ...
+SELECT | VALUES | INSERT | REPLACE | UPDATE | DELETE | MERGE ...
 ```
 
-Add `AS REALIZED (...)` to force materializing a CTE once even when it is referenced only once (`NOT REALIZED` is not supported). By default, single-reference non-recursive CTEs are inlined and multi-reference CTEs are materialized once.
+Single-reference non-recursive CTEs are inlined (except inside `LATERAL` subqueries and triggers), and multi-reference CTEs are materialized once. `AS REALIZED (...)` is accepted by the parser as a no-op hint; `NOT REALIZED` is not supported.
 
 ## Examples
 

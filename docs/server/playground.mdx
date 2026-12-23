@@ -8,18 +8,18 @@ navigation:
 
 # Browser Playground
 
-The built-in web SQL console is served at `http://127.0.0.1:24702/play` whenever `coordinator-db serve` runs with `<http>` enabled (loopback only; place behind an [HTTPS Reverse Proxy](./reverse-proxy.mdx) for remote access).
+CoordinatorDB serves an embedded web SQL console at `http://127.0.0.1:24702/play` whenever `<http>` is enabled (loopback only; place behind an [HTTPS Reverse Proxy](./reverse-proxy.mdx) for remote access).
 
-## Features
+## Capabilities
 
-- **Full SQL console in a browser**: each tab keeps its own stateful session (`USE`, `SET`, `TEMPORARY` tables, prepared statements, and history), backed by the same live autocomplete and syntax highlighting as `coordinator-db client`.
-- **Drag-and-drop file import**: upload CSV, TSV, JSON Lines, Parquet, Arrow, MessagePack, or NumPy files and Playground saves them and creates a CoordinatorDB table automatically.
-- **Safe reconnects**: sessions stay alive for **30 minutes** of inactivity and buffer up to **4 MiB** of recent terminal output, so refreshing your tab brings back where you left off.
-- **Built-in auth**: when `users.xml` has users, `/play`, its static files, `POST`/`DELETE /play/session`, and `/play/files*` require HTTP Basic Auth. The WebSocket terminal (`GET /play/session/{id}/terminal`) checks the `HttpOnly; SameSite=Strict` `coordinatordb_playground` session cookie issued when the session is created.
+- **Stateful console per tab**: each tab runs a `coordinator-db client` session on a server-side PTY (`USE`, `SET`, `TEMPORARY` tables, prepared statements, history, live autocomplete, and syntax highlighting).
+- **File import**: upload CSV, TSV, JSON Lines, Parquet, Arrow, MessagePack, or NumPy files to infer schemas and create CoordinatorDB tables automatically.
+- **Session reconnect**: idle sessions persist for **30 minutes** and retain up to **4 MiB** of terminal output replay across page reloads.
+- **Authentication**: when `users.xml` defines users, `/play`, its static assets, `POST`/`DELETE /play/session`, and `/play/files*` require HTTP Basic Auth. The WebSocket endpoint (`GET /play/session/{id}/terminal`) authenticates via the `HttpOnly; SameSite=Strict` `coordinatordb_playground` session cookie issued on session creation.
 
 ## Configuration
 
-Playground is on by default whenever `<http>` is enabled. Turn it off or change the max upload size in `config.xml`:
+Playground is enabled by default whenever `<http>` is enabled:
 
 ```xml
 <coordinator>
@@ -35,10 +35,10 @@ Playground is on by default whenever `<http>` is enabled. Turn it off or change 
 </coordinator>
 ```
 
-| Setting | Default | What It Controls |
+| Setting | Default | Description |
 | --- | --- | --- |
-| `<http><playground><enabled>` | `true` | Turn `/play` and `/play/*` on or off. |
-| `<http><playground><max_upload_size>` | `1G` | Largest single file you can upload in Playground. |
+| `<http><playground><enabled>` | `true` | Enable or disable `/play` and `/play/*` routes. |
+| `<http><playground><max_upload_size>` | `1G` | Maximum size of a single uploaded file. |
 
 ## Supported File Import Formats
 
@@ -49,15 +49,15 @@ Playground is on by default whenever `<http>` is enabled. Turn it off or change 
 - `message_pack` (`.msgpk`, `.msgpack`)
 - `numpy` (`.npy`)
 
-## Playground HTTP and WebSocket Routes
+## HTTP and WebSocket Routes
 
 | Route | Purpose |
 | --- | --- |
-| `GET /play` | Loads the Playground app (`/play/app.js`, `/play/style.css` with strict CSP headers). |
-| `POST /play/session` | Starts a new session or reattaches to an existing one using the `x-coordinatordb-session` header. |
-| `DELETE /play/session/{id}` | Closes a session and its SQL connection. |
-| `GET /play/session/{id}/terminal` | WebSocket terminal stream (binary frames for terminal I/O, text frame `resize:<cols>:<rows>` to resize). |
-| `GET /play/files` | Lists uploaded files in the Playground workspace. |
+| `GET /play` | Serves the Playground UI (`/play/app.js`, `/play/style.css` with strict CSP headers). |
+| `POST /play/session` | Creates a session or reattaches to an existing one via the `x-coordinatordb-session` header. |
+| `DELETE /play/session/{id}` | Closes a session and its underlying SQL connection. |
+| `GET /play/session/{id}/terminal` | WebSocket terminal stream (binary frames for I/O; text frame `resize:<cols>:<rows>` to resize). |
+| `GET /play/files` | Lists uploaded files in the authenticated user's Playground workspace. |
 | `POST /play/files?name=<file>` | Uploads a file and returns `{id, fileName, tableName, command}` for table import (see [`import`](../clients/cli/console-commands.mdx)). |
 | `GET /play/files/content?name=<file>` | Downloads an uploaded file. |
-| `DELETE /play/files[?name=<file>]` | Deletes one uploaded file (or all uploaded files if `name` is omitted). |
+| `DELETE /play/files[?name=<file>]` | Deletes one uploaded file, or all uploaded files when `name` is omitted. |

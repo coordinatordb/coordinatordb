@@ -8,18 +8,22 @@ navigation:
 
 # VALUES Clause
 
-The `VALUES` clause builds a small inline table directly in SQL without creating a stored table. Use it inside `INSERT INTO`, in a `FROM (VALUES ...) AS t(...)` subquery, or inside a CTE.
-
-> Standalone top-level `VALUES (...)` queries are not supported outside `INSERT`. Wrap `VALUES` in `SELECT * FROM (VALUES ...) AS t(...)`.
+The `VALUES` clause builds an inline table directly in SQL without creating a stored table. Use it as a standalone query, inside `INSERT INTO`, in a `FROM (VALUES ...) AS t(...)` subquery, or inside a CTE.
 
 ## Syntax
 
 ```sql
+VALUES (expr1, expr2, ...) [, (expr1, expr2, ...), ...]
+    [ORDER BY ...]
+    [LIMIT ...];
+
 SELECT ...
 FROM (
     VALUES (expr1, expr2, ...) [, (expr1, expr2, ...), ...]
 ) AS alias(col1, col2, ...);
 ```
+
+Standalone `VALUES` produces columns named `column1`, `column2`, ... and supports `ORDER BY` (by 1-based column position or `columnN`) and `LIMIT` / `OFFSET` / `FETCH`. Wrap `VALUES` in `FROM (VALUES ...) AS alias(...)` to assign custom column names, filter, or join.
 
 ## Examples
 

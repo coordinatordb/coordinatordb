@@ -44,9 +44,7 @@ use coordinator::{
     ClientInfo, Connection, Error, ErrorCode, ErrorQueryContext, QueryCancellation, QueryParams,
     ServerContext, Value,
 };
-use coordinator_cluster::{
-    LocalExecutor, NodeCoordinator, StreamingInsertTarget, is_transport_error,
-};
+use coordinator_cluster::{NodeCoordinator, StreamingInsertTarget, is_transport_error};
 use coordinator_fileformat::options::FormatOptions;
 use coordinator_output::{FnBatchSource, Format, OwnedBatch, Style, schema};
 use coordinator_sql::{Setting, Statement, StatementPrefix, parse, parse_statement_prefix};
@@ -72,6 +70,7 @@ const HEADER_IN_TRANSACTION: HeaderName = HeaderName::from_static("x-coordinator
 
 /** Data shared by the handlers of one HTTP listener. */
 struct HttpState {
+    context: Arc<ServerContext>,
     users: Arc<Users>,
     connections: Arc<Connections>,
     admission: Admission,
@@ -129,10 +128,11 @@ impl HttpServer {
         let _guard = handle.enter();
         let listener = tokio::net::TcpListener::from_std(listener)
             .map_err(|error| Error::from(error).with_context("cannot register HTTP listener"))?;
-        let sessions = HttpSessionStore::new(context, nodes.clone(), sessions_config);
+        let sessions = HttpSessionStore::new(Arc::clone(&context), nodes.clone(), sessions_config);
         let (reaper_shutdown, reaper_stopped) = oneshot::channel();
         sessions.start_reaper(handle, reaper_stopped);
         let state = Arc::new(HttpState {
+            context,
             users,
             connections,
             admission,
@@ -753,7 +753,19 @@ async fn root(
     let raw_query = request.uri().query().map(str::to_owned);
     let parameters = match parameters(raw_query.as_deref()) {
         Ok(parameters) => parameters,
-        Err(error) => return request_error(&peer, error),
+        Err(error) => {
+            if let Some((sql, db_name)) = extract_error_query_hint(raw_query.as_deref(), &error) {
+                state.context.record_query_log_error(
+                    QueryId::random(),
+                    &client,
+                    db_name.as_deref().unwrap_or("default"),
+                    &sql,
+                    statement_kind_hint(&sql),
+                    &error,
+                );
+            }
+            return request_error(&peer, error);
+        }
     };
     let read_only = method == Method::GET;
     let request_database = parameters.database.clone();
@@ -805,16 +817,29 @@ async fn root(
     }
 
     let has_session = parameters.session_id.is_some();
+    let error_database = parameters.database.as_deref().unwrap_or("default");
     let (work, inline, body) = if read_only {
         let sql = parameters.query.expect("GET query was checked");
         if let Err(error) = ensure_empty_body(body).await {
             return request_error(&peer, error);
         }
+        let raw_sql = sql.clone();
         match parse_request_sql(sql, true, has_session) {
             Ok((work, inline)) => (work, inline, Body::empty()),
-            Err(error) => return request_error(&peer, error),
+            Err(error) => {
+                state.context.record_query_log_error(
+                    QueryId::random(),
+                    &client,
+                    error_database,
+                    &raw_sql,
+                    statement_kind_hint(&raw_sql),
+                    &error,
+                );
+                return request_error(&peer, error);
+            }
         }
     } else if let Some(sql) = parameters.query {
+        let raw_sql = sql.clone();
         match parse_request_sql(sql, false, has_session) {
             Ok((work @ (RequestWork::Query { .. } | RequestWork::Transaction { .. }), inline)) => {
                 if let Err(error) = ensure_empty_body(body).await {
@@ -823,7 +848,17 @@ async fn root(
                 (work, inline, Body::empty())
             }
             Ok((work, inline)) => (work, inline, body),
-            Err(error) => return request_error(&peer, error),
+            Err(error) => {
+                state.context.record_query_log_error(
+                    QueryId::random(),
+                    &client,
+                    error_database,
+                    &raw_sql,
+                    statement_kind_hint(&raw_sql),
+                    &error,
+                );
+                return request_error(&peer, error);
+            }
         }
     } else {
         let bytes = match collect_body(body).await {
@@ -833,15 +868,32 @@ async fn root(
         let sql = match String::from_utf8(bytes) {
             Ok(sql) => sql,
             Err(_) => {
-                return request_error(
-                    &peer,
-                    Error::new(ErrorCode::SyntaxError, "HTTP SQL body is not valid UTF-8"),
+                let error = Error::new(ErrorCode::SyntaxError, "HTTP SQL body is not valid UTF-8");
+                state.context.record_query_log_error(
+                    QueryId::random(),
+                    &client,
+                    error_database,
+                    "",
+                    "Unknown",
+                    &error,
                 );
+                return request_error(&peer, error);
             }
         };
+        let raw_sql = sql.clone();
         match parse_request_sql(sql, false, has_session) {
             Ok((work, inline)) => (work, inline, Body::empty()),
-            Err(error) => return request_error(&peer, error),
+            Err(error) => {
+                state.context.record_query_log_error(
+                    QueryId::random(),
+                    &client,
+                    error_database,
+                    &raw_sql,
+                    statement_kind_hint(&raw_sql),
+                    &error,
+                );
+                return request_error(&peer, error);
+            }
         }
     };
 
@@ -871,16 +923,23 @@ async fn root(
             if let Some(reservation) = session_reservation {
                 state.sessions.release_unused(reservation);
             }
-            return request_error(
-                &peer,
-                Error::new(
-                    ErrorCode::TooManyQueries,
-                    format!(
-                        "Too many simultaneous queries. Maximum: {}",
-                        state.admission.queries.limit()
-                    ),
+            let error = Error::new(
+                ErrorCode::TooManyQueries,
+                format!(
+                    "Too many simultaneous queries. Maximum: {}",
+                    state.admission.queries.limit()
                 ),
             );
+            let (logged, statement) = worker_log_fields(&work);
+            state.context.record_query_log_error(
+                QueryId::random(),
+                &client,
+                error_database,
+                &logged,
+                statement,
+                &error,
+            );
+            return request_error(&peer, error);
         }
     };
     let id = QueryId::random();
@@ -1313,6 +1372,44 @@ fn spawn_worker(mut job: WorkerJob) -> coordinator::Result<WorkerHandle> {
     Ok(WorkerHandle { events, completion })
 }
 
+/** Best-effort statement kind for pre-execution HTTP errors whose SQL already parsed cleanly. */
+fn statement_kind_hint(sql: &str) -> &'static str {
+    match parse_statement_prefix(sql) {
+        Ok(Some(StatementPrefix::Statement { statement, .. })) => {
+            coordinator_sql::query_kind(&statement)
+        }
+        _ => "Unknown",
+    }
+}
+
+/**
+ * Extract `(sql, database)` hints from raw HTTP URL query parameters when `parameters()`
+ * rejects a request (for example, an invalid query setting value) so the failure is recorded
+ * in `system.query_log` without polluting logs on non-SQL health checks.
+ */
+fn extract_error_query_hint(
+    raw_query: Option<&str>,
+    error: &Error,
+) -> Option<(String, Option<String>)> {
+    let raw = raw_query?;
+    let mut query: Option<String> = None;
+    let mut database: Option<String> = None;
+    for (name, value) in form_urlencoded::parse(raw.as_bytes()) {
+        if name == "query" && query.is_none() {
+            query = Some(value.into_owned());
+        } else if name == "database" && database.is_none() {
+            database = Some(value.into_owned());
+        }
+    }
+    if let Some(sql) = query {
+        Some((sql, database))
+    } else if error.error_code() == ErrorCode::InvalidSettingValue {
+        Some((raw.to_owned(), database))
+    } else {
+        None
+    }
+}
+
 /** Format SQL logging metadata shared by stateless and stateful HTTP workers. */
 fn worker_log_fields(work: &RequestWork) -> (String, &'static str) {
     let logged = match work {
@@ -1368,6 +1465,14 @@ fn run_stateless_worker(job: WorkerJob, db: &mut Connection) {
     let started = Instant::now();
     let access: Arc<dyn coordinator::SelectAccess> = state.users.clone();
     if let Err(error) = db.reset_for_request(database.as_deref(), access) {
+        state.context.record_query_log_error(
+            id,
+            &client,
+            database.as_deref().unwrap_or("default"),
+            &logged,
+            statement,
+            &error,
+        );
         drop(_activity);
         drop(_permit);
         send_outcome(
@@ -1468,6 +1573,14 @@ fn run_stateful_worker(job: WorkerJob, reservation: SessionReservation) {
     {
         Ok(session) => session,
         Err(error) => {
+            state.context.record_query_log_error(
+                id,
+                &client,
+                database.as_deref().unwrap_or("default"),
+                &logged,
+                statement,
+                &error,
+            );
             drop(_activity);
             drop(_permit);
             drop(finished);
@@ -1587,11 +1700,33 @@ fn execute_query(
     output: &async_mpsc::Sender<OutputEvent>,
 ) -> coordinator::Result<WorkerSuccess> {
     let in_tx_header = has_session.then(|| db.in_transaction());
+    // Validate any explicit `FORMAT <name>` before starting execution so unknown formats
+    // never start and cancel a `SelectStream` or run non-SELECT statements as `ok`.
+    let resolved_format = if let Some(StatementPrefix::Statement {
+        ref statement,
+        ref source,
+        output_format: Some(ref fmt),
+        ..
+    }) = prefix
+    {
+        match Format::resolve(fmt) {
+            Ok(format) => Some(format),
+            Err(error) => {
+                db.record_query_log_error(
+                    &format!("{source} FORMAT {fmt}"),
+                    coordinator_sql::query_kind(statement),
+                    &error,
+                );
+                return Err(error);
+            }
+        }
+    } else {
+        None
+    };
     let mut query = if let Some(nodes) = nodes
         && let Some(StatementPrefix::Statement {
             ref statement,
             ref source,
-            ref output_format,
             ..
         }) = prefix
     {
@@ -1605,10 +1740,17 @@ fn execute_query(
                 | Statement::Exists(_)
                 | Statement::Explain(_)
         );
-        let mut local_exec = ConnectionLocalExecutor::new(db);
-        if (!read_only || read_allowed) && !nodes.is_local_only_query(&local_exec, source) {
-            if nodes.is_distributed_stream_query(&local_exec, source, settings) {
-                let current_db = local_exec.current_database().to_owned();
+        let is_distributed = {
+            let local_exec = ConnectionLocalExecutor::new(db);
+            (!read_only || read_allowed) && !nodes.is_local_only_query(&local_exec, source)
+        };
+        if is_distributed {
+            let is_dist_stream = {
+                let local_exec = ConnectionLocalExecutor::new(db);
+                nodes.is_distributed_stream_query(&local_exec, source, settings)
+            };
+            if is_dist_stream {
+                let current_db = db.current_database().to_owned();
                 let provider = nodes.distributed_table_provider(&current_db, settings);
                 db.query_stream_prefix_with_settings_and_params_and_distributed_provider(
                     prefix,
@@ -1618,64 +1760,102 @@ fn execute_query(
                     provider,
                 )?
             } else {
-                let mut stream = if query_params.is_empty() {
-                    nodes.execute_query_stream(&mut local_exec, source, settings)?
-                } else {
-                    nodes.execute_query_stream_with_params(
-                        &mut local_exec,
-                        source,
-                        query_params,
-                        settings,
-                    )?
-                };
-                let format = output_format
-                    .as_deref()
-                    .map(Format::resolve)
-                    .transpose()?
-                    .unwrap_or(Format::TSV);
-                let format_options = distributed_format_options(statement, settings)?;
-                let content_type = format.content_type_for(&format_options);
-                let columns = schema(stream.columns(), stream.types());
-                if format.name() == Format::JSON_LINES.name() {
-                    let writer = coordinator_output::JsonLinesWriter::new(&columns);
+                let started = Instant::now();
+                let stmt_kind = coordinator_sql::query_kind(statement);
+                let format = resolved_format.unwrap_or(Format::TSV);
+                db.set_suppress_query_log(true);
+                let dist_result = (|| -> coordinator::Result<(WorkerSuccess, u64)> {
+                    let format_options = distributed_format_options(statement, settings)?;
+                    let mut local_exec = ConnectionLocalExecutor::new(db);
+                    let mut stream = if query_params.is_empty() {
+                        nodes.execute_query_stream(&mut local_exec, source, settings)?
+                    } else {
+                        nodes.execute_query_stream_with_params(
+                            &mut local_exec,
+                            source,
+                            query_params,
+                            settings,
+                        )?
+                    };
+                    let content_type = format.content_type_for(&format_options);
+                    let columns = schema(stream.columns(), stream.types());
+                    if format.name() == Format::JSON_LINES.name() {
+                        let writer = coordinator_output::JsonLinesWriter::new(&columns);
+                        let sink = ChannelSink::new(output.clone(), content_type, in_tx_header);
+                        let mut out = io::BufWriter::with_capacity(HTTP_CHUNK_BYTES, sink);
+                        let mut rows = 0usize;
+                        let mut result_bytes = 0u64;
+                        while let Some(block) = stream.next_block()? {
+                            if block.rows() == 0 {
+                                continue;
+                            }
+                            rows += block.rows();
+                            result_bytes = result_bytes.saturating_add(block.estimated_bytes());
+                            writer.write_block(&block, &mut out)?;
+                        }
+                        return Ok((WorkerSuccess::finish(rows, content_type, out), result_bytes));
+                    }
+                    let mut first_row = 0usize;
+                    let mut result_bytes = 0u64;
+                    let mut batch_source = FnBatchSource::new(columns, || {
+                        while let Some(block) = stream.next_block()? {
+                            if block.rows() == 0 {
+                                continue;
+                            }
+                            result_bytes = result_bytes.saturating_add(block.estimated_bytes());
+                            let rows = block.to_rows()?;
+                            let start = first_row;
+                            first_row += rows.len();
+                            return Ok(Some(OwnedBatch {
+                                first_row: start,
+                                rows,
+                            }));
+                        }
+                        Ok(None)
+                    });
                     let sink = ChannelSink::new(output.clone(), content_type, in_tx_header);
                     let mut out = io::BufWriter::with_capacity(HTTP_CHUNK_BYTES, sink);
-                    let mut rows = 0usize;
-                    while let Some(block) = stream.next_block()? {
-                        if block.rows() == 0 {
-                            continue;
-                        }
-                        rows += block.rows();
-                        writer.write_block(&block, &mut out)?;
+                    let rendered = coordinator_output::render(
+                        &mut batch_source,
+                        format,
+                        Style::Plain,
+                        &format_options,
+                        &mut out,
+                    )?;
+                    Ok((
+                        WorkerSuccess::finish(rendered.rows, content_type, out),
+                        result_bytes,
+                    ))
+                })();
+                db.set_suppress_query_log(false);
+                match dist_result {
+                    Ok((success, result_bytes)) => {
+                        db.record_external_query_log(
+                            started.elapsed(),
+                            source,
+                            stmt_kind,
+                            settings,
+                            success.rows as u64,
+                            result_bytes,
+                            0,
+                            Ok(()),
+                        );
+                        return Ok(success);
                     }
-                    return Ok(WorkerSuccess::finish(rows, content_type, out));
+                    Err(error) => {
+                        db.record_external_query_log(
+                            started.elapsed(),
+                            source,
+                            stmt_kind,
+                            settings,
+                            0,
+                            0,
+                            0,
+                            Err(&error),
+                        );
+                        return Err(error);
+                    }
                 }
-                let mut first_row = 0usize;
-                let mut batch_source = FnBatchSource::new(columns, || {
-                    while let Some(block) = stream.next_block()? {
-                        if block.rows() == 0 {
-                            continue;
-                        }
-                        let rows = block.to_rows()?;
-                        let start = first_row;
-                        first_row += rows.len();
-                        return Ok(Some(OwnedBatch {
-                            first_row: start,
-                            rows,
-                        }));
-                    }
-                    Ok(None)
-                });
-                let sink = ChannelSink::new(output.clone(), content_type, in_tx_header);
-                let mut out = io::BufWriter::with_capacity(HTTP_CHUNK_BYTES, sink);
-                let rendered = coordinator_output::render(
-                    &mut batch_source,
-                    format,
-                    Style::Plain,
-                    &format_options,
-                    &mut out,
-                )?;
-                return Ok(WorkerSuccess::finish(rendered.rows, content_type, out));
             }
         } else {
             db.query_stream_prefix_with_settings_and_params(
@@ -1689,12 +1869,7 @@ fn execute_query(
         db.query_stream_prefix_with_settings_and_params(prefix, settings, query_params, read_only)?
     };
     let metadata = query.metadata().clone();
-    let format = metadata
-        .output_format
-        .as_deref()
-        .map(Format::resolve)
-        .transpose()?
-        .unwrap_or(Format::TSV);
+    let format = resolved_format.unwrap_or(Format::TSV);
     let content_type = format.content_type_for(&metadata.format_options);
     let columns = schema(&metadata.columns, &metadata.types);
     if format.name() == Format::JSON_LINES.name() {
@@ -1739,13 +1914,45 @@ fn execute_transaction(
     output: &async_mpsc::Sender<OutputEvent>,
 ) -> coordinator::Result<WorkerSuccess> {
     let run_res = if let Some(nodes) = nodes {
-        let mut local_exec = ConnectionLocalExecutor::new(db);
-        if !nodes.is_local_only_query(&local_exec, sql) {
-            if query_params.is_empty() {
-                nodes.execute_query(&mut local_exec, sql, settings)
-            } else {
-                nodes.execute_query_with_params(&mut local_exec, sql, query_params, settings)
+        let is_distributed = {
+            let local_exec = ConnectionLocalExecutor::new(db);
+            !nodes.is_local_only_query(&local_exec, sql)
+        };
+        if is_distributed {
+            let started = Instant::now();
+            db.set_suppress_query_log(true);
+            let res = {
+                let mut local_exec = ConnectionLocalExecutor::new(db);
+                if query_params.is_empty() {
+                    nodes.execute_query(&mut local_exec, sql, settings)
+                } else {
+                    nodes.execute_query_with_params(&mut local_exec, sql, query_params, settings)
+                }
+            };
+            db.set_suppress_query_log(false);
+            match &res {
+                Ok(qr) => db.record_external_query_log(
+                    started.elapsed(),
+                    sql,
+                    "Begin",
+                    settings,
+                    qr.rows.len() as u64,
+                    0,
+                    0,
+                    Ok(()),
+                ),
+                Err(error) => db.record_external_query_log(
+                    started.elapsed(),
+                    sql,
+                    "Begin",
+                    settings,
+                    0,
+                    0,
+                    0,
+                    Err(error),
+                ),
             }
+            res
         } else if query_params.is_empty() {
             db.query_with_settings(sql, settings)
         } else {
@@ -1765,7 +1972,7 @@ fn execute_transaction(
                 nodes.abort_distributed_tx(gtx_id);
             }
         } else if db.in_transaction() {
-            let _ = db.execute("ROLLBACK");
+            db.abort_prepared_tx();
         }
     };
 
@@ -1780,10 +1987,12 @@ fn execute_transaction(
     };
     if !has_session && (db.active_dtx_id().is_some() || db.in_transaction()) {
         cleanup_uncommitted(db);
-        return Err(Error::new(
+        let err = Error::new(
             ErrorCode::InvalidTransactionState,
             "Stateless HTTP transaction was not committed; rolled back automatically.",
-        ));
+        );
+        db.record_query_log_error(sql, "Begin", &err);
+        return Err(err);
     }
     let format = Format::TSV;
     let columns = schema(&result.columns, &result.types);
@@ -1823,13 +2032,18 @@ fn execute_insert(
     cancellation: &QueryCancellation,
 ) -> coordinator::Result<WorkerSuccess> {
     if let Some(nodes) = nodes {
-        let mut local_exec = ConnectionLocalExecutor::new(db);
-        match nodes.begin_streaming_insert(&mut local_exec, prefix, format, settings)? {
-            StreamingInsertTarget::Remote { member, mut stream } => {
+        let insert_sql = format!("{prefix} FORMAT {format}");
+        let target = {
+            let mut local_exec = ConnectionLocalExecutor::new(db);
+            nodes.begin_streaming_insert(&mut local_exec, prefix, format, settings)
+        };
+        match target {
+            Ok(StreamingInsertTarget::Remote { member, mut stream }) => {
+                let started = Instant::now();
                 let mut total_bytes = 0u64;
-                loop {
+                let remote_res: coordinator::Result<()> = loop {
                     if cancellation.is_cancelled() {
-                        return Err(cancelled_error());
+                        break Err(cancelled_error());
                     }
                     match input.blocking_recv() {
                         Some(InputEvent::Data(data)) => {
@@ -1838,18 +2052,14 @@ fn execute_insert(
                                 if is_transport_error(&err) {
                                     nodes.mark_remote_offline(&member, &err);
                                 }
-                                return Err(err);
+                                break Err(err);
                             }
                         }
                         Some(InputEvent::End) => {
-                            return match stream.finish() {
+                            break match stream.finish() {
                                 Ok(()) => {
                                     nodes.note_remote_written_bytes(&member, total_bytes);
-                                    Ok(WorkerSuccess {
-                                        rows: 0,
-                                        content_type: Format::TSV.content_type(),
-                                        tail: Bytes::new(),
-                                    })
+                                    Ok(())
                                 }
                                 Err(err) => {
                                     if is_transport_error(&err) {
@@ -1859,12 +2069,48 @@ fn execute_insert(
                                 }
                             };
                         }
-                        Some(InputEvent::Failed(error)) => return Err(error),
-                        None => return Err(cancelled_error()),
+                        Some(InputEvent::Failed(error)) => break Err(error),
+                        None => break Err(cancelled_error()),
+                    }
+                };
+                match remote_res {
+                    Ok(()) => {
+                        db.record_external_query_log(
+                            started.elapsed(),
+                            &insert_sql,
+                            "Insert",
+                            settings,
+                            0,
+                            0,
+                            total_bytes,
+                            Ok(()),
+                        );
+                        return Ok(WorkerSuccess {
+                            rows: 0,
+                            content_type: Format::TSV.content_type(),
+                            tail: Bytes::new(),
+                        });
+                    }
+                    Err(err) => {
+                        db.record_external_query_log(
+                            started.elapsed(),
+                            &insert_sql,
+                            "Insert",
+                            settings,
+                            0,
+                            0,
+                            total_bytes,
+                            Err(&err),
+                        );
+                        return Err(err);
                     }
                 }
             }
-            StreamingInsertTarget::Local => {}
+            Ok(StreamingInsertTarget::Local) => {}
+            Err(error) => {
+                db.record_query_log_error(&insert_sql, "Insert", &error);
+                return Err(error);
+            }
         }
     }
     let result = insert_inner(db, prefix, format, settings, &mut input, cancellation);
@@ -1875,7 +2121,7 @@ fn execute_insert(
             }
         }
         Err(error) => {
-            db.abort_batch();
+            db.abort_batch_with_error(prefix, format, &error);
             return Err(error);
         }
     }

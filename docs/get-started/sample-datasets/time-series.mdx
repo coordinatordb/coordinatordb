@@ -10,20 +10,10 @@ navigation:
 
 Tick-level market trades, electricity grids, smart meters, air quality sensors, and daily weather observations.
 
-<Columns cols={2}>
-  <Card title="Binance BTC/USDT Market Ticks" icon="flame" href="./binance-ticks.mdx">
-    3.49M spot + 1.68M futures + 1,440 candles. Trade ticks and mark-price candles in ZIP archives.
-  </Card>
-  <Card title="European Power Grid (OPSD)" icon="zap" href="./eu-power-grid.mdx">
-    50.4K rows. Hourly European electricity load, wind, and solar readings (2015–2020).
-  </Card>
-  <Card title="Household Electric Power" icon="cpu" href="./household-power.mdx">
-    2.05M rows. Four years of minute-level smart-meter readings in a ZIP archive.
-  </Card>
-  <Card title="Urban Air Quality Sensors" icon="cloud" href="./air-quality.mdx">
-    9,357 rows. Hourly gas and weather sensor readings (Excel and CSV in ZIP).
-  </Card>
-  <Card title="NOAA Daily Weather (GHCN-Daily)" icon="chart-bar" href="./noaa-weather.mdx">
-    38.5M rows. 2024 daily readings from 44,869 weather stations.
-  </Card>
-</Columns>
+| Dataset | Rows / Size | Format | Description |
+| --- | --- | --- | --- |
+| [Binance BTC/USDT Market Ticks](./binance-ticks.mdx) | 3.49M spot + 1.68M futures + 1,440 candles (52.9 MB) | `zip` (`csv`, 3 archives) | Trade ticks and mark-price candles |
+| [European Power Grid (OPSD)](./eu-power-grid.mdx) | 50.4K rows (124.3 MB) | `csv_with_column_names` | Hourly European electricity load, wind, and solar readings (2015–2020) |
+| [Household Electric Power](./household-power.mdx) | 2.05M rows (19.7 MB compressed) | `zip` (`regexp`, semicolon-delimited) | Four years of minute-level smart-meter readings |
+| [Urban Air Quality Sensors](./air-quality.mdx) | 9,357 rows (1.5 MB compressed) | `zip` (`xlsx` & `csv`) | Hourly gas and weather sensor readings |
+| [NOAA Daily Weather (GHCN-Daily)](./noaa-weather.mdx) | 38.5M rows (169.8 MB compressed) | `csv` + gzip | 2024 daily readings from 44,869 weather stations |

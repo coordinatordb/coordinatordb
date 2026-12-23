@@ -8,16 +8,12 @@ navigation:
 
 # Roll Up Totals Across a Hierarchy
 
-Walking a tree to list each node is only the first step. Most reporting questions ask for **rolled-up totals**: total budget per department including all sub-teams, total headcount under each VP, or total revenue per top-level product category.
+Roll up hierarchical totals (budgets, headcounts, or expenses) in two steps:
 
-The cleanest SQL pattern is a two-step query:
-
-1. Use `WITH RECURSIVE` to build every `(ancestor_id, descendant_id)` pair in the tree (including each node with itself).
-2. Join your numbers to `descendant_id` and `GROUP BY ancestor_id`.
+1. Build all `(ancestor_id, descendant_id)` pairs (including self-pairs) with `WITH RECURSIVE`.
+2. Join metrics on `descendant_id` and `GROUP BY ancestor_id`.
 
 ## Sample Data
-
-Here is a small company hierarchy where every department has its own direct budget and headcount:
 
 ```sql
 CREATE TABLE departments (
@@ -39,7 +35,7 @@ INSERT INTO departments VALUES
 
 ## 1. Build the Ancestor-Descendant Closure
 
-Start every node as its own ancestor at `depth = 0`, then repeatedly attach direct children while keeping the original `ancestor_id`:
+Seed each node as its own ancestor (`depth = 0`), then join direct children while preserving `ancestor_id`:
 
 ```sql
 WITH RECURSIVE hierarchy(ancestor_id, descendant_id, depth) AS (
@@ -66,11 +62,9 @@ ORDER BY depth, descendant_id;
 | 2 | 5 | 1 |
 :::
 
-Now department `2` (`Engineering`) is paired with itself (`2`) and both sub-teams underneath it (`4` Backend and `5` Data).
-
 ## 2. Sum Budgets and Headcounts Up the Tree
 
-Join the `hierarchy` CTE back to `departments` twice — once for the ancestor's name (`a`) and once for each descendant's metrics (`d`) — then aggregate by ancestor:
+Join `hierarchy` to `departments` for ancestor labels (`a`) and descendant metrics (`d`), then aggregate by ancestor:
 
 ```sql
 WITH RECURSIVE hierarchy(ancestor_id, descendant_id) AS (
@@ -108,11 +102,9 @@ ORDER BY a.id;
 | 6 | Enterprise | 0 | 250 | 250 | 6 |
 :::
 
-Each leaf shows its own values, while `Engineering` rolls up `Backend` + `Data` + itself (`200 + 400 + 300 = 900`), and `Company` rolls up all six departments (`1400`).
-
 ## 3. Roll Up Separate Fact Rows (Expenses or Orders)
 
-Often the numbers live in another table — like individual expense receipts or order line items tagged only with a leaf `dept_id`. Join that fact table to `h.descendant_id` so every parent automatically gets credit for its children's spend:
+Join a separate fact table on `h.descendant_id` so each ancestor aggregates all descendant rows:
 
 ```sql
 CREATE TABLE expenses (
@@ -161,7 +153,7 @@ ORDER BY total_spend DESC, a.id ASC;
 
 ## 4. Keep Large Trees Fast by Filtering the Base Query
 
-If you only care about totals for one branch (for example, `Engineering` and everything under it), filter the **base query** of `WITH RECURSIVE` with `WHERE id = 2` (or `WHERE parent_id IS NULL` for top-level divisions only). That avoids building ancestor pairs for unrelated branches.
+To roll up a single subtree or top-level nodes only, filter the base query (for example, `WHERE id = 2` or `WHERE parent_id IS NULL`) instead of filtering after recursion.
 
 ## See Also
 

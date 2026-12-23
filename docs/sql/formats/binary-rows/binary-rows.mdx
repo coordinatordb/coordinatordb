@@ -12,13 +12,9 @@ navigation:
 | :---: | :---: | --- |
 | ✅ | 🚫 | `.bin`, `.rowbinary` |
 
-## Description
+Input-only binary row format with no header. Because column names and types are not stored in the stream, supply an explicit schema via `file()`, `format()`, or an `INSERT INTO` target table.
 
-The `binary_rows` format is an input-only compact binary row format with no header. Because column names and types are not stored in the stream, you must supply an explicit schema via `file()`, `format()`, or an `INSERT INTO` target table.
-
-For output support or embedded headers, see [`binary_rows_with_column_names`](./binary-rows-with-column-names.mdx) and [`binary_rows_with_column_names_and_types`](./binary-rows-with-column-names-and-types.mdx).
-
-## Example Usage
+## Examples
 
 ### Reading and Parsing
 
@@ -54,7 +50,7 @@ cat rows.bin | coordinator-db --query "INSERT INTO users FORMAT binary_rows"
 
 ## Binary Wire Encoding
 
-Header strings and variable-length counts use unsigned LEB128 (`VarUInt`). Every row writes each column's value back to back:
+Header strings and variable-length counts use unsigned LEB128 (`VarUInt`). Each row encodes its column values back to back:
 
 | Data Type | Wire Encoding |
 | --- | --- |
@@ -73,6 +69,6 @@ Header strings and variable-length counts use unsigned LEB128 (`VarUInt`). Every
 
 ## Related
 
-- [`binary_rows_with_column_names`](./binary-rows-with-column-names.mdx)
-- [`binary_rows_with_column_names_and_types`](./binary-rows-with-column-names-and-types.mdx)
-- [Binary Column Blocks](../binary-column-blocks.mdx)
+- [`binary_rows_with_column_names`](./binary-rows-with-column-names.mdx) — input/output binary rows with column names
+- [`binary_rows_with_column_names_and_types`](./binary-rows-with-column-names-and-types.mdx) — self-describing input/output binary rows with types
+- [Binary Column Blocks](../binary-column-blocks.mdx) — native columnar binary blocks

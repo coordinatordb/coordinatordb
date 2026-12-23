@@ -47,7 +47,7 @@ A `MergeColumns` table's `ORDER BY` key sorts rows **inside each individual disk
 
 1. Each `INSERT` creates a separate immutable part whose key ranges can overlap with other parts until background merges combine them.
 2. Scans run in parallel across multiple worker threads (`max_workers`), and threads emit blocks in whichever order they finish.
-3. `Memory` tables have no sorting key at all.
+3. `Memory` and `VectorStore` tables have no sorting key.
 
 ## Ordering Rules Across Clauses
 
@@ -77,7 +77,7 @@ LIMIT 2 OFFSET 1;
 | 10 | web | 120 |
 :::
 
-Sort the combined output of a `UNION ALL` in an outer query:
+Sort the combined output of a [`UNION ALL`](../query-syntax/setops.mdx) in an outer query:
 
 ```sql
 SELECT id, source
@@ -97,8 +97,3 @@ ORDER BY id;
 | 15 | app |
 | 20 | web |
 :::
-
-## See Also
-
-- [ORDER BY Clause](../query-syntax/orderby.mdx)
-- [Set Operations](../query-syntax/setops.mdx)

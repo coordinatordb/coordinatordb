@@ -1,6 +1,6 @@
 ---
 title: "Chart (chart)"
-description: "Render SQL query results directly across 15 chart types—including line, area, bar, scatter, bubble, histogram, boxplot, candlestick, pie, donut, sparkline, and heatmap—as Unicode terminal text or standalone SVG."
+description: "Render SQL query results across 15 chart types—line, area, stacked area, step, bar, stacked bar, scatter, bubble, histogram, boxplot, candlestick, pie, donut, sparkline, and heatmap—as Unicode terminal text or standalone SVG."
 language: en
 navigation:
   label: "chart"
@@ -8,15 +8,13 @@ navigation:
 
 # Chart (`chart`)
 
-`chart` is an **output-only** format that turns SQL query results directly into charts—no external plotting script or BI tool required. When printed to an interactive terminal (TTY), it renders crisp Unicode text with optional 24-bit ANSI color; when redirected to a file, piped, or requested over HTTP, it emits a standalone, zero-script SVG document.
-
 | Input | Output | Auto-Detected Extension |
 | :---: | :---: | --- |
 | 🚫 | ✅ | — |
 
-## Quick Examples
+`chart` is an output-only format that renders SQL query results directly as charts. On an interactive terminal (TTY), it emits Unicode text with optional 24-bit ANSI color; when redirected, piped, or requested over HTTP, it emits a standalone, zero-script SVG document.
 
-When you run a query with `FORMAT chart` in a terminal, CoordinatorDB draws the chart right in your console. Redirect the exact same query to a file or fetch it over HTTP, and you get a clean SVG image automatically.
+## Quick Examples
 
 ### Line Chart in the Terminal
 
@@ -45,7 +43,7 @@ FORMAT chart;
 
 ### Horizontal Bar Chart for Categories
 
-When the first column is text, CoordinatorDB automatically picks a horizontal bar chart and prints each value at the end of its bar:
+When the first column is text, `chart_kind = 'auto'` selects a horizontal bar chart:
 
 ```sql
 SELECT name, score
@@ -66,7 +64,7 @@ CoordinatorDB │█████████████████████
 
 ### Save as an SVG Image
 
-Redirect stdout to a file (with `chart_render = 'auto'`, the default) to produce a standalone SVG image with light/dark theme support and hover tooltips:
+Redirect stdout with `chart_render = 'auto'` (the default) to write a standalone SVG image with light/dark theme support and hover tooltips:
 
 ```bash
 coordinator-db --query \
@@ -79,26 +77,26 @@ coordinator-db --query \
 
 ## Chart Types
 
-Choose a chart type with `chart_kind` (default `'auto'`). There are 15 concrete chart types plus `'auto'`:
+Select a chart type with `chart_kind` (default `'auto'`). There are 15 concrete types plus `'auto'`:
 
-| `chart_kind` | Best For | Behavior |
-| --- | --- | --- |
-| `'auto'` | Everyday exploration | Picks `line` for date/time X axes, `bar` for categorical X axes, `line` for numeric X axes when every series is already in non-decreasing X order, and `scatter` otherwise. |
-| `'line'` | Trends over time or ordered sequences | Connects points in each series. Numeric and date/time series are sorted by X automatically. |
-| `'area'` | Trends where volume or magnitude matters | Draws each series curve with a filled region down to the baseline (`0` clamped to the Y range). |
-| `'stacked_area'` | Cumulative totals and part-to-whole trends over X | Stacks non-negative series cumulatively across X (`INVALID_ARGUMENT` on negative values). |
-| `'step'` | Piece-wise constant metrics, thresholds, and rates | Draws staircase transitions `(x_i, y_i) -> (x_{i+1}, y_i) -> (x_{i+1}, y_{i+1})`. |
-| `'bar'` | Category comparisons and bucketed counts | Draws horizontal bars for categorical X axes and vertical grouped bars for numeric or date/time X axes. Duplicate X values within the same series are summed while preserving first-seen order. |
-| `'stacked_bar'` | Category or bucket totals split by sub-series | Stacks non-negative series horizontally (categorical X) or vertically (numeric/time X) (`INVALID_ARGUMENT` on negative values). |
-| `'scatter'` | Correlations and unordered point clouds | Plots individual `(x, y)` coordinates without connecting lines or re-sorting. |
-| `'bubble'` | Three-variable numeric relationships `(x, y, size)` | Plots points sized by a non-negative third column with optional color/series grouping (`INVALID_ARGUMENT` on negative sizes). |
-| `'histogram'` | Frequency distributions of a single numeric column | Auto-bins values into nice round intervals (`chart_bins` or automatic Sturges/Freedman-Diaconis) with optional stacked series breakdown. |
-| `'boxplot'` | Comparing distributions and spread across groups | Summarizes each group or numeric column with a 5-number box-and-whisker (`min`, `Q1`, `median`, `Q3`, `max`). |
-| `'candlestick'` | OHLC financial prices and range bars | Draws high-to-low wicks and open-to-close bullish, bearish, or doji candle bodies. |
-| `'pie'` | Proportional shares of a 100% total | Shows non-negative slice values as percentages of the total; duplicate labels are summed (`INVALID_ARGUMENT` on negative values). |
-| `'donut'` | Proportional shares with an emphasized total | Same data model as `pie`, displaying the grand total alongside the segmented bar in text mode and inside the ring center in SVG. |
-| `'sparkline'` | Compact dashboards and multi-metric glance strips | Renders one single-line trend strip per series alongside aligned `min`, `max`, and `last` figures. |
-| `'heatmap'` | 2D density distributions and intensity grids | Bins rows across a numeric or date/time X axis and an optional Y axis (numeric, date/time, or categorical), coloring tiles by row count or summed non-negative values. |
+| `chart_kind` | Behavior |
+| --- | --- |
+| `'auto'` | Picks `line` for date/time X axes, `bar` for categorical X axes, `line` for numeric X axes when every series is non-decreasing in X, and `scatter` otherwise. |
+| `'line'` | Connects points in each series. Numeric and date/time series are sorted by X automatically. |
+| `'area'` | Draws each series curve with a filled region down to the baseline (`0` clamped to the Y range). |
+| `'stacked_area'` | Stacks non-negative series cumulatively across X (`INVALID_ARGUMENT` on negative values). |
+| `'step'` | Draws staircase transitions `(x_i, y_i) -> (x_{i+1}, y_i) -> (x_{i+1}, y_{i+1})`. |
+| `'bar'` | Horizontal bars for categorical X axes; vertical grouped bars for numeric or date/time X axes. Duplicate X values within a series are summed in first-seen order. |
+| `'stacked_bar'` | Stacks non-negative series horizontally (categorical X) or vertically (numeric/time X) (`INVALID_ARGUMENT` on negative values). |
+| `'scatter'` | Plots individual `(x, y)` points without connecting lines or re-sorting. |
+| `'bubble'` | Plots `(x, y)` points sized by a non-negative third column with optional series grouping (`INVALID_ARGUMENT` on negative sizes). |
+| `'histogram'` | Bins a single numeric column into round intervals (`chart_bins` or automatic Sturges/Freedman-Diaconis) with optional stacked series breakdown. |
+| `'boxplot'` | Summarizes each group or numeric column with a 5-number box-and-whisker (`min`, `Q1`, `median`, `Q3`, `max`). |
+| `'candlestick'` | Plots OHLC bars with high-to-low wicks and open-to-close bullish, bearish, or doji candle bodies. |
+| `'pie'` | Proportional shares of a non-negative total; duplicate labels are summed (`INVALID_ARGUMENT` on negative values). |
+| `'donut'` | Same as `pie`, displaying the grand total alongside the bar in text mode and inside the ring center in SVG. |
+| `'sparkline'` | One single-line trend strip per series with aligned `min`, `max`, and `last` values. |
+| `'heatmap'` | Bins rows across a numeric or date/time X axis and an optional Y axis (numeric, date/time, or categorical), coloring tiles by row count or summed non-negative values. |
 
 ### Line Chart
 
@@ -128,8 +126,6 @@ avg_ms
 
 ### Area Chart
 
-`area` uses the same column roles as `line` and fills the region between each curve and the baseline:
-
 ```sql
 SELECT hour, throughput_mbps
 FROM network_metrics
@@ -153,8 +149,6 @@ throughput_mbps
 ```
 
 ### Stacked Area Chart
-
-`stacked_area` accumulates non-negative series vertically so you can see both the combined total and each series' share over time:
 
 ```sql
 SELECT month, channel, revenue
@@ -185,7 +179,7 @@ revenue
 
 ### Step Chart
 
-`step` holds each value constant until the next X coordinate, then jumps vertically—ideal for queue depth, pricing tiers, rate limits, and feature flag counts. Single-series terminal plots use box-drawing characters (`─│┌┐└┘`), while multi-series plots switch to Braille so overlapping staircases stay legible:
+Single-series terminal plots use box-drawing characters (`─│┌┐└┘`); multi-series plots use Braille:
 
 ```sql
 SELECT minute, active_workers
@@ -261,8 +255,6 @@ requests
 
 ### Stacked Bar Chart
 
-`stacked_bar` shares the same orientation rules as `bar` (horizontal for categorical X, vertical for numeric or date/time X) and stacks non-negative series end-to-end with the combined total shown at the end of horizontal bars:
-
 ```sql
 SELECT quarter, region, sales
 FROM quarterly_sales
@@ -285,8 +277,6 @@ quarter
 ```
 
 ### Scatter Plot
-
-When a numeric X axis is not in sorted order, `chart_kind = 'auto'` selects `scatter` automatically—or you can request it explicitly:
 
 ```sql
 SELECT payload_bytes, duration_ms, status_group
@@ -319,7 +309,7 @@ duration_ms
 
 ### Bubble Chart
 
-`bubble` extends a scatter plot with a third non-negative numeric dimension mapped to marker size. In terminal text mode, bubbles use four circle sizes (`·`, `○`, `◉`, `●`) with a size scale header; in SVG mode, bubbles render as proportionally scaled translucent circles with hover tooltips:
+Text mode uses four circle sizes (`·`, `○`, `◉`, `●`) with a size scale header; SVG renders scaled translucent circles:
 
 ```sql
 SELECT cpu_pct, latency_ms, req_per_sec, cluster
@@ -352,8 +342,6 @@ latency_ms
 
 ### Histogram
 
-`histogram` automatically buckets a numeric column into nice round bin edges and plots row counts per bin. Set `chart_bins` to pick a target bin count, or leave `chart_bins = 0` for automatic bin selection (Sturges / Freedman-Diaconis clamped to `5..40`). Add an optional categorical series column to stack distributions by group:
-
 ```sql
 SELECT duration_ms
 FROM requests
@@ -380,7 +368,7 @@ count
 
 ### Boxplot
 
-`boxplot` computes the 5-number summary (`min`, `Q1`, `median`, `Q3`, `max`, plus observation count in SVG tooltips) for each group or numeric column and draws horizontal box-and-whisker strips (`├────████┃████────┤`, where `┃` marks the median):
+Draws horizontal box-and-whisker strips (`├────████┃████────┤`, where `┃` marks the median):
 
 ```sql
 SELECT service, latency_ms
@@ -403,7 +391,7 @@ billing │ ├───████┃█████──┤
 
 ### Candlestick Chart
 
-`candlestick` plots OHLC financial bars from `(x, open, high, low, close)` (or four numeric OHLC columns with implicit `1..N` indexing). Each candle draws a high-to-low wick (`│`) with a bullish body (`█`, green in color terminals when `close >= open`), a bearish body (`▓`, red when `close < open`), or a horizontal dash (`─`) for flat doji candles. When there are more candles than terminal columns, CoordinatorDB aggregates adjacent candles into OHLC buckets automatically:
+Draws high-to-low wicks (`│`) with bullish (`█`, green when `close >= open`), bearish (`▓`, red when `close < open`), or doji (`─`) bodies. Adjacent candles are aggregated into OHLC buckets when there are more candles than terminal columns:
 
 ```sql
 SELECT day, open, high, low, close
@@ -431,8 +419,6 @@ price
 
 ### Pie and Donut Charts
 
-`pie` and `donut` display non-negative values as shares of 100%. Duplicate labels are summed automatically. In terminal text mode, slices render as a full-width proportional segmented bar with an aligned percentage and value legend (and a `Total:` header for `donut`); in SVG mode, `pie` renders a circular pie chart and `donut` renders a ring with the grand total centered inside:
-
 ```sql
 SELECT plan, sum(mrr) AS revenue
 FROM subscriptions
@@ -452,11 +438,11 @@ Total: 100000
 ░ Starter       8.0%  (8000)
 ```
 
-Use `chart_kind = 'pie'` for the same query without the center/header total.
+Use `chart_kind = 'pie'` for the same output without the total header (text) or ring center total (SVG).
 
 ### Sparkline
 
-`sparkline` packs multiple time series into compact single-row trend strips (`▁▂▃▄▅▆▇█`) alongside aligned `min`, `max`, and `last` summary values. Long series are automatically downsampled by bin-averaging to fit your terminal width:
+Long series are downsampled by bin-averaging to fit the terminal width:
 
 ```sql
 SELECT minute, cpu_pct, mem_pct, disk_iops
@@ -475,13 +461,7 @@ disk_iops │▁▁▂▁▁▅█▄▂▁▁▂▃▁▁▁▂▁  min 140  ma
 
 ### Heatmap
 
-Heatmaps support three vertical layouts depending on the Y column:
-
-- **1D density stripe** (X column only): counts or sums values along a single horizontal band.
-- **2D numeric/time density grid** (numeric or date/time X and Y): bins both axes into tiles.
-- **Categorical rows** (numeric or date/time X, categorical Y): draws one row per category in first-seen order.
-
-In a color terminal (`chart_color = 'auto'` or `'on'`), tiles render with 24-bit ANSI background colors. With `chart_color = 'off'`, CoordinatorDB uses Unicode shade blocks (`░▒▓█`):
+Supports three layouts based on the Y column: 1D density stripe (X only), 2D numeric/time density grid, or categorical Y rows (first-seen order). Uses 24-bit ANSI background colors when color is enabled, or Unicode shade blocks (`░▒▓█`) when `chart_color = 'off'`:
 
 ```sql
 SELECT hour, day, visits
@@ -533,7 +513,7 @@ FORMAT chart;
                x
 ```
 
-Pass a single numeric column to render a 1D density stripe:
+Pass a single numeric column for a 1D density stripe:
 
 ```sql
 SELECT x
@@ -552,86 +532,82 @@ FORMAT chart;
 
 ## Column Role Detection and Overrides
 
-CoordinatorDB assigns result columns to chart roles automatically based on column position and data type, and lets you override any role with `SETTINGS`.
+CoordinatorDB assigns result columns to chart roles by position and type; override any role via `SETTINGS`.
 
 ### Standard and Stacked Charts (`auto`, `line`, `area`, `stacked_area`, `step`, `bar`, `stacked_bar`, `scatter`)
 
-- **Single numeric column**: When a query returns one numeric column and neither `chart_x_column` nor `chart_series_column` is set, CoordinatorDB uses synthetic 1-based row numbers (`1, 2, 3, ...`) on the X axis and plots the column on the Y axis.
-- **X axis (`chart_x_column`)**: Defaults to the first column not claimed by `chart_y_columns` or `chart_series_column`. `Date`, `Date32`, `DateTime`, and `DateTime64` columns become time axes; numbers and `Decimal` become numeric axes; all other types become categorical axes.
-- **Series (`chart_series_column`)**: Defaults to the single remaining non-numeric column, if one exists. If multiple non-numeric columns remain, specify `chart_x_column`, `chart_y_columns`, or `chart_series_column` explicitly to resolve the ambiguity.
-- **Y axis (`chart_y_columns`)**: A comma-separated list of numeric columns. Defaults to all remaining numeric columns. When both `chart_series_column` and multiple Y columns are present, legend entries are labeled `series (column)`.
-- **Non-negative values**: `stacked_bar` and `stacked_area` reject negative Y values with `INVALID_ARGUMENT`.
-- `chart_value_columns` is rejected for these chart kinds.
+- **Single numeric column**: when neither `chart_x_column` nor `chart_series_column` is set, uses synthetic 1-based row numbers (`1, 2, 3, ...`) for X and plots the column on Y.
+- **X axis (`chart_x_column`)**: defaults to the first column not claimed by `chart_y_columns` or `chart_series_column`. `Date`, `Date32`, `DateTime`, and `DateTime64` become time axes; numbers and `Decimal` become numeric axes; all other types become categorical axes.
+- **Series (`chart_series_column`)**: defaults to the single remaining non-numeric column, if one exists. If multiple non-numeric columns remain, specify `chart_x_column`, `chart_y_columns`, or `chart_series_column` explicitly.
+- **Y axis (`chart_y_columns`)**: comma-separated numeric columns; defaults to all remaining numeric columns. When both `chart_series_column` and multiple Y columns are present, legend entries are labeled `series (column)`.
+- **Constraints**: `stacked_bar` and `stacked_area` reject negative Y values with `INVALID_ARGUMENT`. `chart_value_columns` is rejected for these kinds.
 
 ### Heatmaps (`chart_kind = 'heatmap'`)
 
-- **X axis (`chart_x_column`)**: Defaults to the first unclaimed numeric or date/time column (required).
-- **Y axis (`chart_y_columns`)**: Accepts at most one column; defaults to the first remaining unclaimed column (optional—omitting it produces a 1D horizontal stripe).
-- **Tile weights (`chart_value_columns`)**: A comma-separated list of non-negative numeric columns; defaults to all remaining unclaimed numeric columns (optional—omitting it counts rows per tile). Negative values raise `INVALID_ARGUMENT`.
-- **Series (`chart_series_column`)**: Defaults to the single remaining unclaimed non-numeric column for multi-series color mixing.
+- **X axis (`chart_x_column`)**: required; defaults to the first unclaimed numeric or date/time column.
+- **Y axis (`chart_y_columns`)**: at most one column; defaults to the first remaining unclaimed column (optional; omitting produces a 1D stripe).
+- **Tile weights (`chart_value_columns`)**: comma-separated non-negative numeric columns; defaults to all remaining unclaimed numeric columns (optional; omitting counts rows per tile). Negative values raise `INVALID_ARGUMENT`.
+- **Series (`chart_series_column`)**: defaults to the single remaining unclaimed non-numeric column for multi-series color mixing.
 
 ### Histograms (`chart_kind = 'histogram'`)
 
-- **Value column (`chart_x_column` or `chart_y_columns`)**: A single numeric column; specify either `chart_x_column` or a single column in `chart_y_columns` (not both), or omit both to auto-select the first numeric column.
-- **Series (`chart_series_column`)**: Optional; defaults to the single remaining non-numeric column for stacked per-group counts.
-- **Bin count (`chart_bins`)**: Target bin count when `> 0` (clamped to `1..=1000`); `0` picks an automatic count via Sturges / Freedman-Diaconis (clamped to `5..=40`) with round bin edges.
+- **Value column (`chart_x_column` or `chart_y_columns`)**: single numeric column; set either `chart_x_column` or one column in `chart_y_columns` (not both), or omit both to auto-select the first numeric column.
+- **Series (`chart_series_column`)**: optional; defaults to the single remaining non-numeric column for stacked per-group counts.
+- **Bin count (`chart_bins`)**: target bin count when `> 0` (clamped to `1..=1000`); `0` picks an automatic count via Sturges/Freedman-Diaconis (clamped to `5..=40`) with round bin edges.
 
 ### Boxplots (`chart_kind = 'boxplot'`)
 
-- **Grouping column (`chart_x_column` or `chart_series_column`)**: Optional; defaults to the single remaining non-numeric column. When omitted, each numeric column becomes its own box.
-- **Value columns (`chart_y_columns`)**: One or more numeric columns; defaults to all remaining numeric columns. A single numeric column with no grouping column renders one box.
+- **Grouping column (`chart_x_column` or `chart_series_column`)**: optional; defaults to the single remaining non-numeric column. When omitted, each numeric column becomes its own box.
+- **Value columns (`chart_y_columns`)**: one or more numeric columns; defaults to all remaining numeric columns. A single numeric column with no grouping column renders one box.
 
 ### Candlesticks (`chart_kind = 'candlestick'`)
 
-- **Implicit layouts**: Either 5 columns `(x, open, high, low, close)` or 4 numeric columns `(open, high, low, close)` with synthetic `1..N` X positions.
-- **Explicit override**: Set `chart_y_columns = 'open,high,low,close'` (exactly 4 numeric columns in OHLC order) and optionally `chart_x_column`.
-- `chart_series_column` and `chart_value_columns` are rejected for `candlestick`.
+- **Implicit layouts**: 5 columns `(x, open, high, low, close)` or 4 numeric columns `(open, high, low, close)` with synthetic `1..N` X positions.
+- **Explicit override**: set `chart_y_columns = 'open,high,low,close'` (4 numeric columns in OHLC order) and optionally `chart_x_column`.
+- `chart_series_column` and `chart_value_columns` are rejected.
 
 ### Bubble Charts (`chart_kind = 'bubble'`)
 
-- **X axis (`chart_x_column`)**: First unclaimed numeric or date/time column.
-- **Y axis (`chart_y_columns`)**: First numeric column in `chart_y_columns` (or the second numeric column when auto-detected).
-- **Bubble size (`chart_value_columns` or second column of `chart_y_columns`)**: Non-negative numeric column (or the third numeric column when auto-detected). Negative sizes raise `INVALID_ARGUMENT`.
-- **Series (`chart_series_column`)**: Optional; defaults to the single remaining non-numeric column.
+- **X axis (`chart_x_column`)**: first unclaimed numeric or date/time column.
+- **Y axis (`chart_y_columns`)**: first numeric column in `chart_y_columns` (or second numeric column when auto-detected).
+- **Bubble size (`chart_value_columns` or second column of `chart_y_columns`)**: non-negative numeric column (or third numeric column when auto-detected). Negative sizes raise `INVALID_ARGUMENT`.
+- **Series (`chart_series_column`)**: optional; defaults to the single remaining non-numeric column.
 
 ### Pie and Donut Charts (`chart_kind = 'pie'` or `'donut'`)
 
-- **Slice label (`chart_x_column` or `chart_series_column`)**: Defaults to the first unclaimed non-numeric column (or synthetic `1..N` labels if only one numeric column is selected). Duplicate labels are summed.
-- **Slice value (`chart_y_columns` or `chart_value_columns`)**: Single non-negative numeric column (defaults to the first remaining numeric column). Negative values raise `INVALID_ARGUMENT`.
+- **Slice label (`chart_x_column` or `chart_series_column`)**: defaults to the first unclaimed non-numeric column (or synthetic `'#1'`, `'#2'`, ... labels if only one numeric column is selected). Duplicate labels are summed.
+- **Slice value (`chart_y_columns` or `chart_value_columns`)**: single non-negative numeric column (defaults to the first remaining numeric column). Negative values raise `INVALID_ARGUMENT`.
 
 ### Sparklines (`chart_kind = 'sparkline'`)
 
-Supports both **wide** and **long** query shapes:
+- **Wide form (`(x, y1, y2, ...)` or `(y1, y2, ...)`)**: each numeric Y column becomes a sparkline row. A leading date/time column (or explicit `chart_x_column`) orders points along X; otherwise rows plot in query order.
+- **Long form (`(x, series, y)` or `(series, y)`)**: splits a numeric Y column into one sparkline row per distinct `chart_series_column` value.
 
-- **Wide form (`(x, y1, y2, ...)` or `(y1, y2, ...)`)**: Each numeric Y column becomes its own sparkline row. A leading date/time column (or explicit `chart_x_column`) orders points along X; otherwise rows are plotted in query order.
-- **Long form (`(x, series, y)` or `(series, y)`)**: Splits a numeric Y column into one sparkline row per distinct `chart_series_column` value.
+### Missing and Out-of-Range Values
 
-### Handling Missing or Out-of-Range Values
-
-Rows with `NULL`, `NaN`, infinite, or extreme (`|v| > 1e300`) numeric/time values—or rows with no valid Y/value entries—are skipped without creating empty categories or series. `NULL` values in categorical axes, labels, or series columns are labeled `'NULL'`.
+Rows with `NULL`, `NaN`, infinite, or `|v| > 1e300` numeric/time values—or rows with no valid Y/value entries—are skipped without creating empty categories or series. `NULL` values in categorical axes, labels, or series columns are labeled `'NULL'`.
 
 ## Output Representations
 
 Control rendering with `chart_render`:
 
-- **`'auto'` (default)**: Emits Unicode terminal text when stdout is an interactive terminal (TTY), and standalone SVG when output is redirected to a file, piped, or returned over HTTP.
-- **`'text'`**: Renders compact pure-Unicode terminal charts:
-  - Line, area, scatter, and multi-series step plots use 2×4 Unicode Braille sub-cells; single-series step plots use box-drawing characters (`─│┌┐└┘`).
-  - Bar, stacked bar, stacked area, histogram, and sparkline charts use Unicode eighth-blocks (`▏`–`█` horizontally, `▁`–`█` vertically) and shade blocks (`█▓▒░` in monochrome stacked views).
-  - Boxplots draw whiskers and interquartile boxes (`├────████┃████────┤`), candlesticks draw wicks and bodies (`│`, `█`, `▓`, `─`), bubble charts use 4-level circles (`·`, `○`, `◉`, `●`), and pie/donut charts render a proportional segmented bar with an aligned percentage legend.
-  - Heatmaps render one character per bin using 24-bit ANSI background colors when color is active, or a Unicode shade ramp (`░▒▓█`) in monochrome mode.
-  - `chart_color = 'auto'` enables 24-bit ANSI color on interactive terminals and turns it off on pipes and files; use `'on'` or `'off'` to override.
-  - When `chart_text_cols = 0` or `chart_text_rows = 0`, dimensions adapt to the detected terminal size (falling back to `80×24` when terminal dimensions are unavailable).
-  - Empty query results emit no output in text mode.
-- **`'svg'`**: Produces a self-contained, zero-script SVG document ready for browsers, reports, and HTML embeds:
-  - Includes embedded CSS supporting both light and dark themes automatically via `@media (prefers-color-scheme: dark)`.
-  - Renders true geometric marks for every chart kind (filled areas, circular pie/donut slices with centered totals, OHLC candle wicks and bodies, scaled translucent bubbles, box-and-whisker quartiles, and inline sparklines).
-  - Attaches native `<title>` hover tooltips to plotted marks and labels series with CSS classes (`m0`, `m1`, ... for marks and `k0`, `k1`, ... for legend items).
-  - Defaults to `800×400` px when `chart_svg_width = 0` and `chart_svg_height = 0`, auto-expanding when necessary to keep dense vertical bars or many categorical rows readable.
-  - Decimates very dense line polylines (> 8,000 points) per pixel column (preserving min/max peaks) so exported SVGs stay compact and responsive.
-  - Empty query results produce a minimal valid SVG containing a centered `"No data"` message.
+- **`'auto'` (default)**: Unicode text on an interactive terminal (TTY); standalone SVG when redirected, piped, or returned over HTTP.
+- **`'text'`**: pure-Unicode terminal rendering:
+  - Line, area, scatter, and multi-series step plots use 2×4 Braille sub-cells; single-series step plots use box-drawing characters (`─│┌┐└┘`).
+  - Bar, stacked bar, stacked area, histogram, and sparkline charts use eighth-blocks (`▏`–`█` horizontally, `▁`–`█` vertically) and shade blocks (`█▓▒░` in monochrome stacked views).
+  - Boxplots use `├────████┃████────┤`, candlesticks use `│`, `█`, `▓`, `─`, bubble charts use `·`, `○`, `◉`, `●`, and pie/donut charts use a segmented bar with a percentage legend.
+  - Heatmaps use 24-bit ANSI background colors when color is active, or `░▒▓█` in monochrome mode.
+  - `chart_color = 'auto'` enables 24-bit ANSI color on TTY and disables it on pipes/files; override with `'on'` or `'off'`.
+  - When `chart_text_cols = 0` or `chart_text_rows = 0`, dimensions follow the detected terminal size (fallback `80×24`).
+  - Empty results emit no output.
+- **`'svg'`**: self-contained, zero-script SVG document (`Content-Type: image/svg+xml; charset=UTF-8`):
+  - Embedded CSS adapts to light and dark themes via `@media (prefers-color-scheme: dark)`.
+  - Native `<title>` hover tooltips on marks; CSS classes `m0`, `m1`, ... for marks and `k0`, `k1`, ... for legend entries.
+  - Defaults to `800×400` px when `chart_svg_width = 0` and `chart_svg_height = 0`, auto-expanding for dense vertical bars or many categorical rows.
+  - Line polylines with more than 8,000 points are decimated per pixel column while preserving min/max peaks.
+  - Empty results produce a valid SVG containing a centered `"No data"` message.
 
-Force monochrome Unicode text output when piping to logs or pasting into Markdown:
+Force monochrome text output when piping or pasting into Markdown:
 
 ```bash
 coordinator-db --query \
@@ -655,30 +631,30 @@ revenue
 
 ## Settings
 
-All 14 chart settings can be set per statement with `SETTINGS`, per session with `SET`, via CLI flags (`--chart_kind bar`), or as HTTP query parameters (`?chart_kind=bar`). Enum values are matched case-insensitively.
+All 14 chart settings can be set per statement with `SETTINGS`, per session with `SET`, as CLI flags (`--chart_kind bar`), or as HTTP query parameters (`?chart_kind=bar`). Enum values are matched case-insensitively.
 
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
-| `chart_kind` | enum | `'auto'` | Chart type: `'auto'`, `'line'`, `'area'`, `'stacked_area'`, `'step'`, `'bar'`, `'stacked_bar'`, `'scatter'`, `'bubble'`, `'histogram'`, `'boxplot'`, `'candlestick'`, `'pie'`, `'donut'`, `'sparkline'`, or `'heatmap'`. |
-| `chart_render` | enum | `'auto'` | Output renderer: `'auto'` (Unicode text on TTY, SVG otherwise), `'text'`, or `'svg'`. |
+| `chart_kind` | enum | `'auto'` | `'auto'`, `'line'`, `'area'`, `'stacked_area'`, `'step'`, `'bar'`, `'stacked_bar'`, `'scatter'`, `'bubble'`, `'histogram'`, `'boxplot'`, `'candlestick'`, `'pie'`, `'donut'`, `'sparkline'`, or `'heatmap'`. |
+| `chart_render` | enum | `'auto'` | `'auto'` (text on TTY, SVG otherwise), `'text'`, or `'svg'`. |
 | `chart_x_column` | string | `''` | Explicit X-axis, grouping, or label column name (auto-detected when empty). |
-| `chart_y_columns` | string | `''` | Comma-separated Y-axis column name(s) (auto-detected when empty; at most one for `heatmap`/`histogram`/`pie`/`donut`, up to two for `bubble`, and four `open,high,low,close` columns for `candlestick`). |
-| `chart_series_column` | string | `''` | Column name used to split rows into named series or groups (auto-detected when empty). |
+| `chart_y_columns` | string | `''` | Comma-separated Y-axis column(s) (auto-detected when empty; at most one for `heatmap`/`histogram`/`pie`/`donut`, up to two for `bubble`, and four `open,high,low,close` columns for `candlestick`). |
+| `chart_series_column` | string | `''` | Column name used to split rows into series or groups (auto-detected when empty). |
 | `chart_value_columns` | string | `''` | Comma-separated non-negative numeric column(s) for `heatmap` tile weights, `bubble` size, or `pie`/`donut` values (auto-detected when empty). |
-| `chart_heading` | string | `''` | Optional chart title rendered above the plot area. |
-| `chart_text_cols` | integer (`>= 0`) | `0` | Text chart width in terminal columns (`0` = auto-detect terminal width, fallback `80`). |
-| `chart_text_rows` | integer (`>= 0`) | `0` | Text chart height in terminal rows (`0` = auto-size from terminal height, fallback `24`). |
+| `chart_heading` | string | `''` | Optional chart title above the plot area. |
+| `chart_text_cols` | integer (`>= 0`) | `0` | Text chart width in columns (`0` = auto-detect terminal width, fallback `80`). |
+| `chart_text_rows` | integer (`>= 0`) | `0` | Text chart height in rows (`0` = auto-detect terminal height, fallback `24`). |
 | `chart_svg_width` | integer (`>= 0`) | `0` | SVG canvas width in pixels (`0` = `800`). |
 | `chart_svg_height` | integer (`>= 0`) | `0` | SVG canvas height in pixels (`0` = `400`). |
-| `chart_bins` | integer (`>= 0`) | `0` | Target bin count for `heatmap` and `histogram` binning (`0` = auto). |
-| `max_chart_rows` | integer (`>= 0`) | `1000000` | Maximum result rows ingested by the `chart` format (`0` = unlimited; raises `SQL_LIMIT_EXCEEDED`). |
+| `chart_bins` | integer (`>= 0`) | `0` | Target bin count for `heatmap` and `histogram` (`0` = auto). |
+| `max_chart_rows` | integer (`>= 0`) | `1000000` | Maximum input rows ingested by `chart` (`0` = unlimited; raises `SQL_LIMIT_EXCEEDED`). |
 | `chart_color` | enum | `'auto'` | ANSI color mode for text charts: `'auto'` (color on TTY), `'on'`, or `'off'`. |
 
 ## Limits and Notes
 
-- **Row limit**: By default, `chart` accepts up to `1,000,000` input rows (`max_chart_rows`). Aggregate large datasets in SQL first or raise/disable the cap with `SETTINGS max_chart_rows = 0`.
-- **Series and slice limit**: At most `100` distinct series per chart (or `100` distinct slices in `pie`/`donut`; `SQL_LIMIT_EXCEEDED` when exceeded).
-- **Bar and candle limit**: At most `10,000` total bars in `bar`/`stacked_bar` or `10,000` candles in `candlestick` (`SQL_LIMIT_EXCEEDED` when exceeded).
-- **Category rows and boxes**: At most `1,000` distinct categorical Y rows in a `heatmap` or `1,000` boxes in a `boxplot` (`SQL_LIMIT_EXCEEDED` when exceeded).
-- **Histogram bins**: Explicit `chart_bins` values for `histogram` are clamped to `1..=1,000`.
-- **Streaming and append**: `chart` buffers coordinates until query completion to compute axis scales and ticks, so it does not support append mode (`supports_append = false`).
+- **Row limit**: up to `1,000,000` input rows by default (`max_chart_rows`); aggregate in SQL or set `SETTINGS max_chart_rows = 0`.
+- **Series and slice limit**: at most `100` distinct series per chart or `100` distinct slices in `pie`/`donut` (`SQL_LIMIT_EXCEEDED`).
+- **Bar and candle limit**: at most `10,000` total bars in `bar`/`stacked_bar` or `10,000` candles in `candlestick` (`SQL_LIMIT_EXCEEDED`).
+- **Category rows and boxes**: at most `1,000` distinct categorical Y rows in a `heatmap` or `1,000` boxes in a `boxplot` (`SQL_LIMIT_EXCEEDED`).
+- **Histogram bins**: explicit `chart_bins` values for `histogram` are clamped to `1..=1,000`.
+- **Streaming and append**: `chart` buffers coordinates until query completion to compute axis scales and ticks, so it does not support append mode (`allows_file_append = 0` in `system.data_formats`).

@@ -8,11 +8,9 @@ navigation:
 
 # Weekly Cohort Retention Tables
 
-A cohort retention table answers a simple question: of the users who signed up during a given week, what share came back 1 week later, 2 weeks later, and so on?
+`retention(c1, c2, ...)` returns a per-user `Array(UInt8)` of `1`/`0` flags where every slot after the first is `1` only if both `c1` (cohort entry) and that slot's condition held.
 
-CoordinatorDB's `retention(c1, c2, ...)` aggregate makes this easy. For each user, it returns an array of `1`s and `0`s — where every slot after the first is `1` only if **both** the first condition (cohort entry) and that week's condition were true.
-
-Start with a small event log spanning two signup weeks (June 1 and June 8, 2026 are both Mondays):
+Example event table spanning two Monday signup weeks (`2026-06-01` and `2026-06-08`):
 
 ```sql
 CREATE TABLE user_events (
@@ -39,9 +37,7 @@ INSERT INTO user_events VALUES
 
 ## 1. Find Each User's Signup Week
 
-Use `start_of_week(ts, 1)` (mode `1` starts weeks on Monday) to snap every timestamp to its Monday date, and `add_weeks(cohort_week, n)` to target Week +1 and Week +2.
-
-First inspect the `retention(...)` array returned per user:
+Align timestamps to Monday with `start_of_week(ts, 1)` (mode `1` starts weeks on Monday) and offset cohort weeks with `add_weeks`:
 
 ```sql
 WITH cohorts AS (
@@ -78,11 +74,11 @@ ORDER BY c.cohort_week, e.user_id;
 | 2026-06-08 | 6 | `[1,0,0]` |
 :::
 
-Notice User `4`: they skipped Week +1 and returned in Week +2, so their array is `[1,0,1]`.
+User `4` skipped Week +1 and returned in Week +2 (`[1,0,1]`).
 
 ## 2. Roll Up into a Cohort Retention Table with Percentages
 
-Array indexes in CoordinatorDB start at `1`, so `r[1]` is Week 0 (cohort size), `r[2]` is Week 1, and `r[3]` is Week 2. Sum each slot per cohort week and divide by `sum(r[1])` for clean retention percentages:
+Array indexes are 1-based (`r[1]` = Week 0, `r[2]` = Week 1, `r[3]` = Week 2). Sum each slot per cohort week and divide by `sum(r[1])`:
 
 ```sql
 WITH cohorts AS (
@@ -128,7 +124,7 @@ ORDER BY cohort_week;
 
 ## 3. Require a Specific Return Action
 
-Each condition in `retention(...)` can check both the date and the event type. For example, require `event = 'signup'` in Week 0 and `event = 'active'` in later weeks so duplicate signup logs do not count as retention:
+Combine date and event filters in each condition so duplicate signups do not count as return activity:
 
 ```sql
 retention(
@@ -138,7 +134,7 @@ retention(
 )
 ```
 
-`retention()` supports up to 32 conditions in a single call — enough for 31 weeks (or 31 days with `add_days`) in one scan.
+`retention()` supports up to 32 conditions per call (up to 31 follow-up periods in one scan).
 
 ## See Also
 

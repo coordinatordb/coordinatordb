@@ -8,11 +8,11 @@ navigation:
 
 # Automate Pipelines with the CLI
 
-Beyond the interactive SQL prompt, `coordinator-db` is built for shell scripts, cron jobs, CI migrations, and Unix data pipelines. In batch mode, connection messages go to `stderr` and query output defaults to plain `tsv` with no banners or timing footers — keeping `stdout` clean for pipes.
+In batch mode, `coordinator-db` writes connection messages to `stderr` and query output to `stdout` as plain `tsv` with no banners or timing footers.
 
-## 1. Connect with `coordinatordb://` Connection URIs
+## Connect with Connection URIs
 
-When you omit a connection string, `coordinator-db` connects to `coordinatordb://default@127.0.0.1:24700/default`. For remote servers, pass a `coordinatordb://` URI with `tls=true`:
+Without a connection string, `coordinator-db` connects to `coordinatordb://default@127.0.0.1:24700/default`. For remote servers, pass a `coordinatordb://` URI with `tls=true`:
 
 ```bash
 # Public CA verification
@@ -28,11 +28,11 @@ coordinator-db \
   -q "SELECT current_database()"
 ```
 
-Prefer `--ask-password` (reads from `/dev/tty` without echoing) instead of putting passwords directly in a URI where they could land in shell history or process listings. If you must encode special characters in a URI username or database name, percent-encode them (`%40` for `@`, `%20` for space).
+Use `--ask-password` (reads from `/dev/tty` without echo) instead of embedding passwords in URIs. Percent-encode special characters in usernames or database names (`%40` for `@`, `%20` for space).
 
-## 2. Run Multi-Step Scripts with `-q`, `-n`, and `--queries-file`
+## Run Multi-Step Scripts with `-q` and `--queries-file`
 
-Repeat `-q` (`--query`) to run several statements in order on the same session — `USE`, `SET`, and `TEMPORARY` tables carry over from one `-q` to the next:
+Repeat `-q` (`--query`) to run statements sequentially in one session (`USE`, `SET`, and `TEMPORARY` tables persist across `-q` flags):
 
 ```bash
 coordinator-db \
@@ -41,17 +41,17 @@ coordinator-db \
   -q "SELECT sum(amount) AS total FROM staging"
 ```
 
-For larger migrations or nightly jobs, store your SQL in files and pass `--queries-file` (repeatable):
+Run SQL files with repeatable `--queries-file`:
 
 ```bash
-coordinator-db -n \
+coordinator-db \
   --queries-file ./migrations/001_schema.sql \
   --queries-file ./migrations/002_seed.sql
 ```
 
-Multi-statement SQL is always enabled in `coordinator-db`; `-n` (`--multiquery`) is accepted as a compatibility flag. Note that `--queries-file` cannot be combined with `-q` or a positional SQL string in the same command.
+Multi-statement SQL is always enabled (`-n` / `--multiquery` is accepted as a no-op). `--queries-file` cannot be combined with `-q` or a positional SQL string.
 
-You can also pass any engine query setting directly as `--<setting_name> <value>` and tag your job with `COORDINATOR_CLIENT_AGENT` so it shows up in `system.running_queries`:
+Pass any engine query setting as `--<setting_name> <value>`, and set `COORDINATOR_CLIENT_AGENT` to tag the session in `system.running_queries`:
 
 ```bash
 COORDINATOR_CLIENT_AGENT="nightly-export/1.0" \
@@ -61,51 +61,46 @@ coordinator-db \
   --queries-file ./jobs/daily_rollup.sql
 ```
 
-## 3. Choose Output Formats with `--format` and `--vertical`
+## Choose Output Formats with `--format` and `--vertical`
 
-`coordinator-db` supports 20 output formats (`tsv`, `json_lines`, `csv_with_column_names`, `parquet`, `arrow_stream`, `chart`, and more). Set a default for the run with `--format` (or `--vertical` for `one_field_per_line`):
+`coordinator-db` supports 20 output formats. Override the batch default (`tsv`) with `--format` or `--vertical` (shorthand for `--format one_field_per_line`):
 
 ```bash
-# Pipe NDJSON straight into jq
+# Pipe NDJSON into jq
 coordinator-db --format json_lines \
   -q "SELECT id, total FROM orders ORDER BY id LIMIT 5" | jq '.total'
 
-# Export CSV with headers to a file
+# Export CSV with headers
 coordinator-db --format csv_with_column_names \
   -q "SELECT * FROM orders ORDER BY id" > orders.csv
 
-# Export compressed Parquet
+# Export zstd-compressed Parquet
 coordinator-db --parquet_compression zstd --format parquet \
   -q "SELECT * FROM orders" > orders.parquet
 ```
 
-Only `table`, `tsv`, `one_field_per_line`, `json_lines`, and `chart` can print directly to an interactive terminal (`chart` renders Unicode text on TTY and standalone SVG when redirected or over HTTP). For binary or headered export formats like `parquet` or `csv_with_column_names`, redirect `stdout` to a file or pipe.
+Only `table`, `tsv`, `one_field_per_line`, `json_lines`, and `chart` can print directly to an interactive terminal (`chart` renders Unicode text on a TTY and standalone SVG when redirected or over HTTP). Redirect `stdout` to a file or pipe for other formats.
 
-## 4. Stream Data In and Out via Stdin and Stdout
+## Stream Data via Stdin and Stdout
 
-Pipe text or binary files directly into `INSERT ... FORMAT` without creating intermediate SQL files:
+Pipe text or binary payloads directly into `INSERT ... FORMAT`:
 
 ```bash
-# Stream a CSV file with headers
 cat new_orders.csv | coordinator-db -q "INSERT INTO orders FORMAT csv_with_column_names"
 
-# Stream a Parquet file
 cat archive.parquet | coordinator-db -q "INSERT INTO orders FORMAT parquet"
 
-# Pipe a generated SQL script directly into stdin
 printf 'SELECT count() FROM orders;\nSELECT max(total) FROM orders;\n' | coordinator-db client
 ```
 
-## 5. Check Exit Codes in Shell Scripts
-
-`coordinator-db` uses two simple exit codes:
+## Exit Codes
 
 | Exit Code | Meaning |
 | ---: | --- |
-| `0` | All statements succeeded (or `--help` / `--version`, or errors ignored via `--ignore-error`). |
+| `0` | All statements succeeded, `--help` / `--version` ran, or errors were ignored with `--ignore-error`. |
 | `1` | Invalid flags, connection/auth failure, or the first unignored batch SQL error. |
 
-Pair `set -euo pipefail` with batch mode so failed pipelines stop immediately:
+Use `set -euo pipefail` in shell pipelines so batch failures stop the script:
 
 ```bash
 #!/usr/bin/env bash
@@ -121,12 +116,10 @@ coordinator-db "$URI" --format csv_with_column_names \
   > ./reports/revenue.csv
 ```
 
-Pass `--ignore-error` only when you intentionally want a script to log SQL errors to `stderr`, continue running later statements, and still exit `0`.
+`--ignore-error` logs SQL errors to `stderr`, continues executing remaining statements, and exits `0`.
 
 ## See Also
 
-- [Connect from HTTP and CLI Scripts](./connect-http-and-cli.mdx)
-- [CLI Client Overview](../../clients/cli/overview.mdx)
 - [CLI Arguments and Options](../../clients/cli/arguments.mdx)
 - [CLI Output Formats](../../clients/cli/output-formats.mdx)
 - [Connecting to CoordinatorDB](../../clients/connecting.mdx)

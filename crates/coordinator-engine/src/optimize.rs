@@ -255,10 +255,20 @@ impl SqlEngine {
         if *action == SystemAction::FlushLogs {
             if let Some(table) = table {
                 let db = self.alter_target_db(table)?;
-                if db == coordinator_types::DatabaseId::SYSTEM
-                    && table.name == crate::system_logs::CLIENT_HISTORY_TABLE
-                {
-                    return self.flush_system_logs_now(true);
+                let is_system_log_target = db == coordinator_types::DatabaseId::SYSTEM
+                    || (table.schema.is_none()
+                        && self.snapshot.table_in(db, &table.name)?.is_none());
+                if is_system_log_target && table.name == crate::system_logs::CLIENT_HISTORY_TABLE {
+                    return self.flush_system_logs_target(
+                        crate::system_logs::SystemLogTarget::ClientHistory,
+                        true,
+                    );
+                }
+                if is_system_log_target && table.name == crate::system_logs::QUERY_LOG_TABLE {
+                    return self.flush_system_logs_target(
+                        crate::system_logs::SystemLogTarget::QueryLog,
+                        true,
+                    );
                 }
                 if self.snapshot.table_in(db, &table.name)?.is_none() {
                     return Err(no_such_table(&table.name));

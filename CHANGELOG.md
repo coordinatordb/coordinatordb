@@ -4,6 +4,61 @@
 
 ### Added
 
+- **Persistent `system.query_log` telemetry table (`coordinator-system`, `coordinator-plan`, `coordinator-exec`, `coordinator-engine`, `coordinator`, `coordinator-cli`):**
+  - Added a persistent `MergeColumns` log table `system.query_log` (`ORDER BY (finished_at, query_id)`, `TTL finished_at + INTERVAL 14 DAY DELETE` by default) recording every completed query (`ok`, `error`, `cancelled`, `timeout`) exactly once across:
+    - non-streaming SQL statements and DDL
+    - streaming `SELECT` queries (including early-drop cancellation)
+    - multi-chunk streaming `INSERT` batches (`finish_batch` and `abort_batch`) and flushed asynchronous inserts
+    - prepared statement APIs (`PREPARE`, `EXECUTE`, `DEALLOCATE`)
+    - transport-level parse errors on Native TCP and HTTP
+  - Exposed 29 columns matching `system.running_queries` conventions:
+    - `finished_at DateTime64(3)`
+    - `started_at DateTime64(3)`
+    - `duration_ms UInt64`
+    - `status LowCardinality(String)` (`'ok'`, `'error'`, `'cancelled'`, or `'timeout'`)
+    - `error_code UInt32`
+    - `error_name LowCardinality(String)`
+    - `error_message String` (secret-redacted)
+    - `query_id String`
+    - `initial_query_id String`
+    - `statement_kind LowCardinality(String)`
+    - `query_fingerprint UInt64`
+    - `query_text String` (secret-redacted, `INSERT` payload stripped, UTF-8-safe truncated)
+    - `user_name LowCardinality(String)`
+    - `database_name LowCardinality(String)`
+    - `client_interface LowCardinality(String)`
+    - `client_application LowCardinality(String)`
+    - `invoking_agent LowCardinality(String)`
+    - `peer_ip IPv6`
+    - `is_internal_query UInt8`
+    - `rows_read UInt64`
+    - `bytes_read UInt64`
+    - `rows_written UInt64`
+    - `bytes_written UInt64`
+    - `result_rows UInt64`
+    - `result_bytes UInt64`
+    - `peak_memory_bytes Int64`
+    - `peak_thread_count UInt64`
+    - `used_tables Array(String)` (sorted unique `database.table` references collected across plans and DDL)
+    - `query_settings Map(LowCardinality(String), LowCardinality(String))`
+  - Added `<query_log>` XML configuration in `config.xml` and `QueryLogConfig` on `EngineConfig` with validated options:
+    - `enabled` (default `true` in `config.xml` / server `Config::default()` and `QueryLogConfig::default()`; opt-in `false` via `QueryLogConfig::disabled()` in embedded `EngineConfig::default()`)
+    - `flush_interval_ms` (default `7500`, minimum `100`)
+    - `flush_batch_size` (default `1024`)
+    - `max_buffer_rows` (default `16384`, hard RAM cap dropping excess entries with an atomic dropped-row counter instead of causing OOM)
+    - `ttl_days` (default `14`, `0` disables automatic TTL deletion)
+    - `min_duration_ms` (default `0`, filters fast `ok` queries while always logging failures, timeouts, and cancellations)
+    - `log_internal_queries` (default `false`; internal flushes, `SYSTEM FLUSH LOGS`, and writes/DDL targeting `system.query_log` never recursively log themselves)
+    - `max_query_text_bytes` (default `65536`, `0` disables truncation)
+  - Extended `SystemLogService` (`FileStore::caches()` buffers without `Arc` cycles) with:
+    - independent periodic flush scheduling per log table
+    - automatic flush-on-read for `system.query_log`
+    - explicit `SYSTEM FLUSH LOGS [system.query_log | query_log]` support
+    - synchronized buffer clearing on `TRUNCATE TABLE` and `DROP TABLE`
+    - clean shutdown flushing for disk-backed databases
+    - private-table RBAC requiring `<system>true</system>` or `<select><table>system.query_log</table></select>`
+  - Updated system tables, configuration, logging, security, monitoring, storage, and glossary documentation.
+
 - **Built-in `chart` output format for Unicode terminal text and standalone SVG visualizations (`coordinator-fileformat`, `coordinator-output`, `coordinator-engine`, `coordinator-cli`):**
   - Added an output-only, TTY-friendly `chart` format (`FORMAT chart`, bringing the total to 23 built-in formats and 20 output formats) with automatic column-role inference, explicit role overrides, `'auto'` chart selection, and 15 chart types:
     - `line` — continuous series with automatic X sorting for numeric and date/time axes
@@ -46,6 +101,11 @@
     - `max_chart_rows` (default `1000000`)
     - `chart_color` (default `'auto'`)
   - Added the `chart` format reference (`docs/sql/formats/chart.mdx`) and updated CLI output format and configuration documentation.
+
+### Changed
+
+- **Longer default retention for `system.client_history` (`coordinator-engine`, `coordinator-cli`):**
+  - Increased the default `MergeColumns` TTL window for `system.client_history` (`<client_history><ttl_days>`) from `30` days to `180` days (6 months).
 
 ## [0.1.28] - 2026-12-23
 

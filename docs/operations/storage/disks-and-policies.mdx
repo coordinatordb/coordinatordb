@@ -1,6 +1,6 @@
 ---
 title: "Disks, S3 / Cloudflare R2, and Storage Policies"
-description: "Configure local NVMe disks, AWS S3 and Cloudflare R2 object storage disks with local block caching, automatic hot-to-cold spillover, zero-copy shared-bucket replication, TTL moves, and MOVE PARTITION."
+description: "Configure local, AWS S3, and Cloudflare R2 disks, local block caching, tiered storage policies, TTL moves, and MOVE PARTITION."
 language: en
 navigation:
   label: "Disks & Storage Policies"
@@ -8,16 +8,15 @@ navigation:
 
 # Disks, S3 / Cloudflare R2, and Storage Policies
 
-CoordinatorDB separates compute from storage by letting you combine fast local NVMe disks with remote object storage (**AWS S3**, **S3-compatible** stores like MinIO/Ceph/Wasabi/Backblaze B2, and **Cloudflare R2**) behind a single `StorageConfig`.
+CoordinatorDB supports local disks and remote object storage (**AWS S3**, S3-compatible stores such as MinIO/Ceph/Wasabi/Backblaze B2, and **Cloudflare R2**) under `<storage>` in `config.xml`.
 
-- **Local disks (`<type>local</type>`, default):** store per-database `.cdb` container files on local NVMe/HDD.
-- **Object storage disks (`<type>s3</type>` and `<type>r2</type>`):** store immutable `MergeColumns` part files as write-once blobs (`<prefix>/blobs/<2hex>/<uuid>.blob`), keep a compact local metadata index (`meta.ckpt` + CRC32C `meta.wal`) for O(1) `hard_link` and atomic `rename_dir`, serve hot reads from a persistent 16-sharded local NVMe **block cache** (1 MiB aligned blocks, HTTP Range GET coalescing, single-flight deduplication, write-through, and CRC32C self-healing), and optionally sync compact `_meta/` snapshots to the bucket for instant zero-copy cold starts.
+- **Local disks (`<type>local</type>`, default):** store per-database `.cdb` container files on local disks.
+- **Object storage disks (`<type>s3</type>`, `<type>r2</type>`):** store immutable `MergeColumns` part files as write-once blobs (`<prefix>/blobs/<2hex>/<uuid>.blob`) with a local metadata index (`meta.ckpt` + CRC32C `meta.wal`) for O(1) `hard_link` and atomic `rename_dir`. Reads can use a persistent 16-sharded local block cache (default `1 MiB` aligned blocks, HTTP Range GET coalescing, single-flight deduplication, write-through, and CRC32C verification), and `<remote_metadata_sync>` optionally syncs `_meta/` snapshots to the bucket for cold-start recovery.
 
-## Configuring Cloudflare R2 and Tiered NVMe → R2 Policies
+## Configuring Cloudflare R2 and Tiered Policies
 
-Your main `<data_dir>` is always registered as disk `default`. Define additional local, S3, or Cloudflare R2 disks under `<disks>`, group them into `<volumes>` (with optional `<max_disk_usage_percent>` on local volumes), and chain volumes in priority order inside `<policies>`:
+`<data_dir>` is always registered as disk `default`. Define additional disks under `<disks>`, group them into `<volumes>` (with optional `<max_disk_usage_percent>`, default `85`, on local volumes), and order volumes inside `<policies>`:
 
-<CodeCallout title="tiered-r2-storage.xml">
 ```xml
 <coordinator>
   <storage>
@@ -79,22 +78,9 @@ Your main `<data_dir>` is always registered as disk `default`. Define additional
 </coordinator>
 ```
 
-<Callout line={20} match="remote_metadata_sync">
-  Syncs a small metadata snapshot to R2 so a new node can attach to the bucket without copying data.
-</Callout>
+Cloudflare R2 disks automatically build the R2 endpoint (`https://<account_id>.r2.cloudflarestorage.com`, or `.eu.` / `.fedramp.` per `<jurisdiction>`), set `region = "auto"`, use path-style addressing, and upload large files in uniform multipart chunks (`>= 5 MiB`, default `8 MiB`).
 
-<Callout line={27} match="50G">
-  Local NVMe cache for hot 1 MiB blocks so repeated reads don't keep hitting R2.
-</Callout>
-
-<Callout line={38} match="85" highlight>
-  Once the local disk hits 85% full, new parts spill straight onto `cold_r2`.
-</Callout>
-</CodeCallout>
-
-Cloudflare R2 disks automatically build the canonical R2 endpoint (`https://<account_id>.r2.cloudflarestorage.com`, or `.eu.` / `.fedramp.` by `<jurisdiction>`), configure `region = "auto"`, use path-style addressing, and upload large column files in uniform multipart chunks (`>= 5 MiB`, default `8 MiB`).
-
-## Configuring AWS S3 or S3-Compatible Storage (MinIO, Ceph)
+## Configuring AWS S3 or S3-Compatible Storage
 
 ```xml
 <disk>
@@ -117,9 +103,9 @@ Cloudflare R2 disks automatically build the canonical R2 endpoint (`https://<acc
 </disk>
 ```
 
-When `<credentials_from_env>true</credentials_from_env>` is set, R2 reads `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` (falling back to `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`), and S3 reads `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN`. Credentials are always redacted from logs, `Debug` output, errors, and system tables.
+With `<credentials_from_env>true</credentials_from_env>`, R2 reads `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` (falling back to `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`), and S3 reads `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN`. Credentials are redacted from logs, errors, and system tables.
 
-## Using Storage Policies, Automatic Spillover, TTL, and `MOVE PARTITION`
+## Policies, Spillover, TTL, and `MOVE PARTITION`
 
 - **Direct object storage (`r2_only`):**
   ```sql
@@ -128,7 +114,7 @@ When `<credentials_from_env>true</credentials_from_env>` is set, R2 reads `R2_AC
   ORDER BY (ts, id)
   SETTINGS storage_policy = 'r2_only';
   ```
-- **Automatic hot-to-cold spillover + TTL (`tiered_r2`):**
+- **Hot-to-cold spillover and TTL (`tiered_r2`):**
   ```sql
   CREATE TABLE logs (ts DateTime, service String, message String)
   ENGINE = MergeColumns
@@ -137,7 +123,7 @@ When `<credentials_from_env>true</credentials_from_env>` is set, R2 reads `R2_AC
   TTL ts + INTERVAL 14 DAY TO DISK 'r2_cold'
   SETTINGS storage_policy = 'tiered_r2';
   ```
-  As soon as `hot_nvme` crosses `max_disk_usage_percent` (`85%`), new inserts automatically route to `cold_r2` and background maintenance drains the oldest active parts from NVMe to `r2_cold`.
+  When `hot_nvme` exceeds `max_disk_usage_percent` (`85%`), new inserts route to `cold_r2` and background maintenance moves the oldest active parts from `default` to `r2_cold`.
 - **Manual partition migration:**
   ```sql
   CHANGE TABLE logs MOVE PARTITION 202601 TO DISK 'r2_cold';
@@ -145,12 +131,12 @@ When `<credentials_from_env>true</credentials_from_env>` is set, R2 reads `R2_AC
   CHANGE TABLE logs MODIFY SETTING storage_policy = 'r2_only';
   ```
 
-Moves are crash-safe: CoordinatorDB copies the part to the destination disk first, records a move intent (`.disk_moves`), publishes the destination copy, and only then removes the original. Lightweight `UPDATE` and `DELETE` on object-storage parts write only tiny sparse `patch` or `mask` blobs and share unchanged column blobs via zero-copy `hard_link`.
+Moves copy the part to the destination disk, record a move intent in `.disk_moves`, publish the destination copy, and then remove the original. Lightweight `UPDATE` and `DELETE` on object-storage parts write sparse `patch` or `mask` blobs and share unchanged column blobs via `hard_link`.
 
-## Zero-Copy Shared-Bucket Replication & Cold-Start Recovery
+## Shared-Bucket Replication and Cold-Start Recovery
 
-- **Shared-bucket replication (`<shared_bucket>true</shared_bucket>`):** when a shard primary and its replicas point to the same S3/R2 bucket and prefix, both live replication and online replica bootstrap send ~80-byte `RemoteBlobRef` pointers (`REQUEST_REPL_BLOB_REF` / `BOOTSTRAP_KIND_MERGECOLUMNS_BLOB_REF`) instead of streaming gigabytes of part bytes. Replicas never delete remote objects; only the shard primary runs remote batch GC after `<gc_grace_period_sec>`.
-- **Instant cold start & read-only compute (`<remote_metadata_sync>true</remote_metadata_sync>`):** CoordinatorDB uploads compressed CRC32C-verified metadata snapshots to `<prefix>/_meta/`. A replacement or `<read_only>true</read_only>` compute node starting with an empty `<metadata_path>` hydrates automatically from `_meta/latest.json` in seconds without copying data blobs.
+- **Shared-bucket replication (`<shared_bucket>true</shared_bucket>`):** when a shard primary and its replicas share an S3/R2 bucket and prefix, live replication and online bootstrap transfer ~80-byte `RemoteBlobRef` pointers (`REQUEST_REPL_BLOB_REF` / `BOOTSTRAP_KIND_MERGECOLUMNS_BLOB_REF`) instead of part bytes. Only the shard primary runs remote batch GC after `<gc_grace_period_sec>` (default `3600` when `shared_bucket` is enabled).
+- **Cold-start recovery and read-only compute (`<remote_metadata_sync>true</remote_metadata_sync>`):** CoordinatorDB uploads compressed, CRC32C-verified metadata snapshots to `<prefix>/_meta/`. A new or `<read_only>true</read_only>` node starting with an empty `<metadata_path>` hydrates from `_meta/latest.json` without copying data blobs.
 
 ## Observability and Admin Commands
 
@@ -166,7 +152,7 @@ SELECT * FROM system.storage_cache;
 SYSTEM DROP FILESYSTEM CACHE;
 SYSTEM DROP FILESYSTEM CACHE 'r2_cold';
 
--- Force immediate upload of `_meta/` snapshot to S3/R2:
+-- Upload `_meta/` snapshot to S3/R2 immediately:
 SYSTEM SYNC STORAGE METADATA;
 SYSTEM SYNC STORAGE METADATA 'r2_cold';
 ```

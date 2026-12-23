@@ -1,6 +1,6 @@
 ---
 title: "Build a RAG Knowledge Base with Hybrid Search"
-description: "Store chunked documents, JSON metadata, BM25 full-text indexes, and Float16 HNSW embeddings in one CoordinatorDB table, query with filtered Reciprocal Rank Fusion, and re-index documents atomically."
+description: "Store document chunks, JSON metadata, BM25 full-text indexes, and Float16 HNSW embeddings in one MergeColumns table with filtered Reciprocal Rank Fusion and atomic re-indexing."
 language: en
 navigation:
   label: "RAG Knowledge Base"
@@ -8,13 +8,11 @@ navigation:
 
 # Build a RAG Knowledge Base with Hybrid Search
 
-Production Retrieval-Augmented Generation (RAG) needs three things in every lookup: semantic matching (vectors), exact keyword matching (BM25 for product codes, error strings, and names), and strict metadata filters (such as `tenant_id` and permissions).
+Store chunked text, JSON metadata, BM25 full-text indexes, and HNSW vector embeddings in a single `MergeColumns` table so hybrid retrieval and metadata filtering execute in one SQL query under MVCC transactions.
 
-Instead of synchronizing a separate vector store, full-text engine, and metadata database, CoordinatorDB keeps all three inside one `MergeColumns` table with MVCC transactions.
+## 1. Create the Chunk Table
 
-## 1. Create the Chunk Table with BM25 and HNSW Indexes
-
-Put `tenant_id` first in `ORDER BY (tenant_id, doc_id, chunk_id)` so every tenant lookup prunes non-matching granules immediately. Use `Array(Float16)` to cut embedding storage in half while keeping full HNSW search support:
+Place `tenant_id` first in `ORDER BY (tenant_id, doc_id, chunk_id)` so tenant predicates prune granules before search. `Array(Float16)` halves embedding storage compared to `Float32` while preserving HNSW support:
 
 ```sql
 CREATE TABLE rag_chunks (
@@ -34,9 +32,9 @@ ORDER BY (tenant_id, doc_id, chunk_id)
 SETTINGS max_granule_bytes = 10485760;
 ```
 
-> In real applications, embeddings usually have 384 to 1536 dimensions; we use 4 dimensions below so the examples stay easy to read.
+> The examples below use 4-dimensional vectors; production embedding models typically use 384–1536 dimensions.
 
-Insert sample document chunks for tenant `1`:
+Insert sample chunks for tenant `1`:
 
 ```sql
 INSERT INTO rag_chunks VALUES
@@ -54,9 +52,9 @@ INSERT INTO rag_chunks VALUES
         [0.0, 0.0, 1.0, 0.0]);
 ```
 
-## 2. Run Tenant- and Permission-Filtered Hybrid Search
+## 2. Run Filtered Hybrid Search
 
-Combine a filtered BM25 full-text branch and a filtered HNSW vector branch using Reciprocal Rank Fusion (`rrf_score(rank)`). Notice both branches enforce `tenant_id = 1` and `metadata.visibility = 'public'` so private documents never enter the prompt context:
+Combine a BM25 full-text branch and an HNSW vector branch with Reciprocal Rank Fusion (`rrf_score(rank)`). Apply `tenant_id` and `metadata.visibility` filters inside both branches:
 
 ```sql
 WITH
@@ -118,13 +116,11 @@ LIMIT 3;
 | 101 | 2 | docs | 0.0323 | Enable RBAC roles in users.xml to enforce least-privilege TLS access. |
 :::
 
-By default (`vector_search_filter_strategy = 'auto'`), CoordinatorDB checks how selective your `WHERE` clause is and expands HNSW candidates automatically so filtered vector search still returns a full `LIMIT` of results.
+With the default `vector_search_filter_strategy = 'auto'`, CoordinatorDB estimates predicate selectivity and expands HNSW candidates (or switches to exact prefiltering) to fill `LIMIT`.
 
-## 3. Re-Index Updated Documents Atomically
+## 3. Re-Index Documents Atomically
 
-When a source document changes, replacing its chunks in two separate non-transactional queries creates a race window where RAG queries see either zero chunks or duplicated old + new chunks.
-
-Wrap `DELETE` and `INSERT` inside one MVCC transaction so every reader sees either the old version or the complete new version:
+Wrap `DELETE` and `INSERT` in a single MVCC transaction so concurrent readers see either the old chunks or the full replacement:
 
 ```sql
 BEGIN;
@@ -141,15 +137,14 @@ INSERT INTO rag_chunks VALUES
 COMMIT;
 ```
 
-## 4. Scale Tips for Millions of Chunks
+## 4. Scaling Notes
 
-- **Cap granule size** (`max_granule_bytes = 10485760`) because text + embedding rows are wide; smaller granules keep filtered reads fast.
-- **Avoid HNSW rebuild overhead on fast-changing corpora** by switching `embedding` to [`QBit(Float16, dims)`](../vector-search/compact-embeddings-with-qbit-and-float16.mdx) if documents are updated continuously.
-- **Tune recall per query** with `SETTINGS hnsw_candidate_list_size_for_search = 512, vector_search_index_fetch_multiplier = 2.0` on complex multi-filter queries.
+- Set `max_granule_bytes = 10485760` on tables with wide text and embedding rows to keep filtered granule reads bounded.
+- Use [`QBit(Float16, dims)`](../vector-search/compact-embeddings-with-qbit-and-float16.mdx) instead of HNSW if documents update continuously and graph rebuild cost dominates.
+- Override recall per query with `SETTINGS hnsw_candidate_list_size_for_search = 512, vector_search_index_fetch_multiplier = 2.0`.
 
 ## See Also
 
 - [Search Text and Embeddings (Hybrid Search)](../vector-search/hybrid-search.mdx)
-- [Shrink Embeddings with Float16 and QBit](../vector-search/compact-embeddings-with-qbit-and-float16.mdx)
 - [Store Long-Term Memory for AI Agents](./long-term-memory-for-ai-agents.mdx)
 - [Evaluate and Rerank Retrieval Quality in SQL](./evaluate-and-rerank-retrieval-quality.mdx)

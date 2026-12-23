@@ -227,6 +227,8 @@ pub struct Config {
     pub metrics: MetricsConfig,
     /** `<client_history>`: persistent `system.client_history` `MergeColumns` log table. */
     pub client_history: coordinator::ClientHistoryConfig,
+    /** `<query_log>`: persistent `system.query_log` `MergeColumns` log table. */
+    pub query_log: coordinator::QueryLogConfig,
     /** `<async_insert>`: server-wide asynchronous insert buffering defaults and limits. */
     pub async_insert: coordinator::AsyncInsertConfig,
     /** `<cluster>`: optional multi-node shards, replicas, and per-node secrets. */
@@ -248,6 +250,7 @@ impl Default for Config {
             background: BackgroundConfig::default(),
             metrics: MetricsConfig::default(),
             client_history: engine.client_history,
+            query_log: coordinator::QueryLogConfig::default(),
             async_insert: engine.async_insert,
             cluster: ClusterConfig::default(),
             logger: LoggerConfig::default(),
@@ -268,6 +271,7 @@ enum RootSection {
     Background,
     Metrics,
     ClientHistory,
+    QueryLog,
     AsyncInsert,
     Cluster,
     Logger,
@@ -377,6 +381,7 @@ pub(super) fn parse_with_env(
             "background" => RootSection::Background,
             "metrics" => RootSection::Metrics,
             "client_history" => RootSection::ClientHistory,
+            "query_log" => RootSection::QueryLog,
             "async_insert" => RootSection::AsyncInsert,
             "cluster" => RootSection::Cluster,
             "logger" => RootSection::Logger,
@@ -399,6 +404,7 @@ pub(super) fn parse_with_env(
             RootSection::Background => config.background = file.background(section)?,
             RootSection::Metrics => config.metrics = file.metrics(section)?,
             RootSection::ClientHistory => config.client_history = file.client_history(section)?,
+            RootSection::QueryLog => config.query_log = file.query_log(section)?,
             RootSection::AsyncInsert => config.async_insert = file.async_insert(section)?,
             RootSection::Cluster => config.cluster = file.cluster(section)?,
             RootSection::Logger => config.logger = file.logger(section)?,
@@ -418,6 +424,10 @@ pub(super) fn parse_with_env(
         .map_err(|error| file.invalid(root, format_args!("{}", error.message())))?;
     config
         .client_history
+        .validate()
+        .map_err(|error| file.invalid(root, format_args!("{}", error.message())))?;
+    config
+        .query_log
         .validate()
         .map_err(|error| file.invalid(root, format_args!("{}", error.message())))?;
     config
@@ -1079,6 +1089,7 @@ pub(super) mod tests {
                     collect_connections: true,
                 },
                 client_history: coordinator::ClientHistoryConfig::default(),
+                query_log: coordinator::QueryLogConfig::default(),
                 async_insert: coordinator::AsyncInsertConfig::default(),
                 cluster: ClusterConfig::default(),
                 logger: LoggerConfig {
@@ -1605,6 +1616,59 @@ pub(super) mod tests {
         )
         .unwrap_err();
         assert_eq!(err.error_code(), ErrorCode::ConfigurationError);
+    }
+
+    #[test]
+    fn query_log_section_parses_and_validates() {
+        let defaults = parse_text("<coordinator><query_log/></coordinator>").unwrap();
+        assert_eq!(defaults.query_log, coordinator::QueryLogConfig::default());
+
+        let config = parse_text(
+            "<coordinator>\
+               <query_log>\
+                 <enabled>false</enabled>\
+                 <flush_interval_ms>250</flush_interval_ms>\
+                 <flush_batch_size>512</flush_batch_size>\
+                 <max_buffer_rows>4096</max_buffer_rows>\
+                 <ttl_days>7</ttl_days>\
+                 <min_duration_ms>50</min_duration_ms>\
+                 <log_internal_queries>true</log_internal_queries>\
+                 <max_query_text_bytes>8192</max_query_text_bytes>\
+               </query_log>\
+             </coordinator>",
+        )
+        .unwrap();
+        assert_eq!(
+            config.query_log,
+            coordinator::QueryLogConfig {
+                enabled: false,
+                flush_interval_ms: 250,
+                flush_batch_size: 512,
+                max_buffer_rows: 4096,
+                ttl_days: 7,
+                min_duration_ms: 50,
+                log_internal_queries: true,
+                max_query_text_bytes: 8192,
+            }
+        );
+
+        let unlimited = parse_text(
+            "<coordinator><query_log><ttl_days>0</ttl_days><max_query_text_bytes>0</max_query_text_bytes></query_log></coordinator>",
+        )
+        .unwrap();
+        assert_eq!(unlimited.query_log.ttl_days, 0);
+        assert_eq!(unlimited.query_log.max_query_text_bytes, 0);
+
+        for bad in [
+            "<coordinator><query_log><flush_interval_ms>10</flush_interval_ms></query_log></coordinator>",
+            "<coordinator><query_log><flush_batch_size>0</flush_batch_size></query_log></coordinator>",
+            "<coordinator><query_log><max_buffer_rows>0</max_buffer_rows></query_log></coordinator>",
+            "<coordinator><query_log><unknown_option>1</unknown_option></query_log></coordinator>",
+            "<coordinator><query_log><enabled>true</enabled><enabled>false</enabled></query_log></coordinator>",
+        ] {
+            let err = parse_text(bad).unwrap_err();
+            assert_eq!(err.error_code(), ErrorCode::ConfigurationError, "{bad}");
+        }
     }
 
     #[test]

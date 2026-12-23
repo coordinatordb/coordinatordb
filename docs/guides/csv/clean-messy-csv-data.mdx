@@ -1,6 +1,6 @@
 ---
 title: "Clean Messy CSV Data on Import"
-description: "Handle broken numbers, stray whitespace, custom NULL markers, non-comma delimiters, and streaming transforms with input()."
+description: "Handle malformed values, whitespace, custom NULL markers, non-comma delimiters, and streaming transforms with input()."
 language: en
 navigation:
   label: "Clean Messy CSV Data"
@@ -8,20 +8,16 @@ navigation:
 
 # Clean Messy CSV Data on Import
 
-Real-world CSV files are rarely clean. Numbers contain `"N/A"`, names have extra spaces, dates are malformed, or columns are separated by semicolons instead of commas.
+Read raw CSV columns as `String`, normalize and cast them in SQL, and write typed values into the target table.
 
-The safest pattern is to read messy columns as `String`, clean them with SQL expressions, and write clean typed values straight into your target table.
+## Safe Type Casts
 
-## 1. Use Safe Casts So Bad Values Do Not Break the Load
+Standard casts like `to_int64('bad')` fail the query on parse errors. Use safe conversion functions instead:
 
-Regular casts like `to_int64('bad')` stop the query with an error. Instead, use CoordinatorDB's safe conversion variants:
-
-- `to_<type>_or_null(x)` — returns `NULL` when a value cannot be parsed.
-- `to_<type>_or_zero(x)` — returns `0` (or the epoch default like `1970-01-01`).
-- `to_<type>_or_default(x, fallback)` — returns your chosen fallback value.
+- `to_<type>_or_null(x)` — returns `NULL` on parse failure.
+- `to_<type>_or_zero(x)` — returns `0` (or the type's epoch default such as `1970-01-01`).
+- `to_<type>_or_default(x, fallback)` — returns `fallback` on parse failure.
 - `checked_cast_or_null(x, 'Type')` — returns `NULL` on parse errors or integer overflow.
-
-Test this inline with `format()`:
 
 ```sql
 SELECT
@@ -44,15 +40,13 @@ FROM format(
 | NULL | Carol | 15 | 2026-04-03 |
 :::
 
-From there, add `WHERE order_id IS NOT NULL` to drop corrupted rows, or route them to a separate table for review.
+Add `WHERE order_id IS NOT NULL` to drop invalid rows or route them to a separate table.
 
-## 2. Trim Whitespace and Normalize Text
+## Trim Whitespace and Normalize Text
 
-CSV files exported from spreadsheets often carry leading/trailing spaces, mixed casing, or stray currency symbols. Combine string functions before converting:
-
-- `trim(s)` / `trim_left(s)` / `trim_right(s)` — strip spaces (or pass a second argument like `trim(s, ' \t$')`).
-- `lower(s)` / `upper(s)` — standardize ASCII text (or `lower_utf8` / `upper_utf8` for Unicode).
-- `replace_all(s, old, new)` — strip formatting like commas inside numbers (`replace_all('$1,250.00', ',', '')`).
+- `trim(s)` / `trim_left(s)` / `trim_right(s)` — remove whitespace or a specified character set (`trim(s, ' \t$')`).
+- `lower(s)` / `upper(s)` — ASCII case folding (`lower_utf8` / `upper_utf8` for Unicode).
+- `replace_all(s, old, new)` — remove thousands separators or symbols (`replace_all('$1,250.00', ',', '')`).
 
 ```sql
 SELECT
@@ -73,11 +67,11 @@ FROM format(
 | Grace | uk | 99 |
 :::
 
-## 3. Handle NULL Values and Custom Placeholders
+## NULL Values and Custom Placeholders
 
-By default, CSV input treats unquoted `\N`, `NULL`, and empty fields as `NULL` for `Nullable` columns (and turns an empty unquoted field into `''` for non-nullable `String` columns).
+By default, CSV input treats unquoted `\N`, `NULL` (case-insensitive), and empty fields as `NULL` for `Nullable` columns, and empty unquoted fields as `''` for non-nullable `String` columns.
 
-When a file uses custom placeholders like `"N/A"`, `"-"`, or `"none"`, convert them explicitly with `CASE`:
+Convert custom placeholders with `CASE`:
 
 ```sql
 SELECT
@@ -89,9 +83,9 @@ SELECT
 FROM file('orders.csv', 'csv_with_column_names', 'id UInt64, note String');
 ```
 
-## 4. Parse Files with Semicolons or Pipe Delimiters
+## Non-Comma Delimiters (`;` or `|`)
 
-CoordinatorDB's `csv` format always splits on `,` and `tsv` always splits on `\t`. If you receive a file delimited by `;` or `|`, parse it directly with the `regexp` input format — no preprocessing needed:
+`csv` always splits on `,` and `tsv` always splits on `\t`. Parse semicolon- or pipe-delimited files with the `regexp` input format:
 
 ```sql
 SELECT *
@@ -113,11 +107,11 @@ SETTINGS
 | 2 | Bob | 19 |
 :::
 
-Setting `regexp_skip_unmatched_lines = 1` skips header lines or malformed lines automatically instead of aborting the query.
+`regexp_skip_unmatched_lines = 1` skips header or malformed lines instead of failing the query.
 
-## 5. Clean and Load in One Pass with `input()`
+## Clean While Streaming with `input()`
 
-When streaming a messy CSV over CLI stdin or HTTP, use `input(...)` inside `INSERT INTO ... SELECT` to trim, cast, and filter rows on the fly — without creating a temporary staging table:
+Transform streamed CLI stdin or HTTP uploads directly inside `INSERT INTO ... SELECT` without a staging table:
 
 ```sql
 CREATE TABLE clean_orders (
@@ -141,14 +135,13 @@ cat raw_orders.csv | coordinator-db --query \
    FORMAT csv_with_column_names"
 ```
 
-Because `input()` streams rows in a single pass, keep the query streaming-friendly: `WHERE` and column expressions work great, while blocking clauses (`ORDER BY`, `GROUP BY`, `JOIN`, `DISTINCT`, `LIMIT`, and window functions) are not allowed on `input()`.
+Because `input()` streams in one pass, `WHERE` and scalar projections are supported, while blocking operations (`ORDER BY`, `GROUP BY`, `JOIN`, `DISTINCT`, `LIMIT`, and window functions) are not allowed.
 
 ## See Also
 
 - [Read and Load CSV and TSV Files](./read-and-load-csv.mdx)
-- [CSV Tips](../../sql/formats/csv/csv.mdx)
+- [CSV Files](../../sql/formats/csv/csv.mdx)
 - [Data Sources](../../sql/formats/data-sources.mdx)
 - [Type Conversion Functions](../../sql/functions/type-conversion.mdx)
 - [String Functions](../../sql/functions/string.mdx)
 - [Regexp Format](../../sql/formats/regexp.mdx)
-- [Import and Export Overview](../../sql/formats/index.mdx)

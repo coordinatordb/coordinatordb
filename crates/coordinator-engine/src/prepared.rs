@@ -106,26 +106,37 @@ impl SqlEngine {
         param_types: &[DataType],
         sql: &str,
     ) -> Result<()> {
-        if self.tx.is_aborted() {
-            return Err(Error::new(
+        let log_sql = format!("PREPARE {name} AS {sql}");
+        let query_log = crate::query_log::PendingQueryLog::start_raw(self, &log_sql, "Prepare");
+        let res = if self.tx.is_aborted() {
+            Err(Error::new(
                 ErrorCode::InvalidTransactionState,
                 "Current transaction is aborted, commands ignored until end of transaction block.",
-            ));
-        }
-        let res = (|| {
-            let ast = parse(sql)?;
-            if ast.statements.len() != 1 {
-                return Err(Error::new(
-                    ErrorCode::SyntaxError,
-                    "PREPARE requires exactly one SQL statement",
-                ));
+            ))
+        } else {
+            let inner = (|| {
+                let ast = parse(sql)?;
+                if ast.statements.len() != 1 {
+                    return Err(Error::new(
+                        ErrorCode::SyntaxError,
+                        "PREPARE requires exactly one SQL statement",
+                    ));
+                }
+                let statement = ast.statements[0].clone();
+                let source = ast.statement_sources[0].clone();
+                self.register_prepared(name, param_types.to_vec(), statement, source)
+            })();
+            if inner.is_err() {
+                self.tx.mark_aborted(self.session.files());
             }
-            let statement = ast.statements[0].clone();
-            let source = ast.statement_sources[0].clone();
-            self.register_prepared(name, param_types.to_vec(), statement, source)
-        })();
-        if res.is_err() {
-            self.tx.mark_aborted(self.session.files());
+            inner
+        };
+        if let (Some(log), Some(logs)) = (query_log, self.system_logs.as_ref()) {
+            let outcome = match &res {
+                Ok(()) => Ok(()),
+                Err(error) => Err(error),
+            };
+            log.finish(logs, &self.rt, outcome);
         }
         res
     }
@@ -234,10 +245,12 @@ impl SqlEngine {
         params: &QueryParams,
     ) -> Result<QueryResult> {
         if self.tx.is_aborted() {
-            return Err(Error::new(
+            let error = Error::new(
                 ErrorCode::InvalidTransactionState,
                 "Current transaction is aborted, commands ignored until end of transaction block.",
-            ));
+            );
+            self.record_immediate_query_log_error(&format!("EXECUTE {name}"), "Execute", &error);
+            return Err(error);
         }
         let prep_info = (|| -> Result<(usize, Vec<DataType>, Statement, String)> {
             let prep = self.prepared.get(name).ok_or_else(|| {
@@ -267,6 +280,11 @@ impl SqlEngine {
             Ok(info) => info,
             Err(error) => {
                 self.tx.mark_aborted(self.session.files());
+                self.record_immediate_query_log_error(
+                    &format!("EXECUTE {name}"),
+                    "Execute",
+                    &error,
+                );
                 return Err(error);
             }
         };
@@ -291,7 +309,9 @@ impl SqlEngine {
         source: &str,
         params: &QueryParams,
     ) -> Result<Option<QueryResult>> {
-        self.flush_client_history_if_read(source);
+        self.active_query_log =
+            crate::query_log::PendingQueryLog::start_statement(self, statement, source, &[]);
+        self.flush_system_logs_if_read(statement, source);
         self.session.end_statement();
         self.session.pin_snapshot();
         self.refresh_snapshot();
@@ -315,9 +335,24 @@ impl SqlEngine {
         } else {
             self.catalog.collect_dropped()
         };
-        let result = ran?;
-        cleanup?;
-        Ok(result)
+        let final_result = match (ran, cleanup) {
+            (Ok(result), Ok(_)) => Ok(result),
+            (Err(error), _) => Err(error),
+            (Ok(_), Err(error)) => Err(error),
+        };
+        if let (Some(mut log), Some(logs)) =
+            (self.active_query_log.take(), self.system_logs.as_ref())
+        {
+            match &final_result {
+                Ok(Some(qr)) => {
+                    log.add_query_result(qr);
+                    log.finish(logs, &self.rt, Ok(()));
+                }
+                Ok(None) => log.finish(logs, &self.rt, Ok(())),
+                Err(error) => log.finish(logs, &self.rt, Err(error)),
+            }
+        }
+        final_result
     }
 
     /**

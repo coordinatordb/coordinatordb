@@ -8,9 +8,7 @@ navigation:
 
 # Partitioning
 
-Partitioning splits a `MergeColumns` table into separate chunks on disk based on a column or expression — most commonly a month or date.
-
-Because each partition keeps its own data parts and merges independently, queries can skip whole partitions without opening their files, and you can drop, detach, or move an entire month of data in one instant command.
+`PARTITION BY` splits a `MergeColumns` table into independent on-disk partitions (commonly by month or date). Each partition stores and merges its own parts, enabling partition pruning during reads and instant `DROP`, `DETACH`, `ATTACH`, and `MOVE` operations.
 
 ## Creating a Partitioned Table
 
@@ -70,9 +68,9 @@ OPTIMIZE TABLE events PARTITION 202603 FINAL;
 Check a table's partition expression and see every active part per partition:
 
 ```sql
-SELECT table_name, partition_expression
+SELECT object_name, partition_expression
 FROM system.table_catalog
-WHERE table_name = 'events';
+WHERE object_name = 'events';
 
 SELECT partition_id, partition_value, data_part_name, row_count, storage_disk
 FROM system.data_parts
@@ -88,7 +86,7 @@ ORDER BY partition_id, data_part_name;
 
 ## Notes
 
-- Only `MergeColumns` tables support `PARTITION BY` (using it on `Memory` raises `PARTITIONING_NOT_SUPPORTED_BY_ENGINE`, `1127`).
+- Only `MergeColumns` tables support `PARTITION BY` (using it on `Memory` or `VectorStore` raises `PARTITIONING_NOT_SUPPORTED_BY_ENGINE`, `1127`).
 - Updating a partition-key column with `UPDATE` moves the row to its new partition automatically.
 - Targeting a partition that does not exist raises `UNKNOWN_PARTITION` (`1128`).
 - `PARTITION BY` expressions must be deterministic and cannot reference `ALIAS` (virtual) columns.

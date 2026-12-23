@@ -1,6 +1,6 @@
 ---
 title: "GeoNames World Cities"
-description: "Load 237,836 populated cities worldwide directly from a remote GeoNames ZIP archive into CoordinatorDB for proximity search and global population heatmaps."
+description: "Load 237,836 world cities from a remote GeoNames ZIP archive into CoordinatorDB for proximity search and H3 population aggregation."
 language: en
 navigation:
   label: "GeoNames World Cities"
@@ -8,7 +8,7 @@ navigation:
 
 # GeoNames World Cities
 
-The [GeoNames `cities500`](https://download.geonames.org/export/dump/) gazetteer lists **237,836 cities and towns with at least 500 residents** across **246 countries and territories**, covering 4.61 billion urban residents with coordinates, population, elevation, and IANA timezones. CoordinatorDB opens the remote `.zip` archive automatically and reads the tab-separated file in a single pass.
+[GeoNames `cities500`](https://download.geonames.org/export/dump/) gazetteer: 237,836 populated places (population >= 500) across 246 countries and territories, with coordinates, population, elevation, and IANA timezones.
 
 | Property | Value |
 | --- | --- |
@@ -21,8 +21,6 @@ The [GeoNames `cities500`](https://download.geonames.org/export/dump/) gazetteer
 
 <Steps>
   <Step title="Create the world cities table">
-    Sort by `(country_code, population, geoname_id)` for fast national summaries and lookups:
-
     ```sql
     CREATE TABLE world_cities (
         geoname_id UInt32,
@@ -38,8 +36,8 @@ The [GeoNames `cities500`](https://download.geonames.org/export/dump/) gazetteer
     ```
   </Step>
 
-  <Step title="Load all 237,836 cities directly from the ZIP archive">
-    Pass an explicit schema string for the 19 GeoNames columns while CoordinatorDB unpacks `cities500.txt` straight from the remote `.zip`:
+  <Step title="Load all 237,836 cities from the ZIP archive">
+    Pass an explicit schema for the 19 GeoNames columns; CoordinatorDB opens `cities500.txt` inside the remote `.zip` automatically:
 
     ```sql
     INSERT INTO world_cities
@@ -58,7 +56,7 @@ The [GeoNames `cities500`](https://download.geonames.org/export/dump/) gazetteer
     );
     ```
 
-    Verify the city count, country coverage, and total urban population:
+    Verify city count, country count, and total population:
 
     ```sql
     SELECT
@@ -75,8 +73,8 @@ The [GeoNames `cities500`](https://download.geonames.org/export/dump/) gazetteer
     :::
   </Step>
 
-  <Step title="Rank megacities, find nearby hubs, and build population hexagons">
-    List the eight largest cities by recorded population:
+  <Step title="Rank cities, find nearby hubs, and aggregate H3 population">
+    Eight largest cities by population:
 
     ```sql
     SELECT
@@ -102,7 +100,7 @@ The [GeoNames `cities500`](https://download.geonames.org/export/dump/) gazetteer
     | Istanbul | TR | 15701602 | Europe/Istanbul |
     :::
 
-    Find the nearest million-plus cities to central Tokyo (`lon = 139.6917`, `lat = 35.6895`):
+    Nearest million-plus cities to Tokyo (`lon = 139.6917`, `lat = 35.6895`):
 
     ```sql
     SELECT
@@ -127,7 +125,7 @@ The [GeoNames `cities500`](https://download.geonames.org/export/dump/) gazetteer
     | Sendai | JP | 1096704 | 304.5 |
     :::
 
-    Aggregate city populations into resolution-3 H3 hexagons to surface the densest metropolitan clusters on Earth:
+    Densest population clusters by resolution-3 H3 hexagon:
 
     ```sql
     SELECT
@@ -156,5 +154,5 @@ The [GeoNames `cities500`](https://download.geonames.org/export/dump/) gazetteer
 
 ## Next Steps
 
-- Build hexagonal heatmaps and proximity queries in [Build H3 Heatmaps and Proximity Search](../../guides/geo/build-h3-heatmaps-and-proximity-search.mdx).
-- Explore real-time seismic monitoring in [USGS Earthquakes](./usgs-earthquakes.mdx).
+- [Build H3 Heatmaps and Proximity Search](../../guides/geo/build-h3-heatmaps-and-proximity-search.mdx) — hexagonal heatmaps and proximity queries.
+- [USGS Earthquakes](./usgs-earthquakes.mdx) — seismic event tracking and geospatial queries.

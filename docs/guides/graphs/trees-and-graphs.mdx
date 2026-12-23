@@ -8,13 +8,9 @@ navigation:
 
 # Query Trees and Graphs with Recursive CTEs
 
-Tables store flat rows, yet real data is often nested: org charts, product categories, folder trees, or service dependencies.
-
-With `WITH RECURSIVE`, a query can start at a root row and step down level by level until it reaches the leaves — no application loops needed.
+Use `WITH RECURSIVE` to traverse trees, cyclic graphs, and generated sequences in SQL.
 
 ## 1. Walk an Org Chart (Tree)
-
-Start with a small team table where each person points to their manager:
 
 ```sql
 CREATE TABLE employees (
@@ -31,10 +27,7 @@ INSERT INTO employees VALUES
     (5, 'Eve', 4);
 ```
 
-A recursive CTE has two parts joined by `UNION ALL`:
-
-1. **Base query**: picks the starting row (`manager_id IS NULL`).
-2. **Recursive step**: joins `employees` back to the CTE to find the next level of reports.
+Combine a base query (`manager_id IS NULL`) and a recursive step with `UNION ALL`:
 
 ```sql
 WITH RECURSIVE org(id, name, depth, path) AS (
@@ -65,9 +58,7 @@ ORDER BY depth, id;
 
 ## 2. Walk a Graph with Cycles Safely (`UNION DISTINCT`)
 
-Real graphs (like road networks, friend graphs, or package dependencies) often contain loops (`A -> B -> C -> A`). If you use `UNION ALL`, the query loops forever until it hits the 1,000-round recursion limit (`TOO_DEEP_RECURSION`).
-
-Use `UNION DISTINCT` instead. CoordinatorDB remembers every row it has already visited and stops automatically once no new nodes appear:
+On cyclic graphs, `UNION ALL` loops until hitting the 1,000-round recursion limit (`TOO_DEEP_RECURSION`). Use `UNION DISTINCT` to deduplicate visited rows and stop when no new nodes appear:
 
 ```sql
 CREATE TABLE links (
@@ -104,11 +95,11 @@ ORDER BY node;
 | db |
 :::
 
-Note: do **not** put `depth` or `path` inside a `UNION DISTINCT` CTE over a cyclic graph — since `depth` keeps increasing every round, each row would look "new" and never deduplicate. Keep the `UNION DISTINCT` columns to the node key itself (or add a `WHERE depth < 10` guard with `UNION ALL`).
+Do not include `depth` or `path` inside a `UNION DISTINCT` CTE over a cyclic graph: changing values prevent deduplication. Project only the node key, or use `UNION ALL` with path checks and a depth cap (see [Find Shortest Paths and Avoid Cycles](./find-shortest-paths-and-cycles.mdx)).
 
 ## 3. Generate a Quick Sequence of Dates
 
-You can also use `WITH RECURSIVE` without any table to generate a calendar range (for example, to `LEFT JOIN` against daily metrics):
+Generate a small date range without a source table (for ranges over 1,000 rows, use `numbers()` — see [Generate Sequences and Date Calendars](./generate-sequences-and-calendars.mdx)):
 
 ```sql
 WITH RECURSIVE days(d) AS (

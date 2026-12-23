@@ -46,12 +46,14 @@ ORDER BY region, quarter;
 SELECT ...
 FROM table_source
 UNPIVOT [INCLUDE NULLS | EXCLUDE NULLS] (
-    value_col FOR name_col IN (col1 [[AS] alias1], col2 [[AS] alias2], ...)
+    { value_col | (value_col1, value_col2, ...) }
+    FOR name_col
+    IN ({ col1 | (col1, col2, ...) } [[AS] alias1], ...)
 ) [[AS] table_alias];
 ```
 
 ## Notes
 
-- By default (`EXCLUDE NULLS`), rows where the unpivoted value is `NULL` are skipped. Add `INCLUDE NULLS` to keep them.
-- All unpivoted value columns must share a common data type (for example, all integers or all strings).
-- You can also unpivot multiple columns at once using tuples in `FOR (...) IN ((...), ...)`.
+- By default (`EXCLUDE NULLS`), rows where all unpivoted value columns are `NULL` are skipped. Add `INCLUDE NULLS` to keep them.
+- Each unpivoted value column position must share a common data type across the `IN` entries.
+- To unpivot multiple columns per row, pass a tuple of value columns before `FOR` and matching column tuples in `IN`, for example `UNPIVOT ((rev, qty) FOR quarter IN ((q1_rev, q1_qty) AS Q1, (q2_rev, q2_qty) AS Q2))`.

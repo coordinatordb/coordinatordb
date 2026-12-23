@@ -8,15 +8,11 @@ navigation:
 
 # Expose HTTP SQL and Playground Behind nginx
 
-CoordinatorDB's built-in HTTP server (`:24702`) listens **only** on loopback addresses (`127.0.0.1`, `::1`, or `localhost`). It refuses non-loopback bind addresses on startup so plaintext HTTP and credentials can never accidentally leak across your network.
-
-To reach the HTTP SQL API or the `/play` Browser Playground remotely, keep CoordinatorDB bound to `127.0.0.1:24702` and put HTTPS nginx directly in front of it on the same host.
+CoordinatorDB's HTTP server (`:24702`) binds only to loopback addresses (`127.0.0.1`, `::1`, or `localhost`) and rejects non-loopback bind addresses on startup. To expose the HTTP SQL API or `/play` Browser Playground remotely, keep CoordinatorDB on `127.0.0.1:24702` and terminate HTTPS with nginx on the same host.
 
 ## 1. Enable Authentication Before Exposing HTTP
 
-Never proxy an anonymous CoordinatorDB server to the network — without `users.xml`, loopback requests run as the anonymous `default` admin user.
-
-Confirm `<security><users_file>` and `<http>` in `config.xml`:
+Without `users.xml`, loopback requests run as the anonymous `default` admin user. Configure `<security><users_file>` and `<http>` in `config.xml` before proxying:
 
 ```xml
 <coordinator>
@@ -41,11 +37,11 @@ If you have not created `users.xml` yet, follow [Secure Your Server](./secure-yo
 
 ## 2. Configure HTTPS nginx with Streaming and WebSockets
 
-Create `/etc/nginx/sites-available/coordinatordb.conf` with three essentials:
+Create `/etc/nginx/sites-available/coordinatordb.conf`:
 
-- **Disable proxy buffering** (`proxy_buffering off;` and `proxy_request_buffering off;`) so large `SELECT` downloads and streamed `POST` bulk inserts flow cleanly instead of filling nginx's temp disk.
-- **Upgrade WebSockets** on `/play/session/<id>/terminal` so each Browser Playground tab can stream interactive terminal I/O.
-- **Keep `Authorization` and cookies flowing through** (`proxy_pass` forwards HTTP Basic Auth and Playground's `HttpOnly; SameSite=Strict` `coordinatordb_playground` session cookie automatically).
+- Disable `proxy_buffering` and `proxy_request_buffering` so large `SELECT` responses and `POST` bulk inserts stream without temp-disk buffering.
+- Enable WebSocket upgrade on `/play/session/<id>/terminal` for Browser Playground tabs.
+- `proxy_pass` forwards HTTP Basic `Authorization` headers and Playground's `HttpOnly; SameSite=Strict` `coordinatordb_playground` session cookie automatically.
 
 ```nginx
 server {
@@ -113,15 +109,14 @@ curl -s -u app:your-password -X POST \
 
 To open the interactive web console, visit `https://db.example.com/play` in your browser and sign in with your `users.xml` credentials.
 
-## 4. Production Hardening Tips
+## 4. Production Hardening
 
-- **Disable Playground when only apps call HTTP**: set `<http><playground><enabled>false</enabled></playground></http>` in `config.xml` and remove the WebSocket `location` block from nginx.
-- **Restrict browser CORS origins**: CoordinatorDB's `/` endpoint sends `Access-Control-Allow-Origin: *` by default. Hide or replace that header in nginx (`proxy_hide_header Access-Control-Allow-Origin;`) if only specific web apps should call the API.
-- **Keep nginx access logs**: because every proxied request arrives from `127.0.0.1`, CoordinatorDB's audit log sees `127.0.0.1` as the socket peer. Retain nginx access logs (or pass `X-Forwarded-For`) to correlate real client IPs.
+- **Disable Playground for API-only deployments**: set `<http><playground><enabled>false</enabled></playground></http>` in `config.xml` and omit the WebSocket `location` block.
+- **Restrict CORS origins**: CoordinatorDB's `/` endpoint sends `Access-Control-Allow-Origin: *`. Override or remove it in nginx (`proxy_hide_header Access-Control-Allow-Origin;`) when restricting browser callers.
+- **Retain nginx access logs**: CoordinatorDB's audit log records `127.0.0.1` as the socket peer for proxied requests; correlate client IPs from nginx access logs or `X-Forwarded-For`.
 
 ## See Also
 
-- [Secure Your Server (Users, RBAC, and TLS)](./secure-your-server.mdx)
 - [HTTPS Reverse Proxy Reference](../../server/reverse-proxy.mdx)
 - [HTTP SQL API](../../server/http-api.mdx)
 - [Browser Playground](../../server/playground.mdx)

@@ -8,11 +8,11 @@ navigation:
 
 # Automate Workflows with Stored Procedures
 
-When a workflow needs branching, loops, validation, and multiple table updates, keeping all of that logic in client code means extra network round-trips and duplicated rules across apps. CoordinatorDB lets you run procedural SQL directly inside the engine with **stored procedures** (`CREATE PROCEDURE` / `CALL`) and one-off **`DO` blocks**.
+Run procedural SQL directly inside CoordinatorDB with stored procedures (`CREATE PROCEDURE` / `CALL`) and one-off `DO` blocks.
 
-## 1. Set Up Sample Tables
+## Setup
 
-Create an inventory table (on `Memory` for strict `UNIQUE` keys), a restock queue, and an error log:
+Create a `Memory` inventory table (for strict `UNIQUE` keys), a restock queue, and an error log:
 
 ```sql
 CREATE TABLE inventory (
@@ -27,11 +27,9 @@ CREATE TABLE job_errors (err_code Int64, err_state String, err_message String) O
 INSERT INTO inventory VALUES ('KB-1', 5, 10), ('MN-3', 3, 5), ('MS-2', 20, 10);
 ```
 
-## 2. Create a Procedure with `IN`, `INOUT`, and `OUT` Parameters
+## `IN`, `INOUT`, and `OUT` Parameters
 
-A procedure can accept inputs (`IN`), modify an argument and return the updated value (`INOUT`), and return computed outputs (`OUT`).
-
-This procedure reserves as much stock as is available — capping `requested` to the current stock if needed — and reports how many units remain:
+Procedures accept input (`IN`), mutable input/output (`INOUT`), and output (`OUT`) parameters:
 
 ```sql
 CREATE OR REPLACE PROCEDURE reserve_stock(
@@ -58,7 +56,7 @@ CREATE OR REPLACE PROCEDURE reserve_stock(
 END;
 ```
 
-Call it from top-level SQL. You only need to pass `IN` and `INOUT` arguments (trailing `OUT` parameters can be omitted or passed as `NULL`). CoordinatorDB returns all `INOUT` and `OUT` values in declaration order:
+Top-level `CALL` accepts `IN` and `INOUT` arguments (trailing `OUT` parameters can be omitted or passed as `NULL`) and returns all `INOUT` and `OUT` values in declaration order:
 
 ```sql
 CALL reserve_stock('KB-1', 8);
@@ -70,11 +68,11 @@ CALL reserve_stock('KB-1', 8);
 | 5 | 0 |
 :::
 
-Every top-level `CALL` outside an explicit `BEGIN` runs inside an implicit MVCC transaction: if `SELECT ... INTO STRICT` fails with `NO_DATA_FOUND` or `RAISE EXCEPTION` fires, every write inside the procedure rolls back automatically.
+Top-level `CALL` outside an explicit `BEGIN` runs in an implicit MVCC transaction: if `SELECT ... INTO STRICT` raises `NO_DATA_FOUND` or `RAISE EXCEPTION` fires, all writes roll back automatically.
 
-## 3. Loop Over Query Rows with `FOR rec IN (SELECT ...)`
+## Loop Over Query Rows
 
-Use `FOR rec IN (SELECT ...)` to walk through query results row by row and read fields via `rec.<column>`:
+Iterate over a result set with `FOR rec IN (SELECT ...)` and read fields as `rec.<column>`:
 
 ```sql
 CREATE OR REPLACE PROCEDURE queue_restocks(OUT queued Int64) AS BEGIN
@@ -96,11 +94,11 @@ CALL queue_restocks();
 -- Returns queued = 2; restock_orders now holds ('KB-1', 20) and ('MN-3', 7)
 ```
 
-You can also use integer range loops (`FOR i IN 1..10 LOOP ... END LOOP`), `WHILE`, `LOOP`, `CONTINUE [WHEN cond]`, and `EXIT [WHEN cond]`.
+Other supported loop forms: integer ranges (`FOR i IN 1..10 LOOP ... END LOOP`), `WHILE`, `LOOP`, `CONTINUE [WHEN cond]`, and `EXIT [WHEN cond]`.
 
-## 4. Run One-Off Scripts with `DO $$ ... $$`
+## One-Off `DO` Blocks
 
-If you only need procedural logic once — for a data backfill, migration, or maintenance batch — run an anonymous `DO` block instead of saving a permanent procedure in the catalog:
+Run anonymous procedural logic without saving a procedure in the catalog:
 
 ```sql
 DO $$
@@ -116,11 +114,11 @@ BEGIN
 END $$;
 ```
 
-Inside a `DO` block or another procedure, passing local variables to a nested `CALL` writes the updated `INOUT` and `OUT` values straight back into those variables.
+Inside a `DO` block or procedure, passing local variables to a nested `CALL` writes updated `INOUT` and `OUT` values back into those variables.
 
-## 5. Catch Errors Safely with `BEGIN ... EXCEPTION`
+## Exception Handling (`BEGIN ... EXCEPTION`)
 
-Wrap risky statements in a `BEGIN ... EXCEPTION` block. CoordinatorDB automatically creates an MVCC `SAVEPOINT` before entering the block: if a matching error happens, only the writes inside that block roll back, and `SQLCODE`, `SQLSTATE`, and `SQLERRM` are populated for your handler:
+`BEGIN ... EXCEPTION` creates an implicit MVCC `SAVEPOINT`. On a matching error, writes inside the block roll back and `SQLCODE`, `SQLSTATE`, and `SQLERRM` are populated for the handler:
 
 ```sql
 CREATE OR REPLACE PROCEDURE add_sku_safely(
@@ -148,9 +146,9 @@ CALL add_sku_safely('KB-1', 15, 5);
 | duplicate_logged |
 :::
 
-`WHEN` clauses match `OTHERS`, any symbolic `ErrorCode` name (such as `UNIQUE_VIOLATION`, `CHECK_VIOLATION`, `FOREIGN_KEY_VIOLATION`, `NO_DATA_FOUND`, `TOO_MANY_ROWS`, `PROCEDURE_EXCEPTION`), or numeric codes. `QUERY_WAS_CANCELLED` and `TIMEOUT_EXCEEDED` can never be caught so runaway loops always stop cleanly.
+`WHEN` clauses match `OTHERS`, symbolic `ErrorCode` names (such as `UNIQUE_VIOLATION`, `CHECK_VIOLATION`, `FOREIGN_KEY_VIOLATION`, `NO_DATA_FOUND`, `TOO_MANY_ROWS`, `PROCEDURE_EXCEPTION`), or numeric codes. `QUERY_WAS_CANCELLED` and `TIMEOUT_EXCEEDED` cannot be caught.
 
-## 6. Inspect and Manage Procedures
+## Inspect, Drop, and Limits
 
 ```sql
 SHOW CREATE PROCEDURE reserve_stock;
@@ -160,7 +158,8 @@ FROM system.procedures;
 DROP PROCEDURE IF EXISTS queue_restocks;
 ```
 
-Keep two guardrails in mind for production: nested `CALL` depth is capped at `32` (`PROCEDURE_RECURSION_LIMIT`), and users need the `<execute>` privilege in `users.xml` to run `CALL` or `DO`.
+- Nested `CALL` depth is capped at `32` (`PROCEDURE_RECURSION_LIMIT`).
+- Running `CALL` or `DO` requires the `<execute>` privilege in `users.xml`.
 
 ## See Also
 
