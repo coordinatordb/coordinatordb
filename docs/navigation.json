@@ -541,6 +541,12 @@
               ]
             },
             {
+              "group": "Chart",
+              "pages": [
+                "sql/formats/chart"
+              ]
+            },
+            {
               "group": "CSV",
               "pages": [
                 "sql/formats/csv/csv",

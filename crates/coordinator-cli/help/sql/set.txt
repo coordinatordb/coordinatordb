@@ -150,7 +150,7 @@ DESCRIPTION
        settings take 0 or 1. A zero temporary-file limit disables random-access
        input spooling and Fortran-order NumPy reordering. Registered formats
        include message_pack, protobuf, regexp, numpy, arrow_stream, arrow_file,
-       parquet, and xlsx.
+       parquet, xlsx, and chart.
        arrow_compression selects none, lz4_frame, or zstd for both Arrow
        output modes. parquet_compression selects none, zstd, or gzip;
        parquet_rows_per_group and parquet_bytes_per_group bound output groups.
@@ -162,6 +162,17 @@ DESCRIPTION
        from the explicit input/result structure when protobuf_schema is empty;
        protobuf_generate_schema = 0 requires an external schema. These settings
        apply to both input and output.
+
+       Chart output (FORMAT chart) uses chart_kind = 'auto' (auto, line, bar,
+       scatter, heatmap), chart_render = 'auto' (auto, text, svg),
+       chart_x_column = '', chart_y_columns = '', chart_series_column = '',
+       chart_value_columns = '', chart_heading = '', chart_text_cols = 0,
+       chart_text_rows = 0, chart_svg_width = 0 (default 800),
+       chart_svg_height = 0 (default 400), chart_heatmap_bins = 0 (auto),
+       max_chart_rows = 1000000 (0 is unlimited), chart_color = 'auto' (auto,
+       on, off), and chart_charset = 'unicode' (unicode, ascii). In auto render
+       mode, interactive terminals draw text charts sized to the window while
+       piped output and HTTP produce SVG.
 
        An unknown name fails with "unknown setting name" (UNKNOWN_SETTING),
        and a value outside the setting's typed domain fails with

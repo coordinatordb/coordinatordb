@@ -129,6 +129,136 @@ impl ParquetCompression {
     }
 }
 
+/** Chart type selected for the `chart` output format. */
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ChartKind {
+    #[default]
+    Auto,
+    Line,
+    Bar,
+    Scatter,
+    Heatmap,
+}
+
+impl ChartKind {
+    pub const NAMES: &'static [&'static str] = &["auto", "line", "bar", "scatter", "heatmap"];
+
+    /** Parse a chart kind name case-insensitively. */
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::NAMES
+            .iter()
+            .position(|candidate| candidate.eq_ignore_ascii_case(name))
+            .map(|index| {
+                [
+                    Self::Auto,
+                    Self::Line,
+                    Self::Bar,
+                    Self::Scatter,
+                    Self::Heatmap,
+                ][index]
+            })
+    }
+
+    /** Return the canonical lowercase name of this chart kind. */
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Line => "line",
+            Self::Bar => "bar",
+            Self::Scatter => "scatter",
+            Self::Heatmap => "heatmap",
+        }
+    }
+}
+
+/** Output renderer selected for the `chart` output format. */
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ChartRender {
+    #[default]
+    Auto,
+    Text,
+    Svg,
+}
+
+impl ChartRender {
+    pub const NAMES: &'static [&'static str] = &["auto", "text", "svg"];
+
+    /** Parse a chart renderer name case-insensitively. */
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::NAMES
+            .iter()
+            .position(|candidate| candidate.eq_ignore_ascii_case(name))
+            .map(|index| [Self::Auto, Self::Text, Self::Svg][index])
+    }
+
+    /** Return the canonical lowercase name of this chart renderer. */
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Text => "text",
+            Self::Svg => "svg",
+        }
+    }
+}
+
+/** ANSI color mode for text charts rendered by the `chart` output format. */
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ChartColor {
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+impl ChartColor {
+    pub const NAMES: &'static [&'static str] = &["auto", "on", "off"];
+
+    /** Parse a chart color mode name case-insensitively. */
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::NAMES
+            .iter()
+            .position(|candidate| candidate.eq_ignore_ascii_case(name))
+            .map(|index| [Self::Auto, Self::On, Self::Off][index])
+    }
+
+    /** Return the canonical lowercase name of this chart color mode. */
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+}
+
+/** Character set for text charts rendered by the `chart` output format. */
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ChartCharset {
+    #[default]
+    Unicode,
+    Ascii,
+}
+
+impl ChartCharset {
+    pub const NAMES: &'static [&'static str] = &["unicode", "ascii"];
+
+    /** Parse a chart character set name case-insensitively. */
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::NAMES
+            .iter()
+            .position(|candidate| candidate.eq_ignore_ascii_case(name))
+            .map(|index| [Self::Unicode, Self::Ascii][index])
+    }
+
+    /** Return the canonical lowercase name of this chart character set. */
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Unicode => "unicode",
+            Self::Ascii => "ascii",
+        }
+    }
+}
+
 /**
  * Format settings frozen for one bind or render operation. Decoders never read ambient
  * session state; the engine applies statement settings over a clone of the session value.
@@ -158,6 +288,21 @@ pub struct FormatOptions {
     pub xlsx_range: String,
     pub xlsx_header: bool,
     pub xlsx_skip_empty_rows: bool,
+    pub chart_kind: ChartKind,
+    pub chart_render: ChartRender,
+    pub chart_x_column: String,
+    pub chart_y_columns: String,
+    pub chart_series_column: String,
+    pub chart_value_columns: String,
+    pub chart_heading: String,
+    pub chart_text_cols: u64,
+    pub chart_text_rows: u64,
+    pub chart_svg_width: u64,
+    pub chart_svg_height: u64,
+    pub chart_heatmap_bins: u64,
+    pub max_chart_rows: u64,
+    pub chart_color: ChartColor,
+    pub chart_charset: ChartCharset,
 }
 
 impl Default for FormatOptions {
@@ -181,6 +326,21 @@ impl Default for FormatOptions {
             xlsx_range: String::new(),
             xlsx_header: true,
             xlsx_skip_empty_rows: true,
+            chart_kind: ChartKind::Auto,
+            chart_render: ChartRender::Auto,
+            chart_x_column: String::new(),
+            chart_y_columns: String::new(),
+            chart_series_column: String::new(),
+            chart_value_columns: String::new(),
+            chart_heading: String::new(),
+            chart_text_cols: 0,
+            chart_text_rows: 0,
+            chart_svg_width: 0,
+            chart_svg_height: 0,
+            chart_heatmap_bins: 0,
+            max_chart_rows: 1_000_000,
+            chart_color: ChartColor::Auto,
+            chart_charset: ChartCharset::Unicode,
         }
     }
 }
@@ -197,6 +357,11 @@ impl FormatOptions {
                 .map_or(0, |path| path.as_os_str().len())
             + self.xlsx_sheet.capacity()
             + self.xlsx_range.capacity()
+            + self.chart_x_column.capacity()
+            + self.chart_y_columns.capacity()
+            + self.chart_series_column.capacity()
+            + self.chart_value_columns.capacity()
+            + self.chart_heading.capacity()
     }
 }
 
@@ -213,6 +378,10 @@ display_name!(RegexpValueFormat);
 display_name!(MessagePackUuidFormat);
 display_name!(ArrowCompression);
 display_name!(ParquetCompression);
+display_name!(ChartKind);
+display_name!(ChartRender);
+display_name!(ChartColor);
+display_name!(ChartCharset);
 
 #[cfg(test)]
 mod tests {
@@ -233,6 +402,21 @@ mod tests {
         assert!(options.protobuf_generate_schema);
         assert_eq!(options.regexp_value_format, RegexpValueFormat::Raw);
         assert_eq!(options.messagepack_uuid_format, MessagePackUuidFormat::Ext);
+        assert_eq!(options.chart_kind, ChartKind::Auto);
+        assert_eq!(options.chart_render, ChartRender::Auto);
+        assert!(options.chart_x_column.is_empty());
+        assert!(options.chart_y_columns.is_empty());
+        assert!(options.chart_series_column.is_empty());
+        assert!(options.chart_value_columns.is_empty());
+        assert!(options.chart_heading.is_empty());
+        assert_eq!(options.chart_text_cols, 0);
+        assert_eq!(options.chart_text_rows, 0);
+        assert_eq!(options.chart_svg_width, 0);
+        assert_eq!(options.chart_svg_height, 0);
+        assert_eq!(options.chart_heatmap_bins, 0);
+        assert_eq!(options.max_chart_rows, 1_000_000);
+        assert_eq!(options.chart_color, ChartColor::Auto);
+        assert_eq!(options.chart_charset, ChartCharset::Unicode);
     }
 
     #[test]
@@ -254,5 +438,45 @@ mod tests {
             assert_eq!(ParquetCompression::from_name(name).unwrap().name(), *name);
         }
         assert!(ArrowCompression::from_name("gzip").is_none());
+        for name in ChartKind::NAMES {
+            let parsed = ChartKind::from_name(name).unwrap();
+            assert_eq!(parsed.name(), *name);
+            assert_eq!(parsed.to_string(), *name);
+            assert_eq!(
+                ChartKind::from_name(&name.to_ascii_uppercase()),
+                Some(parsed)
+            );
+        }
+        assert!(ChartKind::from_name("pie").is_none());
+        for name in ChartRender::NAMES {
+            let parsed = ChartRender::from_name(name).unwrap();
+            assert_eq!(parsed.name(), *name);
+            assert_eq!(parsed.to_string(), *name);
+            assert_eq!(
+                ChartRender::from_name(&name.to_ascii_uppercase()),
+                Some(parsed)
+            );
+        }
+        assert!(ChartRender::from_name("png").is_none());
+        for name in ChartColor::NAMES {
+            let parsed = ChartColor::from_name(name).unwrap();
+            assert_eq!(parsed.name(), *name);
+            assert_eq!(parsed.to_string(), *name);
+            assert_eq!(
+                ChartColor::from_name(&name.to_ascii_uppercase()),
+                Some(parsed)
+            );
+        }
+        assert!(ChartColor::from_name("always").is_none());
+        for name in ChartCharset::NAMES {
+            let parsed = ChartCharset::from_name(name).unwrap();
+            assert_eq!(parsed.name(), *name);
+            assert_eq!(parsed.to_string(), *name);
+            assert_eq!(
+                ChartCharset::from_name(&name.to_ascii_uppercase()),
+                Some(parsed)
+            );
+        }
+        assert!(ChartCharset::from_name("latin1").is_none());
     }
 }

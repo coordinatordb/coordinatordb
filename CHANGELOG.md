@@ -1,5 +1,41 @@
 # Changelog
 
+## [0.1.29] - 2026-12-23
+
+### Added
+
+- **Built-in `chart` output format for terminal text and standalone SVG visualizations (`coordinator-fileformat`, `coordinator-output`, `coordinator-engine`, `coordinator-cli`):**
+  - Added an output-only, TTY-friendly `chart` format (`FORMAT chart`, bringing the total to 23 built-in formats and 20 output formats) with automatic column-role inference and explicit role overrides across four chart types:
+    - `line` — continuous series with automatic X sorting for numeric and date/time axes
+    - `bar` — horizontal bars for categorical X axes and vertical grouped bars for numeric or date/time axes (summing duplicate X values per series)
+    - `scatter` — unlinked `(x, y)` point clouds
+    - `heatmap` — 1D density stripes, 2D numeric/time binned grids, and categorical-row intensity maps counting rows or summing non-negative value columns
+  - Added two built-in renderers selected via `chart_render = 'auto'` (terminal text on TTY, standalone SVG on pipes, files, and HTTP):
+    - Terminal text renderer supporting Unicode Braille / eighth-block / shade glyphs and ASCII fallbacks, adaptive terminal sizing, and optional 24-bit ANSI colors (`text/plain; charset=UTF-8` over HTTP when `chart_render = 'text'`)
+    - Standalone zero-script SVG renderer with embedded light and dark mode themes (`@media (prefers-color-scheme: dark)`), native `<title>` hover tooltips, polyline decimation for large series, and `image/svg+xml; charset=UTF-8` HTTP responses
+  - Enforced resource limits (`SQL_LIMIT_EXCEEDED`):
+    - `1,000,000` input rows by default via `max_chart_rows` (`0` disables the cap)
+    - `100` distinct series per chart
+    - `10,000` total bars in a bar chart
+    - `1,000` distinct categorical Y rows in a heatmap
+  - Added 15 chart query settings (bringing the total to 62):
+    - `chart_kind` (default `'auto'`)
+    - `chart_render` (default `'auto'`)
+    - `chart_x_column` (default `''`)
+    - `chart_y_columns` (default `''`)
+    - `chart_series_column` (default `''`)
+    - `chart_value_columns` (default `''`)
+    - `chart_heading` (default `''`)
+    - `chart_text_cols` (default `0`)
+    - `chart_text_rows` (default `0`)
+    - `chart_svg_width` (default `0`, renders at `800` px)
+    - `chart_svg_height` (default `0`, renders at `400` px)
+    - `chart_heatmap_bins` (default `0`)
+    - `max_chart_rows` (default `1000000`)
+    - `chart_color` (default `'auto'`)
+    - `chart_charset` (default `'unicode'`)
+  - Added the `chart` format reference (`docs/sql/formats/chart.mdx`) and updated CLI output format and configuration documentation.
+
 ## [0.1.28] - 2026-12-23
 
 ### Changed

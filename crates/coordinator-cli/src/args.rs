@@ -62,7 +62,7 @@ Options:
                       binary_rows_with_column_names,
                       binary_rows_with_column_names_and_types, json_lines,
                       arrow_stream, arrow_file, parquet, binary_column_blocks,
-                      numpy, message_pack, protobuf, xlsx)
+                      numpy, message_pack, protobuf, xlsx, chart)
   --output-format NAME  Alias for --format
   --vertical          Use one_field_per_line output
   -v, --version       Print the database version
@@ -784,6 +784,21 @@ mod tests {
             ("parquet_rows_per_group", "10"),
             ("parquet_bytes_per_group", "1024"),
             ("max_input_temp_file_bytes", "2048"),
+            ("chart_kind", "heatmap"),
+            ("chart_render", "text"),
+            ("chart_x_column", "x"),
+            ("chart_y_columns", "y"),
+            ("chart_series_column", "series"),
+            ("chart_value_columns", "v"),
+            ("chart_heading", "Demo"),
+            ("chart_text_cols", "80"),
+            ("chart_text_rows", "20"),
+            ("chart_svg_width", "600"),
+            ("chart_svg_height", "300"),
+            ("chart_heatmap_bins", "20"),
+            ("max_chart_rows", "100"),
+            ("chart_color", "off"),
+            ("chart_charset", "ascii"),
         ] {
             let flag = format!("--{name}");
             let command = parse_client_args(&["--query", "SELECT 1", &flag, value]).unwrap();

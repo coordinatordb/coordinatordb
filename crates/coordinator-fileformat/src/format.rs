@@ -211,6 +211,26 @@ pub static ARROW_STREAM: FormatInfo = FormatInfo {
     related: &["arrow_file"],
 };
 
+pub static CHART: FormatInfo = FormatInfo {
+    name: "chart",
+    input: None,
+    is_output: true,
+    supports_parallel_parsing: false,
+    supports_parallel_formatting: false,
+    is_tty_friendly: true,
+    content_type: "image/svg+xml; charset=UTF-8",
+    supports_random_access: false,
+    has_schema_inference: false,
+    has_external_schema: false,
+    prefers_large_blocks: false,
+    supports_append: false,
+    supports_subsets_of_columns: false,
+    description: "A rendered chart (line, bar, scatter, or heatmap) in terminal text or SVG output.",
+    examples: "SELECT 1 AS x, 2 AS y FORMAT chart;",
+    introduced_in: "",
+    related: &[],
+};
+
 pub static CSV: FormatInfo = FormatInfo::input(
     "csv",
     FormatFamily::Csv,
@@ -500,6 +520,7 @@ pub static FORMATS: &[&FormatInfo] = &[
     &BINARY_ROWS,
     &BINARY_ROWS_WITH_HEADER,
     &BINARY_ROWS_WITH_TYPES,
+    &CHART,
     &CSV,
     &CSV_WITH_HEADER,
     &CSV_WITH_TYPES,
@@ -698,6 +719,7 @@ mod tests {
                 "binary_rows",
                 "binary_rows_with_column_names",
                 "binary_rows_with_column_names_and_types",
+                "chart",
                 "csv",
                 "csv_with_column_names",
                 "csv_with_column_names_and_types",
@@ -756,7 +778,11 @@ mod tests {
             assert_eq!(info.is_tty_friendly, info.is_output && !non_terminal_output);
             assert_eq!(
                 info.supports_append,
-                info.is_output && !matches!(info.name, "arrow_file" | "numpy" | "parquet" | "xlsx")
+                info.is_output
+                    && !matches!(
+                        info.name,
+                        "arrow_file" | "chart" | "numpy" | "parquet" | "xlsx"
+                    )
             );
             assert!(!info.supports_parallel_parsing);
             assert!(!info.supports_parallel_formatting);

@@ -1,5 +1,6 @@
 /*! Protocol-independent result formats over schemas and owned bounded batches. */
 
+mod chart;
 mod csv;
 mod json_lines;
 mod records;
@@ -9,6 +10,7 @@ mod table;
 mod tsv;
 mod xlsx;
 
+pub use chart::TerminalContext;
 pub use json_lines::JsonLinesWriter;
 
 use coordinator_arrow::{
@@ -69,6 +71,7 @@ pub trait BatchSource {
 #[derive(Clone, Copy, Debug)]
 enum Encoder {
     Table,
+    Chart,
     Batches(fn(OutputBatch<'_>, &FormatOptions, &mut dyn Write) -> Result<()>),
     BinaryBlocks,
     Npy,
@@ -152,6 +155,7 @@ impl Format {
         }),
     );
     pub const XLSX: Self = Self::new(&coordinator_fileformat::format::XLSX, Encoder::Xlsx);
+    pub const CHART: Self = Self::new(&coordinator_fileformat::format::CHART, Encoder::Chart);
 
     const fn new(info: &'static FormatInfo, encoder: Encoder) -> Self {
         Self { info, encoder }
@@ -183,6 +187,20 @@ impl Format {
         self.info.content_type
     }
 
+    /**
+     * Return the media type for this format under `options`.
+     *
+     * Formats whose wire representation depends on format options (such as `chart`
+     * switching between SVG and plain text) return the option-specific media type;
+     * all other formats return [`Format::content_type`].
+     */
+    pub fn content_type_for(self, options: &FormatOptions) -> &'static str {
+        match self.encoder {
+            Encoder::Chart => chart::content_type_for(options),
+            _ => self.info.content_type,
+        }
+    }
+
     pub fn is_tty_friendly(self) -> bool {
         self.info.is_tty_friendly
     }
@@ -208,6 +226,7 @@ static FORMATS: &[Format] = &[
     Format::PROTOBUF,
     Format::MESSAGE_PACK,
     Format::XLSX,
+    Format::CHART,
 ];
 
 /** Total rows consumed by a successfully finalized renderer. */
@@ -233,10 +252,36 @@ pub fn render(
     options: &FormatOptions,
     out: &mut dyn OutputSink,
 ) -> Result<RenderSummary> {
+    let terminal = TerminalContext {
+        is_terminal: matches!(style, Style::Bold),
+        cols: None,
+        rows: None,
+    };
+    render_with_terminal(source, format, style, options, terminal, out)
+}
+
+/**
+ * Render to a sequential sink with explicit terminal capabilities for TTY-aware formats.
+ *
+ * `finish` runs only after clean source EOF. A late source or conversion error therefore
+ * leaves an incomplete document rather than a valid footer over partial data.
+ *
+ * # Errors
+ *
+ * Preserves source, format, memory, and `IO_ERROR` codes from the complete render path.
+ */
+pub fn render_with_terminal(
+    source: &mut dyn BatchSource,
+    format: Format,
+    style: Style,
+    options: &FormatOptions,
+    terminal: TerminalContext,
+    out: &mut dyn OutputSink,
+) -> Result<RenderSummary> {
     if matches!(format.encoder, Encoder::ArrowFile) {
         return render_arrow_file(source, options, out);
     }
-    render_direct(source, format, style, options, out)
+    render_direct(source, format, style, options, terminal, out)
 }
 
 /** Render Arrow directly to a seekable sink; other formats share the sequential path. */
@@ -263,10 +308,15 @@ fn render_direct(
     format: Format,
     style: Style,
     options: &FormatOptions,
+    terminal: TerminalContext,
     out: &mut dyn OutputSink,
 ) -> Result<RenderSummary> {
     match format.encoder {
         Encoder::Table => render_table(source, style, out),
+        Encoder::Chart => {
+            let writer = chart::ChartWriter::new(out, options, terminal);
+            render_writer(source, writer)
+        }
         Encoder::Batches(write) => {
             let mut rows = 0;
             each_batch(source, |batch| {

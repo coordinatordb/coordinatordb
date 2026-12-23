@@ -1548,6 +1548,32 @@ fn run_stateful_worker(job: WorkerJob, reservation: SessionReservation) {
     );
 }
 
+/**
+ * Resolve effective [`FormatOptions`] for a distributed query by layering HTTP
+ * request settings and statement-level `SETTINGS` over defaults.
+ *
+ * # Errors
+ *
+ * Returns `INVALID_SETTING_VALUE` or `UNKNOWN_SETTING` if any setting is invalid.
+ */
+fn distributed_format_options(
+    statement: &Statement,
+    request_settings: &[Setting],
+) -> coordinator::Result<FormatOptions> {
+    let base =
+        coordinator::format_options_with_settings(&FormatOptions::default(), request_settings)?;
+    let stmt_settings: &[Setting] = match statement {
+        Statement::Select(select) => &select.settings,
+        Statement::ChangeTable(alter) => &alter.settings,
+        Statement::Update(update) => &update.settings,
+        Statement::Delete(delete) => &delete.settings,
+        Statement::Merge(merge) => &merge.settings,
+        Statement::Set(settings) => settings,
+        _ => &[],
+    };
+    coordinator::format_options_with_settings(&base, stmt_settings)
+}
+
 /** Stream one query through the shared output renderer. */
 #[allow(clippy::too_many_arguments)]
 fn execute_query(
@@ -1607,11 +1633,12 @@ fn execute_query(
                     .map(Format::resolve)
                     .transpose()?
                     .unwrap_or(Format::TSV);
+                let format_options = distributed_format_options(statement, settings)?;
+                let content_type = format.content_type_for(&format_options);
                 let columns = schema(stream.columns(), stream.types());
                 if format.name() == Format::JSON_LINES.name() {
                     let writer = coordinator_output::JsonLinesWriter::new(&columns);
-                    let sink =
-                        ChannelSink::new(output.clone(), format.content_type(), in_tx_header);
+                    let sink = ChannelSink::new(output.clone(), content_type, in_tx_header);
                     let mut out = io::BufWriter::with_capacity(HTTP_CHUNK_BYTES, sink);
                     let mut rows = 0usize;
                     while let Some(block) = stream.next_block()? {
@@ -1621,7 +1648,7 @@ fn execute_query(
                         rows += block.rows();
                         writer.write_block(&block, &mut out)?;
                     }
-                    return Ok(WorkerSuccess::finish(rows, format.content_type(), out));
+                    return Ok(WorkerSuccess::finish(rows, content_type, out));
                 }
                 let mut first_row = 0usize;
                 let mut batch_source = FnBatchSource::new(columns, || {
@@ -1639,20 +1666,16 @@ fn execute_query(
                     }
                     Ok(None)
                 });
-                let sink = ChannelSink::new(output.clone(), format.content_type(), in_tx_header);
+                let sink = ChannelSink::new(output.clone(), content_type, in_tx_header);
                 let mut out = io::BufWriter::with_capacity(HTTP_CHUNK_BYTES, sink);
                 let rendered = coordinator_output::render(
                     &mut batch_source,
                     format,
                     Style::Plain,
-                    &FormatOptions::default(),
+                    &format_options,
                     &mut out,
                 )?;
-                return Ok(WorkerSuccess::finish(
-                    rendered.rows,
-                    format.content_type(),
-                    out,
-                ));
+                return Ok(WorkerSuccess::finish(rendered.rows, content_type, out));
             }
         } else {
             db.query_stream_prefix_with_settings_and_params(
@@ -1672,17 +1695,18 @@ fn execute_query(
         .map(Format::resolve)
         .transpose()?
         .unwrap_or(Format::TSV);
+    let content_type = format.content_type_for(&metadata.format_options);
     let columns = schema(&metadata.columns, &metadata.types);
     if format.name() == Format::JSON_LINES.name() {
         let writer = coordinator_output::JsonLinesWriter::new(&columns);
-        let sink = ChannelSink::new(output.clone(), format.content_type(), in_tx_header);
+        let sink = ChannelSink::new(output.clone(), content_type, in_tx_header);
         let mut out = io::BufWriter::with_capacity(HTTP_CHUNK_BYTES, sink);
         let mut rows = 0;
         while let Some(batch) = query.next_block_batch()? {
             rows += batch.block.rows();
             writer.write_block(&batch.block, &mut out)?;
         }
-        return Ok(WorkerSuccess::finish(rows, format.content_type(), out));
+        return Ok(WorkerSuccess::finish(rows, content_type, out));
     }
     let mut source = FnBatchSource::new(columns, || {
         query.next_batch().map(|batch| {
@@ -1692,7 +1716,7 @@ fn execute_query(
             })
         })
     });
-    let sink = ChannelSink::new(output.clone(), format.content_type(), in_tx_header);
+    let sink = ChannelSink::new(output.clone(), content_type, in_tx_header);
     let mut out = io::BufWriter::with_capacity(HTTP_CHUNK_BYTES, sink);
     let rendered = coordinator_output::render(
         &mut source,
@@ -1701,11 +1725,7 @@ fn execute_query(
         &metadata.format_options,
         &mut out,
     )?;
-    Ok(WorkerSuccess::finish(
-        rendered.rows,
-        format.content_type(),
-        out,
-    ))
+    Ok(WorkerSuccess::finish(rendered.rows, content_type, out))
 }
 
 /** Execute a self-contained multi-statement transaction (`BEGIN; ...; COMMIT;`) in one HTTP POST. */

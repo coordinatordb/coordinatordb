@@ -1,6 +1,6 @@
 ---
 title: "Formats for Input and Output"
-description: "Query local files, URLs, and object storage directly, bulk-load rows with INSERT ... FORMAT, and export results across all 22 built-in formats."
+description: "Query local files, URLs, and object storage directly, bulk-load rows with INSERT ... FORMAT, and export results across all 23 built-in formats."
 language: en
 navigation:
   label: "Formats"
@@ -64,9 +64,9 @@ FROM format('csv', 'id UInt64, name String', '1,"Ada"\n2,"Grace"\n');
   </Card>
 </Columns>
 
-## All 22 Built-In Formats
+## All 23 Built-In Formats
 
-Query `SELECT format_name, supports_input, supports_output FROM system.data_formats ORDER BY format_name` to inspect every built-in format (20 input, 19 output):
+Query `SELECT format_name, supports_input, supports_output FROM system.data_formats ORDER BY format_name` to inspect every built-in format (20 input, 20 output):
 
 | Format Name | Input | Output | Auto-Detected Extensions | Notes |
 | --- | :---: | :---: | --- | --- |
@@ -92,6 +92,7 @@ Query `SELECT format_name, supports_input, supports_output FROM system.data_form
 | [`sql_values`](./sql-values.mdx) | ✅ | 🚫 | `.values` | Input-only SQL `VALUES` tuples `(1, 'a'), (2, 'b')` |
 | [`table`](./table.mdx) | 🚫 | ✅ | — | Output-only Unicode box table (interactive CLI default) |
 | [`one_field_per_line`](./one-field-per-line.mdx) | 🚫 | ✅ | — | Output-only vertical layout (`\G` / `--vertical`) |
+| [`chart`](./chart.mdx) | 🚫 | ✅ | — | Output-only line, bar, scatter, and heatmap charts (terminal text or standalone SVG) |
 
 ## Supported Formats
 
@@ -140,6 +141,9 @@ Query `SELECT format_name, supports_input, supports_output FROM system.data_form
   </Card>
   <Card title="One Field Per Line" icon="book-open" href="./one-field-per-line.mdx">
     Vertical `Row N:` output (`\G` / `--vertical`) for wide tables, JSON columns, and long strings.
+  </Card>
+  <Card title="Chart" icon="bar-chart" href="./chart.mdx">
+    Output-only `chart` format rendering line, bar, scatter, and heatmap plots as terminal text or standalone SVG.
   </Card>
   <Card title="Archive Containers" icon="files" href="./archives.mdx">
     Query files directly inside `.zip`, `.tar`, `.tar.gz`, `.tar.zst`, and `.7z` archives with `::` selectors.

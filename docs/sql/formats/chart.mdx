@@ -1,0 +1,303 @@
+---
+title: "Chart (chart)"
+description: "Render SQL query results directly as line, bar, scatter, or heatmap charts in terminal Unicode/ASCII text or standalone SVG."
+language: en
+navigation:
+  label: "chart"
+---
+
+# Chart (`chart`)
+
+`chart` is an **output-only** format that turns query results directly into charts—no external plotting script or BI tool required. When printed to an interactive terminal, it renders Unicode (or ASCII) text with optional 24-bit ANSI color; when redirected to a file, piped, or requested over HTTP, it emits a standalone, zero-script SVG document.
+
+| Input | Output | Auto-Detected Extension |
+| :---: | :---: | --- |
+| 🚫 | ✅ | — |
+
+## Quick Examples
+
+When you run a query with `FORMAT chart` in a terminal, CoordinatorDB draws the chart right in your console. Redirect the exact same query to a file or fetch it over HTTP, and you get a clean SVG image automatically.
+
+### Line Chart in the Terminal
+
+```sql
+SELECT number AS x, pow(number - 30, 2) AS y
+FROM numbers(61)
+SETTINGS chart_render = 'text', chart_text_cols = 67, chart_text_rows = 14, chart_color = 'off'
+FORMAT chart;
+```
+
+```text
+   y
+1000 ┤⡀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢀
+     │⠘⢄⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⡠⠃
+     │⠀⠀⠑⠢⡀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢀⠔⠉
+     │⠀⠀⠀⠀⠈⠢⡀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣀⠔⠁
+ 500 ┤⠀⠀⠀⠀⠀⠀⠈⠑⢄⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⡠⠊
+     │⠀⠀⠀⠀⠀⠀⠀⠀⠀⠑⠢⢄⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⡠⠒⠉
+     │⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠑⠢⢄⡀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣀⠤⠒⠉
+     │⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠈⠑⠢⢄⡀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣀⠤⠒⠉
+   0 ┤⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠈⠉⠑⠒⠢⠤⠤⢄⣀⣀⣀⣀⣀⣀⣀⠤⠤⠤⠒⠒⠉⠉
+     └┬─────────┬─────────┬─────────┬─────────┬─────────┬─────────┬
+      0        10        20        30        40        50        60
+                                    x
+```
+
+### Horizontal Bar Chart for Categories
+
+When the first column is text, CoordinatorDB automatically picks a horizontal bar chart and prints each value at the end of its bar:
+
+```sql
+SELECT name, score
+FROM benchmarks
+SETTINGS chart_render = 'text', chart_text_cols = 60, chart_color = 'off', chart_heading = 'Benchmark Score'
+FORMAT chart;
+```
+
+```text
+                      Benchmark Score
+         name
+CoordinatorDB │█████████████████████████████████████████ 120
+      Parquet │█████████████████████████▋ 75
+        Arrow │██████████████▍ 42
+          CSV │███▏ 9
+                                 score
+```
+
+### Save as an SVG Image or Fetch over HTTP
+
+Redirect stdout to a file (with `chart_render = 'auto'`, the default) to produce a standalone SVG image with light/dark theme support and hover tooltips:
+
+```bash
+coordinator-db --query \
+  "SELECT day, p50, p99
+   FROM latency_daily
+   ORDER BY day
+   SETTINGS chart_heading = 'API Latency (ms)', chart_svg_width = 960, chart_svg_height = 420
+   FORMAT chart" > latency.svg
+```
+
+Over HTTP, the response automatically carries `Content-Type: image/svg+xml; charset=UTF-8` (or `text/plain; charset=UTF-8` when `chart_render = 'text'`):
+
+```bash
+curl -sS "http://127.0.0.1:24702/?query=SELECT%20day,%20revenue%20FROM%20sales%20ORDER%20BY%20day%20FORMAT%20chart" > sales.svg
+```
+
+```xml
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 400" width="800" height="400">
+<style>
+svg{--bg:#ffffff;--fg:#1f2328;...}
+@media (prefers-color-scheme: dark){svg{--bg:#0d1117;--fg:#e6edf3;...}}
+</style>
+...
+<polyline class="m0" ... />
+```
+
+## Chart Types
+
+Choose a chart type with `chart_kind` (default `'auto'`):
+
+| `chart_kind` | Best For | Behavior |
+| --- | --- | --- |
+| `'auto'` | Everyday exploration | Picks `line` for date/time X axes, `bar` for categorical X axes, `line` for numeric X axes when every series is already in non-decreasing X order, and `scatter` otherwise. Never selects `heatmap` automatically. |
+| `'line'` | Trends over time or ordered sequences | Connects points in each series. Numeric and date/time series are sorted by X automatically. |
+| `'bar'` | Category comparisons and bucketed counts | Draws horizontal bars for categorical X axes and vertical grouped bars for numeric or date/time X axes. Duplicate X values within the same series are summed while preserving first-seen order. |
+| `'scatter'` | Correlations and unordered point clouds | Plots individual `(x, y)` coordinates without connecting lines or re-sorting. |
+| `'heatmap'` | 2D density distributions and intensity grids | Bins rows across a numeric or date/time X axis and an optional Y axis (numeric, date/time, or categorical), coloring tiles by row count or summed non-negative values. |
+
+### Line Chart
+
+```sql
+SELECT ts, service, avg_ms
+FROM service_latency
+ORDER BY ts
+SETTINGS chart_kind = 'line', chart_heading = 'Mean Latency by Service'
+FORMAT chart;
+```
+
+### Bar Chart
+
+```sql
+SELECT country, count() AS users
+FROM accounts
+GROUP BY country
+ORDER BY users DESC
+LIMIT 12
+SETTINGS chart_kind = 'bar', chart_heading = 'Top Countries'
+FORMAT chart;
+```
+
+### Scatter Plot
+
+When a numeric X axis is not in sorted order, `chart_kind = 'auto'` selects `scatter` automatically—or you can request it explicitly:
+
+```sql
+SELECT payload_bytes, duration_ms, status_group
+FROM requests
+LIMIT 5000
+SETTINGS
+    chart_kind = 'scatter',
+    chart_x_column = 'payload_bytes',
+    chart_y_columns = 'duration_ms',
+    chart_series_column = 'status_group',
+    chart_heading = 'Payload Size vs. Duration'
+FORMAT chart;
+```
+
+```text
+  y
+100 ┤⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢀
+    │⠀⠀⠀⠀⠄
+    │⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢀
+    │
+    │⠀⠀⠀⠀⠀⠀⠀⠀⡀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠈
+    │⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠁
+    │⠄⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠐
+  0 ┤
+    └┬───┬───┬───┬───┬───┬───┬───┬───┬───┬
+     1   2   3   4   5   6   7   8   9  10
+                       x
+```
+
+### Heatmap
+
+Heatmaps support three vertical layouts depending on the Y column:
+
+- **1D density stripe** (X column only): counts or sums values along a single horizontal band.
+- **2D numeric/time density grid** (numeric or date/time X and Y): bins both axes into tiles.
+- **Categorical rows** (numeric or date/time X, categorical Y): draws one row per category in first-seen order.
+
+In a color terminal (`chart_color = 'auto'` or `'on'`), tiles render with 24-bit ANSI background colors. With `chart_color = 'off'`, CoordinatorDB uses Unicode shade blocks (`░▒▓█`):
+
+```sql
+SELECT hour, day, visits
+FROM hourly_visits
+SETTINGS
+    chart_kind = 'heatmap',
+    chart_render = 'text',
+    chart_text_cols = 60,
+    chart_color = 'off'
+FORMAT chart;
+```
+
+```text
+     visits 0 ░▒▓█ 100
+day
+Mon ┤  ░░░░░░▒▒▓▓█████▓▓▒▒░░░
+Tue ┤  ░░░░░░▒▒▓▓█████▓▓▒▒░░░
+Wed ┤  ░░░░░░▒▒▓▓█████▓▓▒▒░░░
+Thu ┤  ░░░░░░▒▒▓▓█████▓▓▒▒░░░
+Fri ┤  ░░░░░░▒▒▓▓█████▓▓▒▒░░░
+Sat ┤   ░░░░░░░▒▒▒▒▒▒▒▒▒░░░░░
+Sun ┤   ░░░░░░░▒▒▒▒▒▒▒▒▒░░░░░
+    └┬─────┬─────┬─────┬─────
+     0     6    12    18
+               hour
+```
+
+Add `chart_charset = 'ascii'` when you need plain 7-bit ASCII output (for logs, CI artifacts, or terminals without Unicode support):
+
+```text
+     visits 0 .:-=+*#%@ 100
+day
+Mon +  ....::-=*#%@@@%#*=-::.
+Tue +  ....::-=*#%@@@%#*=-::.
+Wed +  ....::-=*#%@@@%#*=-::.
+Thu +  ....::-=*#%@@@%#*=-::.
+Fri +  ....::-=*#%@@@%#*=-::.
+Sat +   .....::-==+++==-::...
+Sun +   .....::-==+++==-::...
+    ++-----+-----+-----+-----
+     0     6    12    18
+               hour
+```
+
+Omit value columns to count rows per tile instead:
+
+```sql
+SELECT x, y
+FROM events
+SETTINGS chart_kind = 'heatmap', chart_heatmap_bins = 32
+FORMAT chart;
+```
+
+## Column Role Detection and Overrides
+
+CoordinatorDB assigns result columns to chart roles automatically based on column position and data type, and lets you override any role with `SETTINGS`.
+
+### Standard Charts (`auto`, `line`, `bar`, `scatter`)
+
+- **Single numeric column**: When a query returns one numeric column and neither `chart_x_column` nor `chart_series_column` is set, CoordinatorDB uses synthetic 1-based row numbers (`1, 2, 3, ...`) on the X axis and plots the column on the Y axis.
+- **X axis (`chart_x_column`)**: Defaults to the first column not claimed by `chart_y_columns` or `chart_series_column`. `Date`, `Date32`, `DateTime`, and `DateTime64` columns become time axes; numbers and `Decimal` become numeric axes; all other types become categorical axes.
+- **Series (`chart_series_column`)**: Defaults to the single remaining non-numeric column, if one exists. If multiple non-numeric columns remain, specify `chart_x_column`, `chart_y_columns`, or `chart_series_column` explicitly to resolve the ambiguity.
+- **Y axis (`chart_y_columns`)**: A comma-separated list of numeric columns. Defaults to all remaining numeric columns. When both `chart_series_column` and multiple Y columns are present, legend entries are labeled `series (column)`.
+- `chart_value_columns` is rejected unless `chart_kind = 'heatmap'`.
+
+### Heatmaps (`chart_kind = 'heatmap'`)
+
+- **X axis (`chart_x_column`)**: Defaults to the first unclaimed numeric or date/time column (required).
+- **Y axis (`chart_y_columns`)**: Accepts at most one column; defaults to the first remaining unclaimed column (optional—omitting it produces a 1D horizontal stripe).
+- **Tile weights (`chart_value_columns`)**: A comma-separated list of non-negative numeric columns; defaults to all remaining unclaimed numeric columns (optional—omitting it counts rows per tile). Negative values raise `INVALID_ARGUMENT`.
+- **Series (`chart_series_column`)**: Defaults to the single remaining unclaimed non-numeric column for multi-series color mixing.
+
+### Handling Missing or Out-of-Range Values
+
+Rows with `NULL`, `NaN`, infinite, or extreme (`|v| > 1e300`) numeric/time X values—or rows with no valid Y/value entries—are skipped without creating empty categories or series. `NULL` values in categorical axes or series columns are labeled `'NULL'`.
+
+## Output Representations
+
+Control rendering with `chart_render`:
+
+- **`'auto'` (default)**: Emits terminal text when stdout is an interactive terminal (TTY), and standalone SVG when output is redirected to a file, piped, or returned over HTTP.
+- **`'text'`**: Renders compact terminal charts using Unicode by default (`chart_charset = 'unicode'`) or plain ASCII (`chart_charset = 'ascii'`):
+  - Line and scatter plots use 2×4 Unicode Braille sub-cells (or 1×2 `.` / `'` / `:` cells in ASCII mode).
+  - Bar charts use Unicode eighth-blocks (`▏`–`█` horizontally, `▁`–`█` vertically) or ASCII bars.
+  - Heatmaps render one character per bin using 24-bit ANSI background colors when color is active, or a Unicode shade ramp (`░▒▓█`) / ASCII density ramp (`.:-=+*#%@`) in monochrome mode.
+  - `chart_color = 'auto'` enables 24-bit ANSI color on interactive terminals and turns it off on pipes and files; use `'on'` or `'off'` to override.
+  - When `chart_text_cols = 0` or `chart_text_rows = 0`, dimensions adapt to the detected terminal size (falling back to `80×24` when terminal dimensions are unavailable).
+  - Empty query results emit no output in text mode.
+- **`'svg'`**: Produces a self-contained, zero-script SVG document ready for browsers, reports, and HTML embeds:
+  - Includes embedded CSS supporting both light and dark themes automatically via `@media (prefers-color-scheme: dark)`.
+  - Attaches native `<title>` hover tooltips to plotted marks and labels series with CSS classes (`m0`, `m1`, ... for marks and `k0`, `k1`, ... for legend items).
+  - Defaults to `800×400` px when `chart_svg_width = 0` and `chart_svg_height = 0`, auto-expanding when necessary to keep dense vertical bars or many categorical heatmap rows readable.
+  - Decimates very dense line polylines (> 8,000 points) per pixel column (preserving min/max peaks) so exported SVGs stay compact and responsive.
+  - Empty query results produce a minimal valid SVG containing a centered `"No data"` message.
+
+Force ASCII monochrome text output when piping to logs or pasting into Markdown:
+
+```bash
+coordinator-db --query \
+  "SELECT month, revenue FROM monthly_sales ORDER BY month
+   SETTINGS chart_render = 'text', chart_charset = 'ascii', chart_color = 'off', chart_text_cols = 72
+   FORMAT chart"
+```
+
+## Settings
+
+All 15 chart settings can be set per statement with `SETTINGS`, per session with `SET`, via CLI flags (`--chart_kind bar`), or as HTTP query parameters (`?chart_kind=bar`). Enum values are matched case-insensitively.
+
+| Setting | Type | Default | Description |
+| --- | --- | --- | --- |
+| `chart_kind` | enum | `'auto'` | Chart type: `'auto'`, `'line'`, `'bar'`, `'scatter'`, or `'heatmap'`. |
+| `chart_render` | enum | `'auto'` | Output renderer: `'auto'` (text on TTY, SVG otherwise), `'text'`, or `'svg'`. |
+| `chart_x_column` | string | `''` | Explicit X-axis column name (auto-detected when empty). |
+| `chart_y_columns` | string | `''` | Comma-separated Y-axis column name(s) (auto-detected when empty; at most one column for `heatmap`). |
+| `chart_series_column` | string | `''` | Column name used to split rows into named series (auto-detected when empty). |
+| `chart_value_columns` | string | `''` | Comma-separated non-negative numeric value column(s) for `heatmap` tile weights (counts rows when empty). |
+| `chart_heading` | string | `''` | Optional chart title rendered above the plot area. |
+| `chart_text_cols` | integer (`>= 0`) | `0` | Text chart width in terminal columns (`0` = auto-detect terminal width, fallback `80`). |
+| `chart_text_rows` | integer (`>= 0`) | `0` | Text chart height in terminal rows (`0` = auto-size from terminal height, fallback `24`). |
+| `chart_svg_width` | integer (`>= 0`) | `0` | SVG canvas width in pixels (`0` = `800`). |
+| `chart_svg_height` | integer (`>= 0`) | `0` | SVG canvas height in pixels (`0` = `400`). |
+| `chart_heatmap_bins` | integer (`>= 0`) | `0` | Target bin count for heatmap binning (`0` = auto based on canvas or terminal size). |
+| `max_chart_rows` | integer (`>= 0`) | `1000000` | Maximum result rows ingested by the `chart` format (`0` = unlimited; raises `SQL_LIMIT_EXCEEDED`). |
+| `chart_color` | enum | `'auto'` | ANSI color mode for text charts: `'auto'` (color on TTY), `'on'`, or `'off'`. |
+| `chart_charset` | enum | `'unicode'` | Glyph set for text charts: `'unicode'` (Braille and block characters) or `'ascii'`. |
+
+## Limits and Notes
+
+- **Row limit**: By default, `chart` accepts up to `1,000,000` input rows (`max_chart_rows`). Aggregate large datasets in SQL first or raise/disable the cap with `SETTINGS max_chart_rows = 0`.
+- **Series limit**: At most `100` distinct series per chart (`SQL_LIMIT_EXCEEDED` when exceeded).
+- **Bar limit**: At most `10,000` total bars in a bar chart (`SQL_LIMIT_EXCEEDED` when exceeded).
+- **Heatmap category rows**: At most `1,000` distinct categorical Y rows in a heatmap (`SQL_LIMIT_EXCEEDED` when exceeded).
+- **Streaming and append**: `chart` buffers coordinates until query completion to compute axis scales and ticks, so it does not support append mode (`supports_append = false`).

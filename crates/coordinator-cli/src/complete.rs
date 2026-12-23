@@ -904,6 +904,11 @@ mod tests {
             );
         }
         assert_eq!(candidates(&mut db, "SELECT 1 FORMAT jso^"), ["json_lines"]);
+        assert_eq!(candidates(&mut db, "SELECT 1 FORMAT cha^"), ["chart"]);
+        assert_eq!(
+            candidates(&mut db, "INSERT INTO users FORMAT cha^"),
+            Vec::<String>::new()
+        );
         assert_eq!(
             candidates(&mut db, "SELECT 1 FORMAT one^"),
             ["one_field_per_line"]
@@ -969,6 +974,26 @@ mod tests {
                 "messagepack_",
                 vec!["messagepack_columns_per_row", "messagepack_uuid_format"],
             ),
+            (
+                "chart_",
+                vec![
+                    "chart_charset",
+                    "chart_color",
+                    "chart_heading",
+                    "chart_heatmap_bins",
+                    "chart_kind",
+                    "chart_render",
+                    "chart_series_column",
+                    "chart_svg_height",
+                    "chart_svg_width",
+                    "chart_text_cols",
+                    "chart_text_rows",
+                    "chart_value_columns",
+                    "chart_x_column",
+                    "chart_y_columns",
+                ],
+            ),
+            ("max_chart_", vec!["max_chart_rows"]),
         ] {
             for sql in [
                 format!("SET {prefix}^"),

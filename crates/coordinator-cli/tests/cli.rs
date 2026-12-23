@@ -8198,3 +8198,247 @@ fn http_session_close_expiry_ownership_and_state_persistence() {
         "0\n"
     );
 }
+
+#[test]
+fn chart_piped_cli_renders_svg_by_default_and_supports_text_and_heatmap_settings() {
+    let server = Server::new();
+    let base_query = "SELECT number AS x, number * 10 AS y FROM numbers(5)";
+
+    // Piped stdout with default chart_render = 'auto' emits standalone SVG.
+    for output in [
+        server.client(&format!("{base_query} FORMAT chart\n")),
+        server.client(&format!("{base_query} FORMAT cHaRt\n")),
+        run(
+            BINARY.as_ref(),
+            &[
+                "--query",
+                base_query,
+                "--format",
+                "chart",
+                "--tcp",
+                &native(&server.address),
+            ],
+            "",
+        ),
+        run(
+            BINARY.as_ref(),
+            &[
+                "--query",
+                base_query,
+                "--output-format",
+                "chart",
+                "--tcp",
+                &native(&server.address),
+            ],
+            "",
+        ),
+    ] {
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        let svg = String::from_utf8(output.stdout).expect("chart SVG is valid UTF-8");
+        assert!(
+            svg.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\""),
+            "{svg}"
+        );
+        assert!(svg.trim_end().ends_with("</svg>"), "{svg}");
+    }
+
+    // Explicit text mode with ASCII charset, color off, fixed dimensions, and heading.
+    let text_out = server.client(
+        "SELECT number AS x, number * 10 AS y FROM numbers(5) \
+         SETTINGS chart_render = 'text', chart_charset = 'ascii', chart_color = 'off', \
+         chart_text_cols = 60, chart_text_rows = 12, chart_heading = 'Demo' FORMAT chart\n",
+    );
+    assert!(text_out.status.success(), "{text_out:?}");
+    assert!(text_out.stderr.is_empty(), "{text_out:?}");
+    let text = String::from_utf8(text_out.stdout).expect("chart text is valid UTF-8");
+    assert!(!text.starts_with("<svg"), "{text}");
+    assert!(text.is_ascii(), "expected pure ASCII chart:\n{text}");
+    assert!(text.contains("Demo"), "missing heading in:\n{text}");
+    assert!(!text.contains("\x1b["), "unexpected ANSI escape:\n{text}");
+
+    // End-to-end heatmap with explicit X, Y, value columns, bins, SVG dimensions, and row limit.
+    let heatmap_out = server.client(
+        "SELECT number AS x, number % 5 AS y, number + 1 AS v FROM numbers(25) \
+         SETTINGS chart_kind = 'heatmap', chart_x_column = 'x', chart_y_columns = 'y', \
+         chart_value_columns = 'v', chart_heatmap_bins = 20, chart_svg_width = 600, \
+         chart_svg_height = 300, max_chart_rows = 100 FORMAT chart\n",
+    );
+    assert!(heatmap_out.status.success(), "{heatmap_out:?}");
+    assert!(heatmap_out.stderr.is_empty(), "{heatmap_out:?}");
+    let heatmap_svg = String::from_utf8(heatmap_out.stdout).expect("heatmap SVG is valid UTF-8");
+    assert!(heatmap_svg.starts_with("<svg "), "{heatmap_svg}");
+    assert!(
+        heatmap_svg.contains("width=\"600\"") && heatmap_svg.contains("height=\"300\""),
+        "{heatmap_svg}"
+    );
+    assert!(heatmap_svg.trim_end().ends_with("</svg>"), "{heatmap_svg}");
+}
+
+#[test]
+fn chart_http_sets_svg_and_text_content_types() {
+    let server = Server::new();
+
+    // Default chart_render = 'auto' returns image/svg+xml and an SVG body.
+    let svg_resp = http_with_body(
+        &server.http_address,
+        "POST",
+        "/",
+        None,
+        b"SELECT number AS x, number * 10 AS y FROM numbers(5) FORMAT chart",
+    );
+    assert_eq!(svg_resp.status, 200);
+    assert_eq!(
+        svg_resp.headers.get("content-type").map(String::as_str),
+        Some("image/svg+xml; charset=UTF-8")
+    );
+    let svg_body = svg_resp.text();
+    assert!(svg_body.starts_with("<svg "), "{svg_body}");
+    assert!(svg_body.trim_end().ends_with("</svg>"), "{svg_body}");
+
+    // SQL SETTINGS chart_render = 'text' switches Content-Type to text/plain and returns text.
+    let text_sql_resp = http_with_body(
+        &server.http_address,
+        "POST",
+        "/",
+        None,
+        b"SELECT number AS x, number * 10 AS y FROM numbers(5) SETTINGS chart_render = 'text', chart_charset = 'ascii', chart_color = 'off', chart_heading = 'HTTP Text' FORMAT chart",
+    );
+    assert_eq!(text_sql_resp.status, 200);
+    assert_eq!(
+        text_sql_resp
+            .headers
+            .get("content-type")
+            .map(String::as_str),
+        Some("text/plain; charset=UTF-8")
+    );
+    let text_sql_body = text_sql_resp.text();
+    assert!(!text_sql_body.starts_with("<svg"), "{text_sql_body}");
+    assert!(text_sql_body.is_ascii(), "{text_sql_body}");
+    assert!(text_sql_body.contains("HTTP Text"), "{text_sql_body}");
+
+    // URL query parameter ?chart_render=text also selects text/plain and renders text.
+    let text_param_resp = http_with_body(
+        &server.http_address,
+        "POST",
+        "/?chart_render=text&chart_charset=ascii&chart_color=off",
+        None,
+        b"SELECT number AS x, number * 10 AS y FROM numbers(5) FORMAT chart",
+    );
+    assert_eq!(text_param_resp.status, 200);
+    assert_eq!(
+        text_param_resp
+            .headers
+            .get("content-type")
+            .map(String::as_str),
+        Some("text/plain; charset=UTF-8")
+    );
+    let text_param_body = text_param_resp.text();
+    assert!(!text_param_body.starts_with("<svg"), "{text_param_body}");
+    assert!(text_param_body.is_ascii(), "{text_param_body}");
+}
+
+#[test]
+fn chart_cli_flags_configure_rendering_and_enforce_row_limit() {
+    let server = Server::new();
+    let addr = native(&server.address);
+
+    // CLI flags for text chart rendering.
+    let text_out = run(
+        BINARY.as_ref(),
+        &[
+            "--query",
+            "SELECT number AS x, number * 2 AS y FROM numbers(5)",
+            "--format",
+            "chart",
+            "--chart_kind",
+            "line",
+            "--chart_render",
+            "text",
+            "--chart_charset",
+            "ascii",
+            "--chart_color",
+            "off",
+            "--chart_text_cols",
+            "60",
+            "--chart_text_rows",
+            "12",
+            "--chart_heading",
+            "FlagChart",
+            "--chart_x_column",
+            "x",
+            "--chart_y_columns",
+            "y",
+            "--max_chart_rows",
+            "100",
+            "--tcp",
+            &addr,
+        ],
+        "",
+    );
+    assert!(text_out.status.success(), "{text_out:?}");
+    assert!(text_out.stderr.is_empty(), "{text_out:?}");
+    let text = String::from_utf8(text_out.stdout).expect("chart text is valid UTF-8");
+    assert!(!text.starts_with("<svg"), "{text}");
+    assert!(text.is_ascii(), "{text}");
+    assert!(text.contains("FlagChart"), "{text}");
+
+    // CLI flags for heatmap SVG rendering.
+    let heatmap_out = run(
+        BINARY.as_ref(),
+        &[
+            "--query",
+            "SELECT number AS x, number % 4 AS y, number + 1 AS v FROM numbers(12)",
+            "--format",
+            "chart",
+            "--chart_kind",
+            "heatmap",
+            "--chart_render",
+            "svg",
+            "--chart_x_column",
+            "x",
+            "--chart_y_columns",
+            "y",
+            "--chart_value_columns",
+            "v",
+            "--chart_heatmap_bins",
+            "10",
+            "--chart_svg_width",
+            "500",
+            "--chart_svg_height",
+            "250",
+            "--max_chart_rows",
+            "100",
+            "--tcp",
+            &addr,
+        ],
+        "",
+    );
+    assert!(heatmap_out.status.success(), "{heatmap_out:?}");
+    assert!(heatmap_out.stderr.is_empty(), "{heatmap_out:?}");
+    let svg = String::from_utf8(heatmap_out.stdout).expect("heatmap SVG is valid UTF-8");
+    assert!(svg.starts_with("<svg "), "{svg}");
+    assert!(
+        svg.contains("width=\"500\"") && svg.contains("height=\"250\""),
+        "{svg}"
+    );
+
+    // Exceeding --max_chart_rows reports SQL_LIMIT_EXCEEDED and exits non-zero.
+    let limited = run(
+        BINARY.as_ref(),
+        &[
+            "--query",
+            "SELECT number AS x, number AS y FROM numbers(10)",
+            "--format",
+            "chart",
+            "--max_chart_rows",
+            "2",
+            "--tcp",
+            &addr,
+        ],
+        "",
+    );
+    assert!(!limited.status.success(), "{limited:?}");
+    let stderr = String::from_utf8_lossy(&limited.stderr);
+    assert!(stderr.contains("SQL_LIMIT_EXCEEDED"), "{stderr}");
+}

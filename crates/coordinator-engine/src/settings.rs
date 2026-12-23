@@ -10,7 +10,8 @@
 
 use coordinator_exec::{QuerySettings, Runtime, VectorFilterStrategy};
 use coordinator_fileformat::options::{
-    ArrowCompression, FormatOptions, MessagePackUuidFormat, ParquetCompression, RegexpValueFormat,
+    ArrowCompression, ChartCharset, ChartColor, ChartKind, ChartRender, FormatOptions,
+    MessagePackUuidFormat, ParquetCompression, RegexpValueFormat,
 };
 use coordinator_sql::{Literal, NumberLiteral, NumberValue, Setting, Statement};
 use coordinator_types::{Error, ErrorCode, Result};
@@ -142,6 +143,66 @@ pub const QUERY_SETTINGS: &[QuerySettingDescriptor] = &[
     QuerySettingDescriptor {
         name: "xlsx_skip_empty_rows",
         kind: QuerySettingKind::Boolean,
+    },
+    QuerySettingDescriptor {
+        name: "chart_kind",
+        kind: QuerySettingKind::Enum(ChartKind::NAMES),
+    },
+    QuerySettingDescriptor {
+        name: "chart_render",
+        kind: QuerySettingKind::Enum(ChartRender::NAMES),
+    },
+    QuerySettingDescriptor {
+        name: "chart_x_column",
+        kind: QuerySettingKind::String,
+    },
+    QuerySettingDescriptor {
+        name: "chart_y_columns",
+        kind: QuerySettingKind::String,
+    },
+    QuerySettingDescriptor {
+        name: "chart_series_column",
+        kind: QuerySettingKind::String,
+    },
+    QuerySettingDescriptor {
+        name: "chart_value_columns",
+        kind: QuerySettingKind::String,
+    },
+    QuerySettingDescriptor {
+        name: "chart_heading",
+        kind: QuerySettingKind::String,
+    },
+    QuerySettingDescriptor {
+        name: "chart_text_cols",
+        kind: INTEGER,
+    },
+    QuerySettingDescriptor {
+        name: "chart_text_rows",
+        kind: INTEGER,
+    },
+    QuerySettingDescriptor {
+        name: "chart_svg_width",
+        kind: INTEGER,
+    },
+    QuerySettingDescriptor {
+        name: "chart_svg_height",
+        kind: INTEGER,
+    },
+    QuerySettingDescriptor {
+        name: "chart_heatmap_bins",
+        kind: INTEGER,
+    },
+    QuerySettingDescriptor {
+        name: "max_chart_rows",
+        kind: INTEGER,
+    },
+    QuerySettingDescriptor {
+        name: "chart_color",
+        kind: QuerySettingKind::Enum(ChartColor::NAMES),
+    },
+    QuerySettingDescriptor {
+        name: "chart_charset",
+        kind: QuerySettingKind::Enum(ChartCharset::NAMES),
     },
     QuerySettingDescriptor {
         name: "hnsw_candidate_list_size_for_search",
@@ -594,6 +655,21 @@ impl SqlEngine {
         changed_format!(xlsx_range);
         changed_format!(xlsx_header);
         changed_format!(xlsx_skip_empty_rows);
+        changed_format!(chart_kind);
+        changed_format!(chart_render);
+        changed_format!(chart_x_column);
+        changed_format!(chart_y_columns);
+        changed_format!(chart_series_column);
+        changed_format!(chart_value_columns);
+        changed_format!(chart_heading);
+        changed_format!(chart_text_cols);
+        changed_format!(chart_text_rows);
+        changed_format!(chart_svg_width);
+        changed_format!(chart_svg_height);
+        changed_format!(chart_heatmap_bins);
+        changed_format!(max_chart_rows);
+        changed_format!(chart_color);
+        changed_format!(chart_charset);
         if let Some(ref mode) = current.distributed_execution_mode
             && (forced("distributed_execution_mode")
                 || current.distributed_execution_mode != defaults.distributed_execution_mode)
@@ -905,6 +981,33 @@ fn apply_format_setting(options: &mut FormatOptions, setting: &Setting) -> Resul
         "xlsx_range" => options.xlsx_range = text(setting)?.to_owned(),
         "xlsx_header" => options.xlsx_header = boolean(setting)?,
         "xlsx_skip_empty_rows" => options.xlsx_skip_empty_rows = boolean(setting)?,
+        "chart_kind" => {
+            options.chart_kind = ChartKind::from_name(text(setting)?)
+                .ok_or_else(|| enum_error(setting, ChartKind::NAMES))?;
+        }
+        "chart_render" => {
+            options.chart_render = ChartRender::from_name(text(setting)?)
+                .ok_or_else(|| enum_error(setting, ChartRender::NAMES))?;
+        }
+        "chart_x_column" => options.chart_x_column = text(setting)?.to_owned(),
+        "chart_y_columns" => options.chart_y_columns = text(setting)?.to_owned(),
+        "chart_series_column" => options.chart_series_column = text(setting)?.to_owned(),
+        "chart_value_columns" => options.chart_value_columns = text(setting)?.to_owned(),
+        "chart_heading" => options.chart_heading = text(setting)?.to_owned(),
+        "chart_text_cols" => options.chart_text_cols = integer(setting, 0)?,
+        "chart_text_rows" => options.chart_text_rows = integer(setting, 0)?,
+        "chart_svg_width" => options.chart_svg_width = integer(setting, 0)?,
+        "chart_svg_height" => options.chart_svg_height = integer(setting, 0)?,
+        "chart_heatmap_bins" => options.chart_heatmap_bins = integer(setting, 0)?,
+        "max_chart_rows" => options.max_chart_rows = integer(setting, 0)?,
+        "chart_color" => {
+            options.chart_color = ChartColor::from_name(text(setting)?)
+                .ok_or_else(|| enum_error(setting, ChartColor::NAMES))?;
+        }
+        "chart_charset" => {
+            options.chart_charset = ChartCharset::from_name(text(setting)?)
+                .ok_or_else(|| enum_error(setting, ChartCharset::NAMES))?;
+        }
         _ => return Ok(false),
     }
     Ok(true)
@@ -1420,5 +1523,102 @@ mod tests {
         assert!(!db.rt.query_settings().async_insert);
         assert!(db.rt.query_settings().wait_for_async_insert);
         assert_eq!(db.rt.query_settings().async_insert_busy_timeout_ms, 50);
+    }
+
+    #[test]
+    fn chart_format_settings_validate_defaults_values_cli_and_errors() {
+        let changed = set(
+            QuerySettings::default(),
+            "chart_kind = 'Line', chart_render = 'SVG', chart_x_column = 'ts', \
+             chart_y_columns = 'p50,p99', chart_series_column = 'region', \
+             chart_value_columns = 'hits', chart_heading = 'Latency', \
+             chart_text_cols = 120, chart_text_rows = 30, chart_svg_width = 1024, \
+             chart_svg_height = 512, chart_heatmap_bins = 24, max_chart_rows = 0, \
+             chart_color = 'Off', chart_charset = 'ASCII'",
+        )
+        .unwrap();
+        let options = &changed.format_options;
+        assert_eq!(options.chart_kind, ChartKind::Line);
+        assert_eq!(options.chart_render, ChartRender::Svg);
+        assert_eq!(options.chart_x_column, "ts");
+        assert_eq!(options.chart_y_columns, "p50,p99");
+        assert_eq!(options.chart_series_column, "region");
+        assert_eq!(options.chart_value_columns, "hits");
+        assert_eq!(options.chart_heading, "Latency");
+        assert_eq!(options.chart_text_cols, 120);
+        assert_eq!(options.chart_text_rows, 30);
+        assert_eq!(options.chart_svg_width, 1024);
+        assert_eq!(options.chart_svg_height, 512);
+        assert_eq!(options.chart_heatmap_bins, 24);
+        assert_eq!(options.max_chart_rows, 0);
+        assert_eq!(options.chart_color, ChartColor::Off);
+        assert_eq!(options.chart_charset, ChartCharset::Ascii);
+
+        for (list, domain) in [
+            ("chart_kind = 'pie'", "one of"),
+            ("chart_render = 'png'", "one of"),
+            ("chart_color = 'always'", "one of"),
+            ("chart_charset = 'latin1'", "one of"),
+            ("chart_x_column = 1", "a string"),
+            ("chart_y_columns = 1", "a string"),
+            ("chart_series_column = 1", "a string"),
+            ("chart_value_columns = 1", "a string"),
+            ("chart_heading = 1", "a string"),
+            ("chart_text_cols = -1", "an integer from 0"),
+            ("chart_text_rows = -1", "an integer from 0"),
+            ("chart_svg_width = -1", "an integer from 0"),
+            ("chart_svg_height = -1", "an integer from 0"),
+            ("chart_heatmap_bins = -1", "an integer from 0"),
+            ("max_chart_rows = -1", "an integer from 0"),
+        ] {
+            let error = set(QuerySettings::default(), list).unwrap_err();
+            assert_eq!(error.error_code(), ErrorCode::InvalidSettingValue, "{list}");
+            assert!(error.message().contains(domain), "{list}: {error}");
+        }
+
+        for (name, value) in [
+            ("chart_kind", "heatmap"),
+            ("chart_render", "text"),
+            ("chart_x_column", "day"),
+            ("chart_y_columns", "total"),
+            ("chart_series_column", "group"),
+            ("chart_value_columns", "val"),
+            ("chart_heading", "Daily Totals"),
+            ("chart_text_cols", "80"),
+            ("chart_text_rows", "24"),
+            ("chart_svg_width", "800"),
+            ("chart_svg_height", "400"),
+            ("chart_heatmap_bins", "16"),
+            ("max_chart_rows", "50000"),
+            ("chart_color", "on"),
+            ("chart_charset", "unicode"),
+        ] {
+            assert!(is_query_setting(name), "{name}");
+            let setting = parse_query_setting(name, value).unwrap();
+            let mut options = FormatOptions::default();
+            assert!(
+                apply_format_setting(&mut options, &setting).unwrap(),
+                "{name}"
+            );
+        }
+
+        for (name, bad) in [
+            ("chart_kind", "pie"),
+            ("chart_render", "canvas"),
+            ("chart_color", "yes"),
+            ("chart_charset", "utf8"),
+            ("chart_text_cols", "-1"),
+            ("chart_text_rows", "abc"),
+            ("chart_svg_width", "-10"),
+            ("chart_svg_height", "1.5"),
+            ("chart_heatmap_bins", "-2"),
+            ("max_chart_rows", "-1"),
+        ] {
+            assert_eq!(
+                parse_query_setting(name, bad).unwrap_err().error_code(),
+                ErrorCode::InvalidSettingValue,
+                "{name}={bad}"
+            );
+        }
     }
 }

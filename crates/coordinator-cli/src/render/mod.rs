@@ -5,11 +5,10 @@ use crate::protocol::{ResultSet, Rows};
 use coordinator_fileformat::input::InputColumn;
 use coordinator_fileformat::options::FormatOptions;
 use coordinator_fileformat::output::{OutputSink, SeekableOutputSink};
-use coordinator_output::{BatchSource, OwnedBatch};
+use coordinator_output::{BatchSource, OwnedBatch, TerminalContext};
 use coordinator_types::Result;
 #[cfg(test)]
 use coordinator_types::Value;
-use std::io;
 
 pub use coordinator_output::Format;
 
@@ -71,17 +70,105 @@ impl BatchSource for NativeSource<'_, '_> {
     }
 }
 
-/** Render a decoded native result through the shared output implementation. */
+/**
+ * Detect output terminal capabilities for TTY-aware output formats such as `chart`.
+ *
+ * When `is_terminal` is true on Unix targets, queries the kernel window size on
+ * `STDOUT_FILENO` via `TIOCGWINSZ`; zero dimensions or failed ioctls fall back to `None`.
+ *
+ * # Returns
+ *
+ * A [`TerminalContext`] carrying `is_terminal` and any detected `(cols, rows)` dimensions.
+ */
+pub fn detect_terminal_context(is_terminal: bool) -> TerminalContext {
+    if !is_terminal {
+        return TerminalContext {
+            is_terminal: false,
+            cols: None,
+            rows: None,
+        };
+    }
+    let (cols, rows) = query_terminal_size();
+    TerminalContext {
+        is_terminal: true,
+        cols,
+        rows,
+    }
+}
+
+#[cfg(unix)]
+fn query_terminal_size() -> (Option<usize>, Option<usize>) {
+    let mut ws = std::mem::MaybeUninit::<libc::winsize>::zeroed();
+    // SAFETY: `TIOCGWINSZ` writes a `libc::winsize` struct to the provided pointer.
+    let rc = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, ws.as_mut_ptr()) };
+    if rc != 0 {
+        return (None, None);
+    }
+    // SAFETY: `ioctl` succeeded and initialized `ws`.
+    let ws = unsafe { ws.assume_init() };
+    let cols = (ws.ws_col > 0).then_some(usize::from(ws.ws_col));
+    let rows = (ws.ws_row > 0).then_some(usize::from(ws.ws_row));
+    (cols, rows)
+}
+
+#[cfg(not(unix))]
+fn query_terminal_size() -> (Option<usize>, Option<usize>) {
+    (None, None)
+}
+
+/**
+ * Render a decoded native result through the shared output implementation.
+ *
+ * Interactive rendering (`Style::Bold`) probes stdout terminal dimensions so TTY-aware
+ * formats such as `chart` render terminal text sized to the current window; `Style::Plain`
+ * treats stdout as non-terminal so piped or redirected output renders standalone SVG.
+ *
+ * # Errors
+ *
+ * Preserves format, validation, limit, and `IO_ERROR` codes from the output renderer.
+ */
 pub fn render(
     result: &ResultSet<'_>,
     format: Format,
     style: Style,
     options: &FormatOptions,
     out: &mut dyn OutputSink,
-) -> io::Result<()> {
-    coordinator_output::render(&mut NativeSource::new(result), format, style, options, out)
-        .map(|_| ())
-        .map_err(io::Error::other)
+) -> Result<()> {
+    render_with_terminal(
+        result,
+        format,
+        style,
+        options,
+        matches!(style, Style::Bold),
+        out,
+    )
+}
+
+/**
+ * Render a decoded native result with an explicit terminal flag for TTY-aware formats.
+ *
+ * # Errors
+ *
+ * Preserves format, validation, limit, and `IO_ERROR` codes from the output renderer.
+ */
+pub fn render_with_terminal(
+    result: &ResultSet<'_>,
+    format: Format,
+    style: Style,
+    options: &FormatOptions,
+    is_terminal: bool,
+    out: &mut dyn OutputSink,
+) -> Result<()> {
+    let terminal = detect_terminal_context(is_terminal);
+    coordinator_output::render_with_terminal(
+        &mut NativeSource::new(result),
+        format,
+        style,
+        options,
+        terminal,
+        out,
+    )
+    .map(|_| ())
 }
 
 /** Render Arrow directly to a seekable destination, or use the shared sequential path. */
@@ -91,10 +178,9 @@ pub fn render_seekable(
     style: Style,
     options: &FormatOptions,
     out: &mut dyn SeekableOutputSink,
-) -> io::Result<()> {
+) -> Result<()> {
     coordinator_output::render_seekable(&mut NativeSource::new(result), format, style, options, out)
         .map(|_| ())
-        .map_err(io::Error::other)
 }
 
 #[cfg(test)]
@@ -142,8 +228,36 @@ fn rendered(
 
 #[cfg(test)]
 mod tests {
-    use super::{Format, Style, rendered};
+    use super::{Format, Style, TerminalContext, detect_terminal_context, rendered};
     use coordinator::Value;
+
+    #[test]
+    fn detect_terminal_context_disables_size_probe_for_non_terminals() {
+        assert_eq!(
+            detect_terminal_context(false),
+            TerminalContext {
+                is_terminal: false,
+                cols: None,
+                rows: None,
+            }
+        );
+    }
+
+    #[test]
+    fn chart_render_switches_between_svg_and_text_by_style() {
+        let rows = vec![
+            vec![Value::UInt64(1), Value::UInt64(10)],
+            vec![Value::UInt64(2), Value::UInt64(25)],
+        ];
+        let cols = &[("x", "UInt64"), ("y", "UInt64")];
+        let svg = rendered(cols, rows.clone(), Format::CHART, Style::Plain);
+        assert!(svg.starts_with("<svg "), "{svg}");
+        assert!(svg.trim_end().ends_with("</svg>"), "{svg}");
+
+        let text = rendered(cols, rows, Format::CHART, Style::Bold);
+        assert!(!text.starts_with("<svg"), "{text}");
+        assert!(!text.is_empty());
+    }
 
     #[test]
     fn native_batches_preserve_headers_and_record_numbers() {

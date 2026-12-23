@@ -1,6 +1,6 @@
 ---
 title: "CLI Output Formats"
-description: "Choose from 19 output formats with FORMAT, --format, --vertical, and understand terminal safety checks."
+description: "Choose from 20 output formats with FORMAT, --format, --vertical, and understand terminal safety checks."
 language: en
 navigation:
   label: "Output Formats"
@@ -8,7 +8,7 @@ navigation:
 
 # CLI Output Formats
 
-`coordinator-db` renders query results in 19 built-in formats. Interactive sessions default to `table`, while batch mode (`--query`, `--queries-file`, piped stdin) defaults to `tsv`.
+`coordinator-db` renders query results in 20 built-in formats. Interactive sessions default to `table`, while batch mode (`--query`, `--queries-file`, piped stdin) defaults to `tsv`.
 
 ## Format Precedence
 
@@ -19,7 +19,7 @@ From highest to lowest priority:
 3. CLI `--format <name>`, `--output-format <name>`, or `--vertical`
 4. Mode default (`table` for interactive, `tsv` for batch)
 
-## All 19 Output Formats
+## All 20 Output Formats
 
 Format names are matched case-insensitively (`json_lines` and `JSON_LINES` are identical).
 
@@ -29,6 +29,7 @@ Format names are matched case-insensitively (`json_lines` and `JSON_LINES` are i
 | `tsv` | Yes | Tab-separated values without a header row. |
 | `one_field_per_line` | Yes | Vertical `Row N:` blocks with one `column: value` per line. |
 | `json_lines` | Yes | One JSON object per line (NDJSON). |
+| `chart` | Yes | Line, bar, scatter, or heatmap chart (Unicode/ASCII text on TTY, standalone SVG when redirected or over HTTP). |
 | `tsv_with_column_names` | File / pipe only | TSV with a column-name header row. |
 | `tsv_with_column_names_and_types` | File / pipe only | TSV with column-name and SQL-type header rows. |
 | `csv` | File / pipe only | Comma-separated values without headers. |
@@ -47,9 +48,15 @@ Format names are matched case-insensitively (`json_lines` and `JSON_LINES` are i
 
 ## Terminal Safety Checks
 
-Only `table`, `tsv`, `one_field_per_line`, and `json_lines` can print directly to an interactive terminal. Redirect `stdout` to a file or pipe for binary or headered export formats:
+Only `table`, `tsv`, `one_field_per_line`, `json_lines`, and `chart` can print directly to an interactive terminal. Redirect `stdout` to a file or pipe for binary or headered export formats:
 
 ```bash
+# Render a chart directly in the terminal (Unicode text on TTY)
+coordinator-db --query "SELECT region, sum(amount) AS total FROM orders GROUP BY region ORDER BY total DESC FORMAT chart"
+
+# Export a standalone SVG chart to a file
+coordinator-db --query "SELECT day, sum(amount) AS revenue FROM orders GROUP BY day ORDER BY day SETTINGS chart_heading = 'Daily Revenue' FORMAT chart" > revenue.svg
+
 # Export CSV with headers
 coordinator-db --format csv_with_column_names --query "SELECT * FROM users ORDER BY id" > users.csv
 

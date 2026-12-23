@@ -52,7 +52,7 @@ use crate::protocol::{
     write_history_append_with_limit, write_history_load_with_limit, write_import_with_limit,
     write_insert_data, write_insert_end, write_insert_with_limit, write_query_settings_with_limit,
 };
-use crate::render::{Format, render, render_seekable};
+use crate::render::{Format, render, render_seekable, render_with_terminal};
 use crate::script::{ErrorPolicy, execute_script};
 use crate::summary::summary;
 use crate::{CliResult, PRODUCT, VERSION};
@@ -435,8 +435,12 @@ enum RenderDestination<'a> {
 
 impl<'a> RenderDestination<'a> {
     fn stdout() -> Self {
+        // On BSD/macOS, `lseek(0, SEEK_CUR)` succeeds on TTY character devices even though a
+        // terminal is not a seekable regular file; keep terminals on the streaming path so
+        // TTY-aware formats receive terminal context and dimensions.
         #[cfg(unix)]
-        if let Ok(mut file) = std::fs::OpenOptions::new().write(true).open("/dev/stdout")
+        if !io::stdout().is_terminal()
+            && let Ok(mut file) = std::fs::OpenOptions::new().write(true).open("/dev/stdout")
             && file.stream_position().is_ok()
         {
             return Self::Seekable(Box::new(file));
@@ -450,12 +454,14 @@ impl<'a> RenderDestination<'a> {
         format: Format,
         style: Style,
         options: &FormatOptions,
-    ) -> io::Result<()> {
+        is_terminal: bool,
+    ) -> CliResult<()> {
         match self {
             Self::Stream(out) => {
                 let mut out = BufWriter::new(&mut **out);
-                render(result, format, style, options, &mut out)?;
-                out.flush()
+                render_with_terminal(result, format, style, options, is_terminal, &mut out)?;
+                out.flush()?;
+                Ok(())
             }
             Self::Seekable(out) => render_seekable(result, format, style, options, &mut **out),
         }
@@ -1498,7 +1504,19 @@ fn submit(
                 );
                 return Ok(false);
             }
-            out.render_result(&result, format, style, statement.format_options)?;
+            if let Err(error) = out.render_result(
+                &result,
+                format,
+                style,
+                statement.format_options,
+                statement.stdout_terminal,
+            ) {
+                if error.error_code() == ErrorCode::IoError {
+                    return Err(error);
+                }
+                eprintln!("{}", OneLine(error));
+                return Ok(false);
+            }
             if output == Output::Interactive && format.is_tty_friendly() {
                 writeln!(out, "\n{}\n", summary(result.row_count, elapsed))?;
             }

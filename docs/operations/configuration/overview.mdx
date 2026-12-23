@@ -51,7 +51,7 @@ SETTINGS max_query_time = 30;
 | signup | 1 |
 :::
 
-## Query Settings Reference (All 47 Settings)
+## Query Settings Reference (All 62 Settings)
 
 ### Execution, Memory, and Mutations
 
@@ -121,6 +121,21 @@ SETTINGS max_query_time = 30;
 | `xlsx_range` | string | `''` | Optional A1 cell range (e.g. `'A1:D100'`) restricting `xlsx` input reads. |
 | `xlsx_header` | bool (`0` / `1`) | `1` | Treat first non-empty row as column names on `xlsx` input and write header on output. |
 | `xlsx_skip_empty_rows` | bool (`0` / `1`) | `1` | Skip empty rows while streaming an `xlsx` worksheet. |
+| `chart_kind` | enum | `'auto'` | Chart type for `FORMAT chart`: `'auto'`, `'line'`, `'bar'`, `'scatter'`, or `'heatmap'`. |
+| `chart_render` | enum | `'auto'` | Renderer for `FORMAT chart`: `'auto'` (text on TTY, SVG otherwise), `'text'`, or `'svg'`. |
+| `chart_x_column` | string | `''` | Explicit X-axis column name for `FORMAT chart` (auto-detected when empty). |
+| `chart_y_columns` | string | `''` | Comma-separated Y-axis column name(s) for `FORMAT chart` (auto-detected when empty; at most one for `heatmap`). |
+| `chart_series_column` | string | `''` | Column name used to split rows into named series in `FORMAT chart` (auto-detected when empty). |
+| `chart_value_columns` | string | `''` | Comma-separated non-negative numeric value column(s) for `heatmap` tile weights (counts rows when empty). |
+| `chart_heading` | string | `''` | Optional title rendered above the plot area in `FORMAT chart`. |
+| `chart_text_cols` | integer (`>= 0`) | `0` | Text chart width in terminal columns (`0` = auto / terminal width, fallback `80`). |
+| `chart_text_rows` | integer (`>= 0`) | `0` | Text chart height in terminal rows (`0` = auto from terminal height, fallback `24`). |
+| `chart_svg_width` | integer (`>= 0`) | `0` | SVG chart canvas width in pixels (`0` = `800`). |
+| `chart_svg_height` | integer (`>= 0`) | `0` | SVG chart canvas height in pixels (`0` = `400`). |
+| `chart_heatmap_bins` | integer (`>= 0`) | `0` | Target bin count for `heatmap` binning (`0` = auto). |
+| `max_chart_rows` | integer (`>= 0`) | `1000000` | Maximum input rows accepted by `FORMAT chart` (`0` = unlimited; raises `SQL_LIMIT_EXCEEDED`). |
+| `chart_color` | enum | `'auto'` | ANSI color mode for text charts: `'auto'` (color on TTY), `'on'`, or `'off'`. |
+| `chart_charset` | enum | `'unicode'` | Character set for text charts: `'unicode'` or `'ascii'`. |
 | `regexp_pattern` | string | `''` | Regular expression with capture groups for `regexp` input format. |
 | `regexp_value_format` | enum | `'Raw'` | Parser for captured groups in `regexp` input: `'CSV'`, `'JSON'`, `'Escaped'`, `'Quoted'`, or `'Raw'`. |
 | `regexp_skip_unmatched_lines` | bool (`0` / `1`) | `0` | Skip lines that do not match `regexp_pattern` instead of failing. |
