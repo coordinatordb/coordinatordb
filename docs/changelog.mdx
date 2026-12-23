@@ -20,21 +20,33 @@ All notable changes to CoordinatorDB are documented on this page. The format is 
 
   ### Added
 
-  - **Built-in `chart` output format (`FORMAT chart`) for terminal text and standalone SVG charts:**
-    - Added an output-only, TTY-friendly `chart` format (bringing the total to 23 built-in formats and 20 output formats) with automatic column-role detection, explicit role overrides, and support for four chart types:
+  - **Built-in `chart` output format (`FORMAT chart`) for Unicode terminal text and standalone SVG charts:**
+    - Added an output-only, TTY-friendly `chart` format (bringing the total to 23 built-in formats and 20 output formats) with automatic column-role detection, explicit role overrides, `'auto'` selection, and 15 chart types:
       - `line` — continuous series with automatic X sorting on numeric and date/time axes
+      - `area` — filled area under each series curve
+      - `stacked_area` — cumulatively stacked non-negative filled areas over X
+      - `step` — staircase transitions `(x_i, y_i) -> (x_{i+1}, y_i) -> (x_{i+1}, y_{i+1})`
       - `bar` — horizontal bars for categorical X axes and vertical grouped bars for numeric or date/time axes, summing duplicate X values per series
+      - `stacked_bar` — stacked non-negative horizontal (categorical X) or vertical (numeric/time X) bars
       - `scatter` — unlinked `(x, y)` point clouds
+      - `bubble` — three-variable `(x, y, size)` plots with non-negative bubble sizes and optional series grouping
+      - `histogram` — auto-binned numeric distributions (`chart_bins` or automatic Sturges / Freedman-Diaconis clamped to `5..40`) with optional stacked series
+      - `boxplot` — 5-number summary (`min`, `Q1`, `median`, `Q3`, `max`) box-and-whisker strips per group or numeric column
+      - `candlestick` — OHLC financial bars from `(x, open, high, low, close)` or 4 numeric columns
+      - `pie` — proportional non-negative shares of 100%, summing duplicate labels
+      - `donut` — proportional ring chart displaying the grand total alongside percentages
+      - `sparkline` — compact single-row trend strips per series with aligned `min`, `max`, and `last` summary values in wide or long query form
       - `heatmap` — 1D density stripes, 2D numeric/time binned grids, and categorical-row intensity maps counting rows or summing non-negative values
-    - Added automatic output selection (`chart_render = 'auto'`, rendering terminal text on TTY and standalone SVG on pipes, files, and HTTP):
-      - Terminal text output with Unicode Braille / eighth-block / shade glyphs or ASCII fallback, automatic terminal sizing, and optional 24-bit ANSI colors (`text/plain; charset=UTF-8` over HTTP when `chart_render = 'text'`)
+    - Added automatic output selection (`chart_render = 'auto'`, rendering Unicode text on TTY and standalone SVG on pipes, files, and HTTP):
+      - Pure-Unicode terminal text output with Braille, eighth-block, box-drawing, shade, circle, and candle glyphs, automatic terminal sizing, and optional 24-bit ANSI colors (`text/plain; charset=UTF-8` over HTTP when `chart_render = 'text'`)
       - Standalone zero-script SVG output (`image/svg+xml; charset=UTF-8`) with automatic light and dark themes (`@media (prefers-color-scheme: dark)`), native `<title>` hover tooltips, and polyline decimation for dense series
     - Added protective resource limits (`SQL_LIMIT_EXCEEDED`):
       - `1,000,000` input rows by default (`max_chart_rows`, `0` = unlimited)
-      - `100` distinct series per chart
-      - `10,000` total bars in a bar chart
-      - `1,000` distinct categorical Y rows in a heatmap
-    - Added 15 query settings (`SET` / `SETTINGS` / CLI flags / HTTP parameters, bringing the total to 62):
+      - `100` distinct series per chart (or distinct slices in `pie`/`donut`)
+      - `10,000` total bars in `bar`/`stacked_bar` or candles in `candlestick`
+      - `1,000` distinct categorical Y rows in `heatmap` or boxes in `boxplot`
+      - `1,000` maximum explicit bins in `histogram`
+    - Added 14 query settings (`SET` / `SETTINGS` / CLI flags / HTTP parameters, bringing the total to 61):
       - `chart_kind` (default `'auto'`)
       - `chart_render` (default `'auto'`)
       - `chart_x_column` (default `''`)
@@ -46,10 +58,9 @@ All notable changes to CoordinatorDB are documented on this page. The format is 
       - `chart_text_rows` (default `0`)
       - `chart_svg_width` (default `0`, renders at `800` px)
       - `chart_svg_height` (default `0`, renders at `400` px)
-      - `chart_heatmap_bins` (default `0`)
+      - `chart_bins` (default `0`, used by `heatmap` and `histogram`)
       - `max_chart_rows` (default `1000000`)
       - `chart_color` (default `'auto'`)
-      - `chart_charset` (default `'unicode'`)
     - Added the [Chart Format](./sql/formats/chart.mdx) guide and updated [CLI Output Formats](./clients/cli/output-formats.mdx) and [Configuration](./operations/configuration/overview.mdx).
 </Update>
 

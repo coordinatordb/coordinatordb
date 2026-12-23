@@ -10,8 +10,8 @@
 
 use coordinator_exec::{QuerySettings, Runtime, VectorFilterStrategy};
 use coordinator_fileformat::options::{
-    ArrowCompression, ChartCharset, ChartColor, ChartKind, ChartRender, FormatOptions,
-    MessagePackUuidFormat, ParquetCompression, RegexpValueFormat,
+    ArrowCompression, ChartColor, ChartKind, ChartRender, FormatOptions, MessagePackUuidFormat,
+    ParquetCompression, RegexpValueFormat,
 };
 use coordinator_sql::{Literal, NumberLiteral, NumberValue, Setting, Statement};
 use coordinator_types::{Error, ErrorCode, Result};
@@ -189,7 +189,7 @@ pub const QUERY_SETTINGS: &[QuerySettingDescriptor] = &[
         kind: INTEGER,
     },
     QuerySettingDescriptor {
-        name: "chart_heatmap_bins",
+        name: "chart_bins",
         kind: INTEGER,
     },
     QuerySettingDescriptor {
@@ -199,10 +199,6 @@ pub const QUERY_SETTINGS: &[QuerySettingDescriptor] = &[
     QuerySettingDescriptor {
         name: "chart_color",
         kind: QuerySettingKind::Enum(ChartColor::NAMES),
-    },
-    QuerySettingDescriptor {
-        name: "chart_charset",
-        kind: QuerySettingKind::Enum(ChartCharset::NAMES),
     },
     QuerySettingDescriptor {
         name: "hnsw_candidate_list_size_for_search",
@@ -666,10 +662,9 @@ impl SqlEngine {
         changed_format!(chart_text_rows);
         changed_format!(chart_svg_width);
         changed_format!(chart_svg_height);
-        changed_format!(chart_heatmap_bins);
+        changed_format!(chart_bins);
         changed_format!(max_chart_rows);
         changed_format!(chart_color);
-        changed_format!(chart_charset);
         if let Some(ref mode) = current.distributed_execution_mode
             && (forced("distributed_execution_mode")
                 || current.distributed_execution_mode != defaults.distributed_execution_mode)
@@ -998,15 +993,11 @@ fn apply_format_setting(options: &mut FormatOptions, setting: &Setting) -> Resul
         "chart_text_rows" => options.chart_text_rows = integer(setting, 0)?,
         "chart_svg_width" => options.chart_svg_width = integer(setting, 0)?,
         "chart_svg_height" => options.chart_svg_height = integer(setting, 0)?,
-        "chart_heatmap_bins" => options.chart_heatmap_bins = integer(setting, 0)?,
+        "chart_bins" => options.chart_bins = integer(setting, 0)?,
         "max_chart_rows" => options.max_chart_rows = integer(setting, 0)?,
         "chart_color" => {
             options.chart_color = ChartColor::from_name(text(setting)?)
                 .ok_or_else(|| enum_error(setting, ChartColor::NAMES))?;
-        }
-        "chart_charset" => {
-            options.chart_charset = ChartCharset::from_name(text(setting)?)
-                .ok_or_else(|| enum_error(setting, ChartCharset::NAMES))?;
         }
         _ => return Ok(false),
     }
@@ -1533,8 +1524,8 @@ mod tests {
              chart_y_columns = 'p50,p99', chart_series_column = 'region', \
              chart_value_columns = 'hits', chart_heading = 'Latency', \
              chart_text_cols = 120, chart_text_rows = 30, chart_svg_width = 1024, \
-             chart_svg_height = 512, chart_heatmap_bins = 24, max_chart_rows = 0, \
-             chart_color = 'Off', chart_charset = 'ASCII'",
+             chart_svg_height = 512, chart_bins = 24, max_chart_rows = 0, \
+             chart_color = 'Off'",
         )
         .unwrap();
         let options = &changed.format_options;
@@ -1549,16 +1540,35 @@ mod tests {
         assert_eq!(options.chart_text_rows, 30);
         assert_eq!(options.chart_svg_width, 1024);
         assert_eq!(options.chart_svg_height, 512);
-        assert_eq!(options.chart_heatmap_bins, 24);
+        assert_eq!(options.chart_bins, 24);
         assert_eq!(options.max_chart_rows, 0);
         assert_eq!(options.chart_color, ChartColor::Off);
-        assert_eq!(options.chart_charset, ChartCharset::Ascii);
+
+        for (kind_name, expected_kind) in [
+            ("area", ChartKind::Area),
+            ("stacked_bar", ChartKind::StackedBar),
+            ("stacked_area", ChartKind::StackedArea),
+            ("step", ChartKind::Step),
+            ("histogram", ChartKind::Histogram),
+            ("boxplot", ChartKind::Boxplot),
+            ("candlestick", ChartKind::Candlestick),
+            ("bubble", ChartKind::Bubble),
+            ("pie", ChartKind::Pie),
+            ("donut", ChartKind::Donut),
+            ("sparkline", ChartKind::Sparkline),
+        ] {
+            let updated = set(
+                QuerySettings::default(),
+                &format!("chart_kind = '{kind_name}'"),
+            )
+            .unwrap();
+            assert_eq!(updated.format_options.chart_kind, expected_kind);
+        }
 
         for (list, domain) in [
-            ("chart_kind = 'pie'", "one of"),
+            ("chart_kind = 'radar'", "one of"),
             ("chart_render = 'png'", "one of"),
             ("chart_color = 'always'", "one of"),
-            ("chart_charset = 'latin1'", "one of"),
             ("chart_x_column = 1", "a string"),
             ("chart_y_columns = 1", "a string"),
             ("chart_series_column = 1", "a string"),
@@ -1568,7 +1578,7 @@ mod tests {
             ("chart_text_rows = -1", "an integer from 0"),
             ("chart_svg_width = -1", "an integer from 0"),
             ("chart_svg_height = -1", "an integer from 0"),
-            ("chart_heatmap_bins = -1", "an integer from 0"),
+            ("chart_bins = -1", "an integer from 0"),
             ("max_chart_rows = -1", "an integer from 0"),
         ] {
             let error = set(QuerySettings::default(), list).unwrap_err();
@@ -1578,6 +1588,9 @@ mod tests {
 
         for (name, value) in [
             ("chart_kind", "heatmap"),
+            ("chart_kind", "candlestick"),
+            ("chart_kind", "stacked_bar"),
+            ("chart_kind", "sparkline"),
             ("chart_render", "text"),
             ("chart_x_column", "day"),
             ("chart_y_columns", "total"),
@@ -1588,10 +1601,9 @@ mod tests {
             ("chart_text_rows", "24"),
             ("chart_svg_width", "800"),
             ("chart_svg_height", "400"),
-            ("chart_heatmap_bins", "16"),
+            ("chart_bins", "16"),
             ("max_chart_rows", "50000"),
             ("chart_color", "on"),
-            ("chart_charset", "unicode"),
         ] {
             assert!(is_query_setting(name), "{name}");
             let setting = parse_query_setting(name, value).unwrap();
@@ -1603,15 +1615,14 @@ mod tests {
         }
 
         for (name, bad) in [
-            ("chart_kind", "pie"),
+            ("chart_kind", "radar"),
             ("chart_render", "canvas"),
             ("chart_color", "yes"),
-            ("chart_charset", "utf8"),
             ("chart_text_cols", "-1"),
             ("chart_text_rows", "abc"),
             ("chart_svg_width", "-10"),
             ("chart_svg_height", "1.5"),
-            ("chart_heatmap_bins", "-2"),
+            ("chart_bins", "-2"),
             ("max_chart_rows", "-1"),
         ] {
             assert_eq!(

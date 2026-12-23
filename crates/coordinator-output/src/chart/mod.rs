@@ -1,6 +1,7 @@
 /*!
- * Chart output format (`chart`) supporting line, bar, scatter, and heatmap visualizations
- * rendered as Unicode/ASCII terminal text or standalone SVG documents.
+ * Chart output format (`chart`) supporting line, area, stacked area, step, bar, stacked bar,
+ * scatter, bubble, histogram, boxplot, candlestick, pie, donut, sparkline, and heatmap
+ * visualizations rendered as Unicode terminal text or standalone SVG documents.
  */
 
 mod model;

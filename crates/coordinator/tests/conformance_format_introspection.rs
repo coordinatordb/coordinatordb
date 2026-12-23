@@ -148,6 +148,21 @@ fn every_format_row_reports_all_capability_flags_and_content_type() {
                 0,
             ),
             row(
+                "chart",
+                0,
+                1,
+                0,
+                0,
+                1,
+                "image/svg+xml; charset=UTF-8",
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ),
+            row(
                 "csv",
                 1,
                 1,
@@ -361,7 +376,7 @@ fn every_format_row_reports_all_capability_flags_and_content_type() {
             ),
         ],
     );
-    assert_scalar(&mut db, "SELECT count() FROM system.data_formats", uint(22));
+    assert_scalar(&mut db, "SELECT count() FROM system.data_formats", uint(23));
     assert_rows(
         &mut db,
         "SELECT related_formats FROM system.data_formats WHERE format_name = 'numpy'",

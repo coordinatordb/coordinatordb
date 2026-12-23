@@ -138,10 +138,38 @@ pub enum ChartKind {
     Bar,
     Scatter,
     Heatmap,
+    Area,
+    StackedBar,
+    StackedArea,
+    Step,
+    Histogram,
+    Boxplot,
+    Candlestick,
+    Bubble,
+    Pie,
+    Donut,
+    Sparkline,
 }
 
 impl ChartKind {
-    pub const NAMES: &'static [&'static str] = &["auto", "line", "bar", "scatter", "heatmap"];
+    pub const NAMES: &'static [&'static str] = &[
+        "auto",
+        "line",
+        "bar",
+        "scatter",
+        "heatmap",
+        "area",
+        "stacked_bar",
+        "stacked_area",
+        "step",
+        "histogram",
+        "boxplot",
+        "candlestick",
+        "bubble",
+        "pie",
+        "donut",
+        "sparkline",
+    ];
 
     /** Parse a chart kind name case-insensitively. */
     pub fn from_name(name: &str) -> Option<Self> {
@@ -155,6 +183,17 @@ impl ChartKind {
                     Self::Bar,
                     Self::Scatter,
                     Self::Heatmap,
+                    Self::Area,
+                    Self::StackedBar,
+                    Self::StackedArea,
+                    Self::Step,
+                    Self::Histogram,
+                    Self::Boxplot,
+                    Self::Candlestick,
+                    Self::Bubble,
+                    Self::Pie,
+                    Self::Donut,
+                    Self::Sparkline,
                 ][index]
             })
     }
@@ -167,6 +206,17 @@ impl ChartKind {
             Self::Bar => "bar",
             Self::Scatter => "scatter",
             Self::Heatmap => "heatmap",
+            Self::Area => "area",
+            Self::StackedBar => "stacked_bar",
+            Self::StackedArea => "stacked_area",
+            Self::Step => "step",
+            Self::Histogram => "histogram",
+            Self::Boxplot => "boxplot",
+            Self::Candlestick => "candlestick",
+            Self::Bubble => "bubble",
+            Self::Pie => "pie",
+            Self::Donut => "donut",
+            Self::Sparkline => "sparkline",
         }
     }
 }
@@ -231,34 +281,6 @@ impl ChartColor {
     }
 }
 
-/** Character set for text charts rendered by the `chart` output format. */
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum ChartCharset {
-    #[default]
-    Unicode,
-    Ascii,
-}
-
-impl ChartCharset {
-    pub const NAMES: &'static [&'static str] = &["unicode", "ascii"];
-
-    /** Parse a chart character set name case-insensitively. */
-    pub fn from_name(name: &str) -> Option<Self> {
-        Self::NAMES
-            .iter()
-            .position(|candidate| candidate.eq_ignore_ascii_case(name))
-            .map(|index| [Self::Unicode, Self::Ascii][index])
-    }
-
-    /** Return the canonical lowercase name of this chart character set. */
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Unicode => "unicode",
-            Self::Ascii => "ascii",
-        }
-    }
-}
-
 /**
  * Format settings frozen for one bind or render operation. Decoders never read ambient
  * session state; the engine applies statement settings over a clone of the session value.
@@ -299,10 +321,9 @@ pub struct FormatOptions {
     pub chart_text_rows: u64,
     pub chart_svg_width: u64,
     pub chart_svg_height: u64,
-    pub chart_heatmap_bins: u64,
+    pub chart_bins: u64,
     pub max_chart_rows: u64,
     pub chart_color: ChartColor,
-    pub chart_charset: ChartCharset,
 }
 
 impl Default for FormatOptions {
@@ -337,10 +358,9 @@ impl Default for FormatOptions {
             chart_text_rows: 0,
             chart_svg_width: 0,
             chart_svg_height: 0,
-            chart_heatmap_bins: 0,
+            chart_bins: 0,
             max_chart_rows: 1_000_000,
             chart_color: ChartColor::Auto,
-            chart_charset: ChartCharset::Unicode,
         }
     }
 }
@@ -381,7 +401,6 @@ display_name!(ParquetCompression);
 display_name!(ChartKind);
 display_name!(ChartRender);
 display_name!(ChartColor);
-display_name!(ChartCharset);
 
 #[cfg(test)]
 mod tests {
@@ -413,10 +432,9 @@ mod tests {
         assert_eq!(options.chart_text_rows, 0);
         assert_eq!(options.chart_svg_width, 0);
         assert_eq!(options.chart_svg_height, 0);
-        assert_eq!(options.chart_heatmap_bins, 0);
+        assert_eq!(options.chart_bins, 0);
         assert_eq!(options.max_chart_rows, 1_000_000);
         assert_eq!(options.chart_color, ChartColor::Auto);
-        assert_eq!(options.chart_charset, ChartCharset::Unicode);
     }
 
     #[test]
@@ -438,6 +456,7 @@ mod tests {
             assert_eq!(ParquetCompression::from_name(name).unwrap().name(), *name);
         }
         assert!(ArrowCompression::from_name("gzip").is_none());
+        assert_eq!(ChartKind::NAMES.len(), 16);
         for name in ChartKind::NAMES {
             let parsed = ChartKind::from_name(name).unwrap();
             assert_eq!(parsed.name(), *name);
@@ -447,7 +466,7 @@ mod tests {
                 Some(parsed)
             );
         }
-        assert!(ChartKind::from_name("pie").is_none());
+        assert!(ChartKind::from_name("radar").is_none());
         for name in ChartRender::NAMES {
             let parsed = ChartRender::from_name(name).unwrap();
             assert_eq!(parsed.name(), *name);
@@ -468,15 +487,5 @@ mod tests {
             );
         }
         assert!(ChartColor::from_name("always").is_none());
-        for name in ChartCharset::NAMES {
-            let parsed = ChartCharset::from_name(name).unwrap();
-            assert_eq!(parsed.name(), *name);
-            assert_eq!(parsed.to_string(), *name);
-            assert_eq!(
-                ChartCharset::from_name(&name.to_ascii_uppercase()),
-                Some(parsed)
-            );
-        }
-        assert!(ChartCharset::from_name("latin1").is_none());
     }
 }

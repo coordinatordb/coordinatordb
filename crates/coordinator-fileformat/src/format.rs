@@ -225,7 +225,7 @@ pub static CHART: FormatInfo = FormatInfo {
     prefers_large_blocks: false,
     supports_append: false,
     supports_subsets_of_columns: false,
-    description: "A rendered chart (line, bar, scatter, or heatmap) in terminal text or SVG output.",
+    description: "A rendered chart (line, area, stacked area, step, bar, stacked bar, scatter, bubble, histogram, boxplot, candlestick, heatmap, pie, donut, or sparkline) in terminal Unicode text or standalone SVG.",
     examples: "SELECT 1 AS x, 2 AS y FORMAT chart;",
     introduced_in: "",
     related: &[],

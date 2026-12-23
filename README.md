@@ -178,7 +178,7 @@ Stateful sessions over a binary protocol on port `24700` with optional TLS, supp
 
 ### HTTP API
 
-Stateless SQL over HTTP/1.1 (`127.0.0.1:24702`) with query parameters, streaming `INSERT`, and 20 output formats including TSV, CSV, JSON Lines, Excel (`.xlsx`), Parquet, Arrow IPC, MessagePack, and rendered charts (`chart` in terminal text or SVG). See [HTTP API](https://coordinatordb.com/docs/server/http-api).
+Stateless SQL over HTTP/1.1 (`127.0.0.1:24702`) with query parameters, streaming `INSERT`, and 20 output formats including TSV, CSV, JSON Lines, Excel (`.xlsx`), Parquet, Arrow IPC, MessagePack, and rendered charts (`chart` across 15 chart types as Unicode text on TTY or standalone SVG when redirected or over HTTP). See [HTTP API](https://coordinatordb.com/docs/server/http-api).
 
 ### Browser Playground
 
@@ -220,7 +220,7 @@ Connect equal-peer nodes into a sharded, replicated cluster with `async` and `se
 
 ## Storage & Formats
 
-CoordinatorDB reads and writes **Parquet**, **Apache Arrow IPC**, **Excel (`.xlsx`)**, **CSV**, **TSV**, **JSON Lines**, **Protocol Buffers**, **MessagePack**, and **NumPy** with automatic gzip and Zstandard decompression, renders query results directly as terminal text or standalone SVG **charts** (`FORMAT chart`), and queries files directly inside **`.zip`**, **`.tar`**, **`.tar.gz`**, **`.tar.zst`**, and **`.7z`** archives across `url()`, `file()`, `s3()`, and `r2()`. Storage integrates natively with local disks, **AWS S3**, **Cloudflare R2**, and **MinIO / S3-compatible** buckets. See [Import & Export](https://coordinatordb.com/docs/data/overview) and [Disks & Storage Policies](https://coordinatordb.com/docs/operations/storage/disks-and-policies).
+CoordinatorDB reads and writes **Parquet**, **Apache Arrow IPC**, **Excel (`.xlsx`)**, **CSV**, **TSV**, **JSON Lines**, **Protocol Buffers**, **MessagePack**, and **NumPy** with automatic gzip and Zstandard decompression, renders query results directly as **charts** across 15 types including line, area, stacked area/bar, step, bar, scatter, bubble, histogram, boxplot, candlestick, pie/donut, sparkline, and heatmap (`FORMAT chart`, Unicode text on TTY and standalone SVG when redirected or over HTTP), and queries files directly inside **`.zip`**, **`.tar`**, **`.tar.gz`**, **`.tar.zst`**, and **`.7z`** archives across `url()`, `file()`, `s3()`, and `r2()`. Storage integrates natively with local disks, **AWS S3**, **Cloudflare R2**, and **MinIO / S3-compatible** buckets. See [Import & Export](https://coordinatordb.com/docs/data/overview) and [Disks & Storage Policies](https://coordinatordb.com/docs/operations/storage/disks-and-policies).
 
 ## Development
 

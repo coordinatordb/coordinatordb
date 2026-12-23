@@ -164,15 +164,15 @@ DESCRIPTION
        apply to both input and output.
 
        Chart output (FORMAT chart) uses chart_kind = 'auto' (auto, line, bar,
-       scatter, heatmap), chart_render = 'auto' (auto, text, svg),
-       chart_x_column = '', chart_y_columns = '', chart_series_column = '',
-       chart_value_columns = '', chart_heading = '', chart_text_cols = 0,
-       chart_text_rows = 0, chart_svg_width = 0 (default 800),
-       chart_svg_height = 0 (default 400), chart_heatmap_bins = 0 (auto),
-       max_chart_rows = 1000000 (0 is unlimited), chart_color = 'auto' (auto,
-       on, off), and chart_charset = 'unicode' (unicode, ascii). In auto render
-       mode, interactive terminals draw text charts sized to the window while
-       piped output and HTTP produce SVG.
+       scatter, heatmap, area, stacked_bar, stacked_area, step, histogram,
+       boxplot, candlestick, bubble, pie, donut, sparkline), chart_render =
+       'auto' (auto, text, svg), chart_x_column = '', chart_y_columns = '',
+       chart_series_column = '', chart_value_columns = '', chart_heading = '',
+       chart_text_cols = 0, chart_text_rows = 0, chart_svg_width = 0 (default
+       800), chart_svg_height = 0 (default 400), chart_bins = 0 (auto),
+       max_chart_rows = 1000000 (0 is unlimited), and chart_color = 'auto'
+       (auto, on, off). In auto render mode, interactive terminals draw text
+       charts sized to the window while piped output and HTTP produce SVG.
 
        An unknown name fails with "unknown setting name" (UNKNOWN_SETTING),
        and a value outside the setting's typed domain fails with

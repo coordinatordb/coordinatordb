@@ -17,14 +17,18 @@ use coordinator_types::{
     DataType, Error, ErrorCode, Result, TextStyle, Value, decimal_to_f64, write_text,
 };
 
-use super::ticks::HeatmapAxisBins;
+use super::ticks::{HeatmapAxisBins, HistogramEdges};
 
-/** Maximum distinct series allowed in a standard chart or heatmap. */
+/** Maximum distinct series allowed in a standard chart, heatmap, histogram, bubble, pie/donut, or sparkline. */
 pub const MAX_SERIES: usize = 100;
-/** Maximum total bars allowed in a bar chart. */
+/** Maximum total bars or candles allowed in a bar, stacked bar, or candlestick chart. */
 pub const MAX_BARS: usize = 10_000;
 /** Maximum distinct categorical Y rows allowed in a heatmap. */
 pub const MAX_HEATMAP_CATEGORY_ROWS: usize = 1_000;
+/** Maximum distinct boxes allowed in a boxplot chart. */
+pub const MAX_BOXES: usize = MAX_HEATMAP_CATEGORY_ROWS;
+/** Maximum explicit bin count allowed in a histogram chart. */
+pub const MAX_HISTOGRAM_BINS: usize = 1_000;
 /** Maximum finite coordinate or value magnitude accepted into a chart. */
 pub const MAX_MAGNITUDE: f64 = 1e300;
 /** Default SVG canvas width in pixels when `chart_svg_width = 0`. */
@@ -66,6 +70,17 @@ pub enum ResolvedKind {
     Bar,
     Scatter,
     Heatmap,
+    Area,
+    StackedBar,
+    StackedArea,
+    Step,
+    Histogram,
+    Boxplot,
+    Candlestick,
+    Bubble,
+    Pie,
+    Donut,
+    Sparkline,
 }
 
 /** Concrete output renderer after resolving [`ChartRender::Auto`]. */
@@ -75,12 +90,16 @@ pub enum ResolvedRender {
     Svg,
 }
 
-/** Standard (non-heatmap) chart geometry. */
+/** Standard XY chart geometry sharing the `(x, y..., optional series)` data model. */
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StandardKind {
     Line,
     Bar,
     Scatter,
+    Area,
+    StackedBar,
+    StackedArea,
+    Step,
 }
 
 /** One named data series of `(x, y)` pairs. */
@@ -97,7 +116,7 @@ pub struct SeriesData {
     pub points: Vec<(f64, f64)>,
 }
 
-/** Finalized data for a line, bar, or scatter chart. */
+/** Finalized data for a line, area, step, stacked area, bar, stacked bar, or scatter chart. */
 #[derive(Clone, Debug, PartialEq)]
 pub struct StandardChart {
     pub kind: StandardKind,
@@ -143,6 +162,32 @@ impl StandardChart {
             }
         }
         (min <= max).then_some((min, max))
+    }
+
+    /**
+     * Minimum and maximum stacked Y totals across all distinct X coordinates, or `None`
+     * if empty.
+     *
+     * Sums non-negative Y values across series that share the same X coordinate so
+     * renderers for [`StandardKind::StackedBar`] and [`StandardKind::StackedArea`] can
+     * size their Y axis directly.
+     */
+    pub fn stacked_y_bounds(&self) -> Option<(f64, f64)> {
+        let mut totals_by_x: HashMap<u64, f64> = HashMap::new();
+        for s in &self.series {
+            for &(raw_x, y) in &s.points {
+                let x = if raw_x == 0.0 { 0.0 } else { raw_x };
+                totals_by_x
+                    .entry(x.to_bits())
+                    .and_modify(|sum| *sum = checked_add_bounded(*sum, y))
+                    .or_insert(y);
+            }
+        }
+        if totals_by_x.is_empty() {
+            return None;
+        }
+        let max = totals_by_x.values().copied().fold(0.0_f64, f64::max);
+        Some((0.0, max))
     }
 }
 
@@ -304,11 +349,274 @@ impl HeatmapChart {
     }
 }
 
+/** One pre-binned interval of a [`HistogramChart`]. */
+#[derive(Clone, Debug, PartialEq)]
+pub struct HistogramBin {
+    /** Inclusive lower edge of this bin. */
+    pub start: f64,
+    /** Upper edge of this bin (exclusive for all bins except the last). */
+    pub end: f64,
+    /** Sample counts per series, aligned with [`HistogramChart::series_names`]. */
+    pub counts: Vec<u64>,
+}
+
+/** Finalized data for a pre-binned distribution histogram chart. */
+#[derive(Clone, Debug, PartialEq)]
+pub struct HistogramChart {
+    /** Name of the numeric value column being binned. */
+    pub x_label: String,
+    /** One entry for single-series histograms, multiple when `chart_series_column` is set. */
+    pub series_names: Vec<String>,
+    /** Ordered equal-width bins covering all ingested samples. */
+    pub bins: Vec<HistogramBin>,
+}
+
+impl HistogramChart {
+    /** Lower edge of the first bin and upper edge of the last bin, or `None` if empty. */
+    pub fn x_bounds(&self) -> Option<(f64, f64)> {
+        let first = self.bins.first()?;
+        let last = self.bins.last()?;
+        Some((first.start, last.end))
+    }
+
+    /** Largest summed count across all series in any single bin. */
+    pub fn max_bin_total(&self) -> u64 {
+        self.bins
+            .iter()
+            .map(|bin| bin.counts.iter().copied().fold(0u64, u64::saturating_add))
+            .max()
+            .unwrap_or(0)
+    }
+}
+
+/** Five-number summary (`min`, `Q1`, `median`, `Q3`, `max`) and sample count for one box. */
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoxSummary {
+    /** Group or column label for this box. */
+    pub name: String,
+    pub min: f64,
+    pub q1: f64,
+    pub median: f64,
+    pub q3: f64,
+    pub max: f64,
+    /** Number of valid finite observations included in this summary. */
+    pub count: usize,
+}
+
+/** Finalized data for a box-and-whisker distribution chart. */
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoxplotChart {
+    /** Category column name when grouped by a column, or empty when each numeric column is a box. */
+    pub group_label: String,
+    /** Numeric value column name when summarizing one column, or empty across multiple columns. */
+    pub value_label: String,
+    /** Ordered five-number summaries, one per group or column. */
+    pub boxes: Vec<BoxSummary>,
+}
+
+impl BoxplotChart {
+    /** Overall `(min, max)` across all boxes, or `None` if empty. */
+    pub fn value_bounds(&self) -> Option<(f64, f64)> {
+        let mut min = f64::INFINITY;
+        let mut max = f64::NEG_INFINITY;
+        for b in &self.boxes {
+            if b.min < min {
+                min = b.min;
+            }
+            if b.max > max {
+                max = b.max;
+            }
+        }
+        (min <= max).then_some((min, max))
+    }
+}
+
+/** One normalized OHLC candle with `high >= max(open, close)` and `low <= min(open, close)`. */
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Candle {
+    /** X coordinate: Unix seconds for time axes, numeric value, or category index as `f64`. */
+    pub x: f64,
+    pub open: f64,
+    pub high: f64,
+    pub low: f64,
+    pub close: f64,
+}
+
+/** Finalized data for an OHLC financial candlestick chart. */
+#[derive(Clone, Debug, PartialEq)]
+pub struct CandlestickChart {
+    pub x_kind: XAxisKind,
+    pub x_label: String,
+    pub y_label: String,
+    /** Category labels in first-seen result order when `x_kind == XAxisKind::Category`. */
+    pub categories: Vec<String>,
+    /** Candles ordered by `x` for numeric/time axes, or in result order for categorical X. */
+    pub candles: Vec<Candle>,
+}
+
+impl CandlestickChart {
+    /** Minimum and maximum X coordinate across all candles, or `None` if empty. */
+    pub fn x_bounds(&self) -> Option<(f64, f64)> {
+        let mut min = f64::INFINITY;
+        let mut max = f64::NEG_INFINITY;
+        for c in &self.candles {
+            if c.x < min {
+                min = c.x;
+            }
+            if c.x > max {
+                max = c.x;
+            }
+        }
+        (min <= max).then_some((min, max))
+    }
+
+    /** Minimum wick low and maximum wick high across all candles, or `None` if empty. */
+    pub fn y_bounds(&self) -> Option<(f64, f64)> {
+        let mut min = f64::INFINITY;
+        let mut max = f64::NEG_INFINITY;
+        for c in &self.candles {
+            if c.low < min {
+                min = c.low;
+            }
+            if c.high > max {
+                max = c.high;
+            }
+        }
+        (min <= max).then_some((min, max))
+    }
+}
+
+/** One bubble observation with `(x, y)` coordinates and non-negative `size`. */
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BubblePoint {
+    pub x: f64,
+    pub y: f64,
+    pub size: f64,
+}
+
+/** One named series of [`BubblePoint`] entries. */
+#[derive(Clone, Debug, PartialEq)]
+pub struct BubbleSeries {
+    pub name: String,
+    pub points: Vec<BubblePoint>,
+}
+
+/** Finalized data for a 3-variable bubble chart (`x`, `y`, non-negative `size`). */
+#[derive(Clone, Debug, PartialEq)]
+pub struct BubbleChart {
+    /** Always [`XAxisKind::Numeric`] or [`XAxisKind::Time`]. */
+    pub x_kind: XAxisKind,
+    pub x_label: String,
+    pub y_label: String,
+    pub size_label: String,
+    pub series: Vec<BubbleSeries>,
+}
+
+impl BubbleChart {
+    /** Minimum and maximum X coordinate across all bubble series, or `None` if empty. */
+    pub fn x_bounds(&self) -> Option<(f64, f64)> {
+        let mut min = f64::INFINITY;
+        let mut max = f64::NEG_INFINITY;
+        for s in &self.series {
+            for p in &s.points {
+                if p.x < min {
+                    min = p.x;
+                }
+                if p.x > max {
+                    max = p.x;
+                }
+            }
+        }
+        (min <= max).then_some((min, max))
+    }
+
+    /** Minimum and maximum Y coordinate across all bubble series, or `None` if empty. */
+    pub fn y_bounds(&self) -> Option<(f64, f64)> {
+        let mut min = f64::INFINITY;
+        let mut max = f64::NEG_INFINITY;
+        for s in &self.series {
+            for p in &s.points {
+                if p.y < min {
+                    min = p.y;
+                }
+                if p.y > max {
+                    max = p.y;
+                }
+            }
+        }
+        (min <= max).then_some((min, max))
+    }
+
+    /** Minimum and maximum non-negative bubble size across all series, or `None` if empty. */
+    pub fn size_bounds(&self) -> Option<(f64, f64)> {
+        let mut min = f64::INFINITY;
+        let mut max = f64::NEG_INFINITY;
+        for s in &self.series {
+            for p in &s.points {
+                if p.size < min {
+                    min = p.size;
+                }
+                if p.size > max {
+                    max = p.size;
+                }
+            }
+        }
+        (min <= max).then_some((min, max))
+    }
+}
+
+/** One proportional slice in a [`PieChart`] (pie or donut). */
+#[derive(Clone, Debug, PartialEq)]
+pub struct PieSlice {
+    /** Display label for this slice. */
+    pub name: String,
+    /** Non-negative summed slice value. */
+    pub value: f64,
+}
+
+/** Finalized data for a proportional pie or donut chart. */
+#[derive(Clone, Debug, PartialEq)]
+pub struct PieChart {
+    /** `true` for [`ChartKind::Donut`], `false` for [`ChartKind::Pie`]. */
+    pub donut: bool,
+    /** Label column name, or empty when rows use synthetic `#1`, `#2`, ... labels. */
+    pub label_name: String,
+    /** Numeric value column name. */
+    pub value_name: String,
+    /** Strictly positive sum of all [`PieSlice::value`] entries. */
+    pub total: f64,
+    /** Ordered slices with duplicate labels already summed. */
+    pub slices: Vec<PieSlice>,
+}
+
+/** One compact trend strip inside a [`SparklineChart`]. */
+#[derive(Clone, Debug, PartialEq)]
+pub struct SparklineSeries {
+    pub name: String,
+    /** Ordered non-empty sequence of finite Y values. */
+    pub values: Vec<f64>,
+    pub min: f64,
+    pub max: f64,
+    pub last: f64,
+}
+
+/** Finalized data for compact multi-series trend sparklines. */
+#[derive(Clone, Debug, PartialEq)]
+pub struct SparklineChart {
+    pub series: Vec<SparklineSeries>,
+}
+
 /** Variant payload of a finalized [`ChartModel`]. */
 #[derive(Clone, Debug, PartialEq)]
 pub enum ChartContent {
     Standard(StandardChart),
     Heatmap(HeatmapChart),
+    Histogram(HistogramChart),
+    Boxplot(BoxplotChart),
+    Candlestick(CandlestickChart),
+    Bubble(BubbleChart),
+    Pie(PieChart),
+    Sparkline(SparklineChart),
 }
 
 /** Self-contained intermediate representation consumed by both text and SVG renderers. */
@@ -330,8 +638,24 @@ impl ChartModel {
                 StandardKind::Line => ResolvedKind::Line,
                 StandardKind::Bar => ResolvedKind::Bar,
                 StandardKind::Scatter => ResolvedKind::Scatter,
+                StandardKind::Area => ResolvedKind::Area,
+                StandardKind::StackedBar => ResolvedKind::StackedBar,
+                StandardKind::StackedArea => ResolvedKind::StackedArea,
+                StandardKind::Step => ResolvedKind::Step,
             },
             ChartContent::Heatmap(_) => ResolvedKind::Heatmap,
+            ChartContent::Histogram(_) => ResolvedKind::Histogram,
+            ChartContent::Boxplot(_) => ResolvedKind::Boxplot,
+            ChartContent::Candlestick(_) => ResolvedKind::Candlestick,
+            ChartContent::Bubble(_) => ResolvedKind::Bubble,
+            ChartContent::Pie(pie) => {
+                if pie.donut {
+                    ResolvedKind::Donut
+                } else {
+                    ResolvedKind::Pie
+                }
+            }
+            ChartContent::Sparkline(_) => ResolvedKind::Sparkline,
         }
     }
 }
@@ -370,11 +694,78 @@ pub struct HeatmapSpec {
     pub heading: String,
 }
 
+/** Validated column-role plan for a histogram chart. */
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistogramSpec {
+    pub value_col: usize,
+    pub series_col: Option<usize>,
+    /** Target bin count from `chart_bins` (`0` means auto-compute). */
+    pub requested_bins: usize,
+    pub heading: String,
+}
+
+/** Validated column-role plan for a boxplot chart. */
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoxplotSpec {
+    pub group_col: Option<usize>,
+    pub value_cols: Vec<usize>,
+    pub heading: String,
+}
+
+/** Validated column-role plan for a candlestick chart. */
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CandlestickSpec {
+    /** `None` when a 4-column numeric query uses implicit 1-based row numbers for X. */
+    pub x_col: Option<usize>,
+    pub x_kind: XAxisKind,
+    pub x_label: String,
+    /** Column indices in `[open, high, low, close]` order. */
+    pub ohlc_cols: [usize; 4],
+    pub heading: String,
+}
+
+/** Validated column-role plan for a bubble chart. */
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BubbleSpec {
+    pub x_col: usize,
+    pub x_kind: XAxisKind,
+    pub y_col: usize,
+    pub size_col: usize,
+    pub series_col: Option<usize>,
+    pub heading: String,
+}
+
+/** Validated column-role plan for a pie or donut chart. */
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PieSpec {
+    pub donut: bool,
+    /** `None` when a single numeric column labels rows as `"#1"`, `"#2"`, ... */
+    pub label_col: Option<usize>,
+    pub value_col: usize,
+    pub heading: String,
+}
+
+/** Validated column-role plan for a sparkline chart. */
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SparklineSpec {
+    pub x_col: Option<usize>,
+    pub x_kind: XAxisKind,
+    pub y_cols: Vec<usize>,
+    pub series_col: Option<usize>,
+    pub heading: String,
+}
+
 /** Validated column-role assignment inferred from a result schema and [`FormatOptions`]. */
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ChartSpec {
     Standard(StandardSpec),
     Heatmap(HeatmapSpec),
+    Histogram(HistogramSpec),
+    Boxplot(BoxplotSpec),
+    Candlestick(CandlestickSpec),
+    Bubble(BubbleSpec),
+    Pie(PieSpec),
+    Sparkline(SparklineSpec),
 }
 
 impl ChartSpec {
@@ -386,8 +777,8 @@ impl ChartSpec {
      * * `INVALID_ARGUMENT` - schema is empty, a named column does not exist or has an
      *   incompatible type, roles overlap, or multiple non-numeric columns leave the
      *   series role ambiguous.
-     * * `SQL_LIMIT_EXCEEDED` - more than [`MAX_SERIES`] explicit Y/value columns were
-     *   selected.
+     * * `SQL_LIMIT_EXCEEDED` - more than [`MAX_SERIES`] explicit Y/value columns (or
+     *   more than [`MAX_BOXES`] boxplot columns) were selected.
      */
     pub fn from_schema(schema: &[InputColumn], options: &FormatOptions) -> Result<Self> {
         if schema.is_empty() {
@@ -398,7 +789,23 @@ impl ChartSpec {
         }
         match options.chart_kind {
             ChartKind::Heatmap => infer_heatmap_spec(schema, options).map(Self::Heatmap),
-            _ => infer_standard_spec(schema, options).map(Self::Standard),
+            ChartKind::Histogram => infer_histogram_spec(schema, options).map(Self::Histogram),
+            ChartKind::Boxplot => infer_boxplot_spec(schema, options).map(Self::Boxplot),
+            ChartKind::Candlestick => {
+                infer_candlestick_spec(schema, options).map(Self::Candlestick)
+            }
+            ChartKind::Bubble => infer_bubble_spec(schema, options).map(Self::Bubble),
+            ChartKind::Pie => infer_pie_spec(schema, options, false).map(Self::Pie),
+            ChartKind::Donut => infer_pie_spec(schema, options, true).map(Self::Pie),
+            ChartKind::Sparkline => infer_sparkline_spec(schema, options).map(Self::Sparkline),
+            ChartKind::Auto
+            | ChartKind::Line
+            | ChartKind::Bar
+            | ChartKind::Scatter
+            | ChartKind::Area
+            | ChartKind::StackedBar
+            | ChartKind::StackedArea
+            | ChartKind::Step => infer_standard_spec(schema, options).map(Self::Standard),
         }
     }
 }
@@ -460,6 +867,12 @@ pub struct ChartCollector {
 enum CollectorState {
     Standard(StandardState),
     Heatmap(HeatmapState),
+    Histogram(HistogramState),
+    Boxplot(BoxplotState),
+    Candlestick(CandlestickState),
+    Bubble(BubbleState),
+    Pie(PieState),
+    Sparkline(SparklineState),
 }
 
 #[derive(Debug)]
@@ -490,6 +903,54 @@ struct HeatmapState {
     series_map: HashMap<String, usize>,
     samples: Vec<HeatmapSample>,
     valid_w_scratch: Vec<(usize, f64)>,
+}
+
+#[derive(Debug)]
+struct HistogramState {
+    series_names: Vec<String>,
+    series_map: HashMap<String, usize>,
+    samples: Vec<(f64, usize)>,
+}
+
+#[derive(Debug)]
+struct BoxGroupAccum {
+    name: String,
+    values: Vec<f64>,
+}
+
+#[derive(Debug)]
+struct BoxplotState {
+    groups: Vec<BoxGroupAccum>,
+    group_map: HashMap<String, usize>,
+    valid_y_scratch: Vec<(usize, f64)>,
+}
+
+#[derive(Debug)]
+struct CandlestickState {
+    categories: Vec<String>,
+    category_map: HashMap<String, usize>,
+    candles: Vec<Candle>,
+    last_x: Option<f64>,
+    sorted: bool,
+}
+
+#[derive(Debug)]
+struct BubbleState {
+    series: Vec<BubbleSeries>,
+    series_map: HashMap<String, usize>,
+}
+
+#[derive(Debug)]
+struct PieState {
+    slices: Vec<PieSlice>,
+    slice_map: HashMap<String, usize>,
+}
+
+#[derive(Debug)]
+struct SparklineState {
+    series: Vec<StandardSeriesAccum>,
+    series_map: HashMap<String, usize>,
+    valid_y_scratch: Vec<(usize, f64)>,
 }
 
 impl ChartCollector {
@@ -545,6 +1006,75 @@ impl ChartCollector {
                     valid_w_scratch: Vec::with_capacity(hm_spec.value_cols.len().max(1)),
                 })
             }
+            ChartSpec::Histogram(hist_spec) => {
+                let mut series_names = Vec::new();
+                if hist_spec.series_col.is_none() {
+                    series_names.push(schema[hist_spec.value_col].name.clone());
+                }
+                CollectorState::Histogram(HistogramState {
+                    series_names,
+                    series_map: HashMap::new(),
+                    samples: Vec::new(),
+                })
+            }
+            ChartSpec::Boxplot(box_spec) => {
+                let mut groups = Vec::new();
+                if box_spec.group_col.is_none() {
+                    for &col_idx in &box_spec.value_cols {
+                        groups.push(BoxGroupAccum {
+                            name: schema[col_idx].name.clone(),
+                            values: Vec::new(),
+                        });
+                    }
+                }
+                CollectorState::Boxplot(BoxplotState {
+                    groups,
+                    group_map: HashMap::new(),
+                    valid_y_scratch: Vec::with_capacity(box_spec.value_cols.len()),
+                })
+            }
+            ChartSpec::Candlestick(_) => CollectorState::Candlestick(CandlestickState {
+                categories: Vec::new(),
+                category_map: HashMap::new(),
+                candles: Vec::new(),
+                last_x: None,
+                sorted: true,
+            }),
+            ChartSpec::Bubble(bubble_spec) => {
+                let mut series = Vec::new();
+                if bubble_spec.series_col.is_none() {
+                    series.push(BubbleSeries {
+                        name: schema[bubble_spec.y_col].name.clone(),
+                        points: Vec::new(),
+                    });
+                }
+                CollectorState::Bubble(BubbleState {
+                    series,
+                    series_map: HashMap::new(),
+                })
+            }
+            ChartSpec::Pie(_) => CollectorState::Pie(PieState {
+                slices: Vec::new(),
+                slice_map: HashMap::new(),
+            }),
+            ChartSpec::Sparkline(spark_spec) => {
+                let mut series = Vec::new();
+                if spark_spec.series_col.is_none() {
+                    for &col_idx in &spark_spec.y_cols {
+                        series.push(StandardSeriesAccum {
+                            name: schema[col_idx].name.clone(),
+                            points: Vec::new(),
+                            last_x: None,
+                            sorted: true,
+                        });
+                    }
+                }
+                CollectorState::Sparkline(SparklineState {
+                    series,
+                    series_map: HashMap::new(),
+                    valid_y_scratch: Vec::with_capacity(spark_spec.y_cols.len()),
+                })
+            }
         };
 
         Ok(Self {
@@ -567,9 +1097,10 @@ impl ChartCollector {
      * # Errors
      *
      * * `COLUMN_COUNT_MISMATCH` - batch schema width differs from the collector schema.
-     * * `SQL_LIMIT_EXCEEDED` - `max_chart_rows`, [`MAX_SERIES`], [`MAX_BARS`], or
-     *   [`MAX_HEATMAP_CATEGORY_ROWS`] is exceeded.
-     * * `INVALID_ARGUMENT` - a heatmap value column contains a negative number.
+     * * `SQL_LIMIT_EXCEEDED` - `max_chart_rows`, [`MAX_SERIES`], [`MAX_BARS`],
+     *   [`MAX_HEATMAP_CATEGORY_ROWS`], or [`MAX_BOXES`] is exceeded.
+     * * `INVALID_ARGUMENT` - a negative value appears where non-negative values are
+     *   required (stacked bar, stacked area, heatmap, bubble size, pie, or donut).
      */
     pub fn push_batch(&mut self, batch: OutputBatch<'_>) -> Result<()> {
         if batch.columns.len() != self.schema.len() {
@@ -613,6 +1144,57 @@ impl ChartCollector {
                 &mut self.text_scratch,
                 batch.rows,
             ),
+            (ChartSpec::Histogram(spec), CollectorState::Histogram(state)) => {
+                ingest_histogram_batch(
+                    &self.schema,
+                    spec,
+                    state,
+                    &mut self.text_scratch,
+                    batch.rows,
+                )
+            }
+            (ChartSpec::Boxplot(spec), CollectorState::Boxplot(state)) => ingest_boxplot_batch(
+                &self.schema,
+                spec,
+                state,
+                &mut self.text_scratch,
+                batch.rows,
+            ),
+            (ChartSpec::Candlestick(spec), CollectorState::Candlestick(state)) => {
+                ingest_candlestick_batch(
+                    &self.schema,
+                    spec,
+                    state,
+                    &mut self.text_scratch,
+                    batch.rows,
+                    start_row,
+                )
+            }
+            (ChartSpec::Bubble(spec), CollectorState::Bubble(state)) => ingest_bubble_batch(
+                &self.schema,
+                spec,
+                state,
+                &mut self.text_scratch,
+                batch.rows,
+            ),
+            (ChartSpec::Pie(spec), CollectorState::Pie(state)) => ingest_pie_batch(
+                &self.schema,
+                spec,
+                state,
+                &mut self.text_scratch,
+                batch.rows,
+                start_row,
+            ),
+            (ChartSpec::Sparkline(spec), CollectorState::Sparkline(state)) => {
+                ingest_sparkline_batch(
+                    &self.schema,
+                    spec,
+                    state,
+                    &mut self.text_scratch,
+                    batch.rows,
+                    start_row,
+                )
+            }
             _ => unreachable!("collector spec and state always match"),
         }
     }
@@ -620,16 +1202,17 @@ impl ChartCollector {
     /**
      * Finalize ingested rows into a [`ChartModel`].
      *
-     * Resolves [`ChartKind::Auto`], sums duplicate X entries for bar charts while
-     * preserving order, and sorts points by X for numeric/time line charts.
+     * Resolves [`ChartKind::Auto`], sums duplicate X entries for bar and stacked charts
+     * while preserving order, sorts points by X for continuous curve/candle charts, bins
+     * histogram observations, and computes five-number summaries for boxplots.
      *
      * # Returns
      *
-     * `Ok(None)` when zero plottable rows were ingested.
+     * `Ok(None)` when zero plottable rows were ingested (or a pie/donut chart totals `0`).
      *
      * # Errors
      *
-     * * `SQL_LIMIT_EXCEEDED` - a bar chart exceeds [`MAX_BARS`].
+     * * `SQL_LIMIT_EXCEEDED` - a bar or stacked bar chart exceeds [`MAX_BARS`].
      */
     pub fn finish(self) -> Result<Option<ChartModel>> {
         match (self.spec, self.state) {
@@ -638,6 +1221,24 @@ impl ChartCollector {
             }
             (ChartSpec::Heatmap(spec), CollectorState::Heatmap(state)) => {
                 finish_heatmap(&self.schema, spec, state)
+            }
+            (ChartSpec::Histogram(spec), CollectorState::Histogram(state)) => {
+                Ok(finish_histogram(&self.schema, spec, state))
+            }
+            (ChartSpec::Boxplot(spec), CollectorState::Boxplot(state)) => {
+                Ok(finish_boxplot(&self.schema, spec, state))
+            }
+            (ChartSpec::Candlestick(spec), CollectorState::Candlestick(state)) => {
+                Ok(finish_candlestick(spec, state))
+            }
+            (ChartSpec::Bubble(spec), CollectorState::Bubble(state)) => {
+                Ok(finish_bubble(&self.schema, spec, state))
+            }
+            (ChartSpec::Pie(spec), CollectorState::Pie(state)) => {
+                Ok(finish_pie(&self.schema, spec, state))
+            }
+            (ChartSpec::Sparkline(spec), CollectorState::Sparkline(state)) => {
+                Ok(finish_sparkline(spec, state))
             }
             _ => unreachable!("collector spec and state always match"),
         }
@@ -648,13 +1249,18 @@ impl ChartCollector {
 /* Column-role inference                                                      */
 /* -------------------------------------------------------------------------- */
 
-fn infer_standard_spec(schema: &[InputColumn], options: &FormatOptions) -> Result<StandardSpec> {
+fn reject_value_columns_option(options: &FormatOptions) -> Result<()> {
     if !options.chart_value_columns.trim().is_empty() {
         return Err(Error::new(
             ErrorCode::InvalidArgument,
-            "Setting 'chart_value_columns' is only valid when chart_kind = 'heatmap'",
+            "Setting 'chart_value_columns' is only valid for heatmap, bubble, pie, and donut charts",
         ));
     }
+    Ok(())
+}
+
+fn infer_standard_spec(schema: &[InputColumn], options: &FormatOptions) -> Result<StandardSpec> {
+    reject_value_columns_option(options)?;
 
     let explicit_x = parse_optional_column(schema, &options.chart_x_column, "chart_x_column")?;
     let explicit_series =
@@ -974,6 +1580,754 @@ fn infer_heatmap_spec(schema: &[InputColumn], options: &FormatOptions) -> Result
     })
 }
 
+fn infer_histogram_spec(schema: &[InputColumn], options: &FormatOptions) -> Result<HistogramSpec> {
+    reject_value_columns_option(options)?;
+
+    let explicit_x = parse_optional_column(schema, &options.chart_x_column, "chart_x_column")?;
+    let explicit_y =
+        parse_column_list_checked(schema, &options.chart_y_columns, "chart_y_columns")?;
+    let explicit_series =
+        parse_optional_column(schema, &options.chart_series_column, "chart_series_column")?;
+
+    if explicit_y.len() > 1 {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            "Histogram supports at most one numeric column in 'chart_y_columns'",
+        ));
+    }
+    if explicit_x.is_some() && !explicit_y.is_empty() {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            "Histogram uses a single numeric column; specify either 'chart_x_column' or 'chart_y_columns', not both",
+        ));
+    }
+
+    let explicit_val = explicit_x.or_else(|| explicit_y.first().copied());
+    if let (Some(v), Some(s)) = (explicit_val, explicit_series)
+        && v == s
+    {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "Column '{}' cannot be both the histogram value column and chart_series_column",
+                schema[v].name
+            ),
+        ));
+    }
+
+    let value_col = if let Some(v) = explicit_val {
+        if !is_numeric_type(&schema[v].data_type) {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "Histogram value column '{}' must be numeric, got {}",
+                    schema[v].name, schema[v].data_type
+                ),
+            ));
+        }
+        v
+    } else {
+        (0..schema.len())
+            .find(|&idx| explicit_series != Some(idx) && is_numeric_type(&schema[idx].data_type))
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::InvalidArgument,
+                    "Histogram requires a numeric column; specify chart_x_column or chart_y_columns",
+                )
+            })?
+    };
+
+    let series_col = if let Some(s) = explicit_series {
+        Some(s)
+    } else {
+        let non_numeric: Vec<usize> = (0..schema.len())
+            .filter(|&idx| idx != value_col && !is_numeric_type(&schema[idx].data_type))
+            .collect();
+        match non_numeric.len() {
+            0 => None,
+            1 => Some(non_numeric[0]),
+            _ => {
+                let names = non_numeric
+                    .iter()
+                    .map(|&i| schema[i].name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    format!(
+                        "Ambiguous histogram column roles: multiple non-numeric columns ({names}); \
+                         specify chart_series_column"
+                    ),
+                ));
+            }
+        }
+    };
+
+    let requested_bins = if options.chart_bins == 0 {
+        0
+    } else {
+        usize::try_from(options.chart_bins)
+            .unwrap_or(MAX_HISTOGRAM_BINS)
+            .clamp(1, MAX_HISTOGRAM_BINS)
+    };
+
+    Ok(HistogramSpec {
+        value_col,
+        series_col,
+        requested_bins,
+        heading: options.chart_heading.clone(),
+    })
+}
+
+fn infer_boxplot_spec(schema: &[InputColumn], options: &FormatOptions) -> Result<BoxplotSpec> {
+    reject_value_columns_option(options)?;
+
+    let explicit_x = parse_optional_column(schema, &options.chart_x_column, "chart_x_column")?;
+    let explicit_series =
+        parse_optional_column(schema, &options.chart_series_column, "chart_series_column")?;
+    let explicit_y =
+        parse_column_list_checked(schema, &options.chart_y_columns, "chart_y_columns")?;
+
+    if explicit_x.is_some() && explicit_series.is_some() {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            "Boxplot supports at most one grouping column; specify either 'chart_x_column' or 'chart_series_column', not both",
+        ));
+    }
+    for &y_idx in &explicit_y {
+        if !is_numeric_type(&schema[y_idx].data_type) {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "Boxplot value column '{}' must be numeric, got {}",
+                    schema[y_idx].name, schema[y_idx].data_type
+                ),
+            ));
+        }
+    }
+
+    let explicit_group = explicit_x.or(explicit_series);
+    if let Some(g) = explicit_group
+        && explicit_y.contains(&g)
+    {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "Column '{}' cannot be both the boxplot grouping column and in chart_y_columns",
+                schema[g].name
+            ),
+        ));
+    }
+
+    let explicit_y_set: HashSet<usize> = explicit_y.iter().copied().collect();
+    let group_col = if let Some(g) = explicit_group {
+        Some(g)
+    } else {
+        let non_numeric: Vec<usize> = (0..schema.len())
+            .filter(|&idx| {
+                !explicit_y_set.contains(&idx) && !is_numeric_type(&schema[idx].data_type)
+            })
+            .collect();
+        match non_numeric.len() {
+            0 => None,
+            1 => Some(non_numeric[0]),
+            _ => {
+                let names = non_numeric
+                    .iter()
+                    .map(|&i| schema[i].name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    format!(
+                        "Ambiguous boxplot column roles: multiple non-numeric columns ({names}); \
+                         specify chart_x_column or chart_series_column"
+                    ),
+                ));
+            }
+        }
+    };
+
+    let value_cols = if !explicit_y.is_empty() {
+        explicit_y
+    } else {
+        (0..schema.len())
+            .filter(|&idx| group_col != Some(idx) && is_numeric_type(&schema[idx].data_type))
+            .collect()
+    };
+
+    if value_cols.is_empty() {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            "Boxplot requires at least one numeric value column; specify chart_y_columns",
+        ));
+    }
+    if group_col.is_none() && value_cols.len() > MAX_BOXES {
+        return Err(Error::new(
+            ErrorCode::SqlLimitExceeded,
+            format!(
+                "Boxplot supports at most {MAX_BOXES} boxes, got {} value columns",
+                value_cols.len()
+            ),
+        ));
+    }
+
+    Ok(BoxplotSpec {
+        group_col,
+        value_cols,
+        heading: options.chart_heading.clone(),
+    })
+}
+
+fn infer_candlestick_spec(
+    schema: &[InputColumn],
+    options: &FormatOptions,
+) -> Result<CandlestickSpec> {
+    reject_value_columns_option(options)?;
+    if !options.chart_series_column.trim().is_empty() {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            "Candlestick charts do not support 'chart_series_column'",
+        ));
+    }
+
+    let explicit_x = parse_optional_column(schema, &options.chart_x_column, "chart_x_column")?;
+    let explicit_y =
+        parse_column_list_checked(schema, &options.chart_y_columns, "chart_y_columns")?;
+
+    let (x_col, ohlc_cols) = if !explicit_y.is_empty() {
+        if explicit_y.len() != 4 {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "Candlestick 'chart_y_columns' must specify exactly 4 numeric columns \
+                     (open, high, low, close), got {}",
+                    explicit_y.len()
+                ),
+            ));
+        }
+        for &y_idx in &explicit_y {
+            if !is_numeric_type(&schema[y_idx].data_type) {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    format!(
+                        "Candlestick OHLC column '{}' must be numeric, got {}",
+                        schema[y_idx].name, schema[y_idx].data_type
+                    ),
+                ));
+            }
+        }
+        if let Some(x) = explicit_x
+            && explicit_y.contains(&x)
+        {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "Column '{}' cannot be both chart_x_column and in chart_y_columns",
+                    schema[x].name
+                ),
+            ));
+        }
+        let x_col = explicit_x.or_else(|| (0..schema.len()).find(|idx| !explicit_y.contains(idx)));
+        (
+            x_col,
+            [explicit_y[0], explicit_y[1], explicit_y[2], explicit_y[3]],
+        )
+    } else if let Some(x) = explicit_x {
+        let numeric: Vec<usize> = (0..schema.len())
+            .filter(|&idx| idx != x && is_numeric_type(&schema[idx].data_type))
+            .collect();
+        if numeric.len() != 4 {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "Candlestick requires 4 numeric OHLC columns (open, high, low, close), \
+                     found {}; specify chart_y_columns = 'open,high,low,close'",
+                    numeric.len()
+                ),
+            ));
+        }
+        (Some(x), [numeric[0], numeric[1], numeric[2], numeric[3]])
+    } else if schema.len() == 4 && schema.iter().all(|c| is_numeric_type(&c.data_type)) {
+        (None, [0, 1, 2, 3])
+    } else if schema.len() == 5 {
+        if (1..5).all(|idx| is_numeric_type(&schema[idx].data_type)) {
+            (Some(0), [1, 2, 3, 4])
+        } else {
+            let non_numeric: Vec<usize> = (0..5)
+                .filter(|&idx| !is_numeric_type(&schema[idx].data_type))
+                .collect();
+            if non_numeric.len() == 1 {
+                let x = non_numeric[0];
+                let ohlc: Vec<usize> = (0..5).filter(|&idx| idx != x).collect();
+                (Some(x), [ohlc[0], ohlc[1], ohlc[2], ohlc[3]])
+            } else {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    "Candlestick requires 4 numeric OHLC columns (open, high, low, close) \
+                     and an optional X column; specify chart_x_column and chart_y_columns",
+                ));
+            }
+        }
+    } else {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            "Candlestick requires (x, open, high, low, close) or 4 numeric (open, high, low, close) \
+             columns; specify chart_x_column and chart_y_columns = 'open,high,low,close'",
+        ));
+    };
+
+    let (x_kind, x_label) = match x_col {
+        Some(idx) => (
+            classify_axis_kind(&schema[idx].data_type),
+            schema[idx].name.clone(),
+        ),
+        None => (XAxisKind::Numeric, String::new()),
+    };
+
+    Ok(CandlestickSpec {
+        x_col,
+        x_kind,
+        x_label,
+        ohlc_cols,
+        heading: options.chart_heading.clone(),
+    })
+}
+
+fn infer_bubble_spec(schema: &[InputColumn], options: &FormatOptions) -> Result<BubbleSpec> {
+    let explicit_x = parse_optional_column(schema, &options.chart_x_column, "chart_x_column")?;
+    let explicit_y =
+        parse_column_list_checked(schema, &options.chart_y_columns, "chart_y_columns")?;
+    let explicit_values =
+        parse_column_list_checked(schema, &options.chart_value_columns, "chart_value_columns")?;
+    let explicit_series =
+        parse_optional_column(schema, &options.chart_series_column, "chart_series_column")?;
+
+    if explicit_y.len() > 2 {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            "Bubble chart supports at most two columns in 'chart_y_columns' (y, or y and size)",
+        ));
+    }
+    if explicit_values.len() > 1 {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            "Bubble chart supports at most one size column in 'chart_value_columns'",
+        ));
+    }
+    if explicit_y.len() == 2 && !explicit_values.is_empty() {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            "Specify bubble size either as the second column of 'chart_y_columns' or in 'chart_value_columns', not both",
+        ));
+    }
+
+    if let Some(x) = explicit_x
+        && !is_numeric_or_time_type(&schema[x].data_type)
+    {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "Bubble X column '{}' must be numeric or date/time, got {}",
+                schema[x].name, schema[x].data_type
+            ),
+        ));
+    }
+    for &idx in &explicit_y {
+        if !is_numeric_type(&schema[idx].data_type) {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "Bubble Y/size column '{}' must be numeric, got {}",
+                    schema[idx].name, schema[idx].data_type
+                ),
+            ));
+        }
+    }
+    for &idx in &explicit_values {
+        if !is_numeric_type(&schema[idx].data_type) {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "Bubble size column '{}' must be numeric, got {}",
+                    schema[idx].name, schema[idx].data_type
+                ),
+            ));
+        }
+    }
+
+    let mut claimed: HashSet<usize> = HashSet::new();
+    let mut claim_explicit = |idx: usize, setting: &str| -> Result<()> {
+        if !claimed.insert(idx) {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "Column '{}' is assigned to multiple bubble chart roles (conflict in '{setting}')",
+                    schema[idx].name
+                ),
+            ));
+        }
+        Ok(())
+    };
+    if let Some(x) = explicit_x {
+        claim_explicit(x, "chart_x_column")?;
+    }
+    for &y in &explicit_y {
+        claim_explicit(y, "chart_y_columns")?;
+    }
+    for &v in &explicit_values {
+        claim_explicit(v, "chart_value_columns")?;
+    }
+    if let Some(s) = explicit_series {
+        claim_explicit(s, "chart_series_column")?;
+    }
+
+    let x_col = if let Some(x) = explicit_x {
+        x
+    } else {
+        let found = (0..schema.len())
+            .find(|idx| !claimed.contains(idx) && is_numeric_or_time_type(&schema[*idx].data_type))
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::InvalidArgument,
+                    "Bubble chart requires a numeric or date/time X column; specify chart_x_column",
+                )
+            })?;
+        claimed.insert(found);
+        found
+    };
+
+    let y_col = if let Some(&y) = explicit_y.first() {
+        y
+    } else {
+        let found = (0..schema.len())
+            .find(|idx| !claimed.contains(idx) && is_numeric_type(&schema[*idx].data_type))
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::InvalidArgument,
+                    "Bubble chart requires a numeric Y column; specify chart_y_columns",
+                )
+            })?;
+        claimed.insert(found);
+        found
+    };
+
+    let size_col = if let Some(&sz) = explicit_values.first().or_else(|| explicit_y.get(1)) {
+        sz
+    } else {
+        let found = (0..schema.len())
+            .find(|idx| !claimed.contains(idx) && is_numeric_type(&schema[*idx].data_type))
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::InvalidArgument,
+                    "Bubble chart requires a numeric size column; specify chart_value_columns or a third numeric column",
+                )
+            })?;
+        claimed.insert(found);
+        found
+    };
+
+    let series_col = if let Some(s) = explicit_series {
+        Some(s)
+    } else {
+        let remaining: Vec<usize> = (0..schema.len())
+            .filter(|idx| !claimed.contains(idx) && !is_numeric_type(&schema[*idx].data_type))
+            .collect();
+        match remaining.len() {
+            0 => None,
+            1 => Some(remaining[0]),
+            _ => {
+                let names = remaining
+                    .iter()
+                    .map(|&i| schema[i].name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    format!(
+                        "Ambiguous bubble chart column roles: multiple non-numeric columns ({names}); \
+                         specify chart_series_column"
+                    ),
+                ));
+            }
+        }
+    };
+
+    let x_kind = classify_axis_kind(&schema[x_col].data_type);
+    Ok(BubbleSpec {
+        x_col,
+        x_kind,
+        y_col,
+        size_col,
+        series_col,
+        heading: options.chart_heading.clone(),
+    })
+}
+
+fn infer_pie_spec(schema: &[InputColumn], options: &FormatOptions, donut: bool) -> Result<PieSpec> {
+    let kind_name = if donut { "Donut" } else { "Pie" };
+    let explicit_x = parse_optional_column(schema, &options.chart_x_column, "chart_x_column")?;
+    let explicit_series =
+        parse_optional_column(schema, &options.chart_series_column, "chart_series_column")?;
+    let explicit_y =
+        parse_column_list_checked(schema, &options.chart_y_columns, "chart_y_columns")?;
+    let explicit_values =
+        parse_column_list_checked(schema, &options.chart_value_columns, "chart_value_columns")?;
+
+    if explicit_x.is_some() && explicit_series.is_some() {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "{kind_name} chart uses at most one label column; specify either 'chart_x_column' or 'chart_series_column', not both"
+            ),
+        ));
+    }
+    if explicit_y.len() > 1 {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            format!("{kind_name} chart supports at most one value column in 'chart_y_columns'"),
+        ));
+    }
+    if explicit_values.len() > 1 {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            format!("{kind_name} chart supports at most one value column in 'chart_value_columns'"),
+        ));
+    }
+    if !explicit_y.is_empty() && !explicit_values.is_empty() {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "Specify {kind_name} value column in either 'chart_y_columns' or 'chart_value_columns', not both"
+            ),
+        ));
+    }
+
+    let explicit_label = explicit_x.or(explicit_series);
+    let explicit_val = explicit_y
+        .first()
+        .copied()
+        .or_else(|| explicit_values.first().copied());
+
+    if let (Some(l), Some(v)) = (explicit_label, explicit_val)
+        && l == v
+    {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "Column '{}' cannot be both the {kind_name} label column and value column",
+                schema[l].name
+            ),
+        ));
+    }
+    if let Some(v) = explicit_val
+        && !is_numeric_type(&schema[v].data_type)
+    {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "{kind_name} value column '{}' must be numeric, got {}",
+                schema[v].name, schema[v].data_type
+            ),
+        ));
+    }
+
+    let label_col = if let Some(l) = explicit_label {
+        Some(l)
+    } else if let Some(non_num) = (0..schema.len())
+        .find(|&idx| explicit_val != Some(idx) && !is_numeric_type(&schema[idx].data_type))
+    {
+        Some(non_num)
+    } else if schema.len() == 1 {
+        None
+    } else {
+        (0..schema.len()).find(|&idx| explicit_val != Some(idx))
+    };
+
+    let value_col = if let Some(v) = explicit_val {
+        v
+    } else {
+        (0..schema.len())
+            .find(|&idx| label_col != Some(idx) && is_numeric_type(&schema[idx].data_type))
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::InvalidArgument,
+                    format!(
+                        "{kind_name} chart requires a numeric value column; specify chart_y_columns or chart_value_columns"
+                    ),
+                )
+            })?
+    };
+
+    Ok(PieSpec {
+        donut,
+        label_col,
+        value_col,
+        heading: options.chart_heading.clone(),
+    })
+}
+
+fn infer_sparkline_spec(schema: &[InputColumn], options: &FormatOptions) -> Result<SparklineSpec> {
+    reject_value_columns_option(options)?;
+
+    let explicit_x = parse_optional_column(schema, &options.chart_x_column, "chart_x_column")?;
+    let explicit_series =
+        parse_optional_column(schema, &options.chart_series_column, "chart_series_column")?;
+    let explicit_y =
+        parse_column_list_checked(schema, &options.chart_y_columns, "chart_y_columns")?;
+
+    for &y_idx in &explicit_y {
+        if !is_numeric_type(&schema[y_idx].data_type) {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "Sparkline Y column '{}' must be numeric, got {}",
+                    schema[y_idx].name, schema[y_idx].data_type
+                ),
+            ));
+        }
+    }
+    if let (Some(x), Some(s)) = (explicit_x, explicit_series)
+        && x == s
+    {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "Column '{}' cannot be both chart_x_column and chart_series_column",
+                schema[x].name
+            ),
+        ));
+    }
+    if let Some(s) = explicit_series
+        && explicit_y.contains(&s)
+    {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "Column '{}' cannot be both chart_series_column and in chart_y_columns",
+                schema[s].name
+            ),
+        ));
+    }
+    if let Some(x) = explicit_x
+        && explicit_y.contains(&x)
+    {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "Column '{}' cannot be both chart_x_column and in chart_y_columns",
+                schema[x].name
+            ),
+        ));
+    }
+
+    let explicit_y_set: HashSet<usize> = explicit_y.iter().copied().collect();
+
+    // Determine optional ordering X column:
+    // - explicit `chart_x_column`
+    // - first unclaimed numeric/time column when `chart_y_columns` is explicitly provided
+    // - leading date/time column
+    // - leading numeric column when followed by a series column and at least one numeric Y column
+    // Otherwise `None`, so `(y1, y2, ...)` plots every numeric column as its own sparkline.
+    let x_col = if let Some(x) = explicit_x {
+        Some(x)
+    } else if !explicit_y.is_empty() {
+        (0..schema.len()).find(|&idx| {
+            !explicit_y_set.contains(&idx)
+                && explicit_series != Some(idx)
+                && is_numeric_or_time_type(&schema[idx].data_type)
+        })
+    } else if is_time_type(&schema[0].data_type) && explicit_series != Some(0) {
+        Some(0)
+    } else {
+        let has_series_after_first = explicit_series.is_some_and(|s| s > 0)
+            || (explicit_series.is_none()
+                && (1..schema.len()).any(|idx| !is_numeric_type(&schema[idx].data_type)));
+        let has_numeric_after_first = (1..schema.len())
+            .any(|idx| explicit_series != Some(idx) && is_numeric_type(&schema[idx].data_type));
+        if is_numeric_type(&schema[0].data_type)
+            && explicit_series != Some(0)
+            && has_series_after_first
+            && has_numeric_after_first
+        {
+            Some(0)
+        } else {
+            None
+        }
+    };
+
+    let series_col = if let Some(s) = explicit_series {
+        Some(s)
+    } else {
+        let non_numeric: Vec<usize> = (0..schema.len())
+            .filter(|&idx| {
+                x_col != Some(idx)
+                    && !explicit_y_set.contains(&idx)
+                    && !is_numeric_type(&schema[idx].data_type)
+            })
+            .collect();
+        match non_numeric.len() {
+            0 => None,
+            1 => Some(non_numeric[0]),
+            _ => {
+                let names = non_numeric
+                    .iter()
+                    .map(|&i| schema[i].name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    format!(
+                        "Ambiguous sparkline column roles: multiple non-numeric columns ({names}); \
+                         specify chart_x_column, chart_y_columns, or chart_series_column"
+                    ),
+                ));
+            }
+        }
+    };
+
+    let y_cols = if !explicit_y.is_empty() {
+        explicit_y
+    } else {
+        (0..schema.len())
+            .filter(|&idx| {
+                x_col != Some(idx)
+                    && series_col != Some(idx)
+                    && is_numeric_type(&schema[idx].data_type)
+            })
+            .collect()
+    };
+
+    if y_cols.is_empty() {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            "Sparkline requires at least one numeric Y column; specify chart_y_columns",
+        ));
+    }
+    if series_col.is_none() && y_cols.len() > MAX_SERIES {
+        return Err(Error::new(
+            ErrorCode::SqlLimitExceeded,
+            format!(
+                "Sparkline supports at most {MAX_SERIES} series, got {} Y columns",
+                y_cols.len()
+            ),
+        ));
+    }
+
+    let x_kind = match x_col {
+        Some(idx) => classify_axis_kind(&schema[idx].data_type),
+        None => XAxisKind::Numeric,
+    };
+
+    Ok(SparklineSpec {
+        x_col,
+        x_kind,
+        y_cols,
+        series_col,
+        heading: options.chart_heading.clone(),
+    })
+}
+
 fn parse_optional_column(
     schema: &[InputColumn],
     raw: &str,
@@ -1040,8 +2394,12 @@ fn ingest_standard_batch(
     rows: &[coordinator_types::Row],
     start_row: u64,
 ) -> Result<()> {
-    let eager_bar_limit = spec.requested_kind == ChartKind::Bar
+    let eager_bar_limit = matches!(spec.requested_kind, ChartKind::Bar | ChartKind::StackedBar)
         || (spec.requested_kind == ChartKind::Auto && spec.x_kind == XAxisKind::Category);
+    let reject_negative_y = matches!(
+        spec.requested_kind,
+        ChartKind::StackedBar | ChartKind::StackedArea
+    );
 
     for (offset, row) in rows.iter().enumerate() {
         // 1. Validate numeric/time X before touching categories or series.
@@ -1062,10 +2420,24 @@ fn ingest_standard_batch(
             (Some(_), XAxisKind::Category) => None,
         };
 
-        // 2. Extract valid Y values; if none remain, skip row completely.
+        // 2. Extract valid Y values; reject negatives for stacked charts; skip row if none remain.
         state.valid_y_scratch.clear();
         for (y_pos, &y_idx) in spec.y_cols.iter().enumerate() {
             if let Some(y_val) = value_to_f64(&schema[y_idx].data_type, &row[y_idx]) {
+                if reject_negative_y && y_val < 0.0 {
+                    let kind_label = if spec.requested_kind == ChartKind::StackedBar {
+                        "Stacked bar"
+                    } else {
+                        "Stacked area"
+                    };
+                    return Err(Error::new(
+                        ErrorCode::InvalidArgument,
+                        format!(
+                            "{kind_label} chart values cannot be negative (column '{}' has value {y_val})",
+                            schema[y_idx].name
+                        ),
+                    ));
+                }
                 state.valid_y_scratch.push((y_pos, y_val));
             }
         }
@@ -1165,6 +2537,10 @@ fn finish_standard(
         ChartKind::Line => StandardKind::Line,
         ChartKind::Bar => StandardKind::Bar,
         ChartKind::Scatter => StandardKind::Scatter,
+        ChartKind::Area => StandardKind::Area,
+        ChartKind::StackedBar => StandardKind::StackedBar,
+        ChartKind::StackedArea => StandardKind::StackedArea,
+        ChartKind::Step => StandardKind::Step,
         ChartKind::Auto => match spec.x_kind {
             XAxisKind::Time { .. } => StandardKind::Line,
             XAxisKind::Category => StandardKind::Bar,
@@ -1176,11 +2552,18 @@ fn finish_standard(
                 }
             }
         },
-        ChartKind::Heatmap => unreachable!("heatmap uses its own finish path"),
+        ChartKind::Heatmap
+        | ChartKind::Histogram
+        | ChartKind::Boxplot
+        | ChartKind::Candlestick
+        | ChartKind::Bubble
+        | ChartKind::Pie
+        | ChartKind::Donut
+        | ChartKind::Sparkline => unreachable!("non-standard chart kind uses its own finish path"),
     };
 
     let series: Vec<SeriesData> = match kind {
-        StandardKind::Bar => {
+        StandardKind::Bar | StandardKind::StackedBar => {
             if state.categories.len() > MAX_BARS {
                 return Err(Error::new(
                     ErrorCode::SqlLimitExceeded,
@@ -1205,7 +2588,7 @@ fn finish_standard(
             }
             out
         }
-        StandardKind::Line => {
+        StandardKind::Line | StandardKind::Area | StandardKind::Step => {
             let sort_by_x = matches!(spec.x_kind, XAxisKind::Numeric | XAxisKind::Time { .. });
             for acc in &mut non_empty {
                 if sort_by_x && !acc.sorted {
@@ -1219,6 +2602,18 @@ fn finish_standard(
                     points: acc.points,
                 })
                 .collect()
+        }
+        StandardKind::StackedArea => {
+            let mut out = Vec::with_capacity(non_empty.len());
+            for acc in non_empty {
+                let mut summed = sum_duplicate_bars(acc.points);
+                summed.sort_by(|a, b| a.0.total_cmp(&b.0));
+                out.push(SeriesData {
+                    name: acc.name,
+                    points: summed,
+                });
+            }
+            out
         }
         StandardKind::Scatter => non_empty
             .into_iter()
@@ -1257,12 +2652,7 @@ fn sum_duplicate_bars(points: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
         let x = if raw_x == 0.0 { 0.0 } else { raw_x };
         let key = x.to_bits();
         if let Some(&idx) = index_by_x.get(&key) {
-            let sum = out[idx].1 + y;
-            out[idx].1 = if sum.is_finite() {
-                sum
-            } else {
-                sum.signum() * MAX_MAGNITUDE
-            };
+            out[idx].1 = checked_add_bounded(out[idx].1, y);
         } else {
             let idx = out.len();
             index_by_x.insert(key, idx);
@@ -1270,6 +2660,30 @@ fn sum_duplicate_bars(points: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
         }
     }
     out
+}
+
+fn checked_add_bounded(a: f64, b: f64) -> f64 {
+    let sum = a + b;
+    if sum.is_finite() && sum.abs() <= MAX_MAGNITUDE {
+        sum
+    } else {
+        sum.signum() * MAX_MAGNITUDE
+    }
+}
+
+/**
+ * Compute linear-interpolation quantile `p` (`0.0..=1.0`) on a non-empty ascending slice.
+ */
+fn quantile_sorted(sorted: &[f64], p: f64) -> f64 {
+    debug_assert!(!sorted.is_empty());
+    if sorted.len() == 1 {
+        return sorted[0];
+    }
+    let pos = p.clamp(0.0, 1.0) * (sorted.len() - 1) as f64;
+    let lo = pos.floor() as usize;
+    let hi = pos.ceil() as usize;
+    let frac = pos - lo as f64;
+    sorted[lo] + frac * (sorted[hi] - sorted[lo])
 }
 
 fn ingest_heatmap_batch(
@@ -1465,6 +2879,643 @@ fn finish_heatmap(
     }))
 }
 
+fn ingest_histogram_batch(
+    schema: &[InputColumn],
+    spec: &HistogramSpec,
+    state: &mut HistogramState,
+    text_scratch: &mut Vec<u8>,
+    rows: &[coordinator_types::Row],
+) -> Result<()> {
+    for row in rows {
+        let Some(v) = value_to_f64(&schema[spec.value_col].data_type, &row[spec.value_col]) else {
+            continue;
+        };
+
+        let series_idx = match spec.series_col {
+            None => 0,
+            Some(s_idx) => {
+                let label = value_to_category(&schema[s_idx].data_type, &row[s_idx], text_scratch);
+                if let Some(&existing) = state.series_map.get(&label) {
+                    existing
+                } else {
+                    let next = state.series_names.len();
+                    if next >= MAX_SERIES {
+                        return Err(Error::new(
+                            ErrorCode::SqlLimitExceeded,
+                            format!("Histogram exceeds maximum of {MAX_SERIES} series"),
+                        ));
+                    }
+                    state.series_names.push(label.clone());
+                    state.series_map.insert(label, next);
+                    next
+                }
+            }
+        };
+
+        state.samples.push((v, series_idx));
+    }
+    Ok(())
+}
+
+fn finish_histogram(
+    schema: &[InputColumn],
+    spec: HistogramSpec,
+    state: HistogramState,
+) -> Option<ChartModel> {
+    if state.samples.is_empty() {
+        return None;
+    }
+
+    let mut data_min = f64::INFINITY;
+    let mut data_max = f64::NEG_INFINITY;
+    for &(v, _) in &state.samples {
+        if v < data_min {
+            data_min = v;
+        }
+        if v > data_max {
+            data_max = v;
+        }
+    }
+
+    let edges = if spec.requested_bins > 0 {
+        HistogramEdges::from_range(data_min, data_max, spec.requested_bins, true)
+    } else {
+        let n = state.samples.len();
+        let sturges = ((n as f64).log2().ceil() as usize + 1).clamp(5, 40);
+        let target_bins = if n >= 4 && data_max > data_min {
+            let mut sorted: Vec<f64> = state.samples.iter().map(|&(v, _)| v).collect();
+            sorted.sort_by(f64::total_cmp);
+            let iqr = quantile_sorted(&sorted, 0.75) - quantile_sorted(&sorted, 0.25);
+            if iqr > 0.0 {
+                let fd_width = 2.0 * iqr / (n as f64).cbrt();
+                let fd_bins = ((data_max - data_min) / fd_width).ceil();
+                if fd_bins.is_finite() && fd_bins >= 1.0 {
+                    (fd_bins as usize).clamp(5, 40)
+                } else {
+                    sturges
+                }
+            } else {
+                sturges
+            }
+        } else {
+            sturges
+        };
+        HistogramEdges::from_range(data_min, data_max, target_bins, false)
+    };
+
+    let series_count = state.series_names.len().max(1);
+    let mut bins: Vec<HistogramBin> = (0..edges.count)
+        .map(|i| {
+            let (start, end) = edges.bin_bounds(i);
+            HistogramBin {
+                start,
+                end,
+                counts: vec![0; series_count],
+            }
+        })
+        .collect();
+
+    for &(v, s_idx) in &state.samples {
+        let idx = edges.bin_index(v);
+        let s = s_idx.min(series_count - 1);
+        bins[idx].counts[s] = bins[idx].counts[s].saturating_add(1);
+    }
+
+    let show_legend = state.series_names.len() > 1 || spec.series_col.is_some();
+    Some(ChartModel {
+        heading: spec.heading,
+        show_legend,
+        content: ChartContent::Histogram(HistogramChart {
+            x_label: schema[spec.value_col].name.clone(),
+            series_names: state.series_names,
+            bins,
+        }),
+    })
+}
+
+fn ingest_boxplot_batch(
+    schema: &[InputColumn],
+    spec: &BoxplotSpec,
+    state: &mut BoxplotState,
+    text_scratch: &mut Vec<u8>,
+    rows: &[coordinator_types::Row],
+) -> Result<()> {
+    for row in rows {
+        state.valid_y_scratch.clear();
+        for (v_pos, &v_idx) in spec.value_cols.iter().enumerate() {
+            if let Some(v) = value_to_f64(&schema[v_idx].data_type, &row[v_idx]) {
+                state.valid_y_scratch.push((v_pos, v));
+            }
+        }
+        if state.valid_y_scratch.is_empty() {
+            continue;
+        }
+
+        let group_label = spec
+            .group_col
+            .map(|g_idx| value_to_category(&schema[g_idx].data_type, &row[g_idx], text_scratch));
+
+        for &(v_pos, v) in &state.valid_y_scratch {
+            let box_idx = match &group_label {
+                None => v_pos,
+                Some(label) => {
+                    let full_name = if spec.value_cols.len() == 1 {
+                        label.clone()
+                    } else {
+                        format!("{label} ({})", schema[spec.value_cols[v_pos]].name)
+                    };
+                    if let Some(&existing) = state.group_map.get(&full_name) {
+                        existing
+                    } else {
+                        let next = state.groups.len();
+                        if next >= MAX_BOXES {
+                            return Err(Error::new(
+                                ErrorCode::SqlLimitExceeded,
+                                format!("Boxplot exceeds maximum of {MAX_BOXES} boxes"),
+                            ));
+                        }
+                        state.groups.push(BoxGroupAccum {
+                            name: full_name.clone(),
+                            values: Vec::new(),
+                        });
+                        state.group_map.insert(full_name, next);
+                        next
+                    }
+                }
+            };
+            state.groups[box_idx].values.push(v);
+        }
+    }
+    Ok(())
+}
+
+fn finish_boxplot(
+    schema: &[InputColumn],
+    spec: BoxplotSpec,
+    state: BoxplotState,
+) -> Option<ChartModel> {
+    let mut boxes = Vec::with_capacity(state.groups.len());
+    for mut group in state.groups {
+        if group.values.is_empty() {
+            continue;
+        }
+        group.values.sort_by(f64::total_cmp);
+        let count = group.values.len();
+        let min = group.values[0];
+        let max = group.values[count - 1];
+        let q1 = quantile_sorted(&group.values, 0.25);
+        let median = quantile_sorted(&group.values, 0.5);
+        let q3 = quantile_sorted(&group.values, 0.75);
+        boxes.push(BoxSummary {
+            name: group.name,
+            min,
+            q1,
+            median,
+            q3,
+            max,
+            count,
+        });
+    }
+    if boxes.is_empty() {
+        return None;
+    }
+
+    let group_label = spec
+        .group_col
+        .map(|idx| schema[idx].name.clone())
+        .unwrap_or_default();
+    let value_label = if spec.value_cols.len() == 1 {
+        schema[spec.value_cols[0]].name.clone()
+    } else {
+        String::new()
+    };
+
+    Some(ChartModel {
+        heading: spec.heading,
+        show_legend: false,
+        content: ChartContent::Boxplot(BoxplotChart {
+            group_label,
+            value_label,
+            boxes,
+        }),
+    })
+}
+
+fn ingest_candlestick_batch(
+    schema: &[InputColumn],
+    spec: &CandlestickSpec,
+    state: &mut CandlestickState,
+    text_scratch: &mut Vec<u8>,
+    rows: &[coordinator_types::Row],
+    start_row: u64,
+) -> Result<()> {
+    let [open_col, high_col, low_col, close_col] = spec.ohlc_cols;
+    for (offset, row) in rows.iter().enumerate() {
+        let numeric_x = match (spec.x_col, spec.x_kind) {
+            (None, _) => Some((start_row + offset as u64 + 1) as f64),
+            (Some(x_idx), XAxisKind::Numeric) => {
+                match value_to_f64(&schema[x_idx].data_type, &row[x_idx]) {
+                    Some(v) => Some(v),
+                    None => continue,
+                }
+            }
+            (Some(x_idx), XAxisKind::Time { .. }) => {
+                match time_to_secs(&schema[x_idx].data_type, &row[x_idx]) {
+                    Some(v) => Some(v),
+                    None => continue,
+                }
+            }
+            (Some(_), XAxisKind::Category) => None,
+        };
+
+        let Some(open) = value_to_f64(&schema[open_col].data_type, &row[open_col]) else {
+            continue;
+        };
+        let Some(high) = value_to_f64(&schema[high_col].data_type, &row[high_col]) else {
+            continue;
+        };
+        let Some(low) = value_to_f64(&schema[low_col].data_type, &row[low_col]) else {
+            continue;
+        };
+        let Some(close) = value_to_f64(&schema[close_col].data_type, &row[close_col]) else {
+            continue;
+        };
+
+        if state.candles.len() >= MAX_BARS {
+            return Err(Error::new(
+                ErrorCode::SqlLimitExceeded,
+                format!("Candlestick chart exceeds maximum of {MAX_BARS} candles"),
+            ));
+        }
+
+        let x_val = match numeric_x {
+            Some(v) => v,
+            None => {
+                let x_idx = spec.x_col.expect("category X has a column");
+                let cat = value_to_category(&schema[x_idx].data_type, &row[x_idx], text_scratch);
+                let cat_idx = if let Some(&existing) = state.category_map.get(&cat) {
+                    existing
+                } else {
+                    let next = state.categories.len();
+                    state.categories.push(cat.clone());
+                    state.category_map.insert(cat, next);
+                    next
+                };
+                cat_idx as f64
+            }
+        };
+
+        if let Some(prev_x) = state.last_x
+            && x_val < prev_x
+        {
+            state.sorted = false;
+        }
+        state.last_x = Some(x_val);
+
+        // Normalize wicks so high >= max(open, close) and low <= min(open, close).
+        let wick_high = high.max(open).max(close);
+        let wick_low = low.min(open).min(close);
+
+        state.candles.push(Candle {
+            x: x_val,
+            open,
+            high: wick_high,
+            low: wick_low,
+            close,
+        });
+    }
+    Ok(())
+}
+
+fn finish_candlestick(spec: CandlestickSpec, mut state: CandlestickState) -> Option<ChartModel> {
+    if state.candles.is_empty() {
+        return None;
+    }
+
+    let sort_by_x = matches!(spec.x_kind, XAxisKind::Numeric | XAxisKind::Time { .. });
+    if sort_by_x && !state.sorted {
+        state.candles.sort_by(|a, b| a.x.total_cmp(&b.x));
+    }
+
+    Some(ChartModel {
+        heading: spec.heading,
+        show_legend: false,
+        content: ChartContent::Candlestick(CandlestickChart {
+            x_kind: spec.x_kind,
+            x_label: spec.x_label,
+            y_label: String::new(),
+            categories: state.categories,
+            candles: state.candles,
+        }),
+    })
+}
+
+fn ingest_bubble_batch(
+    schema: &[InputColumn],
+    spec: &BubbleSpec,
+    state: &mut BubbleState,
+    text_scratch: &mut Vec<u8>,
+    rows: &[coordinator_types::Row],
+) -> Result<()> {
+    for row in rows {
+        let x = match spec.x_kind {
+            XAxisKind::Numeric => {
+                match value_to_f64(&schema[spec.x_col].data_type, &row[spec.x_col]) {
+                    Some(v) => v,
+                    None => continue,
+                }
+            }
+            XAxisKind::Time { .. } => {
+                match time_to_secs(&schema[spec.x_col].data_type, &row[spec.x_col]) {
+                    Some(v) => v,
+                    None => continue,
+                }
+            }
+            XAxisKind::Category => unreachable!("bubble X is always numeric or time"),
+        };
+
+        let Some(y) = value_to_f64(&schema[spec.y_col].data_type, &row[spec.y_col]) else {
+            continue;
+        };
+        let Some(size) = value_to_f64(&schema[spec.size_col].data_type, &row[spec.size_col]) else {
+            continue;
+        };
+        if size < 0.0 {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "Bubble size cannot be negative (column '{}' has value {size})",
+                    schema[spec.size_col].name
+                ),
+            ));
+        }
+
+        let series_idx = match spec.series_col {
+            None => 0,
+            Some(s_idx) => {
+                let label = value_to_category(&schema[s_idx].data_type, &row[s_idx], text_scratch);
+                if let Some(&existing) = state.series_map.get(&label) {
+                    existing
+                } else {
+                    let next = state.series.len();
+                    if next >= MAX_SERIES {
+                        return Err(Error::new(
+                            ErrorCode::SqlLimitExceeded,
+                            format!("Bubble chart exceeds maximum of {MAX_SERIES} series"),
+                        ));
+                    }
+                    state.series.push(BubbleSeries {
+                        name: label.clone(),
+                        points: Vec::new(),
+                    });
+                    state.series_map.insert(label, next);
+                    next
+                }
+            }
+        };
+
+        state.series[series_idx]
+            .points
+            .push(BubblePoint { x, y, size });
+    }
+    Ok(())
+}
+
+fn finish_bubble(
+    schema: &[InputColumn],
+    spec: BubbleSpec,
+    state: BubbleState,
+) -> Option<ChartModel> {
+    let series: Vec<BubbleSeries> = state
+        .series
+        .into_iter()
+        .filter(|s| !s.points.is_empty())
+        .collect();
+    if series.is_empty() {
+        return None;
+    }
+
+    let show_legend = series.len() > 1 || spec.series_col.is_some();
+    Some(ChartModel {
+        heading: spec.heading,
+        show_legend,
+        content: ChartContent::Bubble(BubbleChart {
+            x_kind: spec.x_kind,
+            x_label: schema[spec.x_col].name.clone(),
+            y_label: schema[spec.y_col].name.clone(),
+            size_label: schema[spec.size_col].name.clone(),
+            series,
+        }),
+    })
+}
+
+fn ingest_pie_batch(
+    schema: &[InputColumn],
+    spec: &PieSpec,
+    state: &mut PieState,
+    text_scratch: &mut Vec<u8>,
+    rows: &[coordinator_types::Row],
+    start_row: u64,
+) -> Result<()> {
+    let kind_name = if spec.donut { "Donut" } else { "Pie" };
+    for (offset, row) in rows.iter().enumerate() {
+        let Some(v) = value_to_f64(&schema[spec.value_col].data_type, &row[spec.value_col]) else {
+            continue;
+        };
+        if v < 0.0 {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "{kind_name} chart values cannot be negative (column '{}' has value {v})",
+                    schema[spec.value_col].name
+                ),
+            ));
+        }
+
+        let label = match spec.label_col {
+            Some(l_idx) => value_to_category(&schema[l_idx].data_type, &row[l_idx], text_scratch),
+            None => format!("#{}", start_row + offset as u64 + 1),
+        };
+
+        if let Some(&idx) = state.slice_map.get(&label) {
+            state.slices[idx].value = checked_add_bounded(state.slices[idx].value, v);
+        } else {
+            let next = state.slices.len();
+            if next >= MAX_SERIES {
+                return Err(Error::new(
+                    ErrorCode::SqlLimitExceeded,
+                    format!("{kind_name} chart exceeds maximum of {MAX_SERIES} slices"),
+                ));
+            }
+            state.slices.push(PieSlice {
+                name: label.clone(),
+                value: v,
+            });
+            state.slice_map.insert(label, next);
+        }
+    }
+    Ok(())
+}
+
+fn finish_pie(schema: &[InputColumn], spec: PieSpec, state: PieState) -> Option<ChartModel> {
+    if state.slices.is_empty() {
+        return None;
+    }
+
+    let total = state
+        .slices
+        .iter()
+        .fold(0.0_f64, |acc, slice| checked_add_bounded(acc, slice.value));
+    if total <= 0.0 {
+        return None;
+    }
+
+    let label_name = spec
+        .label_col
+        .map(|idx| schema[idx].name.clone())
+        .unwrap_or_default();
+    let value_name = schema[spec.value_col].name.clone();
+
+    Some(ChartModel {
+        heading: spec.heading,
+        show_legend: true,
+        content: ChartContent::Pie(PieChart {
+            donut: spec.donut,
+            label_name,
+            value_name,
+            total,
+            slices: state.slices,
+        }),
+    })
+}
+
+fn ingest_sparkline_batch(
+    schema: &[InputColumn],
+    spec: &SparklineSpec,
+    state: &mut SparklineState,
+    text_scratch: &mut Vec<u8>,
+    rows: &[coordinator_types::Row],
+    start_row: u64,
+) -> Result<()> {
+    for (offset, row) in rows.iter().enumerate() {
+        let order_x = match (spec.x_col, spec.x_kind) {
+            (None, _) | (Some(_), XAxisKind::Category) => (start_row + offset as u64 + 1) as f64,
+            (Some(x_idx), XAxisKind::Numeric) => {
+                match value_to_f64(&schema[x_idx].data_type, &row[x_idx]) {
+                    Some(v) => v,
+                    None => continue,
+                }
+            }
+            (Some(x_idx), XAxisKind::Time { .. }) => {
+                match time_to_secs(&schema[x_idx].data_type, &row[x_idx]) {
+                    Some(v) => v,
+                    None => continue,
+                }
+            }
+        };
+
+        state.valid_y_scratch.clear();
+        for (y_pos, &y_idx) in spec.y_cols.iter().enumerate() {
+            if let Some(y_val) = value_to_f64(&schema[y_idx].data_type, &row[y_idx]) {
+                state.valid_y_scratch.push((y_pos, y_val));
+            }
+        }
+        if state.valid_y_scratch.is_empty() {
+            continue;
+        }
+
+        let series_label = spec
+            .series_col
+            .map(|s_idx| value_to_category(&schema[s_idx].data_type, &row[s_idx], text_scratch));
+
+        for &(y_pos, y_val) in &state.valid_y_scratch {
+            let s_idx = match &series_label {
+                None => y_pos,
+                Some(label) => {
+                    let full_name = if spec.y_cols.len() == 1 {
+                        label.clone()
+                    } else {
+                        format!("{label} ({})", schema[spec.y_cols[y_pos]].name)
+                    };
+                    if let Some(&existing) = state.series_map.get(&full_name) {
+                        existing
+                    } else {
+                        let next = state.series.len();
+                        if next >= MAX_SERIES {
+                            return Err(Error::new(
+                                ErrorCode::SqlLimitExceeded,
+                                format!("Sparkline exceeds maximum of {MAX_SERIES} series"),
+                            ));
+                        }
+                        state.series.push(StandardSeriesAccum {
+                            name: full_name.clone(),
+                            points: Vec::new(),
+                            last_x: None,
+                            sorted: true,
+                        });
+                        state.series_map.insert(full_name, next);
+                        next
+                    }
+                }
+            };
+
+            let acc = &mut state.series[s_idx];
+            if let Some(prev_x) = acc.last_x
+                && order_x < prev_x
+            {
+                acc.sorted = false;
+            }
+            acc.last_x = Some(order_x);
+            acc.points.push((order_x, y_val));
+        }
+    }
+    Ok(())
+}
+
+fn finish_sparkline(spec: SparklineSpec, state: SparklineState) -> Option<ChartModel> {
+    let sort_by_x =
+        spec.x_col.is_some() && matches!(spec.x_kind, XAxisKind::Numeric | XAxisKind::Time { .. });
+    let mut series = Vec::with_capacity(state.series.len());
+
+    for mut acc in state.series {
+        if acc.points.is_empty() {
+            continue;
+        }
+        if sort_by_x && !acc.sorted {
+            acc.points.sort_by(|a, b| a.0.total_cmp(&b.0));
+        }
+        let values: Vec<f64> = acc.points.into_iter().map(|(_, y)| y).collect();
+        let mut min = f64::INFINITY;
+        let mut max = f64::NEG_INFINITY;
+        for &v in &values {
+            if v < min {
+                min = v;
+            }
+            if v > max {
+                max = v;
+            }
+        }
+        let last = *values.last().expect("non-empty sparkline series");
+        series.push(SparklineSeries {
+            name: acc.name,
+            values,
+            min,
+            max,
+            last,
+        });
+    }
+
+    if series.is_empty() {
+        return None;
+    }
+
+    Some(ChartModel {
+        heading: spec.heading,
+        show_legend: false,
+        content: ChartContent::Sparkline(SparklineChart { series }),
+    })
+}
+
 /* -------------------------------------------------------------------------- */
 /* Type classification & value conversion helpers                             */
 /* -------------------------------------------------------------------------- */
@@ -1526,7 +3577,8 @@ fn value_to_f64(ty: &DataType, val: &Value) -> Option<f64> {
             .map(|unscaled| decimal_to_f64(unscaled, *scale)),
         _ => None,
     }?;
-    (num.is_finite() && num.abs() <= MAX_MAGNITUDE).then_some(num)
+    let normalized = if num == 0.0 { 0.0 } else { num };
+    (normalized.is_finite() && normalized.abs() <= MAX_MAGNITUDE).then_some(normalized)
 }
 
 fn time_to_secs(ty: &DataType, val: &Value) -> Option<f64> {
@@ -1558,7 +3610,6 @@ fn value_to_category(ty: &DataType, val: &Value, scratch: &mut Vec<u8>) -> Strin
 #[cfg(test)]
 mod tests {
     use super::*;
-    use coordinator_fileformat::options::ChartCharset;
 
     fn col(name: &str, ty: &str) -> InputColumn {
         InputColumn::new(name, DataType::from_name(ty).unwrap())
@@ -1581,7 +3632,6 @@ mod tests {
         let forced = FormatOptions {
             chart_render: ChartRender::Svg,
             chart_color: ChartColor::On,
-            chart_charset: ChartCharset::Ascii,
             ..Default::default()
         };
         assert_eq!(resolve_render(&forced, tty), ResolvedRender::Svg);
@@ -1713,5 +3763,420 @@ mod tests {
             .push_batch(OutputBatch::new(&schema, &rows).unwrap())
             .unwrap_err();
         assert_eq!(err.error_code(), ErrorCode::SqlLimitExceeded);
+    }
+
+    #[test]
+    fn area_step_stacked_bar_and_stacked_area_collect_and_validate() {
+        let schema = vec![col("x", "Int64"), col("a", "Float64"), col("b", "Float64")];
+        let rows = vec![
+            vec![Value::Int64(2), Value::Float64(4.0), Value::Float64(6.0)],
+            vec![Value::Int64(1), Value::Float64(3.0), Value::Float64(2.0)],
+            vec![Value::Int64(2), Value::Float64(1.0), Value::Float64(2.0)],
+        ];
+
+        for (kind, expected) in [
+            (ChartKind::Area, ResolvedKind::Area),
+            (ChartKind::Step, ResolvedKind::Step),
+            (ChartKind::StackedBar, ResolvedKind::StackedBar),
+            (ChartKind::StackedArea, ResolvedKind::StackedArea),
+        ] {
+            let opts = FormatOptions {
+                chart_kind: kind,
+                ..Default::default()
+            };
+            let mut collector = ChartCollector::new(&schema, &opts).unwrap();
+            collector
+                .push_batch(OutputBatch::new(&schema, &rows).unwrap())
+                .unwrap();
+            let model = collector.finish().unwrap().unwrap();
+            assert_eq!(model.resolved_kind(), expected);
+            let ChartContent::Standard(std) = model.content else {
+                panic!("expected standard chart");
+            };
+            assert_eq!(std.series.len(), 2);
+            match kind {
+                ChartKind::Area | ChartKind::Step => {
+                    assert_eq!(std.series[0].points[0], (1.0, 3.0));
+                }
+                ChartKind::StackedBar => {
+                    assert_eq!(std.series[0].points, vec![(2.0, 5.0), (1.0, 3.0)]);
+                    assert_eq!(std.stacked_y_bounds(), Some((0.0, 13.0)));
+                }
+                ChartKind::StackedArea => {
+                    assert_eq!(std.series[0].points, vec![(1.0, 3.0), (2.0, 5.0)]);
+                    assert_eq!(std.stacked_y_bounds(), Some((0.0, 13.0)));
+                }
+                _ => unreachable!(),
+            }
+        }
+
+        for kind in [ChartKind::StackedBar, ChartKind::StackedArea] {
+            let opts = FormatOptions {
+                chart_kind: kind,
+                ..Default::default()
+            };
+            let mut collector = ChartCollector::new(&schema, &opts).unwrap();
+            let err = collector
+                .push_batch(
+                    OutputBatch::new(
+                        &schema,
+                        &[vec![
+                            Value::Int64(1),
+                            Value::Float64(-0.5),
+                            Value::Float64(2.0),
+                        ]],
+                    )
+                    .unwrap(),
+                )
+                .unwrap_err();
+            assert_eq!(err.error_code(), ErrorCode::InvalidArgument);
+        }
+    }
+
+    #[test]
+    fn histogram_bins_auto_explicit_and_multi_series() {
+        let schema = vec![col("grp", "String"), col("latency", "Float64")];
+        let rows = vec![
+            vec![Value::string("a"), Value::Float64(10.0)],
+            vec![Value::string("a"), Value::Float64(20.0)],
+            vec![Value::string("b"), Value::Float64(30.0)],
+            vec![Value::string("b"), Value::Float64(50.0)],
+            vec![Value::string("a"), Value::Float64(f64::NAN)],
+        ];
+        let opts = FormatOptions {
+            chart_kind: ChartKind::Histogram,
+            chart_bins: 4,
+            ..Default::default()
+        };
+        let mut collector = ChartCollector::new(&schema, &opts).unwrap();
+        collector
+            .push_batch(OutputBatch::new(&schema, &rows).unwrap())
+            .unwrap();
+        let model = collector.finish().unwrap().unwrap();
+        assert_eq!(model.resolved_kind(), ResolvedKind::Histogram);
+        assert!(model.show_legend);
+        let ChartContent::Histogram(hist) = model.content else {
+            panic!("expected histogram");
+        };
+        assert_eq!(hist.x_label, "latency");
+        assert_eq!(hist.series_names, vec!["a", "b"]);
+        assert_eq!(hist.bins.len(), 4);
+        let total_count: u64 = hist
+            .bins
+            .iter()
+            .flat_map(|b| b.counts.iter().copied())
+            .sum();
+        assert_eq!(total_count, 4);
+    }
+
+    #[test]
+    fn boxplot_supports_grouped_and_multi_column_modes() {
+        let grouped_schema = vec![col("team", "String"), col("score", "Float64")];
+        let grouped_rows = vec![
+            vec![Value::string("red"), Value::Float64(1.0)],
+            vec![Value::string("red"), Value::Float64(2.0)],
+            vec![Value::string("red"), Value::Float64(3.0)],
+            vec![Value::string("red"), Value::Float64(4.0)],
+            vec![Value::string("red"), Value::Float64(5.0)],
+            vec![Value::string("blue"), Value::Float64(10.0)],
+        ];
+        let opts = FormatOptions {
+            chart_kind: ChartKind::Boxplot,
+            ..Default::default()
+        };
+        let mut collector = ChartCollector::new(&grouped_schema, &opts).unwrap();
+        collector
+            .push_batch(OutputBatch::new(&grouped_schema, &grouped_rows).unwrap())
+            .unwrap();
+        let model = collector.finish().unwrap().unwrap();
+        assert_eq!(model.resolved_kind(), ResolvedKind::Boxplot);
+        let ChartContent::Boxplot(bp) = model.content else {
+            panic!("expected boxplot");
+        };
+        assert_eq!(bp.group_label, "team");
+        assert_eq!(bp.value_label, "score");
+        assert_eq!(bp.boxes.len(), 2);
+        assert_eq!(bp.boxes[0].min, 1.0);
+        assert_eq!(bp.boxes[0].q1, 2.0);
+        assert_eq!(bp.boxes[0].median, 3.0);
+        assert_eq!(bp.boxes[0].q3, 4.0);
+        assert_eq!(bp.boxes[0].max, 5.0);
+        assert_eq!(bp.boxes[0].count, 5);
+        assert_eq!(bp.boxes[1].median, 10.0);
+        assert_eq!(bp.boxes[1].count, 1);
+
+        let wide_schema = vec![col("p50", "Float64"), col("p99", "Float64")];
+        let wide_rows = vec![
+            vec![Value::Float64(10.0), Value::Float64(50.0)],
+            vec![Value::Float64(20.0), Value::Float64(70.0)],
+        ];
+        let mut wide_collector = ChartCollector::new(&wide_schema, &opts).unwrap();
+        wide_collector
+            .push_batch(OutputBatch::new(&wide_schema, &wide_rows).unwrap())
+            .unwrap();
+        let ChartContent::Boxplot(wide_bp) = wide_collector.finish().unwrap().unwrap().content
+        else {
+            panic!("expected boxplot");
+        };
+        assert!(wide_bp.group_label.is_empty());
+        assert_eq!(wide_bp.boxes.len(), 2);
+        assert_eq!(wide_bp.boxes[0].name, "p50");
+        assert_eq!(wide_bp.boxes[1].name, "p99");
+    }
+
+    #[test]
+    fn candlestick_normalizes_wicks_sorts_by_x_and_supports_four_columns() {
+        let schema = vec![
+            col("t", "Int64"),
+            col("open", "Float64"),
+            col("high", "Float64"),
+            col("low", "Float64"),
+            col("close", "Float64"),
+        ];
+        let rows = vec![
+            vec![
+                Value::Int64(2),
+                Value::Float64(10.0),
+                Value::Float64(11.0),
+                Value::Float64(12.0),
+                Value::Float64(15.0),
+            ],
+            vec![
+                Value::Int64(1),
+                Value::Float64(20.0),
+                Value::Float64(25.0),
+                Value::Float64(18.0),
+                Value::Float64(22.0),
+            ],
+        ];
+        let opts = FormatOptions {
+            chart_kind: ChartKind::Candlestick,
+            ..Default::default()
+        };
+        let mut collector = ChartCollector::new(&schema, &opts).unwrap();
+        collector
+            .push_batch(OutputBatch::new(&schema, &rows).unwrap())
+            .unwrap();
+        let model = collector.finish().unwrap().unwrap();
+        assert_eq!(model.resolved_kind(), ResolvedKind::Candlestick);
+        let ChartContent::Candlestick(cs) = model.content else {
+            panic!("expected candlestick");
+        };
+        assert_eq!(cs.candles.len(), 2);
+        assert_eq!(cs.candles[0].x, 1.0);
+        assert_eq!(cs.candles[1].x, 2.0);
+        // Wicks normalized to encompass open and close.
+        assert_eq!(cs.candles[1].high, 15.0);
+        assert_eq!(cs.candles[1].low, 10.0);
+
+        // 4 numeric columns use implicit 1..N X coordinates.
+        let four_schema = vec![
+            col("o", "Float64"),
+            col("h", "Float64"),
+            col("l", "Float64"),
+            col("c", "Float64"),
+        ];
+        let mut c4 = ChartCollector::new(&four_schema, &opts).unwrap();
+        c4.push_batch(
+            OutputBatch::new(
+                &four_schema,
+                &[vec![
+                    Value::Float64(1.0),
+                    Value::Float64(2.0),
+                    Value::Float64(0.5),
+                    Value::Float64(1.5),
+                ]],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let ChartContent::Candlestick(cs4) = c4.finish().unwrap().unwrap().content else {
+            panic!("expected candlestick");
+        };
+        assert_eq!(cs4.candles[0].x, 1.0);
+    }
+
+    #[test]
+    fn bubble_resolves_roles_and_rejects_negative_size() {
+        let schema = vec![
+            col("x", "Float64"),
+            col("y", "Float64"),
+            col("sz", "Float64"),
+            col("grp", "String"),
+        ];
+        let opts = FormatOptions {
+            chart_kind: ChartKind::Bubble,
+            chart_value_columns: "sz".to_owned(),
+            ..Default::default()
+        };
+        let mut collector = ChartCollector::new(&schema, &opts).unwrap();
+        let rows = vec![
+            vec![
+                Value::Float64(-2.0),
+                Value::Float64(-5.0),
+                Value::Float64(10.0),
+                Value::string("east"),
+            ],
+            vec![
+                Value::Float64(3.0),
+                Value::Float64(4.0),
+                Value::Float64(0.0),
+                Value::string("west"),
+            ],
+        ];
+        collector
+            .push_batch(OutputBatch::new(&schema, &rows).unwrap())
+            .unwrap();
+        let model = collector.finish().unwrap().unwrap();
+        assert_eq!(model.resolved_kind(), ResolvedKind::Bubble);
+        let ChartContent::Bubble(b) = model.content else {
+            panic!("expected bubble chart");
+        };
+        assert_eq!(b.size_label, "sz");
+        assert_eq!(b.series.len(), 2);
+        assert_eq!(b.size_bounds(), Some((0.0, 10.0)));
+
+        let mut bad = ChartCollector::new(&schema, &opts).unwrap();
+        let err = bad
+            .push_batch(
+                OutputBatch::new(
+                    &schema,
+                    &[vec![
+                        Value::Float64(1.0),
+                        Value::Float64(2.0),
+                        Value::Float64(-1.0),
+                        Value::string("east"),
+                    ]],
+                )
+                .unwrap(),
+            )
+            .unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::InvalidArgument);
+    }
+
+    #[test]
+    fn pie_and_donut_sum_duplicates_and_reject_negatives() {
+        let schema = vec![col("label", "String"), col("amount", "Float64")];
+        let rows = vec![
+            vec![Value::string("a"), Value::Float64(25.0)],
+            vec![Value::string("b"), Value::Float64(50.0)],
+            vec![Value::string("a"), Value::Float64(25.0)],
+        ];
+        for (kind, is_donut) in [(ChartKind::Pie, false), (ChartKind::Donut, true)] {
+            let opts = FormatOptions {
+                chart_kind: kind,
+                chart_value_columns: "amount".to_owned(),
+                ..Default::default()
+            };
+            let mut collector = ChartCollector::new(&schema, &opts).unwrap();
+            collector
+                .push_batch(OutputBatch::new(&schema, &rows).unwrap())
+                .unwrap();
+            let model = collector.finish().unwrap().unwrap();
+            assert_eq!(
+                model.resolved_kind(),
+                if is_donut {
+                    ResolvedKind::Donut
+                } else {
+                    ResolvedKind::Pie
+                }
+            );
+            let ChartContent::Pie(pie) = model.content else {
+                panic!("expected pie chart");
+            };
+            assert_eq!(pie.donut, is_donut);
+            assert_eq!(pie.total, 100.0);
+            assert_eq!(pie.slices.len(), 2);
+            assert_eq!(pie.slices[0].name, "a");
+            assert_eq!(pie.slices[0].value, 50.0);
+            assert_eq!(pie.slices[1].name, "b");
+            assert_eq!(pie.slices[1].value, 50.0);
+        }
+
+        // Single numeric column generates synthetic #1, #2 labels.
+        let single_schema = vec![col("v", "Float64")];
+        let single_opts = FormatOptions {
+            chart_kind: ChartKind::Pie,
+            ..Default::default()
+        };
+        let mut c1 = ChartCollector::new(&single_schema, &single_opts).unwrap();
+        c1.push_batch(
+            OutputBatch::new(
+                &single_schema,
+                &[vec![Value::Float64(10.0)], vec![Value::Float64(30.0)]],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let ChartContent::Pie(p1) = c1.finish().unwrap().unwrap().content else {
+            panic!("expected pie chart");
+        };
+        assert_eq!(p1.slices[0].name, "#1");
+        assert_eq!(p1.slices[1].name, "#2");
+
+        // Negative values rejected.
+        let mut bad = ChartCollector::new(&schema, &single_opts).unwrap();
+        let err = bad
+            .push_batch(
+                OutputBatch::new(&schema, &[vec![Value::string("a"), Value::Float64(-5.0)]])
+                    .unwrap(),
+            )
+            .unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::InvalidArgument);
+    }
+
+    #[test]
+    fn sparkline_supports_wide_and_long_forms_and_computes_stats() {
+        let opts = FormatOptions {
+            chart_kind: ChartKind::Sparkline,
+            ..Default::default()
+        };
+
+        // Wide form (y1, y2) with no explicit X plots each numeric column as a sparkline.
+        let wide_schema = vec![col("cpu", "Float64"), col("mem", "Float64")];
+        let wide_rows = vec![
+            vec![Value::Float64(10.0), Value::Float64(50.0)],
+            vec![Value::Float64(30.0), Value::Float64(40.0)],
+            vec![Value::Float64(20.0), Value::Float64(60.0)],
+        ];
+        let mut c_wide = ChartCollector::new(&wide_schema, &opts).unwrap();
+        c_wide
+            .push_batch(OutputBatch::new(&wide_schema, &wide_rows).unwrap())
+            .unwrap();
+        let model = c_wide.finish().unwrap().unwrap();
+        assert_eq!(model.resolved_kind(), ResolvedKind::Sparkline);
+        let ChartContent::Sparkline(sp) = model.content else {
+            panic!("expected sparkline");
+        };
+        assert_eq!(sp.series.len(), 2);
+        assert_eq!(sp.series[0].name, "cpu");
+        assert_eq!(sp.series[0].values, vec![10.0, 30.0, 20.0]);
+        assert_eq!(
+            (sp.series[0].min, sp.series[0].max, sp.series[0].last),
+            (10.0, 30.0, 20.0)
+        );
+
+        // Long form (x, series, y) sorts by x within each series.
+        let long_schema = vec![
+            col("t", "Int64"),
+            col("host", "String"),
+            col("load", "Float64"),
+        ];
+        let long_rows = vec![
+            vec![Value::Int64(2), Value::string("web1"), Value::Float64(4.0)],
+            vec![Value::Int64(1), Value::string("web1"), Value::Float64(1.0)],
+            vec![Value::Int64(1), Value::string("web2"), Value::Float64(9.0)],
+        ];
+        let mut c_long = ChartCollector::new(&long_schema, &opts).unwrap();
+        c_long
+            .push_batch(OutputBatch::new(&long_schema, &long_rows).unwrap())
+            .unwrap();
+        let ChartContent::Sparkline(sp_long) = c_long.finish().unwrap().unwrap().content else {
+            panic!("expected sparkline");
+        };
+        assert_eq!(sp_long.series.len(), 2);
+        assert_eq!(sp_long.series[0].name, "web1");
+        assert_eq!(sp_long.series[0].values, vec![1.0, 4.0]);
+        assert_eq!(sp_long.series[0].last, 4.0);
     }
 }

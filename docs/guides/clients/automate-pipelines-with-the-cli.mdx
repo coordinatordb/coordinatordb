@@ -79,7 +79,7 @@ coordinator-db --parquet_compression zstd --format parquet \
   -q "SELECT * FROM orders" > orders.parquet
 ```
 
-Only `table`, `tsv`, `one_field_per_line`, and `json_lines` can print directly to an interactive terminal. For binary or headered export formats like `parquet` or `csv_with_column_names`, redirect `stdout` to a file or pipe.
+Only `table`, `tsv`, `one_field_per_line`, `json_lines`, and `chart` can print directly to an interactive terminal (`chart` renders Unicode text on TTY and standalone SVG when redirected or over HTTP). For binary or headered export formats like `parquet` or `csv_with_column_names`, redirect `stdout` to a file or pipe.
 
 ## 4. Stream Data In and Out via Stdin and Stdout
 

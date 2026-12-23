@@ -604,6 +604,154 @@ impl HeatmapAxisBins {
     }
 }
 
+/**
+ * Choose the nearest round step from the 1, 2, or 5 × 10^k sequence to `raw`.
+ *
+ * Non-finite or non-positive inputs fall back to `1.0`.
+ */
+pub fn nice_step(raw: f64) -> f64 {
+    nice_step_nearest(raw)
+}
+
+/**
+ * Equal-width bin geometry for a 1D [`super::model::HistogramChart`].
+ *
+ * Bin `i` covers `[min + i * step, min + (i + 1) * step)`, with the last bin inclusive
+ * of `max`.
+ */
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HistogramEdges {
+    /** Lower edge of the first bin. */
+    pub min: f64,
+    /** Upper edge of the last bin. */
+    pub max: f64,
+    /** Width of each bin (always strictly positive). */
+    pub step: f64,
+    /** Number of bins (always at least 1). */
+    pub count: usize,
+}
+
+impl HistogramEdges {
+    /**
+     * Compute bin edges covering `[data_min, data_max]`.
+     *
+     * When `exact_count` is true (explicit `chart_bins > 0`), divides `[data_min, data_max]`
+     * into exactly `target_bins.max(1)` equal-width bins unless all values are identical.
+     * When `exact_count` is false (auto mode), picks a round 1/2/5 × 10^k bin width via
+     * [`nice_step`] and snaps the outer edges to multiples of that step.
+     */
+    pub fn from_range(data_min: f64, data_max: f64, target_bins: usize, exact_count: bool) -> Self {
+        if !data_min.is_finite() || !data_max.is_finite() {
+            return Self {
+                min: 0.0,
+                max: 1.0,
+                step: 1.0,
+                count: 1,
+            };
+        }
+
+        let (lo, hi) = if data_min <= data_max {
+            (data_min, data_max)
+        } else {
+            (data_max, data_min)
+        };
+        let scale = lo.abs().max(hi.abs()).max(1.0);
+        if (hi - lo) <= f64::EPSILON * scale * 16.0 {
+            let pad = if lo == 0.0 {
+                0.5
+            } else {
+                nice_step((lo.abs() * 0.1).max(1e-12))
+            };
+            let min = normalize_zero(lo - pad, pad);
+            let max = normalize_zero(lo + pad, pad);
+            let step = if (max - min).is_finite() && max > min {
+                max - min
+            } else {
+                1.0
+            };
+            return Self {
+                min,
+                max: min + step,
+                step,
+                count: 1,
+            };
+        }
+
+        if exact_count {
+            let count = target_bins.max(1);
+            let step = (hi - lo) / count as f64;
+            if !step.is_finite() || step <= 0.0 {
+                return Self {
+                    min: lo,
+                    max: hi,
+                    step: (hi - lo).max(1.0),
+                    count: 1,
+                };
+            }
+            return Self {
+                min: normalize_zero(lo, step),
+                max: normalize_zero(hi, step),
+                step,
+                count,
+            };
+        }
+
+        let target = target_bins.clamp(5, 40);
+        let span = hi - lo;
+        let mut step = nice_step(span / target as f64);
+        let (k_min, k_max) = loop {
+            let k_min = snap_floor(lo, step);
+            let mut k_max = snap_ceil(hi, step);
+            if k_max <= k_min {
+                k_max = k_min + 1.0;
+            }
+            if (k_max - k_min) <= 40.0 {
+                break (k_min, k_max);
+            }
+            let next = next_nice_step(step);
+            if !next.is_finite() || next <= step {
+                break (k_min, k_max);
+            }
+            step = next;
+        };
+        let count = ((k_max - k_min) as usize).clamp(1, 64);
+        let min = normalize_zero(k_min * step, step);
+        let max = normalize_zero(min + step * count as f64, step);
+        Self {
+            min,
+            max,
+            step,
+            count,
+        }
+    }
+
+    /** Map value `v` to its zero-based bin index in `0..self.count`. */
+    pub fn bin_index(&self, v: f64) -> usize {
+        if self.count <= 1 || self.step <= 0.0 || !v.is_finite() {
+            return 0;
+        }
+        let raw = ((v - self.min) / self.step + 1e-12).floor();
+        if raw <= 0.0 {
+            0
+        } else if raw >= (self.count - 1) as f64 {
+            self.count - 1
+        } else {
+            raw as usize
+        }
+    }
+
+    /** Return `(start, end)` boundaries for bin `idx`. */
+    pub fn bin_bounds(&self, idx: usize) -> (f64, f64) {
+        let start = normalize_zero(self.min + idx as f64 * self.step, self.step);
+        let end = if idx + 1 >= self.count {
+            normalize_zero(self.max, self.step)
+        } else {
+            normalize_zero(self.min + (idx + 1) as f64 * self.step, self.step)
+        };
+        (start, end)
+    }
+}
+
 /* -------------------------------------------------------------------------- */
 /* Numeric step & label helpers                                               */
 /* -------------------------------------------------------------------------- */
@@ -1347,5 +1495,28 @@ mod tests {
         assert_eq!(format_value(12.5), "12.5");
         assert_eq!(format_value(1.5e7), "1.5e7");
         assert_eq!(format_value(5e-5), "5e-5");
+    }
+
+    #[test]
+    fn histogram_edges_support_auto_nice_steps_explicit_bins_and_constant_values() {
+        let auto = HistogramEdges::from_range(3.0, 97.0, 10, false);
+        assert_eq!(auto.min, 0.0);
+        assert_eq!(auto.max, 100.0);
+        assert_eq!(auto.step, 10.0);
+        assert_eq!(auto.count, 10);
+        assert_eq!(auto.bin_index(0.0), 0);
+        assert_eq!(auto.bin_index(99.9), 9);
+        assert_eq!(auto.bin_index(100.0), 9);
+
+        let exact = HistogramEdges::from_range(0.0, 10.0, 4, true);
+        assert_eq!(exact.count, 4);
+        assert_eq!(exact.step, 2.5);
+        assert_eq!(exact.bin_bounds(0), (0.0, 2.5));
+        assert_eq!(exact.bin_bounds(3), (7.5, 10.0));
+
+        let constant = HistogramEdges::from_range(5.0, 5.0, 10, false);
+        assert_eq!(constant.count, 1);
+        assert!(constant.min < 5.0 && constant.max > 5.0);
+        assert_eq!(constant.bin_index(5.0), 0);
     }
 }

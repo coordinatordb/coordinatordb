@@ -977,10 +977,9 @@ mod tests {
             (
                 "chart_",
                 vec![
-                    "chart_charset",
+                    "chart_bins",
                     "chart_color",
                     "chart_heading",
-                    "chart_heatmap_bins",
                     "chart_kind",
                     "chart_render",
                     "chart_series_column",

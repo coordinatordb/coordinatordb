@@ -26,8 +26,8 @@ fn format_options_work_in_session_and_statement_settings() {
          chart_x_column = 'x', chart_y_columns = 'y', chart_series_column = 's', \
          chart_value_columns = 'v', chart_heading = 'Overview', \
          chart_text_cols = 100, chart_text_rows = 25, chart_svg_width = 960, \
-         chart_svg_height = 480, chart_heatmap_bins = 20, max_chart_rows = 5000, \
-         chart_color = 'off', chart_charset = 'ascii'",
+         chart_svg_height = 480, chart_bins = 20, max_chart_rows = 5000, \
+         chart_color = 'off'",
         &[vec![uint(1)]],
     );
     assert_scalar(&mut db, "SELECT count() FROM system.data_formats", uint(23));
@@ -56,14 +56,18 @@ fn chart_format_options_work_in_session_and_statement_settings() {
          chart_y_columns = 'a,b', chart_series_column = 'env', \
          chart_value_columns = 'hits', chart_heading = 'Requests', \
          chart_text_cols = 80, chart_text_rows = 24, chart_svg_width = 640, \
-         chart_svg_height = 360, chart_heatmap_bins = 12, max_chart_rows = 25000, \
-         chart_color = 'on', chart_charset = 'unicode'",
+         chart_svg_height = 360, chart_bins = 12, max_chart_rows = 25000, \
+         chart_color = 'on'",
     );
     for (suffix, expected_kind) in [
         (
             "SETTINGS chart_kind = 'scatter', max_chart_rows = 0",
             "scatter",
         ),
+        ("SETTINGS chart_kind = 'candlestick'", "candlestick"),
+        ("SETTINGS chart_kind = 'stacked_bar'", "stacked_bar"),
+        ("SETTINGS chart_kind = 'sparkline'", "sparkline"),
+        ("SETTINGS chart_kind = 'pie'", "pie"),
         ("", "bar"),
     ] {
         let sql = format!(
@@ -98,7 +102,7 @@ fn invalid_format_options_have_exact_codes() {
         ),
         ("SET xlsx_sheet = 1", ErrorCode::InvalidSettingValue),
         ("SET xlsx_header = 2", ErrorCode::InvalidSettingValue),
-        ("SET chart_kind = 'pie'", ErrorCode::InvalidSettingValue),
+        ("SET chart_kind = 'radar'", ErrorCode::InvalidSettingValue),
         ("SET chart_render = 'png'", ErrorCode::InvalidSettingValue),
         ("SET chart_x_column = 1", ErrorCode::InvalidSettingValue),
         ("SET chart_y_columns = 1", ErrorCode::InvalidSettingValue),
@@ -115,13 +119,9 @@ fn invalid_format_options_have_exact_codes() {
         ("SET chart_text_rows = -1", ErrorCode::InvalidSettingValue),
         ("SET chart_svg_width = -1", ErrorCode::InvalidSettingValue),
         ("SET chart_svg_height = -1", ErrorCode::InvalidSettingValue),
-        (
-            "SET chart_heatmap_bins = -1",
-            ErrorCode::InvalidSettingValue,
-        ),
+        ("SET chart_bins = -1", ErrorCode::InvalidSettingValue),
         ("SET max_chart_rows = -1", ErrorCode::InvalidSettingValue),
         ("SET chart_color = 'always'", ErrorCode::InvalidSettingValue),
-        ("SET chart_charset = 'utf8'", ErrorCode::InvalidSettingValue),
         ("SET unknown_format_option = 1", ErrorCode::UnknownSetting),
     ] {
         let error = try_exec(&mut db, sql).unwrap_err();

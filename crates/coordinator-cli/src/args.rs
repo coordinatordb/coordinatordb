@@ -795,10 +795,9 @@ mod tests {
             ("chart_text_rows", "20"),
             ("chart_svg_width", "600"),
             ("chart_svg_height", "300"),
-            ("chart_heatmap_bins", "20"),
+            ("chart_bins", "20"),
             ("max_chart_rows", "100"),
             ("chart_color", "off"),
-            ("chart_charset", "ascii"),
         ] {
             let flag = format!("--{name}");
             let command = parse_client_args(&["--query", "SELECT 1", &flag, value]).unwrap();

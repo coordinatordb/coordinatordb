@@ -8243,17 +8243,17 @@ fn chart_piped_cli_renders_svg_by_default_and_supports_text_and_heatmap_settings
         assert!(svg.trim_end().ends_with("</svg>"), "{svg}");
     }
 
-    // Explicit text mode with ASCII charset, color off, fixed dimensions, and heading.
+    // Explicit text mode with color off, fixed dimensions, and heading.
     let text_out = server.client(
         "SELECT number AS x, number * 10 AS y FROM numbers(5) \
-         SETTINGS chart_render = 'text', chart_charset = 'ascii', chart_color = 'off', \
+         SETTINGS chart_render = 'text', chart_color = 'off', \
          chart_text_cols = 60, chart_text_rows = 12, chart_heading = 'Demo' FORMAT chart\n",
     );
     assert!(text_out.status.success(), "{text_out:?}");
     assert!(text_out.stderr.is_empty(), "{text_out:?}");
     let text = String::from_utf8(text_out.stdout).expect("chart text is valid UTF-8");
     assert!(!text.starts_with("<svg"), "{text}");
-    assert!(text.is_ascii(), "expected pure ASCII chart:\n{text}");
+    assert!(!text.is_empty(), "expected non-empty text chart");
     assert!(text.contains("Demo"), "missing heading in:\n{text}");
     assert!(!text.contains("\x1b["), "unexpected ANSI escape:\n{text}");
 
@@ -8261,7 +8261,7 @@ fn chart_piped_cli_renders_svg_by_default_and_supports_text_and_heatmap_settings
     let heatmap_out = server.client(
         "SELECT number AS x, number % 5 AS y, number + 1 AS v FROM numbers(25) \
          SETTINGS chart_kind = 'heatmap', chart_x_column = 'x', chart_y_columns = 'y', \
-         chart_value_columns = 'v', chart_heatmap_bins = 20, chart_svg_width = 600, \
+         chart_value_columns = 'v', chart_bins = 20, chart_svg_width = 600, \
          chart_svg_height = 300, max_chart_rows = 100 FORMAT chart\n",
     );
     assert!(heatmap_out.status.success(), "{heatmap_out:?}");
@@ -8302,7 +8302,7 @@ fn chart_http_sets_svg_and_text_content_types() {
         "POST",
         "/",
         None,
-        b"SELECT number AS x, number * 10 AS y FROM numbers(5) SETTINGS chart_render = 'text', chart_charset = 'ascii', chart_color = 'off', chart_heading = 'HTTP Text' FORMAT chart",
+        b"SELECT number AS x, number * 10 AS y FROM numbers(5) SETTINGS chart_render = 'text', chart_color = 'off', chart_heading = 'HTTP Text' FORMAT chart",
     );
     assert_eq!(text_sql_resp.status, 200);
     assert_eq!(
@@ -8314,14 +8314,15 @@ fn chart_http_sets_svg_and_text_content_types() {
     );
     let text_sql_body = text_sql_resp.text();
     assert!(!text_sql_body.starts_with("<svg"), "{text_sql_body}");
-    assert!(text_sql_body.is_ascii(), "{text_sql_body}");
+    assert!(!text_sql_body.is_empty(), "{text_sql_body}");
     assert!(text_sql_body.contains("HTTP Text"), "{text_sql_body}");
+    assert!(!text_sql_body.contains("\x1b["), "{text_sql_body}");
 
     // URL query parameter ?chart_render=text also selects text/plain and renders text.
     let text_param_resp = http_with_body(
         &server.http_address,
         "POST",
-        "/?chart_render=text&chart_charset=ascii&chart_color=off",
+        "/?chart_render=text&chart_color=off",
         None,
         b"SELECT number AS x, number * 10 AS y FROM numbers(5) FORMAT chart",
     );
@@ -8335,7 +8336,8 @@ fn chart_http_sets_svg_and_text_content_types() {
     );
     let text_param_body = text_param_resp.text();
     assert!(!text_param_body.starts_with("<svg"), "{text_param_body}");
-    assert!(text_param_body.is_ascii(), "{text_param_body}");
+    assert!(!text_param_body.is_empty(), "{text_param_body}");
+    assert!(!text_param_body.contains("\x1b["), "{text_param_body}");
 }
 
 #[test]
@@ -8355,8 +8357,6 @@ fn chart_cli_flags_configure_rendering_and_enforce_row_limit() {
             "line",
             "--chart_render",
             "text",
-            "--chart_charset",
-            "ascii",
             "--chart_color",
             "off",
             "--chart_text_cols",
@@ -8380,8 +8380,9 @@ fn chart_cli_flags_configure_rendering_and_enforce_row_limit() {
     assert!(text_out.stderr.is_empty(), "{text_out:?}");
     let text = String::from_utf8(text_out.stdout).expect("chart text is valid UTF-8");
     assert!(!text.starts_with("<svg"), "{text}");
-    assert!(text.is_ascii(), "{text}");
+    assert!(!text.is_empty(), "{text}");
     assert!(text.contains("FlagChart"), "{text}");
+    assert!(!text.contains("\x1b["), "{text}");
 
     // CLI flags for heatmap SVG rendering.
     let heatmap_out = run(
@@ -8401,7 +8402,7 @@ fn chart_cli_flags_configure_rendering_and_enforce_row_limit() {
             "y",
             "--chart_value_columns",
             "v",
-            "--chart_heatmap_bins",
+            "--chart_bins",
             "10",
             "--chart_svg_width",
             "500",
@@ -8441,4 +8442,195 @@ fn chart_cli_flags_configure_rendering_and_enforce_row_limit() {
     assert!(!limited.status.success(), "{limited:?}");
     let stderr = String::from_utf8_lossy(&limited.stderr);
     assert!(stderr.contains("SQL_LIMIT_EXCEEDED"), "{stderr}");
+}
+
+#[test]
+fn chart_cli_supports_all_new_chart_kinds_in_svg_and_text() {
+    let server = Server::new();
+    let addr = native(&server.address);
+
+    type FlagPair<'a> = (&'a str, &'a str);
+    type ChartKindCase<'a> = (
+        &'a str,
+        &'a str,
+        &'a str,
+        &'a str,
+        &'a [FlagPair<'a>],
+        &'a str,
+        &'a str,
+    );
+    let cases: &[ChartKindCase<'_>] = &[
+        (
+            "area",
+            "SELECT number AS x, number * 10 AS y FROM numbers(6)",
+            "AreaDemo",
+            "<polygon class=\"m0\"",
+            &[],
+            "AreaDemo",
+            "\u{28FF}",
+        ),
+        (
+            "stacked_bar",
+            "SELECT * FROM (SELECT 'North' AS region, 60 AS web, 40 AS app UNION ALL SELECT 'South' AS region, 20 AS web, 30 AS app)",
+            "StackedBarDemo",
+            "<rect class=\"m1\"",
+            &[],
+            "North",
+            "South",
+        ),
+        (
+            "stacked_area",
+            "SELECT number + 1 AS day, (number + 1) * 10 AS free, (number + 1) * 5 AS pro FROM numbers(4)",
+            "StackedAreaDemo",
+            "<polygon class=\"m1\"",
+            &[],
+            "free",
+            "pro",
+        ),
+        (
+            "step",
+            "SELECT number AS t, (number % 3 + 1) * 10 AS rate FROM numbers(5)",
+            "StepDemo",
+            "<polyline class=\"m0\"",
+            &[],
+            "StepDemo",
+            "─",
+        ),
+        (
+            "histogram",
+            "SELECT number + 1 AS ms FROM numbers(25)",
+            "HistogramDemo",
+            "<rect class=\"m0\"",
+            &[("--chart_bins", "5")],
+            "HistogramDemo",
+            "count",
+        ),
+        (
+            "boxplot",
+            "SELECT CASE WHEN number < 5 THEN 'auth' ELSE 'api' END AS service, (number + 1) * 10 AS ms FROM numbers(10)",
+            "BoxplotDemo",
+            "box-median",
+            &[],
+            "auth",
+            "api",
+        ),
+        (
+            "candlestick",
+            "SELECT * FROM (SELECT 1 AS day, 100 AS open, 130 AS high, 90 AS low, 120 AS close UNION ALL SELECT 2 AS day, 120 AS open, 125 AS high, 85 AS low, 95 AS close UNION ALL SELECT 3 AS day, 105 AS open, 115 AS high, 95 AS low, 105 AS close)",
+            "CandleDemo",
+            "candle-bull",
+            &[],
+            "CandleDemo",
+            "│",
+        ),
+        (
+            "bubble",
+            "SELECT * FROM (SELECT 1 AS growth, 10 AS margin, 20 AS rev, 'core' AS segment UNION ALL SELECT 5 AS growth, 50 AS margin, 50 AS rev, 'core' AS segment UNION ALL SELECT 10 AS growth, 90 AS margin, 100 AS rev, 'edge' AS segment)",
+            "BubbleDemo",
+            "<circle class=\"m0\"",
+            &[("--chart_value_columns", "rev")],
+            "core",
+            "edge",
+        ),
+        (
+            "pie",
+            "SELECT * FROM (SELECT 'Linux' AS os, 60 AS users UNION ALL SELECT 'macOS' AS os, 40 AS users)",
+            "PieDemo",
+            "<path class=\"m0\"",
+            &[],
+            "Linux",
+            "60.0%",
+        ),
+        (
+            "donut",
+            "SELECT * FROM (SELECT 'Linux' AS os, 60 AS users UNION ALL SELECT 'macOS' AS os, 40 AS users)",
+            "DonutDemo",
+            "donut-total",
+            &[],
+            "Total: 100",
+            "macOS",
+        ),
+        (
+            "sparkline",
+            "SELECT (number + 1) * 10 AS cpu, 7 AS flat FROM numbers(5)",
+            "SparklineDemo",
+            "<polyline class=\"m0\"",
+            &[],
+            "cpu",
+            "last",
+        ),
+    ];
+
+    for &(kind, query, heading, svg_marker, extra_flags, text_marker_a, text_marker_b) in cases {
+        let mut svg_args = vec![
+            "--query",
+            query,
+            "--format",
+            "chart",
+            "--chart_kind",
+            kind,
+            "--chart_render",
+            "svg",
+            "--chart_heading",
+            heading,
+            "--tcp",
+            &addr,
+        ];
+        for &(flag, val) in extra_flags {
+            svg_args.push(flag);
+            svg_args.push(val);
+        }
+        let svg_out = run(BINARY.as_ref(), &svg_args, "");
+        assert!(svg_out.status.success(), "{kind} svg failed: {svg_out:?}");
+        assert!(svg_out.stderr.is_empty(), "{kind} svg stderr: {svg_out:?}");
+        let svg = String::from_utf8(svg_out.stdout).expect("chart SVG is valid UTF-8");
+        assert!(svg.starts_with("<svg "), "{kind} svg:\n{svg}");
+        assert!(svg.trim_end().ends_with("</svg>"), "{kind} svg:\n{svg}");
+        assert!(svg.contains(heading), "{kind} svg missing heading:\n{svg}");
+        assert!(
+            svg.contains(svg_marker),
+            "{kind} svg missing marker `{svg_marker}`:\n{svg}"
+        );
+
+        let mut text_args = vec![
+            "--query",
+            query,
+            "--format",
+            "chart",
+            "--chart_kind",
+            kind,
+            "--chart_render",
+            "text",
+            "--chart_color",
+            "off",
+            "--chart_text_cols",
+            "80",
+            "--chart_text_rows",
+            "16",
+            "--chart_heading",
+            heading,
+            "--tcp",
+            &addr,
+        ];
+        for &(flag, val) in extra_flags {
+            text_args.push(flag);
+            text_args.push(val);
+        }
+        let text_out = run(BINARY.as_ref(), &text_args, "");
+        assert!(
+            text_out.status.success(),
+            "{kind} text failed: {text_out:?}"
+        );
+        assert!(
+            text_out.stderr.is_empty(),
+            "{kind} text stderr: {text_out:?}"
+        );
+        let text = String::from_utf8(text_out.stdout).expect("chart text is valid UTF-8");
+        assert!(!text.starts_with("<svg"), "{kind} text:\n{text}");
+        assert!(!text.contains("\x1b["), "{kind} text ANSI:\n{text}");
+        assert!(
+            text.contains(text_marker_a) && text.contains(text_marker_b),
+            "{kind} text missing `{text_marker_a}` / `{text_marker_b}`:\n{text}"
+        );
+    }
 }
