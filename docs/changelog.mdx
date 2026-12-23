@@ -15,8 +15,8 @@ navigation:
 
 All notable changes to CoordinatorDB are documented on this page. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). See [Installation](./get-started/installation.mdx) to download or update `coordinator-db`.
 
-<Update label="December 23, 2026" description="v0.1.29" tags={["Observability", "Formats", "CLI", "SQL"]}>
-  ## Persistent `system.query_log` and Built-in `chart` Output Format
+<Update label="December 23, 2026" description="v0.1.30" tags={["Observability", "Storage", "Operations"]}>
+  ## Persistent `system.query_log` Telemetry & Longer History Retention
 
   ### Added
 
@@ -73,6 +73,17 @@ All notable changes to CoordinatorDB are documented on this page. The format is 
       - synchronized buffer clearing on `TRUNCATE TABLE` and `DROP TABLE`
       - RBAC protection requiring `<system>true</system>` or `<select><table>system.query_log</table></select>`
 
+  ### Changed
+
+  - **Longer default retention for `system.client_history`:**
+    - Increased the default TTL window for `system.client_history` (`<client_history><ttl_days>`) from `30` days to `180` days (6 months).
+</Update>
+
+<Update label="December 23, 2026" description="v0.1.29" tags={["Formats", "CLI", "SQL"]}>
+  ## Built-in `chart` Output Format
+
+  ### Added
+
   - **Built-in `chart` output format (`FORMAT chart`) for Unicode terminal text and standalone SVG charts:**
     - Added an output-only, TTY-friendly `chart` format (bringing the total to 23 built-in formats and 20 output formats) with automatic column-role detection, explicit role overrides, `'auto'` selection, and 15 chart types:
       - `line` — continuous series with automatic X sorting on numeric and date/time axes
@@ -115,11 +126,6 @@ All notable changes to CoordinatorDB are documented on this page. The format is 
       - `max_chart_rows` (default `1000000`)
       - `chart_color` (default `'auto'`)
     - Added the [Chart Format](./sql/formats/chart.mdx) guide and updated [CLI Output Formats](./clients/cli/output-formats.mdx) and [Configuration](./operations/configuration/overview.mdx).
-
-  ### Changed
-
-  - **Longer default retention for `system.client_history`:**
-    - Increased the default TTL window for `system.client_history` (`<client_history><ttl_days>`) from `30` days to `180` days (6 months).
 </Update>
 
 <Update label="December 23, 2026" description="v0.1.28" tags={["Performance", "SQL", "Storage"]}>

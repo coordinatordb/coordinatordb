@@ -59,12 +59,12 @@ docker run --rm -v "$(pwd)/config:/out" ghcr.io/coordinatordb/coordinatordb:late
   init --path /out
 ```
 
-Add hashed credentials to `./config/users.xml` (see [Secure Your Server](../security/secure-your-server.mdx)), pin an explicit version tag (`:0.1.29`), and mount config and TLS certificates read-only:
+Add hashed credentials to `./config/users.xml` (see [Secure Your Server](../security/secure-your-server.mdx)), pin an explicit version tag (`:0.1.30`), and mount config and TLS certificates read-only:
 
 ```yaml
 services:
   coordinatordb:
-    image: ghcr.io/coordinatordb/coordinatordb:0.1.29
+    image: ghcr.io/coordinatordb/coordinatordb:0.1.30
     container_name: coordinatordb
     restart: unless-stopped
     ports:
@@ -94,7 +94,7 @@ HTTP (`:24702`) binds to loopback (`127.0.0.1`) only, so a plain Docker port pub
 ```yaml
 services:
   coordinatordb:
-    image: ghcr.io/coordinatordb/coordinatordb:0.1.29
+    image: ghcr.io/coordinatordb/coordinatordb:0.1.30
     restart: unless-stopped
     ports:
       - "127.0.0.1:24700:24700"

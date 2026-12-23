@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.1.29] - 2026-12-23
+## [0.1.30] - 2026-12-23
 
 ### Added
 
@@ -59,6 +59,15 @@
     - private-table RBAC requiring `<system>true</system>` or `<select><table>system.query_log</table></select>`
   - Updated system tables, configuration, logging, security, monitoring, storage, and glossary documentation.
 
+### Changed
+
+- **Longer default retention for `system.client_history` (`coordinator-engine`, `coordinator-cli`):**
+  - Increased the default `MergeColumns` TTL window for `system.client_history` (`<client_history><ttl_days>`) from `30` days to `180` days (6 months).
+
+## [0.1.29] - 2026-12-23
+
+### Added
+
 - **Built-in `chart` output format for Unicode terminal text and standalone SVG visualizations (`coordinator-fileformat`, `coordinator-output`, `coordinator-engine`, `coordinator-cli`):**
   - Added an output-only, TTY-friendly `chart` format (`FORMAT chart`, bringing the total to 23 built-in formats and 20 output formats) with automatic column-role inference, explicit role overrides, `'auto'` chart selection, and 15 chart types:
     - `line` — continuous series with automatic X sorting for numeric and date/time axes
@@ -101,11 +110,6 @@
     - `max_chart_rows` (default `1000000`)
     - `chart_color` (default `'auto'`)
   - Added the `chart` format reference (`docs/sql/formats/chart.mdx`) and updated CLI output format and configuration documentation.
-
-### Changed
-
-- **Longer default retention for `system.client_history` (`coordinator-engine`, `coordinator-cli`):**
-  - Increased the default `MergeColumns` TTL window for `system.client_history` (`<client_history><ttl_days>`) from `30` days to `180` days (6 months).
 
 ## [0.1.28] - 2026-12-23
 
@@ -1179,6 +1183,9 @@
 
 - **Documentation intro:** Fixed introductory documentation copy.
 
+[0.1.30]: https://github.com/coordinatordb/coordinatordb/compare/0.1.29...0.1.30
+[0.1.29]: https://github.com/coordinatordb/coordinatordb/compare/0.1.28...0.1.29
+[0.1.28]: https://github.com/coordinatordb/coordinatordb/compare/0.1.27...0.1.28
 [0.1.27]: https://github.com/coordinatordb/coordinatordb/compare/0.1.26...0.1.27
 [0.1.26]: https://github.com/coordinatordb/coordinatordb/compare/0.1.25...0.1.26
 [0.1.25]: https://github.com/coordinatordb/coordinatordb/compare/0.1.24...0.1.25
