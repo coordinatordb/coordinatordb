@@ -1,0 +1,399 @@
+---
+title: "PHP Client"
+description: "Connect to CoordinatorDB from PHP 8.2+ applications using coordinatordb/client with zero runtime dependencies, immutable scoped clones, and a unified 5-method ExecutorInterface."
+language: en
+navigation:
+  label: "PHP Client"
+---
+
+# PHP Client
+
+The official PHP client ([`coordinatordb/client`](https://github.com/coordinatordb/coordinatordb-php)) connects PHP 8.2+ applications over the [HTTP SQL API](../server/http-api.mdx) with zero third-party runtime dependencies, strict types, immutable scoped clones (`with*`), and short, direct execution methods (`query`, `exec`, `insert`, `batch`, `export`) shared identically across `Client`, `Session`, and `Tx` via `ExecutorInterface`. It provides a shared HTTP/1.1 connection pool with non-owning `close()` on scoped clones, rich result objects with `meta()`, streaming batch inserts, export/import across all 23 built-in formats, stateful sessions, MVCC transactions with scoped savepoints, lifecycle observability hooks, and a typed error hierarchy.
+
+## Installation
+
+Requires PHP 8.2 or newer (64-bit recommended; `ext-openssl` recommended for HTTPS/mTLS):
+
+```bash
+composer require coordinatordb/client
+```
+
+## Connecting
+
+Connect in one line with `Client::connect` using a canonical DSN string (default HTTP listener: `127.0.0.1:24702`):
+
+```php
+<?php
+
+declare(strict_types=1);
+
+use CoordinatorDB\Client;
+
+$db = Client::connect('coordinatordb://analyst:secret@127.0.0.1:24702/default?query_timeout=30s');
+
+try {
+    $ping = $db->ping();
+    echo sprintf(
+        "Ping %s: %s (%.1fms)\n",
+        $ping->endpoint,
+        $ping->message,
+        $ping->latencyMs,
+    );
+
+    $version = $db->version();
+    echo "Connected to CoordinatorDB {$version}\n";
+} finally {
+    $db->close();
+}
+```
+
+`Client::connect()` also accepts a plain associative config array or a strongly-typed `ClientOptions` object:
+
+```php
+use CoordinatorDB\Client;
+use CoordinatorDB\Options\Auth;
+use CoordinatorDB\Options\ClientOptions;
+
+// Plain associative array
+$db = Client::connect([
+    'addr' => '127.0.0.1:24702',
+    'database' => 'analytics',
+    'user' => 'analyst',
+    'password' => 'secret',
+    'queryTimeoutMs' => 30_000,
+    'headers' => ['X-Service' => 'billing'],
+]);
+
+// Strongly-typed ClientOptions
+$db = Client::connect(new ClientOptions(
+    addr: '127.0.0.1:24702',
+    database: 'analytics',
+    auth: new Auth('analyst', 'secret'),
+    connectTimeoutMs: 5_000,
+    queryTimeoutMs: 30_000,
+));
+```
+
+### Connection URL (DSN) Format
+
+```text
+coordinatordb://[user[:password]@]host1[:port1][,host2[:port2],...][/database][?key=value&...]
+http://[user[:password]@]host1[:port1][,host2[:port2],...][/database][?key=value&...]
+https://[user[:password]@]host1[:port1][,host2[:port2],...][/database][?key=value&...]
+coordinatordb+http://...
+coordinatordb+https://...
+```
+
+- `coordinatordb://` and `http://` default to port `24702` and database `default`.
+- `https://` and `coordinatordb+https://` enable TLS and default to port `443`.
+- Multiple comma-separated hosts enable cluster failover; stateful sessions remain pinned to the node that created them.
+- Durations accept milliseconds (`5000`) or human duration strings (`500ms`, `1.5s`, `1m30s`, `2m`).
+
+### Connection Options
+
+| Array / `ClientOptions` Key | DSN Parameter | Default | Description |
+| --- | --- | --- | --- |
+| `addr` / `addrs` | `host[:port][,host2[:port2]]` | `127.0.0.1:24702` | Single endpoint or comma-separated cluster failover endpoints. |
+| `database` | `/database`, `database`, `db` | `default` | Target database. |
+| `user` / `auth->username` | `user`, `username` | *(empty)* | HTTP Basic Auth username (`users.xml`). |
+| `password` / `auth->password` | `password` | *(empty)* | HTTP Basic Auth password. |
+| `tls` / `tls->enabled` | `ssl`, `tls` | `false` (`true` for `https://`) | Enable HTTPS (defaults to port `443`). |
+| `tls->caFile` / `tls->caPem` | `ssl_ca`, `sslCa`, `tls_ca` | *(system roots)* | Custom PEM CA bundle. |
+| `tls->clientCertFile` / `tls->clientKeyFile` | `ssl_cert`, `ssl_key` | *(none)* | Client certificate and private key PEM files (or `clientCertPem`/`clientKeyPem`) for mTLS. |
+| `tls->insecureSkipVerify` | `ssl_verify=false` | `false` | Disable TLS certificate verification when `true` (development only). |
+| `connectTimeoutMs` | `connect_timeout` | `10000` (`10s`) | TCP dial and TLS handshake timeout (ms or duration such as `1.5s`). |
+| `queryTimeoutMs` | `query_timeout`, `socket_timeout` | `0` *(unlimited)* | Default per-query timeout (ms or duration such as `1m30s`). |
+| `sessionTimeoutSec` | `session_timeout` | `60` (`60s`) | Idle timeout for stateful HTTP sessions (seconds or duration such as `2m`). |
+| `readOnly` | `read_only` | `false` | Send queries via HTTP `GET` (`403 READ_ONLY` on writes) and start transactions with `BEGIN READ ONLY`. |
+| `rawStrings` | — | `false` | Decode `String` / `FixedString(N)` as lossless `Bytes` (also via `withRawStrings()`). |
+| `bigIntUInt64` | — | `false` | Decode `UInt64` always as `BigInt` (also via `withBigIntUInt64()`). |
+| `pathPrefix` | `path_prefix` | *(empty)* | Reverse-proxy URL prefix (for example `/coordinatordb`). |
+| `clientName` | `client_name` | `coordinatordb-php/<version>` | `User-Agent` header recorded in `system.client_connections`. |
+| `headers` | `header.<name>` | *(none)* | Extra static HTTP headers sent on every request. |
+| `hooks` | — | `[]` | Lifecycle observability hooks (`Hook`). |
+| `retry` | — | *(disabled)* | Optional `RetryPolicy` (or array) for safe read-only `GET` queries and `ping()`. |
+| `maxIdleConns` | — | `64` | Maximum total pooled idle HTTP/1.1 keep-alive sockets across all endpoints. |
+| `transport` / `wrapTransport` | — | `SocketHttpTransport` | Custom `TransportInterface` or middleware wrapper. |
+
+## Unified `ExecutorInterface` (`Client`, `Session`, `Tx`)
+
+`Client`, `Session`, and `Tx` all implement the exact same 5-method `ExecutorInterface`, so repositories and services work identically whether stateless, inside a stateful session, or inside an ACID transaction:
+
+| Method | Returns | Description |
+| --- | --- | --- |
+| `query($sql, $params = [], $options = null)` | `QueryResult` | O(1) lazy streaming cursor (`foreach`, `all()`, `one()`, `first()`, `scalar()`, `column()`, `as(Dto::class)`). |
+| `exec($sql, $params = [], $options = null)` | `ExecResult` | Executes DDL/DML and drains the HTTP body to surface mid-stream errors. |
+| `insert($table, $data, $format = Format::SqlValues, ...)` | `InsertResult` | Inserts row iterables/generators (O(1) memory) or raw formatted bytes/streams (`Parquet`, `JsonLines`, `Csv`, `ArrowStream`, `Xlsx`, etc.), quoting `$table` safely. |
+| `batch($target, columns:, batchSize:, format:, ...)` | `Batch` | O(1)-memory streaming chunked batch builder (`append`, `appendAssoc`, `flush`, `send`, `abort`, `rowsSent`). |
+| `export($sql, $format, $params = [], $options = null)` | `ExportResult` | Streams any of the 23 built-in formats (`stream()`, `bytes()`, `saveTo()`, `writeTo()`, `meta()`). |
+
+```php
+use CoordinatorDB\ExecutorInterface;
+
+function countByKind(ExecutorInterface $db, string $kind): int
+{
+    return (int) $db->query('SELECT count() FROM events WHERE kind = ?', [$kind])->scalar();
+}
+```
+
+## Querying Data
+
+### Parameters, `QueryResult`, and DTO Hydration
+
+In `query()`, `exec()`, and `export()`, `$params` is auto-detected:
+- **Sequential list** (`['purchase', 100]`) binds positional `?` placeholders using exact SQL literals.
+- **Associative array** (`['min' => Decimal::parse('10.00')]`) binds HTTP `param_<name>` parameters.
+- Mix both in one query via `['params' => [...], 'args' => [...]]` or `new RequestOptions(params: [...], args: [...])`.
+
+Every result (`QueryResult`, `ExecResult`, `InsertResult`, `ExportResult`) exposes `meta(): ResponseMeta` (`endpoint`, `durationMs`, `httpStatus`, `inTransaction`). `QueryResult` supports streaming iteration (`foreach`), rich collectors (`all()`, `one()`, `first()`, `scalar()`, `column()`), and cached Reflection DTO hydration via `as(Dto::class)`:
+
+```php
+use CoordinatorDB\Types\Decimal;
+
+final readonly class EventStats
+{
+    public function __construct(
+        public string $kind,
+        public int $rows,
+        public Decimal $total,
+    ) {
+    }
+}
+
+$ro = $db->withReadOnly()->withTimeout(5_000);
+
+$result = $ro->query(
+    'SELECT kind, count() AS rows, sum(amount) AS total
+     FROM events
+     WHERE amount >= {min:Decimal(12, 2)}
+     GROUP BY kind
+     ORDER BY kind',
+    ['min' => Decimal::parse('10.00')],
+);
+
+$stats = $result->as(EventStats::class)->all();
+$meta = $result->meta();
+echo sprintf("Served by %s in %.1fms (HTTP %d)\n", $meta->endpoint, $meta->durationMs, $meta->httpStatus);
+```
+
+Common `QueryResult` collectors:
+
+```php
+$result = $db->query('SELECT id, user_name FROM users ORDER BY id');
+$result->all();                // list<array<string, mixed>>
+$result->one();                // exactly 1 row (throws ClientErrorKind::NoRows / TooManyRows)
+$result->first();              // first row or null (closes remaining stream)
+$result->scalar();             // column 0 of single row
+$result->column('user_name');  // list<mixed> of a single column by name or index
+```
+
+Use `$db->withRawStrings()` (or `['rawStrings' => true]`) to receive lossless `Bytes` wrappers for `String` and `FixedString(N)` columns, or `$db->withBigIntUInt64()` (or `['bigIntUInt64' => true]`) to always decode `UInt64` as `BigInt`.
+
+## Immutable Scoped Clones (`with*`) and Hooks
+
+All `with*()` modifiers (`withDatabase`, `withReadOnly`, `withTimeout`, `withHeader`, `withHeaders`, `withHook`, `withRawStrings`, `withBigIntUInt64`) return a new immutable `Client` sharing **one underlying HTTP connection pool** and cluster failover state. Closing a scoped clone marks only the clone closed without tearing down the root client's sockets:
+
+```php
+use CoordinatorDB\Types\Decimal;
+
+$analytics = $db
+    ->withDatabase('analytics')
+    ->withReadOnly()
+    ->withTimeout(10_000)
+    ->withHeader('X-Tenant', 'acme');
+
+$binary = $analytics->withRawStrings();      // String / FixedString -> lossless Bytes objects
+$exactU64 = $analytics->withBigIntUInt64();  // UInt64 -> always BigInt
+
+$db->exec('CREATE DATABASE IF NOT EXISTS analytics');
+$db->withDatabase('analytics')->insert('events', [
+    ['id' => 1, 'kind' => 'signup', 'amount' => Decimal::parse('0.00')],
+    ['id' => 2, 'kind' => 'purchase', 'amount' => Decimal::parse('49.99')],
+]);
+
+$rows = $analytics->query('SELECT * FROM events WHERE kind = ?', ['purchase'])->all();
+$analytics->close(); // Non-owning close; $db stays open and reusable
+```
+
+### Lifecycle Observability Hooks
+
+Attach request/response/error hooks via `ClientOptions(hooks: [...])` or `$db->withHook(...)`. `Authorization` headers are automatically redacted to `'[REDACTED]'`:
+
+```php
+use CoordinatorDB\Hooks\ErrorEvent;
+use CoordinatorDB\Hooks\Hook;
+use CoordinatorDB\Hooks\RequestEvent;
+use CoordinatorDB\Hooks\ResponseEvent;
+
+$traced = $db->withHook(new Hook(
+    onBeforeRequest: static function (RequestEvent $e): void {
+        error_log(sprintf('[cdb] %s %s db=%s', $e->method, $e->endpoint, $e->database));
+    },
+    onAfterResponse: static function (ResponseEvent $e): void {
+        error_log(sprintf('[cdb] HTTP %d in %.1fms', $e->httpStatus, $e->durationMs));
+    },
+    onError: static function (ErrorEvent $e): void {
+        error_log(sprintf('[cdb] ERROR (%d) %s', $e->httpStatus, $e->error->getMessage()));
+    },
+));
+```
+
+## Batch Inserts and File Formats
+
+### Streaming Batch Inserts
+
+`$db->batch()` streams rows in O(1) memory without buffering the full batch, avoiding `TOO_MANY_PARTS` on `MergeColumns` tables. `send()` returns an `InsertResult` with `rowsSent`, `batches`, `durationMs`, and `meta()`:
+
+```php
+use CoordinatorDB\Types\Decimal;
+
+$batch = $db->batch(
+    'events',
+    columns: ['id', 'kind', 'amount'],
+    batchSize: 5_000,
+);
+for ($i = 1; $i <= 50_000; $i++) {
+    $batch->append($i, 'purchase', Decimal::parse('19.99'));
+}
+$inserted = $batch->send();
+echo sprintf("Inserted %d rows in %d batch(es) (%.1fms)\n", $inserted->rowsSent, $inserted->batches, $inserted->durationMs);
+```
+
+`batch()` uses `Format::SqlValues` by default so empty strings, `"NULL"`, high-precision `Decimal` values, and 128/256-bit integers round-trip without ambiguity. Pass `format: Format::Tsv` for tab-separated input.
+
+### Export and Import
+
+`$db->export()` returns an `ExportResult` (`saveTo`, `writeTo`, `stream`, `bytes`, `meta`) across all 23 built-in formats (`Format::Parquet`, `Format::ArrowStream`, `Format::JsonLines`, `Format::CsvWithColumnNames`, `Format::Xlsx`, and more), and `$db->insert()` streams row iterables, raw bytes, or PHP stream resources directly into a table:
+
+```php
+use CoordinatorDB\Format;
+
+// Stream Parquet directly to disk in O(1) memory
+$written = $db->withReadOnly()
+    ->export('SELECT id, kind, amount FROM events ORDER BY id', Format::Parquet)
+    ->saveTo('/tmp/events.parquet');
+
+// Pull chunks via ByteStreamInterface or collect bytes
+$stream = $db->export('SELECT * FROM events ORDER BY id', Format::JsonLines)->stream();
+try {
+    while (($chunk = $stream->read()) !== null) {
+        // process chunk
+    }
+} finally {
+    $stream->close();
+}
+
+// Stream a local Parquet file directly into a table without buffering in memory
+$fh = fopen('/tmp/events.parquet', 'rb');
+try {
+    $db->insert('events_archive', $fh, Format::Parquet);
+} finally {
+    fclose($fh);
+}
+```
+
+## Sessions, Transactions, and Savepoints
+
+`$db->transaction()` runs an interactive ACID transaction over a stateful HTTP session (`session_id`) with MVCC Snapshot Isolation (`REPEATABLE READ`), read-your-own-writes, scoped savepoints (`$tx->savepoint`), and optional retries on `TRANSACTION_CONFLICT`. `$db->session()` manages a stateful session and automatically sends `session_close=1` in `finally`:
+
+```php
+use CoordinatorDB\Session;
+use CoordinatorDB\Tx;
+use CoordinatorDB\Types\Decimal;
+
+// Scoped MVCC transaction with scoped savepoints and automatic conflict retries
+$db->transaction(
+    static function (Tx $tx): void {
+        $tx->exec('INSERT INTO events VALUES (?, ?, ?)', [1, 'purchase', Decimal::parse('49.50')]);
+        $cnt = $tx->query('SELECT count() FROM events')->scalar();
+
+        // Scoped savepoint: releases on success, rolls back to savepoint on exception
+        $tx->savepoint('sp_audit', static function (Tx $inner) use ($cnt): void {
+            $inner->exec('INSERT INTO audit_log VALUES (?, ?)', [$cnt, 'created']);
+        });
+    },
+    retries: 3,
+);
+
+// Scoped stateful session (auto-closes via session_close=1 in finally)
+$sum = $db->session(
+    static function (Session $session): int {
+        $session->useDatabase('analytics');
+        $session->set('max_workers', 4);
+        $session->exec('CREATE TEMPORARY TABLE scratch (id UInt64)');
+        $session->prepare('add_two', 'SELECT $1 + $2 AS total');
+        $val = (int) $session->executePrepared('add_two', [19, 23])->scalar();
+        $session->deallocate('add_two');
+
+        return $val;
+    },
+    timeoutSec: 60,
+);
+
+// Manual lifecycles are also available directly on Client (and $session->beginTransaction())
+$manualSession = $db->openSession(timeoutSec: 60);
+$manualTx = $db->beginTransaction(readOnly: true);
+```
+
+## Typed Error Handling
+
+Server errors extend `CoordinatorException` and are classified deterministically into typed subclasses (see [Error Codes](../operations/error-codes.mdx)):
+
+- `AuthenticationException` (`5007`, `5008`, HTTP `401`)
+- `PermissionException` (`1017`, `1106`, HTTP `403`)
+- `TransactionConflictException` (`1110`, HTTP `409`)
+- `ConstraintViolationException` (`4000`–`4999`)
+- `RateLimitException` (`1091`, `6000`–`6999`, HTTP `503`/`504`)
+- `ClusterFailoverException` (`5009`, `5010`, `5011`)
+- `SqlException` (remaining `1000`–`1999`)
+- `CoordinatorException` (other server/format/IO/unparsed responses)
+- `ConnectionException` (network/TLS/timeout/mid-stream EOF with `$dialFailed` and `$timedOut`)
+- `ClientException` (local lifecycle/config/cardinality errors via `ClientErrorKind`)
+
+```php
+use CoordinatorDB\ErrorCode;
+use CoordinatorDB\Exception\AuthenticationException;
+use CoordinatorDB\Exception\ClientErrorKind;
+use CoordinatorDB\Exception\ClientException;
+use CoordinatorDB\Exception\RateLimitException;
+use CoordinatorDB\Exception\SqlException;
+
+try {
+    $db->query('SELECT * FROM missing_table')->one();
+} catch (AuthenticationException $err) {
+    // Handle invalid credentials (401)
+} catch (RateLimitException $err) {
+    // Back off on 503/504/TOO_MANY_PARTS/resource limits
+} catch (SqlException $err) {
+    if ($err->hasCode(ErrorCode::UnknownTable)) {
+        // Match numeric error codes directly
+    }
+} catch (ClientException $err) {
+    if ($err->kind === ClientErrorKind::NoRows) {
+        // Handle empty result
+    }
+}
+```
+
+## Data Type Mapping
+
+| CoordinatorDB Type | PHP Type |
+| --- | --- |
+| `Bool` | `bool` |
+| `Int8`, `Int16`, `Int32`, `Int64`, `UInt8`, `UInt16`, `UInt32` | `int` |
+| `UInt64` | `int` when `<= PHP_INT_MAX`, `BigInt` on overflow (or always `BigInt` via `withBigIntUInt64()`) |
+| `Int128`, `UInt128`, `Int256`, `UInt256` | `BigInt` |
+| `Float16`, `BFloat16`, `Float32`, `Float64` | `float` (preserves `NAN`, `INF`, `-INF`) |
+| `Decimal(P, S)` | `Decimal` |
+| `String`, `FixedString(N)` | `string` (binary-safe) or `Bytes` (via `withRawStrings()`) |
+| `Nullable(T)` | `T\|null` |
+| `Date`, `Date32` | `CoordinatorDate` |
+| `Time`, `Time64(S)` | `CoordinatorTime` (`-999:59:59`..`+999:59:59`) |
+| `DateTime`, `DateTime64(P[, tz])` | `\DateTimeImmutable` |
+| `UUID` | `string` (canonical lowercase 36-char; `Uuid` accepted for input) |
+| `IPv4`, `IPv6`, `Enum8`, `Enum16`, `Bitmap` | `string` |
+| `Array(T)`, `QBit(E, D)` | `list<T>` |
+| `Map(K, V)` | `array<int\|string, V>` (`SqlMap` accepted for input) |
+| `Tuple(...)` | `array<string, mixed>` (named fields) or `list<mixed>` |
+| `Nested(...)` | `list<array<string, mixed>\|list<mixed>>` |
+| `JSON` | decoded JSON value (`JsonValue` accepted for input) |

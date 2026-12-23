@@ -8,42 +8,42 @@ navigation:
 
 # Clients
 
-CoordinatorDB provides client libraries, an interactive CLI, an HTTP SQL API, and a browser Playground.
+CoordinatorDB provides language client libraries, a CLI, an HTTP SQL API, and a browser Playground.
 
-<Columns cols={2}>
-  <Card title="CLI" icon="terminal" href="./cli/overview.mdx">
-    `coordinator-db` over native TCP (`:24700`). Interactive SQL console, batch scripts, and stdin streaming.
-  </Card>
-  <Card title="Go" icon="go" href="./go.mdx">
-    `github.com/coordinatordb/coordinatordb-go` over HTTP. Go 1.21+ native client and `database/sql` driver.
-  </Card>
-  <Card title="JavaScript / TypeScript" icon="javascript" href="./javascript.mdx">
-    `@coordinatordb/client` over HTTP. Node.js 18+, browsers, Workers, Bun, and Deno.
-  </Card>
-  <Card title="Rust" icon="rust" href="./rust.mdx">
-    `coordinatordb` crate over HTTP. Async Rust client built on `tokio`, `hyper`, and `rustls`.
-  </Card>
-  <Card title="Java (JDBC)" icon="java" href="./jdbc.mdx">
-    `coordinatordb-jdbc.jar` over HTTP. JDBC 4.2 driver for Java 11+, Kotlin, Scala, Apache Spark, and BI tools.
-  </Card>
-  <Card title="SQL IDEs" icon="monitor" href="./sql-ides.mdx">
-    JDBC 4.2 driver over HTTP for DataGrip, JetBrains IDEs, and DBeaver.
-  </Card>
-  <Card title="HTTP SQL API" icon="globe" href="../server/http-api.mdx">
-    HTTP/1.1 interface (`:24702`) for `curl`, scripts, reverse proxies, and custom clients.
-  </Card>
-  <Card title="Browser Playground" icon="play" href="../server/playground.mdx">
-    Built-in web UI at `/play` over HTTP / WebSocket with stateful tabs and file uploads.
-  </Card>
-</Columns>
+| Client | Protocol | Interface |
+| --- | --- | --- |
+| [CLI](./cli/overview.mdx) | Native TCP (`:24700`) | `coordinator-db` interactive console, batch runner, and stdin streaming |
+| [Go](./go.mdx) | HTTP (`:24702`) | `github.com/coordinatordb/coordinatordb-go` (Go 1.21+, immutable scoped client with short methods and `database/sql`) |
+| [JavaScript / TypeScript](./javascript.mdx) | HTTP (`:24702`) | `@coordinatordb/client` (Node.js 18+, browsers, Workers, Bun, Deno; immutable scoped client with short methods) |
+| [Rust](./rust.mdx) | HTTP (`:24702`) | `coordinatordb` crate (`tokio`, `hyper`, `rustls`; async immutable scoped client with short methods) |
+| [PHP](./php.mdx) | HTTP (`:24702`) | `coordinatordb/client` (PHP 8.2+, zero dependencies; immutable scoped client with short methods) |
+| [Java (JDBC)](./jdbc.mdx) | HTTP (`:24702`) | `coordinatordb-jdbc.jar` (JDBC 4.2 for Java 11+, Kotlin, Scala, Spark, BI tools) |
+| [SQL IDEs](./sql-ides.mdx) | HTTP (`:24702`) | JDBC 4.2 setup for DataGrip, JetBrains IDEs, and DBeaver |
+| [HTTP SQL API](../server/http-api.mdx) | HTTP/1.1 (`:24702`) | Direct HTTP interface for `curl`, scripts, and custom clients |
+| [Browser Playground](../server/playground.mdx) | HTTP / WebSocket | Built-in web UI at `/play` with stateful tabs and file uploads |
 
-See [Connecting](./connecting.mdx) for `coordinatordb://` URI syntax, authentication, and TLS options.
+See [Connecting](./connecting.mdx) for `coordinatordb://` URI syntax, authentication, and TLS.
 
-## Compatibility
+## Shared Client Architecture
 
-All clients execute against the same SQL engine and enforce the same [`users.xml`](../operations/security/overview.mdx) permissions. The Go, JavaScript / TypeScript, Rust, and JDBC clients are licensed under the Elastic License 2.0.
+The Go, JavaScript / TypeScript, Rust, and PHP v2 SDKs implement a shared **Immutable Scoped Client (`with*`) + Short Methods** design:
+
+- **Single 1-line DSN connection**: `Client::connect('coordinatordb://...')` (PHP), `connect("coordinatordb://...")` / `Client.connect(...)` (JS/TS), `coordinatordb.Connect("coordinatordb://...")` (Go), `Client::connect("coordinatordb://...")?` (Rust), alongside structured options.
+- **Immutable scoped clones (`with*`)**: `withDatabase`, `withReadOnly`, `withTimeout`, `withHeader` / `withHeaders`, `withHook`, and `withRawStrings` (plus `withBigIntUInt64` in PHP) derive lightweight scoped clients sharing a single underlying HTTP connection pool and cluster failover state with non-owning `close()`.
+- **Unified 5-method `Executor` across `Client`, `Session`, and `Tx`**:
+  - `query` — O(1)-memory lazy streaming queries returning rich `QueryResult` cursors and collectors
+  - `exec` — DDL/DML execution that drains the HTTP body to surface mid-stream errors
+  - `insert` — identifier-safe structured row inserts and raw formatted stream/file ingestion
+  - `batch` — O(1)-memory chunked streaming batch builders (`Format::SqlValues` default, plus `TSV`)
+  - `export` — streaming exports across all 23 built-in CoordinatorDB formats
+- **Health, sessions, and MVCC transactions**: `ping()` and `version()` on `Client`; scoped `session` and `transaction` helpers (with automatic `session_close=1`, commit/rollback, savepoints, and `TRANSACTION_CONFLICT` retries) alongside manual `openSession` and `beginTransaction` handles.
+- **Structured `ResponseMeta` and typed errors**: every execution result carries endpoint, latency, HTTP status, and transaction state metadata, and every server error classifies deterministically into typed error classes/variants (`Authentication`, `Permission`, `TransactionConflict`, `ConstraintViolation`, `RateLimit`, `ClusterFailover`, `Sql`, `Connection`, and local client errors).
 
 ## Connection Modes
 
-- **Native TCP** (`:24700`, used by the CLI and batch runs) maintains session state (`USE`, `SET`, `TEMPORARY` tables, prepared statements, and open transactions) for the lifetime of the connection.
-- **HTTP** (`:24702`) is stateless per request by default: pass `database`, `param_<name>`, and `SETTINGS` with each call. For interactive transactions, `USE`, `SET`, and temporary tables over HTTP, the server provides stateful sessions (`session_id`, `session_timeout`, `session_check`, `session_close`), which the Go, JavaScript / TypeScript, Rust, and JDBC clients manage automatically. Browser Playground tabs also maintain server-side session state.
+- **Native TCP (`:24700`)**: stateful per connection (`USE`, `SET`, `TEMPORARY` tables, prepared statements, and open transactions). Used by the CLI.
+- **HTTP (`:24702`)**: stateless per request by default (`database`, `param_<name>`, and query settings per call). Stateful sessions (`session_id`, `session_timeout`, `session_check`, `session_close`) are managed automatically by the Go, JavaScript / TypeScript, Rust, PHP, and JDBC clients, and per tab in the Playground.
+
+## Compatibility
+
+All clients execute against the same SQL engine and enforce the same [`users.xml`](../operations/security/overview.mdx) permissions. The Go, JavaScript / TypeScript, Rust, PHP, and JDBC clients are licensed under the Elastic License 2.0.

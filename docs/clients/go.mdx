@@ -1,6 +1,6 @@
 ---
 title: "Go Client"
-description: "Connect to CoordinatorDB from Go 1.21+ applications using the Go client and database/sql driver."
+description: "Connect to CoordinatorDB from Go 1.21+ applications using the immutable scoped Go v2 client with short direct methods and the database/sql driver."
 language: en
 navigation:
   label: "Go Client"
@@ -8,12 +8,10 @@ navigation:
 
 # Go Client
 
-The CoordinatorDB Go client (`coordinatordb-go`) connects Go 1.21+ applications to CoordinatorDB over the [HTTP SQL API](../server/http-api.mdx). It uses only the Go standard library (no external runtime dependencies) and provides two interfaces:
+The CoordinatorDB Go client ([`coordinatordb-go`](https://github.com/coordinatordb/coordinatordb-go)) connects Go 1.21+ applications over the [HTTP SQL API](../server/http-api.mdx) using only the Go standard library (zero external dependencies). It provides two interfaces:
 
-- **Native client (`coordinatordb.Client`)** — typed `Options`, generic row scanning (`QueryAll[T]`, `QueryOne[T]`), streaming cursors, `PrepareBatch` inserts, format export/import across all 22 formats, stateful sessions, and interactive MVCC transactions.
+- **Native v2 client (`*coordinatordb.Client`)** — immutable scoped clones (`WithDatabase`, `WithReadOnly`, `WithTimeout`, `WithHeaders`, `WithHeader`, `WithHook`, `WithRawStrings`) sharing one connection pool, unified 5-method `Executor` (`Query`, `Exec`, `Insert`, `Batch`, `Export`) implemented identically on `*Client`, `*Session`, and `*Tx`, health helpers (`Ping`, `Version`), rich results with `Meta()`, generic collectors (`All[T]`, `One[T]`, `First[T]`, `Scalar[T]`, `Column[T]`), streaming cursors, `Batch` inserts, export/import across all 23 built-in formats, scoped sessions and MVCC transactions with savepoints, lifecycle hooks, and a typed error hierarchy.
 - **Standard `database/sql` driver (`coordinatordb/stdlib`)** — integrates with `database/sql`, `sqlx`, `goose`, and standard connection pools.
-
-Source code and releases are available at [`coordinatordb/coordinatordb-go`](https://github.com/coordinatordb/coordinatordb-go).
 
 ## Installation
 
@@ -25,7 +23,7 @@ go get github.com/coordinatordb/coordinatordb-go
 
 ## Connecting
 
-Open a client with `coordinatordb.Open` or `coordinatordb.OpenDSN` (default HTTP listener: `127.0.0.1:24702`):
+Connect in one line with `coordinatordb.Connect` (canonical DSN string) or `coordinatordb.NewClient` (typed `*coordinatordb.Options`; default HTTP listener: `127.0.0.1:24702`):
 
 ```go
 package main
@@ -34,7 +32,6 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"time"
 
 	"github.com/coordinatordb/coordinatordb-go"
 )
@@ -42,25 +39,20 @@ import (
 func main() {
 	ctx := context.Background()
 
-	client, err := coordinatordb.Open(&coordinatordb.Options{
-		Addr:           "127.0.0.1:24702",
-		Database:       "default",
-		Auth:           coordinatordb.Auth{Username: "analyst", Password: "secret"},
-		ConnectTimeout: 5 * time.Second,
-		QueryTimeout:   30 * time.Second,
-	})
+	// 1-line DSN connection (or coordinatordb.NewClient(&coordinatordb.Options{...}))
+	cdb, err := coordinatordb.Connect("coordinatordb://analyst:secret@127.0.0.1:24702/default")
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer client.Close()
+	defer cdb.Close()
 
-	ping, err := client.Ping(ctx)
+	ping, err := cdb.Ping(ctx)
 	if err != nil {
 		log.Fatal(err)
 	}
 	fmt.Printf("Ping %s: %s (%v)\n", ping.Endpoint, ping.Message, ping.Latency)
 
-	version, err := client.ServerVersion(ctx)
+	version, err := cdb.Version(ctx)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -87,81 +79,158 @@ coordinatordb+https://...
 
 | Option | DSN Parameter | Default | Description |
 | --- | --- | --- | --- |
-| `Addr` / `Addrs` | `host[:port][,host2[:port2]]` | `127.0.0.1:24702` | Single endpoint or comma-separated cluster endpoints. |
+| `Addr` / `Addrs` | `host[:port][,host2[:port2]]` | `127.0.0.1:24702` | Single endpoint or comma-separated cluster failover endpoints. |
 | `Database` | `/database`, `database`, `db` | `default` | Target database. |
 | `Auth.Username` | `user`, `username` | *(empty)* | HTTP Basic Auth username (`users.xml`). |
 | `Auth.Password` | `password` | *(empty)* | HTTP Basic Auth password. |
-| `TLS.Enabled` | `ssl`, `tls` | `false` (`true` for `https://`) | Enable HTTPS. |
+| `TLS.Enabled` | `ssl`, `tls` | `false` (`true` for `https://`) | Enable HTTPS (defaults to port `443`). |
 | `TLS.CAFile` / `TLS.CAPEM` | `ssl_ca`, `sslCa`, `tls_ca` | *(system roots)* | Custom PEM CA bundle. |
 | `TLS.ClientCertFile` / `TLS.ClientKeyFile` | `ssl_cert`, `ssl_key` | *(none)* | Client certificate and private key PEM files for mTLS. |
-| `TLS.InsecureSkipVerify` | `ssl_verify=false` | `false` | Disable server certificate verification (development only). |
-| `ConnectTimeout` | `connect_timeout` | `10s` | TCP dial and TLS handshake timeout. |
-| `QueryTimeout` | `query_timeout`, `socket_timeout` | `0` *(unlimited)* | Default per-query timeout. |
-| `SessionTimeout` | `session_timeout` | `60s` | Idle timeout for stateful HTTP sessions. |
+| `TLS.InsecureSkipVerify` | `ssl_verify=false` | `false` | Disable TLS certificate verification (development only). |
+| `ConnectTimeout` | `connect_timeout` | `10s` | TCP dial and TLS handshake timeout (Go duration or ms). |
+| `QueryTimeout` | `query_timeout`, `socket_timeout` | `0` *(unlimited)* | Default per-query timeout (Go duration or ms). |
+| `SessionTimeout` | `session_timeout` | `60s` | Idle timeout for stateful HTTP sessions (Go duration or seconds). |
 | `ReadOnly` | `read_only` | `false` | Send queries via HTTP `GET` (`403 READ_ONLY` on writes) and start transactions with `BEGIN READ ONLY`. |
+| `RawStrings` | — | `false` | Decode `String` / `FixedString(N)` as lossless `[]byte` in dynamic value APIs (also via `WithRawStrings()`). |
 | `PathPrefix` | `path_prefix` | *(empty)* | Reverse-proxy URL prefix (for example `/coordinatordb`). |
-| `ClientName` | `client_name` | `coordinatordb-go/<version>` | `User-Agent` recorded in `system.client_connections`. |
+| `ClientName` | `client_name` | `coordinatordb-go/<version>` | `User-Agent` header recorded in `system.client_connections`. |
 | `Headers` | — | *(none)* | Extra static HTTP headers sent on every request. |
+| `Hooks` | — | *(none)* | Lifecycle observability callbacks (`OnBeforeRequest`, `OnAfterResponse`, `OnError`). |
 | `Retry` | — | *(disabled)* | Optional `RetryPolicy` for safe read-only `GET` queries and `Ping`. |
-| `Transport` / `WrapTransport` | — | HTTP/1.1 pool | Custom or wrapped `Transport` (use `NewHTTPTransport` to wrap the default). |
+| `Transport` / `WrapTransport` | — | HTTP/1.1 pool | Custom or wrapped `Transport` (use `NewHTTPTransport(opts)` to wrap the default). |
+
+## Unified `Executor` Interface (`Client`, `Session`, `Tx`)
+
+`*Client`, `*Session`, and `*Tx` all implement the exact same 5-method `coordinatordb.Executor` interface, so repository and service code works identically across stateless requests, stateful sessions, and ACID transactions:
+
+| Method | Return | Description |
+| --- | --- | --- |
+| `Query(ctx, sql, opts...)` | `*QueryResult` | O(1)-memory lazy streaming query (`Next`/`Scan`/`ScanStruct` + generic collectors `All[T]`, `One[T]`, `First[T]`, `Scalar[T]`, `Column[T]`). |
+| `Exec(ctx, sql, opts...)` | `*ExecResult` | Executes DDL/DML and drains the response body so mid-stream HTTP 200 errors are always surfaced. |
+| `Insert(ctx, table, data, opts...)` | `*InsertResult` | Inserts row slices (`[][]any`, `[]Struct`, `[]*Struct`, `[]map[string]any`) or raw formatted bytes/streams (`io.Reader`, `[]byte`, `string` with `WithInsertFormat`), safely quoting `table` via `QuoteIdentifier`. |
+| `Batch(ctx, target, opts...)` | `*Batch` | O(1)-memory streaming chunked batch builder (`Append`, `AppendStruct`, `AppendMap`, `Flush`, `Send`, `Abort`, `RowsSent`). |
+| `Export(ctx, sql, format, opts...)` | `*ExportResult` | Streams any of the 23 built-in formats (`Read`, `Bytes`, `WriteTo`, `SaveTo`, `Meta`, `Close`). |
+
+```go
+func countByKind(ctx context.Context, db coordinatordb.Executor, kind string) (uint64, error) {
+	res, err := db.Query(ctx, "SELECT count() FROM events WHERE kind = ?", coordinatordb.WithArgs(kind))
+	if err != nil {
+		return 0, err
+	}
+	return coordinatordb.Scalar[uint64](res)
+}
+```
 
 ## Querying Data
 
-### Scanning into Structs and Scalars
+### Generic Collectors and `ResponseMeta`
 
-`QueryAll[T]` and `QueryOne[T]` decode rows into Go structs (matching `cdb:"..."`, `db:"..."`, or `snake_case` field names) or single-column scalar values:
+Every result (`*QueryResult`, `*ExecResult`, `*InsertResult`, `*ExportResult`) exposes `Meta() ResponseMeta` (`Endpoint`, `Duration`, `HTTPStatus`, `InTransaction`).
+
+Generic collectors decode rows into Go structs (matching `cdb:"..."`, `db:"..."`, or `snake_case` field names) or scalar values and auto-close the response stream:
 
 ```go
-type KindSummary struct {
+type EventStats struct {
 	Kind  string                `cdb:"kind"`
 	Rows  uint64                `cdb:"rows"`
 	Total coordinatordb.Decimal `cdb:"total"`
 }
 
-summaries, err := coordinatordb.QueryAll[KindSummary](ctx, client,
+ro := cdb.WithReadOnly().WithTimeout(5 * time.Second)
+
+res, err := ro.Query(ctx,
 	`SELECT kind, count() AS rows, sum(amount) AS total
 	 FROM events
 	 WHERE amount >= {min:Decimal(12, 2)}
 	 GROUP BY kind
 	 ORDER BY kind`,
 	coordinatordb.WithParam("min", coordinatordb.MustDecimal("10.00")),
-	coordinatordb.WithReadOnly(),
 )
+if err != nil {
+	return err
+}
+
+stats, err := coordinatordb.All[EventStats](res)
+if err != nil {
+	return err
+}
+fmt.Printf("Returned %d groups from %s in %v\n", len(stats), res.Meta().Endpoint, res.Meta().Duration)
+```
+
+Available generic and dynamic collectors on `*QueryResult`:
+
+```go
+all, err := coordinatordb.All[Event](res)               // []Event
+one, err := coordinatordb.One[Event](res)               // Event (ErrNoRows / ErrTooManyRows)
+first, ok, err := coordinatordb.First[Event](res)       // (Event, bool, error)
+cnt, err := coordinatordb.Scalar[uint64](res)           // column 0 of single row
+kinds, err := coordinatordb.Column[string](res, "kind") // single column by name or 0-based index
+
+// Dynamic map collectors
+maps, err := res.AllMaps()
+row, err := res.OneMap()
+row, ok, err := res.FirstMap()
+val, err := res.Scalar()
 ```
 
 ### Streaming Rows
 
-For large result sets, `client.Query` streams rows in O(1) memory:
+For large result sets, iterate `*QueryResult` directly to stream rows in O(1) memory:
 
 ```go
-rows, err := client.Query(ctx, "SELECT id, kind, amount FROM events ORDER BY id")
+res, err := cdb.Query(ctx, "SELECT id, kind, amount FROM events ORDER BY id")
 if err != nil {
 	return err
 }
-defer rows.Close()
+defer res.Close()
 
-for rows.Next() {
+for res.Next() {
 	var id uint64
 	var kind string
 	var amount coordinatordb.Decimal
-	if err := rows.Scan(&id, &kind, &amount); err != nil {
+	if err := res.Scan(&id, &kind, &amount); err != nil {
 		return err
 	}
 }
-if err := rows.Err(); err != nil {
+if err := res.Err(); err != nil {
 	return err
 }
+```
+
+## Immutable Scoped Clones (`With*`) and Lifecycle Hooks
+
+Derive lightweight scoped clients (`WithDatabase`, `WithReadOnly`, `WithTimeout`, `WithHeader`, `WithHeaders`, `WithRawStrings`, `WithHook`) sharing the **same underlying HTTP connection pool and failover state**. Closing a scoped clone never closes the root client's transport:
+
+```go
+analytics := cdb.
+	WithDatabase("analytics").
+	WithReadOnly().
+	WithTimeout(5 * time.Second).
+	WithHeader("X-Tenant", "acme").
+	WithRawStrings(). // decode String / FixedString(N) as lossless []byte in dynamic maps/values
+	WithHook(coordinatordb.Hooks{
+		OnBeforeRequest: func(ctx context.Context, ev coordinatordb.BeforeRequestEvent) {
+			log.Printf("-> %s %s (%s)", ev.Method, ev.Endpoint, ev.Database)
+		},
+		OnAfterResponse: func(ctx context.Context, ev coordinatordb.AfterResponseEvent) {
+			log.Printf("<- %d %s (%v)", ev.HTTPStatus, ev.Endpoint, ev.Duration)
+		},
+		OnError: func(ctx context.Context, ev coordinatordb.ErrorEvent) {
+			log.Printf("!! %s error: %v", ev.Endpoint, ev.Err)
+		},
+	})
+defer analytics.Close() // Non-owning close: root connection pool stays open
 ```
 
 ## Batch Inserts and File Formats
 
 ### Streaming Batch Inserts
 
-`PrepareBatch` streams rows over an `io.Pipe` without buffering the full batch in memory, avoiding `TOO_MANY_PARTS` on `MergeColumns` tables:
+`cdb.Batch()` streams rows over an `io.Pipe` without buffering the full batch in memory, avoiding `TOO_MANY_PARTS` on `MergeColumns` tables. `Send()` returns an `*InsertResult` (`RowsSent`, `Batches`, `Duration`, `Meta()`):
 
 ```go
-batch, err := client.PrepareBatch(ctx,
-	"INSERT INTO events (id, kind, amount)",
+batch, err := cdb.Batch(ctx, "events",
+	coordinatordb.WithBatchColumns("id", "kind", "amount"),
 	coordinatordb.WithBatchSize(10_000),
 )
 if err != nil {
@@ -174,79 +243,126 @@ for i := uint64(1); i <= 50_000; i++ {
 		return err
 	}
 }
-if err := batch.Send(); err != nil {
+insertRes, err := batch.Send()
+if err != nil {
 	return err
 }
+fmt.Printf("Inserted %d rows in %d batches (%v)\n", insertRes.RowsSent, insertRes.Batches, insertRes.Duration)
 ```
 
-`PrepareBatch` uses `FORMAT sql_values` by default so empty strings, `"NULL"`, high-precision `Decimal` values, and 128/256-bit integers round-trip without ambiguity. Use `batch.AppendStruct(&event)` to insert structs, or `WithBatchFormat(coordinatordb.FormatTSV)` for tab-separated input.
+`Batch()` uses `FormatSQLValues` by default so empty strings, `"NULL"`, high-precision `Decimal` values, and 128/256-bit integers round-trip without ambiguity. Use `batch.AppendStruct(&event)` to insert structs, or `WithBatchFormat(coordinatordb.FormatTSV)` for tab-separated input.
 
 ### Export and Import
 
-`Export` writes query output to any `io.Writer`, and `InsertReader` streams any `io.Reader` into a table across all 22 supported formats (`FormatParquet`, `FormatArrowStream`, `FormatJSONLines`, `FormatCSVWithNames`, `FormatXLSX`, and more):
+`cdb.Export()` returns an `*ExportResult` (`SaveTo`, `WriteTo`, `Bytes`, `Read`, `Meta`, `Close`) across all 23 built-in formats (`FormatParquet`, `FormatArrowStream`, `FormatJSONLines`, `FormatCSVWithNames`, `FormatXLSX`, and more), and `cdb.Insert()` streams any Go slice (`[]Struct`, `[]map[string]any`, `[][]any`) or raw payload (`io.Reader`, `[]byte`, `string`) into a table:
 
 ```go
-_, err := client.Export(
+exp, err := cdb.WithReadOnly().Export(
 	ctx,
 	"SELECT id, kind, amount FROM events ORDER BY id",
 	coordinatordb.FormatParquet,
-	outFile,
-	coordinatordb.WithReadOnly(),
 )
+if err != nil {
+	return err
+}
+defer exp.Close()
+_, err = exp.SaveTo("events.parquet") // or exp.WriteTo(w), exp.Bytes(), exp.Read(p)
 
-err = client.InsertReader(
+// Insert row slices directly (safely quotes table identifier)
+_, err = cdb.Insert(ctx, "events", eventsSlice)
+
+// Or stream a raw formatted io.Reader into a table
+_, err = cdb.Insert(
 	ctx,
-	"INSERT INTO events",
-	coordinatordb.FormatJSONLines,
+	"events",
 	jsonlFile,
+	coordinatordb.WithInsertFormat(coordinatordb.FormatJSONLines),
 )
 ```
 
-## Sessions and Transactions
+## Sessions, Transactions, and Savepoints
 
-`client.Tx` runs an interactive ACID transaction over a stateful HTTP session (`session_id`) with MVCC Snapshot Isolation (`REPEATABLE READ`), read-your-own-writes, savepoints, and optional retries on `TRANSACTION_CONFLICT`:
+`cdb.Transaction()` runs an interactive ACID transaction over a stateful HTTP session (`session_id`) with MVCC Snapshot Isolation (`REPEATABLE READ`), read-your-own-writes, scoped savepoints (`tx.WithSavepoint` or manual `tx.Savepoint` / `tx.RollbackTo` / `tx.ReleaseSavepoint`), and optional retries on `TRANSACTION_CONFLICT`. `cdb.Session()` manages a stateful session and automatically sends `session_close=1` on return or panic:
 
 ```go
-err := client.Tx(ctx, func(tx *coordinatordb.Tx) error {
-	if err := tx.Exec("INSERT INTO events VALUES (?, ?, ?)", 1, "purchase", coordinatordb.MustDecimal("49.50")); err != nil {
+err := cdb.Transaction(ctx, func(tx *coordinatordb.Tx) error {
+	if _, err := tx.Exec(ctx, "INSERT INTO events VALUES (?, ?, ?)",
+		coordinatordb.WithArgs(1, "purchase", coordinatordb.MustDecimal("49.50")),
+	); err != nil {
 		return err
 	}
-	cnt, err := coordinatordb.QueryOne[uint64](ctx, tx, "SELECT count() FROM events")
+	res, err := tx.Query(ctx, "SELECT count() FROM events")
 	if err != nil {
 		return err
 	}
-	if err := tx.Savepoint("sp1"); err != nil {
+	cnt, err := coordinatordb.Scalar[uint64](res)
+	if err != nil {
 		return err
 	}
-	if err := tx.Exec("INSERT INTO audit_log VALUES (?, ?)", cnt, "created"); err != nil {
+	return tx.WithSavepoint("audit", func(tx *coordinatordb.Tx) error {
+		_, err := tx.Exec(ctx, "INSERT INTO audit_log VALUES (?, ?)", coordinatordb.WithArgs(cnt, "created"))
 		return err
-	}
-	return tx.ReleaseSavepoint("sp1")
+	})
 }, coordinatordb.WithTxRetries(3))
-```
 
-For session-scoped state (`USE`, `SET`, `CREATE TEMPORARY TABLE`, `PREPARE`/`EXECUTE`), open a `Session`:
+// Scoped stateful session with typed helpers
+err = cdb.Session(ctx, func(s *coordinatordb.Session) error {
+	if _, err := s.UseDatabase(ctx, "analytics"); err != nil {
+		return err
+	}
+	if _, err := s.Set(ctx, "max_workers", 4); err != nil {
+		return err
+	}
+	if _, err := s.Prepare(ctx, "add_pair", "SELECT $1 + $2"); err != nil {
+		return err
+	}
+	res, err := s.ExecutePrepared(ctx, "add_pair", 19, 23)
+	if err != nil {
+		return err
+	}
+	total, err := coordinatordb.Scalar[int64](res)
+	if err != nil {
+		return err
+	}
+	fmt.Println("total =", total)
+	_, err = s.Deallocate(ctx, "add_pair")
+	return err
+}, coordinatordb.WithSessionTimeout(60 * time.Second))
 
-```go
-sess, err := client.NewSession(coordinatordb.WithSessionTimeout(60 * time.Second))
-if err != nil {
-	log.Fatal(err)
-}
+// Manual lifecycles directly on Client (and s.BeginTransaction(ctx))
+sess, err := cdb.OpenSession(coordinatordb.WithSessionTimeout(60 * time.Second))
 defer sess.Close(ctx)
+
+tx, err := cdb.BeginTransaction(ctx, coordinatordb.WithTxReadOnly())
+defer tx.Rollback(ctx)
 ```
 
-## Error Handling
+## Typed Error Handling
 
-Server errors decode into `*coordinatordb.Error` and match numeric `coordinatordb.ErrCode*` constants via `errors.Is` (see [Error Codes](../operations/error-codes.mdx)):
+All server errors classify deterministically into typed structs embedding `*ServerError` (`*Error`) with full `errors.As` and `errors.Is(err, ErrCode...)` support (see [Error Codes](../operations/error-codes.mdx)):
+
+- `*AuthenticationError` (`5007`, `5008`, HTTP `401`)
+- `*PermissionError` (`1017`, `1106`, HTTP `403`)
+- `*TransactionConflictError` (`1110`, HTTP `409`)
+- `*ConstraintViolationError` (`4000`–`4999`)
+- `*RateLimitError` (`1091`, `6000`–`6999`, HTTP `503`/`504`)
+- `*ClusterFailoverError` (`5009`, `5010`, `5011`)
+- `*SQLError` (remaining `1000`–`1999`)
+- `*ServerError` / `*Error` (all other server errors)
+- `*ConnectionError` (transport errors with `DialFailed` and `TimedOut`)
+- `*ClientError` (`ErrNoRows`, `ErrTooManyRows`, `ErrClosed`, `ErrInvalidConfig`, `ErrSessionBusy`)
 
 ```go
-if errors.Is(err, coordinatordb.ErrCodeTooManyParts) {
-	// Back off and send larger batches
+var rlErr *coordinatordb.RateLimitError
+if errors.As(err, &rlErr) {
+	log.Printf("rate limited [%d %s]: %s", rlErr.Code, rlErr.Name, rlErr.Message)
 }
-
-var cdbErr *coordinatordb.Error
-if errors.As(err, &cdbErr) && cdbErr.IsRetryable() {
-	log.Printf("retryable error [%d %s]: %s", cdbErr.Code, cdbErr.Name, cdbErr.Message)
+if errors.Is(err, coordinatordb.ErrCodeTooManyParts) {
+	// Match specific numeric engine error codes via errors.Is
+}
+var connErr *coordinatordb.ConnectionError
+if errors.As(err, &connErr) && connErr.TimedOut {
+	// Handle network timeout
 }
 ```
 

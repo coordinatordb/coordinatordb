@@ -656,6 +656,7 @@
         "clients/go",
         "clients/javascript",
         "clients/rust",
+        "clients/php",
         "clients/jdbc",
         "clients/sql-ides"
       ]

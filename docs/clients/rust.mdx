@@ -1,6 +1,6 @@
 ---
 title: "Rust Client"
-description: "Connect to CoordinatorDB from async Rust applications using the coordinatordb crate on Tokio, Hyper, and Rustls."
+description: "Connect to CoordinatorDB from async Rust applications using the coordinatordb v2 crate on Tokio, Hyper, and Rustls with immutable scoped clones and a unified 5-operation Executor trait."
 language: en
 navigation:
   label: "Rust Client"
@@ -8,9 +8,7 @@ navigation:
 
 # Rust Client
 
-The CoordinatorDB Rust client (`coordinatordb`) is an async client built on `tokio`, `hyper` 1.x, and `rustls` (TLS 1.2+) with `#![forbid(unsafe_code)]`. It connects to CoordinatorDB over the [HTTP SQL API](../server/http-api.mdx) and supports streaming reads, chunked batch inserts, format import/export across all 22 formats, stateful HTTP sessions, interactive MVCC transactions, cluster failover, and mTLS.
-
-Source code and releases are available at [`coordinatordb/coordinatordb-rs`](https://github.com/coordinatordb/coordinatordb-rs).
+The async Rust client ([`coordinatordb`](https://github.com/coordinatordb/coordinatordb-rs)) implements an immutable scoped client (`with_*`) and unified 5-operation `Executor` trait (`query`, `exec`, `insert`, `batch`, `export`) on `tokio`, `hyper` 1.x, and `rustls` (TLS 1.2+) with `#![forbid(unsafe_code)]`. It connects over the [HTTP SQL API](../server/http-api.mdx) and exposes the exact same 5 operations directly on `Client`, `Session`, and `Tx`. It supports zero-overhead immutable scoped clones sharing one HTTP pool with non-owning `close()`, rich results with `meta()`, streaming reads and chunked batch inserts, export/import across all 23 built-in formats, scoped sessions and MVCC transactions with savepoints, lifecycle hooks, typed error classification, cluster failover, and mTLS.
 
 ## Installation
 
@@ -28,28 +26,29 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 ## Connecting
 
-Open a client with `Client::open` or `Client::open_dsn` (default HTTP listener: `127.0.0.1:24702`):
+Connect in one line with `Client::connect` (canonical DSN string) or use `Client::from_options` (typed `Options`; default HTTP listener: `127.0.0.1:24702`):
 
 ```rust
-use std::time::Duration;
-use coordinatordb::{Auth, Client, Options};
+use coordinatordb::Client;
 
 #[tokio::main]
 async fn main() -> coordinatordb::Result<()> {
-    let mut opts = Options::new("127.0.0.1:24702");
-    opts.database = "default".to_string();
-    opts.auth = Auth::new("analyst", "secret");
-    opts.connect_timeout = Duration::from_secs(5);
-    opts.query_timeout = Some(Duration::from_secs(30));
+    let db = Client::connect("coordinatordb://analyst:secret@127.0.0.1:24702/default")?;
+    // Or connect from explicit Options:
+    // let mut opts = Options::new("127.0.0.1:24702");
+    // opts.database = "default".to_string();
+    // opts.auth = Auth::new("analyst", "secret");
+    // opts.connect_timeout = Duration::from_secs(5);
+    // opts.query_timeout = Some(Duration::from_secs(30));
+    // let db = Client::from_options(opts)?;
 
-    let client = Client::open(opts)?;
-    let ping = client.ping().await?;
+    let ping = db.ping().await?;
     println!("Ping {}: {} ({:?})", ping.endpoint, ping.message, ping.latency);
 
-    let version = client.server_version().await?;
+    let version = db.version().await?;
     println!("Connected to CoordinatorDB {version}");
 
-    client.close().await?;
+    db.close().await?;
     Ok(())
 }
 ```
@@ -73,47 +72,84 @@ coordinatordb+https://...
 
 | Option | DSN Parameter | Default | Description |
 | --- | --- | --- | --- |
-| `addrs` | `host[:port][,host2[:port2]]` | `127.0.0.1:24702` | Single endpoint or comma-separated cluster endpoints. |
+| `addrs` | `host[:port][,host2[:port2]]` | `127.0.0.1:24702` | Single endpoint or comma-separated cluster failover endpoints. |
 | `database` | `/database`, `database`, `db` | `default` | Target database. |
 | `auth.username` | `user`, `username` | *(empty)* | HTTP Basic Auth username (`users.xml`). |
 | `auth.password` | `password` | *(empty)* | HTTP Basic Auth password. |
-| `tls.enabled` | `ssl`, `tls` | `false` (`true` for `https://`) | Enable HTTPS. |
+| `tls.enabled` | `ssl`, `tls` | `false` (`true` for `https://`) | Enable HTTPS (defaults to port `443`). |
 | `tls.ca_path` / `tls.ca_pem` | `ssl_ca`, `sslCa`, `tls_ca` | *(system roots)* | Custom PEM CA bundle. |
-| `tls.cert_path` / `tls.key_path` | `ssl_cert`, `ssl_key` | *(none)* | Client certificate and private key PEM files for mTLS. |
-| `tls.verify` | `ssl_verify=false` | `true` | Disable server certificate verification when `false` (development only). |
-| `connect_timeout` | `connect_timeout` | `10s` | TCP dial and TLS handshake timeout. |
-| `query_timeout` | `query_timeout`, `socket_timeout` | `None` *(unlimited)* | End-to-end per-query timeout across headers and response stream. |
-| `session_timeout_secs` | `session_timeout` | `60` (`60s`) | Idle timeout for stateful HTTP sessions. |
+| `tls.cert_path` / `tls.key_path` | `ssl_cert`, `ssl_key` | *(none)* | Client certificate and private key PEM files (or `cert_pem`/`key_pem`) for mTLS. |
+| `tls.verify` | `ssl_verify=false` | `true` | Disable TLS certificate verification when `false` (development only). |
+| `connect_timeout` | `connect_timeout` | `10s` | TCP dial and TLS handshake timeout (ms or duration such as `1.5s`). |
+| `query_timeout` | `query_timeout`, `socket_timeout` | `None` *(unlimited)* | End-to-end per-query timeout across headers and response stream (ms or duration such as `1m30s`). |
+| `session_timeout_secs` | `session_timeout` | `60` (`60s`) | Idle timeout for stateful HTTP sessions (seconds or duration such as `2m`). |
 | `read_only` | `read_only` | `false` | Send queries via HTTP `GET` (`403 READ_ONLY` on writes) and start transactions with `BEGIN READ ONLY`. |
+| `raw_strings` | — | `false` | Decode `String` / `FixedString(N)` columns as lossless raw `Value::Bytes` (also via `with_raw_strings(true)`). |
 | `path_prefix` | `path_prefix` | *(empty)* | Reverse-proxy URL prefix (for example `/coordinatordb`). |
-| `client_name` | `client_name` | `coordinatordb-rs/<version>` | `User-Agent` recorded in `system.client_connections`. |
+| `client_name` | `client_name` | `coordinatordb-rs/<version>` | `User-Agent` header recorded in `system.client_connections`. |
 | `headers` | `header.<name>` | *(none)* | Extra static HTTP headers sent on every request. |
 | `retry` | — | *(disabled)* | Optional `RetryPolicy` for safe read-only `GET` queries and `ping()`. |
+| `hooks` | — | *(empty)* | Lifecycle observability `Hooks` (`on_before_request`, `on_after_response`, `on_error`). |
 | `Client::with_transport` | — | HTTP/1.1 + Rustls | Custom or wrapped `Transport` (wrap `HttpTransport::new(&opts)`). |
+
+## Unified `Executor` Trait (`Client`, `Session`, `Tx`)
+
+`Client`, `Session`, and `Tx` all implement the exact same 5-operation `Executor` trait directly (`query`, `exec`, `insert`, `batch`, `export`, plus `*_with` overrides):
+
+| Type | Methods |
+| --- | --- |
+| `Client` | `connect(dsn)`, `from_options(opts)`, `with_transport(opts, transport)`, `ping()`, `version()`, `close()`, `is_closed()`, `config()`, `transport()` |
+| `Client` scoped clones | `with_database(db)`, `with_read_only(bool)`, `with_timeout(dur)`, `with_headers(iter)`, `with_header(k, v)`, `with_hook(hooks)`, `with_raw_strings(bool)` |
+| `Executor` (`Client`, `Session`, `Tx`) | `query` / `query_with`, `exec` / `exec_with`, `insert` / `insert_with`, `batch`, `export` / `export_with` |
+| `Client` sessions & transactions | `session(opts, fn)`, `open_session(opts)`, `transaction(opts, fn)`, `begin_transaction(opts)` |
+| `Session` | `Executor` + `transaction(opts, fn)`, `begin_transaction(opts)`, `use_database(db)`, `set(k, v)`, `prepare(name, sql)`, `execute_prepared(name, args)`, `deallocate(name)`, `id()`, `in_transaction()`, `is_closed()`, `close()` |
+| `Tx` | `Executor` + `savepoint(name)`, `with_savepoint(name, fn)`, `rollback_to(name)`, `release_savepoint(name)`, `commit()`, `rollback()`, `session_id()`, `in_transaction()` |
+| `QueryResult` | `next_row()`, `all()`, `one()`, `first()`, `scalar<T>()`, `column<T>(col)`, `columns()`, `column_types()`, `meta()`, `close()` |
+
+Repository functions accept `&impl Executor` or `&dyn Executor` and work identically with `&client`, `&session`, or `&tx`:
+
+```rust
+use coordinatordb::{Executor, RequestOptions, Result};
+
+async fn find_user_name(db: &dyn Executor, id: u64) -> Result<Option<String>> {
+    let row = db
+        .query_with(
+            "SELECT name FROM users WHERE id = {id:UInt64}",
+            RequestOptions::default().with_param("id", id),
+        )
+        .await?
+        .first()
+        .await?;
+    row.map(|r| r.get_by_name::<String>("name")).transpose()
+}
+```
 
 ## Querying Data
 
-### Streaming Rows and Typed Getters
+### `query`, `QueryResult`, and `ResponseMeta`
 
-`client.query_with` streams rows in O(1) memory; use `query_all_with` or `query_scalar_with` when collecting small results:
+Every result (`QueryResult`, `ExecResult`, `InsertResult`, `ExportResult`) exposes `meta() -> &ResponseMeta` (`endpoint`, `duration`, `http_status`, `in_transaction`). Stream rows in O(1) memory with `next_row()`, or collect with `all()`, `one()`, `first()`, `scalar::<T>()`, and `column::<T>(col)`:
 
 ```rust
-use coordinatordb::{Decimal, QueryOptions};
+use std::time::Duration;
+use coordinatordb::{Decimal, RequestOptions};
 
-let mut rows = client
+let ro = db.with_read_only(true).with_timeout(Duration::from_secs(5));
+
+let mut result = ro
     .query_with(
         "SELECT kind, count() AS rows, sum(amount) AS total
          FROM events
          WHERE amount >= {min:Decimal(12, 2)}
          GROUP BY kind
          ORDER BY kind",
-        QueryOptions::default()
-            .with_param("min", Decimal::parse("10.00")?)
-            .read_only(true),
+        RequestOptions::default().with_param("min", Decimal::parse("10.00")?),
     )
     .await?;
 
-while let Some(row) = rows.next_row().await? {
+println!("Endpoint={} status={}", result.meta().endpoint, result.meta().http_status);
+
+while let Some(row) = result.next_row().await? {
     let kind: String = row.get_by_name("kind")?;
     let count: u64 = row.get_by_name("rows")?;
     let total: Decimal = row.get_by_name("total")?;
@@ -121,23 +157,58 @@ while let Some(row) = rows.next_row().await? {
 }
 ```
 
-Use `QueryOptions::default().raw_strings(true)` or `row.get_raw_bytes(idx)` to read raw bytes (`0x00` and non-UTF-8 sequences) from `String` and `FixedString(N)` columns.
+Use `db.with_raw_strings(true)` (or `RequestOptions::default().raw_strings(true)` / `row.get_raw_bytes(idx)`) to decode raw bytes (`0x00` and non-UTF-8 sequences) from `String` and `FixedString(N)` columns:
+
+```rust
+let raw = db.with_raw_strings(true);
+let bytes: Vec<u8> = raw.query("SELECT payload FROM blobs WHERE id = 1").await?.scalar().await?;
+```
+
+## Immutable Scoped Clones (`with_*`) and Hooks
+
+All `with_*` modifiers (`with_database`, `with_read_only`, `with_timeout`, `with_header`, `with_headers`, `with_hook`, `with_raw_strings`) return lightweight immutable clones sharing the **same HTTP connection pool**. Calling `close()` on a scoped clone never tears down the root client's transport:
+
+```rust
+use std::time::Duration;
+use coordinatordb::Hooks;
+
+let analytics = db
+    .with_database("analytics")
+    .with_read_only(true)
+    .with_timeout(Duration::from_secs(5))
+    .with_header("X-Tenant", "acme")
+    .with_hook(
+        Hooks::new()
+            .on_after_response(|ev| {
+                println!("{} {} -> {} ({:?})", ev.method, ev.endpoint, ev.http_status, ev.duration);
+            })
+            .on_error(|ev| {
+                eprintln!("{} {} failed: {}", ev.method, ev.endpoint, ev.error);
+            }),
+    );
+
+let count: u64 = analytics.query("SELECT count() FROM events").await?.scalar().await?;
+
+// Non-owning close; root client remains open
+analytics.close().await?;
+```
+
+`Authorization` and `Proxy-Authorization` headers are automatically redacted before exposure to hooks, and hook panics are isolated so connection and session cleanup never breaks.
 
 ## Batch Inserts and File Formats
 
 ### Streaming Batch Inserts
 
-`prepare_batch` streams rows over chunked HTTP `POST` without buffering the full batch in memory, avoiding `TOO_MANY_PARTS` on `MergeColumns` tables:
+`db.batch()` streams rows over chunked HTTP `POST` without buffering the full batch in memory, avoiding `TOO_MANY_PARTS` on `MergeColumns` tables. `send()` returns an `InsertResult` (`rows_sent`, `batches`, `meta()`):
 
 ```rust
 use coordinatordb::{BatchOptions, Decimal, Value};
 
-let mut batch = client.prepare_batch(
-    "INSERT INTO events (id, kind, amount)",
-    BatchOptions {
-        batch_size: 5_000,
-        ..BatchOptions::default()
-    },
+let mut batch = db.batch(
+    "events",
+    BatchOptions::default()
+        .with_columns(["id", "kind", "amount"])
+        .with_batch_size(5_000),
 )?;
 
 for i in 1u64..=50_000 {
@@ -149,99 +220,122 @@ for i in 1u64..=50_000 {
         ])
         .await?;
 }
-batch.send().await?;
+let inserted = batch.send().await?;
+println!("Inserted {} rows in {} batches", inserted.rows_sent, inserted.batches);
 ```
 
-`prepare_batch` uses `Format::SqlValues` by default so empty strings, `"NULL"`, high-precision `Decimal` values, and 128/256-bit integers round-trip without ambiguity. Set `format: Format::Tsv` for tab-separated input.
+`batch()` uses `Format::SqlValues` by default so empty strings, `"NULL"`, high-precision `Decimal` values, and 128/256-bit integers round-trip without ambiguity. Configure `Format::Tsv` for tab-separated input.
 
 ### Export and Import
 
-`export_stream` and `export_bytes` export query output across all 22 supported formats (`Format::Parquet`, `Format::ArrowStream`, `Format::JsonLines`, `Format::CsvWithColumnNames`, `Format::Xlsx`, and more), and `insert_stream` streams bytes directly into a table:
+`db.export()` / `export_with()` return an `ExportResult` (`into_stream()`, `next_chunk()`, `bytes()`, `save_to()`, `write_to()`, `meta()`, `close()`) across all 23 built-in formats (`Format::Parquet`, `Format::ArrowStream`, `Format::JsonLines`, `Format::CsvWithColumnNames`, `Format::Xlsx`, and more), and `db.insert()` / `insert_with()` stream structured rows, bytes, or files directly into a table:
 
 ```rust
-use coordinatordb::{Format, QueryOptions};
+use coordinatordb::{Format, InsertData, InsertOptions, Value};
 
-let parquet_bytes = client
-    .export_bytes(
-        "SELECT id, kind, amount FROM events ORDER BY id",
-        Format::Parquet,
-        QueryOptions::default().read_only(true),
-    )
+// Stream Parquet output directly to disk in O(1) memory
+let bytes_written = db
+    .with_read_only(true)
+    .export("SELECT id, kind, amount FROM events ORDER BY id", Format::Parquet)
+    .await?
+    .save_to("events.parquet")
     .await?;
 
-client
-    .insert_stream(
-        "INSERT INTO events",
-        Format::JsonLines,
-        jsonl_byte_stream,
-        QueryOptions::default(),
-    )
+// Stream local Parquet file directly into a table in O(1) memory
+db.insert_with(
+    "events_archive",
+    InsertData::from_file("events.parquet").await?,
+    InsertOptions::default().with_format(Format::Parquet),
+)
+.await?;
+
+// Direct structured row insert (table identifier safely quoted)
+db.insert("events", vec![vec![Value::Uint(1), Value::from("signup")]])
     .await?;
 ```
 
-## Sessions and Transactions
+## Sessions, Transactions, and Savepoints
 
-`client.tx` runs an interactive ACID transaction over a stateful HTTP session (`session_id`) with MVCC Snapshot Isolation (`REPEATABLE READ`), read-your-own-writes, savepoints, and optional retries on `TRANSACTION_CONFLICT`:
+`db.transaction()` runs an interactive ACID transaction over a stateful HTTP session (`session_id`) with MVCC Snapshot Isolation (`REPEATABLE READ`), read-your-own-writes, scoped savepoints (`tx.with_savepoint`, plus manual `savepoint` / `rollback_to` / `release_savepoint`), and optional retries on `TRANSACTION_CONFLICT`. `db.session()` manages a stateful session and always sends `session_close=1` on exit:
 
 ```rust
-use coordinatordb::{Decimal, QueryOptions, SessionOptions, TxOptions, Value};
+use coordinatordb::{Decimal, RequestOptions, SessionOptions, TxOptions, Value};
 
-client
-    .tx(
-        TxOptions {
-            max_retries: 3,
-            ..TxOptions::default()
-        },
-        |tx| async move {
-            tx.exec_with(
-                "INSERT INTO events VALUES (?, ?, ?)",
-                QueryOptions::default().with_args([
-                    Value::Uint(1),
-                    Value::from("purchase"),
-                    Value::Decimal(Decimal::parse("49.50")?),
-                ]),
-            )
+// Scoped MVCC transaction with scoped savepoint and conflict retries
+db.transaction(TxOptions::default().with_max_retries(3), |tx| async move {
+    tx.exec_with(
+        "INSERT INTO events VALUES (?, ?, ?)",
+        RequestOptions::default().with_args([
+            Value::Uint(1),
+            Value::from("purchase"),
+            Value::Decimal(Decimal::parse("49.50")?),
+        ]),
+    )
+    .await?;
+
+    let cnt: u64 = tx.query("SELECT count() FROM events").await?.scalar().await?;
+
+    // Automatically releases on Ok, or rolls back to sp1 on Err
+    tx.with_savepoint("sp1", |tx| async move {
+        tx.exec_with(
+            "INSERT INTO audit_log VALUES (?, ?)",
+            RequestOptions::default().with_args([Value::Uint(cnt), Value::from("created")]),
+        )
+        .await?;
+        Ok(())
+    })
+    .await
+})
+.await?;
+
+// Scoped stateful session with typed helpers
+let ids: Vec<u64> = db
+    .session(SessionOptions::default().with_timeout_secs(60), |sess| async move {
+        sess.use_database("analytics").await?;
+        sess.exec("CREATE TEMPORARY TABLE scratch (id UInt64)").await?;
+        sess.prepare("get_id", "SELECT id FROM scratch WHERE id = $1").await?;
+        let ids: Vec<u64> = sess
+            .execute_prepared("get_id", &[Value::Uint(1)])
+            .await?
+            .column(0)
             .await?;
-            let cnt: u64 = tx.query_scalar("SELECT count() FROM events").await?;
-            tx.savepoint("sp1").await?;
-            tx.exec_with(
-                "INSERT INTO audit_log VALUES (?, ?)",
-                QueryOptions::default().with_args([Value::Uint(cnt), Value::from("created")]),
-            )
-            .await?;
-            tx.release_savepoint("sp1").await
-        },
-    )
+        sess.deallocate("get_id").await?;
+        Ok(ids)
+    })
     .await?;
+
+// Manual lifecycles directly on Client (and sess.begin_transaction(...))
+let manual_sess = db.open_session(SessionOptions::default().with_timeout_secs(60))?;
+let manual_tx = db.begin_transaction(TxOptions::default()).await?;
 ```
 
-For session-scoped state (`USE`, `SET`, `CREATE TEMPORARY TABLE`, `PREPARE`/`EXECUTE`), open a `Session`:
+## Typed Error Handling
+
+Server errors decode into `Error::Server(ServerError)` with deterministic `ServerErrorKind` classification (`Authentication`, `Permission`, `TransactionConflict`, `ConstraintViolation`, `RateLimit`, `ClusterFailover`, `Sql`, `Coordinator`), ergonomic predicate methods, transport classification (`Error::Connection { dial_failed, timed_out, .. }`), and all canonical `ErrorCode` constants (see [Error Codes](../operations/error-codes.mdx)):
 
 ```rust
-let sess = client.new_session(SessionOptions {
-    timeout_secs: Some(60),
-    ..SessionOptions::default()
-})?;
-sess.exec("USE analytics").await?;
-sess.exec("CREATE TEMPORARY TABLE scratch (id UInt64)").await?;
-sess.close().await?;
-```
+use coordinatordb::{ErrorCode, ServerErrorKind};
 
-## Error Handling
-
-Server errors decode into `Error::Server(ServerError)` and match numeric `ErrorCode` constants directly (see [Error Codes](../operations/error-codes.mdx)):
-
-```rust
-use coordinatordb::ErrorCode;
-
-if let Err(err) = client.exec("SELECT * FROM missing_table").await {
-    if err.is_code(ErrorCode::TOO_MANY_PARTS) {
-        // Back off and send larger batches
+if let Err(err) = db.exec("SELECT * FROM missing_table").await {
+    if err.is_authentication() {
+        eprintln!("Invalid credentials");
+    } else if err.is_permission() {
+        eprintln!("Access denied / read-only");
+    } else if err.is_transaction_conflict() {
+        eprintln!("MVCC write conflict — retry transaction");
+    } else if err.is_constraint_violation() {
+        eprintln!("Constraint violated");
+    } else if err.is_rate_limit() {
+        eprintln!("Rate or resource limit exceeded");
+    } else if err.is_cluster_failover() {
+        eprintln!("Cluster failover error");
+    } else if err.is_code(ErrorCode::UNKNOWN_TABLE) {
+        eprintln!("Table does not exist");
     }
+
     if let Some(srv) = err.as_server() {
-        if srv.is_retryable() {
-            eprintln!("retryable error [{} {}]: {}", srv.code.code(), srv.name, srv.message);
-        }
+        eprintln!("kind={} code={} http={}", srv.kind(), srv.code, srv.http_status);
+        assert_eq!(srv.kind(), ServerErrorKind::Sql);
     }
 }
 ```
@@ -257,7 +351,7 @@ if let Err(err) = client.exec("SELECT * FROM missing_table").await {
 | `Int256`, `UInt256` | `Value::BigInt(String)` |
 | `Float16`, `BFloat16`, `Float32`, `Float64` | `f32` / `f64` (preserves `NaN`, `±Inf`) |
 | `Decimal(P, S)` | `Decimal` |
-| `String`, `FixedString(N)` | `String` or `Vec<u8>` (lossless binary bytes) |
+| `String`, `FixedString(N)` | `String` or `Vec<u8>` (lossless binary bytes via `with_raw_strings(true)`) |
 | `Nullable(T)` | `Option<T>` |
 | `Date`, `Date32` | `CoordinatorDate` |
 | `Time`, `Time64(S)` | `CoordinatorTime` (`-999:59:59`..`+999:59:59`) |
