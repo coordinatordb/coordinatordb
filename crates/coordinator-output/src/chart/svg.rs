@@ -1176,11 +1176,16 @@ fn render_heatmap_chart(
         HeatmapYAxis::Category { categories, .. } => categories.len().max(1),
         HeatmapYAxis::Numeric { .. } => {
             let target_tile_px = if options.chart_bins > 0 {
-                (tentative_plot_w / max_x_bins as f64).clamp(4.0, 40.0)
+                (tentative_plot_w / max_x_bins as f64).max(4.0)
             } else {
                 DEFAULT_HEATMAP_TILE_PX
             };
-            ((tentative_plot_h / target_tile_px).floor() as usize).clamp(1, 2_000)
+            let max_y = if options.chart_bins > 0 {
+                max_x_bins
+            } else {
+                2_000
+            };
+            ((tentative_plot_h / target_tile_px).floor() as usize).clamp(1, max_y)
         }
     };
 

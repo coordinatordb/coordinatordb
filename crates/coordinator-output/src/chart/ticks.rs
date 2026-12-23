@@ -699,7 +699,7 @@ impl HistogramEdges {
         let target = target_bins.clamp(5, 40);
         let span = hi - lo;
         let mut step = nice_step(span / target as f64);
-        let (k_min, k_max) = loop {
+        let (mut k_min, mut k_max) = loop {
             let k_min = snap_floor(lo, step);
             let mut k_max = snap_ceil(hi, step);
             if k_max <= k_min {
@@ -714,6 +714,21 @@ impl HistogramEdges {
             }
             step = next;
         };
+        // If rounding up the bin step produced fewer than 5 bins, step down while staying <= 40.
+        while (k_max - k_min) < 5.0 {
+            let prev = prev_nice_step(step);
+            if !prev.is_finite() || prev <= 0.0 || prev >= step {
+                break;
+            }
+            let p_min = snap_floor(lo, prev);
+            let p_max = snap_ceil(hi, prev);
+            if (p_max - p_min) > 40.0 {
+                break;
+            }
+            step = prev;
+            k_min = p_min;
+            k_max = p_max;
+        }
         let count = ((k_max - k_min) as usize).clamp(1, 64);
         let min = normalize_zero(k_min * step, step);
         let max = normalize_zero(min + step * count as f64, step);
@@ -818,6 +833,26 @@ fn next_nice_step(step: f64) -> f64 {
         10.0
     };
     next * pow10
+}
+
+/** Step a 1, 2, or 5 × 10^k step down to the previous step in the sequence. */
+fn prev_nice_step(step: f64) -> f64 {
+    if !step.is_finite() || step <= 0.0 {
+        return 1.0;
+    }
+    let exp = step.log10().floor();
+    let pow10 = 10f64.powf(exp);
+    let frac = step / pow10;
+    let prev = if frac > 7.5 {
+        5.0
+    } else if frac > 3.5 {
+        2.0
+    } else if frac > 1.5 {
+        1.0
+    } else {
+        0.5
+    };
+    prev * pow10
 }
 
 fn snap_floor(v: f64, step: f64) -> f64 {
