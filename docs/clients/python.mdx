@@ -1,0 +1,556 @@
+---
+title: "Python Client"
+description: "Connect to CoordinatorDB from Python 3.10+ applications using coordinatordb with zero runtime dependencies, sync and async immutable scoped clients, Apache Arrow/Pandas/Polars integration, and DB-API 2.0."
+language: en
+navigation:
+  label: "Python Client"
+---
+
+# Python Client
+
+The official Python client ([`coordinatordb`](https://github.com/coordinatordb/coordinatordb-py)) connects Python 3.10+ applications over the [HTTP SQL API](../server/http-api.mdx) with **zero third-party runtime dependencies**, PEP 561 strict type annotations (`py.typed`), full synchronous (`Client`) and asynchronous (`AsyncClient`) parity, immutable scoped clones (`with_*`), and short, direct execution methods (`query`, `query_as`, `exec`, `insert`, `batch`, `export`) shared identically across `Client`, `Session`, and `Tx` (and their async counterparts) via `Executor` / `AsyncExecutor`. It provides safe composable SQL fragments (`Sql` / `SqlFragment`), a shared HTTP/1.1 keep-alive connection pool with non-owning `close()` / `aclose()` on scoped clones, per-query `SETTINGS`, optional streaming HTTP gzip compression, query correlation IDs, health-aware failover cooldown, rich result cursors with `meta`, O(1)-memory streaming batch inserts, export/import across all 23 built-in formats, stateful sessions, MVCC transactions with savepoints, lifecycle observability hooks, optional Apache Arrow / Pandas / Polars helpers, PEP 249 DB-API 2.0, and a typed error hierarchy.
+
+## Installation
+
+Requires Python 3.10 or newer:
+
+```bash
+pip install coordinatordb
+```
+
+Optional analytics extras (lazy-imported on demand so the core package stays zero-dependency):
+
+```bash
+pip install "coordinatordb[arrow]"    # pyarrow>=12.0
+pip install "coordinatordb[pandas]"   # pyarrow>=12.0, pandas>=1.5
+pip install "coordinatordb[polars]"   # polars>=0.20
+pip install "coordinatordb[all]"      # pyarrow, pandas, polars
+```
+
+## Connecting
+
+Connect in one line with `Client.connect` (or the module-level `connect` helper) using a canonical DSN string (default HTTP listener: `127.0.0.1:24702`):
+
+```python
+from coordinatordb import Client
+
+with Client.connect("coordinatordb://analyst:secret@127.0.0.1:24702/default?query_timeout=30s") as db:
+    ping = db.ping()
+    print(f"Ping {ping.endpoint}: {ping.message} ({ping.latency_ms:.1f}ms)")
+
+    version = db.version()
+    print(f"Connected to CoordinatorDB {version}")
+```
+
+`Client.connect()` and `AsyncClient.connect()` also accept a strongly-typed `ClientOptions` dataclass or a plain configuration `dict`:
+
+```python
+from coordinatordb import Auth, Client, ClientOptions
+
+# Strongly-typed ClientOptions
+db = Client.connect(
+    ClientOptions(
+        addr="127.0.0.1:24702",
+        database="analytics",
+        auth=Auth("analyst", "secret"),
+        connect_timeout_ms=5_000,
+        query_timeout_ms=30_000,
+        headers={"X-Service": "billing"},
+    )
+)
+
+# Plain dict matching ClientOptions fields
+db = Client.connect({
+    "addr": "127.0.0.1:24702",
+    "database": "analytics",
+    "auth": {"username": "analyst", "password": "secret"},
+    "query_timeout_ms": 30_000,
+})
+```
+
+### Connection URL (DSN) Format
+
+```text
+coordinatordb://[user[:password]@]host1[:port1][,host2[:port2],...][/database][?key=value&...]
+http://[user[:password]@]host1[:port1][,host2[:port2],...][/database][?key=value&...]
+https://[user[:password]@]host1[:port1][,host2[:port2],...][/database][?key=value&...]
+coordinatordb+http://...
+coordinatordb+https://...
+```
+
+- `coordinatordb://` and `http://` default to port `24702` and database `default`.
+- `https://`, `coordinatordbs://`, and `coordinatordb+https://` enable TLS and default to port `443`.
+- Multiple comma-separated hosts enable cluster failover; stateful sessions remain pinned to the node that created them.
+- Durations accept milliseconds (`5000`) or human duration strings (`500ms`, `1.5s`, `1m30s`, `2m`).
+
+### Connection Options
+
+| `ClientOptions` Field | DSN Parameter | Default | Description |
+| --- | --- | --- | --- |
+| `addr` / `addrs` | `host[:port][,host2[:port2]]` | `127.0.0.1:24702` | Single endpoint or comma-separated cluster failover endpoints. |
+| `database` | `/database`, `database`, `db` | `default` | Target database. |
+| `auth` (`Auth`) | `user`, `username`, `password` | *(none)* | HTTP Basic Auth credentials (`users.xml`). |
+| `tls` (`TlsOptions`) | `ssl`, `tls`, `ssl_ca`, `ssl_cert`, `ssl_key`, `ssl_verify`, `insecure_skip_verify` | `None` (`True` for `https://`) | HTTPS, custom CA bundle (`ca_file`/`ca_pem`), mTLS (`client_cert_file`/`client_key_file` or PEM), or verification toggle. |
+| `connect_timeout_ms` | `connect_timeout`, `connect_timeout_ms` | `10000` (`10s`) | TCP dial and TLS handshake timeout (ms or duration such as `1.5s`). |
+| `query_timeout_ms` | `query_timeout`, `query_timeout_ms`, `socket_timeout` | `0` *(unlimited)* | Default per-query timeout (ms or duration such as `1m30s`). |
+| `session_timeout_sec` | `session_timeout`, `session_timeout_sec` | `60` (`60s`) | Idle timeout for stateful HTTP sessions (seconds or duration such as `2m`). |
+| `read_only` | `read_only` | `False` | Send queries via HTTP `GET` (`403 READ_ONLY` on writes) and start transactions with `BEGIN READ ONLY`. |
+| `raw_strings` | — | `False` | Decode `String` / `FixedString(N)` as lossless `bytes` (also via `with_raw_strings()`). |
+| `compression` | `compression` | `False` | Send `Accept-Encoding: gzip` on `execute`/`export` and transparently stream-decompress gzip responses (also via `with_compression()`). |
+| `failover_cooldown_ms` | `failover_cooldown`, `failover_cooldown_ms` | `5000` *(multi-host)* / `0` *(single)* | Health-aware endpoint cooldown circuit breaker duration in ms (`0` disables cooldown; honors `Retry-After` and half-open probes the soonest-expiring node when all are cooled down). |
+| `path_prefix` | `path_prefix` | *(empty)* | Reverse-proxy URL prefix (for example `/coordinatordb`). |
+| `client_name` | `client_name` | `coordinatordb-py/<version>` | `User-Agent` header recorded in `system.client_connections`. |
+| `headers` | `header.<name>` | `{}` | Extra static HTTP headers sent on every request. |
+| `settings` | — | `{}` | Default per-query CoordinatorDB `SETTINGS` emitted as URL query parameters. |
+| `query_id` | — | `None` | Default `X-CoordinatorDB-Query-Id` correlation header value. |
+| `hooks` | — | `()` | Lifecycle observability hooks (`Hooks`). |
+| `retry` (`RetryPolicy`) | `retry_max`, `retry_backoff_ms`, `retry_max_backoff_ms` | `None` *(disabled)* | Optional retry policy for safe read-only `GET` queries and `ping()`, honoring HTTP `Retry-After` headers bounded by `max_backoff_ms` and request timeout. |
+| `max_idle_conns` / `max_conns_per_host` | `max_idle_conns`, `max_conns_per_host` | `64` / `0` *(unlimited)* | HTTP/1.1 keep-alive connection pool limits. |
+| `transport` / `wrap_transport` | — | `SocketHttpTransport` / `AsyncSocketHttpTransport` | Custom `Transport` / `AsyncTransport` or middleware wrapper. |
+
+## Async Usage (`AsyncClient`)
+
+`AsyncClient` (and `async_connect`) uses native `asyncio` streams with zero background threads and shares exact method-for-method parity with `Client`:
+
+```python
+import asyncio
+from decimal import Decimal
+
+from coordinatordb import AsyncClient, Format
+
+
+async def main() -> None:
+    async with AsyncClient.connect("coordinatordb://analyst:secret@127.0.0.1:24702/analytics") as db:
+        ping = await db.ping()
+        print(f"Connected to {ping.endpoint} ({ping.latency_ms:.1f}ms, server {await db.version()})")
+
+        # Streaming O(1)-memory async batch insert
+        async with db.batch("events", columns=["id", "kind", "amount"], batch_size=5_000) as batch:
+            for i in range(1, 5_001):
+                await batch.append(i, "purchase", Decimal("19.99"))
+            inserted = await batch.send()
+            print(f"Inserted {inserted.rows_sent} rows in {inserted.batches} batch(es)")
+
+        # Streaming async cursor
+        ro = db.with_read_only().with_timeout(5_000)
+        async with await ro.query("SELECT id, kind, amount FROM events WHERE kind = ? LIMIT 10", ["purchase"]) as res:
+            async for row in res:
+                print(row["id"], row["kind"], row["amount"])
+
+        # Async MVCC transaction with savepoint scope
+        async with db.transaction() as tx:
+            await tx.exec("INSERT INTO events VALUES (?, ?, ?)", [5_001, "refund", Decimal("-19.99")])
+            async with tx.savepoint_scope("sp_audit"):
+                cnt = await (await tx.query("SELECT count() FROM events")).scalar()
+                print(f"Rows in tx: {cnt}")
+
+        # Async Parquet export
+        exported = await ro.export("SELECT * FROM events ORDER BY id", Format.PARQUET)
+        await exported.save_to("/tmp/events.parquet")
+
+
+asyncio.run(main())
+```
+
+## Unified `Executor` & `AsyncExecutor` (`Client`, `Session`, `Tx`)
+
+`Client`, `Session`, and `Tx` all satisfy the runtime-checkable `Executor` protocol (and `AsyncClient`, `AsyncSession`, `AsyncTx` satisfy `AsyncExecutor`), so repositories and services work identically whether stateless, inside a stateful session, or inside an ACID transaction:
+
+| Method | Returns (Sync / Async) | Description |
+| --- | --- | --- |
+| `query(sql, params=None, *, options=None)` | `QueryResult[Row]` / `AsyncQueryResult[Row]` | O(1) lazy streaming cursor (`for`/`async for`, `all()`, `one()`, `first()`, `scalar()`, `column()`, `as_type()`, `map()`). |
+| `query_as(dto_cls, sql, params=None, *, options=None)` | `QueryResult[T]` / `AsyncQueryResult[T]` | Direct typed DTO streaming query (`@dataclass`, Pydantic v2 `BaseModel`, `NamedTuple`, `TypedDict`, plain class, or callable mapper). |
+| `exec(sql, params=None, *, options=None)` | `ExecResult` | Executes DDL/DML and drains the HTTP body to surface mid-stream errors. |
+| `insert(table, data, format=Format.SQL_VALUES, ...)` | `InsertResult` | Inserts row iterables/generators (O(1) memory) or raw formatted bytes/streams (`Parquet`, `JsonLines`, `Csv`, `ArrowStream`, `Xlsx`, etc.), quoting `table` safely. |
+| `batch(target, *, columns=None, batch_size=None, ...)` | `Batch` / `AsyncBatch` | O(1)-memory streaming chunked batch builder (`append`, `append_dict`, `append_many`, `flush`, `send`, `abort`). |
+| `export(sql, format, params=None, *, options=None)` | `ExportResult` / `AsyncExportResult` | Streams any of the 23 built-in formats (`iter_chunks`/`aiter_chunks`, `read_bytes`, `read_text`, `save_to`). |
+| `query_arrow` / `query_df` / `query_polars` | `pyarrow.Table` / `pandas.DataFrame` / `polars.DataFrame` | Optional Arrow IPC analytics queries. |
+| `insert_arrow` / `insert_df` | `InsertResult` | Optional Arrow IPC inserts from PyArrow, Pandas, or Polars. |
+
+```python
+from coordinatordb import Executor
+
+
+def count_by_kind(db: Executor, kind: str) -> int:
+    return int(db.query("SELECT count() FROM events WHERE kind = ?", [kind]).scalar())
+```
+
+## Querying Data
+
+### Parameters, `QueryResult`, and Direct Typed DTO Hydration (`query_as`)
+
+In `query()`, `query_as()`, `exec()`, and `export()`, `params` is auto-detected:
+- **Sequence** (`["purchase", 100]`) binds positional `?` placeholders using exact SQL literals.
+- **Mapping** (`{"min": Decimal("10.00")}`) binds HTTP `param_<name>` parameters.
+- Mix both in one query via `RequestOptions(params={...}, args=[...])`.
+
+Every result (`QueryResult`, `ExecResult`, `InsertResult`, `ExportResult`) exposes `.meta` (`ResponseMeta`: `endpoint`, `duration_ms`, `http_status`, `in_transaction`, `query_id`). `QueryResult` supports streaming iteration (`for row in res:`), rich collectors (`all()`, `one()`, `first()`, `scalar()`, `column()`), lazy transforms (`as_type()`, `map()`), and cached reflection hydration via `query_as()` for `@dataclass`, Pydantic v2 `BaseModel` (duck-typed via `model_validate`), `NamedTuple`, `TypedDict`, plain classes, or callable mappers:
+
+```python
+from dataclasses import dataclass
+from decimal import Decimal
+
+
+@dataclass(frozen=True)
+class EventStats:
+    kind: str
+    rows: int
+    total: Decimal
+
+
+ro = db.with_read_only().with_timeout(5_000).with_query_id("stats-report-1")
+
+# Direct typed DTO hydration via query_as() (works on Client, Session, Tx, and async counterparts)
+result = ro.query_as(
+    EventStats,
+    """
+    SELECT kind, count() AS rows, sum(amount) AS total
+    FROM events
+    WHERE amount >= {min:Decimal(12, 2)}
+    GROUP BY kind
+    ORDER BY kind
+    """,
+    {"min": Decimal("10.00")},
+)
+
+stats = result.all()  # list[EventStats]
+meta = result.meta
+print(
+    f"Served by {meta.endpoint} in {meta.duration_ms:.1f}ms "
+    f"(HTTP {meta.http_status}, qid={meta.query_id or '-'})"
+)
+```
+
+Common `QueryResult` collectors and `Row` accessors:
+
+```python
+result = db.query("SELECT id, user_name FROM users ORDER BY id")
+result.all()                       # list[Row]
+result.one()                       # exactly 1 Row (raises ClientError code="NO_ROWS" / "TOO_MANY_ROWS")
+result.first()                     # first Row or None (closes remaining stream)
+result.scalar()                    # column 0 of single row
+result.column("user_name")         # list[Any] of a single column by name or 0-based index
+result.as_type(EventStats).all()   # hydrate an existing QueryResult via DtoHydrator
+result.map(lambda r: r.to_dict())  # lazy O(1) row transformation
+```
+
+Use `db.with_raw_strings()` (or `ClientOptions(raw_strings=True)`) to decode `String` and `FixedString(N)` columns as lossless `bytes`.
+
+## Safe Composable SQL Fragments
+
+Build dynamic queries (variable table/column identifiers, `IN (...)` lists, optional `WHERE` filters, and `AND`/`OR` boolean trees) safely without string concatenation using `Sql` and `SqlFragment`.
+
+Every `Executor` / `AsyncExecutor` query method (`query()`, `query_as()`, `exec()`, `export()`) accepts `str | SqlFragment` directly:
+
+```python
+from decimal import Decimal
+from coordinatordb import Sql
+
+kinds = ["purchase", "upgrade"]
+min_amount = Decimal("10.00")
+tenant: str | None = "acme"
+
+where = Sql.where(
+    Sql.fragment("? = ?", Sql.ident("tenant"), tenant) if tenant is not None else None,
+    Sql.or_(
+        Sql.fragment("? IN (?)", Sql.ident("kind"), Sql.list(kinds)),
+        Sql.fragment("? >= ?", Sql.ident("amount"), min_amount),
+    ),
+)
+
+sql = Sql.fragment(
+    "SELECT ?, count() AS rows, sum(?) AS total FROM ? ? GROUP BY ? ORDER BY ?",
+    Sql.ident("kind"),
+    Sql.ident("amount"),
+    Sql.ident("analytics", "events"),  # "analytics"."events"
+    where,
+    Sql.ident("kind"),
+    Sql.ident("kind"),
+)
+
+rows = db.with_read_only().query(sql).all()
+stats = db.with_read_only().query_as(EventStats, sql).all()
+```
+
+Available `Sql` fragment helpers:
+
+| Helper | Behavior |
+| --- | --- |
+| `Sql.fragment(template, *args)` | Quote- and comment-aware `?` substitution; splices `SqlFragment` arguments verbatim and formats all other values as exact CoordinatorDB SQL literals. |
+| `Sql.ident(*parts)` | Quotes each identifier part with `quote_identifier()` (escaping both `\` and `"`) and joins qualified parts with `.` (rejects empty parts). |
+| `Sql.list(values)` | Formats a non-empty iterable of values (or `SqlFragment`s) as a comma-separated list for `IN (?)` / `VALUES (?)` (raises `ClientError` on empty). |
+| `Sql.where(*conditions)` | Combines non-empty conditions with `Sql.and_()` and prefixes `WHERE `; returns `Sql.empty()` when all conditions are `None` or empty. |
+| `Sql.and_(*conditions)` / `Sql.or_(*conditions)` | Joins non-empty conditions with ` AND ` / ` OR `, skipping `None`/empty and wrapping each condition in `(...)` when two or more remain to preserve boolean precedence. |
+| `Sql.join(fragments, separator=", ")` | Joins non-empty `SqlFragment` items with `separator`, skipping `None` and empty fragments. |
+| `Sql.value(val)` / `Sql.raw(sql)` / `Sql.empty()` | Explicit single-value literal, trusted static SQL snippet (never untrusted input), and neutral empty fragment. |
+
+`SqlFragment` is immutable (`frozen=True`), implements `__str__()` / `to_sql()` / `is_empty()`, and supports fluent composition via `frag.append(part, *args)`.
+
+## Immutable Scoped Clones (`with_*`), Per-Query Settings, Compression & Correlation IDs
+
+All `with_*()` modifiers (`with_database`, `with_read_only`, `with_timeout`, `with_header`, `with_headers`, `with_setting`, `with_settings`, `with_compression`, `with_query_id`, `with_hook`, `with_raw_strings`) return a new immutable `Client` (or `AsyncClient`) sharing **one underlying HTTP/1.1 connection pool** and cluster failover state (and inherit cleanly into `Session` and `Tx`). Closing a scoped clone marks only the clone closed without tearing down the root client's sockets:
+
+```python
+from decimal import Decimal
+
+analytics = (
+    db.with_database("analytics")
+    .with_read_only()
+    .with_timeout(10_000)
+    .with_header("X-Tenant", "acme")
+    .with_setting("max_workers", 4)      # per-query SETTINGS (&max_workers=4)
+    .with_compression()                  # Accept-Encoding: gzip + streaming inflate
+    .with_query_id("req-analytics-42")   # X-CoordinatorDB-Query-Id header + ResponseMeta.query_id
+)
+
+# Async insert with per-query SETTINGS
+db.with_settings({
+    "async_insert": True,
+    "wait_for_async_insert": True,
+}).insert("events", [
+    {"id": 1, "kind": "signup", "amount": Decimal("0.00")},
+    {"id": 2, "kind": "purchase", "amount": Decimal("49.99")},
+])
+
+# Unfiltered mutation override for a single call
+db.with_setting("allow_unfiltered_mutations", True).exec("DELETE FROM scratch")
+
+binary = analytics.with_raw_strings()  # String / FixedString -> lossless bytes
+rows = analytics.query("SELECT * FROM events WHERE kind = ?", ["purchase"]).all()
+
+analytics.close()  # Non-owning close; db stays open and reusable
+```
+
+Per-request `settings` and `query_id` can also be passed via `RequestOptions`, `InsertOptions`, or `BatchOptions`, merging over client-scoped settings with per-request values winning. Empty or reserved HTTP query parameter names (`query`, `database`, `session_*`, `param_*`) are rejected with `ClientError` (`code="INVALID_CONFIG"`), and query settings are never emitted on `session_close=1`.
+
+### Lifecycle Observability Hooks
+
+Attach request/response/error hooks via `ClientOptions(hooks=(...,))` or `db.with_hook(...)`. `Authorization` and `Proxy-Authorization` headers are automatically redacted to `"[REDACTED]"`, and `event.query_id` carries the query correlation ID. `AsyncClient` supports both sync and `async def` hook callbacks:
+
+```python
+from coordinatordb import ErrorEvent, Hooks, RequestEvent, ResponseEvent
+
+
+def on_req(e: RequestEvent) -> None:
+    print(f"[cdb] {e.method} {e.endpoint} db={e.database} qid={e.query_id or '-'}")
+
+
+def on_resp(e: ResponseEvent) -> None:
+    print(f"[cdb] HTTP {e.http_status} in {e.duration_ms:.1f}ms qid={e.query_id or '-'}")
+
+
+def on_err(e: ErrorEvent) -> None:
+    print(f"[cdb] ERROR ({e.http_status}) {e.error} qid={e.query_id or '-'}")
+
+
+traced = db.with_query_id("trace-42").with_hook(
+    Hooks(on_before_request=on_req, on_after_response=on_resp, on_error=on_err)
+)
+```
+
+## Batch Inserts and File Formats
+
+### Streaming Batch Inserts
+
+`db.batch()` streams rows in O(1) memory without buffering the full batch, avoiding `TOO_MANY_PARTS` on `MergeColumns` tables. `send()` returns an `InsertResult` with `rows_sent`, `bytes_sent`, `batches`, `duration_ms`, and `meta`:
+
+```python
+from decimal import Decimal
+
+with db.batch("events", columns=["id", "kind", "amount"], batch_size=5_000) as batch:
+    for i in range(1, 50_001):
+        batch.append(i, "purchase", Decimal("19.99"))
+    inserted = batch.send()
+
+print(f"Inserted {inserted.rows_sent} rows in {inserted.batches} batch(es) ({inserted.duration_ms:.1f}ms)")
+```
+
+`batch()` uses `Format.SQL_VALUES` by default so empty strings, `"NULL"`, high-precision `Decimal` values, and 128/256-bit integers round-trip without ambiguity. Pass `format=Format.TSV` for tab-separated input. Exiting the `with` block without calling `send()` automatically aborts any in-flight upload.
+
+### Export and Import
+
+`db.export()` returns an `ExportResult` (`save_to`, `iter_chunks`, `read_bytes`, `read_text`, `meta`) across all 23 built-in formats (`Format.PARQUET`, `Format.ARROW_STREAM`, `Format.JSON_LINES`, `Format.CSV_WITH_COLUMN_NAMES`, `Format.XLSX`, and more), and `db.insert()` streams row iterables, raw bytes, or binary file objects directly into a table:
+
+```python
+from coordinatordb import Format
+
+# Stream Parquet directly to disk in O(1) memory
+written = (
+    db.with_read_only()
+    .export("SELECT id, kind, amount FROM events ORDER BY id", Format.PARQUET)
+    .save_to("/tmp/events.parquet")
+)
+
+# Pull chunks lazily in O(1) memory
+with db.export("SELECT * FROM events ORDER BY id", Format.JSON_LINES) as exp:
+    for chunk in exp.iter_chunks():
+        process(chunk)
+
+# Stream a local Parquet file directly into a table without buffering in memory
+with open("/tmp/events.parquet", "rb") as fh:
+    db.insert("events_archive", fh, Format.PARQUET)
+```
+
+## Analytics Integration (Arrow, Pandas, Polars)
+
+All `Executor` and `AsyncExecutor` handles expose native columnar analytics helpers backed by CoordinatorDB's `Format.ARROW_STREAM` wire format:
+
+```python
+# Query into PyArrow Table, Pandas DataFrame, or Polars DataFrame
+arrow_table = db.query_arrow("SELECT id, kind, amount FROM events WHERE kind = ?", ["purchase"])
+pandas_df = db.query_df("SELECT id, kind, amount FROM events LIMIT 10000")
+polars_df = db.query_polars("SELECT id, kind, amount FROM events LIMIT 10000")
+
+# Insert PyArrow Table, Pandas DataFrame, or Polars DataFrame directly
+db.insert_arrow("events_copy", arrow_table)
+db.insert_df("events_copy", pandas_df)
+db.insert_df("events_copy", polars_df)  # Uses Polars native write_ipc_stream() (no pyarrow required)
+```
+
+<Note>
+  `pyarrow`, `pandas`, and `polars` are optional extras (`pip install "coordinatordb[arrow]"`, `"[pandas]"`, or `"[polars]"`) and are imported lazily only when you invoke these methods.
+</Note>
+
+## DB-API 2.0 (`coordinatordb.dbapi`)
+
+`coordinatordb.dbapi` implements PEP 249 DB-API 2.0 (`apilevel = "2.0"`, `threadsafety = 2`, `paramstyle = "qmark"`):
+
+```python
+from coordinatordb import dbapi
+
+# Autocommit mode (default)
+with dbapi.connect("coordinatordb://analyst:secret@127.0.0.1:24702/analytics") as conn:
+    with conn.cursor() as cur:
+        cur.execute("SELECT id, kind, amount FROM events WHERE kind = ? LIMIT 5", ["purchase"])
+        print([col[0] for col in cur.description or ()])
+        rows = cur.fetchall()
+
+# Explicit transactional mode backed by a stateful CoordinatorDB session
+with dbapi.connect(
+    host="127.0.0.1",
+    port=24702,
+    database="analytics",
+    user="analyst",
+    password="secret",
+    autocommit=False,
+) as conn:
+    with conn.cursor() as cur:
+        cur.execute("INSERT INTO events VALUES (?, ?, ?)", [9001, "purchase", 19.99])
+        cur.executemany(
+            "INSERT INTO events VALUES (?, ?, ?)",
+            [(9002, "purchase", 29.99), (9003, "refund", -19.99)],
+        )
+    conn.commit()
+```
+
+SDK errors map deterministically to standard PEP 249 exception classes (`IntegrityError`, `OperationalError`, `DataError`, `ProgrammingError`, `InternalError`, `InterfaceError`, `NotSupportedError`).
+
+## Sessions, Transactions, and Savepoints
+
+`db.transaction()` runs an interactive ACID transaction over a stateful HTTP session (`session_id`) with MVCC Snapshot Isolation (`REPEATABLE READ`), read-your-own-writes, scoped savepoints (`tx.savepoint_scope` / `tx.savepoint`), and optional retries on `TransactionConflictError`. `db.session()` manages a stateful session and automatically sends `session_close=1` on exit:
+
+```python
+from decimal import Decimal
+from coordinatordb import Session, Tx
+
+# Callback transaction with scoped savepoints and automatic conflict retries
+def apply_order(tx: Tx) -> None:
+    tx.exec("INSERT INTO events VALUES (?, ?, ?)", [1, "purchase", Decimal("49.50")])
+    cnt = tx.query("SELECT count() FROM events").scalar()
+
+    # Context-manager savepoint: releases on clean exit, rolls back to savepoint on exception
+    with tx.savepoint_scope("sp_audit"):
+        tx.exec("INSERT INTO audit_log VALUES (?, ?)", [cnt, "created"])
+
+
+db.transaction(apply_order, retries=3)
+
+# Context-manager transaction (auto-commits on normal exit, rolls back on exception)
+with db.transaction() as tx:
+    tx.exec("INSERT INTO events VALUES (?, ?, ?)", [2, "upgrade", Decimal("99.00")])
+
+# Scoped stateful session (auto-closes via session_close=1 on exit)
+with db.session(timeout_sec=60) as sess:
+    sess.use_database("analytics")
+    sess.set("max_workers", 4)
+    sess.exec("CREATE TEMPORARY TABLE scratch (id UInt64)")
+    sess.prepare("add_two", "SELECT $1 + $2 AS total")
+    total = int(sess.execute_prepared("add_two", [19, 23]).scalar())
+    sess.deallocate("add_two")
+
+# Manual lifecycles are also available directly on Client (and sess.begin_transaction())
+manual_session = db.open_session(timeout_sec=60)
+manual_tx = db.begin_transaction(read_only=True)
+```
+
+## Typed Error Handling
+
+All SDK exceptions extend `CoordinatorError`. Server errors extend `ServerError` and are classified deterministically into typed subclasses (see [Error Codes](../operations/error-codes.mdx)):
+
+- `AuthenticationError` (`5007`, `5008`, HTTP `401`)
+- `PermissionError` (`1017`, `1106`, HTTP `403`)
+- `TransactionConflictError` (`1110`, HTTP `409`)
+- `ConstraintViolationError` (`4000`–`4999`)
+- `RateLimitError` (`1091`, `6000`–`6999`, HTTP `503`/`504`; exposes parsed `retry_after_ms` when HTTP `Retry-After` is present)
+- `ClusterFailoverError` (`5009`, `5010`, `5011`)
+- `SqlError` (remaining `1000`–`1999`)
+- `ServerError` (other server/format/IO/unparsed responses; exposes `retry_after_ms`)
+- `ConnectionError` (network/TLS/timeout/mid-stream EOF with `dial_failed` and `timed_out`)
+- `ClientError` (local lifecycle/config/cardinality/hydration errors via `err.code`)
+
+```python
+from coordinatordb import (
+    AuthenticationError,
+    ClientError,
+    ErrorCode,
+    RateLimitError,
+    SqlError,
+)
+
+try:
+    db.query("SELECT * FROM missing_table").one()
+except AuthenticationError:
+    # Handle invalid credentials (401)
+    pass
+except RateLimitError as err:
+    # Back off on 503/504/TOO_MANY_PARTS/resource limits (err.retry_after_ms when Retry-After is present)
+    _ = err.retry_after_ms
+except SqlError as err:
+    if err.has_code(ErrorCode.UNKNOWN_TABLE):
+        # Match numeric error codes directly
+        pass
+except ClientError as err:
+    if err.code == "NO_ROWS":
+        # Handle empty result
+        pass
+```
+
+### `Retry-After` & Health-Aware Failover Cooldown
+
+Server errors parse RFC 9110 `Retry-After` headers (delta-seconds or HTTP-date) into `ServerError.retry_after_ms` (inherited by `RateLimitError`). When `retry` (`RetryPolicy`) is enabled for safe read-only `GET` queries and `ping()`, backoff automatically honors `Retry-After` bounded by `max_backoff_ms` and the active request timeout.
+
+In multi-endpoint cluster mode, `failover_cooldown_ms` (DSN `failover_cooldown`, default `5000` ms; `0` disables) tracks endpoint health as a circuit breaker: unhealthy nodes are skipped during their cooldown window (extending to `Retry-After` when larger), and when every endpoint is in cooldown the client half-open probes the soonest-expiring node while keeping stateful sessions strictly pinned to their owning node.
+
+## Data Type Mapping
+
+| CoordinatorDB Type | Python Type |
+| --- | --- |
+| `Bool` | `bool` |
+| `Int8`, `Int16`, `Int32`, `Int64`, `Int128`, `Int256` | `int` |
+| `UInt8`, `UInt16`, `UInt32`, `UInt64`, `UInt128`, `UInt256` | `int` (arbitrary precision) |
+| `Float16`, `BFloat16`, `Float32`, `Float64` | `float` (preserves `nan`, `inf`, `-inf`) |
+| `Decimal(P, S)` | `decimal.Decimal` |
+| `String`, `FixedString(N)` | `str` or `bytes` (via `with_raw_strings()`; `Bytes` accepted for input) |
+| `Binary` | `bytes` |
+| `Nullable(T)` | `T \| None` |
+| `Date`, `Date32` | `datetime.date` |
+| `Time`, `Time64(S)` | `CoordinatorTime` (`-999:59:59`..`+999:59:59`, `.to_timedelta()`) |
+| `DateTime`, `DateTime64(P[, tz])` | timezone-aware `datetime.datetime` (`timezone.utc` or `zoneinfo.ZoneInfo`) |
+| `UUID` | `uuid.UUID` |
+| `IPv4`, `IPv6` | `ipaddress.IPv4Address`, `ipaddress.IPv6Address` |
+| `Enum8`, `Enum16`, `Bitmap` | `str` |
+| `Array(T)`, `QBit(E, D)` | `list[T]` |
+| `Map(K, V)` | `dict[K, V]` |
+| `Tuple(...)` | `dict[str, Any]` (named fields) or `tuple[Any, ...]` (unnamed) |
+| `Nested(...)` | `list[dict[str, Any] \| tuple[Any, ...]]` |
+| `JSON` | decoded JSON value (`JsonValue` accepted for explicit raw JSON input) |

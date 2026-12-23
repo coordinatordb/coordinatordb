@@ -657,6 +657,7 @@
         "clients/javascript",
         "clients/rust",
         "clients/php",
+        "clients/python",
         "clients/jdbc",
         "clients/sql-ides"
       ]
