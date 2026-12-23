@@ -1,6 +1,6 @@
 ---
 title: "PHP Client"
-description: "Connect to CoordinatorDB from PHP 8.2+ applications using coordinatordb/client with zero runtime dependencies, immutable scoped clones, and a unified 5-method ExecutorInterface."
+description: "Connect to CoordinatorDB from PHP 8.2+ applications using coordinatordb/client with zero runtime dependencies, immutable scoped clones, and a unified ExecutorInterface."
 language: en
 navigation:
   label: "PHP Client"
@@ -8,11 +8,11 @@ navigation:
 
 # PHP Client
 
-The official PHP client ([`coordinatordb/client`](https://github.com/coordinatordb/coordinatordb-php)) connects PHP 8.2+ applications over the [HTTP SQL API](../server/http-api.mdx) with zero third-party runtime dependencies, strict types, immutable scoped clones (`with*`), and short, direct execution methods (`query`, `exec`, `insert`, `batch`, `export`) shared identically across `Client`, `Session`, and `Tx` via `ExecutorInterface`. It provides a shared HTTP/1.1 connection pool with non-owning `close()` on scoped clones, rich result objects with `meta()`, streaming batch inserts, export/import across all 23 built-in formats, stateful sessions, MVCC transactions with scoped savepoints, lifecycle observability hooks, and a typed error hierarchy.
+The official PHP client ([`coordinatordb/client`](https://github.com/coordinatordb/coordinatordb-php)) connects PHP 8.2+ applications over the [HTTP SQL API](../server/http-api.mdx) with zero third-party runtime dependencies, strict types, immutable scoped clones (`with*`), and short, direct execution methods (`query`, `queryAs`, `exec`, `insert`, `batch`, `export`) shared identically across `Client`, `Session`, and `Tx` via `ExecutorInterface`. It provides safe composable SQL fragments (`Sql` / `SqlFragment`), a shared HTTP/1.1 connection pool with non-owning `close()` on scoped clones, per-query `SETTINGS`, optional streaming HTTP gzip compression, query correlation IDs, health-aware failover cooldown, rich result objects with `meta()`, streaming batch inserts, export/import across all 23 built-in formats, stateful sessions, MVCC transactions with scoped savepoints, lifecycle observability hooks, and a typed error hierarchy.
 
 ## Installation
 
-Requires PHP 8.2 or newer (64-bit recommended; `ext-openssl` recommended for HTTPS/mTLS):
+Requires PHP 8.2 or newer (64-bit recommended; `ext-openssl` recommended for HTTPS/mTLS; `ext-zlib` recommended for optional HTTP gzip response compression):
 
 ```bash
 composer require coordinatordb/client
@@ -107,21 +107,24 @@ coordinatordb+https://...
 | `readOnly` | `read_only` | `false` | Send queries via HTTP `GET` (`403 READ_ONLY` on writes) and start transactions with `BEGIN READ ONLY`. |
 | `rawStrings` | — | `false` | Decode `String` / `FixedString(N)` as lossless `Bytes` (also via `withRawStrings()`). |
 | `bigIntUInt64` | — | `false` | Decode `UInt64` always as `BigInt` (also via `withBigIntUInt64()`). |
+| `compression` | `compression` | `false` | Send `Accept-Encoding: gzip` on `execute`/`export` and transparently stream-decompress gzip responses (also via `withCompression()`). |
+| `failoverCooldownMs` | `failover_cooldown` | `5000` *(multi-host)* / `0` *(single)* | Health-aware endpoint cooldown circuit breaker duration in ms (`0` disables cooldown; honors `Retry-After` and half-open probes the soonest-expiring node when all are cooled down). |
 | `pathPrefix` | `path_prefix` | *(empty)* | Reverse-proxy URL prefix (for example `/coordinatordb`). |
 | `clientName` | `client_name` | `coordinatordb-php/<version>` | `User-Agent` header recorded in `system.client_connections`. |
 | `headers` | `header.<name>` | *(none)* | Extra static HTTP headers sent on every request. |
 | `hooks` | — | `[]` | Lifecycle observability hooks (`Hook`). |
-| `retry` | — | *(disabled)* | Optional `RetryPolicy` (or array) for safe read-only `GET` queries and `ping()`. |
+| `retry` | — | *(disabled)* | Optional `RetryPolicy` (or array) for safe read-only `GET` queries and `ping()`, honoring HTTP `Retry-After` headers bounded by `maxBackoffMs` and request timeout. |
 | `maxIdleConns` | — | `64` | Maximum total pooled idle HTTP/1.1 keep-alive sockets across all endpoints. |
 | `transport` / `wrapTransport` | — | `SocketHttpTransport` | Custom `TransportInterface` or middleware wrapper. |
 
 ## Unified `ExecutorInterface` (`Client`, `Session`, `Tx`)
 
-`Client`, `Session`, and `Tx` all implement the exact same 5-method `ExecutorInterface`, so repositories and services work identically whether stateless, inside a stateful session, or inside an ACID transaction:
+`Client`, `Session`, and `Tx` all implement the exact same `ExecutorInterface`, so repositories and services work identically whether stateless, inside a stateful session, or inside an ACID transaction:
 
 | Method | Returns | Description |
 | --- | --- | --- |
 | `query($sql, $params = [], $options = null)` | `QueryResult` | O(1) lazy streaming cursor (`foreach`, `all()`, `one()`, `first()`, `scalar()`, `column()`, `as(Dto::class)`). |
+| `queryAs($dtoClass, $sql, $params = [], $options = null)` | `QueryResult<TDto>` | Direct typed DTO streaming query (`all()`, `one()`, `first()`, `foreach` yield `$dtoClass` instances directly). |
 | `exec($sql, $params = [], $options = null)` | `ExecResult` | Executes DDL/DML and drains the HTTP body to surface mid-stream errors. |
 | `insert($table, $data, $format = Format::SqlValues, ...)` | `InsertResult` | Inserts row iterables/generators (O(1) memory) or raw formatted bytes/streams (`Parquet`, `JsonLines`, `Csv`, `ArrowStream`, `Xlsx`, etc.), quoting `$table` safely. |
 | `batch($target, columns:, batchSize:, format:, ...)` | `Batch` | O(1)-memory streaming chunked batch builder (`append`, `appendAssoc`, `flush`, `send`, `abort`, `rowsSent`). |
@@ -138,14 +141,14 @@ function countByKind(ExecutorInterface $db, string $kind): int
 
 ## Querying Data
 
-### Parameters, `QueryResult`, and DTO Hydration
+### Parameters, `QueryResult`, and Direct Typed DTO Hydration (`queryAs`)
 
-In `query()`, `exec()`, and `export()`, `$params` is auto-detected:
+In `query()`, `queryAs()`, `exec()`, and `export()`, `$params` is auto-detected:
 - **Sequential list** (`['purchase', 100]`) binds positional `?` placeholders using exact SQL literals.
 - **Associative array** (`['min' => Decimal::parse('10.00')]`) binds HTTP `param_<name>` parameters.
 - Mix both in one query via `['params' => [...], 'args' => [...]]` or `new RequestOptions(params: [...], args: [...])`.
 
-Every result (`QueryResult`, `ExecResult`, `InsertResult`, `ExportResult`) exposes `meta(): ResponseMeta` (`endpoint`, `durationMs`, `httpStatus`, `inTransaction`). `QueryResult` supports streaming iteration (`foreach`), rich collectors (`all()`, `one()`, `first()`, `scalar()`, `column()`), and cached Reflection DTO hydration via `as(Dto::class)`:
+Every result (`QueryResult`, `ExecResult`, `InsertResult`, `ExportResult`) exposes `meta(): ResponseMeta` (`endpoint`, `durationMs`, `httpStatus`, `inTransaction`, `queryId`). `QueryResult` supports streaming iteration (`foreach`), rich collectors (`all()`, `one()`, `first()`, `scalar()`, `column()`), and cached Reflection DTO hydration via `as(Dto::class)` or directly through `queryAs(Dto::class, ...)` on `Client`, `Session`, and `Tx`:
 
 ```php
 use CoordinatorDB\Types\Decimal;
@@ -160,9 +163,11 @@ final readonly class EventStats
     }
 }
 
-$ro = $db->withReadOnly()->withTimeout(5_000);
+$ro = $db->withReadOnly()->withTimeout(5_000)->withQueryId('stats-report-1');
 
-$result = $ro->query(
+// Direct typed DTO hydration via queryAs() (supports all(), one(), first(), foreach)
+$result = $ro->queryAs(
+    EventStats::class,
     'SELECT kind, count() AS rows, sum(amount) AS total
      FROM events
      WHERE amount >= {min:Decimal(12, 2)}
@@ -171,27 +176,89 @@ $result = $ro->query(
     ['min' => Decimal::parse('10.00')],
 );
 
-$stats = $result->as(EventStats::class)->all();
+$stats = $result->all(); // list<EventStats>
 $meta = $result->meta();
-echo sprintf("Served by %s in %.1fms (HTTP %d)\n", $meta->endpoint, $meta->durationMs, $meta->httpStatus);
+echo sprintf(
+    "Served by %s in %.1fms (HTTP %d, qid=%s)\n",
+    $meta->endpoint,
+    $meta->durationMs,
+    $meta->httpStatus,
+    $meta->queryId ?? '-',
+);
 ```
 
 Common `QueryResult` collectors:
 
 ```php
 $result = $db->query('SELECT id, user_name FROM users ORDER BY id');
-$result->all();                // list<array<string, mixed>>
-$result->one();                // exactly 1 row (throws ClientErrorKind::NoRows / TooManyRows)
-$result->first();              // first row or null (closes remaining stream)
-$result->scalar();             // column 0 of single row
-$result->column('user_name');  // list<mixed> of a single column by name or index
+$result->all();                  // list<array<string, mixed>>
+$result->one();                  // exactly 1 row (throws ClientErrorKind::NoRows / TooManyRows)
+$result->first();                // first row or null (closes remaining stream)
+$result->scalar();               // column 0 of single row
+$result->column('user_name');    // list<mixed> of a single column by name or index
+$result->as(EventStats::class);  // cached Reflection DTO hydration on an existing QueryResult
 ```
 
 Use `$db->withRawStrings()` (or `['rawStrings' => true]`) to receive lossless `Bytes` wrappers for `String` and `FixedString(N)` columns, or `$db->withBigIntUInt64()` (or `['bigIntUInt64' => true]`) to always decode `UInt64` as `BigInt`.
 
-## Immutable Scoped Clones (`with*`) and Hooks
+## Safe Composable SQL Fragments
 
-All `with*()` modifiers (`withDatabase`, `withReadOnly`, `withTimeout`, `withHeader`, `withHeaders`, `withHook`, `withRawStrings`, `withBigIntUInt64`) return a new immutable `Client` sharing **one underlying HTTP connection pool** and cluster failover state. Closing a scoped clone marks only the clone closed without tearing down the root client's sockets:
+Build dynamic queries (variable table/column identifiers, `IN (...)` lists, optional `WHERE` filters, and `AND`/`OR` boolean trees) safely without string concatenation using `CoordinatorDB\Sql` and `CoordinatorDB\SqlFragment`.
+
+Every `ExecutorInterface` query method (`query()`, `queryAs()`, `exec()`, `export()`) on `Client`, `Session`, and `Tx` accepts `string|SqlFragment` directly:
+
+```php
+use CoordinatorDB\Sql;
+use CoordinatorDB\Types\Decimal;
+
+$kinds = ['purchase', 'upgrade'];
+$minAmount = Decimal::parse('10.00');
+$tenant = 'acme';
+
+$where = Sql::where(
+    $tenant !== null ? Sql::fragment('? = ?', Sql::ident('tenant'), $tenant) : null,
+    Sql::or(
+        Sql::fragment('? IN (?)', Sql::ident('kind'), Sql::list($kinds)),
+        Sql::fragment('? >= ?', Sql::ident('amount'), $minAmount),
+    ),
+);
+
+$sql = Sql::fragment(
+    'SELECT ?, count() AS rows, sum(?) AS total FROM ? ? GROUP BY ? ORDER BY ?',
+    Sql::ident('kind'),
+    Sql::ident('amount'),
+    Sql::ident('analytics', 'events'), // "analytics"."events"
+    $where,
+    Sql::ident('kind'),
+    Sql::ident('kind'),
+);
+
+// Pass SqlFragment directly to query() or queryAs()
+$rows = $client->withReadOnly()->query($sql)->all();
+$stats = $client->withReadOnly()->queryAs(EventStats::class, $sql)->all();
+```
+
+Available `Sql` fragment helpers:
+
+| Helper | Behavior |
+| --- | --- |
+| `Sql::fragment(string $template, mixed ...$args)` | Quote- and comment-aware `?` substitution; splices `SqlFragment` arguments verbatim and formats all other values as exact CoordinatorDB SQL literals. |
+| `Sql::ident(string ...$parts)` | Quotes each identifier part with `Sql::quoteIdentifier()` (escaping both `\` and `"`) and joins qualified parts with `.` (rejects empty parts). |
+| `Sql::list(iterable $values)` | Formats a non-empty iterable of values (or `SqlFragment`s) as a comma-separated list for `IN (?)` / `VALUES (?)` (throws `ClientException` on empty). |
+| `Sql::where(?SqlFragment ...$conditions)` | Combines non-empty conditions with `Sql::and()` and prefixes `WHERE `; returns `Sql::empty()` when all conditions are `null` or empty. |
+| `Sql::and(?SqlFragment ...$conditions)` / `Sql::or(...)` | Joins non-empty conditions with ` AND ` / ` OR `, skipping `null`/empty and wrapping each condition in `(...)` when two or more remain to preserve precedence. |
+| `Sql::join(iterable $fragments, string\|SqlFragment $separator = ', ')` | Joins non-empty `SqlFragment` items with `$separator`, skipping `null` and empty fragments. |
+| `Sql::value(mixed $value)` / `Sql::raw(string $sql)` / `Sql::empty()` | Explicit single-value literal, trusted static SQL snippet (never untrusted input), and neutral empty fragment. |
+
+`SqlFragment` is `readonly`, implements `\Stringable` (`toSql()`, `__toString()`, `isEmpty()`), and supports fluent composition via `$frag->append(string|SqlFragment $part, mixed ...$args)`.
+
+<Note>
+  **PHPStan & PhpStorm IDE support:** All option classes publish `@phpstan-type` array shapes (`ClientOptionsArray`, `AuthOptionsArray`, `TlsOptionsArray`, `RetryPolicyArray`, `RequestOptionsArray`, `InsertOptionsArray`, `BatchOptionsArray`, `SessionOptionsArray`, `TxOptionsArray`) alongside PHPDoc hover examples across `Client`, `ExecutorInterface`, `Sql`, and `SqlFragment`, giving full static analysis and key autocomplete in PHPStan and PhpStorm whether you pass option objects or plain associative arrays.
+</Note>
+
+## Immutable Scoped Clones (`with*`), Per-Query Settings, Compression & Correlation IDs
+
+All `with*()` modifiers (`withDatabase`, `withReadOnly`, `withTimeout`, `withHeader`, `withHeaders`, `withSetting`, `withSettings`, `withCompression`, `withQueryId`, `withHook`, `withRawStrings`, `withBigIntUInt64`) return a new immutable `Client` sharing **one underlying HTTP connection pool** and cluster failover state (and inherit cleanly into `Session` and `Tx`). Closing a scoped clone marks only the clone closed without tearing down the root client's sockets:
 
 ```php
 use CoordinatorDB\Types\Decimal;
@@ -200,24 +267,35 @@ $analytics = $db
     ->withDatabase('analytics')
     ->withReadOnly()
     ->withTimeout(10_000)
-    ->withHeader('X-Tenant', 'acme');
+    ->withHeader('X-Tenant', 'acme')
+    ->withSetting('max_workers', 4)      // per-query SETTINGS (&max_workers=4)
+    ->withCompression()                  // Accept-Encoding: gzip + streaming inflate
+    ->withQueryId('req-analytics-42');   // X-CoordinatorDB-Query-Id header + ResponseMeta.queryId
 
-$binary = $analytics->withRawStrings();      // String / FixedString -> lossless Bytes objects
-$exactU64 = $analytics->withBigIntUInt64();  // UInt64 -> always BigInt
-
-$db->exec('CREATE DATABASE IF NOT EXISTS analytics');
-$db->withDatabase('analytics')->insert('events', [
+// Async insert with per-query SETTINGS
+$db->withSettings([
+    'async_insert' => true,
+    'wait_for_async_insert' => true,
+])->insert('events', [
     ['id' => 1, 'kind' => 'signup', 'amount' => Decimal::parse('0.00')],
     ['id' => 2, 'kind' => 'purchase', 'amount' => Decimal::parse('49.99')],
 ]);
+
+// Unfiltered mutation override for a single call
+$db->withSetting('allow_unfiltered_mutations', true)->exec('DELETE FROM scratch');
+
+$binary = $analytics->withRawStrings();      // String / FixedString -> lossless Bytes objects
+$exactU64 = $analytics->withBigIntUInt64();  // UInt64 -> always BigInt
 
 $rows = $analytics->query('SELECT * FROM events WHERE kind = ?', ['purchase'])->all();
 $analytics->close(); // Non-owning close; $db stays open and reusable
 ```
 
+Per-request `settings` and `queryId` can also be passed via `RequestOptions`, `InsertOptions`, or `BatchOptions` (or plain option arrays), merging over client-scoped settings with per-request values winning. Empty or reserved HTTP query parameter names (`query`, `database`, `session_*`, `param_*`) are rejected with `ClientException::invalidConfig()`, and query settings are never emitted on `session_close=1`.
+
 ### Lifecycle Observability Hooks
 
-Attach request/response/error hooks via `ClientOptions(hooks: [...])` or `$db->withHook(...)`. `Authorization` headers are automatically redacted to `'[REDACTED]'`:
+Attach request/response/error hooks via `ClientOptions(hooks: [...])` or `$db->withHook(...)`. `Authorization` headers are automatically redacted to `'[REDACTED]'`, and `$e->queryId` carries the query correlation ID:
 
 ```php
 use CoordinatorDB\Hooks\ErrorEvent;
@@ -225,15 +303,15 @@ use CoordinatorDB\Hooks\Hook;
 use CoordinatorDB\Hooks\RequestEvent;
 use CoordinatorDB\Hooks\ResponseEvent;
 
-$traced = $db->withHook(new Hook(
+$traced = $db->withQueryId('trace-42')->withHook(new Hook(
     onBeforeRequest: static function (RequestEvent $e): void {
-        error_log(sprintf('[cdb] %s %s db=%s', $e->method, $e->endpoint, $e->database));
+        error_log(sprintf('[cdb] %s %s db=%s qid=%s', $e->method, $e->endpoint, $e->database, $e->queryId ?? '-'));
     },
     onAfterResponse: static function (ResponseEvent $e): void {
-        error_log(sprintf('[cdb] HTTP %d in %.1fms', $e->httpStatus, $e->durationMs));
+        error_log(sprintf('[cdb] HTTP %d in %.1fms qid=%s', $e->httpStatus, $e->durationMs, $e->queryId ?? '-'));
     },
     onError: static function (ErrorEvent $e): void {
-        error_log(sprintf('[cdb] ERROR (%d) %s', $e->httpStatus, $e->error->getMessage()));
+        error_log(sprintf('[cdb] ERROR (%d) %s qid=%s', $e->httpStatus, $e->error->getMessage(), $e->queryId ?? '-'));
     },
 ));
 ```
@@ -343,10 +421,10 @@ Server errors extend `CoordinatorException` and are classified deterministically
 - `PermissionException` (`1017`, `1106`, HTTP `403`)
 - `TransactionConflictException` (`1110`, HTTP `409`)
 - `ConstraintViolationException` (`4000`–`4999`)
-- `RateLimitException` (`1091`, `6000`–`6999`, HTTP `503`/`504`)
+- `RateLimitException` (`1091`, `6000`–`6999`, HTTP `503`/`504`; exposes parsed `$retryAfterMs` when HTTP `Retry-After` is present)
 - `ClusterFailoverException` (`5009`, `5010`, `5011`)
 - `SqlException` (remaining `1000`–`1999`)
-- `CoordinatorException` (other server/format/IO/unparsed responses)
+- `CoordinatorException` (other server/format/IO/unparsed responses; exposes `$retryAfterMs`)
 - `ConnectionException` (network/TLS/timeout/mid-stream EOF with `$dialFailed` and `$timedOut`)
 - `ClientException` (local lifecycle/config/cardinality errors via `ClientErrorKind`)
 
@@ -363,7 +441,7 @@ try {
 } catch (AuthenticationException $err) {
     // Handle invalid credentials (401)
 } catch (RateLimitException $err) {
-    // Back off on 503/504/TOO_MANY_PARTS/resource limits
+    // Back off on 503/504/TOO_MANY_PARTS/resource limits ($err->retryAfterMs when Retry-After is present)
 } catch (SqlException $err) {
     if ($err->hasCode(ErrorCode::UnknownTable)) {
         // Match numeric error codes directly
@@ -374,6 +452,12 @@ try {
     }
 }
 ```
+
+### `Retry-After` & Health-Aware Failover Cooldown
+
+Server errors parse RFC 9110 `Retry-After` headers (delta-seconds or HTTP-date) into `CoordinatorException::$retryAfterMs` (inherited by `RateLimitException`). When `retry` (`RetryPolicy`) is enabled for safe read-only `GET` queries and `ping()`, backoff automatically honors `Retry-After` bounded by `maxBackoffMs` and the active request timeout.
+
+In multi-endpoint cluster mode, `failoverCooldownMs` (DSN `failover_cooldown`, default `5000` ms; `0` disables) tracks endpoint health as a circuit breaker: unhealthy nodes are skipped during their cooldown window (extending to `Retry-After` when larger), and when every endpoint is in cooldown the client half-open probes the soonest-expiring node while keeping stateful sessions strictly pinned to their owning node.
 
 ## Data Type Mapping
 

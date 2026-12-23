@@ -10,7 +10,7 @@ navigation:
 
 The CoordinatorDB Go client ([`coordinatordb-go`](https://github.com/coordinatordb/coordinatordb-go)) connects Go 1.21+ applications over the [HTTP SQL API](../server/http-api.mdx) using only the Go standard library (zero external dependencies). It provides two interfaces:
 
-- **Native v2 client (`*coordinatordb.Client`)** — immutable scoped clones (`WithDatabase`, `WithReadOnly`, `WithTimeout`, `WithHeaders`, `WithHeader`, `WithHook`, `WithRawStrings`) sharing one connection pool, unified 5-method `Executor` (`Query`, `Exec`, `Insert`, `Batch`, `Export`) implemented identically on `*Client`, `*Session`, and `*Tx`, health helpers (`Ping`, `Version`), rich results with `Meta()`, generic collectors (`All[T]`, `One[T]`, `First[T]`, `Scalar[T]`, `Column[T]`), streaming cursors, `Batch` inserts, export/import across all 23 built-in formats, scoped sessions and MVCC transactions with savepoints, lifecycle hooks, and a typed error hierarchy.
+- **Native v2 client (`*coordinatordb.Client`)** — immutable scoped clones (`WithDatabase`, `WithReadOnly`, `WithTimeout`, `WithHeaders`, `WithHeader`, `WithSetting`, `WithSettings`, `WithCompression`, `WithQueryID`, `WithHook`, `WithRawStrings`) sharing one connection pool and health-aware failover state, unified 5-method `Executor` (`Query`, `Exec`, `Insert`, `Batch`, `Export`) implemented identically on `*Client`, `*Session`, and `*Tx`, safe composable SQL builder (`SQL`, `SQLFragment`, `NewSQLBuilder`), health helpers (`Ping`, `Version`), rich results with `Meta()`, direct one-liner generic helpers (`QueryAll[T]`, `QueryOne[T]`, `QueryFirst[T]`, `QueryScalar[T]`, `QueryColumn[T]`), streaming collectors (`All[T]`, `One[T]`, `First[T]`, `Scalar[T]`, `Column[T]`), `Batch` inserts, export/import across all 23 built-in formats, scoped sessions and MVCC transactions with savepoints, lifecycle hooks, and a typed error hierarchy.
 - **Standard `database/sql` driver (`coordinatordb/stdlib`)** — integrates with `database/sql`, `sqlx`, `goose`, and standard connection pools.
 
 ## Installation
@@ -92,11 +92,14 @@ coordinatordb+https://...
 | `SessionTimeout` | `session_timeout` | `60s` | Idle timeout for stateful HTTP sessions (Go duration or seconds). |
 | `ReadOnly` | `read_only` | `false` | Send queries via HTTP `GET` (`403 READ_ONLY` on writes) and start transactions with `BEGIN READ ONLY`. |
 | `RawStrings` | — | `false` | Decode `String` / `FixedString(N)` as lossless `[]byte` in dynamic value APIs (also via `WithRawStrings()`). |
+| `Compression` | `compression` | `false` | Send `Accept-Encoding: gzip` and stream-decompress `Content-Encoding: gzip` via stdlib `compress/gzip` (also via `WithCompression()`). |
+| `FailoverCooldown` | `failover_cooldown` | `5s` *(multi-host)* | Health-aware endpoint cooldown circuit breaker duration (negative or DSN `0` disables). |
+| `Settings` | — | *(none)* | Default per-query CoordinatorDB `SETTINGS` emitted as URL query params (never on `session_close=1`). |
 | `PathPrefix` | `path_prefix` | *(empty)* | Reverse-proxy URL prefix (for example `/coordinatordb`). |
 | `ClientName` | `client_name` | `coordinatordb-go/<version>` | `User-Agent` header recorded in `system.client_connections`. |
 | `Headers` | — | *(none)* | Extra static HTTP headers sent on every request. |
 | `Hooks` | — | *(none)* | Lifecycle observability callbacks (`OnBeforeRequest`, `OnAfterResponse`, `OnError`). |
-| `Retry` | — | *(disabled)* | Optional `RetryPolicy` for safe read-only `GET` queries and `Ping`. |
+| `Retry` | — | *(disabled)* | Optional `RetryPolicy` for safe read-only `GET` queries and `Ping` (honors HTTP `Retry-After`). |
 | `Transport` / `WrapTransport` | — | HTTP/1.1 pool | Custom or wrapped `Transport` (use `NewHTTPTransport(opts)` to wrap the default). |
 
 ## Unified `Executor` Interface (`Client`, `Session`, `Tx`)
@@ -123,11 +126,11 @@ func countByKind(ctx context.Context, db coordinatordb.Executor, kind string) (u
 
 ## Querying Data
 
-### Generic Collectors and `ResponseMeta`
+### Direct Typed Generic Helpers, Collectors & `ResponseMeta`
 
-Every result (`*QueryResult`, `*ExecResult`, `*InsertResult`, `*ExportResult`) exposes `Meta() ResponseMeta` (`Endpoint`, `Duration`, `HTTPStatus`, `InTransaction`).
+Every result (`*QueryResult`, `*ExecResult`, `*InsertResult`, `*ExportResult`) exposes `Meta() ResponseMeta` (`Endpoint`, `Duration`, `HTTPStatus`, `InTransaction`, `QueryID`).
 
-Generic collectors decode rows into Go structs (matching `cdb:"..."`, `db:"..."`, or `snake_case` field names) or scalar values and auto-close the response stream:
+Use the direct package-level generic helpers (`QueryAll[T]`, `QueryOne[T]`, `QueryFirst[T]`, `QueryScalar[T]`, `QueryColumn[T]`) over any `Executor` (`*Client`, `*Session`, or `*Tx`), or consume a `*QueryResult` with `All[T]`, `One[T]`, `First[T]`, `Scalar[T]`, and `Column[T]`. Struct decoding matches `cdb:"..."`, `db:"..."`, or `snake_case` field names and auto-closes the response stream:
 
 ```go
 type EventStats struct {
@@ -138,7 +141,8 @@ type EventStats struct {
 
 ro := cdb.WithReadOnly().WithTimeout(5 * time.Second)
 
-res, err := ro.Query(ctx,
+// Direct one-liner generic helpers over *Client, *Session, or *Tx (auto-close stream)
+stats, err := coordinatordb.QueryAll[EventStats](ctx, ro,
 	`SELECT kind, count() AS rows, sum(amount) AS total
 	 FROM events
 	 WHERE amount >= {min:Decimal(12, 2)}
@@ -146,25 +150,31 @@ res, err := ro.Query(ctx,
 	 ORDER BY kind`,
 	coordinatordb.WithParam("min", coordinatordb.MustDecimal("10.00")),
 )
-if err != nil {
-	return err
-}
-
-stats, err := coordinatordb.All[EventStats](res)
-if err != nil {
-	return err
-}
-fmt.Printf("Returned %d groups from %s in %v\n", len(stats), res.Meta().Endpoint, res.Meta().Duration)
+one, err := coordinatordb.QueryOne[EventStats](ctx, ro,
+	"SELECT kind, count() AS rows, sum(amount) AS total FROM events WHERE kind = ? GROUP BY kind",
+	coordinatordb.WithArgs("purchase"),
+)
+first, ok, err := coordinatordb.QueryFirst[EventStats](ctx, ro,
+	"SELECT kind, count() AS rows, sum(amount) AS total FROM events GROUP BY kind LIMIT 1",
+)
+cnt, err := coordinatordb.QueryScalar[uint64](ctx, ro, "SELECT count() FROM events")
+kinds, err := coordinatordb.QueryColumn[string](ctx, ro, "SELECT id, kind FROM events ORDER BY id", "kind")
 ```
 
-Available generic and dynamic collectors on `*QueryResult`:
+Obtain `*QueryResult` directly when you need `ResponseMeta` (including `QueryID`), column metadata, or dynamic map collectors:
 
 ```go
-all, err := coordinatordb.All[Event](res)               // []Event
-one, err := coordinatordb.One[Event](res)               // Event (ErrNoRows / ErrTooManyRows)
-first, ok, err := coordinatordb.First[Event](res)       // (Event, bool, error)
-cnt, err := coordinatordb.Scalar[uint64](res)           // column 0 of single row
-kinds, err := coordinatordb.Column[string](res, "kind") // single column by name or 0-based index
+res, err := ro.Query(ctx,
+	"SELECT kind, count() AS rows, sum(amount) AS total FROM events GROUP BY kind ORDER BY kind",
+	coordinatordb.WithQueryID("stats-report-42"),
+)
+if err != nil {
+	return err
+}
+
+all, err := coordinatordb.All[EventStats](res) // []EventStats (or One[T], First[T], Scalar[T], Column[T])
+meta := res.Meta()                             // Endpoint, Duration, HTTPStatus, InTransaction, QueryID
+fmt.Printf("Returned %d groups from %s in %v (qid=%s)\n", len(all), meta.Endpoint, meta.Duration, meta.QueryID)
 
 // Dynamic map collectors
 maps, err := res.AllMaps()
@@ -197,9 +207,91 @@ if err := res.Err(); err != nil {
 }
 ```
 
-## Immutable Scoped Clones (`With*`) and Lifecycle Hooks
+## Safe Composable SQL Builder
 
-Derive lightweight scoped clients (`WithDatabase`, `WithReadOnly`, `WithTimeout`, `WithHeader`, `WithHeaders`, `WithRawStrings`, `WithHook`) sharing the **same underlying HTTP connection pool and failover state**. Closing a scoped clone never closes the root client's transport:
+Compose dynamic table/column identifiers, `IN (...)` lists, optional `WHERE` clauses, and nested `AND`/`OR` boolean trees safely without manual string concatenation using `SQLFragment` helpers (`SQL`, `SQLIdent`, `SQLListSlice`, `SQLWhere`, `SQLAnd`, `SQLOr`) and the fluent, deferred-error `*SQLBuilder` (`NewSQLBuilder()`).
+
+Pass the rendered SQL string via `frag.SQL()` or `builder.SQL()` directly to `QueryAll[T]` (or `QueryOne[T]`, `QueryFirst[T]`, `QueryScalar[T]`, `QueryColumn[T]`, `Query`, `Exec`, and `Export` on any `Executor`):
+
+```go
+// 1. Composable SQLFragment helpers
+table, err := coordinatordb.SQLIdent("analytics", "events") // "analytics"."events"
+if err != nil {
+	return err
+}
+kinds, err := coordinatordb.SQLListSlice([]string{"purchase", "upgrade"})
+if err != nil {
+	return err
+}
+inFilter, err := coordinatordb.SQL("kind IN (?)", kinds)
+if err != nil {
+	return err
+}
+amountFilter, err := coordinatordb.SQL("amount >= ?", coordinatordb.MustDecimal("10.00"))
+if err != nil {
+	return err
+}
+tenantFilter, err := coordinatordb.SQL("tenant = ?", "acme")
+if err != nil {
+	return err
+}
+
+// SQLWhere combines non-empty conditions with SQLAnd and omits WHERE if all are empty.
+// SQLAnd / SQLOr skip empty fragments and parenthesize 2+ conditions to preserve precedence.
+where := coordinatordb.SQLWhere(
+	tenantFilter,
+	coordinatordb.SQLOr(inFilter, amountFilter),
+)
+
+q, err := coordinatordb.SQL(
+	"SELECT kind, count() AS rows, sum(amount) AS total FROM ? ? GROUP BY kind ORDER BY kind",
+	table,
+	where,
+)
+if err != nil {
+	return err
+}
+
+stats, err := coordinatordb.QueryAll[EventStats](ctx, cdb.WithReadOnly(), q.SQL())
+if err != nil {
+	return err
+}
+
+// 2. Fluent deferred-error SQLBuilder (checks the first error once at SQL() / Build())
+query, err := coordinatordb.NewSQLBuilder().
+	Write("SELECT ").WriteIdent("kind").
+	Write(", count() AS rows, sum(").WriteIdent("amount").Write(") AS total FROM ").
+	WriteIdent("analytics", "events").
+	WriteWhere(
+		coordinatordb.SQLAnd(tenantFilter),
+		coordinatordb.SQLOr(inFilter, amountFilter),
+	).
+	Write(" GROUP BY ").WriteIdent("kind").
+	Write(" ORDER BY ").WriteIdent("kind").
+	Write(" LIMIT ?", 50).
+	SQL()
+if err != nil {
+	return err
+}
+
+stats, err = coordinatordb.QueryAll[EventStats](ctx, cdb.WithReadOnly(), query)
+```
+
+Available builders and helpers:
+
+| Symbol | Behavior |
+| --- | --- |
+| `SQL(template, args...)` | Quote- and comment-aware `?` substitution; splices `SQLFragment` / `*SQLFragment` args verbatim and formats all other values via `FormatLiteral`. |
+| `SQLIdent(parts...)` | Quotes each part via `QuoteIdentifier` (escaping both `\` and `"`) and joins qualified parts with `.` (returns `ErrInvalidConfig` if empty). |
+| `SQLList(values...)` / `SQLListSlice[T](values)` | Formats a non-empty variadic list or typed Go slice as a comma-separated SQL list for `IN (?)` / `VALUES (?)` (returns `ErrInvalidConfig` if empty). |
+| `SQLWhere(conds...)` | Combines non-empty conditions via `SQLAnd` and prefixes `WHERE `; returns `SQLEmpty()` when all conditions are empty. |
+| `SQLAnd(conds...)` / `SQLOr(conds...)` | Joins non-empty conditions with ` AND ` / ` OR `, skipping empty fragments and wrapping each branch in `(...)` when two or more remain. |
+| `SQLJoin(sep, parts...)` / `SQLValue(v)` / `SQLRaw(raw)` / `SQLEmpty()` | Join non-empty fragments, encode a single value literal, wrap trusted static SQL keywords (never untrusted input), or produce a neutral empty fragment. |
+| `NewSQLBuilder()` | Deferred-error fluent `*SQLBuilder` (`Write`, `WriteFragment`, `WriteIdent`, `WriteValue`, `WriteList`, `WriteWhere`, `WriteRaw`, `Err`, `Build`, `SQL`). |
+
+## Immutable Scoped Clones (`With*`), Per-Query Settings, Compression & Correlation IDs
+
+Derive lightweight scoped clients (`WithDatabase`, `WithReadOnly`, `WithTimeout`, `WithHeader`, `WithHeaders`, `WithSetting`, `WithSettings`, `WithCompression`, `WithQueryID`, `WithRawStrings`, `WithHook`) sharing the **same underlying HTTP connection pool and health-aware failover state**. Closing a scoped clone never closes the root client's transport:
 
 ```go
 analytics := cdb.
@@ -207,20 +299,35 @@ analytics := cdb.
 	WithReadOnly().
 	WithTimeout(5 * time.Second).
 	WithHeader("X-Tenant", "acme").
-	WithRawStrings(). // decode String / FixedString(N) as lossless []byte in dynamic maps/values
+	WithSetting("max_workers", 4).
+	WithCompression().            // sends Accept-Encoding: gzip & streams compress/gzip responses
+	WithQueryID("analytics-job"). // sends X-CoordinatorDB-Query-Id & populates ResponseMeta.QueryID
+	WithRawStrings().             // decode String / FixedString(N) as lossless []byte in dynamic maps/values
 	WithHook(coordinatordb.Hooks{
 		OnBeforeRequest: func(ctx context.Context, ev coordinatordb.BeforeRequestEvent) {
-			log.Printf("-> %s %s (%s)", ev.Method, ev.Endpoint, ev.Database)
+			log.Printf("-> %s %s (%s) qid=%s", ev.Method, ev.Endpoint, ev.Database, ev.QueryID)
 		},
 		OnAfterResponse: func(ctx context.Context, ev coordinatordb.AfterResponseEvent) {
-			log.Printf("<- %d %s (%v)", ev.HTTPStatus, ev.Endpoint, ev.Duration)
+			log.Printf("<- %d %s (%v) qid=%s", ev.HTTPStatus, ev.Endpoint, ev.Duration, ev.QueryID)
 		},
 		OnError: func(ctx context.Context, ev coordinatordb.ErrorEvent) {
-			log.Printf("!! %s error: %v", ev.Endpoint, ev.Err)
+			log.Printf("!! %s error: %v qid=%s", ev.Endpoint, ev.Err, ev.QueryID)
 		},
 	})
 defer analytics.Close() // Non-owning close: root connection pool stays open
+
+// Async insert with per-query SETTINGS via scoped WithSettings() or per-call WithInsertSettings()
+asyncWriter := cdb.WithSettings(map[string]any{
+	"async_insert":                 true,
+	"wait_for_async_insert":        true,
+	"async_insert_busy_timeout_ms": 50,
+})
+_, err := asyncWriter.Insert(ctx, "events", eventsSlice, coordinatordb.WithInsertQueryID("ingest-1"))
 ```
+
+- **Per-Query `SETTINGS`**: emitted natively as URL query parameters `&<name>=<val>` on `GET /`, `POST /`, and streaming `INSERT` (`WithSetting`, `WithSettings`, `WithInsertSetting`, `WithInsertSettings`, `WithBatchSetting`, `WithBatchSettings`), inherited into `Session`/`Tx`, validated against empty/reserved HTTP query names (`ErrInvalidConfig`), and **never** emitted on `session_close=1`.
+- **Optional HTTP Gzip Compression**: `Options.Compression` (DSN `compression`) or `Client.WithCompression()` sends `Accept-Encoding: gzip` and transparently stream-decompresses `Content-Encoding: gzip` responses via stdlib `compress/gzip` in O(1) memory.
+- **Query Correlation IDs**: `Client.WithQueryID(id)` or per-request `WithQueryID(id)` / `WithInsertQueryID(id)` / `WithBatchQueryID(id)` transmit `X-CoordinatorDB-Query-Id` and surface the resolved ID (preferring any server-echoed header) on `ResponseMeta.QueryID` and all lifecycle hook events.
 
 ## Batch Inserts and File Formats
 
@@ -345,17 +452,17 @@ All server errors classify deterministically into typed structs embedding `*Serv
 - `*PermissionError` (`1017`, `1106`, HTTP `403`)
 - `*TransactionConflictError` (`1110`, HTTP `409`)
 - `*ConstraintViolationError` (`4000`–`4999`)
-- `*RateLimitError` (`1091`, `6000`–`6999`, HTTP `503`/`504`)
+- `*RateLimitError` (`1091`, `6000`–`6999`, HTTP `503`/`504`; exposes parsed `RetryAfter time.Duration`)
 - `*ClusterFailoverError` (`5009`, `5010`, `5011`)
 - `*SQLError` (remaining `1000`–`1999`)
-- `*ServerError` / `*Error` (all other server errors)
+- `*ServerError` / `*Error` (all other server errors; exposes `RetryAfter time.Duration`)
 - `*ConnectionError` (transport errors with `DialFailed` and `TimedOut`)
 - `*ClientError` (`ErrNoRows`, `ErrTooManyRows`, `ErrClosed`, `ErrInvalidConfig`, `ErrSessionBusy`)
 
 ```go
 var rlErr *coordinatordb.RateLimitError
 if errors.As(err, &rlErr) {
-	log.Printf("rate limited [%d %s]: %s", rlErr.Code, rlErr.Name, rlErr.Message)
+	log.Printf("rate limited [%d %s] retry_after=%v: %s", rlErr.Code, rlErr.Name, rlErr.RetryAfter, rlErr.Message)
 }
 if errors.Is(err, coordinatordb.ErrCodeTooManyParts) {
 	// Match specific numeric engine error codes via errors.Is
@@ -365,6 +472,12 @@ if errors.As(err, &connErr) && connErr.TimedOut {
 	// Handle network timeout
 }
 ```
+
+### `Retry-After` & Health-Aware Failover Cooldown
+
+All `*ServerError` types expose `RetryAfter time.Duration` parsed via `ParseRetryAfter` (supporting both RFC 9110 delta-seconds and HTTP-date). `RetryTransport` honors `RetryAfter` bounded by `MaxBackoff` and never sleeps past `ctx.Done()`.
+
+In multi-endpoint cluster mode, `Options.FailoverCooldown` (DSN `failover_cooldown`, default `5s`; negative or DSN `0` disables) tracks endpoint health as a circuit breaker: cooled-down unhealthy nodes are skipped without wasted dials (extending to `RetryAfter` when larger), and when all endpoints are in cooldown the client half-open probes the soonest-expiring endpoint while keeping stateful sessions strictly pinned to their owning node.
 
 ## Standard `database/sql` Driver
 

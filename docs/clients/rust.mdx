@@ -8,7 +8,7 @@ navigation:
 
 # Rust Client
 
-The async Rust client ([`coordinatordb`](https://github.com/coordinatordb/coordinatordb-rs)) implements an immutable scoped client (`with_*`) and unified 5-operation `Executor` trait (`query`, `exec`, `insert`, `batch`, `export`) on `tokio`, `hyper` 1.x, and `rustls` (TLS 1.2+) with `#![forbid(unsafe_code)]`. It connects over the [HTTP SQL API](../server/http-api.mdx) and exposes the exact same 5 operations directly on `Client`, `Session`, and `Tx`. It supports zero-overhead immutable scoped clones sharing one HTTP pool with non-owning `close()`, rich results with `meta()`, streaming reads and chunked batch inserts, export/import across all 23 built-in formats, scoped sessions and MVCC transactions with savepoints, lifecycle hooks, typed error classification, cluster failover, and mTLS.
+The async Rust client ([`coordinatordb`](https://github.com/coordinatordb/coordinatordb-rs)) implements an immutable scoped client (`with_*`) and unified 5-operation `Executor` trait (`query`, `exec`, `insert`, `batch`, `export`) on `tokio`, `hyper` 1.x, and `rustls` (TLS 1.2+) with `#![forbid(unsafe_code)]`. It connects over the [HTTP SQL API](../server/http-api.mdx) and exposes the exact same 5 operations directly on `Client`, `Session`, and `Tx`, plus safe composable dynamic SQL (`SqlBuilder` / `SqlFragment`) and direct typed hydration (`query_as<T>` with `serde` and zero-dependency `FromRow`). It supports zero-overhead immutable scoped clones sharing one HTTP pool with non-owning `close()`, per-query `SETTINGS`, optional streaming HTTP gzip decompression, query correlation IDs, health-aware failover cooldown, rich results with `meta()`, streaming reads and chunked batch inserts, export/import across all 23 built-in formats, scoped sessions and MVCC transactions with savepoints, lifecycle hooks, typed error classification, cluster failover, and mTLS.
 
 ## Installation
 
@@ -23,6 +23,15 @@ cargo add --git https://github.com/coordinatordb/coordinatordb-rs
 coordinatordb = { git = "https://github.com/coordinatordb/coordinatordb-rs" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
+
+### Cargo Features
+
+| Feature | Default | Description |
+| --- | --- | --- |
+| `gzip` | Yes | O(1) streaming HTTP response decompression (`flate2`) when `with_compression(true)` / `Options::compression` is enabled. |
+| `serde` | Yes | `Row::deserialize<T>()`, `QueryResult::all_as/one_as/first_as<T>()`, `Client`/`Session`/`Tx` `query_as<T>` & `query_as_with<T>`, plus `Serialize`/`Deserialize` for `Decimal`, `Uuid`, `CoordinatorDate`, `CoordinatorTime`, `CoordinatorDateTime`. |
+
+Build with `default-features = false` for zero optional features while keeping full `FromRow` hydration and all core client functionality.
 
 ## Connecting
 
@@ -88,7 +97,11 @@ coordinatordb+https://...
 | `path_prefix` | `path_prefix` | *(empty)* | Reverse-proxy URL prefix (for example `/coordinatordb`). |
 | `client_name` | `client_name` | `coordinatordb-rs/<version>` | `User-Agent` header recorded in `system.client_connections`. |
 | `headers` | `header.<name>` | *(none)* | Extra static HTTP headers sent on every request. |
-| `retry` | — | *(disabled)* | Optional `RetryPolicy` for safe read-only `GET` queries and `ping()`. |
+| `settings` | — | *(empty)* | Client-scoped per-query CoordinatorDB `SETTINGS` (`&<name>=<val>`). |
+| `compression` | — | `false` | Opt-in `Accept-Encoding: gzip` + O(1) streaming response decompression (`gzip` feature). |
+| `query_id` | — | `None` | Default `X-CoordinatorDB-Query-Id` correlation header. |
+| `failover_cooldown` | — | `5s` | Multi-endpoint health-aware cooldown duration (`Duration::ZERO` disables cooldown). |
+| `retry` | — | *(disabled)* | Optional `RetryPolicy` for safe read-only `GET` queries and `ping()` (honors `Retry-After`). |
 | `hooks` | — | *(empty)* | Lifecycle observability `Hooks` (`on_before_request`, `on_after_response`, `on_error`). |
 | `Client::with_transport` | — | HTTP/1.1 + Rustls | Custom or wrapped `Transport` (wrap `HttpTransport::new(&opts)`). |
 
@@ -99,12 +112,12 @@ coordinatordb+https://...
 | Type | Methods |
 | --- | --- |
 | `Client` | `connect(dsn)`, `from_options(opts)`, `with_transport(opts, transport)`, `ping()`, `version()`, `close()`, `is_closed()`, `config()`, `transport()` |
-| `Client` scoped clones | `with_database(db)`, `with_read_only(bool)`, `with_timeout(dur)`, `with_headers(iter)`, `with_header(k, v)`, `with_hook(hooks)`, `with_raw_strings(bool)` |
-| `Executor` (`Client`, `Session`, `Tx`) | `query` / `query_with`, `exec` / `exec_with`, `insert` / `insert_with`, `batch`, `export` / `export_with` |
+| `Client` scoped clones | `with_database(db)`, `with_read_only(bool)`, `with_timeout(dur)`, `with_headers(iter)`, `with_header(k, v)`, `with_setting(k, v)`, `with_settings(iter)`, `with_compression(bool)`, `with_query_id(id)`, `with_hook(hooks)`, `with_raw_strings(bool)` |
+| `Executor` (`Client`, `Session`, `Tx`) | `query` / `query_with`, `exec` / `exec_with`, `insert` / `insert_with`, `batch`, `export` / `export_with` (+ direct `query_as<T>` / `query_as_with<T>` with `serde`) |
 | `Client` sessions & transactions | `session(opts, fn)`, `open_session(opts)`, `transaction(opts, fn)`, `begin_transaction(opts)` |
-| `Session` | `Executor` + `transaction(opts, fn)`, `begin_transaction(opts)`, `use_database(db)`, `set(k, v)`, `prepare(name, sql)`, `execute_prepared(name, args)`, `deallocate(name)`, `id()`, `in_transaction()`, `is_closed()`, `close()` |
-| `Tx` | `Executor` + `savepoint(name)`, `with_savepoint(name, fn)`, `rollback_to(name)`, `release_savepoint(name)`, `commit()`, `rollback()`, `session_id()`, `in_transaction()` |
-| `QueryResult` | `next_row()`, `all()`, `one()`, `first()`, `scalar<T>()`, `column<T>(col)`, `columns()`, `column_types()`, `meta()`, `close()` |
+| `Session` | `Executor` + `query_as<T>`, `transaction(opts, fn)`, `begin_transaction(opts)`, `use_database(db)`, `set(k, v)`, `prepare(name, sql)`, `execute_prepared(name, args)`, `deallocate(name)`, `id()`, `in_transaction()`, `is_closed()`, `close()` |
+| `Tx` | `Executor` + `query_as<T>`, `savepoint(name)`, `with_savepoint(name, fn)`, `rollback_to(name)`, `release_savepoint(name)`, `commit()`, `rollback()`, `session_id()`, `in_transaction()` |
+| `QueryResult` | `next_row()`, `all()`, `one()`, `first()`, `scalar<T>()`, `column<T>(col)`, `all_from_row<T>()`, `one_from_row<T>()`, `first_from_row<T>()`, `all_as<T>()`, `one_as<T>()`, `first_as<T>()`, `columns()`, `column_types()`, `meta()`, `close()` |
 
 Repository functions accept `&impl Executor` or `&dyn Executor` and work identically with `&client`, `&session`, or `&tx`:
 
@@ -128,7 +141,7 @@ async fn find_user_name(db: &dyn Executor, id: u64) -> Result<Option<String>> {
 
 ### `query`, `QueryResult`, and `ResponseMeta`
 
-Every result (`QueryResult`, `ExecResult`, `InsertResult`, `ExportResult`) exposes `meta() -> &ResponseMeta` (`endpoint`, `duration`, `http_status`, `in_transaction`). Stream rows in O(1) memory with `next_row()`, or collect with `all()`, `one()`, `first()`, `scalar::<T>()`, and `column::<T>(col)`:
+Every result (`QueryResult`, `ExecResult`, `InsertResult`, `ExportResult`) exposes `meta() -> &ResponseMeta` (`endpoint`, `duration`, `http_status`, `in_transaction`, `query_id`). Stream rows in O(1) memory with `next_row()`, or collect with `all()`, `one()`, `first()`, `scalar::<T>()`, and `column::<T>(col)`:
 
 ```rust
 use std::time::Duration;
@@ -143,11 +156,18 @@ let mut result = ro
          WHERE amount >= {min:Decimal(12, 2)}
          GROUP BY kind
          ORDER BY kind",
-        RequestOptions::default().with_param("min", Decimal::parse("10.00")?),
+        RequestOptions::default()
+            .with_param("min", Decimal::parse("10.00")?)
+            .with_query_id("stats-report-1"),
     )
     .await?;
 
-println!("Endpoint={} status={}", result.meta().endpoint, result.meta().http_status);
+println!(
+    "Endpoint={} status={} qid={:?}",
+    result.meta().endpoint,
+    result.meta().http_status,
+    result.meta().query_id,
+);
 
 while let Some(row) = result.next_row().await? {
     let kind: String = row.get_by_name("kind")?;
@@ -157,6 +177,70 @@ while let Some(row) = result.next_row().await? {
 }
 ```
 
+### Direct Typed Auto-Mapping (`query_as` & `FromRow`)
+
+With the default `serde` feature enabled, deserialize rows directly into Rust structs via `query_as::<T>()` / `query_as_with::<T>()` on `Client`, `Session`, or `Tx` (as well as `QueryResult::all_as<T>()`, `one_as<T>()`, `first_as<T>()`, and `Row::deserialize<T>()`):
+
+```rust
+use coordinatordb::{Decimal, RequestOptions};
+use serde::Deserialize;
+
+#[derive(Debug, Deserialize)]
+struct EventStats {
+    kind: String,
+    rows: u64,
+    total: Decimal,
+}
+
+let stats: Vec<EventStats> = db
+    .with_read_only(true)
+    .query_as::<EventStats>(
+        "SELECT kind, count() AS rows, sum(amount) AS total FROM events GROUP BY kind ORDER BY kind",
+    )
+    .await?;
+
+// Or with parameters/options via query_as_with()
+let filtered: Vec<EventStats> = db
+    .with_read_only(true)
+    .query_as_with::<EventStats>(
+        "SELECT kind, count() AS rows, sum(amount) AS total
+         FROM events
+         WHERE amount >= {min:Decimal(12, 2)}
+         GROUP BY kind",
+        RequestOptions::default().with_param("min", Decimal::parse("10.00")?),
+    )
+    .await?;
+```
+
+For zero-dependency typed hydration (available even with `default-features = false`), implement `FromRow` and collect with `all_from_row()`, `one_from_row()`, or `first_from_row()`:
+
+```rust
+use coordinatordb::{Decimal, FromRow, Result, Row};
+
+struct EventStatsRow {
+    kind: String,
+    rows: u64,
+    total: Decimal,
+}
+
+impl FromRow for EventStatsRow {
+    fn from_row(row: &Row) -> Result<Self> {
+        Ok(Self {
+            kind: row.get_by_name("kind")?,
+            rows: row.get_by_name("rows")?,
+            total: row.get_by_name("total")?,
+        })
+    }
+}
+
+let stats: Vec<EventStatsRow> = db
+    .with_read_only(true)
+    .query("SELECT kind, count() AS rows, sum(amount) AS total FROM events GROUP BY kind")
+    .await?
+    .all_from_row()
+    .await?;
+```
+
 Use `db.with_raw_strings(true)` (or `RequestOptions::default().raw_strings(true)` / `row.get_raw_bytes(idx)`) to decode raw bytes (`0x00` and non-UTF-8 sequences) from `String` and `FixedString(N)` columns:
 
 ```rust
@@ -164,36 +248,135 @@ let raw = db.with_raw_strings(true);
 let bytes: Vec<u8> = raw.query("SELECT payload FROM blobs WHERE id = 1").await?.scalar().await?;
 ```
 
-## Immutable Scoped Clones (`with_*`) and Hooks
+## Safe Composable SQL Builder
 
-All `with_*` modifiers (`with_database`, `with_read_only`, `with_timeout`, `with_header`, `with_headers`, `with_hook`, `with_raw_strings`) return lightweight immutable clones sharing the **same HTTP connection pool**. Calling `close()` on a scoped clone never tears down the root client's transport:
+Compose dynamic identifiers, `IN (...)` value lists, optional `WHERE` clauses, and nested `AND`/`OR` boolean trees safely without string concatenation using `SqlBuilder` and `SqlFragment` (both re-exported at the crate root).
+
+Because `SqlFragment` implements `Deref<Target = str>`, `AsRef<str>`, and `Display`, pass `&frag` directly to `client.query(&frag)`, `client.query_as::<T>(&frag)`, `client.exec(&frag)`, `client.export(&frag, ...)`, `Session`, `Tx`, or `Executor` with zero extra conversion:
+
+```rust
+use coordinatordb::{Decimal, SqlBuilder, SqlFragment};
+
+let kind_col = SqlFragment::ident("kind")?;
+let kinds = SqlFragment::list(["purchase", "upgrade"])?;
+
+let kind_filter = SqlBuilder::new()
+    .push_fragment(&kind_col)
+    .push(" IN (")
+    .push_fragment(&kinds)
+    .push(")")
+    .build()?;
+
+let amount_filter = SqlBuilder::new()
+    .push_ident("amount")
+    .push(" >= ")
+    .push_value(Decimal::parse("10.00")?)
+    .build()?;
+
+let tenant_filter = SqlBuilder::new()
+    .push_ident("tenant")
+    .push(" = ")
+    .push_value("acme")
+    .build()?;
+
+// SqlFragment::and / or skip empty fragments and parenthesize 2+ conditions for precedence.
+// SqlFragment::where_clause omits WHERE entirely when all conditions are empty.
+let combined_or = SqlFragment::or([kind_filter, amount_filter]);
+let where_clause = SqlFragment::where_clause([
+    SqlFragment::and([tenant_filter, SqlFragment::empty()]),
+    combined_or,
+]);
+
+let frag = SqlBuilder::new()
+    .push("SELECT ")
+    .push_ident("kind")
+    .push(", count() AS rows, sum(")
+    .push_ident("amount")
+    .push(") AS total FROM ")
+    .push_qualified_ident(["analytics", "events"])
+    .push(" ")
+    .push_fragment(&where_clause)
+    .push(" GROUP BY ")
+    .push_ident("kind")
+    .push(" ORDER BY ")
+    .push_ident("kind")
+    .build()?; // or .into_fragment()? on an owned SqlBuilder
+
+// Pass &frag directly (Deref<Target = str>) to query() or query_as::<T>()
+let rows = client.with_read_only(true).query(&frag).await?.all().await?;
+let stats: Vec<EventStats> = client.with_read_only(true).query_as::<EventStats>(&frag).await?;
+```
+
+Available `SqlFragment` and `SqlBuilder` APIs:
+
+| Symbol | Behavior |
+| --- | --- |
+| `SqlFragment::ident(name)` / `SqlFragment::qualified_ident(parts)` | Safely quotes identifiers via `quote_identifier` (escaping both `\` and `"`) and joins qualified parts with `.`; returns `Error::InvalidConfig` if empty/whitespace. |
+| `SqlFragment::list(values)` / `SqlFragment::value(val)` | Formats a non-empty comma-separated literal list (rejecting empty lists with `Error::InvalidConfig`) or a single `Value` via `format_sql_literal`. |
+| `SqlFragment::where_clause(conds)` | Combines non-empty conditions via `SqlFragment::and` and prefixes `WHERE `; returns `SqlFragment::empty()` when all conditions are empty. |
+| `SqlFragment::and(conds)` / `SqlFragment::or(conds)` | Joins non-empty conditions with ` AND ` / ` OR `, skipping empty fragments and parenthesizing each condition when two or more remain. |
+| `SqlFragment::join(parts, sep)` / `SqlFragment::raw(sql)` / `SqlFragment::empty()` | Joins non-empty fragments, wraps trusted static SQL keywords (never untrusted input), or creates a neutral empty fragment. |
+| `SqlBuilder` (`new`, `from_raw`) | Deferred-error fluent builder (`push`, `push_fragment`, `push_ident`, `push_qualified_ident`, `push_value`, `push_list`, `push_where`, `push_and`, `push_or`, `build`, `into_fragment`) returning the first validation error once at `build()` / `into_fragment()`. |
+
+## Immutable Scoped Clones (`with_*`), Per-Query Settings, Compression & Correlation IDs
+
+All `with_*` modifiers (`with_database`, `with_read_only`, `with_timeout`, `with_header`, `with_headers`, `with_setting`, `with_settings`, `with_compression`, `with_query_id`, `with_hook`, `with_raw_strings`) return lightweight immutable clones sharing the **same HTTP connection pool**. Calling `close()` on a scoped clone never tears down the root client's transport:
 
 ```rust
 use std::time::Duration;
-use coordinatordb::Hooks;
+use coordinatordb::{Hooks, InsertOptions, RequestOptions, Value};
 
 let analytics = db
     .with_database("analytics")
     .with_read_only(true)
     .with_timeout(Duration::from_secs(5))
     .with_header("X-Tenant", "acme")
+    .with_setting("max_workers", 4)
+    .with_compression(true)        // Accept-Encoding: gzip + O(1) streaming gunzip (gzip feature)
+    .with_query_id("req-trace-42") // X-CoordinatorDB-Query-Id header + ResponseMeta.query_id
     .with_hook(
         Hooks::new()
             .on_after_response(|ev| {
-                println!("{} {} -> {} ({:?})", ev.method, ev.endpoint, ev.http_status, ev.duration);
+                println!(
+                    "{} {} -> {} ({:?}, qid={:?})",
+                    ev.method, ev.endpoint, ev.http_status, ev.duration, ev.query_id,
+                );
             })
             .on_error(|ev| {
-                eprintln!("{} {} failed: {}", ev.method, ev.endpoint, ev.error);
+                eprintln!(
+                    "{} {} failed (qid={:?}): {}",
+                    ev.method, ev.endpoint, ev.query_id, ev.error,
+                );
             }),
     );
 
-let count: u64 = analytics.query("SELECT count() FROM events").await?.scalar().await?;
+// Async inserts with server confirmation via per-query SETTINGS
+db.insert_with(
+    "events",
+    vec![vec![Value::Uint(1), Value::from("buy")]],
+    InsertOptions::default()
+        .with_columns(["id", "kind"])
+        .with_setting("async_insert", true)
+        .with_setting("wait_for_async_insert", true),
+)
+.await?;
+
+// Per-request settings & correlation ID override client-scoped defaults
+let res = analytics
+    .query_with(
+        "SELECT count() FROM events",
+        RequestOptions::default()
+            .with_setting("max_workers", 8)
+            .with_query_id("override-id"),
+    )
+    .await?;
+assert_eq!(res.meta().query_id.as_deref(), Some("override-id"));
 
 // Non-owning close; root client remains open
 analytics.close().await?;
 ```
 
-`Authorization` and `Proxy-Authorization` headers are automatically redacted before exposure to hooks, and hook panics are isolated so connection and session cleanup never breaks.
+Per-query `SETTINGS` (`&<name>=<val>`) inherit into `Session`/`Tx`, reject empty or reserved HTTP query parameter names (`query`, `database`, `session_*`, `param_*`), and are never emitted on `session_close=1`. `Authorization` and `Proxy-Authorization` headers are automatically redacted before exposure to hooks, and hook panics are isolated so connection and session cleanup never breaks.
 
 ## Batch Inserts and File Formats
 
@@ -334,11 +517,23 @@ if let Err(err) = db.exec("SELECT * FROM missing_table").await {
     }
 
     if let Some(srv) = err.as_server() {
-        eprintln!("kind={} code={} http={}", srv.kind(), srv.code, srv.http_status);
+        eprintln!(
+            "kind={} code={} http={} retry_after={:?}",
+            srv.kind(),
+            srv.code,
+            srv.http_status,
+            srv.retry_after,
+        );
         assert_eq!(srv.kind(), ServerErrorKind::Sql);
     }
 }
 ```
+
+### `Retry-After` & Health-Aware Failover Cooldown
+
+`ServerError::retry_after` (`Option<Duration>`) parses RFC 9110 `Retry-After` headers (delta-seconds and IMF-fixdate HTTP-date). When `Options::retry` (`RetryPolicy`) is enabled for safe read-only `GET` queries and `ping()`, `RetryTransport` honors `retry_after` bounded by `max_delay` and the active query timeout.
+
+In multi-endpoint cluster mode, `Options::failover_cooldown` (default `5s`; `Duration::ZERO` disables) skips cooled-down unhealthy endpoints without wasted dials (extending to `retry_after` when larger) and performs half-open recovery against the soonest-expiring endpoint when all nodes are in cooldown, while keeping stateful sessions strictly pinned to their owning node.
 
 ## Data Type Mapping
 

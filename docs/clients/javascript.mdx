@@ -1,6 +1,6 @@
 ---
 title: "JavaScript / TypeScript Client"
-description: "Connect to CoordinatorDB from Node.js 18+, browsers, Cloudflare Workers, Bun, and Deno using @coordinatordb/client with an immutable scoped client and unified 5-method Executor."
+description: "Connect to CoordinatorDB from Node.js 18+, browsers, Cloudflare Workers, Bun, and Deno using @coordinatordb/client with an immutable scoped client and unified Executor."
 language: en
 navigation:
   label: "JavaScript / TS"
@@ -8,7 +8,7 @@ navigation:
 
 # JavaScript / TypeScript Client
 
-[`@coordinatordb/client`](https://github.com/coordinatordb/coordinatordb-js) connects Node.js, browser, and edge runtimes to CoordinatorDB over the [HTTP SQL API](../server/http-api.mdx) with zero runtime dependencies, dual ESM/CJS builds, TypeScript declarations, immutable scoped clones (`with*`), and 5 short direct methods (`query`, `exec`, `insert`, `batch`, `export`) shared identically across `Client`, `Session`, and `Tx`.
+[`@coordinatordb/client`](https://github.com/coordinatordb/coordinatordb-js) connects Node.js, browser, and edge runtimes to CoordinatorDB over the [HTTP SQL API](../server/http-api.mdx) with zero runtime dependencies, dual ESM/CJS builds, TypeScript declarations, safe composable ``sql`...` `` fragments, immutable scoped clones (`with*`), and short direct methods (`query`, `queryAs`, `exec`, `insert`, `batch`, `export`) shared identically across `Client`, `Session`, and `Tx`.
 
 Two entrypoints share the same `Transport` interface:
 
@@ -110,17 +110,22 @@ coordinatordb+https://...
 | `pathPrefix` | `path_prefix` | *(empty)* | Reverse-proxy URL prefix (for example `/coordinatordb`). |
 | `clientName` | `client_name` | `coordinatordb-js/<version>` | `User-Agent` header recorded in `system.client_connections`. |
 | `headers` | `header.<name>` | *(none)* | Extra static HTTP headers sent on every request. |
+| `settings` | — | *(none)* | Default CoordinatorDB per-query `SETTINGS` emitted as URL query params (never on `session_close=1`). |
+| `compression` | `compression` | `false` | Send `Accept-Encoding: gzip` and transparently gunzip responses (`node:zlib` in Node, `DecompressionStream` in Web). |
+| `queryId` | — | *(none)* | Default `X-CoordinatorDB-Query-Id` correlation header value. |
+| `failoverCooldownMs` | `failover_cooldown` | `5000` *(multi-host)* / `0` *(single)* | Health-aware endpoint cooldown circuit breaker duration in ms (`0` disables cooldown). |
 | `hooks` | — | *(none)* | `ClientHooks` (`onBeforeRequest`, `onAfterResponse`, `onError`). |
-| `retry` | — | *(disabled)* | Optional `RetryPolicy` for safe read-only `GET` queries and `ping()`. |
+| `retry` | — | *(disabled)* | Optional `RetryPolicy` for safe read-only `GET` queries and `ping()` (honors HTTP `Retry-After`). |
 | `transport` / `wrapTransport` | — | Node HTTP/1.1 or Fetch | Custom or wrapped `Transport` (`createNodeTransport` / `createFetchTransport`). |
 
 ## Unified `Executor` Interface (`Client`, `Session`, `Tx`)
 
-`Client`, `Session`, and `Tx` all implement the exact same 5-method `Executor` interface so application and repository code works identically statelessly, in a stateful session, or inside an ACID transaction:
+`Client`, `Session`, and `Tx` all implement the exact same `Executor` interface so application and repository code works identically statelessly, in a stateful session, or inside an ACID transaction:
 
 | Method | Return Type | Purpose |
 | --- | --- | --- |
-| `query<T>(sql, params?, options?)` | `Promise<QueryResult<T>>` | Lazy O(1) streaming cursor (`for await`, `all`, `one`, `first`, `scalar`, `column`, `columns`, `columnTypes`, `meta`, `close`) |
+| `query<T>(sql, params?, options?)` | `Promise<QueryResult<T>>` | Lazy O(1) streaming cursor (`for await`, `map`, `as`, `all`, `one`, `first`, `scalar`, `column`, `columns`, `columnTypes`, `meta`, `close`) |
+| `queryAs<U>(ctorOrMapper, sql, params?, options?)` | `Promise<QueryResult<U>>` | Lazy O(1) streaming query hydrating every row via an ES class constructor or mapper function |
 | `exec(sql, params?, options?)` | `Promise<ExecResult>` | Execute DDL/DML/control SQL (drains body to catch mid-stream HTTP 200 errors) |
 | `insert(table, data, options?)` | `Promise<InsertResult>` | Stream row arrays/iterables (`Format.SQLValues` default) or raw bytes/streams (`Parquet`, `JSONLines`, `CSV`, `ArrowStream`, `XLSX`, etc.), safely quoting `table` |
 | `batch(target, options?)` | `Batch` | O(1)-memory chunked batch builder (`append`, `appendObject`, `flush`, `send`, `abort`, `rowsSent`) |
@@ -137,27 +142,36 @@ async function countByKind(ex: Executor, kind: string): Promise<bigint> {
 
 ## Querying Data
 
-### Parameter Auto-Detection and Rich Results
+### Parameter Auto-Detection, Rich Results & Direct Typed Hydration (`queryAs`)
 
-`query()`, `exec()`, and `export()` auto-detect `params`:
+`query()`, `queryAs()`, `exec()`, and `export()` auto-detect `params`:
 - Pass an **array** (`["purchase", 10]`) for positional `?` placeholders formatted as safe SQL literals.
 - Pass a **plain object** (`{ min: Decimal.parse("10.00") }`) for HTTP `param_<name>` named parameters (`{min:Decimal(12, 2)}`, `:min`, `@min`).
 - Mix both in one query using `options.args` and `options.params`.
 
-Every result (`QueryResult`, `ExecResult`, `InsertResult`, `ExportResult`) exposes `meta(): ResponseMeta` (`endpoint`, `durationMs`, `httpStatus`, `inTransaction`). `QueryResult<T>` supports O(1) async iteration (`for await`) and collectors (`all()`, `one()`, `first()`, `scalar()`, `column(nameOrIdx)`, `columns()`, `columnTypes()`):
+Every result (`QueryResult`, `ExecResult`, `InsertResult`, `ExportResult`) exposes `meta(): ResponseMeta` (`{ endpoint, durationMs, httpStatus, inTransaction?, queryId? }`). `QueryResult<T>` supports O(1) async iteration (`for await`), streaming row mapping (`map(fn)`, `as(ClassOrFn)`), and collectors (`all()`, `one()`, `first()`, `scalar()`, `column(nameOrIdx)`, `columns()`, `columnTypes()`).
+
+Use `queryAs()` on `Client`, `Session`, or `Tx` to hydrate every row through an ES class constructor or mapper function directly:
 
 ```ts
 import { Decimal } from "@coordinatordb/client";
 
-interface EventStats {
-  kind: string;
-  rows: bigint;
-  total: Decimal;
+class EventStats {
+  readonly kind: string;
+  readonly rows: bigint;
+  readonly total: Decimal;
+  constructor(row: { kind: string; rows: bigint; total: Decimal }) {
+    this.kind = row.kind;
+    this.rows = row.rows;
+    this.total = row.total;
+  }
 }
 
-const ro = db.withReadOnly().withTimeout(5_000);
+const ro = db.withReadOnly().withTimeout(5_000).withQueryId("stats-report-1");
 
-const result = await ro.query<EventStats>(
+// Direct typed DTO hydration via queryAs()
+const result = await ro.queryAs(
+  EventStats,
   `SELECT kind, count() AS rows, sum(amount) AS total
    FROM events
    WHERE amount >= {min:Decimal(12, 2)}
@@ -166,8 +180,18 @@ const result = await ro.query<EventStats>(
   { min: Decimal.parse("10.00") }
 );
 
-const stats = await result.all();
-console.log(result.meta()); // { endpoint, durationMs, httpStatus, inTransaction }
+const stats = await result.all(); // EventStats[]
+console.log(result.meta()); // { endpoint, durationMs, httpStatus, inTransaction, queryId }
+
+// Or chain streaming as() / map() on any QueryResult in O(1) memory
+const labels = await (
+  await ro.query<{ kind: string; rows: bigint; total: Decimal }>(
+    "SELECT kind, count() AS rows, sum(amount) AS total FROM events GROUP BY kind"
+  )
+)
+  .as(EventStats)
+  .map((s) => `${s.kind}: ${s.rows}`)
+  .all();
 
 // Stream rows in O(1) memory
 const stream = await ro.query<{ id: bigint; kind: string }>(
@@ -184,28 +208,95 @@ try {
 
 Use `db.withRawStrings()` (or `{ rawStrings: true }`) to receive raw `Uint8Array` bytes for `String` and `FixedString(N)` columns (including `0x00` and arbitrary non-UTF-8 bytes), or `{ bigIntUInt64: false }` to decode `Int64`/`UInt64` as `number`.
 
-## Immutable Scoped Clones (`with*`) and Hooks
+## Safe Composable SQL (`sql`)
 
-Every `with*` modifier (`withDatabase`, `withReadOnly`, `withTimeout`, `withHeaders`, `withHeader`, `withHook`, `withRawStrings`) returns a new immutable `Client` sharing the **same underlying HTTP transport / connection pool**. Closing a scoped clone never tears down the root client's pool:
+Use the `sql` tagged template literal (exported from both `@coordinatordb/client` and `@coordinatordb/client/web`) to compose dynamic tables, columns, `IN (...)` lists, optional `WHERE` clauses, and nested `AND`/`OR` predicates without string concatenation or SQL injection risk.
+
+Interpolated JavaScript values are automatically formatted as exact, safely escaped CoordinatorDB SQL literals via `formatSQLLiteral()`, while nested `SqlFragment` instances are spliced directly as trusted SQL. Every `Executor` method (`query`, `queryAs`, `exec`, `export`) on `Client`, `Session`, and `Tx` accepts `SqlInput` (`string | SqlFragment`) directly:
+
+```ts
+import { Decimal, sql } from "@coordinatordb/client";
+
+const tenant: string | null = "acme";
+const kinds = ["purchase", "upgrade"];
+const minAmount = Decimal.parse("10.00");
+
+const query = sql`
+  SELECT ${sql.ident("kind")}, count() AS rows, sum(${sql.ident("amount")}) AS total
+  FROM ${sql.ident("analytics", "events")}
+  ${sql.where(
+    tenant ? sql`${sql.ident("tenant")} = ${tenant}` : null,
+    sql.or(
+      sql`${sql.ident("kind")} IN (${sql.list(kinds)})`,
+      sql`${sql.ident("amount")} >= ${minAmount}`
+    )
+  )}
+  GROUP BY ${sql.ident("kind")}
+  ORDER BY ${sql.ident("kind")}
+`;
+
+// Pass SqlFragment directly to query() or queryAs()
+const rows = await (await client.withReadOnly().query(query)).all();
+const stats = await (await client.withReadOnly().queryAs(EventStats, query)).all();
+```
+
+Available `sql` helpers:
+
+| Helper | Behavior |
+| --- | --- |
+| ``sql`...` `` | Tagged template producing an immutable `SqlFragment`; splices nested `SqlFragment`s verbatim and escapes all other interpolated values. |
+| `sql.ident(...parts)` | Safely quotes one or more identifier parts (escaping both `\` and `"`) and joins qualified parts with `.` (throws `ClientError("INVALID_CONFIG")` on empty parts). |
+| `sql.list(values)` | Formats a non-empty iterable of values (or `SqlFragment`s) as a comma-separated list for `IN (...)` / `VALUES (...)` (throws `ClientError("INVALID_CONFIG")` if empty). |
+| `sql.where(...conditions)` | Combines non-empty conditions with `sql.and(...)` and prefixes `WHERE `; skips `null`, `undefined`, `false`, and empty fragments, returning `sql.empty` when none remain. |
+| `sql.and(...conditions)` / `sql.or(...conditions)` | Joins non-empty conditions with ` AND ` / ` OR `, skipping falsy/empty entries and parenthesizing each branch when two or more remain to preserve precedence. |
+| `sql.join(fragments, separator?)` | Joins non-empty fragments (default separator `", "`), skipping `null`, `undefined`, `false`, and empty fragments. |
+| `sql.value(v)` / `sql.raw(text)` / `sql.empty` | Explicit single-value SQL literal, trusted static SQL keyword/snippet (never untrusted input), and singleton empty fragment. |
+
+`SqlFragment` exposes `toSQL()`, `toString()`, `isEmpty()`, and `append(other: SqlFragment)` (which rejects raw strings to prevent accidental unsafe concatenation).
+
+<Note>
+  **TypeScript `.d.ts` & IDE hover docs:** Both `@coordinatordb/client` and `@coordinatordb/client/web` ship complete `.d.ts` declaration files with JSDoc `@example` hover documentation on `Client`, `Session`, `Tx`, `Executor`, `sql`, `SqlFragment`, option interfaces, result types, and error classes for instant IntelliSense in VS Code and JetBrains IDEs.
+</Note>
+
+## Immutable Scoped Clones (`with*`), Per-Query Settings, Compression & Correlation IDs
+
+Every `with*` modifier (`withDatabase`, `withReadOnly`, `withTimeout`, `withHeaders`, `withHeader`, `withSetting`, `withSettings`, `withCompression`, `withQueryId`, `withHook`, `withRawStrings`) returns a new immutable `Client` sharing the **same underlying HTTP transport / connection pool**. Closing a scoped clone never tears down the root client's pool:
 
 ```ts
 const analytics = db
   .withDatabase("analytics")
   .withReadOnly()
   .withTimeout(15_000)
+  .withSetting("max_workers", 4)
+  .withSettings({ max_query_time: 30 })
+  .withCompression(true) // Accept-Encoding: gzip + O(1) streaming gunzip
+  .withQueryId("req-42") // X-CoordinatorDB-Query-Id header + ResponseMeta.queryId
   .withHeader("X-Request-Id", "req-42")
   .withRawStrings() // decode String / FixedString as lossless Uint8Array
   .withHook({
-    onBeforeRequest: (ev) => console.log("->", ev.method, ev.endpoint, ev.database),
-    onAfterResponse: (ev) => console.log("<-", ev.httpStatus, `${ev.durationMs.toFixed(1)}ms`),
-    onError: (ev) => console.error("!!", ev.error),
+    onBeforeRequest: (ev) => console.log("->", ev.method, ev.endpoint, ev.queryId),
+    onAfterResponse: (ev) => console.log("<-", ev.httpStatus, ev.queryId, `${ev.durationMs.toFixed(1)}ms`),
+    onError: (ev) => console.error("!!", ev.queryId, ev.error),
   });
 
 const payload = await (await analytics.query("SELECT blob FROM files LIMIT 1")).scalar<Uint8Array>();
 
+// Async insert via scoped withSettings() or per-request options
+await db
+  .withSettings({ async_insert: true, wait_for_async_insert: true })
+  .insert("events", [{ id: 1, kind: "click" }]);
+
+// Per-request settings & queryId overrides work on query(), queryAs(), exec(), export(), insert(), and batch()
+await db.insert("events", [{ id: 2, kind: "click" }], {
+  settings: { async_insert: true, wait_for_async_insert: true },
+  queryId: "ingest-batch-1",
+});
+
 // Non-owning close: closes only the scoped clone without tearing down db's pool
 await analytics.close();
 ```
+
+Client-scoped `settings` inherit into `Session` and `Tx`, merge with per-request `settings` (per-request wins), reject empty or reserved HTTP query parameter names (`query`, `database`, `session_*`, `param_*`), and are never emitted on `session_close=1`. `ResponseMeta.queryId` (and hook events) expose the resolved correlation ID, preferring any server-echoed `X-CoordinatorDB-Query-Id` header.
 
 ## Batch Inserts and File Formats
 
@@ -338,7 +429,7 @@ try {
   } else if (err instanceof ConstraintViolationError) {
     // 4000..4999 (CHECK, UNIQUE, FOREIGN KEY)
   } else if (err instanceof RateLimitError) {
-    // 1091 TOO_MANY_PARTS, 6000..6999, or HTTP 503/504
+    // 1091 TOO_MANY_PARTS, 6000..6999, or HTTP 503/504 (err.retryAfterMs parsed from Retry-After)
   } else if (err instanceof ClusterFailoverError) {
     // 5009/5010/5011
   } else if (err instanceof SqlError) {
@@ -350,6 +441,12 @@ try {
   }
 }
 ```
+
+### `Retry-After` & Health-Aware Failover Cooldown
+
+Server errors parse RFC 9110 `Retry-After` headers (delta-seconds or HTTP-date) into `CoordinatorError.retryAfterMs` (including `RateLimitError`). When `retry` (`RetryPolicy`) is enabled for safe read-only `GET` queries and `ping()`, backoff honors `Retry-After` bounded by `maxBackoffMs` and request timeout/abort signal.
+
+In multi-endpoint cluster mode, `failoverCooldownMs` (DSN `failover_cooldown`, default `5000` ms; `0` disables) skips cooled-down unhealthy nodes without wasted dials (extending to `Retry-After` when larger) and half-open probes the soonest-expiring endpoint when all nodes are in cooldown, while keeping stateful sessions strictly pinned to their owning node.
 
 ## Data Type Mapping
 

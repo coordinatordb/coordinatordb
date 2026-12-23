@@ -36,6 +36,7 @@ The Go, JavaScript / TypeScript, Rust, and PHP v2 SDKs implement a shared **Immu
   - `insert` — identifier-safe structured row inserts and raw formatted stream/file ingestion
   - `batch` — O(1)-memory chunked streaming batch builders (`Format::SqlValues` default, plus `TSV`)
   - `export` — streaming exports across all 23 built-in CoordinatorDB formats
+- **Safe Composable SQL Fragments / Builder**: build dynamic identifiers, `IN (...)` lists, optional `WHERE` clauses, and precedence-safe `AND`/`OR` trees without string concatenation or SQL injection risk — via `Sql::fragment` / `SqlFragment` (PHP), the ``sql`...` `` tagged template (JS/TS), `SQL` / `SQLFragment` / `NewSQLBuilder` (Go), and `SqlBuilder` / `SqlFragment` (Rust) — and pass them straight into `Executor` query methods.
 - **Health, sessions, and MVCC transactions**: `ping()` and `version()` on `Client`; scoped `session` and `transaction` helpers (with automatic `session_close=1`, commit/rollback, savepoints, and `TRANSACTION_CONFLICT` retries) alongside manual `openSession` and `beginTransaction` handles.
 - **Structured `ResponseMeta` and typed errors**: every execution result carries endpoint, latency, HTTP status, and transaction state metadata, and every server error classifies deterministically into typed error classes/variants (`Authentication`, `Permission`, `TransactionConflict`, `ConstraintViolation`, `RateLimit`, `ClusterFailover`, `Sql`, `Connection`, and local client errors).
 
