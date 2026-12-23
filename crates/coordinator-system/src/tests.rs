@@ -892,7 +892,7 @@ fn format_catalog_is_shared_filtered_and_projected() {
     let catalog = wide_catalog(0);
     let ctx = CountingContext::new(&catalog);
     let all_rows = scan(&ctx, "data_formats", &SystemFilter::all(), None);
-    assert_eq!(all_rows.len(), 22);
+    assert_eq!(all_rows.len(), 23);
     let rows = scan(
         &ctx,
         "data_formats",
