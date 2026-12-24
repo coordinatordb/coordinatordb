@@ -209,7 +209,7 @@ related:
 
 **Partition**: Physical slice of a `MergeColumns` table created by `PARTITION BY`. Parts and merges stay isolated per partition, enabling fast partition pruning and instant `DROP`, `DETACH`, `ATTACH`, and `MOVE PARTITION` operations. [More info](./sql/partitioning.mdx)
 
-**PITR (Point-in-Time Recovery)**: Restoring a database from an offline base backup plus a `<storage><recovery_journal>` replay up to any exact RFC 3339 or nanosecond timestamp (`coordinator-db restore --at`). [More info](./operations/storage/backup-and-restore.mdx)
+**PITR (Point-in-Time Recovery)**: Restoring a database from an offline base backup plus a `<storage><recovery_journal>` replay up to any exact RFC 3339 or nanosecond timestamp (`coordinatordb restore --at`). [More info](./operations/storage/backup-and-restore.mdx)
 
 **PIVOT / UNPIVOT**: `FROM`-clause tabular transformations that rotate unique row values into aggregated columns (`PIVOT`) or fold multiple columns into name/value rows (`UNPIVOT`). [More info](./sql/statements/pivot.mdx)
 

@@ -432,7 +432,7 @@ impl DatabaseDir {
     /**
      * Open or create a database directory in `path` using the default 1 GiB data segment size.
      *
-     * Sibling files such as `coordinator-db` or `config.xml` may coexist in the same directory.
+     * Sibling files such as `coordinatordb` or `config.xml` may coexist in the same directory.
      *
      * # Errors
      *

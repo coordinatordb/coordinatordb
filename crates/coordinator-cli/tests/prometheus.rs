@@ -19,7 +19,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const BINARY: &str = env!("CARGO_BIN_EXE_coordinator-db");
+const BINARY: &str = env!("CARGO_BIN_EXE_coordinatordb");
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn temp_directory(tag: &str) -> PathBuf {
@@ -81,7 +81,7 @@ impl PromServerInstance {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
-            .expect("spawn coordinator-db serve");
+            .expect("spawn coordinatordb serve");
 
         let stderr = child.stderr.take().unwrap();
         let (tx, rx) = mpsc::channel::<String>();
@@ -160,7 +160,7 @@ impl PromServerInstance {
             .arg("--query")
             .arg(sql)
             .output()
-            .expect("run coordinator-db --query")
+            .expect("run coordinatordb --query")
     }
 
     fn query_tcp_ok(&self, sql: &str) -> String {

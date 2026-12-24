@@ -2,7 +2,7 @@
   <!-- Storage paths, data segment sizing, optional PITR recovery journal,
        and named local disks, volumes, and policies. Relative paths start in
        this file's directory. When <data_dir> is omitted, database files live
-       directly beside the coordinator-db executable. -->
+       directly beside the coordinatordb executable. -->
   <storage>
     <!-- <data_dir>data</data_dir> -->
     <!-- Maximum size of each <db>-data-N.cdb segment file before creating the next one. -->

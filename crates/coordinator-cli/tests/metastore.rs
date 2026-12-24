@@ -1,6 +1,6 @@
 /*!
  * End-to-end multi-process TCP integration tests for the embedded Raft metastore
- * (`coordinator-db serve`): linearizable DDL across 3-node quorum, offline node catch-up,
+ * (`coordinatordb serve`): linearizable DDL across 3-node quorum, offline node catch-up,
  * `system.metastore`, dynamic `SYSTEM ADD NODE` / `SYSTEM REMOVE NODE`, and planned
  * `SYSTEM FAILOVER SHARD` with self-healing demotion.
  */
@@ -14,7 +14,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const BINARY: &str = env!("CARGO_BIN_EXE_coordinator-db");
+const BINARY: &str = env!("CARGO_BIN_EXE_coordinatordb");
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn temp_directory(tag: &str) -> PathBuf {
@@ -96,7 +96,7 @@ impl MetaNodeProcess {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
-            .expect("spawn coordinator-db serve");
+            .expect("spawn coordinatordb serve");
 
         let stderr = child.stderr.take().unwrap();
         let (tx, rx) = mpsc::channel::<String>();
@@ -143,7 +143,7 @@ impl MetaNodeProcess {
             .arg("--query")
             .arg(sql)
             .output()
-            .expect("run coordinator-db --query");
+            .expect("run coordinatordb --query");
         assert!(
             out.status.success(),
             "query `{sql}` failed on {}:\nstderr: {}",
@@ -162,16 +162,14 @@ impl MetaNodeProcess {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .expect("spawn coordinator-db client");
+            .expect("spawn coordinatordb client");
         child
             .stdin
             .take()
             .unwrap()
             .write_all(script.as_bytes())
             .unwrap();
-        let out = child
-            .wait_with_output()
-            .expect("wait coordinator-db client");
+        let out = child.wait_with_output().expect("wait coordinatordb client");
         assert!(
             out.status.success(),
             "script failed on {}:\nscript:\n{script}\nstdout:\n{}\nstderr:\n{}",
@@ -189,7 +187,7 @@ impl MetaNodeProcess {
             .arg("--query")
             .arg(sql)
             .output()
-            .expect("run coordinator-db --query");
+            .expect("run coordinatordb --query");
         assert!(
             !out.status.success(),
             "expected query `{sql}` to fail on {}, but it succeeded with stdout:\n{}",

@@ -1,6 +1,6 @@
 ---
 title: "Automate Pipelines with the CLI"
-description: "Script migrations, exports, and streaming imports with coordinator-db using connection URIs, --queries-file, -q, --format, shell pipes, and exit codes."
+description: "Script migrations, exports, and streaming imports with coordinatordb using connection URIs, --queries-file, -q, --format, shell pipes, and exit codes."
 language: en
 navigation:
   label: "Automate with the CLI"
@@ -8,21 +8,21 @@ navigation:
 
 # Automate Pipelines with the CLI
 
-In batch mode, `coordinator-db` writes connection messages to `stderr` and query output to `stdout` as plain `tsv` with no banners or timing footers.
+In batch mode, `coordinatordb` writes connection messages to `stderr` and query output to `stdout` as plain `tsv` with no banners or timing footers.
 
 ## Connect with Connection URIs
 
-Without a connection string, `coordinator-db` connects to `coordinatordb://default@127.0.0.1:24700/default`. For remote servers, pass a `coordinatordb://` URI with `tls=true`:
+Without a connection string, `coordinatordb` connects to `coordinatordb://default@127.0.0.1:24700/default`. For remote servers, pass a `coordinatordb://` URI with `tls=true`:
 
 ```bash
 # Public CA verification
-coordinator-db client \
+coordinatordb client \
   'coordinatordb://analyst@db.example.com:24700/analytics?tls=true' \
   --ask-password \
   -q "SELECT count() FROM orders"
 
 # Private / self-signed CA certificate
-coordinator-db \
+coordinatordb \
   'coordinatordb://analyst@db.example.com:24700/analytics?tls=true&tls_ca=/etc/coordinatordb/ca.pem' \
   --ask-password \
   -q "SELECT current_database()"
@@ -35,7 +35,7 @@ Use `--ask-password` (reads from `/dev/tty` without echo) instead of embedding p
 Repeat `-q` (`--query`) to run statements sequentially in one session (`USE`, `SET`, and `TEMPORARY` tables persist across `-q` flags):
 
 ```bash
-coordinator-db \
+coordinatordb \
   -q "CREATE TEMPORARY TABLE staging (id UInt64, amount Float64)" \
   -q "INSERT INTO staging VALUES (1, 49.5), (2, 120.0)" \
   -q "SELECT sum(amount) AS total FROM staging"
@@ -44,7 +44,7 @@ coordinator-db \
 Run SQL files with repeatable `--queries-file`:
 
 ```bash
-coordinator-db \
+coordinatordb \
   --queries-file ./migrations/001_schema.sql \
   --queries-file ./migrations/002_seed.sql
 ```
@@ -55,7 +55,7 @@ Pass any engine query setting as `--<setting_name> <value>`, and set `COORDINATO
 
 ```bash
 COORDINATOR_CLIENT_AGENT="nightly-export/1.0" \
-coordinator-db \
+coordinatordb \
   --max_workers 4 \
   --max_query_time 60 \
   --queries-file ./jobs/daily_rollup.sql
@@ -63,19 +63,19 @@ coordinator-db \
 
 ## Choose Output Formats with `--format` and `--vertical`
 
-`coordinator-db` supports 20 output formats. Override the batch default (`tsv`) with `--format` or `--vertical` (shorthand for `--format one_field_per_line`):
+`coordinatordb` supports 20 output formats. Override the batch default (`tsv`) with `--format` or `--vertical` (shorthand for `--format one_field_per_line`):
 
 ```bash
 # Pipe NDJSON into jq
-coordinator-db --format json_lines \
+coordinatordb --format json_lines \
   -q "SELECT id, total FROM orders ORDER BY id LIMIT 5" | jq '.total'
 
 # Export CSV with headers
-coordinator-db --format csv_with_column_names \
+coordinatordb --format csv_with_column_names \
   -q "SELECT * FROM orders ORDER BY id" > orders.csv
 
 # Export zstd-compressed Parquet
-coordinator-db --parquet_compression zstd --format parquet \
+coordinatordb --parquet_compression zstd --format parquet \
   -q "SELECT * FROM orders" > orders.parquet
 ```
 
@@ -86,11 +86,11 @@ Only `table`, `tsv`, `one_field_per_line`, `json_lines`, and `chart` can print d
 Pipe text or binary payloads directly into `INSERT ... FORMAT`:
 
 ```bash
-cat new_orders.csv | coordinator-db -q "INSERT INTO orders FORMAT csv_with_column_names"
+cat new_orders.csv | coordinatordb -q "INSERT INTO orders FORMAT csv_with_column_names"
 
-cat archive.parquet | coordinator-db -q "INSERT INTO orders FORMAT parquet"
+cat archive.parquet | coordinatordb -q "INSERT INTO orders FORMAT parquet"
 
-printf 'SELECT count() FROM orders;\nSELECT max(total) FROM orders;\n' | coordinator-db client
+printf 'SELECT count() FROM orders;\nSELECT max(total) FROM orders;\n' | coordinatordb client
 ```
 
 ## Exit Codes
@@ -108,10 +108,10 @@ set -euo pipefail
 
 URI="coordinatordb://etl@127.0.0.1:24700/analytics"
 
-cat ./incoming/orders.jsonl | coordinator-db "$URI" \
+cat ./incoming/orders.jsonl | coordinatordb "$URI" \
   -q "INSERT INTO orders FORMAT json_lines"
 
-coordinator-db "$URI" --format csv_with_column_names \
+coordinatordb "$URI" --format csv_with_column_names \
   -q "SELECT region, sum(total) AS revenue FROM orders GROUP BY region ORDER BY region" \
   > ./reports/revenue.csv
 ```

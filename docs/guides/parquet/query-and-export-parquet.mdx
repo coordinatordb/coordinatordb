@@ -77,7 +77,7 @@ FROM file('exports/orders_*.parquet');
 Or stream a local file via CLI stdin:
 
 ```bash
-cat orders.parquet | coordinator-db --query "INSERT INTO orders FORMAT parquet"
+cat orders.parquet | coordinatordb --query "INSERT INTO orders FORMAT parquet"
 ```
 
 > `url()` reads remote `parquet` files over HTTP(S) using `Range` requests with column projection pushdown (falling back to a temporary spool bounded by `max_input_temp_file_bytes` when the server does not support byte ranges).
@@ -86,12 +86,12 @@ cat orders.parquet | coordinator-db --query "INSERT INTO orders FORMAT parquet"
 
 ```bash
 # Export query results
-coordinator-db --query \
+coordinatordb --query \
   "SELECT id, customer, amount FROM orders ORDER BY id FORMAT parquet" \
   > orders.parquet
 
 # Convert JSON Lines directly to Parquet
-coordinator-db --query \
+coordinatordb --query \
   "SELECT * FROM file('events.jsonl.zst') FORMAT parquet" \
   > events.parquet
 ```

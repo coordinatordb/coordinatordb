@@ -14,22 +14,22 @@ navigation:
 
     ```bash
     curl -fsSL https://coordinatordb.com/install | bash
-    sudo mkdir -p /usr/local/bin && sudo mv coordinator-db /usr/local/bin/
-    coordinator-db --version
+    sudo mkdir -p /usr/local/bin && sudo mv coordinatordb /usr/local/bin/
+    coordinatordb --version
     ```
 
     Start the server (foreground or background daemon) and connect:
 
     ```bash
-    coordinator-db serve --path ./my-db
+    coordinatordb serve --path ./my-db
 
     # Or run as a background daemon
-    coordinator-db start --path ./my-db
-    coordinator-db status --path ./my-db
-    coordinator-db stop --path ./my-db
+    coordinatordb start --path ./my-db
+    coordinatordb status --path ./my-db
+    coordinatordb stop --path ./my-db
 
     # Connect via CLI or HTTP
-    coordinator-db client
+    coordinatordb client
     curl -sS 'http://127.0.0.1:24702/' -d "SELECT version()"
     ```
 
@@ -38,7 +38,7 @@ navigation:
     Re-run the download and move commands to upgrade. To uninstall:
 
     ```bash
-    sudo rm /usr/local/bin/coordinator-db
+    sudo rm /usr/local/bin/coordinatordb
     ```
   </Tab>
 
@@ -53,13 +53,13 @@ navigation:
       coordinatordb/coordinatordb:latest
 
     docker ps --filter name=coordinatordb
-    docker exec -it coordinatordb coordinator-db client
+    docker exec -it coordinatordb coordinatordb client
     ```
 
-    Or query over native TCP from a host `coordinator-db` CLI:
+    Or query over native TCP from a host `coordinatordb` CLI:
 
     ```bash
-    coordinator-db --tcp 'coordinatordb://default@127.0.0.1:24700/default' --query "SELECT version()"
+    coordinatordb --tcp 'coordinatordb://default@127.0.0.1:24700/default' --query "SELECT version()"
     ```
 
     See [Install with Docker](./docker.mdx) for pinned tags, GHCR mirrors, `--network host`, and mounting `config.xml` / `users.xml`.
@@ -70,15 +70,15 @@ navigation:
 
     ```bash
     brew install coordinatordb/tap/coordinatordb
-    coordinator-db --version
+    coordinatordb --version
     ```
 
     Start the server and connect:
 
     ```bash
-    coordinator-db serve --path ./my-db
-    # Or background daemon: coordinator-db start|status|stop --path ./my-db
-    coordinator-db client
+    coordinatordb serve --path ./my-db
+    # Or background daemon: coordinatordb start|status|stop --path ./my-db
+    coordinatordb client
     ```
 
     ### Update or Remove

@@ -2,10 +2,10 @@
 
 **[Documentation](https://coordinatordb.com/) · [GitHub](https://github.com/coordinatordb/coordinatordb) · [Releases](https://github.com/coordinatordb/coordinatordb/releases) · [Benchmarks](https://coordinatordb.com/docs/dev/benchmarks) · [Elastic License 2.0](https://github.com/coordinatordb/coordinatordb/blob/main/LICENSE)**
 
-**CoordinatorDB** is a high-performance **columnar SQL database written in Rust** for trillion-scale analytics, native **BM25 full-text search**, **HNSW vector & hybrid search** (`rrf_score()`), and direct **Parquet / Arrow / CSV / JSON Lines / S3 / R2** queries — shipped in one single `coordinator-db` binary with minimal RAM usage and automatic disk spilling.
+**CoordinatorDB** is a high-performance **columnar SQL database written in Rust** for trillion-scale analytics, native **BM25 full-text search**, **HNSW vector & hybrid search** (`rrf_score()`), and direct **Parquet / Arrow / CSV / JSON Lines / S3 / R2** queries — shipped in one single `coordinatordb` binary with minimal RAM usage and automatic disk spilling.
 
 - **Platforms:** `linux/amd64` and `linux/arm64`
-- **Runtime:** minimal distroless Wolfi/glibc runtime (`cgr.dev/chainguard/glibc-dynamic`), non-root `UID 10001`, built-in `coordinator-db ping` `HEALTHCHECK` (no shell or `curl`)
+- **Runtime:** minimal distroless Wolfi/glibc runtime (`cgr.dev/chainguard/glibc-dynamic`), non-root `UID 10001`, built-in `coordinatordb ping` `HEALTHCHECK` (no shell or `curl`)
 - **GHCR mirror:** `ghcr.io/coordinatordb/coordinatordb`
 
 ---
@@ -25,7 +25,7 @@ docker run -d \
 Connect with the built-in interactive SQL console:
 
 ```bash
-docker exec -it coordinatordb coordinator-db client
+docker exec -it coordinatordb coordinatordb client
 ```
 
 Run your first query:
@@ -48,10 +48,10 @@ GROUP BY kind
 ORDER BY kind;
 ```
 
-Or connect from a host `coordinator-db` CLI over native TCP:
+Or connect from a host `coordinatordb` CLI over native TCP:
 
 ```bash
-coordinator-db \
+coordinatordb \
   --tcp 'coordinatordb://default@127.0.0.1:24700/default' \
   --query "SELECT 1"
 ```
@@ -73,7 +73,7 @@ services:
       # - ./config.xml:/etc/coordinatordb/config.xml:ro
       # - ./users.xml:/etc/coordinatordb/users.xml:ro
     healthcheck:
-      test: ["CMD", "/usr/local/bin/coordinator-db", "ping", "--config", "/etc/coordinatordb/config.xml", "--timeout", "3"]
+      test: ["CMD", "/usr/local/bin/coordinatordb", "ping", "--config", "/etc/coordinatordb/config.xml", "--timeout", "3"]
       interval: 15s
       timeout: 3s
       retries: 3
@@ -89,7 +89,7 @@ volumes:
 
 | Target | Purpose |
 | --- | --- |
-| `24700` (`0.0.0.0`) | Native TCP / TLS binary protocol (`coordinator-db client`, transactions, `PREPARE`) |
+| `24700` (`0.0.0.0`) | Native TCP / TLS binary protocol (`coordinatordb client`, transactions, `PREPARE`) |
 | `24702` (`127.0.0.1`) | Loopback-only HTTP SQL API and Playground (`/play`); put an HTTPS reverse proxy sidecar in front or use `network_mode: host` on Linux |
 | `/var/lib/coordinatordb` | Persistent data volume (`.cdb` columnar containers and Raft metastore) |
 | `/etc/coordinatordb/config.xml` | Server configuration (mount read-only to override) |

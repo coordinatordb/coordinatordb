@@ -62,7 +62,7 @@ pub(crate) enum ParticipantTxState {
     },
 }
 
-/** Shared participant transaction hub owned by one `coordinator-db serve` process. */
+/** Shared participant transaction hub owned by one `coordinatordb serve` process. */
 pub(crate) struct ParticipantTxHub {
     context: Arc<ServerContext>,
     entries: Mutex<HashMap<u128, Arc<Mutex<ParticipantTxState>>>>,

@@ -659,10 +659,10 @@ fn a_file_or_corrupt_primary_db_is_not_a_database() {
     assert_eq!(err.error_code(), ErrorCode::FormatError);
     assert_eq!(err.message(), "Not a server data directory");
 
-    // Sibling files (like coordinator-db or cdb-client-history) may coexist in the database dir.
+    // Sibling files (like coordinatordb or cdb-client-history) may coexist in the database dir.
     let dir = tmp.0.join("coexist");
     std::fs::create_dir(&dir).unwrap();
-    std::fs::write(dir.join("coordinator-db"), b"binary").unwrap();
+    std::fs::write(dir.join("coordinatordb"), b"binary").unwrap();
     let db = DatabaseDir::open(&dir).unwrap();
     assert!(dir.join(PRIMARY_DB_FILE).is_file());
     drop(db);

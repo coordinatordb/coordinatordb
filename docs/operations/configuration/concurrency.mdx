@@ -15,7 +15,7 @@ CoordinatorDB supports many concurrent readers and writers in one server process
 Only **one** OS process can open a data directory at a time. When CoordinatorDB starts, it acquires an exclusive OS <Tooltip headline="flock" tip="An operating-system advisory file lock held directly on system-head.cdb (there is no separate LOCK file).">`flock`</Tooltip> on `system-head.cdb`.
 
 - All TCP sessions, HTTP requests, and background merges inside that server process share one catalog, cache pool, and snapshot manager.
-- Starting a second process (another `coordinator-db serve` or an offline `coordinator-db backup`) against the same directory fails immediately with `DATABASE_IN_USE` (`3002`). Stop the server before running offline backup or restore.
+- Starting a second process (another `coordinatordb serve` or an offline `coordinatordb backup`) against the same directory fails immediately with `DATABASE_IN_USE` (`3002`). Stop the server before running offline backup or restore.
 
 ## Snapshot Isolation and Transactions
 

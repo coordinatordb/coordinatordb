@@ -45,7 +45,7 @@ LIMIT 10;
 Stream a `.values` file or generated tuple list via CLI stdin or HTTP POST:
 
 ```bash
-cat seed_rows.values | coordinator-db --query "INSERT INTO users FORMAT sql_values"
+cat seed_rows.values | coordinatordb --query "INSERT INTO users FORMAT sql_values"
 ```
 
 ```bash

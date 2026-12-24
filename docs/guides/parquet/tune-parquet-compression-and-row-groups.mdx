@@ -34,7 +34,7 @@ FORMAT parquet;
 ```
 
 ```bash
-coordinator-db --parquet_compression zstd \
+coordinatordb --parquet_compression zstd \
   --query "SELECT * FROM orders ORDER BY id FORMAT parquet" \
   > orders.parquet
 ```
@@ -47,7 +47,7 @@ CoordinatorDB flushes a new row group when **either** `parquet_rows_per_group` o
 - **Smaller row groups** (for example, `100000` rows or `67108864` bytes / `64 MiB`) reduce downstream reader memory usage and improve row-group filtering.
 
 ```bash
-coordinator-db --query \
+coordinatordb --query \
   "SELECT *
    FROM orders
    ORDER BY id
@@ -63,7 +63,7 @@ coordinator-db --query \
 Because Parquet stores its schema and offsets in a trailing footer, streaming a `.parquet` file over CLI stdin or HTTP POST — or reading an outer-compressed `.parquet.gz` / `.parquet.zst` file — spools bytes to a temporary file capped at `max_input_temp_file_bytes` (default `1 GiB`). Raise the limit (or set `0` for unlimited) for larger streams:
 
 ```bash
-cat huge_orders.parquet | coordinator-db --query \
+cat huge_orders.parquet | coordinatordb --query \
   "INSERT INTO orders
    SETTINGS max_input_temp_file_bytes = 4294967296
    FORMAT parquet"

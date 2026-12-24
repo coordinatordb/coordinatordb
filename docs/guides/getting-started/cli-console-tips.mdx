@@ -1,6 +1,6 @@
 ---
 title: "CLI Console Tips and Shortcuts"
-description: "Work faster in coordinator-db client with multiline mode, vertical output, file imports, output formats, and SQL command history."
+description: "Work faster in coordinatordb client with multiline mode, vertical output, file imports, output formats, and SQL command history."
 language: en
 navigation:
   label: "CLI Console Tips"
@@ -13,7 +13,7 @@ navigation:
 By default, `Enter` submits the current line (end a line with `\` to continue). Start with `-m` (`--multiline`) to insert newlines with `Enter` and submit on `;`, `\G`, or `\G;`:
 
 ```bash
-coordinator-db client -m
+coordinatordb client -m
 ```
 
 ```text
@@ -68,13 +68,13 @@ Interactive sessions default to `table`; batch mode (`--query`, `--queries-file`
 
 ```bash
 # Stream JSON Lines into jq
-coordinator-db --format json_lines --query "SELECT id, email FROM users ORDER BY id" | jq .
+coordinatordb --format json_lines --query "SELECT id, email FROM users ORDER BY id" | jq .
 
 # Export CSV with a header row
-coordinator-db --format csv_with_column_names --query "SELECT * FROM users ORDER BY id" > users.csv
+coordinatordb --format csv_with_column_names --query "SELECT * FROM users ORDER BY id" > users.csv
 
 # Export Parquet with zstd compression
-coordinator-db --parquet_compression zstd --format parquet --query "SELECT * FROM users" > users.parquet
+coordinatordb --parquet_compression zstd --format parquet --query "SELECT * FROM users" > users.parquet
 ```
 
 Only five formats (`table`, `tsv`, `one_field_per_line`, `json_lines`, and `chart`) can print directly to a terminal. Other formats require redirecting `stdout` to a file or pipe.

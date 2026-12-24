@@ -97,14 +97,14 @@ Configure PEM TLS certificates for native TCP and JSON Lines audit logging (reco
 </coordinator>
 ```
 
-Restart `coordinator-db serve` to load the new security settings.
+Restart `coordinatordb serve` to load the new security settings.
 
 ## 4. Connect Over TLS
 
 Use `--ask-password` with the CLI to avoid storing passwords in shell history:
 
 ```bash
-coordinator-db client \
+coordinatordb client \
   'coordinatordb://analyst@db.example.com:24700/analytics?tls=true' \
   --ask-password
 ```

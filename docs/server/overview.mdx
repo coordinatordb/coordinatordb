@@ -8,18 +8,18 @@ navigation:
 
 # Server Overview
 
-`coordinator-db serve` runs CoordinatorDB as a standalone server or cluster node over an exclusively locked data directory. A single process serves native TCP, HTTP SQL, inter-shard cluster/Raft RPCs, the browser Playground, and an optional dedicated Prometheus `/metrics` exporter on a shared async I/O runtime, bounded SQL worker pool, catalog, memory tracker, and background merge pool.
+`coordinatordb serve` runs CoordinatorDB as a standalone server or cluster node over an exclusively locked data directory. A single process serves native TCP, HTTP SQL, inter-shard cluster/Raft RPCs, the browser Playground, and an optional dedicated Prometheus `/metrics` exporter on a shared async I/O runtime, bounded SQL worker pool, catalog, memory tracker, and background merge pool.
 
 ## Starting the Server
 
 ```bash
 # Foreground (systemd, Docker, local development)
-coordinator-db serve
+coordinatordb serve
 
 # Background daemon (Linux and macOS)
-coordinator-db start --path ./my-db
-coordinator-db status --path ./my-db
-coordinator-db stop --path ./my-db
+coordinatordb start --path ./my-db
+coordinatordb status --path ./my-db
+coordinatordb stop --path ./my-db
 ```
 
 Verify and query:
@@ -27,7 +27,7 @@ Verify and query:
 ```bash
 curl -s http://127.0.0.1:24702/ping
 curl -s 'http://127.0.0.1:24702/?query=SELECT+1+%2B+1'
-coordinator-db --query "SELECT 1 + 1"
+coordinatordb --query "SELECT 1 + 1"
 ```
 
 ## Listeners

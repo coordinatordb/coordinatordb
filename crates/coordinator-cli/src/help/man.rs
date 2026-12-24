@@ -9,7 +9,7 @@
  * # Examples
  *
  * ```text
- * USE(sql)                     coordinator-db Manual                      USE(sql)
+ * USE(sql)                     coordinatordb Manual                      USE(sql)
  *
  * NAME
  *        USE - set the current database
@@ -21,7 +21,7 @@
  * SEE ALSO
  *        CREATE DATABASE(sql), SHOW(sql), SELECT(sql)
  *
- * coordinator-db 0.1.0                                                    USE(sql)
+ * coordinatordb 0.1.0                                                    USE(sql)
  * ```
  */
 
@@ -132,7 +132,7 @@ pub fn page_text(page: &Page, style: Style) -> String {
  * # Examples
  *
  * ```text
- * coordinator-db Manual
+ * coordinatordb Manual
  *
  * Console commands
  *        exit            leave the console
@@ -192,8 +192,8 @@ fn heading(text: &mut String, title: &str, style: Style) {
  * # Examples
  *
  * ```text
- * frame("COMMIT(sql)", "coordinator-db Manual", "COMMIT(sql)")
- *     -> "COMMIT(sql)                  coordinator-db Manual                   COMMIT(sql)"
+ * frame("COMMIT(sql)", "coordinatordb Manual", "COMMIT(sql)")
+ *     -> "COMMIT(sql)                  coordinatordb Manual                   COMMIT(sql)"
  * ```
  */
 fn frame(left: &str, center: &str, right: &str) -> String {

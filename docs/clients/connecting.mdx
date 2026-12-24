@@ -33,16 +33,16 @@ Omitting the URI connects to `coordinatordb://default@127.0.0.1:24700/default`.
 
 ```bash
 # Default local server
-coordinator-db client
+coordinatordb client
 
 # Specific host, port, user, and database (prompts for password safely)
-coordinator-db client 'coordinatordb://analyst@db.example.com:24700/analytics' --ask-password
+coordinatordb client 'coordinatordb://analyst@db.example.com:24700/analytics' --ask-password
 
 # Native TLS verified with public root CAs
-coordinator-db client 'coordinatordb://analyst@db.example.com:24700/analytics?tls=true' --ask-password
+coordinatordb client 'coordinatordb://analyst@db.example.com:24700/analytics?tls=true' --ask-password
 
 # Native TLS verified with a custom CA certificate
-coordinator-db client 'coordinatordb://analyst@127.0.0.1:24700/default?tls=true&tls_ca=/etc/coordinatordb/ca.pem' --ask-password
+coordinatordb client 'coordinatordb://analyst@127.0.0.1:24700/default?tls=true&tls_ca=/etc/coordinatordb/ca.pem' --ask-password
 ```
 
 ## Connecting over HTTP

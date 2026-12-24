@@ -43,7 +43,7 @@ helm test coordinatordb -n coordinatordb
 Open an interactive CLI inside pod `0`:
 
 ```bash
-kubectl exec -it -n coordinatordb coordinatordb-0 -c coordinatordb -- coordinator-db client
+kubectl exec -it -n coordinatordb coordinatordb-0 -c coordinatordb -- coordinatordb client
 ```
 
 ## 2. RBAC (`users.xml`), TLS, and Memory Limits
@@ -194,7 +194,7 @@ Check cluster state:
 
 ```bash
 kubectl exec -n coordinatordb coordinatordb-0 -c coordinatordb -- \
-  coordinator-db --query "SELECT shard_id, node_id, address, role, is_alive, metastore_role FROM system.nodes ORDER BY node_id"
+  coordinatordb --query "SELECT shard_id, node_id, address, role, is_alive, metastore_role FROM system.nodes ORDER BY node_id"
 ```
 
 ## 5. S3 / R2 Cold Storage Tiering

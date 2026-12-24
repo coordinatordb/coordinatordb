@@ -1,5 +1,5 @@
 /*!
- * The server configuration: the XML file `coordinator-db serve` reads once at startup,
+ * The server configuration: the XML file `coordinatordb serve` reads once at startup,
  * `--config PATH`, or else `config.xml` in the current directory or next to the
  * executable, whichever exists first.
  *

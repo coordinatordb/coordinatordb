@@ -27,10 +27,10 @@ FROM file('orders.native');
 
 ```bash
 # Export
-coordinator-db --query "SELECT * FROM orders ORDER BY id FORMAT binary_column_blocks" > orders.native
+coordinatordb --query "SELECT * FROM orders ORDER BY id FORMAT binary_column_blocks" > orders.native
 
 # Reload
-cat orders.native | coordinator-db --query "INSERT INTO orders FORMAT binary_column_blocks"
+cat orders.native | coordinatordb --query "INSERT INTO orders FORMAT binary_column_blocks"
 ```
 
 Over HTTP `POST`:
@@ -45,11 +45,11 @@ curl -X POST --data-binary @orders.native \
 Because `binary_column_blocks` is uncompressed on the wire, pipe through `zstd` for network transfers:
 
 ```bash
-coordinator-db --host 10.0.0.10 \
+coordinatordb --host 10.0.0.10 \
   --query "SELECT * FROM orders WHERE order_date >= '2026-04-01' FORMAT binary_column_blocks" \
   | zstd -3 \
   | zstdcat \
-  | coordinator-db --host 10.0.0.20 \
+  | coordinatordb --host 10.0.0.20 \
     --query "INSERT INTO orders FORMAT binary_column_blocks"
 ```
 

@@ -1,5 +1,5 @@
 ---
-title: "Which ports and endpoints does coordinator-db serve expose?"
+title: "Which ports and endpoints does coordinatordb serve expose?"
 description: "Summary of CoordinatorDB's default native TCP port (24700), loopback HTTP SQL API and Playground port (24702), and the /ping health check."
 language: en
 kbCategory: setup
@@ -7,13 +7,13 @@ navigation:
   label: "Default ports and endpoints"
 ---
 
-# Which ports and endpoints does `coordinator-db serve` expose?
+# Which ports and endpoints does `coordinatordb serve` expose?
 
-A single `coordinator-db serve` binary exposes two listeners by default:
+A single `coordinatordb serve` binary exposes two listeners by default:
 
 | Listener | Default Address | Purpose |
 | --- | --- | --- |
-| Native TCP | `127.0.0.1:24700` | Binary wire protocol for `coordinator-db client`, inter-shard RPCs, and native TLS (`<native>` in `config.xml`). |
+| Native TCP | `127.0.0.1:24700` | Binary wire protocol for `coordinatordb client`, inter-shard RPCs, and native TLS (`<native>` in `config.xml`). |
 | HTTP / Playground | `127.0.0.1:24702` | Loopback-only HTTP/1.1 SQL API (`/`), unauthenticated health check (`/ping`), and built-in Browser Playground (`/play`). |
 
 ## Quick verification commands
@@ -27,7 +27,7 @@ curl -s http://127.0.0.1:24702/ping
 Run a quick SQL query from the CLI:
 
 ```bash
-coordinator-db coordinatordb://127.0.0.1:24700 --query "SELECT 1"
+coordinatordb coordinatordb://127.0.0.1:24700 --query "SELECT 1"
 ```
 
 Open the Browser Playground locally at `http://127.0.0.1:24702/play` (disable it in production via `<http><playground><enabled>false</enabled></playground></http>`).

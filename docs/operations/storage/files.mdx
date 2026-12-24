@@ -45,6 +45,6 @@ When extra local `<storage><disks>` are configured in `config.xml`, each disk st
 
 ## Lifecycle Notes
 
-- **Do not edit or delete `.cdb` files manually** while CoordinatorDB is running. Use SQL (`DROP TABLE`, `DROP DATABASE`, `TRUNCATE TABLE`, `OPTIMIZE TABLE`) or `coordinator-db backup` / `restore`.
+- **Do not edit or delete `.cdb` files manually** while CoordinatorDB is running. Use SQL (`DROP TABLE`, `DROP DATABASE`, `TRUNCATE TABLE`, `OPTIMIZE TABLE`) or `coordinatordb backup` / `restore`.
 - `DROP DATABASE` removes `<db>-head.cdb` and `<db>-data-N.cdb` automatically once active readers finish.
 - Table storage is keyed by immutable table UUID, so `RENAME TABLE` updates metadata without rewriting table data.

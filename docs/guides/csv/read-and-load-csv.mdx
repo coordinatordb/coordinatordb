@@ -83,10 +83,10 @@ With `csv_with_column_names`, columns are matched by header name regardless of c
 
 ## Load a Local File via CLI or HTTP
 
-Pipe a local file into `coordinator-db` stdin or POST it over HTTP:
+Pipe a local file into `coordinatordb` stdin or POST it over HTTP:
 
 ```bash
-cat orders.csv | coordinator-db --query "INSERT INTO orders FORMAT csv_with_column_names"
+cat orders.csv | coordinatordb --query "INSERT INTO orders FORMAT csv_with_column_names"
 ```
 
 ```bash

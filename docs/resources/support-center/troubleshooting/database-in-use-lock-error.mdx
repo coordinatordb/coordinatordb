@@ -11,12 +11,12 @@ navigation:
 
 ## Common causes
 
-- Another `coordinator-db serve` instance is already running against the same `--path` / `<storage><data_dir>`.
-- An offline `coordinator-db backup` or `coordinator-db restore` command is currently running against that directory.
+- Another `coordinatordb serve` instance is already running against the same `--path` / `<storage><data_dir>`.
+- An offline `coordinatordb backup` or `coordinatordb restore` command is currently running against that directory.
 
 ## How to resolve safely
 
-1. Check for existing `coordinator-db` processes pointing at the data directory and stop them cleanly (`SIGTERM`).
+1. Check for existing `coordinatordb` processes pointing at the data directory and stop them cleanly (`SIGTERM`).
 2. Never run two server processes against the same data directory — use separate `--path` directories or configure a cluster instead.
 3. **Never delete `system-head.cdb`**: it is the live system metadata container, not a temporary lock file. Deleting it destroys the database catalog metadata.
 

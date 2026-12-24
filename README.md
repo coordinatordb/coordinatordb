@@ -19,7 +19,7 @@
 
 **CoordinatorDB** is a **columnar SQL database** written in Rust to store and query **trillions of records** with sub-millisecond latency on modest hardware.
 
-The entire database ships as **one executable file (`coordinator-db`)** with no external runtime, installers, or background dependencies. Run it as a **standalone server** for teams and services, or scale it out into a multi-node cluster.
+The entire database ships as **one executable file (`coordinatordb`)** with no external runtime, installers, or background dependencies. Run it as a **standalone server** for teams and services, or scale it out into a multi-node cluster.
 
 Every layer is engineered for speed and low memory: vectorized parallel block execution scans and sums 100,000,000 rows in **23.9 ms** and joins 100,000,000 rows in **40.8 ms**, while strict RAM budgets and automatic disk spilling keep heavy workloads fast and OOM-free. See [Benchmarks](#benchmarks), [benchmark docs](https://coordinatordb.com/docs/dev/benchmarks), and the [Benchmark Guide](benchmarks/README.md).
 
@@ -39,19 +39,19 @@ Every layer is engineered for speed and low memory: vectorized parallel block ex
 
 ### Install and Run Server
 
-Download the single `coordinator-db` binary (macOS & Linux) and start a local database:
+Download the single `coordinatordb` binary (macOS & Linux) and start a local database:
 
 ```bash
 curl -fsSL https://coordinatordb.com/install | bash
-./coordinator-db serve --path ./my-db
+./coordinatordb serve --path ./my-db
 ```
 
 To keep it running in the background after closing your terminal (Linux & macOS):
 
 ```bash
-./coordinator-db start --path ./my-db
-./coordinator-db status --path ./my-db
-./coordinator-db stop --path ./my-db
+./coordinatordb start --path ./my-db
+./coordinatordb status --path ./my-db
+./coordinatordb stop --path ./my-db
 ```
 
 Or run via Docker (Docker Hub or `ghcr.io/coordinatordb/coordinatordb:latest`):
@@ -67,13 +67,13 @@ Or install via [Homebrew](https://github.com/coordinatordb/homebrew-tap) (macOS 
 ```bash
 # Homebrew
 brew install coordinatordb/tap/coordinatordb
-coordinator-db serve --path ./my-db
+coordinatordb serve --path ./my-db
 
 # Kubernetes (Helm)
 helm install coordinatordb oci://ghcr.io/coordinatordb/charts/coordinatordb --namespace coordinatordb --create-namespace
 ```
 
-Connect with the built-in SQL console (`./coordinator-db client`), open the Browser Playground at `http://127.0.0.1:24702/play`, or query over HTTP:
+Connect with the built-in SQL console (`./coordinatordb client`), open the Browser Playground at `http://127.0.0.1:24702/play`, or query over HTTP:
 
 ```sql
 CREATE TABLE events (
@@ -150,7 +150,7 @@ CoordinatorDB is built from the ground up for low-latency analytical SQL:
 
 ### Single Executable File
 
-Everything lives inside one `coordinator-db` file: the SQL engine, server, native TCP and HTTP interfaces, interactive CLI, browser Playground, and offline backup/PITR tools. Copy one file to any server or laptop and start querying immediately.
+Everything lives inside one `coordinatordb` file: the SQL engine, server, native TCP and HTTP interfaces, interactive CLI, browser Playground, and offline backup/PITR tools. Copy one file to any server or laptop and start querying immediately.
 
 ### Minimal Memory Footprint
 
@@ -174,7 +174,7 @@ The [`MergeColumns`](https://coordinatordb.com/docs/sql/table-engines) storage e
 
 ### Native TCP & CLI
 
-Stateful sessions over a binary protocol on port `24700` with optional TLS, supporting `USE`, `SET`, temporary tables, prepared statements, and multi-statement transactions. Use `coordinator-db client` interactively or automate scripts with `coordinatordb://` URIs. See [CLI Overview](https://coordinatordb.com/docs/clients/cli/overview) and [Wire Protocol](https://coordinatordb.com/docs/server/protocol).
+Stateful sessions over a binary protocol on port `24700` with optional TLS, supporting `USE`, `SET`, temporary tables, prepared statements, and multi-statement transactions. Use `coordinatordb client` interactively or automate scripts with `coordinatordb://` URIs. See [CLI Overview](https://coordinatordb.com/docs/clients/cli/overview) and [Wire Protocol](https://coordinatordb.com/docs/server/protocol).
 
 ### HTTP API
 
@@ -182,7 +182,7 @@ Stateless SQL over HTTP/1.1 (`127.0.0.1:24702`) with query parameters, streaming
 
 ### Browser Playground
 
-Every `coordinator-db serve` instance serves a built-in web SQL console at `http://127.0.0.1:24702/play` with syntax highlighting, autocomplete, persistent tab sessions, and drag-and-drop file import. See [Browser Playground](https://coordinatordb.com/docs/server/playground).
+Every `coordinatordb serve` instance serves a built-in web SQL console at `http://127.0.0.1:24702/play` with syntax highlighting, autocomplete, persistent tab sessions, and drag-and-drop file import. See [Browser Playground](https://coordinatordb.com/docs/server/playground).
 
 ### Go Client & `database/sql` Driver
 
@@ -230,7 +230,7 @@ Building from source requires a current stable Rust toolchain (`cargo` and `rust
 # Install Playground frontend dependencies
 npm --prefix crates/coordinator-playground/web ci
 
-# Build Playground assets and release binary (target/release/coordinator-db)
+# Build Playground assets and release binary (target/release/coordinatordb)
 ./scripts/build.sh
 
 # Run the full test suite

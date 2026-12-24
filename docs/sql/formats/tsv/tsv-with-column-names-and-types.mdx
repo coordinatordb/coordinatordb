@@ -40,13 +40,13 @@ FROM format(
 ### Inserting Data
 
 ```bash
-cat users_typed.tsv | coordinator-db --query "INSERT INTO users FORMAT tsv_with_column_names_and_types"
+cat users_typed.tsv | coordinatordb --query "INSERT INTO users FORMAT tsv_with_column_names_and_types"
 ```
 
 ### Exporting Data
 
 ```bash
-coordinator-db --query "SELECT id, name FROM users ORDER BY id FORMAT tsv_with_column_names_and_types" > users_typed.tsv
+coordinatordb --query "SELECT id, name FROM users ORDER BY id FORMAT tsv_with_column_names_and_types" > users_typed.tsv
 ```
 
 Example output:

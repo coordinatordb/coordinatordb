@@ -25,21 +25,21 @@ Restart the server after editing `config.xml`.
 
 ## 2. Take a Base Backup
 
-Stop `coordinator-db serve` so the backup captures a checkpointed image, then run `coordinator-db backup` into a new directory:
+Stop `coordinatordb serve` so the backup captures a checkpointed image, then run `coordinatordb backup` into a new directory:
 
 ```bash
 # Single-disk server
-coordinator-db backup \
+coordinatordb backup \
   --path /var/lib/coordinatordb/data \
   --to /backups/2026-12-19
 
 # Multi-disk or S3/R2 server (self-contained local backup; downloads live blobs with CRC32C checks)
-coordinator-db backup \
+coordinatordb backup \
   --config /etc/coordinatordb/config.xml \
   --to /backups/2026-12-19
 
 # Large S3/R2 server (server-side CopyObject into an isolated prefix, zero host blob traffic)
-coordinator-db backup \
+coordinatordb backup \
   --config /etc/coordinatordb/config.xml \
   --to /backups/2026-12-19 \
   --remote-prefix backups/2026-12-19
@@ -48,14 +48,14 @@ coordinator-db backup \
 - **Incremental backups**: pass `--base-backup /backups/2026-12-18` to hard-link (local mode) or reuse (remote mode) unchanged immutable blobs.
 - **Cross-bucket backups**: pass `--remote-connection <connection_name>` referencing a writable `<connection>` in `config.xml`.
 
-Restart `coordinator-db serve` after the backup completes. Subsequent merges, `DROP TABLE`, or remote GC do not affect the backup because live blobs are copied out of the live prefix.
+Restart `coordinatordb serve` after the backup completes. Subsequent merges, `DROP TABLE`, or remote GC do not affect the backup because live blobs are copied out of the live prefix.
 
 ## 3. Restore from a Backup
 
 Restore onto an empty directory:
 
 ```bash
-coordinator-db restore \
+coordinatordb restore \
   --from /backups/2026-12-19 \
   --path /var/lib/coordinatordb/restored
 ```
@@ -63,7 +63,7 @@ coordinator-db restore \
 For multi-disk or S3/R2 backups, pass `--config`. When restoring alongside a running S3/R2 server, pass `--remote-prefix` (or a config with a distinct `<prefix>`) so restored blobs stay isolated from live data:
 
 ```bash
-coordinator-db restore \
+coordinatordb restore \
   --from /backups/2026-12-19 \
   --path /var/lib/coordinatordb/restored \
   --config /etc/coordinatordb/config.xml \
@@ -75,7 +75,7 @@ coordinator-db restore \
 To recover to `2026-12-19T10:15:00Z` (for example, 30 seconds before an accidental `DROP TABLE orders`), pass the `<recovery_journal>/recovery` directory via `--journal` and the target timestamp via `--at`:
 
 ```bash
-coordinator-db restore \
+coordinatordb restore \
   --from /backups/2026-12-19 \
   --path /var/lib/coordinatordb/restored \
   --journal /var/lib/coordinatordb/recovery_journal/recovery \
@@ -89,13 +89,13 @@ coordinator-db restore \
 Start a temporary server on another port (for S3/R2 disks, pass a temporary `restored.xml` whose `<prefix>` matches the restored prefix):
 
 ```bash
-coordinator-db serve --path /var/lib/coordinatordb/restored --addr 127.0.0.1:24799
+coordinatordb serve --path /var/lib/coordinatordb/restored --addr 127.0.0.1:24799
 ```
 
 Query the restored table:
 
 ```bash
-coordinator-db client 'coordinatordb://default@127.0.0.1:24799/default' \
+coordinatordb client 'coordinatordb://default@127.0.0.1:24799/default' \
   --query "SELECT count() FROM orders"
 ```
 

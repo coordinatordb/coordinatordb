@@ -127,7 +127,7 @@ pub struct EngineConfig {
      * Configuration for the persistent `system.query_log` `MergeColumns` log table.
      *
      * Defaults to disabled in embedded `EngineConfig::default()` so library callers do not
-     * get unexpected background log tables on disk; server mode (`coordinator-db serve`)
+     * get unexpected background log tables on disk; server mode (`coordinatordb serve`)
      * defaults to `QueryLogConfig::default()` (`enabled: true`).
      */
     pub query_log: QueryLogConfig,

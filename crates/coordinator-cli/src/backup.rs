@@ -725,7 +725,7 @@ fn read_manifest(backup: &Path) -> CliResult<BackupManifest> {
     if raw.starts_with(LEGACY_FORMAT_V2) {
         return Err(Error::new(
             ErrorCode::FormatError,
-            "backup manifest uses unsupported legacy format CDBBACKUP2; create a fresh backup with the current coordinator-db",
+            "backup manifest uses unsupported legacy format CDBBACKUP2; create a fresh backup with the current coordinatordb",
         ));
     }
     let manifest: BackupManifest = serde_json::from_str(&raw).map_err(|err| {

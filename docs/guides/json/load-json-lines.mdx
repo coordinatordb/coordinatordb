@@ -75,10 +75,10 @@ FROM file(
 
 ```bash
 # CLI stdin
-cat events.jsonl | coordinator-db --query "INSERT INTO events FORMAT json_lines"
+cat events.jsonl | coordinatordb --query "INSERT INTO events FORMAT json_lines"
 
 # Compressed CLI stdin
-zstdcat events.jsonl.zst | coordinator-db --query "INSERT INTO events FORMAT json_lines"
+zstdcat events.jsonl.zst | coordinatordb --query "INSERT INTO events FORMAT json_lines"
 
 # HTTP POST
 curl -X POST --data-binary @events.jsonl \
@@ -88,7 +88,7 @@ curl -X POST --data-binary @events.jsonl \
 Filter or transform streamed rows with `input(...)`:
 
 ```bash
-cat events.jsonl | coordinator-db --query \
+cat events.jsonl | coordinatordb --query \
   "INSERT INTO events (id, user_id, event_type, amount)
    SELECT id, user_id, lower(event_type), amount
    FROM input('id UInt64, user_id UInt64, event_type String, amount Nullable(Float64)')
@@ -115,13 +115,13 @@ FORMAT json_lines;
 `json_lines` is terminal-friendly and can be redirected to a file or piped to `jq`:
 
 ```bash
-coordinator-db --query "SELECT * FROM events ORDER BY id FORMAT json_lines" > events.jsonl
-coordinator-db --format json_lines --query "SELECT id, event_type FROM events LIMIT 5" | jq .
+coordinatordb --query "SELECT * FROM events ORDER BY id FORMAT json_lines" > events.jsonl
+coordinatordb --format json_lines --query "SELECT id, event_type FROM events LIMIT 5" | jq .
 ```
 
 ## Limits and Edge Cases
 
-- **One object per line**: a top-level JSON array (`[{...}, {...}]`) fails with `INCORRECT_DATA`. Convert arrays to NDJSON first (`jq -c '.[]' array.json | coordinator-db ...`).
+- **One object per line**: a top-level JSON array (`[{...}, {...}]`) fails with `INCORRECT_DATA`. Convert arrays to NDJSON first (`jq -c '.[]' array.json | coordinatordb ...`).
 - **Duplicate keys**: when a key appears multiple times on one line, the last value wins.
 - **Special floats**: `NULL`, `NaN`, and `Inf` serialize as JSON `null` on output.
 

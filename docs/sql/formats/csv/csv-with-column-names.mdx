@@ -48,13 +48,13 @@ FROM file('users.csv', 'csv_with_column_names');
 ```
 
 ```bash
-cat users.csv | coordinator-db --query "INSERT INTO users FORMAT csv_with_column_names"
+cat users.csv | coordinatordb --query "INSERT INTO users FORMAT csv_with_column_names"
 ```
 
 ### Exporting Data
 
 ```bash
-coordinator-db --query "SELECT id, name FROM users ORDER BY id FORMAT csv_with_column_names" > users.csv
+coordinatordb --query "SELECT id, name FROM users ORDER BY id FORMAT csv_with_column_names" > users.csv
 ```
 
 Example output:

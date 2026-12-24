@@ -18,7 +18,7 @@ Always build the binary through `./scripts/build.sh` so the embedded Playground 
 # Install Playground frontend dependencies (first time or after package-lock.json changes)
 npm --prefix crates/coordinator-playground/web ci
 
-# Build Playground assets + release binary (target/release/coordinator-db)
+# Build Playground assets + release binary (target/release/coordinatordb)
 ./scripts/build.sh
 ```
 
@@ -59,7 +59,7 @@ CoordinatorDB is organized as a Rust workspace under `crates/`:
 - `coordinator-cluster` & `coordinator-replication` — multi-node clustering and per-shard replication
 - `coordinator-fileformat`, `coordinator-output`, `coordinator-arrow` — data formats and codecs
 - `coordinator-playground` — embedded browser Playground UI
-- `coordinator-cli` — `coordinator-db` server, interactive SQL client, HTTP API, and backup CLI
+- `coordinator-cli` — `coordinatordb` server, interactive SQL client, HTTP API, and backup CLI
 - `coordinator` — public embedded Rust library facade
 - `docs/` — user-facing documentation (MDX)
 - `benchmarks/` — SQL benchmark scenarios and runner

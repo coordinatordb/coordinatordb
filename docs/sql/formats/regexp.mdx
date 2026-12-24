@@ -57,7 +57,7 @@ SETTINGS
 Stream log lines from CLI stdin:
 
 ```bash
-cat access.log | coordinator-db --query \
+cat access.log | coordinatordb --query \
   "INSERT INTO http_logs (ip, method, path, status)
    SETTINGS regexp_pattern = '^([0-9.]+) \"(GET|POST|PUT|DELETE) ([^\"]+)\" (\\\\d+)$',
             regexp_skip_unmatched_lines = 1

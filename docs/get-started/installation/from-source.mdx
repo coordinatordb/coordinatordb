@@ -1,6 +1,6 @@
 ---
 title: "Build from Source"
-description: "Compile the single-file coordinator-db release binary directly from Rust source code."
+description: "Compile the single-file coordinatordb release binary directly from Rust source code."
 language: en
 navigation:
   label: "Build from Source"
@@ -8,7 +8,7 @@ navigation:
 
 # Build from Source
 
-Compile `coordinator-db` from the Rust workspace for custom builds, unreleased `main` commits, or platforms without prebuilt binaries (see [Linux](./linux.mdx), [macOS](./macos.mdx), or [Docker](./docker.mdx) for prebuilt releases).
+Compile `coordinatordb` from the Rust workspace for custom builds, unreleased `main` commits, or platforms without prebuilt binaries (see [Linux](./linux.mdx), [macOS](./macos.mdx), or [Docker](./docker.mdx) for prebuilt releases).
 
 ## Prerequisites
 
@@ -25,13 +25,13 @@ npm --prefix crates/coordinator-playground/web ci
 ./scripts/build.sh
 ```
 
-This writes the optimized release binary (with thin LTO) to `target/release/coordinator-db`. To rebuild Rust changes without rebuilding Playground assets, run `cargo build --release -p coordinator-cli`.
+This writes the optimized release binary (with thin LTO) to `target/release/coordinatordb`. To rebuild Rust changes without rebuilding Playground assets, run `cargo build --release -p coordinator-cli`.
 
 Install into `PATH` and verify:
 
 ```bash
-sudo mkdir -p /usr/local/bin && sudo cp target/release/coordinator-db /usr/local/bin/
-coordinator-db --version
+sudo mkdir -p /usr/local/bin && sudo cp target/release/coordinatordb /usr/local/bin/
+coordinatordb --version
 ```
 
-Start a server with `coordinator-db serve --path ./my-db`, then continue with the [Quickstart](../quickstart.mdx) or [Building & Testing](../../dev/building.mdx).
+Start a server with `coordinatordb serve --path ./my-db`, then continue with the [Quickstart](../quickstart.mdx) or [Building & Testing](../../dev/building.mdx).

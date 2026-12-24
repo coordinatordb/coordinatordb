@@ -14,15 +14,15 @@ navigation:
 
     ```bash
     curl -fsSL https://coordinatordb.com/install | bash
-    sudo mkdir -p /usr/local/bin && sudo mv coordinator-db /usr/local/bin/
-    coordinator-db --version
+    sudo mkdir -p /usr/local/bin && sudo mv coordinatordb /usr/local/bin/
+    coordinatordb --version
     ```
 
-    Start the server and connect with `coordinator-db client` (or open `http://127.0.0.1:24702/play`):
+    Start the server and connect with `coordinatordb client` (or open `http://127.0.0.1:24702/play`):
 
     ```bash
-    coordinator-db serve --path ./my-db
-    # Or background daemon: coordinator-db start|status|stop --path ./my-db
+    coordinatordb serve --path ./my-db
+    # Or background daemon: coordinatordb start|status|stop --path ./my-db
     ```
 
     ### Update or Remove
@@ -30,7 +30,7 @@ navigation:
     Re-run the download and move commands to upgrade. To uninstall:
 
     ```bash
-    sudo rm /usr/local/bin/coordinator-db
+    sudo rm /usr/local/bin/coordinatordb
     ```
   </Tab>
 
@@ -45,7 +45,7 @@ navigation:
       coordinatordb/coordinatordb:latest
 
     docker ps --filter name=coordinatordb
-    docker exec -it coordinatordb coordinator-db client
+    docker exec -it coordinatordb coordinatordb client
     ```
 
     See [Install with Docker](./docker.mdx) for pinned tags, GHCR mirrors, and mounting `config.xml` / `users.xml`.
@@ -56,18 +56,18 @@ navigation:
 
     ```bash
     brew install coordinatordb/tap/coordinatordb
-    coordinator-db --version
+    coordinatordb --version
     ```
 
     Start in the foreground or as a `brew services` background service (data directory: `$(brew --prefix)/var/coordinatordb`):
 
     ```bash
-    coordinator-db serve --path ./my-db
+    coordinatordb serve --path ./my-db
     # Or:
     brew services start coordinatordb
     ```
 
-    Connect with `coordinator-db client` or open `http://127.0.0.1:24702/play`.
+    Connect with `coordinatordb client` or open `http://127.0.0.1:24702/play`.
 
     ### Update or Remove
 

@@ -8,7 +8,7 @@ navigation:
 
 # Scale and Fail Over with the Built-In Raft Metastore
 
-Every CoordinatorDB cluster runs an embedded Raft metastore inside `coordinator-db` (no external ZooKeeper or etcd). It shares the native TCP/TLS port, stores its WAL and snapshots in `<data_dir>/metastore/`, and synchronizes schemas, cluster membership, and failover state across nodes.
+Every CoordinatorDB cluster runs an embedded Raft metastore inside `coordinatordb` (no external ZooKeeper or etcd). It shares the native TCP/TLS port, stores its WAL and snapshots in `<data_dir>/metastore/`, and synchronizes schemas, cluster membership, and failover state across nodes.
 
 ## 1. Configure `<consensus>` (`config.xml`)
 

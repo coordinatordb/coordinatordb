@@ -1,5 +1,5 @@
 /*!
- * Lightweight blocking health check (`coordinator-db ping`).
+ * Lightweight blocking health check (`coordinatordb ping`).
  *
  * Probes either a plain HTTP endpoint (default `http://127.0.0.1:24702/ping`), a raw
  * TCP address (`--tcp` / `--addr`), or the active listener discovered from a server
@@ -17,14 +17,14 @@ use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 use url::Url;
 
-/** Default wall-clock deadline in seconds for `coordinator-db ping`. */
+/** Default wall-clock deadline in seconds for `coordinatordb ping`. */
 pub const DEFAULT_PING_TIMEOUT_SECS: u64 = 5;
 
 /** Maximum response prefix inspected while reading the HTTP status line. */
 const MAX_HTTP_PING_RESPONSE_BYTES: usize = 4096;
 
 /**
- * Validate a plain `http://` URL accepted by `coordinator-db ping --url`.
+ * Validate a plain `http://` URL accepted by `coordinatordb ping --url`.
  *
  * # Errors
  *

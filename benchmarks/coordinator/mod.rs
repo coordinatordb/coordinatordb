@@ -18,7 +18,7 @@ pub struct Coordinator {
 
 impl Coordinator {
     pub fn start(root: &Path, temporary: &Path, native_port: u16, http_port: u16) -> Result<Self> {
-        let binary = root.join("target/release/coordinator-db");
+        let binary = root.join("target/release/coordinatordb");
         if !binary.is_file() {
             return Err(io(format!(
                 "CoordinatorDB binary {} is missing; run ./scripts/build.sh",

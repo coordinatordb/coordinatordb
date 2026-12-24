@@ -61,7 +61,7 @@ jobs:
         with:
           key: ${{ matrix.target }}-${{ matrix.build_image && 'glibc228' || 'native' }}
 
-      - name: Build coordinator-db (Linux, glibc 2.28)
+      - name: Build coordinatordb (Linux, glibc 2.28)
         if: matrix.build_image != ''
         env:
           TARGET: ${{ matrix.target }}
@@ -90,20 +90,20 @@ jobs:
             bash -euo pipefail <<'EOF'
           export PATH="$CARGO_HOME/bin:$PATH"
           cargo build --release -p coordinator-cli --target "$TARGET"
-          bin="target/$TARGET/release/coordinator-db"
+          bin="target/$TARGET/release/coordinatordb"
           "$bin" --version
           versions="$(readelf --version-info "$bin" | grep -Eo 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | sort -uV)"
           printf 'Required GLIBC versions:\n%s\n' "$versions"
           printf '%s\n' "$versions" | awk -F_ '{ split($2, v, "."); if (v[1] > 2 || (v[1] == 2 && v[2] > 28)) exit 1 }'
           EOF
 
-      - name: Build coordinator-db (macOS)
+      - name: Build coordinatordb (macOS)
         if: matrix.build_image == ''
         env:
           TARGET: ${{ matrix.target }}
         run: |
           cargo build --release -p coordinator-cli --target "$TARGET"
-          "target/$TARGET/release/coordinator-db" --version
+          "target/$TARGET/release/coordinatordb" --version
 
       - name: Package release archive
         env:
@@ -111,13 +111,13 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           mkdir -p dist
-          tar -C "target/$TARGET/release" -czf "dist/coordinator-db-${TARGET}.tar.gz" coordinator-db
+          tar -C "target/$TARGET/release" -czf "dist/coordinatordb-${TARGET}.tar.gz" coordinatordb
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v7
         with:
-          name: coordinator-db-${{ matrix.target }}
-          path: dist/coordinator-db-*.tar.gz
+          name: coordinatordb-${{ matrix.target }}
+          path: dist/coordinatordb-*.tar.gz
           if-no-files-found: error
 
   publish:
@@ -131,14 +131,14 @@ jobs:
       - name: Download all build artifacts
         uses: actions/download-artifact@v8
         with:
-          pattern: coordinator-db-*
+          pattern: coordinatordb-*
           merge-multiple: true
           path: dist
 
       - name: Generate SHA-256 checksums
         run: |
           cd dist
-          printf '%s\n' coordinator-db-*.tar.gz | LC_ALL=C sort | xargs sha256sum > SHA256SUMS.txt
+          printf '%s\n' coordinatordb-*.tar.gz | LC_ALL=C sort | xargs sha256sum > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Upload assets to GitHub Release
@@ -170,7 +170,7 @@ jobs:
       - name: Download Linux release binaries
         uses: actions/download-artifact@v8
         with:
-          pattern: coordinator-db-*-unknown-linux-gnu
+          pattern: coordinatordb-*-unknown-linux-gnu
           merge-multiple: true
           path: dist-archives
 
@@ -178,10 +178,10 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist/linux/amd64 dist/linux/arm64
-          tar -xzf dist-archives/coordinator-db-x86_64-unknown-linux-gnu.tar.gz -C dist/linux/amd64
-          tar -xzf dist-archives/coordinator-db-aarch64-unknown-linux-gnu.tar.gz -C dist/linux/arm64
-          chmod +x dist/linux/amd64/coordinator-db dist/linux/arm64/coordinator-db
-          dist/linux/amd64/coordinator-db --version
+          tar -xzf dist-archives/coordinatordb-x86_64-unknown-linux-gnu.tar.gz -C dist/linux/amd64
+          tar -xzf dist-archives/coordinatordb-aarch64-unknown-linux-gnu.tar.gz -C dist/linux/arm64
+          chmod +x dist/linux/amd64/coordinatordb dist/linux/arm64/coordinatordb
+          dist/linux/amd64/coordinatordb --version
 
       - name: Resolve target container registries
         id: registries
@@ -307,7 +307,7 @@ jobs:
         if: steps.check.outputs.enabled == 'true'
         uses: actions/download-artifact@v8
         with:
-          pattern: coordinator-db-*
+          pattern: coordinatordb-*
           merge-multiple: true
           path: dist
 
@@ -337,10 +337,10 @@ jobs:
           content = formula_path.read_text(encoding="utf-8")
 
           targets = [
-              "coordinator-db-aarch64-apple-darwin.tar.gz",
-              "coordinator-db-x86_64-apple-darwin.tar.gz",
-              "coordinator-db-aarch64-unknown-linux-gnu.tar.gz",
-              "coordinator-db-x86_64-unknown-linux-gnu.tar.gz",
+              "coordinatordb-aarch64-apple-darwin.tar.gz",
+              "coordinatordb-x86_64-apple-darwin.tar.gz",
+              "coordinatordb-aarch64-unknown-linux-gnu.tar.gz",
+              "coordinatordb-x86_64-unknown-linux-gnu.tar.gz",
           ]
 
           for filename in targets:

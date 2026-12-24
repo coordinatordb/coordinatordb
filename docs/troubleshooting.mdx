@@ -20,9 +20,9 @@ Code ranges: `1000`s = SQL, `2000`s = Format, `3000`s = I/O, `4000`s = Constrain
 
 ### `DATABASE_IN_USE` (`3002`)
 
-Another `coordinator-db serve` (or offline `backup`/`restore`) holds the exclusive OS <Tooltip headline="flock" tip="An operating-system advisory file lock held directly on system-head.cdb so only one CoordinatorDB process can open a database directory at a time.">`flock`</Tooltip> on `system-head.cdb`.
+Another `coordinatordb serve` (or offline `backup`/`restore`) holds the exclusive OS <Tooltip headline="flock" tip="An operating-system advisory file lock held directly on system-head.cdb so only one CoordinatorDB process can open a database directory at a time.">`flock`</Tooltip> on `system-head.cdb`.
 
-- Check status with `coordinator-db status --path <dir>` and stop with `coordinator-db stop --path <dir>` (or `--force` if hung) before starting another process or running offline backup/restore.
+- Check status with `coordinatordb status --path <dir>` and stop with `coordinatordb stop --path <dir>` (or `--force` if hung) before starting another process or running offline backup/restore.
 - **Never delete `system-head.cdb`** — it is the system metadata container, not a lock file.
 
 ### `CONFIGURATION_ERROR` (`5002`)
@@ -31,7 +31,7 @@ Another `coordinator-db serve` (or offline `backup`/`restore`) holds the exclusi
 
 - Remove XML attributes and unknown elements.
 - Ensure every `<password_sha256>` is a 64-character lowercase hex digest (`printf '%s' 'pw' | shasum -a 256`).
-- Restart `coordinator-db serve` after editing either file.
+- Restart `coordinatordb serve` after editing either file.
 
 ## Connectivity
 

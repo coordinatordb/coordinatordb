@@ -43,13 +43,13 @@ FROM format('csv', 'id UInt64, name String', '1,"Ada"\n2,"Grace"\n');
 ### Inserting Data
 
 ```bash
-cat users.csv | coordinator-db --query "INSERT INTO users FORMAT csv"
+cat users.csv | coordinatordb --query "INSERT INTO users FORMAT csv"
 ```
 
 ### Exporting Data
 
 ```bash
-coordinator-db --query "SELECT id, name FROM users ORDER BY id FORMAT csv" > users.csv
+coordinatordb --query "SELECT id, name FROM users ORDER BY id FORMAT csv" > users.csv
 ```
 
 Example output:

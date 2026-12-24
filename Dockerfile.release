@@ -1,11 +1,11 @@
 # syntax=docker/dockerfile:1.7
 
-# Fast multi-arch release image that packages prebuilt Linux coordinator-db
+# Fast multi-arch release image that packages prebuilt Linux coordinatordb
 # binaries produced by .github/workflows/release.yml (manylinux_2_28 / glibc 2.28).
 #
 # Expected build context layout:
-#   dist/linux/amd64/coordinator-db
-#   dist/linux/arm64/coordinator-db
+#   dist/linux/amd64/coordinatordb
+#   dist/linux/arm64/coordinatordb
 #   crates/coordinator-cli/templates/users.xml.example
 #
 # For building from source locally, use `Dockerfile` instead.
@@ -65,7 +65,7 @@ LABEL org.opencontainers.image.title="CoordinatorDB" \
       org.opencontainers.image.source="https://github.com/coordinatordb/coordinatordb" \
       org.opencontainers.image.licenses="Elastic-2.0"
 
-COPY --chmod=0755 dist/linux/${TARGETARCH}/coordinator-db /usr/local/bin/coordinator-db
+COPY --chmod=0755 dist/linux/${TARGETARCH}/coordinatordb /usr/local/bin/coordinatordb
 COPY --from=prep --chown=10001:10001 /tmp/rootfs/var/lib/coordinatordb /var/lib/coordinatordb
 COPY --from=prep --chown=10001:10001 /tmp/rootfs/etc/coordinatordb /etc/coordinatordb
 COPY --from=prep --chown=10001:10001 /tmp/rootfs/run/coordinatordb /run/coordinatordb
@@ -81,7 +81,7 @@ VOLUME ["/var/lib/coordinatordb"]
 EXPOSE 24700
 
 HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \
-    CMD ["/usr/local/bin/coordinator-db", "ping", "--config", "/etc/coordinatordb/config.xml", "--timeout", "3"]
+    CMD ["/usr/local/bin/coordinatordb", "ping", "--config", "/etc/coordinatordb/config.xml", "--timeout", "3"]
 
-ENTRYPOINT ["/usr/local/bin/coordinator-db"]
+ENTRYPOINT ["/usr/local/bin/coordinatordb"]
 CMD ["serve", "--config", "/etc/coordinatordb/config.xml"]

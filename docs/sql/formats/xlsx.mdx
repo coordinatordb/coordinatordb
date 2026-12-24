@@ -59,7 +59,7 @@ SETTINGS xlsx_sheet = 'Q4';
 From CLI stdin or HTTP POST:
 
 ```bash
-cat sales.xlsx | coordinator-db --query "INSERT INTO sales FORMAT xlsx"
+cat sales.xlsx | coordinatordb --query "INSERT INTO sales FORMAT xlsx"
 ```
 
 ```bash
@@ -72,13 +72,13 @@ curl -X POST --data-binary @sales.xlsx \
 Redirect output to a `.xlsx` file (binary output is blocked on interactive terminals):
 
 ```bash
-coordinator-db --query "SELECT id, name, amount FROM orders ORDER BY id FORMAT xlsx" > orders.xlsx
+coordinatordb --query "SELECT id, name, amount FROM orders ORDER BY id FORMAT xlsx" > orders.xlsx
 ```
 
 Set a worksheet name and header row:
 
 ```bash
-coordinator-db --query \
+coordinatordb --query \
   "SELECT id, name, amount FROM orders ORDER BY id
    SETTINGS xlsx_sheet = 'Orders', xlsx_header = 1
    FORMAT xlsx" > orders.xlsx

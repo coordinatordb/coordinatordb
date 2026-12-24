@@ -20,7 +20,7 @@ navigation:
       coordinatordb/coordinatordb:latest
 
     docker ps --filter name=coordinatordb
-    docker exec -it coordinatordb coordinator-db client
+    docker exec -it coordinatordb coordinatordb client
     ```
 
     See [Install with Docker](./docker.mdx) for GHCR mirrors, pinned tags, custom `config.xml`, and upgrades.
@@ -31,17 +31,17 @@ navigation:
 
     ```bash
     curl -fsSL https://coordinatordb.com/install | bash
-    sudo mkdir -p /usr/local/bin && sudo mv coordinator-db /usr/local/bin/
-    coordinator-db --version
+    sudo mkdir -p /usr/local/bin && sudo mv coordinatordb /usr/local/bin/
+    coordinatordb --version
     ```
 
     Start the server:
 
     ```bash
-    coordinator-db serve --path ./my-db
+    coordinatordb serve --path ./my-db
     ```
 
-    Open `http://127.0.0.1:24702/play` in Windows, or connect from another WSL tab with `coordinator-db client`.
+    Open `http://127.0.0.1:24702/play` in Windows, or connect from another WSL tab with `coordinatordb client`.
   </Tab>
 </Tabs>
 

@@ -1,5 +1,5 @@
 /*!
- * `coordinator-db init`: write the embedded starter `config.xml` and
+ * `coordinatordb init`: write the embedded starter `config.xml` and
  * `users.xml.example` files into the working directory or `--path DIRECTORY`.
  */
 
@@ -21,7 +21,7 @@ pub(crate) const SAMPLE_CONFIG: &str = include_str!("../templates/config.xml");
 /** Starter `users.xml.example` embedded from `templates/users.xml.example`. */
 pub(crate) const SAMPLE_USERS_EXAMPLE: &str = include_str!("../templates/users.xml.example");
 
-/** Embedded configuration templates written by `coordinator-db init`. */
+/** Embedded configuration templates written by `coordinatordb init`. */
 const TEMPLATES: &[(&str, &str)] = &[
     (CONFIG_FILE, SAMPLE_CONFIG),
     (USERS_EXAMPLE_FILE, SAMPLE_USERS_EXAMPLE),
@@ -51,11 +51,11 @@ const TEMPLATES: &[(&str, &str)] = &[
  * # Examples
  *
  * ```text
- * $ coordinator-db init
+ * $ coordinatordb init
  * Wrote config.xml
  * Wrote users.xml.example
  *
- * $ coordinator-db init --path /etc/coordinatordb --force
+ * $ coordinatordb init --path /etc/coordinatordb --force
  * Wrote /etc/coordinatordb/config.xml
  * Wrote /etc/coordinatordb/users.xml.example
  * ```

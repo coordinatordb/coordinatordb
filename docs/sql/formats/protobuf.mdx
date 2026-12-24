@@ -44,7 +44,7 @@ SETTINGS
 From CLI stdin or HTTP POST:
 
 ```bash
-cat events.pb | coordinator-db --query \
+cat events.pb | coordinatordb --query \
   "INSERT INTO orders
    SETTINGS protobuf_schema = 'events.proto:Event',
             protobuf_schema_directory = 'schemas'
@@ -61,7 +61,7 @@ curl -X POST --data-binary @events.pb \
 With an external `.proto` definition:
 
 ```bash
-coordinator-db --query \
+coordinatordb --query \
   "SELECT id, customer, amount FROM orders ORDER BY id
    SETTINGS protobuf_schema = 'events.proto:Event',
             protobuf_schema_directory = 'schemas'
@@ -74,10 +74,10 @@ When `protobuf_schema` is empty and `protobuf_generate_schema = 1` (the default)
 
 ```bash
 # Export with an auto-generated schema
-coordinator-db --query "SELECT id, customer, amount FROM orders FORMAT protobuf" > orders_auto.pb
+coordinatordb --query "SELECT id, customer, amount FROM orders FORMAT protobuf" > orders_auto.pb
 
 # Reload into a table with matching columns
-cat orders_auto.pb | coordinator-db --query "INSERT INTO orders FORMAT protobuf"
+cat orders_auto.pb | coordinatordb --query "INSERT INTO orders FORMAT protobuf"
 ```
 
 Set `protobuf_generate_schema = 0` to require an explicit `protobuf_schema` and fail if it is omitted.

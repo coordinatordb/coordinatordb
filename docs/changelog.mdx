@@ -13,7 +13,23 @@ navigation:
 
 # Changelog
 
-All notable changes to CoordinatorDB are documented on this page. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). See [Installation](./get-started/installation.mdx) to download or update `coordinator-db`.
+All notable changes to CoordinatorDB are documented on this page. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). See [Installation](./get-started/installation.mdx) to download or update `coordinatordb`.
+
+<Update label="December 24, 2026" description="v0.1.34" tags={["CLI", "Operations"]}>
+  ## Executable Renamed to `coordinatordb`
+
+  ### Changed
+
+  - **Renamed the single-file executable from `coordinator-db` to `coordinatordb` (see [Installation](./get-started/installation.mdx) and [CLI Overview](./clients/cli/overview.mdx)):**
+    - Renamed the compiled binary, `--version` output, interactive SQL console banners, manual page headers, and startup hints to `coordinatordb`
+    - Renamed the OS-locked background server PID files inside `<data_dir>`:
+      - `coordinator-db.pid` → `coordinatordb.pid`
+      - `coordinator-db.supervisor.pid` → `coordinatordb.supervisor.pid`
+    - Updated official container images and release archives:
+      - Container executable path, `ENTRYPOINT`, and `HEALTHCHECK` updated to `/usr/local/bin/coordinatordb`
+      - Prebuilt release archives renamed to `coordinatordb-<target>.tar.gz`
+    - Updated installation guides, server setup examples, format docs, and client tutorials to use `coordinatordb`
+</Update>
 
 <Update label="December 24, 2026" description="v0.1.33" tags={["Observability", "Operations"]}>
   ## Dedicated Prometheus `/metrics` Exporter

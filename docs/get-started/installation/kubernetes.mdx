@@ -39,14 +39,14 @@ Run the built-in Helm connection test and open the SQL console inside pod `0`:
 
 ```bash
 helm test coordinatordb -n coordinatordb
-kubectl exec -it -n coordinatordb coordinatordb-0 -c coordinatordb -- coordinator-db client
+kubectl exec -it -n coordinatordb coordinatordb-0 -c coordinatordb -- coordinatordb client
 ```
 
 For local development, forward the native TCP port (`:24700`):
 
 ```bash
 kubectl port-forward -n coordinatordb svc/coordinatordb 24700:24700
-coordinator-db --tcp 'coordinatordb://default@127.0.0.1:24700/default' --query "SELECT version()"
+coordinatordb --tcp 'coordinatordb://default@127.0.0.1:24700/default' --query "SELECT version()"
 ```
 
 ## Multi-Shard Cluster (Raft Metastore)
@@ -66,7 +66,7 @@ Verify cluster membership and Raft status:
 
 ```bash
 kubectl exec -n coordinatordb coordinatordb-0 -c coordinatordb -- \
-  coordinator-db --query "SELECT shard_id, node_id, address, role, is_alive, metastore_role FROM system.nodes ORDER BY node_id"
+  coordinatordb --query "SELECT shard_id, node_id, address, role, is_alive, metastore_role FROM system.nodes ORDER BY node_id"
 ```
 
 ## Upgrade and Uninstall

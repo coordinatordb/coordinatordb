@@ -1,6 +1,6 @@
 ---
 title: "Install and Start Your First Server"
-description: "Install coordinator-db, start a local server, connect with the CLI client, and create your first table."
+description: "Install coordinatordb, start a local server, connect with the CLI client, and create your first table."
 language: en
 navigation:
   label: "Install & Start Server"
@@ -8,13 +8,13 @@ navigation:
 
 # Install and Start Your First Server
 
-## 1. Install `coordinator-db`
+## 1. Install `coordinatordb`
 
 macOS / Linux binary:
 
 ```bash
 curl -fsSL https://coordinatordb.com/install | bash
-sudo mkdir -p /usr/local/bin && sudo mv coordinator-db /usr/local/bin/
+sudo mkdir -p /usr/local/bin && sudo mv coordinatordb /usr/local/bin/
 ```
 
 Or via [Homebrew](https://github.com/coordinatordb/homebrew-tap):
@@ -26,7 +26,7 @@ brew install coordinatordb/tap/coordinatordb
 Verify:
 
 ```bash
-coordinator-db --version
+coordinatordb --version
 ```
 
 ## 2. Start a Local Server
@@ -34,7 +34,7 @@ coordinator-db --version
 Run in the foreground:
 
 ```bash
-coordinator-db serve --path ./my-db
+coordinatordb serve --path ./my-db
 ```
 
 This initializes `./my-db` and listens on `127.0.0.1:24700` (native TCP) and `127.0.0.1:24702` (HTTP SQL API and `/play` Playground).
@@ -42,9 +42,9 @@ This initializes `./my-db` and listens on `127.0.0.1:24700` (native TCP) and `12
 To run in the background (Linux and macOS):
 
 ```bash
-coordinator-db start --path ./my-db
-coordinator-db status --path ./my-db
-coordinator-db stop --path ./my-db
+coordinatordb start --path ./my-db
+coordinatordb status --path ./my-db
+coordinatordb stop --path ./my-db
 ```
 
 ## 3. Connect with the CLI Client
@@ -52,7 +52,7 @@ coordinator-db stop --path ./my-db
 In another terminal:
 
 ```bash
-coordinator-db client
+coordinatordb client
 ```
 
 Verify the connection at the `default>` prompt:

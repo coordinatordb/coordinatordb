@@ -1,6 +1,6 @@
 /*!
  * Background server lifecycle management (`start`, `stop`, and `status`), the OS-locked
- * runtime metadata files (`coordinator-db.pid` and `coordinator-db.supervisor.pid`), and
+ * runtime metadata files (`coordinatordb.pid` and `coordinatordb.supervisor.pid`), and
  * the startup/heartbeat pipe shared with `serve` and [`crate::supervisor`].
  *
  * Background startup spawns a fresh detached process in its own Unix session (`setsid`)
@@ -31,11 +31,11 @@ use std::os::unix::fs::MetadataExt;
 #[cfg(unix)]
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 
-/** Name of the OS-locked runtime metadata file held by `coordinator-db serve`. */
-pub(crate) const PID_FILE: &str = "coordinator-db.pid";
+/** Name of the OS-locked runtime metadata file held by `coordinatordb serve`. */
+pub(crate) const PID_FILE: &str = "coordinatordb.pid";
 
 /** Name of the OS-locked metadata file held continuously by the background supervisor. */
-pub(crate) const SUPERVISOR_PID_FILE: &str = "coordinator-db.supervisor.pid";
+pub(crate) const SUPERVISOR_PID_FILE: &str = "coordinatordb.supervisor.pid";
 
 /** Fallback log file created inside the data directory when `start` runs without `<logger><log>`. */
 pub(crate) const DEFAULT_LOG_FILE: &str = "coordinator-server.log";
@@ -88,7 +88,7 @@ const MAX_READY_MESSAGE_BYTES: usize = 64 * 1024;
 /** Maximum iterations when resolving concurrent `flock` + `unlink` races on PID files. */
 const LOCK_ACQUIRE_ATTEMPTS: usize = 16;
 
-/** Watchdog configuration for `coordinator-db start`. */
+/** Watchdog configuration for `coordinatordb start`. */
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct WatchdogConfig {
     /** When `true` (default), `start` runs `serve` under the auto-restarting supervisor. */
@@ -131,11 +131,11 @@ impl WatchdogConfig {
 
 /**
  * Snapshot of a running server's identity and endpoints stored as JSON inside
- * `<data_dir>/coordinator-db.pid` and returned over the startup readiness pipe.
+ * `<data_dir>/coordinatordb.pid` and returned over the startup readiness pipe.
  */
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ServerMetadata {
-    /** Operating-system process identifier of the running `coordinator-db serve` process. */
+    /** Operating-system process identifier of the running `coordinatordb serve` process. */
     pub(crate) pid: u32,
     /** Operating-system PID of the supervising watchdog process when started with watchdog enabled. */
     pub(crate) supervisor_pid: Option<u32>,
@@ -237,7 +237,7 @@ impl ServerMetadata {
     }
 }
 
-/** Explicit lifecycle state persisted in `<data_dir>/coordinator-db.supervisor.pid`. */
+/** Explicit lifecycle state persisted in `<data_dir>/coordinatordb.supervisor.pid`. */
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SupervisorState {
     Starting,
@@ -268,7 +268,7 @@ impl SupervisorState {
 }
 
 /**
- * Snapshot of a live supervisor persisted in `<data_dir>/coordinator-db.supervisor.pid`
+ * Snapshot of a live supervisor persisted in `<data_dir>/coordinatordb.supervisor.pid`
  * and updated whenever the supervised `serve` process starts, restarts, or stops.
  */
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -426,16 +426,16 @@ impl SupervisorMetadata {
  */
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum DaemonState {
-    /** Neither `coordinator-db.supervisor.pid` nor `coordinator-db.pid` exists. */
+    /** Neither `coordinatordb.supervisor.pid` nor `coordinatordb.pid` exists. */
     NotRunning,
     /** One or more unlocked stale PID files exist on disk after a crash or reboot. */
     Stale {
         pid: Option<u32>,
         paths: Vec<PathBuf>,
     },
-    /** A live unsupervised `coordinator-db serve` holds `coordinator-db.pid`. */
+    /** A live unsupervised `coordinatordb serve` holds `coordinatordb.pid`. */
     Running(ServerMetadata),
-    /** A live watchdog supervisor holds `coordinator-db.supervisor.pid`. */
+    /** A live watchdog supervisor holds `coordinatordb.supervisor.pid`. */
     Supervised(SupervisorMetadata),
 }
 
@@ -470,7 +470,7 @@ pub(crate) struct ResolvedTarget {
 impl ResolvedTarget {
     /**
      * Resolve `config.xml` and the database directory using the exact precedence rules
-     * of `coordinator-db serve`: explicit `--config` (else auto-discovered `config.xml`),
+     * of `coordinatordb serve`: explicit `--config` (else auto-discovered `config.xml`),
      * and explicit `--path` (else `<storage><data_dir>`, else the executable directory).
      *
      * # Errors
@@ -544,10 +544,10 @@ impl ResolvedTarget {
 }
 
 /**
- * Exclusive OS lock guard for `<data_dir>/coordinator-db.pid`.
+ * Exclusive OS lock guard for `<data_dir>/coordinatordb.pid`.
  *
- * Held by `coordinator-db serve` for the entire lifetime of the server and dropped
- * *after* the database owner releases `system-head.cdb`, so `coordinator-db stop`
+ * Held by `coordinatordb serve` for the entire lifetime of the server and dropped
+ * *after* the database owner releases `system-head.cdb`, so `coordinatordb stop`
  * observes lock release only once all WALs and system logs are flushed.
  */
 pub(crate) struct PidFileGuard {
@@ -557,7 +557,7 @@ pub(crate) struct PidFileGuard {
 
 impl PidFileGuard {
     /**
-     * Create or open `<data_dir>/coordinator-db.pid`, take an exclusive non-blocking OS
+     * Create or open `<data_dir>/coordinatordb.pid`, take an exclusive non-blocking OS
      * lock, and persist `metadata`.
      *
      * # Errors
@@ -583,7 +583,7 @@ impl Drop for PidFileGuard {
 }
 
 /**
- * Exclusive OS lock guard for `<data_dir>/coordinator-db.supervisor.pid`.
+ * Exclusive OS lock guard for `<data_dir>/coordinatordb.supervisor.pid`.
  *
  * Held continuously by the background supervisor across child `serve` restarts so
  * `start`, `stop`, and `status` always observe the active supervisor cleanly.
@@ -595,7 +595,7 @@ pub(crate) struct SupervisorPidGuard {
 
 impl SupervisorPidGuard {
     /**
-     * Create or open `<data_dir>/coordinator-db.supervisor.pid`, take an exclusive OS
+     * Create or open `<data_dir>/coordinatordb.supervisor.pid`, take an exclusive OS
      * lock, and persist `metadata`.
      */
     pub(crate) fn acquire(data_dir: &Path, metadata: &SupervisorMetadata) -> CliResult<Self> {
@@ -674,7 +674,7 @@ fn write_locked_payload(file: &mut File, path: &Path, payload: &str) -> CliResul
     })
 }
 
-/** Return the fallback background log file path passed by `coordinator-db start`, if any. */
+/** Return the fallback background log file path passed by `coordinatordb start`, if any. */
 pub(crate) fn background_log_file_from_env() -> Option<PathBuf> {
     std::env::var_os(BACKGROUND_LOG_ENV)
         .filter(|value| !value.is_empty())
@@ -682,7 +682,7 @@ pub(crate) fn background_log_file_from_env() -> Option<PathBuf> {
 }
 
 /**
- * Non-blocking heartbeat writer owned by a supervised `coordinator-db serve` process.
+ * Non-blocking heartbeat writer owned by a supervised `coordinatordb serve` process.
  *
  * Writes `"H\n"` periodically from the server's Tokio accept loop so the supervisor can
  * distinguish a responsive server under heavy SQL load from a genuinely hung process.
@@ -720,7 +720,7 @@ impl HeartbeatWriter {
 }
 
 /**
- * One-shot readiness channel owned by a `coordinator-db serve` child (or supervisor).
+ * One-shot readiness channel owned by a `coordinatordb serve` child (or supervisor).
  *
  * Setting `FD_CLOEXEC` on acquisition guarantees grandchildren (such as Playground
  * console processes) never inherit the pipe write end. When [`HEARTBEAT_MS_ENV`] is set
@@ -849,7 +849,7 @@ impl ReadyMessage {
 }
 
 /**
- * Inspect `<data_dir>/coordinator-db.supervisor.pid` and `<data_dir>/coordinator-db.pid`
+ * Inspect `<data_dir>/coordinatordb.supervisor.pid` and `<data_dir>/coordinatordb.pid`
  * to determine whether a live supervisor or server owns the directory.
  *
  * Checks the supervisor lock first so restart gaps between child `serve` processes are
@@ -1042,7 +1042,7 @@ pub(crate) fn start(
         let (read_file, write_fd) = create_ready_pipe()?;
         let executable = std::env::current_exe().map_err(|error| {
             close_raw_fd(write_fd);
-            Error::from(error).with_context("cannot locate coordinator-db executable")
+            Error::from(error).with_context("cannot locate coordinatordb executable")
         })?;
 
         let start_timeout_secs = timeout_secs.unwrap_or(DEFAULT_START_TIMEOUT_SECS);

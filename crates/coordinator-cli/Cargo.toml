@@ -7,11 +7,11 @@ repository.workspace = true
 homepage.workspace = true
 publish.workspace = true
 
-# The `coordinator-db` executable: `serve` (native TCP and HTTP over a data directory),
+# The `coordinatordb` executable: `serve` (native TCP and HTTP over a data directory),
 # `client` (an interactive SQL client), and the one-shot `--query`. It is a crate
 # of its own so its terminal dependencies stay out of the `coordinator` library.
 [[bin]]
-name = "coordinator-db"
+name = "coordinatordb"
 path = "src/main.rs"
 
 [dependencies]

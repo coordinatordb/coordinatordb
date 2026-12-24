@@ -41,13 +41,13 @@ LIMIT 10;
 ### Inserting Data
 
 ```bash
-cat users.tsv | coordinator-db --query "INSERT INTO users FORMAT tsv"
+cat users.tsv | coordinatordb --query "INSERT INTO users FORMAT tsv"
 ```
 
 ### Exporting Data
 
 ```bash
-coordinator-db --query "SELECT id, name FROM users ORDER BY id FORMAT tsv"
+coordinatordb --query "SELECT id, name FROM users ORDER BY id FORMAT tsv"
 ```
 
 Example output:

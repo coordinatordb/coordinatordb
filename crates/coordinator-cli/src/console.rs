@@ -1,5 +1,5 @@
 /*!
- * Console commands: the input lines `coordinator-db client` handles itself instead of
+ * Console commands: the input lines `coordinatordb client` handles itself instead of
  * sending them to the server as SQL.
  *
  * A command is a whole line, in any case, optionally followed by `;` (typed out of

@@ -1,5 +1,5 @@
 /*!
- * Browser sessions backed by the real `coordinator-db client` on a pseudo-terminal.
+ * Browser sessions backed by the real `coordinatordb client` on a pseudo-terminal.
  *
  * The browser owns only terminal rendering. This manager owns the child process, its
  * native SQL session, bounded output replay, authentication cookie, and idle cleanup.

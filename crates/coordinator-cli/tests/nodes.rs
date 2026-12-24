@@ -1,7 +1,7 @@
 /*!
- * End-to-end multi-node tests for `coordinator-db serve`.
+ * End-to-end multi-node tests for `coordinatordb serve`.
  *
- * Launches real `coordinator-db serve` processes wired together via `<cluster>` in
+ * Launches real `coordinatordb serve` processes wired together via `<cluster>` in
  * `config.xml` (with personal per-server `<self><secret>` keys and optional `<replicas>`)
  * and verifies disk-aware `INSERT` placement (`most_free`), distributed `SELECT` / `bm25`
  * full-text search / aggregates, `UPDATE ... WHERE` and `DELETE ... WHERE` broadcast, loop
@@ -19,7 +19,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const BINARY: &str = env!("CARGO_BIN_EXE_coordinator-db");
+const BINARY: &str = env!("CARGO_BIN_EXE_coordinatordb");
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn temp_directory(tag: &str) -> PathBuf {
@@ -112,7 +112,7 @@ impl NodeProcess {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
-            .expect("spawn coordinator-db serve");
+            .expect("spawn coordinatordb serve");
 
         let stderr = child.stderr.take().unwrap();
         let (tx, rx) = mpsc::channel::<String>();
@@ -155,7 +155,7 @@ impl NodeProcess {
             let _ = child.kill();
             let _ = child.wait();
             panic!(
-                "coordinator-db serve did not report listening port.\nLogs:\n{}",
+                "coordinatordb serve did not report listening port.\nLogs:\n{}",
                 log_lines.join("\n")
             );
         };
@@ -180,7 +180,7 @@ impl NodeProcess {
             .arg("--query")
             .arg(sql)
             .output()
-            .expect("run coordinator-db --query")
+            .expect("run coordinatordb --query")
     }
 
     fn query_ok(&self, sql: &str) -> String {

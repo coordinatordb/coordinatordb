@@ -9,21 +9,21 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 pub const HELP: &str = "Usage:
-  coordinator-db init [--path DIRECTORY] [--force]
-  coordinator-db serve [--addr HOST:PORT] [--path PATH] [--config PATH]
-  coordinator-db start [--addr HOST:PORT] [--path PATH] [--config PATH] [--timeout SECONDS]
+  coordinatordb init [--path DIRECTORY] [--force]
+  coordinatordb serve [--addr HOST:PORT] [--path PATH] [--config PATH]
+  coordinatordb start [--addr HOST:PORT] [--path PATH] [--config PATH] [--timeout SECONDS]
                        [--no-watchdog | --watchdog-interval SECONDS --watchdog-failures COUNT]
-  coordinator-db stop [--path PATH] [--config PATH] [--timeout SECONDS] [--force]
-  coordinator-db status [--path PATH] [--config PATH]
-  coordinator-db ping [--url URL | --addr HOST:PORT [--tcp] | --config PATH [--tcp]] [--timeout SECONDS]
-  coordinator-db backup [--path PATH] [--config PATH] --to DIRECTORY
+  coordinatordb stop [--path PATH] [--config PATH] [--timeout SECONDS] [--force]
+  coordinatordb status [--path PATH] [--config PATH]
+  coordinatordb ping [--url URL | --addr HOST:PORT [--tcp] | --config PATH [--tcp]] [--timeout SECONDS]
+  coordinatordb backup [--path PATH] [--config PATH] --to DIRECTORY
                         [--remote-prefix PREFIX] [--remote-connection NAME]
                         [--base-backup DIRECTORY]
-  coordinator-db restore --from DIRECTORY [--path PATH] [--config PATH]
+  coordinatordb restore --from DIRECTORY [--path PATH] [--config PATH]
                          [--journal DIRECTORY] [--at TIME]
                          [--remote-prefix PREFIX] [--remote-connection NAME]
-  coordinator-db client [--tcp] [CONNECTION_STRING] [--ask-password] [client options]
-  coordinator-db [--tcp] [CONNECTION_STRING] [--query SQL | --queries-file PATH | SQL] [client options]
+  coordinatordb client [--tcp] [CONNECTION_STRING] [--ask-password] [client options]
+  coordinatordb [--tcp] [CONNECTION_STRING] [--query SQL | --queries-file PATH | SQL] [client options]
 
 Options:
   --tcp                       Use native TCP (default for client/query; raw TCP connect probe for ping)
@@ -80,7 +80,7 @@ In batch mode the first error stops execution and gives a nonzero exit status.
 
 Serve listens on native TCP at 127.0.0.1:24700 and HTTP at 127.0.0.1:24702 by default.
 --addr overrides only native TCP; <http> in the XML configures HTTP independently.
-HTTP SQL is at / and Playground is at /play. Run 'coordinator-db init' to generate
+HTTP SQL is at / and Playground is at /play. Run 'coordinatordb init' to generate
 config.xml and users.xml.example.";
 
 /** Options shared by batch and interactive query processing. */
@@ -93,7 +93,7 @@ pub struct ConsoleOptions {
     pub settings: Vec<coordinator_sql::Setting>,
 }
 
-/** Target endpoint resolved by `coordinator-db ping`. */
+/** Target endpoint resolved by `coordinatordb ping`. */
 #[derive(Debug, PartialEq, Eq)]
 pub enum PingTarget {
     /** Plain `http://` URL probed with `GET` expecting a 2xx response status. */

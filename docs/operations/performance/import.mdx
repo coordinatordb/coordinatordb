@@ -30,7 +30,7 @@ Text formats (`csv`, `tsv`, `json_lines`) spend CPU parsing numbers and quotes o
 - **Arrow (`arrow_stream`, `arrow_file`)** or **`binary_column_blocks`**: fastest streaming formats with minimal parsing overhead.
 
 ```bash
-cat events.parquet | coordinator-db --query "INSERT INTO events FORMAT parquet"
+cat events.parquet | coordinatordb --query "INSERT INTO events FORMAT parquet"
 ```
 
 ## 3. Load Local Parquet Files with `file()` to Avoid Spooling

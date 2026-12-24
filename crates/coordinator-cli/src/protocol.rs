@@ -1,5 +1,5 @@
 /*!
- * The wire protocol between `coordinator-db client` and `coordinator-db serve`.
+ * The wire protocol between `coordinatordb client` and `coordinatordb serve`.
  *
  * Every message in both directions is one frame: a 4-byte big-endian payload
  * length, then the payload. [`MAX_FRAME`] is the default ceiling; a server advertises

@@ -13,14 +13,14 @@ navigation:
 Export to Parquet or CSV from the CLI:
 
 ```bash
-coordinator-db --query "SELECT * FROM orders FORMAT parquet" > orders.parquet
-coordinator-db --query "SELECT * FROM orders FORMAT csv_with_column_names" > orders.csv
+coordinatordb --query "SELECT * FROM orders FORMAT parquet" > orders.parquet
+coordinatordb --query "SELECT * FROM orders FORMAT csv_with_column_names" > orders.csv
 ```
 
 Stream rows into a table over stdin:
 
 ```bash
-cat orders.csv | coordinator-db --query "INSERT INTO orders FORMAT csv_with_column_names"
+cat orders.csv | coordinatordb --query "INSERT INTO orders FORMAT csv_with_column_names"
 ```
 
 Query a local file under the server's `user_files` directory:

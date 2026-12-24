@@ -125,7 +125,7 @@ FROM r2('r2_lake', 'incoming/orders/*.parquet');
 Stream text or binary formats directly from CLI stdin or HTTP POST (use `INSERT INTO ... SELECT ... FROM input(...) FORMAT ...` to transform rows while streaming):
 
 ```bash
-cat orders.parquet | coordinator-db --query "INSERT INTO orders FORMAT parquet"
+cat orders.parquet | coordinatordb --query "INSERT INTO orders FORMAT parquet"
 ```
 
 ```bash

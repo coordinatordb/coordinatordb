@@ -23,7 +23,7 @@ services:
       # - ./config.xml:/etc/coordinatordb/config.xml:ro
       # - ./users.xml:/etc/coordinatordb/users.xml:ro
     healthcheck:
-      test: ["CMD", "/usr/local/bin/coordinator-db", "ping", "--config", "/etc/coordinatordb/config.xml", "--timeout", "3"]
+      test: ["CMD", "/usr/local/bin/coordinatordb", "ping", "--config", "/etc/coordinatordb/config.xml", "--timeout", "3"]
       interval: 15s
       timeout: 3s
       retries: 3

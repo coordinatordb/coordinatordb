@@ -37,7 +37,7 @@ FROM file('orders.arrow');
 ### Exporting Data
 
 ```bash
-coordinator-db --query "SELECT * FROM orders ORDER BY id FORMAT arrow_file" > orders.arrow
+coordinatordb --query "SELECT * FROM orders ORDER BY id FORMAT arrow_file" > orders.arrow
 ```
 
 Configure buffer compression per query with `SETTINGS`:

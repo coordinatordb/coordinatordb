@@ -14,7 +14,7 @@ Settings are organized into four layers. All setting names are case-sensitive an
 
 | Layer | Where It Lives | Scope | Takes Effect |
 | --- | --- | --- | --- |
-| Server config | `config.xml` + `coordinator-db serve` flags | Whole server process | At server startup |
+| Server config | `config.xml` + `coordinatordb serve` flags | Whole server process | At server startup |
 | Users & roles | `users.xml` | Auth and RBAC | At server startup |
 | Query settings | `config.xml` defaults, CLI flags, `SET`, `SETTINGS` | Current session or single query | Immediately |
 | Table settings | `CREATE TABLE ... SETTINGS` / `CHANGE TABLE ... MODIFY SETTING` | One table | Immediately (except `index_step`) |
@@ -25,7 +25,7 @@ From lowest to highest priority:
 
 1. Built-in defaults
 2. Server defaults in `config.xml` (`<limits>`, `<async_insert>`)
-3. CLI flags (`coordinator-db --max_workers 4 --query "..."`)
+3. CLI flags (`coordinatordb --max_workers 4 --query "..."`)
 4. Session `SET` statements (applies to the rest of the TCP session and overrides CLI flags for that setting)
 5. Statement `SETTINGS` clause (`SELECT ... SETTINGS max_workers = 2`) — overrides only that statement
 

@@ -53,7 +53,7 @@ FROM format(
 From CLI stdin or HTTP POST:
 
 ```bash
-cat orders.msgpack | coordinator-db --query "INSERT INTO orders FORMAT message_pack"
+cat orders.msgpack | coordinatordb --query "INSERT INTO orders FORMAT message_pack"
 ```
 
 ```bash
@@ -66,13 +66,13 @@ curl -X POST --data-binary @orders.msgpack \
 Redirect output to a file or pipe (binary output is blocked on interactive terminals):
 
 ```bash
-coordinator-db --query "SELECT id, customer, amount FROM orders ORDER BY id FORMAT message_pack" > orders.msgpack
+coordinatordb --query "SELECT id, customer, amount FROM orders ORDER BY id FORMAT message_pack" > orders.msgpack
 ```
 
 Write `UUID` values as hyphenated strings instead of MessagePack extension values:
 
 ```bash
-coordinator-db --query \
+coordinatordb --query \
   "SELECT id, session_uuid FROM sessions ORDER BY id
    SETTINGS messagepack_uuid_format = 'STRING'
    FORMAT message_pack" > sessions.msgpack

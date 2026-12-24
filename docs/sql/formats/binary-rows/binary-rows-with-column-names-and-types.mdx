@@ -27,14 +27,14 @@ LIMIT 10;
 ### Inserting Data
 
 ```bash
-cat users_typed.bin | coordinator-db --query \
+cat users_typed.bin | coordinatordb --query \
   "INSERT INTO users FORMAT binary_rows_with_column_names_and_types"
 ```
 
 ### Exporting Data
 
 ```bash
-coordinator-db --query \
+coordinatordb --query \
   "SELECT id, name FROM users ORDER BY id FORMAT binary_rows_with_column_names_and_types" \
   > users_typed.bin
 ```

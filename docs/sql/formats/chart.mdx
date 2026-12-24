@@ -67,7 +67,7 @@ CoordinatorDB │█████████████████████
 Redirect stdout with `chart_render = 'auto'` (the default) to write a standalone SVG image with light/dark theme support and hover tooltips:
 
 ```bash
-coordinator-db --query \
+coordinatordb --query \
   "SELECT day, p50, p99
    FROM latency_daily
    ORDER BY day
@@ -610,7 +610,7 @@ Control rendering with `chart_render`:
 Force monochrome text output when piping or pasting into Markdown:
 
 ```bash
-coordinator-db --query \
+coordinatordb --query \
   "SELECT month, revenue FROM monthly_sales ORDER BY month
    SETTINGS chart_render = 'text', chart_color = 'off', chart_text_cols = 64
    FORMAT chart"

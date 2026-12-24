@@ -31,13 +31,13 @@ LIMIT 10;
 ### Inserting Data
 
 ```bash
-cat orders.parquet | coordinator-db --query "INSERT INTO orders FORMAT parquet"
+cat orders.parquet | coordinatordb --query "INSERT INTO orders FORMAT parquet"
 ```
 
 ### Exporting Data
 
 ```bash
-coordinator-db --query "SELECT * FROM orders ORDER BY id FORMAT parquet" > orders.parquet
+coordinatordb --query "SELECT * FROM orders ORDER BY id FORMAT parquet" > orders.parquet
 ```
 
 ```sql

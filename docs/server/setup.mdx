@@ -1,6 +1,6 @@
 ---
 title: "Server Setup"
-description: "Configure ports, data directories, limits, config.xml, and systemd for coordinator-db serve."
+description: "Configure ports, data directories, limits, config.xml, and systemd for coordinatordb serve."
 language: en
 navigation:
   label: "Setup"
@@ -8,21 +8,21 @@ navigation:
 
 # Server Setup
 
-Generate starter `config.xml` and `users.xml.example` files with `coordinator-db init`:
+Generate starter `config.xml` and `users.xml.example` files with `coordinatordb init`:
 
 ```bash
-coordinator-db init --path /etc/coordinatordb
+coordinatordb init --path /etc/coordinatordb
 ```
 
 ## Command-Line Options
 
 ```bash
-coordinator-db serve [--addr HOST:PORT] [--path PATH] [--config PATH]
+coordinatordb serve [--addr HOST:PORT] [--path PATH] [--config PATH]
 ```
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `--config PATH` | Auto-discovered `config.xml` | Path to `config.xml`. Checks the current working directory first, then the directory containing `coordinator-db`. |
+| `--config PATH` | Auto-discovered `config.xml` | Path to `config.xml`. Checks the current working directory first, then the directory containing `coordinatordb`. |
 | `--path PATH` | `<storage><data_dir>` (or binary directory) | Data directory. Created automatically if its parent exists. Overrides `<storage><data_dir>`. |
 | `--addr HOST:PORT` | `127.0.0.1:24700` (or `<native>` in XML) | Native TCP listen address. Port `0` selects any free port. HTTP is configured independently under `<http>`. |
 
@@ -34,30 +34,30 @@ Manage a detached background server on Linux and macOS without `systemd` or Dock
 
 ```bash
 # Start in the background and wait until ready
-coordinator-db start --path ./my-db
+coordinatordb start --path ./my-db
 
 # Show running status, PID, ports, and log path
-coordinator-db status --path ./my-db
+coordinatordb status --path ./my-db
 
 # Stop gracefully (SIGTERM; waits up to 30 seconds by default)
-coordinator-db stop --path ./my-db
+coordinatordb stop --path ./my-db
 ```
 
 Force termination with `--force` if the server does not respond to `SIGTERM`:
 
 ```bash
 # Immediate SIGKILL
-coordinator-db stop --path ./my-db --force
+coordinatordb stop --path ./my-db --force
 
 # Wait up to 10 seconds for graceful shutdown, then escalate to SIGKILL
-coordinator-db stop --path ./my-db --timeout 10 --force
+coordinatordb stop --path ./my-db --timeout 10 --force
 ```
 
 Daemon behavior:
 
-- **Detached startup with readiness check**: `start` launches a detached supervisor (`setsid`) that starts `coordinator-db serve` and waits up to `--timeout` seconds (default `60`) for recovery and listener bind. Startup failures return immediately with a nonzero exit code.
+- **Detached startup with readiness check**: `start` launches a detached supervisor (`setsid`) that starts `coordinatordb serve` and waits up to `--timeout` seconds (default `60`) for recovery and listener bind. Startup failures return immediately with a nonzero exit code.
 - **Auto-recovery watchdog**: the supervisor monitors `serve` over a non-blocking internal heartbeat pipe (no sockets; independent of HTTP, TLS, RBAC, or SQL worker load). Crashed `serve` processes restart with capped exponential backoff (`1s`–`30s`). If `serve` misses `--watchdog-failures` consecutive `--watchdog-interval` intervals (default `3` × `5s` = `15s`), the supervisor sends `SIGTERM`, escalates to `SIGKILL` after `3s`, and spawns a new `serve`. Pass `--no-watchdog` to run detached `serve` without supervision.
-- **OS-locked PID files**: the supervisor holds an exclusive OS lock on `<data_dir>/coordinator-db.supervisor.pid` across restarts, and `serve` holds an exclusive lock on `<data_dir>/coordinator-db.pid`. The kernel releases locks on crash or reboot, preventing stale PID signaling.
+- **OS-locked PID files**: the supervisor holds an exclusive OS lock on `<data_dir>/coordinatordb.supervisor.pid` across restarts, and `serve` holds an exclusive lock on `<data_dir>/coordinatordb.pid`. The kernel releases locks on crash or reboot, preventing stale PID signaling.
 - **Logs**: writes to `<logger><log>` if configured; otherwise writes stderr and supervisor events to `<data_dir>/coordinator-server.log` (unless `<logger><level>` is `none`).
 - **Reboot persistence**: `start` does not auto-start after a host reboot. Use [`systemd`](#health-check-and-systemd) or Docker for reboot persistence.
 
@@ -102,7 +102,7 @@ Enable TLS before binding `<native>` to `0.0.0.0`, disable Playground in product
 Start with:
 
 ```bash
-coordinator-db serve --config /etc/coordinatordb/config.xml
+coordinatordb serve --config /etc/coordinatordb/config.xml
 ```
 
 ## Key Server Limits
@@ -148,7 +148,7 @@ Wants=network-online.target
 Type=simple
 User=coordinatordb
 Group=coordinatordb
-ExecStart=/usr/local/bin/coordinator-db serve --config /etc/coordinatordb/config.xml
+ExecStart=/usr/local/bin/coordinatordb serve --config /etc/coordinatordb/config.xml
 Restart=on-failure
 RestartSec=5
 LimitNOFILE=65536

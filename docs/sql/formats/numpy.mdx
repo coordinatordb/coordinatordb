@@ -45,7 +45,7 @@ SELECT array FROM file('embeddings.npy');
 ```
 
 ```bash
-cat embeddings.npy | coordinator-db --query "INSERT INTO item_vectors (embedding) FORMAT numpy"
+cat embeddings.npy | coordinatordb --query "INSERT INTO item_vectors (embedding) FORMAT numpy"
 ```
 
 ## Exporting to `.npy`
@@ -54,10 +54,10 @@ cat embeddings.npy | coordinator-db --query "INSERT INTO item_vectors (embedding
 
 ```bash
 # Export a 1D Float64 column
-coordinator-db --query "SELECT score FROM predictions ORDER BY id FORMAT numpy" > scores.npy
+coordinatordb --query "SELECT score FROM predictions ORDER BY id FORMAT numpy" > scores.npy
 
 # Export a 2D Float32 embedding matrix
-coordinator-db --query "SELECT embedding FROM item_vectors FORMAT numpy" > embeddings.npy
+coordinatordb --query "SELECT embedding FROM item_vectors FORMAT numpy" > embeddings.npy
 ```
 
 ## Notes and Limits

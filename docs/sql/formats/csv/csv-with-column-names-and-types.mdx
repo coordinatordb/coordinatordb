@@ -42,13 +42,13 @@ ORDER BY id;
 ### Inserting Data
 
 ```bash
-cat users_typed.csv | coordinator-db --query "INSERT INTO users FORMAT csv_with_column_names_and_types"
+cat users_typed.csv | coordinatordb --query "INSERT INTO users FORMAT csv_with_column_names_and_types"
 ```
 
 ### Exporting Data
 
 ```bash
-coordinator-db --query "SELECT id, name FROM users ORDER BY id FORMAT csv_with_column_names_and_types" > users_typed.csv
+coordinatordb --query "SELECT id, name FROM users ORDER BY id FORMAT csv_with_column_names_and_types" > users_typed.csv
 ```
 
 Example output:

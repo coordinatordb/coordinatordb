@@ -26,7 +26,7 @@ const SEAM_TRAITS: &[(&str, &str)] = &[
  * outside the workspace, so they need no reverse dependency inside it.
  *
  * * `coordinator` - the facade library an external caller links.
- * * `coordinator-cli` - the `coordinator-db` executable; a binary is run, not linked.
+ * * `coordinator-cli` - the `coordinatordb` executable; a binary is run, not linked.
  * * `coordinator-collation-gen` - the executable `coordinator-collation/data/generate.sh`
  *   runs to write the collation data the collation crate embeds; it is run, not linked.
  */

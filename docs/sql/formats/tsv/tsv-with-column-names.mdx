@@ -43,13 +43,13 @@ ORDER BY id;
 ### Inserting Data
 
 ```bash
-cat users.tsv | coordinator-db --query "INSERT INTO users FORMAT tsv_with_column_names"
+cat users.tsv | coordinatordb --query "INSERT INTO users FORMAT tsv_with_column_names"
 ```
 
 ### Exporting Data
 
 ```bash
-coordinator-db --query "SELECT id, name FROM users ORDER BY id FORMAT tsv_with_column_names" > users.tsv
+coordinatordb --query "SELECT id, name FROM users ORDER BY id FORMAT tsv_with_column_names" > users.tsv
 ```
 
 Example output:

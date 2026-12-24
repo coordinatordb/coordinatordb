@@ -14,12 +14,12 @@ Redirect `csv_with_column_names` or `tsv_with_column_names` output to a file:
 
 ```bash
 # CSV with header row
-coordinator-db --query \
+coordinatordb --query \
   "SELECT id, customer, amount FROM orders ORDER BY id FORMAT csv_with_column_names" \
   > orders.csv
 
 # TSV with header row
-coordinator-db --query \
+coordinatordb --query \
   "SELECT id, customer, amount FROM orders ORDER BY id FORMAT tsv_with_column_names" \
   > orders.tsv
 ```
@@ -36,7 +36,7 @@ Output quotes strings and writes `\N` for `NULL`:
 Or specify the format via CLI `--format`:
 
 ```bash
-coordinator-db --format csv_with_column_names \
+coordinatordb --format csv_with_column_names \
   --query "SELECT id, customer, amount FROM orders ORDER BY id" \
   > orders.csv
 ```
@@ -48,7 +48,7 @@ coordinator-db --format csv_with_column_names \
 Use `csv_with_column_names_and_types` or `tsv_with_column_names_and_types` to write SQL types on row 2 for lossless reloads:
 
 ```bash
-coordinator-db --query \
+coordinatordb --query \
   "SELECT id, customer, amount FROM orders ORDER BY id FORMAT csv_with_column_names_and_types" \
   > orders_typed.csv
 ```
@@ -64,22 +64,22 @@ coordinator-db --query \
 
 ```bash
 # Zstandard-compressed CSV
-coordinator-db --query "SELECT * FROM orders ORDER BY id FORMAT csv_with_column_names" \
+coordinatordb --query "SELECT * FROM orders ORDER BY id FORMAT csv_with_column_names" \
   | zstd > orders.csv.zst
 
 # Gzip-compressed TSV
-coordinator-db --query "SELECT * FROM orders ORDER BY id FORMAT tsv_with_column_names" \
+coordinatordb --query "SELECT * FROM orders ORDER BY id FORMAT tsv_with_column_names" \
   | gzip > orders.tsv.gz
 
 # Reload compressed CSV via stdin
 zstdcat orders.csv.zst \
-  | coordinator-db --query "INSERT INTO orders FORMAT csv_with_column_names"
+  | coordinatordb --query "INSERT INTO orders FORMAT csv_with_column_names"
 ```
 
 `tsv` (without headers) is terminal-friendly and can be previewed directly or piped to `head`:
 
 ```bash
-coordinator-db --query "SELECT id, customer, amount FROM orders ORDER BY id FORMAT tsv" | head -n 5
+coordinatordb --query "SELECT id, customer, amount FROM orders ORDER BY id FORMAT tsv" | head -n 5
 ```
 
 ## Convert CSV to Parquet
@@ -87,7 +87,7 @@ coordinator-db --query "SELECT id, customer, amount FROM orders ORDER BY id FORM
 Convert a CSV in `user_files` to `zstd`-compressed Parquet without creating a table:
 
 ```bash
-coordinator-db --query \
+coordinatordb --query \
   "SELECT * FROM file('orders.csv', 'csv_with_column_names') FORMAT parquet" \
   > orders.parquet
 ```
@@ -95,7 +95,7 @@ coordinator-db --query \
 Pass an explicit schema string to enforce exact column types:
 
 ```bash
-coordinator-db --query \
+coordinatordb --query \
   "SELECT *
    FROM file('orders.csv', 'csv_with_column_names', 'id UInt64, customer String, amount Float64')
    FORMAT parquet" \

@@ -1,16 +1,16 @@
 /*!
- * Detached background supervisor (watchdog) that keeps `coordinator-db serve` running
+ * Detached background supervisor (watchdog) that keeps `coordinatordb serve` running
  * across unexpected crashes and hangs without requiring `sudo`, `systemd`, or Docker.
  *
  * The supervisor runs as a single-threaded Unix process with minimal memory footprint:
  *
- * 1. Holds an exclusive OS lock on `<data_dir>/coordinator-db.supervisor.pid` for its
+ * 1. Holds an exclusive OS lock on `<data_dir>/coordinatordb.supervisor.pid` for its
  *    entire lifetime so `start`, `stop`, and `status` stay race-free even during child
  *    restarts.
- * 2. Spawns `coordinator-db serve` with an inherited startup/heartbeat pipe. While the
+ * 2. Spawns `coordinatordb serve` with an inherited startup/heartbeat pipe. While the
  *    server is starting or recovering from disk, the supervisor waits up to `--timeout`
  *    without interfering. On initial startup failure it forwards the exact [`Error`] to
- *    `coordinator-db start` and exits cleanly.
+ *    `coordinatordb start` and exits cleanly.
  * 3. Once running, `serve` writes a 2-byte non-blocking heartbeat (`"H\n"`) from its main
  *    Tokio accept loop every `interval / 2` seconds. Zero sockets or client slots are
  *    consumed, so heavy SQL queries in `QueryWorkerPool` never trigger false restarts and
@@ -21,9 +21,9 @@
  *    `SIGSTOP`, reactor stall), the supervisor logs a warning, sends `SIGTERM`, escalates
  *    to `SIGKILL` after a short grace period, reaps the child, cleans up any stale PID
  *    file, and spawns a fresh `serve`.
- * 6. On `SIGTERM`/`SIGINT` (from `coordinator-db stop`), the supervisor transitions to
+ * 6. On `SIGTERM`/`SIGINT` (from `coordinatordb stop`), the supervisor transitions to
  *    `Stopping`, forwards `SIGTERM` to the active `serve`, waits for clean WAL flush and
- *    exit, removes `coordinator-db.supervisor.pid`, and exits `0`.
+ *    exit, removes `coordinatordb.supervisor.pid`, and exits `0`.
  */
 
 use crate::CliResult;
@@ -88,14 +88,14 @@ const BACKOFF_RESET_UPTIME: Duration = Duration::from_secs(60);
 #[cfg(unix)]
 const MAX_READY_LINE_BYTES: usize = 64 * 1024;
 
-/** Set by the async-signal-safe `SIGTERM`/`SIGINT` handler when `coordinator-db stop` signals us. */
+/** Set by the async-signal-safe `SIGTERM`/`SIGINT` handler when `coordinatordb stop` signals us. */
 #[cfg(unix)]
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 /** Explicit top-level phase of the supervisor state machine. */
 #[cfg(unix)]
 enum SupervisorPhase {
-    /** Waiting for the very first `serve` child to report readiness to `coordinator-db start`. */
+    /** Waiting for the very first `serve` child to report readiness to `coordinatordb start`. */
     InitialStart,
     /** Monitoring a live `serve` child for heartbeats and unexpected exits. */
     Running {
@@ -134,11 +134,11 @@ struct SupervisorLaunch {
 }
 
 /**
- * Check whether this process was spawned as a background supervisor by `coordinator-db start`.
+ * Check whether this process was spawned as a background supervisor by `coordinatordb start`.
  *
  * When [`SUPERVISOR_READY_FD_ENV`] is present, claims that pipe descriptor and runs the
  * supervisor loop until stopped, returning `Some(CliResult<bool>)`. Otherwise returns `None`
- * so normal `coordinator-db serve` execution proceeds.
+ * so normal `coordinatordb serve` execution proceeds.
  */
 pub(crate) fn maybe_run_from_env(
     addr: Option<&str>,
@@ -611,7 +611,7 @@ enum ChildReadyOutcome {
     StopRequested,
 }
 
-/** Spawn one managed `coordinator-db serve` child with an attached readiness/heartbeat pipe. */
+/** Spawn one managed `coordinatordb serve` child with an attached readiness/heartbeat pipe. */
 #[cfg(unix)]
 fn spawn_managed_serve(launch: &SupervisorLaunch) -> CliResult<(Child, std::fs::File)> {
     let stderr_stdio = match &launch.fallback_log {
@@ -909,7 +909,7 @@ fn next_backoff(current: Duration) -> Duration {
     current.saturating_mul(2).min(MAX_BACKOFF)
 }
 
-/** Persist updated supervisor metadata to `coordinator-db.supervisor.pid` (best-effort). */
+/** Persist updated supervisor metadata to `coordinatordb.supervisor.pid` (best-effort). */
 #[cfg(unix)]
 fn update_supervisor_state(
     guard: &mut SupervisorPidGuard,

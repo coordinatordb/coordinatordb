@@ -37,11 +37,11 @@ FROM file('orders.arrowstream');
 
 ```bash
 # Seekable Arrow file (lz4_frame compression by default)
-coordinator-db --query "SELECT * FROM orders ORDER BY id FORMAT arrow_file" \
+coordinatordb --query "SELECT * FROM orders ORDER BY id FORMAT arrow_file" \
   > orders.arrow
 
 # Arrow stream with Zstandard compression
-coordinator-db --arrow_compression zstd \
+coordinatordb --arrow_compression zstd \
   --query "SELECT * FROM orders ORDER BY id FORMAT arrow_stream" \
   > orders.arrowstream
 ```
@@ -66,7 +66,7 @@ FORMAT arrow_stream;
 Read `arrow_stream` output directly into PyArrow:
 
 ```bash
-coordinator-db --query "SELECT id, customer, amount FROM orders FORMAT arrow_stream" \
+coordinatordb --query "SELECT id, customer, amount FROM orders FORMAT arrow_stream" \
   | python3 -c "
 import sys, pyarrow.ipc as ipc
 reader = ipc.open_stream(sys.stdin.buffer)
@@ -94,7 +94,7 @@ with ipc.new_stream(buf, table.schema) as writer:
     writer.write_table(table)
 
 subprocess.run(
-    ["coordinator-db", "--query", "INSERT INTO orders FORMAT arrow_stream"],
+    ["coordinatordb", "--query", "INSERT INTO orders FORMAT arrow_stream"],
     input=buf.getvalue(),
     check=True,
 )

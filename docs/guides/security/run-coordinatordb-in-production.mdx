@@ -1,6 +1,6 @@
 ---
 title: "Run CoordinatorDB in Production"
-description: "Production deployment checklist: bootstrap config.xml with coordinator-db init, tune thread and connection limits, configure rotating logs and systemd, and monitor system.errors."
+description: "Production deployment checklist: bootstrap config.xml with coordinatordb init, tune thread and connection limits, configure rotating logs and systemd, and monitor system.errors."
 language: en
 navigation:
   label: "Production Deployment"
@@ -10,13 +10,13 @@ navigation:
 
 Checklist for deploying CoordinatorDB on a Linux host after configuring users/TLS ([Secure Your Server](./secure-your-server.mdx)) and backups ([Back Up Data and Recover to Any Point in Time](./backup-and-pitr.mdx)).
 
-## 1. Bootstrap Config Files with `coordinator-db init`
+## 1. Bootstrap Config Files with `coordinatordb init`
 
 Generate starter `config.xml` and `users.xml.example` in `/etc/coordinatordb`:
 
 ```bash
 sudo mkdir -p /etc/coordinatordb /var/lib/coordinatordb/data /var/log/coordinatordb
-sudo coordinator-db init --path /etc/coordinatordb
+sudo coordinatordb init --path /etc/coordinatordb
 ```
 
 Relative paths in `config.xml` resolve against the directory containing `config.xml`. Use absolute paths in production.
@@ -117,7 +117,7 @@ Type=simple
 User=coordinatordb
 Group=coordinatordb
 Environment=TMPDIR=/mnt/nvme/tmp
-ExecStart=/usr/local/bin/coordinator-db serve --config /etc/coordinatordb/config.xml
+ExecStart=/usr/local/bin/coordinatordb serve --config /etc/coordinatordb/config.xml
 Restart=on-failure
 RestartSec=5
 LimitNOFILE=65536

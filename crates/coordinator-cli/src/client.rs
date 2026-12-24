@@ -22,11 +22,11 @@
  * # Examples
  *
  * ```text
- * $ coordinator-db client --tcp 'coordinatordb://default@localhost/default'
- * coordinator-db client version 0.1.23 (official build).
+ * $ coordinatordb client --tcp 'coordinatordb://default@localhost/default'
+ * coordinatordb client version 0.1.23 (official build).
  * Connecting to 127.0.0.1:24700 as user 'default' (database 'default').
- * Connected to coordinator-db server version 0.1.23.
- * coordinator-db SQL console. Type 'help' for commands, 'exit' or Ctrl+D to quit.
+ * Connected to coordinatordb server version 0.1.23.
+ * coordinatordb SQL console. Type 'help' for commands, 'exit' or Ctrl+D to quit.
  * data> SELECT 1 AS one
  * ┌─one─┐
  * │   1 │
@@ -167,7 +167,7 @@ fn print_connected_banner(server: &ServerInfo) {
     if let Some(warning) = format_version_mismatch_warning(VERSION, &server.version) {
         eprintln!("{warning}");
     }
-    eprintln!("coordinator-db SQL console. Type 'help' for commands, 'exit' or Ctrl+D to quit.");
+    eprintln!("{PRODUCT} SQL console. Type 'help' for commands, 'exit' or Ctrl+D to quit.");
 }
 
 /**
@@ -202,7 +202,7 @@ fn print_connected_banner(server: &ServerInfo) {
  * # Examples
  *
  * ```text
- * $ printf 'SELECT 1 AS one; SELECT 2 AS two;\n' | coordinator-db client --tcp 'coordinatordb://default@localhost/default'
+ * $ printf 'SELECT 1 AS one; SELECT 2 AS two;\n' | coordinatordb client --tcp 'coordinatordb://default@localhost/default'
  * 1
  * 2
  * ```
@@ -1120,10 +1120,10 @@ fn record(history: &mut Option<Vec<String>>, text: &str) {
  * # Examples
  *
  * ```text
- * $ coordinator-db --tcp 'coordinatordb://default@localhost/default' --query "SELECT 1 AS one"
+ * $ coordinatordb --tcp 'coordinatordb://default@localhost/default' --query "SELECT 1 AS one"
  * 1
  *
- * $ coordinator-db --tcp 'coordinatordb://default@localhost/default' --query "SELECT * FROM nope"; echo "exit code $?"
+ * $ coordinatordb --tcp 'coordinatordb://default@localhost/default' --query "SELECT * FROM nope"; echo "exit code $?"
  * CoordinatorDB::Exception [code=1002 name=UNKNOWN_TABLE]: Unknown table nope
  * exit code 1
  * ```

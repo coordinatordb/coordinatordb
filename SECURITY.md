@@ -12,7 +12,7 @@ Instead, report vulnerabilities privately using [GitHub Private Vulnerability Re
 
 Include as much of the following as you can so we can reproduce and fix the issue quickly:
 
-- The affected `coordinator-db --version` and OS/architecture.
+- The affected `coordinatordb --version` and OS/architecture.
 - A clear description of the vulnerability and its security impact (for example: authentication or RBAC bypass, privilege escalation, denial of service, memory corruption, or unauthorized file/network access).
 - Minimal reproduction steps, SQL statements, or configuration (`config.xml` / `users.xml`, with any real secrets removed).
 - Any suggested fix or mitigation, if you have one.

@@ -101,12 +101,12 @@ Mirror `shard-1`'s config with `<self><id>shard-2</id>` and `<nodes>` listing `s
 Start all three servers:
 
 ```bash
-coordinator-db serve --config /etc/coordinatordb/config.xml
+coordinatordb serve --config /etc/coordinatordb/config.xml
 ```
 
 ## 3. Verify Cluster Health and Raft Quorum
 
-Connect to **any** node with `coordinator-db client` and inspect the cluster:
+Connect to **any** node with `coordinatordb client` and inspect the cluster:
 
 ```sql
 SELECT shard_id, node_id, role, is_alive, used_percent, metastore_role, catalog_version

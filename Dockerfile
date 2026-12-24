@@ -12,7 +12,7 @@ RUN npm ci
 COPY crates/coordinator-playground/web/ ./
 RUN npm run build
 
-# Stage 2: Compile the release coordinator-db binary and stage runtime directories.
+# Stage 2: Compile the release coordinatordb binary and stage runtime directories.
 # Uses Debian Trixie (GCC 14) so ARM64 NEON intrinsics in numkong compile cleanly.
 FROM rust:1-trixie AS builder
 
@@ -77,7 +77,7 @@ LABEL org.opencontainers.image.title="CoordinatorDB" \
       org.opencontainers.image.source="https://github.com/coordinatordb/coordinatordb" \
       org.opencontainers.image.licenses="Elastic-2.0"
 
-COPY --from=builder --chmod=0755 /src/target/release/coordinator-db /usr/local/bin/coordinator-db
+COPY --from=builder --chmod=0755 /src/target/release/coordinatordb /usr/local/bin/coordinatordb
 COPY --from=builder --chown=10001:10001 /rootfs/var/lib/coordinatordb /var/lib/coordinatordb
 COPY --from=builder --chown=10001:10001 /rootfs/etc/coordinatordb /etc/coordinatordb
 COPY --from=builder --chown=10001:10001 /rootfs/run/coordinatordb /run/coordinatordb
@@ -93,7 +93,7 @@ VOLUME ["/var/lib/coordinatordb"]
 EXPOSE 24700
 
 HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \
-    CMD ["/usr/local/bin/coordinator-db", "ping", "--config", "/etc/coordinatordb/config.xml", "--timeout", "3"]
+    CMD ["/usr/local/bin/coordinatordb", "ping", "--config", "/etc/coordinatordb/config.xml", "--timeout", "3"]
 
-ENTRYPOINT ["/usr/local/bin/coordinator-db"]
+ENTRYPOINT ["/usr/local/bin/coordinatordb"]
 CMD ["serve", "--config", "/etc/coordinatordb/config.xml"]

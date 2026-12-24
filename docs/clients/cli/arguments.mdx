@@ -1,6 +1,6 @@
 ---
 title: "CLI Arguments and Options"
-description: "Complete reference for coordinator-db subcommands, client flags, and dynamic query setting flags."
+description: "Complete reference for coordinatordb subcommands, client flags, and dynamic query setting flags."
 language: en
 navigation:
   label: "Arguments"
@@ -8,26 +8,26 @@ navigation:
 
 # CLI Arguments and Options
 
-Running `coordinator-db` with no arguments (or `-h` / `--help`) prints usage help. Run `coordinator-db --version` to print the version.
+Running `coordinatordb` with no arguments (or `-h` / `--help`) prints usage help. Run `coordinatordb --version` to print the version.
 
 ## Subcommands
 
 ```text
-coordinator-db init [--path DIRECTORY] [--force]
-coordinator-db serve [--addr HOST:PORT] [--path PATH] [--config PATH]
-coordinator-db start [--addr HOST:PORT] [--path PATH] [--config PATH] [--timeout SECONDS]
+coordinatordb init [--path DIRECTORY] [--force]
+coordinatordb serve [--addr HOST:PORT] [--path PATH] [--config PATH]
+coordinatordb start [--addr HOST:PORT] [--path PATH] [--config PATH] [--timeout SECONDS]
                      [--no-watchdog | --watchdog-interval SECONDS --watchdog-failures COUNT]
-coordinator-db stop [--path PATH] [--config PATH] [--timeout SECONDS] [--force]
-coordinator-db status [--path PATH] [--config PATH]
-coordinator-db ping [--url URL | --addr HOST:PORT [--tcp] | --config PATH [--tcp]] [--timeout SECONDS]
-coordinator-db backup [--path PATH] [--config PATH] --to DIRECTORY
+coordinatordb stop [--path PATH] [--config PATH] [--timeout SECONDS] [--force]
+coordinatordb status [--path PATH] [--config PATH]
+coordinatordb ping [--url URL | --addr HOST:PORT [--tcp] | --config PATH [--tcp]] [--timeout SECONDS]
+coordinatordb backup [--path PATH] [--config PATH] --to DIRECTORY
                       [--remote-prefix PREFIX] [--remote-connection NAME]
                       [--base-backup DIRECTORY]
-coordinator-db restore --from DIRECTORY [--path PATH] [--config PATH]
+coordinatordb restore --from DIRECTORY [--path PATH] [--config PATH]
                        [--journal DIRECTORY] [--at TIME]
                        [--remote-prefix PREFIX] [--remote-connection NAME]
-coordinator-db client [--tcp] [CONNECTION_STRING] [--ask-password] [client options]
-coordinator-db [--tcp] [CONNECTION_STRING] [--query SQL | --queries-file PATH | SQL] [client options]
+coordinatordb client [--tcp] [CONNECTION_STRING] [--ask-password] [client options]
+coordinatordb [--tcp] [CONNECTION_STRING] [--query SQL | --queries-file PATH | SQL] [client options]
 ```
 
 ## Server, Init, Backup, and Restore Flags
@@ -68,19 +68,19 @@ coordinator-db [--tcp] [CONNECTION_STRING] [--query SQL | --queries-file PATH | 
 | `--vertical` | `client`, query | `false` | Shorthand for `--format one_field_per_line`. |
 | `-v, --version` | global | — | Print version and exit `0` (`-h, --help` prints usage). |
 
-## Health Probes (`coordinator-db ping`)
+## Health Probes (`coordinatordb ping`)
 
 Blocking health probe for container `HEALTHCHECK` and Kubernetes probes without `curl` or a shell:
 
 ```bash
 # Default HTTP probe (http://127.0.0.1:24702/ping, 5s timeout)
-coordinator-db ping
+coordinatordb ping
 
 # Auto-detect HTTP or native TCP listener from config.xml
-coordinator-db ping --config /etc/coordinatordb/config.xml --timeout 3
+coordinatordb ping --config /etc/coordinatordb/config.xml --timeout 3
 
 # Raw TCP connect probe (useful when HTTP is disabled or native TLS is enabled)
-coordinator-db ping --tcp --addr 127.0.0.1:24700 --timeout 5
+coordinatordb ping --tcp --addr 127.0.0.1:24700 --timeout 5
 ```
 
 - **Exit code `0`**: prints `Ok.` to `stdout` when the HTTP endpoint returns a `2xx` status or the TCP connect handshake succeeds.
@@ -91,7 +91,7 @@ coordinator-db ping --tcp --addr 127.0.0.1:24700 --timeout 5
 Any engine query setting can be passed directly as `--<setting_name> <value>`:
 
 ```bash
-coordinator-db \
+coordinatordb \
   --max_workers 4 \
   --max_query_time 30 \
   --parquet_compression zstd \

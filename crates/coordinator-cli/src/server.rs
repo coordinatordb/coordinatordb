@@ -1,5 +1,5 @@
 /*!
- * `coordinator-db serve`: one database directory, many TCP and HTTP clients.
+ * `coordinatordb serve`: one database directory, many TCP and HTTP clients.
  *
  * The native and HTTP listeners bind independently and become ready together. Both
  * authenticate against one users file loaded even when HTTP is disabled. Native HELLO
@@ -375,7 +375,7 @@ pub(crate) struct Admission {
  * First the configuration is read: `config`, or else the first `config.xml` found
  * in the current directory and next to the executable (see [`default_config`]);
  * without one, the server logs to the console only and emits a startup hint
- * pointing to `coordinator-db init`. The log files it names are
+ * pointing to `coordinatordb init`. The log files it names are
  * opened (see `log::init`) before the first record, so the files hold the whole
  * startup. Then the server starts (see [`listen`]).
  *
@@ -406,10 +406,10 @@ pub(crate) struct Admission {
  * # Examples
  *
  * ```text
- * $ coordinator-db serve --addr 127.0.0.1:24700
+ * $ coordinatordb serve --addr 127.0.0.1:24700
  * 2026.10.22 18:44:22.729326 [ 37071306 ] {} <Information> Application: Starting CoordinatorDB 0.1.0
  * ...
- * $ coordinator-db serve --addr 127.0.0.1:24700   # while the first one runs
+ * $ coordinatordb serve --addr 127.0.0.1:24700   # while the first one runs
  * 2026.10.22 18:45:01.104221 [ 37071422 ] {} <Information> Application: Starting CoordinatorDB 0.1.0
  * ...
  * 2026.10.22 18:45:01.104810 [ 37071422 ] {} <Fatal> Application: CoordinatorDB::Exception [code=3000 name=IO_ERROR]: cannot listen on 127.0.0.1:24700: Address already in use (os error 48)
@@ -729,7 +729,7 @@ fn listen(
         APPLICATION.information(format_args!("Recovery journal (PITR): {}", path.display()));
     }
     // Declared before `_owner` so on shutdown `_owner` flushes WALs and releases
-    // `system-head.cdb` before `coordinator-db.pid` is unlinked and unlocked.
+    // `system-head.cdb` before `coordinatordb.pid` is unlinked and unlocked.
     let mut _pid_guard: Option<crate::daemon::PidFileGuard> = None;
     let open_started = Instant::now();
     // Kept open until the server stops: it owns recovery, the directory lock, and maintenance.
@@ -1086,7 +1086,7 @@ fn listen(
 
     // Explicit shutdown order: stop HTTP, Prometheus, and async I/O/query workers first, drain any
     // pending async insert buckets while the engine is still open, then flush WALs and
-    // release `system-head.cdb` via `_owner`, and unlink/unlock `coordinator-db.pid` last.
+    // release `system-head.cdb` via `_owner`, and unlink/unlock `coordinatordb.pid` last.
     drop(_http_server);
     drop(_prometheus_server);
     drop(runtime);
@@ -1171,7 +1171,7 @@ async fn shutdown_signal() -> &'static str {
  * # Examples
  *
  * ```text
- * $ cd /srv/app && coordinator-db serve   # reads /srv/app/config.xml if it exists
+ * $ cd /srv/app && coordinatordb serve   # reads /srv/app/config.xml if it exists
  * ```
  */
 pub(crate) fn default_config() -> CliResult<Option<PathBuf>> {
@@ -1189,7 +1189,7 @@ pub(crate) fn default_config() -> CliResult<Option<PathBuf>> {
 }
 
 /**
- * The default database directory: the directory of the running `coordinator-db`
+ * The default database directory: the directory of the running `coordinatordb`
  * executable, so `<db>-head.cdb` and `<db>-data-N.cdb` live right beside the binary whatever the current
  * directory is.
  *

@@ -8,7 +8,7 @@ navigation:
 
 # CLI Output Formats
 
-`coordinator-db` renders query results in 20 built-in formats. Interactive sessions default to `table`, while batch mode (`--query`, `--queries-file`, piped stdin) defaults to `tsv`.
+`coordinatordb` renders query results in 20 built-in formats. Interactive sessions default to `table`, while batch mode (`--query`, `--queries-file`, piped stdin) defaults to `tsv`.
 
 ## Format Precedence
 
@@ -52,20 +52,20 @@ Only `table`, `tsv`, `one_field_per_line`, `json_lines`, and `chart` can print d
 
 ```bash
 # Render a chart directly in the terminal (Unicode text on TTY)
-coordinator-db --query "SELECT region, sum(amount) AS total FROM orders GROUP BY region ORDER BY total DESC FORMAT chart"
+coordinatordb --query "SELECT region, sum(amount) AS total FROM orders GROUP BY region ORDER BY total DESC FORMAT chart"
 
 # Export a standalone SVG chart to a file
-coordinator-db --query "SELECT day, sum(amount) AS revenue FROM orders GROUP BY day ORDER BY day SETTINGS chart_heading = 'Daily Revenue' FORMAT chart" > revenue.svg
+coordinatordb --query "SELECT day, sum(amount) AS revenue FROM orders GROUP BY day ORDER BY day SETTINGS chart_heading = 'Daily Revenue' FORMAT chart" > revenue.svg
 
 # Export CSV with headers
-coordinator-db --format csv_with_column_names --query "SELECT * FROM users ORDER BY id" > users.csv
+coordinatordb --format csv_with_column_names --query "SELECT * FROM users ORDER BY id" > users.csv
 
 # Export Parquet with zstd compression
-coordinator-db --parquet_compression zstd --query "SELECT * FROM users FORMAT parquet" > users.parquet
+coordinatordb --parquet_compression zstd --query "SELECT * FROM users FORMAT parquet" > users.parquet
 
 # Pipe JSON Lines to jq
-coordinator-db --format json_lines --query "SELECT id, name FROM users" | jq .
+coordinatordb --format json_lines --query "SELECT id, name FROM users" | jq .
 
 # Vertical output in batch mode
-coordinator-db --vertical --query "SELECT 1 AS id, 'Alice' AS name"
+coordinatordb --vertical --query "SELECT 1 AS id, 'Alice' AS name"
 ```

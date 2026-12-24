@@ -1,7 +1,7 @@
 /*!
- * End-to-end tests of the `coordinator-db` executable: a real `coordinator-db serve`
+ * End-to-end tests of the `coordinatordb` executable: a real `coordinatordb serve`
  * process on a free port with a database in a temporary directory, driven by
- * `coordinator-db client` processes with piped stdin or on a pseudo-terminal, and by
+ * `coordinatordb client` processes with piped stdin or on a pseudo-terminal, and by
  * raw native-protocol and HTTP sockets, including Playground delivery and authentication.
  *
  * Covered: values and data surviving a server restart, a client session that goes
@@ -39,7 +39,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /** The executable under test, built by cargo for this test target. */
-const BINARY: &str = env!("CARGO_BIN_EXE_coordinator-db");
+const BINARY: &str = env!("CARGO_BIN_EXE_coordinatordb");
 
 /** The protocol version the executable speaks (`protocol::PROTOCOL_VERSION`). */
 const PROTOCOL_VERSION: u32 = 20;
@@ -257,7 +257,7 @@ fn strip_error_elapsed(message: &str) -> &str {
     message
 }
 
-/** A `coordinator-db serve` process started by [`spawn_server`]. */
+/** A `coordinatordb serve` process started by [`spawn_server`]. */
 struct Spawned {
     child: Child,
     /** The bound address from `Listening for native protocol (tcp): <address>`. */
@@ -499,7 +499,7 @@ fn run_command(command: &mut Command, input: impl AsRef<[u8]>) -> Output {
 }
 
 /**
- * A running `coordinator-db serve` with its own temporary directory. Dropping it
+ * A running `coordinatordb serve` with its own temporary directory. Dropping it
  * kills the server and deletes the directory.
  */
 struct Server {
@@ -671,7 +671,7 @@ impl Server {
     }
 
     /**
-     * Run `coordinator-db client` against this server with `input` piped to its stdin.
+     * Run `coordinatordb client` against this server with `input` piped to its stdin.
      *
      * # Panics
      *
@@ -916,7 +916,7 @@ fn decode_chunked(bytes: &[u8]) -> Vec<u8> {
 }
 
 /**
- * A `coordinator-db client` on a pseudo-terminal, so it runs as in a real terminal:
+ * A `coordinatordb client` on a pseudo-terminal, so it runs as in a real terminal:
  * with the banner, the prompt, line editing, and the history file. The test types
  * keys into it and waits for the text it prints. Dropping it kills the client.
  *
@@ -945,7 +945,7 @@ struct Terminal {
 #[cfg(unix)]
 impl Terminal {
     /**
-     * Start `coordinator-db client --tcp <connection-string>` on a new 120-column
+     * Start `coordinatordb client --tcp <connection-string>` on a new 120-column
      * pseudo-terminal, with `HOME` set to `home` and `TERM=xterm`.
      *
      * # Panics
@@ -1401,7 +1401,7 @@ fn serve_defaults_to_data_db_and_config_xml() {
         child: None,
         directories: vec![executable_directory.clone(), working_directory.clone()],
     };
-    let binary = executable_directory.join("coordinator-db");
+    let binary = executable_directory.join("coordinatordb");
     copy_binary(&binary);
     // The relative log path starts in the directory of the configuration file.
     let config = "<coordinator><http><port>0</port></http><logger><log>logs/server.log</log></logger></coordinator>";
@@ -2335,7 +2335,7 @@ fn version_options_print_the_release_without_starting_a_server() {
         assert!(output.stderr.is_empty(), "{output:?}");
         assert_eq!(
             String::from_utf8_lossy(&output.stdout),
-            format!("coordinator-db {}\n", env!("CARGO_PKG_VERSION"))
+            format!("coordinatordb {}\n", env!("CARGO_PKG_VERSION"))
         );
     }
 }
@@ -3219,7 +3219,7 @@ fn client_prints_manual_pages_in_the_interactive_console() {
     let mut terminal = Terminal::start(&server.address, &home);
     terminal.expect("default> ");
     terminal.type_keys("help\r");
-    terminal.expect("coordinator-db Manual");
+    terminal.expect("coordinatordb Manual");
     terminal.type_keys("help select\r");
     terminal.expect("SELECT(sql)");
     terminal.type_keys("HELP  Create;\r");
@@ -4331,7 +4331,7 @@ fn ask_password_reads_a_hidden_tty_password_for_native_authentication() {
     let mut terminal = Terminal::start_with_connection(&connection, &home, &["--ask-password"]);
     terminal.expect("Password: ");
     terminal.type_keys("secret\r");
-    terminal.expect("Connected to coordinator-db server version");
+    terminal.expect("Connected to coordinatordb server version");
     terminal.expect("default> ");
     assert!(
         !String::from_utf8_lossy(&terminal.output).contains("secret"),
@@ -5215,7 +5215,7 @@ fn a_hello_is_refused_when_the_selected_database_does_not_exist() {
 }
 
 /**
- * What `coordinator-db serve <args>` printed before it exited: the exit code, the
+ * What `coordinatordb serve <args>` printed before it exited: the exit code, the
  * messages of its `Fatal` records, and its stderr lines that are not records.
  */
 fn failed_serve(args: &[&str]) -> (Option<i32>, Vec<String>, Vec<String>) {
@@ -5649,7 +5649,7 @@ fn fake_server(response: Option<Vec<u8>>) -> String {
 
 #[test]
 fn client_reports_what_a_server_answers_to_its_hello() {
-    /** Run `coordinator-db --query "SELECT 1"` against `address`; return the exit code and stderr. */
+    /** Run `coordinatordb --query "SELECT 1"` against `address`; return the exit code and stderr. */
     fn query_against(address: &str) -> (Option<i32>, String) {
         let output = run(
             BINARY.as_ref(),
@@ -6756,19 +6756,19 @@ fn serve_without_config_logs_init_hint_and_omits_it_once_config_exists() {
         child: None,
         directories: vec![executable_directory.clone(), working_directory.clone()],
     };
-    let binary = executable_directory.join("coordinator-db");
+    let binary = executable_directory.join("coordinatordb");
     copy_binary(&binary);
     let database = working_directory.join("data");
 
     // No config.xml in working_directory or executable_directory: server starts on defaults
-    // and emits a single startup hint pointing to `coordinator-db init`.
+    // and emits a single startup hint pointing to `coordinatordb init`.
     let args = [
         "--addr".as_ref(),
         "127.0.0.1:0".as_ref(),
         "--path".as_ref(),
         database.as_os_str(),
     ];
-    let expected_hint = "No config.xml found; using built-in defaults. Run 'coordinator-db init' to generate config.xml and users.xml.example.";
+    let expected_hint = "No config.xml found; using built-in defaults. Run 'coordinatordb init' to generate config.xml and users.xml.example.";
     if let Ok(probe) = TcpListener::bind("127.0.0.1:24702") {
         drop(probe);
         let spawned = spawn_server(&binary, &args, &working_directory);
@@ -7125,7 +7125,7 @@ fn daemon_start_status_query_stop_and_restart() {
     );
     assert_eq!(String::from_utf8_lossy(&query.stdout).trim(), "2");
 
-    // Graceful `stop` sends SIGTERM, flushes storage, and removes coordinator-db.pid.
+    // Graceful `stop` sends SIGTERM, flushes storage, and removes coordinatordb.pid.
     let stopped = Command::new(BINARY)
         .args(["stop", "--path"])
         .arg(&data_dir)
@@ -7140,7 +7140,7 @@ fn daemon_start_status_query_stop_and_restart() {
         String::from_utf8_lossy(&stopped.stderr)
     );
     assert!(String::from_utf8_lossy(&stopped.stdout).contains("Stopped CoordinatorDB (pid "));
-    assert!(!data_dir.join("coordinator-db.pid").exists());
+    assert!(!data_dir.join("coordinatordb.pid").exists());
 
     let log_text = std::fs::read_to_string(&log_path).unwrap();
     assert!(log_text.contains("Received SIGTERM; shutting down."));
@@ -7226,8 +7226,8 @@ fn daemon_stop_force_terminates_server_and_cleans_pid_file() {
         String::from_utf8_lossy(&forced.stderr)
     );
     assert!(String::from_utf8_lossy(&forced.stdout).contains("Force-stopped CoordinatorDB (pid "));
-    assert!(!data_dir.join("coordinator-db.pid").exists());
-    assert!(!data_dir.join("coordinator-db.supervisor.pid").exists());
+    assert!(!data_dir.join("coordinatordb.pid").exists());
+    assert!(!data_dir.join("coordinatordb.supervisor.pid").exists());
 
     let status_after = Command::new(BINARY)
         .args(["status", "--path"])
@@ -7291,7 +7291,7 @@ fn daemon_start_forwards_startup_errors_and_handles_stale_pid_files() {
 
     // Plant an unlocked stale PID file and verify `status` and `stop` handle it safely.
     std::fs::create_dir_all(&data_dir).unwrap();
-    let pid_path = data_dir.join("coordinator-db.pid");
+    let pid_path = data_dir.join("coordinatordb.pid");
     std::fs::write(
         &pid_path,
         format!(
@@ -7498,8 +7498,8 @@ fn daemon_watchdog_recovers_from_crash_and_hang() {
         .output()
         .unwrap();
     assert!(stopped.status.success());
-    assert!(!data_dir.join("coordinator-db.pid").exists());
-    assert!(!data_dir.join("coordinator-db.supervisor.pid").exists());
+    assert!(!data_dir.join("coordinatordb.pid").exists());
+    assert!(!data_dir.join("coordinatordb.supervisor.pid").exists());
 }
 
 #[cfg(unix)]
@@ -7529,8 +7529,8 @@ fn daemon_no_watchdog_runs_without_supervisor() {
     assert!(started.status.success());
     let start_out = String::from_utf8_lossy(&started.stdout);
     assert!(!start_out.contains("Supervisor:"));
-    assert!(data_dir.join("coordinator-db.pid").exists());
-    assert!(!data_dir.join("coordinator-db.supervisor.pid").exists());
+    assert!(data_dir.join("coordinatordb.pid").exists());
+    assert!(!data_dir.join("coordinatordb.supervisor.pid").exists());
 
     let stopped = Command::new(BINARY)
         .args(["stop", "--path"])
@@ -7540,7 +7540,7 @@ fn daemon_no_watchdog_runs_without_supervisor() {
         .output()
         .unwrap();
     assert!(stopped.status.success());
-    assert!(!data_dir.join("coordinator-db.pid").exists());
+    assert!(!data_dir.join("coordinatordb.pid").exists());
 }
 
 #[test]

@@ -138,7 +138,7 @@ pub trait MetastoreBridge: Send + Sync {
     }
 }
 
-/** Shared cluster coordinator owned by one `coordinator-db serve` process. */
+/** Shared cluster coordinator owned by one `coordinatordb serve` process. */
 pub struct NodeCoordinator {
     topology: Arc<Topology>,
     config: ClusterConfig,

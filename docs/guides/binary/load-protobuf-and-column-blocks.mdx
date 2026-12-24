@@ -19,12 +19,12 @@ navigation:
 
 ```bash
 # Export from the source server
-coordinator-db --query \
+coordinatordb --query \
   "SELECT * FROM orders ORDER BY id FORMAT binary_column_blocks" \
   > orders.native
 
 # Load into a target server
-cat orders.native | coordinator-db coordinatordb://10.0.0.20 --query \
+cat orders.native | coordinatordb coordinatordb://10.0.0.20 --query \
   "INSERT INTO orders FORMAT binary_column_blocks"
 ```
 
@@ -33,18 +33,18 @@ cat orders.native | coordinator-db coordinatordb://10.0.0.20 --query \
 Pipe directly between two servers without writing an intermediate file:
 
 ```bash
-coordinator-db coordinatordb://10.0.0.10 \
+coordinatordb coordinatordb://10.0.0.10 \
   --query "SELECT * FROM orders WHERE order_date >= '2026-04-01' FORMAT binary_column_blocks" \
-  | coordinator-db coordinatordb://10.0.0.20 \
+  | coordinatordb coordinatordb://10.0.0.20 \
     --query "INSERT INTO orders FORMAT binary_column_blocks"
 ```
 
 Over slower WAN links, compress with `zstd` across SSH:
 
 ```bash
-coordinator-db --query "SELECT * FROM orders WHERE order_date >= '2026-04-01' FORMAT binary_column_blocks" \
+coordinatordb --query "SELECT * FROM orders WHERE order_date >= '2026-04-01' FORMAT binary_column_blocks" \
   | zstd -3 \
-  | ssh 10.0.0.20 'zstdcat | coordinator-db --query "INSERT INTO orders FORMAT binary_column_blocks"'
+  | ssh 10.0.0.20 'zstdcat | coordinatordb --query "INSERT INTO orders FORMAT binary_column_blocks"'
 ```
 
 Files with `.native` (or `.native.zst`) inside `user_files` can be queried directly with `file()` without an explicit schema:
@@ -96,7 +96,7 @@ LIMIT 5;
 Load via CLI stdin:
 
 ```bash
-cat events.pb | coordinator-db --query \
+cat events.pb | coordinatordb --query \
   "INSERT INTO orders
    SETTINGS protobuf_schema = 'events.proto:Event',
             protobuf_schema_directory = 'schemas'
@@ -108,7 +108,7 @@ cat events.pb | coordinator-db --query \
 Export using an external `.proto` schema:
 
 ```bash
-coordinator-db --query \
+coordinatordb --query \
   "SELECT id, customer, amount
    FROM orders
    ORDER BY id
@@ -123,8 +123,8 @@ coordinator-db --query \
 When `protobuf_schema` is empty and `protobuf_generate_schema = 1` (default), CoordinatorDB generates a schema from column order (field numbers `1, 2, 3, ...`):
 
 ```bash
-coordinator-db --query "SELECT id, customer, amount FROM orders FORMAT protobuf" > orders_auto.pb
-cat orders_auto.pb | coordinator-db --query "INSERT INTO orders FORMAT protobuf"
+coordinatordb --query "SELECT id, customer, amount FROM orders FORMAT protobuf" > orders_auto.pb
+cat orders_auto.pb | coordinatordb --query "INSERT INTO orders FORMAT protobuf"
 ```
 
 Set `protobuf_generate_schema = 0` to require an explicit `protobuf_schema`.

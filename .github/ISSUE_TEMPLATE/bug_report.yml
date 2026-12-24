@@ -12,8 +12,8 @@ body:
     id: version
     attributes:
       label: CoordinatorDB version
-      description: Output of `coordinator-db --version` (or commit SHA if built from source).
-      placeholder: "coordinator-db 0.1.14"
+      description: Output of `coordinatordb --version` (or commit SHA if built from source).
+      placeholder: "coordinatordb 0.1.14"
     validations:
       required: true
 
@@ -37,8 +37,8 @@ body:
     attributes:
       label: Interface used
       options:
-        - Interactive CLI (`coordinator-db client`)
-        - One-shot CLI (`coordinator-db --query`)
+        - Interactive CLI (`coordinatordb client`)
+        - One-shot CLI (`coordinatordb --query`)
         - HTTP API (`:24702/`)
         - Browser Playground (`:24702/play`)
         - Embedded Rust library (`coordinator` crate)

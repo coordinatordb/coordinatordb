@@ -12,14 +12,14 @@ CoordinatorDB provides offline `backup` and `restore` commands for local disks a
 
 ## Creating an Offline Backup
 
-Stop `coordinator-db serve` first — `backup` locks `system-head.cdb`. The `--to` directory must not exist:
+Stop `coordinatordb serve` first — `backup` locks `system-head.cdb`. The `--to` directory must not exist:
 
 ```bash
 # Single-disk database
-coordinator-db backup --path /var/lib/coordinatordb/data --to /backups/2026-12-19
+coordinatordb backup --path /var/lib/coordinatordb/data --to /backups/2026-12-19
 
 # Multi-disk or S3/R2 database (local self-contained backup: downloads live blobs with CRC32C verification)
-coordinator-db backup --config /etc/coordinatordb/config.xml --to /backups/2026-12-19
+coordinatordb backup --config /etc/coordinatordb/config.xml --to /backups/2026-12-19
 ```
 
 By default, `backup` writes a self-contained `CDBBACKUP3` directory:
@@ -46,7 +46,7 @@ To avoid downloading object-storage blobs to the local host, copy them remotely 
 Pass `--remote-prefix` to copy live blobs within the same S3/R2 bucket to `<prefix>/<disk>/blobs/...` using server-side `CopyObject` without transferring blob bytes through the host:
 
 ```bash
-coordinator-db backup \
+coordinatordb backup \
   --config /etc/coordinatordb/config.xml \
   --to /backups/2026-12-19 \
   --remote-prefix backups/2026-12-19
@@ -59,7 +59,7 @@ coordinator-db backup \
 Configure a writable `<connection>` in `config.xml` (for example `dr_r2`) and pass `--remote-connection`:
 
 ```bash
-coordinator-db backup \
+coordinatordb backup \
   --config /etc/coordinatordb/config.xml \
   --to /backups/2026-12-19 \
   --remote-connection dr_r2 \
@@ -74,13 +74,13 @@ Object-storage blobs are immutable and UUID-addressed. Passing `--base-backup` s
 
 ```bash
 # Incremental local backup: hard-links unchanged blobs on disk
-coordinator-db backup \
+coordinatordb backup \
   --config /etc/coordinatordb/config.xml \
   --to /backups/2026-12-20 \
   --base-backup /backups/2026-12-19
 
 # Incremental remote backup: verifies and reuses unchanged remote backup keys
-coordinator-db backup \
+coordinatordb backup \
   --config /etc/coordinatordb/config.xml \
   --to /backups/2026-12-20 \
   --remote-prefix backups/2026-12-20 \
@@ -97,10 +97,10 @@ Restore into a directory that does not already contain `system-head.cdb`:
 
 ```bash
 # Single-disk restore
-coordinator-db restore --from /backups/2026-12-19 --path /var/lib/coordinatordb/restored
+coordinatordb restore --from /backups/2026-12-19 --path /var/lib/coordinatordb/restored
 
 # Multi-disk / S3 / R2 restore
-coordinator-db restore \
+coordinatordb restore \
   --from /backups/2026-12-19 \
   --path /var/lib/coordinatordb/restored \
   --config /etc/coordinatordb/restored.xml
@@ -112,7 +112,7 @@ coordinator-db restore \
 - **Side-by-side restore:** pass `--remote-prefix PREFIX` to override each object disk's target prefix to `<PREFIX>/<disk>` without touching live prefixes:
 
 ```bash
-coordinator-db restore \
+coordinatordb restore \
   --from /backups/2026-12-19 \
   --path /var/lib/coordinatordb/restored \
   --config /etc/coordinatordb/config.xml \
@@ -137,7 +137,7 @@ The recovery journal is disabled by default. Enable `<storage><recovery_journal>
 Pass `--journal` and `--at` (RFC 3339 or Unix nanoseconds, at or after the backup timestamp) to restore to a specific point in time:
 
 ```bash
-coordinator-db restore \
+coordinatordb restore \
   --from /backups/2026-12-19 \
   --path /var/lib/coordinatordb/restored \
   --journal /var/lib/coordinatordb/recovery_journal/recovery \

@@ -77,7 +77,7 @@ CoordinatorDB validates authorization, column types, defaults, and `CHECK` const
 Stream directly over CLI stdin or HTTP POST:
 
 ```bash
-cat events_2026_06.parquet | coordinator-db --query "INSERT INTO events FORMAT parquet"
+cat events_2026_06.parquet | coordinatordb --query "INSERT INTO events FORMAT parquet"
 
 curl -sS -u app:your-password -X POST \
   --data-binary @events.jsonl \

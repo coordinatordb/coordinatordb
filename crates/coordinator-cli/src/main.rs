@@ -2,28 +2,28 @@
  * `coordinator` — the command-line executable: a database server with native TCP
  * and HTTP listeners, and an interactive SQL client that talks to it over native TCP.
  *
- * - `coordinator-db init [--path DIRECTORY] [--force]` writes the embedded starter
+ * - `coordinatordb init [--path DIRECTORY] [--force]` writes the embedded starter
  *   `config.xml` and `users.xml.example` files into the working directory or
  *   `DIRECTORY` (see [`init`]).
- * - `coordinator-db serve [--addr HOST:PORT] [--path PATH] [--config PATH]` opens one
+ * - `coordinatordb serve [--addr HOST:PORT] [--path PATH] [--config PATH]` opens one
  *   server data directory and serves every client on its own connection (see
  *   [`server`]).
- * - `coordinator-db start [--addr HOST:PORT] [--path PATH] [--config PATH] [--timeout SECONDS] [--no-watchdog | --watchdog-interval SECONDS --watchdog-failures COUNT]`
+ * - `coordinatordb start [--addr HOST:PORT] [--path PATH] [--config PATH] [--timeout SECONDS] [--no-watchdog | --watchdog-interval SECONDS --watchdog-failures COUNT]`
  *   spawns a detached background watchdog supervisor (or direct `serve` with `--no-watchdog`),
  *   waits for readiness, and prints its PID and endpoints (see [`daemon`] and [`supervisor`]).
- * - `coordinator-db stop [--path PATH] [--config PATH] [--timeout SECONDS] [--force]`
+ * - `coordinatordb stop [--path PATH] [--config PATH] [--timeout SECONDS] [--force]`
  *   stops the running server gracefully with `SIGTERM`, or terminates a hung server with
  *   `SIGKILL` when `--force` is given (see [`daemon`]).
- * - `coordinator-db status [--path PATH] [--config PATH]` reports whether a server is
+ * - `coordinatordb status [--path PATH] [--config PATH]` reports whether a server is
  *   running for the data directory and exits `0` when running or `1` otherwise (see [`daemon`]).
- * - `coordinator-db ping [--url URL | --addr HOST:PORT [--tcp] | --config PATH [--tcp]] [--timeout SECONDS]`
+ * - `coordinatordb ping [--url URL | --addr HOST:PORT [--tcp] | --config PATH [--tcp]] [--timeout SECONDS]`
  *   probes an HTTP or native TCP endpoint and prints `Ok.` with exit code `0` when healthy
  *   (see [`ping`]).
  *   It logs its startup, every client that connects and leaves, every query, and
  *   every failure in the engine log format, to stderr and to the log files the
  *   configuration file names (see [`config`] and [`log`], with the host facts from
  *   [`system`]).
- * - `coordinator-db client [--tcp] [CONNECTION_STRING] [--ask-password]` reads SQL from a terminal or a pipe,
+ * - `coordinatordb client [--tcp] [CONNECTION_STRING] [--ask-password]` reads SQL from a terminal or a pipe,
  *   sends each finished statement to the server, and prints the result (see
  *   [`client`]). In a terminal, Tab completes keywords and names; the server
  *   computes the candidates on the client's session (see [`complete`]). Up and
@@ -31,7 +31,7 @@
  *   a per-user history (see [`history`]). Lines such as `help`, `exit`, and
  *   `import` are console commands (see [`console`]); `help` shows the built-in manual
  *   (see [`help`]).
- * - `coordinator-db [--tcp] [CONNECTION_STRING] --query SQL` executes each
+ * - `coordinatordb [--tcp] [CONNECTION_STRING] --query SQL` executes each
  *   statement in order, prints every result, and exits (see [`client::run_query`]).
  *
  * Native clients speak the length-prefixed protocol in [`protocol`]; the server sends
@@ -58,7 +58,7 @@
  * # Examples
  *
  * ```text
- * $ coordinator-db serve
+ * $ coordinatordb serve
  * 2026.10.22 18:44:22.729326 [ 37071306 ] {} <Information> Application: Starting CoordinatorDB 0.1.23
  * 2026.10.22 18:44:22.729784 [ 37071306 ] {} <Information> Application: OS name: Darwin
  * 2026.10.22 18:44:22.729810 [ 37071306 ] {} <Information> Application: CPU: 12 core(s) (aarch64), PID: 48219
@@ -71,13 +71,13 @@
  * 2026.10.22 18:44:22.772438 [ 37071306 ] {} <Information> Application: Listening for native protocol (tcp): 127.0.0.1:24700
  * 2026.10.22 18:44:22.772922 [ 37071306 ] {} <Information> Application: Ready for connections.
  *
- * $ echo "SELECT 1 + 1 AS two;" | coordinator-db client
+ * $ echo "SELECT 1 + 1 AS two;" | coordinatordb client
  * 2
  *
- * $ coordinator-db --query "SELECT 1"
+ * $ coordinatordb --query "SELECT 1"
  * 1
  *
- * $ coordinator-db --tcp 'coordinatordb://default@127.0.0.1:1/default' --query "SELECT 1"
+ * $ coordinatordb --tcp 'coordinatordb://default@127.0.0.1:1/default' --query "SELECT 1"
  * CoordinatorDB::Exception [code=3000 name=IO_ERROR]: cannot connect to 127.0.0.1:1: Connection refused (os error 61)
  * ```
  */
@@ -128,7 +128,7 @@ use std::process::ExitCode;
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 /** The product name in the client banner and the manual pages. */
-pub const PRODUCT: &str = "coordinator-db";
+pub const PRODUCT: &str = "coordinatordb";
 
 /**
  * The release of this build, from the workspace version. The client reports it in

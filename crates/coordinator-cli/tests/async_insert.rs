@@ -13,7 +13,7 @@ use std::sync::{Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const BINARY: &str = env!("CARGO_BIN_EXE_coordinator-db");
+const BINARY: &str = env!("CARGO_BIN_EXE_coordinatordb");
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn temp_directory(tag: &str) -> PathBuf {
@@ -105,7 +105,7 @@ impl ServerInstance {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
-            .expect("spawn coordinator-db serve");
+            .expect("spawn coordinatordb serve");
 
         let stderr = child.stderr.take().unwrap();
         let (tx, rx) = mpsc::channel::<String>();
@@ -172,7 +172,7 @@ impl ServerInstance {
             .arg("--query")
             .arg(sql)
             .output()
-            .expect("run coordinator-db --query")
+            .expect("run coordinatordb --query")
     }
 
     fn query_ok(&self, sql: &str) -> String {
@@ -207,7 +207,7 @@ impl ServerInstance {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .expect("spawn coordinator-db --query with stdin");
+            .expect("spawn coordinatordb --query with stdin");
         {
             let mut stdin = child.stdin.take().unwrap();
             stdin.write_all(stdin_bytes).unwrap();
@@ -230,7 +230,7 @@ impl ServerInstance {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .expect("spawn coordinator-db client");
+            .expect("spawn coordinatordb client");
         {
             let mut stdin = child.stdin.take().unwrap();
             stdin.write_all(script.as_bytes()).unwrap();

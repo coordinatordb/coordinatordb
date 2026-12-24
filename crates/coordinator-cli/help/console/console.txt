@@ -1,12 +1,12 @@
 name: console
-summary: the interactive SQL console of coordinator-db client
+summary: the interactive SQL console of coordinatordb client
 see-also: help, exit
 
 SYNOPSIS
-       coordinator-db client [--addr HOST:PORT] [--database NAME]
+       coordinatordb client [--addr HOST:PORT] [--database NAME]
 
 DESCRIPTION
-       The console sends SQL to a coordinator-db server and prints the results.
+       The console sends SQL to a coordinatordb server and prints the results.
        The session starts in the selected database, default when omitted.
        The prompt shows that database name:
 
@@ -86,7 +86,7 @@ HISTORY
 PIPED INPUT
        SQL can also be piped into the console:
 
-              echo "SELECT 1 AS one" | coordinator-db client
+              echo "SELECT 1 AS one" | coordinatordb client
 
        Then there is no banner, prompt, line editing, Tab completion, or
        history. A result prints as tab-separated columns for scripts: a line

@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.1.34] - 2026-12-24
+
+### Changed
+
+- **Renamed the single-file executable from `coordinator-db` to `coordinatordb` (`coordinator-cli`):**
+  - Updated the compiled binary name, `PRODUCT` identifier, CLI usage text, interactive console banner, manual page headers, HTTP `User-Agent`, and startup hints to `coordinatordb`
+  - Renamed OS-locked background runtime metadata files:
+    - `coordinator-db.pid` → `coordinatordb.pid`
+    - `coordinator-db.supervisor.pid` → `coordinatordb.supervisor.pid`
+  - Updated container images, Compose health checks, and release packaging:
+    - Container binary path `/usr/local/bin/coordinatordb`, `ENTRYPOINT`, and `HEALTHCHECK` in `Dockerfile`, `Dockerfile.release`, and `docker-compose.yml`
+    - Release archives renamed to `coordinatordb-<target>.tar.gz` in `.github/workflows/release.yml`
+  - Updated documentation, CLI tests, issue templates, Docker Hub README, and benchmark runner to reference `coordinatordb`
+
 ## [0.1.33] - 2026-12-24
 
 ### Added
@@ -1309,6 +1323,8 @@
 
 - **Documentation intro:** Fixed introductory documentation copy.
 
+[0.1.33]: https://github.com/coordinatordb/coordinatordb/compare/0.1.32...0.1.33
+[0.1.34]: https://github.com/coordinatordb/coordinatordb/compare/0.1.33...0.1.34
 [0.1.33]: https://github.com/coordinatordb/coordinatordb/compare/0.1.32...0.1.33
 [0.1.32]: https://github.com/coordinatordb/coordinatordb/compare/0.1.31...0.1.32
 [0.1.31]: https://github.com/coordinatordb/coordinatordb/compare/0.1.30...0.1.31

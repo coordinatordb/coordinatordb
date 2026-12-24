@@ -68,7 +68,7 @@ np.save("embeddings.npy", vectors)
 Load via CLI stdin, `INSERT INTO ... SELECT * FROM file('embeddings.npy')`, or HTTP POST:
 
 ```bash
-cat embeddings.npy | coordinator-db --query \
+cat embeddings.npy | coordinatordb --query \
   "INSERT INTO item_vectors (embedding) FORMAT numpy"
 ```
 
@@ -83,12 +83,12 @@ curl -X POST --data-binary @embeddings.npy \
 
 ```bash
 # 1D array of Float64 scores
-coordinator-db --query \
+coordinatordb --query \
   "SELECT score FROM model_predictions ORDER BY id FORMAT numpy" \
   > scores.npy
 
 # 2D matrix of Float32 embeddings
-coordinator-db --query \
+coordinatordb --query \
   "SELECT embedding FROM item_vectors FORMAT numpy" \
   > exported_embeddings.npy
 ```

@@ -13,7 +13,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/** The open client connections of one `coordinator-db serve` process. */
+/** The open client connections of one `coordinatordb serve` process. */
 pub(crate) struct Connections {
     /** Whether registration and per-query updates are enabled. */
     enabled: bool,

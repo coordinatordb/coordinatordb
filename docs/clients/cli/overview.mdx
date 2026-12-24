@@ -1,6 +1,6 @@
 ---
 title: "CLI Client Overview"
-description: "Run interactive SQL sessions, batch scripts, and streaming stdin inserts with coordinator-db."
+description: "Run interactive SQL sessions, batch scripts, and streaming stdin inserts with coordinatordb."
 language: en
 navigation:
   label: "Overview"
@@ -8,14 +8,14 @@ navigation:
 
 # CLI Client
 
-The `coordinator-db` binary serves as both an interactive SQL console (`coordinator-db client`) and a non-interactive batch runner (`--query`, `--queries-file`, positional SQL, or piped stdin). See [CLI Arguments](./arguments.mdx), [Console Commands](./console-commands.mdx), [Output Formats](./output-formats.mdx), and [Editing and History](./editing.mdx) for details.
+The `coordinatordb` binary serves as both an interactive SQL console (`coordinatordb client`) and a non-interactive batch runner (`--query`, `--queries-file`, positional SQL, or piped stdin). See [CLI Arguments](./arguments.mdx), [Console Commands](./console-commands.mdx), [Output Formats](./output-formats.mdx), and [Editing and History](./editing.mdx) for details.
 
 ## Interactive Console
 
 Connect to the local server and start an interactive prompt:
 
 ```bash
-coordinator-db client
+coordinatordb client
 ```
 
 ```text
@@ -39,19 +39,19 @@ Run SQL non-interactively in scripts and pipelines:
 
 ```bash
 # Single or repeated --query flags (run in order on one session)
-coordinator-db \
+coordinatordb \
   -q "CREATE TEMPORARY TABLE nums (n UInt64)" \
   -q "INSERT INTO nums VALUES (1), (2), (3)" \
   -q "SELECT sum(n) FROM nums"
 
 # Positional SQL string
-coordinator-db "SELECT 1 + 1"
+coordinatordb "SELECT 1 + 1"
 
 # Run one or more SQL files
-coordinator-db --queries-file schema.sql --queries-file seed.sql
+coordinatordb --queries-file schema.sql --queries-file seed.sql
 
 # Pipe SQL over stdin
-printf 'SELECT 1;\nSELECT 2;\n' | coordinator-db client
+printf 'SELECT 1;\nSELECT 2;\n' | coordinatordb client
 ```
 
 In batch mode:
@@ -65,8 +65,8 @@ In batch mode:
 Pipe text or binary files directly into `INSERT ... FORMAT`:
 
 ```bash
-cat users.csv | coordinator-db --query "INSERT INTO users FORMAT csv_with_column_names"
-cat users.parquet | coordinator-db --query "INSERT INTO users FORMAT parquet"
+cat users.csv | coordinatordb --query "INSERT INTO users FORMAT csv_with_column_names"
+cat users.parquet | coordinatordb --query "INSERT INTO users FORMAT parquet"
 ```
 
 ## Exit Codes

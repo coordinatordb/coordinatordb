@@ -27,7 +27,7 @@ LIMIT 10;
 ### Inserting Data
 
 ```bash
-cat orders.arrowstream | coordinator-db --query "INSERT INTO orders FORMAT arrow_stream"
+cat orders.arrowstream | coordinatordb --query "INSERT INTO orders FORMAT arrow_stream"
 ```
 
 ```bash
@@ -38,7 +38,7 @@ curl -X POST --data-binary @orders.arrowstream \
 ### Exporting Data
 
 ```bash
-coordinator-db --arrow_compression zstd \
+coordinatordb --arrow_compression zstd \
   --query "SELECT * FROM orders ORDER BY id FORMAT arrow_stream" > orders.arrowstream
 ```
 

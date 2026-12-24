@@ -27,13 +27,13 @@ ORDER BY id;
 ### Inserting Data
 
 ```bash
-cat users_named.bin | coordinator-db --query "INSERT INTO users FORMAT binary_rows_with_column_names"
+cat users_named.bin | coordinatordb --query "INSERT INTO users FORMAT binary_rows_with_column_names"
 ```
 
 ### Exporting Data
 
 ```bash
-coordinator-db --query \
+coordinatordb --query \
   "SELECT id, name FROM users ORDER BY id FORMAT binary_rows_with_column_names" \
   > users_named.bin
 ```

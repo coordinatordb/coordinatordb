@@ -10,7 +10,7 @@ navigation:
 
 ## Query Over HTTP
 
-`coordinator-db serve` listens on `http://127.0.0.1:24702` by default.
+`coordinatordb serve` listens on `http://127.0.0.1:24702` by default.
 
 Health check:
 
@@ -42,19 +42,19 @@ If `users.xml` is configured, add `-u username:password` (HTTP Basic Auth) to ev
 Single query with an explicit output format:
 
 ```bash
-coordinator-db --query "SELECT count() AS total FROM events" --format json_lines
+coordinatordb --query "SELECT count() AS total FROM events" --format json_lines
 ```
 
 Execute a multi-statement `.sql` file:
 
 ```bash
-coordinator-db --queries-file ./migrations/001_init.sql
+coordinatordb --queries-file ./migrations/001_init.sql
 ```
 
 Connect to a remote server over TLS native TCP:
 
 ```bash
-coordinator-db client \
+coordinatordb client \
   'coordinatordb://analyst@db.example.com:24700/analytics?tls=true' \
   --ask-password \
   --query "SELECT count() FROM events"

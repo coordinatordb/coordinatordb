@@ -80,13 +80,13 @@ FROM file('exports/orders_2026_*.parquet');
 
 ```bash
 # CSV with header
-cat orders.csv | coordinator-db --query "INSERT INTO orders FORMAT csv_with_column_names"
+cat orders.csv | coordinatordb --query "INSERT INTO orders FORMAT csv_with_column_names"
 
 # JSON Lines
-cat orders.jsonl | coordinator-db --query "INSERT INTO orders FORMAT json_lines"
+cat orders.jsonl | coordinatordb --query "INSERT INTO orders FORMAT json_lines"
 
 # Parquet
-cat orders.parquet | coordinator-db --query "INSERT INTO orders FORMAT parquet"
+cat orders.parquet | coordinatordb --query "INSERT INTO orders FORMAT parquet"
 
 # HTTP POST
 curl -X POST --data-binary @orders.jsonl \
@@ -97,12 +97,12 @@ curl -X POST --data-binary @orders.jsonl \
 
 ```bash
 # Export CSV, JSON Lines, or zstd-compressed Parquet
-coordinator-db --query "SELECT * FROM orders ORDER BY id FORMAT csv_with_column_names" > orders.csv
-coordinator-db --query "SELECT * FROM orders ORDER BY id FORMAT json_lines" > orders.jsonl
-coordinator-db --query "SELECT * FROM orders ORDER BY id FORMAT parquet" > orders.parquet
+coordinatordb --query "SELECT * FROM orders ORDER BY id FORMAT csv_with_column_names" > orders.csv
+coordinatordb --query "SELECT * FROM orders ORDER BY id FORMAT json_lines" > orders.jsonl
+coordinatordb --query "SELECT * FROM orders ORDER BY id FORMAT parquet" > orders.parquet
 
 # Convert CSV directly to Parquet without creating a table
-coordinator-db --query "SELECT * FROM file('orders.csv', 'csv_with_column_names') FORMAT parquet" > orders.parquet
+coordinatordb --query "SELECT * FROM file('orders.csv', 'csv_with_column_names') FORMAT parquet" > orders.parquet
 ```
 
 ## See Also

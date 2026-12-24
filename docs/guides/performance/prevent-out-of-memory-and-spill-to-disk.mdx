@@ -33,7 +33,7 @@ Set `<max_server_memory>` to **70%–80% of physical RAM** (e.g., `24G` on a 32 
 </coordinator>
 ```
 
-Restart `coordinator-db serve` after editing `config.xml`.
+Restart `coordinatordb serve` after editing `config.xml`.
 
 ## External Disk Spilling per Session or Query
 
@@ -61,7 +61,7 @@ SETTINGS max_query_memory = 2147483648,
 
 - When both a spill threshold and `max_query_memory` are set, each spilling operator caps its working buffer at `min(threshold, max_query_memory / 2)`.
 - Spill files are deleted automatically when the query finishes, fails, or is cancelled.
-- Point `TMPDIR` to a fast local SSD/NVMe volume (`export TMPDIR=/mnt/nvme/tmp`) before starting `coordinator-db serve`.
+- Point `TMPDIR` to a fast local SSD/NVMe volume (`export TMPDIR=/mnt/nvme/tmp`) before starting `coordinatordb serve`.
 
 ## Cache Sizing and Concurrency
 
