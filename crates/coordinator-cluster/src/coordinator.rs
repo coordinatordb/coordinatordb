@@ -15,6 +15,10 @@ use crate::dtx::{
     DistributedTxState, unix_now_ms,
 };
 use crate::exchange::ExchangeHub;
+use crate::explain_analyze::{
+    DistributedAnalyzeProfile, DistributedStageProfile, MeasuredLocalStream, MeasuredRemoteStream,
+    ProfiledShardOpener, ShardStageMetrics, SharedShardCounters, elapsed_ns, ns_to_ms,
+};
 use crate::gather::{ChunkedResultStream, RemoteStreamSource};
 use crate::merge::MergePlan;
 use crate::placement::{InsertCandidate, PlacementPolicy, build_policy};
@@ -36,8 +40,8 @@ use coordinator_fileformat::options::FormatOptions;
 use coordinator_output::{FnBatchSource, Format, OwnedBatch, Style, render, schema};
 use coordinator_replication::ReadPreference;
 use coordinator_sql::{
-    ChangeCommand, CreateTable, Layout, Select, Setting, Statement, TransactionMode,
-    format_create_table, format_select, parse,
+    ChangeCommand, CreateTable, ExplainOptions, Layout, Select, Setting, Statement,
+    TransactionMode, format_create_table, format_select, parse,
 };
 use coordinator_storage::DistributedTableProvider;
 use coordinator_system::{NodeSource, SystemNode};
@@ -45,7 +49,7 @@ use coordinator_types::{Error, ErrorCode, QueryResult, new_uuid};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /** Minimum estimated byte deduction per INSERT so equal-free shards balance naturally. */
 const MIN_INSERT_BYTES_ESTIMATE: u64 = 4096;
@@ -1247,9 +1251,32 @@ impl NodeCoordinator {
                     }
                 }
                 RoutePlan::ExplainDistributed {
+                    options,
                     select_sql,
                     select_settings,
-                } => self.run_explain_distributed(local, &select_sql, settings, &select_settings),
+                } => self.run_explain_distributed(
+                    local,
+                    options,
+                    &select_sql,
+                    settings,
+                    &select_settings,
+                ),
+                RoutePlan::ExplainAnalyzeDistributed {
+                    options,
+                    inner_sql,
+                    inner_statement,
+                    inner_route,
+                    select_settings,
+                } => self.run_explain_analyze_distributed(
+                    local,
+                    &current_db,
+                    options,
+                    &inner_sql,
+                    &inner_statement,
+                    &inner_route,
+                    settings,
+                    &select_settings,
+                ),
                 RoutePlan::SelectObjectCluster { call, select } => self
                     .run_select_object_cluster_stream(
                         local,
@@ -1402,10 +1429,29 @@ impl NodeCoordinator {
                 }
             }
             RoutePlan::ExplainDistributed {
+                options,
                 select_sql,
                 select_settings,
             } => self
-                .run_explain_distributed(local, &select_sql, settings, &select_settings)
+                .run_explain_distributed(local, options, &select_sql, settings, &select_settings)
+                .map(|res| Box::new(ChunkedResultStream::new(res)) as Box<dyn LocalBlockStream>),
+            RoutePlan::ExplainAnalyzeDistributed {
+                options,
+                inner_sql,
+                inner_statement,
+                inner_route,
+                select_settings,
+            } => self
+                .run_explain_analyze_distributed(
+                    local,
+                    &current_db,
+                    options,
+                    &inner_sql,
+                    &inner_statement,
+                    &inner_route,
+                    settings,
+                    &select_settings,
+                )
                 .map(|res| Box::new(ChunkedResultStream::new(res)) as Box<dyn LocalBlockStream>),
             RoutePlan::DdlBroadcast {
                 invalidate,
@@ -2452,6 +2498,524 @@ impl NodeCoordinator {
             }
         }
         Ok(())
+    }
+
+    /**
+     * Execute `EXPLAIN ANALYZE` on a distributed statement through the real distributed
+     * execution path (Level-1 scatter-merge, multi-stage `DistributedDag`, or Level-2
+     * coordinator fallback), drain and discard rows, and format real distributed telemetry.
+     */
+    #[allow(clippy::too_many_arguments)]
+    fn run_explain_analyze_distributed(
+        &self,
+        local: &mut dyn LocalExecutor,
+        current_db: &str,
+        options: ExplainOptions,
+        inner_sql: &str,
+        inner_stmt: &Statement,
+        inner_route: &RoutePlan,
+        settings: &[Setting],
+        select_settings: &[Setting],
+    ) -> Result<QueryResult, Error> {
+        let profile = match inner_route {
+            RoutePlan::SelectScatter(plan) => {
+                let eff = self.effective_settings(local, settings, select_settings);
+                let is_grouped_query = matches!(
+                    inner_stmt,
+                    Statement::Select(select)
+                        if matches!(
+                            &select.body,
+                            coordinator_sql::SelectBody::Select(
+                                coordinator_sql::SelectCore::Query {
+                                    group_by,
+                                    distinct,
+                                    limit_by,
+                                    ..
+                                }
+                            ) if !group_by.is_empty()
+                                || !matches!(distinct, coordinator_sql::Distinct::All)
+                                || limit_by.is_some()
+                        )
+                );
+                if eff.execution_mode == DistributedExecutionMode::Coordinator
+                    || (eff.group_by_mode == DistributedGroupByMode::Coordinator
+                        && is_grouped_query)
+                {
+                    self.run_explain_analyze_coordinator(local, current_db, inner_sql, settings)?
+                } else if self.transport.supports_shuffle()
+                    && (eff.execution_mode == DistributedExecutionMode::Dag
+                        || eff.group_by_mode == DistributedGroupByMode::Shuffle)
+                {
+                    self.run_explain_analyze_dag(
+                        local,
+                        current_db,
+                        inner_sql,
+                        settings,
+                        select_settings,
+                    )?
+                } else {
+                    self.run_explain_analyze_level1(local, current_db, plan, settings)?
+                }
+            }
+            RoutePlan::SelectUnionAll(branches) => {
+                if branches.len() == 1 {
+                    match &branches[0] {
+                        UnionAllBranch::Scatter(plan) => {
+                            self.run_explain_analyze_level1(local, current_db, plan, settings)?
+                        }
+                        UnionAllBranch::Local(arm_sql) => self.run_explain_analyze_coordinator(
+                            local, current_db, arm_sql, settings,
+                        )?,
+                    }
+                } else {
+                    self.run_explain_analyze_coordinator(local, current_db, inner_sql, settings)?
+                }
+            }
+            RoutePlan::SelectDistributed { allow_dag } => {
+                if *allow_dag && matches!(inner_stmt, Statement::Select(_)) {
+                    self.run_explain_analyze_dag(
+                        local,
+                        current_db,
+                        inner_sql,
+                        settings,
+                        select_settings,
+                    )?
+                } else {
+                    self.run_explain_analyze_coordinator(local, current_db, inner_sql, settings)?
+                }
+            }
+            RoutePlan::SelectObjectCluster { call, select } => {
+                let exec_start = Instant::now();
+                let mut stream = self.run_select_object_cluster_stream(
+                    local, current_db, call, select, inner_sql, settings,
+                )?;
+                let output_columns = stream.columns().to_vec();
+                let mut output_rows = 0u64;
+                while let Some(block) = stream.next_block()? {
+                    output_rows = output_rows.saturating_add(block.rows() as u64);
+                }
+                let exec_ms = ns_to_ms(elapsed_ns(exec_start));
+                let local_id = self.topology.snapshot().self_config.id.clone();
+                let stage = DistributedStageProfile::new(
+                    0,
+                    0,
+                    "AllShards",
+                    "Gather",
+                    "ObjectClusterScatter -> Merge",
+                    exec_ms,
+                    output_rows,
+                    0,
+                    vec![ShardStageMetrics {
+                        shard_id: local_id,
+                        wall_ms: exec_ms,
+                        rows: output_rows,
+                        wire_bytes: 0,
+                    }],
+                );
+                DistributedAnalyzeProfile {
+                    execution_mode: "distributed_level1",
+                    planning_ms: 0.0,
+                    execution_ms: exec_ms,
+                    output_rows,
+                    output_columns,
+                    plan_fingerprint: None,
+                    stages: vec![stage],
+                }
+            }
+            RoutePlan::DmlBroadcast
+            | RoutePlan::InsertValues { .. }
+            | RoutePlan::InsertSelect { .. }
+            | RoutePlan::InsertFunctionDistributed
+            | RoutePlan::InsertObjectCluster { .. } => {
+                let exec_start = Instant::now();
+                let res = self.execute_query(local, inner_sql, settings)?;
+                let exec_ms = ns_to_ms(elapsed_ns(exec_start));
+                let output_rows = res.rows.len() as u64;
+                let local_id = self.topology.snapshot().self_config.id.clone();
+                let stage = DistributedStageProfile::new(
+                    0,
+                    0,
+                    "CoordinatorOnly",
+                    "Gather",
+                    format!(
+                        "DistributedDML({})",
+                        coordinator_sql::query_kind(inner_stmt)
+                    ),
+                    exec_ms,
+                    output_rows,
+                    0,
+                    vec![ShardStageMetrics {
+                        shard_id: local_id,
+                        wall_ms: exec_ms,
+                        rows: output_rows,
+                        wire_bytes: 0,
+                    }],
+                );
+                DistributedAnalyzeProfile {
+                    execution_mode: "distributed_coordinator",
+                    planning_ms: 0.0,
+                    execution_ms: exec_ms,
+                    output_rows,
+                    output_columns: res.columns,
+                    plan_fingerprint: None,
+                    stages: vec![stage],
+                }
+            }
+            _ => self.run_explain_analyze_coordinator(local, current_db, inner_sql, settings)?,
+        };
+        Ok(profile.into_query_result(options.format))
+    }
+
+    /**
+     * Execute a Level-1 scatter-merge query with per-shard latency, row, and wire-byte
+     * instrumentation, draining and discarding the final merged stream.
+     */
+    fn run_explain_analyze_level1(
+        &self,
+        local: &mut dyn LocalExecutor,
+        current_db: &str,
+        plan: &MergePlan,
+        settings: &[Setting],
+    ) -> Result<DistributedAnalyzeProfile, Error> {
+        let planning_start = Instant::now();
+        let mut fatal_err: Option<Error> = None;
+
+        struct ShardMeta<'b> {
+            shard: &'b RemoteShard,
+            members: Vec<Arc<RemoteMember>>,
+            skipped_err: Option<Error>,
+        }
+
+        let active_gtx = local.active_dtx_id();
+        let snap = if let Some(gtx) = active_gtx {
+            let rec = self.dtx_manager.get(gtx).ok_or_else(|| {
+                Error::new(
+                    ErrorCode::InvalidTransactionState,
+                    "Active distributed transaction no longer exists.",
+                )
+            })?;
+            let primaries = rec.pinned_remote_primaries();
+            self.ensure_remotes_enlisted_many(gtx, &primaries, current_db)?;
+            rec.topology
+        } else {
+            self.topology.snapshot()
+        };
+        let local_id = snap.self_config.id.clone();
+        let mut requests = Vec::with_capacity(snap.remote_shards.len());
+        let mut shard_meta: Vec<ShardMeta<'_>> = Vec::with_capacity(snap.remote_shards.len());
+
+        for shard in &snap.remote_shards {
+            let mut active_members = Vec::new();
+            let mut active_endpoints = Vec::new();
+            let mut skipped_err: Option<Error> = None;
+            if active_gtx.is_some() {
+                active_endpoints.push(shard.primary.endpoint.clone());
+                active_members.push(Arc::clone(&shard.primary));
+            } else {
+                let candidates = ordered_shard_candidates(&self.config, &self.read_rr, shard);
+                for member in candidates {
+                    if self.should_skip_known_offline(member) {
+                        skipped_err.get_or_insert_with(|| offline_error(member));
+                        continue;
+                    }
+                    active_endpoints.push(member.endpoint.clone());
+                    active_members.push(Arc::clone(member));
+                }
+            }
+            if active_endpoints.is_empty() {
+                if self.config.on_node_error == OnNodeError::Fail && fatal_err.is_none() {
+                    fatal_err = Some(skipped_err.unwrap_or_else(|| {
+                        Error::new(
+                            ErrorCode::IoError,
+                            format!("all members of shard '{}' are unavailable", shard.id),
+                        )
+                    }));
+                }
+                continue;
+            }
+            requests.push(ShardFallbackRequest {
+                shard_id: shard.id.clone(),
+                primary_id: shard.primary.endpoint.id.clone(),
+                candidates: active_endpoints,
+                current_db: current_db.to_owned(),
+                sql: plan.node_sql.clone(),
+                settings: settings.to_vec(),
+                gtx_id: active_gtx,
+            });
+            shard_meta.push(ShardMeta {
+                shard,
+                members: active_members,
+                skipped_err,
+            });
+        }
+        let planning_ms = ns_to_ms(elapsed_ns(planning_start));
+
+        let exec_start = Instant::now();
+        let outcomes = Arc::clone(&self.transport).open_query_fallback_streams_timed(requests);
+        let mut remote_streams: Vec<Box<dyn LocalBlockStream>> = Vec::with_capacity(outcomes.len());
+        let mut remote_counters: Vec<Arc<SharedShardCounters>> = Vec::with_capacity(outcomes.len());
+
+        for (
+            ShardMeta {
+                shard,
+                members,
+                skipped_err,
+            },
+            (outcome, open_ns),
+        ) in shard_meta.into_iter().zip(outcomes)
+        {
+            for (failed_id, err) in &outcome.failed {
+                if let Some(member) = members.iter().find(|m| m.endpoint.id == *failed_id) {
+                    if is_transport_error(err) {
+                        self.mark_remote_offline(member, err);
+                    }
+                    self.log(
+                        ClusterLogLevel::Warning,
+                        &format!(
+                            "Shard '{}': SELECT on {} '{}' failed: {err}",
+                            shard.id,
+                            member.role.as_str(),
+                            member.endpoint.id
+                        ),
+                    );
+                }
+            }
+            match outcome.result {
+                Ok(Some(stream)) => {
+                    let answered_member = outcome
+                        .answered_id
+                        .as_ref()
+                        .and_then(|id| members.iter().find(|m| m.endpoint.id == *id))
+                        .cloned();
+                    if let Some(idx) = outcome.answered_index
+                        && (idx > 0 || skipped_err.is_some())
+                        && let Some(id) = &outcome.answered_id
+                        && id != &shard.primary.endpoint.id
+                    {
+                        self.log(
+                            ClusterLogLevel::Warning,
+                            &format!(
+                                "Shard '{}': primary '{}' unavailable; served SELECT from replica '{id}'",
+                                shard.id, shard.primary.endpoint.id
+                            ),
+                        );
+                    }
+                    let counters = SharedShardCounters::new(shard.id.clone(), open_ns);
+                    remote_counters.push(Arc::clone(&counters));
+                    let measured: Box<dyn RemoteResultStream> =
+                        Box::new(MeasuredRemoteStream::new(stream, counters));
+                    let transport = Arc::clone(&self.transport);
+                    let log_hook = Arc::clone(&self.log_hook);
+                    let shard_id = shard.id.clone();
+                    let cb: Box<dyn FnMut(&Error) + Send> = Box::new(move |err: &Error| {
+                        if let Some(member) = &answered_member {
+                            if is_transport_error(err) {
+                                member.mark_offline(err.message().to_owned());
+                                transport.on_node_offline(&member.endpoint.id);
+                            }
+                            log_hook(
+                                ClusterLogLevel::Warning,
+                                &format!(
+                                    "Shard '{shard_id}': mid-stream failure on '{}': {err}",
+                                    member.endpoint.id
+                                ),
+                            );
+                        }
+                    });
+                    let effective_on_error = if active_gtx.is_some() {
+                        OnNodeError::Fail
+                    } else {
+                        self.config.on_node_error
+                    };
+                    remote_streams.push(Box::new(RemoteStreamSource::new(
+                        measured,
+                        effective_on_error,
+                        Some(cb),
+                    )));
+                }
+                Ok(None) => {
+                    remote_counters.push(SharedShardCounters::new(shard.id.clone(), open_ns));
+                }
+                Err(err) => {
+                    if (!is_transport_error(&err)
+                        || active_gtx.is_some()
+                        || self.config.on_node_error == OnNodeError::Fail)
+                        && fatal_err.is_none()
+                    {
+                        fatal_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        if let Some(err) = fatal_err {
+            return Err(err);
+        }
+
+        let local_open_t0 = Instant::now();
+        let raw_local_stream = local.query_local_stream(&plan.node_sql, settings)?;
+        let local_open_ns = elapsed_ns(local_open_t0);
+        let local_counters = SharedShardCounters::new(local_id, local_open_ns);
+        let measured_local: Box<dyn LocalBlockStream + '_> = Box::new(MeasuredLocalStream::new(
+            raw_local_stream,
+            Arc::clone(&local_counters),
+        ));
+
+        let mut all_streams: Vec<Box<dyn LocalBlockStream + '_>> =
+            Vec::with_capacity(1 + remote_streams.len());
+        all_streams.push(measured_local);
+        all_streams.extend(remote_streams);
+
+        let mut merged = plan.merge_streams(all_streams, 0)?;
+        let output_columns = merged.columns().to_vec();
+        let mut output_rows = 0u64;
+        while let Some(block) = merged.next_block()? {
+            output_rows = output_rows.saturating_add(block.rows() as u64);
+        }
+        drop(merged);
+
+        let exec_ms = ns_to_ms(elapsed_ns(exec_start));
+        let mut shard_metrics = Vec::with_capacity(1 + remote_counters.len());
+        shard_metrics.push(local_counters.snapshot());
+        for c in &remote_counters {
+            shard_metrics.push(c.snapshot());
+        }
+        let stage_rows: u64 = shard_metrics
+            .iter()
+            .fold(0u64, |acc, m| acc.saturating_add(m.rows));
+        let exchange_bytes: u64 = shard_metrics
+            .iter()
+            .fold(0u64, |acc, m| acc.saturating_add(m.wire_bytes));
+        let stage = DistributedStageProfile::new(
+            0,
+            0,
+            "AllShards",
+            "Gather",
+            plan.describe_level1(),
+            exec_ms,
+            stage_rows,
+            exchange_bytes,
+            shard_metrics,
+        );
+
+        Ok(DistributedAnalyzeProfile {
+            execution_mode: "distributed_level1",
+            planning_ms,
+            execution_ms: exec_ms,
+            output_rows,
+            output_columns,
+            plan_fingerprint: None,
+            stages: vec![stage],
+        })
+    }
+
+    /**
+     * Execute a Level-2 `DistributedTableProvider` query with per-remote-shard scan
+     * instrumentation, draining and discarding the output stream.
+     */
+    pub(crate) fn run_explain_analyze_coordinator(
+        &self,
+        local: &mut dyn LocalExecutor,
+        current_db: &str,
+        sql: &str,
+        settings: &[Setting],
+    ) -> Result<DistributedAnalyzeProfile, Error> {
+        let planning_start = Instant::now();
+        let gtx_id = local.active_dtx_id();
+        let snapshot = gtx_id
+            .and_then(|gtx| self.dtx_manager.get(gtx))
+            .map(|rec| rec.topology)
+            .unwrap_or_else(|| self.topology.snapshot());
+        let local_id = snapshot.self_config.id.clone();
+        let remote_shard_ids: Vec<String> = snapshot
+            .remote_shards
+            .iter()
+            .map(|s| s.id.clone())
+            .collect();
+        let base_opener = Arc::new(CoordinatorShardOpener {
+            snapshot,
+            config: self.config.clone(),
+            transport: Arc::clone(&self.transport),
+            dtx_manager: Arc::clone(&self.dtx_manager),
+            log_hook: Arc::clone(&self.log_hook),
+            read_rr: Arc::clone(&self.read_rr),
+            gtx_id,
+        });
+        let (profiled_opener, shard_counters) =
+            ProfiledShardOpener::new(base_opener, remote_shard_ids);
+        let provider: Arc<dyn DistributedTableProvider> = Arc::new(ClusterTableProvider::new(
+            profiled_opener,
+            current_db.to_owned(),
+            settings.to_vec(),
+        ));
+        let planning_ms = ns_to_ms(elapsed_ns(planning_start));
+
+        let exec_start = Instant::now();
+        let mut stream = local.query_distributed_stream(sql, settings, provider)?;
+        let output_columns = stream.columns().to_vec();
+        let mut output_rows = 0u64;
+        while let Some(block) = stream.next_block()? {
+            output_rows = output_rows.saturating_add(block.rows() as u64);
+        }
+        drop(stream);
+        let exec_ms = ns_to_ms(elapsed_ns(exec_start));
+
+        let mut stages = Vec::with_capacity(2);
+        let touched_remotes: Vec<ShardStageMetrics> = shard_counters
+            .iter()
+            .filter(|c| c.was_touched())
+            .map(|c| c.snapshot())
+            .collect();
+        if !touched_remotes.is_empty() {
+            let remote_rows = touched_remotes
+                .iter()
+                .fold(0u64, |acc, m| acc.saturating_add(m.rows));
+            let remote_bytes = touched_remotes
+                .iter()
+                .fold(0u64, |acc, m| acc.saturating_add(m.wire_bytes));
+            let remote_wall_ms = touched_remotes
+                .iter()
+                .map(|m| m.wall_ms)
+                .fold(0.0f64, f64::max);
+            stages.push(DistributedStageProfile::new(
+                0,
+                0,
+                "AllShards",
+                "Gather",
+                "RemoteShardScan",
+                remote_wall_ms,
+                remote_rows,
+                remote_bytes,
+                touched_remotes,
+            ));
+        }
+        let coord_stage_id = stages.len() as u16;
+        stages.push(DistributedStageProfile::new(
+            coord_stage_id,
+            coord_stage_id,
+            "CoordinatorOnly",
+            "Gather",
+            "CoordinatorExecution",
+            exec_ms,
+            output_rows,
+            0,
+            vec![ShardStageMetrics {
+                shard_id: local_id,
+                wall_ms: exec_ms,
+                rows: output_rows,
+                wire_bytes: 0,
+            }],
+        ));
+
+        Ok(DistributedAnalyzeProfile {
+            execution_mode: "distributed_coordinator",
+            planning_ms,
+            execution_ms: exec_ms,
+            output_rows,
+            output_columns,
+            plan_fingerprint: None,
+            stages,
+        })
     }
 
     /** Execute a Level-2 distributed `SELECT` via the coordinator's vectorized engine. */
@@ -3885,6 +4449,13 @@ fn is_forbidden_in_dtx(stmt: &Statement) -> bool {
 }
 
 fn statement_writes_dtx_state(stmt: &Statement) -> bool {
+    if let Statement::Explain {
+        options,
+        statement: inner,
+    } = stmt
+    {
+        return options.analyze && statement_writes_dtx_state(inner);
+    }
     matches!(
         stmt,
         Statement::Insert(_)
@@ -5693,6 +6264,686 @@ mod tests {
             calls
                 .iter()
                 .any(|(n, sql)| n == "node-3" && sql.contains("FLUSH ASYNC INSERT QUEUE"))
+        );
+    }
+
+    #[test]
+    fn explain_analyze_distributed_level1_emits_tree_text_and_json_across_shards() {
+        let cfg = ClusterConfig {
+            self_node: SelfNodeConfig {
+                id: "node-1".into(),
+                ..SelfNodeConfig::default()
+            },
+            placement: PlacementKind::MostFree,
+            on_node_error: OnNodeError::Fail,
+            health_interval_ms: 60_000,
+            remote_shards: vec![
+                RemoteShardConfig {
+                    id: "node-2".into(),
+                    primary: endpoint("node-2", 90),
+                    replicas: Vec::new(),
+                },
+                RemoteShardConfig {
+                    id: "node-3".into(),
+                    primary: endpoint("node-3", 90),
+                    replicas: Vec::new(),
+                },
+            ],
+            ..ClusterConfig::default()
+        };
+        let transport = MockTransport::new(vec![
+            (
+                "node-2",
+                MockNodeBehavior {
+                    status: Ok(NodeStatusInfo {
+                        free_bytes: 800,
+                        total_bytes: 1000,
+                        readonly: false,
+                        node_id: "node-2".into(),
+                        server_version: "0.1.26".into(),
+                        ..NodeStatusInfo::default()
+                    }),
+                    query_rows: Ok(vec![vec![Value::UInt64(20)], vec![Value::UInt64(21)]]),
+                },
+            ),
+            (
+                "node-3",
+                MockNodeBehavior {
+                    status: Ok(NodeStatusInfo {
+                        free_bytes: 800,
+                        total_bytes: 1000,
+                        readonly: false,
+                        node_id: "node-3".into(),
+                        server_version: "0.1.26".into(),
+                        ..NodeStatusInfo::default()
+                    }),
+                    query_rows: Ok(vec![vec![Value::UInt64(30)]]),
+                },
+            ),
+        ]);
+        let coord = NodeCoordinator::start(
+            cfg,
+            "0.1.26",
+            Arc::clone(&transport) as Arc<dyn NodeTransport>,
+            Arc::new(MockDisk(DiskSpace {
+                free: 800,
+                total: 1000,
+            })),
+            noop_log(),
+        );
+        coord.probe_all_nodes();
+
+        let mut local = MockLocal {
+            rows: vec![vec![Value::UInt64(10)]],
+        };
+
+        // TREE format (default)
+        let tree_res = coord
+            .execute_query(
+                &mut local,
+                "EXPLAIN ANALYZE SELECT id FROM items ORDER BY id",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(tree_res.columns, vec!["explain"]);
+        let tree_text: String = tree_res
+            .rows
+            .iter()
+            .map(|r| String::from_utf8(r[0].as_bytes().unwrap().to_vec()).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(tree_text.contains("Distributed Execution (distributed_level1)"));
+        assert!(tree_text.contains("Rows: 4"));
+        assert!(tree_text.contains("└─ Stage #0 [wave 0, AllShards -> Gather]"));
+        assert!(tree_text.contains("Shards: 3"));
+        assert!(tree_text.contains("node-1:"));
+        assert!(tree_text.contains("node-2:"));
+        assert!(tree_text.contains("node-3:"));
+
+        // TEXT format (no Unicode tree glyphs)
+        let text_res = coord
+            .execute_query(
+                &mut local,
+                "EXPLAIN (ANALYZE, FORMAT TEXT) SELECT id FROM items ORDER BY id",
+                &[],
+            )
+            .unwrap();
+        let plain_text: String = text_res
+            .rows
+            .iter()
+            .map(|r| String::from_utf8(r[0].as_bytes().unwrap().to_vec()).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!plain_text.contains('└'));
+        assert!(!plain_text.contains('├'));
+        assert!(plain_text.contains("Stage #0 [wave 0, AllShards -> Gather]"));
+
+        // JSON format (must emit a single row with complete JSON)
+        let json_res = coord
+            .execute_query(
+                &mut local,
+                "EXPLAIN (ANALYZE, FORMAT JSON) SELECT id FROM items ORDER BY id",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(json_res.columns, vec!["explain"]);
+        assert_eq!(json_res.rows.len(), 1);
+        let json = String::from_utf8(json_res.rows[0][0].as_bytes().unwrap().to_vec()).unwrap();
+        assert!(json.contains("\"version\":1"));
+        assert!(json.contains("\"mode\":\"distributed\""));
+        assert!(json.contains("\"execution_mode\":\"distributed_level1\""));
+        assert!(json.contains("\"output_rows\":4"));
+        assert!(json.contains("\"shards\":3"));
+        assert!(json.contains("\"shard_id\":\"node-1\""));
+        assert!(json.contains("\"shard_id\":\"node-2\""));
+        assert!(json.contains("\"shard_id\":\"node-3\""));
+        assert!(json.contains("\"skew_warning\":"));
+
+        // Streaming entrypoint produces the same single-row JSON payload
+        let stream_res = collect_local_stream(
+            coord
+                .execute_query_stream(
+                    &mut local,
+                    "EXPLAIN (ANALYZE, FORMAT JSON) SELECT id FROM items ORDER BY id",
+                    &[],
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(stream_res.rows.len(), 1);
+        let stream_json =
+            String::from_utf8(stream_res.rows[0][0].as_bytes().unwrap().to_vec()).unwrap();
+        assert!(stream_json.contains("\"mode\":\"distributed\""));
+        assert!(stream_json.contains("\"output_rows\":4"));
+    }
+
+    #[test]
+    fn explain_analyze_distributed_detects_shard_skew_warning() {
+        struct SkewTransport;
+        impl NodeTransport for SkewTransport {
+            fn probe_status(&self, endpoint: &NodeEndpoint) -> Result<NodeStatusInfo, Error> {
+                Ok(NodeStatusInfo {
+                    free_bytes: 800,
+                    total_bytes: 1000,
+                    readonly: false,
+                    node_id: endpoint.id.clone(),
+                    server_version: "0.1.26".into(),
+                    ..NodeStatusInfo::default()
+                })
+            }
+            fn query(
+                &self,
+                endpoint: &NodeEndpoint,
+                _current_db: &str,
+                _sql: &str,
+                _settings: &[Setting],
+            ) -> Result<QueryResult, Error> {
+                if endpoint.id == "node-3" {
+                    std::thread::sleep(Duration::from_millis(12));
+                }
+                Ok(QueryResult {
+                    columns: vec!["id".into()],
+                    types: vec![DataType::UInt64],
+                    rows: vec![vec![Value::UInt64(1)]],
+                })
+            }
+            fn begin_insert(
+                &self,
+                _endpoint: &NodeEndpoint,
+                _current_db: &str,
+                _prefix: &str,
+                _format: &str,
+                _settings: &[Setting],
+            ) -> Result<Box<dyn RemoteInsertStream>, Error> {
+                Err(Error::new(ErrorCode::UnsupportedFeature, "mock"))
+            }
+        }
+
+        let cfg = ClusterConfig {
+            self_node: SelfNodeConfig {
+                id: "node-1".into(),
+                ..SelfNodeConfig::default()
+            },
+            health_interval_ms: 60_000,
+            remote_shards: vec![
+                RemoteShardConfig {
+                    id: "node-2".into(),
+                    primary: endpoint("node-2", 90),
+                    replicas: Vec::new(),
+                },
+                RemoteShardConfig {
+                    id: "node-3".into(),
+                    primary: endpoint("node-3", 90),
+                    replicas: Vec::new(),
+                },
+            ],
+            ..ClusterConfig::default()
+        };
+        let coord = NodeCoordinator::start(
+            cfg,
+            "0.1.26",
+            Arc::new(SkewTransport),
+            Arc::new(MockDisk(DiskSpace {
+                free: 800,
+                total: 1000,
+            })),
+            noop_log(),
+        );
+        coord.probe_all_nodes();
+        let mut local = MockLocal {
+            rows: vec![vec![Value::UInt64(1)]],
+        };
+
+        let json_res = coord
+            .execute_query(
+                &mut local,
+                "EXPLAIN (ANALYZE, FORMAT JSON) SELECT id FROM items",
+                &[],
+            )
+            .unwrap();
+        let json = String::from_utf8(json_res.rows[0][0].as_bytes().unwrap().to_vec()).unwrap();
+        assert!(
+            json.contains("\"skew_warning\":true"),
+            "expected skew_warning=true when node-3 sleeps 12ms: {json}"
+        );
+
+        let tree_res = coord
+            .execute_query(&mut local, "EXPLAIN ANALYZE SELECT id FROM items", &[])
+            .unwrap();
+        let tree = tree_res
+            .rows
+            .iter()
+            .map(|r| String::from_utf8(r[0].as_bytes().unwrap().to_vec()).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            tree.contains("[SKEW WARNING]"),
+            "expected skew badge: {tree}"
+        );
+    }
+
+    #[test]
+    fn explain_analyze_distributed_dag_and_static_json_work_across_waves() {
+        use crate::transport::{
+            DagStageScatterRequest, DagStageStreamRequest, ShufflePrepareRequest, ShufflePushSink,
+        };
+        use coordinator_plan::{
+            ClusterStats, DagPlanConfig, DagStage, DistributedDag, ExchangeRouting, OutputChannel,
+            PlanNode, StageInput, StageOutput, StagePlacement,
+        };
+
+        struct MockPushSink {
+            pushed: Arc<Mutex<u64>>,
+        }
+        impl ShufflePushSink for MockPushSink {
+            fn push_block(&mut self, wire_bytes: &[u8]) -> Result<(), Error> {
+                *self.pushed.lock().unwrap() += wire_bytes.len() as u64;
+                Ok(())
+            }
+            fn finish(self: Box<Self>) -> Result<(), Error> {
+                Ok(())
+            }
+        }
+
+        struct MockDagTransport {
+            pushed_bytes: Arc<Mutex<u64>>,
+            hub: Mutex<Option<Arc<ExchangeHub>>>,
+        }
+        impl NodeTransport for MockDagTransport {
+            fn probe_status(&self, endpoint: &NodeEndpoint) -> Result<NodeStatusInfo, Error> {
+                Ok(NodeStatusInfo {
+                    free_bytes: 800,
+                    total_bytes: 1000,
+                    readonly: false,
+                    node_id: endpoint.id.clone(),
+                    server_version: "0.1.26".into(),
+                    ..NodeStatusInfo::default()
+                })
+            }
+            fn query(
+                &self,
+                _endpoint: &NodeEndpoint,
+                _current_db: &str,
+                _sql: &str,
+                _settings: &[Setting],
+            ) -> Result<QueryResult, Error> {
+                Ok(QueryResult {
+                    columns: vec!["id".into()],
+                    types: vec![DataType::UInt64],
+                    rows: Vec::new(),
+                })
+            }
+            fn begin_insert(
+                &self,
+                _endpoint: &NodeEndpoint,
+                _current_db: &str,
+                _prefix: &str,
+                _format: &str,
+                _settings: &[Setting],
+            ) -> Result<Box<dyn RemoteInsertStream>, Error> {
+                Err(Error::new(ErrorCode::UnsupportedFeature, "mock"))
+            }
+            fn supports_shuffle(&self) -> bool {
+                true
+            }
+            fn shuffle_prepare(
+                &self,
+                _endpoint: &NodeEndpoint,
+                _req: &ShufflePrepareRequest,
+            ) -> Result<(), Error> {
+                Ok(())
+            }
+            fn dag_stage_scatter(
+                &self,
+                endpoint: &NodeEndpoint,
+                req: &DagStageScatterRequest,
+            ) -> Result<(), Error> {
+                if let Some(hub) = self.hub.lock().unwrap().as_ref() {
+                    let schema = Arc::new(coordinator_columns::BlockSchema::new(vec![
+                        DataType::UInt64,
+                    ]));
+                    let block = coordinator_columns::Block::from_rows(
+                        schema,
+                        vec![vec![Value::UInt64(99)]],
+                    )?;
+                    let mut wire = Vec::new();
+                    coordinator_columns::encode_block_wire(
+                        &block,
+                        coordinator_columns::WireCompression::Lz4,
+                        &mut wire,
+                    )?;
+                    for out in &req.outputs {
+                        hub.push_wire(req.exchange_id, out.input_idx, wire.clone())?;
+                        hub.mark_eof(req.exchange_id, out.input_idx, &endpoint.id)?;
+                    }
+                }
+                Ok(())
+            }
+            fn open_shuffle_push(
+                &self,
+                _endpoint: &NodeEndpoint,
+                _exchange_id: u128,
+                _input_idx: u16,
+                _sender_id: &str,
+            ) -> Result<Box<dyn ShufflePushSink>, Error> {
+                Ok(Box::new(MockPushSink {
+                    pushed: Arc::clone(&self.pushed_bytes),
+                }))
+            }
+            fn dag_stage_stream(
+                &self,
+                endpoint: &NodeEndpoint,
+                _req: &DagStageStreamRequest,
+            ) -> Result<Box<dyn RemoteResultStream>, Error> {
+                let val = if endpoint.id == "node-2" { 200 } else { 300 };
+                Ok(Box::new(crate::transport::CollectedResultStream::new(
+                    QueryResult {
+                        columns: vec!["id".into()],
+                        types: vec![DataType::UInt64],
+                        rows: vec![vec![Value::UInt64(val)]],
+                    },
+                )))
+            }
+        }
+
+        struct MockDagLocal;
+        impl LocalExecutor for MockDagLocal {
+            fn current_database(&self) -> &str {
+                "default"
+            }
+            fn has_temporary_object(&self, _name: &str) -> bool {
+                false
+            }
+            fn query_local(
+                &mut self,
+                _sql: &str,
+                _settings: &[Setting],
+            ) -> Result<QueryResult, Error> {
+                Ok(QueryResult {
+                    columns: vec!["id".into()],
+                    types: vec![DataType::UInt64],
+                    rows: vec![vec![Value::UInt64(1)]],
+                })
+            }
+            fn insert_local_tsv(
+                &mut self,
+                _prefix: &str,
+                _tsv_bytes: &[u8],
+                _settings: &[Setting],
+            ) -> Result<(), Error> {
+                Ok(())
+            }
+            fn plan_distributed_dag(
+                &mut self,
+                _sql: &str,
+                _settings: &[Setting],
+                _params: &coordinator_types::QueryParams,
+                _cluster_stats: &ClusterStats,
+                _dag_config: DagPlanConfig,
+            ) -> Result<DistributedDag, Error> {
+                let stage0 = DagStage {
+                    id: 0,
+                    wave: 0,
+                    placement: StagePlacement::AllShards,
+                    root: PlanNode::SingleRow,
+                    inputs: Vec::new(),
+                    output: StageOutput::Distribute(vec![OutputChannel {
+                        input_idx: 0,
+                        target_placement: StagePlacement::AllShards,
+                        routing: ExchangeRouting::HashPartition {
+                            key_columns: vec![0],
+                            key_collations: vec![coordinator_types::Collation::Binary],
+                            null_policy: coordinator_columns::NullKeyPolicy::HashNull,
+                            emit_columns: None,
+                        },
+                        schema: vec![DataType::UInt64],
+                    }]),
+                    output_types: vec![DataType::UInt64],
+                    output_columns: vec!["id".into()],
+                };
+                let stage1 = DagStage {
+                    id: 1,
+                    wave: 1,
+                    placement: StagePlacement::AllShards,
+                    root: PlanNode::ExchangeScan {
+                        input_idx: 0,
+                        types: vec![DataType::UInt64],
+                    },
+                    inputs: vec![StageInput {
+                        input_idx: 0,
+                        upstream_stage: 0,
+                        upstream_placement: StagePlacement::AllShards,
+                        types: vec![DataType::UInt64],
+                    }],
+                    output: StageOutput::Gather {
+                        order_by: Vec::new(),
+                        limit: None,
+                        offset: 0,
+                        with_ties: false,
+                        visible_columns: 1,
+                    },
+                    output_types: vec![DataType::UInt64],
+                    output_columns: vec!["id".into()],
+                };
+                Ok(DistributedDag {
+                    stages: vec![stage0, stage1],
+                    root_stage: 1,
+                    total_waves: 2,
+                    result_columns: vec!["id".into()],
+                    result_types: vec![DataType::UInt64],
+                    ctes: Vec::new(),
+                    subqueries: Vec::new(),
+                    generated: Vec::new(),
+                    plan_fingerprint: 0xfeed_face_cafe_beef,
+                })
+            }
+            fn execute_dag_stage_stream<'a>(
+                &'a mut self,
+                _sql: &str,
+                _settings: &[Setting],
+                _params: &coordinator_types::QueryParams,
+                _cluster_stats: &ClusterStats,
+                _dag_config: DagPlanConfig,
+                stage_id: u16,
+                _expected_fingerprint: u64,
+                _exchange_source: Option<Arc<dyn coordinator_storage::ExchangeSource>>,
+            ) -> Result<Box<dyn LocalBlockStream + 'a>, Error> {
+                let rows = if stage_id == 0 {
+                    vec![vec![Value::UInt64(10)], vec![Value::UInt64(11)]]
+                } else {
+                    vec![vec![Value::UInt64(100)]]
+                };
+                Ok(Box::new(crate::transport::CollectedResultStream::new(
+                    QueryResult {
+                        columns: vec!["id".into()],
+                        types: vec![DataType::UInt64],
+                        rows,
+                    },
+                )))
+            }
+        }
+
+        let transport = Arc::new(MockDagTransport {
+            pushed_bytes: Arc::new(Mutex::new(0)),
+            hub: Mutex::new(None),
+        });
+        let cfg = ClusterConfig {
+            self_node: SelfNodeConfig {
+                id: "node-1".into(),
+                ..SelfNodeConfig::default()
+            },
+            health_interval_ms: 60_000,
+            remote_shards: vec![
+                RemoteShardConfig {
+                    id: "node-2".into(),
+                    primary: endpoint("node-2", 90),
+                    replicas: Vec::new(),
+                },
+                RemoteShardConfig {
+                    id: "node-3".into(),
+                    primary: endpoint("node-3", 90),
+                    replicas: Vec::new(),
+                },
+            ],
+            ..ClusterConfig::default()
+        };
+        let coord = NodeCoordinator::start(
+            cfg,
+            "0.1.26",
+            Arc::clone(&transport) as Arc<dyn NodeTransport>,
+            Arc::new(MockDisk(DiskSpace {
+                free: 800,
+                total: 1000,
+            })),
+            noop_log(),
+        );
+        *transport.hub.lock().unwrap() = Some(Arc::clone(coord.exchange_hub()));
+        coord.probe_all_nodes();
+
+        let mut local = MockDagLocal;
+
+        // Static EXPLAIN (FORMAT JSON) on distributed table
+        let static_json_qr = coord
+            .execute_query(
+                &mut local,
+                "EXPLAIN (FORMAT JSON) SELECT a.id FROM orders a JOIN users b ON a.id = b.id",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(static_json_qr.rows.len(), 1);
+        let static_json =
+            String::from_utf8(static_json_qr.rows[0][0].as_bytes().unwrap().to_vec()).unwrap();
+        assert!(static_json.contains("\"version\":1"));
+        assert!(static_json.contains("\"mode\":\"explain_distributed\""));
+        assert!(static_json.contains("\"plan_fingerprint\":\"feedfacecafebeef\""));
+        assert!(static_json.contains("\"routing\":\"HashPartition\""));
+        assert!(static_json.contains("\"routing\":\"Gather\""));
+
+        // Multi-stage DAG EXPLAIN (ANALYZE, FORMAT JSON)
+        let dag_json_qr = coord
+            .execute_query(
+                &mut local,
+                "EXPLAIN (ANALYZE, FORMAT JSON) SELECT a.id FROM orders a JOIN users b ON a.id = b.id",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(dag_json_qr.rows.len(), 1);
+        let dag_json =
+            String::from_utf8(dag_json_qr.rows[0][0].as_bytes().unwrap().to_vec()).unwrap();
+        assert!(dag_json.contains("\"version\":1"));
+        assert!(dag_json.contains("\"mode\":\"distributed\""));
+        assert!(dag_json.contains("\"execution_mode\":\"distributed_dag\""));
+        assert!(dag_json.contains("\"plan_fingerprint\":\"feedfacecafebeef\""));
+        assert!(dag_json.contains("\"output_rows\":3"));
+        assert!(dag_json.contains("\"routing\":\"HashPartition\""));
+        assert!(dag_json.contains("\"routing\":\"Gather\""));
+        assert!(dag_json.contains("\"shards\":3"));
+
+        // Level-2 coordinator fallback via SETTINGS
+        let coord_json_qr = coord
+            .execute_query(
+                &mut local,
+                "EXPLAIN (ANALYZE, FORMAT JSON) SELECT a.id FROM orders a JOIN users b ON a.id = b.id SETTINGS distributed_execution_mode = 'coordinator'",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(coord_json_qr.rows.len(), 1);
+        let coord_json =
+            String::from_utf8(coord_json_qr.rows[0][0].as_bytes().unwrap().to_vec()).unwrap();
+        assert!(coord_json.contains("\"mode\":\"distributed\""));
+        assert!(coord_json.contains("\"execution_mode\":\"distributed_coordinator\""));
+        assert!(coord_json.contains("\"placement\":\"CoordinatorOnly\""));
+    }
+
+    #[test]
+    fn explain_analyze_on_local_system_and_temp_tables_stays_local_only() {
+        struct RecordingLocal {
+            local_calls: Vec<String>,
+        }
+        impl LocalExecutor for RecordingLocal {
+            fn current_database(&self) -> &str {
+                "default"
+            }
+            fn has_temporary_object(&self, name: &str) -> bool {
+                name.eq_ignore_ascii_case("tmp_events")
+            }
+            fn query_local(
+                &mut self,
+                sql: &str,
+                _settings: &[Setting],
+            ) -> Result<QueryResult, Error> {
+                self.local_calls.push(sql.to_owned());
+                Ok(QueryResult {
+                    columns: vec!["explain".into()],
+                    types: vec![DataType::String],
+                    rows: vec![vec![Value::string("{\"version\":1,\"mode\":\"local\"}")]],
+                })
+            }
+            fn insert_local_tsv(
+                &mut self,
+                _prefix: &str,
+                _tsv_bytes: &[u8],
+                _settings: &[Setting],
+            ) -> Result<(), Error> {
+                Ok(())
+            }
+        }
+
+        let cfg = ClusterConfig {
+            self_node: SelfNodeConfig {
+                id: "node-1".into(),
+                ..SelfNodeConfig::default()
+            },
+            health_interval_ms: 60_000,
+            remote_shards: vec![RemoteShardConfig {
+                id: "node-2".into(),
+                primary: endpoint("node-2", 90),
+                replicas: Vec::new(),
+            }],
+            ..ClusterConfig::default()
+        };
+        let transport = MockTransport::new(vec![(
+            "node-2",
+            MockNodeBehavior {
+                status: Ok(NodeStatusInfo {
+                    free_bytes: 800,
+                    total_bytes: 1000,
+                    readonly: false,
+                    node_id: "node-2".into(),
+                    server_version: "0.1.26".into(),
+                    ..NodeStatusInfo::default()
+                }),
+                query_rows: Ok(Vec::new()),
+            },
+        )]);
+        let coord = NodeCoordinator::start(
+            cfg,
+            "0.1.26",
+            Arc::clone(&transport) as Arc<dyn NodeTransport>,
+            Arc::new(MockDisk(DiskSpace {
+                free: 800,
+                total: 1000,
+            })),
+            noop_log(),
+        );
+        coord.probe_all_nodes();
+
+        let mut local = RecordingLocal {
+            local_calls: Vec::new(),
+        };
+        for sql in [
+            "EXPLAIN ANALYZE SELECT 1",
+            "EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM system.tables",
+            "EXPLAIN ANALYZE SELECT * FROM tmp_events",
+        ] {
+            let res = coord.execute_query(&mut local, sql, &[]).unwrap();
+            let row = String::from_utf8(res.rows[0][0].as_bytes().unwrap().to_vec()).unwrap();
+            assert!(row.contains("\"mode\":\"local\""), "{sql} => {row}");
+        }
+        assert_eq!(local.local_calls.len(), 3);
+        assert!(
+            transport.calls.lock().unwrap().is_empty(),
+            "local/system/temp EXPLAIN ANALYZE must never contact remote shards"
         );
     }
 }

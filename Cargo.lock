@@ -887,6 +887,7 @@ dependencies = [
  "flate2",
  "object_store",
  "roaring",
+ "serde_json",
  "sevenz-rust2",
  "sha2",
  "tar",

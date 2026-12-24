@@ -32,12 +32,13 @@ pub use distributed::{
 pub use limit::{RowBound, RowCount, check_row_counts, slice};
 pub use plan::{
     Aggregate, AggregatePhase, CheckConstraint, CompiledTrigger, CompiledTriggerAction,
-    ConflictActionPlan, ConflictMode, ConflictPlan, CtePlan, DeletePlan, DistinctOn, Fill,
-    FillInterpolate, FillKey, FillSpec, GeneratedProgram, GroupingSet, InSetKey, Insert,
-    InsertFunction, Join, JoinStrategy, JoinType, LateralJoin, LateralRight, LateralTableArg,
-    LimitBy, MaterializedViewPlan, MergeActionPlan, MergeClausePlan, MergePlan, NestedFill,
-    NestedSizes, Plan, PlanNode, ReturningPlan, RowFill, SetOp, SetOpKind, SortLimit, SubPlan,
-    TableGenerated, TriggerHooks, Unpivot, UnpivotItem, UpdatePlan, Window, WindowFunc,
+    ConflictActionPlan, ConflictMode, ConflictPlan, CtePlan, DeletePlan, DistinctOn,
+    ExplainAnalyzePlan, Fill, FillInterpolate, FillKey, FillSpec, GeneratedProgram, GroupingSet,
+    InSetKey, Insert, InsertFunction, Join, JoinStrategy, JoinType, LateralJoin, LateralRight,
+    LateralTableArg, LimitBy, MaterializedViewPlan, MergeActionPlan, MergeClausePlan, MergePlan,
+    NestedFill, NestedSizes, Plan, PlanNode, ReturningPlan, RowFill, SetOp, SetOpKind, SortLimit,
+    SubPlan, TableGenerated, TriggerHooks, Unpivot, UnpivotItem, UpdatePlan, Window, WindowFunc,
+    walk_plan_nodes,
 };
 
 pub use window::{FrameBound, FrameExclude, FrameUnits, WindowFrame, WindowFuncKind};

@@ -1,6 +1,10 @@
+use std::sync::Arc;
+
 use coordinator_catalog::Catalog;
 use coordinator_plan::Plan;
 use coordinator_storage::StorageView;
+
+use crate::profile::QueryProfiler;
 
 /**
  * The shared read context threaded through every read operator. All fields are shared
@@ -26,6 +30,11 @@ pub(crate) struct Env<'a> {
      * `RecursiveScan` leaves stay on the row cursor instead of requesting a block frontier.
      */
     pub row_recursive_frontier: bool,
+    /**
+     * Active execution profiler (`EXPLAIN ANALYZE`), or `None` for normal zero-overhead
+     * query execution.
+     */
+    pub profiler: Option<&'a Arc<QueryProfiler>>,
 }
 
 impl<'a> Env<'a> {
@@ -35,6 +44,13 @@ impl<'a> Env<'a> {
             storage,
             plan,
             row_recursive_frontier: false,
+            profiler: None,
         }
+    }
+
+    /** Attach an optional [`QueryProfiler`] to this execution context. */
+    pub(crate) fn with_profiler(mut self, profiler: Option<&'a Arc<QueryProfiler>>) -> Self {
+        self.profiler = profiler;
+        self
     }
 }

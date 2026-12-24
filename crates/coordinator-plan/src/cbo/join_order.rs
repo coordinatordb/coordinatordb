@@ -97,6 +97,9 @@ pub fn reorder_joins_in_node(
         PlanNode::InsertFunction(ins) => {
             reorder_joins_in_node(&mut ins.source, catalog, stats, config);
         }
+        PlanNode::ExplainAnalyze(ea) => {
+            reorder_joins_in_node(&mut ea.inner, catalog, stats, config);
+        }
         // Leave DML nodes carrying RowLocators (`Update`, `Delete`, `Merge`) and leaves untouched.
         _ => {}
     }

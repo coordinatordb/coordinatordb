@@ -1,6 +1,7 @@
 mod ctx;
 mod engine;
 pub mod maintenance;
+pub mod metrics;
 mod mutation;
 mod registry;
 pub mod runtime_filter;
@@ -20,6 +21,7 @@ pub use engine::{
     no_arguments, readonly_setting, setting_constraint, unknown_setting,
 };
 pub use maintenance::{Cancel, MaintenanceBudget, MaintenanceTask, Ran};
+pub use metrics::{ScanMetrics, ScanMetricsSnapshot};
 pub use mutation::{
     ColumnCommand, ComputedColumn, DataCommand, DataProgram, FillCompiler, FillCompilerSlot,
     MutationBody, MutationInfo, NewMutation, OnReadKind, PartitionCompiler, PartitionCompilerSlot,

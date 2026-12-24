@@ -439,7 +439,43 @@ impl SqlEngine {
             Statement::KillMutation { selection, mode } => {
                 self.exec_kill_mutation(selection, *mode).map(Some)
             }
-            Statement::Select(_) | Statement::Insert(_) | Statement::Explain(_) => {
+            Statement::Select(_) | Statement::Insert(_) => {
+                self.plan_and_collect_with_params(statement, params)
+            }
+            Statement::Explain {
+                options,
+                statement: inner,
+            } => {
+                if options.analyze {
+                    match inner.as_ref() {
+                        Statement::Update(update) => {
+                            if update.selection.is_none()
+                                && !self.rt.query_settings().allow_unfiltered_mutations
+                            {
+                                return Err(Error::new(
+                                    ErrorCode::SyntaxError,
+                                    "UPDATE requires WHERE (or SET allow_unfiltered_mutations = 1)",
+                                ));
+                            }
+                            self.flush_async_insert_table_by_name(&update.table)?;
+                        }
+                        Statement::Delete(delete) => {
+                            if delete.where_clause.is_none()
+                                && !self.rt.query_settings().allow_unfiltered_mutations
+                            {
+                                return Err(Error::new(
+                                    ErrorCode::SyntaxError,
+                                    "DELETE FROM requires WHERE (or SET allow_unfiltered_mutations = 1)",
+                                ));
+                            }
+                            self.flush_async_insert_table_by_name(&delete.table)?;
+                        }
+                        Statement::Merge(merge) => {
+                            self.flush_async_insert_table_by_name(&merge.target)?;
+                        }
+                        _ => {}
+                    }
+                }
                 self.plan_and_collect_with_params(statement, params)
             }
             Statement::Prepare {
@@ -510,8 +546,16 @@ impl SqlEngine {
                 || db.eq_ignore_ascii_case("_temporary_and_external_tables")
         };
         let allowed = match statement {
+            Statement::Explain {
+                options,
+                statement: inner,
+            } => {
+                if options.analyze {
+                    return self.check_replication_writable(inner);
+                }
+                true
+            }
             Statement::Select(_)
-            | Statement::Explain(_)
             | Statement::ShowTables(_)
             | Statement::ShowDatabases(_)
             | Statement::ShowCreate(_)
@@ -590,6 +634,14 @@ impl SqlEngine {
             )
         };
         match statement {
+            Statement::Explain {
+                options,
+                statement: inner,
+            } => {
+                if options.analyze {
+                    self.authorize_statement(inner)?;
+                }
+            }
             Statement::Insert(insert) => {
                 if let Some(table) = insert.target.as_table() {
                     check(Privilege::Insert, table)?;
@@ -1087,7 +1139,14 @@ impl SqlEngine {
 
     /** Record DML target table revision (and any triggered incremental MV targets) in the active transaction overlay. */
     pub(crate) fn note_tx_dml_for_statement(&mut self, statement: &Statement) {
-        let (target, triggers_mvs) = match statement {
+        let effective = match statement {
+            Statement::Explain {
+                options,
+                statement: inner,
+            } if options.analyze => inner.as_ref(),
+            other => other,
+        };
+        let (target, triggers_mvs) = match effective {
             Statement::Insert(ins) => (ins.target.as_table(), true),
             Statement::Update(upd) => (Some(&upd.table), false),
             Statement::Delete(del) => (Some(&del.table), false),

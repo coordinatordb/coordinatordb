@@ -342,6 +342,7 @@ impl<'e> ParallelCursor<'e> {
                 probe_read_ahead: false,
                 include_row_locator: false,
                 runtime_filters: &runtime_filters,
+                metrics: None,
             };
             selectivity = table.sample_filter(env.storage.read(scan.db)?, &request)?;
             if let Some(fraction) = selectivity {
@@ -354,6 +355,13 @@ impl<'e> ParallelCursor<'e> {
                 }
             }
         }
+        let profile_node = rt.profiler().and_then(|p| p.current_node());
+        let scan_metrics = rt.profiler().map(|_| {
+            profile_node
+                .as_ref()
+                .and_then(|node| node.scan_metrics())
+                .unwrap_or_else(|| Arc::new(coordinator_storage::ScanMetrics::new()))
+        });
         let mut search_rounds = 0;
         let (shared, winners, mut stats) = loop {
             search_rounds += 1;
@@ -379,6 +387,7 @@ impl<'e> ParallelCursor<'e> {
                 probe_read_ahead: false,
                 include_row_locator: false,
                 runtime_filters: &runtime_filters,
+                metrics: scan_metrics.as_ref(),
             };
             let Some(morsels) = table.parallel_vector_scan(
                 env.storage.read(scan.db)?,
@@ -388,6 +397,12 @@ impl<'e> ParallelCursor<'e> {
             else {
                 return Ok(None);
             };
+            if let Some(m) = &scan_metrics {
+                if let Some(node) = &profile_node {
+                    node.attach_scan_metrics_if_empty(Arc::clone(m));
+                }
+                m.add_search_rounds(1);
+            }
             if morsels.len() == 0 {
                 rt.process_total_rows(total_rows);
                 return Ok(Some(State::Candidates {
@@ -421,6 +436,7 @@ impl<'e> ParallelCursor<'e> {
                 failed_at: AtomicUsize::new(usize::MAX),
                 memory: rt.memory().clone(),
                 process: rt.query_status(),
+                profile_node: rt.profiler().and_then(|p| p.current_node()),
                 total_rows,
                 deadline: rt.deadline(),
                 spill: None,

@@ -211,7 +211,10 @@ impl TableFunctionColumn {
 pub enum TableFunctionArgumentKind {
     Expression,
     Query(coordinator_sql::Select),
-    ExplainQuery(coordinator_sql::Select),
+    ExplainQuery {
+        options: coordinator_sql::ExplainOptions,
+        select: coordinator_sql::Select,
+    },
     PermittedQuery {
         select: coordinator_sql::Select,
         fallback: coordinator_sql::TableFunctionArg,
@@ -250,7 +253,7 @@ pub enum TableFunctionSourceSpec {
     Stream(std::sync::Arc<dyn TableFunctionSource>),
     Query {
         select: coordinator_sql::Select,
-        explain: bool,
+        explain: Option<coordinator_sql::ExplainOptions>,
         fallback: Option<coordinator_sql::TableFunctionArg>,
     },
     Table {

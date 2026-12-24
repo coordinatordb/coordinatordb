@@ -1396,7 +1396,7 @@ fn collect_join_tree_called_functions(tree: &JoinTree, out: &mut BTreeSet<String
 fn collect_table_fn_arg_called_functions(arg: &TableFunctionArg, out: &mut BTreeSet<String>) {
     match arg {
         TableFunctionArg::Expr(e) => collect_called_functions(e, out),
-        TableFunctionArg::Select(s) | TableFunctionArg::Explain(s) => {
+        TableFunctionArg::Select(s) | TableFunctionArg::Explain { select: s, .. } => {
             collect_select_called_functions(s, out);
         }
         TableFunctionArg::Settings(_) => {}

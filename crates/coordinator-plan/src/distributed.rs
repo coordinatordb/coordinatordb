@@ -3770,6 +3770,7 @@ fn collect_node_all_tables(node: &PlanNode, catalog: &dyn Catalog, out: &mut BTr
                 collect_node_all_tables(probe, catalog, out);
             }
         }
+        PlanNode::ExplainAnalyze(ea) => collect_node_all_tables(&ea.inner, catalog, out),
         PlanNode::Filter { input, .. }
         | PlanNode::Expand { input, .. }
         | PlanNode::Project { input, .. }

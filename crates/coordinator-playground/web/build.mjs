@@ -73,7 +73,11 @@ if (development) {
   };
   const server = createServer((incoming, outgoing) => {
     const pathname = new URL(incoming.url, "http://localhost").pathname;
-    if (pathname.startsWith("/play/session") || pathname.startsWith("/play/files")) {
+    if (
+      pathname.startsWith("/play/session") ||
+      pathname.startsWith("/play/files") ||
+      (incoming.method === "POST" && pathname === "/")
+    ) {
       forward(incoming, outgoing, database, pathname);
       return;
     }

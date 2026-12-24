@@ -15,10 +15,36 @@ navigation:
 
 All notable changes to CoordinatorDB are documented on this page. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). See [Installation](./get-started/installation.mdx) to download or update `coordinator-db`.
 
-<Update label="December 23, 2026" description="v0.1.30" tags={["Observability", "Storage", "Operations"]}>
-  ## Persistent `system.query_log` Telemetry & Longer History Retention
+<Update label="December 23, 2026" description="v0.1.30" tags={["SQL", "Observability", "Cluster", "Storage", "Operations"]}>
+  ## `EXPLAIN ANALYZE` Profiling, Persistent `system.query_log`, & Longer History Retention
 
   ### Added
+
+  - **Full `EXPLAIN ANALYZE` execution profiling and static `EXPLAIN (FORMAT JSON)` (see [EXPLAIN and EXPLAIN ANALYZE](./sql/statements/explain.mdx)):**
+    - Added flexible SQL profiling syntax with zero overhead on normal queries and full backwards compatibility for plain `EXPLAIN <stmt>` (still rejecting `EXPLAIN QUERY PLAN`):
+      - `EXPLAIN ANALYZE <stmt>` (defaults to `FORMAT TREE` with `IO TRUE`)
+      - `EXPLAIN ANALYZE (FORMAT TREE | TEXT | JSON [, IO | BUFFERS [TRUE | FALSE]]) <stmt>`
+      - `EXPLAIN (ANALYZE [TRUE | FALSE], FORMAT TREE | TEXT | JSON, IO | BUFFERS [TRUE | FALSE]) <stmt>`
+      - Static `EXPLAIN (FORMAT JSON) <stmt>` returning a single-row JSON plan without executing side effects
+      - Subquery table form `SELECT * FROM (EXPLAIN [ANALYZE] [(...)] SELECT ...)`
+    - Added live operator profiling across `SELECT`, `INSERT`, `UPDATE`, `DELETE`, and `MERGE`:
+      - `TREE` (Unicode box-drawing), `TEXT` (plain ASCII indentation), and single-row `JSON` (`version: 1`) outputs
+      - Exclusive `self` time (`self_ms`, `self_pct`) vs inclusive `total` time (`total_ms`) and `first_block_ms`
+      - Actual vs CBO-estimated row counts with automatic `[!]` (`misestimate: true`) warnings when estimates diverge by at least 10×
+      - Fused physical `[fast-path]` operator tags (`RankedLimit`, `DirectJoinAggregate`, and specialized window/join fast paths)
+      - Parallel worker CPU vs wall-clock timing (`Parallel: N workers (cpu: ..., wall: ...)`)
+      - Peak RAM and disk spill metrics (`spill_bytes`, `spill_runs`)
+      - Join `RuntimeFilter` build and apply telemetry (`exact set`, `Bloom`, or `bypassed`)
+      - Safe DML analysis inside `BEGIN; EXPLAIN ANALYZE ...; ROLLBACK;` with read-only transaction, replica, stream, and RBAC enforcement
+    - Added lock-free storage and remote object-store I/O telemetry:
+      - `MergeColumns`: part and granule pruning (`partition`, `pk`, `index`, `rf`, `prewhere`), `PREWHERE` and runtime-filter row counts, compressed vs uncompressed bytes, local cache hit ratio, selected `PROJECTION`, and HNSW/BM25/QBit search metrics
+      - `Memory` and `VectorStore`: sequential, parallel, `PREWHERE`, and vector/full-text (`prefilter`, `acorn`, `hnsw`, `exact`, `bm25`) search metrics
+      - S3/R2 object disks: remote request counts, remote bytes read, and `LocalBlockCache` hit ratio
+    - Added distributed cluster `EXPLAIN ANALYZE` and static distributed `EXPLAIN (FORMAT JSON)`:
+      - Profiles real execution across `distributed_level1`, `distributed_dag`, and `distributed_coordinator`
+      - Reports per-stage wall time, rows, `exchange_bytes`, and per-shard latency/row/wire-byte distributions
+      - Flags imbalanced stages with `[SKEW WARNING]` (`skew_warning: true`) when `shards >= 2`, `max_ms > 2.0 * median_ms`, and `max_ms >= 5.0 ms`
+    - Updated [EXPLAIN and EXPLAIN ANALYZE](./sql/statements/explain.mdx), [My Workload Is Slow](./operations/performance/my-workload-is-slow.mdx), and [Browser Playground](./server/playground.mdx) (Visual Plan Explorer overview).
 
   - **Persistent `system.query_log` query telemetry table:**
     - Added a persistent `MergeColumns` log table (`system.query_log`, `ORDER BY (finished_at, query_id)`, 14-day default `TTL`) that records every completed query (`ok`, `error`, `cancelled`, `timeout`) exactly once across:

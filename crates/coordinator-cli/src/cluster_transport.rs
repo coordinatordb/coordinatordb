@@ -36,8 +36,8 @@ use coordinator_cluster::{
     LocalBlockStream, LocalDiskProbe, LocalExecutor, MERGED_STREAM_CHANNEL_CAPACITY,
     MergedStreamItem, MultiShardStream, NodeAuth, NodeEndpoint, NodeStatusInfo, NodeTransport,
     OnNodeError, PendingBatch, RemoteInsertStream, RemoteResultStream, ShardFallbackOutcome,
-    ShardFallbackRequest, ShufflePrepareRequest, ShufflePushSink, StreamShardEvent, TxSavepointOp,
-    is_missing_object_error, is_transport_error,
+    ShardFallbackRequest, ShufflePrepareRequest, ShufflePushSink, StreamShardEvent,
+    TimedRemoteStream, TxSavepointOp, is_missing_object_error, is_transport_error,
 };
 use coordinator_columns::{Block, BlockSchema};
 use coordinator_files::DiskSpace;
@@ -48,8 +48,9 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
@@ -1189,15 +1190,29 @@ impl NativeNodeTransport {
     fn spawn_result_stream(
         &self,
         pool: Arc<NodePool>,
-        mut conn: NativeNodeConn,
+        conn: NativeNodeConn,
         columns: Vec<String>,
         types: Vec<DataType>,
         timeout: Duration,
         label: String,
     ) -> Box<dyn RemoteResultStream> {
+        self.spawn_result_stream_inner(pool, conn, columns, types, timeout, label, None)
+    }
+
+    fn spawn_result_stream_inner(
+        &self,
+        pool: Arc<NodePool>,
+        mut conn: NativeNodeConn,
+        columns: Vec<String>,
+        types: Vec<DataType>,
+        timeout: Duration,
+        label: String,
+        wire_bytes: Option<Arc<AtomicU64>>,
+    ) -> Box<dyn RemoteResultStream> {
         let schema = Arc::new(BlockSchema::new(types.clone()));
         let reader_schema = Arc::clone(&schema);
         let reader_types = types.clone();
+        let reader_wire_bytes = wire_bytes.clone();
         let (tx, rx) = mpsc::channel::<Result<Block, Error>>(RESULT_STREAM_CHANNEL_CAPACITY);
         let task = self.runtime.spawn(async move {
             loop {
@@ -1210,7 +1225,10 @@ impl NativeNodeTransport {
                 )
                 .await
                 {
-                    Ok(Some(block)) => {
+                    Ok(Some((block, frame_bytes))) => {
+                        if let Some(ref counter) = reader_wire_bytes {
+                            counter.fetch_add(frame_bytes, Ordering::Relaxed);
+                        }
                         if tx.send(Ok(block)).await.is_err() {
                             return;
                         }
@@ -1235,6 +1253,7 @@ impl NativeNodeTransport {
             columns,
             types,
             schema,
+            wire_bytes,
             done: false,
         })
     }
@@ -1925,6 +1944,42 @@ impl NodeTransport for NativeNodeTransport {
         ))
     }
 
+    fn start_dag_stage_scatter_many_timed(
+        self: Arc<Self>,
+        tasks: Vec<(NodeEndpoint, DagStageScatterRequest)>,
+    ) -> Box<dyn PendingBatch<(Result<(), Error>, u64)>> {
+        if tasks.is_empty() {
+            return Box::new(TokioPendingBatch::ready(Vec::new()));
+        }
+        let count = tasks.len();
+        let runtime = self.runtime.clone();
+        Box::new(TokioPendingBatch::spawn(
+            &runtime,
+            count,
+            |_| (Err(Error::internal("DAG stage scatter batch aborted")), 0),
+            run_ordered_join_set(
+                tasks,
+                move |(ep, req)| {
+                    let transport = Arc::clone(&self);
+                    async move {
+                        let t0 = Instant::now();
+                        let res = transport.dag_stage_scatter_async(&ep, &req).await;
+                        let ns = t0.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+                        (res, ns)
+                    }
+                },
+                |_, msg| {
+                    (
+                        Err(Error::internal(format!(
+                            "DAG stage scatter task failed: {msg}"
+                        ))),
+                        0,
+                    )
+                },
+            ),
+        ))
+    }
+
     fn open_query_fallback_streams(
         self: Arc<Self>,
         requests: Vec<ShardFallbackRequest>,
@@ -2021,6 +2076,126 @@ impl NodeTransport for NativeNodeTransport {
         ))
     }
 
+    fn open_query_fallback_streams_timed(
+        self: Arc<Self>,
+        requests: Vec<ShardFallbackRequest>,
+    ) -> Vec<(ShardFallbackOutcome<Box<dyn RemoteResultStream>>, u64)> {
+        if requests.is_empty() {
+            return Vec::new();
+        }
+        let runtime = self.runtime.clone();
+        runtime.block_on(run_ordered_join_set(
+            requests,
+            move |req| {
+                let transport = Arc::clone(&self);
+                async move {
+                    let t0 = Instant::now();
+                    let mut failed = Vec::new();
+                    for (idx, ep) in req.candidates.iter().enumerate() {
+                        let label = format!("{} ({})", ep.id, ep.address);
+                        let timeout = endpoint_timeout(ep);
+                        let opened = if let Some(gtx_id) = req.gtx_id {
+                            transport
+                                .open_tx_query_stream_async(
+                                    ep,
+                                    gtx_id,
+                                    &req.current_db,
+                                    &req.sql,
+                                    &req.settings,
+                                )
+                                .await
+                        } else {
+                            transport
+                                .open_query_stream_async(
+                                    ep,
+                                    &req.current_db,
+                                    &req.sql,
+                                    &req.settings,
+                                )
+                                .await
+                        };
+                        match opened {
+                            Ok((pool, conn, columns, types)) => {
+                                let wire_bytes = Some(Arc::new(AtomicU64::new(0)));
+                                let stream = transport.spawn_result_stream_inner(
+                                    pool, conn, columns, types, timeout, label, wire_bytes,
+                                );
+                                let ns = t0.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+                                return (
+                                    ShardFallbackOutcome {
+                                        result: Ok(Some(stream)),
+                                        failed,
+                                        answered_index: Some(idx),
+                                        answered_id: Some(ep.id.clone()),
+                                    },
+                                    ns,
+                                );
+                            }
+                            Err(err) if is_missing_object_error(&err) => {
+                                let ns = t0.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+                                return (
+                                    ShardFallbackOutcome {
+                                        result: Ok(None),
+                                        failed,
+                                        answered_index: Some(idx),
+                                        answered_id: Some(ep.id.clone()),
+                                    },
+                                    ns,
+                                );
+                            }
+                            Err(err) => {
+                                if !is_transport_error(&err) {
+                                    let ns =
+                                        t0.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+                                    return (
+                                        ShardFallbackOutcome {
+                                            result: Err(err),
+                                            failed,
+                                            answered_index: Some(idx),
+                                            answered_id: Some(ep.id.clone()),
+                                        },
+                                        ns,
+                                    );
+                                }
+                                transport.on_node_offline(&ep.id);
+                                failed.push((ep.id.clone(), err));
+                            }
+                        }
+                    }
+                    let last_err = failed.last().map(|(_, e)| e.clone()).unwrap_or_else(|| {
+                        Error::new(
+                            ErrorCode::IoError,
+                            format!("all members of shard '{}' are unavailable", req.shard_id),
+                        )
+                    });
+                    let ns = t0.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+                    (
+                        ShardFallbackOutcome {
+                            result: Err(last_err),
+                            failed,
+                            answered_index: None,
+                            answered_id: None,
+                        },
+                        ns,
+                    )
+                }
+            },
+            |_, msg| {
+                (
+                    ShardFallbackOutcome {
+                        result: Err(Error::internal(format!(
+                            "open query stream task failed: {msg}"
+                        ))),
+                        failed: Vec::new(),
+                        answered_index: None,
+                        answered_id: None,
+                    },
+                    0,
+                )
+            },
+        ))
+    }
+
     fn open_dag_stage_streams(
         self: Arc<Self>,
         targets: Vec<NodeEndpoint>,
@@ -2048,6 +2223,49 @@ impl NodeTransport for NativeNodeTransport {
                 Err(Error::internal(format!(
                     "DAG stage stream task failed: {msg}"
                 )))
+            },
+        ))
+    }
+
+    fn open_dag_stage_streams_timed(
+        self: Arc<Self>,
+        targets: Vec<NodeEndpoint>,
+        req: DagStageStreamRequest,
+    ) -> Vec<TimedRemoteStream> {
+        if targets.is_empty() {
+            return Vec::new();
+        }
+        let runtime = self.runtime.clone();
+        let req = Arc::new(req);
+        runtime.block_on(run_ordered_join_set(
+            targets,
+            move |ep| {
+                let transport = Arc::clone(&self);
+                let req = Arc::clone(&req);
+                async move {
+                    let t0 = Instant::now();
+                    let label = format!("{} ({})", ep.id, ep.address);
+                    let timeout = endpoint_timeout(&ep);
+                    let res = match transport.open_dag_stage_async(&ep, &req).await {
+                        Ok((pool, conn, columns, types)) => {
+                            let wire_bytes = Some(Arc::new(AtomicU64::new(0)));
+                            Ok(transport.spawn_result_stream_inner(
+                                pool, conn, columns, types, timeout, label, wire_bytes,
+                            ))
+                        }
+                        Err(err) => Err(err),
+                    };
+                    let ns = t0.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+                    (res, ns)
+                }
+            },
+            |_, msg| {
+                (
+                    Err(Error::internal(format!(
+                        "DAG stage stream task failed: {msg}"
+                    ))),
+                    0,
+                )
             },
         ))
     }
@@ -2169,8 +2387,8 @@ impl NodeTransport for NativeNodeTransport {
                 loop {
                     match read_next_stream_block(&mut conn, &schema, &types, timeout, &label).await
                     {
-                        Ok(Some(block)) if block.rows() == 0 => continue,
-                        Ok(Some(block)) => {
+                        Ok(Some((block, _))) if block.rows() == 0 => continue,
+                        Ok(Some((block, _))) => {
                             if tx.send(MergedStreamItem::Block(block)).await.is_err() {
                                 break;
                             }
@@ -2252,6 +2470,7 @@ struct NativeResultStream {
     columns: Vec<String>,
     types: Vec<DataType>,
     schema: Arc<BlockSchema>,
+    wire_bytes: Option<Arc<AtomicU64>>,
     done: bool,
 }
 
@@ -2293,6 +2512,12 @@ impl RemoteResultStream for NativeResultStream {
                 Ok(None)
             }
         }
+    }
+
+    fn wire_bytes_read(&self) -> Option<u64> {
+        self.wire_bytes
+            .as_ref()
+            .map(|bytes| bytes.load(Ordering::Relaxed))
     }
 }
 
@@ -2576,7 +2801,7 @@ async fn collect_stream_async(
     let mut rows = Vec::new();
     loop {
         match read_next_stream_block(&mut conn, &schema, &types, timeout, label).await {
-            Ok(Some(block)) => {
+            Ok(Some((block, _))) => {
                 if block.rows() > 0 {
                     rows.extend(block.to_rows()?);
                 }
@@ -2612,7 +2837,7 @@ async fn read_next_stream_block(
     types: &[DataType],
     timeout: Duration,
     label: &str,
-) -> Result<Option<Block>, (Error, bool)> {
+) -> Result<Option<(Block, u64)>, (Error, bool)> {
     let frame = conn
         .read_frame_timed(
             conn.max_message_size,
@@ -2623,6 +2848,7 @@ async fn read_next_stream_block(
         )
         .await
         .map_err(|err| (err, false))?;
+    let frame_bytes = frame.len() as u64;
     let Some((&status, body)) = frame.split_first() else {
         return Err((
             Error::new(
@@ -2647,7 +2873,7 @@ async fn read_next_stream_block(
                         false,
                     )
                 })?;
-            Ok(Some(block))
+            Ok(Some((block, frame_bytes)))
         }
         STATUS_STREAM_BATCH => {
             let rows = decode_stream_batch(body, types).ok_or_else(|| {
@@ -2660,7 +2886,7 @@ async fn read_next_stream_block(
                 )
             })?;
             let block = Block::from_rows(Arc::clone(schema), rows).map_err(|err| (err, false))?;
-            Ok(Some(block))
+            Ok(Some((block, frame_bytes)))
         }
         STATUS_STREAM_END => Ok(None),
         STATUS_ERROR => Err((decode_status_error(body, label), true)),

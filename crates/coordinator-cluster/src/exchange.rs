@@ -148,6 +148,7 @@ struct InboxInner {
     eof_senders: HashSet<String>,
     queue: VecDeque<InboxItem>,
     buffered_bytes: u64,
+    total_wire_bytes: u64,
     buffer_limit: u64,
     spill: Option<SpillFile>,
     deadline: Instant,
@@ -185,6 +186,7 @@ impl ExchangeInbox {
                 eof_senders: HashSet::new(),
                 queue: VecDeque::new(),
                 buffered_bytes: 0,
+                total_wire_bytes: 0,
                 buffer_limit: buffer_limit.max(64 * 1024),
                 spill: None,
                 deadline: Instant::now() + timeout,
@@ -201,6 +203,14 @@ impl ExchangeInbox {
             .unwrap_or_else(PoisonError::into_inner)
             .state
             .clone()
+    }
+
+    /** Cumulative compressed wire bytes received from remote peers into this inbox. */
+    pub fn total_wire_bytes(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .total_wire_bytes
     }
 
     /** Push a compressed wire frame from a remote peer; spills to disk if RAM buffer is full. */
@@ -228,6 +238,7 @@ impl ExchangeInbox {
 
         guard.deadline = Instant::now() + guard.timeout;
         let item_bytes = wire_bytes.len() as u64;
+        guard.total_wire_bytes = guard.total_wire_bytes.saturating_add(item_bytes);
         if guard.buffered_bytes.saturating_add(item_bytes) <= guard.buffer_limit {
             guard.buffered_bytes = guard.buffered_bytes.saturating_add(item_bytes);
             guard.queue.push_back(InboxItem::Wire(wire_bytes));
@@ -473,6 +484,12 @@ impl ExchangeHub {
                     ),
                 )
             })
+    }
+
+    /** Cumulative remote wire bytes received by `(exchange_id, input_idx)`, or `0` if absent. */
+    pub fn inbox_wire_bytes(&self, exchange_id: u128, input_idx: u16) -> u64 {
+        self.inbox(exchange_id, input_idx)
+            .map_or(0, |inbox| inbox.total_wire_bytes())
     }
 
     /** Push one compressed wire frame from a remote peer into `(exchange_id, input_idx)`. */

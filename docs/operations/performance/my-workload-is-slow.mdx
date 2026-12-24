@@ -10,9 +10,9 @@ navigation:
 
 Follow this checklist when a query runs slower than expected.
 
-## 1. Check the Plan with `EXPLAIN`
+## 1. Inspect Execution with `EXPLAIN` and `EXPLAIN ANALYZE`
 
-Run `EXPLAIN` on the slow query to see the operator tree and index pruning:
+Run `EXPLAIN` to inspect the planned operator tree, or `EXPLAIN ANALYZE` to execute the query and measure exact operator timings, row counts, pruning, cache hits, and spill:
 
 ```sql
 CREATE TABLE events (
@@ -24,7 +24,7 @@ CREATE TABLE events (
 
 INSERT INTO events VALUES (42, 'error', 100), (7, 'ok', 50);
 
-EXPLAIN
+EXPLAIN ANALYZE
 SELECT status, count()
 FROM events
 WHERE tenant_id = 42 AND status = 'error'
@@ -33,8 +33,10 @@ GROUP BY status;
 
 Check:
 
-- Does `WHERE` filter on the leading columns of the table's `ORDER BY` key?
-- If you added a skipping index, does `Index ...: granules X -> Y` actually drop `Y` well below `X`? If not, run `CHANGE TABLE t REALIZE INDEX idx SETTINGS wait_for_mutations = 1;`.
+- Which operator has the highest `self` time percentage?
+- Does `WHERE` filter on the leading columns of the table's `ORDER BY` key, and does `Pruning: parts ... granules ...` drop the read count well below total?
+- If you added a skipping index, does `pruned index:` actually skip granules? If not, run `CHANGE TABLE t REALIZE INDEX idx SETTINGS wait_for_mutations = 1;`.
+- Are there `[!]` cardinality misestimates, unexpected disk `Spill:`, low `Cache:`/`Remote:` hit rates, or `[SKEW WARNING]` markers on distributed cluster stages? See [EXPLAIN and EXPLAIN ANALYZE](../../sql/statements/explain.mdx) for details.
 
 ## 2. Check Live Queries and Part Count
 

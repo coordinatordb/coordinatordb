@@ -1534,8 +1534,11 @@ fn bind_table_function_arguments(
                     None,
                 )
             }
-            TableFunctionArg::Explain(select) => (
-                TableFunctionArgumentKind::ExplainQuery((**select).clone()),
+            TableFunctionArg::Explain { options, select } => (
+                TableFunctionArgumentKind::ExplainQuery {
+                    options: *options,
+                    select: (**select).clone(),
+                },
                 DataType::Nothing,
                 false,
                 None,
@@ -2023,12 +2026,15 @@ fn resolve_lateral_table_function<'a>(
                 probe_args.push(static_arg.clone());
                 lateral_args.push(LateralTableArg::Static(static_arg));
             }
-            TableFunctionArg::Explain(select) => {
+            TableFunctionArg::Explain { options, select } => {
                 let static_arg = TableFunctionArgument {
                     data_type: DataType::Nothing,
                     constant: false,
                     value: None,
-                    kind: TableFunctionArgumentKind::ExplainQuery((**select).clone()),
+                    kind: TableFunctionArgumentKind::ExplainQuery {
+                        options: *options,
+                        select: (**select).clone(),
+                    },
                 };
                 probe_args.push(static_arg.clone());
                 lateral_args.push(LateralTableArg::Static(static_arg));
@@ -2189,7 +2195,7 @@ fn resolve_source_schema(ctx: &mut PlanCtx, bound: &mut BoundTableFunction) -> R
     let columns = match &bound.source {
         TableFunctionSourceSpec::Query {
             select,
-            explain: true,
+            explain: Some(_),
             ..
         } => {
             let mut local = PlanCtx::with_access(
@@ -2204,7 +2210,7 @@ fn resolve_source_schema(ctx: &mut PlanCtx, bound: &mut BoundTableFunction) -> R
         }
         TableFunctionSourceSpec::Query {
             select,
-            explain: false,
+            explain: None,
             fallback,
         } => {
             let mut local = PlanCtx::with_access(
@@ -2430,12 +2436,12 @@ fn compile_table_source(
         })),
         TableFunctionSourceSpec::Query {
             select,
-            explain: true,
+            explain: Some(options),
             ..
-        } => crate::compile::explain::compile_explain(ctx, &select),
+        } => crate::compile::explain::compile_explain_with_options(ctx, &select, options),
         TableFunctionSourceSpec::Query {
             select,
-            explain: false,
+            explain: None,
             fallback,
         } => match crate::compile::select::compile_select(ctx, &select) {
             Ok(relation) => Ok(relation.node),

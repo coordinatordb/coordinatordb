@@ -505,9 +505,14 @@ impl SqlEngine {
         let own = match stmt {
             Statement::Select(select) => &select.settings[..],
             Statement::Insert(insert) => &insert.settings[..],
-            Statement::Explain(inner) => match inner.as_ref() {
+            Statement::Explain {
+                statement: inner, ..
+            } => match inner.as_ref() {
                 Statement::Select(select) => &select.settings[..],
                 Statement::Insert(insert) => &insert.settings[..],
+                Statement::Update(update) => &update.settings[..],
+                Statement::Delete(delete) => &delete.settings[..],
+                Statement::Merge(merge) => &merge.settings[..],
                 _ => &[],
             },
             Statement::ChangeTable(alter) => &alter.settings[..],
@@ -715,6 +720,13 @@ impl SqlEngine {
 }
 
 fn statement_may_write_async(stmt: &Statement) -> bool {
+    if let Statement::Explain {
+        options,
+        statement: inner,
+    } = stmt
+    {
+        return options.analyze && statement_may_write_async(inner);
+    }
     matches!(
         stmt,
         Statement::Insert(_)

@@ -516,6 +516,7 @@ fn count_references(node: &PlanNode, references: &mut [usize]) {
                 count_references(probe, references);
             }
         }
+        PlanNode::ExplainAnalyze(ea) => count_references(&ea.inner, references),
         PlanNode::SeqScan(_)
         | PlanNode::SortingKeyScan(_)
         | PlanNode::SystemTableScan(_)
@@ -590,6 +591,7 @@ fn inline_references(node: &mut PlanNode, bodies: &[Option<PlanNode>]) {
                 inline_references(probe, bodies);
             }
         }
+        PlanNode::ExplainAnalyze(ea) => inline_references(&mut ea.inner, bodies),
         PlanNode::SeqScan(_)
         | PlanNode::SortingKeyScan(_)
         | PlanNode::SystemTableScan(_)

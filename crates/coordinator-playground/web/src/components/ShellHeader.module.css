@@ -67,12 +67,32 @@
   cursor: pointer;
 }
 
-.theme, .menu {
+.explain, .theme, .menu {
   display: flex;
   align-items: center;
   justify-content: center;
   border: 1px solid var(--chrome-border);
   background: var(--tab-background);
+}
+
+.explain {
+  gap: 6px;
+  height: 33px;
+  padding: 0 11px;
+  border-radius: 10px;
+  color: var(--menu-text);
+  font-size: 13px;
+  font-weight: 450;
+  white-space: nowrap;
+  transition: border-color 0.2s, color 0.2s;
+}
+
+.explain svg {
+  width: 15px;
+  height: 15px;
+  color: var(--control);
+  stroke-width: 1.8;
+  transition: color 0.2s;
 }
 
 .theme, .menu {
@@ -154,10 +174,21 @@
 }
 
 @media (hover: hover) {
-  .theme:hover, .menu:hover {
+  .explain:hover, .theme:hover, .menu:hover {
     border-color: var(--control-hover);
     color: var(--control-hover);
   }
+
+  .explain:hover svg {
+    color: var(--control-hover);
+  }
+}
+
+.explain:focus-visible,
+.theme:focus-visible,
+.menu:focus-visible {
+  outline: 2px solid var(--foreground);
+  outline-offset: -2px;
 }
 
 @media (max-width: 900px) {
@@ -179,7 +210,18 @@
 }
 
 @media (max-width: 720px) {
-  .theme { border-radius: 8px; }
+  .explain, .theme { border-radius: 8px; }
+}
+
+@media (max-width: 480px) {
+  .explain {
+    width: 33px;
+    padding: 0;
+  }
+
+  .explain span {
+    display: none;
+  }
 }
 
 :global(.embed) .menu {

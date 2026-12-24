@@ -14,7 +14,7 @@
 
 use crate::ast_ddl::Setting;
 use crate::ast_expr::{Expr, WindowSpec};
-use crate::ast_stmt::{QualifiedName, With};
+use crate::ast_stmt::{ExplainOptions, QualifiedName, With};
 
 /**
  * A complete SELECT statement: an optional `WITH`, the query body (a single core or a
@@ -453,8 +453,13 @@ pub enum TableFunctionArg {
     Expr(Expr),
     /** An unparenthesized query, as accepted by `view(SELECT ...)`. */
     Select(Box<Select>),
-    /** An `EXPLAIN SELECT` body used by the internal `viewExplain` source. */
-    Explain(Box<Select>),
+    /** An `EXPLAIN [ANALYZE] [(options...)] SELECT` body used by the internal `viewExplain` source. */
+    Explain {
+        /** Execution and output formatting options for the nested `EXPLAIN`. */
+        options: ExplainOptions,
+        /** The inner `SELECT` query being explained or analyzed. */
+        select: Box<Select>,
+    },
     /** A trailing table-function `SETTINGS` list. */
     Settings(Vec<Setting>),
     /** A nested table-function call whose arguments use table-function grammar (e.g. `view(SELECT ...)`). */

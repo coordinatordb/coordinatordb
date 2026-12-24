@@ -1,53 +1,335 @@
 ---
-title: "EXPLAIN Statement"
-description: "See how CoordinatorDB plans to execute a query, which partitions and indexes it uses, and how cluster stages run."
+title: "EXPLAIN and EXPLAIN ANALYZE"
+description: "Inspect query execution plans statically with EXPLAIN or run queries with EXPLAIN ANALYZE to see operator timings, row counts, pruning, I/O, caches, and cluster skew."
 language: en
 navigation:
   label: "EXPLAIN"
 ---
 
-# EXPLAIN Statement
+# EXPLAIN and EXPLAIN ANALYZE
 
-`EXPLAIN` prints the execution plan for a statement without running it.
+Use `EXPLAIN` to see how CoordinatorDB plans to run a query without executing it, and `EXPLAIN ANALYZE` to run the query and measure where time, memory, and I/O actually go.
 
-## Examples
+Normal queries pay **zero profiling overhead** — operator timers, scan counters, and remote I/O tracking are only attached when `EXPLAIN ANALYZE` is running.
+
+## Quick Start
+
+Compare the planned tree with real runtime metrics:
 
 ```sql
+-- Static plan (does not run the query)
 EXPLAIN
-SELECT id, amount
+SELECT region, sum(amount) AS revenue
 FROM events
 WHERE ts >= '2026-03-01 00:00:00' AND region = 'eu'
-ORDER BY id
+GROUP BY region
+ORDER BY revenue DESC
+LIMIT 10;
+
+-- Actual execution profile (runs the query, discards rows, prints metrics)
+EXPLAIN ANALYZE
+SELECT region, sum(amount) AS revenue
+FROM events
+WHERE ts >= '2026-03-01 00:00:00' AND region = 'eu'
+GROUP BY region
+ORDER BY revenue DESC
 LIMIT 10;
 ```
 
-Query `EXPLAIN` output as a table:
+You can also query `EXPLAIN` or `EXPLAIN ANALYZE` output like a regular table:
 
 ```sql
 SELECT * FROM (EXPLAIN SELECT * FROM events WHERE id = 42);
+
+SELECT * FROM (EXPLAIN (ANALYZE, FORMAT JSON) SELECT count() FROM events);
 ```
 
 ## Syntax
 
 ```sql
 EXPLAIN statement;
+
+EXPLAIN (option [, ...]) statement;
+
+EXPLAIN ANALYZE statement;
+
+EXPLAIN ANALYZE (option [, ...]) statement;
 ```
 
-## What `EXPLAIN` Shows
+Parenthesized queries such as `EXPLAIN (SELECT 1)` and `EXPLAIN ANALYZE (SELECT 1)` are also supported.
 
-- **Execution steps**: scans, filters, joins (hash, merge, ASOF, lateral), aggregations, window functions, sorts, limits, and `WITH FILL`.
-- **Primary key and `PREWHERE`**: filters that narrow the primary key scan or run early as `PREWHERE`.
-- **Partitions, indexes, and projections**: parts/granules skipped by `PARTITION BY`, `minmax`, `set`, `bloom_filter`, and any automatically selected `PROJECTION`.
-- **Full-text and vector search**: HNSW filter strategy (`prefilter` vs `auto`), `bm25()` text search, and hybrid `rrf_score()` branches.
-- **Cluster stages**: multi-stage execution waves and broadcast/hash exchanges on distributed tables.
+### Options
+
+| Option | Values | Default | Description |
+| --- | --- | --- | --- |
+| `ANALYZE` | `TRUE`, `FALSE` | `FALSE` (or `TRUE` for `EXPLAIN ANALYZE`) | Execute the statement and report real runtime timings, row counts, memory, spill, and storage metrics. Omitting the boolean (`EXPLAIN (ANALYZE)`) means `TRUE`. |
+| `FORMAT` | `TREE`, `TEXT`, `JSON` | `TREE` (for `ANALYZE`), legacy text (for plain `EXPLAIN`) | Output layout. `TREE` renders Unicode box-drawing connectors, `TEXT` uses plain ASCII indentation, and `JSON` returns a single row containing a complete JSON document. |
+| `IO` / `BUFFERS` | `TRUE`, `FALSE` | `TRUE` for `EXPLAIN ANALYZE`; `FALSE` for `EXPLAIN (...)` | Include storage pruning, scanned rows, compressed/uncompressed bytes, local cache, object-store remote I/O, and vector/text search metrics under scan nodes. `BUFFERS` is an alias for `IO`. |
+
+### Common Forms
+
+```sql
+-- Static plan (legacy text output)
+EXPLAIN SELECT * FROM events WHERE id = 42;
+
+-- Static plan as JSON (single row)
+EXPLAIN (FORMAT JSON) SELECT * FROM events WHERE id = 42;
+
+-- Full runtime profile in Unicode tree format with I/O metrics
+EXPLAIN ANALYZE SELECT * FROM events WHERE id = 42;
+
+-- Runtime profile as JSON (DuckDB-style shorthand)
+EXPLAIN ANALYZE (FORMAT JSON) SELECT * FROM events WHERE id = 42;
+
+-- Runtime profile with PostgreSQL-style options
+EXPLAIN (ANALYZE, FORMAT TREE, BUFFERS) SELECT * FROM events WHERE id = 42;
+
+-- Plain ASCII output without storage I/O lines
+EXPLAIN (ANALYZE, FORMAT TEXT, IO FALSE) SELECT * FROM events WHERE id = 42;
+```
+
+## Reading `EXPLAIN ANALYZE` Output
+
+### Tree Example
+
+```text
+Planning: 0.48 ms | Execution: 18.62 ms | Peak RAM: 6.40 MiB | Spill: 0 B | Remote: 4 reqs, 2.00 MiB (75.0% cache hit)
+Limit  self: 0.01 ms (0.1%), total: 18.62 ms, rows: 10 (est: 10)
+└─ Sort (1 keys, top 10)  self: 0.14 ms (0.8%), total: 18.61 ms, rows: 10 (est: 10)
+   └─ Aggregate (groups: 1, aggs: 1)  self: 2.35 ms (12.6%), total: 18.47 ms, rows: 24 (est: 20)
+      └─ HashJoin (Inner)  self: 4.12 ms (22.1%), total: 16.12 ms, rows: 19240 (est: 180 [!])
+         │  RuntimeFilter #1: 42 keys (exact set)
+         ├─ Parallel (SortingKeyScan (events, pk+prewhere+index+partition))  self: 11.40 ms (61.2%), total: 11.40 ms, rows: 19240 (est: 18000)
+         │     Parallel: 4 workers (cpu: 41.80 ms, wall: 11.40 ms)
+         │     RuntimeFilter: apply #1 on col customer_id
+         │     Projection: proj_events_by_region
+         │     Pruning: parts 2/12 (pruned partition: 8, pk: 2), granules 18/64 (pruned pk: 30, index: 10, rf: 4, prewhere: 2)
+         │     Scanned: 147456 rows, after prewhere: 23360, rf pruned: 4120
+         │     I/O: compressed 1.84 MiB, uncompressed 7.25 MiB
+         │     Cache: hits 24, misses 6 (80.0% hit)
+         │     Remote: requests 4, read 2.00 MiB, cache hits 12/misses 4 (75.0% hit)
+         └─ SortingKeyScan (customers)  self: 0.60 ms (3.2%), total: 0.60 ms, rows: 42 (est: 42)
+               Pruning: parts 1/1, granules 1/1
+               Scanned: 42 rows
+```
+
+### Header Summary
+
+The first line gives the query-wide totals at a glance:
+
+- **`Planning`**: time spent binding, running the cost-based optimizer (CBO), and building the physical plan.
+- **`Execution`**: end-to-end wall-clock execution time.
+- **`Peak RAM`**: highest memory tracked by the query's `MemoryTracker`.
+- **`Spill`**: total bytes spilled to disk and run count (for example, `24.50 MiB (3 runs)`) when sorts or aggregations exceed their memory budget.
+- **`Remote`** *(when object storage is used)*: total S3/R2 requests, bytes read from remote storage, and local block-cache hit rate.
+
+### `self` Time vs `total` Time
+
+Every operator reports two timings:
+
+- **`total`**: inclusive wall-clock time spent inside the operator **and all of its children**.
+- **`self`**: exclusive time spent inside **this operator alone** (`total` minus the sum of its direct children's `total`), plus its percentage of total query execution time (`(22.1%)`).
+
+To find a bottleneck quickly, scan the `self` percentages first. A high `total` with a tiny `self` just means the operator was waiting on its child.
+
+### Actual vs Estimated Rows (`[!]`)
+
+When the cost-based optimizer has cardinality estimates (`enable_cbo = 1`), each operator shows `rows: <actual> (est: <estimated>)`.
+
+If actual and estimated row counts diverge by **10× or more** (or one side is `0` while the other is at least `100`), CoordinatorDB appends `[!]` (and sets `"misestimate": true` in JSON). Large misestimates on join or filter nodes explain why the planner picked a particular join order or build side.
+
+### `[fast-path]` Operators
+
+When CoordinatorDB executes a fused physical operator that avoids intermediate materialization—such as `RankedLimit` for late-materialized Top-N queries or `DirectJoinAggregate` for fused join-plus-aggregation—the operator is tagged with **`[fast-path]`**:
+
+```text
+RankedLimit (facts, top 5) [fast-path]  self: 1.82 ms (100.0%), total: 1.82 ms, rows: 5 (est: 5)
+   Parallel: 4 workers (cpu: 6.40 ms, wall: 1.82 ms)
+   Pruning: parts 2/2, granules 4/16 (pruned index: 12)
+```
+
+### Parallel Execution: CPU vs Wall Time
+
+Operators that run across multiple worker threads show a `Parallel:` line:
+
+```text
+Parallel: 4 workers (cpu: 41.80 ms, wall: 11.40 ms)
+```
+
+- **`cpu`** is the sum of execution time across all worker threads.
+- **`wall`** is the real elapsed time the operator took.
+
+When `cpu` is close to `workers × wall`, threads stayed busy in parallel. When `cpu` is close to `wall` despite multiple workers, look for small data volume, uneven part sizes, or a single hot partition.
+
+### Runtime Filters, Storage Pruning, Cache, and Search Telemetry
+
+With `IO` enabled (the default for `EXPLAIN ANALYZE`), scan and join nodes surface physical storage work directly:
+
+- **Runtime filters**: hash join build sides report what filter they produced (`RuntimeFilter #1: 42 keys (exact set)`, `RuntimeFilter #1: 5000 keys (8.00 KiB Bloom)`, or `RuntimeFilter #1: bypassed` when exceeding `runtime_filter_max_bytes`), and probe scans show `RuntimeFilter: apply #1 on col ...` plus how many parts, granules, and rows (`rf pruned:`) it eliminated.
+- **`Projection`**: shows when an automatic `PROJECTION` layout served the scan instead of the base table order.
+- **`Pruning`**: shows `parts <read>/<total>` and `granules <read>/<total>` broken down by why they were skipped (`partition`, `pk`, `index`, `rf`, `prewhere`).
+- **`Scanned`**: raw rows decoded from storage, rows surviving `PREWHERE` (`after prewhere:`), and rows dropped by runtime filters (`rf pruned:`).
+- **`I/O`**: compressed bytes read vs uncompressed bytes decoded.
+- **`Cache`**: local `PartCache` / uncompressed block cache hits, misses, and hit percentage.
+- **`Remote`**: S3/R2 object-store requests, remote bytes read, and `LocalBlockCache` hit/miss ratio.
+- **`Search`**: vector, full-text, or QBit search details (`strategy hnsw | exact | acorn | prefilter | bm25 | qbit`, `candidates`, `rescored`, `after filter`, `rounds`).
+
+## JSON Output (`FORMAT JSON`)
+
+`FORMAT JSON` emits a **single row** in the `explain` column containing a self-contained JSON document (`"version": 1`). This makes it easy to inspect in scripts, save in CI benchmarks, or paste into the [Playground Visual Plan Explorer](../../server/playground.mdx#visual-plan-explorer).
+
+```sql
+EXPLAIN ANALYZE (FORMAT JSON)
+SELECT grp, sum(amount) AS total
+FROM orders
+WHERE id >= 2
+GROUP BY grp;
+```
+
+```json
+{
+  "version": 1,
+  "mode": "local",
+  "planning_ms": 0.214,
+  "execution_ms": 1.842,
+  "peak_memory_bytes": 131072,
+  "spill_bytes": 0,
+  "spill_runs": 0,
+  "remote_io": null,
+  "output_columns": ["grp", "total"],
+  "plan": {
+    "id": 0,
+    "operator": "Aggregate",
+    "detail": "groups: 1, aggs: 1",
+    "fast_path": false,
+    "actual_rows": 2,
+    "actual_blocks": 1,
+    "calls": 2,
+    "estimated_rows": 2,
+    "misestimate": false,
+    "total_ms": 1.842,
+    "self_ms": 0.310,
+    "self_pct": 16.8,
+    "first_block_ms": 1.801,
+    "cpu_ms": 0.000,
+    "worker_count": 0,
+    "peak_memory_bytes": 65536,
+    "spill_bytes": 0,
+    "spill_runs": 0,
+    "runtime_notes": [],
+    "io": null,
+    "children": [
+      {
+        "id": 1,
+        "operator": "SortingKeyScan",
+        "detail": "orders, pk",
+        "fast_path": false,
+        "actual_rows": 4,
+        "actual_blocks": 1,
+        "calls": 2,
+        "estimated_rows": 4,
+        "misestimate": false,
+        "total_ms": 1.532,
+        "self_ms": 1.532,
+        "self_pct": 83.2,
+        "first_block_ms": 1.490,
+        "cpu_ms": 0.000,
+        "worker_count": 0,
+        "peak_memory_bytes": 0,
+        "spill_bytes": 0,
+        "spill_runs": 0,
+        "runtime_notes": [],
+        "io": {
+          "parts_total": 1,
+          "parts_read": 1,
+          "parts_pruned_partition": 0,
+          "parts_pruned_pk": 0,
+          "parts_pruned_index": 0,
+          "parts_pruned_runtime_filter": 0,
+          "granules_total": 1,
+          "granules_read": 1,
+          "granules_pruned_pk": 0,
+          "granules_pruned_index": 0,
+          "granules_pruned_runtime_filter": 0,
+          "granules_pruned_prewhere": 0,
+          "rows_scanned": 4,
+          "rows_after_prewhere": 0,
+          "rows_pruned_runtime_filter": 0,
+          "bytes_compressed": 128,
+          "bytes_uncompressed": 256,
+          "cache_hits": 2,
+          "cache_misses": 1,
+          "remote_requests": 0,
+          "remote_bytes_read": 0,
+          "remote_cache_hits": 0,
+          "remote_cache_misses": 0,
+          "remote_cache_hit_pct": null,
+          "search_candidates": 0,
+          "search_rescored": 0,
+          "search_after_filter": 0,
+          "search_rounds": 0,
+          "projection_used": null,
+          "search_strategy": null
+        },
+        "children": []
+      }
+    ]
+  }
+}
+```
+
+Static `EXPLAIN (FORMAT JSON)` emits the same single-row structure with `"mode": "explain"` (or `"mode": "explain_distributed"` for cluster DAG plans) and planned `"estimated_rows"` without executing the query.
+
+## Distributed Cluster Profiling and Stage Skew
+
+When run against distributed user tables in a cluster, `EXPLAIN ANALYZE` executes the real distributed path (`distributed_level1`, `distributed_dag`, or `distributed_coordinator`), discards the result rows, and reports per-stage wall time, exchange volume, and per-shard latency distribution:
+
+```text
+Distributed Execution (distributed_dag) | Planning: 1.15 ms | Execution: 42.80 ms | Rows: 10 | Exchange: 1.24 MiB
+├─ Stage #0 [wave 0, AllShards -> HashPartition] (wall=28.40 ms, rows=120000, exchange=1.24 MiB)
+│  │  Operators: SortingKeyScan(events) -> Aggregate(Partial)
+│  │  Shards: 3 (min=9.10 ms, median=11.40 ms, max=28.10 ms) [SKEW WARNING]
+│  │    • shard-1: 9.10 ms | 38000 rows | 410.00 KiB
+│  │    • shard-2: 11.40 ms | 40000 rows | 428.00 KiB
+│  │    • shard-3: 28.10 ms | 42000 rows | 432.00 KiB
+└─ Stage #1 [wave 1, CoordinatorOnly -> Gather] (wall=13.20 ms, rows=10, exchange=0 B)
+   │  Operators: ExchangeScan -> Aggregate(Final) -> Sort -> Limit
+   │  Shards: 1 (min=13.20 ms, median=13.20 ms, max=13.20 ms)
+   │    • local: 13.20 ms | 10 rows | 0 B
+```
+
+- **`[SKEW WARNING]`** (and `"skew_warning": true` in `FORMAT JSON`) appears whenever a stage runs on 2 or more shards and the slowest shard takes more than **2× the median** (`max_ms > 2.0 * median_ms`) with `max_ms >= 5.0 ms`.
+- Queries that touch only local, `system.*`, or `TEMPORARY` tables stay strictly local and emit the local operator profile.
+- `EXPLAIN (FORMAT JSON)` over distributed tables prints the planned DAG stages, waves, routing, and `plan_fingerprint` without executing anything.
+
+## Profiling DML Safely (`INSERT`, `UPDATE`, `DELETE`, `MERGE`)
+
+`EXPLAIN ANALYZE` supports `INSERT`, `UPDATE`, `DELETE`, and `MERGE`—and because it **actually runs the statement**, those mutations change table data.
+
+To profile a write statement without keeping its side effects, run it inside a transaction and roll back:
+
+```sql
+BEGIN;
+
+EXPLAIN ANALYZE
+DELETE FROM events
+WHERE ts < '2025-01-01 00:00:00';
+
+ROLLBACK;
+```
+
+- Inside `BEGIN READ ONLY`, on read-only replicas, or over read-only stream APIs, `EXPLAIN ANALYZE SELECT ...` is allowed while mutating `EXPLAIN ANALYZE` statements are rejected with `READ_ONLY`.
+- Standard authorization (`SELECT`, `INSERT`, `UPDATE`, `DELETE`) and `allow_unfiltered_mutations` safety checks still apply.
 
 ## Notes
 
-- Write `EXPLAIN <statement>` (`EXPLAIN QUERY PLAN` is rejected).
-- For performance troubleshooting, see [My Workload Is Slow](../../operations/performance/my-workload-is-slow.mdx).
+- Write `EXPLAIN <statement>` or `EXPLAIN ANALYZE <statement>` (`EXPLAIN QUERY PLAN` is rejected with `SYNTAX_ERROR`).
+- For a step-by-step performance checklist, see [My Workload Is Slow](../../operations/performance/my-workload-is-slow.mdx).
 
 ## See Also
 
+- [My Workload Is Slow](../../operations/performance/my-workload-is-slow.mdx)
+- [Browser Playground — Visual Plan Explorer](../../server/playground.mdx#visual-plan-explorer)
 - [Indexes](../indexes.mdx)
 - [Partitioning](../partitioning.mdx)
 - [Distributed Queries](../../cluster/distributed-queries.mdx)

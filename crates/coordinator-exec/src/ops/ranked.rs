@@ -2066,6 +2066,15 @@ impl<'a> RankedLimit<'a> {
         let deadline = rt.deadline();
         let process = rt.query_status();
         let width = output.len().div_ceil(workers);
+        let chunk_count = output.len().div_ceil(width);
+        let actual_workers = workers.min(chunk_count);
+        let profile_node = (actual_workers > 1)
+            .then(|| rt.profiler().and_then(|p| p.current_node()))
+            .flatten();
+        if let Some(node) = &profile_node {
+            node.worker_count
+                .fetch_max(actual_workers as u64, AtomicOrder::Relaxed);
+        }
         let jobs = output
             .chunks(width)
             .enumerate()
@@ -2077,7 +2086,9 @@ impl<'a> RankedLimit<'a> {
                 let batch = Arc::clone(&batch);
                 let memory = rt.memory().clone();
                 let process = process.clone();
+                let profile_node = profile_node.clone();
                 Processor::new(Vec::new(), move || {
+                    let _cpu = crate::profile::WorkerCpuGuard::start(profile_node.as_ref());
                     let _thread = process.as_ref().map(QueryStatus::enter_thread);
                     let check = super::parallel::WorkerCtx::new(0).with_resources(
                         memory.clone(),
@@ -2212,6 +2223,16 @@ impl<'a> RankedLimit<'a> {
         };
         let ranges = prepared.ranges();
         let runtime_filters = rt.resolve_runtime_filters(&scan.runtime_filters);
+        let profile_node = rt.profiler().and_then(|p| p.current_node());
+        let had_scan_metrics = profile_node
+            .as_ref()
+            .is_some_and(|node| node.scan_metrics().is_some());
+        let scan_metrics = rt.profiler().map(|_| {
+            profile_node
+                .as_ref()
+                .and_then(|node| node.scan_metrics())
+                .unwrap_or_else(|| Arc::new(coordinator_storage::ScanMetrics::new()))
+        });
         let request = ScanRequest {
             columns: scan.columns.as_deref(),
             prewhere: scan.prewhere.as_ref(),
@@ -2220,6 +2241,7 @@ impl<'a> RankedLimit<'a> {
             indexes: &scan.indexes,
             partition_filter: &scan.partition_filter,
             runtime_filters: &runtime_filters,
+            metrics: scan_metrics.as_ref(),
             ..Default::default()
         };
         let variable_bytes = if budget > 0 {
@@ -2265,6 +2287,15 @@ impl<'a> RankedLimit<'a> {
         let lanes = source.lanes(workers);
         if budget > 0 && self.estimated_bytes(lanes, variable_bytes) > budget {
             return self.ordinary();
+        }
+        if let (Some(node), Some(metrics)) = (&profile_node, scan_metrics) {
+            node.attach_scan_metrics_if_empty(metrics);
+        }
+        let actual_workers = workers.min(lanes);
+        let parallel_profile = (actual_workers > 1).then(|| profile_node.clone()).flatten();
+        if let Some(node) = &parallel_profile {
+            node.worker_count
+                .fetch_max(actual_workers as u64, AtomicOrder::Relaxed);
         }
         let overflow = (budget > 0).then(|| Arc::new(AtomicBool::new(false)));
         let shared_threshold =
@@ -2326,7 +2357,9 @@ impl<'a> RankedLimit<'a> {
             best.shared_numeric_limit = shared_numeric_limit.clone();
             best.shared_leading = shared_leading.clone();
             best.shared_tuple = shared_tuple.clone();
+            let lane_profile = parallel_profile.clone();
             jobs.push(Processor::new(Vec::new(), move || {
+                let _cpu = crate::profile::WorkerCpuGuard::start(lane_profile.as_ref());
                 let _thread = best.process.as_ref().map(QueryStatus::enter_thread);
                 source.visit(lane, lanes, &memory, &mut best)?;
                 if let Some(packed) = &mut best.numeric {
@@ -2342,6 +2375,9 @@ impl<'a> RankedLimit<'a> {
         {
             drop(partials);
             drop(source);
+            if !had_scan_metrics && let Some(node) = &profile_node {
+                node.clear_scan_metrics();
+            }
             return self.ordinary();
         }
         if numeric && partials.iter().any(|p| p.numeric.is_none()) {

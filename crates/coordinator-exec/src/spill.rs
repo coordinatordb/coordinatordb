@@ -1,4 +1,5 @@
 use crate::memory::{MemoryTracker, Reservation};
+use crate::profile::QueryProfiler;
 use coordinator_fileformat::{leb128, value_codec};
 use coordinator_files::QueryIo;
 use coordinator_functions::StatementCheck;
@@ -19,6 +20,7 @@ pub(crate) struct SpillManager {
     next_file: AtomicU64,
     pub(crate) memory: MemoryTracker,
     pub(crate) check: StatementCheck,
+    profiler: Option<Arc<QueryProfiler>>,
 }
 
 impl SpillManager {
@@ -26,6 +28,7 @@ impl SpillManager {
         base: &Path,
         memory: &MemoryTracker,
         check: StatementCheck,
+        profiler: Option<Arc<QueryProfiler>>,
     ) -> Result<Arc<Self>> {
         let sequence = NEXT_ROOT.fetch_add(1, Ordering::Relaxed);
         let nanos = SystemTime::now()
@@ -42,6 +45,7 @@ impl SpillManager {
             next_file: AtomicU64::new(0),
             memory: memory.clone(),
             check,
+            profiler,
         }))
     }
 
@@ -59,9 +63,14 @@ impl SpillManager {
         let path = self.root.join(format!("{kind}-{id}.bin"));
         let file = File::create_new(&path)?;
         let io = io_buffer(&self.memory);
+        if let Some(profiler) = &self.profiler {
+            profiler.record_spill_run();
+        }
         Ok(SpillWriter {
             profile: QueryIo::current(),
             profile_bytes: 0,
+            profiler: self.profiler.clone(),
+            profiler_bytes: 0,
             path,
             file: BufWriter::with_capacity(io.bytes() as usize, file),
             _io: io,
@@ -96,6 +105,8 @@ fn io_buffer(memory: &MemoryTracker) -> Reservation {
 pub(crate) struct SpillWriter {
     profile: Option<Arc<QueryIo>>,
     profile_bytes: usize,
+    profiler: Option<Arc<QueryProfiler>>,
+    profiler_bytes: u64,
     path: PathBuf,
     file: BufWriter<File>,
     _io: Reservation,
@@ -111,10 +122,17 @@ impl SpillWriter {
         self.largest = self.largest.max(record.len());
         self.file.write_all(&record.len().to_le_bytes())?;
         self.file.write_all(record)?;
+        let frame_bytes = size_of::<usize>() + record.len();
         if let Some(profile) = &self.profile {
-            self.profile_bytes += size_of::<usize>() + record.len();
+            self.profile_bytes += frame_bytes;
             if self.profile_bytes >= 64 * 1024 {
                 profile.add_spill_write(std::mem::take(&mut self.profile_bytes));
+            }
+        }
+        if let Some(profiler) = &self.profiler {
+            self.profiler_bytes += frame_bytes as u64;
+            if self.profiler_bytes >= 64 * 1024 {
+                profiler.record_spill_bytes(std::mem::take(&mut self.profiler_bytes));
             }
         }
         Ok(())
@@ -128,11 +146,16 @@ impl SpillWriter {
             memory,
             profile,
             profile_bytes,
+            profiler,
+            profiler_bytes,
             ..
         } = self;
         file.flush()?;
         if let Some(profile) = profile {
             profile.add_spill_write(profile_bytes);
+        }
+        if let Some(profiler) = profiler {
+            profiler.record_spill_bytes(profiler_bytes);
         }
         drop(file);
         Ok(SpillReader::new(path, largest, memory))
@@ -272,6 +295,7 @@ mod tests {
             &std::env::temp_dir(),
             &MemoryTracker::unlimited(),
             StatementCheck::new(|| Ok(())),
+            None,
         )
         .unwrap();
         let root = manager.root.clone();
@@ -290,6 +314,7 @@ mod tests {
             &std::env::temp_dir(),
             &MemoryTracker::unlimited(),
             StatementCheck::new(|| Ok(())),
+            None,
         )
         .unwrap();
         let path = manager.root.join("short.bin");
@@ -306,6 +331,7 @@ mod tests {
             &std::env::temp_dir(),
             &MemoryTracker::unlimited(),
             StatementCheck::new(|| Ok(())),
+            None,
         )
         .unwrap();
         let path = manager.root.join("payload.bin");

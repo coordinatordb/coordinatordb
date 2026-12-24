@@ -381,10 +381,8 @@ impl SqlEngine {
         };
 
         let can_cache = !has_params
-            && matches!(
-                statement,
-                Statement::Select(_) | Statement::Insert(_) | Statement::Explain(_)
-            )
+            && (matches!(statement, Statement::Select(_) | Statement::Insert(_))
+                || matches!(&statement, Statement::Explain { options, .. } if !options.analyze))
             && !self.tx.is_active()
             && !self.tx.is_aborted()
             && self.temporary.is_empty()
@@ -895,7 +893,9 @@ fn scan_statement(stmt: &Statement, out: &mut ParamScan) -> Result<()> {
             partition: Some(coordinator_sql::PartitionTarget::Expr(expr)),
             ..
         } => scan_expr(expr, out),
-        Statement::Explain(inner) => scan_statement(inner, out),
+        Statement::Explain {
+            statement: inner, ..
+        } => scan_statement(inner, out),
         Statement::Call(call) => {
             for arg in &call.args {
                 scan_expr(arg, out)?;
@@ -1145,7 +1145,7 @@ fn scan_table_source(source: &TableOrSubquery, out: &mut ParamScan) -> Result<()
 fn scan_table_function_arg(arg: &TableFunctionArg, out: &mut ParamScan) -> Result<()> {
     match arg {
         TableFunctionArg::Expr(expr) => scan_expr(expr, out),
-        TableFunctionArg::Select(select) | TableFunctionArg::Explain(select) => {
+        TableFunctionArg::Select(select) | TableFunctionArg::Explain { select, .. } => {
             scan_select(select, out)
         }
         TableFunctionArg::Settings(_) => Ok(()),
@@ -1446,7 +1446,9 @@ fn substitute_statement(stmt: &mut Statement, params: &QueryParams) -> Result<()
             partition: Some(coordinator_sql::PartitionTarget::Expr(expr)),
             ..
         } => substitute_expr(expr, params),
-        Statement::Explain(inner) => substitute_statement(inner, params),
+        Statement::Explain {
+            statement: inner, ..
+        } => substitute_statement(inner, params),
         Statement::Call(call) => {
             for arg in &mut call.args {
                 substitute_expr(arg, params)?;
@@ -1696,7 +1698,7 @@ fn substitute_table_source(source: &mut TableOrSubquery, params: &QueryParams) -
 fn substitute_table_function_arg(arg: &mut TableFunctionArg, params: &QueryParams) -> Result<()> {
     match arg {
         TableFunctionArg::Expr(expr) => substitute_expr(expr, params),
-        TableFunctionArg::Select(select) | TableFunctionArg::Explain(select) => {
+        TableFunctionArg::Select(select) | TableFunctionArg::Explain { select, .. } => {
             substitute_select(select, params)
         }
         TableFunctionArg::Settings(_) => Ok(()),

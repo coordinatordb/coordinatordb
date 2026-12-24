@@ -1,6 +1,6 @@
 import logo from "../../assets/images/coordinatordb.png";
 import { useState, type MouseEvent, type ReactNode } from "react";
-import { MoonIcon, SunIcon } from "./icons";
+import { MoonIcon, PlanTreeIcon, SunIcon } from "./icons";
 import styles from "./ShellHeader.module.css";
 
 let themeTimer: number;
@@ -39,6 +39,17 @@ export function ShellHeader({ children }: { children: ReactNode }) {
         </a>
         {children}
         <div className={styles.options}>
+          <button
+            type="button"
+            className={styles.explain}
+            aria-label="Open Explain Plan Explorer"
+            title="Inspect query execution plan (EXPLAIN ANALYZE)"
+            data-shell-action
+            onClick={() => window.dispatchEvent(new Event("coordinatordb:explain"))}
+          >
+            <PlanTreeIcon />
+            <span>Explain Plan</span>
+          </button>
           <button type="button" className={styles.theme} aria-label="Toggle color theme" onClick={toggleTheme}>
             <MoonIcon className={styles.moon} />
             <SunIcon className={styles.sun} />

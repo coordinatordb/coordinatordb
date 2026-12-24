@@ -42,6 +42,8 @@ pub struct ScanRequest<'a> {
     pub include_row_locator: bool,
     /** Conservative join runtime filters evaluated at part, granule, and row level. */
     pub runtime_filters: &'a [RuntimeFilterBinding],
+    /** Optional lock-free telemetry collector populated when `EXPLAIN ANALYZE` is active. */
+    pub metrics: Option<&'a Arc<crate::ScanMetrics>>,
 }
 
 /** One conservative predicate tested against a part's partition metadata before opening any files. */

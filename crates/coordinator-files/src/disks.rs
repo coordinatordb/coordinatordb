@@ -646,6 +646,19 @@ impl FileStore for DiskRegistry {
         out
     }
 
+    fn remote_io_counters(&self) -> Option<crate::RemoteIoCounters> {
+        let mut total: Option<crate::RemoteIoCounters> = None;
+        for store in self.disks.values() {
+            if let Some(counters) = store.remote_io_counters() {
+                total = Some(match total {
+                    Some(acc) => acc.saturating_add(counters),
+                    None => counters,
+                });
+            }
+        }
+        total
+    }
+
     fn drop_storage_cache(&self, disk: Option<&str>) -> Result<u64> {
         if let Some(name) = disk {
             return self.store(name)?.drop_storage_cache(Some(name));
@@ -1004,5 +1017,113 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&cold);
+    }
+
+    #[test]
+    fn remote_io_counters_forward_and_sum_through_registry_and_recovery() {
+        use crate::{MemFiles, RecoveryFiles, RemoteIoCounters};
+
+        struct MockRemoteStore {
+            inner: MemFiles,
+            counters: RemoteIoCounters,
+        }
+
+        impl FileStore for MockRemoteStore {
+            fn open(&self, path: &str) -> Result<Box<dyn StoreFile>> {
+                self.inner.open(path)
+            }
+            fn create(&self, path: &str) -> Result<Box<dyn StoreFile>> {
+                self.inner.create(path)
+            }
+            fn exists(&self, path: &str) -> Result<bool> {
+                self.inner.exists(path)
+            }
+            fn is_dir(&self, path: &str) -> Result<bool> {
+                self.inner.is_dir(path)
+            }
+            fn create_dir(&self, path: &str) -> Result<()> {
+                self.inner.create_dir(path)
+            }
+            fn remove_file(&self, path: &str) -> Result<()> {
+                self.inner.remove_file(path)
+            }
+            fn remove_dir(&self, path: &str) -> Result<()> {
+                self.inner.remove_dir(path)
+            }
+            fn list(&self, path: &str) -> Result<Vec<String>> {
+                self.inner.list(path)
+            }
+            fn rename(&self, from: &str, to: &str) -> Result<()> {
+                self.inner.rename(from, to)
+            }
+            fn rename_new(&self, from: &str, to: &str) -> Result<()> {
+                self.inner.rename_new(from, to)
+            }
+            fn hard_link(&self, from: &str, to: &str) -> Result<()> {
+                self.inner.hard_link(from, to)
+            }
+            fn rename_dir(&self, from: &str, to: &str) -> Result<()> {
+                self.inner.rename_dir(from, to)
+            }
+            fn sync_dir(&self, path: &str) -> Result<()> {
+                self.inner.sync_dir(path)
+            }
+            fn snapshots(&self) -> &Arc<SnapshotPins> {
+                self.inner.snapshots()
+            }
+            fn caches(&self) -> &Arc<StoreCaches> {
+                self.inner.caches()
+            }
+            fn remove_after_readers(&self, paths: Vec<String>) -> Result<()> {
+                self.inner.remove_after_readers(paths)
+            }
+            fn remote_io_counters(&self) -> Option<RemoteIoCounters> {
+                Some(self.counters)
+            }
+        }
+
+        let local: Arc<dyn FileStore> = Arc::new(MemFiles::new());
+        assert_eq!(local.remote_io_counters(), None);
+
+        let local_only_registry = DiskRegistry::new(Arc::clone(&local), BTreeMap::new()).unwrap();
+        assert_eq!(local_only_registry.remote_io_counters(), None);
+
+        let c1 = RemoteIoCounters {
+            requests: 3,
+            bytes_read: 4096,
+            cache_hits: 5,
+            cache_misses: 3,
+        };
+        let c2 = RemoteIoCounters {
+            requests: 2,
+            bytes_read: 2048,
+            cache_hits: 1,
+            cache_misses: 2,
+        };
+        let r1: Arc<dyn FileStore> = Arc::new(MockRemoteStore {
+            inner: MemFiles::new(),
+            counters: c1,
+        });
+        let r2: Arc<dyn FileStore> = Arc::new(MockRemoteStore {
+            inner: MemFiles::new(),
+            counters: c2,
+        });
+        let registry = DiskRegistry::new(
+            Arc::clone(&local),
+            BTreeMap::from([("s3_a".to_string(), r1), ("r2_b".to_string(), r2)]),
+        )
+        .unwrap();
+        let expected = RemoteIoCounters {
+            requests: 5,
+            bytes_read: 6144,
+            cache_hits: 6,
+            cache_misses: 5,
+        };
+        assert_eq!(registry.remote_io_counters(), Some(expected));
+        assert_eq!(expected.saturating_sub(c1), c2);
+        assert!(c1.saturating_sub(c1).is_empty());
+
+        let wrapped = RecoveryFiles::new(Arc::new(registry), None);
+        assert_eq!(wrapped.remote_io_counters(), Some(expected));
     }
 }

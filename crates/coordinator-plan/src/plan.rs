@@ -174,6 +174,10 @@ fn input_scan<'a>(node: &'a PlanNode, ctes: &'a [CtePlan]) -> InputScan<'a> {
             scan.1 = false;
             scan
         }
+        PlanNode::ExplainAnalyze(ea) => {
+            let scan = input_scan(&ea.inner, ctes);
+            (scan.0, false, scan.2)
+        }
         _ => (None, true, 0),
     }
 }
@@ -275,7 +279,11 @@ pub enum PlanNode {
         scans: Vec<SortingKeyScan>,
         /** Bounded sorts whose projection choices or vector candidate phases are inspected. */
         probes: Vec<PlanNode>,
+        /** Output format (`None` / `Text` / `Tree` emits lines; `Json` emits one JSON row). */
+        format: Option<coordinator_sql::ExplainFormat>,
     },
+    /** Execution-time profiled plan (`EXPLAIN ANALYZE ...`). */
+    ExplainAnalyze(Box<ExplainAnalyzePlan>),
     SeqScan(SeqScan),
 
     SortingKeyScan(SortingKeyScan),
@@ -480,6 +488,108 @@ pub struct SortLimit {
     pub retain: u64,
     /** Keep all rows whose sort keys tie with the `retain`-th row (`WITH TIES`). */
     pub with_ties: bool,
+}
+
+/**
+ * Execution-time profiling plan wrapper (`EXPLAIN ANALYZE ...`).
+ *
+ * Holds the fully compiled and optimized operator tree alongside planning time and
+ * precomputed CBO cardinality estimates so the executor runs `inner` to completion
+ * under a profiler and emits the formatted execution profile.
+ */
+#[derive(Debug, Clone)]
+pub struct ExplainAnalyzePlan {
+    /** The fully compiled and optimized operator tree to execute and profile. */
+    pub inner: PlanNode,
+    /** Parsed `EXPLAIN` options (`analyze`, `format`, `io`). */
+    pub options: coordinator_sql::ExplainOptions,
+    /** Output column names of `inner` (shown in profile metadata and JSON output). */
+    pub output_columns: Vec<String>,
+    /** Static output column types of `inner` (used when draining `inner`). */
+    pub inner_types: Vec<DataType>,
+    /** Wall-clock planning and optimization duration in nanoseconds. */
+    pub planning_ns: u64,
+    /**
+     * Precomputed CBO estimated row counts in deterministic pre-order matching
+     * [`walk_plan_nodes`] over `inner` (plus any side plans visited via [`walk_plan_tree`]).
+     */
+    pub estimated_rows: Vec<Option<u64>>,
+}
+
+/**
+ * Visit every [`PlanNode`] reachable from `node` in deterministic pre-order.
+ *
+ * Both the planner (when precomputing CBO row estimates for [`ExplainAnalyzePlan`]) and
+ * the executor (when indexing `&PlanNode` pointers before running a profiled query) share
+ * this single traversal so indices always match 1-to-1.
+ */
+pub fn walk_plan_nodes<'a>(node: &'a PlanNode, visit: &mut impl FnMut(&'a PlanNode)) {
+    visit(node);
+    match node {
+        PlanNode::Filter { input, .. }
+        | PlanNode::Expand { input, .. }
+        | PlanNode::Project { input, .. }
+        | PlanNode::Sort { input, .. }
+        | PlanNode::Limit { input, .. }
+        | PlanNode::Distinct { input, .. }
+        | PlanNode::Loop { input, .. }
+        | PlanNode::Parallel { input } => walk_plan_nodes(input, visit),
+        PlanNode::DistinctOn(d) => walk_plan_nodes(&d.input, visit),
+        PlanNode::LimitBy(lb) => walk_plan_nodes(&lb.input, visit),
+        PlanNode::Fill(fill) => walk_plan_nodes(&fill.input, visit),
+        PlanNode::Unpivot(u) => walk_plan_nodes(&u.input, visit),
+        PlanNode::Aggregate(agg) => walk_plan_nodes(&agg.input, visit),
+        PlanNode::Window(w) => walk_plan_nodes(&w.input, visit),
+        PlanNode::Join(join) => {
+            walk_plan_nodes(&join.left, visit);
+            walk_plan_nodes(&join.right, visit);
+        }
+        PlanNode::LateralJoin(lj) => {
+            walk_plan_nodes(&lj.left, visit);
+            if let LateralRight::Subquery(sub) = &lj.right {
+                walk_plan_nodes(sub, visit);
+            }
+        }
+        PlanNode::SetOp(set) => {
+            if let Some((shared, _)) = &set.shared_input {
+                walk_plan_nodes(shared, visit);
+            }
+            walk_plan_nodes(&set.left, visit);
+            walk_plan_nodes(&set.right, visit);
+        }
+        PlanNode::Insert(ins) => {
+            walk_plan_nodes(&ins.source, visit);
+            for mv in &ins.mv_plans {
+                walk_plan_nodes(&mv.insert.source, visit);
+            }
+        }
+        PlanNode::InsertFunction(ins) => walk_plan_nodes(&ins.source, visit),
+        PlanNode::Update(upd) => walk_plan_nodes(&upd.input, visit),
+        PlanNode::Delete(del) => walk_plan_nodes(&del.input, visit),
+        PlanNode::Merge(m) => {
+            walk_plan_nodes(&m.input, visit);
+            for mv in &m.mv_plans {
+                walk_plan_nodes(&mv.insert.source, visit);
+            }
+        }
+        PlanNode::ExplainAnalyze(ea) => walk_plan_nodes(&ea.inner, visit),
+        PlanNode::Explain { probes, .. } => {
+            for probe in probes {
+                walk_plan_nodes(probe, visit);
+            }
+        }
+        PlanNode::SeqScan(_)
+        | PlanNode::SortingKeyScan(_)
+        | PlanNode::SystemTableScan(_)
+        | PlanNode::TableFunctionScan(_)
+        | PlanNode::Input { .. }
+        | PlanNode::InsertedBatch { .. }
+        | PlanNode::ExchangeScan { .. }
+        | PlanNode::Values { .. }
+        | PlanNode::SingleRow
+        | PlanNode::CteScan { .. }
+        | PlanNode::RecursiveScan { .. } => {}
+    }
 }
 
 /**

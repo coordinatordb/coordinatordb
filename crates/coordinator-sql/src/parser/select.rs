@@ -1293,6 +1293,7 @@ impl<'a> Parser<'a> {
                 if lateral {
                     return self.error("LATERAL cannot precede an EXPLAIN subquery");
                 }
+                let options = self.parse_explain_options()?;
                 let select = self.parse_select()?;
                 self.expect(&TokenKind::RParen, "')' after EXPLAIN subquery")?;
                 let alias = self.parse_opt_alias(false)?;
@@ -1301,7 +1302,10 @@ impl<'a> Parser<'a> {
                         schema: None,
                         name: "viewExplain".to_owned(),
                     },
-                    args: vec![TableFunctionArg::Explain(Box::new(select))],
+                    args: vec![TableFunctionArg::Explain {
+                        options,
+                        select: Box::new(select),
+                    }],
                     alias,
                     lateral: false,
                 }

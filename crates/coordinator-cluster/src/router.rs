@@ -12,10 +12,10 @@ use crate::object_cluster::{
     ObjectClusterCall, detect_insert_object_cluster, detect_select_object_cluster,
 };
 use coordinator_sql::{
-    ChangeCommand, ColumnConstraintKind, CompoundOp, CreateTable, CreateTableBody, DropKind, Expr,
-    FunctionArgs, InRhs, InsertSource, InsertTarget, JoinTree, Layout, QualifiedName, ResultColumn,
-    Select, SelectBody, SelectCore, Statement, TableFunctionArg, TableOrSubquery, With,
-    format_select, parse,
+    ChangeCommand, ColumnConstraintKind, CompoundOp, CreateTable, CreateTableBody, DropKind,
+    ExplainOptions, Expr, FunctionArgs, InRhs, InsertSource, InsertTarget, JoinTree, Layout,
+    QualifiedName, ResultColumn, Select, SelectBody, SelectCore, Statement, TableFunctionArg,
+    TableOrSubquery, With, format_select, format_statement, parse,
 };
 use coordinator_types::{Error, ErrorCode, Result};
 
@@ -88,11 +88,23 @@ pub(crate) enum RoutePlan {
      */
     ExecutePrepared { name: String, args: Vec<Expr> },
     /**
-     * `EXPLAIN SELECT ...` over sharded user tables: display the multi-stage distributed DAG
-     * plan instead of a misleading single-node local plan.
+     * `EXPLAIN [(options...)] SELECT ...` over sharded user tables: display the multi-stage
+     * distributed DAG plan instead of a misleading single-node local plan.
      */
     ExplainDistributed {
+        options: ExplainOptions,
         select_sql: String,
+        select_settings: Vec<coordinator_sql::Setting>,
+    },
+    /**
+     * `EXPLAIN ANALYZE [(options...)] <stmt>` over distributed user tables: execute through
+     * the real distributed path, drain and discard rows, and report distributed telemetry.
+     */
+    ExplainAnalyzeDistributed {
+        options: ExplainOptions,
+        inner_sql: String,
+        inner_statement: Box<Statement>,
+        inner_route: Box<RoutePlan>,
         select_settings: Vec<coordinator_sql::Setting>,
     },
     /** `SELECT ... FROM s3Cluster/r2Cluster(...)`: list once on coordinator, balance across shards. */
@@ -176,6 +188,16 @@ pub(crate) fn classify_statement_with_udaf(
     is_view: impl Fn(&str, &str) -> bool,
     is_aggregate_udf: impl Fn(&str) -> bool,
 ) -> Result<RoutePlan> {
+    classify_statement_inner(stmt, current_db, &is_temp, &is_view, &is_aggregate_udf)
+}
+
+fn classify_statement_inner(
+    stmt: &Statement,
+    current_db: &str,
+    is_temp: &dyn Fn(&str) -> bool,
+    is_view: &dyn Fn(&str, &str) -> bool,
+    is_aggregate_udf: &dyn Fn(&str) -> bool,
+) -> Result<RoutePlan> {
     match stmt {
         Statement::UseDatabase(_)
         | Statement::Set(_)
@@ -209,7 +231,52 @@ pub(crate) fn classify_statement_with_udaf(
         }
         Statement::System { .. } => Ok(RoutePlan::LocalOnly),
 
-        Statement::Explain(inner) => {
+        Statement::Explain {
+            options,
+            statement: inner,
+        } => {
+            if options.analyze {
+                if matches!(inner.as_ref(), Statement::Explain { .. }) {
+                    return Ok(RoutePlan::LocalOnly);
+                }
+                let inner_route = classify_statement_inner(
+                    inner,
+                    current_db,
+                    is_temp,
+                    is_view,
+                    is_aggregate_udf,
+                )?;
+                if matches!(inner_route, RoutePlan::LocalOnly) {
+                    return Ok(RoutePlan::LocalOnly);
+                }
+                match inner.as_ref() {
+                    Statement::Select(select) => {
+                        return Ok(RoutePlan::ExplainAnalyzeDistributed {
+                            options: *options,
+                            inner_sql: format_select(select, Layout::OneLine),
+                            inner_statement: inner.clone(),
+                            inner_route: Box::new(inner_route),
+                            select_settings: select.settings.clone(),
+                        });
+                    }
+                    Statement::Insert(_)
+                    | Statement::Update(_)
+                    | Statement::Delete(_)
+                    | Statement::Merge(_) => {
+                        if let Some(inner_sql) = format_statement(inner, Layout::OneLine) {
+                            return Ok(RoutePlan::ExplainAnalyzeDistributed {
+                                options: *options,
+                                inner_sql,
+                                inner_statement: inner.clone(),
+                                inner_route: Box::new(inner_route),
+                                select_settings: Vec::new(),
+                            });
+                        }
+                        return Ok(RoutePlan::LocalOnly);
+                    }
+                    _ => return Ok(RoutePlan::LocalOnly),
+                }
+            }
             if let Statement::Select(select) = inner.as_ref() {
                 let is_coord_fn = |name: &str| {
                     is_temp(name) || is_aggregate_udf(name) || is_sequence_function_name(name)
@@ -221,6 +288,7 @@ pub(crate) fn classify_statement_with_udaf(
                         || select_references_user_table(select, current_db, &is_temp))
                 {
                     return Ok(RoutePlan::ExplainDistributed {
+                        options: *options,
                         select_sql: format_select(select, Layout::OneLine),
                         select_settings: select.settings.clone(),
                     });
@@ -951,7 +1019,7 @@ fn table_fn_arg_references_user_table(
 ) -> bool {
     match arg {
         TableFunctionArg::Expr(e) => expr_references_user_table(e, current_db, is_temp, ctes),
-        TableFunctionArg::Select(s) | TableFunctionArg::Explain(s) => {
+        TableFunctionArg::Select(s) | TableFunctionArg::Explain { select: s, .. } => {
             select_references_user_table_with_ctes(s, current_db, is_temp, ctes)
         }
         TableFunctionArg::Settings(_) => false,
@@ -1627,7 +1695,7 @@ fn table_fn_arg_calls_temp_function(
 ) -> bool {
     match arg {
         TableFunctionArg::Expr(e) => expr_calls_temp_function(e, is_temp),
-        TableFunctionArg::Select(s) | TableFunctionArg::Explain(s) => {
+        TableFunctionArg::Select(s) | TableFunctionArg::Explain { select: s, .. } => {
             select_calls_temp_function(s, is_temp)
         }
         TableFunctionArg::Settings(_) => false,
@@ -2208,6 +2276,88 @@ mod tests {
                 &stmt.statements[0],
                 "default",
                 |name| name == "tmp_t",
+                |_, _| false,
+            )
+            .unwrap();
+            assert!(
+                matches!(route, RoutePlan::LocalOnly),
+                "expected LocalOnly for `{sql}`, got {route:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn explain_and_explain_analyze_routing_separates_distributed_and_local() {
+        // Distributed EXPLAIN ANALYZE (single-table scatter and multi-table JOIN)
+        let ea_scatter = parse("EXPLAIN ANALYZE SELECT id FROM docs ORDER BY id LIMIT 5").unwrap();
+        assert!(matches!(
+            classify_statement(
+                &ea_scatter.statements[0],
+                "default",
+                |_| false,
+                |_, _| false
+            )
+            .unwrap(),
+            RoutePlan::ExplainAnalyzeDistributed {
+                options,
+                ref inner_route,
+                ..
+            } if options.analyze && matches!(inner_route.as_ref(), RoutePlan::SelectScatter(_))
+        ));
+
+        let ea_join_json = parse(
+            "EXPLAIN (ANALYZE, FORMAT JSON) SELECT a.id FROM docs a JOIN meta b ON a.id = b.id",
+        )
+        .unwrap();
+        assert!(matches!(
+            classify_statement(
+                &ea_join_json.statements[0],
+                "default",
+                |_| false,
+                |_, _| false
+            )
+            .unwrap(),
+            RoutePlan::ExplainAnalyzeDistributed {
+                options,
+                ref inner_route,
+                ..
+            } if options.analyze
+                && options.format == Some(coordinator_sql::ExplainFormat::Json)
+                && matches!(
+                    inner_route.as_ref(),
+                    RoutePlan::SelectDistributed { allow_dag: true }
+                )
+        ));
+
+        // Static EXPLAIN (FORMAT JSON) on distributed tables routes via ExplainDistributed
+        let static_json = parse("EXPLAIN (FORMAT JSON) SELECT id FROM docs").unwrap();
+        assert!(matches!(
+            classify_statement(
+                &static_json.statements[0],
+                "default",
+                |_| false,
+                |_, _| false
+            )
+            .unwrap(),
+            RoutePlan::ExplainDistributed { options, .. }
+                if !options.analyze && options.format == Some(coordinator_sql::ExplainFormat::Json)
+        ));
+
+        // Local, system.*, and TEMPORARY tables stay LocalOnly even with ANALYZE or FORMAT JSON
+        for sql in [
+            "EXPLAIN ANALYZE SELECT 1",
+            "EXPLAIN ANALYZE SELECT * FROM numbers(10)",
+            "EXPLAIN ANALYZE SELECT * FROM system.tables",
+            "EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM system.nodes",
+            "EXPLAIN ANALYZE SELECT * FROM tmp_docs",
+            "EXPLAIN (FORMAT JSON) SELECT * FROM tmp_docs",
+            "EXPLAIN (FORMAT JSON) SELECT * FROM system.tables",
+        ] {
+            let stmt = parse(sql).unwrap();
+            let route = classify_statement(
+                &stmt.statements[0],
+                "default",
+                |name| name.eq_ignore_ascii_case("tmp_docs"),
                 |_, _| false,
             )
             .unwrap();

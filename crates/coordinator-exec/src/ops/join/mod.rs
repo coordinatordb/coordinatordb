@@ -111,35 +111,35 @@ fn is_parallel_pipeline_breaker(mut node: &PlanNode) -> bool {
 pub(super) fn block_join_aggregate<'e>(
     a: &'e coordinator_plan::Aggregate,
     env: Env<'e>,
-) -> Result<Option<Box<dyn BlockCursor + 'e>>> {
+) -> Result<Option<(&'static str, Box<dyn BlockCursor + 'e>)>> {
     let PlanNode::Join(join) = &*a.input else {
         return Ok(None);
     };
     if let Some(cursor) = cooccurrence::build(a, join, env)? {
-        return Ok(Some(cursor));
+        return Ok(Some(("Cooccurrence", cursor)));
     }
     if let Some(cursor) = pair_membership::build(a, join, env)? {
-        return Ok(Some(cursor));
+        return Ok(Some(("PairMembership", cursor)));
     }
     if let Some(cursor) = retention::build(a, join, env)? {
-        return Ok(Some(cursor));
+        return Ok(Some(("Retention", cursor)));
     }
     if let Some(cursor) = range_agg::build(a, join, env)? {
-        return Ok(Some(cursor));
+        return Ok(Some(("RangeJoinAggregate", cursor)));
     }
     if let Some(cursor) = weighted::build(a, join, env)? {
-        return Ok(Some(cursor));
+        return Ok(Some(("WeightedJoinAggregate", cursor)));
     }
     if let Some(cursor) = totals::build(a, join, env)? {
-        return Ok(Some(cursor));
+        return Ok(Some(("TotalsJoinAggregate", cursor)));
     }
     if let Some(cursor) = direct_join_aggregate(a, join, env)? {
-        return Ok(Some(cursor));
+        return Ok(Some(("DirectJoinAggregate", cursor)));
     }
     if let Some(cursor) = parallel_membership_join_aggregate(a, join, env)? {
-        return Ok(Some(cursor));
+        return Ok(Some(("ParallelMembershipJoinAgg", cursor)));
     }
-    projected_join_aggregate(a, join, env)
+    Ok(projected_join_aggregate(a, join, env)?.map(|cursor| ("ParallelCrossAggregate", cursor)))
 }
 
 fn should_swap_join(j: &Join, env: Env<'_>) -> Result<bool> {

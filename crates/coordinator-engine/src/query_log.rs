@@ -458,9 +458,14 @@ fn statement_own_settings(stmt: &Statement) -> &[Setting] {
     match stmt {
         Statement::Select(select) => &select.settings[..],
         Statement::Insert(insert) => &insert.settings[..],
-        Statement::Explain(inner) => match inner.as_ref() {
+        Statement::Explain {
+            statement: inner, ..
+        } => match inner.as_ref() {
             Statement::Select(select) => &select.settings[..],
             Statement::Insert(insert) => &insert.settings[..],
+            Statement::Update(update) => &update.settings[..],
+            Statement::Delete(delete) => &delete.settings[..],
+            Statement::Merge(merge) => &merge.settings[..],
             _ => &[],
         },
         Statement::ChangeTable(alter) => &alter.settings[..],
@@ -566,6 +571,11 @@ pub(crate) fn collect_statement_tables(
         Statement::Merge(m) => {
             out.insert(qualify_object(current_db, &m.target, false));
         }
+        Statement::Explain {
+            statement: inner, ..
+        } => {
+            collect_statement_tables(inner, current_db, out);
+        }
         Statement::System {
             table: Some(table), ..
         } => {
@@ -664,6 +674,10 @@ impl SqlEngine {
             Statement::Update(update) => self.targets_query_log(&update.table),
             Statement::Delete(delete) => self.targets_query_log(&delete.table),
             Statement::Merge(merge) => self.targets_query_log(&merge.target),
+            Statement::Explain {
+                options,
+                statement: inner,
+            } if options.analyze => self.should_suppress_query_log(inner),
             Statement::Execute { name, .. } => self
                 .prepared
                 .get(name)
@@ -849,6 +863,10 @@ impl SqlEngine {
                 ..
             } => true,
             Statement::CreateTable(create) if !create.temp => self.targets_query_log(&create.name),
+            Statement::Explain {
+                options,
+                statement: inner,
+            } if options.analyze => self.should_suppress_query_log(inner),
             Statement::Execute { name, .. } => self
                 .prepared
                 .get(name)

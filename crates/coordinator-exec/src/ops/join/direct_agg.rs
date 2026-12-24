@@ -652,9 +652,12 @@ pub(super) fn direct_join_aggregate<'e>(
         };
         crate::ops::block::build(node, env, &[])
     };
+    let left_mark = env.profiler.as_ref().map(|p| p.checkpoint());
     let Some(left) = crate::ops::block::build(probe_node, env, &[])? else {
         return Ok(None);
     };
+    let left_profile_range =
+        left_mark.and_then(|start| env.profiler.as_ref().map(|p| (start, p.checkpoint())));
     let Some(right) = build_input(build_node)? else {
         return Ok(None);
     };
@@ -782,6 +785,7 @@ pub(super) fn direct_join_aggregate<'e>(
         build_node,
         env,
         left,
+        left_profile_range,
         right: Some(right),
         right_key,
         right_text_key,
@@ -1282,6 +1286,7 @@ pub(super) struct DirectJoinAggregate<'e> {
     pub(super) build_node: &'e PlanNode,
     pub(super) env: Env<'e>,
     pub(super) left: Box<dyn BlockCursor + 'e>,
+    pub(super) left_profile_range: Option<(usize, usize)>,
     pub(super) right: Option<Box<dyn BlockCursor + 'e>>,
     pub(super) right_key: usize,
     pub(super) right_text_key: Option<usize>,

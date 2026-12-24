@@ -1041,7 +1041,7 @@ fn qualify_table_function_arg(
     match arg {
         coordinator_sql::TableFunctionArg::Expr(expr) => qualify_expr(expr, home, ctes)?,
         coordinator_sql::TableFunctionArg::Select(select)
-        | coordinator_sql::TableFunctionArg::Explain(select) => {
+        | coordinator_sql::TableFunctionArg::Explain { select, .. } => {
             qualify_select(select, home, ctes)?;
         }
         coordinator_sql::TableFunctionArg::Settings(_) => {}

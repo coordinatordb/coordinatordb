@@ -235,9 +235,11 @@ impl TableFunction for ViewExplain {
         args: &[TableFunctionArgument],
         _: &dyn super::TableFunctionBindContext,
     ) -> Result<BoundTableFunction> {
-        let select = match args {
+        let (options, select) = match args {
             [arg] => match &arg.kind {
-                TableFunctionArgumentKind::ExplainQuery(select) => select.clone(),
+                TableFunctionArgumentKind::ExplainQuery { options, select } => {
+                    (*options, select.clone())
+                }
                 _ => {
                     return Err(Error::new(
                         ErrorCode::IllegalTypeOfArgument,
@@ -256,7 +258,7 @@ impl TableFunction for ViewExplain {
             columns: Vec::new(),
             source: TableFunctionSourceSpec::Query {
                 select,
-                explain: true,
+                explain: Some(options),
                 fallback: None,
             },
         })
@@ -267,14 +269,23 @@ fn direct_explain(
     kind: &TableFunctionArgument,
     settings: &str,
     query: &TableFunctionArgument,
-) -> Result<coordinator_sql::Select> {
+) -> Result<(coordinator_sql::ExplainOptions, coordinator_sql::Select)> {
     let kind = constant_string(kind)?;
-    if !kind.eq_ignore_ascii_case("EXPLAIN") && !kind.eq_ignore_ascii_case("EXPLAIN PLAN") {
-        return Err(Error::new(
-            ErrorCode::UnsupportedFeature,
-            format!("EXPLAIN kind {kind} is not implemented"),
-        ));
-    }
+    let options =
+        if kind.eq_ignore_ascii_case("EXPLAIN") || kind.eq_ignore_ascii_case("EXPLAIN PLAN") {
+            coordinator_sql::ExplainOptions::default()
+        } else if kind.eq_ignore_ascii_case("EXPLAIN ANALYZE") {
+            coordinator_sql::ExplainOptions {
+                analyze: true,
+                format: None,
+                io: true,
+            }
+        } else {
+            return Err(Error::new(
+                ErrorCode::UnsupportedFeature,
+                format!("EXPLAIN kind {kind} is not implemented"),
+            ));
+        };
     if !settings.is_empty() {
         return Err(Error::new(
             ErrorCode::UnsupportedFeature,
@@ -287,7 +298,7 @@ fn direct_explain(
             "viewExplain requires a subquery argument",
         ));
     };
-    Ok(select.clone())
+    Ok((options, select.clone()))
 }
 
 fn query_bound(arg: &TableFunctionArgument, explain: bool) -> Result<BoundTableFunction> {
@@ -301,7 +312,7 @@ fn query_bound(arg: &TableFunctionArgument, explain: bool) -> Result<BoundTableF
         columns: Vec::new(),
         source: TableFunctionSourceSpec::Query {
             select: select.clone(),
-            explain,
+            explain: explain.then(coordinator_sql::ExplainOptions::default),
             fallback: None,
         },
     })
@@ -327,7 +338,7 @@ impl TableFunction for ViewIfPermitted {
             columns: Vec::new(),
             source: TableFunctionSourceSpec::Query {
                 select: select.clone(),
-                explain: false,
+                explain: None,
                 fallback: Some(fallback.clone()),
             },
         })

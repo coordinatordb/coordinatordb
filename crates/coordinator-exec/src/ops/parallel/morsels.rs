@@ -28,6 +28,7 @@ use super::workers::{GroupRouting, aggregate_worker, rows_worker, sort_worker};
 pub(super) struct ParallelScan {
     pub(super) morsels: Arc<dyn ParallelMorsels>,
     pub(super) total_rows: Option<u64>,
+    pub(super) scan_metrics: Option<Arc<coordinator_storage::ScanMetrics>>,
 }
 
 /** One storage or generated morsel opened on a query worker. */
@@ -187,6 +188,8 @@ pub(super) struct Shared {
     pub(super) memory: MemoryTracker,
     /** Live progress shared by every worker. */
     pub(super) process: Option<Arc<QueryStatus>>,
+    /** Active profile node when `EXPLAIN ANALYZE` is running, or `None` for zero overhead. */
+    pub(super) profile_node: Option<Arc<crate::profile::ProfileNode>>,
     /** The row estimate reported only after workers start successfully. */
     pub(super) total_rows: Option<u64>,
     /** The statement's monotonic deadline shared with workers. */
@@ -438,6 +441,9 @@ impl Workers {
             crate::worker::WorkerPool::reserve(background)?
         };
         let threads = slots.0 + usize::from(inline);
+        if let Some(node) = &shared.profile_node {
+            node.worker_count.fetch_max(threads as u64, Atomic::Relaxed);
+        }
         let total_morsels = shared.morsels.len();
         let mut workers = Workers {
             _slots: slots,
@@ -532,6 +538,7 @@ impl Drop for Workers {
  * part's top.
  */
 fn work(shared: &Shared, n: usize, mut iter: MorselIter, on_caller: bool) -> Finished {
+    let _cpu = crate::profile::WorkerCpuGuard::start(shared.profile_node.as_ref());
     let _process_thread = shared
         .process
         .as_ref()

@@ -764,8 +764,8 @@ impl Writer {
         match arg {
             TableFunctionArg::Expr(expr) => self.expr(expr, false),
             TableFunctionArg::Select(select) => self.select(select),
-            TableFunctionArg::Explain(select) => {
-                self.push("EXPLAIN ");
+            TableFunctionArg::Explain { options, select } => {
+                self.explain_prefix(options);
                 self.select(select);
             }
             TableFunctionArg::Settings(settings) => {

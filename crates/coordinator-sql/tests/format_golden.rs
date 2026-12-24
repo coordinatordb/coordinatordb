@@ -128,6 +128,53 @@ fn realized_cte_formats_in_both_layouts() {
     }
 }
 
+/** `EXPLAIN` option variants format canonically and round-trip cleanly. */
+#[test]
+fn explain_options_format_and_round_trip() {
+    for (sql, expected_one_line) in [
+        ("EXPLAIN SELECT 1", "EXPLAIN SELECT 1"),
+        ("EXPLAIN ANALYZE SELECT 1", "EXPLAIN ANALYZE SELECT 1"),
+        ("EXPLAIN (ANALYZE) SELECT 1", "EXPLAIN (ANALYZE) SELECT 1"),
+        (
+            "EXPLAIN (ANALYZE, FORMAT JSON) SELECT 1",
+            "EXPLAIN (ANALYZE, FORMAT JSON) SELECT 1",
+        ),
+        (
+            "EXPLAIN ANALYZE (FORMAT JSON) SELECT 1",
+            "EXPLAIN (ANALYZE, IO, FORMAT JSON) SELECT 1",
+        ),
+        (
+            "EXPLAIN (ANALYZE TRUE, BUFFERS TRUE, FORMAT TREE) SELECT 1",
+            "EXPLAIN (ANALYZE, IO, FORMAT TREE) SELECT 1",
+        ),
+        (
+            "EXPLAIN (FORMAT TEXT, IO) SELECT 1",
+            "EXPLAIN (IO, FORMAT TEXT) SELECT 1",
+        ),
+        (
+            "EXPLAIN (ANALYZE FALSE, BUFFERS FALSE) SELECT 1",
+            "EXPLAIN SELECT 1",
+        ),
+        (
+            "SELECT * FROM (EXPLAIN ANALYZE SELECT 1)",
+            "SELECT * FROM viewExplain(EXPLAIN ANALYZE SELECT 1)",
+        ),
+        (
+            "SELECT * FROM (EXPLAIN (ANALYZE, FORMAT JSON) SELECT 1)",
+            "SELECT * FROM viewExplain(EXPLAIN (ANALYZE, FORMAT JSON) SELECT 1)",
+        ),
+    ] {
+        let stmt = statement(sql).unwrap();
+        let one_line = format_statement(&stmt, Layout::OneLine).unwrap();
+        assert_eq!(one_line, expected_one_line, "{sql}");
+        if !sql.contains("FROM (EXPLAIN") {
+            round_trip(&one_line, Layout::OneLine).unwrap();
+            let multi_line = format_statement(&stmt, Layout::MultiLine).unwrap();
+            round_trip(&multi_line, Layout::MultiLine).unwrap();
+        }
+    }
+}
+
 /** Successful schema statements must survive metadata formatting and reopening. */
 #[test]
 fn create_statements_from_sql_goldens_round_trip() {

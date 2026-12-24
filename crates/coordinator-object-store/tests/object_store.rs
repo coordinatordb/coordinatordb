@@ -454,3 +454,58 @@ fn cloudflare_r2_endpoints_and_secret_redaction() {
     assert!(!dbg.contains("SUPER_SECRET_VALUE"));
     assert!(dbg.contains("<redacted>"));
 }
+
+#[test]
+fn remote_io_counters_track_cold_misses_and_warm_cache_hits() {
+    let tmp = TempDir::new().unwrap();
+    let mem = Arc::new(InMemory::new());
+    let mut common = make_common(
+        &tmp.path().join("meta"),
+        Some(&tmp.path().join("cache")),
+        4 * 1024,
+        16 * 1024 * 1024,
+    );
+    // Disable write-through so the first read exercises a true cold remote Range GET.
+    common.cache.as_mut().unwrap().write_through = false;
+    let store = open_r2_mem("r2_io_stats", &common, Arc::clone(&mem));
+
+    store.create_dir("tbl").unwrap();
+    let payload: Vec<u8> = (0..(12 * 1024)).map(|i| (i % 251) as u8).collect();
+    let writer = store.create("tbl/data.bin").unwrap();
+    writer.write_all_at(&payload, 0).unwrap();
+    writer.sync().unwrap();
+
+    let before_cold = store
+        .remote_io_counters()
+        .expect("object store must expose remote_io_counters");
+    let reader = store.open_read("tbl/data.bin").unwrap();
+    let mut buf = vec![0u8; payload.len()];
+    reader.read_exact_at(&mut buf, 0).unwrap();
+    assert_eq!(buf, payload);
+
+    let after_cold = store.remote_io_counters().unwrap();
+    let cold_delta = after_cold.saturating_sub(before_cold);
+    assert!(
+        cold_delta.requests >= 1,
+        "cold read must issue at least 1 remote GET: {cold_delta:?}"
+    );
+    assert_eq!(
+        cold_delta.bytes_read,
+        payload.len() as u64,
+        "cold read bytes must match fetched payload: {cold_delta:?}"
+    );
+    assert_eq!(cold_delta.cache_hits, 0);
+    assert_eq!(cold_delta.cache_misses, 3, "12 KiB / 4 KiB = 3 chunks");
+
+    // Second read should be served 100% from LocalBlockCache with 0 new remote HTTP GETs.
+    let mut buf2 = vec![0u8; payload.len()];
+    reader.read_exact_at(&mut buf2, 0).unwrap();
+    assert_eq!(buf2, payload);
+
+    let after_warm = store.remote_io_counters().unwrap();
+    let warm_delta = after_warm.saturating_sub(after_cold);
+    assert_eq!(warm_delta.requests, 0, "warm read must issue 0 remote GETs");
+    assert_eq!(warm_delta.bytes_read, 0);
+    assert_eq!(warm_delta.cache_hits, 3);
+    assert_eq!(warm_delta.cache_misses, 0);
+}

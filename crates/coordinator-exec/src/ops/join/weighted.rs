@@ -220,10 +220,14 @@ impl Weighted<'_> {
         base: bool,
     ) -> Result<Totals> {
         let columns = [self.id, self.label];
+        let scan_metrics = rt
+            .profiler()
+            .and_then(|profiler| profiler.ensure_current_scan_metrics());
         let req = ScanRequest {
             columns: Some(&columns[..if base { 1 } else { 2 }]),
             key_ranges: ranges,
             probe_read_ahead: !base,
+            metrics: scan_metrics.as_ref(),
             ..Default::default()
         };
         let workers = rt.query_settings().workers();

@@ -54,7 +54,9 @@ impl RowCursor for InsertFunctionCursor<'_> {
         }
         self.done = true;
 
-        let env = Env::new(self.catalog, self.storage.view(), self.plan);
+        let profiler = rt.profiler().cloned();
+        let env =
+            Env::new(self.catalog, self.storage.view(), self.plan).with_profiler(profiler.as_ref());
         let input_cursor = build_cursor(&self.node.source, env, self.outer)?;
         let mut batch_source = PlanBatchSource {
             schema: self.node.sink.schema().to_vec(),

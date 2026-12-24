@@ -1548,6 +1548,7 @@ fn cte_scans(node: &PlanNode) -> usize {
         PlanNode::Delete(delete) => cte_scans(&delete.input),
         PlanNode::Merge(merge) => cte_scans(&merge.input),
         PlanNode::Explain { probes, .. } => probes.iter().map(cte_scans).sum(),
+        PlanNode::ExplainAnalyze(ea) => cte_scans(&ea.inner),
         PlanNode::SeqScan(_)
         | PlanNode::SortingKeyScan(_)
         | PlanNode::SystemTableScan(_)
@@ -1595,6 +1596,7 @@ fn contains_node(node: &PlanNode, pred: &dyn Fn(&PlanNode) -> bool) -> bool {
         PlanNode::Delete(d) => contains_node(&d.input, pred),
         PlanNode::Merge(m) => contains_node(&m.input, pred),
         PlanNode::Explain { probes, .. } => probes.iter().any(|p| contains_node(p, pred)),
+        PlanNode::ExplainAnalyze(ea) => contains_node(&ea.inner, pred),
         PlanNode::SeqScan(_)
         | PlanNode::SortingKeyScan(_)
         | PlanNode::SystemTableScan(_)
@@ -1823,4 +1825,68 @@ fn with_fill_builds_fill_node_after_sort_and_disables_sort_limit() {
         )),
         "Sort under Fill must disable retention bound"
     );
+}
+
+#[test]
+fn explain_analyze_plans_select_and_dml_with_mutates_flag_and_estimates() {
+    let mut td = tdef("t", vec![col("a", INT), col("b", INT), col("c", INT)]);
+    td.storage.capabilities = td
+        .storage
+        .capabilities
+        .with(coordinator_catalog::Capability::LightweightUpdate)
+        .with(coordinator_catalog::Capability::LightweightDelete);
+    let cat = TestCatalog::single(coordinator_types::DatabaseId::DEFAULT, vec![td]);
+    let sel_plan = plan_sql("EXPLAIN ANALYZE SELECT a, b FROM t WHERE a > 5", &cat)
+        .expect("EXPLAIN ANALYZE SELECT plans");
+    assert!(!sel_plan.mutates);
+    assert_eq!(sel_plan.result_columns, vec!["explain"]);
+    let PlanNode::ExplainAnalyze(ea) = &sel_plan.root else {
+        panic!("expected PlanNode::ExplainAnalyze, got {:?}", sel_plan.root);
+    };
+    assert!(ea.options.analyze);
+    assert_eq!(ea.output_columns, vec!["a", "b"]);
+    let mut node_count = 0usize;
+    crate::walk_plan_nodes(&ea.inner, &mut |_| node_count += 1);
+    assert_eq!(ea.estimated_rows.len(), node_count);
+
+    let ins_plan = plan_sql("EXPLAIN ANALYZE INSERT INTO t VALUES (1, 2, 3)", &cat)
+        .expect("EXPLAIN ANALYZE INSERT plans");
+    assert!(ins_plan.mutates, "EXPLAIN ANALYZE INSERT must set mutates");
+    assert!(matches!(
+        &ins_plan.root,
+        PlanNode::ExplainAnalyze(ea) if matches!(ea.inner, PlanNode::Insert(_))
+    ));
+
+    let del_plan = plan_sql("EXPLAIN ANALYZE DELETE FROM t WHERE a = 1", &cat)
+        .expect("EXPLAIN ANALYZE DELETE plans");
+    assert!(del_plan.mutates, "EXPLAIN ANALYZE DELETE must set mutates");
+    assert!(matches!(
+        &del_plan.root,
+        PlanNode::ExplainAnalyze(ea) if matches!(ea.inner, PlanNode::Delete(_))
+    ));
+
+    let upd_plan = plan_sql("EXPLAIN ANALYZE UPDATE t SET b = 9 WHERE a = 1", &cat)
+        .expect("EXPLAIN ANALYZE UPDATE plans");
+    assert!(upd_plan.mutates, "EXPLAIN ANALYZE UPDATE must set mutates");
+    assert!(matches!(
+        &upd_plan.root,
+        PlanNode::ExplainAnalyze(ea) if matches!(ea.inner, PlanNode::Update(_))
+    ));
+
+    let static_json = plan_sql("EXPLAIN (FORMAT JSON) SELECT a FROM t", &cat)
+        .expect("EXPLAIN (FORMAT JSON) plans");
+    assert!(!static_json.mutates);
+    let PlanNode::Explain { text, format, .. } = &static_json.root else {
+        panic!("expected PlanNode::Explain");
+    };
+    assert_eq!(*format, Some(coordinator_sql::ExplainFormat::Json));
+    assert!(text.contains("\"mode\":\"explain\""), "{text}");
+    assert!(text.contains("\"output_columns\":[\"a\"]"), "{text}");
+
+    let view_explain = plan_sql("SELECT * FROM (EXPLAIN ANALYZE SELECT a FROM t)", &cat)
+        .expect("FROM (EXPLAIN ANALYZE ...) plans");
+    assert!(contains_node(&view_explain.root, &|n| matches!(
+        n,
+        PlanNode::ExplainAnalyze(_)
+    )));
 }

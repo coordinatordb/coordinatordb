@@ -13,6 +13,52 @@ use crate::ast_expr::Expr;
 use crate::ast_proc::{CallStatement, CreateProcedure, DoStatement};
 use crate::ast_select::Select;
 
+/** Output rendering format requested for an `EXPLAIN` statement. */
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExplainFormat {
+    /** Visual ASCII / Unicode tree layout (`FORMAT TREE`). */
+    Tree,
+    /** Compact indented text layout (`FORMAT TEXT`). */
+    Text,
+    /** Structured JSON document (`FORMAT JSON`). */
+    Json,
+}
+
+impl ExplainFormat {
+    /** Canonical uppercase spelling of this format (`"TREE"`, `"TEXT"`, or `"JSON"`). */
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ExplainFormat::Tree => "TREE",
+            ExplainFormat::Text => "TEXT",
+            ExplainFormat::Json => "JSON",
+        }
+    }
+}
+
+/**
+ * Execution and rendering options attached to an `EXPLAIN` statement.
+ *
+ * Plain `EXPLAIN <stmt>` uses [`ExplainOptions::default`] (`analyze: false`, `format: None`,
+ * `io: false`), preserving legacy static plan output. `EXPLAIN ANALYZE <stmt>` sets
+ * `analyze: true` and `io: true`.
+ */
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ExplainOptions {
+    /** Execute the query and attach runtime profiling metrics (`ANALYZE`). */
+    pub analyze: bool,
+    /** Explicit output format (`TREE`, `TEXT`, or `JSON`); `None` uses the default layout. */
+    pub format: Option<ExplainFormat>,
+    /** Collect and display storage I/O and cache telemetry (`IO` / `BUFFERS`). */
+    pub io: bool,
+}
+
+impl ExplainOptions {
+    /** Whether all options are at their plain `EXPLAIN <stmt>` defaults. */
+    pub const fn is_default(self) -> bool {
+        !self.analyze && self.format.is_none() && !self.io
+    }
+}
+
 /** Access mode of a SQL transaction (`READ WRITE` or `READ ONLY`). */
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransactionMode {
@@ -231,8 +277,13 @@ pub enum Statement {
      * whether the object exists. A database's name is `name.name`, with no `schema`.
      */
     Exists(ObjectRef),
-    /** `EXPLAIN stmt`. */
-    Explain(Box<Statement>),
+    /** `EXPLAIN [ANALYZE] [(options...)] stmt`. */
+    Explain {
+        /** Execution and output formatting options. */
+        options: ExplainOptions,
+        /** The inner statement being explained or analyzed. */
+        statement: Box<Statement>,
+    },
     /** `PREPARE name [(type, ...)] AS stmt`. */
     Prepare {
         /** Session-local prepared statement name. */

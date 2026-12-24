@@ -191,6 +191,15 @@ impl LocalBlockCache {
         self.write_through && self.max_bytes > 0
     }
 
+    /** Lock-free point-in-time `(hits, misses)` snapshot for query profiling. */
+    #[inline]
+    pub fn hit_miss_counters(&self) -> (u64, u64) {
+        (
+            self.hits.load(Ordering::Relaxed),
+            self.misses.load(Ordering::Relaxed),
+        )
+    }
+
     /**
      * Read exact bytes `[offset, offset + dst.len())` of immutable remote blob `blob_id`,
      * serving hits from local SSD and coalescing consecutive misses into single Range GETs.

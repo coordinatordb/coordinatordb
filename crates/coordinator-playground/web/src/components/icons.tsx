@@ -42,3 +42,79 @@ export function CloseIcon(props: IconProps) {
   );
 }
 
+/** Tree-node icon representing query execution plan inspection. */
+export function PlanTreeIcon(props: IconProps) {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" aria-hidden="true" {...props}>
+      <rect x="3.5" y="3.5" width="6" height="4.5" rx="1.2" stroke="currentColor" />
+      <rect x="14.5" y="5.5" width="6" height="4.5" rx="1.2" stroke="currentColor" />
+      <rect x="14.5" y="14" width="6" height="4.5" rx="1.2" stroke="currentColor" />
+      <path
+        stroke="currentColor"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        d="M6.5 8V16.25H14.5M6.5 11.25H10.5V7.75H14.5"
+      />
+    </svg>
+  );
+}
+
+/** Right-pointing chevron for collapsible tree nodes and detail drawers. */
+export function ChevronRightIcon(props: IconProps) {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" aria-hidden="true" {...props}>
+      <path stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" d="M9 6L15 12L9 18" />
+    </svg>
+  );
+}
+
+/** Clipboard copy icon for exporting JSON plans. */
+export function CopyIcon(props: IconProps) {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" aria-hidden="true" {...props}>
+      <rect x="9" y="9" width="11" height="11" rx="2" stroke="currentColor" />
+      <path
+        stroke="currentColor"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        d="M15 9V6A2 2 0 0 0 13 4H6A2 2 0 0 0 4 6V13A2 2 0 0 0 6 15H9"
+      />
+    </svg>
+  );
+}
+
+/** Checkmark icon for copy confirmation. */
+export function CheckIcon(props: IconProps) {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" aria-hidden="true" {...props}>
+      <path stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" d="M5 13L9.5 17.5L19 7" />
+    </svg>
+  );
+}
+
+/** Warning triangle icon for misestimates, spill alerts, and shard skew. */
+export function AlertTriangleIcon(props: IconProps) {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" aria-hidden="true" {...props}>
+      <path
+        stroke="currentColor"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        d="M12 3.5L21 19.5H3L12 3.5ZM12 9.5V13.5M12 16.75H12.01"
+      />
+    </svg>
+  );
+}
+
+/** Play icon for running query analysis. */
+export function PlayIcon(props: IconProps) {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" aria-hidden="true" {...props}>
+      <path
+        fill="currentColor"
+        d="M7.5 5.4C7.5 4.6 8.37 4.11 9.05 4.53L19.1 10.63C19.76 11.03 19.76 11.97 19.1 12.37L9.05 18.47C8.37 18.89 7.5 18.4 7.5 17.6V5.4Z"
+      />
+    </svg>
+  );
+}
+

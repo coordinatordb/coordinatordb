@@ -2405,7 +2405,195 @@ fn transaction_control() {
 
 #[test]
 fn explain_prefixes() {
-    assert!(matches!(one("EXPLAIN SELECT 1"), Statement::Explain(_)));
+    let assert_explain = |sql: &str, expected: ExplainOptions| {
+        let stmt = one(sql);
+        let Statement::Explain { options, statement } = stmt else {
+            panic!("{sql}: expected Statement::Explain, got {stmt:?}");
+        };
+        assert_eq!(options, expected, "{sql}");
+        assert!(
+            matches!(statement.as_ref(), Statement::Select(_)),
+            "{sql}: expected inner Select, got {statement:?}"
+        );
+    };
+
+    // Plain EXPLAIN preserves legacy default options.
+    assert_explain("EXPLAIN SELECT 1", ExplainOptions::default());
+    assert_explain("EXPLAIN (SELECT 1)", ExplainOptions::default());
+
+    // Shorthand EXPLAIN ANALYZE enables both analyze and io.
+    assert_explain(
+        "EXPLAIN ANALYZE SELECT 1",
+        ExplainOptions {
+            analyze: true,
+            format: None,
+            io: true,
+        },
+    );
+    assert_explain(
+        "EXPLAIN ANALYZE (SELECT 1)",
+        ExplainOptions {
+            analyze: true,
+            format: None,
+            io: true,
+        },
+    );
+
+    // DuckDB-style EXPLAIN ANALYZE (FORMAT ..., [IO|BUFFERS]).
+    assert_explain(
+        "EXPLAIN ANALYZE (FORMAT JSON) SELECT 1",
+        ExplainOptions {
+            analyze: true,
+            format: Some(ExplainFormat::Json),
+            io: true,
+        },
+    );
+    assert_explain(
+        "EXPLAIN ANALYZE (FORMAT TREE, IO) SELECT 1",
+        ExplainOptions {
+            analyze: true,
+            format: Some(ExplainFormat::Tree),
+            io: true,
+        },
+    );
+    assert_explain(
+        "EXPLAIN ANALYZE (format text, buffers) SELECT 1",
+        ExplainOptions {
+            analyze: true,
+            format: Some(ExplainFormat::Text),
+            io: true,
+        },
+    );
+    assert_explain(
+        "EXPLAIN ANALYZE (FORMAT JSON, IO FALSE) SELECT 1",
+        ExplainOptions {
+            analyze: true,
+            format: Some(ExplainFormat::Json),
+            io: false,
+        },
+    );
+
+    // PostgreSQL-style EXPLAIN (options...) with case-insensitive names and boolean values.
+    assert_explain(
+        "EXPLAIN (ANALYZE) SELECT 1",
+        ExplainOptions {
+            analyze: true,
+            format: None,
+            io: false,
+        },
+    );
+    assert_explain(
+        "EXPLAIN (ANALYZE TRUE, FORMAT JSON, BUFFERS TRUE) SELECT 1",
+        ExplainOptions {
+            analyze: true,
+            format: Some(ExplainFormat::Json),
+            io: true,
+        },
+    );
+    assert_explain(
+        "EXPLAIN (analyze false, format tree, io false) SELECT 1",
+        ExplainOptions {
+            analyze: false,
+            format: Some(ExplainFormat::Tree),
+            io: false,
+        },
+    );
+    assert_explain(
+        "EXPLAIN (FORMAT TEXT, IO) SELECT 1",
+        ExplainOptions {
+            analyze: false,
+            format: Some(ExplainFormat::Text),
+            io: true,
+        },
+    );
+    assert_explain(
+        "EXPLAIN (BUFFERS, FORMAT JSON) (SELECT 1)",
+        ExplainOptions {
+            analyze: false,
+            format: Some(ExplainFormat::Json),
+            io: true,
+        },
+    );
+
+    // Subquery EXPLAIN inside FROM (viewExplain) preserves options.
+    for (sql, expected) in [
+        (
+            "SELECT * FROM (EXPLAIN SELECT 1)",
+            ExplainOptions::default(),
+        ),
+        (
+            "SELECT * FROM (EXPLAIN ANALYZE SELECT 1)",
+            ExplainOptions {
+                analyze: true,
+                format: None,
+                io: true,
+            },
+        ),
+        (
+            "SELECT * FROM (EXPLAIN (ANALYZE, FORMAT JSON, BUFFERS) SELECT 1) AS e",
+            ExplainOptions {
+                analyze: true,
+                format: Some(ExplainFormat::Json),
+                io: true,
+            },
+        ),
+        (
+            "SELECT * FROM (EXPLAIN ANALYZE (FORMAT TREE) SELECT 1)",
+            ExplainOptions {
+                analyze: true,
+                format: Some(ExplainFormat::Tree),
+                io: true,
+            },
+        ),
+    ] {
+        let Statement::Select(sel) = one(sql) else {
+            panic!("{sql}: expected SELECT");
+        };
+        let SelectBody::Select(SelectCore::Query {
+            from: Some(JoinTree::Table(TableOrSubquery::TableFunction { name, args, .. })),
+            ..
+        }) = &sel.body
+        else {
+            panic!("{sql}: expected viewExplain table function");
+        };
+        assert_eq!(name.name, "viewExplain");
+        assert!(
+            matches!(&args[0], TableFunctionArg::Explain { options, .. } if *options == expected),
+            "{sql}: got {:?}",
+            args[0]
+        );
+    }
+
+    // EXPLAIN QUERY PLAN and malformed option lists are rejected.
+    for bad in [
+        "EXPLAIN QUERY PLAN SELECT 1",
+        "SELECT * FROM (EXPLAIN QUERY PLAN SELECT 1)",
+        "EXPLAIN () SELECT 1",
+        "EXPLAIN (UNKNOWN) SELECT 1",
+        "EXPLAIN (FORMAT XML) SELECT 1",
+        "EXPLAIN (ANALYZE MAYBE) SELECT 1",
+        "EXPLAIN (ANALYZE, ANALYZE) SELECT 1",
+        "EXPLAIN (IO, BUFFERS) SELECT 1",
+        "EXPLAIN (FORMAT JSON, FORMAT TEXT) SELECT 1",
+        "EXPLAIN ANALYZE (ANALYZE) SELECT 1",
+        "EXPLAIN (ANALYZE, FORMAT JSON,) SELECT 1",
+    ] {
+        let err = parse(bad).unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::SyntaxError, "{bad}: {err:?}");
+    }
+
+    for incomplete in [
+        "EXPLAIN ANALYZE",
+        "EXPLAIN (ANALYZE",
+        "EXPLAIN (FORMAT JSON",
+    ] {
+        let err = parse(incomplete).unwrap_err();
+        assert_eq!(
+            err.error_code(),
+            ErrorCode::IncompleteInput,
+            "{incomplete}: {err:?}"
+        );
+    }
 }
 
 // --- program-level: multi-statement, empties, trailing separator -------------

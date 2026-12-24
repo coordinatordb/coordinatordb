@@ -200,6 +200,18 @@ impl SearchScratch {
         self.results.clear();
     }
 
+    fn visited_count(&self, node_count: u32) -> u64 {
+        if self.use_bitset {
+            let words = (node_count as usize).div_ceil(64);
+            self.bitset[..words]
+                .iter()
+                .map(|w| u64::from(w.count_ones()))
+                .sum()
+        } else {
+            self.visited_len as u64
+        }
+    }
+
     #[cold]
     fn grow_visited(&mut self) {
         let new_cap = (self.visited_slots.len() * 2).max(INIT_VISITED_CAP);
@@ -758,19 +770,32 @@ impl VectorGraph {
         tombstones: &RoaringBitmap,
         allowed: Option<&RoaringBitmap>,
         prefilter_threshold: u64,
+        visited_out: Option<&mut u64>,
     ) -> Vec<(u32, f32)> {
         if self.count == 0 || limit == 0 {
+            if let Some(v) = visited_out {
+                *v = 0;
+            }
             return Vec::new();
         }
         if let Some(bm) = allowed {
             if bm.is_empty() {
+                if let Some(v) = visited_out {
+                    *v = 0;
+                }
                 return Vec::new();
             }
             if bm.len() <= prefilter_threshold {
+                if let Some(v) = visited_out {
+                    *v = bm.len();
+                }
                 return exact_bitmap_search(vectors, query, bm, limit);
             }
         }
         if u64::from(self.count) <= prefilter_threshold && allowed.is_none() {
+            if let Some(v) = visited_out {
+                *v = u64::from(self.count).saturating_sub(tombstones.len());
+            }
             return exact_all_search(vectors, query, self.count, tombstones, limit);
         }
 
@@ -1008,6 +1033,9 @@ impl VectorGraph {
                 }
             }
 
+            if let Some(v) = visited_out {
+                *v = s.visited_count(self.count);
+            }
             let mut out: Vec<(u32, f32)> = s
                 .results
                 .drain()

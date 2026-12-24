@@ -31,7 +31,7 @@ use crate::parts::{
     MergeOutcome, NewPart, OutdatedPart, PartEntry, PartSet, PartSets, PartVersion, TableShape,
     TableView, next_tmp, unix_seconds,
 };
-use crate::scan::{OwnedRange, PartMorsels, PartsCursor, ReadSchema, VectorMorsels};
+use crate::scan::{OwnedRange, PartMorsels, PartTracker, PartsCursor, ReadSchema, VectorMorsels};
 use crate::selector::{Candidate, Selector};
 use crate::settings::Settings;
 use crate::tx::{MergeColumnsTxState, TxOverlay};
@@ -755,6 +755,36 @@ impl MergeColumnsTable {
     }
 
     /**
+     * Compute `(parts_total, parts_pruned_partition, parts_pruned_pk)` for active snapshot parts
+     * when scan telemetry is enabled; returns `None` with zero overhead when `metrics` is `None`.
+     */
+    fn compute_part_counts(
+        &self,
+        snapshot_parts: &PartVersion,
+        ranges: &[OwnedRange],
+        partition_filter: &[coordinator_storage::PartitionPredicate],
+        metrics: Option<&Arc<coordinator_storage::ScanMetrics>>,
+    ) -> Option<(u64, u64, u64)> {
+        metrics?;
+        let parts_total = snapshot_parts.len() as u64;
+        let mut parts_pruned_partition = 0u64;
+        let mut parts_pruned_pk = 0u64;
+        let key = &self.shape.key;
+        for part in snapshot_parts.iter() {
+            if !partition_filter.is_empty()
+                && !crate::partition::part_matches_partition_filter(part, partition_filter)
+            {
+                parts_pruned_partition += 1;
+                continue;
+            }
+            if !part.is_empty() && !crate::scan::may_hold(key, ranges, part) {
+                parts_pruned_pk += 1;
+            }
+        }
+        Some((parts_total, parts_pruned_partition, parts_pruned_pk))
+    }
+
+    /**
      * The positions of the stored columns a scan reads for `req`, told to the observer.
      */
     fn read_columns(&self, req: &ScanRequest<'_>) -> Vec<usize> {
@@ -1209,11 +1239,24 @@ impl StorageTable for MergeColumnsTable {
             .collect();
         let source = PartSource::with_overlay(ctx.files(), self.id(), snapshot.overlay.clone());
         let observer = self.observer.as_deref();
+        let part_counts =
+            self.compute_part_counts(&snapshot.parts, &ranges, req.partition_filter, req.metrics);
         let parts = snapshot.parts.candidates_with_partitions(
             self.shape.key.primary_types(),
             &ranges,
             req.partition_filter,
         );
+        let metrics = req.metrics.cloned();
+        let part_tracker = if let Some(m) = &metrics {
+            if let Some((total, pruned_part, pruned_pk)) = part_counts {
+                m.add_parts_total(total);
+                m.add_parts_pruned_partition(pruned_part);
+                m.add_parts_pruned_pk(pruned_pk);
+            }
+            Some(Arc::new(PartTracker::new(&parts)))
+        } else {
+            None
+        };
         if let Some(qbit) = req.qbit {
             return crate::scan::nearest_qbit(
                 source,
@@ -1224,6 +1267,8 @@ impl StorageTable for MergeColumnsTable {
                 req.indexes,
                 &parts,
                 qbit,
+                metrics,
+                part_tracker,
             );
         }
         if let Some(vector) = req.vector {
@@ -1236,6 +1281,8 @@ impl StorageTable for MergeColumnsTable {
                 req.indexes,
                 &parts,
                 vector,
+                metrics,
+                part_tracker,
             );
         }
         let mut cursor = PartsCursor::new(
@@ -1248,6 +1295,7 @@ impl StorageTable for MergeColumnsTable {
             req.prewhere,
             &parts,
         );
+        cursor.with_metrics(metrics, part_tracker);
         if !req.runtime_filters.is_empty() {
             cursor.with_runtime_filters(req.runtime_filters);
         }
@@ -1411,11 +1459,15 @@ impl StorageTable for MergeColumnsTable {
             .iter()
             .map(|r| OwnedRange::of(r, key.primary_len))
             .collect();
+        let part_counts =
+            self.compute_part_counts(&snapshot.parts, &ranges, req.partition_filter, req.metrics);
         let parts = snapshot.parts.candidate_list_with_partitions(
             key.primary_types(),
             &ranges,
             req.partition_filter,
         );
+        let metrics = req.metrics.cloned();
+        let part_tracker = metrics.as_ref().map(|_| Arc::new(PartTracker::new(&parts)));
         let source = crate::scan::AddressSnapshot {
             files: ctx.shared_files().clone(),
             table_id: self.id(),
@@ -1424,11 +1476,14 @@ impl StorageTable for MergeColumnsTable {
             observer: self.observer.clone(),
             indexes: req.indexes.into(),
             parts,
+            metrics,
+            part_tracker,
         };
         let Some(mut ranked) = crate::scan::RankedParts::new(source, req, keys, filter, early_stop)
         else {
             return Ok(None);
         };
+        ranked.record_planned_metrics(part_counts);
         ranked.use_projections(req, &columns, keys, filter, retain)?;
         Ok(Some(Arc::new(ranked)))
     }
@@ -1492,6 +1547,8 @@ impl StorageTable for MergeColumnsTable {
             .iter()
             .map(|r| OwnedRange::of(r, self.shape.key.primary_len))
             .collect();
+        let part_counts =
+            self.compute_part_counts(&snapshot.parts, &ranges, req.partition_filter, req.metrics);
         let parts = snapshot.parts.candidates_with_partitions(
             self.shape.key.primary_types(),
             &ranges,
@@ -1511,6 +1568,8 @@ impl StorageTable for MergeColumnsTable {
                 OwnedVectorScan::from_borrowed(vector),
                 req.prewhere,
                 morsel_rows,
+                req.metrics.cloned(),
+                part_counts,
             )?;
             return Ok(morsels.map(|m| Arc::new(m) as Arc<dyn ScanMorsels>));
         }
@@ -1529,6 +1588,8 @@ impl StorageTable for MergeColumnsTable {
             req.runtime_filters,
             &parts,
             morsel_rows,
+            req.metrics.cloned(),
+            part_counts,
         )?;
         Ok(morsels.map(|m| Arc::new(m) as Arc<dyn ScanMorsels>))
     }
@@ -1549,6 +1610,8 @@ impl StorageTable for MergeColumnsTable {
             .iter()
             .map(|r| OwnedRange::of(r, self.shape.key.primary_len))
             .collect();
+        let part_counts =
+            self.compute_part_counts(&snapshot.parts, &ranges, req.partition_filter, req.metrics);
         let parts = snapshot.parts.candidates_with_partitions(
             self.shape.key.primary_types(),
             &ranges,
@@ -1571,6 +1634,8 @@ impl StorageTable for MergeColumnsTable {
                     candidates: text.candidates,
                 },
                 morsel_rows,
+                req.metrics.cloned(),
+                part_counts,
             )?;
             return Ok(
                 morsels.map(|m| Arc::new(m) as Arc<dyn coordinator_storage::VectorScanMorsels>)
@@ -1590,6 +1655,8 @@ impl StorageTable for MergeColumnsTable {
             OwnedVectorScan::from_borrowed(vector),
             req.prewhere,
             morsel_rows,
+            req.metrics.cloned(),
+            part_counts,
         )?;
         Ok(morsels.map(|m| Arc::new(m) as Arc<dyn coordinator_storage::VectorScanMorsels>))
     }

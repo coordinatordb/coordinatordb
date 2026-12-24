@@ -155,6 +155,7 @@ fn mark(node: &mut PlanNode, catalog: &dyn Catalog, prepared_scalars: &[bool]) {
                 mark_insert(&mut mv.insert, catalog, prepared_scalars);
             }
         }
+        PlanNode::ExplainAnalyze(ea) => mark(&mut ea.inner, catalog, prepared_scalars),
         // Leaves and already-wrapped parallel branches need no further descent.
         PlanNode::SeqScan(_)
         | PlanNode::SortingKeyScan(_)

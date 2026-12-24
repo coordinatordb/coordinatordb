@@ -30,7 +30,8 @@ mod show;
 mod tests;
 
 use crate::ast_stmt::{
-    Ast, FormattedInsert, QualifiedName, Statement, StatementPrefix, SystemAction,
+    Ast, ExplainFormat, ExplainOptions, FormattedInsert, QualifiedName, Statement, StatementPrefix,
+    SystemAction,
 };
 use crate::keyword::Keyword;
 use crate::token::{Token, TokenKind, formatted_insert_prefix, statement_prefix_len, tokenize};
@@ -719,20 +720,21 @@ impl<'a> Parser<'a> {
 
     /**
      * The body of [`Parser::parse_statement`], run inside its depth guard: an
-     * `EXPLAIN [QUERY PLAN]` prefix, then dispatch on the leading keyword.
+     * `EXPLAIN [ANALYZE] [(options...)]` prefix, then dispatch on the leading keyword.
      *
      * # Errors
      *
      * Same as [`Parser::parse_statement`], minus the depth check.
      */
     fn parse_statement_inner(&mut self) -> Result<Statement> {
-        // EXPLAIN [QUERY PLAN] <stmt>
+        // EXPLAIN [ANALYZE] [(options...)] <stmt>
         if self.eat_kw(Keyword::Explain) {
-            if self.check_kw(Keyword::Query) {
-                return self.error("unexpected QUERY after EXPLAIN");
-            }
-            let inner = self.parse_statement()?;
-            return Ok(Statement::Explain(Box::new(inner)));
+            let options = self.parse_explain_options()?;
+            let statement = self.parse_statement()?;
+            return Ok(Statement::Explain {
+                options,
+                statement: Box::new(statement),
+            });
         }
 
         // `(SELECT 1) UNION ALL (SELECT 2)`: a query may start with a parenthesized one.
@@ -1385,6 +1387,116 @@ impl<'a> Parser<'a> {
         } else {
             let name = self.parse_ident()?;
             Ok(Statement::Deallocate { name: Some(name) })
+        }
+    }
+
+    /**
+     * Parse optional `EXPLAIN` modifiers immediately after the `EXPLAIN` keyword:
+     *
+     * - `EXPLAIN <stmt>` -> `ExplainOptions::default()` (`analyze: false, format: None, io: false`)
+     * - `EXPLAIN ANALYZE <stmt>` -> `ExplainOptions { analyze: true, format: None, io: true }`
+     * - `EXPLAIN ANALYZE (FORMAT JSON|TREE|TEXT [, IO|BUFFERS [TRUE|FALSE]]) <stmt>`
+     * - `EXPLAIN (ANALYZE [TRUE|FALSE], FORMAT JSON|TREE|TEXT, IO [TRUE|FALSE], BUFFERS [TRUE|FALSE]) <stmt>`
+     *
+     * Parenthesized queries such as `EXPLAIN (SELECT 1)` and `EXPLAIN ANALYZE (SELECT 1)`
+     * are left unconsumed so the following statement or query parser handles them.
+     *
+     * # Errors
+     *
+     * Returns `SYNTAX_ERROR` (or `INCOMPLETE_INPUT` at end of input) for `EXPLAIN QUERY ...`,
+     * an empty option list `EXPLAIN ()`, an unknown or duplicate option, or an invalid
+     * option value.
+     */
+    pub(crate) fn parse_explain_options(&mut self) -> Result<ExplainOptions> {
+        if self.check_kw(Keyword::Query) {
+            return self.error("unexpected QUERY after EXPLAIN");
+        }
+        let leading_analyze = self.eat_kw(Keyword::Analyze);
+        let mut options = if leading_analyze {
+            ExplainOptions {
+                analyze: true,
+                format: None,
+                io: true,
+            }
+        } else {
+            ExplainOptions::default()
+        };
+
+        // Leave parenthesized queries like `EXPLAIN (SELECT 1)` unconsumed.
+        if self.check(&TokenKind::LParen) && self.paren_query_end(0).is_none() {
+            self.bump(); // '('
+            if self.check(&TokenKind::RParen) {
+                return self.error("EXPLAIN option list cannot be empty");
+            }
+            let mut seen_analyze = leading_analyze;
+            let mut seen_format = false;
+            let mut seen_io = false;
+            loop {
+                if self.eat_kw(Keyword::Analyze) {
+                    if seen_analyze {
+                        return self.error("duplicate ANALYZE option in EXPLAIN");
+                    }
+                    seen_analyze = true;
+                    options.analyze = self.parse_opt_explain_bool()?;
+                } else if self.at_ident_eq("format") {
+                    if seen_format {
+                        return self.error("duplicate FORMAT option in EXPLAIN");
+                    }
+                    self.bump();
+                    seen_format = true;
+                    options.format = Some(self.parse_explain_format()?);
+                } else if self.at_ident_eq("io") || self.at_ident_eq("buffers") {
+                    if seen_io {
+                        return self.error("duplicate IO / BUFFERS option in EXPLAIN");
+                    }
+                    self.bump();
+                    seen_io = true;
+                    options.io = self.parse_opt_explain_bool()?;
+                } else {
+                    return self.error("expected EXPLAIN option (ANALYZE, FORMAT, IO, or BUFFERS)");
+                }
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect(&TokenKind::RParen, "')' after EXPLAIN options")?;
+        }
+
+        Ok(options)
+    }
+
+    /**
+     * Parse an optional boolean value (`TRUE` or `FALSE`) for a boolean `EXPLAIN` option.
+     * Omitting the value before `,` or `)` defaults to `true`.
+     */
+    fn parse_opt_explain_bool(&mut self) -> Result<bool> {
+        if self.check(&TokenKind::Comma) || self.check(&TokenKind::RParen) {
+            return Ok(true);
+        }
+        if self.at_ident_eq("true") {
+            self.bump();
+            Ok(true)
+        } else if self.at_ident_eq("false") {
+            self.bump();
+            Ok(false)
+        } else {
+            self.error("expected TRUE or FALSE for EXPLAIN option")
+        }
+    }
+
+    /** Parse the format name (`TREE`, `TEXT`, or `JSON`) after `FORMAT` in `EXPLAIN (...)`. */
+    fn parse_explain_format(&mut self) -> Result<ExplainFormat> {
+        if self.at_ident_eq("tree") {
+            self.bump();
+            Ok(ExplainFormat::Tree)
+        } else if self.at_ident_eq("text") {
+            self.bump();
+            Ok(ExplainFormat::Text)
+        } else if self.at_ident_eq("json") {
+            self.bump();
+            Ok(ExplainFormat::Json)
+        } else {
+            self.error("expected TREE, TEXT, or JSON after FORMAT in EXPLAIN")
         }
     }
 

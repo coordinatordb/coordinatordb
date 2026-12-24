@@ -15,6 +15,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use coordinator_columns::{
     Block, BlockSchema, Column, NullKeyPolicy, WireCompression, encode_block_wire_chunked,
@@ -24,12 +25,18 @@ use coordinator_plan::{
     ClusterStats, DagGroupByMode, DagJoinMode, DagPlanConfig, DagStage, DistributedDag,
     ExchangeRouting, StageOutput, StagePlacement, format_distributed_dag,
 };
-use coordinator_sql::{Literal, Setting};
+use coordinator_sql::{ExplainFormat, ExplainOptions, Literal, Setting};
 use coordinator_storage::TableStatsSnapshot;
 use coordinator_types::{DataType, Error, ErrorCode, QueryParams, QueryResult, Value};
 
 use crate::coordinator::{ClusterLogLevel, NodeCoordinator};
 use crate::exchange::ExchangeHub;
+use crate::explain_analyze::{
+    DistributedAnalyzeProfile, DistributedStageProfile, MeasuredLocalStream, MeasuredRemoteStream,
+    ShardStageMetrics, SharedShardCounters, describe_dag_stage, elapsed_ns,
+    format_distributed_coordinator_explain_json, format_distributed_dag_json, ns_to_ms,
+    stage_routing_label,
+};
 use crate::gather::{
     GatherSortKey, GatherSpec, GatherStream, RemoteStreamSource, ShuffleStreamCleanup,
 };
@@ -348,6 +355,13 @@ fn should_force_coordinator_level2(eff: EffectiveShuffleSettings) -> bool {
         || eff.group_by_mode == DistributedGroupByMode::Coordinator
 }
 
+/** Optional counters populated only when `EXPLAIN ANALYZE` runs a local DAG scatter stage. */
+#[derive(Default)]
+struct LocalScatterStats {
+    rows: u64,
+    wire_bytes: u64,
+}
+
 impl NodeCoordinator {
     /**
      * Execute one intermediate DAG stage locally (`REQUEST_DAG_STAGE_SCATTER`):
@@ -359,6 +373,15 @@ impl NodeCoordinator {
         &self,
         local: &mut dyn crate::transport::LocalExecutor,
         req: &DagStageScatterRequest,
+    ) -> Result<(), Error> {
+        self.execute_local_dag_scatter_inner(local, req, None)
+    }
+
+    fn execute_local_dag_scatter_inner(
+        &self,
+        local: &mut dyn crate::transport::LocalExecutor,
+        req: &DagStageScatterRequest,
+        mut stats: Option<&mut LocalScatterStats>,
     ) -> Result<(), Error> {
         let snap = self.topology().snapshot();
         let local_id = snap.self_config.id.as_str();
@@ -472,6 +495,9 @@ impl NodeCoordinator {
                 if block.rows() == 0 {
                     continue;
                 }
+                if let Some(st) = stats.as_deref_mut() {
+                    st.rows = st.rows.saturating_add(block.rows() as u64);
+                }
                 for ch in &mut channels {
                     let target_count = ch.target_members.len();
                     match &ch.mode {
@@ -494,6 +520,10 @@ impl NodeCoordinator {
                                         cached_frames = Some(frames);
                                     }
                                     for frame in cached_frames.as_ref().expect("encoded") {
+                                        if let Some(st) = stats.as_deref_mut() {
+                                            st.wire_bytes =
+                                                st.wire_bytes.saturating_add(frame.len() as u64);
+                                        }
                                         if let Err(err) = sink.push_block(frame) {
                                             if is_transport_error(&err)
                                                 && let Some(m) = ch.target_members[idx].as_ref()
@@ -539,6 +569,11 @@ impl NodeCoordinator {
                                         req.compression,
                                         SHUFFLE_WIRE_CHUNK_LIMIT,
                                         |frame| {
+                                            if let Some(st) = stats.as_deref_mut() {
+                                                st.wire_bytes = st
+                                                    .wire_bytes
+                                                    .saturating_add(frame.len() as u64);
+                                            }
                                             if let Err(err) = sink.push_block(frame) {
                                                 if is_transport_error(&err)
                                                     && let Some(m) = member_ref
@@ -646,20 +681,26 @@ impl NodeCoordinator {
     }
 
     /**
-     * Render a distributed `EXPLAIN SELECT` showing the exact multi-stage [`DistributedDag`]
-     * that the cluster will execute for `select_sql`.
+     * Render a distributed `EXPLAIN [(options...)] SELECT` showing the exact multi-stage
+     * [`DistributedDag`] that the cluster will execute for `select_sql`.
      */
     pub(crate) fn run_explain_distributed(
         &self,
         local: &mut dyn crate::transport::LocalExecutor,
+        options: ExplainOptions,
         select_sql: &str,
         settings: &[Setting],
         select_settings: &[Setting],
     ) -> Result<QueryResult, Error> {
         let eff = self.effective_settings_for_query(local, settings, select_settings);
         if should_force_coordinator_level2(eff) || !self.transport().supports_shuffle() {
-            let text = "Distributed Plan: Level-2 Coordinator Streaming (forced by settings or transport)\n"
-                .to_owned();
+            let reason =
+                "Distributed Plan: Level-2 Coordinator Streaming (forced by settings or transport)";
+            let text = if options.format == Some(ExplainFormat::Json) {
+                format_distributed_coordinator_explain_json(reason)
+            } else {
+                format!("{reason}\n")
+            };
             return Ok(QueryResult {
                 columns: vec!["explain".to_owned()],
                 types: vec![DataType::String],
@@ -679,11 +720,594 @@ impl NodeCoordinator {
             &cluster_stats,
             dag_config,
         )?;
-        let text = format_distributed_dag(&dag);
+        let text = if options.format == Some(ExplainFormat::Json) {
+            format_distributed_dag_json(&dag)
+        } else {
+            format_distributed_dag(&dag)
+        };
         Ok(QueryResult {
             columns: vec!["explain".to_owned()],
             types: vec![DataType::String],
             rows: vec![vec![Value::string(text)]],
+        })
+    }
+
+    /**
+     * Execute a distributed `SELECT` through the real multi-stage DAG engine while
+     * recording per-stage and per-shard latency, row, wire-byte, and skew telemetry for
+     * `EXPLAIN ANALYZE`.
+     *
+     * Falls back cleanly to Level-2 coordinator profiling when forced by settings,
+     * transport capabilities, or asymmetric topology.
+     */
+    pub(crate) fn run_explain_analyze_dag(
+        &self,
+        local: &mut dyn crate::transport::LocalExecutor,
+        current_db: &str,
+        stmt_sql: &str,
+        settings: &[Setting],
+        select_settings: &[Setting],
+    ) -> Result<DistributedAnalyzeProfile, Error> {
+        let eff = self.effective_settings_for_query(local, settings, select_settings);
+        if should_force_coordinator_level2(eff) || !self.transport().supports_shuffle() {
+            return self.run_explain_analyze_coordinator(local, current_db, stmt_sql, settings);
+        }
+
+        match self.run_explain_analyze_dag_once(local, current_db, stmt_sql, settings, eff) {
+            Ok(profile) => Ok(profile),
+            Err(err)
+                if eff.execution_mode != DistributedExecutionMode::Dag
+                    && is_dag_fallback_error(&err) =>
+            {
+                self.log_cluster(
+                    ClusterLogLevel::Warning,
+                    &format!(
+                        "Multi-stage DAG EXPLAIN ANALYZE fell back to Level-2 streaming: {err}"
+                    ),
+                );
+                self.run_explain_analyze_coordinator(local, current_db, stmt_sql, settings)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn run_explain_analyze_dag_once(
+        &self,
+        local: &mut dyn crate::transport::LocalExecutor,
+        current_db: &str,
+        stmt_sql: &str,
+        settings: &[Setting],
+        eff: EffectiveShuffleSettings,
+    ) -> Result<DistributedAnalyzeProfile, Error> {
+        let planning_start = Instant::now();
+        let gtx_id = local.active_dtx_id();
+        let workers = if let Some(gtx) = gtx_id {
+            self.dtx_pinned_workers(gtx)?
+        } else {
+            self.live_remote_workers()?
+        };
+        if workers.is_empty() {
+            return self.run_explain_analyze_coordinator(local, current_db, stmt_sql, settings);
+        }
+
+        let snap = self.topology().snapshot();
+        let local_id = snap.self_config.id.clone();
+        let mut all_shard_ids = Vec::with_capacity(1 + workers.len());
+        all_shard_ids.push(local_id.clone());
+        for w in &workers {
+            all_shard_ids.push(w.endpoint.id.clone());
+        }
+
+        let catalog_version = self.local_catalog_version();
+        let params = QueryParams::empty();
+        let cluster_stats =
+            self.collect_cluster_stats_for_sql(local, stmt_sql, settings, &params, &workers)?;
+        let dag_config = build_dag_plan_config(all_shard_ids.len(), eff);
+        let dag =
+            local.plan_distributed_dag(stmt_sql, settings, &params, &cluster_stats, dag_config)?;
+        let planning_ms = ns_to_ms(elapsed_ns(planning_start));
+
+        if dag.is_coordinator_only() {
+            let exec_start = Instant::now();
+            let mut stream = local.query_local_stream(stmt_sql, settings)?;
+            let output_columns = stream.columns().to_vec();
+            let mut output_rows = 0u64;
+            while let Some(block) = stream.next_block()? {
+                output_rows = output_rows.saturating_add(block.rows() as u64);
+            }
+            let exec_ms = ns_to_ms(elapsed_ns(exec_start));
+            let stage_desc = dag.stage(dag.root_stage).map_or_else(
+                || "CoordinatorOnly".to_owned(),
+                |s| describe_dag_stage(&s.root),
+            );
+            let stage = DistributedStageProfile::new(
+                dag.root_stage,
+                0,
+                StagePlacement::CoordinatorOnly.as_str(),
+                "Gather",
+                stage_desc,
+                exec_ms,
+                output_rows,
+                0,
+                vec![ShardStageMetrics {
+                    shard_id: local_id,
+                    wall_ms: exec_ms,
+                    rows: output_rows,
+                    wire_bytes: 0,
+                }],
+            );
+            return Ok(DistributedAnalyzeProfile {
+                execution_mode: "distributed_dag",
+                planning_ms,
+                execution_ms: exec_ms,
+                output_rows,
+                output_columns,
+                plan_fingerprint: Some(dag.plan_fingerprint),
+                stages: vec![stage],
+            });
+        }
+
+        if let Some(gtx) = gtx_id {
+            self.ensure_remotes_enlisted_many(gtx, &workers, current_db)?;
+        }
+
+        let exec_start = Instant::now();
+        let exchange_id = fresh_exchange_id(&local_id);
+        let remote_endpoints: Vec<NodeEndpoint> =
+            workers.iter().map(|w| w.endpoint.clone()).collect();
+        let mut guard = DagAbortGuard::new(
+            Arc::clone(self.exchange_hub()),
+            exchange_id,
+            Arc::clone(self.transport()),
+            remote_endpoints.clone(),
+        );
+
+        let needs_exchange = !dag.is_single_stage_gather();
+
+        // Step 1: Prepare ALL exchange inboxes across the entire DAG in ONE RPC per worker.
+        if needs_exchange {
+            let (local_specs, remote_specs) = collect_prepare_specs(&dag, all_shard_ids.len());
+            let buffer_bytes = self.config().shuffle_buffer_bytes;
+            let timeout_ms = self.config().shuffle_timeout_ms;
+
+            if !local_specs.is_empty() {
+                self.exchange_hub().prepare(
+                    exchange_id,
+                    &local_specs,
+                    buffer_bytes,
+                    std::time::Duration::from_millis(timeout_ms),
+                )?;
+            }
+            if !remote_specs.is_empty() {
+                let remote_req = ShufflePrepareRequest {
+                    exchange_id,
+                    inputs: remote_specs,
+                    buffer_bytes,
+                    timeout_ms,
+                };
+                let results = Arc::clone(self.transport())
+                    .start_shuffle_prepare_many(remote_endpoints.clone(), remote_req)
+                    .wait();
+                let mut first_err: Option<Error> = None;
+                for (member, res) in workers.iter().zip(results) {
+                    if let Err(err) = res {
+                        if is_transport_error(&err) {
+                            self.mark_member_offline(member, &err);
+                        }
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                }
+                if let Some(err) = first_err {
+                    guard.abort_now(err.message());
+                    return Err(err);
+                }
+            }
+        }
+
+        let mut stage_profiles: Vec<DistributedStageProfile> = Vec::with_capacity(dag.stages.len());
+
+        // Step 2: Execute intermediate waves `0 .. (total_waves - 1)` with per-shard timing.
+        let total_waves = dag.total_waves;
+        let final_wave = total_waves.saturating_sub(1);
+        for wave in 0..final_wave {
+            let wave_start = Instant::now();
+            let wave_stages: Vec<&DagStage> =
+                dag.stages.iter().filter(|s| s.wave == wave).collect();
+
+            let mut remote_tasks: Vec<(u16, Arc<RemoteMember>, DagStageScatterRequest)> =
+                Vec::new();
+            let mut local_tasks: Vec<(u16, DagStageScatterRequest)> = Vec::new();
+
+            for stage in &wave_stages {
+                let StageOutput::Distribute(ref channels) = stage.output else {
+                    continue;
+                };
+                let outputs: Vec<DagStageOutputTarget> = channels
+                    .iter()
+                    .map(|ch| {
+                        let target_shard_ids = match ch.target_placement {
+                            StagePlacement::AllShards => all_shard_ids.clone(),
+                            StagePlacement::CoordinatorOnly => vec![local_id.clone()],
+                        };
+                        let mode = match &ch.routing {
+                            ExchangeRouting::Broadcast => ShuffleMode::Broadcast,
+                            ExchangeRouting::HashPartition {
+                                key_columns,
+                                key_collations,
+                                null_policy,
+                                ..
+                            } => ShuffleMode::HashPartition {
+                                key_columns: key_columns.clone(),
+                                key_collations: key_collations.clone(),
+                                null_policy: *null_policy,
+                            },
+                        };
+                        let emit_columns = match &ch.routing {
+                            ExchangeRouting::HashPartition { emit_columns, .. } => *emit_columns,
+                            ExchangeRouting::Broadcast => None,
+                        };
+                        DagStageOutputTarget {
+                            input_idx: ch.input_idx,
+                            mode,
+                            target_shard_ids,
+                            emit_columns,
+                        }
+                    })
+                    .collect();
+                let consumed_inputs: Vec<u16> =
+                    stage.inputs.iter().map(|inp| inp.input_idx).collect();
+
+                local_tasks.push((
+                    stage.id,
+                    DagStageScatterRequest {
+                        exchange_id,
+                        stage_id: stage.id,
+                        catalog_version,
+                        plan_fingerprint: dag.plan_fingerprint,
+                        sender_id: local_id.clone(),
+                        current_db: current_db.to_owned(),
+                        sql: stmt_sql.to_owned(),
+                        params: params.clone(),
+                        cluster_stats: cluster_stats.clone(),
+                        dag_config,
+                        outputs: outputs.clone(),
+                        consumed_inputs: consumed_inputs.clone(),
+                        compression: eff.compression,
+                        settings: settings.to_vec(),
+                        gtx_id,
+                    },
+                ));
+
+                if stage.placement == StagePlacement::AllShards {
+                    for w in &workers {
+                        remote_tasks.push((
+                            stage.id,
+                            Arc::clone(w),
+                            DagStageScatterRequest {
+                                exchange_id,
+                                stage_id: stage.id,
+                                catalog_version,
+                                plan_fingerprint: dag.plan_fingerprint,
+                                sender_id: w.endpoint.id.clone(),
+                                current_db: current_db.to_owned(),
+                                sql: stmt_sql.to_owned(),
+                                params: params.clone(),
+                                cluster_stats: cluster_stats.clone(),
+                                dag_config,
+                                outputs: outputs.clone(),
+                                consumed_inputs: consumed_inputs.clone(),
+                                compression: eff.compression,
+                                settings: settings.to_vec(),
+                                gtx_id,
+                            },
+                        ));
+                    }
+                }
+            }
+
+            let pending = if remote_tasks.is_empty() {
+                None
+            } else {
+                let rpc_inputs: Vec<(NodeEndpoint, DagStageScatterRequest)> = remote_tasks
+                    .iter()
+                    .map(|(_, m, r)| (m.endpoint.clone(), r.clone()))
+                    .collect();
+                Some(Arc::clone(self.transport()).start_dag_stage_scatter_many_timed(rpc_inputs))
+            };
+
+            let mut local_by_stage: HashMap<u16, (u64, LocalScatterStats)> = HashMap::new();
+            let mut local_err: Option<Error> = None;
+            for (stage_id, lreq) in &local_tasks {
+                let mut lstats = LocalScatterStats::default();
+                let t0 = Instant::now();
+                if let Err(err) =
+                    self.execute_local_dag_scatter_inner(local, lreq, Some(&mut lstats))
+                {
+                    local_err = Some(err);
+                    break;
+                }
+                local_by_stage.insert(*stage_id, (elapsed_ns(t0), lstats));
+            }
+
+            let remote_results = pending.map(|p| p.wait()).unwrap_or_default();
+            let mut remote_by_stage: HashMap<u16, Vec<(String, u64)>> = HashMap::new();
+            let mut first_err = local_err;
+            for ((stage_id, member, _), (res, r_ns)) in remote_tasks.iter().zip(remote_results) {
+                match res {
+                    Ok(()) => {
+                        remote_by_stage
+                            .entry(*stage_id)
+                            .or_default()
+                            .push((member.shard_id.clone(), r_ns));
+                    }
+                    Err(err) => {
+                        if is_transport_error(&err) {
+                            self.mark_member_offline(member, &err);
+                        }
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                }
+            }
+            if let Some(err) = first_err {
+                guard.abort_now(err.message());
+                return Err(err);
+            }
+
+            let wave_wall_ms = ns_to_ms(elapsed_ns(wave_start));
+            for stage in wave_stages {
+                let incoming_wire: u64 = match &stage.output {
+                    StageOutput::Distribute(channels) => channels
+                        .iter()
+                        .map(|ch| {
+                            self.exchange_hub()
+                                .inbox_wire_bytes(exchange_id, ch.input_idx)
+                        })
+                        .fold(0u64, |acc, b| acc.saturating_add(b)),
+                    StageOutput::Gather { .. } => 0,
+                };
+                let (local_ns, lstats) = local_by_stage
+                    .remove(&stage.id)
+                    .unwrap_or((0, LocalScatterStats::default()));
+                let remotes = remote_by_stage.remove(&stage.id).unwrap_or_default();
+                let single_remote_wire = if remotes.len() == 1 { incoming_wire } else { 0 };
+                let mut shard_metrics = Vec::with_capacity(1 + remotes.len());
+                shard_metrics.push(ShardStageMetrics {
+                    shard_id: local_id.clone(),
+                    wall_ms: ns_to_ms(local_ns),
+                    rows: lstats.rows,
+                    wire_bytes: lstats.wire_bytes,
+                });
+                for (shard_id, r_ns) in remotes {
+                    shard_metrics.push(ShardStageMetrics {
+                        shard_id,
+                        wall_ms: ns_to_ms(r_ns),
+                        rows: 0,
+                        wire_bytes: single_remote_wire,
+                    });
+                }
+                let exchange_bytes = lstats.wire_bytes.saturating_add(incoming_wire);
+                let stage_wall_ms = shard_metrics
+                    .iter()
+                    .map(|m| m.wall_ms)
+                    .fold(0.0f64, f64::max)
+                    .max(wave_wall_ms);
+                stage_profiles.push(DistributedStageProfile::new(
+                    stage.id,
+                    stage.wave,
+                    stage.placement.as_str(),
+                    stage_routing_label(&stage.output),
+                    describe_dag_stage(&stage.root),
+                    stage_wall_ms,
+                    lstats.rows,
+                    exchange_bytes,
+                    shard_metrics,
+                ));
+            }
+        }
+
+        // Step 3: Execute final root stage and drain GatherStream while recording per-shard metrics.
+        let root_start = Instant::now();
+        let root_stage = dag
+            .stage(dag.root_stage)
+            .ok_or_else(|| Error::internal("missing root stage in DistributedDag"))?;
+        let consumed_inputs: Vec<u16> = root_stage.inputs.iter().map(|i| i.input_idx).collect();
+
+        let mut remote_streams: Vec<(Arc<RemoteMember>, Box<dyn RemoteResultStream>, u64)> =
+            Vec::new();
+        if root_stage.placement == StagePlacement::AllShards {
+            let stream_req = DagStageStreamRequest {
+                exchange_id,
+                stage_id: dag.root_stage,
+                catalog_version,
+                plan_fingerprint: dag.plan_fingerprint,
+                current_db: current_db.to_owned(),
+                sql: stmt_sql.to_owned(),
+                params: params.clone(),
+                cluster_stats: cluster_stats.clone(),
+                dag_config,
+                consumed_inputs,
+                settings: settings.to_vec(),
+                gtx_id,
+            };
+            let opened = Arc::clone(self.transport())
+                .open_dag_stage_streams_timed(remote_endpoints.clone(), stream_req);
+            let mut first_err: Option<Error> = None;
+            for (member, (res, open_ns)) in workers.iter().zip(opened) {
+                match res {
+                    Ok(stream) => remote_streams.push((Arc::clone(member), stream, open_ns)),
+                    Err(err) => {
+                        if is_transport_error(&err) {
+                            self.mark_member_offline(member, &err);
+                        }
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                }
+            }
+            if let Some(err) = first_err {
+                guard.abort_now(err.message());
+                return Err(err);
+            }
+        }
+
+        guard.disarm();
+        let cleanup = if needs_exchange {
+            Some(ShuffleStreamCleanup::new(
+                Arc::clone(self.exchange_hub()),
+                exchange_id,
+                Arc::clone(self.transport()),
+                remote_endpoints,
+            ))
+        } else {
+            None
+        };
+
+        let exchange_source = if !root_stage.inputs.is_empty() {
+            Some(self.exchange_hub().exchange_source(exchange_id)?)
+        } else {
+            None
+        };
+
+        let local_open_t0 = Instant::now();
+        let raw_local_stream = match local.execute_dag_stage_stream(
+            stmt_sql,
+            settings,
+            &params,
+            &cluster_stats,
+            dag_config,
+            dag.root_stage,
+            dag.plan_fingerprint,
+            exchange_source,
+        ) {
+            Ok(s) => s,
+            Err(err) => {
+                drop(cleanup);
+                return Err(err);
+            }
+        };
+        let local_open_ns = elapsed_ns(local_open_t0);
+
+        let columns = raw_local_stream.columns().to_vec();
+        let types = raw_local_stream.types().to_vec();
+        let total_cols = columns.len().min(types.len());
+
+        let local_counters = SharedShardCounters::new(local_id, local_open_ns);
+        let mut all_counters: Vec<Arc<SharedShardCounters>> =
+            Vec::with_capacity(1 + remote_streams.len());
+        all_counters.push(Arc::clone(&local_counters));
+
+        let measured_local: Box<dyn LocalBlockStream + '_> = Box::new(MeasuredLocalStream::new(
+            raw_local_stream,
+            Arc::clone(&local_counters),
+        ));
+
+        let (spec, sources): (GatherSpec, Vec<Box<dyn LocalBlockStream + '_>>) =
+            if root_stage.placement == StagePlacement::CoordinatorOnly {
+                (
+                    GatherSpec {
+                        sort_keys: Vec::new(),
+                        hidden_sort_count: 0,
+                        offset: 0,
+                        limit: None,
+                    },
+                    vec![measured_local],
+                )
+            } else {
+                let spec = match &root_stage.output {
+                    StageOutput::Gather {
+                        order_by,
+                        limit,
+                        offset,
+                        visible_columns,
+                        ..
+                    } => GatherSpec {
+                        sort_keys: order_by
+                            .iter()
+                            .map(|k| GatherSortKey {
+                                col_index: k.column,
+                                order: k.order,
+                            })
+                            .collect(),
+                        hidden_sort_count: total_cols.saturating_sub(*visible_columns),
+                        offset: usize::try_from(*offset).unwrap_or(usize::MAX),
+                        limit: limit.map(|l| usize::try_from(l).unwrap_or(usize::MAX)),
+                    },
+                    _ => GatherSpec {
+                        sort_keys: Vec::new(),
+                        hidden_sort_count: 0,
+                        offset: 0,
+                        limit: None,
+                    },
+                };
+                let mut sources: Vec<Box<dyn LocalBlockStream + '_>> =
+                    Vec::with_capacity(1 + remote_streams.len());
+                sources.push(measured_local);
+                let on_node_error = self.config().on_node_error;
+                for (member, rstream, open_ns) in remote_streams {
+                    let counters = SharedShardCounters::new(member.shard_id.clone(), open_ns);
+                    all_counters.push(Arc::clone(&counters));
+                    let measured_remote: Box<dyn RemoteResultStream> =
+                        Box::new(MeasuredRemoteStream::new(rstream, counters));
+                    let transport_cb = Arc::clone(self.transport());
+                    let member_cb = Arc::clone(&member);
+                    let src = RemoteStreamSource::new(
+                        measured_remote,
+                        on_node_error,
+                        Some(Box::new(move |err| {
+                            if is_transport_error(err) {
+                                member_cb.mark_offline(err.message().to_owned());
+                                transport_cb.on_node_offline(&member_cb.endpoint.id);
+                            }
+                        })),
+                    );
+                    sources.push(Box::new(src));
+                }
+                (spec, sources)
+            };
+
+        let mut gather = GatherStream::new(columns, types, sources, spec, cleanup);
+        let output_columns = gather.columns().to_vec();
+        let mut output_rows = 0u64;
+        while let Some(block) = gather.next_block()? {
+            output_rows = output_rows.saturating_add(block.rows() as u64);
+        }
+        drop(gather);
+
+        let root_wall_ms = ns_to_ms(elapsed_ns(root_start));
+        let shard_metrics: Vec<ShardStageMetrics> =
+            all_counters.iter().map(|c| c.snapshot()).collect();
+        let root_rows: u64 = shard_metrics
+            .iter()
+            .fold(0u64, |acc, m| acc.saturating_add(m.rows));
+        let root_exchange_bytes: u64 = shard_metrics
+            .iter()
+            .fold(0u64, |acc, m| acc.saturating_add(m.wire_bytes));
+        stage_profiles.push(DistributedStageProfile::new(
+            root_stage.id,
+            root_stage.wave,
+            root_stage.placement.as_str(),
+            stage_routing_label(&root_stage.output),
+            describe_dag_stage(&root_stage.root),
+            root_wall_ms,
+            root_rows,
+            root_exchange_bytes,
+            shard_metrics,
+        ));
+
+        let execution_ms = ns_to_ms(elapsed_ns(exec_start));
+        Ok(DistributedAnalyzeProfile {
+            execution_mode: "distributed_dag",
+            planning_ms,
+            execution_ms,
+            output_rows,
+            output_columns,
+            plan_fingerprint: Some(dag.plan_fingerprint),
+            stages: stage_profiles,
         })
     }
 

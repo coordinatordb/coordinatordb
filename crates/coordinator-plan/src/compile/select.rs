@@ -583,6 +583,7 @@ pub(crate) fn plan_reads_working_table(node: &PlanNode, ctes: &[CtePlan]) -> boo
         PlanNode::SetOp(s) => {
             plan_reads_working_table(&s.left, ctes) || plan_reads_working_table(&s.right, ctes)
         }
+        PlanNode::ExplainAnalyze(ea) => plan_reads_working_table(&ea.inner, ctes),
         // Leaves with no child plan node, plus DML/DDL (a read subplan never contains one).
         PlanNode::SeqScan(_)
         | PlanNode::SortingKeyScan(_)
@@ -659,6 +660,7 @@ pub(crate) fn plan_reaches_materialized_body(node: &PlanNode) -> bool {
             Ok(source) => !source.is_deterministic(),
             Err(_) => true,
         },
+        PlanNode::ExplainAnalyze(ea) => plan_reaches_materialized_body(&ea.inner),
         // Leaves with no child plan node, plus DML/DDL (a read subplan never contains one).
         PlanNode::SeqScan(_)
         | PlanNode::SortingKeyScan(_)
@@ -3025,6 +3027,9 @@ fn rewrite_distinct_tree(
         PlanNode::Update(update) => rewrite_distinct_tree(&mut update.input, subqueries, registry),
         PlanNode::Delete(delete) => rewrite_distinct_tree(&mut delete.input, subqueries, registry),
         PlanNode::Merge(merge) => rewrite_distinct_tree(&mut merge.input, subqueries, registry),
+        PlanNode::ExplainAnalyze(ea) => {
+            rewrite_distinct_tree(&mut ea.inner, subqueries, registry);
+        }
         PlanNode::Explain { .. }
         | PlanNode::CteScan { .. }
         | PlanNode::SeqScan(_)

@@ -218,20 +218,26 @@ impl crate::BlockCursor for ParallelBlocks<'_> {
         if let State::Pending = self.inner.state {
             self.inner.state = self.inner.start(rt)?;
         }
-        if matches!(&self.inner.state, State::Single(_))
-            && let Some(input) = super::block::build(self.inner.input, self.inner.env, &[])?
-        {
-            self.single = Some(input);
-            return self
-                .single
-                .as_mut()
-                .expect("single block input")
-                .next_block(rt);
+        if matches!(&self.inner.state, State::Single(None)) {
+            if let Some(input) = super::block::build(self.inner.input, self.inner.env, &[])? {
+                self.single = Some(input);
+                return self
+                    .single
+                    .as_mut()
+                    .expect("single block input")
+                    .next_block(rt);
+            }
+            self.inner.state = State::Single(Some(crate::runner::build_cursor(
+                self.inner.input,
+                self.inner.env,
+                self.inner.outer,
+            )?));
         }
         let schema = Arc::clone(&self.schema);
         match &mut self.inner.state {
             State::Pending => unreachable!("parallel state started above"),
-            State::Single(cursor) => Self::collect(&schema, |rt| cursor.next_row(rt), rt),
+            State::Single(Some(cursor)) => Self::collect(&schema, |rt| cursor.next_row(rt), rt),
+            State::Single(None) => unreachable!("single cursor initialized above"),
             State::Rows(rows) => rows.next_block(),
             State::Distinct {
                 rows,

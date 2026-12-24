@@ -512,6 +512,7 @@ impl QueryPlanner {
         params: &QueryParams,
         settings: crate::PlannerSettings,
     ) -> Result<Plan> {
+        let plan_start = std::time::Instant::now();
         let mut ctx = PlanCtx::with_access(&self.registry, catalog, resources, access);
         ctx.storage = storage;
         ctx.stats_provider = Some(stats_provider);
@@ -522,20 +523,79 @@ impl QueryPlanner {
                 let rel = compile_select(&mut ctx, sel)?;
                 (rel.node, rel.names, rel.types, false)
             }
-            Statement::Explain(inner) => {
-                let Statement::Select(select) = inner.as_ref() else {
-                    return Err(Error::new(
-                        ErrorCode::UnsupportedFeature,
-                        "EXPLAIN requires a SELECT query",
+            Statement::Explain {
+                options,
+                statement: inner,
+            } => {
+                if options.analyze {
+                    let (inner_node, inner_cols, inner_types, inner_mutates) = match inner.as_ref()
+                    {
+                        Statement::Select(sel) => {
+                            let rel = compile_select(&mut ctx, sel)?;
+                            (rel.node, rel.names, rel.types, false)
+                        }
+                        Statement::Insert(ins) => {
+                            let (root, cols, types) = compile_insert(&mut ctx, ins)?;
+                            (root, cols, types, true)
+                        }
+                        Statement::Update(upd) => {
+                            let (root, cols, types) =
+                                crate::compile::compile_update(&mut ctx, upd)?;
+                            (root, cols, types, true)
+                        }
+                        Statement::Delete(del) => {
+                            let (root, cols, types) =
+                                crate::compile::compile_delete(&mut ctx, del)?;
+                            (root, cols, types, true)
+                        }
+                        Statement::Merge(merge) => {
+                            let (root, cols, types) =
+                                crate::compile::compile_merge(&mut ctx, merge)?;
+                            (root, cols, types, true)
+                        }
+                        other => {
+                            return Err(Error::new(
+                                ErrorCode::UnsupportedFeature,
+                                format!(
+                                    "EXPLAIN ANALYZE is not supported for {}",
+                                    stmt_kind(other)
+                                ),
+                            ));
+                        }
+                    };
+                    let root = crate::PlanNode::ExplainAnalyze(Box::new(
+                        crate::plan::ExplainAnalyzePlan {
+                            inner: inner_node,
+                            options: *options,
+                            output_columns: inner_cols,
+                            inner_types,
+                            planning_ns: 0,
+                            estimated_rows: Vec::new(),
+                        },
                     ));
-                };
-                let root = crate::compile::explain::compile_explain(&mut ctx, select)?;
-                (
-                    root,
-                    vec!["explain".to_owned()],
-                    vec![DataType::String],
-                    false,
-                )
+                    (
+                        root,
+                        vec!["explain".to_owned()],
+                        vec![DataType::String],
+                        inner_mutates,
+                    )
+                } else {
+                    let Statement::Select(select) = inner.as_ref() else {
+                        return Err(Error::new(
+                            ErrorCode::UnsupportedFeature,
+                            "EXPLAIN requires a SELECT query",
+                        ));
+                    };
+                    let root = crate::compile::explain::compile_explain_with_options(
+                        &mut ctx, select, *options,
+                    )?;
+                    (
+                        root,
+                        vec!["explain".to_owned()],
+                        vec![DataType::String],
+                        false,
+                    )
+                }
             }
             Statement::Insert(ins) => {
                 let (root, result_columns, result_types) = compile_insert(&mut ctx, ins)?;
@@ -591,6 +651,14 @@ impl QueryPlanner {
         // Parallel post-pass: wrap each part a scan's threads may run alone in a
         // `Parallel` node. Runs last, over the final shape of every other pass.
         crate::compile::parallel::mark_parallel(catalog, &mut plan);
+        // Populate planning time and post-optimization CBO estimates on any ExplainAnalyze node.
+        crate::compile::explain::finalize_explain_analyze(
+            &mut plan,
+            catalog,
+            stats_provider,
+            settings,
+            plan_start,
+        );
         Ok(plan)
     }
 
@@ -867,7 +935,7 @@ fn stmt_kind(s: &Statement) -> &'static str {
         Statement::ShowCreate(_) => "SHOW CREATE",
         Statement::Describe(_) => "DESCRIBE",
         Statement::Exists(_) => "EXISTS",
-        Statement::Explain(_) => "EXPLAIN",
+        Statement::Explain { .. } => "EXPLAIN",
         Statement::Prepare { .. } => "PREPARE",
         Statement::Execute { .. } => "EXECUTE",
         Statement::Deallocate { .. } => "DEALLOCATE",

@@ -12,6 +12,7 @@ use coordinator_catalog::TableDef;
 use coordinator_columns::ColumnBuffer;
 use coordinator_fileformat::value_codec::read_value;
 use coordinator_files::{FileStore, QueryIo, StoreFile};
+use coordinator_storage::ScanMetrics;
 use coordinator_types::{DataType, Error, Result, Value};
 
 use super::meta::PartMeta;
@@ -134,6 +135,8 @@ pub struct PartReader<'f> {
     patches: OnceLock<Result<Arc<Patch>>>,
     /** Transaction-local sparse patch and index invalidation overlay (`None` outside a tx). */
     tx_overlay: Option<Arc<PartOverlay>>,
+    /** Optional per-scan telemetry collector (`None` when profiling is disabled). */
+    metrics: Option<Arc<ScanMetrics>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -181,6 +184,7 @@ impl<'f> PartReader<'f> {
             cached: None,
             patches: OnceLock::new(),
             tx_overlay: None,
+            metrics: None,
         }
     }
 
@@ -202,7 +206,26 @@ impl<'f> PartReader<'f> {
             cached: Some((cache, part)),
             patches: OnceLock::new(),
             tx_overlay: None,
+            metrics: None,
         }
+    }
+
+    /** Attach an optional per-scan telemetry collector onto this reader. */
+    pub(crate) fn with_metrics(mut self, metrics: Option<Arc<ScanMetrics>>) -> Self {
+        self.metrics = metrics;
+        self
+    }
+
+    /** Borrow the per-scan telemetry collector attached to this reader, if any. */
+    #[inline]
+    pub(crate) fn metrics(&self) -> Option<&ScanMetrics> {
+        self.metrics.as_deref()
+    }
+
+    /** Clone the optional per-scan telemetry collector handle for sub-readers. */
+    #[inline]
+    pub(crate) fn metrics_arc(&self) -> Option<Arc<ScanMetrics>> {
+        self.metrics.clone()
     }
 
     /** Attach a transaction-local sparse patch / index invalidation overlay onto this reader. */
@@ -359,7 +382,9 @@ impl<'f> PartReader<'f> {
     pub fn primary_index(&self, primary: &[DataType]) -> Result<Arc<[Value]>> {
         match &self.cached {
             Some((cache, part)) => {
-                cache.primary_index(*part, &self.meta, || self.read_primary_index(primary))
+                cache.primary_index_with_metrics(*part, &self.meta, self.metrics.as_deref(), || {
+                    self.read_primary_index(primary)
+                })
             }
             None => Ok(self.read_primary_index(primary)?.into()),
         }
@@ -376,6 +401,10 @@ impl<'f> PartReader<'f> {
         let mut at = 0;
         while at < raw.len() {
             at += read_block(&raw[at..], &mut data).map_err(context)?;
+        }
+        if let Some(m) = &self.metrics {
+            m.add_bytes_compressed(raw.len() as u64);
+            m.add_bytes_uncompressed(data.len() as u64);
         }
         let mut input = &data[..];
         let mut keys = Vec::with_capacity(self.meta.granules as usize * primary.len());
@@ -407,6 +436,10 @@ impl<'f> PartReader<'f> {
             let file = self.open_stream(&path, None)?;
             let data = read_page(&*file, offset, end - offset)
                 .map_err(|error| error.with_context(format_args!("part file {path}")))?;
+            if let Some(m) = &self.metrics {
+                m.add_bytes_compressed(end - offset);
+                m.add_bytes_uncompressed(data.len() as u64);
+            }
             let rows = self
                 .meta
                 .primary_pages
@@ -426,7 +459,9 @@ impl<'f> PartReader<'f> {
             Ok(IndexPage::Keys(keys.into()))
         };
         let result = match &self.cached {
-            Some((cache, part)) => cache.page(*part, None, page as u64, load)?,
+            Some((cache, part)) => {
+                cache.page_with_metrics(*part, None, page as u64, self.metrics.as_deref(), load)?
+            }
             None => load()?,
         };
         let IndexPage::Keys(keys) = result else {
@@ -513,6 +548,7 @@ impl<'f> PartReader<'f> {
             cached: self.cached.clone(),
             column: index as u32,
             current: None,
+            metrics: self.metrics.clone(),
         })
     }
 
@@ -551,17 +587,23 @@ impl<'f> PartReader<'f> {
                 && matches!(self.read_ahead, ReadAhead::Sequential)
             {
                 let load = || {
-                    cache.packed_stream(*part, index as u32, stream_index as u32, || {
-                        let mut bytes = vec![0; stream.bytes as usize];
-                        if let Some(io) = &io {
-                            io.add_stream_read(bytes.len());
-                        }
-                        open()?
-                            .read_exact_at(&mut bytes, 0)
-                            .map_err(|e| e.with_context(format_args!("part file {path}")))?;
-                        Ok(coordinator_blocks::is_progression_stream(&bytes)
-                            .then(|| Arc::from(bytes)))
-                    })
+                    cache.packed_stream_with_metrics(
+                        *part,
+                        index as u32,
+                        stream_index as u32,
+                        self.metrics.as_deref(),
+                        || {
+                            let mut bytes = vec![0; stream.bytes as usize];
+                            if let Some(io) = &io {
+                                io.add_stream_read(bytes.len());
+                            }
+                            open()?
+                                .read_exact_at(&mut bytes, 0)
+                                .map_err(|e| e.with_context(format_args!("part file {path}")))?;
+                            Ok(coordinator_blocks::is_progression_stream(&bytes)
+                                .then(|| Arc::from(bytes)))
+                        },
+                    )
                 };
                 let hint = marks
                     .hints
@@ -634,6 +676,8 @@ impl<'f> PartReader<'f> {
                 raw: Vec::new(),
                 raw_offset: 0,
                 progression: compact.then(Vec::new),
+                metrics: self.metrics.clone(),
+                last_progression_block: None,
             });
         }
         let patch = if self.meta.patch_bytes == 0 && !self.has_tx_patch() {
@@ -828,7 +872,11 @@ impl ColumnReader<'_> {
                     }
                     if selected.len() == kept * width {
                         out.read_streams(kept, &mut [selected.as_slice()])?;
-                        stream.note_decoded(start.block);
+                        stream.note_progression_decoded(
+                            start.block,
+                            header.block_len() as u64,
+                            selected.len() as u64,
+                        );
                         return Ok(true);
                     }
                 }
@@ -1059,8 +1107,9 @@ impl ColumnReader<'_> {
                         offset: 0,
                     }
                 };
-                if let Some((header, range)) = stream.progression_bounds(start, end, end.block)?
-                    && out
+                if let Some((header, range)) = stream.progression_bounds(start, end, end.block)? {
+                    let decoded_bytes = range.len() as u64;
+                    if out
                         .read_packed_range(
                             self.meta.layout().rows(granule),
                             stream.parameters(start.block),
@@ -1068,9 +1117,14 @@ impl ColumnReader<'_> {
                             range,
                         )
                         .map_err(|e| e.with_context(format_args!("part file {}", stream.path)))?
-                {
-                    stream.note_decoded(start.block);
-                    return Ok(());
+                    {
+                        stream.note_progression_decoded(
+                            start.block,
+                            header.block_len() as u64,
+                            decoded_bytes,
+                        );
+                        return Ok(());
+                    }
                 }
             }
             return self.with_granule(granule, |_, rows, inputs| out.read_streams(rows, inputs));
@@ -1352,6 +1406,10 @@ struct StreamReader {
     raw_offset: u64,
     /** Granule-sized output for parameter-only numeric streams. */
     progression: Option<Vec<u8>>,
+    /** Optional per-scan telemetry collector (`None` when profiling is disabled). */
+    metrics: Option<Arc<ScanMetrics>>,
+    /** Last packed progression block offset whose compressed bytes were recorded. */
+    last_progression_block: Option<u64>,
 }
 
 /** A partial last block may need its header and encoded payload before its length is known. */
@@ -1450,7 +1508,8 @@ impl StreamReader {
         let decoded = coordinator_blocks::read_progression(bytes, &header, range, out)
             .map_err(|e| e.with_context(format_args!("part file {}", self.path)))?;
         if decoded {
-            self.note_decoded(start.block);
+            let uncompressed = out.len() as u64;
+            self.note_progression_decoded(start.block, header.block_len() as u64, uncompressed);
         }
         Ok(decoded)
     }
@@ -1588,6 +1647,11 @@ impl StreamReader {
             && let Some(block) =
                 cache.cached_block(*part, *column as usize, *stream as usize, self.next)
         {
+            if let Some(m) = &self.metrics {
+                m.add_cache_hits(1);
+                m.add_bytes_compressed(block.compressed);
+                m.add_bytes_uncompressed(block.data.len() as u64);
+            }
             let fresh = self.data_start == 0 && self.data.len() == 0;
             self.held.push((self.next, self.data.len()));
             self.data.append_cached(block.data, fresh);
@@ -1647,6 +1711,11 @@ impl StreamReader {
             let mut decoded = Vec::new();
             read_block(&self.raw[at..at + size], &mut decoded)
                 .map_err(|e| context(e, &self.path))?;
+            if let Some(m) = &self.metrics {
+                m.add_cache_misses(1);
+                m.add_bytes_compressed(size as u64);
+                m.add_bytes_uncompressed(decoded.len() as u64);
+            }
             let decoded: Arc<[u8]> = decoded.into();
             if let Some((cache, part, column, stream)) = &self.cached {
                 cache.cache_block(
@@ -1660,12 +1729,28 @@ impl StreamReader {
             }
             self.data.append_cached(decoded, fresh);
         } else {
+            let before = self.data.len();
             read_block(&self.raw[at..at + size], self.data.owned_mut())
                 .map_err(|e| context(e, &self.path))?;
+            if let Some(m) = &self.metrics {
+                m.add_bytes_compressed(size as u64);
+                m.add_bytes_uncompressed((self.data.len() - before) as u64);
+            }
         }
         self.note_decoded(self.next);
         self.next += size as u64;
         Ok(())
+    }
+
+    fn note_progression_decoded(&mut self, offset: u64, compressed: u64, uncompressed: u64) {
+        if let Some(m) = &self.metrics {
+            if self.last_progression_block != Some(offset) {
+                self.last_progression_block = Some(offset);
+                m.add_bytes_compressed(compressed);
+            }
+            m.add_bytes_uncompressed(uncompressed);
+        }
+        self.note_decoded(offset);
     }
 
     fn note_decoded(&self, offset: u64) {
@@ -1706,6 +1791,7 @@ pub(crate) struct MarksReader<'f> {
     current: Option<(u64, Arc<[Mark]>)>,
     streams: usize,
     granules: u64,
+    metrics: Option<Arc<ScanMetrics>>,
 }
 
 impl MarksReader<'_> {
@@ -1732,19 +1818,28 @@ impl MarksReader<'_> {
             .filter(|_| page == 0)
             .map(|h| &h[self.column as usize].first_marks);
         if let Some(marks) = first.and_then(OnceLock::get).and_then(Weak::upgrade) {
+            if let Some(m) = &self.metrics {
+                m.add_cache_hits(1);
+            }
             return Ok(marks);
         }
         let width = self.streams as u64 * MARK_SIZE as u64;
         let offset = page * (HEADER_SIZE as u64 + MARKS_PER_BLOCK * width);
         let size = (self.granules - page * MARKS_PER_BLOCK).min(MARKS_PER_BLOCK) * width;
+        let metrics = self.metrics.as_deref();
         let mut load = || {
             // Opening a file on a cache hit is especially costly for short parallel scans.
             let file = match &self.file {
                 Some(file) => file,
                 None => self.file.insert(self.files.open_read(&self.path)?),
             };
-            let data = read_page(file.as_ref(), offset, size + HEADER_SIZE as u64)
+            let compressed = size + HEADER_SIZE as u64;
+            let data = read_page(file.as_ref(), offset, compressed)
                 .map_err(|error| error.with_context(format_args!("part file {}", self.path)))?;
+            if let Some(m) = metrics {
+                m.add_bytes_compressed(compressed);
+                m.add_bytes_uncompressed(data.len() as u64);
+            }
             if data.len() as u64 != size {
                 return Err(Error::format("invalid marks page"));
             }
@@ -1760,7 +1855,9 @@ impl MarksReader<'_> {
             Ok(IndexPage::Marks(marks.into()))
         };
         let value = match &self.cached {
-            Some((cache, part)) => cache.page(*part, Some(self.column), page, load)?,
+            Some((cache, part)) => {
+                cache.page_with_metrics(*part, Some(self.column), page, metrics, load)?
+            }
             None => load()?,
         };
         let IndexPage::Marks(marks) = value else {

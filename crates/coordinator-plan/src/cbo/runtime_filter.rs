@@ -166,6 +166,9 @@ pub fn plan_runtime_filters_in_node(
         PlanNode::InsertFunction(ins) => {
             plan_runtime_filters_in_node(&mut ins.source, catalog, stats, config, next_id);
         }
+        PlanNode::ExplainAnalyze(ea) => {
+            plan_runtime_filters_in_node(&mut ea.inner, catalog, stats, config, next_id);
+        }
         _ => {}
     }
 }

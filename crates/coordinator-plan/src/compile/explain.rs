@@ -2,17 +2,28 @@
 
 use std::collections::HashSet;
 use std::fmt::Write;
+use std::time::Instant;
 
-use coordinator_sql::{Select, SelectBody, SelectCore, format_expr};
+use coordinator_sql::{ExplainFormat, ExplainOptions, Select, SelectBody, SelectCore, format_expr};
 use coordinator_types::Result;
 
 use crate::{
-    CtePlan, EmptyStatsProvider, Plan, PlanCtx, PlanNode, PlanStatsProvider, SortingKeyScan,
-    StorageStatsProvider, compile_select,
+    CtePlan, EmptyStatsProvider, ExplainAnalyzePlan, Plan, PlanCtx, PlanNode, PlanStatsProvider,
+    PlannerSettings, SortingKeyScan, StorageStatsProvider, compile_select, walk_plan_nodes,
 };
 
-/** Describe the query and retain the index probes for execution on its storage snapshot. */
-pub(crate) fn compile_explain(ctx: &mut PlanCtx, select: &Select) -> Result<PlanNode> {
+/**
+ * Compile an `EXPLAIN [ANALYZE] [(options...)] SELECT ...` node for both top-level
+ * statements and `viewExplain` / `FROM (EXPLAIN ...)` subqueries.
+ */
+pub(crate) fn compile_explain_with_options(
+    ctx: &mut PlanCtx,
+    select: &Select,
+    options: ExplainOptions,
+) -> Result<PlanNode> {
+    if options.analyze {
+        return compile_explain_analyze_select(ctx, select, options);
+    }
     let saved = ctx.savepoint();
     let first_subquery = ctx.subqueries.len();
     let first_cte = ctx.ctes.len();
@@ -56,6 +67,23 @@ pub(crate) fn compile_explain(ctx: &mut PlanCtx, select: &Select) -> Result<Plan
     };
     crate::cbo::optimize_plan(&mut temp_plan, ctx.catalog, stats_provider, ctx.settings);
 
+    if options.format == Some(ExplainFormat::Json) {
+        let json = render_static_plan_json(
+            &temp_plan,
+            ctx.catalog,
+            stats_provider,
+            ctx.settings.enable_cbo,
+            &predicate,
+        );
+        ctx.restore(saved);
+        return Ok(PlanNode::Explain {
+            text: json,
+            scans: Vec::new(),
+            probes: Vec::new(),
+            format: Some(ExplainFormat::Json),
+        });
+    }
+
     let mut description = Description {
         catalog: ctx.catalog,
         stats: stats_provider,
@@ -83,7 +111,353 @@ pub(crate) fn compile_explain(ctx: &mut PlanCtx, select: &Select) -> Result<Plan
         text,
         scans,
         probes,
+        format: options.format,
     })
+}
+
+/**
+ * Compile `EXPLAIN ANALYZE SELECT ...` inside a table function (`FROM (EXPLAIN ANALYZE ...)`).
+ * Whole-plan post-passes (`populate_generated`, `inline_single_use`,
+ * `push_filters_below_distinct`, `cbo::optimize_plan`, `mark_parallel`, and
+ * [`finalize_explain_analyze`]) subsequently optimize `inner` and populate estimates.
+ */
+pub(crate) fn compile_explain_analyze_select(
+    ctx: &mut PlanCtx,
+    select: &Select,
+    options: ExplainOptions,
+) -> Result<PlanNode> {
+    let relation = compile_select(ctx, select)?;
+    Ok(PlanNode::ExplainAnalyze(Box::new(ExplainAnalyzePlan {
+        inner: relation.node,
+        options,
+        output_columns: relation.names,
+        inner_types: relation.types,
+        planning_ns: 0,
+        estimated_rows: Vec::new(),
+    })))
+}
+
+/**
+ * Populate `estimated_rows` and `planning_ns` on every [`PlanNode::ExplainAnalyze`] node
+ * in `plan` after all optimization and parallelization post-passes have finished.
+ */
+pub(crate) fn finalize_explain_analyze(
+    plan: &mut Plan,
+    catalog: &dyn coordinator_catalog::Catalog,
+    stats: &dyn PlanStatsProvider,
+    settings: PlannerSettings,
+    plan_start: Instant,
+) {
+    let planning_ns = plan_start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+    let ctes_len = plan.ctes.len();
+    let subs_len = plan.subqueries.len();
+    finalize_node(&mut plan.root, catalog, stats, settings, planning_ns);
+    for i in 0..ctes_len {
+        match &mut plan.ctes[i] {
+            CtePlan::Materialized { body, .. } => {
+                finalize_node(body, catalog, stats, settings, planning_ns);
+            }
+            CtePlan::Recursive { seed, step, .. } => {
+                finalize_node(seed, catalog, stats, settings, planning_ns);
+                finalize_node(step, catalog, stats, settings, planning_ns);
+            }
+        }
+    }
+    for i in 0..subs_len {
+        finalize_node(
+            &mut plan.subqueries[i].plan,
+            catalog,
+            stats,
+            settings,
+            planning_ns,
+        );
+    }
+}
+
+fn finalize_node(
+    node: &mut PlanNode,
+    catalog: &dyn coordinator_catalog::Catalog,
+    stats: &dyn PlanStatsProvider,
+    settings: PlannerSettings,
+    planning_ns: u64,
+) {
+    match node {
+        PlanNode::ExplainAnalyze(ea) => {
+            finalize_node(&mut ea.inner, catalog, stats, settings, planning_ns);
+            ea.planning_ns = planning_ns;
+            let mut estimates = Vec::new();
+            walk_plan_nodes(&ea.inner, &mut |n| {
+                if settings.enable_cbo {
+                    let est = crate::cbo::estimate_node_stats(n, catalog, stats);
+                    estimates.push(est.known.then_some(est.rows.max(0.0).round() as u64));
+                } else {
+                    estimates.push(None);
+                }
+            });
+            ea.estimated_rows = estimates;
+        }
+        PlanNode::Filter { input, .. }
+        | PlanNode::Expand { input, .. }
+        | PlanNode::Project { input, .. }
+        | PlanNode::Sort { input, .. }
+        | PlanNode::Limit { input, .. }
+        | PlanNode::Distinct { input, .. }
+        | PlanNode::Loop { input, .. }
+        | PlanNode::Parallel { input } => {
+            finalize_node(input, catalog, stats, settings, planning_ns);
+        }
+        PlanNode::DistinctOn(d) => {
+            finalize_node(&mut d.input, catalog, stats, settings, planning_ns);
+        }
+        PlanNode::LimitBy(lb) => {
+            finalize_node(&mut lb.input, catalog, stats, settings, planning_ns);
+        }
+        PlanNode::Fill(fill) => {
+            finalize_node(&mut fill.input, catalog, stats, settings, planning_ns);
+        }
+        PlanNode::Unpivot(u) => {
+            finalize_node(&mut u.input, catalog, stats, settings, planning_ns);
+        }
+        PlanNode::Aggregate(agg) => {
+            finalize_node(&mut agg.input, catalog, stats, settings, planning_ns);
+        }
+        PlanNode::Window(w) => {
+            finalize_node(&mut w.input, catalog, stats, settings, planning_ns);
+        }
+        PlanNode::Join(j) => {
+            finalize_node(&mut j.left, catalog, stats, settings, planning_ns);
+            finalize_node(&mut j.right, catalog, stats, settings, planning_ns);
+        }
+        PlanNode::LateralJoin(lj) => {
+            finalize_node(&mut lj.left, catalog, stats, settings, planning_ns);
+            if let crate::LateralRight::Subquery(sub) = &mut lj.right {
+                finalize_node(sub, catalog, stats, settings, planning_ns);
+            }
+        }
+        PlanNode::SetOp(s) => {
+            finalize_node(&mut s.left, catalog, stats, settings, planning_ns);
+            finalize_node(&mut s.right, catalog, stats, settings, planning_ns);
+        }
+        PlanNode::Insert(ins) => {
+            finalize_node(&mut ins.source, catalog, stats, settings, planning_ns);
+        }
+        PlanNode::InsertFunction(ins) => {
+            finalize_node(&mut ins.source, catalog, stats, settings, planning_ns);
+        }
+        PlanNode::Update(u) => {
+            finalize_node(&mut u.input, catalog, stats, settings, planning_ns);
+        }
+        PlanNode::Delete(d) => {
+            finalize_node(&mut d.input, catalog, stats, settings, planning_ns);
+        }
+        PlanNode::Merge(m) => {
+            finalize_node(&mut m.input, catalog, stats, settings, planning_ns);
+        }
+        PlanNode::SeqScan(_)
+        | PlanNode::SortingKeyScan(_)
+        | PlanNode::SystemTableScan(_)
+        | PlanNode::TableFunctionScan(_)
+        | PlanNode::Input { .. }
+        | PlanNode::InsertedBatch { .. }
+        | PlanNode::ExchangeScan { .. }
+        | PlanNode::Values { .. }
+        | PlanNode::SingleRow
+        | PlanNode::CteScan { .. }
+        | PlanNode::RecursiveScan { .. }
+        | PlanNode::Explain { .. } => {}
+    }
+}
+
+fn json_escape_into(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn render_static_plan_json(
+    plan: &Plan,
+    catalog: &dyn coordinator_catalog::Catalog,
+    stats: &dyn PlanStatsProvider,
+    show_cbo_rows: bool,
+    predicate: &str,
+) -> String {
+    let mut out = String::from("{\"version\":1,\"mode\":\"explain\",\"output_columns\":[");
+    for (idx, col) in plan.result_columns.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        json_escape_into(&mut out, col);
+    }
+    out.push_str("],\"plan\":");
+    let mut visited = HashSet::new();
+    write_static_node_json(
+        &mut out,
+        &plan.root,
+        catalog,
+        stats,
+        show_cbo_rows,
+        predicate,
+        &plan.ctes,
+        &mut visited,
+    );
+    if !plan.subqueries.is_empty() {
+        out.push_str(",\"subqueries\":[");
+        for (idx, sub) in plan.subqueries.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            write_static_node_json(
+                &mut out,
+                &sub.plan,
+                catalog,
+                stats,
+                show_cbo_rows,
+                "expression",
+                &plan.ctes,
+                &mut visited,
+            );
+        }
+        out.push(']');
+    }
+    out.push('}');
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_static_node_json(
+    out: &mut String,
+    node: &PlanNode,
+    catalog: &dyn coordinator_catalog::Catalog,
+    stats: &dyn PlanStatsProvider,
+    show_cbo_rows: bool,
+    predicate: &str,
+    ctes: &[CtePlan],
+    visited: &mut HashSet<usize>,
+) {
+    let (op, detail, children): (&str, String, Vec<&PlanNode>) = match node {
+        PlanNode::SingleRow => ("ReadFromSystemOne", String::new(), vec![]),
+        PlanNode::TableFunctionScan(_) => ("ReadFromTableFunction", String::new(), vec![]),
+        PlanNode::SortingKeyScan(scan) => ("SortingKeyScan", scan.table.clone(), vec![]),
+        PlanNode::SeqScan(scan) => ("SeqScan", scan.table.clone(), vec![]),
+        PlanNode::SystemTableScan(scan) => (
+            "SystemTableScan",
+            format!("system.{}", scan.table.table().name()),
+            vec![],
+        ),
+        PlanNode::Filter { input, .. } => ("Filter", predicate.to_owned(), vec![input.as_ref()]),
+        PlanNode::Project { input, .. } => ("Project", String::new(), vec![input.as_ref()]),
+        PlanNode::Expand { input, .. } => ("Expand", String::new(), vec![input.as_ref()]),
+        PlanNode::Limit {
+            input, tie_keys, ..
+        } => (
+            if tie_keys.is_empty() {
+                "Limit"
+            } else {
+                "Limit (with ties)"
+            },
+            String::new(),
+            vec![input.as_ref()],
+        ),
+        PlanNode::Parallel { input } => ("Parallel", String::new(), vec![input.as_ref()]),
+        PlanNode::Sort { input, .. } => ("Sort", String::new(), vec![input.as_ref()]),
+        PlanNode::Distinct { input, .. } => ("Distinct", String::new(), vec![input.as_ref()]),
+        PlanNode::DistinctOn(d) => ("DistinctOn", String::new(), vec![d.input.as_ref()]),
+        PlanNode::LimitBy(lb) => ("LimitBy", String::new(), vec![lb.input.as_ref()]),
+        PlanNode::Fill(fill) => ("Fill", String::new(), vec![fill.input.as_ref()]),
+        PlanNode::Unpivot(u) => ("Unpivot", String::new(), vec![u.input.as_ref()]),
+        PlanNode::Loop { input, .. } => ("Loop", String::new(), vec![input.as_ref()]),
+        PlanNode::Aggregate(agg) => ("Aggregate", String::new(), vec![agg.input.as_ref()]),
+        PlanNode::Window(w) => ("Window", String::new(), vec![w.input.as_ref()]),
+        PlanNode::Join(j) => (
+            "Join",
+            format!("{:?}", j.join_type),
+            vec![j.left.as_ref(), j.right.as_ref()],
+        ),
+        PlanNode::LateralJoin(lj) => {
+            let mut ch = vec![&lj.left];
+            if let crate::LateralRight::Subquery(sub) = &lj.right {
+                ch.push(sub.as_ref());
+            }
+            ("LateralJoin", String::new(), ch)
+        }
+        PlanNode::SetOp(s) => (
+            "SetOp",
+            format!("{:?}", s.op),
+            vec![s.left.as_ref(), s.right.as_ref()],
+        ),
+        PlanNode::CteScan { id, .. } if visited.insert(*id) => match ctes.get(*id) {
+            Some(CtePlan::Materialized { body, name, .. }) => ("CteScan", name.clone(), vec![body]),
+            Some(CtePlan::Recursive {
+                seed, step, name, ..
+            }) => ("RecursiveCte", name.clone(), vec![seed, step]),
+            None => ("CteScan", format!("#{id}"), vec![]),
+        },
+        PlanNode::CteScan { id, .. } => ("CteScan", format!("#{id}"), vec![]),
+        PlanNode::RecursiveScan { .. } => ("RecursiveScan", String::new(), vec![]),
+        PlanNode::Input { .. } => ("Input", String::new(), vec![]),
+        PlanNode::InsertedBatch { .. } => ("InsertedBatch", String::new(), vec![]),
+        PlanNode::ExchangeScan { input_idx, .. } => {
+            ("ExchangeScan", format!("inbox #{input_idx}"), vec![])
+        }
+        PlanNode::Values { .. } => ("Values", String::new(), vec![]),
+        PlanNode::Explain { .. } => ("Explain", String::new(), vec![]),
+        PlanNode::ExplainAnalyze(ea) => ("ExplainAnalyze", String::new(), vec![&ea.inner]),
+        PlanNode::Insert(ins) => ("Insert", ins.table.clone(), vec![ins.source.as_ref()]),
+        PlanNode::InsertFunction(ins) => {
+            ("InsertFunction", String::new(), vec![ins.source.as_ref()])
+        }
+        PlanNode::Update(u) => ("Update", u.table.clone(), vec![u.input.as_ref()]),
+        PlanNode::Delete(d) => ("Delete", d.table.clone(), vec![d.input.as_ref()]),
+        PlanNode::Merge(m) => ("Merge", m.table.clone(), vec![m.input.as_ref()]),
+    };
+
+    out.push_str("{\"operator\":");
+    json_escape_into(out, op);
+    out.push_str(",\"detail\":");
+    json_escape_into(out, &detail);
+    if show_cbo_rows {
+        let est = crate::cbo::estimate_node_stats(node, catalog, stats);
+        if est.known {
+            let _ = write!(
+                out,
+                ",\"estimated_rows\":{}",
+                est.rows.max(0.0).round() as u64
+            );
+        } else {
+            out.push_str(",\"estimated_rows\":null");
+        }
+    } else {
+        out.push_str(",\"estimated_rows\":null");
+    }
+    out.push_str(",\"children\":[");
+    for (idx, child) in children.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        write_static_node_json(
+            out,
+            child,
+            catalog,
+            stats,
+            show_cbo_rows,
+            predicate,
+            ctes,
+            visited,
+        );
+    }
+    out.push_str("]}");
 }
 
 struct Description<'a> {
@@ -288,6 +662,7 @@ impl Description<'_> {
             }
             PlanNode::Values { .. } => self.text.push_str("Values\n"),
             PlanNode::Explain { .. } => self.text.push_str("Explain\n"),
+            PlanNode::ExplainAnalyze(ea) => self.unary("ExplainAnalyze", &ea.inner, predicate),
             PlanNode::Insert(_)
             | PlanNode::InsertFunction(_)
             | PlanNode::Update(_)

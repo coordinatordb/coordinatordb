@@ -170,7 +170,8 @@ impl UpdateCursor<'_> {
         let _ = self.storage.writable(self.catalog, node.db, def)?;
         let view = self.storage.view();
         let own = view.one(node.db)?;
-        let env = Env::new(self.catalog, own, self.plan);
+        let profiler = rt.profiler().cloned();
+        let env = Env::new(self.catalog, own, self.plan).with_profiler(profiler.as_ref());
         let read_env = Env {
             storage: view,
             ..env
@@ -339,7 +340,8 @@ impl DeleteCursor<'_> {
         let _ = self.storage.writable(self.catalog, node.db, def)?;
         let view = self.storage.view();
         let own = view.one(node.db)?;
-        let env = Env::new(self.catalog, own, self.plan);
+        let profiler = rt.profiler().cloned();
+        let env = Env::new(self.catalog, own, self.plan).with_profiler(profiler.as_ref());
         let read_env = Env {
             storage: view,
             ..env
@@ -478,7 +480,8 @@ impl MergeCursor<'_> {
         let _ = self.storage.writable(self.catalog, node.db, def)?;
         let view = self.storage.view();
         let own = view.one(node.db)?;
-        let env = Env::new(self.catalog, own, self.plan);
+        let profiler = rt.profiler().cloned();
+        let env = Env::new(self.catalog, own, self.plan).with_profiler(profiler.as_ref());
         let read_env = Env {
             storage: view,
             ..env

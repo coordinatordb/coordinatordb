@@ -274,7 +274,7 @@ pub(crate) fn load_vector(
         return Ok(None);
     }
     let loaded = if let Some((cache, key)) = reader.cache_entry() {
-        cache.vector(key, def.id, ordinal, || {
+        cache.vector_with_metrics(key, def.id, ordinal, reader.metrics(), || {
             load_vector_file(reader, def, ordinal)
         })
     } else {
@@ -320,7 +320,7 @@ pub(crate) fn load_text(
         return Ok(None);
     }
     let loaded = if let Some((cache, key)) = reader.cache_entry() {
-        cache.text(key, def.id, ordinal, || {
+        cache.text_with_metrics(key, def.id, ordinal, reader.metrics(), || {
             load_file(reader, def, ordinal)
                 .and_then(|decoded| LoadedTextIndex::load(text, &decoded))
         })
@@ -371,6 +371,10 @@ fn load_file(reader: &PartReader<'_>, def: &SkippingIndex, ordinal: u64) -> Resu
         || decoded.get(..8) != Some(&ordinal.to_le_bytes())
     {
         return Err(Error::format("index mark names the wrong block"));
+    }
+    if let Some(m) = reader.metrics() {
+        m.add_bytes_compressed(encoded.len() as u64);
+        m.add_bytes_uncompressed(decoded.len() as u64);
     }
     Ok(decoded[8..].to_vec())
 }
@@ -561,6 +565,10 @@ fn visit_index<T>(
                     return Err(Error::format(
                         "data skipping index mark names the wrong block",
                     ));
+                }
+                if let Some(m) = reader.metrics() {
+                    m.add_bytes_compressed(raw.len() as u64);
+                    m.add_bytes_uncompressed(decoded.len() as u64);
                 }
                 Some(classify(&decoded[8..])?)
             };

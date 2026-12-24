@@ -2,7 +2,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import { Terminal, type ITheme } from "@xterm/xterm";
 import { closeConsole, openConsole } from "./playground-api";
 import { installShellFiles, type ShellFiles } from "./shell-files";
-import type { Dataset, ShellTerminalHandle } from "../types/shell";
+import type { Dataset, ShellTerminalHandle, TerminalQueryContext } from "../types/shell";
 
 const themes: Record<"light" | "dark", ITheme> = {
   light: {
@@ -25,6 +25,81 @@ interface TerminalOptions {
   onSessionChange: (id: string | null) => void;
 }
 
+const EXPLAINABLE_SQL_RE = /^(?:(?:EXPLAIN|SELECT|WITH|VALUES|INSERT|UPDATE|DELETE|MERGE)\b|\()/i;
+const MAIN_PROMPT_RE = /^([A-Za-z_][A-Za-z0-9_.\-]*)>\s(.*)$/;
+const CONTINUATION_PROMPT_RE = /^\s*\.+>\s?(.*)$/;
+const IGNORED_COMMAND_RE = /^(?:\.|help\b|exit\b|quit\b|clear\b|import\b|files\b|use\b)/i;
+
+/** Determine whether a statement looks like an explainable SQL query. */
+function isExplainableSql(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed || IGNORED_COMMAND_RE.test(trimmed)) return false;
+  return EXPLAINABLE_SQL_RE.test(trimmed);
+}
+
+/**
+ * Inspect the xterm scrollback buffer for the active database name and the most
+ * recent SQL query entered at the CoordinatorDB console prompt.
+ */
+function readTerminalQueryContext(terminal: Terminal, fallbackQuery: string | null): TerminalQueryContext {
+  const buffer = terminal.buffer.active;
+  const logicalLines: string[] = [];
+  for (let i = 0; i < buffer.length; i++) {
+    const line = buffer.getLine(i);
+    if (!line) continue;
+    const text = line.translateToString(true);
+    if (line.isWrapped && logicalLines.length > 0) {
+      logicalLines[logicalLines.length - 1] += text;
+    } else {
+      logicalLines.push(text);
+    }
+  }
+
+  let database: string | null = null;
+  const statements: string[] = [];
+  let activeParts: string[] | null = null;
+
+  for (const rawLine of logicalLines) {
+    const mainMatch = MAIN_PROMPT_RE.exec(rawLine);
+    if (mainMatch) {
+      if (activeParts) {
+        const joined = activeParts.join("\n").trim();
+        if (joined) statements.push(joined);
+      }
+      database = mainMatch[1];
+      const firstPart = mainMatch[2].trimEnd();
+      activeParts = firstPart ? [firstPart] : [];
+      continue;
+    }
+    const contMatch = CONTINUATION_PROMPT_RE.exec(rawLine);
+    if (contMatch && activeParts) {
+      activeParts.push(contMatch[1].trimEnd());
+      continue;
+    }
+    if (activeParts) {
+      const joined = activeParts.join("\n").trim();
+      if (joined) statements.push(joined);
+      activeParts = null;
+    }
+  }
+  if (activeParts) {
+    const joined = activeParts.join("\n").trim();
+    if (joined) statements.push(joined);
+  }
+
+  for (let i = statements.length - 1; i >= 0; i--) {
+    if (isExplainableSql(statements[i])) {
+      return { query: statements[i], database };
+    }
+  }
+  for (let i = statements.length - 1; i >= 0; i--) {
+    if (!IGNORED_COMMAND_RE.test(statements[i])) {
+      return { query: statements[i], database };
+    }
+  }
+  return { query: fallbackQuery, database };
+}
+
 export function mountTerminal(element: HTMLElement, options: TerminalOptions): ShellTerminalHandle {
   let active = true;
   let visible = options.active;
@@ -33,6 +108,7 @@ export function mountTerminal(element: HTMLElement, options: TerminalOptions): S
   let generation = 0;
   let sessionId = options.sessionId;
   let datasetQueries: string[] = [];
+  let lastQuery: string | null = null;
   let pendingDatasetLines = 0;
   let reconnectTimer = 0;
   let files: ShellFiles;
@@ -202,7 +278,13 @@ export function mountTerminal(element: HTMLElement, options: TerminalOptions): S
 
   function dataset(dataset: Dataset) {
     datasetQueries = dataset.queries;
+    const explainable = [...dataset.queries].reverse().find(isExplainableSql);
+    if (explainable) lastQuery = explainable;
     insertDataset();
+  }
+
+  function getQueryContext(): TerminalQueryContext {
+    return readTerminalQueryContext(terminal, lastQuery);
   }
 
   async function close() {
@@ -232,6 +314,7 @@ export function mountTerminal(element: HTMLElement, options: TerminalOptions): S
     close,
     dataset,
     importFiles: files.add,
+    getQueryContext,
     reset,
     dispose: () => {
       active = false;

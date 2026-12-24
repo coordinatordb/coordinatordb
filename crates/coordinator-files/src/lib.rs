@@ -35,7 +35,7 @@ pub use mem::MemFiles;
 pub use recovery::{RecoveryFiles, RecoveryJournal, restore_groups};
 pub use store::{
     DiskInfo, DiskSpace, DiskType, FileStore, MetadataStoreKind, ObjectStoreKind, QueryIo,
-    QueryIoScope, RemoteBlobRef, StorageCacheStats, StoragePolicyInfo, StoreFile,
+    QueryIoScope, RemoteBlobRef, RemoteIoCounters, StorageCacheStats, StoragePolicyInfo, StoreFile,
     VIRTUAL_OBJECT_DISK_SPACE,
 };
 pub use tx_log::{

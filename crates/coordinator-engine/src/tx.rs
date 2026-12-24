@@ -180,6 +180,13 @@ impl SessionTxState {
 
 /** Whether `statement` mutates persistent or temporary database state or schema. */
 fn statement_writes_state(statement: &Statement) -> bool {
+    if let Statement::Explain {
+        options,
+        statement: inner,
+    } = statement
+    {
+        return options.analyze && statement_writes_state(inner);
+    }
     matches!(
         statement,
         Statement::Insert(_)

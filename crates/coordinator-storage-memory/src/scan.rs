@@ -9,7 +9,7 @@ use std::sync::Arc;
 use coordinator_columns::{
     Block as ColumnBlock, BlockSchema as ColumnBlockSchema, Column, RowSelection,
 };
-use coordinator_storage::{RowLocator, RuntimeFilterBinding, ScanCursor, ScanMorsels};
+use coordinator_storage::{RowLocator, RuntimeFilterBinding, ScanCursor, ScanMetrics, ScanMorsels};
 use coordinator_types::{DataType, Error, Result, Row, Value};
 
 use crate::block::BlockRef;
@@ -54,6 +54,23 @@ pub struct BlocksCursor {
     width: usize,
     /** Whether to append a hidden `UInt128` [`RowLocator`] column at index `width`. */
     include_row_locator: bool,
+    /** Whether the scan request carried a `PREWHERE` predicate. */
+    has_prewhere: bool,
+    /** Optional shared scan telemetry populated only when profiling is enabled. */
+    metrics: Option<Arc<ScanMetrics>>,
+}
+
+/** Approximate uncompressed bytes for physical slice `start..stop` of `block`. */
+#[inline]
+fn slice_uncompressed_bytes(block: &BlockRef, start: u64, stop: u64) -> u64 {
+    if start == 0 && stop == block.block.rows {
+        block.block.bytes
+    } else if block.block.rows > 0 && stop > start {
+        ((u128::from(block.block.bytes) * u128::from(stop - start)) / u128::from(block.block.rows))
+            as u64
+    } else {
+        0
+    }
 }
 
 impl BlocksCursor {
@@ -61,6 +78,7 @@ impl BlocksCursor {
      * A scan of `version` returning rows of `width` columns, of which those of `read` are
      * read and the others are NULL.
      */
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         version: Arc<Version>,
         read: Arc<[ReadColumn]>,
@@ -68,6 +86,8 @@ impl BlocksCursor {
         include_row_locator: bool,
         runtime_filters: Arc<[RuntimeFilterBinding]>,
         filter_read: Arc<[ReadColumn]>,
+        has_prewhere: bool,
+        metrics: Option<Arc<ScanMetrics>>,
     ) -> BlocksCursor {
         BlocksCursor::between(
             version,
@@ -78,6 +98,8 @@ impl BlocksCursor {
             include_row_locator,
             runtime_filters,
             filter_read,
+            has_prewhere,
+            metrics,
         )
     }
 
@@ -92,6 +114,8 @@ impl BlocksCursor {
         include_row_locator: bool,
         runtime_filters: Arc<[RuntimeFilterBinding]>,
         filter_read: Arc<[ReadColumn]>,
+        has_prewhere: bool,
+        metrics: Option<Arc<ScanMetrics>>,
     ) -> BlocksCursor {
         let (chunk, index, row) = start;
         BlocksCursor {
@@ -107,7 +131,37 @@ impl BlocksCursor {
             filter_layout: None,
             width,
             include_row_locator,
+            has_prewhere,
+            metrics,
         }
+    }
+
+    /** Count remaining unstarted blocks in this cursor's `[current, end)` range. */
+    fn remaining_start_blocks(&self) -> u64 {
+        if self.at_end() {
+            return 0;
+        }
+        let mut count = 0u64;
+        let mut chunk_idx = self.chunk;
+        let mut block_idx = self.index;
+        let mut row = self.row;
+        while let Some(chunk) = self.version.blocks.chunk(chunk_idx) {
+            if (chunk_idx, block_idx, row) >= self.end {
+                break;
+            }
+            if block_idx >= chunk.len() {
+                chunk_idx += 1;
+                block_idx = 0;
+                row = 0;
+                continue;
+            }
+            if row == 0 {
+                count += 1;
+            }
+            block_idx += 1;
+            row = 0;
+        }
+        count
     }
 
     /** Whether the scan is at its end place. */
@@ -250,6 +304,12 @@ impl ScanCursor for BlocksCursor {
      */
     fn next_row(&mut self) -> Result<Option<Row>> {
         if self.has_empty_runtime_filter() {
+            if let Some(m) = &self.metrics {
+                let pruned = self.remaining_start_blocks();
+                if pruned > 0 {
+                    m.add_parts_pruned_runtime_filter(pruned);
+                }
+            }
             self.chunk = usize::MAX;
             return Ok(None);
         }
@@ -272,12 +332,27 @@ impl ScanCursor for BlocksCursor {
             }
             let row = self.row;
             self.row += 1;
+            if let Some(m) = &self.metrics
+                && row == 0
+            {
+                m.add_parts_read(1);
+                m.add_bytes_uncompressed(block.block.bytes);
+            }
             if block.is_removed(row) {
                 continue;
+            }
+            if let Some(m) = &self.metrics {
+                m.add_rows_scanned(1);
+                if self.has_prewhere {
+                    m.add_rows_after_prewhere(1);
+                }
             }
             if !self.runtime_filters.is_empty()
                 && !self.row_matches_runtime_filters(&block, row as usize)?
             {
+                if let Some(m) = &self.metrics {
+                    m.add_rows_pruned_runtime_filter(1);
+                }
                 continue;
             }
             if !self
@@ -303,6 +378,12 @@ impl ScanCursor for BlocksCursor {
     /** Return existing immutable columns with a deletion/range/runtime-filter selection. */
     fn next_block(&mut self, schema: &Arc<ColumnBlockSchema>) -> Result<Option<ColumnBlock>> {
         if self.has_empty_runtime_filter() {
+            if let Some(m) = &self.metrics {
+                let pruned = self.remaining_start_blocks();
+                if pruned > 0 {
+                    m.add_parts_pruned_runtime_filter(pruned);
+                }
+            }
             self.chunk = usize::MAX;
             return Ok(None);
         }
@@ -338,8 +419,23 @@ impl ScanCursor for BlocksCursor {
             } else {
                 RowSelection::range(start as u32..stop as u32)
             };
+            let live_rows = selection.len(block.block.rows as usize) as u64;
             let selection = self.apply_runtime_filters(&block, selection)?;
             let rows = selection.len(block.block.rows as usize);
+            if let Some(m) = &self.metrics {
+                if start == 0 {
+                    m.add_parts_read(1);
+                }
+                m.add_bytes_uncompressed(slice_uncompressed_bytes(&block, start, stop));
+                m.add_rows_scanned(live_rows);
+                if self.has_prewhere {
+                    m.add_rows_after_prewhere(live_rows);
+                }
+                let rf_pruned = live_rows.saturating_sub(rows as u64);
+                if rf_pruned > 0 {
+                    m.add_rows_pruned_runtime_filter(rf_pruned);
+                }
+            }
             if rows == 0 {
                 continue;
             }
@@ -396,6 +492,12 @@ impl ScanCursor for BlocksCursor {
     fn count(&mut self) -> Result<u64> {
         if self.has_active_runtime_filters() {
             if self.has_empty_runtime_filter() {
+                if let Some(m) = &self.metrics {
+                    let pruned = self.remaining_start_blocks();
+                    if pruned > 0 {
+                        m.add_parts_pruned_runtime_filter(pruned);
+                    }
+                }
                 self.chunk = usize::MAX;
                 return Ok(0);
             }
@@ -425,8 +527,24 @@ impl ScanCursor for BlocksCursor {
                     } else {
                         RowSelection::range(start as u32..stop as u32)
                     };
+                    let live_rows = selection.len(block.block.rows as usize) as u64;
                     let filtered = self.apply_runtime_filters(&block, selection)?;
-                    n += filtered.len(block.block.rows as usize) as u64;
+                    let kept = filtered.len(block.block.rows as usize) as u64;
+                    if let Some(m) = &self.metrics {
+                        if start == 0 {
+                            m.add_parts_read(1);
+                        }
+                        m.add_bytes_uncompressed(slice_uncompressed_bytes(&block, start, stop));
+                        m.add_rows_scanned(live_rows);
+                        if self.has_prewhere {
+                            m.add_rows_after_prewhere(live_rows);
+                        }
+                        let rf_pruned = live_rows.saturating_sub(kept);
+                        if rf_pruned > 0 {
+                            m.add_rows_pruned_runtime_filter(rf_pruned);
+                        }
+                    }
+                    n += kept;
                 }
                 self.index += 1;
                 self.row = 0;
@@ -477,6 +595,8 @@ pub struct BlockMorsels {
     width: usize,
     runtime_filters: Arc<[RuntimeFilterBinding]>,
     filter_read: Arc<[ReadColumn]>,
+    has_prewhere: bool,
+    metrics: Option<Arc<ScanMetrics>>,
     /** Where each morsel starts; morsel `i` ends where `i + 1` starts, the last at [`END`]. */
     starts: Vec<Place>,
 }
@@ -486,6 +606,7 @@ impl BlockMorsels {
      * Split the scan of `version`, reading `read` of rows `width` wide (see
      * [`BlocksCursor::new`]), into morsels of at least `morsel_rows` rows.
      */
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         version: Arc<Version>,
         read: Arc<[ReadColumn]>,
@@ -493,6 +614,8 @@ impl BlockMorsels {
         morsel_rows: u64,
         runtime_filters: Arc<[RuntimeFilterBinding]>,
         filter_read: Arc<[ReadColumn]>,
+        has_prewhere: bool,
+        metrics: Option<Arc<ScanMetrics>>,
     ) -> BlockMorsels {
         let morsel_rows = morsel_rows.max(1);
         let mut starts = vec![(0, 0, 0)];
@@ -520,6 +643,8 @@ impl BlockMorsels {
             width,
             runtime_filters,
             filter_read,
+            has_prewhere,
+            metrics,
             starts,
         }
     }
@@ -555,6 +680,8 @@ impl ScanMorsels for BlockMorsels {
             false,
             Arc::clone(&self.runtime_filters),
             Arc::clone(&self.filter_read),
+            self.has_prewhere,
+            self.metrics.clone(),
         )))
     }
 }

@@ -13,9 +13,20 @@ CoordinatorDB serves an embedded web SQL console at `http://127.0.0.1:24702/play
 ## Capabilities
 
 - **Stateful console per tab**: each tab runs a `coordinator-db client` session on a server-side PTY (`USE`, `SET`, `TEMPORARY` tables, prepared statements, history, live autocomplete, and syntax highlighting).
+- **Visual Plan Explorer**: inspect interactive execution trees from `EXPLAIN (ANALYZE, FORMAT JSON)` and `EXPLAIN (FORMAT JSON)` directly in the browser, with hotspot highlighting, row misestimate indicators, storage I/O details, and distributed stage skew breakdowns.
 - **File import**: upload CSV, TSV, JSON Lines, Parquet, Arrow, MessagePack, or NumPy files to infer schemas and create CoordinatorDB tables automatically.
 - **Session reconnect**: idle sessions persist for **30 minutes** and retain up to **4 MiB** of terminal output replay across page reloads.
 - **Authentication**: when `users.xml` defines users, `/play`, its static assets, `POST`/`DELETE /play/session`, and `/play/files*` require HTTP Basic Auth. The WebSocket endpoint (`GET /play/session/{id}/terminal`) authenticates via the `HttpOnly; SameSite=Strict` `coordinatordb_playground` session cookie issued on session creation.
+
+## Visual Plan Explorer
+
+The built-in **Visual Plan Explorer** turns structured JSON plans from [`EXPLAIN (ANALYZE, FORMAT JSON)` and `EXPLAIN (FORMAT JSON)`](../sql/statements/explain.mdx#json-output-format-json) into an interactive operator tree—no external profiling tools required.
+
+- **Instant hotspot detection**: operators are color-coded by their `self_pct` share of total execution time, alongside a top summary bar for planning time, execution time, peak RAM, spill bytes/runs, and remote I/O (or cluster exchange volume).
+- **Execution badges**: highlights fused `[fast-path]` operators, `[!]` cardinality misestimates (`actual_rows` vs `estimated_rows`), and multi-worker `Parallel` CPU vs wall-clock ratios.
+- **Deep node inspector**: select any operator to view its `Pruning` (`parts` and `granules` skipped by partition, PK, skipping index, runtime filter, and `PREWHERE`), compressed vs uncompressed I/O, local and S3/R2 remote cache hit rates, vector/text search rounds, and runtime filter notes.
+- **Distributed cluster view**: for multi-shard profiles (`"mode": "distributed"`), renders execution waves, exchange routing, per-shard latency bars, and `[SKEW WARNING]` badges.
+- **No extra setup**: works over the existing Playground and HTTP SQL endpoints using the same authentication rules.
 
 ## Configuration
 

@@ -17,8 +17,8 @@ use coordinator_columns::ColumnBuffer;
 use coordinator_files::FileStore;
 use coordinator_memory::MemoryTracker;
 use coordinator_storage::{
-    AddressedRows, OwnedTextScan, OwnedVectorScan, RowAddress, ScanCursor, ScanMorsels,
-    VectorAddress, VectorCandidate, VectorCandidateCursor, VectorMaterialization,
+    AddressedRows, OwnedTextScan, OwnedVectorScan, RowAddress, ScanCursor, ScanMetrics,
+    ScanMorsels, VectorAddress, VectorCandidate, VectorCandidateCursor, VectorMaterialization,
     VectorScanMorsels,
 };
 use coordinator_types::{
@@ -593,9 +593,12 @@ pub struct MemoryVectorMorsels {
     single_precision: bool,
     probe: OwnedVectorScan,
     max_block_rows: u64,
+    metrics: Option<Arc<ScanMetrics>>,
+    first_round: bool,
 }
 
 impl MemoryVectorMorsels {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         files: &dyn FileStore,
         table: &TableDef,
@@ -603,6 +606,7 @@ impl MemoryVectorMorsels {
         version: Arc<Version>,
         read: Arc<[ReadColumn]>,
         probe: OwnedVectorScan,
+        metrics: Option<Arc<ScanMetrics>>,
     ) -> Result<Option<Self>> {
         let Some(index) = table
             .skipping_indexes()
@@ -645,6 +649,18 @@ impl MemoryVectorMorsels {
             let idx = cache.vector_for(files, table.storage.table_id, block, index, column_name)?;
             indexes.push(Some(idx));
         }
+        let first_round = if let Some(m) = &metrics {
+            let prev = m
+                .search_rounds
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if prev == 0 {
+                m.add_parts_total(blocks.len() as u64);
+            }
+            m.set_search_strategy(if probe.exact { "exact" } else { "hnsw" });
+            prev == 0
+        } else {
+            false
+        };
         Ok(Some(Self {
             version,
             blocks,
@@ -656,6 +672,8 @@ impl MemoryVectorMorsels {
             single_precision,
             probe,
             max_block_rows,
+            metrics,
+            first_round,
         }))
     }
 }
@@ -675,6 +693,7 @@ impl ScanMorsels for MemoryVectorMorsels {
             read: Arc::clone(&self.read),
             layout: None,
             width: self.width,
+            metrics: self.metrics.clone(),
         }))
     }
 }
@@ -696,6 +715,7 @@ impl VectorScanMorsels for MemoryVectorMorsels {
         };
         let removed = block_ref.removed.as_deref();
         let mut candidates = Vec::new();
+        let examined: u64;
         if self.probe.exact {
             candidates.reserve(block_ref.live() as usize);
             for row in 0..block_ref.block.rows {
@@ -712,10 +732,12 @@ impl VectorScanMorsels for MemoryVectorMorsels {
                     row: filter_row,
                 });
             }
+            examined = candidates.len() as u64;
         } else {
             let fetch = self.probe.candidates.min(block_ref.block.rows) as usize;
             let ef = (self.probe.expansion_search as usize).max(fetch);
             let keys = index.search(&self.reference, fetch, ef)?;
+            examined = keys.len() as u64;
             candidates.reserve(keys.len());
             for row in keys {
                 if row >= block_ref.block.rows || removed.is_some_and(|m| m.contains(row)) {
@@ -732,7 +754,19 @@ impl VectorScanMorsels for MemoryVectorMorsels {
                 });
             }
         }
-        let _ = self.def;
+        if let Some(m) = &self.metrics {
+            if self.first_round {
+                m.add_parts_read(1);
+            }
+            let rescored = candidates.len() as u64;
+            m.add_search_candidates(examined);
+            m.add_search_rescored(rescored);
+            m.add_rows_scanned(rescored);
+            let vec_bytes = rescored
+                .saturating_mul(self.def.dimensions as u64)
+                .saturating_mul(index.scalar.size() as u64);
+            m.add_bytes_uncompressed(vec_bytes);
+        }
         Ok(Box::new(VecCandidateCursor {
             items: candidates.into_iter(),
         }))
@@ -750,13 +784,23 @@ impl VectorScanMorsels for MemoryVectorMorsels {
             .iter()
             .filter(|c| columns.is_empty() || columns.contains(&c.position))
             .collect();
+        let mut mat_bytes = 0u64;
+        let track_bytes = self.metrics.is_some();
         for &address in addresses {
             let block_ref = self
                 .blocks
                 .get(address.part)
                 .ok_or_else(|| Error::internal("memory materialize block out of bounds"))?;
             let row = materialize_row(block_ref, address.row, &selected, self.width)?;
+            if track_bytes && block_ref.block.rows > 0 {
+                mat_bytes = mat_bytes.saturating_add(block_ref.block.bytes / block_ref.block.rows);
+            }
             rows.push((address, row));
+        }
+        if let Some(m) = &self.metrics
+            && mat_bytes > 0
+        {
+            m.add_bytes_uncompressed(mat_bytes);
         }
         let _ = &self.version;
         Ok(Box::new(VecAddressedRows {
@@ -764,7 +808,11 @@ impl VectorScanMorsels for MemoryVectorMorsels {
         }))
     }
 
-    fn rows_after_filter(&self, _rows: u64) {}
+    fn rows_after_filter(&self, rows: u64) {
+        if let Some(m) = &self.metrics {
+            m.add_search_after_filter(rows);
+        }
+    }
 
     fn next_candidate_limit(&self) -> Option<u64> {
         if self.probe.exact || self.probe.candidates >= self.max_block_rows {
@@ -991,9 +1039,9 @@ impl MemoryTextIndex {
         stats: &CorpusStats,
         removed: Option<&RoaringTreemap>,
         top_k: Option<usize>,
-    ) -> Result<Vec<(u64, f64)>> {
+    ) -> Result<(Vec<(u64, f64)>, u64)> {
         if stats.documents == 0 || self.doc_lengths.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         }
         let parsed = self.parse(query)?;
         let mut term_set = BTreeSet::new();
@@ -1024,21 +1072,25 @@ impl MemoryTextIndex {
             && !query.contains("NOT")
         {
             let (Some(tid), idf) = query_terms[0] else {
-                return Ok(Vec::new());
+                return Ok((Vec::new(), 0));
             };
             let list = &self.postings[tid as usize];
-            return Ok(collect_scores(
-                list.iter().filter_map(|&(row, tf)| {
-                    if removed.is_some_and(|m| m.contains(row as u64)) {
-                        return None;
-                    }
-                    let dl = self.doc_lengths[row as usize] as f64;
-                    let norm = 1.0 - b + b * dl / average;
-                    let tf_f = tf as f64;
-                    let score = idf * tf_f * (k1 + 1.0) / (tf_f + k1 * norm);
-                    Some((row as u64, score))
-                }),
-                top_k,
+            let examined = list.len() as u64;
+            return Ok((
+                collect_scores(
+                    list.iter().filter_map(|&(row, tf)| {
+                        if removed.is_some_and(|m| m.contains(row as u64)) {
+                            return None;
+                        }
+                        let dl = self.doc_lengths[row as usize] as f64;
+                        let norm = 1.0 - b + b * dl / average;
+                        let tf_f = tf as f64;
+                        let score = idf * tf_f * (k1 + 1.0) / (tf_f + k1 * norm);
+                        Some((row as u64, score))
+                    }),
+                    top_k,
+                ),
+                examined,
             ));
         }
 
@@ -1050,7 +1102,7 @@ impl MemoryTextIndex {
             let mut lists: Vec<(&[(u32, u32)], f64)> = Vec::with_capacity(query_terms.len());
             for &(opt_tid, idf) in &query_terms {
                 let Some(tid) = opt_tid else {
-                    return Ok(Vec::new());
+                    return Ok((Vec::new(), 0));
                 };
                 lists.push((&self.postings[tid as usize], idf));
             }
@@ -1092,7 +1144,8 @@ impl MemoryTextIndex {
                     scored.push((row as u64, total));
                 }
             }
-            return Ok(collect_scores(scored.into_iter(), top_k));
+            let examined = scored.len() as u64;
+            return Ok((collect_scores(scored.into_iter(), top_k), examined));
         }
 
         // General path (phrases, OR, NOT, nested Boolean): use Tantivy's pre-warmed searcher.
@@ -1107,6 +1160,7 @@ impl MemoryTextIndex {
             .map_err(tantivy_error)?;
         matched_rows.sort_unstable();
         matched_rows.dedup();
+        let examined = matched_rows.len() as u64;
 
         // Advance per-term posting cursors linearly across the sorted matched rows.
         let mut cursors = vec![0usize; query_terms.len()];
@@ -1137,7 +1191,7 @@ impl MemoryTextIndex {
             }
             Some((row as u64, total))
         });
-        Ok(collect_scores(iter, top_k))
+        Ok((collect_scores(iter, top_k), examined))
     }
 
     fn to_bytes(&self) -> Result<Vec<u8>> {
@@ -1473,9 +1527,12 @@ pub struct MemoryTextMorsels {
     read: Arc<[ReadColumn]>,
     width: usize,
     probe: OwnedTextScan,
+    metrics: Option<Arc<ScanMetrics>>,
+    first_round: bool,
 }
 
 impl MemoryTextMorsels {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         files: &dyn FileStore,
         table: &TableDef,
@@ -1483,6 +1540,7 @@ impl MemoryTextMorsels {
         version: Arc<Version>,
         read: Arc<[ReadColumn]>,
         probe: OwnedTextScan,
+        metrics: Option<Arc<ScanMetrics>>,
     ) -> Result<Option<Self>> {
         let Some(index) = table
             .skipping_indexes()
@@ -1518,6 +1576,18 @@ impl MemoryTextMorsels {
             }
             indexes.push(Some(idx));
         }
+        let first_round = if let Some(m) = &metrics {
+            let prev = m
+                .search_rounds
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if prev == 0 {
+                m.add_parts_total(blocks.len() as u64);
+            }
+            m.set_search_strategy("bm25");
+            prev == 0
+        } else {
+            false
+        };
         Ok(Some(Self {
             version,
             blocks,
@@ -1526,6 +1596,8 @@ impl MemoryTextMorsels {
             read,
             width: table.columns.len(),
             probe,
+            metrics,
+            first_round,
         }))
     }
 }
@@ -1545,6 +1617,7 @@ impl ScanMorsels for MemoryTextMorsels {
             read: Arc::clone(&self.read),
             layout: None,
             width: self.width,
+            metrics: self.metrics.clone(),
         }))
     }
 }
@@ -1569,7 +1642,7 @@ impl VectorScanMorsels for MemoryTextMorsels {
         } else {
             None
         };
-        let scores = index.search(
+        let (scores, examined) = index.search(
             &self.probe.query,
             &self.stats,
             block_ref.removed.as_deref(),
@@ -1584,6 +1657,20 @@ impl VectorScanMorsels for MemoryTextMorsels {
                 distance: score,
                 row: filter_row,
             });
+        }
+        if let Some(m) = &self.metrics {
+            if self.first_round {
+                m.add_parts_read(1);
+            }
+            let rescored = candidates.len() as u64;
+            m.add_search_candidates(examined);
+            m.add_search_rescored(rescored);
+            m.add_rows_scanned(rescored);
+            if block_ref.block.rows > 0 && rescored > 0 {
+                let approx_bytes = ((u128::from(block_ref.block.bytes) * u128::from(rescored))
+                    / u128::from(block_ref.block.rows)) as u64;
+                m.add_bytes_uncompressed(approx_bytes);
+            }
         }
         Ok(Box::new(VecCandidateCursor {
             items: candidates.into_iter(),
@@ -1602,13 +1689,23 @@ impl VectorScanMorsels for MemoryTextMorsels {
             .iter()
             .filter(|c| columns.is_empty() || columns.contains(&c.position))
             .collect();
+        let mut mat_bytes = 0u64;
+        let track_bytes = self.metrics.is_some();
         for &address in addresses {
             let block_ref = self
                 .blocks
                 .get(address.part)
                 .ok_or_else(|| Error::internal("memory text materialize block out of bounds"))?;
             let row = materialize_row(block_ref, address.row, &selected, self.width)?;
+            if track_bytes && block_ref.block.rows > 0 {
+                mat_bytes = mat_bytes.saturating_add(block_ref.block.bytes / block_ref.block.rows);
+            }
             rows.push((address, row));
+        }
+        if let Some(m) = &self.metrics
+            && mat_bytes > 0
+        {
+            m.add_bytes_uncompressed(mat_bytes);
         }
         let _ = &self.version;
         Ok(Box::new(VecAddressedRows {
@@ -1616,7 +1713,11 @@ impl VectorScanMorsels for MemoryTextMorsels {
         }))
     }
 
-    fn rows_after_filter(&self, _rows: u64) {}
+    fn rows_after_filter(&self, rows: u64) {
+        if let Some(m) = &self.metrics {
+            m.add_search_after_filter(rows);
+        }
+    }
 
     fn materialization_granules(&self, addresses: &[VectorAddress]) -> u64 {
         let mut granules = BTreeSet::new();
@@ -1690,6 +1791,7 @@ struct SingleBlockCursor {
     read: Arc<[ReadColumn]>,
     layout: Option<BlockLayout>,
     width: usize,
+    metrics: Option<Arc<ScanMetrics>>,
 }
 
 impl ScanCursor for SingleBlockCursor {
@@ -1697,6 +1799,12 @@ impl ScanCursor for SingleBlockCursor {
         while self.row < self.block.block.rows {
             let row = self.row;
             self.row += 1;
+            if let Some(m) = &self.metrics
+                && row == 0
+            {
+                m.add_parts_read(1);
+                m.add_bytes_uncompressed(self.block.block.bytes);
+            }
             if self
                 .block
                 .removed
@@ -1704,6 +1812,9 @@ impl ScanCursor for SingleBlockCursor {
                 .is_some_and(|m| m.contains(row))
             {
                 continue;
+            }
+            if let Some(m) = &self.metrics {
+                m.add_rows_scanned(1);
             }
             if self.layout.is_none() {
                 self.layout = Some(BlockLayout::of(&self.block.block.schema, &self.read)?);

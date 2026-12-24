@@ -527,6 +527,9 @@ impl FileStore for RecoveryFiles {
     fn storage_cache_stats(&self) -> Vec<StorageCacheStats> {
         self.inner.storage_cache_stats()
     }
+    fn remote_io_counters(&self) -> Option<crate::RemoteIoCounters> {
+        self.inner.remote_io_counters()
+    }
     fn drop_storage_cache(&self, disk: Option<&str>) -> Result<u64> {
         self.inner.drop_storage_cache(disk)
     }

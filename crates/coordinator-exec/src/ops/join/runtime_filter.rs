@@ -15,9 +15,10 @@ use std::sync::Arc;
 
 use coordinator_columns::{CodesView, Column, ColumnView, RowSelection};
 use coordinator_plan::RuntimeFilterProducer;
-use coordinator_storage::RuntimeFilterBuilder;
+use coordinator_storage::{RuntimeFilter, RuntimeFilterBuilder};
 use coordinator_types::{Collation, DataType, Value, bf16_to_f32, f16_to_f64};
 
+use crate::profile::ProfileNode;
 use crate::runtime::{Runtime, RuntimeFilterRegistry};
 
 struct ProducerEntry {
@@ -39,6 +40,7 @@ struct ProducerEntry {
 pub(super) struct JoinRuntimeFilters {
     registry: Arc<RuntimeFilterRegistry>,
     entries: Vec<ProducerEntry>,
+    profile_node: Option<Arc<ProfileNode>>,
     published: bool,
 }
 
@@ -49,8 +51,15 @@ impl JoinRuntimeFilters {
             return;
         }
         let registry = rt.runtime_filters();
+        let profile_node = rt.profiler().and_then(|p| p.current_node());
         for producer in producers {
             registry.bypass(producer.id.0, producer.key_type.clone());
+            if let Some(node) = &profile_node {
+                node.set_runtime_filter_note(
+                    producer.id.0,
+                    format!("RuntimeFilter #{}: bypassed", producer.id.0),
+                );
+            }
         }
     }
 
@@ -73,6 +82,7 @@ impl JoinRuntimeFilters {
             return Self {
                 registry,
                 entries: Vec::new(),
+                profile_node: None,
                 published: true,
             };
         }
@@ -85,9 +95,11 @@ impl JoinRuntimeFilters {
             return Self {
                 registry,
                 entries: Vec::new(),
+                profile_node: None,
                 published: true,
             };
         }
+        let profile_node = rt.profiler().and_then(|p| p.current_node());
         let max_bytes = usize::try_from(settings.runtime_filter_max_bytes).unwrap_or(usize::MAX);
         let memory = rt.memory();
         let mut entries = Vec::with_capacity(producers.len());
@@ -122,6 +134,7 @@ impl JoinRuntimeFilters {
         Self {
             registry,
             entries,
+            profile_node,
             published: false,
         }
     }
@@ -226,9 +239,21 @@ impl JoinRuntimeFilters {
             match entry.builder {
                 Some(builder) => {
                     let filter = builder.build(entry.id);
+                    if let Some(node) = &self.profile_node {
+                        node.set_runtime_filter_note(
+                            entry.id,
+                            format_runtime_filter_summary(&filter),
+                        );
+                    }
                     self.registry.publish(Arc::new(filter));
                 }
                 None => {
+                    if let Some(node) = &self.profile_node {
+                        node.set_runtime_filter_note(
+                            entry.id,
+                            format!("RuntimeFilter #{}: bypassed", entry.id),
+                        );
+                    }
                     self.registry.bypass(entry.id, entry.key_type);
                 }
             }
@@ -242,8 +267,59 @@ impl Drop for JoinRuntimeFilters {
             return;
         }
         for entry in self.entries.drain(..) {
+            if let Some(node) = &self.profile_node {
+                node.set_runtime_filter_note(
+                    entry.id,
+                    format!("RuntimeFilter #{}: bypassed", entry.id),
+                );
+            }
             self.registry.bypass(entry.id, entry.key_type);
         }
+    }
+}
+
+fn format_runtime_filter_summary(filter: &RuntimeFilter) -> String {
+    let id = filter.id();
+    let Some(data) = filter.data() else {
+        return format!("RuntimeFilter #{id}: bypassed");
+    };
+    let keys = data.distinct_count();
+    if let Some(bloom) = data.bloom() {
+        format!(
+            "RuntimeFilter #{id}: {keys} keys ({} Bloom)",
+            format_compact_bytes(bloom.byte_size() as u64)
+        )
+    } else if data.small_set().is_some() {
+        format!("RuntimeFilter #{id}: {keys} keys (exact set)")
+    } else {
+        format!("RuntimeFilter #{id}: {keys} keys (min/max)")
+    }
+}
+
+fn format_compact_bytes(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * 1024 * 1024;
+    if bytes >= GIB {
+        if bytes.is_multiple_of(GIB) {
+            format!("{} GiB", bytes / GIB)
+        } else {
+            format!("{:.2} GiB", bytes as f64 / GIB as f64)
+        }
+    } else if bytes >= MIB {
+        if bytes.is_multiple_of(MIB) {
+            format!("{} MiB", bytes / MIB)
+        } else {
+            format!("{:.2} MiB", bytes as f64 / MIB as f64)
+        }
+    } else if bytes >= KIB {
+        if bytes.is_multiple_of(KIB) {
+            format!("{} KiB", bytes / KIB)
+        } else {
+            format!("{:.2} KiB", bytes as f64 / KIB as f64)
+        }
+    } else {
+        format!("{bytes} B")
     }
 }
 

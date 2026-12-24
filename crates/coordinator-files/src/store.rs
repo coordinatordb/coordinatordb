@@ -243,6 +243,52 @@ pub struct StorageCacheStats {
 }
 
 /**
+ * Lightweight lock-free snapshot of cumulative remote object-store read counters and
+ * local block cache hits/misses across all object disks backing a [`FileStore`].
+ */
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RemoteIoCounters {
+    /** Cumulative remote HTTP/API read requests (GET / Range GET / HEAD). */
+    pub requests: u64,
+    /** Cumulative bytes read from remote object storage. */
+    pub bytes_read: u64,
+    /** Cumulative local block cache hits for remote blobs. */
+    pub cache_hits: u64,
+    /** Cumulative local block cache misses for remote blobs. */
+    pub cache_misses: u64,
+}
+
+impl RemoteIoCounters {
+    /** Saturating element-wise difference (`self - earlier`). */
+    #[inline]
+    pub const fn saturating_sub(self, earlier: Self) -> Self {
+        Self {
+            requests: self.requests.saturating_sub(earlier.requests),
+            bytes_read: self.bytes_read.saturating_sub(earlier.bytes_read),
+            cache_hits: self.cache_hits.saturating_sub(earlier.cache_hits),
+            cache_misses: self.cache_misses.saturating_sub(earlier.cache_misses),
+        }
+    }
+
+    /** Saturating element-wise sum (`self + other`). */
+    #[inline]
+    pub const fn saturating_add(self, other: Self) -> Self {
+        Self {
+            requests: self.requests.saturating_add(other.requests),
+            bytes_read: self.bytes_read.saturating_add(other.bytes_read),
+            cache_hits: self.cache_hits.saturating_add(other.cache_hits),
+            cache_misses: self.cache_misses.saturating_add(other.cache_misses),
+        }
+    }
+
+    /** Return `true` when all four counters are zero. */
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.requests == 0 && self.bytes_read == 0 && self.cache_hits == 0 && self.cache_misses == 0
+    }
+}
+
+/**
  * Compact, secret-free pointer to an immutable remote blob stored in S3/R2, used for
  * zero-copy shared-bucket replication and online bootstrap between primary and replicas.
  */
@@ -709,6 +755,14 @@ pub trait FileStore: Send + Sync {
     /** Live cache & remote I/O statistics across all object disks in this store. */
     fn storage_cache_stats(&self) -> Vec<StorageCacheStats> {
         Vec::new()
+    }
+
+    /**
+     * Lightweight atomic snapshot of cumulative remote object-store read counters and
+     * local block cache hits/misses, or `None` when this store has no remote object disks.
+     */
+    fn remote_io_counters(&self) -> Option<RemoteIoCounters> {
+        None
     }
 
     /** Evict cached blocks for `disk` (or every object disk when `None`), returning evicted bytes. */

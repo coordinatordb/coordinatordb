@@ -807,4 +807,314 @@ mod tests {
         assert_eq!(table.scan(rctx, &empty_req).unwrap().count().unwrap(), 0);
         assert!(table.parallel_scan(rctx, &empty_req, 15).unwrap().is_none());
     }
+
+    #[test]
+    fn memory_scan_metrics_track_sequential_parallel_and_search() {
+        use coordinator_storage::{ScanMetrics, TextScan, VectorScan};
+
+        let files: Arc<dyn FileStore> = Arc::new(MemFiles::new());
+        let engine = MemoryEngine::new();
+        let def = sample_def();
+        let state = EngineState::new(Arc::clone(&files));
+
+        // Insert 2 blocks of 40 rows each (80 rows total).
+        for batch in 0..2u64 {
+            let table = engine.open_table(&state, &def, &[]).unwrap();
+            let rctx = ReadCtx::new(&files);
+            for i in (batch * 40)..((batch + 1) * 40) {
+                let tag = if i % 4 == 0 { "hot" } else { "cold" };
+                table
+                    .append(
+                        rctx,
+                        vec![
+                            Value::UInt64(i),
+                            Value::string(tag.as_bytes()),
+                            Value::Int64(i as i64),
+                            Value::string(format!("val-{i}").as_bytes()),
+                        ],
+                    )
+                    .unwrap();
+            }
+            let mut wctx = WriteCtx::new(&files);
+            table.prepare_statement(&mut wctx).unwrap();
+            table.finish_statement(&mut wctx).unwrap();
+        }
+
+        let table = engine.open_table(&state, &def, &[]).unwrap();
+        let rctx = ReadCtx::new(&files);
+        let schema = Arc::new(BlockSchema::new(
+            def.columns
+                .iter()
+                .map(|c| c.data_type.clone())
+                .collect::<Vec<_>>(),
+        ));
+
+        // 1. Sequential block scan with runtime filter: 2 blocks, 80 rows scanned, 60 pruned.
+        let memory = MemoryTracker::unlimited();
+        let rf = Arc::new(RuntimeFilter::new(1, DataType::String));
+        let mut builder =
+            RuntimeFilterBuilder::new(DataType::String, DEFAULT_RUNTIME_FILTER_MAX_BYTES, &memory);
+        builder.insert_bytes(b"hot");
+        assert!(builder.finish_into(&rf));
+        let bindings = [RuntimeFilterBinding {
+            column: 1,
+            filter: Arc::clone(&rf),
+        }];
+
+        let seq_metrics = Arc::new(ScanMetrics::new());
+        let seq_req = ScanRequest {
+            columns: Some(&[0, 3]),
+            runtime_filters: &bindings,
+            metrics: Some(&seq_metrics),
+            ..ScanRequest::default()
+        };
+        let mut cur = table.scan(rctx, &seq_req).unwrap();
+        let mut seq_rows = 0usize;
+        while let Some(block) = cur.next_block(&schema).unwrap() {
+            seq_rows += block.rows();
+        }
+        assert_eq!(seq_rows, 20);
+        let snap = seq_metrics.snapshot();
+        assert_eq!(snap.parts_total, 2);
+        assert_eq!(snap.parts_read, 2);
+        assert_eq!(snap.rows_scanned, 80);
+        assert_eq!(snap.rows_pruned_runtime_filter, 60);
+        assert!(snap.bytes_uncompressed > 0);
+
+        // 2. Parallel scan with morsel split smaller than block size: no double counting of parts_read.
+        let par_metrics = Arc::new(ScanMetrics::new());
+        let par_req = ScanRequest {
+            columns: Some(&[0, 3]),
+            runtime_filters: &bindings,
+            metrics: Some(&par_metrics),
+            ..ScanRequest::default()
+        };
+        let morsels = table.parallel_scan(rctx, &par_req, 15).unwrap().unwrap();
+        assert!(morsels.len() > 2);
+        let mut par_rows = 0usize;
+        for m in 0..morsels.len() {
+            let mut cur = morsels.open(m).unwrap();
+            while let Some(block) = cur.next_block(&schema).unwrap() {
+                par_rows += block.rows();
+            }
+        }
+        assert_eq!(par_rows, 20);
+        let psnap = par_metrics.snapshot();
+        assert_eq!(psnap.parts_total, 2);
+        assert_eq!(psnap.parts_read, 2);
+        assert_eq!(psnap.rows_scanned, 80);
+        assert_eq!(psnap.rows_pruned_runtime_filter, 60);
+        assert!(psnap.bytes_uncompressed > 0);
+
+        // 3. Empty runtime filter on sequential scan reports parts_pruned_runtime_filter.
+        let empty_rf = Arc::new(RuntimeFilter::new(2, DataType::UInt64));
+        let empty_b =
+            RuntimeFilterBuilder::new(DataType::UInt64, DEFAULT_RUNTIME_FILTER_MAX_BYTES, &memory);
+        assert!(empty_b.finish_into(&empty_rf));
+        let empty_bindings = [RuntimeFilterBinding {
+            column: 0,
+            filter: empty_rf,
+        }];
+        let empty_metrics = Arc::new(ScanMetrics::new());
+        let empty_req = ScanRequest {
+            runtime_filters: &empty_bindings,
+            metrics: Some(&empty_metrics),
+            ..ScanRequest::default()
+        };
+        assert_eq!(table.scan(rctx, &empty_req).unwrap().count().unwrap(), 0);
+        let esnap = empty_metrics.snapshot();
+        assert_eq!(esnap.parts_total, 2);
+        assert_eq!(esnap.parts_read, 0);
+        assert_eq!(esnap.parts_pruned_runtime_filter, 2);
+
+        // 4. In-memory vector (HNSW & exact) and full-text (BM25) search metrics.
+        let sql = "CREATE TABLE mem_search ( \
+            id UInt64, \
+            body String, \
+            emb Array(Float32), \
+            INDEX idx_vec emb TYPE vector_similarity('hnsw', 'l2_distance', 2), \
+            INDEX idx_txt body TYPE full_text('simple') \
+        ) ENGINE = Memory";
+        let ast = coordinator_sql::parse(sql).unwrap();
+        let coordinator_sql::Statement::CreateTable(create) =
+            ast.statements.into_iter().next().unwrap()
+        else {
+            panic!("expected CreateTable");
+        };
+        struct TestInference;
+        impl coordinator_catalog::ColumnTypeInference for TestInference {
+            fn expression_type(
+                &self,
+                table: &TableDef,
+                _untyped: &[usize],
+                expr: coordinator_catalog::ColumnExpression<'_>,
+            ) -> coordinator_types::Result<Option<DataType>> {
+                let inner = match expr {
+                    coordinator_catalog::ColumnExpression::Default(e)
+                    | coordinator_catalog::ColumnExpression::Generated(e)
+                    | coordinator_catalog::ColumnExpression::IndexKey(e) => e,
+                };
+                if let coordinator_sql::Expr::Column { name, .. } = inner {
+                    Ok(table
+                        .columns
+                        .iter()
+                        .find(|c| c.name == *name)
+                        .map(|c| c.data_type.clone()))
+                } else {
+                    Ok(None)
+                }
+            }
+            fn default_value(
+                &self,
+                _table: &TableDef,
+                _expr: &coordinator_sql::Expr,
+                _ty: &DataType,
+            ) -> coordinator_types::Result<Option<Value>> {
+                Ok(None)
+            }
+            fn check_aggregate_states(&self, _ty: &DataType) -> coordinator_types::Result<()> {
+                Ok(())
+            }
+        }
+        let mut search_def =
+            coordinator_catalog::table_def_from_ast(&create, Some(&TestInference)).unwrap();
+        search_def.storage.table_id = 78;
+
+        for batch in 0..2u64 {
+            let t = engine.open_table(&state, &search_def, &[]).unwrap();
+            for i in (batch * 10)..((batch + 1) * 10) {
+                let text = if i % 2 == 0 {
+                    format!("rust database engine doc {i}")
+                } else {
+                    format!("unrelated article {i}")
+                };
+                t.append(
+                    rctx,
+                    vec![
+                        Value::UInt64(i),
+                        Value::string(text.as_bytes()),
+                        Value::Array(
+                            vec![Value::Float64(i as f64), Value::Float64((i * 2) as f64)].into(),
+                        ),
+                    ],
+                )
+                .unwrap();
+            }
+            let mut wctx = WriteCtx::new(&files);
+            t.prepare_statement(&mut wctx).unwrap();
+            t.finish_statement(&mut wctx).unwrap();
+        }
+
+        let search_table = engine.open_table(&state, &search_def, &[]).unwrap();
+        let vec_idx_id = search_def
+            .skipping_indexes()
+            .iter()
+            .find(|i| i.name == "idx_vec")
+            .unwrap()
+            .id;
+        let txt_idx_id = search_def
+            .skipping_indexes()
+            .iter()
+            .find(|i| i.name == "idx_txt")
+            .unwrap()
+            .id;
+
+        // HNSW search metrics.
+        let query_vec = Value::Array(vec![Value::Float64(1.0), Value::Float64(2.0)].into());
+        let query_ty = DataType::Array(Arc::new(DataType::Float32));
+        let vec_metrics = Arc::new(ScanMetrics::new());
+        let vec_req = ScanRequest {
+            vector: Some(VectorScan {
+                index: vec_idx_id,
+                reference: &query_vec,
+                reference_type: &query_ty,
+                candidates: 5,
+                expansion_search: 16,
+                exact: false,
+            }),
+            metrics: Some(&vec_metrics),
+            ..ScanRequest::default()
+        };
+        let vmorsels = search_table
+            .parallel_vector_scan(rctx, &vec_req, 100)
+            .unwrap()
+            .unwrap();
+        let mut total_hits = 0u64;
+        for m in 0..vmorsels.len() {
+            let mut cur = vmorsels.open_candidates(m, &[], &memory).unwrap();
+            while cur.next_candidate().unwrap().is_some() {
+                total_hits += 1;
+            }
+        }
+        vmorsels.rows_after_filter(total_hits);
+        let vsnap = vec_metrics.snapshot();
+        assert_eq!(vsnap.parts_total, 2);
+        assert_eq!(vsnap.parts_read, 2);
+        assert_eq!(vsnap.search_rounds, 1);
+        assert_eq!(vsnap.search_strategy.as_deref(), Some("hnsw"));
+        assert!(vsnap.search_candidates >= 5);
+        assert_eq!(vsnap.search_rescored, total_hits);
+        assert_eq!(vsnap.search_after_filter, total_hits);
+        assert!(vsnap.bytes_uncompressed > 0);
+
+        // Exact vector search metrics.
+        let exact_metrics = Arc::new(ScanMetrics::new());
+        let exact_req = ScanRequest {
+            vector: Some(VectorScan {
+                index: vec_idx_id,
+                reference: &query_vec,
+                reference_type: &query_ty,
+                candidates: 5,
+                expansion_search: 16,
+                exact: true,
+            }),
+            metrics: Some(&exact_metrics),
+            ..ScanRequest::default()
+        };
+        let emorsels = search_table
+            .parallel_vector_scan(rctx, &exact_req, 100)
+            .unwrap()
+            .unwrap();
+        for m in 0..emorsels.len() {
+            let mut cur = emorsels.open_candidates(m, &[], &memory).unwrap();
+            while cur.next_candidate().unwrap().is_some() {}
+        }
+        let exsnap = exact_metrics.snapshot();
+        assert_eq!(exsnap.search_strategy.as_deref(), Some("exact"));
+        assert_eq!(exsnap.search_candidates, 20);
+        assert_eq!(exsnap.search_rescored, 20);
+
+        // BM25 full-text search metrics.
+        let txt_metrics = Arc::new(ScanMetrics::new());
+        let txt_req = ScanRequest {
+            text: Some(TextScan {
+                index: txt_idx_id,
+                query: "database",
+                candidates: 5,
+            }),
+            metrics: Some(&txt_metrics),
+            ..ScanRequest::default()
+        };
+        let tmorsels = search_table
+            .parallel_vector_scan(rctx, &txt_req, 100)
+            .unwrap()
+            .unwrap();
+        let mut txt_hits = 0u64;
+        for m in 0..tmorsels.len() {
+            let mut cur = tmorsels.open_candidates(m, &[], &memory).unwrap();
+            while cur.next_candidate().unwrap().is_some() {
+                txt_hits += 1;
+            }
+        }
+        tmorsels.rows_after_filter(txt_hits);
+        let tsnap = txt_metrics.snapshot();
+        assert_eq!(tsnap.parts_total, 2);
+        assert_eq!(tsnap.parts_read, 2);
+        assert_eq!(tsnap.search_rounds, 1);
+        assert_eq!(tsnap.search_strategy.as_deref(), Some("bm25"));
+        assert_eq!(tsnap.search_candidates, 10);
+        assert_eq!(tsnap.search_rescored, txt_hits);
+        assert_eq!(tsnap.search_after_filter, txt_hits);
+        assert!(tsnap.bytes_uncompressed > 0);
+    }
 }

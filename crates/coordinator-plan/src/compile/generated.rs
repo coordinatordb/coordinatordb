@@ -404,6 +404,7 @@ fn collect_tables(node: &PlanNode, out: &mut Vec<(DatabaseId, String)>) {
             collect_tables(&setop.left, out);
             collect_tables(&setop.right, out);
         }
+        PlanNode::ExplainAnalyze(ea) => collect_tables(&ea.inner, out),
         // Leaves that read no base table directly, or reference tables via the plan's
         // side tables (CTE bodies / subqueries) the caller walks separately.
         PlanNode::Values { .. }

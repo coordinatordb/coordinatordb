@@ -202,6 +202,7 @@ where
     let Some(ParallelScan {
         morsels,
         total_rows,
+        scan_metrics,
     }) = helper.morsels(
         leaf,
         rt,
@@ -227,6 +228,15 @@ where
         return Ok(None);
     };
     let threads = threads.min(morsels.len());
+    let profile_node = rt.profiler().and_then(|p| p.current_node());
+    if let Some(node) = &profile_node {
+        if let Some(metrics) = scan_metrics {
+            node.attach_scan_metrics_if_empty(metrics);
+        }
+        if threads > 1 {
+            node.worker_count.fetch_max(threads as u64, Atomic::Relaxed);
+        }
+    }
     let segment = Arc::new(segment);
     let session = rt.worker_session();
     let process = rt.query_status();
@@ -254,9 +264,11 @@ where
             let failed_at = Arc::clone(&failed_at);
             let init = Arc::clone(&init);
             let step = Arc::clone(&step);
+            let profile_node = (threads > 1).then(|| profile_node.clone()).flatten();
             let range_start = worker_id * total_morsels / threads;
             let range_end = (worker_id + 1) * total_morsels / threads;
             crate::pipeline::Processor::new(Vec::new(), move || {
+                let _cpu = crate::profile::WorkerCpuGuard::start(profile_node.as_ref());
                 let _thread = process.as_ref().map(QueryStatus::enter_thread);
                 let mut ctx = WorkerCtx::new(worker_id)
                     .with_session(&session)

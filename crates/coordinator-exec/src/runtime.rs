@@ -15,6 +15,7 @@ use coordinator_types::{DataType, Error, ErrorCode, Result, Row, Value, value_by
 use crate::corr_key::CorrCell;
 use crate::keys::CellKey;
 use crate::memory::{MemoryTracker, Reservation, row_bytes};
+use crate::profile::QueryProfiler;
 use crate::settings::QuerySettings;
 use crate::spill::SpillManager;
 
@@ -1173,6 +1174,8 @@ pub struct Runtime {
     session_last_sequence: Option<Value>,
     /** Whether persistent sequence mutations (`nextval`/`setval`) are currently blocked (`READ ONLY` tx or replica). */
     sequence_writes_blocked: bool,
+    /** Active execution profiler for `EXPLAIN ANALYZE`, or `None` for normal zero-overhead execution. */
+    profiler: Option<Arc<QueryProfiler>>,
 }
 
 impl Runtime {
@@ -1230,7 +1233,22 @@ impl Runtime {
             session_sequence_values: HashMap::new(),
             session_last_sequence: None,
             sequence_writes_blocked: false,
+            profiler: None,
         }
+    }
+
+    /** Attach or replace the active execution profiler (`EXPLAIN ANALYZE`), returning the previous one. */
+    pub fn set_profiler(
+        &mut self,
+        profiler: Option<Arc<QueryProfiler>>,
+    ) -> Option<Arc<QueryProfiler>> {
+        std::mem::replace(&mut self.profiler, profiler)
+    }
+
+    /** Active execution profiler, or `None` when profiling is disabled (zero-overhead path). */
+    #[inline]
+    pub fn profiler(&self) -> Option<&Arc<QueryProfiler>> {
+        self.profiler.as_ref()
     }
 
     /** Attach the shared persistent [`FileStore`] and its [`SequenceStateStore`] to this runtime. */
@@ -1574,6 +1592,7 @@ impl Runtime {
     pub fn finish_query(&mut self) {
         self.materialized_ctes.clear();
         self.runtime_filters.clear();
+        self.profiler = None;
         if let Some(guard) = self.process_guard.take() {
             guard.mark_all_data_sent();
             drop(guard);
@@ -1608,6 +1627,7 @@ impl Runtime {
         self.trigger_depth = 0;
         self.table_function_resources = None;
         self.system_user_scope = None;
+        self.profiler = None;
     }
 
     /** Share the running statement's input cache and memory with system-table view expansion. */
@@ -1881,7 +1901,12 @@ impl Runtime {
             return Ok(Arc::clone(manager));
         }
         let base = self.spill_root.clone().unwrap_or_else(std::env::temp_dir);
-        let manager = SpillManager::new(&base, self.memory(), self.statement_check())?;
+        let manager = SpillManager::new(
+            &base,
+            self.memory(),
+            self.statement_check(),
+            self.profiler.clone(),
+        )?;
         self.spill = Some(Arc::clone(&manager));
         Ok(manager)
     }

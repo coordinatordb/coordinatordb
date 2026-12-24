@@ -13,7 +13,7 @@ use coordinator_catalog::{SkippingIndex, SkippingIndexKind, TableDef};
 use coordinator_columns::{Block, BlockSchema, Column, ColumnBuffer};
 use coordinator_expr::EvalExpr;
 use coordinator_files::FileStore;
-use coordinator_storage::RowLocator;
+use coordinator_storage::{RowLocator, ScanMetrics};
 use coordinator_types::{
     CastMode, Caster, DataType, Error, Result, Row, TextIndexDef, Value, VectorIndexDef,
     vector_distance, vector_metric_uses_f32,
@@ -321,6 +321,38 @@ impl Segment {
         u64::from(self.meta.row_count).saturating_sub(self.tombstones.len())
     }
 
+    /**
+     * Estimate on-disk bytes read for `rows` of `requested_cols` in this segment.
+     *
+     * Only invoked when `ScanRequest::metrics` is `Some`.
+     */
+    pub fn estimate_column_bytes(
+        &self,
+        table: &TableDef,
+        requested_cols: Option<&[usize]>,
+        rows: u64,
+    ) -> u64 {
+        if rows == 0 || self.meta.row_count == 0 {
+            return 0;
+        }
+        let col_bytes: u64 = match requested_cols {
+            Some(cols) => cols
+                .iter()
+                .filter_map(|&idx| table.columns.get(idx))
+                .filter(|c| !c.is_virtual_generated())
+                .filter_map(|c| self.meta.columns.iter().find(|mc| mc.name == c.name))
+                .map(|mc| mc.bytes_on_disk)
+                .sum(),
+            None => self.meta.columns.iter().map(|mc| mc.bytes_on_disk).sum(),
+        };
+        let total_rows = u64::from(self.meta.row_count);
+        if rows >= total_rows {
+            col_bytes
+        } else {
+            ((u128::from(col_bytes) * u128::from(rows)) / u128::from(total_rows)) as u64
+        }
+    }
+
     /** Lazily open one column's disk file handles. */
     pub fn open_column(&self, seg_col: usize) -> Result<&OpenColumnFile> {
         let cell = self
@@ -616,6 +648,7 @@ impl Segment {
         single_segment: bool,
         shared_cutoff: Option<&SharedCosineCutoff>,
         allowed: Option<&RoaringBitmap>,
+        metrics: Option<&ScanMetrics>,
     ) -> Result<Vec<(u32, f64)>> {
         let Some(slot) = self.vector_indexes.get(&index_id) else {
             return Ok(Vec::new());
@@ -650,8 +683,13 @@ impl Segment {
                 let open = self.open_column(seg_col)?;
                 let mut raw_buf = Vec::new();
                 let mut scored = Vec::with_capacity(bm.len() as usize);
+                let mut raw_bytes = 0u64;
+                let track = metrics.is_some();
                 for doc_id in bm.iter() {
                     let (scalar, d) = open.read_raw_vector_at(doc_id, &mut raw_buf)?;
+                    if track {
+                        raw_bytes = raw_bytes.saturating_add(raw_buf.len() as u64);
+                    }
                     let dist = if use_f32 && scalar == VectorScalar::F32 {
                         exact_f32_distance_simd(vdef.metric, &raw_buf, &query_f32, query_norm_sq)
                     } else if !use_f32 && scalar == VectorScalar::F32 {
@@ -680,6 +718,17 @@ impl Segment {
                     };
                     if dist.is_finite() {
                         scored.push((doc_id, dist));
+                    }
+                }
+                if let Some(m) = metrics {
+                    record_vector_strategy(m, "prefilter");
+                    let n = bm.len();
+                    m.add_search_candidates(n);
+                    m.add_search_rescored(n);
+                    m.add_rows_scanned(n);
+                    if raw_bytes > 0 {
+                        m.add_bytes_compressed(raw_bytes);
+                        m.add_bytes_uncompressed(raw_bytes);
                     }
                 }
                 scored.sort_by(|a, b| {
@@ -790,10 +839,15 @@ impl Segment {
                     && quantized.memory_bytes() <= (2 << 20))
                     || (u64::from(self.meta.row_count) <= (eff_ef as u64).saturating_mul(16)
                         && quantized.memory_bytes() <= (8 << 20))));
+        let mut visited_candidates = 0u64;
+        let strategy: &str;
         let mut approx_hits = if let Some(bm) = allowed {
             if bm.len() <= eff_prefilter {
+                strategy = "prefilter";
+                visited_candidates = bm.len();
                 exact_bitmap_search(&quantized, &prepared, bm, fetch_k)
             } else {
+                strategy = "acorn";
                 let Some(graph) = self.load_graph(index_id)? else {
                     return Ok(Vec::new());
                 };
@@ -805,9 +859,12 @@ impl Segment {
                     self.tombstones.as_ref(),
                     Some(bm),
                     eff_prefilter,
+                    metrics.map(|_| &mut visited_candidates),
                 )
             }
         } else if u64::from(self.meta.row_count) <= eff_prefilter || deep_simd_scan {
+            strategy = "prefilter";
+            visited_candidates = self.live_rows();
             exact_all_search(
                 &quantized,
                 &prepared,
@@ -816,6 +873,7 @@ impl Segment {
                 fetch_k,
             )
         } else {
+            strategy = "hnsw";
             let Some(graph) = self.load_graph(index_id)? else {
                 return Ok(Vec::new());
             };
@@ -827,8 +885,14 @@ impl Segment {
                 self.tombstones.as_ref(),
                 None,
                 eff_prefilter,
+                metrics.map(|_| &mut visited_candidates),
             )
         };
+        if let Some(m) = metrics {
+            record_vector_strategy(m, strategy);
+            m.add_search_candidates(visited_candidates);
+            m.add_rows_scanned(visited_candidates);
+        }
         if approx_hits.is_empty() {
             return Ok(Vec::new());
         }
@@ -872,6 +936,7 @@ impl Segment {
                     query_norm_sq_f64,
                     front,
                     &mut scored,
+                    metrics,
                 )?;
                 let cutoff1 = shared.current_cutoff();
                 let tail_keep = if cutoff1.is_finite() {
@@ -892,6 +957,7 @@ impl Segment {
                         query_norm_sq_f64,
                         active_tail,
                         &mut scored,
+                        metrics,
                     )?;
                 }
                 scored.sort_by(|a, b| {
@@ -924,6 +990,7 @@ impl Segment {
             query_norm_sq_f64,
             &approx_hits,
             &mut scored,
+            metrics,
         )?;
         scored.sort_by(|a, b| {
             let ord = if descending {
@@ -949,10 +1016,13 @@ impl Segment {
         query_norm_sq_f64: f64,
         approx_hits: &[(u32, f32)],
         scored: &mut Vec<(u32, f64)>,
+        metrics: Option<&ScanMetrics>,
     ) -> Result<()> {
         let open = self.open_column(seg_col)?;
         let mut raw_buf = Vec::new();
         scored.reserve(approx_hits.len());
+        let track = metrics.is_some();
+        let mut bytes_read = 0u64;
         if let Some((vec_file, scalar, d)) = open.fixed_vector_file() {
             const MAX_COALESCE_GAP_BYTES: u64 = 4 << 10;
             const MAX_COALESCE_CHUNK_BYTES: usize = 64 << 10;
@@ -978,6 +1048,9 @@ impl Segment {
                 let span_bytes = (prev_end_off - first_off) as usize;
                 raw_buf.resize(span_bytes, 0);
                 vec_file.read_exact_at(&mut raw_buf, first_off)?;
+                if track {
+                    bytes_read = bytes_read.saturating_add(span_bytes as u64);
+                }
                 for &(doc_id, _) in &approx_hits[idx..end] {
                     let rel = (u64::from(doc_id) * stride_u64 - first_off) as usize;
                     let slice = &raw_buf[rel..rel + stride];
@@ -1011,6 +1084,9 @@ impl Segment {
         } else {
             for &(doc_id, _) in approx_hits {
                 let (scalar, d) = open.read_raw_vector_at(doc_id, &mut raw_buf)?;
+                if track {
+                    bytes_read = bytes_read.saturating_add(raw_buf.len() as u64);
+                }
                 let dist = if use_f32 && scalar == VectorScalar::F32 {
                     exact_f32_distance_simd(metric, &raw_buf, query_f32, query_norm_sq)
                 } else if !use_f32 && scalar == VectorScalar::F32 {
@@ -1035,6 +1111,13 @@ impl Segment {
                 if dist.is_finite() {
                     scored.push((doc_id, dist));
                 }
+            }
+        }
+        if let Some(m) = metrics {
+            m.add_search_rescored(approx_hits.len() as u64);
+            if bytes_read > 0 {
+                m.add_bytes_compressed(bytes_read);
+                m.add_bytes_uncompressed(bytes_read);
             }
         }
         Ok(())
@@ -1570,6 +1653,18 @@ fn consume_budget(budget: &AtomicU64, amount: u64) {
             Ok(_) => return,
             Err(observed) => cur = observed,
         }
+    }
+}
+
+/** Record vector search strategy with graph strategies (`"hnsw"`, `"acorn"`) taking precedence over `"prefilter"` on mixed-size segments. */
+fn record_vector_strategy(m: &ScanMetrics, strategy: &str) {
+    if strategy == "prefilter" {
+        let mut guard = m.search_strategy.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some("prefilter".to_owned());
+        }
+    } else {
+        m.set_search_strategy(strategy);
     }
 }
 

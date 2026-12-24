@@ -3,11 +3,18 @@ export interface Dataset {
   queries: string[];
 }
 
+/** Most recent SQL query and active database observed in a Playground console tab. */
+export interface TerminalQueryContext {
+  query: string | null;
+  database: string | null;
+}
+
 export interface ShellTerminalHandle {
   activate: (active: boolean) => void;
   close: () => Promise<void>;
   dataset: (dataset: Dataset) => void;
   importFiles: () => void;
+  getQueryContext: () => TerminalQueryContext;
   reset: () => void;
   dispose: () => void;
 }
@@ -36,6 +43,7 @@ declare global {
     "coordinatordb:new": Event;
     "coordinatordb:dataset": CustomEvent<Dataset>;
     "coordinatordb:import": Event;
+    "coordinatordb:explain": Event;
     "coordinatordb:theme": Event;
   }
 }

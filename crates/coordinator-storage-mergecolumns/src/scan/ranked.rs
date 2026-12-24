@@ -24,6 +24,7 @@ pub(crate) struct RankedParts {
     threshold_index: Option<(usize, bool)>,
     filtered: bool,
     granules: u64,
+    granules_precounted: bool,
     shared_files: OnceLock<Arc<SharedFiles>>,
 }
 
@@ -152,8 +153,31 @@ impl RankedParts {
             keys: positions.unwrap_or_default(),
             snapshot,
             granules,
+            granules_precounted: false,
             shared_files: OnceLock::new(),
         })
+    }
+
+    /** Record planned part/granule totals once `RankedParts` is accepted for execution. */
+    pub(crate) fn record_planned_metrics(&mut self, part_counts: Option<(u64, u64, u64)>) {
+        if let Some(m) = &self.snapshot.metrics {
+            if let Some((total, pruned_part, pruned_pk)) = part_counts {
+                m.add_parts_total(total);
+                m.add_parts_pruned_partition(pruned_part);
+                m.add_parts_pruned_pk(pruned_pk);
+            }
+            if self.order.is_none() {
+                let granules_total: u64 = self
+                    .snapshot
+                    .parts
+                    .iter()
+                    .filter(|p| may_hold(&self.snapshot.schema.shape.key, &self.ranges, p))
+                    .map(|p| p.marks)
+                    .sum();
+                m.add_granules_total(granules_total);
+                self.granules_precounted = true;
+            }
+        }
     }
 
     pub(crate) fn use_projections(
@@ -191,7 +215,8 @@ impl RankedParts {
             &*self.snapshot.files,
             self.snapshot.table_id,
             self.snapshot.overlay.clone(),
-        );
+        )
+        .with_metrics(self.snapshot.metrics.clone());
         for part in self.snapshot.parts.iter() {
             let selection =
                 if !source.has_tx_changes(part.name) && may_hold(&shape.key, &self.ranges, part) {
@@ -218,6 +243,9 @@ impl RankedParts {
                 } else {
                     None
                 };
+            if let Some((id, _)) = &selection {
+                record_projection_used(self.snapshot.metrics.as_deref(), &shape.def, *id);
+            }
             self.projection_rows
                 .push(selection.map(|(id, rows)| ProjectedPart {
                     id,
@@ -257,6 +285,10 @@ impl RankedParts {
             self.prewhere.as_ref(),
             std::slice::from_ref(p),
         );
+        cursor.with_metrics(snapshot.metrics.clone(), snapshot.part_tracker.clone());
+        if self.granules_precounted {
+            cursor.mark_granules_precounted();
+        }
         let selected = self.projection_rows.get(part).and_then(Option::as_ref);
         if let Some(range) = range {
             let ranges = if let Some(selected) = selected {
@@ -583,6 +615,9 @@ impl RankedScan for RankedParts {
                                 let cmp =
                                     crate::key::compare_key_values(&index.data_type, &bound, value);
                                 if if desc { cmp.is_lt() } else { cmp.is_gt() } {
+                                    if let Some(m) = &self.snapshot.metrics {
+                                        m.add_granules_pruned_index(1);
+                                    }
                                     continue;
                                 }
                             }
@@ -593,6 +628,8 @@ impl RankedScan for RankedParts {
                                 &schema,
                                 true,
                                 cursor.observer,
+                                self.snapshot.metrics.as_deref(),
+                                self.prewhere.is_some(),
                                 scan,
                                 granule,
                                 leading.zip(threshold.as_ref()).map(|(leading, threshold)| {
@@ -664,6 +701,9 @@ impl RankedScan for RankedParts {
                             Ok(if retained.binary_search(&granule).is_ok() {
                                 GranuleDecision::Read
                             } else {
+                                if let Some(m) = &self.snapshot.metrics {
+                                    m.add_granules_pruned_index(1);
+                                }
                                 GranuleDecision::Skip
                             })
                         })?

@@ -42,6 +42,8 @@ impl TextMorsels {
         parts: &[Arc<PartEntry>],
         probe: OwnedTextScan,
         morsel_rows: u64,
+        metrics: Option<Arc<ScanMetrics>>,
+        part_counts: Option<(u64, u64, u64)>,
     ) -> Result<Option<Self>> {
         let Some(index) = schema
             .shape
@@ -63,14 +65,20 @@ impl TextMorsels {
             .filter(|part| may_hold(&schema.shape.key, ranges, part))
             .cloned()
             .collect();
-        let source = PartSource::with_overlay(&*files, table_id, overlay.clone());
+        let source = PartSource::with_overlay(&*files, table_id, overlay.clone())
+            .with_metrics(metrics.clone());
         let mut tasks = Vec::new();
         let mut terms = None;
         let mut stats = CorpusStats::default();
+        let mut granules_total = 0u64;
+        let mut granules_pruned_pk = 0u64;
         let gran = (index.granularity as u64).max(1);
         for (part_index, part) in parts.iter().enumerate() {
+            granules_total += part.marks;
             let reader = source.open(part.name, &schema.shape.def, &schema.shape.key)?;
             let selected = primary_ranges(&schema.shape.key, ranges, &reader, part)?;
+            let pk_kept: u64 = selected.iter().map(|r| r.end - r.start).sum();
+            granules_pruned_pk += part.marks.saturating_sub(pk_kept);
             if selected.is_empty() {
                 continue;
             }
@@ -126,6 +134,24 @@ impl TextMorsels {
                 }
             }
         }
+        let part_tracker = if let Some(m) = &metrics {
+            m.set_search_strategy("bm25");
+            let first_round = m.search_rounds.fetch_add(1, AtomicOrder::Relaxed) == 0;
+            if first_round {
+                if let Some((total, pruned_part, pruned_pk)) = part_counts {
+                    m.add_parts_total(total);
+                    m.add_parts_pruned_partition(pruned_part);
+                    m.add_parts_pruned_pk(pruned_pk);
+                }
+                m.add_granules_total(granules_total);
+                if granules_pruned_pk > 0 {
+                    m.add_granules_pruned_pk(granules_pruned_pk);
+                }
+            }
+            Some(Arc::new(PartTracker::new(&parts)))
+        } else {
+            None
+        };
         Ok(Some(Self {
             snapshot: AddressSnapshot {
                 files,
@@ -135,6 +161,8 @@ impl TextMorsels {
                 observer,
                 indexes: Arc::from(indexes),
                 parts: Arc::new(parts),
+                metrics,
+                part_tracker,
             },
             read,
             index,
@@ -193,6 +221,9 @@ impl TextMorsels {
             local
         };
         let scores = index.search(&self.probe.query, &effective_stats)?;
+        if let Some(m) = &self.metrics {
+            m.add_search_candidates(scores.len() as u64);
+        }
         let held = score_reservation(&scores, memory)?;
         if filter_columns.is_empty() && self.indexes.is_empty() {
             return Ok(Box::new(AnnCandidates::Addresses {
@@ -224,8 +255,14 @@ impl TextMorsels {
      */
     fn search_block(&self, part: usize, ordinal: u64) -> Result<Option<Vec<(u64, f64)>>> {
         let entry = &self.parts[part];
-        let source = PartSource::with_overlay(&*self.files, self.table_id, self.overlay.clone());
+        let source = PartSource::with_overlay(&*self.files, self.table_id, self.overlay.clone())
+            .with_metrics(self.metrics.clone());
         let reader = source.open(entry.name, &self.schema.shape.def, &self.schema.shape.key)?;
+        if let Some(m) = &self.metrics
+            && let Some(t) = &self.part_tracker
+        {
+            t.mark_read(entry.name, m);
+        }
         let Some(block) = crate::part::skipping::load_text(
             &reader,
             &self.index,
@@ -239,6 +276,9 @@ impl TextMorsels {
         let mut scores = block.search(&self.probe.query, &self.stats)?;
         if let Some(mask) = removed {
             scores.retain(|(row, _)| !mask.contains(*row));
+        }
+        if let Some(m) = &self.metrics {
+            m.add_search_candidates(scores.len() as u64);
         }
         Ok(Some(scores))
     }
@@ -306,7 +346,8 @@ impl ScanMorsels for TextMorsels {
             }
         }
         Ok(Box::new(PartsCursor {
-            source: PartSource::with_overlay(&*self.files, self.table_id, self.overlay.clone()),
+            source: PartSource::with_overlay(&*self.files, self.table_id, self.overlay.clone())
+                .with_metrics(self.metrics.clone()),
             shared_files: None,
             probe_read_ahead: false,
             block_schema: table_block_schema(&self.schema),
@@ -323,6 +364,9 @@ impl ScanMorsels for TextMorsels {
             sorted: None,
             include_row_locator: false,
             part_indices: std::collections::HashMap::new(),
+            metrics: self.metrics.clone(),
+            part_tracker: self.part_tracker.clone(),
+            granules_precounted: true,
         }))
     }
 }
@@ -390,6 +434,9 @@ impl VectorScanMorsels for TextMorsels {
     }
 
     fn rows_after_filter(&self, rows: u64) {
+        if let Some(m) = &self.metrics {
+            m.add_search_after_filter(rows);
+        }
         if let Some(observer) = &self.observer {
             observer.ann_rows_after_filter(&self.schema.shape.def.name, rows);
         }

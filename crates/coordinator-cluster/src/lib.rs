@@ -13,6 +13,7 @@ pub mod dag_executor;
 pub(crate) mod distributed_table;
 pub mod dtx;
 pub mod exchange;
+pub mod explain_analyze;
 pub(crate) mod gather;
 pub mod merge;
 pub mod object_cluster;
@@ -45,6 +46,9 @@ pub use dtx::{
     DistributedTxState,
 };
 pub use exchange::{ExchangeHub, ExchangeInbox, ExchangeState};
+pub use explain_analyze::{
+    DistributedAnalyzeProfile, DistributedStageProfile, ShardStageMetrics, StageSkewSummary,
+};
 pub use placement::{FillLocalFirstPolicy, InsertCandidate, MostFreePolicy, PlacementPolicy};
 pub use topology::{
     ClusterConfig, ConsensusConfig, DEFAULT_SHUFFLE_BROADCAST_THRESHOLD_BYTES,
@@ -58,6 +62,6 @@ pub use transport::{
     MERGED_STREAM_CHANNEL_CAPACITY, MergedStreamItem, MultiShardStream, NodeStatusInfo,
     NodeTransport, PendingBatch, RemoteInsertStream, RemoteResultStream, ShardFallbackOutcome,
     ShardFallbackRequest, ShuffleInputSpec, ShuffleMode, ShufflePrepareRequest, ShufflePushSink,
-    StreamShardEvent, TxSavepointOp, collect_remote_stream, is_missing_object_error,
-    is_transport_error,
+    StreamShardEvent, TimedRemoteStream, TxSavepointOp, collect_remote_stream,
+    is_missing_object_error, is_transport_error,
 };

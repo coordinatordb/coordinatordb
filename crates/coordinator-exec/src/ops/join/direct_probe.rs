@@ -130,6 +130,11 @@ impl<'e> DirectJoinAggregate<'e> {
             Vec::new()
         };
         let mut partials = if let Some(states) = worker_states {
+            if let (Some(profiler), Some((start, end))) =
+                (rt.profiler(), self.left_profile_range.take())
+            {
+                profiler.discard_range_and_promote_notes(start, end);
+            }
             let mut out = Vec::with_capacity(states.len());
             for (groups, _, _, _, matched) in states {
                 if self.preserve_build {

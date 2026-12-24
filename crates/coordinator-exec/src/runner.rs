@@ -40,6 +40,22 @@ impl StreamingExecutor {
         catalog: &'a dyn Catalog,
         storage: StorageSet<'a>,
     ) -> Result<Box<dyn crate::BlockCursor + 'a>> {
+        if let PlanNode::ExplainAnalyze(ea) = &plan.root {
+            let rows = crate::ops::explain::explain_analyze_cursor(
+                ea,
+                catalog,
+                storage,
+                plan,
+                EMPTY_OUTER,
+            );
+            let blocks = Box::new(crate::executor::RowBlocksCursor::new(
+                rows,
+                std::sync::Arc::new(coordinator_columns::BlockSchema::new(
+                    plan.result_types.clone(),
+                )),
+            ));
+            return Ok(Box::new(crate::statement::StatementBlockRoot::new(blocks)));
+        }
         if is_dml_root(&plan.root) {
             let rows = build_dml(&plan.root, catalog, storage, plan, EMPTY_OUTER)?;
             let blocks = Box::new(crate::executor::RowBlocksCursor::new(
@@ -73,6 +89,16 @@ impl Executor for StreamingExecutor {
         catalog: &'a dyn Catalog,
         storage: StorageSet<'a>,
     ) -> Result<Box<dyn RowCursor + 'a>> {
+        if let PlanNode::ExplainAnalyze(ea) = &plan.root {
+            let inner = crate::ops::explain::explain_analyze_cursor(
+                ea,
+                catalog,
+                storage,
+                plan,
+                EMPTY_OUTER,
+            );
+            return Ok(Box::new(StatementRoot::new(inner)));
+        }
         if is_dml_root(&plan.root) {
             let inner = build_dml(&plan.root, catalog, storage, plan, EMPTY_OUTER)?;
             return Ok(Box::new(StatementRoot::new(inner)));
@@ -100,12 +126,27 @@ pub(crate) fn build_cursor<'e>(
         let rows: Box<dyn RowCursor + 'e> = Box::new(BlockRowsCursor::new(blocks));
         return Ok(Box::new(CheckedCursor::new(rows)));
     }
+    let profile_scope = env.profiler.map(|profiler| {
+        let (op, detail, notes) = crate::profile::describe_plan_node(node, env.catalog);
+        let est = profiler.estimated_rows_for(node);
+        let scope = profiler.begin_node(op, detail, false, est);
+        for note in notes {
+            scope.add_runtime_note(note);
+        }
+        scope
+    });
     let cursor = match node {
         PlanNode::Explain {
             text,
             scans,
             probes,
-        } => Ok(crate::ops::explain::rows(text, scans, probes, env, outer)),
+            format,
+        } => Ok(crate::ops::explain::rows(
+            text, scans, probes, *format, env, outer,
+        )),
+        PlanNode::ExplainAnalyze(ea) => Ok(crate::ops::explain::explain_analyze_read_cursor(
+            ea, env, outer,
+        )),
         // --- access leaves ---
         PlanNode::SeqScan(s) => scan::seq_scan(s, env, outer),
 
@@ -216,11 +257,18 @@ pub(crate) fn build_cursor<'e>(
         | PlanNode::Update(_)
         | PlanNode::Delete(_)
         | PlanNode::Merge(_) => Err(Error::internal("DML node reached read dispatch")),
+    }?;
+    let cursor = match (env.profiler, profile_scope) {
+        (Some(profiler), Some(scope)) => {
+            let node = scope.commit();
+            crate::profile::ProfiledRowCursor::new(cursor, std::sync::Arc::clone(profiler), node)
+        }
+        _ => cursor,
     };
-    Ok(Box::new(CheckedCursor::new(cursor?)))
+    Ok(Box::new(CheckedCursor::new(cursor)))
 }
 
-fn is_dml_root(node: &PlanNode) -> bool {
+pub(crate) fn is_dml_root(node: &PlanNode) -> bool {
     matches!(
         node,
         PlanNode::Insert(_)

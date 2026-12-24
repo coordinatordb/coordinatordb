@@ -17,6 +17,45 @@ use crate::ops::scan::{PrefixEnd, borrow_ranges, prepare_scan, row_count};
 use crate::row::resolve_base_table;
 use crate::runtime::Runtime;
 
+#[inline]
+fn begin_node<'e>(node: &'e PlanNode, env: Env<'e>) -> Option<crate::profile::NodeScope> {
+    let profiler = env.profiler?;
+    let (op, detail, notes) = crate::profile::describe_plan_node(node, env.catalog);
+    let est = profiler.estimated_rows_for(node);
+    let scope = profiler.begin_node(op, detail, false, est);
+    for note in notes {
+        scope.add_runtime_note(note);
+    }
+    Some(scope)
+}
+
+#[inline]
+fn begin_fast<'e>(
+    op: &'static str,
+    detail: impl Into<String>,
+    node: &'e PlanNode,
+    env: Env<'e>,
+) -> Option<crate::profile::NodeScope> {
+    let profiler = env.profiler?;
+    let est = profiler.estimated_rows_for(node);
+    Some(profiler.begin_node(op, detail, true, est))
+}
+
+#[inline]
+fn finish_block<'e>(
+    cursor: Box<dyn BlockCursor + 'e>,
+    env: Env<'e>,
+    scope: Option<crate::profile::NodeScope>,
+) -> Box<dyn BlockCursor + 'e> {
+    match (env.profiler, scope) {
+        (Some(profiler), Some(scope)) => {
+            let node = scope.commit();
+            crate::profile::ProfiledBlockCursor::new(cursor, Arc::clone(profiler), node)
+        }
+        _ => cursor,
+    }
+}
+
 /** Build a native block pipeline when every node in the subtree has one. */
 pub(crate) fn build<'e>(
     node: &'e PlanNode,
@@ -27,15 +66,30 @@ pub(crate) fn build<'e>(
         return Ok(None);
     }
     match node {
-        PlanNode::SeqScan(scan) => seq_scan(scan, env),
-        PlanNode::SortingKeyScan(scan) => sorting_key_scan(scan, env),
+        PlanNode::SeqScan(scan) => {
+            let scope = begin_node(node, env);
+            let Some(cursor) = seq_scan(scan, env)? else {
+                return Ok(None);
+            };
+            Ok(Some(finish_block(cursor, env, scope)))
+        }
+        PlanNode::SortingKeyScan(scan) => {
+            let scope = begin_node(node, env);
+            let Some(cursor) = sorting_key_scan(scan, env)? else {
+                return Ok(None);
+            };
+            Ok(Some(finish_block(cursor, env, scope)))
+        }
         PlanNode::Filter { input, predicate } => {
+            let filter_scope = begin_node(node, env);
             if let PlanNode::Window(window) = input.as_ref()
                 && super::window::top_n::can_stream_row_number_top_n(window)
                 && let Some(input_schema) = plan_schema(&window.input, env)?
                 && let Some(bound) =
                     super::window::top_n::row_number_filter_bound(predicate, input_schema.len())
             {
+                let top_scope =
+                    begin_fast("WindowTopN", format!("per_partition: {bound}"), input, env);
                 let cursor = super::window::top_n::block_window_top_n(
                     window,
                     env,
@@ -46,11 +100,16 @@ pub(crate) fn build<'e>(
                         required: None,
                     },
                 );
-                return Ok(Some(Box::new(BlockFilter {
-                    input: cursor,
-                    predicate,
+                let cursor = finish_block(cursor, env, top_scope);
+                return Ok(Some(finish_block(
+                    Box::new(BlockFilter {
+                        input: cursor,
+                        predicate,
+                        env,
+                    }),
                     env,
-                })));
+                    filter_scope,
+                )));
             }
             if let PlanNode::Project {
                 input: source,
@@ -67,6 +126,9 @@ pub(crate) fn build<'e>(
                 && let Some(bound) =
                     super::window::top_n::row_number_filter_bound(predicate, win_reg)
             {
+                let proj_scope = begin_node(input, env);
+                let top_scope =
+                    begin_fast("WindowTopN", format!("per_partition: {bound}"), source, env);
                 let required = window_required_columns(window, exprs, input_schema.len());
                 let cursor = super::window::top_n::block_window_top_n(
                     window,
@@ -78,46 +140,72 @@ pub(crate) fn build<'e>(
                         required: Some(required),
                     },
                 );
-                let projected: Box<dyn BlockCursor + 'e> = Box::new(BlockProject {
-                    input: cursor,
-                    exprs,
-                    types,
+                let cursor = finish_block(cursor, env, top_scope);
+                let projected = finish_block(
+                    Box::new(BlockProject {
+                        input: cursor,
+                        exprs,
+                        types,
+                        env,
+                        schema: Arc::new(BlockSchema::new(types.to_vec())),
+                    }),
                     env,
-                    schema: Arc::new(BlockSchema::new(types.to_vec())),
-                });
-                return Ok(Some(Box::new(BlockFilter {
-                    input: projected,
-                    predicate,
+                    proj_scope,
+                );
+                return Ok(Some(finish_block(
+                    Box::new(BlockFilter {
+                        input: projected,
+                        predicate,
+                        env,
+                    }),
                     env,
-                })));
+                    filter_scope,
+                )));
             }
             if let PlanNode::SortingKeyScan(scan) = input.as_ref()
                 && scan.prewhere.is_none()
-                && let Some(cursor) = sorting_key_scan_with_hint(scan, env, Some(predicate))?
             {
-                return Ok(Some(Box::new(BlockFilter {
-                    input: cursor,
-                    predicate,
-                    env,
-                })));
+                let scan_scope = begin_node(input, env);
+                if let Some(cursor) = sorting_key_scan_with_hint(scan, env, Some(predicate))? {
+                    let cursor = finish_block(cursor, env, scan_scope);
+                    return Ok(Some(finish_block(
+                        Box::new(BlockFilter {
+                            input: cursor,
+                            predicate,
+                            env,
+                        }),
+                        env,
+                        filter_scope,
+                    )));
+                }
             }
-            if let PlanNode::SeqScan(scan) = input.as_ref()
-                && let Some(cursor) = seq_scan_with_hint(scan, env, Some(predicate))?
-            {
-                return Ok(Some(Box::new(BlockFilter {
-                    input: cursor,
-                    predicate,
-                    env,
-                })));
+            if let PlanNode::SeqScan(scan) = input.as_ref() {
+                let scan_scope = begin_node(input, env);
+                if let Some(cursor) = seq_scan_with_hint(scan, env, Some(predicate))? {
+                    let cursor = finish_block(cursor, env, scan_scope);
+                    return Ok(Some(finish_block(
+                        Box::new(BlockFilter {
+                            input: cursor,
+                            predicate,
+                            env,
+                        }),
+                        env,
+                        filter_scope,
+                    )));
+                }
             }
             let Some(input) = build(input, env, outer)? else {
                 return Ok(None);
             };
-            Ok(Some(Box::new(BlockFilter {
-                input,
-                predicate,
+            Ok(Some(finish_block(
+                Box::new(BlockFilter {
+                    input,
+                    predicate,
+                    env,
+                }),
                 env,
-            })))
+                filter_scope,
+            )))
         }
         PlanNode::Expand {
             input,
@@ -125,65 +213,99 @@ pub(crate) fn build<'e>(
             array_types,
             left,
         } if exprs.iter().all(coordinator_plan::runs_anywhere) => {
+            let scope = begin_node(node, env);
             let Some(input) = build(input, env, outer)? else {
                 return Ok(None);
             };
-            Ok(Some(Box::new(super::expand::BlockExpand {
-                input,
-                exprs,
-                arrays: array_types,
-                left: *left,
+            Ok(Some(finish_block(
+                Box::new(super::expand::BlockExpand {
+                    input,
+                    exprs,
+                    arrays: array_types,
+                    left: *left,
+                    env,
+                    current: None,
+                    multi: None,
+                }),
                 env,
-                current: None,
-                multi: None,
-            })))
+                scope,
+            )))
         }
         PlanNode::Project {
             input,
             exprs,
             types,
         } if types.len() == exprs.len() => {
+            let scope = begin_node(node, env);
             let Some(input) = build(input, env, outer)? else {
                 return Ok(None);
             };
-            Ok(Some(Box::new(BlockProject {
-                input,
-                exprs,
-                types,
+            Ok(Some(finish_block(
+                Box::new(BlockProject {
+                    input,
+                    exprs,
+                    types,
+                    env,
+                    schema: Arc::new(BlockSchema::new(types.to_vec())),
+                }),
                 env,
-                schema: Arc::new(BlockSchema::new(types.to_vec())),
-            })))
+                scope,
+            )))
         }
         PlanNode::Parallel { input } => {
             if let PlanNode::Aggregate(aggregate) = input.as_ref()
                 && aggregate.phase == coordinator_plan::AggregatePhase::Single
             {
-                if let Some(cursor) = super::projection::grouped(aggregate, env)? {
-                    return Ok(Some(cursor));
-                }
-                if let Some(cursor) = super::window::try_block_window_lag_aggregate(aggregate, env)?
                 {
-                    return Ok(Some(cursor));
+                    let fp = begin_fast("ProjectionAggregate", "", node, env);
+                    if let Some(cursor) = super::projection::grouped(aggregate, env)? {
+                        return Ok(Some(finish_block(cursor, env, fp)));
+                    }
                 }
-                if let Some(cursor) = super::window::try_block_window_projected(aggregate, env)? {
-                    return Ok(Some(super::aggregate::block_aggregate(
-                        aggregate, env, cursor,
-                    )));
-                }
-                if let Some(cursor) =
-                    super::window::try_block_window_filter_aggregate(aggregate, env)?
                 {
-                    return Ok(Some(cursor));
+                    let fp = begin_fast("ProjectedLagAggregate", "", node, env);
+                    if let Some(cursor) =
+                        super::window::try_block_window_lag_aggregate(aggregate, env)?
+                    {
+                        return Ok(Some(finish_block(cursor, env, fp)));
+                    }
                 }
-                if let Some(cursor) =
-                    super::window::try_block_window_range_count_aggregate(aggregate, env)?
                 {
-                    return Ok(Some(cursor));
+                    let agg_scope = begin_node(input, env);
+                    let fp = begin_fast("ProjectedLag", "", &aggregate.input, env);
+                    if let Some(cursor) = super::window::try_block_window_projected(aggregate, env)?
+                    {
+                        let cursor = finish_block(cursor, env, fp);
+                        return Ok(Some(finish_block(
+                            super::aggregate::block_aggregate(aggregate, env, cursor),
+                            env,
+                            agg_scope,
+                        )));
+                    }
                 }
-                if let Some(cursor) =
-                    super::window::try_block_window_ntile_aggregate(aggregate, env)?
                 {
-                    return Ok(Some(cursor));
+                    let fp = begin_fast("ParallelRankFilterAgg", "", node, env);
+                    if let Some(cursor) =
+                        super::window::try_block_window_filter_aggregate(aggregate, env)?
+                    {
+                        return Ok(Some(finish_block(cursor, env, fp)));
+                    }
+                }
+                {
+                    let fp = begin_fast("WindowRangeCountAgg", "", node, env);
+                    if let Some(cursor) =
+                        super::window::try_block_window_range_count_aggregate(aggregate, env)?
+                    {
+                        return Ok(Some(finish_block(cursor, env, fp)));
+                    }
+                }
+                {
+                    let fp = begin_fast("WindowNtileAgg", "", node, env);
+                    if let Some(cursor) =
+                        super::window::try_block_window_ntile_aggregate(aggregate, env)?
+                    {
+                        return Ok(Some(finish_block(cursor, env, fp)));
+                    }
                 }
             }
             if let PlanNode::Sort {
@@ -191,60 +313,98 @@ pub(crate) fn build<'e>(
                 keys,
                 ..
             } = input.as_ref()
-                && let Some(ordered) = build(sort_input, env, outer)?
-                && ordered.sorted_by(keys)
             {
-                if let PlanNode::Project {
-                    input: source,
-                    exprs,
-                    ..
-                } = sort_input.as_ref()
-                    && let PlanNode::SortingKeyScan(scan) = source.as_ref()
-                    && matches!(scan.key.first(), Some(coordinator_plan::KeyTerm::Values(values)) if values.len() > 1)
-                    && matches!(scan.prewhere, Some(EvalExpr::InList { negated: false, .. }))
-                    && exprs.iter().all(|expr| matches!(expr, EvalExpr::Column(_)))
-                    && let Some(schema) = ordered.schema()
-                {
-                    return Ok(Some(super::parallel::ordered_lookup(
-                        sort_input, env, schema,
-                    )));
+                let mark = env.profiler.map(|p| p.checkpoint());
+                if let Some(ordered) = build(sort_input, env, outer)? {
+                    if ordered.sorted_by(keys) {
+                        if let PlanNode::Project {
+                            input: source,
+                            exprs,
+                            ..
+                        } = sort_input.as_ref()
+                            && let PlanNode::SortingKeyScan(scan) = source.as_ref()
+                            && matches!(scan.key.first(), Some(coordinator_plan::KeyTerm::Values(values)) if values.len() > 1)
+                            && matches!(
+                                scan.prewhere,
+                                Some(EvalExpr::InList { negated: false, .. })
+                            )
+                            && exprs.iter().all(|expr| matches!(expr, EvalExpr::Column(_)))
+                            && let Some(schema) = ordered.schema()
+                        {
+                            if let (Some(p), Some(m)) = (env.profiler, mark) {
+                                p.discard_since(m);
+                            }
+                            let fp = begin_fast("OrderedLookup", scan.table.clone(), node, env);
+                            return Ok(Some(finish_block(
+                                super::parallel::ordered_lookup(sort_input, env, schema),
+                                env,
+                                fp,
+                            )));
+                        }
+                        return Ok(Some(ordered));
+                    }
+                    if let (Some(p), Some(m)) = (env.profiler, mark) {
+                        p.discard_since(m);
+                    }
+                } else if let (Some(p), Some(m)) = (env.profiler, mark) {
+                    p.discard_since(m);
                 }
-                return Ok(Some(ordered));
             }
+            let scope = begin_node(node, env);
             let Some(schema) = plan_schema(input, env)? else {
                 return Ok(None);
             };
-            Ok(Some(super::parallel::block_parallel(input, env, schema)))
+            Ok(Some(finish_block(
+                super::parallel::block_parallel(input, env, schema),
+                env,
+                scope,
+            )))
         }
-        PlanNode::SingleRow => Ok(Some(Box::new(SingleBlock::from_row(
-            Arc::new(BlockSchema::new(Vec::new())),
-            Vec::new(),
-        )?))),
-        PlanNode::CteScan { id, .. } => super::cte::block_cte_scan(*id, env),
+        PlanNode::SingleRow => {
+            let scope = begin_node(node, env);
+            let cursor: Box<dyn BlockCursor + 'e> = Box::new(SingleBlock::from_row(
+                Arc::new(BlockSchema::new(Vec::new())),
+                Vec::new(),
+            )?);
+            Ok(Some(finish_block(cursor, env, scope)))
+        }
+        PlanNode::CteScan { id, .. } => {
+            let scope = begin_node(node, env);
+            let Some(cursor) = super::cte::block_cte_scan(*id, env)? else {
+                return Ok(None);
+            };
+            Ok(Some(finish_block(cursor, env, scope)))
+        }
         PlanNode::RecursiveScan { .. } if !env.row_recursive_frontier => {
-            Ok(Some(super::cte::block_recursive_scan()))
+            let scope = begin_node(node, env);
+            Ok(Some(finish_block(
+                super::cte::block_recursive_scan(),
+                env,
+                scope,
+            )))
         }
         PlanNode::SetOp(set) => {
-            if let Some((scan, split)) = &set.shared_input
-                && let Some(input) = build(super::setop::shared_scan(scan, env)?, env, outer)?
-            {
-                return Ok(Some(super::setop::shared_set(
-                    input,
-                    *split,
-                    set.op.clone(),
-                )));
+            if let Some((scan, split)) = &set.shared_input {
+                let fp = begin_fast("SharedSetOp", format!("{:?}", set.op), node, env);
+                if let Some(input) = build(super::setop::shared_scan(scan, env)?, env, outer)? {
+                    return Ok(Some(finish_block(
+                        super::setop::shared_set(input, *split, set.op.clone()),
+                        env,
+                        fp,
+                    )));
+                }
             }
+            let scope = begin_node(node, env);
             let Some(left) = build(&set.left, env, outer)? else {
                 return Ok(None);
             };
             let Some(right) = build(&set.right, env, outer)? else {
                 return Ok(None);
             };
-            Ok(Some(super::setop::block_set_op(
-                set.op.clone(),
-                &set.column_collations,
-                left,
-                right,
+            Ok(Some(finish_block(
+                super::setop::block_set_op(set.op.clone(), &set.column_collations, left, right),
+                env,
+                scope,
             )))
         }
         PlanNode::Distinct {
@@ -252,41 +412,59 @@ pub(crate) fn build<'e>(
             column_collations,
             ..
         } => {
+            let scope = begin_node(node, env);
             let Some(input) = build(input, env, outer)? else {
                 return Ok(None);
             };
-            Ok(Some(super::distinct::block_distinct(
-                input,
-                column_collations,
+            Ok(Some(finish_block(
+                super::distinct::block_distinct(input, column_collations),
+                env,
+                scope,
             )))
         }
         PlanNode::DistinctOn(distinct_on) => {
+            let scope = begin_node(node, env);
             let Some(input) = build(&distinct_on.input, env, outer)? else {
                 return Ok(None);
             };
-            Ok(Some(super::distinct_on::block_distinct_on(
-                distinct_on,
+            Ok(Some(finish_block(
+                super::distinct_on::block_distinct_on(distinct_on, env, input),
                 env,
-                input,
+                scope,
             )))
         }
         PlanNode::LimitBy(limit_by) => {
+            let scope = begin_node(node, env);
             let Some(input) = build(&limit_by.input, env, outer)? else {
                 return Ok(None);
             };
-            Ok(Some(super::limit_by::block_limit_by(limit_by, env, input)))
+            Ok(Some(finish_block(
+                super::limit_by::block_limit_by(limit_by, env, input),
+                env,
+                scope,
+            )))
         }
         PlanNode::Fill(fill) => {
+            let scope = begin_node(node, env);
             let Some(input) = build(&fill.input, env, outer)? else {
                 return Ok(None);
             };
-            Ok(Some(super::fill::block_fill(fill, env, input)))
+            Ok(Some(finish_block(
+                super::fill::block_fill(fill, env, input),
+                env,
+                scope,
+            )))
         }
         PlanNode::Unpivot(unpivot) => {
+            let scope = begin_node(node, env);
             let Some(input) = build(&unpivot.input, env, outer)? else {
                 return Ok(None);
             };
-            Ok(Some(super::unpivot::block_unpivot(unpivot, input)))
+            Ok(Some(finish_block(
+                super::unpivot::block_unpivot(unpivot, input),
+                env,
+                scope,
+            )))
         }
         PlanNode::Limit {
             input,
@@ -294,21 +472,28 @@ pub(crate) fn build<'e>(
             offset,
             tie_keys,
         } => {
-            if tie_keys.is_empty()
-                && let Some(cursor) =
+            if tie_keys.is_empty() {
+                let fp = begin_fast("RankedLimit", "", node, env);
+                if let Some(cursor) =
                     super::ranked::build(input, env, limit.as_ref(), offset.as_ref())?
-            {
-                return Ok(Some(cursor));
+                {
+                    return Ok(Some(finish_block(cursor, env, fp)));
+                }
             }
+            let scope = begin_node(node, env);
             let Some(input) = build(input, env, outer)? else {
                 return Ok(None);
             };
-            Ok(Some(super::block_limit::block_limit(
+            Ok(Some(finish_block(
+                super::block_limit::block_limit(
+                    env,
+                    limit.as_ref(),
+                    offset.as_ref(),
+                    tie_keys,
+                    input,
+                ),
                 env,
-                limit.as_ref(),
-                offset.as_ref(),
-                tie_keys,
-                input,
+                scope,
             )))
         }
         PlanNode::Sort {
@@ -339,31 +524,48 @@ pub(crate) fn build<'e>(
                         input_schema.len(),
                     )
                 {
+                    let proj_scope = begin_node(input, env);
+                    let top_scope = begin_fast("WindowTopN", "", source, env);
                     top_n.required =
                         Some(window_required_columns(window, exprs, input_schema.len()));
-                    return Ok(Some(Box::new(BlockProject {
-                        input: super::window::top_n::block_window_top_n(
-                            window,
+                    let inner = finish_block(
+                        super::window::top_n::block_window_top_n(window, env, input_schema, top_n),
+                        env,
+                        top_scope,
+                    );
+                    return Ok(Some(finish_block(
+                        Box::new(BlockProject {
+                            input: inner,
+                            exprs,
+                            types,
                             env,
-                            input_schema,
-                            top_n,
-                        ),
-                        exprs,
-                        types,
+                            schema: Arc::new(BlockSchema::new(types.to_vec())),
+                        }),
                         env,
-                        schema: Arc::new(BlockSchema::new(types.to_vec())),
-                    })));
+                        proj_scope,
+                    )));
                 }
-                if let Some(order) = super::window::ordered_window(window, &mapped, retain)
-                    && let Some(input) = build(&window.input, env, outer)?
-                {
-                    return Ok(Some(Box::new(BlockProject {
-                        input: super::window::block_window_ordered(window, env, input, order),
-                        exprs,
-                        types,
-                        env,
-                        schema: Arc::new(BlockSchema::new(types.to_vec())),
-                    })));
+                if let Some(order) = super::window::ordered_window(window, &mapped, retain) {
+                    let proj_scope = begin_node(input, env);
+                    let win_scope = begin_fast("OrderedWindow", "", source, env);
+                    if let Some(win_input) = build(&window.input, env, outer)? {
+                        let inner = finish_block(
+                            super::window::block_window_ordered(window, env, win_input, order),
+                            env,
+                            win_scope,
+                        );
+                        return Ok(Some(finish_block(
+                            Box::new(BlockProject {
+                                input: inner,
+                                exprs,
+                                types,
+                                env,
+                                schema: Arc::new(BlockSchema::new(types.to_vec())),
+                            }),
+                            env,
+                            proj_scope,
+                        )));
+                    }
                 }
             }
             if !with_ties
@@ -376,102 +578,179 @@ pub(crate) fn build<'e>(
                     input_schema.len(),
                 )
             {
-                return Ok(Some(super::window::top_n::block_window_top_n(
-                    window,
+                let fp = begin_fast("WindowTopN", "", node, env);
+                return Ok(Some(finish_block(
+                    super::window::top_n::block_window_top_n(window, env, input_schema, top_n),
                     env,
-                    input_schema,
-                    top_n,
+                    fp,
                 )));
             }
             // Fuse `Sort(partition, rn ASC LIMIT N) -> [Project ->] Filter(rn <= K) -> [Project ->] Window(ROW_NUMBER())`
             // into one streaming bounded Top-N pass with both per-partition and global partition cutoffs.
-            if !with_ties
-                && let Some(cursor) = try_fused_sort_filter_window_top_n(input, keys, retain, env)?
-            {
-                return Ok(Some(cursor));
+            if !with_ties {
+                let fp = begin_fast("WindowTopN", "fused sort-filter", node, env);
+                if let Some(cursor) = try_fused_sort_filter_window_top_n(input, keys, retain, env)?
+                {
+                    return Ok(Some(finish_block(cursor, env, fp)));
+                }
             }
+            let scope = begin_node(node, env);
             let Some(input) = build(input, env, outer)? else {
                 return Ok(None);
             };
-            Ok(Some(super::column_sort::block_sort(
+            Ok(Some(finish_block(
+                super::column_sort::block_sort(env, input_types, keys, retain, with_ties, input),
                 env,
-                input_types,
-                keys,
-                retain,
-                with_ties,
-                input,
+                scope,
             )))
         }
         PlanNode::Aggregate(aggregate) => {
             if aggregate.phase == coordinator_plan::AggregatePhase::Single {
-                if let Some(cursor) = super::projection::grouped(aggregate, env)? {
-                    return Ok(Some(cursor));
-                }
-                if let PlanNode::Join(_) = &*aggregate.input
-                    && let Some(cursor) = super::join::block_join_aggregate(aggregate, env)?
                 {
-                    return Ok(Some(cursor));
+                    let fp = begin_fast("ProjectionAggregate", "", node, env);
+                    if let Some(cursor) = super::projection::grouped(aggregate, env)? {
+                        return Ok(Some(finish_block(cursor, env, fp)));
+                    }
                 }
-                if let Some(cursor) = super::window::try_block_window_lag_aggregate(aggregate, env)?
+                if let PlanNode::Join(_) = &*aggregate.input {
+                    let fp = begin_fast("JoinAggregate", "", node, env);
+                    if let Some((op_name, cursor)) =
+                        super::join::block_join_aggregate(aggregate, env)?
+                    {
+                        if let Some(ref scope) = fp {
+                            scope.set_operator(op_name);
+                        }
+                        return Ok(Some(finish_block(cursor, env, fp)));
+                    }
+                }
                 {
-                    return Ok(Some(cursor));
+                    let fp = begin_fast("ProjectedLagAggregate", "", node, env);
+                    if let Some(cursor) =
+                        super::window::try_block_window_lag_aggregate(aggregate, env)?
+                    {
+                        return Ok(Some(finish_block(cursor, env, fp)));
+                    }
                 }
-                if let Some(cursor) = super::window::try_block_window_projected(aggregate, env)? {
-                    return Ok(Some(super::aggregate::block_aggregate(
-                        aggregate, env, cursor,
-                    )));
-                }
-                if let Some(cursor) =
-                    super::window::try_block_window_filter_aggregate(aggregate, env)?
                 {
-                    return Ok(Some(cursor));
+                    let agg_scope = begin_node(node, env);
+                    let fp = begin_fast("ProjectedLag", "", &aggregate.input, env);
+                    if let Some(cursor) = super::window::try_block_window_projected(aggregate, env)?
+                    {
+                        let cursor = finish_block(cursor, env, fp);
+                        return Ok(Some(finish_block(
+                            super::aggregate::block_aggregate(aggregate, env, cursor),
+                            env,
+                            agg_scope,
+                        )));
+                    }
                 }
-                if let Some(cursor) =
-                    super::window::try_block_window_range_count_aggregate(aggregate, env)?
                 {
-                    return Ok(Some(cursor));
+                    let fp = begin_fast("ParallelRankFilterAgg", "", node, env);
+                    if let Some(cursor) =
+                        super::window::try_block_window_filter_aggregate(aggregate, env)?
+                    {
+                        return Ok(Some(finish_block(cursor, env, fp)));
+                    }
                 }
-                if let Some(cursor) =
-                    super::window::try_block_window_ntile_aggregate(aggregate, env)?
                 {
-                    return Ok(Some(cursor));
+                    let fp = begin_fast("WindowRangeCountAgg", "", node, env);
+                    if let Some(cursor) =
+                        super::window::try_block_window_range_count_aggregate(aggregate, env)?
+                    {
+                        return Ok(Some(finish_block(cursor, env, fp)));
+                    }
                 }
-                if let Some(cursor) = super::setop::try_block_shared_set_input(aggregate, env)? {
-                    return Ok(Some(super::aggregate::block_aggregate(
-                        aggregate, env, cursor,
-                    )));
+                {
+                    let fp = begin_fast("WindowNtileAgg", "", node, env);
+                    if let Some(cursor) =
+                        super::window::try_block_window_ntile_aggregate(aggregate, env)?
+                    {
+                        return Ok(Some(finish_block(cursor, env, fp)));
+                    }
                 }
-                if let Some(cursor) = super::setop::try_block_union_all_aggregate(aggregate, env)? {
-                    return Ok(Some(cursor));
+                {
+                    let agg_scope = begin_node(node, env);
+                    let fp = begin_fast("SharedSetInput", "", &aggregate.input, env);
+                    if let Some(cursor) = super::setop::try_block_shared_set_input(aggregate, env)?
+                    {
+                        let cursor = finish_block(cursor, env, fp);
+                        return Ok(Some(finish_block(
+                            super::aggregate::block_aggregate(aggregate, env, cursor),
+                            env,
+                            agg_scope,
+                        )));
+                    }
+                }
+                {
+                    let fp = begin_fast("UnionAllAggregate", "", node, env);
+                    if let Some(cursor) =
+                        super::setop::try_block_union_all_aggregate(aggregate, env)?
+                    {
+                        return Ok(Some(finish_block(cursor, env, fp)));
+                    }
                 }
             }
+            let scope = begin_node(node, env);
             let Some(input) = build(&aggregate.input, env, outer)? else {
                 return Ok(None);
             };
-            Ok(Some(super::aggregate::block_aggregate(
-                aggregate, env, input,
+            Ok(Some(finish_block(
+                super::aggregate::block_aggregate(aggregate, env, input),
+                env,
+                scope,
             )))
         }
         PlanNode::Window(window) => {
+            let scope = begin_node(node, env);
             let Some(input) = build(&window.input, env, outer)? else {
                 return Ok(None);
             };
-            Ok(Some(super::window::block_window(window, env, input)))
+            Ok(Some(finish_block(
+                super::window::block_window(window, env, input),
+                env,
+                scope,
+            )))
         }
-        PlanNode::Join(join) => super::join::block_join(join, env),
-        PlanNode::LateralJoin(lj) => super::lateral::block_lateral_join(lj, env),
-        PlanNode::InsertedBatch { batch_id, types } => Ok(Some(Box::new(BlockInsertedBatch {
-            batch_id: *batch_id,
-            schema: Arc::new(BlockSchema::new(types.clone())),
-            blocks: None,
-            index: 0,
-        }))),
-        PlanNode::ExchangeScan { input_idx, types } => Ok(Some(Box::new(BlockExchangeScan {
-            input_idx: *input_idx,
-            schema: Arc::new(BlockSchema::new(types.clone())),
-            env,
-            cursor: None,
-        }))),
+        PlanNode::Join(join) => {
+            let scope = begin_node(node, env);
+            let Some(cursor) = super::join::block_join(join, env)? else {
+                return Ok(None);
+            };
+            Ok(Some(finish_block(cursor, env, scope)))
+        }
+        PlanNode::LateralJoin(lj) => {
+            let scope = begin_node(node, env);
+            let Some(cursor) = super::lateral::block_lateral_join(lj, env)? else {
+                return Ok(None);
+            };
+            Ok(Some(finish_block(cursor, env, scope)))
+        }
+        PlanNode::InsertedBatch { batch_id, types } => {
+            let scope = begin_node(node, env);
+            Ok(Some(finish_block(
+                Box::new(BlockInsertedBatch {
+                    batch_id: *batch_id,
+                    schema: Arc::new(BlockSchema::new(types.clone())),
+                    blocks: None,
+                    index: 0,
+                }),
+                env,
+                scope,
+            )))
+        }
+        PlanNode::ExchangeScan { input_idx, types } => {
+            let scope = begin_node(node, env);
+            Ok(Some(finish_block(
+                Box::new(BlockExchangeScan {
+                    input_idx: *input_idx,
+                    schema: Arc::new(BlockSchema::new(types.clone())),
+                    env,
+                    cursor: None,
+                }),
+                env,
+                scope,
+            )))
+        }
         _ => Ok(None),
     }
 }
@@ -799,11 +1078,15 @@ impl NativeScan<'_> {
         }
         if let Some(node) = self.seq {
             let runtime_filters = rt.resolve_runtime_filters(&node.runtime_filters);
+            let scan_metrics = rt
+                .profiler()
+                .and_then(|profiler| profiler.ensure_current_scan_metrics());
             let request = ScanRequest {
                 columns: node.columns.as_deref(),
                 prewhere: self.probe_predicate.as_ref(),
                 include_row_locator: node.include_row_locator,
                 runtime_filters: &runtime_filters,
+                metrics: scan_metrics.as_ref(),
                 ..ScanRequest::default()
             };
             self.state = ScanState::Reading(self.table.scan(self.ctx, &request)?);
@@ -818,6 +1101,9 @@ impl NativeScan<'_> {
         }
         let settings = rt.query_settings().clone();
         let runtime_filters = rt.resolve_runtime_filters(&node.runtime_filters);
+        let scan_metrics = rt
+            .profiler()
+            .and_then(|profiler| profiler.ensure_current_scan_metrics());
         let mut ctx = EvalCtx {
             rt,
             env: self.env,
@@ -844,6 +1130,7 @@ impl NativeScan<'_> {
             probe_read_ahead: false,
             include_row_locator: node.include_row_locator,
             runtime_filters: &runtime_filters,
+            metrics: scan_metrics.as_ref(),
         };
         let intersection = self.key_probe.as_ref().and_then(|(points, held)| {
             if held.bytes().saturating_mul(ranges.len().max(1) as u64) > 512 * 1024 {

@@ -71,6 +71,9 @@ pub trait RemoteInsertStream: Send {
     fn finish(self: Box<Self>) -> Result<(), Error>;
 }
 
+/** Timed result of opening one remote streaming query (`(stream_result, open_elapsed_ns)`). */
+pub type TimedRemoteStream = (Result<Box<dyn RemoteResultStream>, Error>, u64);
+
 /**
  * A pull-based columnar streaming cursor returned by [`NodeTransport::query_stream`] and
  * [`NodeTransport::shuffle_stage_stream`].
@@ -91,6 +94,11 @@ pub trait RemoteResultStream: Send {
 
     /** Pull the next columnar [`Block`] (`Ok(None)` at clean EOF). */
     fn next_block(&mut self) -> Result<Option<Block>, Error>;
+
+    /** Cumulative compressed wire bytes received from the remote peer, if tracked. */
+    fn wire_bytes_read(&self) -> Option<u64> {
+        None
+    }
 }
 
 /**
@@ -108,6 +116,11 @@ pub trait LocalBlockStream {
 
     /** Pull the next columnar [`Block`] (`Ok(None)` at clean EOF). */
     fn next_block(&mut self) -> Result<Option<Block>, Error>;
+
+    /** Cumulative compressed wire bytes received from the remote peer, if tracked. */
+    fn wire_bytes_read(&self) -> Option<u64> {
+        None
+    }
 }
 
 impl<T: RemoteResultStream> LocalBlockStream for T {
@@ -841,6 +854,23 @@ pub trait NodeTransport: Send + Sync + 'static {
     }
 
     /**
+     * Launch concurrent `REQUEST_DAG_STAGE_SCATTER` RPCs and return each shard's
+     * `(Result<(), Error>, elapsed_ns)` for distributed `EXPLAIN ANALYZE`.
+     */
+    fn start_dag_stage_scatter_many_timed(
+        self: Arc<Self>,
+        tasks: Vec<(NodeEndpoint, DagStageScatterRequest)>,
+    ) -> Box<dyn PendingBatch<(Result<(), Error>, u64)>> {
+        let transport = self;
+        ClusterWorkerPool::global().run_batch(tasks, move |(ep, req)| {
+            let t0 = std::time::Instant::now();
+            let res = transport.dag_stage_scatter(&ep, &req);
+            let ns = t0.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+            (res, ns)
+        })
+    }
+
+    /**
      * Open concurrent shard `SELECT` columnar streams, walking each shard's ordered
      * `candidates` with automatic replica fallback, without collecting rows in RAM.
      */
@@ -912,6 +942,94 @@ pub trait NodeTransport: Send + Sync + 'static {
     }
 
     /**
+     * Open concurrent shard `SELECT` columnar streams and return each shard's
+     * `(outcome, open_elapsed_ns)` for distributed `EXPLAIN ANALYZE`.
+     */
+    fn open_query_fallback_streams_timed(
+        self: Arc<Self>,
+        requests: Vec<ShardFallbackRequest>,
+    ) -> Vec<(ShardFallbackOutcome<Box<dyn RemoteResultStream>>, u64)> {
+        let transport = self;
+        ClusterWorkerPool::global()
+            .run_batch(requests, move |req| {
+                let t0 = std::time::Instant::now();
+                let mut failed = Vec::new();
+                for (idx, ep) in req.candidates.iter().enumerate() {
+                    let open_res = if let Some(gtx_id) = req.gtx_id {
+                        transport.tx_query_stream(
+                            ep,
+                            gtx_id,
+                            &req.current_db,
+                            &req.sql,
+                            &req.settings,
+                        )
+                    } else {
+                        transport.query_stream(ep, &req.current_db, &req.sql, &req.settings)
+                    };
+                    match open_res {
+                        Ok(stream) => {
+                            let ns = t0.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+                            return (
+                                ShardFallbackOutcome {
+                                    result: Ok(Some(stream)),
+                                    failed,
+                                    answered_index: Some(idx),
+                                    answered_id: Some(ep.id.clone()),
+                                },
+                                ns,
+                            );
+                        }
+                        Err(err) if is_missing_object_error(&err) => {
+                            let ns = t0.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+                            return (
+                                ShardFallbackOutcome {
+                                    result: Ok(None),
+                                    failed,
+                                    answered_index: Some(idx),
+                                    answered_id: Some(ep.id.clone()),
+                                },
+                                ns,
+                            );
+                        }
+                        Err(err) => {
+                            if !is_transport_error(&err) {
+                                let ns = t0.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+                                return (
+                                    ShardFallbackOutcome {
+                                        result: Err(err),
+                                        failed,
+                                        answered_index: Some(idx),
+                                        answered_id: Some(ep.id.clone()),
+                                    },
+                                    ns,
+                                );
+                            }
+                            transport.on_node_offline(&ep.id);
+                            failed.push((ep.id.clone(), err));
+                        }
+                    }
+                }
+                let last_err = failed.last().map(|(_, e)| e.clone()).unwrap_or_else(|| {
+                    Error::new(
+                        ErrorCode::IoError,
+                        format!("all members of shard '{}' are unavailable", req.shard_id),
+                    )
+                });
+                let ns = t0.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+                (
+                    ShardFallbackOutcome {
+                        result: Err(last_err),
+                        failed,
+                        answered_index: None,
+                        answered_id: None,
+                    },
+                    ns,
+                )
+            })
+            .wait()
+    }
+
+    /**
      * Open concurrent `REQUEST_DAG_STAGE_STREAM` columnar streams across all worker shards
      * without materializing shard results in coordinator RAM.
      */
@@ -924,6 +1042,27 @@ pub trait NodeTransport: Send + Sync + 'static {
         let req = Arc::new(req);
         ClusterWorkerPool::global()
             .run_batch(targets, move |ep| transport.dag_stage_stream(&ep, &req))
+            .wait()
+    }
+
+    /**
+     * Open concurrent `REQUEST_DAG_STAGE_STREAM` columnar streams and return each shard's
+     * `(Result<stream>, open_elapsed_ns)` for distributed `EXPLAIN ANALYZE`.
+     */
+    fn open_dag_stage_streams_timed(
+        self: Arc<Self>,
+        targets: Vec<NodeEndpoint>,
+        req: DagStageStreamRequest,
+    ) -> Vec<TimedRemoteStream> {
+        let transport = self;
+        let req = Arc::new(req);
+        ClusterWorkerPool::global()
+            .run_batch(targets, move |ep| {
+                let t0 = std::time::Instant::now();
+                let res = transport.dag_stage_stream(&ep, &req);
+                let ns = t0.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+                (res, ns)
+            })
             .wait()
     }
 

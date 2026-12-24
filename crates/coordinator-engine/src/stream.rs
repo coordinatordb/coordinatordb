@@ -247,14 +247,18 @@ impl SqlEngine {
         };
         if read_only
             && !matches!(
-                statement,
+                &statement,
                 Statement::Select(_)
                     | Statement::ShowTables(_)
                     | Statement::ShowDatabases(_)
                     | Statement::ShowCreate(_)
                     | Statement::Describe(_)
                     | Statement::Exists(_)
-                    | Statement::Explain(_)
+            )
+            && !matches!(
+                &statement,
+                Statement::Explain { options, statement: inner }
+                    if !options.analyze || matches!(inner.as_ref(), Statement::Select(_))
             )
         {
             self.session.set_distributed_provider(None);
@@ -550,7 +554,9 @@ impl SqlEngine {
         let statement = &ast.statements[0];
         let select = match statement {
             Statement::Select(s) => s,
-            Statement::Explain(inner) => match inner.as_ref() {
+            Statement::Explain {
+                statement: inner, ..
+            } => match inner.as_ref() {
                 Statement::Select(s) => s,
                 _ => return Ok(Vec::new()),
             },
@@ -608,7 +614,9 @@ impl SqlEngine {
         let statement = &ast.statements[0];
         let select = match statement {
             Statement::Select(s) => s,
-            Statement::Explain(inner) => match inner.as_ref() {
+            Statement::Explain {
+                statement: inner, ..
+            } => match inner.as_ref() {
                 Statement::Select(s) => s,
                 _ => {
                     return Err(Error::new(

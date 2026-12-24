@@ -7,6 +7,7 @@ mod keys;
 mod memory;
 mod ops;
 mod pipeline;
+pub mod profile;
 mod row;
 mod row_expr;
 mod runner;
@@ -20,6 +21,7 @@ pub use executor::{BlockCursor, BlockRowsCursor, Executor, RowBlocksCursor, RowC
 pub use memory::{BATCH_BYTES, MemoryTracker, Reservation, row_bytes};
 pub use ops::insert::{execute_async_insert_blocks, materialize_insert_block};
 pub use ops::system_scan::StorageSystem;
+pub use profile::{ProfileNode, ProfileNodeId, QueryProfiler};
 pub use row_expr::{PlannedFills, PlannedTtls, compile_data_commands};
 pub use runner::StreamingExecutor;
 pub use runtime::{Runtime, RuntimeFilterRegistry};

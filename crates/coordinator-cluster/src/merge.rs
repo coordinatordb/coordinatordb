@@ -196,6 +196,52 @@ impl MergePlan {
         }
     }
 
+    /** Human-readable operator summary for distributed `EXPLAIN ANALYZE` (`distributed_level1`). */
+    pub(crate) fn describe_level1(&self) -> String {
+        match &self.strategy {
+            MergeStrategy::Rows {
+                distinct,
+                sort_keys,
+                limit,
+                ..
+            } => {
+                let mut desc = if *distinct {
+                    "ScatterScan -> DistinctMerge".to_owned()
+                } else if !sort_keys.is_empty() {
+                    "ScatterScan -> KWayMerge".to_owned()
+                } else {
+                    "ScatterScan -> Gather".to_owned()
+                };
+                if let Some(lim) = limit {
+                    desc.push_str(&format!(" (LIMIT {lim})"));
+                }
+                desc
+            }
+            MergeStrategy::Aggregate {
+                group_key_indices,
+                having,
+                limit,
+                ..
+            } => {
+                let mut desc = if group_key_indices.is_empty() {
+                    "ScatterAggregate(Global) -> FinalMerge".to_owned()
+                } else {
+                    format!(
+                        "ScatterAggregate(keys={}) -> FinalMerge",
+                        group_key_indices.len()
+                    )
+                };
+                if having.is_some() {
+                    desc.push_str(" -> Having");
+                }
+                if let Some(lim) = limit {
+                    desc.push_str(&format!(" (LIMIT {lim})"));
+                }
+                desc
+            }
+        }
+    }
+
     /**
      * Resolve this plan into a streaming [`GatherSpec`] when it is a non-DISTINCT row
      * merge (`MergeStrategy::Rows { distinct: false, .. }`), enabling O(1) / O(K)

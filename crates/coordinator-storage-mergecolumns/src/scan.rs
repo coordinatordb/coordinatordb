@@ -10,7 +10,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 use std::mem::size_of;
 use std::ops::Range;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering as AtomicOrder};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering as AtomicOrder};
 use std::sync::{Arc, OnceLock};
 
 use coordinator_catalog::{SkippingIndexKind, TableDef};
@@ -21,8 +21,8 @@ use coordinator_files::FileStore;
 use coordinator_memory::{MemoryTracker, Reservation};
 use coordinator_storage::{
     IndexFilter, KeyRange, LiteralKeyRange, OwnedVectorScan, QBitScan, RowLocator,
-    RuntimeFilterBinding, ScanCursor, ScanMorsels, SkipPredicate, VectorAddress, VectorCandidate,
-    VectorCandidateCursor, VectorMaterialization, VectorScan, VectorScanMorsels,
+    RuntimeFilterBinding, ScanCursor, ScanMetrics, ScanMorsels, SkipPredicate, VectorAddress,
+    VectorCandidate, VectorCandidateCursor, VectorMaterialization, VectorScan, VectorScanMorsels,
 };
 use coordinator_types::{ComparisonOp, DataType, Result, Row, Value, VectorIndexDef, VectorMetric};
 use roaring::RoaringTreemap;
@@ -696,6 +696,183 @@ fn read_stages(
     stages
 }
 
+const PART_UNSEEN: u8 = 0;
+const PART_READ: u8 = 1;
+const PART_PRUNED_RF: u8 = 2;
+const PART_PRUNED_INDEX: u8 = 3;
+
+/**
+ * Lock-free per-part state tracker allocated ONLY when [`ScanMetrics`] is active.
+ *
+ * Ensures that a part split across multiple parallel morsels or granular segments is
+ * counted at most once in `parts_read`, `parts_pruned_runtime_filter`, and
+ * `parts_pruned_index`.
+ */
+pub(crate) struct PartTracker {
+    index: HashMap<crate::part::PartName, usize>,
+    states: Box<[AtomicU8]>,
+    remaining_slices: Box<[AtomicU32]>,
+    any_index_pruned: Box<[AtomicBool]>,
+}
+
+impl PartTracker {
+    /** Track unique parts in a sequential, vector, text, or ranked scan. */
+    pub(crate) fn new(parts: &[Arc<PartEntry>]) -> Self {
+        let mut index = HashMap::with_capacity(parts.len());
+        for part in parts {
+            let next = index.len();
+            index.entry(part.name).or_insert(next);
+        }
+        let n = index.len();
+        Self {
+            index,
+            states: (0..n).map(|_| AtomicU8::new(PART_UNSEEN)).collect(),
+            remaining_slices: (0..n).map(|_| AtomicU32::new(0)).collect(),
+            any_index_pruned: (0..n).map(|_| AtomicBool::new(false)).collect(),
+        }
+    }
+
+    /** Track unique parts split across parallel morsel slices so whole-part pruning is exact. */
+    pub(crate) fn for_slices(slice_counts: HashMap<crate::part::PartName, u32>) -> Self {
+        let n = slice_counts.len();
+        let mut index = HashMap::with_capacity(n);
+        let mut remaining_slices = Vec::with_capacity(n);
+        for (name, count) in slice_counts {
+            let idx = index.len();
+            index.insert(name, idx);
+            remaining_slices.push(AtomicU32::new(count));
+        }
+        Self {
+            index,
+            states: (0..n).map(|_| AtomicU8::new(PART_UNSEEN)).collect(),
+            remaining_slices: remaining_slices.into_boxed_slice(),
+            any_index_pruned: (0..n).map(|_| AtomicBool::new(false)).collect(),
+        }
+    }
+
+    /** Record that `name` was actually opened and read by at least one worker or segment. */
+    pub(crate) fn mark_read(&self, name: crate::part::PartName, metrics: &ScanMetrics) {
+        let Some(&idx) = self.index.get(&name) else {
+            return;
+        };
+        let prev = self.states[idx].swap(PART_READ, AtomicOrder::Relaxed);
+        match prev {
+            PART_UNSEEN => metrics.add_parts_read(1),
+            PART_PRUNED_RF => {
+                metrics
+                    .parts_pruned_runtime_filter
+                    .fetch_sub(1, AtomicOrder::Relaxed);
+                metrics.add_parts_read(1);
+            }
+            PART_PRUNED_INDEX => {
+                metrics
+                    .parts_pruned_index
+                    .fetch_sub(1, AtomicOrder::Relaxed);
+                metrics.add_parts_read(1);
+            }
+            _ => {}
+        }
+    }
+
+    /** Record that `name` was eliminated at part level by a join runtime filter. */
+    pub(crate) fn mark_pruned_rf(&self, name: crate::part::PartName, metrics: &ScanMetrics) {
+        let Some(&idx) = self.index.get(&name) else {
+            return;
+        };
+        if self.states[idx]
+            .compare_exchange(
+                PART_UNSEEN,
+                PART_PRUNED_RF,
+                AtomicOrder::Relaxed,
+                AtomicOrder::Relaxed,
+            )
+            .is_ok()
+        {
+            metrics.add_parts_pruned_runtime_filter(1);
+        }
+    }
+
+    /** Record that `name` (or one slice of `name`) had all granules eliminated by skipping indexes. */
+    pub(crate) fn mark_pruned_index(
+        &self,
+        name: crate::part::PartName,
+        is_slice: bool,
+        metrics: &ScanMetrics,
+    ) {
+        let Some(&idx) = self.index.get(&name) else {
+            return;
+        };
+        if !is_slice {
+            if self.states[idx]
+                .compare_exchange(
+                    PART_UNSEEN,
+                    PART_PRUNED_INDEX,
+                    AtomicOrder::Relaxed,
+                    AtomicOrder::Relaxed,
+                )
+                .is_ok()
+            {
+                metrics.add_parts_pruned_index(1);
+            }
+            return;
+        }
+        self.any_index_pruned[idx].store(true, AtomicOrder::Relaxed);
+        self.finish_slice(name, metrics);
+    }
+
+    /** Decrement remaining morsel slices for `name` when a slice ends without reading data. */
+    pub(crate) fn finish_slice(&self, name: crate::part::PartName, metrics: &ScanMetrics) {
+        let Some(&idx) = self.index.get(&name) else {
+            return;
+        };
+        let prev = self.remaining_slices[idx].fetch_sub(1, AtomicOrder::AcqRel);
+        if prev == 1
+            && self.any_index_pruned[idx].load(AtomicOrder::Acquire)
+            && self.states[idx]
+                .compare_exchange(
+                    PART_UNSEEN,
+                    PART_PRUNED_INDEX,
+                    AtomicOrder::Relaxed,
+                    AtomicOrder::Relaxed,
+                )
+                .is_ok()
+        {
+            metrics.add_parts_pruned_index(1);
+        }
+    }
+}
+
+/** Record the catalog name of projection `id` into `metrics`, if profiling is active. */
+#[inline]
+pub(crate) fn record_projection_used(metrics: Option<&ScanMetrics>, table: &TableDef, id: u128) {
+    if let Some(m) = metrics
+        && let Some(proj) = table.projections().iter().find(|p| p.id == id)
+    {
+        m.set_projection_used(&proj.name);
+    }
+}
+
+/** Attribute granules eliminated by `effective_indexes[at]` to skipping indexes or runtime filters. */
+#[inline]
+fn record_index_pruning(
+    metrics: Option<&ScanMetrics>,
+    explicit_indexes: usize,
+    at: usize,
+    before: u64,
+    after: u64,
+) {
+    if let Some(m) = metrics {
+        let pruned = before.saturating_sub(after);
+        if pruned > 0 {
+            if at < explicit_indexes {
+                m.add_granules_pruned_index(pruned);
+            } else {
+                m.add_granules_pruned_runtime_filter(pruned);
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 enum PartSelection {
     Granules(Option<Range<u64>>),
@@ -705,6 +882,10 @@ enum PartSelection {
         rows: Option<Arc<RoaringTreemap>>,
     },
     Rows(RoaringTreemap),
+    ProjectedRows {
+        rows: RoaringTreemap,
+        pk_selected: u64,
+    },
 }
 
 struct TaskLease {
@@ -749,6 +930,12 @@ pub struct PartsCursor<'a> {
     include_row_locator: bool,
     /** Mapping from `PartName` to its index in the pinned snapshot (populated only when `include_row_locator`). */
     part_indices: HashMap<crate::part::PartName, u64>,
+    /** Optional lock-free telemetry collector populated when `EXPLAIN ANALYZE` is active. */
+    metrics: Option<Arc<ScanMetrics>>,
+    /** Optional per-part deduplication tracker active only when `metrics` is `Some`. */
+    part_tracker: Option<Arc<PartTracker>>,
+    /** True when `granules_total` (and PK granule pruning) were already recorded before cursor creation. */
+    granules_precounted: bool,
 }
 
 impl<'a> PartsCursor<'a> {
@@ -795,7 +982,28 @@ impl<'a> PartsCursor<'a> {
             sorted,
             include_row_locator: false,
             part_indices: HashMap::new(),
+            metrics: None,
+            part_tracker: None,
+            granules_precounted: false,
         }
+    }
+
+    /** Attach an optional per-scan telemetry collector and part tracker onto this cursor. */
+    pub(crate) fn with_metrics(
+        &mut self,
+        metrics: Option<Arc<ScanMetrics>>,
+        part_tracker: Option<Arc<PartTracker>>,
+    ) {
+        if let Some(m) = metrics {
+            self.source.set_metrics(Some(Arc::clone(&m)));
+            self.metrics = Some(m);
+            self.part_tracker = part_tracker;
+        }
+    }
+
+    /** Mark that `granules_total` was already accounted for at scan planning time. */
+    pub(crate) fn mark_granules_precounted(&mut self) {
+        self.granules_precounted = true;
     }
 
     /** Attach conservative join runtime filters evaluated at part, granule, and row level. */
@@ -844,12 +1052,16 @@ impl<'a> PartsCursor<'a> {
             }
             let reader = self.source.open(part.name, &shape.def, &shape.key)?;
             let primary = primary_ranges(&shape.key, &self.ranges, &reader, &part)?;
+            let pk_selected: u64 = primary.iter().map(|r| r.end - r.start).sum();
             let rows = crate::part::projection::addresses(
                 &reader, &shape.def, &self.read, requests, &primary,
             );
             chosen.push((
                 part,
-                rows.map_or(selection, |(_, rows)| PartSelection::Rows(rows)),
+                rows.map_or(selection, |(id, rows)| {
+                    record_projection_used(self.metrics.as_deref(), &shape.def, id);
+                    PartSelection::ProjectedRows { rows, pk_selected }
+                }),
             ));
         }
         self.parts = chosen.into_iter();
@@ -876,6 +1088,24 @@ impl<'a> PartsCursor<'a> {
             return Ok(false);
         };
         let shape = &self.schema.shape;
+        let is_task_slice = matches!(selection, PartSelection::TaskGranules { .. });
+        let slice_granules = match &selection {
+            PartSelection::TaskGranules { range, .. } => range.end - range.start,
+            _ => 0,
+        };
+        let record_rf_part_prune =
+            |metrics: Option<&ScanMetrics>, tracker: Option<&PartTracker>| {
+                if let Some(m) = metrics {
+                    if is_task_slice {
+                        m.add_granules_pruned_runtime_filter(slice_granules);
+                    }
+                    if let Some(t) = tracker {
+                        t.mark_pruned_rf(part.name, m);
+                    } else {
+                        m.add_parts_pruned_runtime_filter(1);
+                    }
+                }
+            };
         // Short-circuit empty runtime filters before opening any part files.
         for rf in self.runtime_filters.iter() {
             if rf.column < shape.def.columns.len()
@@ -883,6 +1113,7 @@ impl<'a> PartsCursor<'a> {
                 && data.is_compatible_with(&shape.def.columns[rf.column].data_type)
                 && data.is_empty()
             {
+                record_rf_part_prune(self.metrics.as_deref(), self.part_tracker.as_deref());
                 return Ok(true);
             }
         }
@@ -890,7 +1121,9 @@ impl<'a> PartsCursor<'a> {
             || !self.indexes.is_empty()
             || matches!(
                 selection,
-                PartSelection::Rows(_) | PartSelection::TaskGranules { rows: Some(_), .. }
+                PartSelection::Rows(_)
+                    | PartSelection::ProjectedRows { .. }
+                    | PartSelection::TaskGranules { rows: Some(_), .. }
             );
         let mode = if self.probe_read_ahead {
             ReadAhead::Probe
@@ -912,7 +1145,20 @@ impl<'a> PartsCursor<'a> {
             predicate
         } else {
             match predicate.and_then(|expr| part_predicate(expr, &self.schema, reader.meta())) {
-                Some(false) => return Ok(true),
+                Some(false) => {
+                    if let Some(m) = &self.metrics {
+                        if is_task_slice {
+                            m.add_granules_pruned_prewhere(slice_granules);
+                            if let Some(t) = &self.part_tracker {
+                                t.finish_slice(part.name, m);
+                            }
+                        } else if !self.granules_precounted {
+                            m.add_granules_total(part.marks);
+                            m.add_granules_pruned_prewhere(part.marks);
+                        }
+                    }
+                    return Ok(true);
+                }
                 Some(true) => None,
                 None => predicate,
             }
@@ -936,6 +1182,7 @@ impl<'a> PartsCursor<'a> {
                     continue;
                 }
                 if data.is_empty() {
+                    record_rf_part_prune(self.metrics.as_deref(), self.part_tracker.as_deref());
                     return Ok(true);
                 }
                 if !part_clean {
@@ -944,6 +1191,7 @@ impl<'a> PartsCursor<'a> {
                 if let Some([lo, hi]) = column_bounds(rf.column, &self.schema, meta)
                     && !data.may_contain_min_max(&lo, &hi)
                 {
+                    record_rf_part_prune(self.metrics.as_deref(), self.part_tracker.as_deref());
                     return Ok(true);
                 }
                 let unchanged = unchanged_column(rf.column, &self.schema, meta).is_some();
@@ -956,6 +1204,7 @@ impl<'a> PartsCursor<'a> {
                     && !part.max_key.is_empty()
                     && !data.may_contain_min_max(&part.min_key[0], &part.max_key[0])
                 {
+                    record_rf_part_prune(self.metrics.as_deref(), self.part_tracker.as_deref());
                     return Ok(true);
                 }
                 if let Some(pk) = &shape.def.storage.partition_key
@@ -964,6 +1213,7 @@ impl<'a> PartsCursor<'a> {
                     && let Some((Some(lo), Some(hi))) = part.partition.col_minmax.get(slot)
                     && !data.may_contain_min_max(lo, hi)
                 {
+                    record_rf_part_prune(self.metrics.as_deref(), self.part_tracker.as_deref());
                     return Ok(true);
                 }
                 // Primary-key granule pruning via MinMaxEnvelope.
@@ -972,7 +1222,13 @@ impl<'a> PartsCursor<'a> {
                     && let Some(env) = data.min_max()
                 {
                     match env.to_column_bounds(data.key_type(), col_ty) {
-                        Some(None) => return Ok(true),
+                        Some(None) => {
+                            record_rf_part_prune(
+                                self.metrics.as_deref(),
+                                self.part_tracker.as_deref(),
+                            );
+                            return Ok(true);
+                        }
                         Some(Some((lo, hi))) => {
                             effective_indexes.push(IndexFilter::Ordered {
                                 projection: None,
@@ -1005,7 +1261,13 @@ impl<'a> PartsCursor<'a> {
                         SkippingIndexKind::MinMax => {
                             if let Some(env) = data.min_max() {
                                 match env.to_column_bounds(data.key_type(), col_ty) {
-                                    Some(None) => return Ok(true),
+                                    Some(None) => {
+                                        record_rf_part_prune(
+                                            self.metrics.as_deref(),
+                                            self.part_tracker.as_deref(),
+                                        );
+                                        return Ok(true);
+                                    }
                                     Some(Some((lo, hi))) => {
                                         effective_indexes.push(IndexFilter::Probe {
                                             id: index.id,
@@ -1032,6 +1294,10 @@ impl<'a> PartsCursor<'a> {
                                 && let Some(vals) = small.to_column_values(data.key_type(), col_ty)
                             {
                                 if vals.is_empty() {
+                                    record_rf_part_prune(
+                                        self.metrics.as_deref(),
+                                        self.part_tracker.as_deref(),
+                                    );
                                     return Ok(true);
                                 }
                                 effective_indexes.push(IndexFilter::Probe {
@@ -1050,16 +1316,37 @@ impl<'a> PartsCursor<'a> {
             }
         }
         let mask = self.source.mask(&part)?;
+        let projected_pk = match &selection {
+            PartSelection::ProjectedRows { pk_selected, .. } => Some(*pk_selected),
+            _ => None,
+        };
+        let count_whole_part = !is_task_slice
+            && !self.granules_precounted
+            && matches!(
+                selection,
+                PartSelection::Granules(None) | PartSelection::ProjectedRows { .. }
+            );
         let (chosen, selected) = match selection {
             PartSelection::Granules(range) => (range.map(|range| vec![range]), None),
             PartSelection::TaskGranules { range, rows, .. } => (Some(vec![range]), rows),
-            PartSelection::Rows(rows) => {
+            PartSelection::Rows(rows) | PartSelection::ProjectedRows { rows, .. } => {
                 let ranges = row_granule_ranges(&rows, reader.meta().layout());
                 (Some(ranges), Some(Arc::new(rows)))
             }
         };
-        let mut granules =
-            GranuleBatches::for_part(&shape.key, &self.ranges, &reader, &part, chosen)?;
+        let (mut granules, initial_granules) =
+            GranuleBatches::for_part_counted(&shape.key, &self.ranges, &reader, &part, chosen)?;
+        if let Some(m) = &self.metrics
+            && count_whole_part
+        {
+            m.add_granules_total(part.marks);
+            if let Some(pk_selected) = projected_pk {
+                m.add_granules_pruned_pk(part.marks.saturating_sub(pk_selected));
+                m.add_granules_pruned_index(pk_selected.saturating_sub(initial_granules));
+            } else {
+                m.add_granules_pruned_pk(part.marks.saturating_sub(initial_granules));
+            }
+        }
         let pruning = Pruning {
             table: &shape.def,
             key: &shape.key,
@@ -1070,8 +1357,67 @@ impl<'a> PartsCursor<'a> {
         granules.reverse = reverse;
         granules.selective =
             mode == ReadAhead::Selected || effective_indexes.len() > self.indexes.len();
-        if !granules.refill(&pruning, &effective_indexes, self.observer, |_, _, _, _| {})? {
+        let explicit_indexes = self.indexes.len();
+        let metrics_ref = self.metrics.as_deref();
+        let mut pruned_by_index = 0u64;
+        let mut pruned_by_rf = 0u64;
+        if !granules.refill(
+            &pruning,
+            &effective_indexes,
+            self.observer,
+            |at, _, before, after| {
+                let pruned = before.saturating_sub(after);
+                if pruned > 0 {
+                    if at < explicit_indexes {
+                        pruned_by_index += pruned;
+                    } else {
+                        pruned_by_rf += pruned;
+                    }
+                    record_index_pruning(metrics_ref, explicit_indexes, at, before, after);
+                }
+            },
+        )? {
+            if let Some(m) = &self.metrics {
+                if initial_granules == 0 {
+                    if projected_pk.is_some() {
+                        if let Some(t) = &self.part_tracker {
+                            t.mark_pruned_index(part.name, is_task_slice, m);
+                        } else {
+                            m.add_parts_pruned_index(1);
+                        }
+                    } else if count_whole_part && part.marks > 0 {
+                        m.add_parts_pruned_pk(1);
+                    } else if is_task_slice && let Some(t) = &self.part_tracker {
+                        t.finish_slice(part.name, m);
+                    }
+                } else if pruned_by_rf > 0 && pruned_by_index == 0 {
+                    if is_task_slice {
+                        if let Some(t) = &self.part_tracker {
+                            t.finish_slice(part.name, m);
+                        }
+                    } else if let Some(t) = &self.part_tracker {
+                        t.mark_pruned_rf(part.name, m);
+                    } else {
+                        m.add_parts_pruned_runtime_filter(1);
+                    }
+                } else if pruned_by_index > 0 {
+                    if let Some(t) = &self.part_tracker {
+                        t.mark_pruned_index(part.name, is_task_slice, m);
+                    } else {
+                        m.add_parts_pruned_index(1);
+                    }
+                } else if is_task_slice && let Some(t) = &self.part_tracker {
+                    t.finish_slice(part.name, m);
+                }
+            }
             return Ok(true);
+        }
+        if let Some(m) = &self.metrics {
+            if let Some(t) = &self.part_tracker {
+                t.mark_read(part.name, m);
+            } else {
+                m.add_parts_read(1);
+            }
         }
         let view = ColumnView {
             def: &shape.def,
@@ -1277,6 +1623,8 @@ fn prepare_granule(
     block_schema: &Arc<ColumnBlockSchema>,
     read_payload: bool,
     observer: Option<&dyn Observer>,
+    metrics: Option<&ScanMetrics>,
+    has_prewhere: bool,
     scan: &mut PartScan<'_>,
     granule: u64,
     rank: Option<RankSelection<'_>>,
@@ -1309,6 +1657,12 @@ fn prepare_granule(
         }
         RowSelection::indices(rows)
     };
+    let initial_rows = selection.len(physical);
+    if let Some(m) = metrics {
+        m.add_rows_scanned(initial_rows as u64);
+    }
+    let mut pruned_by_rf = false;
+    let mut pruned_by_prewhere = false;
     let sampling = scan
         .stage_sample
         .as_ref()
@@ -1425,6 +1779,7 @@ fn prepare_granule(
         }
         // Key-first runtime filter narrowing before evaluating PREWHERE or reading payload columns.
         if !scan.stages[stage].runtime_filters.is_empty() {
+            let before_rf = selection.len(physical);
             for rf in &scan.stages[stage].runtime_filters {
                 if selection.len(physical) == 0 {
                     break;
@@ -1454,9 +1809,18 @@ fn prepare_granule(
                     selection = RowSelection::range(0..0);
                 }
             }
+            let after_rf = selection.len(physical);
+            if let Some(m) = metrics
+                && before_rf > after_rf
+            {
+                m.add_rows_pruned_runtime_filter((before_rf - after_rf) as u64);
+            }
+            if before_rf > 0 && after_rf == 0 {
+                pruned_by_rf = true;
+            }
             if stage == 0 && scan.stages[stage].predicate.is_none() {
                 scan.prewhere_checked = scan.prewhere_checked.saturating_add(1);
-                if selection.len(physical) > 0 {
+                if after_rf > 0 {
                     scan.prewhere_hit = scan.prewhere_hit.saturating_add(1);
                 }
             }
@@ -1464,6 +1828,7 @@ fn prepare_granule(
         if selection.len(physical) > 0
             && let Some(expr) = &scan.stages[stage].predicate
         {
+            let before_pw = selection.len(physical);
             let single_direct = range.len() == 1 && scan.columns.stored[range.start].cast.is_none();
             let direct_matching = if single_direct
                 && !(schema.pending.is_empty()
@@ -1520,6 +1885,9 @@ fn prepare_granule(
                 }
             };
             selection = selection.select(&matching, physical);
+            if before_pw > 0 && selection.len(physical) == 0 {
+                pruned_by_prewhere = true;
+            }
             if stage == 0 {
                 scan.prewhere_checked = scan.prewhere_checked.saturating_add(1);
                 if selection.len(physical) > 0 {
@@ -1544,6 +1912,18 @@ fn prepare_granule(
         }
     }
     scan.rows = selection.len(physical);
+    if let Some(m) = metrics {
+        if has_prewhere {
+            m.add_rows_after_prewhere(scan.rows as u64);
+        }
+        if pruned_by_rf {
+            m.add_granules_pruned_runtime_filter(1);
+        } else if pruned_by_prewhere {
+            m.add_granules_pruned_prewhere(1);
+        } else if initial_rows > 0 {
+            m.add_granules_read(1);
+        }
+    }
     scan.dense_granules = if scan.rows >= physical - physical / 8 {
         scan.dense_granules.saturating_add(1)
     } else {
@@ -1768,10 +2148,13 @@ impl PartsCursor<'_> {
                     reader: &scan.reader,
                     mask: scan.mask.as_deref(),
                 };
-                if let Some(granule) =
-                    scan.granules
-                        .next(&pruning, &scan.effective_indexes, self.observer)?
-                {
+                if let Some(granule) = scan.granules.next(
+                    &pruning,
+                    &scan.effective_indexes,
+                    self.observer,
+                    self.metrics.as_deref(),
+                    self.indexes.len(),
+                )? {
                     match keep(scan, granule)? {
                         GranuleDecision::Read => {}
                         GranuleDecision::Skip => continue,
@@ -1784,6 +2167,8 @@ impl PartsCursor<'_> {
                         &self.block_schema,
                         read_payload,
                         self.observer,
+                        self.metrics.as_deref(),
+                        self.prewhere.is_some(),
                         scan,
                         granule,
                         rank.zip(threshold.as_ref())
@@ -1832,6 +2217,7 @@ impl PartsCursor<'_> {
             let mut rows = 0usize;
             let mut kept: Option<Vec<u32>> = None;
             let mut exhausted = false;
+            let mut block_granules = 0u64;
             while rows < target {
                 let pruning = Pruning {
                     table: &self.schema.shape.def,
@@ -1840,14 +2226,19 @@ impl PartsCursor<'_> {
                     reader: &scan.reader,
                     mask: scan.mask.as_deref(),
                 };
-                let Some(granule) =
-                    scan.granules
-                        .next(&pruning, &scan.effective_indexes, self.observer)?
+                let Some(granule) = scan.granules.next(
+                    &pruning,
+                    &scan.effective_indexes,
+                    self.observer,
+                    self.metrics.as_deref(),
+                    self.indexes.len(),
+                )?
                 else {
                     exhausted = true;
                     break;
                 };
                 append_granule(&self.schema, self.observer, scan, granule, rows, target)?;
+                block_granules += 1;
                 let granule_rows = scan.rows;
                 if scan.skips.is_empty() && scan.selected.is_none() {
                     if let Some(indices) = &mut kept {
@@ -1876,6 +2267,11 @@ impl PartsCursor<'_> {
             }
             let selected = kept.as_ref().map_or(rows, Vec::len);
             if selected == 0 {
+                if let Some(m) = &self.metrics
+                    && block_granules > 0
+                {
+                    m.add_granules_read(block_granules);
+                }
                 if exhausted {
                     self.current = None;
                 }
@@ -1883,6 +2279,9 @@ impl PartsCursor<'_> {
                     return self.next_block(schema);
                 }
                 continue;
+            }
+            if let Some(m) = &self.metrics {
+                m.add_rows_scanned(selected as u64);
             }
             let selection = match kept {
                 Some(indices) => RowSelection::indices(indices),
@@ -1911,9 +2310,19 @@ impl PartsCursor<'_> {
                         block = block.selected(selection)?;
                     }
                 }
+                if let Some(m) = &self.metrics {
+                    m.add_rows_after_prewhere(block.rows() as u64);
+                    if block.rows() == 0 {
+                        m.add_granules_pruned_prewhere(block_granules);
+                    } else {
+                        m.add_granules_read(block_granules);
+                    }
+                }
                 if block.rows() < selected - selected / 8 {
                     scan.dense_granules = 0;
                 }
+            } else if let Some(m) = &self.metrics {
+                m.add_granules_read(block_granules);
             }
             scan.row = 0;
             scan.rows = 0;
@@ -2047,9 +2456,15 @@ impl ScanCursor for PartsCursor<'_> {
                 reader: &scan.reader,
                 mask: scan.mask.as_deref(),
             };
-            while let Some(g) = scan.granules.next(&pruning, &self.indexes, self.observer)? {
+            while let Some(g) = scan.granules.next(
+                &pruning,
+                &self.indexes,
+                self.observer,
+                self.metrics.as_deref(),
+                self.indexes.len(),
+            )? {
                 let rows = scan.reader.granule_rows(g) as u64;
-                n += scan.selected.as_ref().map_or_else(
+                let kept = scan.selected.as_ref().map_or_else(
                     || {
                         rows - scan
                             .mask
@@ -2058,6 +2473,11 @@ impl ScanCursor for PartsCursor<'_> {
                     },
                     |selected| selected_left(selected, scan.mask.as_deref(), layout.first(g), rows),
                 );
+                if let Some(m) = &self.metrics {
+                    m.add_granules_read(1);
+                    m.add_rows_scanned(kept);
+                }
+                n += kept;
             }
         }
         for (part, selection) in self.parts.by_ref() {
@@ -2072,19 +2492,41 @@ impl ScanCursor for PartsCursor<'_> {
                 n += part.rows - part.deleted;
                 continue;
             }
+            let is_task_slice = matches!(selection, PartSelection::TaskGranules { .. });
+            let projected_pk = match &selection {
+                PartSelection::ProjectedRows { pk_selected, .. } => Some(*pk_selected),
+                _ => None,
+            };
+            let count_whole_part = !is_task_slice
+                && !self.granules_precounted
+                && matches!(
+                    selection,
+                    PartSelection::Granules(None) | PartSelection::ProjectedRows { .. }
+                );
             let reader = self.source.open(part.name, &shape.def, &shape.key)?;
             let mask = self.source.mask(&part)?;
             let layout = reader.meta().layout();
             let (chosen, selected) = match selection {
                 PartSelection::Granules(range) => (range.map(|range| vec![range]), None),
                 PartSelection::TaskGranules { range, rows, .. } => (Some(vec![range]), rows),
-                PartSelection::Rows(rows) => {
+                PartSelection::Rows(rows) | PartSelection::ProjectedRows { rows, .. } => {
                     let ranges = row_granule_ranges(&rows, layout);
                     (Some(ranges), Some(Arc::new(rows)))
                 }
             };
-            let mut granules =
-                GranuleBatches::for_part(&shape.key, &self.ranges, &reader, &part, chosen)?;
+            let (mut granules, initial_granules) =
+                GranuleBatches::for_part_counted(&shape.key, &self.ranges, &reader, &part, chosen)?;
+            if let Some(m) = &self.metrics
+                && count_whole_part
+            {
+                m.add_granules_total(part.marks);
+                if let Some(pk_selected) = projected_pk {
+                    m.add_granules_pruned_pk(part.marks.saturating_sub(pk_selected));
+                    m.add_granules_pruned_index(pk_selected.saturating_sub(initial_granules));
+                } else {
+                    m.add_granules_pruned_pk(part.marks.saturating_sub(initial_granules));
+                }
+            }
             let pruning = Pruning {
                 table: &shape.def,
                 key: &shape.key,
@@ -2093,9 +2535,26 @@ impl ScanCursor for PartsCursor<'_> {
                 reader: &reader,
                 mask: mask.as_deref(),
             };
-            while let Some(g) = granules.next(&pruning, &self.indexes, self.observer)? {
+            let mut part_read = false;
+            while let Some(g) = granules.next(
+                &pruning,
+                &self.indexes,
+                self.observer,
+                self.metrics.as_deref(),
+                self.indexes.len(),
+            )? {
+                if !part_read {
+                    part_read = true;
+                    if let Some(m) = &self.metrics {
+                        if let Some(t) = &self.part_tracker {
+                            t.mark_read(part.name, m);
+                        } else {
+                            m.add_parts_read(1);
+                        }
+                    }
+                }
                 let rows = reader.granule_rows(g) as u64;
-                n += selected.as_ref().map_or_else(
+                let kept = selected.as_ref().map_or_else(
                     || {
                         rows - mask
                             .as_ref()
@@ -2103,6 +2562,34 @@ impl ScanCursor for PartsCursor<'_> {
                     },
                     |selected| selected_left(selected, mask.as_deref(), layout.first(g), rows),
                 );
+                if let Some(m) = &self.metrics {
+                    m.add_granules_read(1);
+                    m.add_rows_scanned(kept);
+                }
+                n += kept;
+            }
+            if !part_read && let Some(m) = &self.metrics {
+                if initial_granules == 0 {
+                    if projected_pk.is_some() {
+                        if let Some(t) = &self.part_tracker {
+                            t.mark_pruned_index(part.name, is_task_slice, m);
+                        } else {
+                            m.add_parts_pruned_index(1);
+                        }
+                    } else if count_whole_part && part.marks > 0 {
+                        m.add_parts_pruned_pk(1);
+                    } else if is_task_slice && let Some(t) = &self.part_tracker {
+                        t.finish_slice(part.name, m);
+                    }
+                } else if !self.indexes.is_empty() {
+                    if let Some(t) = &self.part_tracker {
+                        t.mark_pruned_index(part.name, is_task_slice, m);
+                    } else {
+                        m.add_parts_pruned_index(1);
+                    }
+                } else if is_task_slice && let Some(t) = &self.part_tracker {
+                    t.finish_slice(part.name, m);
+                }
             }
         }
         Ok(n)
@@ -2290,13 +2777,17 @@ impl Pruning<'_, '_> {
                     if !self.projections {
                         return Ok(false);
                     }
-                    return Ok(crate::part::projection::prune_granules(
+                    let applied = crate::part::projection::prune_granules(
                         self.reader,
                         self.table,
                         *id,
                         ranges,
                         selected,
-                    ));
+                    );
+                    if applied {
+                        record_projection_used(self.reader.metrics(), self.table, *id);
+                    }
+                    return Ok(applied);
                 }
                 let types = self.key.primary_types();
                 if types.is_empty() {
@@ -2382,17 +2873,31 @@ impl GranuleBatches {
         part: &PartEntry,
         chosen: Option<Vec<Range<u64>>>,
     ) -> Result<Self> {
+        Ok(Self::for_part_counted(key, ranges, reader, part, chosen)?.0)
+    }
+
+    pub(crate) fn for_part_counted(
+        key: &Key,
+        ranges: &[OwnedRange],
+        reader: &PartReader<'_>,
+        part: &PartEntry,
+        chosen: Option<Vec<Range<u64>>>,
+    ) -> Result<(Self, u64)> {
         let ranges = match chosen {
             Some(ranges) => ranges,
             None => primary_ranges(key, ranges, reader, part)?,
         };
-        Ok(Self {
-            reverse: false,
-            candidates: ranges.into_iter().flatten(),
-            selected: Vec::new(),
-            next: 0,
-            selective: false,
-        })
+        let count = ranges.iter().map(|r| r.end.saturating_sub(r.start)).sum();
+        Ok((
+            Self {
+                reverse: false,
+                candidates: ranges.into_iter().flatten(),
+                selected: Vec::new(),
+                next: 0,
+                selective: false,
+            },
+            count,
+        ))
     }
 
     fn read_window(&self, granule: u64) -> Option<ReadWindow> {
@@ -2464,9 +2969,13 @@ impl GranuleBatches {
         pruning: &Pruning<'_, '_>,
         filters: &[IndexFilter],
         observer: Option<&dyn Observer>,
+        metrics: Option<&ScanMetrics>,
+        explicit_indexes: usize,
     ) -> Result<Option<u64>> {
         if self.next == self.selected.len()
-            && !self.refill(pruning, filters, observer, |_, _, _, _| {})?
+            && !self.refill(pruning, filters, observer, |at, _, before, after| {
+                record_index_pruning(metrics, explicit_indexes, at, before, after);
+            })?
         {
             return Ok(None);
         }
@@ -2524,17 +3033,33 @@ pub fn nearest_qbit<'a>(
     indexes: &[IndexFilter],
     parts: &[Arc<PartEntry>],
     probe: QBitScan<'_>,
+    metrics: Option<Arc<ScanMetrics>>,
+    part_tracker: Option<Arc<PartTracker>>,
 ) -> Result<Box<dyn ScanCursor + 'a>> {
+    let source = source.with_metrics(metrics.clone());
+    if let Some(m) = &metrics {
+        m.set_search_strategy("qbit");
+        m.add_search_rounds(1);
+    }
     let capacity = usize::try_from(probe.candidates).unwrap_or(usize::MAX);
     let reference = reference_numbers(probe.reference, probe.used_dims)?;
     let descending = probe.metric.descending();
     let mut heap = BinaryHeap::new();
     let mut selected = vec![BTreeSet::new(); parts.len()];
+    let mut scored_candidates = 0u64;
     for (part_index, part) in parts
         .iter()
         .enumerate()
         .filter(|(_, part)| may_hold(&schema.shape.key, &ranges, part))
     {
+        if let Some(m) = &metrics {
+            m.add_granules_total(part.marks);
+            if let Some(t) = &part_tracker {
+                t.mark_read(part.name, m);
+            } else {
+                m.add_parts_read(1);
+            }
+        }
         let reader = source.open(part.name, &schema.shape.def, &schema.shape.key)?;
         let view = ColumnView {
             def: &schema.shape.def,
@@ -2564,6 +3089,7 @@ pub fn nearest_qbit<'a>(
                     continue;
                 }
                 let distance = qbit_distance(value, &reference, probe.metric)?;
+                scored_candidates += 1;
                 heap.push(ScoredRow {
                     distance,
                     part: part_index,
@@ -2575,6 +3101,10 @@ pub fn nearest_qbit<'a>(
                 }
             }
         }
+    }
+    if let Some(m) = &metrics {
+        m.add_search_candidates(scored_candidates);
+        m.add_search_rescored(heap.len() as u64);
     }
     for candidate in heap {
         let part = &parts[candidate.part];
@@ -2607,6 +3137,9 @@ pub fn nearest_qbit<'a>(
         sorted: None,
         include_row_locator: false,
         part_indices: HashMap::new(),
+        metrics,
+        part_tracker,
+        granules_precounted: true,
     }))
 }
 
@@ -2669,12 +3202,20 @@ pub fn nearest<'a>(
     indexes: &[IndexFilter],
     parts: &[Arc<PartEntry>],
     probe: VectorScan<'_>,
+    metrics: Option<Arc<ScanMetrics>>,
+    part_tracker: Option<Arc<PartTracker>>,
 ) -> Result<Box<dyn ScanCursor + 'a>> {
+    let source = source.with_metrics(metrics.clone());
     let shape = &schema.shape;
     if probe.exact {
-        return Ok(Box::new(PartsCursor::new(
-            source, schema, observer, read, ranges, indexes, None, parts,
-        )));
+        if let Some(m) = &metrics {
+            m.set_search_strategy("exact");
+            m.add_search_rounds(1);
+        }
+        let mut cursor =
+            PartsCursor::new(source, schema, observer, read, ranges, indexes, None, parts);
+        cursor.with_metrics(metrics, part_tracker);
+        return Ok(Box::new(cursor));
     }
     let Some(index) = shape
         .def
@@ -2682,21 +3223,33 @@ pub fn nearest<'a>(
         .iter()
         .find(|index| index.id == probe.index)
     else {
-        return Ok(Box::new(PartsCursor::new(
-            source, schema, observer, read, ranges, indexes, None, parts,
-        )));
+        if let Some(m) = &metrics {
+            m.set_search_strategy("exact");
+            m.add_search_rounds(1);
+        }
+        let mut cursor =
+            PartsCursor::new(source, schema, observer, read, ranges, indexes, None, parts);
+        cursor.with_metrics(metrics, part_tracker);
+        return Ok(Box::new(cursor));
     };
     let coordinator_catalog::SkippingIndexKind::VectorSimilarity(def) = index.kind else {
         return Err(coordinator_types::Error::internal(
             "nearest requires a vector similarity index",
         ));
     };
+    if let Some(m) = &metrics {
+        m.set_search_strategy("hnsw");
+        m.add_search_rounds(1);
+    }
     let reference = crate::vector_index::reference_numbers(def, probe.reference)?;
     let mut segments = Vec::new();
     for part in parts
         .iter()
         .filter(|part| may_hold(&shape.key, &ranges, part))
     {
+        if let Some(m) = &metrics {
+            m.add_granules_total(part.marks);
+        }
         let reader = source.open(part.name, &shape.def, &shape.key)?;
         let blocks = part.marks.div_ceil(index.granularity as u64);
         let mut selected = BTreeSet::new();
@@ -2722,7 +3275,11 @@ pub fn nearest<'a>(
             let expansion = usize::try_from(probe.expansion_search).map_err(|_| {
                 coordinator_types::Error::internal("HNSW expansion exceeds the address space")
             })?;
-            for candidate in graph.search(&reference, count, expansion)? {
+            let found = graph.search(&reference, count, expansion)?;
+            if let Some(m) = &metrics {
+                m.add_search_candidates(found.len() as u64);
+            }
+            for candidate in found {
                 if candidate.row < reader.meta().rows {
                     selected.insert(reader.meta().layout().granule(candidate.row));
                 }
@@ -2753,6 +3310,9 @@ pub fn nearest<'a>(
         sorted: None,
         include_row_locator: false,
         part_indices: HashMap::new(),
+        metrics,
+        part_tracker,
+        granules_precounted: true,
     }))
 }
 
@@ -2781,6 +3341,8 @@ pub struct AddressSnapshot {
     pub(super) observer: Option<Arc<dyn Observer>>,
     pub(super) indexes: Arc<[IndexFilter]>,
     pub(super) parts: crate::parts::PartList,
+    pub(super) metrics: Option<Arc<ScanMetrics>>,
+    pub(super) part_tracker: Option<Arc<PartTracker>>,
 }
 
 impl std::ops::Deref for VectorMorsels {
@@ -2813,6 +3375,8 @@ impl VectorMorsels {
         probe: OwnedVectorScan,
         prewhere: Option<&coordinator_expr::EvalExpr>,
         morsel_rows: u64,
+        metrics: Option<Arc<ScanMetrics>>,
+        part_counts: Option<(u64, u64, u64)>,
     ) -> Result<Option<Self>> {
         let Some(index) = schema
             .shape
@@ -2837,10 +3401,15 @@ impl VectorMorsels {
             .collect();
         let source = PartSource::with_overlay(&*files, table_id, overlay.clone());
         let mut tasks = Vec::new();
+        let mut granules_total = 0u64;
+        let mut granules_pruned_pk = 0u64;
         for (part_index, part) in parts.iter().enumerate() {
+            granules_total += part.marks;
             if probe.exact {
                 let reader = source.open(part.name, &schema.shape.def, &schema.shape.key)?;
                 let selected = primary_ranges(&schema.shape.key, ranges, &reader, part)?;
+                let pk_kept: u64 = selected.iter().map(|r| r.end - r.start).sum();
+                granules_pruned_pk += part.marks.saturating_sub(pk_kept);
                 let step = morsel_rows.max(1).div_ceil(part.granularity).max(1);
                 let layout = part.layout();
                 for selected in selected {
@@ -2868,6 +3437,24 @@ impl VectorMorsels {
                 });
             }
         }
+        let part_tracker = if let Some(m) = &metrics {
+            m.set_search_strategy(if probe.exact { "exact" } else { "hnsw" });
+            let first_round = m.search_rounds.fetch_add(1, AtomicOrder::Relaxed) == 0;
+            if first_round {
+                if let Some((total, pruned_part, pruned_pk)) = part_counts {
+                    m.add_parts_total(total);
+                    m.add_parts_pruned_partition(pruned_part);
+                    m.add_parts_pruned_pk(pruned_pk);
+                }
+                m.add_granules_total(granules_total);
+                if granules_pruned_pk > 0 {
+                    m.add_granules_pruned_pk(granules_pruned_pk);
+                }
+            }
+            Some(Arc::new(PartTracker::new(&parts)))
+        } else {
+            None
+        };
         Ok(Some(Self {
             snapshot: AddressSnapshot {
                 files,
@@ -2877,6 +3464,8 @@ impl VectorMorsels {
                 observer,
                 indexes: Arc::from(indexes),
                 parts: Arc::new(parts),
+                metrics,
+                part_tracker,
             },
             read,
             index,
@@ -2915,8 +3504,14 @@ impl VectorMorsels {
     ) -> Result<VectorSearch> {
         let part = &self.parts[part_index];
         let granules = self.block_range(part_index, ordinal);
-        let source = PartSource::with_overlay(&*self.files, self.table_id, self.overlay.clone());
+        let source = PartSource::with_overlay(&*self.files, self.table_id, self.overlay.clone())
+            .with_metrics(self.metrics.clone());
         let reader = source.open(part.name, &self.schema.shape.def, &self.schema.shape.key)?;
+        if let Some(m) = &self.metrics
+            && let Some(t) = &self.part_tracker
+        {
+            t.mark_read(part.name, m);
+        }
         let removed = source.mask(part)?;
         let Some(graph) = crate::part::skipping::load_vector(
             &reader,
@@ -2944,6 +3539,9 @@ impl VectorMorsels {
             coordinator_types::Error::internal("HNSW expansion exceeds the address space")
         })?;
         let matches = graph.search(&self.reference, count, expansion)?;
+        if let Some(m) = &self.metrics {
+            m.add_search_candidates(matches.len() as u64);
+        }
         if let Some(observer) = &self.observer {
             observer.ann_candidates(&self.schema.shape.def.name, matches.len() as u64);
         }
@@ -2977,6 +3575,9 @@ impl VectorMorsels {
             scored.insert(candidate.row, exact);
         }
         held.shrink(match_bytes);
+        if let Some(m) = &self.metrics {
+            m.add_search_rescored(scored.len() as u64);
+        }
         if let Some(observer) = &self.observer {
             observer.ann_rescored(&self.schema.shape.def.name, scored.len() as u64);
         }
@@ -3068,7 +3669,8 @@ impl ScanMorsels for VectorMorsels {
             )),
         }
         Ok(Box::new(PartsCursor {
-            source: PartSource::with_overlay(&*self.files, self.table_id, self.overlay.clone()),
+            source: PartSource::with_overlay(&*self.files, self.table_id, self.overlay.clone())
+                .with_metrics(self.metrics.clone()),
             shared_files: None,
             probe_read_ahead: false,
             block_schema: table_block_schema(&self.schema),
@@ -3085,6 +3687,9 @@ impl ScanMorsels for VectorMorsels {
             sorted: None,
             include_row_locator: false,
             part_indices: HashMap::new(),
+            metrics: self.metrics.clone(),
+            part_tracker: self.part_tracker.clone(),
+            granules_precounted: true,
         }))
     }
 }
@@ -3147,6 +3752,9 @@ impl VectorScanMorsels for VectorMorsels {
     }
 
     fn rows_after_filter(&self, rows: u64) {
+        if let Some(m) = &self.metrics {
+            m.add_search_after_filter(rows);
+        }
         if let Some(observer) = &self.observer {
             observer.ann_rows_after_filter(&self.schema.shape.def.name, rows);
         }
@@ -3242,7 +3850,9 @@ impl AddressSnapshot {
         memory: &MemoryTracker,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<ColumnBlock> {
-        let mut cursor = self.fetch_cursor(addresses, columns, memory)?;
+        let mut cursor = self
+            .fetch_cursor(addresses, columns, memory)?
+            .without_scan_row_counts();
         let mut order: Vec<_> = (0..addresses.len()).collect();
         order.sort_unstable_by_key(|&i| addresses[i]);
         let mut permutation = vec![0; order.len()];
@@ -3296,6 +3906,7 @@ struct AddressedCursor<'a> {
     read: Vec<usize>,
     apply_indexes: bool,
     prewhere: Option<Arc<coordinator_expr::EvalExpr>>,
+    count_scan_rows: bool,
     current: Option<(usize, PartsCursor<'a>)>,
     _held: Reservation,
 }
@@ -3318,9 +3929,19 @@ impl<'a> AddressedCursor<'a> {
             read,
             apply_indexes,
             prewhere,
+            count_scan_rows: true,
             current: None,
             _held: held,
         })
+    }
+
+    /**
+     * Suppress granule/row scan counters during Phase-2 late payload materialization while
+     * still recording compressed/uncompressed I/O bytes and cache hits via `PartSource`.
+     */
+    fn without_scan_row_counts(mut self) -> Self {
+        self.count_scan_rows = false;
+        self
     }
 
     fn next(&mut self) -> Result<Option<(VectorAddress, Row)>> {
@@ -3381,7 +4002,8 @@ impl<'a> AddressedCursor<'a> {
                         &*self.morsels.files,
                         self.morsels.table_id,
                         self.morsels.overlay.clone(),
-                    ),
+                    )
+                    .with_metrics(self.morsels.metrics.clone()),
                     shared_files: None,
                     probe_read_ahead: false,
                     block_schema: table_block_schema(&self.morsels.schema),
@@ -3398,6 +4020,17 @@ impl<'a> AddressedCursor<'a> {
                     sorted: None,
                     include_row_locator: false,
                     part_indices: HashMap::new(),
+                    metrics: if self.count_scan_rows {
+                        self.morsels.metrics.clone()
+                    } else {
+                        None
+                    },
+                    part_tracker: if self.count_scan_rows {
+                        self.morsels.part_tracker.clone()
+                    } else {
+                        None
+                    },
+                    granules_precounted: true,
                 },
             )
         });
@@ -3473,6 +4106,10 @@ impl VectorCandidateCursor for ExactCandidates<'_> {
             &self.reference,
             self.single,
         )?;
+        if let Some(m) = &self.rows.morsels.metrics {
+            m.add_search_candidates(1);
+            m.add_search_rescored(1);
+        }
         if let Some(observer) = &self.rows.morsels.observer {
             observer.ann_rescored(&self.rows.morsels.schema.shape.def.name, 1);
         }
@@ -3500,6 +4137,8 @@ pub struct PartMorsels {
     shared_files: Arc<SharedFiles>,
     spans: Arc<[PartSpan]>,
     layout: Arc<MorselLayout>,
+    metrics: Option<Arc<ScanMetrics>>,
+    part_tracker: Option<Arc<PartTracker>>,
 }
 
 /** One contiguous range of a part and its exclusive end in the concatenated scan. */
@@ -3590,6 +4229,8 @@ impl PartMorsels {
         runtime_filters: &[RuntimeFilterBinding],
         parts: &[Arc<PartEntry>],
         morsel_rows: u64,
+        metrics: Option<Arc<ScanMetrics>>,
+        part_counts: Option<(u64, u64, u64)>,
     ) -> Result<Option<PartMorsels>> {
         let (table, key) = (&schema.shape.def, &schema.shape.key);
         let parts = parts.iter().filter(|part| may_hold(key, ranges, part));
@@ -3602,6 +4243,12 @@ impl PartMorsels {
         let probe_projections = !projections.is_empty() && schema.pending.is_empty();
         let mut spans = Vec::new();
         let mut end = 0;
+        let mut granules_total = 0u64;
+        let mut granules_pruned_pk = 0u64;
+        let mut granules_pruned_index = 0u64;
+        let mut extra_parts_pruned_pk = 0u64;
+        let mut extra_parts_pruned_index = 0u64;
+        let mut chosen_projection: Option<u128> = None;
         let first_column = read_stages(&read, prewhere, runtime_filters, None, None, &schema)
             .first()
             .and_then(|s| s.positions.first().copied());
@@ -3627,11 +4274,17 @@ impl PartMorsels {
             } else {
                 None
             };
+            let mut part_pk_selected = None;
             let rows = if probe_projections && !source.has_tx_changes(part.name) {
                 let reader = source.open(part.name, table, key)?;
                 let primary = primary_ranges(key, ranges, &reader, part)?;
+                let pk_count: u64 = primary.iter().map(|r| r.end - r.start).sum();
+                part_pk_selected = Some(pk_count);
                 crate::part::projection::addresses(&reader, table, &read, projections, &primary)
-                    .map(|(_, rows)| Arc::new(rows))
+                    .map(|(id, rows)| {
+                        chosen_projection.get_or_insert(id);
+                        Arc::new(rows)
+                    })
             } else {
                 None
             };
@@ -3673,15 +4326,30 @@ impl PartMorsels {
                 });
                 Ok(())
             };
+            granules_total += part.marks;
             if let Some(rows) = &rows {
-                for span in row_granule_ranges(rows, part.layout()) {
+                let proj_spans = row_granule_ranges(rows, part.layout());
+                let proj_count: u64 = proj_spans.iter().map(|r| r.end - r.start).sum();
+                let pk_count = part_pk_selected.unwrap_or(part.marks);
+                granules_pruned_pk += part.marks.saturating_sub(pk_count);
+                granules_pruned_index += pk_count.saturating_sub(proj_count);
+                if proj_count == 0 {
+                    extra_parts_pruned_index += 1;
+                }
+                for span in proj_spans {
                     append(span)?;
                 }
             } else if ranges.is_empty() || key.primary_len == 0 {
                 append(0..part.marks)?;
             } else {
                 let reader = source.open(part.name, table, key)?;
-                for range in primary_ranges(key, ranges, &reader, part)? {
+                let pk_spans = primary_ranges(key, ranges, &reader, part)?;
+                let pk_count: u64 = pk_spans.iter().map(|r| r.end - r.start).sum();
+                granules_pruned_pk += part.marks.saturating_sub(pk_count);
+                if pk_count == 0 && part.marks > 0 {
+                    extra_parts_pruned_pk += 1;
+                }
+                for range in pk_spans {
                     append(range)?;
                 }
             }
@@ -3697,6 +4365,47 @@ impl PartMorsels {
         if layout.len() == 0 {
             layout.emit(1, 0);
         }
+        let part_tracker = if let Some(m) = &metrics {
+            if let Some((total, pruned_part, pruned_pk)) = part_counts {
+                m.add_parts_total(total);
+                m.add_parts_pruned_partition(pruned_part);
+                m.add_parts_pruned_pk(pruned_pk + extra_parts_pruned_pk);
+            } else if extra_parts_pruned_pk > 0 {
+                m.add_parts_pruned_pk(extra_parts_pruned_pk);
+            }
+            if extra_parts_pruned_index > 0 {
+                m.add_parts_pruned_index(extra_parts_pruned_index);
+            }
+            m.add_granules_total(granules_total);
+            if granules_pruned_pk > 0 {
+                m.add_granules_pruned_pk(granules_pruned_pk);
+            }
+            if granules_pruned_index > 0 {
+                m.add_granules_pruned_index(granules_pruned_index);
+            }
+            if let Some(proj_id) = chosen_projection {
+                record_projection_used(Some(m), table, proj_id);
+            }
+            let morsel_of = |logical: u64| {
+                let run = &layout.runs[layout.runs.partition_point(|r| r.end_granule <= logical)];
+                run.end_task - (run.end_granule - logical).div_ceil(run.step) as usize
+            };
+            let mut slice_counts: HashMap<crate::part::PartName, u32> = HashMap::new();
+            for span in &spans {
+                let span_len = span.physical.end - span.physical.start;
+                if span_len == 0 {
+                    continue;
+                }
+                let start = span.end - span_len;
+                let first_morsel = morsel_of(start);
+                let last_morsel = morsel_of(span.end - 1);
+                let slices = (last_morsel - first_morsel + 1) as u32;
+                *slice_counts.entry(span.part.name).or_insert(0) += slices;
+            }
+            Some(Arc::new(PartTracker::for_slices(slice_counts)))
+        } else {
+            None
+        };
         let spans: Arc<[PartSpan]> = spans.into();
         let layout = Arc::new(layout);
         let last_task = {
@@ -3729,6 +4438,8 @@ impl PartMorsels {
             shared_files: Arc::new(SharedFiles::new(observer.clone(), spans.len(), last_task)),
             spans,
             layout,
+            metrics,
+            part_tracker,
         }))
     }
 }
@@ -3770,7 +4481,8 @@ impl ScanMorsels for PartMorsels {
             observer.morsel_opened(&self.schema.shape.def.name, morsel);
         }
         Ok(Box::new(PartsCursor {
-            source: PartSource::with_overlay(&*self.files, self.table_id, self.overlay.clone()),
+            source: PartSource::with_overlay(&*self.files, self.table_id, self.overlay.clone())
+                .with_metrics(self.metrics.clone()),
             probe_read_ahead: false,
             shared_files: Some(Arc::new(TaskLease {
                 shared: self.shared_files.clone(),
@@ -3790,6 +4502,9 @@ impl ScanMorsels for PartMorsels {
             sorted: None,
             include_row_locator: false,
             part_indices: HashMap::new(),
+            metrics: self.metrics.clone(),
+            part_tracker: self.part_tracker.clone(),
+            granules_precounted: true,
         }))
     }
 }
@@ -3904,5 +4619,815 @@ mod tests {
         assert_eq!(selected_left(&rows, Some(&mask), 16, 8), 1);
         assert_eq!(selected_left(&rows, Some(&mask), 0, 48), 4);
         assert_eq!(selected_left(&rows, None, 0, 48), 6);
+    }
+
+    mod metrics_tests {
+        use std::sync::Arc;
+
+        use coordinator_catalog::{PartitionKey, ProjectionDef, SortingKey, TableDef};
+        use coordinator_columns::BlockSchema;
+        use coordinator_expr::EvalExpr;
+        use coordinator_files::{FileStore, MemFiles};
+        use coordinator_memory::MemoryTracker;
+        use coordinator_sql::{Expr, Statement, parse};
+        use coordinator_storage::{
+            DEFAULT_RUNTIME_FILTER_MAX_BYTES, EngineState, IndexFilter, KeyPrefix, KeyRange,
+            PartitionCompiler, PartitionCompilerSlot, PartitionPredicate, PartitionProgram,
+            ProjectionRange, ReadCtx, RowExpr, RuntimeFilter, RuntimeFilterBinding,
+            RuntimeFilterBuilder, ScanMetrics, ScanRequest, SkipCompiler, SkipCompilerSlot,
+            SkipPredicate, SkipProgram, StorageEngine, TextScan, VectorScan, WriteCtx,
+        };
+        use coordinator_types::{ComparisonOp, DataType, Result, Value};
+
+        use crate::{MergeColumnsEngine, PART_CACHE_BYTES};
+
+        struct ColExpr(usize);
+
+        impl RowExpr for ColExpr {
+            fn is_deterministic(&self) -> bool {
+                true
+            }
+
+            fn eval(&self, row: &[Value]) -> Result<Value> {
+                Ok(row[self.0].clone())
+            }
+
+            fn holds(&self, _row: &[Value]) -> Result<bool> {
+                Ok(true)
+            }
+
+            fn reads(&self) -> &[usize] {
+                std::slice::from_ref(&self.0)
+            }
+        }
+
+        struct SimpleSkipCompiler;
+
+        impl SkipCompiler for SimpleSkipCompiler {
+            fn compile(&self, table: &TableDef) -> Result<Vec<SkipProgram>> {
+                Ok(table
+                    .skipping_indexes()
+                    .iter()
+                    .map(|index| SkipProgram {
+                        index: index.clone(),
+                        expression: Arc::new(ColExpr(index.dependencies[0])),
+                    })
+                    .collect())
+            }
+        }
+
+        struct SimplePartitionCompiler;
+
+        impl PartitionCompiler for SimplePartitionCompiler {
+            fn compile_partition(&self, def: &TableDef) -> Result<Option<Arc<PartitionProgram>>> {
+                let Some(pk) = &def.storage.partition_key else {
+                    return Ok(None);
+                };
+                if pk.columns.is_empty() {
+                    return Ok(None);
+                }
+                Ok(Some(Arc::new(PartitionProgram {
+                    exprs: pk
+                        .columns
+                        .iter()
+                        .map(|&col| Arc::new(ColExpr(col)) as Arc<dyn RowExpr>)
+                        .collect(),
+                    data_types: pk.data_types.clone(),
+                    columns: pk.columns.clone(),
+                })))
+            }
+
+            fn eval_partition_target(&self, _def: &TableDef, _expr: &Expr) -> Result<Vec<Value>> {
+                Ok(Vec::new())
+            }
+        }
+
+        struct SimpleTypeInference;
+
+        impl coordinator_catalog::ColumnTypeInference for SimpleTypeInference {
+            fn expression_type(
+                &self,
+                table: &TableDef,
+                _untyped: &[usize],
+                expr: coordinator_catalog::ColumnExpression<'_>,
+            ) -> Result<Option<DataType>> {
+                let inner = match expr {
+                    coordinator_catalog::ColumnExpression::Default(e)
+                    | coordinator_catalog::ColumnExpression::Generated(e)
+                    | coordinator_catalog::ColumnExpression::IndexKey(e) => e,
+                };
+                if let Expr::Column { name, .. } = inner
+                    && let Some(col) = table.columns.iter().find(|c| c.name == *name)
+                {
+                    return Ok(Some(col.data_type.clone()));
+                }
+                Ok(None)
+            }
+
+            fn default_value(
+                &self,
+                _table: &TableDef,
+                _expr: &Expr,
+                _ty: &DataType,
+            ) -> Result<Option<Value>> {
+                Ok(None)
+            }
+
+            fn check_aggregate_states(&self, _ty: &DataType) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        fn parse_table(sql: &str, table_id: u128, sorting_cols: Vec<usize>) -> TableDef {
+            let Statement::CreateTable(stmt) = &parse(sql).unwrap().statements[0] else {
+                unreachable!()
+            };
+            let mut def =
+                coordinator_catalog::table_def_from_ast(stmt, Some(&SimpleTypeInference)).unwrap();
+            def.storage.engine = crate::ENGINE_NAME.to_owned();
+            def.storage.table_id = table_id;
+            def.storage.metadata_revision = 1;
+            def.storage.clause = stmt.storage.clone();
+            def.storage.sorting_key = Some(SortingKey {
+                primary_len: sorting_cols.len(),
+                columns: sorting_cols,
+            });
+            for (idx, skip) in def.storage.skipping_indexes.iter_mut().enumerate() {
+                skip.id = (idx + 1) as u128;
+            }
+            def
+        }
+
+        fn insert_part(
+            engine: &MergeColumnsEngine,
+            files: &Arc<dyn FileStore>,
+            def: &TableDef,
+            rows: Vec<Vec<Value>>,
+        ) {
+            let state = EngineState::new(Arc::clone(files));
+            let table = engine.open_table(&state, def, &[]).unwrap();
+            let rctx = ReadCtx::new(files);
+            for row in rows {
+                table.append(rctx, row).unwrap();
+            }
+            let mut wctx = WriteCtx::new(files);
+            table.prepare_statement(&mut wctx).unwrap();
+            table.finish_statement(&mut wctx).unwrap();
+        }
+
+        fn drain_rows(cursor: &mut dyn coordinator_storage::ScanCursor) -> Vec<Vec<Value>> {
+            let mut out = Vec::new();
+            while let Some(row) = cursor.next_row().unwrap() {
+                out.push(row);
+            }
+            out
+        }
+
+        fn drain_blocks(
+            cursor: &mut dyn coordinator_storage::ScanCursor,
+            schema: &Arc<BlockSchema>,
+        ) -> usize {
+            let mut count = 0;
+            while let Some(block) = cursor.next_block(schema).unwrap() {
+                count += block.rows();
+            }
+            count
+        }
+
+        #[test]
+        fn metrics_sequential_cold_and_warm_cache_scan() {
+            let files: Arc<dyn FileStore> = Arc::new(MemFiles::new());
+            let engine = MergeColumnsEngine::with_cache_bytes(PART_CACHE_BYTES, 4 << 20);
+            let def = parse_table(
+                "CREATE TABLE t (id UInt64, val Int64, txt String) ENGINE = MergeColumns ORDER BY id SETTINGS index_step = 10",
+                100,
+                vec![0],
+            );
+
+            for part_idx in 0..2u64 {
+                let rows = (0..40u64)
+                    .map(|i| {
+                        let id = part_idx * 100 + i;
+                        vec![
+                            Value::UInt64(id),
+                            Value::Int64(id as i64 * 10),
+                            Value::string(format!("payload-{id:04}")),
+                        ]
+                    })
+                    .collect();
+                insert_part(&engine, &files, &def, rows);
+            }
+
+            let state = EngineState::new(Arc::clone(&files));
+            let table = engine.open_table(&state, &def, &[]).unwrap();
+            let rctx = ReadCtx::new(&files);
+            let schema = Arc::new(BlockSchema::new(
+                def.columns
+                    .iter()
+                    .map(|c| c.data_type.clone())
+                    .collect::<Vec<_>>(),
+            ));
+
+            // Cold scan with metrics enabled.
+            let cold = Arc::new(ScanMetrics::new());
+            let req = ScanRequest {
+                metrics: Some(&cold),
+                ..ScanRequest::default()
+            };
+            let mut cur = table.scan(rctx, &req).unwrap();
+            assert_eq!(drain_blocks(cur.as_mut(), &schema), 80);
+
+            let snap = cold.snapshot();
+            assert_eq!(snap.parts_total, 2);
+            assert_eq!(snap.parts_read, 2);
+            assert_eq!(snap.parts_pruned_partition, 0);
+            assert_eq!(snap.parts_pruned_pk, 0);
+            assert_eq!(snap.parts_pruned_index, 0);
+            assert_eq!(snap.parts_pruned_runtime_filter, 0);
+            assert_eq!(snap.granules_total, 8);
+            assert_eq!(snap.granules_read, 8);
+            assert_eq!(snap.rows_scanned, 80);
+            assert_eq!(snap.rows_after_prewhere, 0);
+            assert!(snap.bytes_compressed > 0);
+            assert!(snap.bytes_uncompressed > 0);
+            assert!(snap.cache_misses > 0);
+
+            // Warm second scan hits PartCache and uncompressed block cache.
+            let warm = Arc::new(ScanMetrics::new());
+            let req_warm = ScanRequest {
+                metrics: Some(&warm),
+                ..ScanRequest::default()
+            };
+            let mut cur = table.scan(rctx, &req_warm).unwrap();
+            assert_eq!(drain_blocks(cur.as_mut(), &schema), 80);
+
+            let snap_warm = warm.snapshot();
+            assert_eq!(snap_warm.parts_total, 2);
+            assert_eq!(snap_warm.parts_read, 2);
+            assert_eq!(snap_warm.granules_total, 8);
+            assert_eq!(snap_warm.granules_read, 8);
+            assert_eq!(snap_warm.rows_scanned, 80);
+            assert!(snap_warm.bytes_compressed > 0);
+            assert!(snap_warm.bytes_uncompressed > 0);
+            assert!(snap_warm.cache_hits > 0);
+            assert_eq!(snap_warm.cache_misses, 0);
+        }
+
+        #[test]
+        fn metrics_partition_pk_and_skip_index_pruning() {
+            let files: Arc<dyn FileStore> = Arc::new(MemFiles::new());
+            files
+                .caches()
+                .get::<SkipCompilerSlot>()
+                .set(Arc::new(SimpleSkipCompiler));
+            files
+                .caches()
+                .get::<PartitionCompilerSlot>()
+                .set(Arc::new(SimplePartitionCompiler));
+
+            let engine = MergeColumnsEngine::new();
+            let mut def = parse_table(
+                "CREATE TABLE t (p UInt64, id UInt64, val Int64, INDEX idx_val val TYPE minmax GRANULARITY 1) ENGINE = MergeColumns ORDER BY id SETTINGS index_step = 10",
+                101,
+                vec![1],
+            );
+            def.storage.partition_key = Some(PartitionKey {
+                exprs: vec![Expr::Column {
+                    schema: None,
+                    table: None,
+                    name: "p".to_owned(),
+                }],
+                data_types: vec![DataType::UInt64],
+                columns: vec![0],
+            });
+            let idx_id = def.skipping_indexes()[0].id;
+
+            // Part 1: p = 1, id in [0..40), val in [0..40)
+            insert_part(
+                &engine,
+                &files,
+                &def,
+                (0..40u64)
+                    .map(|i| vec![Value::UInt64(1), Value::UInt64(i), Value::Int64(i as i64)])
+                    .collect(),
+            );
+            // Part 2: p = 1, id in [100..140), val in [100..140)
+            insert_part(
+                &engine,
+                &files,
+                &def,
+                (100..140u64)
+                    .map(|i| vec![Value::UInt64(1), Value::UInt64(i), Value::Int64(i as i64)])
+                    .collect(),
+            );
+            // Part 3: p = 2, id in [0..40), val in [1000..1040)
+            insert_part(
+                &engine,
+                &files,
+                &def,
+                (0..40u64)
+                    .map(|i| {
+                        vec![
+                            Value::UInt64(2),
+                            Value::UInt64(i),
+                            Value::Int64(1000 + i as i64),
+                        ]
+                    })
+                    .collect(),
+            );
+
+            let state = EngineState::new(Arc::clone(&files));
+            let table = engine.open_table(&state, &def, &[]).unwrap();
+            let rctx = ReadCtx::new(&files);
+
+            // 1. Partition filter (p = 1) + PK range (id in [20, 29]).
+            let part_pred = [PartitionPredicate::KeyItem {
+                item: 0,
+                op: ComparisonOp::Equals,
+                value: Value::UInt64(1),
+            }];
+            let low_v = [Value::UInt64(20)];
+            let high_v = [Value::UInt64(29)];
+            let key_ranges = [KeyRange {
+                low: Some(KeyPrefix {
+                    values: &low_v,
+                    inclusive: true,
+                }),
+                high: Some(KeyPrefix {
+                    values: &high_v,
+                    inclusive: true,
+                }),
+            }];
+            let metrics = Arc::new(ScanMetrics::new());
+            let req = ScanRequest {
+                partition_filter: &part_pred,
+                key_ranges: &key_ranges,
+                metrics: Some(&metrics),
+                ..ScanRequest::default()
+            };
+            let mut cur = table.scan(rctx, &req).unwrap();
+            let rows = drain_rows(cur.as_mut());
+            assert_eq!(rows.len(), 20); // granule 1 (10..20) may end at 20 + granule 2 (20..30)
+            let snap = metrics.snapshot();
+            assert_eq!(snap.parts_total, 3);
+            assert_eq!(snap.parts_pruned_partition, 1);
+            assert_eq!(snap.parts_pruned_pk, 1);
+            assert_eq!(snap.parts_read, 1);
+            assert_eq!(snap.granules_total, 4);
+            assert_eq!(snap.granules_pruned_pk, 2);
+            assert_eq!(snap.granules_read, 2);
+
+            // 2. MinMax skipping index prunes all 3 parts (val = 999999).
+            let skip_none = [IndexFilter::Probe {
+                id: idx_id,
+                predicate: SkipPredicate::Compare {
+                    component: None,
+                    op: ComparisonOp::Equals,
+                    value: Value::Int64(999_999),
+                },
+            }];
+            let metrics = Arc::new(ScanMetrics::new());
+            let req = ScanRequest {
+                indexes: &skip_none,
+                metrics: Some(&metrics),
+                ..ScanRequest::default()
+            };
+            let mut cur = table.scan(rctx, &req).unwrap();
+            assert!(drain_rows(cur.as_mut()).is_empty());
+            let snap = metrics.snapshot();
+            assert_eq!(snap.parts_total, 3);
+            assert_eq!(snap.parts_pruned_index, 3);
+            assert_eq!(snap.parts_read, 0);
+            assert_eq!(snap.granules_total, 12);
+            assert_eq!(snap.granules_pruned_index, 12);
+            assert_eq!(snap.granules_read, 0);
+
+            // 3. MinMax skipping index matches 1 granule in Part 3 (val = 1025).
+            let skip_one = [IndexFilter::Probe {
+                id: idx_id,
+                predicate: SkipPredicate::Compare {
+                    component: None,
+                    op: ComparisonOp::Equals,
+                    value: Value::Int64(1025),
+                },
+            }];
+            let metrics = Arc::new(ScanMetrics::new());
+            let req = ScanRequest {
+                indexes: &skip_one,
+                metrics: Some(&metrics),
+                ..ScanRequest::default()
+            };
+            let mut cur = table.scan(rctx, &req).unwrap();
+            assert_eq!(drain_rows(cur.as_mut()).len(), 10);
+            let snap = metrics.snapshot();
+            assert_eq!(snap.parts_total, 3);
+            assert_eq!(snap.parts_pruned_index, 2);
+            assert_eq!(snap.parts_read, 1);
+            assert_eq!(snap.granules_total, 12);
+            assert_eq!(snap.granules_pruned_index, 11);
+            assert_eq!(snap.granules_read, 1);
+        }
+
+        #[test]
+        fn metrics_prewhere_and_runtime_filter_pruning() {
+            let files: Arc<dyn FileStore> = Arc::new(MemFiles::new());
+            let engine = MergeColumnsEngine::new();
+            let def = parse_table(
+                "CREATE TABLE t (id UInt64, val Int64, payload String) ENGINE = MergeColumns ORDER BY id SETTINGS index_step = 10",
+                102,
+                vec![0],
+            );
+
+            // Part 1: id in [0..50), val in [0..50)
+            insert_part(
+                &engine,
+                &files,
+                &def,
+                (0..50u64)
+                    .map(|i| {
+                        vec![
+                            Value::UInt64(i),
+                            Value::Int64(i as i64),
+                            Value::string(format!("p-{i}")),
+                        ]
+                    })
+                    .collect(),
+            );
+            // Part 2: id in [100..150), val in [100..150)
+            insert_part(
+                &engine,
+                &files,
+                &def,
+                (100..150u64)
+                    .map(|i| {
+                        vec![
+                            Value::UInt64(i),
+                            Value::Int64(i as i64),
+                            Value::string(format!("p-{i}")),
+                        ]
+                    })
+                    .collect(),
+            );
+
+            let state = EngineState::new(Arc::clone(&files));
+            let table = engine.open_table(&state, &def, &[]).unwrap();
+            let rctx = ReadCtx::new(&files);
+
+            // 1. PREWHERE: val >= 145 (eliminates Part 1 via part_predicate and 4 granules of Part 2).
+            let call = Arc::new(
+                coordinator_types::CompareSource::dispatch(
+                    ComparisonOp::GreaterOrEquals,
+                    coordinator_types::Collation::Binary,
+                    coordinator_types::ArgType::column(&DataType::Int64),
+                    coordinator_types::ArgType::constant(&DataType::Int64),
+                )
+                .unwrap(),
+            );
+            let prewhere = EvalExpr::Compare {
+                op: ComparisonOp::GreaterOrEquals,
+                null_safe: false,
+                call,
+                left: Box::new(EvalExpr::Column(1)),
+                right: Box::new(EvalExpr::Literal(Value::Int64(145))),
+            };
+            let metrics = Arc::new(ScanMetrics::new());
+            let req = ScanRequest {
+                prewhere: Some(&prewhere),
+                metrics: Some(&metrics),
+                ..ScanRequest::default()
+            };
+            let mut cur = table.scan(rctx, &req).unwrap();
+            let rows = drain_rows(cur.as_mut());
+            assert_eq!(rows.len(), 5);
+            let snap = metrics.snapshot();
+            assert_eq!(snap.parts_total, 2);
+            assert_eq!(snap.parts_read, 1);
+            assert_eq!(snap.granules_total, 10);
+            assert_eq!(snap.granules_pruned_prewhere, 9);
+            assert_eq!(snap.granules_read, 1);
+            assert_eq!(snap.rows_scanned, 50);
+            assert_eq!(snap.rows_after_prewhere, 5);
+
+            // 2. Runtime filter on PK `id` in {125}: prunes Part 1 at part level,
+            //    prunes granules of Part 2 via RF PK envelope, and prunes non-matching rows.
+            let memory = MemoryTracker::unlimited();
+            let rf = Arc::new(RuntimeFilter::new(1, DataType::UInt64));
+            let mut builder = RuntimeFilterBuilder::new(
+                DataType::UInt64,
+                DEFAULT_RUNTIME_FILTER_MAX_BYTES,
+                &memory,
+            );
+            builder.insert_u64(125);
+            assert!(builder.finish_into(&rf));
+            let binding = [RuntimeFilterBinding {
+                column: 0,
+                filter: rf,
+            }];
+            let metrics = Arc::new(ScanMetrics::new());
+            let req = ScanRequest {
+                runtime_filters: &binding,
+                metrics: Some(&metrics),
+                ..ScanRequest::default()
+            };
+            let mut cur = table.scan(rctx, &req).unwrap();
+            let rows = drain_rows(cur.as_mut());
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0][0], Value::UInt64(125));
+            let snap = metrics.snapshot();
+            assert_eq!(snap.parts_total, 2);
+            assert_eq!(snap.parts_pruned_runtime_filter, 1);
+            assert_eq!(snap.parts_read, 1);
+            assert_eq!(snap.granules_total, 5);
+            assert!(snap.granules_pruned_runtime_filter >= 3);
+            assert!(snap.rows_pruned_runtime_filter > 0);
+            assert!(snap.granules_read >= 1);
+        }
+
+        #[test]
+        fn metrics_parallel_scan_aggregates_lock_free_across_threads() {
+            let files: Arc<dyn FileStore> = Arc::new(MemFiles::new());
+            let engine = MergeColumnsEngine::new();
+            let def = parse_table(
+                "CREATE TABLE t (id UInt64, val Int64, payload String) ENGINE = MergeColumns ORDER BY id SETTINGS index_step = 10",
+                103,
+                vec![0],
+            );
+
+            for part_idx in 0..2u64 {
+                insert_part(
+                    &engine,
+                    &files,
+                    &def,
+                    (0..200u64)
+                        .map(|i| {
+                            let id = part_idx * 1000 + i;
+                            vec![
+                                Value::UInt64(id),
+                                Value::Int64(id as i64),
+                                Value::string(format!("row-{id:04}")),
+                            ]
+                        })
+                        .collect(),
+                );
+            }
+
+            let state = EngineState::new(Arc::clone(&files));
+            let table = engine.open_table(&state, &def, &[]).unwrap();
+            let rctx = ReadCtx::new(&files);
+            let schema = Arc::new(BlockSchema::new(
+                def.columns
+                    .iter()
+                    .map(|c| c.data_type.clone())
+                    .collect::<Vec<_>>(),
+            ));
+
+            let metrics = Arc::new(ScanMetrics::new());
+            let req = ScanRequest {
+                metrics: Some(&metrics),
+                ..ScanRequest::default()
+            };
+            let morsels = table.parallel_scan(rctx, &req, 40).unwrap().unwrap();
+            assert!(morsels.len() >= 4, "expected parallel split into morsels");
+
+            let total_rows: usize = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..morsels.len())
+                    .map(|m| {
+                        let morsels = Arc::clone(&morsels);
+                        let schema = Arc::clone(&schema);
+                        scope.spawn(move || {
+                            let mut cur = morsels.open(m).unwrap();
+                            drain_blocks(cur.as_mut(), &schema)
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).sum()
+            });
+
+            assert_eq!(total_rows, 400);
+            let snap = metrics.snapshot();
+            assert_eq!(snap.parts_total, 2);
+            assert_eq!(
+                snap.parts_read, 2,
+                "parts_read must deduplicate across morsels"
+            );
+            assert_eq!(snap.granules_total, 40);
+            assert_eq!(snap.granules_read, 40);
+            assert_eq!(snap.rows_scanned, 400);
+            assert!(snap.bytes_compressed > 0);
+            assert!(snap.bytes_uncompressed > 0);
+        }
+
+        #[test]
+        fn metrics_projection_used_sequential_and_parallel() {
+            let files: Arc<dyn FileStore> = Arc::new(MemFiles::new());
+            let engine = MergeColumnsEngine::new();
+            let mut def = parse_table(
+                "CREATE TABLE t (id Int64, label String, payload String) ENGINE = MergeColumns ORDER BY id SETTINGS index_step = 1024",
+                104,
+                vec![0],
+            );
+            def.storage.projections = Some(Arc::new(vec![ProjectionDef {
+                id: 77,
+                name: "by_label".to_owned(),
+                keys: vec![1],
+                aggregates: Vec::new(),
+            }]));
+
+            let mut random = 123456789u64;
+            let mut rows = Vec::with_capacity(8192);
+            for i in 0..8192i64 {
+                random ^= random << 13;
+                random ^= random >> 7;
+                random ^= random << 17;
+                let key = match i % 19 {
+                    0 => "0".to_owned(),
+                    1 => "z".to_owned(),
+                    _ => format!("m{random:016x}"),
+                };
+                let label = format!("{:03}/{key}", i / 1024);
+                rows.push(vec![
+                    Value::Int64(i / 512),
+                    Value::string(label),
+                    Value::string("payload-padding-value-for-projection-cost-check"),
+                ]);
+            }
+            insert_part(&engine, &files, &def, rows);
+
+            let state = EngineState::new(Arc::clone(&files));
+            let table = engine.open_table(&state, &def, &[]).unwrap();
+            let rctx = ReadCtx::new(&files);
+
+            let target_val = [Value::string("000/0")];
+            let bound = Some(KeyPrefix {
+                values: &target_val,
+                inclusive: true,
+            });
+            let proj_ranges = [ProjectionRange {
+                id: 77,
+                ranges: vec![KeyRange {
+                    low: bound,
+                    high: bound,
+                }],
+            }];
+
+            // Sequential scan selects projection `by_label`.
+            let seq_metrics = Arc::new(ScanMetrics::new());
+            let req = ScanRequest {
+                projection_ranges: &proj_ranges,
+                metrics: Some(&seq_metrics),
+                ..ScanRequest::default()
+            };
+            let mut cur = table.scan(rctx, &req).unwrap();
+            let matched = drain_rows(cur.as_mut());
+            assert_eq!(matched.len(), (0..1024).step_by(19).count());
+            let snap = seq_metrics.snapshot();
+            assert_eq!(snap.projection_used.as_deref(), Some("by_label"));
+            assert_eq!(snap.parts_total, 1);
+            assert_eq!(snap.parts_read, 1);
+            assert_eq!(snap.granules_total, 8);
+            assert_eq!(snap.granules_pruned_index, 7);
+            assert_eq!(snap.granules_read, 1);
+
+            // Parallel scan also records projection `by_label`.
+            let par_metrics = Arc::new(ScanMetrics::new());
+            let req = ScanRequest {
+                projection_ranges: &proj_ranges,
+                metrics: Some(&par_metrics),
+                ..ScanRequest::default()
+            };
+            let morsels = table.parallel_scan(rctx, &req, 2048).unwrap().unwrap();
+            let mut count = 0;
+            for m in 0..morsels.len() {
+                let mut cur = morsels.open(m).unwrap();
+                count += drain_rows(cur.as_mut()).len();
+            }
+            assert_eq!(count, matched.len());
+            let snap = par_metrics.snapshot();
+            assert_eq!(snap.projection_used.as_deref(), Some("by_label"));
+            assert_eq!(snap.parts_total, 1);
+            assert_eq!(snap.parts_read, 1);
+            assert_eq!(snap.granules_total, 8);
+            assert_eq!(snap.granules_pruned_index, 7);
+            assert_eq!(snap.granules_read, 1);
+        }
+
+        #[test]
+        fn metrics_vector_and_text_search() {
+            let files: Arc<dyn FileStore> = Arc::new(MemFiles::new());
+            files
+                .caches()
+                .get::<SkipCompilerSlot>()
+                .set(Arc::new(SimpleSkipCompiler));
+            let engine = MergeColumnsEngine::new();
+            let def = parse_table(
+                "CREATE TABLE docs (id UInt64, emb Array(Float32), body String, INDEX idx_vec emb TYPE vector_similarity('hnsw', 'l2_distance', 4) GRANULARITY 4, INDEX idx_txt body TYPE full_text('simple') GRANULARITY 4) ENGINE = MergeColumns ORDER BY id SETTINGS index_step = 8",
+                105,
+                vec![0],
+            );
+            let vec_id = def.skipping_indexes()[0].id;
+            let txt_id = def.skipping_indexes()[1].id;
+
+            let rows = (0..16u64)
+                .map(|i| {
+                    let v = Value::Array(
+                        vec![
+                            Value::Float64(i as f64),
+                            Value::Float64(0.0),
+                            Value::Float64(0.0),
+                            Value::Float64(0.0),
+                        ]
+                        .into_boxed_slice(),
+                    );
+                    let body = if i % 4 == 0 {
+                        format!("rust database search engine doc {i}")
+                    } else {
+                        format!("unrelated document number {i}")
+                    };
+                    vec![Value::UInt64(i), v, Value::string(body)]
+                })
+                .collect();
+            insert_part(&engine, &files, &def, rows);
+
+            let state = EngineState::new(Arc::clone(&files));
+            let table = engine.open_table(&state, &def, &[]).unwrap();
+            let rctx = ReadCtx::new(&files);
+            let memory = MemoryTracker::unlimited();
+
+            // 1. Vector HNSW search via parallel_vector_scan.
+            let ref_vec = Value::Array(
+                vec![
+                    Value::Float64(1.0),
+                    Value::Float64(0.0),
+                    Value::Float64(0.0),
+                    Value::Float64(0.0),
+                ]
+                .into_boxed_slice(),
+            );
+            let ref_ty = DataType::Array(Arc::new(DataType::Float32));
+            let vec_metrics = Arc::new(ScanMetrics::new());
+            let vec_req = ScanRequest {
+                vector: Some(VectorScan {
+                    index: vec_id,
+                    reference: &ref_vec,
+                    reference_type: &ref_ty,
+                    candidates: 4,
+                    expansion_search: 16,
+                    exact: false,
+                }),
+                metrics: Some(&vec_metrics),
+                ..ScanRequest::default()
+            };
+            let morsels = table
+                .parallel_vector_scan(rctx, &vec_req, 8)
+                .unwrap()
+                .unwrap();
+            let mut got = 0u64;
+            for m in 0..morsels.len() {
+                let mut cur = morsels.open_candidates(m, &[], &memory).unwrap();
+                while cur.next_candidate().unwrap().is_some() {
+                    got += 1;
+                }
+            }
+            morsels.rows_after_filter(got);
+            let snap = vec_metrics.snapshot();
+            assert_eq!(snap.search_strategy.as_deref(), Some("hnsw"));
+            assert_eq!(snap.search_rounds, 1);
+            assert!(snap.search_candidates >= 4);
+            assert!(snap.search_rescored >= 4);
+            assert_eq!(snap.search_after_filter, got);
+            assert_eq!(snap.parts_total, 1);
+            assert_eq!(snap.parts_read, 1);
+
+            // 2. Full-text BM25 search via parallel_vector_scan.
+            let txt_metrics = Arc::new(ScanMetrics::new());
+            let txt_req = ScanRequest {
+                text: Some(TextScan {
+                    index: txt_id,
+                    query: "rust database",
+                    candidates: 10,
+                }),
+                metrics: Some(&txt_metrics),
+                ..ScanRequest::default()
+            };
+            let morsels = table
+                .parallel_vector_scan(rctx, &txt_req, 8)
+                .unwrap()
+                .unwrap();
+            let mut txt_got = 0u64;
+            for m in 0..morsels.len() {
+                let mut cur = morsels.open_candidates(m, &[], &memory).unwrap();
+                while cur.next_candidate().unwrap().is_some() {
+                    txt_got += 1;
+                }
+            }
+            morsels.rows_after_filter(txt_got);
+            let snap = txt_metrics.snapshot();
+            assert_eq!(snap.search_strategy.as_deref(), Some("bm25"));
+            assert_eq!(snap.search_rounds, 1);
+            assert_eq!(snap.search_candidates, 4);
+            assert_eq!(snap.search_after_filter, 4);
+            assert_eq!(snap.parts_total, 1);
+            assert_eq!(snap.parts_read, 1);
+        }
     }
 }

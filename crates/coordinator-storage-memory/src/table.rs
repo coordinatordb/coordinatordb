@@ -574,14 +574,21 @@ impl StorageTable for MemoryTable {
             self.ensure_locator_pin();
         }
         let (runtime_filters, filter_read) = self.runtime_filter_columns(req);
+        let version = self.version();
+        let metrics = req.metrics.cloned();
+        if let Some(m) = &metrics {
+            m.add_parts_total(version.blocks.len() as u64);
+        }
 
         Ok(Box::new(BlocksCursor::new(
-            self.version(),
+            version,
             self.read_columns(req),
             self.def.columns.len(),
             req.include_row_locator,
             runtime_filters,
             filter_read,
+            req.prewhere.is_some(),
+            metrics,
         )))
     }
 
@@ -612,13 +619,20 @@ impl StorageTable for MemoryTable {
         }
 
         let read = self.read_columns(req);
+        let version = self.version();
+        let metrics = req.metrics.cloned();
+        if let Some(m) = &metrics {
+            m.add_parts_total(version.blocks.len() as u64);
+        }
         Ok(Some(Arc::new(BlockMorsels::new(
-            self.version(),
+            version,
             read,
             self.def.columns.len(),
             morsel_rows,
             runtime_filters,
             filter_read,
+            req.prewhere.is_some(),
+            metrics,
         ))))
     }
 
@@ -640,6 +654,7 @@ impl StorageTable for MemoryTable {
                 self.version(),
                 self.all_read_columns(),
                 OwnedVectorScan::from_borrowed(probe),
+                req.metrics.cloned(),
             )?;
             return Ok(morsels.map(|m| Arc::new(m) as Arc<dyn VectorScanMorsels>));
         }
@@ -655,6 +670,7 @@ impl StorageTable for MemoryTable {
                     query: probe.query.to_owned(),
                     candidates: probe.candidates,
                 },
+                req.metrics.cloned(),
             )?;
             return Ok(morsels.map(|m| Arc::new(m) as Arc<dyn VectorScanMorsels>));
         }

@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { ExplainPlanModal } from "./ExplainPlanModal";
 import { CloseIcon, PlusIcon } from "./icons";
 import { closeConsole } from "../lib/playground-api";
-import type { Dataset, ShellTerminalHandle } from "../types/shell";
+import type { Dataset, ShellTerminalHandle, TerminalQueryContext } from "../types/shell";
 import styles from "./ShellTerminal.module.css";
 
 interface ConsoleTab {
@@ -114,6 +115,11 @@ function TerminalPanel({ tab, active, onHandle, onSessionChange }: TerminalPanel
 
 export function ShellTerminal() {
   const [workspace, setWorkspace] = useState<Workspace>(readWorkspace);
+  const [explainOpen, setExplainOpen] = useState(false);
+  const [explainContext, setExplainContext] = useState<TerminalQueryContext>({
+    query: null,
+    database: null,
+  });
   const handles = useRef(new Map<string, ShellTerminalHandle>());
   const activeId = useRef(workspace.activeId);
   const currentWorkspace = useRef(workspace);
@@ -169,6 +175,13 @@ export function ShellTerminal() {
     }
   }, [workspace]);
 
+  const closeExplain = useCallback(() => {
+    setExplainOpen(false);
+    if (activeId.current) {
+      handles.current.get(activeId.current)?.activate(true);
+    }
+  }, []);
+
   useEffect(() => {
     const dataset = (event: CustomEvent<Dataset>) => {
       if (activeId.current) handles.current.get(activeId.current)?.dataset(event.detail);
@@ -176,13 +189,22 @@ export function ShellTerminal() {
     const importFiles = () => {
       if (activeId.current) handles.current.get(activeId.current)?.importFiles();
     };
+    const openExplain = () => {
+      const ctx = activeId.current
+        ? handles.current.get(activeId.current)?.getQueryContext() ?? { query: null, database: null }
+        : { query: null, database: null };
+      setExplainContext(ctx);
+      setExplainOpen(true);
+    };
     window.addEventListener("coordinatordb:new", addTab);
     window.addEventListener("coordinatordb:dataset", dataset);
     window.addEventListener("coordinatordb:import", importFiles);
+    window.addEventListener("coordinatordb:explain", openExplain);
     return () => {
       window.removeEventListener("coordinatordb:new", addTab);
       window.removeEventListener("coordinatordb:dataset", dataset);
       window.removeEventListener("coordinatordb:import", importFiles);
+      window.removeEventListener("coordinatordb:explain", openExplain);
     };
   }, [addTab]);
 
@@ -262,6 +284,12 @@ export function ShellTerminal() {
           </div>
         )}
       </div>
+      <ExplainPlanModal
+        open={explainOpen}
+        initialQuery={explainContext.query ?? ""}
+        database={explainContext.database}
+        onClose={closeExplain}
+      />
     </main>
   );
 }

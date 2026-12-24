@@ -90,11 +90,15 @@ impl TableScanCursor<'_> {
     fn open(&mut self, rt: &Runtime) -> Result<()> {
         self.phase = Phase::Done;
         let runtime_filters = rt.resolve_runtime_filters(&self.node.runtime_filters);
+        let scan_metrics = rt
+            .profiler()
+            .and_then(|profiler| profiler.ensure_current_scan_metrics());
         // Read only the physical columns required by the projection and ALIAS expressions.
         let request = ScanRequest {
             columns: self.generated.columns.as_deref(),
             include_row_locator: self.node.include_row_locator,
             runtime_filters: &runtime_filters,
+            metrics: scan_metrics.as_ref(),
             ..ScanRequest::default()
         };
         self.phase = Phase::Range(self.table.scan(self.ctx, &request)?);
@@ -472,6 +476,9 @@ impl SortingKeyScanCursor<'_> {
         };
         let ranges = prepared.ranges();
         let runtime_filters = rt.resolve_runtime_filters(&self.node.runtime_filters);
+        let scan_metrics = rt
+            .profiler()
+            .and_then(|profiler| profiler.ensure_current_scan_metrics());
         let request = ScanRequest {
             columns: self.generated.columns.as_deref(),
             prewhere: self.node.prewhere.as_ref(),
@@ -487,6 +494,7 @@ impl SortingKeyScanCursor<'_> {
             probe_read_ahead: false,
             include_row_locator: self.node.include_row_locator,
             runtime_filters: &runtime_filters,
+            metrics: scan_metrics.as_ref(),
         };
         self.phase = Phase::Range(self.table.scan(self.ctx, &request)?);
         Ok(())

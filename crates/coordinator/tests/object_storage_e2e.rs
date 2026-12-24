@@ -229,3 +229,149 @@ fn mergecolumns_on_r2_object_disk_supports_dml_move_partition_cache_and_system_t
     drop(db);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn explain_analyze_reports_r2_remote_io_and_local_block_cache_hit_pct() {
+    let root = temp_root("r2_explain_analyze");
+    let local_dir = root.join("local");
+    let meta_dir = root.join("meta-r2");
+    let cache_dir = root.join("cache-r2");
+    std::fs::create_dir_all(&local_dir).unwrap();
+
+    let shared_bucket = Arc::new(InMemory::new());
+    let r2_common = ObjectStorageCommon {
+        bucket: "analytics".to_string(),
+        prefix: "explain".to_string(),
+        metadata_path: meta_dir.clone(),
+        cache: Some(ObjectCacheConfig {
+            path: cache_dir.clone(),
+            max_size: 32 * 1024 * 1024,
+            block_size: 16 * 1024,
+            write_through: false,
+            verify_checksums: true,
+        }),
+        read_only: false,
+        remote_metadata_sync: false,
+        shared_bucket: false,
+        gc_grace_period_sec: Some(0),
+        multipart_chunk_size: 512 * 1024,
+        max_concurrency: 4,
+        ..ObjectStorageCommon::default()
+    };
+    let open_db = || -> Box<dyn Engine> {
+        let default_store = Arc::new(DatabaseDir::open(&local_dir).unwrap());
+        let r2_disk = open_in_memory_object_disk(
+            "r2_cold",
+            ObjectStoreKind::R2,
+            "r2:https://acc.r2.cloudflarestorage.com:analytics/explain",
+            "r2://analytics/explain/",
+            &r2_common,
+            Arc::clone(&shared_bucket),
+            Arc::clone(default_store.snapshots()),
+            Arc::clone(default_store.caches()),
+        )
+        .unwrap();
+        let registry = Arc::new(
+            DiskRegistry::new(
+                Arc::clone(&default_store) as Arc<dyn FileStore>,
+                BTreeMap::from([(
+                    "r2_cold".to_string(),
+                    Arc::clone(&r2_disk) as Arc<dyn FileStore>,
+                )]),
+            )
+            .unwrap()
+            .with_disk_paths(local_dir.clone(), BTreeMap::new())
+            .with_volumes(BTreeMap::from([
+                ("default".to_string(), vec!["default".to_string()]),
+                ("cold_r2".to_string(), vec!["r2_cold".to_string()]),
+            ]))
+            .unwrap()
+            .with_policies(BTreeMap::from([
+                ("default".to_string(), vec!["default".to_string()]),
+                ("r2_only".to_string(), vec!["cold_r2".to_string()]),
+            ]))
+            .unwrap(),
+        );
+        open_with_file_store(
+            Arc::clone(&registry) as Arc<dyn FileStore>,
+            None,
+            EngineConfig::default(),
+        )
+        .unwrap()
+    };
+
+    // 0. Seed 6 parts on R2 (> MAX_SAMPLE_PARTS=4 so planner stats never touch every part)
+    //    with merges stopped so no background merge thread pre-warms LocalBlockCache.
+    {
+        let mut db = open_db();
+        db.execute(
+            "CREATE TABLE r2_events (id UInt64, payload String) \
+             ENGINE = MergeColumns ORDER BY id SETTINGS storage_policy = 'r2_only'",
+        )
+        .unwrap();
+        db.execute("SYSTEM STOP MERGES r2_events").unwrap();
+        for part_idx in 0..6u64 {
+            let base = part_idx * 4000;
+            db.execute(&format!(
+                "INSERT INTO r2_events \
+                 SELECT number + {base}, concat('row-', to_string(number + {base}), '-', to_string(((number + {base}) * 2654435761) % 1000000007)) \
+                 FROM numbers(4000)"
+            ))
+            .unwrap();
+        }
+        db.execute("SYSTEM DROP FILESYSTEM CACHE 'r2_cold'")
+            .unwrap();
+    }
+
+    // 1. Cold scan over R2 (empty in-memory cache + empty LocalBlockCache):
+    //    reports real HTTP GET requests, bytes read, and LocalBlockCache misses during execution.
+    {
+        let mut db_cold = open_db();
+        db_cold.execute("SYSTEM STOP MERGES r2_events").unwrap();
+        db_cold
+            .execute("SYSTEM DROP FILESYSTEM CACHE 'r2_cold'")
+            .unwrap();
+        let cold_tree = query_strings(
+            db_cold.as_mut(),
+            "EXPLAIN ANALYZE SELECT sum(length(payload)) FROM r2_events",
+        )
+        .join("\n");
+        assert!(
+            cold_tree.contains("| Remote:")
+                && !cold_tree.contains("| Remote: 0 reqs,")
+                && cold_tree.contains("reqs,"),
+            "expected header remote IO summary with >0 HTTP GETs: {cold_tree}"
+        );
+        assert!(
+            cold_tree.contains("Remote: requests ")
+                && !cold_tree.contains("Remote: requests 0,")
+                && cold_tree.contains("% hit)"),
+            "expected cold scan Remote line with >0 HTTP GETs and LocalBlockCache hit %: {cold_tree}"
+        );
+    }
+
+    // 2. Warm scan after reopening (empty in-memory cache + hydrated persistent LocalBlockCache):
+    //    must be served 100.0% from LocalBlockCache with 0 remote HTTP GET requests!
+    {
+        let mut db_warm = open_db();
+        db_warm.execute("SYSTEM STOP MERGES r2_events").unwrap();
+        let warm_json = query_strings(
+            db_warm.as_mut(),
+            "EXPLAIN (ANALYZE, FORMAT JSON) SELECT sum(length(payload)) FROM r2_events",
+        );
+        assert_eq!(warm_json.len(), 1);
+        assert!(
+            warm_json[0].contains("\"remote_io\":{\"requests\":0,\"bytes_read\":0,")
+                && warm_json[0].contains("\"cache_hit_pct\":100.0}"),
+            "expected warm 100.0% LocalBlockCache hit with 0 remote GETs in JSON: {}",
+            warm_json[0]
+        );
+        assert!(
+            warm_json[0].contains("\"remote_cache_hit_pct\":100.0"),
+            "expected per-node remote_cache_hit_pct in JSON: {}",
+            warm_json[0]
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}

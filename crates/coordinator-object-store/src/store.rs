@@ -16,7 +16,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use coordinator_files::{
     DiskInfo, DiskSpace, DiskType, FileStore, MetadataStoreKind, ObjectStorageCommon,
-    RemoteBlobRef, StorageCacheStats, StoreCaches, StoreFile, VIRTUAL_OBJECT_DISK_SPACE,
+    RemoteBlobRef, RemoteIoCounters, StorageCacheStats, StoreCaches, StoreFile,
+    VIRTUAL_OBJECT_DISK_SPACE,
 };
 use coordinator_snapshot::SnapshotPins;
 use coordinator_types::{Error, ErrorCode, Result, new_uuid};
@@ -1242,6 +1243,21 @@ impl FileStore for ObjectFileStore {
                 single_flight_dedups: 0,
             }]
         }
+    }
+
+    fn remote_io_counters(&self) -> Option<RemoteIoCounters> {
+        let metrics = self.inner.backend.metrics_snapshot();
+        let (cache_hits, cache_misses) = self
+            .inner
+            .cache
+            .as_ref()
+            .map_or((0, 0), |cache| cache.hit_miss_counters());
+        Some(RemoteIoCounters {
+            requests: metrics.get_requests,
+            bytes_read: metrics.get_bytes,
+            cache_hits,
+            cache_misses,
+        })
     }
 
     fn drop_storage_cache(&self, disk: Option<&str>) -> Result<u64> {

@@ -2,13 +2,13 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as Atomic};
 use std::sync::{Arc, Condvar, Mutex};
 
 use coordinator_columns::{Block, BlockSchema, Column, ColumnBuffer};
 use coordinator_expr::{EvalContext, EvalExpr, column_refs};
 use coordinator_plan::{Aggregate, PlanNode};
-use coordinator_storage::ScanRequest;
+use coordinator_storage::{ScanMetrics, ScanRequest};
 use coordinator_system::QueryStatus;
 use coordinator_types::{Collation, DataType, Error, ErrorCode, Result, Row, Value};
 
@@ -56,8 +56,8 @@ pub(super) struct ParallelCursor<'e> {
 pub(super) enum State<'e> {
     /** Not started: the first pull decides. */
     Pending,
-    /** The part runs on this thread. */
-    Single(Box<dyn RowCursor + 'e>),
+    /** The part runs on this thread (built lazily so `ParallelBlocks` can prefer block mode). */
+    Single(Option<Box<dyn RowCursor + 'e>>),
     /** Threads stream a chain's rows. */
     Rows(RowsStream),
     /** Locally deduplicated morsels, followed by the global first-occurrence filter. */
@@ -91,7 +91,15 @@ impl RowCursor for ParallelCursor<'_> {
         }
         match &mut self.state {
             State::Pending => unreachable!("started above"),
-            State::Single(cursor) => cursor.next_row(rt),
+            State::Single(cursor) => {
+                if cursor.is_none() {
+                    *cursor = Some(build_cursor(self.input, self.env, self.outer)?);
+                }
+                cursor
+                    .as_mut()
+                    .expect("single row cursor initialized")
+                    .next_row(rt)
+            }
             State::Rows(stream) => stream.next_row(),
             State::Distinct {
                 rows,
@@ -171,6 +179,7 @@ impl<'e> ParallelCursor<'e> {
         let Some(ParallelScan {
             morsels,
             total_rows,
+            scan_metrics,
         }) = self.morsels(leaf, rt, target, None, None)?
         else {
             return Ok(None);
@@ -181,6 +190,17 @@ impl<'e> ParallelCursor<'e> {
         let Some(schema) = morsels.schema().cloned() else {
             return Ok(None);
         };
+        let profile_node = rt.profiler().and_then(|p| p.current_node());
+        if let (Some(node), Some(metrics)) = (&profile_node, scan_metrics) {
+            node.attach_scan_metrics_if_empty(metrics);
+        }
+        let actual_workers = workers.min(morsels.len());
+        if actual_workers > 1
+            && let Some(node) = &profile_node
+        {
+            node.worker_count
+                .fetch_max(actual_workers as u64, Atomic::Relaxed);
+        }
         let segment = Arc::new(segment);
         let session = rt.worker_session();
         let process = rt.query_status();
@@ -195,7 +215,9 @@ impl<'e> ParallelCursor<'e> {
                 let session = session.clone();
                 let process = process.clone();
                 let memory = rt.memory().clone();
+                let profile_node = (actual_workers > 1).then(|| profile_node.clone()).flatten();
                 crate::pipeline::Processor::new(Vec::new(), move || {
+                    let _cpu = crate::profile::WorkerCpuGuard::start(profile_node.as_ref());
                     let _thread = process.as_ref().map(QueryStatus::enter_thread);
                     let mut ctx = WorkerCtx::new(i)
                         .with_session(&session)
@@ -286,6 +308,7 @@ impl<'e> ParallelCursor<'e> {
         let Some(ParallelScan {
             morsels,
             total_rows,
+            scan_metrics,
         }) = self.morsels(
             leaf,
             rt,
@@ -384,6 +407,7 @@ impl<'e> ParallelCursor<'e> {
             failed_at: AtomicUsize::new(usize::MAX),
             memory: rt.memory().clone(),
             process: rt.query_status(),
+            profile_node: rt.profiler().and_then(|p| p.current_node()),
             total_rows,
             deadline: rt.deadline(),
             ordered: matches!(self.input, PlanNode::Aggregate(a) if crate::ops::aggregate::ordered_input(a, self.env)),
@@ -404,6 +428,9 @@ impl<'e> ParallelCursor<'e> {
             drop(shared);
             return self.single();
         };
+        if let (Some(node), Some(metrics)) = (&shared.profile_node, scan_metrics) {
+            node.attach_scan_metrics_if_empty(metrics);
+        }
         rt.process_total_rows(shared.total_rows);
         match (&shared.segment.top, self.input) {
             (Top::Rows, _) => Ok(State::Rows(RowsStream {
@@ -568,9 +595,7 @@ impl<'e> ParallelCursor<'e> {
      * The errors of building the part's cursors.
      */
     fn single(&self) -> Result<State<'e>> {
-        Ok(State::Single(build_cursor(
-            self.input, self.env, self.outer,
-        )?))
+        Ok(State::Single(None))
     }
 
     /**
@@ -592,18 +617,25 @@ impl<'e> ParallelCursor<'e> {
     ) -> Result<Option<ParallelScan>> {
         let env = self.env;
         let settings = rt.query_settings().clone();
+        let active_scan_metrics = |rt: &Runtime| -> Option<Arc<ScanMetrics>> {
+            let profiler = rt.profiler()?;
+            let existing = profiler.current_node().and_then(|node| node.scan_metrics());
+            Some(existing.unwrap_or_else(|| Arc::new(ScanMetrics::new())))
+        };
         let scan = match leaf {
             PlanNode::SeqScan(s) => {
                 let def = resolve_base_table(env.catalog, s.db, &s.table)?;
                 let table = env.storage.table(env.catalog, s.db, def)?;
                 let total_rows = table.total_rows(env.storage.read(s.db)?)?;
                 let runtime_filters = rt.resolve_runtime_filters(&s.runtime_filters);
+                let scan_metrics = active_scan_metrics(rt);
                 table
                     .parallel_scan(
                         env.storage.read(s.db)?,
                         &ScanRequest {
                             columns: s.columns.as_deref(),
                             runtime_filters: &runtime_filters,
+                            metrics: scan_metrics.as_ref(),
                             ..ScanRequest::default()
                         },
                         morsel_rows,
@@ -611,6 +643,7 @@ impl<'e> ParallelCursor<'e> {
                     .map(|morsels| ParallelScan {
                         morsels: Arc::new(StorageMorsels::new(morsels, def, rt.memory())),
                         total_rows,
+                        scan_metrics,
                     })
             }
             PlanNode::SortingKeyScan(s) if s.qbit.is_some() => None,
@@ -638,6 +671,7 @@ impl<'e> ParallelCursor<'e> {
                     } else {
                         None
                     };
+                let scan_metrics = active_scan_metrics(rt);
                 let request = ScanRequest {
                     columns: s.columns.as_deref(),
                     prewhere: effective_prewhere.or(inline_filter_hint),
@@ -653,6 +687,7 @@ impl<'e> ParallelCursor<'e> {
                     probe_read_ahead: false,
                     include_row_locator: false,
                     runtime_filters: &runtime_filters,
+                    metrics: scan_metrics.as_ref(),
                 };
                 // Keep readers open across neighboring blocks in a full reduction.
                 // Two tasks per worker leave room to rebalance unequal group costs;
@@ -693,6 +728,7 @@ impl<'e> ParallelCursor<'e> {
                     .map(|morsels| ParallelScan {
                         morsels: Arc::new(StorageMorsels::new(morsels, def, rt.memory())),
                         total_rows,
+                        scan_metrics,
                     })
             }
             PlanNode::TableFunctionScan(s) => {
@@ -713,6 +749,7 @@ impl<'e> ParallelCursor<'e> {
                             )),
                         }),
                         total_rows,
+                        scan_metrics: None,
                     }
                 })
             }
@@ -1065,12 +1102,25 @@ impl<'e> ParallelCursor<'e> {
         }
         let deadline = rt.deadline();
         let process = rt.query_status();
-        let jobs = partitions
+        let active_partitions: Vec<_> = partitions
             .into_iter()
             .filter(|partition| !partition.is_empty())
+            .collect();
+        let actual_workers = workers.min(active_partitions.len());
+        let profile_node = (actual_workers > 1)
+            .then(|| rt.profiler().and_then(|p| p.current_node()))
+            .flatten();
+        if let Some(node) = &profile_node {
+            node.worker_count
+                .fetch_max(actual_workers as u64, Atomic::Relaxed);
+        }
+        let jobs = active_partitions
+            .into_iter()
             .map(|partition| {
                 let process = process.clone();
+                let profile_node = profile_node.clone();
                 crate::pipeline::Processor::new(Vec::new(), move || {
+                    let _cpu = crate::profile::WorkerCpuGuard::start(profile_node.as_ref());
                     let _thread = process.as_ref().map(QueryStatus::enter_thread);
                     let mut merged = HashMap::<Vec<CellKey>, (GroupState, usize)>::new();
                     for (key, from, sequence) in partition {

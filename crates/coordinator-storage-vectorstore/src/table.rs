@@ -370,6 +370,10 @@ impl StorageTable for VectorStoreTable {
             }
             cols
         });
+        let metrics = request.metrics.cloned();
+        if let Some(m) = &metrics {
+            m.add_parts_total(version.segments.len() as u64);
+        }
         Ok(Box::new(SegmentsCursor::new(
             def,
             version.segments.clone(),
@@ -377,6 +381,7 @@ impl StorageTable for VectorStoreTable {
             request.include_row_locator,
             request.prewhere,
             runtime_filters,
+            metrics,
         )))
     }
 
@@ -424,10 +429,12 @@ impl StorageTable for VectorStoreTable {
             morsel_rows,
             req.prewhere,
             runtime_filters,
+            req.metrics.cloned(),
         )?;
         if morsels.len() == 0 {
             return Ok(None);
         }
+        morsels.record_initial_metrics();
         Ok(Some(Arc::new(morsels)))
     }
 
@@ -455,6 +462,7 @@ impl StorageTable for VectorStoreTable {
             probe,
             self.settings.get(),
             req.prewhere,
+            req.metrics.cloned(),
         )?;
         Ok(Some(Arc::new(morsels)))
     }
@@ -832,5 +840,374 @@ mod tests {
             vec![Value::string(b"lbl-3"), Value::string(b"lbl-17")]
         );
         assert_eq!(table.scan(rctx, &req).unwrap().count().unwrap(), 2);
+    }
+
+    #[test]
+    fn vectorstore_scan_metrics_track_sequential_parallel_prewhere_and_search() {
+        use coordinator_expr::EvalExpr;
+        use coordinator_storage::{ScanMetrics, TextScan, VectorScan};
+        use coordinator_types::{ArgType, Collation, CompareSource, ComparisonOp};
+
+        let files: Arc<dyn FileStore> = Arc::new(MemFiles::new());
+        let engine = VectorStoreEngine::new();
+        let state = EngineState::new(Arc::clone(&files));
+        let rctx = ReadCtx::new(&files);
+        let memory = MemoryTracker::unlimited();
+
+        // Create a VectorStore table with a low prefilter_threshold so we can exercise
+        // prefilter, hnsw, acorn, and bm25 strategies cleanly in a fast unit test.
+        let sql = "CREATE TABLE vs_metrics ( \
+            id UInt64, \
+            cat UInt64, \
+            body String, \
+            emb Array(Float32), \
+            INDEX idx_vec emb TYPE vector_similarity('hnsw', 'l2_distance', 4), \
+            INDEX idx_txt body TYPE full_text('simple') \
+        ) ENGINE = VectorStore SETTINGS prefilter_threshold = 4";
+        let ast = coordinator_sql::parse(sql).unwrap();
+        let coordinator_sql::Statement::CreateTable(create) =
+            ast.statements.into_iter().next().unwrap()
+        else {
+            panic!("expected CreateTable");
+        };
+        struct TestInference;
+        impl coordinator_catalog::ColumnTypeInference for TestInference {
+            fn expression_type(
+                &self,
+                table: &TableDef,
+                _untyped: &[usize],
+                expr: coordinator_catalog::ColumnExpression<'_>,
+            ) -> coordinator_types::Result<Option<DataType>> {
+                let inner = match expr {
+                    coordinator_catalog::ColumnExpression::Default(e)
+                    | coordinator_catalog::ColumnExpression::Generated(e)
+                    | coordinator_catalog::ColumnExpression::IndexKey(e) => e,
+                };
+                if let coordinator_sql::Expr::Column { name, .. } = inner {
+                    Ok(table
+                        .columns
+                        .iter()
+                        .find(|c| c.name == *name)
+                        .map(|c| c.data_type.clone()))
+                } else {
+                    Ok(None)
+                }
+            }
+            fn default_value(
+                &self,
+                _table: &TableDef,
+                _expr: &coordinator_sql::Expr,
+                _ty: &DataType,
+            ) -> coordinator_types::Result<Option<Value>> {
+                Ok(None)
+            }
+            fn check_aggregate_states(&self, _ty: &DataType) -> coordinator_types::Result<()> {
+                Ok(())
+            }
+        }
+        let mut def =
+            coordinator_catalog::table_def_from_ast(&create, Some(&TestInference)).unwrap();
+        def.storage.table_id = 100;
+        def.storage.clause = create.storage.clone();
+
+        // Flush 2 segments of 20 rows each (40 rows total):
+        // segment 0 has cat in {1, 2}; segment 1 has cat in {1, 3}.
+        for seg in 0..2u64 {
+            let t = engine.open_table(&state, &def, &[]).unwrap();
+            for i in 0..20u64 {
+                let id = seg * 20 + i;
+                let cat = if i < 12 {
+                    1
+                } else if seg == 0 {
+                    2
+                } else {
+                    3
+                };
+                let body = if id % 2 == 0 {
+                    format!("vector search engine document {id}")
+                } else {
+                    format!("other payload {id}")
+                };
+                let emb = Value::Array(
+                    vec![
+                        Value::Float64(id as f64),
+                        Value::Float64((id % 7) as f64),
+                        Value::Float64(((id * 3) % 11) as f64),
+                        Value::Float64(1.0),
+                    ]
+                    .into(),
+                );
+                t.append(
+                    rctx,
+                    vec![
+                        Value::UInt64(id),
+                        Value::UInt64(cat),
+                        Value::string(body.as_bytes()),
+                        emb,
+                    ],
+                )
+                .unwrap();
+            }
+            let mut wctx = WriteCtx::new(&files);
+            t.prepare_statement(&mut wctx).unwrap();
+            t.finish_statement(&mut wctx).unwrap();
+        }
+
+        let table = engine.open_table(&state, &def, &[]).unwrap();
+        let schema = Arc::new(BlockSchema::new(
+            def.columns
+                .iter()
+                .map(|c| c.data_type.clone())
+                .collect::<Vec<_>>(),
+        ));
+
+        // 1. Sequential scan with inline payload-index prewhere (`cat = 2` matches 8 rows in seg 0, 0 in seg 1)
+        //    plus a runtime filter on `id` keeping only 2 of those 8 rows.
+        let eq_call = Arc::new(
+            CompareSource::dispatch(
+                ComparisonOp::Equals,
+                Collation::Binary,
+                ArgType::column(&DataType::UInt64),
+                ArgType::constant(&DataType::UInt64),
+            )
+            .unwrap(),
+        );
+        let prewhere_cat2 = EvalExpr::Compare {
+            op: ComparisonOp::Equals,
+            null_safe: false,
+            call: Arc::clone(&eq_call),
+            left: Box::new(EvalExpr::Column(1)),
+            right: Box::new(EvalExpr::Literal(Value::UInt64(2))),
+        };
+        let rf = Arc::new(RuntimeFilter::new(1, DataType::UInt64));
+        let mut builder =
+            RuntimeFilterBuilder::new(DataType::UInt64, DEFAULT_RUNTIME_FILTER_MAX_BYTES, &memory);
+        builder.insert_u64(12);
+        builder.insert_u64(15);
+        assert!(builder.finish_into(&rf));
+        let bindings = [RuntimeFilterBinding {
+            column: 0,
+            filter: Arc::clone(&rf),
+        }];
+
+        let seq_metrics = Arc::new(ScanMetrics::new());
+        let seq_req = ScanRequest {
+            columns: Some(&[0, 1]),
+            prewhere: Some(&prewhere_cat2),
+            runtime_filters: &bindings,
+            metrics: Some(&seq_metrics),
+            ..ScanRequest::default()
+        };
+        let mut cur = table.scan(rctx, &seq_req).unwrap();
+        let mut seq_rows = 0usize;
+        while let Some(block) = cur.next_block(&schema).unwrap() {
+            seq_rows += block.rows();
+        }
+        assert_eq!(seq_rows, 2);
+        let ssnap = seq_metrics.snapshot();
+        assert_eq!(ssnap.parts_total, 2);
+        assert_eq!(ssnap.parts_read, 1);
+        assert_eq!(ssnap.parts_pruned_index, 1);
+        assert_eq!(ssnap.rows_scanned, 40);
+        assert_eq!(ssnap.rows_after_prewhere, 8);
+        assert_eq!(ssnap.rows_pruned_runtime_filter, 6);
+        assert!(ssnap.bytes_compressed > 0);
+        assert_eq!(ssnap.bytes_uncompressed, ssnap.bytes_compressed);
+
+        // 2. Parallel scan with the same prewhere and runtime filter.
+        let par_metrics = Arc::new(ScanMetrics::new());
+        let par_req = ScanRequest {
+            columns: Some(&[0, 1]),
+            prewhere: Some(&prewhere_cat2),
+            runtime_filters: &bindings,
+            metrics: Some(&par_metrics),
+            ..ScanRequest::default()
+        };
+        let morsels = table.parallel_scan(rctx, &par_req, 4).unwrap().unwrap();
+        let mut par_rows = 0usize;
+        for m in 0..morsels.len() {
+            let mut cur = morsels.open(m).unwrap();
+            while let Some(block) = cur.next_block(&schema).unwrap() {
+                par_rows += block.rows();
+            }
+        }
+        assert_eq!(par_rows, 2);
+        let psnap = par_metrics.snapshot();
+        assert_eq!(psnap.parts_total, 2);
+        assert_eq!(psnap.parts_read, 1);
+        assert_eq!(psnap.parts_pruned_index, 1);
+        assert_eq!(psnap.rows_scanned, 40);
+        assert_eq!(psnap.rows_after_prewhere, 8);
+        assert_eq!(psnap.rows_pruned_runtime_filter, 6);
+        assert!(psnap.bytes_compressed > 0);
+        assert_eq!(psnap.bytes_uncompressed, psnap.bytes_compressed);
+
+        let vec_idx_id = def
+            .skipping_indexes()
+            .iter()
+            .find(|i| i.name == "idx_vec")
+            .unwrap()
+            .id;
+        let txt_idx_id = def
+            .skipping_indexes()
+            .iter()
+            .find(|i| i.name == "idx_txt")
+            .unwrap()
+            .id;
+        let query_vec = Value::Array(
+            vec![
+                Value::Float64(1.0),
+                Value::Float64(1.0),
+                Value::Float64(3.0),
+                Value::Float64(1.0),
+            ]
+            .into(),
+        );
+        let query_ty = DataType::Array(Arc::new(DataType::Float32));
+
+        // 3. Unfiltered HNSW vector search (`row_count = 20 > prefilter_threshold = 4`).
+        let hnsw_metrics = Arc::new(ScanMetrics::new());
+        let hnsw_req = ScanRequest {
+            vector: Some(VectorScan {
+                index: vec_idx_id,
+                reference: &query_vec,
+                reference_type: &query_ty,
+                candidates: 5,
+                expansion_search: 16,
+                exact: false,
+            }),
+            metrics: Some(&hnsw_metrics),
+            ..ScanRequest::default()
+        };
+        let hmorsels = table
+            .parallel_vector_scan(rctx, &hnsw_req, 100)
+            .unwrap()
+            .unwrap();
+        let mut hnsw_hits = 0u64;
+        let mut win_addrs = Vec::new();
+        for m in 0..hmorsels.len() {
+            let mut cur = hmorsels.open_candidates(m, &[], &memory).unwrap();
+            while let Some(c) = cur.next_candidate().unwrap() {
+                hnsw_hits += 1;
+                if win_addrs.len() < 3 {
+                    win_addrs.push(c.address);
+                }
+            }
+        }
+        hmorsels.rows_after_filter(hnsw_hits);
+        let mut mat = hmorsels.materialize(&win_addrs, &[0, 2], &memory).unwrap();
+        while mat.next_addressed_row().unwrap().is_some() {}
+        let hsnap = hnsw_metrics.snapshot();
+        assert_eq!(hsnap.parts_total, 2);
+        assert_eq!(hsnap.parts_read, 2);
+        assert_eq!(hsnap.search_rounds, 1);
+        assert_eq!(hsnap.search_strategy.as_deref(), Some("hnsw"));
+        assert!(hsnap.search_candidates > 0);
+        assert!(hsnap.search_rescored > 0);
+        assert_eq!(hsnap.search_after_filter, hnsw_hits);
+        assert!(hsnap.bytes_compressed > 0);
+        assert!(hsnap.bytes_uncompressed > 0);
+
+        // 4. Filtered ACORN vector search (`cat = 1` matches 12 rows/seg > prefilter_threshold = 4).
+        let prewhere_cat1 = EvalExpr::Compare {
+            op: ComparisonOp::Equals,
+            null_safe: false,
+            call: Arc::clone(&eq_call),
+            left: Box::new(EvalExpr::Column(1)),
+            right: Box::new(EvalExpr::Literal(Value::UInt64(1))),
+        };
+        let acorn_metrics = Arc::new(ScanMetrics::new());
+        let acorn_req = ScanRequest {
+            prewhere: Some(&prewhere_cat1),
+            vector: Some(VectorScan {
+                index: vec_idx_id,
+                reference: &query_vec,
+                reference_type: &query_ty,
+                candidates: 5,
+                expansion_search: 16,
+                exact: false,
+            }),
+            metrics: Some(&acorn_metrics),
+            ..ScanRequest::default()
+        };
+        let amorsels = table
+            .parallel_vector_scan(rctx, &acorn_req, 100)
+            .unwrap()
+            .unwrap();
+        let mut acorn_hits = 0u64;
+        for m in 0..amorsels.len() {
+            let mut cur = amorsels.open_candidates(m, &[], &memory).unwrap();
+            while cur.next_candidate().unwrap().is_some() {
+                acorn_hits += 1;
+            }
+        }
+        amorsels.rows_after_filter(acorn_hits);
+        let asnap = acorn_metrics.snapshot();
+        assert_eq!(asnap.parts_total, 2);
+        assert_eq!(asnap.parts_read, 2);
+        assert_eq!(asnap.rows_after_prewhere, 24);
+        assert_eq!(asnap.search_strategy.as_deref(), Some("acorn"));
+        assert!(asnap.search_candidates > 0);
+        assert!(asnap.search_rescored > 0);
+        assert_eq!(asnap.search_after_filter, acorn_hits);
+
+        // 5. Exact prefilter vector search (`exact: true`).
+        let pre_metrics = Arc::new(ScanMetrics::new());
+        let pre_req = ScanRequest {
+            vector: Some(VectorScan {
+                index: vec_idx_id,
+                reference: &query_vec,
+                reference_type: &query_ty,
+                candidates: 5,
+                expansion_search: 16,
+                exact: true,
+            }),
+            metrics: Some(&pre_metrics),
+            ..ScanRequest::default()
+        };
+        let pmorsels = table
+            .parallel_vector_scan(rctx, &pre_req, 100)
+            .unwrap()
+            .unwrap();
+        for m in 0..pmorsels.len() {
+            let mut cur = pmorsels.open_candidates(m, &[], &memory).unwrap();
+            while cur.next_candidate().unwrap().is_some() {}
+        }
+        let prsnap = pre_metrics.snapshot();
+        assert_eq!(prsnap.search_strategy.as_deref(), Some("prefilter"));
+        assert_eq!(prsnap.search_candidates, 40);
+        assert!(prsnap.search_rescored > 0);
+
+        // 6. BM25 full-text search metrics.
+        let bm25_metrics = Arc::new(ScanMetrics::new());
+        let bm25_req = ScanRequest {
+            text: Some(TextScan {
+                index: txt_idx_id,
+                query: "vector",
+                candidates: 5,
+            }),
+            metrics: Some(&bm25_metrics),
+            ..ScanRequest::default()
+        };
+        let tmorsels = table
+            .parallel_vector_scan(rctx, &bm25_req, 100)
+            .unwrap()
+            .unwrap();
+        let mut bm25_hits = 0u64;
+        for m in 0..tmorsels.len() {
+            let mut cur = tmorsels.open_candidates(m, &[], &memory).unwrap();
+            while cur.next_candidate().unwrap().is_some() {
+                bm25_hits += 1;
+            }
+        }
+        tmorsels.rows_after_filter(bm25_hits);
+        let bsnap = bm25_metrics.snapshot();
+        assert_eq!(bsnap.parts_total, 2);
+        assert_eq!(bsnap.parts_read, 2);
+        assert_eq!(bsnap.search_rounds, 1);
+        assert_eq!(bsnap.search_strategy.as_deref(), Some("bm25"));
+        assert_eq!(bsnap.search_candidates, bm25_hits);
+        assert_eq!(bsnap.search_rescored, bm25_hits);
+        assert_eq!(bsnap.search_after_filter, bm25_hits);
     }
 }

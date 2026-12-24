@@ -71,7 +71,7 @@ use crate::ast_dml::{
 };
 use crate::ast_expr::{Expr, NumberLiteral, NumberValue};
 use crate::ast_select::Select;
-use crate::ast_stmt::Statement;
+use crate::ast_stmt::{ExplainOptions, Statement};
 
 /** How the text of a statement is laid out. */
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,9 +134,9 @@ pub fn format_statement(stmt: &Statement, layout: Layout) -> Option<String> {
                 w.qualified(table.schema.as_deref(), &table.name);
             }
         }
-        Statement::Explain(inner) => {
-            let formatted = format_statement(inner, layout)?;
-            w.push("EXPLAIN ");
+        Statement::Explain { options, statement } => {
+            let formatted = format_statement(statement, layout)?;
+            w.explain_prefix(options);
             w.push(&formatted);
         }
         Statement::CreateTable(create) => w.create_table(create),
@@ -520,6 +520,39 @@ impl Writer {
     /** The written text. */
     pub(crate) fn finish(self) -> String {
         self.out
+    }
+
+    /** Write the canonical `EXPLAIN` prefix and any non-default options followed by a space. */
+    pub(super) fn explain_prefix(&mut self, options: &ExplainOptions) {
+        if options.is_default() {
+            self.push("EXPLAIN ");
+            return;
+        }
+        if options.analyze && options.io && options.format.is_none() {
+            self.push("EXPLAIN ANALYZE ");
+            return;
+        }
+        self.push("EXPLAIN (");
+        let mut first = true;
+        if options.analyze {
+            self.push("ANALYZE");
+            first = false;
+        }
+        if options.io {
+            if !first {
+                self.push(", ");
+            }
+            self.push("IO");
+            first = false;
+        }
+        if let Some(format) = options.format {
+            if !first {
+                self.push(", ");
+            }
+            self.push("FORMAT ");
+            self.push(format.as_str());
+        }
+        self.push(") ");
     }
 
     fn insert_stmt(&mut self, insert: &Insert) {

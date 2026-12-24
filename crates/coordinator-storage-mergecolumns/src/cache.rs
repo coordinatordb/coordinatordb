@@ -20,6 +20,7 @@ use coordinator_catalog::TableDef;
 use coordinator_columns::value_bytes;
 use coordinator_files::{FileStore, StoreFile};
 use coordinator_memory::MemoryTracker;
+use coordinator_storage::ScanMetrics;
 use coordinator_types::{Result, Value};
 use roaring::RoaringTreemap;
 
@@ -386,9 +387,20 @@ impl PartCache {
      *
      * The errors of `load`; nothing is kept then.
      */
+    #[cfg(test)]
     pub fn meta(
         &self,
         key: PartKey,
+        load: impl FnOnce() -> Result<PartMeta>,
+    ) -> Result<Arc<PartMeta>> {
+        self.meta_with_metrics(key, None, load)
+    }
+
+    /** Load or fetch cached `PartMeta`, recording cache hits/misses when `metrics` is `Some`. */
+    pub(crate) fn meta_with_metrics(
+        &self,
+        key: PartKey,
+        metrics: Option<&ScanMetrics>,
         load: impl FnOnce() -> Result<PartMeta>,
     ) -> Result<Arc<PartMeta>> {
         {
@@ -397,10 +409,16 @@ impl PartCache {
                 let Held::Part { meta, .. } = &entry.held else {
                     unreachable!()
                 };
+                if let Some(m) = metrics {
+                    m.add_cache_hits(1);
+                }
                 return Ok(Arc::clone(meta));
             }
         }
         let meta = Arc::new(load()?);
+        if let Some(m) = metrics {
+            m.add_cache_misses(1);
+        }
         let mut lru = self.lru(EntryKey::Part(key));
         if let Some(entry) = lru.get(EntryKey::Part(key)) {
             let Held::Part { meta, .. } = &entry.held else {
@@ -430,10 +448,22 @@ impl PartCache {
      *
      * The errors of `load`; nothing is kept then.
      */
+    #[cfg(test)]
     pub fn primary_index(
         &self,
         key: PartKey,
         meta: &Arc<PartMeta>,
+        load: impl FnOnce() -> Result<Vec<Value>>,
+    ) -> Result<Arc<[Value]>> {
+        self.primary_index_with_metrics(key, meta, None, load)
+    }
+
+    /** Load or fetch cached primary index, recording cache hits/misses when `metrics` is `Some`. */
+    pub(crate) fn primary_index_with_metrics(
+        &self,
+        key: PartKey,
+        meta: &Arc<PartMeta>,
+        metrics: Option<&ScanMetrics>,
         load: impl FnOnce() -> Result<Vec<Value>>,
     ) -> Result<Arc<[Value]>> {
         let has_index = |lru: &Lru| match lru
@@ -447,12 +477,18 @@ impl PartCache {
         {
             let mut lru = self.lru(EntryKey::Part(key));
             if has_index(&lru) == Some(true) {
+                if let Some(m) = metrics {
+                    m.add_cache_hits(1);
+                }
                 return Ok(Arc::clone(
                     lru.touch_part(key).1.as_ref().expect("checked above"),
                 ));
             }
         }
         let index: Arc<[Value]> = load()?.into();
+        if let Some(m) = metrics {
+            m.add_cache_misses(1);
+        }
         let mut lru = self.lru(EntryKey::Part(key));
         match has_index(&lru) {
             Some(true) => {
@@ -504,12 +540,23 @@ impl PartCache {
      *
      * The errors of `load`; nothing is kept then.
      */
+    #[cfg(test)]
     pub fn mask(
         &self,
         key: PartKey,
         load: impl FnOnce() -> Result<RoaringTreemap>,
     ) -> Result<Arc<RoaringTreemap>> {
-        let page = self.load_page(EntryKey::Mask(key), || {
+        self.mask_with_metrics(key, None, load)
+    }
+
+    /** Load or fetch cached delete mask, recording cache hits/misses when `metrics` is `Some`. */
+    pub(crate) fn mask_with_metrics(
+        &self,
+        key: PartKey,
+        metrics: Option<&ScanMetrics>,
+        load: impl FnOnce() -> Result<RoaringTreemap>,
+    ) -> Result<Arc<RoaringTreemap>> {
+        let page = self.load_page(EntryKey::Mask(key), metrics, || {
             Ok(IndexPage::Mask(Arc::new(load()?)))
         })?;
         let IndexPage::Mask(mask) = page else {
@@ -519,6 +566,7 @@ impl PartCache {
     }
 
     /** Share one in-flight decode per immutable page. Failed loads may be retried. */
+    #[cfg(test)]
     pub(crate) fn page(
         &self,
         part: PartKey,
@@ -526,7 +574,19 @@ impl PartCache {
         page: u64,
         load: impl FnOnce() -> Result<IndexPage>,
     ) -> Result<IndexPage> {
-        self.load_page(EntryKey::Page(part, column, page), load)
+        self.page_with_metrics(part, column, page, None, load)
+    }
+
+    /** Share one in-flight decode per immutable page, recording cache hits/misses when `metrics` is `Some`. */
+    pub(crate) fn page_with_metrics(
+        &self,
+        part: PartKey,
+        column: Option<u32>,
+        page: u64,
+        metrics: Option<&ScanMetrics>,
+        load: impl FnOnce() -> Result<IndexPage>,
+    ) -> Result<IndexPage> {
+        self.load_page(EntryKey::Page(part, column, page), metrics, load)
     }
 
     /** Reuse the read-only file of a published part across scans until eviction. */
@@ -538,7 +598,7 @@ impl PartCache {
         files: &dyn FileStore,
         path: &str,
     ) -> Result<Arc<dyn StoreFile>> {
-        let page = self.load_page(EntryKey::Stream(part, column, stream), || {
+        let page = self.load_page(EntryKey::Stream(part, column, stream), None, || {
             Ok(IndexPage::Stream(files.open_read(path)?, path.len()))
         })?;
         let IndexPage::Stream(file, _) = page else {
@@ -548,14 +608,15 @@ impl PartCache {
     }
 
     /** Keep compact seekable block parameters in the bounded metadata cache. */
-    pub(crate) fn packed_stream(
+    pub(crate) fn packed_stream_with_metrics(
         &self,
         part: PartKey,
         column: u32,
         stream: u32,
+        metrics: Option<&ScanMetrics>,
         load: impl FnOnce() -> Result<Option<Arc<[u8]>>>,
     ) -> Result<Option<Arc<[u8]>>> {
-        let page = self.load_page(EntryKey::Packed(part, column, stream), || {
+        let page = self.load_page(EntryKey::Packed(part, column, stream), metrics, || {
             Ok(IndexPage::Packed(load()?))
         })?;
         let IndexPage::Packed(image) = page else {
@@ -564,13 +625,14 @@ impl PartCache {
         Ok(image)
     }
 
-    pub(crate) fn projection_directory(
+    pub(crate) fn projection_directory_with_metrics(
         &self,
         part: PartKey,
         id: u128,
+        metrics: Option<&ScanMetrics>,
         load: impl FnOnce() -> Result<crate::part::projection::Directory>,
     ) -> Result<Arc<crate::part::projection::Directory>> {
-        let page = self.load_page(EntryKey::Projection(part, id), || {
+        let page = self.load_page(EntryKey::Projection(part, id), metrics, || {
             Ok(IndexPage::Projection(Arc::new(load()?)))
         })?;
         let IndexPage::Projection(dir) = page else {
@@ -582,9 +644,11 @@ impl PartCache {
     fn load_page(
         &self,
         key: EntryKey,
+        metrics: Option<&ScanMetrics>,
         load: impl FnOnce() -> Result<IndexPage>,
     ) -> Result<IndexPage> {
         let is_search = matches!(key, EntryKey::Vector(..) | EntryKey::Text(..));
+        let track_cache = !matches!(key, EntryKey::Stream(..));
         let shard_key = match key {
             EntryKey::Mask(part) => EntryKey::Part(part),
             other => other,
@@ -592,6 +656,9 @@ impl PartCache {
         let slot = {
             let mut lru = self.lru(shard_key);
             if let Some(entry) = lru.get(key) {
+                if track_cache && let Some(m) = metrics {
+                    m.add_cache_hits(1);
+                }
                 let value = match &entry.held {
                     Held::Page(value) => value.clone(),
                     Held::Mask(mask) => IndexPage::Mask(Arc::clone(mask)),
@@ -603,62 +670,74 @@ impl PartCache {
             }
             Arc::clone(lru.loading.entry(key).or_default())
         };
-        slot.get_or_init(|| {
-            let result = load();
-            let mut lru = self.lru(shard_key);
-            // Eviction may have invalidated this load and started one for a new part.
-            if !lru
-                .loading
-                .get(&key)
-                .is_some_and(|current| Arc::ptr_eq(current, &slot))
-            {
-                return result;
-            }
-            lru.loading.remove(&key);
-            if let Ok(value) = &result {
-                let bytes = value.bytes();
-                let limit = if is_search {
-                    self.search_shard_capacity()
-                } else if matches!(key, EntryKey::Mask(_)) {
-                    self.shard_capacity() / MASK_SHARE
-                } else {
-                    self.shard_capacity()
-                };
-                if bytes <= limit && self.reserve(&mut lru, bytes) {
-                    if matches!(key, EntryKey::Stream(..))
-                        && let Some(old) = lru.stream.replace(key)
-                    {
-                        self.server.release(lru.remove(&old) as u64);
-                    }
-                    let held = match value {
-                        IndexPage::Mask(mask) => Held::Mask(Arc::clone(mask)),
-                        IndexPage::Vector(index) => Held::Vector(Arc::clone(index)),
-                        IndexPage::Text(index) => Held::Text(Arc::clone(index)),
-                        other => Held::Page(other.clone()),
-                    };
-                    lru.insert(key, held);
-                    if is_search {
-                        self.shrink_search_and_release(&mut lru);
+        let mut loaded_here = false;
+        let result = slot
+            .get_or_init(|| {
+                loaded_here = true;
+                let result = load();
+                let mut lru = self.lru(shard_key);
+                // Eviction may have invalidated this load and started one for a new part.
+                if !lru
+                    .loading
+                    .get(&key)
+                    .is_some_and(|current| Arc::ptr_eq(current, &slot))
+                {
+                    return result;
+                }
+                lru.loading.remove(&key);
+                if let Ok(value) = &result {
+                    let bytes = value.bytes();
+                    let limit = if is_search {
+                        self.search_shard_capacity()
+                    } else if matches!(key, EntryKey::Mask(_)) {
+                        self.shard_capacity() / MASK_SHARE
                     } else {
-                        self.shrink_and_release(&mut lru);
+                        self.shard_capacity()
+                    };
+                    if bytes <= limit && self.reserve(&mut lru, bytes) {
+                        if matches!(key, EntryKey::Stream(..))
+                            && let Some(old) = lru.stream.replace(key)
+                        {
+                            self.server.release(lru.remove(&old) as u64);
+                        }
+                        let held = match value {
+                            IndexPage::Mask(mask) => Held::Mask(Arc::clone(mask)),
+                            IndexPage::Vector(index) => Held::Vector(Arc::clone(index)),
+                            IndexPage::Text(index) => Held::Text(Arc::clone(index)),
+                            other => Held::Page(other.clone()),
+                        };
+                        lru.insert(key, held);
+                        if is_search {
+                            self.shrink_search_and_release(&mut lru);
+                        } else {
+                            self.shrink_and_release(&mut lru);
+                        }
                     }
                 }
+                result
+            })
+            .clone();
+        if track_cache && let Some(m) = metrics {
+            if loaded_here {
+                m.add_cache_misses(1);
+            } else {
+                m.add_cache_hits(1);
             }
-            result
-        })
-        .clone()
+        }
+        result
     }
 
     /** Load and cache one immutable HNSW block with single-flight deduplication in the search shards. */
-    pub fn vector(
+    pub(crate) fn vector_with_metrics(
         &self,
         key: PartKey,
         index: u128,
         ordinal: u64,
+        metrics: Option<&ScanMetrics>,
         load: impl FnOnce() -> Result<LoadedVectorIndex>,
     ) -> Result<Arc<LoadedVectorIndex>> {
         let entry = EntryKey::Vector(key, index, ordinal);
-        let page = self.load_page(entry, || Ok(IndexPage::Vector(Arc::new(load()?))))?;
+        let page = self.load_page(entry, metrics, || Ok(IndexPage::Vector(Arc::new(load()?))))?;
         let IndexPage::Vector(index) = page else {
             unreachable!("a vector key holds a vector index")
         };
@@ -666,15 +745,16 @@ impl PartCache {
     }
 
     /** Load and cache one immutable full-text block with single-flight deduplication in the search shards. */
-    pub fn text(
+    pub(crate) fn text_with_metrics(
         &self,
         key: PartKey,
         index: u128,
         ordinal: u64,
+        metrics: Option<&ScanMetrics>,
         load: impl FnOnce() -> Result<LoadedTextIndex>,
     ) -> Result<Arc<LoadedTextIndex>> {
         let entry = EntryKey::Text(key, index, ordinal);
-        let page = self.load_page(entry, || Ok(IndexPage::Text(Arc::new(load()?))))?;
+        let page = self.load_page(entry, metrics, || Ok(IndexPage::Text(Arc::new(load()?))))?;
         let IndexPage::Text(index) = page else {
             unreachable!("a full-text key holds a full-text index")
         };
@@ -997,6 +1077,7 @@ pub struct PartSource<'f> {
     cache: Arc<PartCache>,
     table_id: u128,
     overlay: Option<Arc<crate::tx::TxOverlay>>,
+    metrics: Option<Arc<ScanMetrics>>,
 }
 
 impl<'f> PartSource<'f> {
@@ -1007,6 +1088,7 @@ impl<'f> PartSource<'f> {
             cache: files.caches().get::<PartCache>(),
             table_id,
             overlay: None,
+            metrics: None,
         }
     }
 
@@ -1021,7 +1103,19 @@ impl<'f> PartSource<'f> {
             cache: files.caches().get::<PartCache>(),
             table_id,
             overlay,
+            metrics: None,
         }
+    }
+
+    /** Attach an optional per-scan telemetry collector propagated to every opened reader. */
+    pub(crate) fn with_metrics(mut self, metrics: Option<Arc<ScanMetrics>>) -> Self {
+        self.metrics = metrics;
+        self
+    }
+
+    /** Set or replace the per-scan telemetry collector in place. */
+    pub(crate) fn set_metrics(&mut self, metrics: Option<Arc<ScanMetrics>>) {
+        self.metrics = metrics;
     }
 
     /** Whether `name` carries any uncommitted transaction delete mask or sparse patch. */
@@ -1065,7 +1159,9 @@ impl<'f> PartSource<'f> {
         }
         let dir = part_dir(self.table_id, &name.to_string());
         self.cache
-            .meta((self.table_id, name), || PartMeta::read(self.files, &dir))
+            .meta_with_metrics((self.table_id, name), self.metrics.as_deref(), || {
+                PartMeta::read(self.files, &dir)
+            })
     }
 
     /**
@@ -1080,7 +1176,8 @@ impl<'f> PartSource<'f> {
             if let (Some(tmp_dir), Some(meta)) = (&ov.tmp_dir, &ov.staged_meta) {
                 let dir: Arc<str> = Arc::from(part_dir(self.table_id, tmp_dir));
                 meta.check(table, key, &dir)?;
-                let mut reader = PartReader::staged_arc(self.files, dir, Arc::clone(meta));
+                let mut reader = PartReader::staged_arc(self.files, dir, Arc::clone(meta))
+                    .with_metrics(self.metrics.clone());
                 if ov.tx_patch.is_some() {
                     reader = reader.with_tx_overlay(Arc::clone(ov));
                 }
@@ -1093,7 +1190,8 @@ impl<'f> PartSource<'f> {
                 meta,
                 self.cache.clone(),
                 (self.table_id, name),
-            );
+            )
+            .with_metrics(self.metrics.clone());
             if ov.tx_patch.is_some() {
                 reader = reader.with_tx_overlay(Arc::clone(ov));
             }
@@ -1106,7 +1204,8 @@ impl<'f> PartSource<'f> {
             meta,
             self.cache.clone(),
             (self.table_id, name),
-        ))
+        )
+        .with_metrics(self.metrics.clone()))
     }
 
     /** Tasks in one span share both the immutable part and the table definition used to check it. */
@@ -1122,7 +1221,8 @@ impl<'f> PartSource<'f> {
             if let (Some(tmp_dir), Some(meta)) = (&ov.tmp_dir, &ov.staged_meta) {
                 let dir: Arc<str> = Arc::from(part_dir(self.table_id, tmp_dir));
                 meta.check(table, key, &dir)?;
-                let mut reader = PartReader::staged_arc(self.files, dir, Arc::clone(meta));
+                let mut reader = PartReader::staged_arc(self.files, dir, Arc::clone(meta))
+                    .with_metrics(self.metrics.clone());
                 if ov.tx_patch.is_some() {
                     reader = reader.with_tx_overlay(Arc::clone(ov));
                 }
@@ -1138,7 +1238,8 @@ impl<'f> PartSource<'f> {
                 meta,
                 self.cache.clone(),
                 (self.table_id, name),
-            );
+            )
+            .with_metrics(self.metrics.clone());
             if ov.tx_patch.is_some() {
                 reader = reader.with_tx_overlay(Arc::clone(ov));
             }
@@ -1154,7 +1255,8 @@ impl<'f> PartSource<'f> {
             meta,
             self.cache.clone(),
             (self.table_id, name),
-        ))
+        )
+        .with_metrics(self.metrics.clone()))
     }
 
     fn checked(
@@ -1164,9 +1266,11 @@ impl<'f> PartSource<'f> {
         key: &Key,
     ) -> Result<(Arc<str>, Arc<PartMeta>)> {
         let dir = part_dir(self.table_id, &name.to_string());
-        let meta = self
-            .cache
-            .meta((self.table_id, name), || PartMeta::read(self.files, &dir))?;
+        let meta =
+            self.cache
+                .meta_with_metrics((self.table_id, name), self.metrics.as_deref(), || {
+                    PartMeta::read(self.files, &dir)
+                })?;
         meta.check(table, key, &dir)?;
         Ok((Arc::from(dir), meta))
     }
@@ -1195,9 +1299,11 @@ impl<'f> PartSource<'f> {
                     "{}/{MASK_FILE}",
                     part_dir(self.table_id, &part.name.to_string())
                 );
-                let base = self.cache.mask((self.table_id, part.name), || {
-                    read_mask(self.files, &path, part.rows, ov.base_deleted)
-                })?;
+                let base = self.cache.mask_with_metrics(
+                    (self.table_id, part.name),
+                    self.metrics.as_deref(),
+                    || read_mask(self.files, &path, part.rows, ov.base_deleted),
+                )?;
                 let mut combined = &*base | &**tx_mask;
                 combined.optimize();
                 let arc = Arc::new(combined);
@@ -1213,7 +1319,7 @@ impl<'f> PartSource<'f> {
             part_dir(self.table_id, &part.name.to_string())
         );
         self.cache
-            .mask((self.table_id, part.name), || {
+            .mask_with_metrics((self.table_id, part.name), self.metrics.as_deref(), || {
                 read_mask(self.files, &path, part.rows, part.deleted)
             })
             .map(Some)

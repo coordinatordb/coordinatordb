@@ -4,6 +4,37 @@
 
 ### Added
 
+- **Full `EXPLAIN ANALYZE` execution profiling and static `EXPLAIN (FORMAT JSON)` across local and distributed queries:**
+  - Added full `EXPLAIN` option syntax with zero overhead when profiling is disabled and full backwards compatibility for plain `EXPLAIN <stmt>` (including rejecting `EXPLAIN QUERY PLAN`):
+    - `EXPLAIN ANALYZE <stmt>` (shorthand with `FORMAT TREE` and `IO TRUE`)
+    - `EXPLAIN ANALYZE (FORMAT TREE | TEXT | JSON [, IO | BUFFERS [TRUE | FALSE]]) <stmt>`
+    - `EXPLAIN (ANALYZE [TRUE | FALSE], FORMAT TREE | TEXT | JSON, IO | BUFFERS [TRUE | FALSE]) <stmt>`
+    - Static `EXPLAIN (FORMAT JSON) <stmt>` returning a single-row JSON plan without executing side effects
+    - Table-subquery profiling via `SELECT * FROM (EXPLAIN [ANALYZE] [(...)] SELECT ...)`
+  - Added execution-time operator profiling (`QueryProfiler`, `ProfileNode`, `ProfiledBlockCursor`, `ProfiledRowCursor`, `WorkerCpuGuard`, `RemoteIoCallGuard`) across `SELECT`, `INSERT`, `UPDATE`, `DELETE`, and `MERGE`:
+    - `TREE` (Unicode box-drawing), `TEXT` (plain ASCII indentation), and single-row `JSON` (`version: 1`) renderers
+    - Exclusive `self` time (`self_ms`, `self_pct`) vs inclusive `total` time (`total_ms`) and `first_block_ms`
+    - Actual vs CBO-estimated row counts with automatic `[!]` (`misestimate: true`) warnings when estimates diverge by at least 10×
+    - Fused physical `[fast-path]` operator attribution (such as `RankedLimit` and `DirectJoinAggregate`) without disabling any cursor capability or optimization
+    - Parallel execution `Parallel: N workers (cpu: ..., wall: ...)` timing across `run_scan_workers`, `ParallelCursor`, and `RankedLimit`
+    - Query-wide and per-operator peak memory and disk spill tracking (`spill_bytes`, `spill_runs`)
+    - Runtime filter build and apply telemetry (`exact set`, `Bloom`, or `bypassed`)
+    - Safe DML profiling inside `BEGIN; EXPLAIN ANALYZE ...; ROLLBACK;` with read-only transaction/replica/stream enforcement, ACL authorization, and `allow_unfiltered_mutations` validation
+  - Added zero-overhead lock-free storage and object-store telemetry (`ScanMetrics`, `ScanRequest::metrics`, `RemoteIoCounters`):
+    - `MergeColumns`: part and granule pruning (`partition`, `pk`, `index`, `rf`, `prewhere`), `rows_scanned`, `rows_after_prewhere`, `rows_pruned_runtime_filter`, compressed vs uncompressed bytes, local `PartCache`/uncompressed cache hits and misses, `projection_used`, and vector/text/QBit `search_*` metrics
+    - `Memory`: sequential, parallel morsel, and HNSW/BM25 search metrics without double-counting split blocks
+    - `VectorStore`: sequential, parallel, `PREWHERE`, `prefilter`/`acorn`/`hnsw`/`bm25` search metrics, and compressed/uncompressed byte estimates
+    - `ObjectFileStore` / `LocalBlockCache`: remote S3/R2 request count, remote bytes read, and local block-cache hit ratio in query headers and per-scan `Remote:` lines
+  - Added distributed cluster `EXPLAIN ANALYZE` (`RoutePlan::ExplainAnalyzeDistributed`) and static distributed `EXPLAIN (FORMAT JSON)` without wire-protocol changes:
+    - Real execution profiling across `distributed_level1`, `distributed_dag`, and `distributed_coordinator` paths
+    - Per-stage `wall_ms`, `rows`, `exchange_bytes`, and per-shard latency/row/wire-byte breakdowns
+    - Automatic `[SKEW WARNING]` (`skew_warning: true`) when `shards >= 2`, `max_ms > 2.0 * median_ms`, and `max_ms >= 5.0 ms`
+    - Preserves `RoutePlan::LocalOnly` for local, `system.*`, and `TEMPORARY` queries
+  - Updated user documentation:
+    - `docs/sql/statements/explain.mdx`
+    - `docs/operations/performance/my-workload-is-slow.mdx`
+    - `docs/server/playground.mdx` (Visual Plan Explorer overview)
+
 - **Persistent `system.query_log` telemetry table (`coordinator-system`, `coordinator-plan`, `coordinator-exec`, `coordinator-engine`, `coordinator`, `coordinator-cli`):**
   - Added a persistent `MergeColumns` log table `system.query_log` (`ORDER BY (finished_at, query_id)`, `TTL finished_at + INTERVAL 14 DAY DELETE` by default) recording every completed query (`ok`, `error`, `cancelled`, `timeout`) exactly once across:
     - non-streaming SQL statements and DDL

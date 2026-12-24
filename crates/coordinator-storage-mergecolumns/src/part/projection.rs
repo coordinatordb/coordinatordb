@@ -11,7 +11,7 @@ use coordinator_catalog::{ProjectionAggregateKind, ProjectionDef, TableDef};
 use coordinator_fileformat::leb128::{read_var_uint, write_var_uint};
 use coordinator_fileformat::value_codec::{read_value, write_value};
 use coordinator_files::{FileStore, StoreFile};
-use coordinator_storage::{Cancel, LiteralKeyRange, ProjectionRange};
+use coordinator_storage::{Cancel, LiteralKeyRange, ProjectionRange, ScanMetrics};
 use coordinator_types::{DataType, Error, Result, Row, Value, value_bytes};
 use roaring::RoaringTreemap;
 
@@ -547,6 +547,7 @@ pub(crate) struct Pages {
     data: Box<dyn StoreFile>,
     directory: Arc<Directory>,
     next: usize,
+    metrics: Option<Arc<ScanMetrics>>,
 }
 
 pub(crate) struct Directory {
@@ -615,13 +616,22 @@ impl Directory {
     }
 }
 
-fn block(file: &dyn StoreFile, offset: u64, len: u64) -> Result<Vec<u8>> {
+fn block(
+    file: &dyn StoreFile,
+    offset: u64,
+    len: u64,
+    metrics: Option<&ScanMetrics>,
+) -> Result<Vec<u8>> {
     let mut encoded =
         vec![0; usize::try_from(len).map_err(|_| Error::format("oversized projection page"))?];
     file.read_exact_at(&mut encoded, offset)?;
     let mut out = Vec::new();
     if read_block(&encoded, &mut out)? != encoded.len() {
         return Err(Error::format("unexpected projection page boundary"));
+    }
+    if let Some(m) = metrics {
+        m.add_bytes_compressed(encoded.len() as u64);
+        m.add_bytes_uncompressed(out.len() as u64);
     }
     Ok(out)
 }
@@ -656,7 +666,9 @@ impl Pages {
             Self::read_directory(reader, def, keys, record, &*marks)
         };
         match reader.cache_entry() {
-            Some((cache, part)) => cache.projection_directory(part, def.id, load),
+            Some((cache, part)) => {
+                cache.projection_directory_with_metrics(part, def.id, reader.metrics(), load)
+            }
             None => load().map(Arc::new),
         }
     }
@@ -682,6 +694,7 @@ impl Pages {
             data,
             directory,
             next: 0,
+            metrics: reader.metrics_arc(),
         })
     }
 
@@ -692,7 +705,7 @@ impl Pages {
         record: &IndexMeta,
         marks: &dyn StoreFile,
     ) -> Result<Directory> {
-        let directory = block(marks, 0, record.marks_bytes)?;
+        let directory = block(marks, 0, record.marks_bytes, reader.metrics())?;
         let sorted_part = record.projection_version == SORTED_PART_VERSION;
         if record.projection_version != 0 && (!sorted_part || !def.aggregates.is_empty()) {
             return Err(Error::format("unknown ordered projection layout"));
@@ -773,7 +786,12 @@ impl Pages {
     }
 
     fn decode(&self, page: &Page) -> Result<Vec<Row>> {
-        let bytes = block(&*self.data, page.offset, page.bytes)?;
+        let bytes = block(
+            &*self.data,
+            page.offset,
+            page.bytes,
+            self.metrics.as_deref(),
+        )?;
         let mut input = bytes.as_slice();
         if read_var_uint(&mut input)? != page.ordinal {
             return Err(Error::format("unexpected projection page number"));

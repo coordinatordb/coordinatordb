@@ -1677,6 +1677,12 @@ fn distributed_format_options(
         coordinator::format_options_with_settings(&FormatOptions::default(), request_settings)?;
     let stmt_settings: &[Setting] = match statement {
         Statement::Select(select) => &select.settings,
+        Statement::Explain {
+            statement: inner, ..
+        } => match inner.as_ref() {
+            Statement::Select(select) => &select.settings,
+            _ => &[],
+        },
         Statement::ChangeTable(alter) => &alter.settings,
         Statement::Update(update) => &update.settings,
         Statement::Delete(delete) => &delete.settings,
@@ -1738,7 +1744,10 @@ fn execute_query(
                 | Statement::ShowCreate(_)
                 | Statement::Describe(_)
                 | Statement::Exists(_)
-                | Statement::Explain(_)
+        ) || matches!(
+            statement,
+            Statement::Explain { options, statement: inner }
+                if !options.analyze || matches!(inner.as_ref(), Statement::Select(_))
         );
         let is_distributed = {
             let local_exec = ConnectionLocalExecutor::new(db);
