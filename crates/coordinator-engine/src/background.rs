@@ -37,15 +37,17 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use coordinator_catalog::Catalog;
+use coordinator_files::FileStore;
 use coordinator_storage::{MaintenanceBudget, MaintenanceTask, Ran, StorageSession};
 use coordinator_types::{Error, ErrorCode, Result};
 
 use crate::engine::SqlEngine;
+use crate::metrics::MaintenanceMetricsSnapshot;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PoolConfig {
@@ -108,6 +110,14 @@ struct Pool {
      * the budget's `scheduled`.
      */
     scheduled: AtomicUsize,
+    /** Pool worker threads currently executing a job. */
+    active: AtomicUsize,
+    /** Cumulative maintenance tasks that completed with `Ran::Done`. */
+    tasks_completed: AtomicU64,
+    /** Cumulative maintenance tasks that failed or panicked. */
+    tasks_failed: AtomicU64,
+    /** Cumulative maintenance tasks rescheduled with `Ran::Retry`. */
+    tasks_retried: AtomicU64,
     /** Set once the threads are started ([`Pool::start`]). */
     started: OnceLock<()>,
 }
@@ -189,6 +199,10 @@ impl Pool {
             state: Mutex::new(PoolState::default()),
             work: Condvar::new(),
             scheduled: AtomicUsize::new(0),
+            active: AtomicUsize::new(0),
+            tasks_completed: AtomicU64::new(0),
+            tasks_failed: AtomicU64::new(0),
+            tasks_retried: AtomicU64::new(0),
             started: OnceLock::new(),
         }
     }
@@ -251,8 +265,17 @@ impl Pool {
      * too, so no thread of the pool is lost to one.
      */
     fn serve(&self) {
+        struct ActiveGuard<'a>(&'a AtomicUsize);
+        impl Drop for ActiveGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
         loop {
-            match self.next_job() {
+            let job = self.next_job();
+            self.active.fetch_add(1, Ordering::Relaxed);
+            let _active = ActiveGuard(&self.active);
+            match job {
                 Job::Maintenance { db, id } => {
                     let _ = catch_unwind(AssertUnwindSafe(|| db.work(id)));
                 }
@@ -337,6 +360,53 @@ pub(crate) fn spawn_background_job(name: &'static str, job: impl FnOnce() + Send
         name,
         job: Box::new(job),
     });
+}
+
+/**
+ * Snapshot background maintenance pool workers, queue depth, task outcomes, and database
+ * maintenance slots without initializing the pool or any missing database cache slot.
+ */
+pub(crate) fn maintenance_metrics(files: &dyn FileStore) -> MaintenanceMetricsSnapshot {
+    let mut snap = if let Some(p) = POOL.get() {
+        let (queued_now, queued_delayed) = {
+            let state = p.state();
+            (state.now.len(), state.later.len())
+        };
+        MaintenanceMetricsSnapshot {
+            threads: p.config.threads,
+            capacity: p.config.entries,
+            active: p.active.load(Ordering::Relaxed),
+            queued_now,
+            queued_delayed,
+            tasks_completed: p.tasks_completed.load(Ordering::Relaxed),
+            tasks_failed: p.tasks_failed.load(Ordering::Relaxed),
+            tasks_retried: p.tasks_retried.load(Ordering::Relaxed),
+            ..MaintenanceMetricsSnapshot::default()
+        }
+    } else {
+        let defaults = crate::EngineConfig::default();
+        MaintenanceMetricsSnapshot {
+            threads: defaults.background_threads,
+            capacity: defaults
+                .background_threads
+                .saturating_mul(defaults.background_tasks_per_thread),
+            ..MaintenanceMetricsSnapshot::default()
+        }
+    };
+
+    if let Some(db) = files.caches().try_get::<DbMaintenance>() {
+        let state = db.state();
+        for slot in state.tasks.values() {
+            if slot.running {
+                snap.db_active_tasks += 1;
+            } else if slot.delayed {
+                snap.db_delayed_tasks += 1;
+            }
+        }
+        snap.db_stopped_tables = state.stopped.tables.len();
+        snap.db_all_stopped = state.stopped.all;
+    }
+    snap
 }
 
 // ---- One database's tasks ----------------------------------------------------------
@@ -599,12 +669,15 @@ impl DbMaintenance {
             pool.scheduled.fetch_sub(1, Ordering::Relaxed);
         }
         if matches!(ran, Ok(Ok(Ran::Retry))) {
+            pool.tasks_retried.fetch_add(1, Ordering::Relaxed);
             self.retry(id, task);
             return;
         }
         let next = if matches!(ran, Ok(Ok(Ran::Done))) {
+            pool.tasks_completed.fetch_add(1, Ordering::Relaxed);
             catch_unwind(AssertUnwindSafe(|| task.next(pool.budget()))).unwrap_or_default()
         } else {
+            pool.tasks_failed.fetch_add(1, Ordering::Relaxed);
             discard_all(vec![task]);
             Vec::new()
         };

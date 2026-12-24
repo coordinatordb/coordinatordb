@@ -272,6 +272,74 @@ impl MvRefreshRegistry {
         }
         entry.next_due_ms = schedule.map(|s| compute_next_due_ms(s, now_ms, entry.next_due_ms));
     }
+
+    /** Capture refresh counts and status buckets across `catalog` without allocating row strings. */
+    pub(crate) fn metrics_snapshot(
+        &self,
+        catalog: &dyn Catalog,
+    ) -> crate::metrics::MvRefreshMetricsSnapshot {
+        let Ok(mvs) = catalog.materialized_views() else {
+            return crate::metrics::MvRefreshMetricsSnapshot::default();
+        };
+        let global_paused = self.is_globally_paused();
+        let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut snap = crate::metrics::MvRefreshMetricsSnapshot::default();
+        for mv in mvs {
+            let has_schedule = matches!(
+                &mv.kind,
+                MaterializedViewKind::Refreshable { schedule: Some(_) }
+            );
+            let runtime = entries.get(&mv.uuid);
+            if let Some(r) = runtime {
+                snap.refreshes_total = snap.refreshes_total.saturating_add(r.refresh_count);
+                snap.retries_total = snap.retries_total.saturating_add(r.retry_count);
+                if r.in_flight {
+                    snap.running += 1;
+                } else if r.paused || (has_schedule && global_paused) {
+                    snap.paused += 1;
+                } else if !r.last_exception.is_empty() {
+                    snap.failed += 1;
+                } else if has_schedule {
+                    snap.scheduled += 1;
+                } else {
+                    snap.idle += 1;
+                }
+            } else if has_schedule {
+                if global_paused {
+                    snap.paused += 1;
+                } else {
+                    snap.scheduled += 1;
+                }
+            } else {
+                snap.idle += 1;
+            }
+        }
+        snap
+    }
+}
+
+/**
+ * Snapshot refreshable MV status counts directly from `catalog` when no
+ * [`MvRefreshRegistry`] has been initialized in `FileStore::caches()` yet.
+ */
+pub(crate) fn metrics_snapshot_without_registry(
+    catalog: &dyn Catalog,
+) -> crate::metrics::MvRefreshMetricsSnapshot {
+    let Ok(mvs) = catalog.materialized_views() else {
+        return crate::metrics::MvRefreshMetricsSnapshot::default();
+    };
+    let mut snap = crate::metrics::MvRefreshMetricsSnapshot::default();
+    for mv in mvs {
+        if matches!(
+            &mv.kind,
+            MaterializedViewKind::Refreshable { schedule: Some(_) }
+        ) {
+            snap.scheduled += 1;
+        } else {
+            snap.idle += 1;
+        }
+    }
+    snap
 }
 
 impl MvRefreshSource for MvRefreshRegistry {

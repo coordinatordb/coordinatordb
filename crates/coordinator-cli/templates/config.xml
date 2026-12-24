@@ -105,9 +105,21 @@
   </background>
 
   <!-- Live runtime metrics collection. Setting collect_connections to false avoids
-       per-query registry synchronization and leaves system.client_connections empty. -->
+       per-query registry synchronization and leaves system.client_connections empty.
+       The optional <prometheus> section starts a dedicated Prometheus /metrics HTTP
+       exporter independent of <http>. -->
   <metrics>
     <collect_connections>true</collect_connections>
+    <!-- Dedicated Prometheus text exposition exporter (disabled by default).
+    <prometheus>
+      <enabled>false</enabled>
+      <host>127.0.0.1</host>
+      <port>24703</port>
+      <path>/metrics</path>
+      <require_auth>false</require_auth>
+      <include_tables>false</include_tables>
+    </prometheus>
+    -->
   </metrics>
 
   <!-- Persistent interactive client command history stored as a MergeColumns table

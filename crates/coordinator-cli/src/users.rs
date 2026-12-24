@@ -109,6 +109,11 @@ impl Users {
         })
     }
 
+    /** Return whether `user` is an administrator or holds the `<system>true</system>` privilege. */
+    pub(crate) fn has_admin_or_system(&self, user: &str) -> bool {
+        self.role_allows(user, Privilege::System, "system", "*", false)
+    }
+
     /**
      * Authenticate decoded HTTP or native credentials under the shared access rules.
      * An empty user set permits only anonymous `default` with an empty password.
@@ -1124,5 +1129,12 @@ mod tests {
         // Ordinary users without explicit grant are denied, while public system tables remain readable.
         assert!(!users.table_allowed("plain", "system", "query_log"));
         assert!(users.table_allowed("plain", "system", "table_catalog"));
+
+        // Prometheus /metrics auth helper allows admin or <system>true</system> only.
+        assert!(users.has_admin_or_system("admin"));
+        assert!(users.has_admin_or_system("ops"));
+        assert!(!users.has_admin_or_system("auditor"));
+        assert!(!users.has_admin_or_system("plain"));
+        assert!(!users.has_admin_or_system("nonexistent"));
     }
 }

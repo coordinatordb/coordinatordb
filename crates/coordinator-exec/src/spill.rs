@@ -13,6 +13,150 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 static NEXT_ROOT: AtomicU64 = AtomicU64::new(0);
 
+/** Fixed low-cardinality execution operator bucket for process-wide spill telemetry. */
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpillOperator {
+    Sort,
+    SortMerge,
+    Aggregate,
+    Other,
+}
+
+impl SpillOperator {
+    #[inline]
+    fn from_kind(kind: &str) -> Self {
+        match kind {
+            "sort" => Self::Sort,
+            "sort-merge" => Self::SortMerge,
+            "group-partition" => Self::Aggregate,
+            _ => Self::Other,
+        }
+    }
+}
+
+/** Process-wide lock-free counters for bytes spilled and temporary spill files created. */
+struct SpillCounters {
+    sort: AtomicU64,
+    sort_merge: AtomicU64,
+    aggregate: AtomicU64,
+    other: AtomicU64,
+    files_total: AtomicU64,
+}
+
+impl SpillCounters {
+    const fn new() -> Self {
+        Self {
+            sort: AtomicU64::new(0),
+            sort_merge: AtomicU64::new(0),
+            aggregate: AtomicU64::new(0),
+            other: AtomicU64::new(0),
+            files_total: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn add_bytes(&self, operator: SpillOperator, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let target = match operator {
+            SpillOperator::Sort => &self.sort,
+            SpillOperator::SortMerge => &self.sort_merge,
+            SpillOperator::Aggregate => &self.aggregate,
+            SpillOperator::Other => &self.other,
+        };
+        target.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn inc_files(&self) {
+        self.files_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> SpillBytesSnapshot {
+        SpillBytesSnapshot {
+            sort: self.sort.load(Ordering::Relaxed),
+            sort_merge: self.sort_merge.load(Ordering::Relaxed),
+            aggregate: self.aggregate.load(Ordering::Relaxed),
+            other: self.other.load(Ordering::Relaxed),
+            files_total: self.files_total.load(Ordering::Relaxed),
+        }
+    }
+}
+
+static SPILL_COUNTERS: SpillCounters = SpillCounters::new();
+
+/**
+ * Cumulative process-wide external spill telemetry grouped by execution operator.
+ *
+ * # Examples
+ *
+ * ```
+ * let snap = coordinator_exec::spill_bytes_snapshot();
+ * let _total = snap.sort + snap.sort_merge + snap.aggregate + snap.other;
+ * ```
+ */
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SpillBytesSnapshot {
+    /** Cumulative bytes spilled by initial external sort runs (`"sort"`). */
+    pub sort: u64,
+    /** Cumulative bytes spilled by multi-pass external sort merge runs (`"sort-merge"`). */
+    pub sort_merge: u64,
+    /** Cumulative bytes spilled by external hash aggregation partitions (`"group-partition"`). */
+    pub aggregate: u64,
+    /** Cumulative bytes spilled by any other operator kind. */
+    pub other: u64,
+    /** Cumulative number of temporary spill files created across all operators. */
+    pub files_total: u64,
+}
+
+/**
+ * Capture a lock-free snapshot of process-wide external spill bytes and file counts.
+ *
+ * # Returns
+ *
+ * [`SpillBytesSnapshot`] read with `Ordering::Relaxed` from process-wide atomic counters.
+ */
+pub fn spill_bytes_snapshot() -> SpillBytesSnapshot {
+    SPILL_COUNTERS.snapshot()
+}
+
+/** Batched per-writer flusher ensuring partial writes are always flushed on `finish()` or early `Drop`. */
+struct SpillBytesFlusher {
+    operator: SpillOperator,
+    pending: u64,
+}
+
+impl SpillBytesFlusher {
+    #[inline]
+    fn new(operator: SpillOperator) -> Self {
+        Self {
+            operator,
+            pending: 0,
+        }
+    }
+
+    #[inline]
+    fn add(&mut self, bytes: u64) {
+        self.pending = self.pending.saturating_add(bytes);
+        if self.pending >= 64 * 1024 {
+            self.flush();
+        }
+    }
+
+    #[inline]
+    fn flush(&mut self) {
+        let bytes = std::mem::take(&mut self.pending);
+        SPILL_COUNTERS.add_bytes(self.operator, bytes);
+    }
+}
+
+impl Drop for SpillBytesFlusher {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
 /** One statement's disposable files, removed recursively when the statement ends. */
 #[derive(Debug)]
 pub(crate) struct SpillManager {
@@ -63,6 +207,8 @@ impl SpillManager {
         let path = self.root.join(format!("{kind}-{id}.bin"));
         let file = File::create_new(&path)?;
         let io = io_buffer(&self.memory);
+        let operator = SpillOperator::from_kind(kind);
+        SPILL_COUNTERS.inc_files();
         if let Some(profiler) = &self.profiler {
             profiler.record_spill_run();
         }
@@ -71,6 +217,7 @@ impl SpillManager {
             profile_bytes: 0,
             profiler: self.profiler.clone(),
             profiler_bytes: 0,
+            global_bytes: SpillBytesFlusher::new(operator),
             path,
             file: BufWriter::with_capacity(io.bytes() as usize, file),
             _io: io,
@@ -107,6 +254,7 @@ pub(crate) struct SpillWriter {
     profile_bytes: usize,
     profiler: Option<Arc<QueryProfiler>>,
     profiler_bytes: u64,
+    global_bytes: SpillBytesFlusher,
     path: PathBuf,
     file: BufWriter<File>,
     _io: Reservation,
@@ -123,6 +271,7 @@ impl SpillWriter {
         self.file.write_all(&record.len().to_le_bytes())?;
         self.file.write_all(record)?;
         let frame_bytes = size_of::<usize>() + record.len();
+        self.global_bytes.add(frame_bytes as u64);
         if let Some(profile) = &self.profile {
             self.profile_bytes += frame_bytes;
             if self.profile_bytes >= 64 * 1024 {
@@ -148,9 +297,11 @@ impl SpillWriter {
             profile_bytes,
             profiler,
             profiler_bytes,
+            mut global_bytes,
             ..
         } = self;
         file.flush()?;
+        global_bytes.flush();
         if let Some(profile) = profile {
             profile.add_spill_write(profile_bytes);
         }

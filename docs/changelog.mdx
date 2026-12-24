@@ -15,8 +15,47 @@ navigation:
 
 All notable changes to CoordinatorDB are documented on this page. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). See [Installation](./get-started/installation.mdx) to download or update `coordinator-db`.
 
+<Update label="December 24, 2026" description="v0.1.33" tags={["Observability", "Operations"]}>
+  ## Dedicated Prometheus `/metrics` Exporter
+
+  ### Added
+
+  - **Dedicated Prometheus `/metrics` HTTP exporter (see [Prometheus Metrics](./operations/metrics.mdx)):**
+    - Added a built-in Prometheus Text Exposition Format 0.0.4 exporter on its own HTTP listener (`http://127.0.0.1:24703/metrics` by default, disabled until enabled) with zero hot-path overhead when disabled:
+      - Runs independently of `<http>` so `/metrics` can be scraped even when the HTTP SQL API and Playground are disabled
+      - Serves `GET` and `HEAD` on the configured path (`405 Method Not Allowed` with `Allow: GET, HEAD` for other methods; `404 Not Found` for other paths) and bypasses SQL admission limits and worker pools so scrapes stay responsive under load
+      - Supports optional HTTP Basic Auth (`<require_auth>true</require_auth>`) requiring `<admin>true</admin>` or `<system>true</system>` (failing closed on non-loopback when `users.xml` is empty, with audit entries under `"interface": "prometheus"`)
+      - Records lock-free query metrics independently of `<query_log><enabled>`
+    - Added `<metrics><prometheus>` settings in `config.xml`:
+      - `<enabled>` (default `false`)
+      - `<host>` (default `127.0.0.1`)
+      - `<port>` (default `24703`)
+      - `<path>` (default `/metrics`)
+      - `<require_auth>` (default `false`)
+      - `<include_tables>` (default `false`)
+    - Exported 13 `coordinatordb_*` metric groups covering:
+      - Build info, start timestamp, uptime, and OS process RSS, CPU seconds, and open/max file descriptors
+      - Tracked server memory (`used`, `peak`, `spillable`, `limit`), connections, stateful HTTP sessions, running queries, SQL worker lanes, admission rejections, and auth failures
+      - Completed queries by `(status, kind, interface)`, errors by `ErrorCategory`, 14-bucket query latency histograms, rows/bytes read and written, and disk spill counters
+      - Engine in-memory caches (`part_cache`, `uncompressed_cache`) and S3/R2 local block cache and remote transfer counters
+      - Catalog/storage summary, per-disk capacity/free/health gauges, and opt-in per-table storage gauges (`<include_tables>true</include_tables>`)
+      - Background maintenance pool, asynchronous insert queue, and `query_log`/`client_history` system log buffer metrics
+      - Active/pending/failed mutations, refreshable materialized views, local MVCC and distributed 2PC transactions, and live cluster node, replication lag, and Raft metastore health metrics
+    - Updated documentation:
+      - [Prometheus Metrics](./operations/metrics.mdx)
+      - [Configuration Overview](./operations/configuration/overview.mdx)
+      - [Logging & Audit](./operations/logging.mdx)
+      - [Security Overview](./operations/security/overview.mdx)
+      - [Server Overview](./server/overview.mdx)
+      - [HTTP SQL API](./server/http-api.mdx)
+      - [Server Setup](./server/setup.mdx)
+      - [Monitor CoordinatorDB with System Tables](./guides/security/monitor-coordinatordb-with-system-tables.mdx)
+      - [Run CoordinatorDB in Production](./guides/security/run-coordinatordb-in-production.mdx)
+      - [Glossary](./glossary.mdx)
+</Update>
+
 <Update label="December 24, 2026" description="v0.1.32" tags={["SQL", "Storage", "Performance"]}>
-  ## Dense String, Numeric, Null-Map & `ZSTD_DICT` Column Codecs
+  ## Dense Column Codecs
 
   ### Added
 

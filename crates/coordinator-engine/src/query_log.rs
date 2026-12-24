@@ -19,6 +19,9 @@ use coordinator_system::{ClientInfo, QueryId, QueryStatus};
 use coordinator_types::{Error, ErrorCode, QueryResult};
 
 use crate::engine::SqlEngine;
+use crate::metrics::{
+    MetricErrorCategory, MetricInterface, MetricQueryKind, MetricQueryStatus, QueryMetrics,
+};
 use crate::system_logs::{QUERY_LOG_TABLE, QueryLogEntry, QueryLogStatus, SystemLogService};
 
 /** Return the current Unix timestamp in milliseconds for `DateTime64(3)` columns. */
@@ -44,7 +47,8 @@ struct MetricBaseline {
 
 /**
  * Explicit lifecycle state machine for a multi-chunk streaming `INSERT` batch's
- * `system.query_log` entry so transport error/abort cleanup never drops or double-logs.
+ * telemetry and `system.query_log` entry so transport error/abort cleanup never drops
+ * or double-counts.
  */
 #[derive(Debug, Default)]
 pub(crate) enum BatchLogState {
@@ -53,7 +57,7 @@ pub(crate) enum BatchLogState {
     Idle,
     /** Streaming batch is in flight and waiting for final completion or abort. */
     Active(Box<PendingQueryLog>),
-    /** Streaming batch targets a suppressed object (for example, `system.query_log` itself). */
+    /** Streaming batch is suppressed (coordinator sub-statement or suppressed table with metrics off). */
     Suppressed,
     /** Final completion or error entry was already emitted by `run_batch_*`. */
     Emitted,
@@ -69,9 +73,9 @@ impl BatchLogState {
     }
 
     /** Transition from `Active` to `Emitted`, returning the pending log for emission. */
-    pub(crate) fn take_for_emit(&mut self) -> Option<Box<PendingQueryLog>> {
+    pub(crate) fn take_for_emit(&mut self) -> Option<PendingQueryLog> {
         match std::mem::replace(self, Self::Emitted) {
-            Self::Active(log) => Some(log),
+            Self::Active(log) => Some(*log),
             other => {
                 *self = other;
                 None
@@ -91,14 +95,27 @@ impl BatchLogState {
 }
 
 /**
- * Captured state of one in-flight SQL statement waiting to emit its final row into
- * `system.query_log`. Consuming (`take()` + `finish(...)`) guarantees each statement
- * emits at most once.
+ * Stack-only, zero-allocation telemetry state captured for every tracked statement
+ * whenever either Prometheus metrics or `system.query_log` is enabled.
+ */
+#[derive(Debug, Clone, Copy)]
+struct TelemetryTrack {
+    started: Instant,
+    kind: MetricQueryKind,
+    interface: MetricInterface,
+    baseline: MetricBaseline,
+    status_attached: bool,
+    /** Captured per-statement `(rows_read, bytes_read, rows_written, bytes_written)`. */
+    captured_io: Option<(u64, u64, u64, u64)>,
+}
+
+/**
+ * Heap-allocated `system.query_log` metadata allocated **only** when `system.query_log`
+ * is enabled and the statement is not suppressed.
  */
 #[derive(Debug)]
-pub(crate) struct PendingQueryLog {
+struct QueryLogPayload {
     started_at_ms: i64,
-    started: Instant,
     query_id: Option<QueryId>,
     client: ClientInfo,
     database_name: String,
@@ -107,12 +124,21 @@ pub(crate) struct PendingQueryLog {
     query_fingerprint: u64,
     query_settings: BTreeMap<String, String>,
     used_tables: BTreeSet<String>,
-    baseline: MetricBaseline,
-    status_attached: bool,
-    pub(crate) result_rows: u64,
-    pub(crate) result_bytes: u64,
+    result_rows: u64,
+    result_bytes: u64,
     /** Snapshot captured right before `StatementSettings::finish` / `finish_query` clears `Runtime`. */
     captured: Option<CapturedRuntimeMetrics>,
+}
+
+/**
+ * Captured state of one in-flight SQL statement waiting to record its Prometheus telemetry
+ * and optional `system.query_log` row. Consuming (`take()` + `finish(...)`) guarantees each
+ * statement is accounted for at most once.
+ */
+#[derive(Debug)]
+pub(crate) struct PendingQueryLog {
+    telemetry: TelemetryTrack,
+    log_payload: Option<Box<QueryLogPayload>>,
 }
 
 #[derive(Debug, Clone)]
@@ -131,51 +157,67 @@ struct CapturedRuntimeMetrics {
 
 impl PendingQueryLog {
     /**
-     * Start tracking a parsed statement if `system.query_log` is enabled and the statement
-     * is not suppressed (writes/DDL on `system.query_log` or `SYSTEM FLUSH LOGS`).
+     * Start tracking a parsed statement when either `system.query_log` or runtime
+     * [`QueryMetrics`] is enabled. Allocates zero heap memory when `system.query_log` is
+     * disabled or suppressed for this statement.
      */
     pub(crate) fn start_statement(
         engine: &SqlEngine,
         statement: &Statement,
         source: &str,
         request_settings: &[Setting],
-    ) -> Option<Box<Self>> {
+    ) -> Option<Self> {
         if engine.suppress_query_log {
             return None;
         }
-        let logs = engine.system_logs.as_ref()?;
-        if !logs.query_log_enabled() || engine.should_suppress_query_log(statement) {
+        let log_enabled = engine
+            .system_logs
+            .as_ref()
+            .is_some_and(|logs| logs.query_log_enabled())
+            && !engine.should_suppress_query_log(statement);
+        let metrics_enabled = engine.metrics.is_enabled();
+        if !log_enabled && !metrics_enabled {
             return None;
         }
-        let query_text = sanitize_parsed_query_text(statement, source);
-        let query_fingerprint = coordinator_sql::normalized_query_hash(&query_text).unwrap_or(0);
-        let mut used_tables = BTreeSet::new();
-        collect_statement_tables(statement, &engine.current_name, &mut used_tables);
-        let baseline = engine
-            .rt
-            .query_status()
-            .as_deref()
-            .map(baseline_of)
-            .unwrap_or_default();
-        let own = statement_own_settings(statement);
-        let query_settings = engine.changed_process_settings(request_settings, own);
-        Some(Box::new(Self {
-            started_at_ms: now_unix_ms(),
+        let status = engine.rt.query_status();
+        let baseline = status.as_deref().map(baseline_of).unwrap_or_default();
+        let telemetry = TelemetryTrack {
             started: Instant::now(),
-            query_id: engine.rt.current_query_id(),
-            client: engine.rt.client_info().clone(),
-            database_name: engine.current_name.to_string(),
-            statement_kind: coordinator_sql::query_kind(statement),
-            query_text,
-            query_fingerprint,
-            query_settings,
-            used_tables,
+            kind: MetricQueryKind::from_statement(statement),
+            interface: MetricInterface::from_client_interface(engine.rt.client_info().interface),
             baseline,
-            status_attached: engine.rt.query_status().is_some(),
-            result_rows: 0,
-            result_bytes: 0,
-            captured: None,
-        }))
+            status_attached: status.is_some(),
+            captured_io: None,
+        };
+        let log_payload = if log_enabled {
+            let query_text = sanitize_parsed_query_text(statement, source);
+            let query_fingerprint =
+                coordinator_sql::normalized_query_hash(&query_text).unwrap_or(0);
+            let mut used_tables = BTreeSet::new();
+            collect_statement_tables(statement, &engine.current_name, &mut used_tables);
+            let own = statement_own_settings(statement);
+            let query_settings = engine.changed_process_settings(request_settings, own);
+            Some(Box::new(QueryLogPayload {
+                started_at_ms: now_unix_ms(),
+                query_id: engine.rt.current_query_id(),
+                client: engine.rt.client_info().clone(),
+                database_name: engine.current_name.to_string(),
+                statement_kind: coordinator_sql::query_kind(statement),
+                query_text,
+                query_fingerprint,
+                query_settings,
+                used_tables,
+                result_rows: 0,
+                result_bytes: 0,
+                captured: None,
+            }))
+        } else {
+            None
+        };
+        Some(Self {
+            telemetry,
+            log_payload,
+        })
     }
 
     /**
@@ -186,57 +228,94 @@ impl PendingQueryLog {
         engine: &SqlEngine,
         sql: &str,
         statement_kind: &'static str,
-    ) -> Option<Box<Self>> {
+    ) -> Option<Self> {
         if engine.suppress_query_log {
             return None;
         }
-        let logs = engine.system_logs.as_ref()?;
-        if !logs.query_log_enabled() {
+        let log_enabled = engine
+            .system_logs
+            .as_ref()
+            .is_some_and(|logs| logs.query_log_enabled());
+        let metrics_enabled = engine.metrics.is_enabled();
+        if !log_enabled && !metrics_enabled {
             return None;
         }
-        let query_text = sanitize_raw_query_text(sql);
-        let query_fingerprint = coordinator_sql::normalized_query_hash(&query_text).unwrap_or(0);
-        let baseline = engine
-            .rt
-            .query_status()
-            .as_deref()
-            .map(baseline_of)
-            .unwrap_or_default();
-        let query_settings = engine.changed_process_settings(&[], &[]);
-        Some(Box::new(Self {
-            started_at_ms: now_unix_ms(),
+        let status = engine.rt.query_status();
+        let baseline = status.as_deref().map(baseline_of).unwrap_or_default();
+        let telemetry = TelemetryTrack {
             started: Instant::now(),
-            query_id: engine.rt.current_query_id(),
-            client: engine.rt.client_info().clone(),
-            database_name: engine.current_name.to_string(),
-            statement_kind,
-            query_text,
-            query_fingerprint,
-            query_settings,
-            used_tables: BTreeSet::new(),
+            kind: MetricQueryKind::from_statement_kind(statement_kind),
+            interface: MetricInterface::from_client_interface(engine.rt.client_info().interface),
             baseline,
-            status_attached: engine.rt.query_status().is_some(),
-            result_rows: 0,
-            result_bytes: 0,
-            captured: None,
-        }))
+            status_attached: status.is_some(),
+            captured_io: None,
+        };
+        let log_payload = if log_enabled {
+            let query_text = sanitize_raw_query_text(sql);
+            let query_fingerprint =
+                coordinator_sql::normalized_query_hash(&query_text).unwrap_or(0);
+            let query_settings = engine.changed_process_settings(&[], &[]);
+            Some(Box::new(QueryLogPayload {
+                started_at_ms: now_unix_ms(),
+                query_id: engine.rt.current_query_id(),
+                client: engine.rt.client_info().clone(),
+                database_name: engine.current_name.to_string(),
+                statement_kind,
+                query_text,
+                query_fingerprint,
+                query_settings,
+                used_tables: BTreeSet::new(),
+                result_rows: 0,
+                result_bytes: 0,
+                captured: None,
+            }))
+        } else {
+            None
+        };
+        Some(Self {
+            telemetry,
+            log_payload,
+        })
+    }
+
+    /** Whether this pending tracker will also emit a `system.query_log` row. */
+    #[inline]
+    pub(crate) fn has_log_payload(&self) -> bool {
+        self.log_payload.is_some()
     }
 
     /** Replace captured query settings once statement-local `SETTINGS` are applied. */
     pub(crate) fn set_query_settings(&mut self, settings: BTreeMap<String, String>) {
-        self.query_settings = settings;
+        if let Some(payload) = self.log_payload.as_deref_mut() {
+            payload.query_settings = settings;
+        }
     }
 
     /** Merge `used_tables` discovered during planning or statement dispatch. */
     pub(crate) fn extend_used_tables(&mut self, tables: impl IntoIterator<Item = String>) {
-        self.used_tables.extend(tables);
+        if let Some(payload) = self.log_payload.as_deref_mut() {
+            payload.used_tables.extend(tables);
+        }
     }
 
     /** Accumulate non-streaming [`QueryResult`] rows and approximate byte size. */
     pub(crate) fn add_query_result(&mut self, result: &QueryResult) {
-        self.result_rows = self.result_rows.saturating_add(result.rows.len() as u64);
+        let Some(payload) = self.log_payload.as_deref_mut() else {
+            return;
+        };
+        payload.result_rows = payload.result_rows.saturating_add(result.rows.len() as u64);
         let bytes: u64 = result.rows.iter().map(|row| row_bytes(row)).sum();
-        self.result_bytes = self.result_bytes.saturating_add(bytes);
+        payload.result_bytes = payload.result_bytes.saturating_add(bytes);
+    }
+
+    /** Accumulate streaming result block rows and estimated bytes when `query_log` is active. */
+    #[inline]
+    pub(crate) fn add_result_block(&mut self, block: &coordinator_columns::Block) {
+        let Some(payload) = self.log_payload.as_deref_mut() else {
+            return;
+        };
+        payload.result_rows = payload.result_rows.saturating_add(block.rows() as u64);
+        payload.result_bytes = payload.result_bytes.saturating_add(block.estimated_bytes());
     }
 
     /**
@@ -247,157 +326,238 @@ impl PendingQueryLog {
      */
     pub(crate) fn snapshot_runtime(&mut self, rt: &Runtime) {
         if let Some(status) = rt.query_status() {
-            let baseline = if self.status_attached {
-                self.baseline
+            let baseline = if self.telemetry.status_attached {
+                self.telemetry.baseline
             } else {
                 MetricBaseline::default()
             };
-            let client = status.client().clone();
-            let query_id = status.id().to_string();
-            let initial_query_id = status.initial_query_id();
-            self.captured = Some(CapturedRuntimeMetrics {
-                query_id,
-                initial_query_id,
-                client,
-                rows_read: status.read_rows().saturating_sub(baseline.read_rows),
-                bytes_read: status.read_bytes().saturating_sub(baseline.read_bytes),
-                rows_written: status.written_rows().saturating_sub(baseline.written_rows),
-                bytes_written: status
-                    .written_bytes()
-                    .saturating_sub(baseline.written_bytes),
-                peak_memory_bytes: status.peak_memory_bytes(),
-                peak_thread_count: status.peak_threads(),
-                query_settings: self.query_settings.clone(),
-            });
-        } else if self.captured.is_none() {
-            let id = self
-                .query_id
-                .or_else(|| rt.current_query_id())
-                .unwrap_or_else(QueryId::random);
-            let query_id = id.to_string();
-            let client = rt.client_info().clone();
-            let initial_query_id = if client.initial_query_id.is_empty() {
-                query_id.clone()
-            } else {
-                client.initial_query_id.clone()
-            };
-            let peak_memory_bytes = i64::try_from(rt.memory().peak()).unwrap_or(i64::MAX);
-            self.captured = Some(CapturedRuntimeMetrics {
-                query_id,
-                initial_query_id,
-                client,
-                rows_read: 0,
-                bytes_read: 0,
-                rows_written: 0,
-                bytes_written: 0,
-                peak_memory_bytes,
-                peak_thread_count: 0,
-                query_settings: self.query_settings.clone(),
-            });
+            let rows_read = status.read_rows().saturating_sub(baseline.read_rows);
+            let bytes_read = status.read_bytes().saturating_sub(baseline.read_bytes);
+            let rows_written = status.written_rows().saturating_sub(baseline.written_rows);
+            let bytes_written = status
+                .written_bytes()
+                .saturating_sub(baseline.written_bytes);
+            self.telemetry.captured_io = Some((rows_read, bytes_read, rows_written, bytes_written));
+            self.telemetry.interface =
+                MetricInterface::from_client_interface(status.client().interface);
+
+            if let Some(payload) = self.log_payload.as_deref_mut() {
+                let client = status.client().clone();
+                let query_id = status.id().to_string();
+                let initial_query_id = status.initial_query_id();
+                payload.captured = Some(CapturedRuntimeMetrics {
+                    query_id,
+                    initial_query_id,
+                    client,
+                    rows_read,
+                    bytes_read,
+                    rows_written,
+                    bytes_written,
+                    peak_memory_bytes: status.peak_memory_bytes(),
+                    peak_thread_count: status.peak_threads(),
+                    query_settings: payload.query_settings.clone(),
+                });
+            }
+        } else {
+            if self.telemetry.captured_io.is_none() {
+                self.telemetry.captured_io = Some((0, 0, 0, 0));
+                self.telemetry.interface =
+                    MetricInterface::from_client_interface(rt.client_info().interface);
+            }
+            if let Some(payload) = self.log_payload.as_deref_mut()
+                && payload.captured.is_none()
+            {
+                let id = payload
+                    .query_id
+                    .or_else(|| rt.current_query_id())
+                    .unwrap_or_else(QueryId::random);
+                let query_id = id.to_string();
+                let client = rt.client_info().clone();
+                let initial_query_id = if client.initial_query_id.is_empty() {
+                    query_id.clone()
+                } else {
+                    client.initial_query_id.clone()
+                };
+                let peak_memory_bytes = i64::try_from(rt.memory().peak()).unwrap_or(i64::MAX);
+                payload.captured = Some(CapturedRuntimeMetrics {
+                    query_id,
+                    initial_query_id,
+                    client,
+                    rows_read: 0,
+                    bytes_read: 0,
+                    rows_written: 0,
+                    bytes_written: 0,
+                    peak_memory_bytes,
+                    peak_thread_count: 0,
+                    query_settings: payload.query_settings.clone(),
+                });
+            }
         }
     }
 
-    /** Emit this completed query into `logs` with the final `outcome` (`Ok` or `Err`). */
+    /** Record telemetry into `metrics` and optionally emit a `system.query_log` row into `logs`. */
     pub(crate) fn finish(
         mut self,
-        logs: &Arc<SystemLogService>,
+        logs: Option<&Arc<SystemLogService>>,
+        metrics: &QueryMetrics,
         rt: &Runtime,
         outcome: Result<(), &Error>,
     ) {
-        if self.captured.is_none() {
+        if self.telemetry.captured_io.is_none()
+            || self
+                .log_payload
+                .as_ref()
+                .is_some_and(|payload| payload.captured.is_none())
+        {
             self.snapshot_runtime(rt);
         }
+        let metric_status = MetricQueryStatus::from_outcome(outcome);
+        let error_category = outcome
+            .err()
+            .map(|error| MetricErrorCategory::from_category(error.error_code().category()));
         let (status, error_code, error_name, error_message) = match outcome {
             Ok(()) => (QueryLogStatus::Ok, 0u32, "", String::new()),
             Err(error) => (
                 QueryLogStatus::from_error(error),
                 u32::from(error.code()),
                 error.name(),
-                coordinator_sql::redact_sql_secrets(error.message()).into_owned(),
+                if self.log_payload.is_some() {
+                    coordinator_sql::redact_sql_secrets(error.message()).into_owned()
+                } else {
+                    String::new()
+                },
             ),
         };
-        self.emit(logs, status, error_code, error_name, error_message);
-    }
-
-    /** Emit this query as cancelled (for example, early stream drop or `abort_batch`). */
-    pub(crate) fn finish_cancelled(
-        mut self,
-        logs: &Arc<SystemLogService>,
-        rt: &Runtime,
-        message: &str,
-    ) {
-        if self.captured.is_none() {
-            self.snapshot_runtime(rt);
-        }
         self.emit(
             logs,
-            QueryLogStatus::Cancelled,
-            u32::from(ErrorCode::QueryWasCancelled.number()),
-            ErrorCode::QueryWasCancelled.name(),
-            message.to_owned(),
+            metrics,
+            metric_status,
+            error_category,
+            status,
+            error_code,
+            error_name,
+            error_message,
         );
     }
 
+    /** Record this query as cancelled (for example, early stream drop or `abort_batch`). */
+    pub(crate) fn finish_cancelled(
+        mut self,
+        logs: Option<&Arc<SystemLogService>>,
+        metrics: &QueryMetrics,
+        rt: &Runtime,
+        message: &str,
+    ) {
+        if self.telemetry.captured_io.is_none()
+            || self
+                .log_payload
+                .as_ref()
+                .is_some_and(|payload| payload.captured.is_none())
+        {
+            self.snapshot_runtime(rt);
+        }
+        let error_message = if self.log_payload.is_some() {
+            message.to_owned()
+        } else {
+            String::new()
+        };
+        self.emit(
+            logs,
+            metrics,
+            MetricQueryStatus::Cancelled,
+            Some(MetricErrorCategory::from_category(
+                ErrorCode::QueryWasCancelled.category(),
+            )),
+            QueryLogStatus::Cancelled,
+            u32::from(ErrorCode::QueryWasCancelled.number()),
+            ErrorCode::QueryWasCancelled.name(),
+            error_message,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn emit(
         self,
-        logs: &Arc<SystemLogService>,
+        logs: Option<&Arc<SystemLogService>>,
+        metrics: &QueryMetrics,
+        metric_status: MetricQueryStatus,
+        error_category: Option<MetricErrorCategory>,
         status: QueryLogStatus,
         error_code: u32,
         error_name: &'static str,
         error_message: String,
     ) {
+        let elapsed = self.telemetry.started.elapsed();
+        let duration_ns = elapsed.as_nanos().min(u128::from(u64::MAX)) as u64;
+        let (rows_read, bytes_read, rows_written, bytes_written) =
+            self.telemetry.captured_io.unwrap_or((0, 0, 0, 0));
+        metrics.record_completed(
+            self.telemetry.kind,
+            self.telemetry.interface,
+            metric_status,
+            error_category,
+            duration_ns,
+            rows_read,
+            bytes_read,
+            rows_written,
+            bytes_written,
+        );
+
+        let (Some(payload), Some(logs)) = (self.log_payload, logs) else {
+            return;
+        };
         let finished_at_ms = now_unix_ms();
-        let duration_ms = self.started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-        let metrics = self.captured.unwrap_or_else(|| {
-            let id = self.query_id.unwrap_or_else(QueryId::random).to_string();
-            let initial = if self.client.initial_query_id.is_empty() {
+        let duration_ms = elapsed.as_millis().min(u128::from(u64::MAX)) as u64;
+        let captured = payload.captured.unwrap_or_else(|| {
+            let id = payload.query_id.unwrap_or_else(QueryId::random).to_string();
+            let initial = if payload.client.initial_query_id.is_empty() {
                 id.clone()
             } else {
-                self.client.initial_query_id.clone()
+                payload.client.initial_query_id.clone()
             };
             CapturedRuntimeMetrics {
                 query_id: id,
                 initial_query_id: initial,
-                client: self.client.clone(),
+                client: payload.client.clone(),
                 rows_read: 0,
                 bytes_read: 0,
                 rows_written: 0,
                 bytes_written: 0,
                 peak_memory_bytes: 0,
                 peak_thread_count: 0,
-                query_settings: self.query_settings.clone(),
+                query_settings: payload.query_settings.clone(),
             }
         });
         let entry = QueryLogEntry {
             finished_at_ms,
-            started_at_ms: self.started_at_ms,
+            started_at_ms: payload.started_at_ms,
             duration_ms,
             status,
             error_code,
             error_name,
             error_message,
-            query_id: metrics.query_id,
-            initial_query_id: metrics.initial_query_id,
-            statement_kind: self.statement_kind,
-            query_fingerprint: self.query_fingerprint,
-            query_text: self.query_text,
-            user_name: metrics.client.user,
-            database_name: self.database_name,
-            client_interface: metrics.client.interface,
-            client_application: metrics.client.client_name,
-            invoking_agent: metrics.client.client_agent,
-            peer_ip: metrics.client.address,
-            is_internal_query: metrics.client.is_internal,
-            rows_read: metrics.rows_read,
-            bytes_read: metrics.bytes_read,
-            rows_written: metrics.rows_written,
-            bytes_written: metrics.bytes_written,
-            result_rows: self.result_rows,
-            result_bytes: self.result_bytes,
-            peak_memory_bytes: metrics.peak_memory_bytes,
-            peak_thread_count: metrics.peak_thread_count,
-            used_tables: self.used_tables.into_iter().collect(),
-            query_settings: metrics.query_settings,
+            query_id: captured.query_id,
+            initial_query_id: captured.initial_query_id,
+            statement_kind: payload.statement_kind,
+            query_fingerprint: payload.query_fingerprint,
+            query_text: payload.query_text,
+            user_name: captured.client.user,
+            database_name: payload.database_name,
+            client_interface: captured.client.interface,
+            client_application: captured.client.client_name,
+            invoking_agent: captured.client.client_agent,
+            peer_ip: captured.client.address,
+            is_internal_query: captured.client.is_internal,
+            rows_read: captured.rows_read,
+            bytes_read: captured.bytes_read,
+            rows_written: captured.rows_written,
+            bytes_written: captured.bytes_written,
+            result_rows: payload.result_rows,
+            result_bytes: payload.result_bytes,
+            peak_memory_bytes: captured.peak_memory_bytes,
+            peak_thread_count: captured.peak_thread_count,
+            used_tables: payload.used_tables.into_iter().collect(),
+            query_settings: captured.query_settings,
         };
         logs.record_query_log(entry);
     }
@@ -688,7 +848,15 @@ impl SqlEngine {
 
     /** Record all tables referenced by a compiled `plan` into the active statement's log state. */
     pub(crate) fn note_plan_tables(&mut self, plan: &Plan) {
-        if self.active_query_log.is_none() && self.batch_log.active_mut().is_none() {
+        let needs_tables = self
+            .active_query_log
+            .as_ref()
+            .is_some_and(PendingQueryLog::has_log_payload)
+            || self
+                .batch_log
+                .active_mut()
+                .is_some_and(|log| log.has_log_payload());
+        if !needs_tables {
             return;
         }
         let tables = collect_plan_tables(plan, &self.snapshot);
@@ -699,7 +867,7 @@ impl SqlEngine {
         }
     }
 
-    /** Record a pre-execution error (e.g., parse or read-only rejection) into `system.query_log`. */
+    /** Record a pre-execution error (e.g., parse or read-only rejection) into telemetry and `system.query_log`. */
     pub(crate) fn record_immediate_query_log_error(
         &self,
         sql: &str,
@@ -709,6 +877,22 @@ impl SqlEngine {
         if self.suppress_query_log {
             return;
         }
+        let client = self.rt.client_info();
+        if self.metrics.is_enabled() {
+            self.metrics.record_completed(
+                MetricQueryKind::from_statement_kind(statement_kind),
+                MetricInterface::from_client_interface(client.interface),
+                MetricQueryStatus::from_error(error),
+                Some(MetricErrorCategory::from_category(
+                    error.error_code().category(),
+                )),
+                0,
+                0,
+                0,
+                0,
+                0,
+            );
+        }
         let Some(logs) = self.system_logs.as_ref() else {
             return;
         };
@@ -716,7 +900,7 @@ impl SqlEngine {
         record_direct_error(
             logs,
             id,
-            self.rt.client_info(),
+            client,
             &self.current_name,
             sql,
             statement_kind,
@@ -727,13 +911,13 @@ impl SqlEngine {
     /**
      * Record a coordinator-level query completion (such as Raft metastore DDL, remote
      * streaming INSERT, or multi-shard coordinator execution where local sub-statements were
-     * suppressed) as a single row in `system.query_log`.
+     * suppressed) into runtime telemetry and `system.query_log`.
      */
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_external_query_log(
         &self,
         started_at_ms: i64,
-        duration_ms: u64,
+        duration: std::time::Duration,
         sql: &str,
         statement_kind: &'static str,
         settings: &[Setting],
@@ -742,6 +926,41 @@ impl SqlEngine {
         extra_bytes_written: u64,
         outcome: Result<(), &Error>,
     ) {
+        let duration_ms = duration.as_millis().min(u128::from(u64::MAX)) as u64;
+        let duration_ns = duration.as_nanos().min(u128::from(u64::MAX)) as u64;
+        if self.metrics.is_enabled() {
+            let (interface, rows_read, bytes_read, rows_written, bytes_written) =
+                if let Some(status) = self.rt.query_status() {
+                    (
+                        MetricInterface::from_client_interface(status.client().interface),
+                        status.read_rows(),
+                        status.read_bytes(),
+                        status.written_rows(),
+                        status.written_bytes().max(extra_bytes_written),
+                    )
+                } else {
+                    (
+                        MetricInterface::from_client_interface(self.rt.client_info().interface),
+                        0,
+                        0,
+                        0,
+                        extra_bytes_written,
+                    )
+                };
+            self.metrics.record_completed(
+                MetricQueryKind::from_statement_kind(statement_kind),
+                interface,
+                MetricQueryStatus::from_outcome(outcome),
+                outcome
+                    .err()
+                    .map(|error| MetricErrorCategory::from_category(error.error_code().category())),
+                duration_ns,
+                rows_read,
+                bytes_read,
+                rows_written,
+                bytes_written,
+            );
+        }
         let Some(logs) = self.system_logs.as_ref() else {
             return;
         };

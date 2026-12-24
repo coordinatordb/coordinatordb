@@ -58,6 +58,8 @@ curl -s -u writer:secret -X POST \
 | `GET /?query=...` | Yes | Executes a **read-only** query. Non-empty request bodies return `400` (`INVALID_ARGUMENT`); writes or DDL return `403` (`READ_ONLY`). |
 | `POST /` | Yes | Executes SQL from the request body, `?query=<SQL>` with an empty body, or `?query=INSERT ... FORMAT <fmt>` with formatted data streamed in the body. |
 
+> Prometheus metrics are served on a separate dedicated HTTP listener (`http://127.0.0.1:24703/metrics` by default, configured under `<metrics><prometheus>`) rather than on `:24702`, so metrics remain available even if `<http><enabled>false</enabled></http>`. See [Prometheus Metrics](../operations/metrics.mdx).
+
 ## Query Parameters
 
 Unknown or repeated query-string keys return `400 Bad Request`:

@@ -105,6 +105,7 @@ mod log;
 mod metastore;
 mod ping;
 mod playground;
+mod prometheus;
 mod protocol;
 mod render;
 mod replication;

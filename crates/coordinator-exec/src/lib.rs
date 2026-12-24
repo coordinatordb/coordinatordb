@@ -30,6 +30,7 @@ pub use settings::{
     DEFAULT_ASYNC_INSERT_STALE_TIMEOUT_MS, DEFAULT_MERGE_MIN_ROWS_PER_TASK,
     DEFAULT_WAIT_FOR_ASYNC_INSERT_TIMEOUT, QuerySettings, VectorFilterStrategy,
 };
+pub use spill::{SpillBytesSnapshot, spill_bytes_snapshot};
 
 /** Pre-spawn the global query worker pool at server startup so cold queries pay zero thread-init latency. */
 pub fn warm_worker_pool() {

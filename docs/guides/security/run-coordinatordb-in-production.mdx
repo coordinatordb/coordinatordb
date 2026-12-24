@@ -74,6 +74,14 @@ Configure explicit memory, query, connection, and worker limits:
 
   <metrics>
     <collect_connections>true</collect_connections>
+    <prometheus>
+      <enabled>true</enabled>
+      <host>127.0.0.1</host>
+      <port>24703</port>
+      <path>/metrics</path>
+      <require_auth>false</require_auth>
+      <include_tables>false</include_tables>
+    </prometheus>
   </metrics>
 
   <logger>
@@ -128,7 +136,9 @@ curl -s http://127.0.0.1:24702/ping
 
 ## 4. Monitor Errors, Connections, and Live Queries
 
-Check recorded server errors since startup via `system.errors` (pass `SETTINGS system_events_show_zero_values = 1` if you want all registered codes including zero-count ones):
+With `<metrics><prometheus><enabled>true</enabled></prometheus></metrics>` enabled above, scrape live time-series telemetry (query rates, latency histograms, tracked memory, caches, disk space, transactions, and cluster/replication health) from `http://127.0.0.1:24703/metrics` without consuming SQL worker threads — see [Prometheus Metrics](../../operations/metrics.mdx).
+
+For ad-hoc SQL inspection, check recorded server errors since startup via `system.errors` (pass `SETTINGS system_events_show_zero_values = 1` if you want all registered codes including zero-count ones):
 
 ```sql
 SELECT error_code, error_name, occurrences, last_seen_at, last_message
@@ -158,6 +168,7 @@ ORDER BY elapsed_seconds DESC;
 
 ## See Also
 
+- [Prometheus Metrics](../../operations/metrics.mdx)
 - [Server Setup Reference](../../server/setup.mdx)
 - [Logging](../../operations/logging.mdx)
 - [System Limits](../../operations/limits.mdx)

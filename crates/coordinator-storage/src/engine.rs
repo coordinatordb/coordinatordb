@@ -480,6 +480,14 @@ pub trait StorageEngine: Send + Sync + 'static {
             ),
         ))
     }
+
+    /**
+     * Snapshot in-memory cache sizes and hit/miss/eviction counters without lazily
+     * initializing empty caches in `files.caches()`.
+     */
+    fn cache_stats(&self, _files: &dyn FileStore) -> Vec<crate::EngineCacheStats> {
+        Vec::new()
+    }
 }
 
 /**

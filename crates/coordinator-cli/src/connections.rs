@@ -30,6 +30,11 @@ impl Connections {
         })
     }
 
+    /** Whether per-connection tracking (`collect_connections`) is enabled. */
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
     /**
      * Register a native session after its successful HELLO. `connected_time` is captured
      * at `accept`, before the handshake. The returned guard removes the row on drop;

@@ -14,13 +14,14 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::mem::size_of;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use coordinator_catalog::TableDef;
 use coordinator_columns::value_bytes;
 use coordinator_files::{FileStore, StoreFile};
 use coordinator_memory::MemoryTracker;
-use coordinator_storage::ScanMetrics;
+use coordinator_storage::{EngineCacheStats, ScanMetrics};
 use coordinator_types::{Result, Value};
 use roaring::RoaringTreemap;
 
@@ -142,6 +143,12 @@ pub struct PartCache {
     search: Vec<Mutex<Lru>>,
     block_capacity: usize,
     blocks: Vec<Mutex<BlockLru>>,
+    meta_hits: AtomicU64,
+    meta_misses: AtomicU64,
+    meta_evictions: AtomicU64,
+    block_hits: AtomicU64,
+    block_misses: AtomicU64,
+    block_evictions: AtomicU64,
 }
 
 #[derive(Clone)]
@@ -282,9 +289,10 @@ impl Lru {
         entry.bytes
     }
 
-    /** Drop least-recently-used entries and return their bytes to the process budget. */
-    fn shrink(&mut self, capacity: usize) -> usize {
+    /** Drop least-recently-used entries and return `(freed_bytes, evicted_entries)`. */
+    fn shrink(&mut self, capacity: usize) -> (usize, u64) {
         let mut freed = 0;
+        let mut evicted = 0u64;
         while self.bytes > capacity {
             let Some((_, key)) = self.by_use.pop_first() else {
                 break;
@@ -292,9 +300,10 @@ impl Lru {
             if let Some(entry) = self.entries.remove(&key) {
                 self.bytes -= entry.bytes;
                 freed += entry.bytes;
+                evicted += 1;
             }
         }
-        freed
+        (freed, evicted)
     }
 }
 
@@ -319,7 +328,59 @@ impl PartCache {
             search: (0..4).map(|_| Mutex::default()).collect(),
             block_capacity,
             blocks: (0..32).map(|_| Mutex::default()).collect(),
+            meta_hits: AtomicU64::new(0),
+            meta_misses: AtomicU64::new(0),
+            meta_evictions: AtomicU64::new(0),
+            block_hits: AtomicU64::new(0),
+            block_misses: AtomicU64::new(0),
+            block_evictions: AtomicU64::new(0),
         }
+    }
+
+    /**
+     * Snapshot byte usage, entry counts, and cumulative hit/miss/eviction counters for both
+     * the metadata/search partition (`"part_cache"`) and the decompressed block cache
+     * (`"uncompressed_cache"`), locking at most one shard at a time.
+     *
+     * # Returns
+     *
+     * Two [`EngineCacheStats`] entries in deterministic order (`"part_cache"`, `"uncompressed_cache"`).
+     */
+    pub fn stats_snapshot(&self) -> Vec<EngineCacheStats> {
+        let mut meta_entries = 0u64;
+        let mut meta_bytes = 0u64;
+        for shard in self.lru.iter().chain(self.search.iter()) {
+            let lru = shard.lock().unwrap_or_else(PoisonError::into_inner);
+            meta_entries = meta_entries.saturating_add(lru.entries.len() as u64);
+            meta_bytes = meta_bytes.saturating_add(lru.bytes as u64);
+        }
+        let mut block_entries = 0u64;
+        let mut block_bytes = 0u64;
+        for shard in &self.blocks {
+            let lru = shard.lock().unwrap_or_else(PoisonError::into_inner);
+            block_entries = block_entries.saturating_add(lru.entries.len() as u64);
+            block_bytes = block_bytes.saturating_add(lru.bytes as u64);
+        }
+        vec![
+            EngineCacheStats {
+                name: "part_cache",
+                capacity_bytes: self.capacity.saturating_mul(2) as u64,
+                used_bytes: meta_bytes,
+                entries: meta_entries,
+                hits: self.meta_hits.load(Ordering::Relaxed),
+                misses: self.meta_misses.load(Ordering::Relaxed),
+                evictions: self.meta_evictions.load(Ordering::Relaxed),
+            },
+            EngineCacheStats {
+                name: "uncompressed_cache",
+                capacity_bytes: self.block_capacity as u64,
+                used_bytes: block_bytes,
+                entries: block_entries,
+                hits: self.block_hits.load(Ordering::Relaxed),
+                misses: self.block_misses.load(Ordering::Relaxed),
+                evictions: self.block_evictions.load(Ordering::Relaxed),
+            },
+        ]
     }
 
     pub(crate) fn memory(&self) -> MemoryTracker {
@@ -361,25 +422,39 @@ impl PartCache {
         if bytes == 0 {
             return true;
         }
+        let mut evicted = 0u64;
         while self.server.reserve(bytes as u64).is_err() {
             let Some((_, key)) = lru.by_use.pop_first() else {
+                if evicted > 0 {
+                    self.meta_evictions.fetch_add(evicted, Ordering::Relaxed);
+                }
                 return false;
             };
             if let Some(entry) = lru.entries.remove(&key) {
                 lru.bytes -= entry.bytes;
                 self.server.release(entry.bytes as u64);
+                evicted += 1;
             }
+        }
+        if evicted > 0 {
+            self.meta_evictions.fetch_add(evicted, Ordering::Relaxed);
         }
         true
     }
 
     fn shrink_and_release(&self, lru: &mut Lru) {
-        let freed = lru.shrink(self.shard_capacity());
+        let (freed, evicted) = lru.shrink(self.shard_capacity());
+        if evicted > 0 {
+            self.meta_evictions.fetch_add(evicted, Ordering::Relaxed);
+        }
         self.server.release(freed as u64);
     }
 
     fn shrink_search_and_release(&self, lru: &mut Lru) {
-        let freed = lru.shrink(self.search_shard_capacity());
+        let (freed, evicted) = lru.shrink(self.search_shard_capacity());
+        if evicted > 0 {
+            self.meta_evictions.fetch_add(evicted, Ordering::Relaxed);
+        }
         self.server.release(freed as u64);
     }
 
@@ -413,6 +488,7 @@ impl PartCache {
                 let Held::Part { meta, .. } = &entry.held else {
                     unreachable!()
                 };
+                self.meta_hits.fetch_add(1, Ordering::Relaxed);
                 if let Some(m) = metrics {
                     m.add_cache_hits(1);
                 }
@@ -420,6 +496,7 @@ impl PartCache {
             }
         }
         let meta = Arc::new(load()?);
+        self.meta_misses.fetch_add(1, Ordering::Relaxed);
         if let Some(m) = metrics {
             m.add_cache_misses(1);
         }
@@ -481,6 +558,7 @@ impl PartCache {
         {
             let mut lru = self.lru(EntryKey::Part(key));
             if has_index(&lru) == Some(true) {
+                self.meta_hits.fetch_add(1, Ordering::Relaxed);
                 if let Some(m) = metrics {
                     m.add_cache_hits(1);
                 }
@@ -490,6 +568,7 @@ impl PartCache {
             }
         }
         let index: Arc<[Value]> = load()?.into();
+        self.meta_misses.fetch_add(1, Ordering::Relaxed);
         if let Some(m) = metrics {
             m.add_cache_misses(1);
         }
@@ -681,8 +760,11 @@ impl PartCache {
         let slot = {
             let mut lru = self.lru(shard_key);
             if let Some(entry) = lru.get(key) {
-                if track_cache && let Some(m) = metrics {
-                    m.add_cache_hits(1);
+                if track_cache {
+                    self.meta_hits.fetch_add(1, Ordering::Relaxed);
+                    if let Some(m) = metrics {
+                        m.add_cache_hits(1);
+                    }
                 }
                 let value = match &entry.held {
                     Held::Page(value) => value.clone(),
@@ -742,11 +824,17 @@ impl PartCache {
                 result
             })
             .clone();
-        if track_cache && let Some(m) = metrics {
+        if track_cache {
             if loaded_here {
-                m.add_cache_misses(1);
+                self.meta_misses.fetch_add(1, Ordering::Relaxed);
+                if let Some(m) = metrics {
+                    m.add_cache_misses(1);
+                }
             } else {
-                m.add_cache_hits(1);
+                self.meta_hits.fetch_add(1, Ordering::Relaxed);
+                if let Some(m) = metrics {
+                    m.add_cache_hits(1);
+                }
             }
         }
         result
@@ -822,7 +910,10 @@ impl PartCache {
         let used = lru.clock.wrapping_add(1);
         lru.clock = used;
         let (previous, block) = {
-            let entry = lru.entries.get_mut(&key)?;
+            let Some(entry) = lru.entries.get_mut(&key) else {
+                self.block_misses.fetch_add(1, Ordering::Relaxed);
+                return None;
+            };
             let block = CachedBlock {
                 data: Arc::clone(&entry.block.data),
                 compressed: entry.block.compressed,
@@ -833,6 +924,7 @@ impl PartCache {
         };
         lru.by_use.remove(&previous);
         lru.by_use.insert(used, key);
+        self.block_hits.fetch_add(1, Ordering::Relaxed);
         Some(block)
     }
 
@@ -861,6 +953,7 @@ impl PartCache {
         if lru.entries.contains_key(&key) {
             return;
         }
+        let mut evicted = 0u64;
         while lru.bytes + bytes > shard_capacity {
             let Some((_, oldest)) = lru.by_use.pop_first() else {
                 break;
@@ -868,7 +961,11 @@ impl PartCache {
             if let Some(entry) = lru.entries.remove(&oldest) {
                 lru.bytes -= entry.bytes;
                 self.server.release(entry.bytes as u64);
+                evicted += 1;
             }
+        }
+        if evicted > 0 {
+            self.block_evictions.fetch_add(evicted, Ordering::Relaxed);
         }
         if self.server.reserve(bytes as u64).is_err() {
             return;

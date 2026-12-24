@@ -70,6 +70,30 @@ impl StoreCaches {
         any.downcast::<T>()
             .unwrap_or_else(|_| unreachable!("the slot of a type holds that type"))
     }
+
+    /**
+     * Return the existing database value of type `T` if already initialized, or `None`
+     * without allocating or running any factory.
+     *
+     * Used by read-only telemetry scrapers so inspecting cache or registry metrics never
+     * lazily instantiates unused subsystems.
+     *
+     * # Returns
+     *
+     * `Some(Arc<T>)` when a slot for `T` already exists, otherwise `None`.
+     */
+    pub fn try_get<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        let id = TypeId::of::<T>();
+        let slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        let any = slots
+            .iter()
+            .find(|(t, _)| *t == id)
+            .map(|(_, a)| Arc::clone(a))?;
+        Some(
+            any.downcast::<T>()
+                .unwrap_or_else(|_| unreachable!("the slot of a type holds that type")),
+        )
+    }
 }
 
 impl std::fmt::Debug for StoreCaches {
@@ -98,5 +122,18 @@ mod tests {
         assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(second.load(std::sync::atomic::Ordering::Relaxed), 7);
         assert!(Arc::ptr_eq(&first, &caches.get::<AtomicUsize>()));
+    }
+
+    #[test]
+    fn try_get_does_not_initialize_missing_slots() {
+        let caches = StoreCaches::default();
+        assert!(caches.try_get::<AtomicUsize>().is_none());
+        assert!(caches.try_get::<AtomicUsize>().is_none());
+        let created = caches.get_with(|| AtomicUsize::new(42));
+        let found = caches
+            .try_get::<AtomicUsize>()
+            .expect("slot exists after initialization");
+        assert!(Arc::ptr_eq(&created, &found));
+        assert_eq!(found.load(std::sync::atomic::Ordering::Relaxed), 42);
     }
 }

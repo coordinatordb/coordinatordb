@@ -1,5 +1,57 @@
 # Changelog
 
+## [0.1.33] - 2026-12-24
+
+### Added
+
+- **Dedicated Prometheus `/metrics` exporter and lock-free runtime telemetry (`coordinator-files`, `coordinator-system`, `coordinator-exec`, `coordinator-storage`, `coordinator-storage-mergecolumns`, `coordinator-engine`, `coordinator`, `coordinator-cli`):**
+  - Added a zero-dependency dedicated Prometheus HTTP exporter (`crates/coordinator-cli/src/prometheus.rs`, `PrometheusServer`, `PrometheusEncoder`) speaking Prometheus Text Exposition Format 0.0.4 (`text/plain; version=0.0.4; charset=utf-8`, `Cache-Control: no-store`):
+    - Binds independently of `<http>` (works even when `<http><enabled>false</enabled></http>`) with startup host/port collision checks against `<native>` and `<http>`
+    - Serves `GET` and `HEAD` on the configured path, returns `405 Method Not Allowed` (`Allow: GET, HEAD`) for other methods and `404 Not Found` for other paths
+    - Runs scrapes on `tokio::task::spawn_blocking` and bypasses SQL admission limits and `QueryWorkerPool` so monitoring stays responsive under overload
+    - Supports optional HTTP Basic Auth (`<require_auth>true</require_auth>`) requiring `<admin>true</admin>` or `<system>true</system>` (`401`/`403`, fail-closed on non-loopback when `users.xml` is empty, audited under `"interface": "prometheus"` and counted in `coordinatordb_auth_failures_total`)
+  - Added strictly validated `<metrics><prometheus>` XML configuration (`crates/coordinator-cli/src/config/mod.rs`, `templates/config.xml`):
+    - `<enabled>` (default `false`)
+    - `<host>` (default `127.0.0.1`)
+    - `<port>` (default `24703`, `0` selects an ephemeral port)
+    - `<path>` (default `/metrics`, must start with `/` and exclude whitespace, `?`, and `#`)
+    - `<require_auth>` (default `false`)
+    - `<include_tables>` (default `false`)
+  - Added zero-overhead, lock-free telemetry hooks across the engine and storage stack (`QueryMetrics` stays disabled with a single relaxed `AtomicBool` check and zero allocations unless the exporter is enabled, and operates independently of `<query_log><enabled>`):
+    - `StoreCaches::try_get` in `coordinator-files` so scrapes never lazily allocate empty caches
+    - Cross-platform `ProcessMetrics`, `process_metrics()`, `open_file_limit()`, and `ProcessList::count()` in `coordinator-system`
+    - Lock-free `SpillCounters` (`sort`, `sort_merge`, `aggregate`, `other`) with 64 KiB batched flushing in `coordinator-exec`
+    - `EngineCacheStats` and lock-free `PartCache` hit/miss/eviction counters in `coordinator-storage` and `coordinator-storage-mergecolumns`
+    - Fixed-array `QueryMetrics` (14-bucket latency histograms, `(status, kind, interface)` query counters, `ErrorCategory` counters, cumulative rows/bytes read and written), stack-allocated `TelemetryTrack` in `PendingQueryLog`, and point-in-time snapshot accessors on `ServerContext` (`coordinator-engine`, re-exported via `coordinator`)
+    - Lock-free CLI counters for active/rejected connections and queries, per-lane `QueryWorkerPool` active/queued jobs, `HttpSessionStore::active_count()`, and `ServerAuthCounters`
+  - Exposed 13 `coordinatordb_*` metric families:
+    - Server build metadata, start timestamp, and uptime
+    - OS process RSS, user/system/total CPU seconds, and open/max file descriptors
+    - Tracked memory (`used`, `peak`, `spillable`, `limit`)
+    - Active/limit/protocol connections, stateful HTTP sessions, running queries, SQL worker pool lanes, admission rejections, and auth failures
+    - Completed query counts, error counts by `ErrorCategory`, 14-bucket latency histograms, rows/bytes read and written, and disk spill bytes/files
+    - Engine in-memory caches (`part_cache`, `uncompressed_cache`) and S3/R2 local block cache and remote request/byte counters
+    - Catalog/storage summary, per-disk capacity/free/health gauges, and opt-in per-table gauges (`<include_tables>true</include_tables>`)
+    - Background maintenance worker/queue/completion counters
+    - Asynchronous insert queue depth, memory cap, and flush counters
+    - `query_log` and `client_history` system log buffer/drop/flush/error counters
+    - Active/pending/failed `CHANGE TABLE` mutations and refreshable materialized view status/refresh/retry metrics
+    - Active/oldest-age local MVCC transactions and active/in-doubt distributed 2PC transactions
+    - Live cluster node liveness/read-only/failure gauges, replication lag/paused/bytes counters, and embedded Raft metastore leadership/term/index/catalog/quorum gauges
+  - Updated documentation:
+    - `docs/operations/metrics.mdx`
+    - `docs/navigation.json`
+    - `docs/operations/overview.mdx`
+    - `docs/operations/configuration/overview.mdx`
+    - `docs/operations/logging.mdx`
+    - `docs/operations/security/overview.mdx`
+    - `docs/server/overview.mdx`
+    - `docs/server/http-api.mdx`
+    - `docs/server/setup.mdx`
+    - `docs/guides/security/monitor-coordinatordb-with-system-tables.mdx`
+    - `docs/guides/security/run-coordinatordb-in-production.mdx`
+    - `docs/glossary.mdx`
+
 ## [0.1.32] - 2026-12-24
 
 ### Added
@@ -1257,6 +1309,7 @@
 
 - **Documentation intro:** Fixed introductory documentation copy.
 
+[0.1.33]: https://github.com/coordinatordb/coordinatordb/compare/0.1.32...0.1.33
 [0.1.32]: https://github.com/coordinatordb/coordinatordb/compare/0.1.31...0.1.32
 [0.1.31]: https://github.com/coordinatordb/coordinatordb/compare/0.1.30...0.1.31
 [0.1.30]: https://github.com/coordinatordb/coordinatordb/compare/0.1.29...0.1.30

@@ -340,6 +340,9 @@ struct ClientHistoryBufferState {
 pub(crate) struct ClientHistoryBuffer {
     state: Mutex<ClientHistoryBufferState>,
     has_pending: AtomicBool,
+    dropped_rows: AtomicU64,
+    flushed_rows: AtomicU64,
+    flush_errors: AtomicU64,
     flush_lock: Mutex<()>,
 }
 
@@ -391,6 +394,8 @@ pub(crate) struct QueryLogBuffer {
     state: Mutex<QueryLogBufferState>,
     has_pending: AtomicBool,
     dropped_rows: AtomicU64,
+    flushed_rows: AtomicU64,
+    flush_errors: AtomicU64,
     flush_lock: Mutex<()>,
 }
 
@@ -534,6 +539,46 @@ impl SystemLogService {
         self.query_log_buffer
             .as_ref()
             .map_or(0, |buf| buf.dropped_rows.load(Ordering::Relaxed))
+    }
+
+    /** Capture point-in-time buffer and flush metrics for `query_log` and `client_history`. */
+    pub(crate) fn metrics_snapshot(&self) -> crate::metrics::SystemLogMetricsSnapshot {
+        let query_log = if let Some(buf) = self.query_log_buffer.as_ref() {
+            let buffered_rows = {
+                let state = buf.lock_state();
+                state.pending.len().saturating_add(state.in_flight_len) as u64
+            };
+            crate::metrics::SystemLogBufferSnapshot {
+                enabled: self.query_log_config.enabled,
+                buffered_rows,
+                max_buffer_rows: self.query_log_config.max_buffer_rows as u64,
+                dropped_rows_total: buf.dropped_rows.load(Ordering::Relaxed),
+                flushed_rows_total: buf.flushed_rows.load(Ordering::Relaxed),
+                flush_errors_total: buf.flush_errors.load(Ordering::Relaxed),
+            }
+        } else {
+            crate::metrics::SystemLogBufferSnapshot::default()
+        };
+        let client_history = if let Some(buf) = self.client_history_buffer.as_ref() {
+            let buffered_rows = {
+                let state = buf.lock_state();
+                state.pending.len().saturating_add(state.in_flight.len()) as u64
+            };
+            crate::metrics::SystemLogBufferSnapshot {
+                enabled: self.client_history_config.enabled,
+                buffered_rows,
+                max_buffer_rows: 0,
+                dropped_rows_total: buf.dropped_rows.load(Ordering::Relaxed),
+                flushed_rows_total: buf.flushed_rows.load(Ordering::Relaxed),
+                flush_errors_total: buf.flush_errors.load(Ordering::Relaxed),
+            }
+        } else {
+            crate::metrics::SystemLogBufferSnapshot::default()
+        };
+        crate::metrics::SystemLogMetricsSnapshot {
+            query_log,
+            client_history,
+        }
     }
 
     /** Fast lock-free check for buffered `system.client_history` rows. */
@@ -942,11 +987,16 @@ impl SystemLogService {
         let mut state = buf.lock_state();
         match write_result {
             Ok(()) => {
+                if !batch.is_empty() {
+                    buf.flushed_rows
+                        .fetch_add(batch.len() as u64, Ordering::Relaxed);
+                }
                 state.in_flight.clear();
                 buf.update_pending_flag(&state);
                 Ok(())
             }
             Err(error) => {
+                buf.flush_errors.fetch_add(1, Ordering::Relaxed);
                 // Put unpersisted rows back in front of any newer entries so nothing is lost.
                 let mut restored = std::mem::take(&mut state.in_flight);
                 restored.append(&mut state.pending);
@@ -1008,11 +1058,16 @@ impl SystemLogService {
         let mut state = buf.lock_state();
         match write_result {
             Ok(()) => {
+                if !batch.is_empty() {
+                    buf.flushed_rows
+                        .fetch_add(batch.len() as u64, Ordering::Relaxed);
+                }
                 state.in_flight_len = 0;
                 buf.update_pending_flag(&state);
                 Ok(())
             }
             Err(error) => {
+                buf.flush_errors.fetch_add(1, Ordering::Relaxed);
                 // Restore unpersisted rows without cloning while respecting max_buffer_rows so
                 // repeated flush failures cannot grow RAM unboundedly.
                 let mut restored = batch;

@@ -21,7 +21,7 @@ pub use engine::{
     no_arguments, readonly_setting, setting_constraint, unknown_setting,
 };
 pub use maintenance::{Cancel, MaintenanceBudget, MaintenanceTask, Ran};
-pub use metrics::{ScanMetrics, ScanMetricsSnapshot};
+pub use metrics::{EngineCacheStats, ScanMetrics, ScanMetricsSnapshot};
 pub use mutation::{
     ColumnCommand, ComputedColumn, DataCommand, DataProgram, FillCompiler, FillCompilerSlot,
     MutationBody, MutationInfo, NewMutation, OnReadKind, PartitionCompiler, PartitionCompilerSlot,

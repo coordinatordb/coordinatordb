@@ -120,6 +120,11 @@ coordinator-db serve --config /etc/coordinatordb/config.xml
 | `<async_insert><max_queue_memory>` | `256M` | Hard memory cap for buffered asynchronous inserts (parented under `<max_server_memory>`). |
 | `<async_insert><max_concurrent_flushes>` | `4` | Maximum parallel storage flush tasks draining the async insert queue (`1`–`64`). |
 | `<metrics><collect_connections>` | `true` | Track active client connections in `system.client_connections`. |
+| `<metrics><prometheus><enabled>` | `false` | Enable the dedicated [Prometheus `/metrics` exporter](../operations/metrics.mdx) (independent of `<http>`). |
+| `<metrics><prometheus><host>` / `<port>` | `127.0.0.1` / `24703` | Listen address and port for the Prometheus exporter (`0` selects a free port). |
+| `<metrics><prometheus><path>` | `/metrics` | Exact HTTP route path serving Prometheus exposition text. |
+| `<metrics><prometheus><require_auth>` | `false` | Require Basic Auth with `<admin>true</admin>` or `<system>true</system>` on `/metrics`. |
+| `<metrics><prometheus><include_tables>` | `false` | Emit per-table storage gauges (`coordinatordb_table_*`). |
 
 See [Cluster Overview](../cluster/overview.mdx) for `<cluster>`, [Disks and Storage Policies](../operations/storage/disks-and-policies.mdx) for multi-disk layouts, and [Backup and Restore](../operations/storage/backup-and-restore.mdx) for PITR journals.
 
@@ -152,4 +157,4 @@ LimitNOFILE=65536
 WantedBy=multi-user.target
 ```
 
-Raise `LimitNOFILE` on busy servers for container files, client sockets, and cluster connections. See [Configuration](../operations/configuration/overview.mdx), [Logging](../operations/logging.mdx), and [Reverse Proxy](./reverse-proxy.mdx) for additional settings.
+Raise `LimitNOFILE` on busy servers for container files, client sockets, and cluster connections. For Prometheus scraping alongside `/ping`, enable `<metrics><prometheus><enabled>true</enabled></prometheus></metrics>` and point Prometheus at `http://127.0.0.1:24703/metrics`. See [Configuration](../operations/configuration/overview.mdx), [Logging](../operations/logging.mdx), [Prometheus Metrics](../operations/metrics.mdx), and [Reverse Proxy](./reverse-proxy.mdx) for additional settings.

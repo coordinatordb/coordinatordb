@@ -531,8 +531,12 @@ impl SqlEngine {
         let normalized = coordinator_sql::normalized_query_hash(&query)?;
         let settings = self.changed_process_settings(request, own);
         if let Some(log) = self.active_query_log.as_mut() {
-            log.set_query_settings(settings.clone());
-        } else if let Some(log) = self.batch_log.active_mut() {
+            if log.has_log_payload() {
+                log.set_query_settings(settings.clone());
+            }
+        } else if let Some(log) = self.batch_log.active_mut()
+            && log.has_log_payload()
+        {
             log.set_query_settings(settings.clone());
         }
         if let Err(error) = self.rt.begin_query(

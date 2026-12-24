@@ -111,6 +111,10 @@ pub const DEFAULT_HOST: &str = "127.0.0.1";
 pub const DEFAULT_PORT: u16 = 24700;
 /** The default HTTP port. */
 pub const DEFAULT_HTTP_PORT: u16 = 24702;
+/** The default Prometheus `/metrics` exporter port. */
+pub const DEFAULT_PROMETHEUS_PORT: u16 = 24703;
+/** The default Prometheus `/metrics` HTTP path. */
+pub const DEFAULT_PROMETHEUS_PATH: &str = "/metrics";
 /** The smallest accepted native-protocol message payload. */
 pub const MIN_MESSAGE_SIZE: u32 = crate::protocol::MIN_FRAME as u32;
 /** The default largest native-protocol message payload. */
@@ -191,17 +195,50 @@ impl Default for BackgroundConfig {
     }
 }
 
+/** Dedicated Prometheus `/metrics` exporter settings nested inside `<metrics>`. */
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrometheusConfig {
+    /** Whether the dedicated Prometheus `/metrics` listener is enabled. */
+    pub enabled: bool,
+    /** Host or IP address on which the Prometheus exporter listens. */
+    pub host: String,
+    /** TCP port on which the Prometheus exporter listens; `0` selects a free port. */
+    pub port: u16,
+    /** Exact HTTP route path serving Prometheus exposition text (must start with `/`). */
+    pub path: String,
+    /** Require HTTP Basic authentication with admin or `<system>true</system>` privilege. */
+    pub require_auth: bool,
+    /** Emit per-table storage gauges (`coordinatordb_table_*`). */
+    pub include_tables: bool,
+}
+
+impl Default for PrometheusConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            host: DEFAULT_HOST.to_owned(),
+            port: DEFAULT_PROMETHEUS_PORT,
+            path: DEFAULT_PROMETHEUS_PATH.to_owned(),
+            require_auth: false,
+            include_tables: false,
+        }
+    }
+}
+
 /** Server runtime metrics collection settings (`<metrics>`). */
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MetricsConfig {
     /** Collect open client connections for `system.client_connections`. */
     pub collect_connections: bool,
+    /** Dedicated Prometheus `/metrics` exporter settings. */
+    pub prometheus: PrometheusConfig,
 }
 
 impl Default for MetricsConfig {
     fn default() -> Self {
         Self {
             collect_connections: true,
+            prometheus: PrometheusConfig::default(),
         }
     }
 }
@@ -639,15 +676,61 @@ impl<'a, 'input> File<'a, 'input> {
             if !seen.insert(key) {
                 return Err(self.invalid(option, format_args!("<{key}> is repeated")));
             }
-            let value = self.value(option)?;
             match key {
                 "collect_connections" => {
+                    let value = self.value(option)?;
                     config.collect_connections = parse_bool(self, option, value)?;
+                }
+                "prometheus" => {
+                    config.prometheus = self.prometheus(option)?;
                 }
                 _ => {
                     return Err(
                         self.invalid(option, format_args!("unknown setting <{key}> in <metrics>"))
                     );
+                }
+            }
+        }
+        Ok(config)
+    }
+
+    /** Validate `<prometheus>` nested inside `<metrics>` and build its [`PrometheusConfig`]. */
+    fn prometheus(&self, section: Node<'a, 'input>) -> CliResult<PrometheusConfig> {
+        self.no_attributes(section)?;
+        let mut config = PrometheusConfig::default();
+        let mut seen = BTreeSet::new();
+        for option in self.elements(section)? {
+            let key = option.tag_name().name();
+            if !seen.insert(key) {
+                return Err(self.invalid(option, format_args!("<{key}> is repeated")));
+            }
+            let value = self.value(option)?;
+            match key {
+                "enabled" => config.enabled = parse_bool(self, option, value)?,
+                "host" => config.host = value.to_owned(),
+                "port" => config.port = parse_port(self, option, value)?,
+                "path" => {
+                    if !value.starts_with('/')
+                        || value
+                            .chars()
+                            .any(|c| c.is_whitespace() || c == '?' || c == '#')
+                    {
+                        return Err(self.invalid(
+                            option,
+                            format_args!(
+                                "<path> must start with '/' and must not contain whitespace, '?', or '#', not \"{value}\""
+                            ),
+                        ));
+                    }
+                    config.path = value.to_owned();
+                }
+                "require_auth" => config.require_auth = parse_bool(self, option, value)?,
+                "include_tables" => config.include_tables = parse_bool(self, option, value)?,
+                _ => {
+                    return Err(self.invalid(
+                        option,
+                        format_args!("unknown setting <{key}> in <prometheus>"),
+                    ));
                 }
             }
         }
@@ -1087,6 +1170,7 @@ pub(super) mod tests {
                 },
                 metrics: MetricsConfig {
                     collect_connections: true,
+                    prometheus: PrometheusConfig::default(),
                 },
                 client_history: coordinator::ClientHistoryConfig::default(),
                 query_log: coordinator::QueryLogConfig::default(),
@@ -1778,6 +1862,115 @@ pub(super) mod tests {
             (
                 "<async_insert/><async_insert/>",
                 "<async_insert> is repeated",
+            ),
+        ] {
+            let err = parse_text(&format!("<coordinator>{body}</coordinator>")).unwrap_err();
+            assert_eq!(err.error_code(), ErrorCode::ConfigurationError, "{body}");
+            assert!(err.message().contains(expected), "{body}: {err}");
+        }
+    }
+
+    #[test]
+    fn prometheus_section_parses_defaults_custom_values_and_rejects_invalid() {
+        let defaults =
+            parse_text("<coordinator><metrics><prometheus/></metrics></coordinator>").unwrap();
+        assert_eq!(
+            defaults.metrics.prometheus,
+            PrometheusConfig {
+                enabled: false,
+                host: "127.0.0.1".into(),
+                port: 24703,
+                path: "/metrics".into(),
+                require_auth: false,
+                include_tables: false,
+            }
+        );
+
+        let custom = parse_text(
+            "<coordinator>\
+               <metrics>\
+                 <collect_connections>false</collect_connections>\
+                 <prometheus>\
+                   <enabled>true</enabled>\
+                   <host>0.0.0.0</host>\
+                   <port>0</port>\
+                   <path>/custom/prom</path>\
+                   <require_auth>true</require_auth>\
+                   <include_tables>true</include_tables>\
+                 </prometheus>\
+               </metrics>\
+             </coordinator>",
+        )
+        .unwrap();
+        assert!(!custom.metrics.collect_connections);
+        assert_eq!(
+            custom.metrics.prometheus,
+            PrometheusConfig {
+                enabled: true,
+                host: "0.0.0.0".into(),
+                port: 0,
+                path: "/custom/prom".into(),
+                require_auth: true,
+                include_tables: true,
+            }
+        );
+
+        for (body, expected) in [
+            (
+                "<metrics><prometheus><path>metrics</path></prometheus></metrics>",
+                "<path> must start with '/'",
+            ),
+            (
+                "<metrics><prometheus><path>/metrics?foo=1</path></prometheus></metrics>",
+                "<path> must start with '/'",
+            ),
+            (
+                "<metrics><prometheus><path>/metrics#frag</path></prometheus></metrics>",
+                "<path> must start with '/'",
+            ),
+            (
+                "<metrics><prometheus><path>/my metrics</path></prometheus></metrics>",
+                "<path> must start with '/'",
+            ),
+            (
+                "<metrics><prometheus><port>65536</port></prometheus></metrics>",
+                "<port> must be an integer",
+            ),
+            (
+                "<metrics><prometheus><host></host></prometheus></metrics>",
+                "<host> must hold one value",
+            ),
+            (
+                "<metrics><prometheus><enabled>yes</enabled></prometheus></metrics>",
+                "<enabled> must be true or false",
+            ),
+            (
+                "<metrics><prometheus><require_auth>1</require_auth></prometheus></metrics>",
+                "<require_auth> must be true or false",
+            ),
+            (
+                "<metrics><prometheus><include_tables>0</include_tables></prometheus></metrics>",
+                "<include_tables> must be true or false",
+            ),
+            (
+                "<metrics><prometheus><unknown>1</unknown></prometheus></metrics>",
+                "unknown setting <unknown> in <prometheus>",
+            ),
+            (
+                "<metrics><prometheus><port>9100</port><port>9101</port></prometheus></metrics>",
+                "<port> is repeated",
+            ),
+            (
+                "<metrics><prometheus/><prometheus/></metrics>",
+                "<prometheus> is repeated",
+            ),
+            (
+                "<metrics><prometheus id=\"1\"/></metrics>",
+                "<prometheus> takes no attributes",
+            ),
+            (
+                "<metrics><prometheus><path attr=\"x\">/metrics</path></prometheus></metrics>",
+                "<path> takes no attributes",
             ),
         ] {
             let err = parse_text(&format!("<coordinator>{body}</coordinator>")).unwrap_err();

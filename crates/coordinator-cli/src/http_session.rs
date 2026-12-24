@@ -14,6 +14,7 @@ use coordinator::{Connection, Error, ErrorCode, SelectAccess, ServerContext};
 use coordinator_cluster::NodeCoordinator;
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -83,6 +84,7 @@ pub(crate) struct HttpSessionStore {
     nodes: Option<Arc<NodeCoordinator>>,
     config: HttpSessionsConfig,
     entries: Mutex<HashMap<String, SessionEntry>>,
+    active_sessions: AtomicUsize,
 }
 
 impl HttpSessionStore {
@@ -97,7 +99,13 @@ impl HttpSessionStore {
             nodes,
             config,
             entries: Mutex::new(HashMap::new()),
+            active_sessions: AtomicUsize::new(0),
         })
+    }
+
+    /** Number of currently tracked stateful HTTP sessions (lock-free atomic read). */
+    pub(crate) fn active_count(&self) -> usize {
+        self.active_sessions.load(Ordering::Relaxed)
     }
 
     /**
@@ -154,6 +162,7 @@ impl HttpSessionStore {
 
         let mut map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         let expired = collect_expired_locked(&mut map, now);
+        self.active_sessions.store(map.len(), Ordering::Relaxed);
 
         if let Some(entry) = map.get_mut(session_id) {
             if entry.owner != owner {
@@ -225,6 +234,7 @@ impl HttpSessionStore {
                 slot: SessionSlot::Busy,
             },
         );
+        self.active_sessions.store(map.len(), Ordering::Relaxed);
         Ok((
             SessionReservation::ReservedNew {
                 session_id: session_id.to_owned(),
@@ -326,6 +336,7 @@ impl HttpSessionStore {
         let now = Instant::now();
         let mut map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         let mut to_drop = collect_expired_locked(&mut map, now);
+        self.active_sessions.store(map.len(), Ordering::Relaxed);
 
         if let Some(entry) = map.get(session_id) {
             if entry.owner != owner {
@@ -349,6 +360,7 @@ impl HttpSessionStore {
             {
                 to_drop.push(conn);
             }
+            self.active_sessions.store(map.len(), Ordering::Relaxed);
         }
         Ok(to_drop)
     }
@@ -371,7 +383,9 @@ impl HttpSessionStore {
     pub(crate) fn take_expired(&self) -> Vec<Connection> {
         let now = Instant::now();
         let mut map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        collect_expired_locked(&mut map, now)
+        let expired = collect_expired_locked(&mut map, now);
+        self.active_sessions.store(map.len(), Ordering::Relaxed);
+        expired
     }
 
     /** Drain all idle sessions during server shutdown. */
@@ -383,6 +397,7 @@ impl HttpSessionStore {
                 to_drop.push(conn);
             }
         }
+        self.active_sessions.store(0, Ordering::Relaxed);
         to_drop
     }
 
@@ -448,6 +463,7 @@ impl HttpSessionStore {
     fn remove_entry(&self, session_id: &str) {
         let mut map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         map.remove(session_id);
+        self.active_sessions.store(map.len(), Ordering::Relaxed);
     }
 
     fn cleanup_single(&self, conn: &mut Connection) {

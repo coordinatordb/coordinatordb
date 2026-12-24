@@ -65,6 +65,7 @@ use crate::init::{CONFIG_FILE, USERS_EXAMPLE_FILE};
 use crate::log::{Level, Logger, QueryId};
 use crate::metastore::MetastoreHost;
 use crate::playground::PlaygroundManager;
+use crate::prometheus::{PrometheusServer, PrometheusState};
 use crate::protocol::{
     ClientMetadata, HELLO_FLAG_LOCAL_ONLY, HELLO_FLAG_METASTORE, HELLO_FLAG_REPLICATION,
     NodeStatusPayload, PROTOCOL_VERSION, Request, STATUS_ERROR, STATUS_OK, binary_size,
@@ -92,11 +93,11 @@ use coordinator_cluster::{
 use coordinator_fileformat::format::{InputFormat, InputKind};
 use coordinator_fileformat::input::{InputConfig, InputRecord, RecordDecoder};
 use std::io;
-use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpListener, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc as async_mpsc, oneshot};
 
 /** Bounded outgoing frame chunks buffered between a streaming SQL worker and an async TCP socket. */
@@ -223,13 +224,26 @@ fn format_storage_disks(storage: &coordinator_files::StorageConfig) -> Option<St
 pub(crate) struct Counter {
     limit: usize,
     active: Arc<AtomicUsize>,
+    rejected: Arc<AtomicU64>,
+    count_rejections_on_acquire: bool,
 }
 
 impl Counter {
-    fn new(limit: usize) -> Self {
+    pub(crate) fn new_connections(limit: usize) -> Self {
         Self {
             limit,
             active: Arc::new(AtomicUsize::new(0)),
+            rejected: Arc::new(AtomicU64::new(0)),
+            count_rejections_on_acquire: false,
+        }
+    }
+
+    pub(crate) fn new_queries(limit: usize) -> Self {
+        Self {
+            limit,
+            active: Arc::new(AtomicUsize::new(0)),
+            rejected: Arc::new(AtomicU64::new(0)),
+            count_rejections_on_acquire: true,
         }
     }
 
@@ -237,13 +251,32 @@ impl Counter {
         self.limit
     }
 
+    pub(crate) fn active(&self) -> usize {
+        self.active.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn rejected(&self) -> u64 {
+        self.rejected.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn record_rejection(&self) {
+        self.rejected.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub(crate) fn acquire(&self) -> Option<Permit> {
         if self.limit == 0 {
-            return Some(self.uncounted());
+            self.active.fetch_add(1, Ordering::AcqRel);
+            return Some(Permit {
+                active: Arc::clone(&self.active),
+                counted: true,
+            });
         }
         let mut current = self.active.load(Ordering::Acquire);
         loop {
             if current >= self.limit {
+                if self.count_rejections_on_acquire {
+                    self.record_rejection();
+                }
                 return None;
             }
             match self.active.compare_exchange_weak(
@@ -268,6 +301,51 @@ impl Counter {
         Permit {
             active: Arc::clone(&self.active),
             counted: false,
+        }
+    }
+}
+
+/** Point-in-time snapshot of authentication and authorization failures across interfaces. */
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct AuthFailureCounts {
+    pub(crate) native: u64,
+    pub(crate) http: u64,
+    pub(crate) node: u64,
+    pub(crate) prometheus: u64,
+}
+
+/** Lock-free cumulative authentication and authorization failure counters by interface. */
+#[derive(Debug, Default)]
+pub(crate) struct ServerAuthCounters {
+    native: AtomicU64,
+    http: AtomicU64,
+    node: AtomicU64,
+    prometheus: AtomicU64,
+}
+
+impl ServerAuthCounters {
+    pub(crate) fn record_native_failure(&self) {
+        self.native.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_http_failure(&self) {
+        self.http.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_node_failure(&self) {
+        self.node.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_prometheus_failure(&self) {
+        self.prometheus.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn snapshot(&self) -> AuthFailureCounts {
+        AuthFailureCounts {
+            native: self.native.load(Ordering::Relaxed),
+            http: self.http.load(Ordering::Relaxed),
+            node: self.node.load(Ordering::Relaxed),
+            prometheus: self.prometheus.load(Ordering::Relaxed),
         }
     }
 }
@@ -391,8 +469,8 @@ pub fn serve(
     };
     let max_message_size = values.native.max_message_size as usize;
     let admission = Admission {
-        connections: Counter::new(values.limits.max_clients),
-        queries: Counter::new(values.limits.max_running_queries),
+        connections: Counter::new_connections(values.limits.max_clients),
+        queries: Counter::new_queries(values.limits.max_running_queries),
     };
     let connections = Connections::new(values.metrics.collect_connections);
     if let Err(error) = listen(
@@ -403,6 +481,7 @@ pub fn serve(
         admission,
         connections,
         &values.http,
+        &values.metrics.prometheus,
         &values.security,
         &values.native.tls,
         &values.logger,
@@ -466,6 +545,87 @@ fn bind_http(config: &config::HttpConfig) -> CliResult<Option<TcpListener>> {
     Ok(Some(listener))
 }
 
+/** Return whether two listener socket addresses conflict on the same port and IP family. */
+fn addresses_collide(a: SocketAddr, b: SocketAddr) -> bool {
+    if a.port() != b.port() {
+        return false;
+    }
+    match (a.ip(), b.ip()) {
+        (IpAddr::V4(ip_a), IpAddr::V4(ip_b)) => {
+            ip_a == ip_b || ip_a.is_unspecified() || ip_b.is_unspecified()
+        }
+        (IpAddr::V6(ip_a), IpAddr::V6(ip_b)) => {
+            ip_a == ip_b || ip_a.is_unspecified() || ip_b.is_unspecified()
+        }
+        _ => false,
+    }
+}
+
+/**
+ * Bind the dedicated Prometheus `/metrics` listener independently of `<http>`.
+ *
+ * Rejects empty resolution and explicit host/port collisions against `<native>` or `<http>`
+ * before binding so misconfigurations fail fast on every OS (including macOS dual-bind cases).
+ *
+ * # Errors
+ *
+ * Returns `CONFIGURATION_ERROR` for empty resolution or listener address collisions, and
+ * `IO_ERROR` if binding the TCP socket fails.
+ */
+fn bind_prometheus(
+    config: &config::PrometheusConfig,
+    http_addr: Option<SocketAddr>,
+    native_addr: SocketAddr,
+) -> CliResult<Option<(TcpListener, SocketAddr)>> {
+    if !config.enabled {
+        return Ok(None);
+    }
+    let address = listen_address(&config.host, config.port);
+    let addresses: Vec<_> = address
+        .to_socket_addrs()
+        .map_err(|error| {
+            Error::from(error).with_context(format!(
+                "cannot resolve Prometheus metrics address {address}"
+            ))
+        })?
+        .collect();
+    if addresses.is_empty() {
+        return Err(Error::new(
+            ErrorCode::ConfigurationError,
+            format!("Prometheus metrics address {address} did not resolve to any socket addresses"),
+        ));
+    }
+    if config.port != 0 {
+        for &resolved in &addresses {
+            if addresses_collide(resolved, native_addr) {
+                return Err(Error::new(
+                    ErrorCode::ConfigurationError,
+                    format!(
+                        "Prometheus metrics listener {address} cannot share the same host and port as native listener {native_addr}"
+                    ),
+                ));
+            }
+            if let Some(http) = http_addr
+                && addresses_collide(resolved, http)
+            {
+                return Err(Error::new(
+                    ErrorCode::ConfigurationError,
+                    format!(
+                        "Prometheus metrics listener {address} cannot share the same host and port as HTTP listener {http}"
+                    ),
+                ));
+            }
+        }
+    }
+    let listener = TcpListener::bind(addresses.as_slice()).map_err(|error| {
+        Error::from(error).with_context(format!(
+            "cannot listen on Prometheus metrics address {address}"
+        ))
+    })?;
+    let bound = listener.local_addr()?;
+    Ok(Some((listener, bound)))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn listen(
     addr: &str,
@@ -475,6 +635,7 @@ fn listen(
     admission: Admission,
     connections: Arc<Connections>,
     http: &config::HttpConfig,
+    prometheus: &config::PrometheusConfig,
     security: &config::SecurityConfig,
     tls: &config::TlsConfig,
     logger: &config::LoggerConfig,
@@ -484,6 +645,10 @@ fn listen(
     config_path: Option<&Path>,
     ready: &mut Option<crate::daemon::ReadyNotifier>,
 ) -> CliResult<()> {
+    let start_time_seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64();
     APPLICATION.information(format_args!("Starting {SERVER_NAME} {VERSION}"));
     APPLICATION.information(format_args!("OS name: {}", system::os_name()));
     APPLICATION.information(format_args!(
@@ -523,11 +688,15 @@ fn listen(
     let native_tls = crate::tls::server_config(tls)?;
     let listener = TcpListener::bind(addr)
         .map_err(|error| Error::from(error).with_context(format!("cannot listen on {addr}")))?;
+    let native_address = listener.local_addr()?;
     let http_listener = bind_http(http)?;
     let http_address = http_listener
         .as_ref()
         .map(TcpListener::local_addr)
         .transpose()?;
+    let prometheus_listener = bind_prometheus(prometheus, http_address, native_address)?;
+    let prometheus_address = prometheus_listener.as_ref().map(|(_, bound)| *bound);
+    let auth_counters = Arc::new(ServerAuthCounters::default());
     let users = Arc::new(users::load(security)?);
     if users.is_empty() {
         APPLICATION.warning(format_args!(
@@ -572,6 +741,9 @@ fn listen(
     .map_err(cannot_open)?;
     _owner.ensure_system_logs().map_err(cannot_open)?;
     let context = Arc::new(_owner.server_context().map_err(cannot_open)?);
+    if prometheus_listener.is_some() {
+        context.enable_metrics();
+    }
     let open_elapsed = open_started.elapsed();
     if let Ok((databases, tables)) = context.catalog_counts() {
         APPLICATION.information(format_args!(
@@ -715,6 +887,7 @@ fn listen(
             Arc::clone(&users),
             Arc::clone(&connections),
             admission.clone(),
+            Arc::clone(&auth_counters),
             runtime.workers(),
             nodes.clone(),
             Arc::clone(&playground),
@@ -723,7 +896,26 @@ fn listen(
         )?),
         None => None,
     };
-    let native_address = listener.local_addr()?;
+    let _prometheus_server = match prometheus_listener {
+        Some((prom_listener, _)) => Some(PrometheusServer::start(
+            &runtime.handle(),
+            prom_listener,
+            Arc::new(PrometheusState {
+                context: Arc::clone(&context),
+                users: Arc::clone(&users),
+                connections: Arc::clone(&connections),
+                admission: admission.clone(),
+                auth_counters: Arc::clone(&auth_counters),
+                workers: runtime.workers(),
+                http_sessions: _http_server.as_ref().map(HttpServer::sessions),
+                path: prometheus.path.clone(),
+                require_auth: prometheus.require_auth,
+                include_tables: prometheus.include_tables,
+                start_time_seconds,
+            }),
+        )?),
+        None => None,
+    };
     listener.set_nonblocking(true)?;
     let async_listener = {
         let _enter = runtime.handle().enter();
@@ -771,6 +963,23 @@ fn listen(
         ));
         if http.playground.enabled {
             APPLICATION.information(format_args!("Playground: http://{address}/play"));
+        }
+    }
+    if let Some(address) = prometheus_address {
+        APPLICATION.information(format_args!(
+            "Listening for Prometheus metrics on http://{address}{}",
+            prometheus.path
+        ));
+        if !address.ip().is_loopback() && !prometheus.require_auth {
+            APPLICATION.warning(format_args!(
+                "Prometheus metrics listener http://{address}{} is exposed on a non-loopback address without authentication.",
+                prometheus.path
+            ));
+        }
+        if prometheus.require_auth && users.is_empty() {
+            APPLICATION.warning(format_args!(
+                "Prometheus <require_auth> is enabled, but no users.xml is configured; loopback scrapes use anonymous default access and non-loopback scrapes will be rejected."
+            ));
         }
     }
     APPLICATION.information(format_args!("Ready for connections."));
@@ -831,6 +1040,7 @@ fn listen(
             let context = Arc::clone(&context);
             let workers = Arc::clone(&workers);
             let admission = admission.clone();
+            let auth_counters = Arc::clone(&auth_counters);
             let connections = Arc::clone(&connections);
             let users = Arc::clone(&users);
             let playground = Arc::clone(&playground);
@@ -856,6 +1066,7 @@ fn listen(
                     self_secret_hash,
                     max_message_size,
                     admission,
+                    auth_counters,
                     connection_permit,
                     native_tls,
                     connections,
@@ -873,10 +1084,11 @@ fn listen(
         }
     });
 
-    // Explicit shutdown order: stop HTTP and async I/O/query workers first, drain any
+    // Explicit shutdown order: stop HTTP, Prometheus, and async I/O/query workers first, drain any
     // pending async insert buckets while the engine is still open, then flush WALs and
     // release `system-head.cdb` via `_owner`, and unlink/unlock `coordinator-db.pid` last.
     drop(_http_server);
+    drop(_prometheus_server);
     drop(runtime);
     match _owner.flush_async_insert_queue_stats(None) {
         Ok(stats) => {
@@ -1089,6 +1301,7 @@ async fn run_native_connection(
     self_secret_hash: Option<[u8; 32]>,
     max_message_size: usize,
     admission: Admission,
+    auth_counters: Arc<ServerAuthCounters>,
     mut connection_permit: Option<Permit>,
     tls: Option<Arc<rustls::ServerConfig>>,
     connections: Arc<Connections>,
@@ -1120,6 +1333,7 @@ async fn run_native_connection(
                 };
                 let permit = connection_permit.take();
                 if permit.is_none() && metastore.is_none() {
+                    admission.connections.record_rejection();
                     // Drain the client's HELLO frame before refusing and closing: closing a TCP
                     // socket while client bytes are still unread triggers RST on Linux, which can
                     // raise BrokenPipe/ConnectionReset before the client reads TOO_MANY_CONNECTIONS.
@@ -1166,7 +1380,8 @@ async fn run_native_connection(
                     self_secret_hash,
                     max_message_size,
                     permit.is_some(),
-                    admission.connections.limit,
+                    &admission.connections,
+                    &auth_counters,
                     Arc::clone(&connections),
                     Arc::clone(&users),
                     Arc::clone(&playground),
@@ -1356,7 +1571,8 @@ async fn greet_async(
     self_secret_hash: Option<[u8; 32]>,
     max_message_size: usize,
     has_connection_permit: bool,
-    connection_limit: usize,
+    connection_counter: &Counter,
+    auth_counters: &ServerAuthCounters,
     connections: Arc<Connections>,
     users: Arc<users::Users>,
     playground: Arc<PlaygroundManager>,
@@ -1406,6 +1622,7 @@ async fn greet_async(
                     let result = if verify_node_secret(&expected_hash, password) {
                         Ok(())
                     } else {
+                        auth_counters.record_node_failure();
                         Err(Error::new(ErrorCode::AccessDenied, "Invalid node secret"))
                     };
                     crate::audit::authentication(
@@ -1418,6 +1635,9 @@ async fn greet_async(
                     (result, true)
                 } else {
                     let result = users.authenticate(user, password);
+                    if result.is_err() {
+                        auth_counters.record_native_failure();
+                    }
                     crate::audit::authentication(
                         "native",
                         user,
@@ -1435,6 +1655,7 @@ async fn greet_async(
                         && !users.is_empty()
                         && !users.statement_allowed(user, Privilege::System, "system", "*")
                     {
+                        auth_counters.record_native_failure();
                         Error::new(
                             ErrorCode::AccessDenied,
                             "Inter-node metastore/replication session requires node secret or SYSTEM privilege",
@@ -1466,10 +1687,12 @@ async fn greet_async(
                             "embedded Raft metastore is not enabled on this server",
                         )
                     } else if !has_connection_permit && !authenticated_as_node {
+                        connection_counter.record_rejection();
                         Error::new(
                             ErrorCode::TooManyConnections,
                             format!(
-                                "Too many simultaneous connections. Maximum: {connection_limit}"
+                                "Too many simultaneous connections. Maximum: {}",
+                                connection_counter.limit()
                             ),
                         )
                     } else {
@@ -4740,6 +4963,114 @@ mod tests {
             Some(
                 "Storage disks: 4 configured (default [Local], nvme_2 [Local], archive_s3 [S3], cold_r2 [R2])"
             )
+        );
+    }
+
+    #[test]
+    fn addresses_collide_detects_exact_and_wildcard_overlaps() {
+        let lo4: SocketAddr = "127.0.0.1:24702".parse().unwrap();
+        let any4: SocketAddr = "0.0.0.0:24702".parse().unwrap();
+        let other4: SocketAddr = "127.0.0.2:24702".parse().unwrap();
+        let diff_port: SocketAddr = "127.0.0.1:24703".parse().unwrap();
+        let lo6: SocketAddr = "[::1]:24702".parse().unwrap();
+        let any6: SocketAddr = "[::]:24702".parse().unwrap();
+
+        assert!(addresses_collide(lo4, lo4));
+        assert!(addresses_collide(lo4, any4));
+        assert!(addresses_collide(any4, lo4));
+        assert!(addresses_collide(lo6, any6));
+        assert!(!addresses_collide(lo4, other4));
+        assert!(!addresses_collide(lo4, diff_port));
+        assert!(!addresses_collide(lo4, lo6));
+        assert!(!addresses_collide(any4, any6));
+    }
+
+    #[test]
+    fn bind_prometheus_rejects_collisions_and_skips_when_disabled() {
+        let native_addr: SocketAddr = "127.0.0.1:24700".parse().unwrap();
+        let http_addr: SocketAddr = "127.0.0.1:24702".parse().unwrap();
+
+        let disabled = config::PrometheusConfig::default();
+        assert!(
+            bind_prometheus(&disabled, Some(http_addr), native_addr)
+                .unwrap()
+                .is_none()
+        );
+
+        let collide_http = config::PrometheusConfig {
+            enabled: true,
+            host: "0.0.0.0".into(),
+            port: 24702,
+            ..config::PrometheusConfig::default()
+        };
+        let err = bind_prometheus(&collide_http, Some(http_addr), native_addr).unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::ConfigurationError);
+        assert!(err.message().contains("HTTP listener"), "{err}");
+
+        let collide_native = config::PrometheusConfig {
+            enabled: true,
+            host: "127.0.0.1".into(),
+            port: 24700,
+            ..config::PrometheusConfig::default()
+        };
+        let err = bind_prometheus(&collide_native, Some(http_addr), native_addr).unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::ConfigurationError);
+        assert!(err.message().contains("native listener"), "{err}");
+
+        let ephemeral = config::PrometheusConfig {
+            enabled: true,
+            host: "127.0.0.1".into(),
+            port: 0,
+            ..config::PrometheusConfig::default()
+        };
+        let (_listener, bound) = bind_prometheus(&ephemeral, Some(http_addr), native_addr)
+            .unwrap()
+            .expect("ephemeral Prometheus listener should bind");
+        assert_ne!(bound.port(), 0);
+    }
+
+    #[test]
+    fn admission_counters_track_active_and_rejections() {
+        let unlimited = Counter::new_queries(0);
+        assert_eq!(unlimited.active(), 0);
+        let p1 = unlimited.acquire().unwrap();
+        let p2 = unlimited.acquire().unwrap();
+        assert_eq!(unlimited.active(), 2);
+        drop(p1);
+        assert_eq!(unlimited.active(), 1);
+        drop(p2);
+        assert_eq!(unlimited.active(), 0);
+        assert_eq!(unlimited.rejected(), 0);
+
+        let bounded_queries = Counter::new_queries(1);
+        let q1 = bounded_queries.acquire().unwrap();
+        assert!(bounded_queries.acquire().is_none());
+        assert_eq!(bounded_queries.rejected(), 1);
+        drop(q1);
+
+        let bounded_conns = Counter::new_connections(1);
+        let c1 = bounded_conns.acquire().unwrap();
+        assert!(bounded_conns.acquire().is_none());
+        // Connections do not auto-increment on acquire() so Raft bypasses are not miscounted.
+        assert_eq!(bounded_conns.rejected(), 0);
+        bounded_conns.record_rejection();
+        assert_eq!(bounded_conns.rejected(), 1);
+        drop(c1);
+
+        let auth = ServerAuthCounters::default();
+        auth.record_native_failure();
+        auth.record_http_failure();
+        auth.record_http_failure();
+        auth.record_node_failure();
+        auth.record_prometheus_failure();
+        assert_eq!(
+            auth.snapshot(),
+            AuthFailureCounts {
+                native: 1,
+                http: 2,
+                node: 1,
+                prometheus: 1,
+            }
         );
     }
 }

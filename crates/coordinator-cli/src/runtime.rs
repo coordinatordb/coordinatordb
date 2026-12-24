@@ -12,9 +12,43 @@ use crate::CliResult;
 use coordinator::{Connection, Error, ErrorCode, ServerContext};
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use tokio::runtime::{Builder, Handle, Runtime};
+
+/** Point-in-time thread, busy-worker, and queue-depth snapshot for one SQL worker lane. */
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct WorkerLaneSnapshot {
+    pub threads: usize,
+    pub active: usize,
+    pub queued: usize,
+}
+
+/** Point-in-time snapshot of both main and internal SQL execution worker lanes. */
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct WorkerPoolSnapshot {
+    pub main: WorkerLaneSnapshot,
+    pub internal: WorkerLaneSnapshot,
+}
+
+/** RAII guard keeping a worker lane's `active` counter balanced even across panics. */
+struct ActiveWorkerGuard<'a>(&'a AtomicUsize);
+
+impl<'a> ActiveWorkerGuard<'a> {
+    #[inline]
+    fn enter(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(counter)
+    }
+}
+
+impl Drop for ActiveWorkerGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 type StatefulJob = Box<dyn FnOnce() + Send + 'static>;
 type StatelessJob = Box<dyn FnOnce(Result<&mut Connection, Error>) + Send + 'static>;
@@ -36,6 +70,8 @@ struct PoolQueue {
 struct PoolJobs {
     queue: Mutex<PoolQueue>,
     ready: Vec<Condvar>,
+    active: AtomicUsize,
+    queued: AtomicUsize,
 }
 
 impl PoolJobs {
@@ -48,12 +84,15 @@ impl PoolJobs {
                 closed: false,
             }),
             ready: (0..count).map(|_| Condvar::new()).collect(),
+            active: AtomicUsize::new(0),
+            queued: AtomicUsize::new(0),
         }
     }
 
     fn take(&self, id: usize) -> Option<PoolJob> {
         let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(job) = queue.pending.pop_front() {
+            self.queued.fetch_sub(1, Ordering::Relaxed);
             return Some(job);
         }
         if queue.closed {
@@ -80,6 +119,7 @@ impl PoolJobs {
             self.ready[id].notify_one();
         } else {
             queue.pending.push_back(job);
+            self.queued.fetch_add(1, Ordering::Relaxed);
         }
         Ok(())
     }
@@ -107,6 +147,7 @@ pub(crate) struct QueryWorkerPool {
     internal_jobs: Arc<PoolJobs>,
     internal_threads: Vec<thread::JoinHandle<()>>,
     worker_count: usize,
+    internal_worker_count: usize,
 }
 
 impl QueryWorkerPool {
@@ -143,6 +184,7 @@ impl QueryWorkerPool {
                         ready_tx.1.notify_one();
                     }
                     while let Some(job) = work.take(id) {
+                        let _active = ActiveWorkerGuard::enter(&work.active);
                         match job {
                             PoolJob::Stateful(task) => {
                                 let _ = catch_unwind(AssertUnwindSafe(task));
@@ -196,6 +238,7 @@ impl QueryWorkerPool {
                 .name(format!("cdb-internal-{id}"))
                 .spawn(move || {
                     while let Some(job) = work.take(id) {
+                        let _active = ActiveWorkerGuard::enter(&work.active);
                         if let PoolJob::Stateful(task) = job {
                             let _ = catch_unwind(AssertUnwindSafe(task));
                         }
@@ -223,12 +266,29 @@ impl QueryWorkerPool {
             internal_jobs,
             internal_threads,
             worker_count: count,
+            internal_worker_count: internal_count,
         }))
     }
 
     /** Number of OS worker threads in this pool. */
     pub(crate) fn worker_count(&self) -> usize {
         self.worker_count
+    }
+
+    /** Lock-free point-in-time snapshot of worker counts, active tasks, and queued depth. */
+    pub(crate) fn snapshot(&self) -> WorkerPoolSnapshot {
+        WorkerPoolSnapshot {
+            main: WorkerLaneSnapshot {
+                threads: self.worker_count,
+                active: self.jobs.active.load(Ordering::Relaxed),
+                queued: self.jobs.queued.load(Ordering::Relaxed),
+            },
+            internal: WorkerLaneSnapshot {
+                threads: self.internal_worker_count,
+                active: self.internal_jobs.active.load(Ordering::Relaxed),
+                queued: self.internal_jobs.queued.load(Ordering::Relaxed),
+            },
+        }
     }
 
     /** Enqueue a fire-and-forget stateful task (streaming jobs manage their own channels). */

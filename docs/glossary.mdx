@@ -221,6 +221,8 @@ related:
 
 **Projection**: Extra physical layout stored inside each `MergeColumns` part — either sorted by another `ORDER BY` key or pre-aggregated for a `GROUP BY` — chosen automatically by the query planner. [More info](./sql/table-engines.mdx)
 
+**Prometheus exporter (`/metrics`)**: Optional dedicated HTTP listener (default `http://127.0.0.1:24703/metrics`, disabled by default under `<metrics><prometheus>`) serving live server, query, cache, storage, transaction, and cluster telemetry in Prometheus Text Exposition Format 0.0.4 with zero overhead when disabled and optional Basic Auth (`<admin>true</admin>` or `<system>true</system>`). [More info](./operations/metrics.mdx)
+
 ## Q
 
 **QBit**: Fixed-length vector data type (`QBit(element_type, dimension[, stride])`) storing bit-transposed vector elements for fast approximate distance search (`*_distance_transposed`) without maintaining a graph index. [More info](./sql/data-types/qbit.mdx)

@@ -8,7 +8,7 @@ navigation:
 
 # Server Overview
 
-`coordinator-db serve` runs CoordinatorDB as a standalone server or cluster node over an exclusively locked data directory. A single process serves native TCP, HTTP SQL, inter-shard cluster/Raft RPCs, and the browser Playground on a shared async I/O runtime, bounded SQL worker pool, catalog, memory tracker, and background merge pool.
+`coordinator-db serve` runs CoordinatorDB as a standalone server or cluster node over an exclusively locked data directory. A single process serves native TCP, HTTP SQL, inter-shard cluster/Raft RPCs, the browser Playground, and an optional dedicated Prometheus `/metrics` exporter on a shared async I/O runtime, bounded SQL worker pool, catalog, memory tracker, and background merge pool.
 
 ## Starting the Server
 
@@ -32,14 +32,14 @@ coordinator-db --query "SELECT 1 + 1"
 
 ## Listeners
 
-| Feature | [Native TCP](./protocol.mdx) (`:24700`) | [HTTP SQL](./http-api.mdx) (`:24702/`) | [Playground](./playground.mdx) (`:24702/play`) |
-| --- | --- | --- | --- |
-| Session state (`USE`, `SET`, temp tables) | Stateful per connection | Stateless by default (or stateful via `session_id`) | Stateful per browser tab |
-| Bind address | Loopback or any interface | Loopback only (`127.0.0.1`, `::1`, `localhost`) | Served on the HTTP listener |
-| Encryption | Built-in TLS (`<native><tls>`) | [HTTPS Reverse Proxy](./reverse-proxy.mdx) | [HTTPS Reverse Proxy](./reverse-proxy.mdx) |
-| Authentication | Native credentials ([`users.xml`](../operations/security/overview.mdx)) | HTTP Basic Auth | HTTP Basic + session cookie |
-| Streaming | Binary frames | 64 KiB chunked streaming | WebSocket terminal |
-| Disable in `config.xml` | Always active | `<http><enabled>false</enabled></http>` | `<http><playground><enabled>false</enabled></playground></http>` |
+| Feature | [Native TCP](./protocol.mdx) (`:24700`) | [HTTP SQL](./http-api.mdx) (`:24702/`) | [Playground](./playground.mdx) (`:24702/play`) | [Prometheus Metrics](../operations/metrics.mdx) (`:24703/metrics`) |
+| --- | --- | --- | --- | --- |
+| Session state (`USE`, `SET`, temp tables) | Stateful per connection | Stateless by default (or stateful via `session_id`) | Stateful per browser tab | Stateless (`GET` / `HEAD` only) |
+| Bind address | Loopback or any interface | Loopback only (`127.0.0.1`, `::1`, `localhost`) | Served on the HTTP listener | Loopback by default (`127.0.0.1`); configurable |
+| Encryption | Built-in TLS (`<native><tls>`) | [HTTPS Reverse Proxy](./reverse-proxy.mdx) | [HTTPS Reverse Proxy](./reverse-proxy.mdx) | [HTTPS Reverse Proxy](./reverse-proxy.mdx) or private network |
+| Authentication | Native credentials ([`users.xml`](../operations/security/overview.mdx)) | HTTP Basic Auth | HTTP Basic + session cookie | Optional HTTP Basic Auth (`<require_auth>true</require_auth>`, admin or `<system>true</system>`) |
+| Streaming | Binary frames | 64 KiB chunked streaming | WebSocket terminal | Text Exposition Format 0.0.4 (bypasses SQL worker pool) |
+| Enable / disable in `config.xml` | Always active | `<http><enabled>false</enabled></http>` | `<http><playground><enabled>false</enabled></playground></http>` | Disabled by default (`<metrics><prometheus><enabled>true</enabled></prometheus></metrics>`) |
 
 ## Server Topics
 

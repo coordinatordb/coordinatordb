@@ -1,0 +1,355 @@
+---
+title: "Prometheus Metrics"
+description: "Expose live CoordinatorDB server, query, cache, storage, transaction, and cluster telemetry via a dedicated Prometheus /metrics HTTP exporter."
+language: en
+navigation:
+  label: "Prometheus Metrics"
+---
+
+# Prometheus Metrics
+
+CoordinatorDB includes a built-in Prometheus exporter that serves live server telemetry in [Prometheus Text Exposition Format 0.0.4](https://prometheus.io/docs/instrumenting/exposition_formats/) over a dedicated HTTP listener (`http://127.0.0.1:24703/metrics` by default).
+
+- **Disabled by default with zero overhead**: when `<metrics><prometheus><enabled>` is `false` (or omitted), no listener starts and hot-path query telemetry exits on a single atomic check with zero heap allocations.
+- **Independent of `<http>`**: the Prometheus listener runs on its own host and port, so you can expose `/metrics` even when `<http><enabled>false</enabled></http>` disables the HTTP SQL API and Playground.
+- **Responsive under heavy SQL load**: scrapes bypass SQL admission limits (`max_clients`, `max_running_queries`) and the SQL worker pool (`query_workers`), executing snapshot collection on Tokio's blocking pool so monitoring stays available during overload.
+- **Independent of `system.query_log`**: query counters, error categories, latency histograms, and I/O totals are recorded even if `<query_log><enabled>false</enabled></query_log>`.
+
+## Enabling the Exporter (`config.xml`)
+
+Add a `<prometheus>` block inside `<metrics>` in `config.xml`:
+
+```xml
+<coordinator>
+  <metrics>
+    <collect_connections>true</collect_connections>
+    <prometheus>
+      <enabled>true</enabled>
+      <host>127.0.0.1</host>
+      <port>24703</port>
+      <path>/metrics</path>
+      <require_auth>false</require_auth>
+      <include_tables>false</include_tables>
+    </prometheus>
+  </metrics>
+</coordinator>
+```
+
+Verify the endpoint with `curl`:
+
+```bash
+curl -s http://127.0.0.1:24703/metrics | head -n 30
+```
+
+### Configuration Options
+
+All options live under `<coordinator><metrics><prometheus>` and are strictly validated at startup (unknown or repeated tags, XML attributes, invalid values, or host/port collisions with `<native>` or `<http>` fail startup with `CONFIGURATION_ERROR`):
+
+| XML Tag | Default | Description |
+| --- | --- | --- |
+| `<enabled>` | `false` | Start the dedicated Prometheus HTTP exporter and enable lock-free engine query telemetry. |
+| `<host>` | `127.0.0.1` | Bind host or IP address (loopback or non-loopback; cannot collide with `<native>` or `<http>` on the same port). |
+| `<port>` | `24703` | TCP listen port (`0`–`65535`; `0` asks the OS for an ephemeral port). |
+| `<path>` | `/metrics` | Exact HTTP route path serving metrics. Must start with `/` and cannot contain whitespace, `?`, or `#`. |
+| `<require_auth>` | `false` | Require HTTP Basic Auth with `<admin>true</admin>` or `<system>true</system>` privilege from `users.xml`. |
+| `<include_tables>` | `false` | Emit per-table storage gauges (`coordinatordb_table_parts_active`, `coordinatordb_table_rows`, `coordinatordb_table_bytes`). Keep `false` on servers with thousands of tables to avoid high series cardinality. |
+
+### HTTP Endpoint Behavior
+
+| Request | Status | Headers & Behavior |
+| --- | --- | --- |
+| `GET <path>` | `200 OK` | `Content-Type: text/plain; version=0.0.4; charset=utf-8`, `Cache-Control: no-store`. Collects a live snapshot and streams Prometheus text exposition. |
+| `HEAD <path>` | `200 OK` | Same headers as `GET`, empty body (checks auth when `<require_auth>true</require_auth>` without collecting metrics). |
+| Any other method on `<path>` | `405 Method Not Allowed` | Includes `Allow: GET, HEAD`. |
+| Any other path | `404 Not Found` | Plain-text `Not Found`. |
+
+## Prometheus Scrape Configuration
+
+### Local or Sidecar Prometheus
+
+When Prometheus runs on the same host (or as a Kubernetes sidecar) scraping loopback:
+
+```yaml
+scrape_configs:
+  - job_name: "coordinatordb"
+    scrape_interval: 15s
+    metrics_path: "/metrics"
+    static_configs:
+      - targets: ["127.0.0.1:24703"]
+```
+
+### Authenticated Remote Scrape
+
+Create a dedicated least-privilege monitoring role in `users.xml` with `<system>true</system>` (no write grants required):
+
+```xml
+<coordinator>
+  <roles>
+    <role>
+      <name>metrics_reader</name>
+      <system>true</system>
+    </role>
+  </roles>
+  <users>
+    <user>
+      <name>prometheus</name>
+      <password_sha256>replace-with-sha256-hex</password_sha256>
+      <roles>
+        <role>metrics_reader</role>
+      </roles>
+    </user>
+  </users>
+</coordinator>
+```
+
+Enable `<require_auth>true</require_auth>` in `config.xml` and configure `basic_auth` in `prometheus.yml` (terminate TLS in a reverse proxy or scrape over an encrypted private network):
+
+```yaml
+scrape_configs:
+  - job_name: "coordinatordb"
+    scrape_interval: 15s
+    scheme: https
+    metrics_path: "/metrics"
+    basic_auth:
+      username: "prometheus"
+      password_file: "/etc/prometheus/secrets/coordinatordb_password"
+    static_configs:
+      - targets: ["db-1.internal:24703", "db-2.internal:24703"]
+```
+
+## Security and Access Control
+
+- **Loopback by default**: `<host>` defaults to `127.0.0.1`, keeping metrics private to the host until you explicitly bind another interface.
+- **Startup warnings**:
+  - Binding `<host>` to a non-loopback address with `<require_auth>false</require_auth>` logs a warning at startup.
+  - Enabling `<require_auth>true</require_auth>` without any configured users in `users.xml` logs a warning at startup.
+- **Fail-closed authorization when `<require_auth>true</require_auth>`**:
+  - When `users.xml` defines users, missing or invalid Basic Auth credentials return `401 Unauthorized` (`WWW-Authenticate: Basic realm="CoordinatorDB"`), and authenticated users without `<admin>true</admin>` or `<system>true</system>` return `403 Forbidden` (`ACCESS_DENIED`).
+  - When `users.xml` is empty, loopback scrapes use anonymous `default` access (matching the HTTP SQL API), while non-loopback scrapes fail closed with `401 Unauthorized` (`AUTHENTICATION_REQUIRED`).
+- **Audit logging and counters**: authentication checks on `/metrics` are written to `<security><audit_log>` with `"interface":"prometheus"`, and failed attempts increment `coordinatordb_auth_failures_total{interface="prometheus"}`.
+- **TLS**: the Prometheus listener speaks plain HTTP. For remote scraping across untrusted networks, bind `<host>127.0.0.1</host>` and terminate TLS/mTLS in a [Reverse Proxy](../server/reverse-proxy.mdx) or private service mesh.
+
+## Metric Reference
+
+All exported metrics use the `coordinatordb_` prefix.
+
+### 1. Server Build and Uptime
+
+| Metric | Type | Labels | Description |
+| --- | --- | --- | --- |
+| `coordinatordb_build_info` | Gauge | `version`, `os`, `arch` | Build and platform metadata (constant value `1`). |
+| `coordinatordb_start_time_seconds` | Gauge | — | Unix timestamp (seconds) when the server process started. |
+| `coordinatordb_uptime_seconds` | Gauge | — | Elapsed seconds since server startup. |
+
+### 2. OS Process Resources
+
+Emitted when reported by the host OS (Linux and macOS):
+
+| Metric | Type | Labels | Description |
+| --- | --- | --- | --- |
+| `coordinatordb_process_resident_memory_bytes` | Gauge | — | Resident set size (RSS) of the server process in bytes. |
+| `coordinatordb_process_cpu_user_seconds_total` | Counter | — | Cumulative user-mode CPU time in seconds. |
+| `coordinatordb_process_cpu_system_seconds_total` | Counter | — | Cumulative kernel-mode CPU time in seconds. |
+| `coordinatordb_process_cpu_seconds_total` | Counter | — | Combined user and system CPU time in seconds. |
+| `coordinatordb_process_open_fds` | Gauge | — | Open file descriptors currently held by the process. |
+| `coordinatordb_process_max_fds` | Gauge | — | Soft file descriptor limit (`RLIMIT_NOFILE`) for the process. |
+
+### 3. Tracked Memory
+
+| Metric | Type | Labels | Description |
+| --- | --- | --- | --- |
+| `coordinatordb_memory_tracked_bytes` | Gauge | — | Current memory tracked by the server `MemoryTracker` in bytes. |
+| `coordinatordb_memory_tracked_peak_bytes` | Gauge | — | Peak tracked memory since startup in bytes. |
+| `coordinatordb_memory_spillable_bytes` | Gauge | — | Currently tracked memory eligible for disk spilling in bytes. |
+| `coordinatordb_memory_limit_bytes` | Gauge | — | Configured `<limits><max_server_memory>` cap in bytes (`0` = unlimited). |
+
+### 4. Connections, Sessions, Workers, Admission, and Auth
+
+| Metric | Type | Labels | Description |
+| --- | --- | --- | --- |
+| `coordinatordb_connections_active` | Gauge | — | Currently active client connections. |
+| `coordinatordb_connections_limit` | Gauge | — | Configured `<limits><max_clients>` ceiling. |
+| `coordinatordb_connections_by_protocol` | Gauge | `protocol`, `state` | Active and idle tracked connections by protocol (`HTTP`, `TCP`) and state (`active`, `idle`). Emitted when `<metrics><collect_connections>true</collect_connections>`. |
+| `coordinatordb_http_sessions_active` | Gauge | — | Active stateful HTTP sessions (`session_id`). |
+| `coordinatordb_running_queries` | Gauge | — | SQL queries currently executing. |
+| `coordinatordb_running_queries_limit` | Gauge | — | Configured `<limits><max_running_queries>` cap (`0` = unlimited). |
+| `coordinatordb_query_workers` | Gauge | `lane` | Configured SQL worker threads (`lane="main"` or `lane="internal"`). |
+| `coordinatordb_query_workers_active` | Gauge | `lane` | Busy SQL worker threads currently executing statements. |
+| `coordinatordb_query_workers_queued` | Gauge | `lane` | Pending SQL jobs waiting in the worker queue. |
+| `coordinatordb_admission_rejections_total` | Counter | `resource` | Total requests rejected by concurrency limits (`resource="connections"` or `resource="queries"`). |
+| `coordinatordb_auth_failures_total` | Counter | `interface` | Total authentication and authorization failures (`native`, `http`, `node`, `prometheus`). |
+
+### 5. Query Execution, Errors, Latency, and Disk Spill
+
+| Metric | Type | Labels | Description |
+| --- | --- | --- | --- |
+| `coordinatordb_queries_total` | Counter | `status`, `kind`, `interface` | Completed SQL queries by `status` (`ok`, `error`, `cancelled`, `timeout`), `kind` (`select`, `insert`, `dml`, `ddl`, `tx`, `other`), and `interface` (`tcp`, `http`, `internal`). Emitted once at least one query completes. |
+| `coordinatordb_query_errors_total` | Counter | `category` | Failed SQL queries grouped by error category (`sql`, `format`, `io`, `constraint`, `server`, `resource_limit`). |
+| `coordinatordb_query_duration_seconds` | Histogram | `kind`, `interface`, `le` | Query execution duration in seconds across 14 fixed finite buckets (`0.001`, `0.005`, `0.01`, `0.025`, `0.05`, `0.1`, `0.25`, `0.5`, `1`, `2.5`, `5`, `10`, `30`, `60`, plus `+Inf`). Emitted once at least one query completes. |
+| `coordinatordb_query_rows_read_total` | Counter | — | Cumulative table rows read across completed queries. |
+| `coordinatordb_query_bytes_read_total` | Counter | — | Cumulative uncompressed bytes read across completed queries. |
+| `coordinatordb_query_rows_written_total` | Counter | — | Cumulative rows written across completed queries. |
+| `coordinatordb_query_bytes_written_total` | Counter | — | Cumulative bytes written across completed queries. |
+| `coordinatordb_spill_bytes_total` | Counter | `operator` | Cumulative bytes spilled to temporary disk files (`sort`, `sort_merge`, `aggregate`, `other`). |
+| `coordinatordb_spill_files_total` | Counter | — | Cumulative temporary spill files created during external execution. |
+
+### 6. Engine and Object-Storage Caches
+
+Engine cache metrics are emitted once a cache is initialized (`cache="part_cache"`, `cache="uncompressed_cache"`). Object-storage cache and remote I/O metrics are emitted when S3/R2 object disks with local block caching are configured:
+
+| Metric | Type | Labels | Description |
+| --- | --- | --- | --- |
+| `coordinatordb_cache_bytes` | Gauge | `cache` | Current bytes stored in engine in-memory caches. |
+| `coordinatordb_cache_capacity_bytes` | Gauge | `cache` | Configured capacity of engine in-memory caches in bytes. |
+| `coordinatordb_cache_entries` | Gauge | `cache` | Current entries in engine in-memory caches. |
+| `coordinatordb_cache_hits_total` | Counter | `cache` | Total hits in engine in-memory caches. |
+| `coordinatordb_cache_misses_total` | Counter | `cache` | Total misses in engine in-memory caches. |
+| `coordinatordb_cache_evictions_total` | Counter | `cache` | Total LRU evictions in engine in-memory caches. |
+| `coordinatordb_object_cache_bytes` | Gauge | `disk` | Current bytes in an object disk's local block cache. |
+| `coordinatordb_object_cache_capacity_bytes` | Gauge | `disk` | Configured maximum bytes for an object disk's local block cache. |
+| `coordinatordb_object_cache_entries` | Gauge | `disk` | Current entries in an object disk's local block cache. |
+| `coordinatordb_object_cache_hits_total` | Counter | `disk` | Total local block cache hits. |
+| `coordinatordb_object_cache_misses_total` | Counter | `disk` | Total local block cache misses. |
+| `coordinatordb_object_cache_evictions_total` | Counter | `disk` | Total local block cache evictions. |
+| `coordinatordb_object_cache_singleflight_dedups_total` | Counter | `disk` | Concurrent remote fetches deduplicated by single-flight. |
+| `coordinatordb_object_store_requests_total` | Counter | `disk`, `op` | Total remote object storage requests (`op="get"`, `"put"`, `"delete"`). |
+| `coordinatordb_object_store_bytes_total` | Counter | `disk`, `op` | Total bytes transferred with remote object storage (`op="get"`, `"put"`). |
+
+### 7. Storage Summary, Disks, and Optional Per-Table Metrics
+
+| Metric | Type | Labels | Description |
+| --- | --- | --- | --- |
+| `coordinatordb_databases` | Gauge | — | User databases in the catalog. |
+| `coordinatordb_tables` | Gauge | — | User tables in the catalog. |
+| `coordinatordb_parts_active` | Gauge | — | Active data parts across all user tables. |
+| `coordinatordb_parts_inactive` | Gauge | — | Inactive data parts awaiting cleanup across all user tables. |
+| `coordinatordb_storage_rows` | Gauge | — | Total stored rows across active user tables. |
+| `coordinatordb_storage_bytes` | Gauge | — | Total bytes on disk across active user tables. |
+| `coordinatordb_disk_total_bytes` | Gauge | `disk`, `type` | Total capacity of each configured disk (`type` is `local`, `object_storage`, or `ram`). |
+| `coordinatordb_disk_free_bytes` | Gauge | `disk`, `type` | Free space on each configured disk in bytes. |
+| `coordinatordb_disk_available` | Gauge | `disk`, `type` | `1` if the disk is healthy and writable, `0` if failed or read-only. |
+| `coordinatordb_disk_failed` | Gauge | `disk`, `type` | `1` if the disk is marked failed, `0` if healthy. |
+| `coordinatordb_table_parts_active` | Gauge | `database`, `table` | Active data parts per user table (emitted only when `<include_tables>true</include_tables>`). |
+| `coordinatordb_table_rows` | Gauge | `database`, `table` | Stored rows per user table (emitted only when `<include_tables>true</include_tables>`). |
+| `coordinatordb_table_bytes` | Gauge | `database`, `table` | Bytes on disk per user table (emitted only when `<include_tables>true</include_tables>`). |
+
+### 8. Background Maintenance Pool
+
+| Metric | Type | Labels | Description |
+| --- | --- | --- | --- |
+| `coordinatordb_maintenance_workers` | Gauge | — | Configured worker threads in `<background><threads>`. |
+| `coordinatordb_maintenance_tasks_active` | Gauge | — | Background merge, mutation, or TTL tasks currently executing. |
+| `coordinatordb_maintenance_tasks_queued` | Gauge | — | Maintenance tasks queued for immediate or delayed execution. |
+| `coordinatordb_maintenance_tasks_completed_total` | Counter | — | Cumulative background maintenance tasks completed successfully. |
+| `coordinatordb_maintenance_tasks_failed_total` | Counter | — | Cumulative background maintenance tasks that failed. |
+
+### 9. Asynchronous Insert Queue
+
+| Metric | Type | Labels | Description |
+| --- | --- | --- | --- |
+| `coordinatordb_async_insert_enabled` | Gauge | — | `1` if `<async_insert><enabled>` is `true`, otherwise `0`. |
+| `coordinatordb_async_insert_active_buckets` | Gauge | — | Active async insert buckets currently collecting, queued, or flushing. |
+| `coordinatordb_async_insert_queued_rows` | Gauge | — | Rows currently buffered in the async insert queue. |
+| `coordinatordb_async_insert_queued_bytes` | Gauge | — | Bytes currently buffered in the async insert queue. |
+| `coordinatordb_async_insert_memory_limit_bytes` | Gauge | — | Configured `<async_insert><max_queue_memory>` cap in bytes. |
+| `coordinatordb_async_insert_flushed_buckets_total` | Counter | `status` | Flushed async insert buckets by outcome (`status="ok"` or `status="failed"`). |
+| `coordinatordb_async_insert_flushed_rows_total` | Counter | — | Cumulative rows flushed from the async insert queue. |
+| `coordinatordb_async_insert_flushed_bytes_total` | Counter | — | Cumulative bytes flushed from the async insert queue. |
+
+### 10. System Log Buffers
+
+| Metric | Type | Labels | Description |
+| --- | --- | --- | --- |
+| `coordinatordb_system_log_buffered_rows` | Gauge | `log` | Rows currently buffered in RAM (`log="query_log"` or `log="client_history"`). |
+| `coordinatordb_system_log_dropped_rows_total` | Counter | `log` | Rows dropped because the in-memory log buffer hit capacity. |
+| `coordinatordb_system_log_flushed_rows_total` | Counter | `log` | Cumulative rows flushed to persistent system log tables. |
+| `coordinatordb_system_log_flush_errors_total` | Counter | `log` | Cumulative failed background flush attempts. |
+
+### 11. Mutations and Refreshable Materialized Views
+
+| Metric | Type | Labels | Description |
+| --- | --- | --- | --- |
+| `coordinatordb_mutations_active` | Gauge | — | Unfinished `CHANGE TABLE` mutations across all user tables. |
+| `coordinatordb_mutations_pending_parts` | Gauge | — | Total data parts still pending across active mutations. |
+| `coordinatordb_mutations_failed` | Gauge | — | Unfinished mutations that have recorded at least one failure. |
+| `coordinatordb_mv_refreshes_by_status` | Gauge | `status` | Refreshable materialized views grouped by status (`scheduled`, `running`, `paused`, `failed`, `idle`). |
+| `coordinatordb_mv_refreshes_total` | Counter | — | Cumulative completed refresh executions. |
+| `coordinatordb_mv_refresh_retries_total` | Counter | — | Cumulative refresh retry attempts. |
+
+### 12. Local MVCC and Distributed 2PC Transactions
+
+| Metric | Type | Labels | Description |
+| --- | --- | --- | --- |
+| `coordinatordb_transactions_active` | Gauge | — | Currently active local MVCC transactions. |
+| `coordinatordb_transactions_oldest_age_seconds` | Gauge | — | Age in seconds of the oldest active local MVCC transaction (`0` when none are active). |
+| `coordinatordb_distributed_transactions_active` | Gauge | — | Currently active distributed 2PC transactions. |
+| `coordinatordb_distributed_transactions_in_doubt` | Gauge | — | Prepared distributed transactions awaiting coordinator reconciliation. |
+
+### 13. Cluster, Replication, and Raft Metastore
+
+Emitted only on clustered or replicated servers where live node, replication, or metastore state is present:
+
+| Metric | Type | Labels | Description |
+| --- | --- | --- | --- |
+| `coordinatordb_cluster_node_alive` | Gauge | `shard`, `node`, `role` | `1` when the cluster node is reported alive, `0` when unreachable. |
+| `coordinatordb_cluster_node_readonly` | Gauge | `shard`, `node`, `role` | `1` when the node is in read-only mode, `0` when writable. |
+| `coordinatordb_cluster_node_consecutive_failures` | Gauge | `shard`, `node`, `role` | Consecutive health-check failures observed for the node. |
+| `coordinatordb_replication_lag_lsn` | Gauge | `shard`, `peer`, `role` | Replication lag in LSN entries between head and applied LSN. |
+| `coordinatordb_replication_lag_seconds` | Gauge | `shard`, `peer`, `role` | Replication lag in seconds for a shard peer. |
+| `coordinatordb_replication_paused` | Gauge | `shard`, `peer`, `role` | `1` when replication streaming is paused, `0` when active. |
+| `coordinatordb_replication_bytes_sent_total` | Counter | `shard`, `peer`, `role` | Cumulative replication bytes transmitted to the peer. |
+| `coordinatordb_metastore_is_leader` | Gauge | `node` | `1` if this Raft metastore node is the current leader, `0` otherwise. |
+| `coordinatordb_metastore_term` | Gauge | `node` | Current Raft consensus term. |
+| `coordinatordb_metastore_commit_index` | Gauge | `node` | Highest committed Raft log index. |
+| `coordinatordb_metastore_last_log_index` | Gauge | `node` | Last Raft log index written on this node. |
+| `coordinatordb_metastore_catalog_version` | Gauge | `node`, `stage` | Cluster catalog version (`stage="applied"` and `stage="committed"`). |
+| `coordinatordb_metastore_quorum_healthy` | Gauge | `node` | `1` when the Raft metastore quorum is healthy, `0` when degraded. |
+
+## Example PromQL Queries
+
+Query throughput (QPS) by kind and outcome:
+
+```promql
+sum by (kind, status) (rate(coordinatordb_queries_total[5m]))
+```
+
+P95 `SELECT` latency in seconds:
+
+```promql
+histogram_quantile(
+  0.95,
+  sum by (le) (rate(coordinatordb_query_duration_seconds_bucket{kind="select"}[5m]))
+)
+```
+
+Error rate by error category:
+
+```promql
+sum by (category) (rate(coordinatordb_query_errors_total[5m]))
+```
+
+Local disk free percentage:
+
+```promql
+100 * coordinatordb_disk_free_bytes{type="local"} / coordinatordb_disk_total_bytes{type="local"}
+```
+
+Part cache hit ratio:
+
+```promql
+rate(coordinatordb_cache_hits_total{cache="part_cache"}[5m])
+/
+clamp_min(
+  rate(coordinatordb_cache_hits_total{cache="part_cache"}[5m])
+  + rate(coordinatordb_cache_misses_total{cache="part_cache"}[5m]),
+  1e-9
+)
+```
+
+## See Also
+
+- [Logging & Audit](./logging.mdx)
+- [Monitor CoordinatorDB with System Tables](../guides/security/monitor-coordinatordb-with-system-tables.mdx)
+- [Run CoordinatorDB in Production](../guides/security/run-coordinatordb-in-production.mdx)
+- [Security Overview](./security/overview.mdx)
+- [Server Setup](../server/setup.mdx)

@@ -38,7 +38,9 @@ use coordinator_catalog::{Capabilities, Capability, IndexDef, TableDef};
 use coordinator_files::FileStore;
 use coordinator_memory::MemoryTracker;
 use coordinator_sql::{Literal, NumberLiteral, NumberValue, Setting, StorageClause};
-use coordinator_storage::{EngineState, ReadCtx, StorageEngine, StorageTable, readonly_setting};
+use coordinator_storage::{
+    EngineCacheStats, EngineState, ReadCtx, StorageEngine, StorageTable, readonly_setting,
+};
 use coordinator_types::{Error, ErrorCode, Result};
 
 pub use cache::PART_CACHE_BYTES;
@@ -502,6 +504,24 @@ impl StorageEngine for MergeColumnsEngine {
         table_id: u128,
     ) -> Result<Vec<coordinator_replication::PartRef>> {
         replication::active_parts_snapshot(files, table_id)
+    }
+
+    fn cache_stats(&self, files: &dyn FileStore) -> Vec<EngineCacheStats> {
+        if let Some(cache) = files.caches().try_get::<PartCache>() {
+            return cache.stats_snapshot();
+        }
+        vec![
+            EngineCacheStats {
+                name: "part_cache",
+                capacity_bytes: self.part_cache_bytes.saturating_mul(2) as u64,
+                ..EngineCacheStats::default()
+            },
+            EngineCacheStats {
+                name: "uncompressed_cache",
+                capacity_bytes: self.uncompressed_cache_bytes as u64,
+                ..EngineCacheStats::default()
+            },
+        ]
     }
 }
 

@@ -131,12 +131,12 @@ impl SqlEngine {
             }
             inner
         };
-        if let (Some(log), Some(logs)) = (query_log, self.system_logs.as_ref()) {
+        if let Some(log) = query_log {
             let outcome = match &res {
                 Ok(()) => Ok(()),
                 Err(error) => Err(error),
             };
-            log.finish(logs, &self.rt, outcome);
+            log.finish(self.system_logs.as_ref(), &self.metrics, &self.rt, outcome);
         }
         res
     }
@@ -340,16 +340,19 @@ impl SqlEngine {
             (Err(error), _) => Err(error),
             (Ok(_), Err(error)) => Err(error),
         };
-        if let (Some(mut log), Some(logs)) =
-            (self.active_query_log.take(), self.system_logs.as_ref())
-        {
+        if let Some(mut log) = self.active_query_log.take() {
             match &final_result {
                 Ok(Some(qr)) => {
                     log.add_query_result(qr);
-                    log.finish(logs, &self.rt, Ok(()));
+                    log.finish(self.system_logs.as_ref(), &self.metrics, &self.rt, Ok(()));
                 }
-                Ok(None) => log.finish(logs, &self.rt, Ok(())),
-                Err(error) => log.finish(logs, &self.rt, Err(error)),
+                Ok(None) => log.finish(self.system_logs.as_ref(), &self.metrics, &self.rt, Ok(())),
+                Err(error) => log.finish(
+                    self.system_logs.as_ref(),
+                    &self.metrics,
+                    &self.rt,
+                    Err(error),
+                ),
             }
         }
         final_result

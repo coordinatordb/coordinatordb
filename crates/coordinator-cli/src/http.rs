@@ -25,7 +25,8 @@ use crate::playground::{
 };
 use crate::runtime::QueryWorkerPool;
 use crate::server::{
-    Admission, EXECUTE_QUERY, InsertDecoder, Permit, append_insert_rows, flush_insert_rows,
+    Admission, EXECUTE_QUERY, InsertDecoder, Permit, ServerAuthCounters, append_insert_rows,
+    flush_insert_rows,
 };
 use crate::summary::summary;
 use crate::users::Users;
@@ -74,6 +75,7 @@ struct HttpState {
     users: Arc<Users>,
     connections: Arc<Connections>,
     admission: Admission,
+    auth_counters: Arc<ServerAuthCounters>,
     workers: Arc<QueryWorkerPool>,
     nodes: Option<Arc<NodeCoordinator>>,
     sessions: Arc<HttpSessionStore>,
@@ -98,6 +100,7 @@ impl Drop for RequestResources {
 pub(crate) struct HttpServer {
     shutdown: Option<oneshot::Sender<()>>,
     reaper_shutdown: Option<oneshot::Sender<()>>,
+    sessions: Arc<HttpSessionStore>,
 }
 
 impl HttpServer {
@@ -117,6 +120,7 @@ impl HttpServer {
         users: Arc<Users>,
         connections: Arc<Connections>,
         admission: Admission,
+        auth_counters: Arc<ServerAuthCounters>,
         workers: Arc<QueryWorkerPool>,
         nodes: Option<Arc<NodeCoordinator>>,
         playground_sessions: Arc<PlaygroundManager>,
@@ -136,9 +140,10 @@ impl HttpServer {
             users,
             connections,
             admission,
+            auth_counters,
             workers,
             nodes,
-            sessions,
+            sessions: Arc::clone(&sessions),
             playground: playground_sessions,
             local,
         });
@@ -205,7 +210,13 @@ impl HttpServer {
         Ok(Self {
             shutdown: Some(shutdown),
             reaper_shutdown: Some(reaper_shutdown),
+            sessions,
         })
+    }
+
+    /** Shared stateful HTTP session store for observability counters. */
+    pub(crate) fn sessions(&self) -> Arc<HttpSessionStore> {
+        Arc::clone(&self.sessions)
     }
 }
 
@@ -340,9 +351,11 @@ async fn authenticate_playground_terminal(
     next: Next,
 ) -> Response {
     let Some(token) = session_token(request.headers()).map(str::to_owned) else {
+        state.auth_counters.record_http_failure();
         return text_response(StatusCode::UNAUTHORIZED, "Playground session required\n");
     };
     let Some(session) = state.playground.authorize(&id, &token) else {
+        state.auth_counters.record_http_failure();
         return text_response(StatusCode::UNAUTHORIZED, "Playground session expired\n");
     };
     request
@@ -2502,9 +2515,10 @@ async fn authenticate(
             password: String::new(),
         }
     } else {
-        match authenticate_user(&state.users, request.headers(), &peer.to_string()) {
+        match authenticate_user(&state.users, request.headers(), &peer.to_string(), "http") {
             Ok(credentials) => credentials,
             Err(error) => {
+                state.auth_counters.record_http_failure();
                 return error_response(&peer.to_string(), StatusCode::UNAUTHORIZED, error, true);
             }
         }
@@ -2514,6 +2528,7 @@ async fn authenticate(
         state.admission.connections.uncounted()
     } else {
         let Some(permit) = state.admission.connections.acquire() else {
+            state.admission.connections.record_rejection();
             let error = Error::new(
                 ErrorCode::TooManyConnections,
                 format!(
@@ -2564,10 +2579,11 @@ async fn authenticate(
 }
 
 /** Verify one Authorization header; URL parameters are never a credential source. */
-fn authenticate_user(
+pub(crate) fn authenticate_user(
     users: &Users,
     headers: &HeaderMap,
     peer: &str,
+    interface: &str,
 ) -> Result<ConsoleCredentials, Error> {
     let required = || {
         Error::new(
@@ -2596,7 +2612,7 @@ fn authenticate_user(
     let (username, password) = decoded.split_once(':').ok_or_else(failed)?;
     let authentication = users.authenticate(username, password);
     crate::audit::authentication(
-        "http",
+        interface,
         username,
         peer,
         authentication.is_ok(),

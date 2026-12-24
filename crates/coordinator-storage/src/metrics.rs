@@ -11,6 +11,44 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /**
+ * Engine-neutral point-in-time snapshot of one in-memory storage engine cache.
+ *
+ * # Examples
+ *
+ * ```
+ * use coordinator_storage::EngineCacheStats;
+ *
+ * let stats = EngineCacheStats {
+ *     name: "part_cache",
+ *     capacity_bytes: 64 << 20,
+ *     used_bytes: 4096,
+ *     entries: 3,
+ *     hits: 10,
+ *     misses: 3,
+ *     evictions: 0,
+ * };
+ * assert_eq!(stats.name, "part_cache");
+ * ```
+ */
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EngineCacheStats {
+    /** Canonical cache identifier (for example `"part_cache"` or `"uncompressed_cache"`). */
+    pub name: &'static str,
+    /** Configured maximum capacity of the cache in bytes. */
+    pub capacity_bytes: u64,
+    /** Current bytes retained by cached entries. */
+    pub used_bytes: u64,
+    /** Current number of entries stored in the cache. */
+    pub entries: u64,
+    /** Cumulative cache hits. */
+    pub hits: u64,
+    /** Cumulative cache misses. */
+    pub misses: u64,
+    /** Cumulative LRU capacity evictions. */
+    pub evictions: u64,
+}
+
+/**
  * Shared, lock-free per-scan telemetry counters populated by storage engines when
  * [`crate::ScanRequest::metrics`] is `Some`.
  *

@@ -89,7 +89,7 @@ Example records:
 | `timestamp_ns` | All | Unix time in nanoseconds. |
 | `event` | Login | `"authentication"`. |
 | `query_id` | Query | Query UUID matching server logs. |
-| `interface` | All | `"native"` or `"http"`. |
+| `interface` | All | `"native"`, `"http"`, or `"prometheus"`. |
 | `user` | All | Username. |
 | `peer` | All | Client `IP:port`. |
 | `statement` | Query | Statement kind (for example `Select`, `Insert`, `Create`, `Drop`). |
@@ -121,3 +121,5 @@ Configure buffering, retention, slow-query filtering, and memory bounds under `<
 ```
 
 See [Monitor CoordinatorDB with System Tables](../guides/security/monitor-coordinatordb-with-system-tables.mdx#persistent-query-history-systemquery_log) for the full 29-column schema, example queries, and RBAC rules.
+
+For pull-based time-series monitoring and alerting (query latency histograms, memory, caches, disks, transactions, and cluster health), enable the dedicated [Prometheus `/metrics` Exporter](./metrics.mdx). Prometheus query telemetry operates independently of `<query_log><enabled>`.

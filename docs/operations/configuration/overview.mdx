@@ -158,7 +158,7 @@ All server-wide settings live under `<coordinator>` in `config.xml` (unknown tag
 | `<limits>` | `<max_server_memory>`, `<max_clients>`, `<max_running_queries>`, `<max_query_time_sec>`, `<max_sort_memory>`, `<max_group_by_memory>`, `<io_threads>`, `<query_workers>` | [Limits](../limits.mdx), [Server Setup](../../server/setup.mdx) |
 | `<cache>` | `<part_cache_size>` (`64M`), `<uncompressed_cache_size>` (`0`) | [Out-of-Memory](../performance/out-of-memory.mdx) |
 | `<background>` | `<threads>` (`16`), `<tasks_per_thread>` (`2`) | [Server Setup](../../server/setup.mdx) |
-| `<metrics>` | `<collect_connections>` (`true`) | [Server Setup](../../server/setup.mdx) |
+| `<metrics>` | `<collect_connections>` (`true`), `<prometheus><enabled>` (`false`), `<host>` (`127.0.0.1`), `<port>` (`24703`), `<path>` (`/metrics`), `<require_auth>` (`false`), `<include_tables>` (`false`) | [Prometheus Metrics](../metrics.mdx), [Server Setup](../../server/setup.mdx) |
 | `<client_history>` | `<enabled>`, `<flush_interval_ms>`, `<flush_batch_size>`, `<ttl_days>`, `<max_entries_per_user>` | [CLI Editing](../../clients/cli/editing.mdx) |
 | `<query_log>` | `<enabled>`, `<flush_interval_ms>`, `<flush_batch_size>`, `<max_buffer_rows>`, `<ttl_days>`, `<min_duration_ms>`, `<log_internal_queries>`, `<max_query_text_bytes>` | [Monitor with System Tables](../../guides/security/monitor-coordinatordb-with-system-tables.mdx#persistent-query-history-systemquery_log) |
 | `<async_insert>` | `<enabled>`, `<wait_for_async_insert>`, `<wait_for_async_insert_timeout_sec>`, `<max_data_size>`, `<busy_timeout_ms>`, `<stale_timeout_ms>`, `<max_queue_memory>` (`256M`), `<max_concurrent_flushes>` (`4`), `<history_size>` (`1024`) | [Asynchronous Inserts](../async-inserts.mdx) |

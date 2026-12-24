@@ -22,7 +22,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -484,6 +484,12 @@ pub(crate) struct AsyncInsertQueue {
     space_available: Condvar,
     flush_idle: Condvar,
     has_pending: AtomicBool,
+    flushed_buckets_ok: AtomicU64,
+    flushed_buckets_failed: AtomicU64,
+    flushed_rows: AtomicU64,
+    flushed_bytes: AtomicU64,
+    queue_full_errors: AtomicU64,
+    timeout_errors: AtomicU64,
 }
 
 impl AsyncInsertQueue {
@@ -496,6 +502,12 @@ impl AsyncInsertQueue {
             space_available: Condvar::new(),
             flush_idle: Condvar::new(),
             has_pending: AtomicBool::new(false),
+            flushed_buckets_ok: AtomicU64::new(0),
+            flushed_buckets_failed: AtomicU64::new(0),
+            flushed_rows: AtomicU64::new(0),
+            flushed_bytes: AtomicU64::new(0),
+            queue_full_errors: AtomicU64::new(0),
+            timeout_errors: AtomicU64::new(0),
         }
     }
 
@@ -674,6 +686,42 @@ impl AsyncInsertService {
         self.queue.has_pending.load(Ordering::Acquire)
     }
 
+    /** Capture a point-in-time metrics snapshot for the async insert queue. */
+    pub(crate) fn metrics_snapshot(&self) -> crate::metrics::AsyncInsertMetricsSnapshot {
+        let (collecting_buckets, flushing_buckets, queued_rows, queued_bytes) = {
+            let state = self.queue.lock_state();
+            let collecting_buckets = state.collecting.len() as u64;
+            let flushing_buckets = state.flushing.len() as u64;
+            let mut rows = 0u64;
+            let mut bytes = 0u64;
+            for bucket in state.collecting.values() {
+                rows = rows.saturating_add(bucket.total_rows);
+                bytes = bytes.saturating_add(bucket.total_bytes);
+            }
+            for bucket in state.flushing.values() {
+                rows = rows.saturating_add(bucket.rows);
+                bytes = bytes.saturating_add(bucket.bytes);
+            }
+            (collecting_buckets, flushing_buckets, rows, bytes)
+        };
+        crate::metrics::AsyncInsertMetricsSnapshot {
+            enabled: self.queue.config.enabled,
+            active_buckets: collecting_buckets.saturating_add(flushing_buckets),
+            collecting_buckets,
+            flushing_buckets,
+            queued_rows,
+            queued_bytes,
+            memory_used_bytes: self.queue.memory.used(),
+            memory_limit_bytes: self.queue.config.max_queue_memory,
+            flushed_buckets_ok: self.queue.flushed_buckets_ok.load(Ordering::Relaxed),
+            flushed_buckets_failed: self.queue.flushed_buckets_failed.load(Ordering::Relaxed),
+            flushed_rows: self.queue.flushed_rows.load(Ordering::Relaxed),
+            flushed_bytes: self.queue.flushed_bytes.load(Ordering::Relaxed),
+            queue_full_errors: self.queue.queue_full_errors.load(Ordering::Relaxed),
+            timeout_errors: self.queue.timeout_errors.load(Ordering::Relaxed),
+        }
+    }
+
     /**
      * Enqueue a validated canonical `Block` into the matching `CollectingBucket`, enforcing
      * queue/server memory limits with backpressure, and optionally block until the bucket
@@ -699,8 +747,13 @@ impl AsyncInsertService {
             None
         };
         let waiter = self.submit_enqueued(req, wait_deadline, rt)?;
-        if let Some(slot) = waiter {
-            wait_on_slot(&slot, wait_deadline, wait_timeout_sec, rt)?;
+        if let Some(slot) = waiter
+            && let Err(err) = wait_on_slot(&slot, wait_deadline, wait_timeout_sec, rt)
+        {
+            if err.error_code() == ErrorCode::AsyncInsertTimeout {
+                self.queue.timeout_errors.fetch_add(1, Ordering::Relaxed);
+            }
+            return Err(err);
         }
         Ok(())
     }
@@ -827,6 +880,7 @@ impl AsyncInsertService {
             return Ok(reservation);
         }
         if block_bytes > self.queue.config.max_queue_memory {
+            self.queue.queue_full_errors.fetch_add(1, Ordering::Relaxed);
             return Err(Error::new(
                 ErrorCode::AsyncInsertQueueFull,
                 format!(
@@ -841,6 +895,7 @@ impl AsyncInsertService {
             if let Some(dl) = wait_deadline
                 && Instant::now() >= dl
             {
+                self.queue.timeout_errors.fetch_add(1, Ordering::Relaxed);
                 return Err(Error::new(
                     ErrorCode::AsyncInsertTimeout,
                     format!(
@@ -878,6 +933,7 @@ impl AsyncInsertService {
                     }
 
                     if !wait_for_async_insert || !any_in_flight {
+                        self.queue.queue_full_errors.fetch_add(1, Ordering::Relaxed);
                         return Err(Error::new(
                             ErrorCode::AsyncInsertQueueFull,
                             format!(
@@ -1346,6 +1402,9 @@ impl AsyncInsertService {
             );
             self.queue.sync_pending_flag(&state);
         }
+        self.queue
+            .flushed_buckets_failed
+            .fetch_add(1, Ordering::Relaxed);
         self.queue.space_available.notify_all();
         self.queue.flush_idle.notify_all();
         for waiter in waiters.into_iter().flatten() {
@@ -1385,6 +1444,9 @@ impl AsyncInsertService {
         impl Drop for FlushPanicGuard<'_> {
             fn drop(&mut self) {
                 if !self.committed {
+                    self.queue
+                        .flushed_buckets_failed
+                        .fetch_add(1, Ordering::Relaxed);
                     let mut state = self.queue.lock_state();
                     state.remove_flushing(self.bucket_id, self.table_id);
                     self.queue.sync_pending_flag(&state);
@@ -1427,6 +1489,21 @@ impl AsyncInsertService {
             .iter()
             .find_map(|res| res.as_ref().err().cloned());
         let all_ok = first_error.is_none();
+        if all_ok {
+            self.queue
+                .flushed_buckets_ok
+                .fetch_add(1, Ordering::Relaxed);
+            self.queue
+                .flushed_rows
+                .fetch_add(total_rows, Ordering::Relaxed);
+            self.queue
+                .flushed_bytes
+                .fetch_add(total_bytes, Ordering::Relaxed);
+        } else {
+            self.queue
+                .flushed_buckets_failed
+                .fetch_add(1, Ordering::Relaxed);
+        }
         let outcome = match first_error {
             None => BucketOutcome::Completed,
             Some(err) => BucketOutcome::Failed {

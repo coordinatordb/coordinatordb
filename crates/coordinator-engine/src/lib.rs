@@ -15,6 +15,7 @@ mod ddl;
 mod dispatch;
 mod engine;
 mod memory;
+mod metrics;
 mod mv_refresh;
 mod object_storage;
 mod optimize;
@@ -43,8 +44,15 @@ pub use context::{
 pub use coordinator_functions::ObjectStorageKind;
 pub use coordinator_object_store::ObjectConnectionRegistry;
 pub use coordinator_storage::{
-    DistributedTableProvider, EngineRegistry, ExchangeSource, ReplicationBootstrapMode,
-    TableStatsSnapshot,
+    DistributedTableProvider, EngineCacheStats, EngineRegistry, ExchangeSource,
+    ReplicationBootstrapMode, TableStatsSnapshot,
+};
+pub use metrics::{
+    AsyncInsertMetricsSnapshot, ClusterMetricsSnapshot, MaintenanceMetricsSnapshot,
+    MemoryMetricsSnapshot, MvRefreshMetricsSnapshot, QUERY_DURATION_BUCKETS_SEC, QueryCountKey,
+    QueryHistogramSnapshot, QueryMetricsSnapshot, RunningQueriesSnapshot, SpillBytesSnapshot,
+    StorageMetricsSnapshot, SystemLogBufferSnapshot, SystemLogMetricsSnapshot, TableStorageMetric,
+    TransactionMetricsSnapshot,
 };
 pub use object_storage::EngineObjectStorage;
 pub use registry::{builtin_registry, builtin_registry_with_config};
@@ -81,9 +89,9 @@ pub use coordinator_plan::{Plan, Planner};
 pub use coordinator_sql::{Expr, Setting, Statement, StatementPrefix, TableFunctionArg, parse};
 pub use coordinator_system::{
     ClientInfo, ConnectionSource, DistributedTransactionSource, INTERFACE_HTTP, INTERFACE_TCP,
-    MetastoreSource, NodeSource, QueryCancellation, QueryId, ReplicationSource, SystemConnection,
-    SystemDistributedTransaction, SystemMetastore, SystemNode, SystemReplicationStatus, hostname,
-    thread_id,
+    MetastoreSource, NodeSource, ProcessMetrics, QueryCancellation, QueryId, ReplicationSource,
+    SystemConnection, SystemDistributedTransaction, SystemMetastore, SystemNode,
+    SystemReplicationStatus, hostname, open_file_limit, process_metrics, thread_id,
 };
 pub use coordinator_types::{ParamValue, QueryParams};
 pub use stream::{QueryStream, StreamBatch, StreamBlock, StreamMetadata};

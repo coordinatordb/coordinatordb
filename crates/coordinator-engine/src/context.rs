@@ -2,6 +2,13 @@
 
 use crate::async_insert::AsyncInsertService;
 use crate::engine::SqlEngine;
+use crate::metrics::{
+    AsyncInsertMetricsSnapshot, ClusterMetricsSnapshot, EngineCacheStats,
+    MaintenanceMetricsSnapshot, MemoryMetricsSnapshot, MetricErrorCategory, MetricInterface,
+    MetricQueryKind, MetricQueryStatus, MvRefreshMetricsSnapshot, QueryMetrics,
+    QueryMetricsSnapshot, RunningQueriesSnapshot, StorageMetricsSnapshot, SystemLogMetricsSnapshot,
+    TableStorageMetric, TransactionMetricsSnapshot,
+};
 use crate::system_logs::SystemLogService;
 use coordinator_catalog::{
     AtomicCatalog, Catalog, SequenceStateStore, TableDef, encode_filename,
@@ -12,7 +19,7 @@ use coordinator_files::{FileStore, QueryIo};
 use coordinator_plan::QueryPlanner;
 use coordinator_replication::{PartRef, ReplicationHookSlot};
 use coordinator_sql::{Layout, format_create_table, quote_identifier};
-use coordinator_storage::{EngineRegistry, ReplicationBootstrapMode};
+use coordinator_storage::{EngineRegistry, ReplicationBootstrapMode, StorageSession};
 use coordinator_system::{
     ConnectionSource, DistributedTransactionSource, MetastoreSource, NodeSource, ReplicationSource,
     SystemDistributedTransaction, SystemMetastore, SystemNode, SystemReplicationStatus,
@@ -262,6 +269,7 @@ pub(crate) struct Shared {
     pub(crate) object_storage: Arc<crate::object_storage::EngineObjectStorage>,
     pub(crate) block_private_url_networks: bool,
     pub(crate) started_at: std::time::Instant,
+    pub(crate) metrics: Arc<QueryMetrics>,
 }
 
 impl Drop for Shared {
@@ -313,6 +321,7 @@ impl ServerContext {
                 object_storage: Arc::clone(&engine.object_storage),
                 block_private_url_networks: engine.block_private_url_networks,
                 started_at: engine.rt.server_started_at(),
+                metrics: Arc::clone(&engine.metrics),
             }),
         }
     }
@@ -329,7 +338,7 @@ impl ServerContext {
 
     /**
      * Record a pre-execution request error (for example, an HTTP parse failure rejected
-     * before acquiring a query worker) directly into `system.query_log`.
+     * before acquiring a query worker) directly into runtime telemetry and `system.query_log`.
      */
     pub fn record_query_log_error(
         &self,
@@ -340,6 +349,21 @@ impl ServerContext {
         statement_kind: &'static str,
         error: &coordinator_types::Error,
     ) {
+        if self.shared.metrics.is_enabled() {
+            self.shared.metrics.record_completed(
+                MetricQueryKind::from_statement_kind(statement_kind),
+                MetricInterface::from_client_interface(client.interface),
+                MetricQueryStatus::from_error(error),
+                Some(MetricErrorCategory::from_category(
+                    error.error_code().category(),
+                )),
+                0,
+                0,
+                0,
+                0,
+                0,
+            );
+        }
         if let Some(logs) = self.shared.system_logs.as_ref() {
             crate::query_log::record_direct_error(
                 logs,
@@ -351,6 +375,244 @@ impl ServerContext {
                 error,
             );
         }
+    }
+
+    /** Enable lock-free query execution metrics recording across all sessions of this server. */
+    pub fn enable_metrics(&self) {
+        self.shared.metrics.enable();
+    }
+
+    /** Return whether lock-free query execution metrics recording is currently enabled. */
+    pub fn metrics_enabled(&self) -> bool {
+        self.shared.metrics.is_enabled()
+    }
+
+    /** Monotonic instant captured when this server context was created. */
+    pub fn started_at(&self) -> std::time::Instant {
+        self.shared.started_at
+    }
+
+    /** Elapsed uptime of this server context in seconds. */
+    pub fn uptime_seconds(&self) -> f64 {
+        self.shared.started_at.elapsed().as_secs_f64()
+    }
+
+    /** Snapshot process-wide tracked server memory usage, peak, spillable bytes, and limit. */
+    pub fn memory_metrics(&self) -> MemoryMetricsSnapshot {
+        let tracker = crate::memory::server_memory();
+        MemoryMetricsSnapshot {
+            used: tracker.used(),
+            peak: tracker.peak(),
+            spillable: tracker.spillable(),
+            limit: tracker.limit(),
+        }
+    }
+
+    /** Snapshot the number of currently executing SQL queries without cloning process details. */
+    pub fn running_queries_metrics(&self) -> RunningQueriesSnapshot {
+        RunningQueriesSnapshot {
+            total: coordinator_system::ProcessList::global().count(),
+        }
+    }
+
+    /** Snapshot completed query counters, error categories, latency histograms, and spill I/O. */
+    pub fn query_metrics(&self) -> QueryMetricsSnapshot {
+        self.shared.metrics.snapshot()
+    }
+
+    /**
+     * Snapshot in-memory storage engine caches (such as `part_cache` and `uncompressed_cache`)
+     * without lazily initializing unused caches.
+     */
+    pub fn engine_cache_stats(&self) -> Vec<EngineCacheStats> {
+        let mut stats = Vec::new();
+        for engine in self.shared.registry.engines() {
+            stats.extend(engine.cache_stats(self.shared.files.as_ref()));
+        }
+        stats
+    }
+
+    /** Snapshot asynchronous insert queue depths, memory usage, and cumulative flush counters. */
+    pub fn async_insert_metrics(&self) -> AsyncInsertMetricsSnapshot {
+        self.shared
+            .async_inserts
+            .as_ref()
+            .map_or_else(AsyncInsertMetricsSnapshot::default, |svc| {
+                svc.metrics_snapshot()
+            })
+    }
+
+    /** Snapshot buffered, dropped, flushed, and error counters for `query_log` and `client_history`. */
+    pub fn system_log_metrics(&self) -> SystemLogMetricsSnapshot {
+        self.shared
+            .system_logs
+            .as_ref()
+            .map_or_else(SystemLogMetricsSnapshot::default, |logs| {
+                logs.metrics_snapshot()
+            })
+    }
+
+    /** Snapshot process maintenance pool worker/queue state and per-database maintenance slots. */
+    pub fn maintenance_metrics(&self) -> MaintenanceMetricsSnapshot {
+        crate::background::maintenance_metrics(self.shared.files.as_ref())
+    }
+
+    /**
+     * Snapshot materialized view refresh status buckets and totals without lazily
+     * initializing an absent [`crate::mv_refresh::MvRefreshRegistry`].
+     */
+    pub fn mv_refresh_metrics(&self) -> MvRefreshMetricsSnapshot {
+        let temp = coordinator_catalog::TemporaryCatalog::default();
+        let snap = self.shared.catalog.snapshot(DatabaseId::DEFAULT, &temp);
+        if let Some(reg) = self
+            .shared
+            .files
+            .caches()
+            .try_get::<crate::mv_refresh::MvRefreshRegistry>()
+        {
+            reg.metrics_snapshot(&snap)
+        } else {
+            crate::mv_refresh::metrics_snapshot_without_registry(&snap)
+        }
+    }
+
+    /**
+     * Snapshot active local MVCC transactions (count and oldest age) and distributed 2PC
+     * transactions (active and in-doubt) without initializing empty caches.
+     */
+    pub fn transaction_metrics(&self) -> TransactionMetricsSnapshot {
+        let mut out = TransactionMetricsSnapshot::default();
+        if let Some(tx_reg) = self
+            .shared
+            .files
+            .caches()
+            .try_get::<coordinator_storage::TxRegistry>()
+        {
+            let active = tx_reg.snapshot();
+            out.active_local = active.len() as u64;
+            if let Some(oldest_ns) = active.iter().map(|t| t.started_at_ns).min() {
+                let now_ns = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+                    .min(u128::from(u64::MAX)) as u64;
+                let age_ns = now_ns.saturating_sub(oldest_ns);
+                out.oldest_local_age_seconds = (age_ns as f64) / 1_000_000_000.0;
+            }
+        }
+        out.active_distributed = self.shared.distributed_transactions.snapshot().len() as u64;
+        out.in_doubt_distributed = self
+            .shared
+            .files
+            .caches()
+            .try_get::<coordinator_files::TxCommitLog>()
+            .map_or(0, |log| log.in_doubt_dtx().len() as u64);
+        out
+    }
+
+    /** Snapshot cluster node health, replication lag streams, Raft metastore state, and read-only status. */
+    pub fn cluster_metrics(&self) -> ClusterMetricsSnapshot {
+        ClusterMetricsSnapshot {
+            is_readonly: self.is_readonly(),
+            nodes: self.shared.nodes.snapshot(),
+            replication: self.shared.replication.snapshot(),
+            metastore: self.shared.metastore.snapshot(),
+        }
+    }
+
+    /**
+     * Snapshot user database/table counts, active/inactive parts, total stored rows and bytes,
+     * and unfinished mutation counts directly from the catalog and storage engines without SQL.
+     *
+     * When `include_tables` is `true`, also populates per-table `(database, table, active_parts, rows, bytes)`
+     * entries in deterministic `(database, table)` order.
+     *
+     * # Errors
+     *
+     * Returns catalog or storage engine read errors if table metadata cannot be inspected.
+     */
+    pub fn storage_metrics(&self, include_tables: bool) -> Result<StorageMetricsSnapshot> {
+        struct PinnedSession(StorageSession);
+        impl Drop for PinnedSession {
+            fn drop(&mut self) {
+                self.0.end_statement();
+                self.0.unpin_snapshot();
+            }
+        }
+
+        let session = PinnedSession(StorageSession::new(
+            Arc::clone(&self.shared.registry),
+            Arc::clone(&self.shared.files),
+        ));
+        session.0.pin_snapshot();
+
+        let temp = coordinator_catalog::TemporaryCatalog::default();
+        let snap = self.shared.catalog.snapshot(DatabaseId::DEFAULT, &temp);
+        let mut out = StorageMetricsSnapshot::default();
+        for db in snap.databases() {
+            if db.temporary
+                || db.name.eq_ignore_ascii_case("system")
+                || db
+                    .name
+                    .eq_ignore_ascii_case("_temporary_and_external_tables")
+            {
+                continue;
+            }
+            out.databases += 1;
+            let tables = snap.tables_in(db.id)?;
+            for def in tables {
+                out.tables += 1;
+                let opened = session.0.table(&snap, db.id, def)?;
+                let ctx = session.0.read();
+                let table_rows = opened.total_rows(ctx)?.unwrap_or(0);
+                let table_bytes = opened.total_bytes(ctx)?.unwrap_or(0);
+                let mut table_active_parts = 0u64;
+                if let Some(parts) = opened.parts(ctx)? {
+                    for part in parts {
+                        if part.active {
+                            table_active_parts += 1;
+                            out.active_parts += 1;
+                        } else {
+                            out.inactive_parts += 1;
+                        }
+                    }
+                }
+                for mutation in opened.mutations(ctx)? {
+                    if !mutation.is_done {
+                        out.mutations_active += 1;
+                        let pending = mutation
+                            .parts_to_do
+                            .len()
+                            .saturating_add(mutation.parts_in_progress.len())
+                            as u64;
+                        out.mutations_pending_parts =
+                            out.mutations_pending_parts.saturating_add(pending);
+                        if !mutation.latest_failed_part.is_empty()
+                            || mutation.latest_fail_time > 0
+                            || !mutation.latest_fail_reason.is_empty()
+                        {
+                            out.mutations_failed += 1;
+                        }
+                    }
+                }
+                out.total_rows = out.total_rows.saturating_add(table_rows);
+                out.total_bytes = out.total_bytes.saturating_add(table_bytes);
+                if include_tables {
+                    out.per_table.push(TableStorageMetric {
+                        database: db.name.clone(),
+                        table: def.name.clone(),
+                        active_parts: table_active_parts,
+                        rows: table_rows,
+                        bytes: table_bytes,
+                    });
+                }
+            }
+        }
+        if include_tables {
+            out.per_table
+                .sort_by(|a, b| (&a.database, &a.table).cmp(&(&b.database, &b.table)));
+        }
+        Ok(out)
     }
 
     /** Shared external S3/R2 connection registry (`<connections>`). */

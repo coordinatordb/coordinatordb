@@ -87,3 +87,170 @@ fn os_hostname() -> String {
 fn os_hostname() -> String {
     std::env::var("COMPUTERNAME").unwrap_or_default()
 }
+
+/**
+ * Point-in-time operating system resource snapshot for the current process.
+ *
+ * Each field is `Option<_>` so targets where an OS query is unavailable or unsupported
+ * gracefully omit that metric instead of returning synthetic zeros.
+ */
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ProcessMetrics {
+    /** Current resident set size (RSS) in bytes. */
+    pub resident_memory_bytes: Option<u64>,
+    /** Cumulative user-mode CPU time in seconds. */
+    pub cpu_user_seconds: Option<f64>,
+    /** Cumulative kernel-mode CPU time in seconds. */
+    pub cpu_system_seconds: Option<f64>,
+    /** Currently open file descriptors held by this process. */
+    pub open_fds: Option<u64>,
+    /** Soft file descriptor limit (`RLIMIT_NOFILE`). */
+    pub max_fds: Option<u64>,
+}
+
+impl ProcessMetrics {
+    /**
+     * Combined user and kernel CPU time in seconds, when both components are available.
+     *
+     * # Returns
+     *
+     * `Some(user + system)` or `None` if either CPU time component is unavailable.
+     */
+    pub fn cpu_total_seconds(&self) -> Option<f64> {
+        Some(self.cpu_user_seconds? + self.cpu_system_seconds?)
+    }
+}
+
+/**
+ * Soft open-file descriptor limit (`RLIMIT_NOFILE`) for this process, or `None` when
+ * the limit is unlimited (`RLIM_INFINITY`) or cannot be read.
+ *
+ * # Returns
+ *
+ * Soft file descriptor limit as `u64`, or `None` when unbounded or unsupported.
+ */
+#[cfg(unix)]
+pub fn open_file_limit() -> Option<u64> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a live local; `getrlimit` writes only into `limit`.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return None;
+    }
+    if limit.rlim_cur == libc::RLIM_INFINITY {
+        return None;
+    }
+    // `rlim_t` is `u64` on 64-bit Unix and `u32` on 32-bit Unix; keep the fallible conversion portable.
+    #[allow(clippy::useless_conversion)]
+    u64::try_from(limit.rlim_cur).ok()
+}
+
+/** Open-file descriptor limits are queried on Unix targets only. */
+#[cfg(not(unix))]
+pub fn open_file_limit() -> Option<u64> {
+    None
+}
+
+/**
+ * Capture a point-in-time operating system resource snapshot for this process:
+ * resident memory (RSS), user/system CPU seconds, open file descriptors, and soft FD limit.
+ *
+ * # Returns
+ *
+ * [`ProcessMetrics`] with every supported OS metric populated and unsupported fields set to `None`.
+ *
+ * # Examples
+ *
+ * ```
+ * let metrics = coordinator_system::process_metrics();
+ * assert!(metrics.cpu_user_seconds.is_none_or(|v| v >= 0.0));
+ * ```
+ */
+pub fn process_metrics() -> ProcessMetrics {
+    let (cpu_user_seconds, cpu_system_seconds) = os_cpu_times();
+    ProcessMetrics {
+        resident_memory_bytes: os_resident_memory_bytes(),
+        cpu_user_seconds,
+        cpu_system_seconds,
+        open_fds: os_open_fds(),
+        max_fds: open_file_limit(),
+    }
+}
+
+#[cfg(unix)]
+fn os_cpu_times() -> (Option<f64>, Option<f64>) {
+    // SAFETY: `libc::rusage` is a plain C struct; all-zero bytes are a valid initial state.
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    // SAFETY: `usage` is a live local; `getrusage(RUSAGE_SELF, ...)` writes only into `usage`.
+    if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) } != 0 {
+        return (None, None);
+    }
+    let to_secs = |tv: libc::timeval| -> Option<f64> {
+        if tv.tv_sec < 0 || tv.tv_usec < 0 {
+            return None;
+        }
+        Some(tv.tv_sec as f64 + (tv.tv_usec as f64) / 1_000_000.0)
+    };
+    (to_secs(usage.ru_utime), to_secs(usage.ru_stime))
+}
+
+#[cfg(not(unix))]
+fn os_cpu_times() -> (Option<f64>, Option<f64>) {
+    (None, None)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn os_resident_memory_bytes() -> Option<u64> {
+    let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+    let resident_pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+    // SAFETY: `sysconf(_SC_PAGESIZE)` takes a constant key and touches no caller memory.
+    let page_size = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
+    resident_pages.checked_mul(page_size)
+}
+
+#[cfg(target_vendor = "apple")]
+fn os_resident_memory_bytes() -> Option<u64> {
+    // SAFETY: `libc::proc_taskinfo` is a plain C struct; all-zero bytes are valid.
+    let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+    let expected = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
+    // SAFETY: `info` is a live local of exact byte length `expected`; `proc_pidinfo` writes at
+    // most `expected` bytes into `info` and we verify the returned byte count >= `expected`
+    // before reading `info.pti_resident_size`.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            libc::getpid(),
+            libc::PROC_PIDTASKINFO,
+            0,
+            (&mut info as *mut libc::proc_taskinfo).cast::<libc::c_void>(),
+            expected,
+        )
+    };
+    if written < expected {
+        return None;
+    }
+    Some(info.pti_resident_size)
+}
+
+#[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
+fn os_resident_memory_bytes() -> Option<u64> {
+    None
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn os_open_fds() -> Option<u64> {
+    let count = std::fs::read_dir("/proc/self/fd").ok()?.count() as u64;
+    Some(count.saturating_sub(1))
+}
+
+#[cfg(target_vendor = "apple")]
+fn os_open_fds() -> Option<u64> {
+    let count = std::fs::read_dir("/dev/fd").ok()?.count() as u64;
+    Some(count.saturating_sub(1))
+}
+
+#[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
+fn os_open_fds() -> Option<u64> {
+    None
+}

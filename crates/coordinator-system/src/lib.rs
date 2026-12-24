@@ -53,7 +53,7 @@ pub use context::{
 pub use coordinator_sql::Setting;
 pub use filter::SystemFilter;
 pub use objects::{Database, Lookup, Object, database_named, find_object, object_in};
-pub use os::{hostname, random_bytes, thread_id};
+pub use os::{ProcessMetrics, hostname, open_file_limit, process_metrics, random_bytes, thread_id};
 pub use process_list::{
     ClientInfo, INTERFACE_BACKGROUND, INTERFACE_HTTP, INTERFACE_LOCAL, INTERFACE_TCP, ProcessList,
     ProfileEvent, QueryCancellation, QueryGuard, QueryId, QueryInfo, QueryStatus, QueryThreadGuard,

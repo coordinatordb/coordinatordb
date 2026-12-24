@@ -69,7 +69,7 @@ Users are **fail-closed by default**: a user without `<admin>true</admin>` or as
 | `<change>` | `CHANGE TABLE` (and `RENAME TABLE` source) |
 | `<optimize>` | `OPTIMIZE TABLE` |
 | `<execute>` | `CALL` stored procedures (`<procedure>db.name</procedure>`, `<procedure>db.*</procedure>`, `<procedure>*.*</procedure>`, `<table>...</table>`, or `true`/`false`) and anonymous `DO` blocks |
-| `<system>` | `true`/`false`: `SYSTEM` (including server-wide `SYSTEM FLUSH ASYNC INSERT QUEUE`), `KILL MUTATION`, `file()`, `url()`, `filesystem()`, `s3()`, `r2()`, `s3Cluster()`, `r2Cluster()` |
+| `<system>` | `true`/`false`: `SYSTEM` (including server-wide `SYSTEM FLUSH ASYNC INSERT QUEUE`), `KILL MUTATION`, `file()`, `url()`, `filesystem()`, `s3()`, `r2()`, `s3Cluster()`, `r2Cluster()`, and authenticated [Prometheus `/metrics`](../metrics.mdx) scrapes (`<require_auth>true</require_auth>`) |
 
 ### `users.xml` Validation and Visibility Rules
 
@@ -117,6 +117,10 @@ Inter-shard, replication, and Raft metastore connections authenticate independen
 ### HTTP over HTTPS
 
 The HTTP listener binds only to loopback (`127.0.0.1`, `::1`, `localhost`). To expose HTTP or Playground remotely, terminate HTTPS in a reverse proxy — see [Reverse Proxy](../../server/reverse-proxy.mdx).
+
+### Prometheus `/metrics` Listener
+
+The optional [Prometheus `/metrics` exporter](../metrics.mdx) runs on a separate HTTP listener (disabled by default; `127.0.0.1:24703`). Unlike `<http>`, `<metrics><prometheus><host>` may bind to a non-loopback interface; enable `<require_auth>true</require_auth>` (requiring `<admin>true</admin>` or `<system>true</system>`) and place it behind a TLS proxy or private network before exposing it beyond loopback. When `<require_auth>true</require_auth>` is set without any users in `users.xml`, non-loopback scrapes fail closed with `401 Unauthorized`.
 
 ## Audit Logging
 

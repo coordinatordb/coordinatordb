@@ -332,8 +332,13 @@ impl SqlEngine {
             crate::query_log::PendingQueryLog::start_statement(self, statement, source, &request);
         if let Err(error) = self.tx_check_allowed(statement) {
             self.session.clear_distributed_provider();
-            if let (Some(log), Some(logs)) = (query_log.take(), self.system_logs.as_ref()) {
-                log.finish(logs, &self.rt, Err(&error));
+            if let Some(log) = query_log.take() {
+                log.finish(
+                    self.system_logs.as_ref(),
+                    &self.metrics,
+                    &self.rt,
+                    Err(&error),
+                );
             }
             return Err(error);
         }
@@ -343,8 +348,13 @@ impl SqlEngine {
                 Ok(settings) => settings,
                 Err(error) => {
                     self.session.clear_distributed_provider();
-                    if let (Some(log), Some(logs)) = (query_log.take(), self.system_logs.as_ref()) {
-                        log.finish(logs, &self.rt, Err(&error));
+                    if let Some(log) = query_log.take() {
+                        log.finish(
+                            self.system_logs.as_ref(),
+                            &self.metrics,
+                            &self.rt,
+                            Err(&error),
+                        );
                     }
                     return Err(error);
                 }
@@ -364,8 +374,13 @@ impl SqlEngine {
                 self.tx.mark_aborted(self.session.files());
                 let log = self.active_query_log.take();
                 self.finish_select_start(session_settings, !request.is_empty());
-                if let (Some(log), Some(logs)) = (log, self.system_logs.as_ref()) {
-                    log.finish(logs, &self.rt, Err(&error));
+                if let Some(log) = log {
+                    log.finish(
+                        self.system_logs.as_ref(),
+                        &self.metrics,
+                        &self.rt,
+                        Err(&error),
+                    );
                 }
                 return Err(error);
             }
@@ -393,13 +408,20 @@ impl SqlEngine {
                 }
                 context.finish(&mut self.rt, &mut self.statement_input);
                 self.finish_select_start(session_settings, !request.is_empty());
-                if let (Some(log), Some(logs)) = (query_log.take(), self.system_logs.as_ref()) {
-                    log.finish(logs, &self.rt, Err(&error));
+                if let Some(log) = query_log.take() {
+                    log.finish(
+                        self.system_logs.as_ref(),
+                        &self.metrics,
+                        &self.rt,
+                        Err(&error),
+                    );
                 }
                 return Err(error);
             }
         };
-        if let Some(log) = query_log.as_mut() {
+        if let Some(log) = query_log.as_mut()
+            && log.has_log_payload()
+        {
             log.extend_used_tables(self.plan_tables_for_log(&plan));
         }
         let metadata = StreamMetadata {
@@ -410,6 +432,7 @@ impl SqlEngine {
         };
         self.stream_plan = Some(plan);
         let system_logs = self.system_logs.clone();
+        let metrics = Arc::clone(&self.metrics);
         let SqlEngine {
             stream_plan,
             executor,
@@ -440,8 +463,8 @@ impl SqlEngine {
                 session.clear_distributed_provider();
                 session.abort_statement();
                 session.unpin_snapshot();
-                if let (Some(log), Some(logs)) = (query_log.take(), system_logs.as_ref()) {
-                    log.finish(logs, rt, Err(&error));
+                if let Some(log) = query_log.take() {
+                    log.finish(system_logs.as_ref(), &metrics, rt, Err(&error));
                 }
                 return Err(error);
             }
@@ -463,6 +486,7 @@ impl SqlEngine {
             pending_row: 0,
             query_log,
             system_logs,
+            metrics,
         }))
     }
 
@@ -718,8 +742,13 @@ impl SqlEngine {
         let mut query_log =
             crate::query_log::PendingQueryLog::start_statement(self, statement, sql, &request);
         if let Err(error) = self.tx_check_allowed(statement) {
-            if let (Some(log), Some(logs)) = (query_log.take(), self.system_logs.as_ref()) {
-                log.finish(logs, &self.rt, Err(&error));
+            if let Some(log) = query_log.take() {
+                log.finish(
+                    self.system_logs.as_ref(),
+                    &self.metrics,
+                    &self.rt,
+                    Err(&error),
+                );
             }
             return Err(error);
         }
@@ -729,8 +758,13 @@ impl SqlEngine {
             match crate::settings::with_settings(session_settings.clone(), &request) {
                 Ok(settings) => settings,
                 Err(error) => {
-                    if let (Some(log), Some(logs)) = (query_log.take(), self.system_logs.as_ref()) {
-                        log.finish(logs, &self.rt, Err(&error));
+                    if let Some(log) = query_log.take() {
+                        log.finish(
+                            self.system_logs.as_ref(),
+                            &self.metrics,
+                            &self.rt,
+                            Err(&error),
+                        );
                     }
                     return Err(error);
                 }
@@ -750,8 +784,13 @@ impl SqlEngine {
                 self.tx.mark_aborted(self.session.files());
                 let log = self.active_query_log.take();
                 self.finish_select_start(session_settings, !request.is_empty());
-                if let (Some(log), Some(logs)) = (log, self.system_logs.as_ref()) {
-                    log.finish(logs, &self.rt, Err(&error));
+                if let Some(log) = log {
+                    log.finish(
+                        self.system_logs.as_ref(),
+                        &self.metrics,
+                        &self.rt,
+                        Err(&error),
+                    );
                 }
                 return Err(error);
             }
@@ -774,8 +813,13 @@ impl SqlEngine {
                 }
                 context.finish(&mut self.rt, &mut self.statement_input);
                 self.finish_select_start(session_settings, !request.is_empty());
-                if let (Some(log), Some(logs)) = (query_log.take(), self.system_logs.as_ref()) {
-                    log.finish(logs, &self.rt, Err(&error));
+                if let Some(log) = query_log.take() {
+                    log.finish(
+                        self.system_logs.as_ref(),
+                        &self.metrics,
+                        &self.rt,
+                        Err(&error),
+                    );
                 }
                 return Err(error);
             }
@@ -791,8 +835,13 @@ impl SqlEngine {
             }
             context.finish(&mut self.rt, &mut self.statement_input);
             self.finish_select_start(session_settings, !request.is_empty());
-            if let (Some(log), Some(logs)) = (query_log.take(), self.system_logs.as_ref()) {
-                log.finish(logs, &self.rt, Err(&error));
+            if let Some(log) = query_log.take() {
+                log.finish(
+                    self.system_logs.as_ref(),
+                    &self.metrics,
+                    &self.rt,
+                    Err(&error),
+                );
             }
             return Err(error);
         }
@@ -805,13 +854,20 @@ impl SqlEngine {
                 }
                 context.finish(&mut self.rt, &mut self.statement_input);
                 self.finish_select_start(session_settings, !request.is_empty());
-                if let (Some(log), Some(logs)) = (query_log.take(), self.system_logs.as_ref()) {
-                    log.finish(logs, &self.rt, Err(&error));
+                if let Some(log) = query_log.take() {
+                    log.finish(
+                        self.system_logs.as_ref(),
+                        &self.metrics,
+                        &self.rt,
+                        Err(&error),
+                    );
                 }
                 return Err(error);
             }
         };
-        if let Some(log) = query_log.as_mut() {
+        if let Some(log) = query_log.as_mut()
+            && log.has_log_payload()
+        {
             log.extend_used_tables(self.plan_tables_for_log(&plan));
         }
         let metadata = StreamMetadata {
@@ -822,6 +878,7 @@ impl SqlEngine {
         };
         self.stream_plan = Some(plan);
         let system_logs = self.system_logs.clone();
+        let metrics = Arc::clone(&self.metrics);
         let SqlEngine {
             stream_plan,
             executor,
@@ -853,8 +910,8 @@ impl SqlEngine {
                 session.clear_exchange_source();
                 session.abort_statement();
                 session.unpin_snapshot();
-                if let (Some(log), Some(logs)) = (query_log.take(), system_logs.as_ref()) {
-                    log.finish(logs, rt, Err(&error));
+                if let Some(log) = query_log.take() {
+                    log.finish(system_logs.as_ref(), &metrics, rt, Err(&error));
                 }
                 return Err(error);
             }
@@ -876,6 +933,7 @@ impl SqlEngine {
             pending_row: 0,
             query_log,
             system_logs,
+            metrics,
         }))
     }
 
@@ -960,8 +1018,9 @@ struct SelectStream<'a> {
     next_row: usize,
     pending: Option<Block>,
     pending_row: usize,
-    query_log: Option<Box<crate::query_log::PendingQueryLog>>,
+    query_log: Option<crate::query_log::PendingQueryLog>,
     system_logs: Option<Arc<crate::system_logs::SystemLogService>>,
+    metrics: Arc<crate::metrics::QueryMetrics>,
 }
 
 impl SelectStream<'_> {
@@ -993,22 +1052,29 @@ impl SelectStream<'_> {
         } else {
             self.catalog.collect_dropped().map(|_| ())
         };
-        if let (Some(log), Some(logs)) = (self.query_log.take(), self.system_logs.as_ref()) {
+        if let Some(log) = self.query_log.take() {
             match state {
                 StreamState::Finished => match &collect {
-                    Ok(()) => log.finish(logs, self.rt, Ok(())),
-                    Err(err) => log.finish(logs, self.rt, Err(err)),
+                    Ok(()) => log.finish(self.system_logs.as_ref(), &self.metrics, self.rt, Ok(())),
+                    Err(err) => {
+                        log.finish(self.system_logs.as_ref(), &self.metrics, self.rt, Err(err))
+                    }
                 },
                 StreamState::Failed | StreamState::Active => {
                     if let Some(err) = error {
-                        log.finish(logs, self.rt, Err(err));
+                        log.finish(self.system_logs.as_ref(), &self.metrics, self.rt, Err(err));
                     } else {
                         let msg = if was_cancelled {
                             "Query was cancelled"
                         } else {
                             "Query stream dropped before completion"
                         };
-                        log.finish_cancelled(logs, self.rt, msg);
+                        log.finish_cancelled(
+                            self.system_logs.as_ref(),
+                            &self.metrics,
+                            self.rt,
+                            msg,
+                        );
                     }
                 }
             }
@@ -1068,10 +1134,7 @@ impl QueryStream for SelectStream<'_> {
                 Err(error) => return Err(self.fail(error)),
             };
             if let Some(log) = self.query_log.as_mut() {
-                log.result_rows = log.result_rows.saturating_add(batch.block.rows() as u64);
-                log.result_bytes = log
-                    .result_bytes
-                    .saturating_add(batch.block.estimated_bytes());
+                log.add_result_block(&batch.block);
             }
             self.next_row += batch.block.rows();
             self.pending_row = end;

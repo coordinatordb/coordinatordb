@@ -685,6 +685,14 @@ impl ProcessList {
         })
     }
 
+    /** Return the number of currently registered running queries without cloning snapshots. */
+    pub fn count(&self) -> usize {
+        self.rows
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
     /** Clone the statuses, then snapshot them without holding the registry lock. */
     pub fn snapshot(&self) -> Vec<SystemProcess> {
         let statuses: Vec<_> = self

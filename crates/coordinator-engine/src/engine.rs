@@ -76,12 +76,14 @@ pub struct SqlEngine {
     pub(crate) proc_call_depth: usize,
     /** Monotonic per-session sequence for unique internal `BEGIN ... EXCEPTION` savepoints. */
     pub(crate) proc_savepoint_seq: u64,
-    /** In-flight single-statement query-log accumulator (consumed once at statement end). */
-    pub(crate) active_query_log: Option<Box<crate::query_log::PendingQueryLog>>,
-    /** Explicit lifecycle state of an in-flight streaming batch's `system.query_log` row. */
+    /** In-flight single-statement telemetry and query-log accumulator (consumed once at statement end). */
+    pub(crate) active_query_log: Option<crate::query_log::PendingQueryLog>,
+    /** Explicit lifecycle state of an in-flight streaming batch's telemetry and `system.query_log` row. */
     pub(crate) batch_log: crate::query_log::BatchLogState,
-    /** When `true`, suppress per-statement `system.query_log` emission (used by coordinator fan-outs). */
+    /** When `true`, suppress per-statement telemetry and `system.query_log` emission (used by coordinator fan-outs). */
     pub(crate) suppress_query_log: bool,
+    /** Lock-free query telemetry registry shared across sessions of one server context. */
+    pub(crate) metrics: Arc<crate::metrics::QueryMetrics>,
 }
 
 /** Explicit streaming input mode for `run_input_batch`. */
@@ -406,6 +408,7 @@ impl SqlEngine {
             active_query_log: None,
             batch_log: crate::query_log::BatchLogState::Idle,
             suppress_query_log: false,
+            metrics: Arc::new(crate::metrics::QueryMetrics::new()),
         };
         engine.install_compilers();
         if root.is_none() {
@@ -500,6 +503,7 @@ impl SqlEngine {
             active_query_log: None,
             batch_log: crate::query_log::BatchLogState::Idle,
             suppress_query_log: false,
+            metrics: Arc::clone(&shared.metrics),
         })
     }
 
@@ -568,6 +572,7 @@ impl SqlEngine {
             active_query_log: None,
             batch_log: crate::query_log::BatchLogState::Idle,
             suppress_query_log: false,
+            metrics: Arc::new(crate::metrics::QueryMetrics::new()),
         };
         engine.install_compilers();
         Ok(engine)
@@ -1018,10 +1023,13 @@ impl SqlEngine {
             match crate::settings::with_settings(session_settings.clone(), &request) {
                 Ok(settings) => settings,
                 Err(error) => {
-                    if let (Some(log), Some(logs)) =
-                        (self.active_query_log.take(), self.system_logs.as_ref())
-                    {
-                        log.finish(logs, &self.rt, Err(&error));
+                    if let Some(log) = self.active_query_log.take() {
+                        log.finish(
+                            self.system_logs.as_ref(),
+                            &self.metrics,
+                            &self.rt,
+                            Err(&error),
+                        );
                     }
                     return Err(error);
                 }
@@ -1079,16 +1087,19 @@ impl SqlEngine {
             (Ok(_), None, Err(error)) => Err(error),
             (Ok(result), None, Ok(_)) => Ok(result),
         };
-        if let (Some(mut log), Some(logs)) =
-            (self.active_query_log.take(), self.system_logs.as_ref())
-        {
+        if let Some(mut log) = self.active_query_log.take() {
             match &final_result {
                 Ok(Some(qr)) => {
                     log.add_query_result(qr);
-                    log.finish(logs, &self.rt, Ok(()));
+                    log.finish(self.system_logs.as_ref(), &self.metrics, &self.rt, Ok(()));
                 }
-                Ok(None) => log.finish(logs, &self.rt, Ok(())),
-                Err(error) => log.finish(logs, &self.rt, Err(error)),
+                Ok(None) => log.finish(self.system_logs.as_ref(), &self.metrics, &self.rt, Ok(())),
+                Err(error) => log.finish(
+                    self.system_logs.as_ref(),
+                    &self.metrics,
+                    &self.rt,
+                    Err(error),
+                ),
             }
         }
         final_result
@@ -1186,12 +1197,16 @@ impl SqlEngine {
             log.add_query_result(qr);
         }
         if (final_result.is_err() || finish)
-            && let (Some(log), Some(logs)) =
-                (self.batch_log.take_for_emit(), self.system_logs.as_ref())
+            && let Some(log) = self.batch_log.take_for_emit()
         {
             match &final_result {
-                Ok(_) => log.finish(logs, &self.rt, Ok(())),
-                Err(error) => log.finish(logs, &self.rt, Err(error)),
+                Ok(_) => log.finish(self.system_logs.as_ref(), &self.metrics, &self.rt, Ok(())),
+                Err(error) => log.finish(
+                    self.system_logs.as_ref(),
+                    &self.metrics,
+                    &self.rt,
+                    Err(error),
+                ),
             }
         }
         let result = final_result?;
@@ -1834,12 +1849,16 @@ impl SqlEngine {
             log.add_query_result(qr);
         }
         if (final_result.is_err() || finish)
-            && let (Some(log), Some(logs)) =
-                (self.batch_log.take_for_emit(), self.system_logs.as_ref())
+            && let Some(log) = self.batch_log.take_for_emit()
         {
             match &final_result {
-                Ok(_) => log.finish(logs, &self.rt, Ok(())),
-                Err(error) => log.finish(logs, &self.rt, Err(error)),
+                Ok(_) => log.finish(self.system_logs.as_ref(), &self.metrics, &self.rt, Ok(())),
+                Err(error) => log.finish(
+                    self.system_logs.as_ref(),
+                    &self.metrics,
+                    &self.rt,
+                    Err(error),
+                ),
             }
         }
         let result = final_result?;
@@ -1859,14 +1878,16 @@ impl SqlEngine {
         if !self.batch_log.needs_start() {
             return;
         }
-        if self.suppress_query_log || self.should_suppress_query_log(statement) {
+        if self.suppress_query_log
+            || (self.should_suppress_query_log(statement) && !self.metrics.is_enabled())
+        {
             self.batch_log = crate::query_log::BatchLogState::Suppressed;
             return;
         }
         self.batch_log = match crate::query_log::PendingQueryLog::start_statement(
             self, statement, source, settings,
         ) {
-            Some(log) => crate::query_log::BatchLogState::Active(log),
+            Some(log) => crate::query_log::BatchLogState::Active(Box::new(log)),
             None => crate::query_log::BatchLogState::Idle,
         };
     }
@@ -1877,11 +1898,14 @@ impl SqlEngine {
         statement_kind: &'static str,
         error: &Error,
     ) {
-        if let (Some(mut log), Some(logs)) =
-            (self.batch_log.take_for_emit(), self.system_logs.as_ref())
-        {
+        if let Some(mut log) = self.batch_log.take_for_emit() {
             log.snapshot_runtime(&self.rt);
-            log.finish(logs, &self.rt, Err(error));
+            log.finish(
+                self.system_logs.as_ref(),
+                &self.metrics,
+                &self.rt,
+                Err(error),
+            );
         } else if self.batch_log.is_idle() {
             self.batch_log = crate::query_log::BatchLogState::Emitted;
             self.record_immediate_query_log_error(sql, statement_kind, error);
@@ -1932,11 +1956,15 @@ impl SqlEngine {
         }
         self.session.end_statement();
         self.session.unpin_snapshot();
-        if let (Some(log), Some(logs)) = (self.batch_log.take_for_emit(), self.system_logs.as_ref())
-        {
+        if let Some(log) = self.batch_log.take_for_emit() {
             match &result {
-                Ok(()) => log.finish(logs, &self.rt, Ok(())),
-                Err(error) => log.finish(logs, &self.rt, Err(error)),
+                Ok(()) => log.finish(self.system_logs.as_ref(), &self.metrics, &self.rt, Ok(())),
+                Err(error) => log.finish(
+                    self.system_logs.as_ref(),
+                    &self.metrics,
+                    &self.rt,
+                    Err(error),
+                ),
             }
         }
         result
@@ -1953,14 +1981,13 @@ impl SqlEngine {
         self.settle_maintenance();
         self.session.end_statement();
         self.session.unpin_snapshot();
-        if let (Some(log), Some(logs)) = (self.batch_log.take_for_emit(), self.system_logs.as_ref())
-        {
+        if let Some(log) = self.batch_log.take_for_emit() {
             let msg = if was_cancelled {
                 "Query was cancelled"
             } else {
                 "Streaming INSERT batch aborted"
             };
-            log.finish_cancelled(logs, &self.rt, msg);
+            log.finish_cancelled(self.system_logs.as_ref(), &self.metrics, &self.rt, msg);
         }
         self.batch_log = crate::query_log::BatchLogState::Idle;
     }
@@ -1977,9 +2004,12 @@ impl SqlEngine {
         self.session.unpin_snapshot();
         match std::mem::take(&mut self.batch_log) {
             crate::query_log::BatchLogState::Active(log) => {
-                if let Some(logs) = self.system_logs.as_ref() {
-                    log.finish(logs, &self.rt, Err(error));
-                }
+                log.finish(
+                    self.system_logs.as_ref(),
+                    &self.metrics,
+                    &self.rt,
+                    Err(error),
+                );
             }
             crate::query_log::BatchLogState::Idle => {
                 let sql = format!("{prefix} FORMAT {format}");
@@ -2242,12 +2272,12 @@ impl Engine for SqlEngine {
         };
         let query_log = crate::query_log::PendingQueryLog::start_raw(self, &log_sql, "Deallocate");
         let res = self.exec_deallocate(name);
-        if let (Some(log), Some(logs)) = (query_log, self.system_logs.as_ref()) {
+        if let Some(log) = query_log {
             let outcome = match &res {
                 Ok(()) => Ok(()),
                 Err(error) => Err(error),
             };
-            log.finish(logs, &self.rt, outcome);
+            log.finish(self.system_logs.as_ref(), &self.metrics, &self.rt, outcome);
         }
         res
     }
@@ -2674,7 +2704,7 @@ impl Engine for SqlEngine {
         SqlEngine::record_external_query_log(
             self,
             started_at_ms,
-            duration_ms,
+            duration,
             sql,
             statement_kind,
             settings,

@@ -716,6 +716,7 @@
           ]
         },
         "operations/logging",
+        "operations/metrics",
         "operations/error-codes",
         "troubleshooting"
       ]
