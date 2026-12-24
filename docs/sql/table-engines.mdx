@@ -66,7 +66,7 @@ Supported rules:
 - **Delete rows**: `TTL expr DELETE [WHERE predicate]` removes expired rows.
 - **Roll up rows**: `TTL expr GROUP BY pk_prefix SET col = agg(col), ...` collapses expired rows by a leading prefix of the primary key.
 - **Move parts**: `TTL expr TO DISK 'name'` or `TO VOLUME 'name'` moves fully expired parts to another disk.
-- **Recompress parts**: `TTL expr RECOMPRESS CODEC(ZSTD(3))` rewrites fully expired parts with a stronger compressor.
+- **Recompress parts**: `TTL expr RECOMPRESS CODEC(ZSTD(3))` or `RECOMPRESS CODEC(ZSTD_DICT(3))` rewrites fully expired parts with a stronger compressor (including per-stream trained ZSTD dictionaries for cold JSON, logs, and URLs).
 
 ## Projections
 
@@ -90,26 +90,125 @@ You can add, backfill, or remove projections later with `CHANGE TABLE ... ADD PR
 
 ## Column Compression Codecs (`CODEC(...)`)
 
-You can attach a `CODEC(...)` to fixed-width `MergeColumns` columns (integers, floats, dates/timestamps, `FixedString`, `UUID`, `IPv4`/`IPv6`, and `Nullable` wrappers around them) to shrink disk usage further. Variable-width `String` columns do not accept `CODEC(...)`.
+`MergeColumns` compresses every column automatically out of the box—you do not have to declare a `CODEC(...)` to get strong compression and fast scans. When you know your data's shape (for example, structured URLs, financial prices, or cold JSON archives), you can also attach an explicit `CODEC(...)` to any column type—including `String`, `Nullable(String)`, numeric/temporal types, and composites (`Array`, `Map`, `Tuple`, `Variant`).
 
-```sql
-CREATE TABLE telemetry (
-    ts DateTime64(3) CODEC(DoubleDelta, LZ4),
-    temp Float64 CODEC(Gorilla, ZSTD(3)),
-    seq UInt64 CODEC(Delta, ZSTD(1)),
-    raw_flags FixedString(16) CODEC(NONE)
-) ORDER BY ts;
+### Automatic Zero-Config Encodings
+
+When a column has no explicit `CODEC(...)`, `MergeColumns` writes blocks with `LZ4` as the baseline and automatically switches to a lighter, denser representation whenever it shrinks the block:
+
+- **Strings (`String`, `Nullable(String)`, and string leaves in composites)**: cut strictly on whole-string boundaries and automatically packed using whichever is smallest among block-local **Dictionary** (`Dict`, up to 4,096 distinct values per block), **FSST** (Fast Static Symbol Table), split `[lengths][bytes]`, or `LZ4`.
+- **Integers, dates, timestamps, booleans, enums, `IPv4`, and `Decimal32`/`Decimal64`**: detects seekable arithmetic/modular progressions, **Run-Length Encoding (`RLE`)**, and FastLanes SIMD **BitPacking** (Frame-of-Reference or Delta).
+- **Floating-point (`Float32`, `Float64`)**: detects seekable decimal progressions, **`RLE`**, and lossless, bit-exact **ALP / ALP-RD** (preserving every IEEE-754 bit pattern including `-0.0`, `±Inf`, subnormals, and `NaN` payloads).
+- **Null maps (`Nullable(T)`)**: automatically **`RLE`**-encoded (collapsing all-non-null or all-null blocks to 21 bytes), even when an explicit non-`NONE` outer codec is configured.
+
+During reads and `PREWHERE` filtering, `MergeColumns` operates directly on these encoded blocks without full decompression—evaluating predicates on `RLE` runs and unique `Dict` keys, pre-filtering `FSST` strings by length with O(1) selective row decoding, bypassing constant `RLE` null maps, and keeping dictionary columns compact in memory.
+
+### Explicit `CODEC(...)` Pipelines
+
+An explicit `CODEC(...)` combines up to three optional stages in order:
+
+```text
+CODEC([Transform, ...] [StructuralCodec] [, OuterCompressor])
 ```
 
-- **Transforms (optional, before compression)**:
-  - `Delta` — differences between adjacent values (`1`, `2`, `4`, `8`, or `16`-byte types).
-  - `DoubleDelta` — second-order differences (suits regular timestamps; `1`, `2`, `4`, `8`, or `16`-byte types).
+- **Stage 1 — Transforms** *(optional, up to 8; must be followed by a structural codec or outer compressor)*:
+  - `Delta` — first-order differences between adjacent values (`1`, `2`, `4`, `8`, or `16`-byte non-float fixed-width types and `Nullable` wrappers).
+  - `DoubleDelta` — second-order differences for regular timestamps and counters (`1`, `2`, `4`, `8`, or `16`-byte non-float fixed-width types).
   - `Gorilla` — XOR float encoding for `Float32` and `Float64`.
-  - `T64` — bit-packs narrow integer ranges (`1`, `2`, `4`, `8`, or `16`-byte types).
-- **Block compressors**:
-  - `LZ4` — default fast compression.
-  - `ZSTD` or `ZSTD(level)` — higher compression ratio, level `-5` to `22` (default `3`).
-  - `NONE` — no compression.
+  - `T64` — bit-packs narrow integer ranges (`1`, `2`, `4`, `8`, or `16`-byte non-float fixed-width types).
+- **Stage 2 — Dense Structural Codecs** *(optional; at most one, or `DICT, FSST`; defaults outer compression to `NONE` when no Stage 3 compressor is given)*:
+  - `DICT` — block-local dictionary (`u8`/`u16` codes, up to 65,536 distinct values per block) for `String`, `Nullable(String)`, and composites containing `String`.
+  - `FSST` — Fast Static Symbol Table string compression with O(1) random/selective row decode for `String`, `Nullable(String)`, and composites containing `String`.
+  - `DICT, FSST` — block-local dictionary with FSST-compressed dictionary keys for repeating long strings (such as URL paths, user agents, or templates).
+  - `RLE` — Run-Length Encoding for repeating fixed-width values (`1`, `2`, `4`, `8`, or `16` bytes, including `Bool`, integers, dates, floats, `UUID`, `IPv4`/`IPv6`, and `Nullable` wrappers); may follow a Stage 1 transform such as `CODEC(Delta, RLE)`.
+  - `BITPACK` — FastLanes 1024-element SIMD Frame-of-Reference bit-packing for 1–8 byte integer-backed types (`Bool`, `Int*`/`UInt*`, `Enum*`, `Date`/`Date32`, `DateTime`/`DateTime64`, `Time`/`Time64`, `Interval`, `IPv4`, `Decimal32`/`Decimal64`, and `Nullable` wrappers). Prefix with `Delta` (`CODEC(Delta, BITPACK)`) for FastLanes transposed delta bit-packing.
+  - `ALP` — lossless, bit-exact ALP / ALP-RD float compression for `Float32` and `Float64` (and `Nullable` wrappers).
+- **Stage 3 — Outer Block Compressors** *(optional after a structural codec; valid standalone on **every** column type; must appear last)*:
+  - `NONE` — no outer entropy compression. Pair with `FSST`, `DICT`, `BITPACK`, or `ALP` for maximum scan speed, or use standalone on random hashes/UUIDs.
+  - `LZ4` — fast block compression (default when `CODEC(...)` is omitted).
+  - `ZSTD` or `ZSTD(level)` — high-ratio block compression, level `-5` to `22` (default `3`).
+  - `ZSTD_DICT` or `ZSTD_DICT(level)` — per-stream trained ZSTD dictionary compression, level `-5` to `22` (default `3`). While writing a part, `MergeColumns` samples up to 2 MiB of initial raw blocks, trains a 4–64 KiB dictionary (when at least 16 KiB of data is written), persists it in a CRC32C-verified `.zdict` file alongside the column stream, and caches it in `PartCache`. Tiny parts automatically fall back to plain `ZSTD(level)`.
+
+| Codec | Supported Types | Best For |
+| --- | --- | --- |
+| `DICT` / `DICT, LZ4` | `String`, `Nullable(String)`, string composites | Low-to-medium cardinality labels, status names, regions, event types |
+| `FSST` / `FSST, ZSTD(3)` | `String`, `Nullable(String)`, string composites | High-cardinality URLs, log lines, stack traces, file paths |
+| `DICT, FSST` | `String`, `Nullable(String)`, string composites | Repeating long strings (user agents, API routes, email templates) |
+| `ZSTD_DICT(3)` | All types (especially `String` / JSON / logs) | Structured JSON payloads, logs, and cold archival streams |
+| `RLE` | Fixed-width 1/2/4/8/16-byte types (`Nullable` ok) | Sorted keys, boolean flags, step functions, sparse status codes |
+| `BITPACK` / `Delta, BITPACK` | 1–8 byte integer-backed & temporal types | Monotonic IDs, timestamps, narrow integer counters |
+| `ALP` / `ALP, LZ4` | `Float32`, `Float64` (`Nullable` ok) | Decimal prices, coordinates, IoT telemetry, financial quotes |
+| `DoubleDelta, LZ4` / `Gorilla, ZSTD(3)` | Fixed-width non-floats / floats | Regular-interval time series and smooth sensor curves |
+| `NONE` | All types | Random UUIDs, cryptographic hashes, pre-compressed blobs |
+
+### Practical Workload Examples
+
+#### URLs, Structured Logs, and JSON Payloads
+
+Use `FSST` for fast scans over high-cardinality URLs, `DICT, FSST` for repeating long headers, and `ZSTD_DICT(3)` for structured JSON bodies:
+
+```sql
+CREATE TABLE web_logs (
+    ts DateTime64(3) CODEC(DoubleDelta, LZ4),
+    status UInt16 CODEC(BITPACK),
+    method String CODEC(DICT),
+    url String CODEC(FSST),
+    user_agent Nullable(String) CODEC(DICT, FSST),
+    body_json String CODEC(ZSTD_DICT(3)),
+    trace_id FixedString(32) CODEC(NONE)
+)
+ORDER BY (status, ts);
+```
+
+#### Categorical Strings and Event Flags
+
+Combine `DICT` for repeating categories with `RLE` for sorted group columns and boolean flags:
+
+```sql
+CREATE TABLE product_events (
+    tenant_id UInt32 CODEC(RLE),
+    event_name String CODEC(DICT),
+    country Nullable(String) CODEC(DICT),
+    is_bot Bool CODEC(RLE),
+    ts DateTime CODEC(Delta, BITPACK)
+)
+ORDER BY (tenant_id, ts);
+```
+
+#### Financial Prices, Sensor Metrics, and Timestamps
+
+`ALP` compresses decimal-origin floats (like prices, rates, and sensor readings) bit-exactly at SIMD speeds, while `Delta, BITPACK` shrinks monotonic sequences and timestamps:
+
+```sql
+CREATE TABLE market_ticks (
+    symbol String CODEC(DICT),
+    seq UInt64 CODEC(Delta, BITPACK),
+    ts DateTime64(6) CODEC(Delta, BITPACK, LZ4),
+    bid Float64 CODEC(ALP),
+    ask Float64 CODEC(ALP, LZ4),
+    volume UInt32 CODEC(BITPACK)
+)
+ORDER BY (symbol, ts);
+```
+
+#### Cold-Tier Recompression with `TTL ... RECOMPRESS CODEC(ZSTD_DICT(...))`
+
+Keep hot parts fast to write and scan with lightweight codecs (`FSST`, `ALP`, `BITPACK`), then let background TTL merges retrain per-stream ZSTD dictionaries on older parts for maximum archive density:
+
+```sql
+CREATE TABLE audit_events (
+    ts DateTime CODEC(Delta, BITPACK),
+    service String CODEC(DICT),
+    request_path String CODEC(FSST),
+    payload String
+)
+ORDER BY (service, ts)
+TTL
+    ts + INTERVAL 14 DAY RECOMPRESS CODEC(ZSTD_DICT(3)),
+    ts + INTERVAL 365 DAY DELETE;
+```
+
+You can inspect active part codecs and per-column compression ratios at any time in `system.data_parts` (`default_codec`) and `system.column_catalog` (`compressed_bytes` vs `uncompressed_bytes`).
 
 ## `MergeColumns` Table Settings
 

@@ -43,19 +43,23 @@ Specifying `PRIMARY KEY (tenant_id, service, day)` as a prefix of `ORDER BY` shr
 - Avoid `Nullable(T)` unless `NULL` is needed; non-nullable columns omit the per-row null mask.
 - Wrap repeating short strings (under ~10,000 distinct values) in `LowCardinality(String)` for per-block dictionary encoding.
 
-## Add `CODEC(...)` to Fixed-Width Columns
+## Add `CODEC(...)` to Columns
 
-By default, blocks compress with `LZ4`. On fixed-width `MergeColumns` columns (integers, floats, dates/timestamps, `FixedString`, `UUID`, `IPv4`/`IPv6`, and `Nullable` wrappers around them), combine a transform with `LZ4` or `ZSTD(level)`:
+Even without an explicit `CODEC(...)`, `MergeColumns` automatically packs blocks using `RLE`, block-local `Dict`, `FSST`, FastLanes `BitPacking`, or lossless `ALP`/`ALP-RD` whenever they beat default `LZ4`. You can also attach an explicit `CODEC(...)` to any column type—including `String`, `Nullable(String)`, and fixed-width columns:
 
 | Column Pattern | Recommended `CODEC(...)` | Effect |
 | --- | --- | --- |
-| Regular timestamps (`DateTime`, `DateTime64`) | `CODEC(DoubleDelta, LZ4)` | Encodes second-order differences between consecutive timestamps. |
-| Monotonic counters / IDs (`UInt64`) | `CODEC(Delta, ZSTD(1))` | Encodes step deltas instead of full 64-bit values. |
-| Narrow integers (`status_code`, percentages) | `CODEC(T64, ZSTD(3))` | Bit-packs unused upper bits before `ZSTD`. |
-| Smooth floats (`latency_ms`, CPU, temperature) | `CODEC(Gorilla, ZSTD(3))` | XOR-encodes adjacent IEEE-754 floats. |
+| Regular timestamps (`DateTime`, `DateTime64`) | `CODEC(DoubleDelta, LZ4)` or `CODEC(Delta, BITPACK)` | Encodes second-order differences or FastLanes delta bit-packing. |
+| Monotonic counters / IDs (`UInt64`) | `CODEC(Delta, BITPACK)` or `CODEC(Delta, ZSTD(1))` | Packs step deltas instead of full 64-bit values. |
+| Narrow integers (`status_code`, percentages) | `CODEC(BITPACK)` or `CODEC(T64, ZSTD(3))` | SIMD bit-packs unused upper bits. |
+| Repeating keys or boolean flags | `CODEC(RLE)` | Collapses consecutive identical values and speeds up `PREWHERE`. |
+| Decimal floats / prices / metrics (`Float32`/`Float64`) | `CODEC(ALP)` or `CODEC(Gorilla, ZSTD(3))` | Bit-exact ALP/ALP-RD or XOR float compression. |
+| Categorical strings (`String`, `Nullable(String)`) | `CODEC(DICT)` or `CODEC(DICT, FSST)` | Block-local dictionary encoding with optional FSST-compressed keys. |
+| High-cardinality URLs, logs, and paths (`String`) | `CODEC(FSST)` or `CODEC(FSST, ZSTD(3))` | Fast Static Symbol Table compression with selective row decoding. |
+| Structured JSON payloads / cold archives | `CODEC(ZSTD_DICT(3))` | Trains a per-stream ZSTD dictionary per part (also supported in `TTL ... RECOMPRESS`). |
 | Random UUIDs / hashes (`FixedString`) | `CODEC(NONE)` | Skips compression on incompressible bytes to save CPU. |
 
-> Variable-width `String` columns do not accept `CODEC(...)`. Use `LowCardinality(String)` for repeating strings, or table-level `TTL ... RECOMPRESS CODEC(ZSTD(6))` to recompress older parts.
+> For cold data, combine fast hot-tier codecs with table-level `TTL ... RECOMPRESS CODEC(ZSTD_DICT(3))` or `CODEC(ZSTD(6))` to shrink older parts automatically. See [Table Engines, TTL, Projections, and Codecs](../../sql/table-engines.mdx#column-compression-codecs-codec) for full pipeline rules.
 
 ## Measure Compression in `system.column_catalog`
 

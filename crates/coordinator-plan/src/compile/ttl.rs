@@ -359,7 +359,7 @@ fn validate_codec(codec: &CodecSpec) -> Result<()> {
         }
         return Err(invalid(format!("{name} takes no arguments")));
     }
-    if name != "ZSTD" {
+    if !matches!(name.as_str(), "ZSTD" | "ZSTD_DICT") {
         return Err(Error::new(
             ErrorCode::UnsupportedFeature,
             format!("unsupported block codec {}", codec.name),
@@ -370,9 +370,11 @@ fn validate_codec(codec: &CodecSpec) -> Result<()> {
         [Literal::Number(number)] => match number.value {
             NumberValue::UInt64(level) if level <= 22 => Ok(()),
             NumberValue::Int64(level) if (-5..=22).contains(&level) => Ok(()),
-            _ => Err(invalid("ZSTD level must be an integer from -5 to 22")),
+            _ => Err(invalid(format!(
+                "{name} level must be an integer from -5 to 22"
+            ))),
         },
-        _ => Err(invalid("ZSTD takes at most one integer level")),
+        _ => Err(invalid(format!("{name} takes at most one integer level"))),
     }
 }
 

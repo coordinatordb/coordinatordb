@@ -35,7 +35,7 @@ use crate::part::reader::{PartReader, ReadAhead};
 use crate::part::skipping::{self, IndexWriter};
 use crate::part::writer::{ColumnsWriter, WrittenColumns};
 use crate::part::{
-    MASK_FILE, PATCH_FILE, PRIMARY_FILE, PartName, marks_file, part_dir, stream_file,
+    MASK_FILE, PATCH_FILE, PRIMARY_FILE, PartName, dict_file, marks_file, part_dir, stream_file,
 };
 use crate::parts::{NewPart, PartEntry, unix_seconds};
 use crate::patch::{Patch, write_patch};
@@ -167,6 +167,12 @@ fn link_column(
             &format!("{from}/{}", stream_file(&column.name, &stream.path)),
             &format!("{to}/{}", stream_file(name, &stream.path)),
         )?;
+        if stream.dict_bytes > 0 {
+            files.hard_link(
+                &format!("{from}/{}", dict_file(&column.name, &stream.path)),
+                &format!("{to}/{}", dict_file(name, &stream.path)),
+            )?;
+        }
     }
     files.hard_link(
         &format!("{from}/{}", marks_file(&column.name)),
@@ -206,7 +212,13 @@ fn write_meta_with_timestamp(
     let columns: u64 = meta
         .columns
         .iter()
-        .map(|c| c.marks_bytes + c.streams.iter().map(|s| s.bytes).sum::<u64>())
+        .map(|c| {
+            c.marks_bytes
+                + c.streams
+                    .iter()
+                    .map(|s| s.bytes + s.dict_bytes)
+                    .sum::<u64>()
+        })
         .sum();
     let indexes: u64 = meta
         .indexes
@@ -711,6 +723,7 @@ fn convert_columns(
         .map(|c| (c.name.clone(), c.ty.clone()))
         .collect();
     let mut writer = ColumnsWriter::create(files, dir, &named, &w.settings)?;
+    writer.set_column_codecs_by_name(w.table)?;
     let meta = reader.meta();
     let mut sources = Vec::with_capacity(columns.len());
     for column in columns {
@@ -1240,6 +1253,7 @@ fn mutate_rows(
     files.place_on_disk(&files.disk_of(&part_dir(id, &part.name.to_string()))?, &dir)?;
     files.create_dir(&dir)?;
     let mut writer = ColumnsWriter::create(files, &dir, &named, &w.settings)?;
+    writer.set_column_codecs(&program.def, &changed)?;
     let mut buffers: Vec<ColumnBuffer> =
         named.iter().map(|(_, ty)| ColumnBuffer::new(ty)).collect();
     let mut marked = RoaringTreemap::new();
@@ -1307,16 +1321,21 @@ fn mutate_rows(
     let new_columns = if any_changed {
         written.metas
     } else {
+        for column in &written.metas {
+            for stream in &column.streams {
+                files.remove_file(&format!(
+                    "{dir}/{}",
+                    stream_file(&column.name, &stream.path)
+                ))?;
+                if stream.dict_bytes > 0 {
+                    files
+                        .remove_file(&format!("{dir}/{}", dict_file(&column.name, &stream.path)))?;
+                }
+            }
+            files.remove_file(&format!("{dir}/{}", marks_file(&column.name)))?;
+        }
         Vec::new()
     };
-    if !any_changed {
-        for (column, ty) in &named {
-            for path in coordinator_columns::streams(ty) {
-                files.remove_file(&format!("{dir}/{}", stream_file(column, &path)))?;
-            }
-            files.remove_file(&format!("{dir}/{}", marks_file(column)))?;
-        }
-    }
     let sync = w.settings.sync_on_insert;
     if sync && any_changed {
         for file in &written.open {

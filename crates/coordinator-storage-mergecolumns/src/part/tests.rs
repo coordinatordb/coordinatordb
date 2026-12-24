@@ -184,6 +184,12 @@ fn a_short_last_granule_and_file_lengths_as_recorded() {
             assert_eq!(len(&stream_file(&column.name, &stream.path)), stream.bytes);
             total += stream.bytes;
             names.push(stream_file(&column.name, &stream.path));
+            if stream.dict_bytes > 0 {
+                let dfile = super::dict_file(&column.name, &stream.path);
+                assert_eq!(len(&dfile), stream.dict_bytes);
+                total += stream.dict_bytes;
+                names.push(dfile);
+            }
         }
     }
     assert_eq!(total, part.bytes);

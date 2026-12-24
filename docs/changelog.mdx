@@ -15,8 +15,32 @@ navigation:
 
 All notable changes to CoordinatorDB are documented on this page. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). See [Installation](./get-started/installation.mdx) to download or update `coordinator-db`.
 
+<Update label="December 24, 2026" description="v0.1.32" tags={["SQL", "Storage", "Performance"]}>
+  ## Dense String, Numeric, Null-Map & `ZSTD_DICT` Column Codecs
+
+  ### Added
+
+  - **Dense string, numeric, null-map, and per-stream `ZSTD_DICT` column codecs (see [Table Engines, TTL, Projections, and Codecs](./sql/table-engines.mdx#column-compression-codecs-codec)):**
+    - Added 100% safe Rust dense block codecs in `coordinator-blocks` powered by `fastlanes`, `fsst-rs`, and `zstd` dictionary training:
+      - `StringPacked` (`0x93`) — whole-string-aligned `Split`, block-local `Dict` (`u8`/`u16` codes), and `FSST` blocks with O(1) selective row decoding and length pre-filtering
+      - `Rle` (`0x94`) — Run-Length Encoding for 1/2/4/8/16-byte fixed-width streams and null maps (collapsing constant null maps to 21 bytes)
+      - `BitPacked` (`0x95`) — FastLanes 1024-element SIMD Frame-of-Reference (`FoR`) and transposed `Delta` bit-packing for 1–8 byte integer-backed columns
+      - `Alp` (`0x96`) — lossless, bit-exact ALP and ALP-RD floating-point compression for `Float32` and `Float64` preserving every IEEE-754 bit pattern (`-0.0`, `±Inf`, subnormals, `NaN` payloads)
+      - `ZstdDict` (`0x97`) — per-stream trained ZSTD dictionary blocks persisted in CRC32C-verified `.zdict` files and cached in `PartCache`
+    - Enabled zero-config automatic packing on default `MergeColumns` columns (`Dict`, `FSST`, `RLE`, FastLanes `BitPacking`, `ALP`/`ALP-RD`, and `RLE` null maps whenever smaller than `LZ4`) plus transparent encoded `PREWHERE` pushdowns with deferred materialization:
+      - Constant `RLE` null-map bypass and run-level `RLE` filtering
+      - Zero-expansion block dictionary column reads and dictionary-key `PREWHERE` evaluation
+      - `FSST` binary length pre-filtering and selective row decoding
+    - Expanded explicit `CODEC(...)` support to `String`, `Nullable(...)`, numeric/temporal, and composite (`Array`, `Map`, `Tuple`, `Variant`) columns across three composable stages:
+      - Transforms: `Delta`, `DoubleDelta`, `Gorilla`, `T64`
+      - Dense structural codecs: `DICT`, `FSST`, `DICT, FSST`, `RLE`, `BITPACK`, `Delta, BITPACK`, `ALP`
+      - Outer block compressors: `NONE`, `LZ4`, `ZSTD[(level)]`, `ZSTD_DICT[(level)]` (`-5` to `22`, default `3`)
+    - Added `TTL ... RECOMPRESS CODEC(ZSTD_DICT[(level)])` for cold-tier dictionary recompression with full lifecycle consistency across merges, mutations, `DETACH`/`ATTACH`, crash recovery, replication, and `system.data_parts`.
+    - Updated [Table Engines, TTL, Projections, and Codecs](./sql/table-engines.mdx), [Design Fast Sorting Keys and Column Codecs](./guides/performance/design-fast-sorting-keys-and-codecs.mdx), [CREATE TABLE](./sql/statements/create-table.mdx), and [Glossary](./glossary.mdx).
+</Update>
+
 <Update label="December 24, 2026" description="v0.1.31" tags={["SQL", "Observability", "Cluster", "Storage", "Playground"]}>
-  ## `EXPLAIN ANALYZE` Execution Profiling & Playground Visual Plan Explorer
+  ## `EXPLAIN ANALYZE` Profiling & Playground Visual Plan Explorer
 
   ### Added
 

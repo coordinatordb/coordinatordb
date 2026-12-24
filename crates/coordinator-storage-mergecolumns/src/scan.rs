@@ -285,6 +285,8 @@ struct ReadStage {
     opened: Option<Range<usize>>,
     bytes_per_row: f64,
     benefit: f64,
+    /** Whether this single-column filter stage may defer column materialization via encoded PREWHERE pushdown. */
+    can_defer: bool,
 }
 
 impl ReadStage {
@@ -297,6 +299,7 @@ impl ReadStage {
             opened: None,
             bytes_per_row: 0.0,
             benefit: 0.0,
+            can_defer: false,
         }
     }
 
@@ -620,6 +623,7 @@ fn read_stages(
             opened: None,
             bytes_per_row: 0.0,
             benefit: 0.0,
+            can_defer: false,
         });
     }
     for (expr, refs) in pending {
@@ -648,7 +652,34 @@ fn read_stages(
             opened: None,
             bytes_per_row: 0.0,
             benefit: 0.0,
+            can_defer: false,
         });
+    }
+    // A single-column filter stage whose column is not referenced by any other filter stage
+    // can safely evaluate encoded PREWHERE pushdowns and defer materialization until after
+    // all filter stages complete.
+    let filter_count = stages.len();
+    for i in 0..filter_count {
+        if stages[i].positions.len() != 1
+            || stages[i].predicate.is_none()
+            || !stages[i].runtime_filters.is_empty()
+        {
+            continue;
+        }
+        let col = stages[i].positions[0];
+        let pred_refs = coordinator_expr::column_refs(stages[i].predicate.as_ref().unwrap());
+        if pred_refs.is_empty() || pred_refs.iter().any(|&r| r != col) {
+            continue;
+        }
+        let used_elsewhere = (0..filter_count).any(|j| {
+            j != i
+                && (stages[j].runtime_filters.iter().any(|rf| rf.column == col)
+                    || stages[j]
+                        .predicate
+                        .as_ref()
+                        .is_some_and(|p| coordinator_expr::column_refs(p).contains(&col)))
+        });
+        stages[i].can_defer = !used_elsewhere;
     }
     // Shared inputs and schema changes can tie later stages to earlier reads.
     // Keep their expression order and only rank independent, unchanged streams.
@@ -1667,6 +1698,7 @@ fn prepare_granule(
         .stage_sample
         .as_ref()
         .is_some_and(|sample| sample.start());
+    let mut deferred_cols: Vec<usize> = Vec::new();
     for stage in 0..scan.stages.len() {
         if selection.len(physical) == 0 || (!read_payload && !scan.stages[stage].has_filter()) {
             break;
@@ -1727,6 +1759,46 @@ fn prepare_granule(
         } else {
             scan.granules.read_window(granule)
         };
+        // Encoded PREWHERE pushdown (RLE / StringPacked Dict & FSST) with deferred materialization:
+        // evaluate the predicate directly against encoded blocks without decoding the column;
+        // surviving rows are materialized sparsely only after all filter stages complete.
+        if scan.stages[stage].can_defer
+            && (rank.is_none() || stage != 0)
+            && range.len() == 1
+            && schema.pending.is_empty()
+            && scan.columns.stored[range.start].cast.is_none()
+            && let Some(expr) = scan.stages[stage].predicate.as_ref()
+        {
+            let col_idx = range.start;
+            let col_pos = scan.columns.stored[col_idx].position;
+            scan.columns.stored[col_idx].reader.read_through(through);
+            if let Some(matching) = scan.columns.stored[col_idx]
+                .reader
+                .try_eval_encoded_prewhere(granule, col_pos, expr, &selection, block_schema)?
+            {
+                if let Some(observer) = observer {
+                    observer.granule_columns_read(&schema.shape.def.name, &[col_pos]);
+                }
+                let before_pw = selection.len(physical);
+                selection = selection.select(&matching, physical);
+                if before_pw > 0 && selection.len(physical) == 0 {
+                    pruned_by_prewhere = true;
+                }
+                if stage == 0 {
+                    scan.prewhere_checked = scan.prewhere_checked.saturating_add(1);
+                    if selection.len(physical) > 0 {
+                        scan.prewhere_hit = scan.prewhere_hit.saturating_add(1);
+                    }
+                }
+                if sampling && let Some(sample) = &scan.stage_sample {
+                    let rejected = u64::from(selection.len(physical) == 0);
+                    sample.counts[scan.stages[stage].sample_index]
+                        .fetch_add((1 << 32) + rejected, AtomicOrder::Relaxed);
+                }
+                deferred_cols.push(col_idx);
+                continue;
+            }
+        }
         read_granule_columns(scan, granule, range.clone(), 0, 0, false, sparse, through)?;
         if !range.is_empty()
             && let Some(observer) = observer
@@ -1854,10 +1926,14 @@ fn prepare_granule(
                 } else {
                     0
                 };
-                for (buffer, stored) in scan.values[start..range.end]
+                for (offset, (buffer, stored)) in scan.values[start..range.end]
                     .iter()
                     .zip(&scan.columns.stored[start..range.end])
+                    .enumerate()
                 {
+                    if deferred_cols.contains(&(start + offset)) {
+                        continue;
+                    }
                     columns[stored.position] =
                         Some(Column::new(Arc::clone(buffer)).selected(selection.clone()));
                 }
@@ -1901,6 +1977,39 @@ fn prepare_granule(
                 sample.counts[scan.stages[stage].sample_index]
                     .fetch_add((1 << 32) + rejected, AtomicOrder::Relaxed);
             }
+        }
+    }
+    if read_payload && selection.len(physical) > 0 && !deferred_cols.is_empty() {
+        let column_count = scan.columns.stored.len();
+        let through = scan.granules.read_window(granule);
+        for col_idx in deferred_cols {
+            let column = &mut scan.columns.stored[col_idx];
+            column.reader.read_through(through);
+            let buffer = &mut scan.values[col_idx];
+            if Arc::strong_count(buffer) != 1 {
+                let ty = buffer.data_type().clone();
+                *buffer = Arc::new(ColumnBuffer::new(&ty));
+            }
+            let values = Arc::make_mut(buffer);
+            values.clear();
+            if let Some(slot) = scan.periods.get_mut(col_idx) {
+                *slot = None;
+            }
+            if column.cast.is_none()
+                && scan.null_maps.contains(&column.position)
+                && column.reader.try_read_null_map(granule, values)?
+            {
+                continue;
+            }
+            if column.cast.is_none()
+                && column.reader.try_read_sparse(granule, &selection, values)?
+            {
+                scan.compact.resize(column_count, false);
+                scan.compact[col_idx] = true;
+                continue;
+            }
+            values.reserve(physical);
+            column.reader.read_granule_into(granule, values)?;
         }
     }
     if let Some(sample) = &scan.stage_sample {

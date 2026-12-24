@@ -1,5 +1,39 @@
 # Changelog
 
+## [0.1.32] - 2026-12-24
+
+### Added
+
+- **Dense string, numeric, null-map, and per-stream ZSTD dictionary column codecs (`coordinator-blocks`, `coordinator-storage-mergecolumns`, `coordinator-columns`, `coordinator-expr`, `coordinator-plan`):**
+  - Implemented 100% safe Rust block codecs in `coordinator-blocks` (zero `unsafe`) backed by `fastlanes` (`0.8`), `fsst-rs` (`0.7`), and `zstd` (`0.13` with `zdict_builder`):
+    - `Method::StringPacked` (`0x93`) — whole-string-aligned `Split`, block-local `Dict` (`u8`/`u16` codes with raw, outer-compressed, or FSST keys), and `FSST` blocks with O(1) selective row decoding and length pre-filtering
+    - `Method::Rle` (`0x94`) — Run-Length Encoding for 1/2/4/8/16-byte fixed-width streams and null maps (collapsing constant blocks to 21 bytes) with run-level pushdown helpers
+    - `Method::BitPacked` (`0x95`) — FastLanes 1024-element SIMD Frame-of-Reference (`FoR`), transposed `Delta`, and raw bit-packing for 1–8 byte integer-backed streams
+    - `Method::Alp` (`0x96`) — lossless, bit-exact ALP and ALP-RD floating-point compression for `Float32` and `Float64` preserving every IEEE-754 bit pattern (`-0.0`, `±Inf`, subnormals, `NaN` payloads)
+    - `Method::ZstdDict` (`0x97`) — raw ZSTD blocks compressed with a per-stream trained dictionary and thread-safe `CompiledZstdDict` wrappers
+  - Added composable three-stage SQL `CODEC(...)` validation and execution (`crates/coordinator-storage-mergecolumns/src/codec.rs`) across `String`, `Nullable(...)`, numeric/temporal, and composite (`Array`, `Map`, `Tuple`, `Variant`) columns:
+    - Stage A transforms: `Delta`, `DoubleDelta`, `Gorilla`, `T64`
+    - Stage B structural codecs: `DICT`, `FSST`, `DICT, FSST`, `RLE`, `BITPACK`, `Delta, BITPACK`, `ALP`
+    - Stage C outer compressors: `NONE`, `LZ4`, `ZSTD[(level)]`, `ZSTD_DICT[(level)]` (`-5` to `22`, default `3`)
+    - Cold-tier lifecycle support for `TTL ... RECOMPRESS CODEC(ZSTD_DICT[(level)])`
+  - Added zero-config automatic packing on default `MergeColumns` streams:
+    - Whole-string boundary block cutting with automatic `Dict` / `FSST` / `Split` / `LZ4` selection for `String` streams
+    - Automatic `RLE`, FastLanes `BitPacking`, and `ALP` / `ALP-RD` packing alongside seekable `Method::Packed` progressions (`read_progression`)
+    - Automatic `RLE` null-map packing on `Nullable(T)` columns
+  - Added bounded streaming per-stream ZSTD dictionary training and full part-lifecycle persistence:
+    - Samples up to 2 MiB of initial raw blocks (requiring at least 16 KiB) to train a 4–64 KiB dictionary, falling back to plain `ZSTD` on tiny parts
+    - Persists CRC32C-verified `<stem>[.<path>].zdict` files tracked via `StreamMeta::dict_bytes` in `PartMeta` v18 and cached in `PartCache` (`EntryKey::ZstdDict`) with `MemoryTracker` accounting
+    - Integrated across hard-links, mutations, merges, TTL expiration/recompression, `DETACH`/`ATTACH`, crash recovery, replication, and `system.data_parts`
+  - Added encoded reader and `PREWHERE` fast paths with deferred materialization (preserving `read_progression` and `UncompressedCache`):
+    - Constant `RLE` null-map bypass (`ColumnBuffer::append_constant_null_map`) and run-level `RLE` predicate pushdown
+    - Direct zero-expansion dictionary column construction (`ColumnBuffer::from_string_dict_u8/u16`) and dictionary-level `PREWHERE` evaluation
+    - `FSST` binary length pre-filtering and O(1) selective row decoding
+  - Updated documentation:
+    - `docs/sql/table-engines.mdx`
+    - `docs/guides/performance/design-fast-sorting-keys-and-codecs.mdx`
+    - `docs/sql/statements/create-table.mdx`
+    - `docs/glossary.mdx`
+
 ## [0.1.31] - 2026-12-24
 
 ### Added
@@ -1223,6 +1257,7 @@
 
 - **Documentation intro:** Fixed introductory documentation copy.
 
+[0.1.32]: https://github.com/coordinatordb/coordinatordb/compare/0.1.31...0.1.32
 [0.1.31]: https://github.com/coordinatordb/coordinatordb/compare/0.1.30...0.1.31
 [0.1.30]: https://github.com/coordinatordb/coordinatordb/compare/0.1.29...0.1.30
 [0.1.29]: https://github.com/coordinatordb/coordinatordb/compare/0.1.28...0.1.29

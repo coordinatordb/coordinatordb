@@ -2364,12 +2364,13 @@ impl StorageTable for MergeColumnsTable {
             sizes.skipping_index_mark_bytes += index.marks_bytes;
         }
         for column in &meta.columns {
-            let data: u64 = column.streams.iter().map(|s| s.bytes).sum();
+            let data: u64 = column.streams.iter().map(|s| s.bytes + s.dict_bytes).sum();
             let uncompressed: u64 = column.streams.iter().map(|s| s.uncompressed_bytes).sum();
+            let dict_files: u64 = column.streams.iter().filter(|s| s.dict_bytes > 0).count() as u64;
             sizes.data_compressed_bytes += data;
             sizes.data_uncompressed_bytes += uncompressed;
             sizes.marks_bytes += column.marks_bytes;
-            sizes.files += column.streams.len() as u64 + 1;
+            sizes.files += column.streams.len() as u64 + dict_files + 1;
             if let Some(position) = self
                 .shape
                 .def

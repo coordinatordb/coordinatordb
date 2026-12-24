@@ -54,7 +54,7 @@ use super::META_FILE;
 use crate::key::Key;
 
 /** The version byte the data of a `meta` file starts with. */
-const META_VERSION: u8 = 17;
+const META_VERSION: u8 = 18;
 pub(crate) const STATS_PREFIXES: usize = 2;
 pub(crate) const STATS_HOT_KEYS: usize = 4;
 
@@ -270,6 +270,8 @@ pub struct StreamMeta {
     pub bytes: u64,
     /** The stream bytes passed to the codec before compression. */
     pub uncompressed_bytes: u64,
+    /** The length of the stream's `<stem>[.<path>].zdict` file, or `0` when absent. */
+    pub dict_bytes: u64,
 }
 
 impl PartMeta {
@@ -432,11 +434,17 @@ impl PartMeta {
      * key column is no column of the record.
      */
     pub fn encode(&self) -> Result<Vec<u8>> {
+        let has_dict = self
+            .columns
+            .iter()
+            .any(|c| c.streams.iter().any(|s| s.dict_bytes > 0));
         let has_partition = self.partition.partition_id != crate::partition::PartitionId::ALL
             || !self.partition.partition_values.is_empty()
             || !self.partition.col_minmax.is_empty();
-        let version = if has_partition {
+        let version = if has_dict {
             META_VERSION
+        } else if has_partition {
+            17
         } else if self.columns.iter().any(|c| !c.string_cycle.is_empty()) {
             16
         } else if self.columns.iter().any(|c| c.bound_rows.is_some()) {
@@ -653,6 +661,13 @@ impl PartMeta {
                 }
             }
         }
+        if version >= 18 {
+            for column in &self.columns {
+                for stream in &column.streams {
+                    write_var_uint(stream.dict_bytes, &mut out);
+                }
+            }
+        }
         Ok(out)
     }
 
@@ -709,6 +724,7 @@ impl PartMeta {
                     path,
                     bytes,
                     uncompressed_bytes,
+                    dict_bytes: 0,
                 });
             }
             columns.push(ColumnMeta {
@@ -1095,6 +1111,16 @@ impl PartMeta {
                 col_minmax_types: col_types.into(),
             };
         }
+        if version >= 18 {
+            for column in &mut meta.columns {
+                if column.expired && !column.streams.is_empty() {
+                    return Err(Error::format("expired column cannot have streams"));
+                }
+                for stream in &mut column.streams {
+                    stream.dict_bytes = read_var_uint(input)?;
+                }
+            }
+        }
         if !input.is_empty() {
             return Err(Error::format("the meta record is malformed"));
         }
@@ -1245,11 +1271,13 @@ mod tests {
                         path: "null".into(),
                         bytes: 20,
                         uncompressed_bytes: 100,
+                        dict_bytes: 0,
                     },
                     StreamMeta {
                         path: String::new(),
                         bytes: 31,
                         uncompressed_bytes: 200,
+                        dict_bytes: 0,
                     },
                 ],
             }],

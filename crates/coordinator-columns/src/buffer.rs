@@ -122,6 +122,17 @@ pub enum OffsetsView<'a> {
 }
 
 impl OffsetsView<'_> {
+    pub fn len(&self) -> usize {
+        match self {
+            Self::U32(values) => values.len(),
+            Self::U64(values) => values.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     pub fn end(&self, row: usize) -> usize {
         match self {
             Self::U32(values) => values[row] as usize,
@@ -2051,6 +2062,34 @@ impl ColumnBuffer {
     }
 
     /**
+     * Build a plain `DataType::String` column directly from cumulative ending byte offsets
+     * (`ends.len() == row_count`, monotonically non-decreasing, last <= `bytes.len()`) and
+     * contiguous UTF-8/binary `bytes`.
+     *
+     * # Errors
+     *
+     * `FORMAT_ERROR` if `ends` is not monotonic or references past `bytes.len()`.
+     */
+    pub fn from_string_ends(ends: Vec<u32>, bytes: Vec<u8>) -> Result<Self> {
+        let mut prev = 0u32;
+        for &end in &ends {
+            if end < prev || end as usize > bytes.len() {
+                return Err(corrupt("string ends are out of order or out of bounds"));
+            }
+            prev = end;
+        }
+        Ok(Self {
+            ty: DataType::String,
+            data: Data::Strings {
+                ends: Offsets::U32(ends),
+                bytes,
+            },
+            cycles: Vec::new(),
+            low_cardinality: false,
+        })
+    }
+
+    /**
      * Build a plain `DataType::String` column backed by a compact `u8`-indexed dictionary.
      *
      * Keeps the declared `DataType::String` schema intact while avoiding per-row string byte
@@ -2379,6 +2418,54 @@ impl ColumnBuffer {
         Ok(())
     }
 
+    /**
+     * Append `rows` identical validity flags (`0` = non-NULL, `1` = NULL) and default
+     * numeric placeholders without allocating or decompressing a byte slice.
+     *
+     * # Errors
+     *
+     * * `FORMAT_ERROR` if `flag > 1`.
+     * * `INTERNAL_ERROR` if this buffer is not a nullable numeric column.
+     */
+    pub fn append_constant_null_map(&mut self, flag: u8, rows: usize) -> Result<()> {
+        if flag > 1 {
+            return Err(corrupt("invalid null map byte"));
+        }
+        let Data::Nullable { inner, nulls } = &mut self.data else {
+            return Err(Error::internal("expected a nullable numeric column"));
+        };
+        with_numeric!(
+            &mut **inner,
+            values,
+            values.resize(values.len() + rows, Default::default()),
+            return Err(Error::internal("expected a numeric null map"))
+        );
+        nulls.resize(nulls.len() + rows, flag);
+        Ok(())
+    }
+
+    /**
+     * Expand a non-`LowCardinality` string dictionary buffer back into plain `Data::Strings`
+     * before appending heterogeneous rows or raw stream bytes.
+     */
+    fn ensure_plain_strings(&mut self) {
+        if self.low_cardinality || self.ty != DataType::String {
+            return;
+        }
+        let Data::Dictionary { keys, codes, .. } = &self.data else {
+            return;
+        };
+        let rows = codes.len();
+        let mut ends = Offsets::U32(Vec::new());
+        ends.reserve(rows);
+        let mut bytes = Vec::new();
+        for row in 0..rows {
+            bytes.extend_from_slice(keys.bytes_of(codes.get(row)));
+            ends.push(bytes.len());
+        }
+        self.data = Data::Strings { ends, bytes };
+    }
+
     /** Fully verified repeating ranges for an unselected plain string column. */
     pub fn string_cycles(&self) -> Option<&[StringCycle]> {
         self.cycles
@@ -2411,6 +2498,7 @@ impl ColumnBuffer {
                 "expected a plain string column and non-empty cycle",
             ));
         }
+        self.ensure_plain_strings();
         let start = self.len();
         let period = rows.min(cycle.len());
         let first = first % cycle.len();
@@ -2536,7 +2624,14 @@ impl ColumnBuffer {
     /** Remove every row, keeping the memory for the next ones. */
     pub fn clear(&mut self) {
         self.cycles.clear();
-        self.data.truncate(0);
+        if !self.low_cardinality && matches!(self.data, Data::Dictionary { .. }) {
+            self.data = Data::Strings {
+                ends: Offsets::U32(Vec::new()),
+                bytes: Vec::new(),
+            };
+        } else {
+            self.data.truncate(0);
+        }
     }
 
     /** Reserve storage for at least `additional` more rows. */
@@ -2596,12 +2691,14 @@ impl ColumnBuffer {
      * engine bug. The buffer is then as it was.
      */
     pub fn push(&mut self, value: Value) -> Result<()> {
+        self.ensure_plain_strings();
         self.data
             .push(held_type(&self.ty, self.low_cardinality), value)
     }
 
     /** Append the type's default under NULL, or a default row for a non-nullable type. */
     pub fn push_default(&mut self) {
+        self.ensure_plain_strings();
         let ty = held_type(&self.ty, self.low_cardinality).clone();
         self.data.push_default(&ty);
     }
@@ -2647,6 +2744,7 @@ impl ColumnBuffer {
         if self.low_cardinality {
             return self.push(Value::String(value.into()));
         }
+        self.ensure_plain_strings();
         self.data.push_parts([value])
     }
 
@@ -2659,6 +2757,7 @@ impl ColumnBuffer {
             }
             return self.push(Value::String(bytes.into()));
         }
+        self.ensure_plain_strings();
         self.data.push_parts(parts)
     }
 
@@ -2688,6 +2787,9 @@ impl ColumnBuffer {
                 "a row of a {} column copied to a {} column",
                 other.ty, self.ty
             )));
+        }
+        if !self.low_cardinality && matches!(self.data, Data::Dictionary { .. }) {
+            self.ensure_plain_strings();
         }
         self.data.push_from(&other.data, row)
     }
@@ -2895,6 +2997,7 @@ impl ColumnBuffer {
         if inputs.len() != streams::count(&self.ty) {
             return Err(crate::stream_count(&self.ty, inputs.len()));
         }
+        self.ensure_plain_strings();
         let start = self.len();
         if self.ty == DataType::String && rows >= 32 && self.read_repeated_strings(inputs[0], rows)
         {
@@ -2938,6 +3041,7 @@ impl ColumnBuffer {
         if self.ty != DataType::String {
             return Err(Error::internal("expected a plain string column"));
         }
+        self.ensure_plain_strings();
         let start = self.len();
         if let Some(period) = self.decode_string_period(input, rows) {
             *input = &[];

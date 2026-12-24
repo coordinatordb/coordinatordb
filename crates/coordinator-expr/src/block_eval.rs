@@ -841,6 +841,53 @@ pub fn eval_column_prewhere_selection(
             let want_eq = op == ComparisonOp::Equals;
             select_binary_strings(buffer, ends, bytes, selection, |s| (s == target) == want_eq)
         }
+        ColumnView::Dictionary {
+            keys,
+            codes,
+            nullable: false,
+        } if *col_ty == DataType::String
+            && *lit_ty == DataType::String
+            && call.source().collation.whole == coordinator_types::Collation::Binary
+            && matches!(op, ComparisonOp::Equals | ComparisonOp::NotEquals) =>
+        {
+            let ColumnView::Strings { ends, bytes } = keys.as_ref() else {
+                return None;
+            };
+            let target = literal.as_bytes()?;
+            let want_eq = op == ComparisonOp::Equals;
+            let dict_len = ends.len();
+            let mut key_matches = vec![false; dict_len];
+            let mut start = 0usize;
+            let mut any_match = false;
+            let mut all_match = true;
+            for (k, slot) in key_matches.iter_mut().enumerate() {
+                let end = ends.end(k);
+                let hit = (&bytes[start..end] == target) == want_eq;
+                *slot = hit;
+                any_match |= hit;
+                all_match &= hit;
+                start = end;
+            }
+            if !any_match {
+                return Some(RowSelection::indices(Vec::new()));
+            }
+            if all_match {
+                return Some(RowSelection::All);
+            }
+            let total = selection.len(buffer.len());
+            let mut rows = Vec::new();
+            for pos in 0..total {
+                let code = codes.get(selection.source_row(pos));
+                if key_matches.get(code).copied().unwrap_or(false) {
+                    rows.push(pos as u32);
+                }
+            }
+            Some(if rows.len() == total {
+                RowSelection::All
+            } else {
+                RowSelection::indices(rows)
+            })
+        }
         _ => None,
     }
 }

@@ -7,7 +7,9 @@
  * ```text
  * offset  size  field
  *      0     4  checksum      CRC32C (Castagnoli) of every byte after it, little-endian
- *      4     1  method        how `data` is compressed: 0x02 none, 0x82 LZ4, 0x90 Zstd
+ *      4     1  method        how `data` is compressed: 0x02 None, 0x82 LZ4, 0x90 Zstd,
+ *                             0x91 Chain, 0x92 Packed, 0x93 StringPacked, 0x94 Rle,
+ *                             0x95 BitPacked, 0x96 Alp, 0x97 ZstdDict
  *      5     4  compressed    the length of `data`, little-endian
  *      9     4  decompressed  the length `data` decompresses to, little-endian
  *     13     -  data
@@ -40,10 +42,34 @@
 
 use coordinator_types::{Error, ErrorCode, Result};
 
+mod alp;
+mod bitpack;
+mod framing;
 mod numeric;
-pub use numeric::{NumericStream, is_progression_stream, pack_numeric, read_progression};
+mod rle;
+mod strings;
 mod transform;
+mod zstd_dict;
+
+pub use alp::{decode_alp, try_pack_alp, write_alp_block};
+pub use bitpack::{BitPackMode, decode_bitpack, try_pack_bitpack, write_bitpack_block};
+pub use numeric::{NumericStream, is_progression_stream, pack_numeric, read_progression};
+pub use rle::{
+    decode_rle, filter_rle_runs, read_rle_range, rle_constant_value, rle_is_all_one,
+    rle_is_all_zero, try_pack_rle, write_rle_block,
+};
+pub use strings::{
+    DecodedStringDict, DictCodes, StringBlockInfo, StringPackMode, StringSubMode,
+    decode_string_block_dict, decode_string_block_selected, decode_string_block_to_rowbinary,
+    decode_string_block_uncompressed_lengths, filter_string_block_eq_or_in, inspect_string_block,
+    parse_rowbinary_strings, try_pack_strings, write_string_block,
+    write_string_block_from_rowbinary,
+};
 pub use transform::{Transform, TransformKind};
+pub use zstd_dict::{
+    CompiledZstdDict, MAX_DICT_BYTES, MIN_DICT_BYTES, read_zstd_dict_block, train_zstd_dict,
+    write_zstd_dict_block,
+};
 
 /** The length of a block header in bytes. */
 pub const HEADER_SIZE: usize = 13;
@@ -62,6 +88,16 @@ pub enum Method {
     Chain = 0x91,
     /** Narrow offsets or a constant stride in a numeric column. */
     Packed = 0x92,
+    /** Dense whole-string-aligned block (`Split`, `Dict`, or `Fsst`). */
+    StringPacked = 0x93,
+    /** Run-length encoded fixed-width values or null maps. */
+    Rle = 0x94,
+    /** FastLanes SIMD 1024-element FoR / Delta bit-packing. */
+    BitPacked = 0x95,
+    /** Lossless bit-exact ALP + ALP-RD floating-point compression. */
+    Alp = 0x96,
+    /** ZSTD raw block compressed with an external trained dictionary. */
+    ZstdDict = 0x97,
 }
 
 impl Method {
@@ -73,6 +109,11 @@ impl Method {
             0x90 => Some(Method::Zstd),
             0x91 => Some(Method::Chain),
             0x92 => Some(Method::Packed),
+            0x93 => Some(Method::StringPacked),
+            0x94 => Some(Method::Rle),
+            0x95 => Some(Method::BitPacked),
+            0x96 => Some(Method::Alp),
+            0x97 => Some(Method::ZstdDict),
             _ => None,
         }
     }
@@ -129,7 +170,7 @@ fn truncated(have: usize, need: usize) -> Error {
 }
 
 /** An error of a block whose checksum holds but whose data cannot be decompressed. */
-fn cannot_decompress(detail: impl std::fmt::Display) -> Error {
+pub(crate) fn cannot_decompress(detail: impl std::fmt::Display) -> Error {
     Error::new(
         ErrorCode::CannotDecompress,
         format!("cannot decompress block: {detail}"),
@@ -164,6 +205,24 @@ pub fn write_block_with_level(
     data: &[u8],
     out: &mut Vec<u8>,
 ) -> Result<()> {
+    write_block_with_dict(method, level, None, data, out)
+}
+
+/**
+ * Append one block using an explicit codec writer level and optional ZSTD dictionary.
+ *
+ * # Errors
+ *
+ * `INTERNAL_ERROR` when `data` exceeds 4 GiB, a structural codec is passed directly, or
+ * `Method::ZstdDict` is requested without a dictionary.
+ */
+pub fn write_block_with_dict(
+    method: Method,
+    level: i32,
+    dict: Option<&CompiledZstdDict>,
+    data: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<()> {
     let decompressed = u32::try_from(data.len()).map_err(|_| {
         Error::internal(format!(
             "a block of {} bytes is longer than 4 GiB",
@@ -172,10 +231,30 @@ pub fn write_block_with_level(
     })?;
     match method {
         Method::Packed => return Err(Error::internal("packed blocks require a numeric stream")),
+        Method::StringPacked => {
+            return Err(Error::internal(
+                "string-packed blocks require write_string_block",
+            ));
+        }
+        Method::Rle => return Err(Error::internal("RLE blocks require write_rle_block")),
+        Method::BitPacked => {
+            return Err(Error::internal(
+                "bit-packed blocks require write_bitpack_block",
+            ));
+        }
+        Method::Alp => return Err(Error::internal("ALP blocks require write_alp_block")),
         Method::Chain => {
             return Err(Error::internal(
                 "a transform chain requires write_block_chain",
             ));
+        }
+        Method::ZstdDict => {
+            let Some(dict) = dict else {
+                return Err(Error::internal(
+                    "ZstdDict blocks require a compiled ZSTD dictionary",
+                ));
+            };
+            return write_zstd_dict_block(dict, level, data, out);
         }
         _ => {}
     }
@@ -184,7 +263,13 @@ pub fn write_block_with_level(
     let mut used = Method::None;
     match method {
         Method::None => {}
-        Method::Packed | Method::Chain => unreachable!(),
+        Method::Packed
+        | Method::Chain
+        | Method::StringPacked
+        | Method::Rle
+        | Method::BitPacked
+        | Method::Alp
+        | Method::ZstdDict => unreachable!(),
         Method::Lz4 => {
             let bound = lz4_flex::block::get_maximum_output_size(data.len());
             out.resize(start + HEADER_SIZE + bound, 0);
@@ -227,8 +312,23 @@ pub fn write_block_chain(
     data: &[u8],
     out: &mut Vec<u8>,
 ) -> Result<()> {
+    write_block_chain_with_dict(transforms, method, level, None, data, out)
+}
+
+/**
+ * Append a block transformed in chain order and then compressed by `method` with an
+ * optional ZSTD dictionary.
+ */
+pub fn write_block_chain_with_dict(
+    transforms: &[Transform],
+    method: Method,
+    level: i32,
+    dict: Option<&CompiledZstdDict>,
+    data: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<()> {
     if transforms.is_empty() {
-        return write_block_with_level(method, level, data, out);
+        return write_block_with_dict(method, level, dict, data, out);
     }
     if transforms.len() > 8 || matches!(method, Method::Chain) {
         return Err(Error::new(
@@ -241,8 +341,59 @@ pub fn write_block_chain(
         transformed = transform::encode(transform, &transformed)?;
     }
     let mut inner = Vec::new();
-    write_block_with_level(method, level, &transformed, &mut inner)?;
-    let decompressed = u32::try_from(data.len())
+    write_block_with_dict(method, level, dict, &transformed, &mut inner)?;
+    write_chain_wrapper(transforms, data.len(), &inner, out)
+}
+
+/**
+ * Apply a non-empty sequence of transforms in chain order and return the transformed bytes.
+ *
+ * Used by writers that compose Stage A byte transforms with a structural inner block
+ * (such as `Method::Rle`) wrapped via [`write_chain_wrapper`].
+ *
+ * # Errors
+ *
+ * `INVALID_DEFINITION` if `transforms` exceeds 8 elements; `CANNOT_DECOMPRESS` if `data`
+ * is not aligned to a transform's element width.
+ */
+pub fn encode_transforms(transforms: &[Transform], data: &[u8]) -> Result<Vec<u8>> {
+    if transforms.len() > 8 {
+        return Err(Error::new(
+            ErrorCode::InvalidDefinition,
+            "a block codec chain has at most eight transforms",
+        ));
+    }
+    let mut transformed = data.to_vec();
+    for &transform in transforms {
+        transformed = transform::encode(transform, &transformed)?;
+    }
+    Ok(transformed)
+}
+
+/**
+ * Wrap an already-encoded inner block (such as `Rle` or `BitPacked`) inside a
+ * `Method::Chain` transform block.
+ */
+pub fn write_chain_wrapper(
+    transforms: &[Transform],
+    decompressed: usize,
+    inner_block: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    if transforms.is_empty() || transforms.len() > 8 {
+        return Err(Error::new(
+            ErrorCode::InvalidDefinition,
+            "a block codec chain requires between one and eight transforms",
+        ));
+    }
+    let inner_header = BlockHeader::read(inner_block)?;
+    if matches!(Method::from_byte(inner_header.method), Some(Method::Chain)) {
+        return Err(Error::new(
+            ErrorCode::InvalidDefinition,
+            "a transform chain cannot nest another chain",
+        ));
+    }
+    let decompressed = u32::try_from(decompressed)
         .map_err(|_| Error::internal("a transformed block is longer than 4 GiB"))?;
     let start = out.len();
     out.resize(start + HEADER_SIZE, 0);
@@ -251,7 +402,7 @@ pub fn write_block_chain(
         out.push(transform.kind as u8);
         out.push(transform.width);
     }
-    out.extend_from_slice(&inner);
+    out.extend_from_slice(inner_block);
     let compressed = u32::try_from(out.len() - start - HEADER_SIZE).map_err(|_| {
         out.truncate(start);
         Error::internal("a transformed block is longer than 4 GiB")
@@ -267,6 +418,10 @@ pub fn write_block_chain(
 /**
  * Check the block at the start of `bytes` and append its decompressed data to `out`.
  *
+ * Transparently decodes `None`, `Lz4`, `Zstd`, `Chain`, `Packed`, `StringPacked`, `Rle`,
+ * `BitPacked`, and `Alp`. Blocks using `ZstdDict` require [`read_block_with_dict`] and
+ * return `CANNOT_DECOMPRESS` if read without a dictionary.
+ *
  * # Returns
  *
  * The length of the block, where the next one starts.
@@ -275,29 +430,55 @@ pub fn write_block_chain(
  *
  * * `FORMAT_ERROR` - `bytes` ends inside the block.
  * * `CHECKSUM_DOESNT_MATCH` - the block's bytes are not the ones written.
- * * `CANNOT_DECOMPRESS` - the checksum holds, but the method is unknown, or the data
- *   does not decompress to exactly the recorded length.
+ * * `CANNOT_DECOMPRESS` - the checksum holds, but the method is unknown, requires a
+ *   dictionary, or the data does not decompress to exactly the recorded length.
  *
  * On an error `out` holds what it held before.
  */
 pub fn read_block(bytes: &[u8], out: &mut Vec<u8>) -> Result<usize> {
+    read_block_with_dict(bytes, None, out)
+}
+
+/**
+ * Check the block at the start of `bytes` and append its decompressed data to `out`,
+ * supplying an optional compiled ZSTD dictionary for `Method::ZstdDict` blocks or
+ * dictionary-framed sub-streams.
+ *
+ * # Returns
+ *
+ * The length of the block, where the next one starts.
+ *
+ * # Errors
+ *
+ * * `FORMAT_ERROR` - `bytes` ends inside the block.
+ * * `CHECKSUM_DOESNT_MATCH` - the block's bytes are not the ones written.
+ * * `CANNOT_DECOMPRESS` - unknown method, missing dictionary, or corrupted payload.
+ *
+ * On an error `out` holds what it held before.
+ */
+pub fn read_block_with_dict(
+    bytes: &[u8],
+    dict: Option<&CompiledZstdDict>,
+    out: &mut Vec<u8>,
+) -> Result<usize> {
     let header = BlockHeader::read(bytes)?;
     let len = header.block_len();
     let data = checked_payload(bytes, &header)?;
     let size = header.decompressed as usize;
-    match Method::from_byte(header.method) {
-        Some(Method::None) if data.len() == size => out.extend_from_slice(data),
-        Some(Method::None) => {
-            return Err(cannot_decompress(format!(
-                "{} stored bytes, {size} recorded",
-                data.len()
-            )));
+    let start = out.len();
+    let result: Result<()> = match Method::from_byte(header.method) {
+        Some(Method::None) if data.len() == size => {
+            out.extend_from_slice(data);
+            Ok(())
         }
+        Some(Method::None) => Err(cannot_decompress(format!(
+            "{} stored bytes, {size} recorded",
+            data.len()
+        ))),
         Some(Method::Lz4)
             if let (Ok(input_len), Ok(output_len)) =
                 (i32::try_from(data.len()), i32::try_from(size)) =>
         {
-            let start = out.len();
             out.reserve(size);
             // SAFETY: the bounded decoder accepts uninitialized output. Its destination
             // has at least size writable bytes, and does not overlap the compressed input.
@@ -310,43 +491,53 @@ pub fn read_block(bytes: &[u8], out: &mut Vec<u8>) -> Result<usize> {
                 )
             };
             if decoded != output_len {
-                return Err(cannot_decompress(format!(
+                Err(cannot_decompress(format!(
                     "invalid LZ4 block: decoded {decoded}, expected {size}"
-                )));
-            }
-            // SAFETY: success initialized exactly size bytes after the old end.
-            unsafe {
-                out.set_len(start + size);
+                )))
+            } else {
+                // SAFETY: success initialized exactly size bytes after the old end.
+                unsafe {
+                    out.set_len(start + size);
+                }
+                Ok(())
             }
         }
         Some(Method::Lz4) => {
-            let start = out.len();
             out.resize(start + size, 0);
             match lz4_flex::block::decompress_into(data, &mut out[start..]) {
-                Ok(n) if n == size => {}
-                Ok(n) => {
-                    out.truncate(start);
-                    return Err(cannot_decompress(format!(
-                        "{n} bytes decompressed, {size} recorded"
-                    )));
-                }
-                Err(e) => {
-                    out.truncate(start);
-                    return Err(cannot_decompress(e));
-                }
+                Ok(n) if n == size => Ok(()),
+                Ok(n) => Err(cannot_decompress(format!(
+                    "{n} bytes decompressed, {size} recorded"
+                ))),
+                Err(e) => Err(cannot_decompress(e)),
             }
         }
         Some(Method::Zstd) => match zstd::bulk::decompress(data, size) {
-            Ok(decoded) if decoded.len() == size => out.extend_from_slice(&decoded),
-            Ok(decoded) => {
-                return Err(cannot_decompress(format!(
-                    "{} bytes decompressed, {size} recorded",
-                    decoded.len()
-                )));
+            Ok(decoded) if decoded.len() == size => {
+                out.extend_from_slice(&decoded);
+                Ok(())
             }
-            Err(error) => return Err(cannot_decompress(error)),
+            Ok(decoded) => Err(cannot_decompress(format!(
+                "{} bytes decompressed, {size} recorded",
+                decoded.len()
+            ))),
+            Err(error) => Err(cannot_decompress(error)),
         },
-        Some(Method::Packed) => numeric::unpack(data, size, out)?,
+        Some(Method::ZstdDict) => {
+            let Some(dict) = dict else {
+                return Err(cannot_decompress("block requires a ZSTD dictionary"));
+            };
+            let decoded = dict.decompress(data, size)?;
+            out.extend_from_slice(&decoded);
+            Ok(())
+        }
+        Some(Method::Packed) => numeric::unpack(data, size, out),
+        Some(Method::StringPacked) => {
+            strings::decode_string_payload_to_rowbinary(data, size, dict, out)
+        }
+        Some(Method::Rle) => rle::decode_rle_payload(data, size, dict, out),
+        Some(Method::BitPacked) => bitpack::decode_bitpack_payload(data, size, dict, out),
+        Some(Method::Alp) => alp::decode_alp_payload(data, size, dict, out),
         Some(Method::Chain) => {
             let Some(&count) = data.first() else {
                 return Err(cannot_decompress("a transform chain has no header"));
@@ -378,7 +569,7 @@ pub fn read_block(bytes: &[u8], out: &mut Vec<u8>) -> Result<usize> {
                 ));
             }
             let mut decoded = Vec::new();
-            let used = read_block(inner, &mut decoded)?;
+            let used = read_block_with_dict(inner, dict, &mut decoded)?;
             if at + used != data.len() {
                 return Err(cannot_decompress("bytes follow an inner transformed block"));
             }
@@ -392,18 +583,30 @@ pub fn read_block(bytes: &[u8], out: &mut Vec<u8>) -> Result<usize> {
                 )));
             }
             out.extend_from_slice(&decoded);
+            Ok(())
         }
-        None => {
-            return Err(cannot_decompress(format!(
-                "unknown method {:#04x}",
-                header.method
-            )));
-        }
+        None => Err(cannot_decompress(format!(
+            "unknown method {:#04x}",
+            header.method
+        ))),
+    };
+    if let Err(err) = result {
+        out.truncate(start);
+        return Err(err);
     }
     Ok(len)
 }
 
-fn checked_payload<'a>(bytes: &'a [u8], header: &BlockHeader) -> Result<&'a [u8]> {
+/**
+ * Verify the CRC32C checksum and length of the block at the start of `bytes`, returning
+ * its payload slice on success.
+ *
+ * # Errors
+ *
+ * * `FORMAT_ERROR` if `bytes` is shorter than `header.block_len()`.
+ * * `CHECKSUM_DOESNT_MATCH` if the computed CRC32C disagrees with `header.checksum`.
+ */
+pub fn checked_payload<'a>(bytes: &'a [u8], header: &BlockHeader) -> Result<&'a [u8]> {
     let len = header.block_len();
     let Some(block) = bytes.get(..len) else {
         return Err(truncated(bytes.len(), len));
@@ -422,199 +625,4 @@ fn checked_payload<'a>(bytes: &'a [u8], header: &BlockHeader) -> Result<&'a [u8]
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /** Rewrite the checksum of the block at the start of `block` to match its bytes. */
-    fn reseal(block: &mut [u8]) {
-        let crc = crc32c::crc32c(&block[4..]);
-        block[..4].copy_from_slice(&crc.to_le_bytes());
-    }
-
-    fn sample(n: usize) -> Vec<u8> {
-        (0..n).map(|i| (i % 7) as u8).collect()
-    }
-
-    #[test]
-    fn round_trip_all_methods_and_sizes() {
-        for method in [Method::None, Method::Lz4, Method::Zstd] {
-            for n in [0, 1, 13, 1000, 70_000] {
-                let data = sample(n);
-                let mut file = b"prefix".to_vec();
-                write_block(method, &data, &mut file).unwrap();
-                let mut out = b"kept".to_vec();
-                let used = read_block(&file[6..], &mut out).unwrap();
-                assert_eq!(used, file.len() - 6);
-                assert_eq!(&out[..4], b"kept");
-                assert_eq!(&out[4..], &data[..], "{method:?} {n}");
-            }
-        }
-    }
-
-    #[test]
-    fn layout_of_a_stored_block() {
-        let mut file = Vec::new();
-        write_block(Method::None, b"abc", &mut file).unwrap();
-        assert_eq!(file.len(), HEADER_SIZE + 3);
-        assert_eq!(file[4], 0x02);
-        assert_eq!(&file[5..9], &3u32.to_le_bytes());
-        assert_eq!(&file[9..13], &3u32.to_le_bytes());
-        assert_eq!(&file[13..], b"abc");
-        assert_eq!(&file[..4], &crc32c::crc32c(&file[4..]).to_le_bytes());
-        let header = BlockHeader::read(&file).unwrap();
-        assert_eq!(
-            (
-                header.method,
-                header.compressed,
-                header.decompressed,
-                header.block_len()
-            ),
-            (2, 3, 3, 16)
-        );
-    }
-
-    #[test]
-    fn incompressible_lz4_is_stored() {
-        let data: Vec<u8> = (0..64u32)
-            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
-            .collect();
-        let mut file = Vec::new();
-        write_block(Method::Lz4, &data, &mut file).unwrap();
-        assert_eq!(file[4], Method::None as u8);
-        let mut out = Vec::new();
-        read_block(&file, &mut out).unwrap();
-        assert_eq!(out, data);
-    }
-
-    #[test]
-    fn consecutive_blocks() {
-        let mut file = Vec::new();
-        write_block(Method::Lz4, &sample(500), &mut file).unwrap();
-        write_block(Method::None, b"tail", &mut file).unwrap();
-        let mut out = Vec::new();
-        let first = read_block(&file, &mut out).unwrap();
-        let second = read_block(&file[first..], &mut out).unwrap();
-        assert_eq!(first + second, file.len());
-        assert_eq!(&out[500..], b"tail");
-    }
-
-    #[test]
-    fn every_flipped_byte_is_caught_by_the_checksum() {
-        let mut file = Vec::new();
-        write_block(Method::Lz4, &sample(300), &mut file).unwrap();
-        for i in 0..file.len() {
-            // A flipped length byte can make the block look longer than the bytes there.
-            if (5..9).contains(&i) {
-                continue;
-            }
-            let mut bad = file.clone();
-            bad[i] ^= 0x10;
-            let mut out = Vec::new();
-            let err = read_block(&bad, &mut out).unwrap_err();
-            assert_eq!(err.error_code(), ErrorCode::ChecksumDoesntMatch, "byte {i}");
-            assert!(out.is_empty());
-        }
-    }
-
-    #[test]
-    fn truncated_blocks_are_format_errors() {
-        let mut file = Vec::new();
-        write_block(Method::None, b"abcdef", &mut file).unwrap();
-        for cut in [0, 5, HEADER_SIZE - 1, HEADER_SIZE, file.len() - 1] {
-            let err = read_block(&file[..cut], &mut Vec::new()).unwrap_err();
-            assert_eq!(err.error_code(), ErrorCode::FormatError, "cut at {cut}");
-        }
-        let err = read_block(&file[..HEADER_SIZE + 2], &mut Vec::new()).unwrap_err();
-        assert_eq!(
-            err.message(),
-            "compressed block is truncated: 15 of 19 bytes"
-        );
-    }
-
-    #[test]
-    fn garbage_lz4_with_a_valid_checksum_cannot_be_decompressed() {
-        let mut file = Vec::new();
-        write_block(Method::Lz4, &sample(1000), &mut file).unwrap();
-        // Replace the data with bytes that are not an LZ4 stream: a literal run whose
-        // length points past the end of the input.
-        for b in &mut file[HEADER_SIZE..] {
-            *b = 0xff;
-        }
-        reseal(&mut file);
-        let mut out = vec![1];
-        let err = read_block(&file, &mut out).unwrap_err();
-        assert_eq!(err.error_code(), ErrorCode::CannotDecompress);
-        assert_eq!(out, [1], "a failed read leaves the output as it was");
-    }
-
-    #[test]
-    fn wrong_recorded_size_cannot_be_decompressed() {
-        for method in [Method::None, Method::Lz4] {
-            let mut file = Vec::new();
-            write_block(method, &sample(1000), &mut file).unwrap();
-            file[9..13].copy_from_slice(&999u32.to_le_bytes());
-            reseal(&mut file);
-            let err = read_block(&file, &mut Vec::new()).unwrap_err();
-            assert_eq!(err.error_code(), ErrorCode::CannotDecompress, "{method:?}");
-        }
-    }
-
-    #[test]
-    fn unknown_method_cannot_be_decompressed() {
-        let mut file = Vec::new();
-        write_block(Method::None, b"abc", &mut file).unwrap();
-        file[4] = 0xff; // An unassigned method byte.
-        reseal(&mut file);
-        let err = read_block(&file, &mut Vec::new()).unwrap_err();
-        assert_eq!(err.error_code(), ErrorCode::CannotDecompress);
-        assert_eq!(
-            err.message(),
-            "cannot decompress block: unknown method 0xff"
-        );
-    }
-
-    #[test]
-    fn chain_rejects_zero_transforms_too_many_transforms_and_nested_chains() {
-        let mut inner = Vec::new();
-        write_block(Method::None, &[1, 0, 0, 0], &mut inner).unwrap();
-
-        let wrap_chain = |payload: &[u8], decompressed: u32| {
-            let mut block = vec![0; HEADER_SIZE];
-            block.extend_from_slice(payload);
-            block[4] = Method::Chain as u8;
-            block[5..9].copy_from_slice(&(payload.len() as u32).to_le_bytes());
-            block[9..13].copy_from_slice(&decompressed.to_le_bytes());
-            reseal(&mut block);
-            block
-        };
-
-        let mut zero_payload = vec![0u8];
-        zero_payload.extend_from_slice(&inner);
-        let err = read_block(&wrap_chain(&zero_payload, 4), &mut Vec::new()).unwrap_err();
-        assert_eq!(err.error_code(), ErrorCode::CannotDecompress);
-
-        let mut too_many = vec![9u8];
-        for _ in 0..9 {
-            too_many.push(TransformKind::Delta as u8);
-            too_many.push(4);
-        }
-        too_many.extend_from_slice(&inner);
-        let err = read_block(&wrap_chain(&too_many, 4), &mut Vec::new()).unwrap_err();
-        assert_eq!(err.error_code(), ErrorCode::CannotDecompress);
-
-        let transform = Transform::new(TransformKind::Delta, 4).unwrap();
-        let mut inner_chain = Vec::new();
-        write_block_chain(
-            &[transform],
-            Method::None,
-            0,
-            &[1, 0, 0, 0],
-            &mut inner_chain,
-        )
-        .unwrap();
-        let mut nested_payload = vec![1u8, TransformKind::Delta as u8, 4];
-        nested_payload.extend_from_slice(&inner_chain);
-        let err = read_block(&wrap_chain(&nested_payload, 4), &mut Vec::new()).unwrap_err();
-        assert_eq!(err.error_code(), ErrorCode::CannotDecompress);
-    }
-}
+mod tests;

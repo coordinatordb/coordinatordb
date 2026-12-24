@@ -16,13 +16,17 @@ coordinator-types = { path = "../coordinator-types" }
 # CRC32C (Castagnoli) with the SSE4.2 / ARMv8 CRC instructions and a software
 # fallback: the checksum of every block.
 crc32c = "0.6"
+# FastLanes SIMD bit-packing for dense integer and floating-point codecs.
+fastlanes = "0.8"
+# FSST fast static symbol table string compression.
+fsst-rs = "0.7"
 # LZ4 block compression in safe Rust. `safe-encode` / `safe-decode` keep it free of
 # `unsafe`, and `checked-decode` turns a damaged block into an error, never a panic.
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
 # The bounded native LZ4 decoder can write directly into spare output capacity.
 lz4-sys = "1.11"
-# ZSTD block compression for lifecycle recompression.
-zstd = "0.13"
+# ZSTD block compression and dictionary training for lifecycle recompression.
+zstd = { version = "0.13", features = ["zdict_builder"] }
 
 [lints]
 workspace = true

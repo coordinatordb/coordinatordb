@@ -1,12 +1,43 @@
-use super::{HEADER_SIZE, Method, cannot_decompress};
+use super::{HEADER_SIZE, Method, alp, bitpack, cannot_decompress, rle};
 use coordinator_types::Result;
 
-/** Physical fixed-width words eligible for lossless packing in a numeric column stream. */
-#[derive(Clone, Copy)]
+/** Physical fixed-width words eligible for lossless packing in a numeric or null-map stream. */
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NumericStream {
-    Integer,
+    /** 1-byte boolean / null-map stream (`0` or `1`). */
+    NullMap,
+    /** 1-byte integer stream (`Int8`, `UInt8`, `Bool`, `Enum8`). */
+    Integer8,
+    /** 2-byte integer stream (`Int16`, `UInt16`, `Date`, `Enum16`). */
+    Integer16,
+    /** 4-byte integer stream (`Int32`, `UInt32`, `Date32`, `DateTime`, `IPv4`, `Decimal32`). */
     Integer32,
-    Float,
+    /** 8-byte integer stream (`Int64`, `UInt64`, `DateTime64`, `Time64`, `Decimal64`). */
+    Integer64,
+    /** 4-byte IEEE-754 floating-point stream (`Float32`). */
+    Float32,
+    /** 8-byte IEEE-754 floating-point stream (`Float64`). */
+    Float64,
+}
+
+impl NumericStream {
+    /** Compatibility alias for 8-byte integers (`Integer64`). */
+    #[allow(non_upper_case_globals)]
+    pub const Integer: Self = Self::Integer64;
+
+    /** Compatibility alias for 8-byte floats (`Float64`). */
+    #[allow(non_upper_case_globals)]
+    pub const Float: Self = Self::Float64;
+
+    /** Width of one physical element in bytes. */
+    pub const fn elem_width(self) -> usize {
+        match self {
+            Self::NullMap | Self::Integer8 => 1,
+            Self::Integer16 => 2,
+            Self::Integer32 | Self::Float32 => 4,
+            Self::Integer64 | Self::Float64 => 8,
+        }
+    }
 }
 
 const POWERS: [f64; 10] = [
@@ -36,39 +67,95 @@ fn decimal(word: &[u8; 8], scale: f64) -> Option<i64> {
     ((integer as f64 / scale).to_bits() == value.to_bits()).then_some(integer)
 }
 
-/** Replace an already compressed block only if an exact fixed-width representation
- * is smaller. The first two payload bytes are the decimal exponent (255 means raw
- * integer) and the payload layout. Width zero stores a progression. A one-bit
- * dictionary encodes two distinct deltas. If those deltas describe a modular
- * progression within the observed range, its parameters suffice. Other widths store offsets. */
+/** Whether `block` already stores a seekable arithmetic or modular progression. */
+fn is_seekable_progression_block(block: &[u8]) -> bool {
+    let Ok(header) = super::BlockHeader::read(block) else {
+        return false;
+    };
+    let layout = block.get(HEADER_SIZE + 1).copied().map(usize::from);
+    header.method == Method::Packed as u8
+        && matches!(
+            (layout, header.compressed),
+            (Some(0), 18) | (Some(MODULAR), 34)
+        )
+}
+
+/**
+ * Replace an already compressed block only if a specialized lossless representation is
+ * strictly smaller.
+ *
+ * Strategy order:
+ * 1. For `NullMap`: RLE (`Method::Rle`, collapses constant all-zero/all-one maps to 21 bytes).
+ * 2. For `Integer32`, `Integer64`, `Float64` (`>= 128` elements): try seekable progression /
+ *    modular / narrow-offset `Method::Packed` first so `read_progression` remains active.
+ * 3. If the block is not a seekable progression: try RLE (`Method::Rle`), then ALP / ALP-RD
+ *    (`Method::Alp`) for `Float32`/`Float64` or FastLanes `Method::BitPacked` for integers,
+ *    always retaining whichever representation produces the fewest bytes.
+ */
 pub fn pack_numeric(stream: NumericStream, data: &[u8], block: &mut Vec<u8>) {
-    if let NumericStream::Integer32 = stream {
-        let (words, tail) = data.as_chunks::<4>();
-        if tail.is_empty() && words.len() >= 128 {
-            pack_words(
-                words,
-                INTEGER32,
-                |w| Some(i64::from(u32::from_le_bytes(*w))),
-                block,
-            );
-        }
+    let elem_width = stream.elem_width();
+    if data.is_empty() || !data.len().is_multiple_of(elem_width) {
         return;
     }
-    let (words, tail) = data.as_chunks::<8>();
-    if !tail.is_empty() || words.len() < 128 {
-        return;
-    }
-    if let NumericStream::Float = stream {
-        if let Some(exp) = POWERS.iter().position(|&scale| {
-            words
-                .iter()
-                .step_by(words.len().div_ceil(16))
-                .all(|word| decimal(word, scale).is_some())
-        }) {
-            pack_words(words, exp as u8, |w| decimal(w, POWERS[exp]), block);
+
+    match stream {
+        NumericStream::NullMap => {
+            let _ = rle::try_pack_rle(1, data, block);
         }
-    } else {
-        pack_words(words, INTEGER, |w| Some(i64::from_le_bytes(*w)), block);
+        NumericStream::Integer8 | NumericStream::Integer16 => {
+            let _ = rle::try_pack_rle(elem_width, data, block);
+            let _ = bitpack::try_pack_bitpack(elem_width, data, block);
+        }
+        NumericStream::Integer32 => {
+            let (words, tail) = data.as_chunks::<4>();
+            if tail.is_empty() && words.len() >= 128 {
+                pack_words(
+                    words,
+                    INTEGER32,
+                    |w| Some(i64::from(u32::from_le_bytes(*w))),
+                    block,
+                );
+                if is_seekable_progression_block(block) {
+                    return;
+                }
+            }
+            let _ = rle::try_pack_rle(4, data, block);
+            let _ = bitpack::try_pack_bitpack(4, data, block);
+        }
+        NumericStream::Integer64 => {
+            let (words, tail) = data.as_chunks::<8>();
+            if tail.is_empty() && words.len() >= 128 {
+                pack_words(words, INTEGER, |w| Some(i64::from_le_bytes(*w)), block);
+                if is_seekable_progression_block(block) {
+                    return;
+                }
+            }
+            let _ = rle::try_pack_rle(8, data, block);
+            let _ = bitpack::try_pack_bitpack(8, data, block);
+        }
+        NumericStream::Float32 => {
+            let _ = rle::try_pack_rle(4, data, block);
+            let _ = alp::try_pack_alp(4, data, block);
+        }
+        NumericStream::Float64 => {
+            let (words, tail) = data.as_chunks::<8>();
+            if tail.is_empty()
+                && words.len() >= 128
+                && let Some(exp) = POWERS.iter().position(|&scale| {
+                    words
+                        .iter()
+                        .step_by(words.len().div_ceil(16))
+                        .all(|word| decimal(word, scale).is_some())
+                })
+            {
+                pack_words(words, exp as u8, |w| decimal(w, POWERS[exp]), block);
+                if is_seekable_progression_block(block) {
+                    return;
+                }
+            }
+            let _ = rle::try_pack_rle(8, data, block);
+            let _ = alp::try_pack_alp(8, data, block);
+        }
     }
 }
 

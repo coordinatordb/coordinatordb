@@ -89,7 +89,7 @@ CREATE [TEMPORARY] TABLE [IF NOT EXISTS] [database.]table_name (
 | `REALIZED expr` | Computed and stored on write; omitted from `SELECT *`. |
 | `ALIAS expr` | Computed on read; takes no disk space and is omitted from `SELECT *`. |
 | `COLLATE 'locale'` | Attaches a language collation to a string column (see [Collations](../expressions/collations.mdx)). |
-| `CODEC(...)` | Custom compression for fixed-width columns (`Delta`, `DoubleDelta`, `Gorilla`, `T64` combined with `NONE`, `LZ4`, or `ZSTD(level)`). |
+| `CODEC(...)` | Custom compression pipeline for `MergeColumns` columns: optional transforms (`Delta`, `DoubleDelta`, `Gorilla`, `T64`), dense structural codecs (`DICT`, `FSST`, `DICT, FSST`, `RLE`, `BITPACK`, `ALP`), and outer compressors (`NONE`, `LZ4`, `ZSTD(level)`, `ZSTD_DICT(level)`). Supports `String`, `Nullable(...)`, numeric, and composite types. |
 | `TTL expr` | Resets expired column values to the column's type default. |
 
 ## See Also

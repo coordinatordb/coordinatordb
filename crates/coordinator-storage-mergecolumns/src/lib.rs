@@ -1,5 +1,8 @@
 mod background;
 mod cache;
+mod codec;
+#[cfg(test)]
+mod codec_tests;
 mod column_intent;
 mod columns;
 mod insert_intent;
@@ -197,7 +200,8 @@ impl StorageEngine for MergeColumnsEngine {
      * * `INVALID_SETTING_VALUE` - a value a setting does not take.
      */
     fn validate(&self, table: &TableDef, clause: Option<&StorageClause>) -> Result<()> {
-        Settings::validate(table, clause).map(|_| ())
+        Settings::validate(table, clause)?;
+        codec::validate_table_codecs(table)
     }
 
     /**

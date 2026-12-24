@@ -116,3 +116,16 @@ pub fn stream_file(column: &str, path: &str) -> String {
 pub fn marks_file(column: &str) -> String {
     format!("{}.mrk", column_stem(column))
 }
+
+/**
+ * The trained ZSTD dictionary file of stream `path` of column `column`: `<stem>.zdict` for
+ * the column's primary stream, or `<stem>.<path>.zdict` for a named sub-stream.
+ */
+pub fn dict_file(column: &str, path: &str) -> String {
+    let stem = column_stem(column);
+    if path.is_empty() {
+        format!("{stem}.zdict")
+    } else {
+        format!("{stem}.{path}.zdict")
+    }
+}

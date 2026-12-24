@@ -7,16 +7,26 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
-use coordinator_blocks::{BlockHeader, HEADER_SIZE, read_block};
+use coordinator_blocks::{
+    BlockHeader, CompiledZstdDict, DecodedStringDict, DictCodes, HEADER_SIZE, Method,
+    StringSubMode, decode_string_block_dict, decode_string_block_selected,
+    decode_string_block_uncompressed_lengths, filter_rle_runs, inspect_string_block, read_block,
+    read_block_with_dict, rle_constant_value,
+};
 use coordinator_catalog::TableDef;
-use coordinator_columns::ColumnBuffer;
-use coordinator_fileformat::value_codec::read_value;
+use coordinator_columns::{
+    Block as ColumnBlock, BlockSchema as ColumnBlockSchema, Column, ColumnBuffer, RowSelection,
+};
+use coordinator_expr::EvalExpr;
+use coordinator_fileformat::value_codec::{fixed_size, read_value};
 use coordinator_files::{FileStore, QueryIo, StoreFile};
 use coordinator_storage::ScanMetrics;
-use coordinator_types::{DataType, Error, Result, Value};
+use coordinator_types::{Collation, ComparisonOp, DataType, Error, Result, Value};
 
 use super::meta::PartMeta;
-use super::{MARK_SIZE, MARKS_PER_BLOCK, Mark, PATCH_FILE, PRIMARY_FILE, marks_file, stream_file};
+use super::{
+    MARK_SIZE, MARKS_PER_BLOCK, Mark, PATCH_FILE, PRIMARY_FILE, dict_file, marks_file, stream_file,
+};
 use crate::cache::{IndexPage, PartCache, PartKey};
 use crate::key::Key;
 use crate::patch::{Patch, PatchColumn, read_patch};
@@ -650,6 +660,54 @@ impl<'f> PartReader<'f> {
                     boundaries.push((mark.block, (shared.last_task)(*span, lo - 1)));
                 }
             }
+            let zstd_dict = if stream.dict_bytes > 0 {
+                let dict_path = format!("{}/{}", self.dir, dict_file(&column.name, &stream.path));
+                let load_dict = || -> Result<CompiledZstdDict> {
+                    let ctx = |e: Error| e.with_context(format_args!("part file {dict_path}"));
+                    let max_raw_dict_bytes = (coordinator_blocks::MAX_DICT_BYTES as u64)
+                        .saturating_mul(2)
+                        .saturating_add(HEADER_SIZE as u64);
+                    if stream.dict_bytes > max_raw_dict_bytes {
+                        return Err(ctx(Error::format("ZSTD dictionary file too large")));
+                    }
+                    let file = self.files.open_read(&dict_path).map_err(ctx)?;
+                    let len = usize::try_from(stream.dict_bytes)
+                        .map_err(|_| ctx(Error::format("ZSTD dictionary file too large")))?;
+                    let mut raw = vec![0u8; len];
+                    if let Some(io) = &io {
+                        io.add_stream_read(raw.len());
+                    }
+                    file.read_exact_at(&mut raw, 0).map_err(ctx)?;
+                    let hdr = BlockHeader::read(&raw).map_err(ctx)?;
+                    if hdr.decompressed as usize > coordinator_blocks::MAX_DICT_BYTES {
+                        return Err(ctx(Error::format(
+                            "ZSTD dictionary decompressed size exceeds maximum",
+                        )));
+                    }
+                    let mut decoded = Vec::new();
+                    let used = read_block(&raw, &mut decoded).map_err(ctx)?;
+                    if used != raw.len() {
+                        return Err(ctx(Error::format("trailing bytes in ZSTD dictionary file")));
+                    }
+                    if let Some(m) = &self.metrics {
+                        m.add_bytes_compressed(raw.len() as u64);
+                        m.add_bytes_uncompressed(decoded.len() as u64);
+                    }
+                    CompiledZstdDict::for_decode(&decoded).map_err(ctx)
+                };
+                match &self.cached {
+                    Some((cache, part)) => Some(cache.zstd_dict_with_metrics(
+                        *part,
+                        index as u32,
+                        stream_index as u32,
+                        self.metrics.as_deref(),
+                        load_dict,
+                    )?),
+                    None => Some(Arc::new(load_dict()?)),
+                }
+            } else {
+                None
+            };
             let input = match image {
                 Some(image) => StreamInput::Image(image),
                 None => StreamInput::File(open()?),
@@ -666,6 +724,7 @@ impl<'f> PartReader<'f> {
                         .blocks_enabled()
                         .then(|| (Arc::clone(cache), *part, index as u32, stream_index as u32))
                 }),
+                zstd_dict,
                 len: stream.bytes,
                 read_end,
                 read_ahead: self.read_ahead,
@@ -678,6 +737,8 @@ impl<'f> PartReader<'f> {
                 progression: compact.then(Vec::new),
                 metrics: self.metrics.clone(),
                 last_progression_block: None,
+                cached_string_dict: None,
+                cached_string_ulens: None,
             });
         }
         let patch = if self.meta.patch_bytes == 0 && !self.has_tx_patch() {
@@ -768,6 +829,9 @@ impl ColumnReader<'_> {
             if self.read_indexed_string(granule, selection, out)? {
                 return Ok(true);
             }
+            if self.try_read_sparse_string_packed(granule, selection, out)? {
+                return Ok(true);
+            }
             self.with_granule(granule, |_, rows, inputs| {
                 let kept = selection.len(rows);
                 out.reserve(kept);
@@ -785,6 +849,12 @@ impl ColumnReader<'_> {
                 }
                 Ok(())
             })?;
+            return Ok(true);
+        }
+        if matches!(&self.ty, DataType::Nullable(inner) if **inner == DataType::String)
+            && self.streams.len() == 2
+            && self.try_read_sparse_nullable_string_packed(granule, selection, out)?
+        {
             return Ok(true);
         }
         let ty = self.ty.remove_nullable();
@@ -1094,6 +1164,14 @@ impl ColumnReader<'_> {
                 return out.append_string_cycle(cycle, first, rows);
             }
             if let [stream] = self.streams.as_mut_slice()
+                && self.ty == DataType::String
+                && stream.cached.is_none()
+                && granule < self.meta.granules
+                && self.try_read_granule_string_dict(granule, out)?
+            {
+                return Ok(());
+            }
+            if let [stream] = self.streams.as_mut_slice()
                 && matches!(stream.input, StreamInput::Image(_))
                 && stream.progression.is_some()
                 && granule < self.meta.granules
@@ -1173,6 +1251,31 @@ impl ColumnReader<'_> {
         if self.patch.is_some() || self.streams.len() != 2 || !out.supports_null_map() {
             return Ok(false);
         }
+        if granule < self.meta.granules && self.streams[0].cached.is_none() {
+            let rows = self.meta.layout().rows(granule);
+            let (start, end) = self.granule_stream_marks(granule, 0)?;
+            if let Some((header, range, block_offset)) =
+                self.streams[0].single_block_bounds(start, end, Some(end.block))?
+                && header.method == Method::Rle as u8
+                && range.len() == rows
+            {
+                let block_bytes = self.streams[0].block_bytes(block_offset, header.block_len());
+                if let Some((_, val)) = rle_constant_value(block_bytes, &header).map_err(|e| {
+                    e.with_context(format_args!("part file {}", self.streams[0].path))
+                })? && val.len() == 1
+                    && val[0] <= 1
+                {
+                    let flag = val[0];
+                    out.append_constant_null_map(flag, rows)?;
+                    self.streams[0].note_progression_decoded(
+                        block_offset,
+                        header.block_len() as u64,
+                        rows as u64,
+                    );
+                    return Ok(true);
+                }
+            }
+        }
         self.with_granule_selected(granule, Some(&[true, false]), |_, rows, inputs| {
             let flags = std::mem::take(&mut inputs[0]);
             if flags.len() != rows {
@@ -1181,6 +1284,1063 @@ impl ColumnReader<'_> {
             out.append_null_map(flags)
         })?;
         Ok(true)
+    }
+
+    /** Return `(start, end)` marks for a single stream of `granule`. */
+    fn granule_stream_marks(&mut self, granule: u64, stream_idx: usize) -> Result<(Mark, Mark)> {
+        let start = self.marks.at(granule, stream_idx)?;
+        let end = if granule + 1 < self.meta.granules {
+            self.marks.at(granule + 1, stream_idx)?
+        } else {
+            Mark {
+                block: self.streams[stream_idx].len,
+                offset: 0,
+            }
+        };
+        Ok((start, end))
+    }
+
+    /**
+     * Direct `ColumnBuffer::from_string_dict_u8/u16` fast path for plain `String` columns
+     * backed by a single `Method::StringPacked(Dict)` block.
+     */
+    fn try_read_granule_string_dict(
+        &mut self,
+        granule: u64,
+        out: &mut ColumnBuffer,
+    ) -> Result<bool> {
+        let rows = self.meta.layout().rows(granule);
+        let (start, end) = self.granule_stream_marks(granule, 0)?;
+        let Some((header, byte_range, block_offset)) =
+            self.streams[0].single_block_bounds(start, end, Some(end.block))?
+        else {
+            return Ok(false);
+        };
+        if header.method != Method::StringPacked as u8 {
+            return Ok(false);
+        }
+        let info = {
+            let block_bytes = self.streams[0].block_bytes(block_offset, header.block_len());
+            inspect_string_block(block_bytes, &header)
+                .map_err(|e| e.with_context(format_args!("part file {}", self.streams[0].path)))?
+        };
+        let Some(info) = info else {
+            return Ok(false);
+        };
+        if info.sub_mode != StringSubMode::Dict {
+            return Ok(false);
+        }
+        let decoded = self.streams[0].get_or_decode_string_dict(block_offset, &header)?;
+        let Some(row_range) =
+            map_dict_byte_range(&decoded, byte_range, header.decompressed as usize, rows)?
+        else {
+            return Ok(false);
+        };
+        if out.is_empty() {
+            let keys = ColumnBuffer::from_string_ends(
+                decoded.offsets[1..].to_vec(),
+                decoded.bytes.clone(),
+            )?;
+            *out = match &decoded.codes {
+                DictCodes::U8(cs) => {
+                    ColumnBuffer::from_string_dict_u8(keys, cs[row_range].to_vec())
+                }
+                DictCodes::U16(cs) => {
+                    ColumnBuffer::from_string_dict_u16(keys, cs[row_range].to_vec())
+                }
+            };
+        } else {
+            out.reserve(rows);
+            match &decoded.codes {
+                DictCodes::U8(cs) => {
+                    for &c in &cs[row_range] {
+                        let idx = c as usize;
+                        let s = &decoded.bytes
+                            [decoded.offsets[idx] as usize..decoded.offsets[idx + 1] as usize];
+                        out.push_bytes(s)?;
+                    }
+                }
+                DictCodes::U16(cs) => {
+                    for &c in &cs[row_range] {
+                        let idx = c as usize;
+                        let s = &decoded.bytes
+                            [decoded.offsets[idx] as usize..decoded.offsets[idx + 1] as usize];
+                        out.push_bytes(s)?;
+                    }
+                }
+            }
+        }
+        self.streams[0].note_progression_decoded(
+            block_offset,
+            header.block_len() as u64,
+            (header.decompressed as u64)
+                .min(rows as u64 * 16)
+                .max(rows as u64),
+        );
+        Ok(true)
+    }
+
+    /**
+     * Selective row decoding for a plain `String` column backed by `Method::StringPacked`
+     * (`Dict`, `Fsst`, or `Split`), decoding ONLY the selected rows.
+     */
+    fn try_read_sparse_string_packed(
+        &mut self,
+        granule: u64,
+        selection: &RowSelection,
+        out: &mut ColumnBuffer,
+    ) -> Result<bool> {
+        if granule >= self.meta.granules || self.streams[0].cached.is_some() {
+            return Ok(false);
+        }
+        let rows = self.meta.layout().rows(granule);
+        let kept = selection.len(rows);
+        if kept == 0 {
+            return Ok(true);
+        }
+        let (start, end) = self.granule_stream_marks(granule, 0)?;
+        let Some((header, byte_range, block_offset)) =
+            self.streams[0].single_block_bounds(start, end, Some(end.block))?
+        else {
+            return Ok(false);
+        };
+        if header.method != Method::StringPacked as u8 {
+            return Ok(false);
+        }
+        let info = {
+            let block_bytes = self.streams[0].block_bytes(block_offset, header.block_len());
+            inspect_string_block(block_bytes, &header)
+                .map_err(|e| e.with_context(format_args!("part file {}", self.streams[0].path)))?
+        };
+        let Some(info) = info else {
+            return Ok(false);
+        };
+        match info.sub_mode {
+            StringSubMode::Dict => {
+                let decoded = self.streams[0].get_or_decode_string_dict(block_offset, &header)?;
+                let Some(row_range) =
+                    map_dict_byte_range(&decoded, byte_range, header.decompressed as usize, rows)?
+                else {
+                    return Ok(false);
+                };
+                if out.is_empty() {
+                    let keys = ColumnBuffer::from_string_ends(
+                        decoded.offsets[1..].to_vec(),
+                        decoded.bytes.clone(),
+                    )?;
+                    *out = match &decoded.codes {
+                        DictCodes::U8(cs) => {
+                            let mut compact = Vec::with_capacity(kept);
+                            for i in 0..kept {
+                                compact.push(cs[row_range.start + selection.source_row(i)]);
+                            }
+                            ColumnBuffer::from_string_dict_u8(keys, compact)
+                        }
+                        DictCodes::U16(cs) => {
+                            let mut compact = Vec::with_capacity(kept);
+                            for i in 0..kept {
+                                compact.push(cs[row_range.start + selection.source_row(i)]);
+                            }
+                            ColumnBuffer::from_string_dict_u16(keys, compact)
+                        }
+                    };
+                } else {
+                    out.reserve(kept);
+                    match &decoded.codes {
+                        DictCodes::U8(cs) => {
+                            for i in 0..kept {
+                                let idx = cs[row_range.start + selection.source_row(i)] as usize;
+                                let s = &decoded.bytes[decoded.offsets[idx] as usize
+                                    ..decoded.offsets[idx + 1] as usize];
+                                out.push_bytes(s)?;
+                            }
+                        }
+                        DictCodes::U16(cs) => {
+                            for i in 0..kept {
+                                let idx = cs[row_range.start + selection.source_row(i)] as usize;
+                                let s = &decoded.bytes[decoded.offsets[idx] as usize
+                                    ..decoded.offsets[idx + 1] as usize];
+                                out.push_bytes(s)?;
+                            }
+                        }
+                    }
+                }
+                self.streams[0].note_progression_decoded(
+                    block_offset,
+                    header.block_len() as u64,
+                    kept as u64,
+                );
+                Ok(true)
+            }
+            StringSubMode::Fsst | StringSubMode::Split => {
+                let row_range =
+                    if byte_range.start == 0 && byte_range.end == header.decompressed as usize {
+                        if info.row_count as usize != rows {
+                            return Err(Error::format("StringPacked row count mismatch"));
+                        }
+                        0..rows
+                    } else {
+                        let ulens =
+                            self.streams[0].get_or_decode_string_ulens(block_offset, &header)?;
+                        let Some(r) = map_ulens_byte_range(
+                            &ulens,
+                            byte_range,
+                            header.decompressed as usize,
+                            rows,
+                        )?
+                        else {
+                            return Ok(false);
+                        };
+                        r
+                    };
+                let mut selected_rows = Vec::with_capacity(kept);
+                for i in 0..kept {
+                    selected_rows.push((row_range.start + selection.source_row(i)) as u32);
+                }
+                let mut ends = Vec::with_capacity(kept);
+                let mut bytes = Vec::new();
+                let decoded_ok = {
+                    let block_bytes = self.streams[0].block_bytes(block_offset, header.block_len());
+                    decode_string_block_selected(
+                        block_bytes,
+                        &header,
+                        &selected_rows,
+                        self.streams[0].zstd_dict.as_deref(),
+                        &mut ends,
+                        &mut bytes,
+                    )
+                    .map_err(|e| {
+                        e.with_context(format_args!("part file {}", self.streams[0].path))
+                    })?
+                };
+                if !decoded_ok {
+                    return Ok(false);
+                }
+                let decoded_bytes = bytes.len() as u64;
+                if out.is_empty() {
+                    *out = ColumnBuffer::from_string_ends(ends, bytes)?;
+                } else {
+                    out.reserve(kept);
+                    let mut prev = 0usize;
+                    for end_pos in ends {
+                        let e = end_pos as usize;
+                        out.push_bytes(&bytes[prev..e])?;
+                        prev = e;
+                    }
+                }
+                self.streams[0].note_progression_decoded(
+                    block_offset,
+                    header.block_len() as u64,
+                    decoded_bytes,
+                );
+                Ok(true)
+            }
+        }
+    }
+
+    /**
+     * Selective row decoding for `Nullable(String)` backed by `Method::StringPacked`
+     * (and optional RLE null-map bypass).
+     */
+    fn try_read_sparse_nullable_string_packed(
+        &mut self,
+        granule: u64,
+        selection: &RowSelection,
+        out: &mut ColumnBuffer,
+    ) -> Result<bool> {
+        if granule >= self.meta.granules
+            || self.streams[0].cached.is_some()
+            || self.streams[1].cached.is_some()
+        {
+            return Ok(false);
+        }
+        let rows = self.meta.layout().rows(granule);
+        let kept = selection.len(rows);
+        if kept == 0 {
+            return Ok(true);
+        }
+        let null_state = self.peek_null_stream_state(granule, rows)?;
+        if matches!(null_state, NullStreamState::AllNull) {
+            out.reserve(kept);
+            for _ in 0..kept {
+                out.push(Value::Null)?;
+            }
+            return Ok(true);
+        }
+        let (v_start, v_end) = self.granule_stream_marks(granule, 1)?;
+        let Some((header, byte_range, block_offset)) =
+            self.streams[1].single_block_bounds(v_start, v_end, Some(v_end.block))?
+        else {
+            return Ok(false);
+        };
+        if header.method != Method::StringPacked as u8 {
+            return Ok(false);
+        }
+        let info = {
+            let block_bytes = self.streams[1].block_bytes(block_offset, header.block_len());
+            inspect_string_block(block_bytes, &header)
+                .map_err(|e| e.with_context(format_args!("part file {}", self.streams[1].path)))?
+        };
+        let Some(info) = info else {
+            return Ok(false);
+        };
+        let null_flags: Option<Vec<u8>> = match null_state {
+            NullStreamState::AllNonNull => None,
+            NullStreamState::AllNull => unreachable!(),
+            NullStreamState::Mixed => {
+                let (n_start, n_end) = self.granule_stream_marks(granule, 0)?;
+                let raw = self.streams[0].range(n_start, n_end, Some(n_end.block))?;
+                if raw.len() != rows || raw.iter().any(|&f| f > 1) {
+                    return Err(Error::format("invalid null map"));
+                }
+                Some(raw.to_vec())
+            }
+        };
+        let row_range = match info.sub_mode {
+            StringSubMode::Dict => {
+                let decoded = self.streams[1].get_or_decode_string_dict(block_offset, &header)?;
+                let Some(r) =
+                    map_dict_byte_range(&decoded, byte_range, header.decompressed as usize, rows)?
+                else {
+                    return Ok(false);
+                };
+                out.reserve(kept);
+                for i in 0..kept {
+                    let g_row = selection.source_row(i);
+                    if null_flags.as_ref().is_some_and(|flags| flags[g_row] != 0) {
+                        out.push(Value::Null)?;
+                    } else {
+                        let idx = match &decoded.codes {
+                            DictCodes::U8(cs) => cs[r.start + g_row] as usize,
+                            DictCodes::U16(cs) => cs[r.start + g_row] as usize,
+                        };
+                        let s = &decoded.bytes
+                            [decoded.offsets[idx] as usize..decoded.offsets[idx + 1] as usize];
+                        out.push(Value::String(s.into()))?;
+                    }
+                }
+                self.streams[1].note_progression_decoded(
+                    block_offset,
+                    header.block_len() as u64,
+                    kept as u64,
+                );
+                return Ok(true);
+            }
+            StringSubMode::Fsst | StringSubMode::Split => {
+                if byte_range.start == 0 && byte_range.end == header.decompressed as usize {
+                    if info.row_count as usize != rows {
+                        return Err(Error::format("StringPacked row count mismatch"));
+                    }
+                    0..rows
+                } else {
+                    let ulens =
+                        self.streams[1].get_or_decode_string_ulens(block_offset, &header)?;
+                    let Some(r) = map_ulens_byte_range(
+                        &ulens,
+                        byte_range,
+                        header.decompressed as usize,
+                        rows,
+                    )?
+                    else {
+                        return Ok(false);
+                    };
+                    r
+                }
+            }
+        };
+        let mut selected_rows = Vec::with_capacity(kept);
+        for i in 0..kept {
+            let g_row = selection.source_row(i);
+            if !null_flags.as_ref().is_some_and(|flags| flags[g_row] != 0) {
+                selected_rows.push((row_range.start + g_row) as u32);
+            }
+        }
+        let mut ends = Vec::with_capacity(selected_rows.len());
+        let mut bytes = Vec::new();
+        if !selected_rows.is_empty() {
+            let block_bytes = self.streams[1].block_bytes(block_offset, header.block_len());
+            let ok = decode_string_block_selected(
+                block_bytes,
+                &header,
+                &selected_rows,
+                self.streams[1].zstd_dict.as_deref(),
+                &mut ends,
+                &mut bytes,
+            )
+            .map_err(|e| e.with_context(format_args!("part file {}", self.streams[1].path)))?;
+            if !ok {
+                return Ok(false);
+            }
+        }
+        out.reserve(kept);
+        let mut dec_idx = 0usize;
+        let mut prev_end = 0usize;
+        for i in 0..kept {
+            let g_row = selection.source_row(i);
+            if null_flags.as_ref().is_some_and(|flags| flags[g_row] != 0) {
+                out.push(Value::Null)?;
+            } else {
+                let end_pos = ends[dec_idx] as usize;
+                out.push(Value::String(bytes[prev_end..end_pos].into()))?;
+                prev_end = end_pos;
+                dec_idx += 1;
+            }
+        }
+        self.streams[1].note_progression_decoded(
+            block_offset,
+            header.block_len() as u64,
+            bytes.len() as u64,
+        );
+        Ok(true)
+    }
+
+    /** Inspect stream 0 of a `Nullable(T)` column for a constant RLE all-zero / all-one block. */
+    fn peek_null_stream_state(&mut self, granule: u64, rows: usize) -> Result<NullStreamState> {
+        let (n_start, n_end) = self.granule_stream_marks(granule, 0)?;
+        let Some((header, range, block_offset)) =
+            self.streams[0].single_block_bounds(n_start, n_end, Some(n_end.block))?
+        else {
+            return Ok(NullStreamState::Mixed);
+        };
+        if header.method != Method::Rle as u8 || range.len() != rows {
+            return Ok(NullStreamState::Mixed);
+        }
+        let block_bytes = self.streams[0].block_bytes(block_offset, header.block_len());
+        let constant = rle_constant_value(block_bytes, &header)
+            .map_err(|e| e.with_context(format_args!("part file {}", self.streams[0].path)))?;
+        match constant {
+            Some((_, [0])) => {
+                self.streams[0].note_progression_decoded(
+                    block_offset,
+                    header.block_len() as u64,
+                    rows as u64,
+                );
+                Ok(NullStreamState::AllNonNull)
+            }
+            Some((_, [1])) => {
+                self.streams[0].note_progression_decoded(
+                    block_offset,
+                    header.block_len() as u64,
+                    rows as u64,
+                );
+                Ok(NullStreamState::AllNull)
+            }
+            _ => Ok(NullStreamState::Mixed),
+        }
+    }
+
+    /**
+     * Evaluate a single-column `PREWHERE` predicate directly over encoded `Method::Rle` or
+     * `Method::StringPacked` (`Dict` / `Fsst` / `Split`) blocks without decoding full granules.
+     *
+     * Returns `Ok(Some(matching))` containing strictly ascending relative indices into
+     * `selection` (`0..selection.len(rows)`), or `Ok(None)` when the column/expression should
+     * fall back to standard full-granule decoding.
+     *
+     * # Safety & Correctness Invariants
+     *
+     * - Returns `Ok(None)` immediately when `self.patch.is_some()` or uncompressed block
+     *   caching is active.
+     * - Evaluates arbitrary expressions ONLY on values/dict entries/runs referenced by at
+     *   least one live row in `selection` (preventing spurious runtime errors).
+     * - Preserves exact NULL and three-valued logic semantics.
+     * - Applies FSST byte-length pre-filters ONLY for `Collation::Binary`.
+     */
+    pub(crate) fn try_eval_encoded_prewhere(
+        &mut self,
+        granule: u64,
+        col_pos: usize,
+        expr: &EvalExpr,
+        selection: &RowSelection,
+        block_schema: &Arc<ColumnBlockSchema>,
+    ) -> Result<Option<RowSelection>> {
+        if self.patch.is_some()
+            || self.streams.is_empty()
+            || granule >= self.meta.granules
+            || self.streams.iter().any(|s| s.cached.is_some())
+        {
+            return Ok(None);
+        }
+        // Only handle predicates that reference exclusively `col_pos`.
+        let refs = coordinator_expr::column_refs(expr);
+        if refs.is_empty() || refs.iter().any(|&r| r != col_pos) {
+            return Ok(None);
+        }
+        let rows = self.meta.layout().rows(granule);
+        let total = selection.len(rows);
+        if total == 0 {
+            return Ok(Some(RowSelection::indices(Vec::new())));
+        }
+
+        let nullable = matches!(self.ty, DataType::Nullable(_));
+        let expected_streams = 1 + usize::from(nullable);
+        if self.streams.len() != expected_streams {
+            return Ok(None);
+        }
+
+        // Fast path A: Nullable `.null` stream RLE checks (AllNull, AllNonNull, or RLE IS [NOT] NULL).
+        let null_state = if nullable {
+            let state = self.peek_null_stream_state(granule, rows)?;
+            match state {
+                NullStreamState::AllNull => {
+                    let mut tiny = ColumnBuffer::new(&self.ty);
+                    tiny.push(Value::Null)?;
+                    let matched = eval_tiny_column(expr, col_pos, block_schema, tiny)?;
+                    return Ok(Some(if matched.len(1) == 1 {
+                        RowSelection::All
+                    } else {
+                        RowSelection::indices(Vec::new())
+                    }));
+                }
+                NullStreamState::AllNonNull => {
+                    if let Some(is_null_match) = match_is_null_expr(expr, col_pos) {
+                        return Ok(Some(if is_null_match {
+                            RowSelection::indices(Vec::new())
+                        } else {
+                            RowSelection::All
+                        }));
+                    }
+                    NullStreamState::AllNonNull
+                }
+                NullStreamState::Mixed => {
+                    // Direct RLE run-level evaluation for `IS NULL` / `IS NOT NULL` without touching value stream.
+                    if let Some(want_null) = match_is_null_expr(expr, col_pos)
+                        && let Some(sel) =
+                            self.try_eval_rle_null_check(granule, rows, selection, want_null)?
+                    {
+                        return Ok(Some(sel));
+                    }
+                    NullStreamState::Mixed
+                }
+            }
+        } else {
+            NullStreamState::AllNonNull
+        };
+
+        let val_stream_idx = usize::from(nullable);
+        let base_ty = self.ty.remove_nullable().clone();
+
+        // Fast path B: Fixed-width `Method::Rle` run-level predicate pushdown.
+        if (!nullable || matches!(null_state, NullStreamState::AllNonNull))
+            && let Some(width) = fixed_size(&base_ty).filter(|w| matches!(w, 1 | 2 | 4 | 8 | 16))
+            && let Some(sel) = self.try_eval_rle_value_prewhere(
+                granule,
+                val_stream_idx,
+                rows,
+                width,
+                nullable,
+                col_pos,
+                expr,
+                selection,
+                block_schema,
+            )?
+        {
+            return Ok(Some(sel));
+        }
+
+        // Fast path C: `Method::StringPacked` (`Dict` / `Fsst` / `Split`) pushdown.
+        if base_ty == DataType::String {
+            return self.try_eval_string_packed_prewhere(
+                granule,
+                val_stream_idx,
+                rows,
+                nullable,
+                null_state,
+                col_pos,
+                expr,
+                selection,
+                block_schema,
+            );
+        }
+
+        Ok(None)
+    }
+
+    /** Evaluate `IS NULL` / `IS NOT NULL` directly over RLE runs of the `.null` stream. */
+    fn try_eval_rle_null_check(
+        &mut self,
+        granule: u64,
+        rows: usize,
+        selection: &RowSelection,
+        want_null: bool,
+    ) -> Result<Option<RowSelection>> {
+        let (start, end) = self.granule_stream_marks(granule, 0)?;
+        let Some((header, byte_range, block_offset)) =
+            self.streams[0].single_block_bounds(start, end, Some(end.block))?
+        else {
+            return Ok(None);
+        };
+        if header.method != Method::Rle as u8 || byte_range.len() != rows {
+            return Ok(None);
+        }
+        let start_row = byte_range.start;
+        let end_row = byte_range.end;
+        let total = selection.len(rows);
+        let mut sel_pos = 0usize;
+        let mut matching = Vec::new();
+        let target_flag = u8::from(want_null);
+        let visited = {
+            let block_bytes = self.streams[0].block_bytes(block_offset, header.block_len());
+            filter_rle_runs(
+                block_bytes,
+                &header,
+                self.streams[0].zstd_dict.as_deref(),
+                |val, run_start, run_len| {
+                    if val.len() != 1 || val[0] > 1 {
+                        return Err(Error::format("invalid null map"));
+                    }
+                    let r_start = run_start as usize;
+                    if r_start >= end_row {
+                        return Ok(false);
+                    }
+                    let r_lo = r_start.max(start_row);
+                    let r_hi = (r_start + run_len as usize).min(end_row);
+                    if r_hi <= r_lo {
+                        return Ok(true);
+                    }
+                    let g_lo = r_lo - start_row;
+                    let g_hi = r_hi - start_row;
+                    while sel_pos < total && selection.source_row(sel_pos) < g_lo {
+                        sel_pos += 1;
+                    }
+                    let match_start = sel_pos;
+                    while sel_pos < total && selection.source_row(sel_pos) < g_hi {
+                        sel_pos += 1;
+                    }
+                    if val[0] == target_flag {
+                        for pos in match_start..sel_pos {
+                            matching.push(pos as u32);
+                        }
+                    }
+                    Ok(sel_pos < total)
+                },
+            )
+            .map_err(|e| e.with_context(format_args!("part file {}", self.streams[0].path)))?
+        };
+        if !visited {
+            return Ok(None);
+        }
+        self.streams[0].note_progression_decoded(
+            block_offset,
+            header.block_len() as u64,
+            rows as u64,
+        );
+        Ok(Some(if matching.len() == total {
+            RowSelection::All
+        } else {
+            RowSelection::indices(matching)
+        }))
+    }
+
+    /** Evaluate any single-column predicate once per live run of a fixed-width `Method::Rle` block. */
+    #[allow(clippy::too_many_arguments)]
+    fn try_eval_rle_value_prewhere(
+        &mut self,
+        granule: u64,
+        stream_idx: usize,
+        rows: usize,
+        width: usize,
+        nullable: bool,
+        col_pos: usize,
+        expr: &EvalExpr,
+        selection: &RowSelection,
+        block_schema: &Arc<ColumnBlockSchema>,
+    ) -> Result<Option<RowSelection>> {
+        let (start, end) = self.granule_stream_marks(granule, stream_idx)?;
+        let Some((header, byte_range, block_offset)) =
+            self.streams[stream_idx].single_block_bounds(start, end, Some(end.block))?
+        else {
+            return Ok(None);
+        };
+        if header.method != Method::Rle as u8 {
+            return Ok(None);
+        }
+        if !byte_range.start.is_multiple_of(width)
+            || !byte_range.end.is_multiple_of(width)
+            || (byte_range.end - byte_range.start) / width != rows
+        {
+            return Ok(None);
+        }
+        let start_row = byte_range.start / width;
+        let end_row = byte_range.end / width;
+        let total = selection.len(rows);
+        let mut sel_pos = 0usize;
+        let mut live_bytes: Vec<u8> = Vec::new();
+        let mut live_ranges: Vec<Range<usize>> = Vec::new();
+        let visited = {
+            let block_bytes =
+                self.streams[stream_idx].block_bytes(block_offset, header.block_len());
+            filter_rle_runs(
+                block_bytes,
+                &header,
+                self.streams[stream_idx].zstd_dict.as_deref(),
+                |val, run_start, run_len| {
+                    if val.len() != width {
+                        return Err(Error::format("invalid RLE element width"));
+                    }
+                    let r_start = run_start as usize;
+                    if r_start >= end_row {
+                        return Ok(false);
+                    }
+                    let r_lo = r_start.max(start_row);
+                    let r_hi = (r_start + run_len as usize).min(end_row);
+                    if r_hi <= r_lo {
+                        return Ok(true);
+                    }
+                    let g_lo = r_lo - start_row;
+                    let g_hi = r_hi - start_row;
+                    while sel_pos < total && selection.source_row(sel_pos) < g_lo {
+                        sel_pos += 1;
+                    }
+                    let match_start = sel_pos;
+                    while sel_pos < total && selection.source_row(sel_pos) < g_hi {
+                        sel_pos += 1;
+                    }
+                    if sel_pos > match_start {
+                        live_bytes.extend_from_slice(val);
+                        live_ranges.push(match_start..sel_pos);
+                    }
+                    Ok(sel_pos < total)
+                },
+            )
+            .map_err(|e| {
+                e.with_context(format_args!("part file {}", self.streams[stream_idx].path))
+            })?
+        };
+        if !visited {
+            return Ok(None);
+        }
+        let run_count = live_ranges.len();
+        if run_count == 0 {
+            return Ok(Some(RowSelection::indices(Vec::new())));
+        }
+        let mut tiny = ColumnBuffer::new(&self.ty);
+        if nullable {
+            let nulls = vec![0u8; run_count];
+            tiny.read_streams(run_count, &mut [nulls.as_slice(), live_bytes.as_slice()])?;
+        } else {
+            tiny.read_streams(run_count, &mut [live_bytes.as_slice()])?;
+        }
+        let run_matches = eval_tiny_column(expr, col_pos, block_schema, tiny)?;
+        self.streams[stream_idx].note_progression_decoded(
+            block_offset,
+            header.block_len() as u64,
+            (run_count * width) as u64,
+        );
+        let matched_runs = run_matches.len(run_count);
+        if matched_runs == 0 {
+            return Ok(Some(RowSelection::indices(Vec::new())));
+        }
+        if matched_runs == run_count {
+            return Ok(Some(RowSelection::All));
+        }
+        let mut out = Vec::new();
+        for i in 0..matched_runs {
+            let r = run_matches.source_row(i);
+            for pos in live_ranges[r].clone() {
+                out.push(pos as u32);
+            }
+        }
+        Ok(Some(if out.len() == total {
+            RowSelection::All
+        } else {
+            RowSelection::indices(out)
+        }))
+    }
+
+    /** Evaluate a `PREWHERE` predicate over a `Method::StringPacked` (`Dict`, `Fsst`, or `Split`) block. */
+    #[allow(clippy::too_many_arguments)]
+    fn try_eval_string_packed_prewhere(
+        &mut self,
+        granule: u64,
+        stream_idx: usize,
+        rows: usize,
+        nullable: bool,
+        null_state: NullStreamState,
+        col_pos: usize,
+        expr: &EvalExpr,
+        selection: &RowSelection,
+        block_schema: &Arc<ColumnBlockSchema>,
+    ) -> Result<Option<RowSelection>> {
+        let (start, end) = self.granule_stream_marks(granule, stream_idx)?;
+        let Some((header, byte_range, block_offset)) =
+            self.streams[stream_idx].single_block_bounds(start, end, Some(end.block))?
+        else {
+            return Ok(None);
+        };
+        if header.method != Method::StringPacked as u8 {
+            return Ok(None);
+        }
+        let info = {
+            let block_bytes =
+                self.streams[stream_idx].block_bytes(block_offset, header.block_len());
+            inspect_string_block(block_bytes, &header).map_err(|e| {
+                e.with_context(format_args!("part file {}", self.streams[stream_idx].path))
+            })?
+        };
+        let Some(info) = info else {
+            return Ok(None);
+        };
+        let total = selection.len(rows);
+
+        match info.sub_mode {
+            StringSubMode::Dict => {
+                let decoded =
+                    self.streams[stream_idx].get_or_decode_string_dict(block_offset, &header)?;
+                let Some(row_range) =
+                    map_dict_byte_range(&decoded, byte_range, header.decompressed as usize, rows)?
+                else {
+                    return Ok(None);
+                };
+                let null_flags: Option<Vec<u8>> =
+                    if nullable && matches!(null_state, NullStreamState::Mixed) {
+                        let (n_start, n_end) = self.granule_stream_marks(granule, 0)?;
+                        let raw = self.streams[0].range(n_start, n_end, Some(n_end.block))?;
+                        if raw.len() != rows || raw.iter().any(|&f| f > 1) {
+                            return Err(Error::format("invalid null map"));
+                        }
+                        Some(raw.to_vec())
+                    } else {
+                        None
+                    };
+
+                let dict_count = decoded.offsets.len() - 1;
+                let mut live_seen = vec![false; dict_count];
+                let mut has_live_null = false;
+                for pos in 0..total {
+                    let g_row = selection.source_row(pos);
+                    if null_flags.as_ref().is_some_and(|flags| flags[g_row] != 0) {
+                        has_live_null = true;
+                        continue;
+                    }
+                    let code = match &decoded.codes {
+                        DictCodes::U8(cs) => cs[row_range.start + g_row] as usize,
+                        DictCodes::U16(cs) => cs[row_range.start + g_row] as usize,
+                    };
+                    live_seen[code] = true;
+                }
+
+                let mut live_ids = Vec::new();
+                for (id, &used) in live_seen.iter().enumerate() {
+                    if used {
+                        live_ids.push(id);
+                    }
+                }
+                let probe_rows = live_ids.len() + usize::from(has_live_null);
+                if probe_rows == 0 {
+                    return Ok(Some(RowSelection::indices(Vec::new())));
+                }
+                let mut tiny = ColumnBuffer::new(&self.ty);
+                tiny.reserve(probe_rows);
+                for &id in &live_ids {
+                    let s = &decoded.bytes
+                        [decoded.offsets[id] as usize..decoded.offsets[id + 1] as usize];
+                    if nullable {
+                        tiny.push(Value::String(s.into()))?;
+                    } else {
+                        tiny.push_bytes(s)?;
+                    }
+                }
+                if has_live_null {
+                    tiny.push(Value::Null)?;
+                }
+                let probe_matches = eval_tiny_column(expr, col_pos, block_schema, tiny)?;
+                self.streams[stream_idx].note_progression_decoded(
+                    block_offset,
+                    header.block_len() as u64,
+                    decoded.bytes.len() as u64,
+                );
+                let matched_probes = probe_matches.len(probe_rows);
+                if matched_probes == 0 {
+                    return Ok(Some(RowSelection::indices(Vec::new())));
+                }
+                if matched_probes == probe_rows {
+                    return Ok(Some(RowSelection::All));
+                }
+
+                let mut dict_match = vec![false; dict_count];
+                let mut null_matches = false;
+                for i in 0..matched_probes {
+                    let idx = probe_matches.source_row(i);
+                    if idx < live_ids.len() {
+                        dict_match[live_ids[idx]] = true;
+                    } else {
+                        null_matches = true;
+                    }
+                }
+
+                let mut out = Vec::new();
+                for pos in 0..total {
+                    let g_row = selection.source_row(pos);
+                    let hit = if null_flags.as_ref().is_some_and(|flags| flags[g_row] != 0) {
+                        null_matches
+                    } else {
+                        let code = match &decoded.codes {
+                            DictCodes::U8(cs) => cs[row_range.start + g_row] as usize,
+                            DictCodes::U16(cs) => cs[row_range.start + g_row] as usize,
+                        };
+                        dict_match[code]
+                    };
+                    if hit {
+                        out.push(pos as u32);
+                    }
+                }
+                Ok(Some(if out.len() == total {
+                    RowSelection::All
+                } else {
+                    RowSelection::indices(out)
+                }))
+            }
+            StringSubMode::Fsst | StringSubMode::Split => {
+                let Some(filter) = extract_binary_string_length_filter(expr, col_pos) else {
+                    return Ok(None);
+                };
+                let ulens =
+                    self.streams[stream_idx].get_or_decode_string_ulens(block_offset, &header)?;
+                let Some(row_range) =
+                    map_ulens_byte_range(&ulens, byte_range, header.decompressed as usize, rows)?
+                else {
+                    return Ok(None);
+                };
+                let null_flags: Option<Vec<u8>> =
+                    if nullable && matches!(null_state, NullStreamState::Mixed) {
+                        let (n_start, n_end) = self.granule_stream_marks(granule, 0)?;
+                        let raw = self.streams[0].range(n_start, n_end, Some(n_end.block))?;
+                        if raw.len() != rows || raw.iter().any(|&f| f > 1) {
+                            return Err(Error::format("invalid null map"));
+                        }
+                        Some(raw.to_vec())
+                    } else {
+                        None
+                    };
+
+                let mut accepted_positions: Vec<u32> = Vec::new();
+                let mut candidate_positions: Vec<u32> = Vec::new();
+                let mut candidate_block_rows: Vec<u32> = Vec::new();
+
+                for pos in 0..total {
+                    let g_row = selection.source_row(pos);
+                    if null_flags.as_ref().is_some_and(|flags| flags[g_row] != 0) {
+                        // All extracted filters are strict non-null-safe predicates: NULL is falsy.
+                        continue;
+                    }
+                    let ulen = ulens[row_range.start + g_row];
+                    match filter.classify_len(ulen) {
+                        LenDecision::Reject => {}
+                        LenDecision::Accept => accepted_positions.push(pos as u32),
+                        LenDecision::CheckBytes => {
+                            candidate_positions.push(pos as u32);
+                            candidate_block_rows.push((row_range.start + g_row) as u32);
+                        }
+                    }
+                }
+
+                // If a LIKE/bound length pre-filter cannot eliminate at least half of the
+                // granule's rows, fall back to the standard single-pass block reader to avoid
+                // redundant CRC checks, extra String buffer copies, and deferred re-decoding.
+                if matches!(filter, BinaryStringLenFilter::MinMaxBounds { .. })
+                    && accepted_positions.is_empty()
+                    && candidate_block_rows.len().saturating_mul(2) >= rows
+                {
+                    return Ok(None);
+                }
+
+                let mut verified_positions: Vec<u32> = Vec::new();
+                let mut decoded_bytes = 0u64;
+                if !candidate_block_rows.is_empty() {
+                    let mut ends = Vec::with_capacity(candidate_block_rows.len());
+                    let mut bytes = Vec::new();
+                    {
+                        let block_bytes =
+                            self.streams[stream_idx].block_bytes(block_offset, header.block_len());
+                        let ok = decode_string_block_selected(
+                            block_bytes,
+                            &header,
+                            &candidate_block_rows,
+                            self.streams[stream_idx].zstd_dict.as_deref(),
+                            &mut ends,
+                            &mut bytes,
+                        )
+                        .map_err(|e| {
+                            e.with_context(format_args!(
+                                "part file {}",
+                                self.streams[stream_idx].path
+                            ))
+                        })?;
+                        if !ok {
+                            return Ok(None);
+                        }
+                    }
+                    decoded_bytes = bytes.len() as u64;
+                    match &filter {
+                        BinaryStringLenFilter::EqOrIn {
+                            needles, negate, ..
+                        } => {
+                            let mut prev = 0usize;
+                            for (i, &end_pos) in ends.iter().enumerate() {
+                                let s = &bytes[prev..end_pos as usize];
+                                prev = end_pos as usize;
+                                let hit = needles.iter().any(|n| n.as_slice() == s);
+                                if if *negate { !hit } else { hit } {
+                                    verified_positions.push(candidate_positions[i]);
+                                }
+                            }
+                        }
+                        BinaryStringLenFilter::MinMaxBounds { .. } => {
+                            let mut tiny = ColumnBuffer::new(&self.ty);
+                            tiny.reserve(ends.len());
+                            let mut prev = 0usize;
+                            for &end_pos in &ends {
+                                let s = &bytes[prev..end_pos as usize];
+                                prev = end_pos as usize;
+                                if nullable {
+                                    tiny.push(Value::String(s.into()))?;
+                                } else {
+                                    tiny.push_bytes(s)?;
+                                }
+                            }
+                            let matched = eval_tiny_column(expr, col_pos, block_schema, tiny)?;
+                            for i in 0..matched.len(ends.len()) {
+                                verified_positions.push(candidate_positions[matched.source_row(i)]);
+                            }
+                        }
+                    }
+                }
+                self.streams[stream_idx].note_progression_decoded(
+                    block_offset,
+                    header.block_len() as u64,
+                    decoded_bytes,
+                );
+
+                // Merge two sorted disjoint vectors into one strictly ascending Vec<u32>.
+                let merged = if accepted_positions.is_empty() {
+                    verified_positions
+                } else if verified_positions.is_empty() {
+                    accepted_positions
+                } else {
+                    let mut out =
+                        Vec::with_capacity(accepted_positions.len() + verified_positions.len());
+                    let (mut i, mut j) = (0usize, 0usize);
+                    while i < accepted_positions.len() && j < verified_positions.len() {
+                        if accepted_positions[i] < verified_positions[j] {
+                            out.push(accepted_positions[i]);
+                            i += 1;
+                        } else {
+                            out.push(verified_positions[j]);
+                            j += 1;
+                        }
+                    }
+                    out.extend_from_slice(&accepted_positions[i..]);
+                    out.extend_from_slice(&verified_positions[j..]);
+                    out
+                };
+                Ok(Some(if merged.len() == total {
+                    RowSelection::All
+                } else {
+                    RowSelection::indices(merged)
+                }))
+            }
+        }
     }
 
     /**
@@ -1388,6 +2548,8 @@ struct StreamReader {
     path: Arc<str>,
     input: StreamInput,
     cached: Option<(Arc<PartCache>, PartKey, u32, u32)>,
+    /** Optional compiled per-stream ZSTD decoder dictionary for `Method::ZstdDict`. */
+    zstd_dict: Option<Arc<CompiledZstdDict>>,
     /** The file's recorded length; nothing past it is read. */
     len: u64,
     /** Upper bound for speculative reads within the assigned task. */
@@ -1410,6 +2572,10 @@ struct StreamReader {
     metrics: Option<Arc<ScanMetrics>>,
     /** Last packed progression block offset whose compressed bytes were recorded. */
     last_progression_block: Option<u64>,
+    /** Cached decoded dictionary for consecutive granules sharing one `StringPacked::Dict` block. */
+    cached_string_dict: Option<(u64, Arc<DecodedStringDict>)>,
+    /** Cached uncompressed string lengths for consecutive granules sharing one `StringPacked` block. */
+    cached_string_ulens: Option<(u64, Arc<[u32]>)>,
 }
 
 /** A partial last block may need its header and encoded payload before its length is known. */
@@ -1519,6 +2685,132 @@ impl StreamReader {
             StreamInput::Image(image) => &image[offset as usize..],
             StreamInput::File(_) => &self.raw[(offset - self.raw_offset) as usize..],
         }
+    }
+
+    /** Return the exact compressed block bytes at `offset` (already ensured in `self.raw` / `Image`). */
+    fn block_bytes(&self, offset: u64, len: usize) -> &[u8] {
+        &self.parameters(offset)[..len]
+    }
+
+    /**
+     * Locate a granule contained wholly inside one compressed block, ensuring the entire
+     * block is resident in `self.raw` (or `StreamInput::Image`) for direct encoded reads.
+     */
+    fn single_block_bounds(
+        &mut self,
+        start: Mark,
+        end: Mark,
+        ahead: Option<u64>,
+    ) -> Result<Option<(BlockHeader, Range<usize>, u64)>> {
+        const READ_AHEAD: usize = 1 << 20;
+        if start.block >= self.len || start.block.saturating_add(HEADER_SIZE as u64) > self.len {
+            return Ok(None);
+        }
+        let bound = ahead.unwrap_or(self.read_end).min(self.read_end);
+        let read_ahead = bound
+            .saturating_sub(start.block)
+            .clamp(HEADER_SIZE as u64, READ_AHEAD as u64) as usize;
+
+        if matches!(self.input, StreamInput::File(_)) {
+            let available = start
+                .block
+                .checked_sub(self.raw_offset)
+                .and_then(|pos| self.raw.len().checked_sub(pos as usize))
+                .unwrap_or(0);
+            if available < HEADER_SIZE {
+                let count = read_ahead.min((self.len - start.block) as usize);
+                self.raw.resize(count, 0);
+                self.input
+                    .read(start.block, &mut self.raw, self.io.as_deref())
+                    .map_err(|e| e.with_context(format_args!("part file {}", self.path)))?;
+                self.raw_offset = start.block;
+            }
+        }
+
+        let header = BlockHeader::read(self.parameters(start.block))?;
+        let block_len = header.block_len();
+        if start.block.saturating_add(block_len as u64) > self.len {
+            return Err(Error::format(format!(
+                "part file {}: a block runs past its {} bytes",
+                self.path, self.len
+            )));
+        }
+        let finish = if start.block == end.block {
+            end.offset as usize
+        } else if end.offset == 0 && end.block == start.block + block_len as u64 {
+            header.decompressed as usize
+        } else {
+            return Ok(None);
+        };
+        if start.offset as usize > finish || finish > header.decompressed as usize {
+            return Ok(None);
+        }
+
+        if matches!(self.input, StreamInput::File(_)) {
+            let at = (start.block - self.raw_offset) as usize;
+            let available = self.raw.len() - at;
+            if available < block_len {
+                let count = read_ahead
+                    .max(block_len)
+                    .min((self.len - start.block) as usize);
+                self.raw.copy_within(at.., 0);
+                self.raw.resize(count, 0);
+                self.input
+                    .read(
+                        start.block + available as u64,
+                        &mut self.raw[available..],
+                        self.io.as_deref(),
+                    )
+                    .map_err(|e| e.with_context(format_args!("part file {}", self.path)))?;
+                self.raw_offset = start.block;
+            }
+        }
+
+        Ok(Some((header, start.offset as usize..finish, start.block)))
+    }
+
+    /** Decode or reuse the cached `DecodedStringDict` for `block_offset`. */
+    fn get_or_decode_string_dict(
+        &mut self,
+        block_offset: u64,
+        header: &BlockHeader,
+    ) -> Result<Arc<DecodedStringDict>> {
+        if let Some((off, ref dict)) = self.cached_string_dict
+            && off == block_offset
+        {
+            return Ok(Arc::clone(dict));
+        }
+        let block_bytes = self.block_bytes(block_offset, header.block_len());
+        let decoded = decode_string_block_dict(block_bytes, header, self.zstd_dict.as_deref())
+            .map_err(|e| e.with_context(format_args!("part file {}", self.path)))?
+            .ok_or_else(|| Error::format("expected StringPacked::Dict block"))?;
+        let arc = Arc::new(decoded);
+        self.cached_string_dict = Some((block_offset, Arc::clone(&arc)));
+        Ok(arc)
+    }
+
+    /** Decode or reuse the cached uncompressed string lengths for `block_offset`. */
+    fn get_or_decode_string_ulens(
+        &mut self,
+        block_offset: u64,
+        header: &BlockHeader,
+    ) -> Result<Arc<[u32]>> {
+        if let Some((off, ref ulens)) = self.cached_string_ulens
+            && off == block_offset
+        {
+            return Ok(Arc::clone(ulens));
+        }
+        let block_bytes = self.block_bytes(block_offset, header.block_len());
+        let ulens = decode_string_block_uncompressed_lengths(
+            block_bytes,
+            header,
+            self.zstd_dict.as_deref(),
+        )
+        .map_err(|e| e.with_context(format_args!("part file {}", self.path)))?
+        .ok_or_else(|| Error::format("expected StringPacked Split/Fsst block"))?;
+        let arc: Arc<[u32]> = ulens.into();
+        self.cached_string_ulens = Some((block_offset, Arc::clone(&arc)));
+        Ok(arc)
     }
 
     /** Locate a granule contained in a single packed block, retaining its encoded bytes. */
@@ -1709,8 +3001,12 @@ impl StreamReader {
         if self.cached.is_some() {
             // Decode into a fresh buffer: the cache and a fresh window share it without a copy.
             let mut decoded = Vec::new();
-            read_block(&self.raw[at..at + size], &mut decoded)
-                .map_err(|e| context(e, &self.path))?;
+            read_block_with_dict(
+                &self.raw[at..at + size],
+                self.zstd_dict.as_deref(),
+                &mut decoded,
+            )
+            .map_err(|e| context(e, &self.path))?;
             if let Some(m) = &self.metrics {
                 m.add_cache_misses(1);
                 m.add_bytes_compressed(size as u64);
@@ -1730,8 +3026,12 @@ impl StreamReader {
             self.data.append_cached(decoded, fresh);
         } else {
             let before = self.data.len();
-            read_block(&self.raw[at..at + size], self.data.owned_mut())
-                .map_err(|e| context(e, &self.path))?;
+            read_block_with_dict(
+                &self.raw[at..at + size],
+                self.zstd_dict.as_deref(),
+                self.data.owned_mut(),
+            )
+            .map_err(|e| context(e, &self.path))?;
             if let Some(m) = &self.metrics {
                 m.add_bytes_compressed(size as u64);
                 m.add_bytes_uncompressed((self.data.len() - before) as u64);
@@ -1908,5 +3208,306 @@ impl MarksReader<'_> {
         out.clear();
         out.extend_from_slice(self.row(granule)?);
         Ok(())
+    }
+}
+
+/** O(1) classification of a `Nullable(T)` column's `.null` stream for one granule. */
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NullStreamState {
+    /** Every row in the granule is non-NULL (`Constant(0)` RLE block). */
+    AllNonNull,
+    /** Every row in the granule is NULL (`Constant(1)` RLE block). */
+    AllNull,
+    /** Mixed or non-constant null stream; individual flags must be checked. */
+    Mixed,
+}
+
+#[inline]
+fn canonical_varuint_len(len: u32) -> usize {
+    len.checked_ilog2()
+        .map_or(1, |bits| (bits as usize + 1).div_ceil(7))
+}
+
+/** Map canonical `RowBinary` byte range inside a `StringPacked::Dict` block to exact row indices. */
+fn map_dict_byte_range(
+    decoded: &DecodedStringDict,
+    byte_range: Range<usize>,
+    decompressed: usize,
+    expected_rows: usize,
+) -> Result<Option<Range<usize>>> {
+    let total_rows = match &decoded.codes {
+        DictCodes::U8(cs) => cs.len(),
+        DictCodes::U16(cs) => cs.len(),
+    };
+    if byte_range.start == 0 && byte_range.end == decompressed {
+        if total_rows != expected_rows {
+            return Err(Error::format("StringPacked::Dict row count mismatch"));
+        }
+        return Ok(Some(0..total_rows));
+    }
+    let mut acc = 0usize;
+    let mut start_row = None;
+    let mut end_row = None;
+    for r in 0..total_rows {
+        if acc == byte_range.start && start_row.is_none() {
+            start_row = Some(r);
+        }
+        let code = match &decoded.codes {
+            DictCodes::U8(cs) => cs[r] as usize,
+            DictCodes::U16(cs) => cs[r] as usize,
+        };
+        let len = decoded.offsets[code + 1] - decoded.offsets[code];
+        acc += canonical_varuint_len(len) + len as usize;
+        if acc == byte_range.end {
+            end_row = Some(r + 1);
+            break;
+        }
+        if acc > byte_range.end {
+            return Ok(None);
+        }
+    }
+    match (start_row, end_row) {
+        (Some(s), Some(e)) if e - s == expected_rows => Ok(Some(s..e)),
+        _ => Ok(None),
+    }
+}
+
+/** Map canonical `RowBinary` byte range inside a `StringPacked` Split/Fsst block to exact row indices. */
+fn map_ulens_byte_range(
+    ulens: &[u32],
+    byte_range: Range<usize>,
+    decompressed: usize,
+    expected_rows: usize,
+) -> Result<Option<Range<usize>>> {
+    if byte_range.start == 0 && byte_range.end == decompressed {
+        if ulens.len() != expected_rows {
+            return Err(Error::format("StringPacked row count mismatch"));
+        }
+        return Ok(Some(0..ulens.len()));
+    }
+    let mut acc = 0usize;
+    let mut start_row = None;
+    let mut end_row = None;
+    for (r, &len) in ulens.iter().enumerate() {
+        if acc == byte_range.start && start_row.is_none() {
+            start_row = Some(r);
+        }
+        acc += canonical_varuint_len(len) + len as usize;
+        if acc == byte_range.end {
+            end_row = Some(r + 1);
+            break;
+        }
+        if acc > byte_range.end {
+            return Ok(None);
+        }
+    }
+    match (start_row, end_row) {
+        (Some(s), Some(e)) if e - s == expected_rows => Ok(Some(s..e)),
+        _ => Ok(None),
+    }
+}
+
+/** Evaluate a single-column `EvalExpr` on a compact `ColumnBuffer` of unique/live probe values. */
+fn eval_tiny_column(
+    expr: &EvalExpr,
+    col_pos: usize,
+    block_schema: &Arc<ColumnBlockSchema>,
+    tiny: ColumnBuffer,
+) -> Result<RowSelection> {
+    let rows = tiny.len();
+    let mut columns = vec![None; block_schema.len()];
+    columns[col_pos] = Some(Column::new(Arc::new(tiny)));
+    let block = ColumnBlock::new(Arc::clone(block_schema), columns, rows)?;
+    coordinator_expr::eval_block_prewhere_selection(expr, &block)
+}
+
+/** Match `col IS NULL` (`Some(true)`) or `col IS NOT NULL` (`Some(false)`). */
+fn match_is_null_expr(expr: &EvalExpr, col_pos: usize) -> Option<bool> {
+    match expr {
+        EvalExpr::IsNull(inner) if matches!(inner.as_ref(), EvalExpr::Column(r) if *r == col_pos) => {
+            Some(true)
+        }
+        EvalExpr::NotNull(inner) if matches!(inner.as_ref(), EvalExpr::Column(r) if *r == col_pos) => {
+            Some(false)
+        }
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LenDecision {
+    Reject,
+    Accept,
+    CheckBytes,
+}
+
+/** Conservative binary byte-length pre-filter for `StringPacked::Fsst` / `Split` blocks. */
+enum BinaryStringLenFilter {
+    EqOrIn {
+        needles: Vec<Vec<u8>>,
+        needle_lens: Vec<u32>,
+        negate: bool,
+    },
+    MinMaxBounds {
+        min_bytes: u32,
+        max_bytes: Option<u32>,
+    },
+}
+
+impl BinaryStringLenFilter {
+    #[inline]
+    fn classify_len(&self, ulen: u32) -> LenDecision {
+        match self {
+            Self::EqOrIn {
+                needle_lens,
+                negate,
+                ..
+            } => {
+                let len_hit = needle_lens.contains(&ulen);
+                if *negate {
+                    if len_hit {
+                        LenDecision::CheckBytes
+                    } else {
+                        LenDecision::Accept
+                    }
+                } else if len_hit {
+                    LenDecision::CheckBytes
+                } else {
+                    LenDecision::Reject
+                }
+            }
+            Self::MinMaxBounds {
+                min_bytes,
+                max_bytes,
+            } => {
+                if ulen < *min_bytes || max_bytes.is_some_and(|max| ulen > max) {
+                    LenDecision::Reject
+                } else {
+                    LenDecision::CheckBytes
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Extract a sound, zero-false-negative byte-length pre-filter from a binary string predicate.
+ *
+ * Strictly gated on `Collation::Binary` so case-folding collations or `ILIKE` never use
+ * byte-length rejection.
+ */
+fn extract_binary_string_length_filter(
+    expr: &EvalExpr,
+    col_pos: usize,
+) -> Option<BinaryStringLenFilter> {
+    match expr {
+        EvalExpr::Compare {
+            op,
+            null_safe: false,
+            left,
+            right,
+            call,
+        } if matches!(op, ComparisonOp::Equals | ComparisonOp::NotEquals)
+            && call.source().collation.whole == Collation::Binary =>
+        {
+            let (reg, lit) = match (left.as_ref(), right.as_ref()) {
+                (EvalExpr::Column(r), EvalExpr::Literal(v)) => (*r, v),
+                (EvalExpr::Literal(v), EvalExpr::Column(r)) => (*r, v),
+                _ => return None,
+            };
+            if reg != col_pos {
+                return None;
+            }
+            let bytes = lit.as_bytes()?;
+            let len = u32::try_from(bytes.len()).ok()?;
+            Some(BinaryStringLenFilter::EqOrIn {
+                needles: vec![bytes.to_vec()],
+                needle_lens: vec![len],
+                negate: *op == ComparisonOp::NotEquals,
+            })
+        }
+        EvalExpr::InList {
+            negated,
+            subject,
+            set,
+            items,
+            ..
+        } if items.is_empty()
+            && set.ty == DataType::String
+            && set.collation == Collation::Binary
+            && matches!(subject.as_ref(), EvalExpr::Column(r) if *r == col_pos) =>
+        {
+            let mut needles = Vec::with_capacity(set.values.len());
+            let mut needle_lens = Vec::with_capacity(set.values.len());
+            for val in set.values.iter() {
+                let bytes = val.as_bytes()?;
+                let len = u32::try_from(bytes.len()).ok()?;
+                needles.push(bytes.to_vec());
+                if !needle_lens.contains(&len) {
+                    needle_lens.push(len);
+                }
+            }
+            Some(BinaryStringLenFilter::EqOrIn {
+                needles,
+                needle_lens,
+                negate: *negated,
+            })
+        }
+        EvalExpr::Like {
+            prepared: Some(_),
+            call,
+            kind: coordinator_expr::LikeKind::Like,
+            subject,
+            pattern,
+            escape: None,
+        } if !call.source().negated
+            && matches!(subject.as_ref(), EvalExpr::Column(r) if *r == col_pos) =>
+        {
+            let EvalExpr::Literal(lit) = pattern.as_ref() else {
+                return None;
+            };
+            let pat = lit.as_bytes()?;
+            let Ok(pat_str) = std::str::from_utf8(pat) else {
+                return None;
+            };
+            let mut min_bytes = 0u32;
+            let mut max_bytes: Option<u32> = Some(0);
+            let mut chars = pat_str.chars();
+            while let Some(ch) = chars.next() {
+                match ch {
+                    '%' => {
+                        max_bytes = None;
+                    }
+                    '_' => {
+                        // One UTF-8 character is 1..=4 bytes.
+                        min_bytes = min_bytes.checked_add(1)?;
+                        max_bytes = max_bytes.and_then(|m| m.checked_add(4));
+                    }
+                    '\\' => {
+                        let escaped = chars.next()?;
+                        if escaped == char::REPLACEMENT_CHARACTER {
+                            return None;
+                        }
+                        let len = escaped.len_utf8() as u32;
+                        min_bytes = min_bytes.checked_add(len)?;
+                        max_bytes = max_bytes.and_then(|m| m.checked_add(len));
+                    }
+                    char::REPLACEMENT_CHARACTER => return None,
+                    other => {
+                        let len = other.len_utf8() as u32;
+                        min_bytes = min_bytes.checked_add(len)?;
+                        max_bytes = max_bytes.and_then(|m| m.checked_add(len));
+                    }
+                }
+            }
+            if min_bytes == 0 && max_bytes.is_none() {
+                return None;
+            }
+            Some(BinaryStringLenFilter::MinMaxBounds {
+                min_bytes,
+                max_bytes,
+            })
+        }
+        _ => None,
     }
 }

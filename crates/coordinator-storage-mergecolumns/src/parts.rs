@@ -77,8 +77,8 @@ use crate::mutation::{self, Body, MutationEntry, MutationFail};
 use crate::observer::{Observer, Point, Work};
 use crate::part::meta::PartMeta;
 use crate::part::{
-    MASK_FILE, META_FILE, PATCH_FILE, PRIMARY_FILE, PartName, marks_file, part_dir, stream_file,
-    table_dir,
+    MASK_FILE, META_FILE, PATCH_FILE, PRIMARY_FILE, PartName, dict_file, marks_file, part_dir,
+    stream_file, table_dir,
 };
 use crate::scan::OwnedRange;
 use crate::settings::Settings;
@@ -437,6 +437,7 @@ impl TableShape {
      * `validate` refuses.
      */
     pub fn of(def: &TableDef) -> Result<TableShape> {
+        crate::codec::validate_table_codecs(def)?;
         Ok(TableShape {
             def: def.clone(),
             key: Key::of(def)?,
@@ -3121,6 +3122,9 @@ fn read_part(files: &dyn FileStore, dir: &str, name: PartName) -> Result<PartEnt
         expect(marks_file(&column.name), column.marks_bytes)?;
         for stream in &column.streams {
             expect(stream_file(&column.name, &stream.path), stream.bytes)?;
+            if stream.dict_bytes > 0 {
+                expect(dict_file(&column.name, &stream.path), stream.dict_bytes)?;
+            }
         }
     }
     for index in &meta.indexes {

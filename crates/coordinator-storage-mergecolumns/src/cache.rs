@@ -88,6 +88,7 @@ enum EntryKey {
     Page(PartKey, Option<u32>, u64),
     Stream(PartKey, u32, u32),
     Packed(PartKey, u32, u32),
+    ZstdDict(PartKey, u32, u32),
     Projection(PartKey, u128),
     Vector(PartKey, u128, u64),
     Text(PartKey, u128, u64),
@@ -105,6 +106,7 @@ impl EntryKey {
             | EntryKey::Mask(part)
             | EntryKey::Projection(part, _)
             | EntryKey::Packed(part, _, _)
+            | EntryKey::ZstdDict(part, _, _)
             | EntryKey::Stream(part, _, _)
             | EntryKey::Page(part, _, _)
             | EntryKey::Vector(part, _, _)
@@ -146,6 +148,7 @@ pub struct PartCache {
 pub(crate) enum IndexPage {
     Stream(Arc<dyn StoreFile>, usize),
     Packed(Option<Arc<[u8]>>),
+    ZstdDict(Arc<coordinator_blocks::CompiledZstdDict>),
     Marks(Arc<[Mark]>),
     Projection(Arc<crate::part::projection::Directory>),
     Keys(Arc<[Value]>),
@@ -166,6 +169,7 @@ impl IndexPage {
             Self::Packed(image) => {
                 size_of::<Entry>() + image.as_ref().map_or(0, |bytes| bytes.len())
             }
+            Self::ZstdDict(dict) => size_of::<Entry>() + dict.estimated_bytes(),
             Self::Marks(marks) => size_of::<Entry>() + std::mem::size_of_val(&**marks),
             Self::Keys(keys) => size_of::<Entry>() + index_bytes(keys),
             Self::Projection(dir) => size_of::<Entry>() + dir.bytes(),
@@ -623,6 +627,27 @@ impl PartCache {
             unreachable!("packed stream cache key")
         };
         Ok(image)
+    }
+
+    /**
+     * Load and cache a prepared per-stream ZSTD decoder dictionary with single-flight
+     * deduplication and `MemoryTracker` accounting.
+     */
+    pub(crate) fn zstd_dict_with_metrics(
+        &self,
+        part: PartKey,
+        column: u32,
+        stream: u32,
+        metrics: Option<&ScanMetrics>,
+        load: impl FnOnce() -> Result<coordinator_blocks::CompiledZstdDict>,
+    ) -> Result<Arc<coordinator_blocks::CompiledZstdDict>> {
+        let page = self.load_page(EntryKey::ZstdDict(part, column, stream), metrics, || {
+            Ok(IndexPage::ZstdDict(Arc::new(load()?)))
+        })?;
+        let IndexPage::ZstdDict(dict) = page else {
+            unreachable!("zstd dict cache key")
+        };
+        Ok(dict)
     }
 
     pub(crate) fn projection_directory_with_metrics(

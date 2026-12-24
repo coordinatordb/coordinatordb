@@ -55,7 +55,7 @@ pub fn codec(spec: &CodecSpec) -> Result<BlockCodec> {
             name: name.clone(),
         });
     }
-    if name != "ZSTD" {
+    if !matches!(name.as_str(), "ZSTD" | "ZSTD_DICT") {
         return Err(Error::new(
             ErrorCode::UnsupportedFeature,
             format!("unsupported block codec {}", spec.name),
@@ -67,15 +67,26 @@ pub fn codec(spec: &CodecSpec) -> Result<BlockCodec> {
             NumberValue::UInt64(level) if level <= 22 => level as i32,
             NumberValue::Int64(level) if (-5..=22).contains(&level) => level as i32,
             _ => {
-                return Err(invalid_codec("ZSTD level must be an integer from -5 to 22"));
+                return Err(invalid_codec(format!(
+                    "{name} level must be an integer from -5 to 22"
+                )));
             }
         },
-        _ => return Err(invalid_codec("ZSTD takes at most one integer level")),
+        _ => {
+            return Err(invalid_codec(format!(
+                "{name} takes at most one integer level"
+            )));
+        }
+    };
+    let method = if name == "ZSTD_DICT" {
+        Method::ZstdDict
+    } else {
+        Method::Zstd
     };
     Ok(BlockCodec {
-        method: Method::Zstd,
+        method,
         level,
-        name: format!("ZSTD({level})"),
+        name: format!("{name}({level})"),
     })
 }
 

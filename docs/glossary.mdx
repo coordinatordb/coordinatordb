@@ -59,7 +59,7 @@ related:
 
 **Column block**: Batch of rows stored as typed columnar arrays (`BlockCursor`) and passed between query execution operators without boxing individual rows. [More info](./dev/architecture.mdx)
 
-**Column compression codec (`CODEC`)**: Optional per-column transform (`Delta`, `DoubleDelta`, `Gorilla`, `T64`) and block compressor (`LZ4`, `ZSTD`, `NONE`) attached to fixed-width `MergeColumns` columns to reduce disk usage. [More info](./sql/table-engines.mdx)
+**Column compression codec (`CODEC`)**: Optional per-column compression pipeline on `MergeColumns` columns combining transforms (`Delta`, `DoubleDelta`, `Gorilla`, `T64`), dense structural codecs (`DICT`, `FSST`, `RLE`, `BITPACK`, `ALP`), and outer compressors (`NONE`, `LZ4`, `ZSTD(level)`, `ZSTD_DICT(level)`) across `String`, `Nullable`, numeric, and composite types. [More info](./sql/table-engines.mdx)
 
 **Combinator**: Suffix appended to an aggregate function (`-If`, `-State`, `-Merge`, `-Array`, `-Distinct`, `-ForEach`) that changes how input rows are filtered, serialized, or merged. [More info](./sql/functions/aggregates.mdx)
 
@@ -325,4 +325,4 @@ related:
 
 **Zero-copy replication**: Replicating `MergeColumns` data parts across nodes sharing an S3 or Cloudflare R2 bucket (`<shared_bucket>true</shared_bucket>`) by transferring compact metadata references instead of copying full blob payloads. [More info](./operations/storage/disks-and-policies.mdx)
 
-**ZSTD**: High-ratio block compression codec (`CODEC(ZSTD)` or `CODEC(ZSTD(level))`, levels `-5` to `22`) supported on `MergeColumns` columns and Parquet exports alongside fast `LZ4`. [More info](./sql/table-engines.mdx)
+**ZSTD**: High-ratio block compression codec (`CODEC(ZSTD)`, `CODEC(ZSTD(level))`, and per-stream dictionary `CODEC(ZSTD_DICT(level))`, levels `-5` to `22`) supported on `MergeColumns` columns, `TTL ... RECOMPRESS`, and Parquet exports alongside fast `LZ4`. [More info](./sql/table-engines.mdx)
