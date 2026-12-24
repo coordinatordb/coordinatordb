@@ -10,11 +10,23 @@ navigation:
 
 Event streams, system logs, ranked domains, clickstreams, cluster traces, and developer Q&A archives.
 
-| Dataset | Rows / Size | Format | Description |
-| --- | --- | --- | --- |
-| [GitHub Archive Events](./github-archive.mdx) | 223.5K rows (72.6 MB compressed) | `json_lines` + gzip | One hour of public GitHub events across 103,217 repositories |
-| [Linux Server Syslog (LogHub)](./linux-syslog.mdx) | 25.5K rows (220 KB compressed) | `tar.gz` (`tsv` raw lines) | Linux system log lines |
-| [Tranco Top 1M Websites](./tranco.mdx) | 1M rows (9.2 MB compressed) | `zip` (`csv`) | Ranked internet domains across 1,013 TLDs |
-| [E-commerce User Events](./ecommerce-events.mdx) | 885.1K rows (16.9 MB) | `parquet` | Store view, cart, and purchase events |
-| [HDFS Distributed Logs](./hdfs-logs.mdx) | 115.0K rows (103.6 MB) | `json_lines` | Labeled cluster log sequences |
-| [Stack Overflow Posts](./stackoverflow.mdx) | 1M rows (279.5 MB) | `parquet` | Developer questions, answers, and tags |
+<Columns cols={2}>
+  <Card title="GitHub Archive Events" icon="github" href="./github-archive.mdx">
+    223.5K rows. One hour of public GitHub events in compressed JSON.
+  </Card>
+  <Card title="Linux Server Syslog (LogHub)" icon="linux" href="./linux-syslog.mdx">
+    25.5K rows. Linux system log lines inside a TAR.GZ archive.
+  </Card>
+  <Card title="Tranco Top 1M Websites" icon="globe" href="./tranco.mdx">
+    1M rows. Ranked internet domains inside a ZIP archive.
+  </Card>
+  <Card title="E-commerce User Events" icon="workflow" href="./ecommerce-events.mdx">
+    885.1K rows. Store view, cart, and purchase events in Parquet.
+  </Card>
+  <Card title="HDFS Distributed Logs" icon="scroll-text" href="./hdfs-logs.mdx">
+    115K rows. Labeled cluster log sequences in JSON Lines.
+  </Card>
+  <Card title="Stack Overflow Posts" icon="code" href="./stackoverflow.mdx">
+    1M rows. Developer questions, answers, and tags in Parquet.
+  </Card>
+</Columns>

@@ -10,18 +10,38 @@ navigation:
 
 CoordinatorDB provides language client libraries, a CLI, an HTTP SQL API, and a browser Playground.
 
-| Client | Protocol | Interface |
-| --- | --- | --- |
-| [CLI](./cli/overview.mdx) | Native TCP (`:24700`) | `coordinator-db` interactive console, batch runner, and stdin streaming |
-| [Go](./go.mdx) | HTTP (`:24702`) | `github.com/coordinatordb/coordinatordb-go` (Go 1.21+, immutable scoped client with short methods and `database/sql`) |
-| [JavaScript / TypeScript](./javascript.mdx) | HTTP (`:24702`) | `@coordinatordb/client` (Node.js 18+, browsers, Workers, Bun, Deno; immutable scoped client with short methods) |
-| [Rust](./rust.mdx) | HTTP (`:24702`) | `coordinatordb` crate (`tokio`, `hyper`, `rustls`; async immutable scoped client with short methods) |
-| [PHP](./php.mdx) | HTTP (`:24702`) | `coordinatordb/client` (PHP 8.2+, zero dependencies; immutable scoped client with short methods) |
-| [Python](./python.mdx) | HTTP (`:24702`) | `coordinatordb` (Python 3.10+, zero runtime dependencies; sync & async immutable scoped client, Arrow/Pandas/Polars, DB-API 2.0) |
-| [Java (JDBC)](./jdbc.mdx) | HTTP (`:24702`) | `coordinatordb-jdbc.jar` (JDBC 4.2 for Java 11+, Kotlin, Scala, Spark, BI tools) |
-| [SQL IDEs](./sql-ides.mdx) | HTTP (`:24702`) | JDBC 4.2 setup for DataGrip, JetBrains IDEs, and DBeaver |
-| [HTTP SQL API](../server/http-api.mdx) | HTTP/1.1 (`:24702`) | Direct HTTP interface for `curl`, scripts, and custom clients |
-| [Browser Playground](../server/playground.mdx) | HTTP / WebSocket | Built-in web UI at `/play` with stateful tabs and file uploads |
+<Columns cols={2}>
+  <Card title="CLI" icon="terminal" href="./cli/overview.mdx">
+    Interactive SQL console, batch runner, and stdin streaming over native TCP.
+  </Card>
+  <Card title="Go" icon="go" href="./go.mdx">
+    Official Go 1.21+ client with scoped queries, streaming, and standard `database/sql` support.
+  </Card>
+  <Card title="JavaScript / TypeScript" icon="javascript" href="./javascript.mdx">
+    Typed client for Node.js, browsers, Cloudflare Workers, Bun, and Deno.
+  </Card>
+  <Card title="Rust" icon="rust" href="./rust.mdx">
+    Async Rust client with streaming queries, safe SQL builders, and TLS support.
+  </Card>
+  <Card title="PHP" icon="code" href="./php.mdx">
+    Zero-dependency PHP 8.2+ client with scoped sessions, batching, and streaming exports.
+  </Card>
+  <Card title="Python" icon="code" href="./python.mdx">
+    Sync and async Python 3.10+ client with Arrow, Pandas, Polars, and DB-API 2.0 support.
+  </Card>
+  <Card title="Java (JDBC)" icon="java" href="./jdbc.mdx">
+    JDBC 4.2 driver for Java 11+, Kotlin, Scala, Apache Spark, and BI tools.
+  </Card>
+  <Card title="SQL IDEs" icon="monitor" href="./sql-ides.mdx">
+    Connect DataGrip, JetBrains IDEs, and DBeaver over JDBC.
+  </Card>
+  <Card title="HTTP SQL API" icon="globe" href="../server/http-api.mdx">
+    Direct HTTP interface for `curl`, scripts, reverse proxies, and custom clients.
+  </Card>
+  <Card title="Browser Playground" icon="play" href="../server/playground.mdx">
+    Built-in web SQL console with stateful tabs, autocomplete, and file uploads.
+  </Card>
+</Columns>
 
 See [Connecting](./connecting.mdx) for `coordinatordb://` URI syntax, authentication, and TLS.
 

@@ -14,12 +14,20 @@ Each shard consists of one writable primary node and optional read-only replicas
 
 ## Cluster Components
 
-| Component | Description |
-| --- | --- |
-| [Replication](./replication.mdx) | Stream committed changes from primary shards to read-only replicas for read scaling and failover. |
-| [Embedded Raft Metastore](./metastore.mdx) | Coordinate DDL (`CREATE`, `CHANGE`, `DROP`, `RENAME`), cluster membership, and automatic failover without ZooKeeper or etcd. |
-| [Distributed Queries](./distributed-queries.mdx) | Push `SELECT` scans to shards, run parallel broadcast or shuffle joins and aggregations, and stream merged results. |
-| [Multi-Shard Transactions](../sql/statements/transactions.mdx) | Execute atomic two-phase commit (2PC) `BEGIN ... COMMIT` transactions across shards. |
+<Columns cols={2}>
+  <Card title="Replication" icon="layers" href="./replication.mdx">
+    Stream committed changes from primary shards to read-only replicas for read scaling and failover.
+  </Card>
+  <Card title="Embedded Raft Metastore" icon="network" href="./metastore.mdx">
+    Coordinate schema changes, cluster membership, and automatic failover without ZooKeeper or etcd.
+  </Card>
+  <Card title="Distributed Queries" icon="workflow" href="./distributed-queries.mdx">
+    Push scans to shards, run parallel joins and aggregations, and stream merged results.
+  </Card>
+  <Card title="Multi-Shard Transactions" icon="lock" href="../sql/statements/transactions.mdx">
+    Run atomic two-phase commit transactions across multiple shards.
+  </Card>
+</Columns>
 
 ## Example `config.xml`
 

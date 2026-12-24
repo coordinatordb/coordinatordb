@@ -49,12 +49,20 @@ FROM format('csv', 'id UInt64, name String', '1,"Ada"\n2,"Grace"\n');
 
 ## Data Movement Reference
 
-| Topic | Summary |
-| --- | --- |
-| [Data Sources](./data-sources.mdx) | Local files (`file()`), HTTP(S) endpoints (`url()`), S3/R2 buckets (`s3()`, `r2()`, `s3Cluster()`, `r2Cluster()`), streaming transforms (`input()`), `merge()`, and inline `format()`. |
-| [Archive Containers](./archives.mdx) | Read members inside `.zip`, `.tar`, `.tar.gz`, `.tar.zst`, and `.7z` archives with `archive :: member_glob` syntax. |
-| [INSERT Statement](../statements/insert.mdx) | Load rows with `INSERT INTO t FORMAT <fmt>` or `INSERT INTO t SELECT ...`, and export via `INSERT INTO FUNCTION`. |
-| [Table Functions](../functions/table-functions.mdx) | Generate series, inspect filesystems, and read formatted streams in `FROM`. |
+<Columns cols={2}>
+  <Card title="Data Sources" icon="globe" href="./data-sources.mdx">
+    Query local files, HTTP(S) URLs, S3 and R2 buckets, streaming input, and inline text.
+  </Card>
+  <Card title="Archive Containers" icon="package" href="./archives.mdx">
+    Read files directly inside ZIP, TAR, GZIP, Zstandard, and 7z archives.
+  </Card>
+  <Card title="INSERT Statement" icon="download" href="../statements/insert.mdx">
+    Load formatted rows into tables or export query results to external destinations.
+  </Card>
+  <Card title="Table Functions" icon="table" href="../functions/table-functions.mdx">
+    Generate series, inspect filesystems, and read external streams directly in `FROM`.
+  </Card>
+</Columns>
 
 ## Built-In Formats
 
@@ -85,6 +93,62 @@ Query `SELECT format_name, supports_input, supports_output FROM system.data_form
 | [`table`](./table.mdx) | 🚫 | ✅ | — | Output-only Unicode box table (interactive CLI default) |
 | [`one_field_per_line`](./one-field-per-line.mdx) | 🚫 | ✅ | — | Output-only vertical layout (`\G` / `--vertical`) |
 | [`chart`](./chart.mdx) | 🚫 | ✅ | — | Output-only charts across 15 types (Unicode text on TTY, standalone SVG when redirected or over HTTP) |
+
+## Supported Formats
+
+<Columns cols={2}>
+  <Card title="CSV" icon="file-text" href="./csv/csv.mdx">
+    Comma-separated values with optional column name and type headers.
+  </Card>
+  <Card title="TSV" icon="file" href="./tsv/tsv.mdx">
+    Tab-separated values with escaping and optional header rows.
+  </Card>
+  <Card title="JSON" icon="braces" href="./json/json-lines.mdx">
+    Read and write newline-delimited JSON objects with automatic file detection.
+  </Card>
+  <Card title="Apache Parquet" icon="table" href="./parquet/parquet.mdx">
+    Columnar Parquet files with remote range reads and fast compression.
+  </Card>
+  <Card title="Excel (XLSX)" icon="table" href="./xlsx.mdx">
+    Stream Excel worksheets by sheet or cell range and export results to workbooks.
+  </Card>
+  <Card title="Arrow IPC" icon="layers" href="./arrow/arrow-file.mdx">
+    Seekable Arrow files and streaming Arrow IPC for zero-copy data exchange.
+  </Card>
+  <Card title="MessagePack" icon="package" href="./messagepack.mdx">
+    Compact binary row arrays with automatic schema inference.
+  </Card>
+  <Card title="Protocol Buffers" icon="code" href="./protobuf.mdx">
+    Length-delimited Protobuf streams with external or auto-generated schemas.
+  </Card>
+  <Card title="NumPy" icon="cpu" href="./numpy.mdx">
+    Import and export 1D and multi-dimensional numeric and embedding arrays.
+  </Card>
+  <Card title="Binary Column Blocks" icon="zap" href="./binary-column-blocks.mdx">
+    Self-describing native columnar blocks for fast server-to-server transfers.
+  </Card>
+  <Card title="Binary Rows" icon="database" href="./binary-rows/binary-rows.mdx">
+    Compact row-by-row binary encoding with optional names and types.
+  </Card>
+  <Card title="Regexp" icon="search" href="./regexp.mdx">
+    Parse plain-text log lines into typed columns using regular expressions.
+  </Card>
+  <Card title="SQL Values" icon="scroll-text" href="./sql-values.mdx">
+    Ingest parenthesized SQL tuple lists from files or streams.
+  </Card>
+  <Card title="Table" icon="terminal" href="./table.mdx">
+    Aligned Unicode box-drawn tables for interactive CLI queries.
+  </Card>
+  <Card title="One Field Per Line" icon="book-open" href="./one-field-per-line.mdx">
+    Vertical record layout for wide tables, JSON columns, and long strings.
+  </Card>
+  <Card title="Chart" icon="bar-chart" href="./chart.mdx">
+    Render 15 chart types as Unicode text in the terminal or standalone SVG over HTTP.
+  </Card>
+  <Card title="Archive Containers" icon="files" href="./archives.mdx">
+    Query files directly inside ZIP, TAR, GZIP, Zstandard, and 7z archives.
+  </Card>
+</Columns>
 
 ## Automatic Compression, Archives, and Schema Inference
 

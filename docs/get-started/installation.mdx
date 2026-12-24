@@ -10,13 +10,25 @@ navigation:
 
 CoordinatorDB ships as a single executable (`coordinator-db`), a multi-arch Docker image, a [Helm chart](https://github.com/coordinatordb/coordinatordb-helm), and a [Homebrew tap](https://github.com/coordinatordb/homebrew-tap).
 
-| Platform | Methods | Targets & Notes |
-| --- | --- | --- |
-| [Linux](./installation/linux.mdx) | Single binary (`glibc 2.28+`), Docker, Homebrew | `x86_64`, `ARM64` (`aarch64`); servers, VMs, CI, `systemd` |
-| [macOS](./installation/macos.mdx) | Single binary, Docker, Homebrew (`brew services`) | Apple Silicon (`arm64`), Intel (`x86_64`) |
-| [Docker](./installation/docker.mdx) | Docker Hub, GHCR | Multi-arch (`linux/amd64`, `linux/arm64`) |
-| [Kubernetes (Helm)](./installation/kubernetes.mdx) | Helm chart | Standalone and multi-shard Raft clusters (`StatefulSet`, PVCs, RBAC, TLS, HTTP proxy sidecar) |
-| [Windows](./installation/windows.mdx) | Docker Desktop, WSL | `x86_64`, `ARM64` (Windows 10 and 11) |
-| [Build from Source](./installation/from-source.mdx) | Rust workspace (`cargo`) | Any Rust target; custom builds and `main` branch |
+<Columns cols={2}>
+  <Card title="Linux" icon="linux" href="./installation/linux.mdx">
+    Single binary, Docker, or Homebrew for servers, VMs, and CI.
+  </Card>
+  <Card title="macOS" icon="macos" href="./installation/macos.mdx">
+    Single binary, Homebrew, or Docker for Apple Silicon and Intel Macs.
+  </Card>
+  <Card title="Docker" icon="docker" href="./installation/docker.mdx">
+    Official multi-arch image on Docker Hub and GitHub Container Registry.
+  </Card>
+  <Card title="Kubernetes (Helm)" icon="server" href="./installation/kubernetes.mdx">
+    Official Helm chart for standalone nodes and multi-shard clusters.
+  </Card>
+  <Card title="Windows" icon="windows" href="./installation/windows.mdx">
+    Run on Windows 10 and 11 using Docker Desktop or WSL.
+  </Card>
+  <Card title="Build from Source" icon="terminal" href="./installation/from-source.mdx">
+    Compile directly from the Rust source for custom builds or the latest changes.
+  </Card>
+</Columns>
 
 After installing, continue with the [Quickstart](./quickstart.mdx) or [Server Setup](../server/setup.mdx).

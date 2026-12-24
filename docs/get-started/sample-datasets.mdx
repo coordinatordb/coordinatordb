@@ -10,12 +10,26 @@ navigation:
 
 34 sample datasets hosted on `datasets.coordinatordb.com` in Parquet, CSV, TSV, JSON Lines, Excel (`xlsx`), and `zip`/`tar.gz` archives. Load any dataset directly from SQL with `url()`.
 
-| Category | Datasets | Included |
-| --- | ---: | --- |
-| [Public records & open data](./sample-datasets/analytics.mdx) | 5 | UN World Population, UK property sales, retail invoices, CO₂ & energy, Open Food Facts |
-| [Events, logs & observability](./sample-datasets/product-logs.mdx) | 6 | GitHub Archive, Linux syslog, Tranco 1M domains, e-commerce events, HDFS logs, Stack Overflow |
-| [Time series, finance & IoT](./sample-datasets/time-series.mdx) | 5 | Binance BTC/USDT ticks, European power grid, household smart meters, air quality, NOAA daily weather |
-| [Maps & location data](./sample-datasets/geospatial.mdx) | 7 | Marine AIS, US accidents, Citi Bike, power plants, GeoNames cities, NYC Yellow Taxi, USGS earthquakes |
-| [Search & AI knowledge bases](./sample-datasets/ai-search.mdx) | 6 | OpenAssistant, financial news, MMLU-Pro, Simple Wikipedia, PubMedQA, ML ArXiv papers |
-| [Graphs & networks](./sample-datasets/graphs.mdx) | 3 | OpenFlights routes, Bitcoin trust networks, US patent citations & California roads (16.5M + 5.5M edges) |
-| [Scale & benchmarks](./sample-datasets/benchmarks.mdx) | 2 | NOAA multi-year weather (190.2M rows), NYC Yellow Taxi 2015 (107.5M rows) |
+<Columns cols={2}>
+  <Card title="Public records & open data" icon="database" href="./sample-datasets/analytics.mdx">
+    5 datasets: UN World Population, UK property sales, retail invoices, CO₂ & energy, and Open Food Facts.
+  </Card>
+  <Card title="Events, logs & observability" icon="scroll-text" href="./sample-datasets/product-logs.mdx">
+    6 datasets: GitHub Archive, Linux syslog, Tranco 1M domains, e-commerce events, HDFS logs, and Stack Overflow.
+  </Card>
+  <Card title="Time series, finance & IoT" icon="flame" href="./sample-datasets/time-series.mdx">
+    5 datasets: Binance BTC/USDT ticks, European power grid, household smart meters, air quality, and NOAA daily weather.
+  </Card>
+  <Card title="Maps & location data" icon="globe" href="./sample-datasets/geospatial.mdx">
+    7 datasets: Marine AIS, US accidents, Citi Bike, power plants, GeoNames cities, NYC Yellow Taxi, and USGS earthquakes.
+  </Card>
+  <Card title="Search & AI knowledge bases" icon="search" href="./sample-datasets/ai-search.mdx">
+    6 datasets: OpenAssistant, financial news, MMLU-Pro, Simple Wikipedia, PubMedQA, and ML ArXiv papers.
+  </Card>
+  <Card title="Graphs & networks" icon="git-branch" href="./sample-datasets/graphs.mdx">
+    3 datasets: OpenFlights routes, Bitcoin trust networks, and 16.5M US patent citations & California roads.
+  </Card>
+  <Card title="Scale & benchmarks" icon="gauge" href="./sample-datasets/benchmarks.mdx">
+    2 datasets: NOAA multi-year weather (190.2M rows) and NYC Yellow Taxi 2015 (107.5M rows).
+  </Card>
+</Columns>

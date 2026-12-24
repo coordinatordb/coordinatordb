@@ -23,9 +23,17 @@ CoordinatorDB is a 30-crate Cargo workspace (Rust 2024 edition) compiling into a
 
 ## Guides
 
-| Guide | Contents |
-| --- | --- |
-| [Building from Source](./building.mdx) | Rust toolchain prerequisites, release builds, workspace tests, and git hooks |
-| [Architecture](./architecture.mdx) | Async runtime, parallel block execution, storage engines, `.cdb` containers, and clustering |
-| [Benchmarks](./benchmarks.mdx) | End-to-end 100M-row benchmark presets, comparative runs, CPU profiling, and crate microbenchmarks |
-| [Troubleshooting](../troubleshooting.mdx) | Startup, lock, SQL, memory, async insert, and cluster error diagnostics |
+<Columns cols={2}>
+  <Card title="Building from Source" icon="wrench" href="./building.mdx">
+    Rust toolchain prerequisites, release builds, test suites, and git hooks.
+  </Card>
+  <Card title="Architecture" icon="blocks" href="./architecture.mdx">
+    Async runtime, parallel block execution, storage engines, container format, and clustering.
+  </Card>
+  <Card title="Benchmarks" icon="chart-bar" href="./benchmarks.mdx">
+    End-to-end 100M-row benchmark presets, comparative runs, CPU profiling, and microbenchmarks.
+  </Card>
+  <Card title="Troubleshooting" icon="bug" href="../troubleshooting.mdx">
+    Common startup, lock, query, and memory errors with diagnostic steps and error codes.
+  </Card>
+</Columns>

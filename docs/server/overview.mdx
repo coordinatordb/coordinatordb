@@ -43,11 +43,23 @@ coordinator-db --query "SELECT 1 + 1"
 
 ## Server Topics
 
-| Topic | Summary |
-| --- | --- |
-| [Server Setup](./setup.mdx) | CLI flags, background daemon commands, `config.xml`, resource limits, and `systemd`. |
-| [HTTP SQL API](./http-api.mdx) | Query endpoints, URL parameters, stateful sessions, 64 KiB streaming, CORS, and status codes. |
-| [Browser Playground](./playground.mdx) | Built-in web SQL console with stateful tabs, WebSocket terminal, and file uploads. |
-| [Native Wire Protocol](./protocol.mdx) | Binary TCP/TLS framing, `HELLO` handshake, request kinds, and response status bytes. |
-| [HTTPS Reverse Proxy](./reverse-proxy.mdx) | Expose the loopback-only HTTP SQL API and Playground over HTTPS with nginx. |
-| [Cluster Overview](../cluster/overview.mdx) | Multi-shard clusters, replication, embedded Raft metastore, and distributed queries. |
+<Columns cols={2}>
+  <Card title="Server Setup" icon="settings" href="./setup.mdx">
+    CLI flags, background daemon commands, production configuration, resource limits, and systemd.
+  </Card>
+  <Card title="HTTP SQL API" icon="globe" href="./http-api.mdx">
+    Query endpoints, URL parameters, stateful sessions, chunked streaming, CORS, and status codes.
+  </Card>
+  <Card title="Browser Playground" icon="play" href="./playground.mdx">
+    Built-in web SQL console with stateful tabs, WebSocket terminal, and file uploads.
+  </Card>
+  <Card title="Native Wire Protocol" icon="terminal" href="./protocol.mdx">
+    Binary TCP/TLS framing, handshake flow, request kinds, and response status bytes.
+  </Card>
+  <Card title="HTTPS Reverse Proxy" icon="lock" href="./reverse-proxy.mdx">
+    Expose the loopback-only HTTP SQL API and Playground safely over HTTPS with nginx.
+  </Card>
+  <Card title="Cluster Overview" icon="network" href="../cluster/overview.mdx">
+    Equal-peer multi-shard clusters, replication, embedded Raft metastore, and distributed queries.
+  </Card>
+</Columns>
