@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.1.30] - 2026-12-23
+## [0.1.31] - 2026-12-24
 
 ### Added
 
@@ -30,10 +30,19 @@
     - Per-stage `wall_ms`, `rows`, `exchange_bytes`, and per-shard latency/row/wire-byte breakdowns
     - Automatic `[SKEW WARNING]` (`skew_warning: true`) when `shards >= 2`, `max_ms > 2.0 * median_ms`, and `max_ms >= 5.0 ms`
     - Preserves `RoutePlan::LocalOnly` for local, `system.*`, and `TEMPORARY` queries
+  - Added a built-in **Visual Plan Explorer** in the Browser Playground (`coordinator-playground`):
+    - **Explain Plan** header action opening a light/dark-theme modal pre-filled with the active console's last query and database
+    - **Analyze** (`EXPLAIN (ANALYZE, FORMAT JSON)`) and **Plan Only** (`EXPLAIN (FORMAT JSON)`) modes with `Visual Tree` / `Raw JSON` switching and JSON copy
+    - Summary KPI bar (Planning, Execution, Peak RAM, Spill, Output Rows, Remote I/O, and distributed Exchange/Skew)
+    - Interactive collapsible operator tree with color-coded `% self time` bars, `[fast-path]` and `[!]` misestimate badges, expandable storage/cache/search details, and distributed stage wave & shard breakdown tables
   - Updated user documentation:
     - `docs/sql/statements/explain.mdx`
     - `docs/operations/performance/my-workload-is-slow.mdx`
     - `docs/server/playground.mdx` (Visual Plan Explorer overview)
+
+## [0.1.30] - 2026-12-23
+
+### Added
 
 - **Persistent `system.query_log` telemetry table (`coordinator-system`, `coordinator-plan`, `coordinator-exec`, `coordinator-engine`, `coordinator`, `coordinator-cli`):**
   - Added a persistent `MergeColumns` log table `system.query_log` (`ORDER BY (finished_at, query_id)`, `TTL finished_at + INTERVAL 14 DAY DELETE` by default) recording every completed query (`ok`, `error`, `cancelled`, `timeout`) exactly once across:
@@ -1214,6 +1223,7 @@
 
 - **Documentation intro:** Fixed introductory documentation copy.
 
+[0.1.31]: https://github.com/coordinatordb/coordinatordb/compare/0.1.30...0.1.31
 [0.1.30]: https://github.com/coordinatordb/coordinatordb/compare/0.1.29...0.1.30
 [0.1.29]: https://github.com/coordinatordb/coordinatordb/compare/0.1.28...0.1.29
 [0.1.28]: https://github.com/coordinatordb/coordinatordb/compare/0.1.27...0.1.28

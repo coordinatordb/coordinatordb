@@ -2,7 +2,7 @@
 title: "Changelog"
 description: "Release history for CoordinatorDB covering new SQL features, storage improvements, replication, and bug fixes."
 language: en
-updatedAt: "2026-12-23T00:00:00Z"
+updatedAt: "2026-12-24T00:00:00Z"
 editable: false
 rss: true
 updatesPerPage: 5
@@ -15,8 +15,8 @@ navigation:
 
 All notable changes to CoordinatorDB are documented on this page. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). See [Installation](./get-started/installation.mdx) to download or update `coordinator-db`.
 
-<Update label="December 23, 2026" description="v0.1.30" tags={["SQL", "Observability", "Cluster", "Storage", "Operations"]}>
-  ## `EXPLAIN ANALYZE` Profiling, Persistent `system.query_log`, & Longer History Retention
+<Update label="December 24, 2026" description="v0.1.31" tags={["SQL", "Observability", "Cluster", "Storage", "Playground"]}>
+  ## `EXPLAIN ANALYZE` Execution Profiling & Playground Visual Plan Explorer
 
   ### Added
 
@@ -44,7 +44,18 @@ All notable changes to CoordinatorDB are documented on this page. The format is 
       - Profiles real execution across `distributed_level1`, `distributed_dag`, and `distributed_coordinator`
       - Reports per-stage wall time, rows, `exchange_bytes`, and per-shard latency/row/wire-byte distributions
       - Flags imbalanced stages with `[SKEW WARNING]` (`skew_warning: true`) when `shards >= 2`, `max_ms > 2.0 * median_ms`, and `max_ms >= 5.0 ms`
-    - Updated [EXPLAIN and EXPLAIN ANALYZE](./sql/statements/explain.mdx), [My Workload Is Slow](./operations/performance/my-workload-is-slow.mdx), and [Browser Playground](./server/playground.mdx) (Visual Plan Explorer overview).
+    - Added a built-in **Visual Plan Explorer** in the [Browser Playground](./server/playground.mdx#visual-plan-explorer):
+      - **Explain Plan** header button opening a light/dark-theme modal pre-filled with the active tab's last query and database
+      - **Analyze** (`EXPLAIN (ANALYZE, FORMAT JSON)`) and **Plan Only** (`EXPLAIN (FORMAT JSON)`) modes with `Visual Tree` / `Raw JSON` switching and one-click JSON copy
+      - Summary KPI bar (Planning, Execution, Peak RAM, Spill, Output Rows, Remote I/O, and distributed Exchange/Skew)
+      - Interactive collapsible operator tree with color-coded `% self time` bars, `[fast-path]` and `[!]` misestimate badges, expandable pruning/I/O/cache/search panels, and distributed stage & shard skew tables
+    - Updated [EXPLAIN and EXPLAIN ANALYZE](./sql/statements/explain.mdx), [My Workload Is Slow](./operations/performance/my-workload-is-slow.mdx), and [Browser Playground](./server/playground.mdx).
+</Update>
+
+<Update label="December 23, 2026" description="v0.1.30" tags={["Observability", "Storage", "Operations"]}>
+  ## Persistent `system.query_log` Telemetry & Longer History Retention
+
+  ### Added
 
   - **Persistent `system.query_log` query telemetry table:**
     - Added a persistent `MergeColumns` log table (`system.query_log`, `ORDER BY (finished_at, query_id)`, 14-day default `TTL`) that records every completed query (`ok`, `error`, `cancelled`, `timeout`) exactly once across:
