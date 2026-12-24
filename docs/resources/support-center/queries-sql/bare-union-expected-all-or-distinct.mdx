@@ -9,8 +9,6 @@ navigation:
 
 # Why does bare `UNION` fail with `EXPECTED_ALL_OR_DISTINCT`?
 
-CoordinatorDB rejects bare `UNION` with error code `1068` (`EXPECTED_ALL_OR_DISTINCT`) so queries never incur hidden hash-deduplication overhead by accident.
-
 ## Choose `UNION ALL` or `UNION DISTINCT` explicitly
 
 - Use **`UNION ALL`** when you want every row from both branches (fastest, zero deduplication):

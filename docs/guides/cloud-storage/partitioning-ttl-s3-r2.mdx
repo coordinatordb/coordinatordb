@@ -8,8 +8,6 @@ navigation:
 
 # Scale Large Tables with Partitioning, TTL, and Tiered Storage
 
-Combine monthly partitions, column codecs, `TTL` rules, and NVMe-to-S3/R2 tiered storage to keep recent data on local NVMe while moving, recompressing, or deleting older parts automatically.
-
 ## Configure Hot NVMe + Cold Object Storage (`config.xml`)
 
 `<data_dir>` is always registered as disk `default`. Add an `r2` or `s3` disk with a local NVMe `<cache>` and pair both volumes in a policy:

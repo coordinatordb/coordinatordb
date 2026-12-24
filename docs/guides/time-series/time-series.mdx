@@ -8,8 +8,6 @@ navigation:
 
 # Analyze Time-Series Data
 
-CoordinatorDB provides built-in SQL primitives for time-series bucketing (`time_bucket`), gap filling (`WITH FILL`, `LOCF`, `STALENESS`), rolling windows (`OVER`), and nearest-timestamp joins (`ASOF JOIN`).
-
 ```sql
 CREATE TABLE readings (
     sensor_id String,

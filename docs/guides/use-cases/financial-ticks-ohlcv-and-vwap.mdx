@@ -8,8 +8,6 @@ navigation:
 
 # Analyze Financial Ticks, OHLCV Bars, and VWAP
 
-Store millisecond trades and quotes, compute OHLCV bars and Volume-Weighted Average Price (VWAP), and measure execution slippage against order-book quotes with `ASOF LEFT JOIN`.
-
 ## 1. Create `trades` and `quotes` Tables
 
 Sort by `(symbol, ts)` for per-symbol time-range pruning, with `DoubleDelta` on timestamps and `Gorilla` on prices:

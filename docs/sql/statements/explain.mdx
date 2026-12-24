@@ -8,8 +8,6 @@ navigation:
 
 # EXPLAIN and EXPLAIN ANALYZE
 
-Use `EXPLAIN` to see how CoordinatorDB plans to run a query without executing it, and `EXPLAIN ANALYZE` to run the query and measure where time, memory, and I/O actually go.
-
 Normal queries pay **zero profiling overhead** — operator timers, scan counters, and remote I/O tracking are only attached when `EXPLAIN ANALYZE` is running.
 
 ## Quick Start

@@ -8,8 +8,6 @@ navigation:
 
 # Partition Tables by Month
 
-Partitioning divides a `MergeColumns` table into independent on-disk part groups (typically monthly) so queries prune irrelevant ranges, merges stay scoped per partition, and old data can be dropped by partition.
-
 ## Create a Monthly Partitioned Table
 
 Use `PARTITION BY to_yyyymm(ts)` to create `YYYYMM` integer partitions (`202605`, `202606`, ...):

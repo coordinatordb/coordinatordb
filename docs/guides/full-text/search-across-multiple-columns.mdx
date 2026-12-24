@@ -8,8 +8,6 @@ navigation:
 
 # Search Across Multiple Columns
 
-Multi-column full-text search in CoordinatorDB uses either separate `full_text` indexes combined via CTEs (for per-column weights) or a single `REALIZED` column combining the text fields.
-
 ## 1. Per-Column Weighting (Two `full_text` Indexes)
 
 Declare a `full_text` index on each column with field-specific BM25 parameters (for example, lower `b` on short titles):

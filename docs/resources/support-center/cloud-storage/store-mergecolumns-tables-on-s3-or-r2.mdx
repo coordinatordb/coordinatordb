@@ -9,8 +9,6 @@ navigation:
 
 # How do I store `MergeColumns` tables on S3 or Cloudflare R2?
 
-CoordinatorDB supports native object-storage disks (`<type>r2</type>` and `<type>s3</type>`) paired with a local metadata index and NVMe block cache so immutable `MergeColumns` column blobs live in cloud storage while hot reads stay fast.
-
 ## 1. Define a disk, volume, and storage policy in `config.xml`
 
 ```xml

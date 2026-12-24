@@ -8,8 +8,6 @@ navigation:
 
 # Partitioning
 
-`PARTITION BY` splits a `MergeColumns` table into independent on-disk partitions (commonly by month or date). Each partition stores and merges its own parts, enabling partition pruning during reads and instant `DROP`, `DETACH`, `ATTACH`, and `MOVE` operations.
-
 ## Creating a Partitioned Table
 
 Partition by month using `to_yyyymm(ts)`:

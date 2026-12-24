@@ -9,8 +9,6 @@ navigation:
 
 # Why is the HTTP API or Playground unreachable from another host?
 
-By design, CoordinatorDB's HTTP listener (`:24702`) binds **only** to loopback addresses (`127.0.0.1`, `::1`, `localhost`) so unencrypted HTTP SQL traffic and the `/play` web console are never accidentally exposed to a public network.
-
 ## Recommended options for remote access
 
 1. **Expose HTTP SQL and `/play` behind an HTTPS reverse proxy**:

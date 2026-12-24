@@ -8,8 +8,6 @@ navigation:
 
 # Store Tables Directly on Cloudflare R2
 
-CoordinatorDB supports native `<type>r2</type>` disks to store `MergeColumns` table parts in Cloudflare R2 with a local NVMe block cache.
-
 ## Configure an R2 Disk and Policy (`config.xml`)
 
 `<data_dir>` is always registered as disk `default`. Add an R2 disk under `<storage><disks>`, attach a local `<cache>`, and create an `r2_only` policy:

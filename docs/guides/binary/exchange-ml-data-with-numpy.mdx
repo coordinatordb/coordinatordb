@@ -8,8 +8,6 @@ navigation:
 
 # Exchange ML Data with NumPy
 
-CoordinatorDB reads and writes NumPy `.npy` files natively with the `numpy` format, avoiding CSV or JSON conversion for feature matrices, scores, and embeddings.
-
 ## Shape-to-Column Mapping
 
 Each `.npy` file stores one homogeneous array. The first dimension maps to rows and remaining dimensions map to nested `Array(...)` columns:

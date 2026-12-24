@@ -8,8 +8,6 @@ navigation:
 
 # Store and Search Application Logs (Observability)
 
-Store structured fields, `JSON` attributes, `full_text` (`bm25()`) message search, and `bloom_filter` trace lookups in one `MergeColumns` table with `TTL` retention and optional S3/R2 tiering.
-
 ## 1. Create the Log Table
 
 Place frequent equality filters (`service`, `level`) before `ts` in `ORDER BY`, compress numeric/timestamp columns with codecs, index `trace_id` with `bloom_filter`, and index `message` with `full_text`:

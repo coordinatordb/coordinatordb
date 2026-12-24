@@ -8,8 +8,6 @@ navigation:
 
 # Evaluate and Rerank Retrieval Quality in SQL
 
-Use `QBit` bit-sliced vectors for two-stage coarse-to-fine reranking, and compute Recall@K and Mean Reciprocal Rank (MRR) directly in SQL over stored evaluation runs.
-
 ## 1. Two-Stage Reranking with `QBit`
 
 A `QBit(Float16, dims)` column supports coarse candidate retrieval at low bit precision (such as 6 bit planes) followed by exact 16-bit rescoring, without maintaining an HNSW index:

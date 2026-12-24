@@ -9,8 +9,6 @@ navigation:
 
 # Why does startup fail with `DATABASE_IN_USE` (code `3002`)?
 
-CoordinatorDB holds an exclusive OS advisory file lock (`flock`) directly on `system-head.cdb` inside the data directory so only one process can open and mutate the catalog at a time.
-
 ## Common causes
 
 - Another `coordinator-db serve` instance is already running against the same `--path` / `<storage><data_dir>`.

@@ -8,8 +8,6 @@ navigation:
 
 # Map Type
 
-A `Map(K, V)` column stores key-value pairs where every key has type `K` and every value has type `V`. Each row can hold different keys, including an empty map `{}`.
-
 - `K` cannot be `Nullable`.
 - `V` can be any type, including `Nullable`, `Array`, `Tuple`, or another `Map`.
 - `Map(K, V)` itself cannot be wrapped in `Nullable`. Its default value is `{}`.

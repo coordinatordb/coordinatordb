@@ -8,8 +8,6 @@ navigation:
 
 # Nearest-Neighbor Vector Search with HNSW
 
-Attach an HNSW `vector_similarity` index to numeric embedding arrays to accelerate top-K nearest-neighbor queries on `MergeColumns`, `Memory`, and `VectorStore` tables.
-
 ## 1. Create a Table with an HNSW Index
 
 Declare `vector_similarity('hnsw', metric, dimensions)` on an `Array(Float32)`, `Array(Float16)`, `Array(BFloat16)`, or `Array(Float64)` column:

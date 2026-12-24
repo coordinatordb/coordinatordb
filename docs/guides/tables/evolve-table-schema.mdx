@@ -8,8 +8,6 @@ navigation:
 
 # Evolve a Live Table Schema Safely
 
-Use `CHANGE TABLE` for column edits, `RENAME TABLE` for table renames/moves, and `system.table_changes` to monitor background mutations. Every column action in `CHANGE TABLE` requires the `COLUMN` keyword (`ADD COLUMN`, `MODIFY COLUMN`, `RENAME COLUMN`, `DROP COLUMN`).
-
 ```sql
 CREATE TABLE customers (
     id UInt64,

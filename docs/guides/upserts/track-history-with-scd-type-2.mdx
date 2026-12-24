@@ -8,8 +8,6 @@ navigation:
 
 # Track Dimension History with SCD Type 2 and MERGE
 
-Slowly Changing Dimension Type 2 (SCD Type 2) preserves historical row versions by closing changed rows (`valid_to`, `is_current = false`) and inserting new current rows (`valid_from`, `valid_to = '9999-12-31'`, `is_current = true`) inside an atomic MVCC transaction.
-
 ## Setup
 
 ```sql

@@ -8,8 +8,6 @@ navigation:
 
 # Track LLM Costs, Latency, and Traces (AI Observability)
 
-Store per-call LLM spans, token counts, costs, latency, and JSON metadata in `MergeColumns` with an incremental `MATERIALIZED VIEW` for daily cost rollups and secondary indexes for trace and error lookups.
-
 ## 1. Create the Traces Table and Daily Cost Rollup
 
 Add a `bloom_filter` index on `trace_id`, a `full_text` BM25 index on `error_message`, a 90-day `TTL`, and a `MATERIALIZED VIEW` aggregating into `llm_daily_costs`:

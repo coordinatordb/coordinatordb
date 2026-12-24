@@ -8,8 +8,6 @@ navigation:
 
 # HTTPS Reverse Proxy
 
-CoordinatorDB's HTTP listener binds to loopback (`127.0.0.1`, `::1`, or `localhost`) only and rejects non-loopback addresses at startup. To expose HTTP SQL or Playground remotely, terminate HTTPS in a reverse proxy (such as nginx or Caddy) on the same host and forward to `http://127.0.0.1:24702`.
-
 ## Prerequisites
 
 1. **Enable authentication**: configure `<security><users_file>` in `config.xml` (see [Security](../operations/security/overview.mdx)). Without `users.xml`, loopback requests run as anonymous `default` with full privileges.

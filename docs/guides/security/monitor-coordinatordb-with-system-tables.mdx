@@ -8,8 +8,6 @@ navigation:
 
 # Monitor CoordinatorDB with System Tables
 
-CoordinatorDB exposes live queries, error counters, disk usage, part fragmentation, object-storage cache metrics, replication lag, and Raft quorum state through `system.*` tables. Poll them over HTTP or CLI from scripts or monitoring agents.
-
 > `system` and all `system.*` table names are lowercase and case-sensitive. Assign monitoring accounts a role with `<system>true</system>` (or `<admin>true</admin>` on the user) in `users.xml` so `system.running_queries` and `system.client_connections` show all users instead of only the caller's own sessions, and so `system.query_log` and `system.client_history` are readable. For least-privilege query telemetry access without full `<system>` privileges, grant `<select><table>system.query_log</table></select>` explicitly.
 
 ## 1. Live Queries and Memory Usage

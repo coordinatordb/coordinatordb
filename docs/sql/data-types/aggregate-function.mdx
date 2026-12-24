@@ -8,8 +8,6 @@ navigation:
 
 # AggregateFunction and SimpleAggregateFunction
 
-Store intermediate aggregate states in table columns so rollups and [materialized views](../statements/create-materialized-view.mdx) can merge non-decomposable metrics (such as `avg` or `uniq`) incrementally.
-
 ## `AggregateFunction(func[(params)], ArgType1, ...)`
 
 Stores the binary state created by a `-State` aggregate (such as `avgState`, `uniqState`, `quantileState(0.95)`, or `window_funnelState(3600)`) and combines states at query time with `-Merge`:

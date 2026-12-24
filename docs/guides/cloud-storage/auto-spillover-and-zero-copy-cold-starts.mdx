@@ -8,8 +8,6 @@ navigation:
 
 # Auto-Spillover, Cold Starts, and Zero-Copy Replication
 
-Object-storage disks on AWS S3 or Cloudflare R2 support automatic NVMe spillover, metadata hydration for cold starts and read-only compute nodes (`remote_metadata_sync`), and zero-copy shared-bucket replication.
-
 ## Automatic NVMe-to-S3/R2 Spillover
 
 Set `<max_disk_usage_percent>` (`1`–`100`) on a local NVMe `<volume>` and list a remote object-storage volume after it in `<policies>`:

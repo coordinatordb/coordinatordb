@@ -9,8 +9,6 @@ navigation:
 
 # How do I fix `TOO_MANY_PARTS` errors during high-frequency inserts?
 
-`TOO_MANY_PARTS` (error code `1091`) occurs when tiny `INSERT` statements create new immutable `MergeColumns` data parts faster than background merges can compact them.
-
 ## Immediate recovery steps
 
 1. **Confirm background merges are running**:

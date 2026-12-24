@@ -8,8 +8,6 @@ navigation:
 
 # Collect and Downsample IoT Sensor Telemetry
 
-Store high-frequency device readings in one `MergeColumns` table using `DoubleDelta` and `Gorilla` codecs, `WITH FILL ... STALENESS` gap filling, and `TTL ... GROUP BY` downsampling.
-
 ## 1. Create a Telemetry Table with Hourly Downsampling
 
 Include `hour_bucket` in the leading prefix of `ORDER BY (device_id, hour_bucket, ts)` so `TTL ... GROUP BY device_id, hour_bucket` collapses raw rows older than 30 days into hourly averages, peaks, and sample counts during background merges:

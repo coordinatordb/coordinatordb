@@ -8,8 +8,6 @@ navigation:
 
 # Sample Large Tables for Fast Estimates
 
-`SAMPLE` reads a deterministic slice of a `MergeColumns` table instead of scanning every row.
-
 ## 1. Define `SAMPLE BY` on the Table
 
 The `SAMPLE BY` expression must evaluate to an unsigned integer uniformly distributed across its full bit width (`0` to `2^N - 1`). Hash sequential IDs with `cityhash64(...)`, and place the sampling key at the start of `ORDER BY` (or `PRIMARY KEY`) so granules outside the slice are skipped on disk:

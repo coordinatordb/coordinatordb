@@ -9,8 +9,6 @@ navigation:
 
 # Can I use expressions or `ALIAS` columns in a table `ORDER BY` key?
 
-No. `ORDER BY` and `PRIMARY KEY` in `CREATE TABLE` accept **stored columns only**. Putting a function call or `ALIAS` column directly in `ORDER BY` fails with `SORTING_KEY_ELEMENT_NOT_A_STORED_COLUMN` (code `1088`).
-
 ## Solution: use a `REALIZED` generated column
 
 A `REALIZED` column is computed automatically at `INSERT` time and persisted on disk, so it can be placed directly in `ORDER BY`, `PRIMARY KEY`, and indexes:

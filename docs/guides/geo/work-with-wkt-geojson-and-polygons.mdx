@@ -8,8 +8,6 @@ navigation:
 
 # Work with WKT, GeoJSON, and Polygons
 
-CoordinatorDB parses and serializes Well-Known Text (WKT) and GeoJSON directly into the `Geometry` type (which holds any point, line, ring, polygon, multi-geometry, or `NULL`) and supports OGC spatial predicates, boolean set operations, and line simplification.
-
 ## 1. Parse and Export WKT and GeoJSON
 
 Load geometries with `st_geom_from_wkt` or `st_geom_from_geojson`, validate with `st_is_valid`, and export with `st_as_wkt` or `st_as_geojson`:

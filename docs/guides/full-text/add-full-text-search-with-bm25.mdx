@@ -8,8 +8,6 @@ navigation:
 
 # Add Full-Text Search with BM25
 
-A `full_text` index scores keyword matches with `bm25()` and skips non-matching rows instead of scanning the full table with `LIKE`.
-
 ## 1. Create a Table with a `full_text` Index
 
 Attach `full_text('simple')` to a stored `String` column (default BM25 parameters: `k1 = 1.2`, `b = 0.75`):

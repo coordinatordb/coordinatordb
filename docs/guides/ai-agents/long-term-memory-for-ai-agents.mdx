@@ -8,8 +8,6 @@ navigation:
 
 # Store Long-Term Memory for AI Agents
 
-Store short-term working notes and durable long-term facts in one `MergeColumns` table, rank recalled entries by similarity, importance, and recency, and expire short-term rows automatically with conditional `TTL`.
-
 ## 1. Create the Memory Table with Conditional TTL
 
 Place `(agent_id, user_id)` first in `ORDER BY` to scope scans to a single user. The conditional `TTL` deletes `'short_term'` rows after 7 days while retaining `'long_term'` rows:

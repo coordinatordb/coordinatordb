@@ -8,8 +8,6 @@ navigation:
 
 # DateTime Types
 
-CoordinatorDB stores timestamps in `DateTime` (1-second precision) and `DateTime64(P)` (fractional seconds up to nanoseconds). Both store UTC instants internally and accept an optional IANA time zone.
-
 | Type | Size | Precision | Range (UTC) | Default Value |
 | --- | --- | --- | --- | --- |
 | `DateTime(['tz'])` | 4 bytes | 1 second | `1970-01-01 00:00:00` to `2106-02-07 06:28:15` | `1970-01-01 00:00:00` |

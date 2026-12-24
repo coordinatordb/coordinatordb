@@ -9,8 +9,6 @@ navigation:
 
 # Why does `SELECT` return rows in a different order than the table `ORDER BY`?
 
-In `MergeColumns`, the `ORDER BY` clause inside `CREATE TABLE` defines the **physical sort key inside each immutable data part** so range queries can skip granules and columns compress tightly. It does **not** guarantee the output order of `SELECT` queries.
-
 ## Why row order can vary
 
 - A table usually contains multiple active data parts at the same time.

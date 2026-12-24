@@ -8,8 +8,6 @@ navigation:
 
 # Build Multi-Tenant SaaS Product Analytics
 
-Model shared multi-tenant event tables with tenant-first sorting keys, incremental daily rollups via materialized views, conversion funnels, and parameterized HTTP queries.
-
 ## 1. Put `tenant_id` First in `ORDER BY` (Not `PARTITION BY`)
 
 Putting `tenant_id` first in `ORDER BY (tenant_id, event_type, ts)` clusters each tenant's rows into contiguous granules for fast per-tenant scans, while `PARTITION BY to_yyyymm(ts)` keeps partition counts coarse for merges and retention:

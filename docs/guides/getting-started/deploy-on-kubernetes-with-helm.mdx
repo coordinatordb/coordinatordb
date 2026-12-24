@@ -8,8 +8,6 @@ navigation:
 
 # Deploy CoordinatorDB on Kubernetes with Helm
 
-Deploy standalone or multi-shard Raft CoordinatorDB clusters on Kubernetes (`>= 1.24`) with the Helm chart in [`coordinatordb/coordinatordb-helm`](https://github.com/coordinatordb/coordinatordb-helm). The chart runs non-root (`UID/GID 10001`) with `readOnlyRootFilesystem: true` and per-pod `PersistentVolumeClaim`s.
-
 ## 1. Standalone Deployment
 
 Install from GHCR (OCI, Helm `>= 3.8`) or the Helm repository:

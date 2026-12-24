@@ -8,8 +8,6 @@ navigation:
 
 # Back Up Data and Recover to Any Point in Time
 
-Create offline base backups across local disks and S3/R2 object storage, and replay the physical **recovery journal** to restore to a specific timestamp.
-
 ## 1. Enable the Recovery Journal (`config.xml`)
 
 Set `<recovery_journal>` inside `<storage>` (ideally on a separate disk) so CoordinatorDB records every committed storage change under `<recovery_journal>/recovery/`:

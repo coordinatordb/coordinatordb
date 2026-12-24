@@ -8,8 +8,6 @@ navigation:
 
 # Design Fast Sorting Keys and Column Codecs
 
-`MergeColumns` query latency and disk footprint depend primarily on the `ORDER BY` sorting key, column types, and `CODEC(...)` settings.
-
 ## Order Columns in `ORDER BY` and `PRIMARY KEY`
 
 Each `MergeColumns` part sorts rows by `ORDER BY` and stores one primary-index mark per granule (`index_step = 8192` rows by default).

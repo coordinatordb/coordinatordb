@@ -8,8 +8,6 @@ navigation:
 
 # Build a Semantic Cache for LLM Responses
 
-Use a two-tier cache in `MergeColumns` to check exact prompt hashes before running an HNSW nearest-neighbor lookup within a cosine distance threshold, with automatic `TTL` expiration.
-
 ## 1. Create the Cache Table
 
 Sort by `(model, created_at)` to isolate entries by model version, index `prompt_hash` with `bloom_filter`, index `embedding` with HNSW, and expire rows after 24 hours:

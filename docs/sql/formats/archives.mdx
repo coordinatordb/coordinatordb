@@ -8,8 +8,6 @@ navigation:
 
 # Archive Containers
 
-CoordinatorDB reads files inside `.zip`, `.tar`, `.tar.gz`/`.tgz`, `.tar.zst`/`.tzst`, and `.7z` archives across `file()`, `url()`, `s3()`, and `r2()`.
-
 | Container | Extensions | Outer Access Pattern |
 | --- | --- | --- |
 | ZIP | `.zip` | Random access (supports HTTP `Range` requests on `url()`, `s3()`, `r2()`) |

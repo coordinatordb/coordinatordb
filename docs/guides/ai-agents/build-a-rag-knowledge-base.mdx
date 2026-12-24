@@ -8,8 +8,6 @@ navigation:
 
 # Build a RAG Knowledge Base with Hybrid Search
 
-Store chunked text, JSON metadata, BM25 full-text indexes, and HNSW vector embeddings in a single `MergeColumns` table so hybrid retrieval and metadata filtering execute in one SQL query under MVCC transactions.
-
 ## 1. Create the Chunk Table
 
 Place `tenant_id` first in `ORDER BY (tenant_id, doc_id, chunk_id)` so tenant predicates prune granules before search. `Array(Float16)` halves embedding storage compared to `Float32` while preserving HNSW support:

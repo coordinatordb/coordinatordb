@@ -9,8 +9,6 @@ navigation:
 
 # How do I query local or remote Parquet, CSV, and JSON files directly?
 
-You can query external files directly in the `FROM` clause using the `file()` and `url()` table functions — no staging table or ETL pipeline required.
-
 ## Query local files with `file()`
 
 Place files inside the server's `user_files` directory (relative paths only; `..` and absolute paths are blocked for security) and query them directly. Format and schema are inferred automatically when omitted:
