@@ -50,7 +50,7 @@ fn finish_block<'e>(
     match (env.profiler, scope) {
         (Some(profiler), Some(scope)) => {
             let node = scope.commit();
-            crate::profile::ProfiledBlockCursor::new(cursor, Arc::clone(profiler), node)
+            crate::profile::ProfiledBlockCursor::wrap(cursor, Arc::clone(profiler), node)
         }
         _ => cursor,
     }

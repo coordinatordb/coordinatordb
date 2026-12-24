@@ -261,7 +261,7 @@ pub(crate) fn build_cursor<'e>(
     let cursor = match (env.profiler, profile_scope) {
         (Some(profiler), Some(scope)) => {
             let node = scope.commit();
-            crate::profile::ProfiledRowCursor::new(cursor, std::sync::Arc::clone(profiler), node)
+            crate::profile::ProfiledRowCursor::wrap(cursor, std::sync::Arc::clone(profiler), node)
         }
         _ => cursor,
     };

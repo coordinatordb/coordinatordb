@@ -1199,6 +1199,7 @@ impl NativeNodeTransport {
         self.spawn_result_stream_inner(pool, conn, columns, types, timeout, label, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_result_stream_inner(
         &self,
         pool: Arc<NodePool>,

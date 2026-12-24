@@ -192,7 +192,7 @@ impl ExplainAnalyzeCursor<'_> {
             }
             let raw = build_dml(&self.ea.inner, self.catalog, storage, self.plan, &[])?;
             let node = scope.commit();
-            let mut cursor = ProfiledRowCursor::new(raw, Arc::clone(profiler), node);
+            let mut cursor = ProfiledRowCursor::wrap(raw, Arc::clone(profiler), node);
             while cursor.next_row(rt)?.is_some() {}
             return Ok(());
         }

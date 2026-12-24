@@ -1289,7 +1289,7 @@ pub(crate) struct ProfiledBlockCursor<'a> {
 }
 
 impl<'a> ProfiledBlockCursor<'a> {
-    pub(crate) fn new(
+    pub(crate) fn wrap(
         inner: Box<dyn BlockCursor + 'a>,
         profiler: Arc<QueryProfiler>,
         node: Arc<ProfileNode>,
@@ -1400,7 +1400,7 @@ pub(crate) struct ProfiledRowCursor<'a> {
 }
 
 impl<'a> ProfiledRowCursor<'a> {
-    pub(crate) fn new(
+    pub(crate) fn wrap(
         inner: Box<dyn RowCursor + 'a>,
         profiler: Arc<QueryProfiler>,
         node: Arc<ProfileNode>,
