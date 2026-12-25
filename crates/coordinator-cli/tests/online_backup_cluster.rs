@@ -179,6 +179,26 @@ impl ShardNode {
         );
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
     }
+
+    /** Poll `system.nodes` until all `expected` cluster nodes report `is_alive = true`. */
+    fn wait_all_nodes_alive(&self, expected: usize) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            let out = self.query("SELECT count() FROM system.nodes WHERE is_alive FORMAT TSV");
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                if text.trim().parse::<usize>().ok() == Some(expected) {
+                    return;
+                }
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        let snapshot = self.query_ok("SELECT node_id, is_alive, last_error FROM system.nodes");
+        panic!(
+            "cluster on {} did not reach {expected} live nodes within 15s:\n{snapshot}",
+            self.tcp_addr
+        );
+    }
 }
 
 impl Drop for ShardNode {
@@ -206,7 +226,7 @@ fn two_shard_cluster_xml(
              <placement>fill_local_first</placement>\n\
              <on_node_error>fail</on_node_error>\n\
              <timeout_ms>5000</timeout_ms>\n\
-             <health_interval_ms>500</health_interval_ms>\n\
+             <health_interval_ms>150</health_interval_ms>\n\
            </defaults>\n\
            <nodes>\n\
              <node>\n\
@@ -244,8 +264,9 @@ fn distributed_cluster_full_incremental_backup_and_restore() {
         &two_shard_cluster_xml("shard-b", "sec-b", "shard-a", addr1, "sec-a"),
     );
 
-    // Wait briefly for initial health probes.
-    thread::sleep(Duration::from_millis(300));
+    // Wait deterministically for both nodes to report each other alive.
+    n1.wait_all_nodes_alive(2);
+    n2.wait_all_nodes_alive(2);
 
     // Create database & partitioned table across both shards, then insert distinct rows on each shard.
     n1.query_ok("CREATE DATABASE app");
@@ -336,7 +357,8 @@ fn distributed_cluster_full_incremental_backup_and_restore() {
         &backup_root,
         &two_shard_cluster_xml("shard-b", "dsec-b", "shard-a", daddr1, "dsec-a"),
     );
-    thread::sleep(Duration::from_millis(300));
+    d1.wait_all_nodes_alive(2);
+    d2.wait_all_nodes_alive(2);
 
     d1.query_ok(&format!(
         "RESTORE DATABASE app FROM File('{bk_inc_sql}') SETTINGS id = 'cl_restore_1'"
@@ -363,13 +385,14 @@ fn distributed_cluster_full_incremental_backup_and_restore() {
         &backup_root,
         &two_shard_cluster_xml("new-x", "xsec-1", "new-y", xaddr2, "xsec-2"),
     );
-    let _x2 = ShardNode::start(
+    let x2 = ShardNode::start(
         &tmp.path().join("x_n2"),
         xp2,
         &backup_root,
         &two_shard_cluster_xml("new-y", "xsec-2", "new-x", xaddr1, "xsec-1"),
     );
-    thread::sleep(Duration::from_millis(300));
+    x1.wait_all_nodes_alive(2);
+    x2.wait_all_nodes_alive(2);
 
     // `strict_topology = 1` must reject the mismatched shard IDs with `BACKUP_SCHEMA_MISMATCH`.
     let strict_out = x1.query(&format!(
