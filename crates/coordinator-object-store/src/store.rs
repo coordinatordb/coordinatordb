@@ -304,6 +304,7 @@ struct ObjectStoreInner {
     gc_enabled: Arc<AtomicBool>,
     gc_control: Arc<GcControl>,
     gc_sweep_lock: Mutex<()>,
+    sync_upload_lock: Mutex<()>,
     gc_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -430,10 +431,15 @@ impl ObjectStoreInner {
             let mut state = staged.state.lock().unwrap_or_else(PoisonError::into_inner);
             *state = StagedWriteState::Committed { size };
         }
-        self.staging
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&staged.path);
+        {
+            let mut map = self.staging.write().unwrap_or_else(PoisonError::into_inner);
+            if map
+                .get(&staged.path)
+                .is_some_and(|cur| Arc::ptr_eq(cur, staged))
+            {
+                map.remove(&staged.path);
+            }
+        }
         Ok(())
     }
 
@@ -534,9 +540,14 @@ impl ObjectStoreInner {
         if self.read_only {
             return Ok(());
         }
+        // Serialize concurrent snapshot uploads so an older manifest can never overwrite
+        // `_meta/latest.json` with a stale generation.
+        let _upload_guard = self
+            .sync_upload_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let (generation, compressed, crc) = self.metadata.export_compressed_snapshot()?;
-        self.metadata
-            .set_sync_state(MetadataSyncState::Syncing { generation });
+        let prev_synced_gen = self.metadata.begin_remote_sync(generation);
 
         let manifest_name = format!("manifest-{generation}.bin");
         let manifest_key = self.backend.meta_key(&manifest_name);
@@ -560,20 +571,8 @@ impl ObjectStoreInner {
             Ok(())
         })();
 
-        match upload_res {
-            Ok(()) => {
-                self.metadata
-                    .set_sync_state(MetadataSyncState::InSync { generation });
-                Ok(())
-            }
-            Err(err) => {
-                self.metadata.set_sync_state(MetadataSyncState::Failed {
-                    last_synced_generation: 0,
-                    reason: err.message().to_string(),
-                });
-                Err(err)
-            }
-        }
+        self.metadata
+            .finish_remote_sync(generation, prev_synced_gen, upload_res)
     }
 
     /** Hydrate local metadata from `<prefix>/_meta/latest.json` when starting from an empty dir. */
@@ -703,6 +702,7 @@ impl ObjectFileStore {
             gc_enabled: Arc::clone(&gc_enabled),
             gc_control: Arc::clone(&gc_control),
             gc_sweep_lock: Mutex::new(()),
+            sync_upload_lock: Mutex::new(()),
             gc_thread: Mutex::new(None),
         });
 

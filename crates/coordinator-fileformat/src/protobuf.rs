@@ -377,9 +377,8 @@ impl Decoder {
         }
         self.memory.grow(bytes.len() as u64)?;
         self.buffer.extend_from_slice(bytes);
-        let mut input = &self.buffer[self.offset..];
-        let mut consumed = 0usize;
         while self.pending.len() < self.max_pending_rows {
+            let input = &self.buffer[self.offset..];
             match next_message(input, self.max_record_bytes, finish)? {
                 Some((payload, used)) => {
                     let row = self
@@ -389,13 +388,11 @@ impl Decoder {
                     self.memory.grow(row_bytes)?;
                     self.pending_bytes += row_bytes;
                     self.pending.push_back(row);
-                    consumed += used;
-                    input = &input[used..];
+                    self.offset += used;
                 }
                 None => break,
             }
         }
-        self.offset += consumed;
         if finish && self.pending.is_empty() {
             self.finished = true;
         }
@@ -416,6 +413,9 @@ impl Decoder {
     pub fn push_bounded(&mut self, bytes: &[u8], finish: bool) -> Result<(Vec<Row>, usize)> {
         let mut rows = self.drain_pending();
         let capacity = self.max_pending_rows;
+        if rows.len() < capacity && self.offset < self.buffer.len() {
+            rows.extend(self.push(&[], false)?);
+        }
         let mut consumed = 0usize;
         while consumed < bytes.len() && rows.len() < capacity {
             let chunk = (bytes.len() - consumed).min(8192);
@@ -601,7 +601,36 @@ fn resolve_schema_root(options: &FormatOptions) -> Result<PathBuf> {
                 }
                 requested.to_path_buf()
             } else {
-                confined_canonical.join(requested)
+                // Lexically resolve relative segments before touching the filesystem so `../`
+                // escapes are rejected with `AccessDenied` without probing outside paths.
+                let mut normalized = confined_canonical.clone();
+                let mut depth = 0usize;
+                for component in requested.components() {
+                    match component {
+                        std::path::Component::CurDir => {}
+                        std::path::Component::Normal(part) => {
+                            normalized.push(part);
+                            depth += 1;
+                        }
+                        std::path::Component::ParentDir => {
+                            if depth == 0 {
+                                return Err(Error::new(
+                                    ErrorCode::AccessDenied,
+                                    "protobuf_schema_directory must stay within user_files",
+                                ));
+                            }
+                            normalized.pop();
+                            depth -= 1;
+                        }
+                        std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                            return Err(Error::new(
+                                ErrorCode::AccessDenied,
+                                "protobuf_schema_directory must stay within user_files",
+                            ));
+                        }
+                    }
+                }
+                normalized
             }
         };
         let resolved = candidate.canonicalize()?;

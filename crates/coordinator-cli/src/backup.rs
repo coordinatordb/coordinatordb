@@ -395,65 +395,104 @@ pub(crate) fn restore(
         }
     }
 
+    let created_database_dir = !database.exists();
     std::fs::create_dir_all(database)?;
-    for disk in &mut storage.disks {
-        match &mut disk.kind {
-            DiskKind::Local { path } => {
-                *path = database.join("disks").join(&disk.name);
-                std::fs::create_dir_all(path)?;
-            }
-            DiskKind::S3(s3) => {
-                s3.common.metadata_path = database.join("disks").join(&disk.name);
-                std::fs::create_dir_all(&s3.common.metadata_path)?;
-            }
-            DiskKind::R2(r2) => {
-                r2.common.metadata_path = database.join("disks").join(&disk.name);
-                std::fs::create_dir_all(&r2.common.metadata_path)?;
-            }
-        }
-    }
-
-    let mut total_restored_blobs = 0usize;
-    let mut total_native_copied = 0usize;
-    let mut total_skipped_blobs = 0usize;
-    let mut had_object_disks = false;
-
-    // Copy local segment files and restore object-storage blobs + clean metadata checkpoints
-    // before opening `DatabaseDir` so the container loads the restored image.
-    for entry in &manifest.disks {
-        match entry {
-            BackupDiskEntry::Local { name } if name == "default" => {
-                copy_segments(&backup.join("disks").join(name), database)?;
-            }
-            BackupDiskEntry::Local { name } => {
-                let cfg = find_disk(&storage, name)?;
-                if let DiskKind::Local { path } = &cfg.kind {
-                    copy_segments(&backup.join("disks").join(name), path)?;
+    let restore_outcome = (|| -> CliResult<(u64, usize, usize, usize, bool)> {
+        for disk in &mut storage.disks {
+            match &mut disk.kind {
+                DiskKind::Local { path } => {
+                    *path = database.join("disks").join(&disk.name);
+                    std::fs::create_dir_all(path)?;
+                }
+                DiskKind::S3(s3) => {
+                    s3.common.metadata_path = database.join("disks").join(&disk.name);
+                    std::fs::create_dir_all(&s3.common.metadata_path)?;
+                }
+                DiskKind::R2(r2) => {
+                    r2.common.metadata_path = database.join("disks").join(&disk.name);
+                    std::fs::create_dir_all(&r2.common.metadata_path)?;
                 }
             }
-            BackupDiskEntry::ObjectStorage {
-                name,
-                blob_storage,
-                remote_bucket_root,
-                remote_connection,
-                ..
-            } => {
-                had_object_disks = true;
-                let cfg = find_disk(&storage, name)?;
-                let common = cfg.object_common().expect("validated object storage disk");
-                let target_backend = open_object_backend(cfg, None)?;
-                let disk_backup_dir = backup.join("disks").join(name);
+        }
 
-                let summary = match blob_storage {
-                    ObjectBackupStorageKind::Local => restore_object_disk(
-                        &disk_backup_dir,
-                        &common.metadata_path,
-                        &target_backend,
-                        ObjectRestoreSource::Local,
-                    )?,
-                    ObjectBackupStorageKind::RemoteSameBucket => {
-                        let backup_root = remote_bucket_root.as_deref().unwrap_or_default();
-                        if let Some(conn_name) = options.remote_connection.as_deref() {
+        let mut total_restored_blobs = 0usize;
+        let mut total_native_copied = 0usize;
+        let mut total_skipped_blobs = 0usize;
+        let mut had_object_disks = false;
+
+        // Copy local segment files and restore object-storage blobs + clean metadata checkpoints
+        // before opening `DatabaseDir` so the container loads the restored image.
+        for entry in &manifest.disks {
+            match entry {
+                BackupDiskEntry::Local { name } if name == "default" => {
+                    copy_segments(&backup.join("disks").join(name), database)?;
+                }
+                BackupDiskEntry::Local { name } => {
+                    let cfg = find_disk(&storage, name)?;
+                    if let DiskKind::Local { path } = &cfg.kind {
+                        copy_segments(&backup.join("disks").join(name), path)?;
+                    }
+                }
+                BackupDiskEntry::ObjectStorage {
+                    name,
+                    blob_storage,
+                    remote_bucket_root,
+                    remote_connection,
+                    ..
+                } => {
+                    had_object_disks = true;
+                    let cfg = find_disk(&storage, name)?;
+                    let common = cfg.object_common().expect("validated object storage disk");
+                    let target_backend = open_object_backend(cfg, None)?;
+                    let disk_backup_dir = backup.join("disks").join(name);
+
+                    let summary = match blob_storage {
+                        ObjectBackupStorageKind::Local => restore_object_disk(
+                            &disk_backup_dir,
+                            &common.metadata_path,
+                            &target_backend,
+                            ObjectRestoreSource::Local,
+                        )?,
+                        ObjectBackupStorageKind::RemoteSameBucket => {
+                            let backup_root = remote_bucket_root.as_deref().unwrap_or_default();
+                            if let Some(conn_name) = options.remote_connection.as_deref() {
+                                let conn = find_connection(&storage, conn_name)?;
+                                let source_backend = open_connection_backend(conn, None)?;
+                                restore_object_disk(
+                                    &disk_backup_dir,
+                                    &common.metadata_path,
+                                    &target_backend,
+                                    ObjectRestoreSource::Remote {
+                                        source_backend: &source_backend,
+                                        backup_bucket_root: backup_root,
+                                    },
+                                )?
+                            } else {
+                                restore_object_disk(
+                                    &disk_backup_dir,
+                                    &common.metadata_path,
+                                    &target_backend,
+                                    ObjectRestoreSource::Remote {
+                                        source_backend: &target_backend,
+                                        backup_bucket_root: backup_root,
+                                    },
+                                )?
+                            }
+                        }
+                        ObjectBackupStorageKind::RemoteConnection => {
+                            let backup_root = remote_bucket_root.as_deref().unwrap_or_default();
+                            let conn_name = options
+                                .remote_connection
+                                .as_deref()
+                                .or(remote_connection.as_deref())
+                                .ok_or_else(|| {
+                                    Error::new(
+                                        ErrorCode::ConfigurationError,
+                                        format!(
+                                            "backup disk '{name}' stored blobs in a remote connection; pass --remote-connection NAME"
+                                        ),
+                                    )
+                                })?;
                             let conn = find_connection(&storage, conn_name)?;
                             let source_backend = open_connection_backend(conn, None)?;
                             restore_object_disk(
@@ -465,83 +504,67 @@ pub(crate) fn restore(
                                     backup_bucket_root: backup_root,
                                 },
                             )?
-                        } else {
-                            restore_object_disk(
-                                &disk_backup_dir,
-                                &common.metadata_path,
-                                &target_backend,
-                                ObjectRestoreSource::Remote {
-                                    source_backend: &target_backend,
-                                    backup_bucket_root: backup_root,
-                                },
-                            )?
                         }
-                    }
-                    ObjectBackupStorageKind::RemoteConnection => {
-                        let backup_root = remote_bucket_root.as_deref().unwrap_or_default();
-                        let conn_name = options
-                            .remote_connection
-                            .as_deref()
-                            .or(remote_connection.as_deref())
-                            .ok_or_else(|| {
-                                Error::new(
-                                    ErrorCode::ConfigurationError,
-                                    format!(
-                                        "backup disk '{name}' stored blobs in a remote connection; pass --remote-connection NAME"
-                                    ),
-                                )
-                            })?;
-                        let conn = find_connection(&storage, conn_name)?;
-                        let source_backend = open_connection_backend(conn, None)?;
-                        restore_object_disk(
-                            &disk_backup_dir,
-                            &common.metadata_path,
-                            &target_backend,
-                            ObjectRestoreSource::Remote {
-                                source_backend: &source_backend,
-                                backup_bucket_root: backup_root,
-                            },
-                        )?
-                    }
-                };
-                total_restored_blobs += summary.restored_blobs;
-                total_native_copied += summary.native_copied_blobs;
-                total_skipped_blobs += summary.skipped_existing_blobs;
+                    };
+                    total_restored_blobs += summary.restored_blobs;
+                    total_native_copied += summary.native_copied_blobs;
+                    total_skipped_blobs += summary.skipped_existing_blobs;
+                }
             }
         }
-    }
 
-    let journal_path = journal
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| backup.join("recovery"));
-    let applied = if journal_path.join("groups").is_dir() {
-        let mut replay_storage = storage.clone();
-        disable_remote_metadata_sync(&mut replay_storage);
-        let (owner, extra_containers, files) = open_store(database, &replay_storage)?;
-        let applied = coordinator_files::restore_groups(&*files, &journal_path, base_ns, at_ns)?;
-        if applied > 0 {
-            owner.flush_and_checkpoint()?;
-            for container in &extra_containers {
-                container.flush_and_checkpoint()?;
+        let journal_path = journal
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| backup.join("recovery"));
+        let applied = if journal_path.join("groups").is_dir() {
+            let mut replay_storage = storage.clone();
+            disable_remote_metadata_sync(&mut replay_storage);
+            let (owner, extra_containers, files) = open_store(database, &replay_storage)?;
+            let applied =
+                coordinator_files::restore_groups(&*files, &journal_path, base_ns, at_ns)?;
+            if applied > 0 {
+                owner.flush_and_checkpoint()?;
+                for container in &extra_containers {
+                    container.flush_and_checkpoint()?;
+                }
             }
-        }
-        drop(files);
-        drop(extra_containers);
-        drop(owner);
-        applied
-    } else {
-        0
-    };
+            drop(files);
+            drop(extra_containers);
+            drop(owner);
+            applied
+        } else {
+            0
+        };
 
-    // Verify recovery by opening the restored database once without mutating remote `_meta/`.
-    let mut verify_storage = storage.clone();
-    disable_remote_metadata_sync(&mut verify_storage);
-    let config = EngineConfig {
-        storage: verify_storage,
-        ..EngineConfig::default()
-    };
-    let engine = coordinator::Connection::open_with_config(database, config)?;
-    drop(engine);
+        // Verify recovery by opening the restored database once without mutating remote `_meta/`.
+        let mut verify_storage = storage.clone();
+        disable_remote_metadata_sync(&mut verify_storage);
+        let config = EngineConfig {
+            storage: verify_storage,
+            ..EngineConfig::default()
+        };
+        let engine = coordinator::Connection::open_with_config(database, config)?;
+        drop(engine);
+
+        Ok((
+            applied,
+            total_restored_blobs,
+            total_native_copied,
+            total_skipped_blobs,
+            had_object_disks,
+        ))
+    })();
+
+    let (applied, total_restored_blobs, total_native_copied, total_skipped_blobs, had_object_disks) =
+        match restore_outcome {
+            Ok(summary) => summary,
+            Err(error) => {
+                if created_database_dir {
+                    let _ = std::fs::remove_dir_all(database);
+                }
+                return Err(error);
+            }
+        };
 
     if had_object_disks {
         if let Some(prefix) = prefix_override.as_deref() {

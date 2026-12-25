@@ -436,10 +436,10 @@ impl SystemTable for Parts {
     }
 }
 
-/** Convert a nanosecond bound to the seconds exposed by the system schema. */
+/** Convert a nanosecond bound to the `DateTime` (`u32` seconds) exposed by the system schema. */
 fn ttl_seconds(instant: Option<i128>) -> u64 {
     instant
-        .map(|instant| (instant / 1_000_000_000).clamp(0, i128::from(u64::MAX)) as u64)
+        .map(|instant| (instant / 1_000_000_000).clamp(0, i128::from(u32::MAX)) as u64)
         .unwrap_or(0)
 }
 

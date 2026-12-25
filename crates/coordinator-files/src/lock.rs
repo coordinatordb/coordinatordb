@@ -149,7 +149,11 @@ impl DirectoryLock {
             })?;
         match file.try_lock() {
             Ok(()) => {
-                if let Some(parent) = dir.parent() {
+                // Sync both `dir` (for the newly created `system-head.cdb` entry) and its parent.
+                let _ = File::open(&dir).and_then(|directory| directory.sync_all());
+                if let Some(parent) = dir.parent()
+                    && !parent.as_os_str().is_empty()
+                {
                     let _ = File::open(parent).and_then(|directory| directory.sync_all());
                 }
                 Ok(DirectoryLock {

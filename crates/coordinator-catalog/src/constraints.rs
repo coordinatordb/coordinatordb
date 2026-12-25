@@ -213,25 +213,32 @@ fn bind_parent(
 
 /** Follow parent UUIDs so a newly introduced relation cannot close a cycle. */
 fn check_cycles(snapshot: &CatalogSnapshot, table: &TableDef) -> Result<()> {
-    for key in &table.constraints.foreign_keys {
-        let mut seen = BTreeSet::from([table.storage.table_id]);
-        let mut pending = vec![key.parent_uuid];
-        while let Some(Some(uuid)) = pending.pop() {
-            if !seen.insert(uuid) {
-                return Err(Error::new(
-                    ErrorCode::CircularReference,
-                    "Cyclic FOREIGN KEY constraints are not supported",
-                ));
-            }
-            if let Some(parent) = snapshot.table_by_uuid(uuid) {
-                pending.extend(
-                    parent
-                        .constraints
-                        .foreign_keys
-                        .iter()
-                        .map(|key| key.parent_uuid),
-                );
-            }
+    let mut visited = BTreeSet::new();
+    let mut pending: Vec<u128> = table
+        .constraints
+        .foreign_keys
+        .iter()
+        .filter_map(|key| key.parent_uuid)
+        .collect();
+    while let Some(uuid) = pending.pop() {
+        if uuid == table.storage.table_id {
+            return Err(Error::new(
+                ErrorCode::CircularReference,
+                "Cyclic FOREIGN KEY constraints are not supported",
+            ));
+        }
+        if !visited.insert(uuid) {
+            // Re-visiting an already explored ancestor in a diamond or multi-FK DAG is not a cycle.
+            continue;
+        }
+        if let Some(parent) = snapshot.table_by_uuid(uuid) {
+            pending.extend(
+                parent
+                    .constraints
+                    .foreign_keys
+                    .iter()
+                    .filter_map(|key| key.parent_uuid),
+            );
         }
     }
     Ok(())

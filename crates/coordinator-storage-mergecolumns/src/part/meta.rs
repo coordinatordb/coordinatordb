@@ -822,7 +822,11 @@ impl PartMeta {
             codec: read_string(input)?,
             disk: read_string(input)?,
         };
-        if primary_len > key_columns.len() || deleted > rows {
+        if primary_len > key_columns.len()
+            || deleted > rows
+            || granularity == 0
+            || (version < 11 && granules != rows.div_ceil(granularity))
+        {
             return Err(Error::format("the meta record is malformed"));
         }
         let mut meta = PartMeta {

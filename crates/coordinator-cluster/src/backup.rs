@@ -21,7 +21,8 @@ use coordinator_sql::{
     format_create_materialized_view, format_create_procedure, format_create_sequence,
     format_create_table, format_create_trigger, format_create_view, format_statement, parse,
     parse_backup_destination_text, quote_identifier, redact_backup_destination,
-    rewrite_proc_block_database, rewrite_select_database, rewrite_trigger_actions_database,
+    rewrite_expr_database, rewrite_proc_block_database, rewrite_select_database,
+    rewrite_trigger_actions_database,
 };
 use coordinator_types::{DataType, Error, ErrorCode, QueryResult, Value, new_uuid, uuid_text};
 use serde::{Deserialize, Serialize};
@@ -1132,10 +1133,26 @@ fn assemble_cluster_manifest(
             merged_seqs
                 .entry(key)
                 .and_modify(|cur| {
-                    if seq.is_called && (!cur.is_called || seq.last_value > cur.last_value) {
-                        cur.last_value = seq.last_value;
-                        cur.is_called = true;
-                        cur.generation = cur.generation.max(seq.generation);
+                    if seq.is_called {
+                        let descending = coordinator_sql::parse(&cur.create_sql)
+                            .ok()
+                            .and_then(|p| match p.statements.into_iter().next() {
+                                Some(coordinator_sql::Statement::CreateSequence(cs)) => {
+                                    Some(cs.options.increment.is_some_and(|inc| inc < 0))
+                                }
+                                _ => None,
+                            })
+                            .unwrap_or(false);
+                        let more_advanced = if descending {
+                            seq.last_value < cur.last_value
+                        } else {
+                            seq.last_value > cur.last_value
+                        };
+                        if !cur.is_called || more_advanced {
+                            cur.last_value = seq.last_value;
+                            cur.is_called = true;
+                            cur.generation = cur.generation.max(seq.generation);
+                        }
                     }
                 })
                 .or_insert(seq);
@@ -1257,13 +1274,17 @@ fn execute_cluster_restore_job(
             monitor.fail(&err);
             return Err(err);
         }
+        let existed_before = step
+            .exists_check_sql
+            .as_deref()
+            .is_some_and(|sql| cluster_object_exists_locally(local, sql));
         if let Err(err) = broadcast_cluster_ddl(ctx, local, current_db, &step.apply_sql) {
             run_cluster_rollback_ddl(ctx, local, current_db, &applied_rollback_ddl);
             state.transition(ClusterRestoreState::Failed);
             monitor.fail(&err);
             return Err(err);
         }
-        if !step.rollback_sql.is_empty() {
+        if !existed_before && !step.rollback_sql.is_empty() {
             applied_rollback_ddl.extend(step.rollback_sql.iter().cloned());
         }
     }
@@ -1434,13 +1455,17 @@ fn execute_cluster_restore_job(
             monitor.fail(&err);
             return Err(err);
         }
+        let existed_before = step
+            .exists_check_sql
+            .as_deref()
+            .is_some_and(|sql| cluster_object_exists_locally(local, sql));
         if let Err(err) = broadcast_cluster_ddl(ctx, local, current_db, &step.apply_sql) {
             run_cluster_rollback_ddl(ctx, local, current_db, &applied_rollback_ddl);
             state.transition(ClusterRestoreState::Failed);
             monitor.fail(&err);
             return Err(err);
         }
-        if !step.rollback_sql.is_empty() {
+        if !existed_before && !step.rollback_sql.is_empty() {
             applied_rollback_ddl.extend(step.rollback_sql.iter().cloned());
         }
     }
@@ -1468,6 +1493,15 @@ fn run_cluster_rollback_ddl(
     for sql in rollback_steps.iter().rev() {
         let _ = broadcast_cluster_ddl(ctx, local, current_db, sql);
     }
+}
+
+fn cluster_object_exists_locally(local: &mut dyn LocalExecutor, exists_sql: &str) -> bool {
+    let Ok(res) = local.query_local(exists_sql, &[]) else {
+        return false;
+    };
+    res.rows.first().and_then(|r| r.first()).is_some_and(|v| {
+        matches!(v, Value::UInt64(n) if *n != 0) || matches!(v, Value::Int64(n) if *n != 0)
+    })
 }
 
 struct ShardRestoreAssignment {
@@ -1647,6 +1681,12 @@ fn map_backup_shards_to_live(
 
 struct ClusterDdlStep {
     apply_sql: String,
+    /**
+     * Optional `EXISTS ...` query evaluated right before `apply_sql`: when it reports the
+     * object already existed, `rollback_sql` is skipped so failed restores never drop
+     * pre-existing live objects.
+     */
+    exists_check_sql: Option<String>,
     /** Statements executed in reverse order on rollback if a later DDL or shard step fails. */
     rollback_sql: Vec<String>,
 }
@@ -1655,6 +1695,7 @@ impl ClusterDdlStep {
     fn no_rollback(apply_sql: String) -> Self {
         Self {
             apply_sql,
+            exists_check_sql: None,
             rollback_sql: Vec::new(),
         }
     }
@@ -1662,6 +1703,19 @@ impl ClusterDdlStep {
     fn with_rollback(apply_sql: String, rollback_sql: Vec<String>) -> Self {
         Self {
             apply_sql,
+            exists_check_sql: None,
+            rollback_sql,
+        }
+    }
+
+    fn with_rollback_if_new(
+        apply_sql: String,
+        exists_check_sql: String,
+        rollback_sql: Vec<String>,
+    ) -> Self {
+        Self {
+            apply_sql,
+            exists_check_sql: Some(exists_check_sql),
             rollback_sql,
         }
     }
@@ -1847,7 +1901,7 @@ fn plan_cluster_restore_ddl(
                                 quote_identifier(dst_tbl)
                             )));
                         }
-                        post.push(ClusterDdlStep::with_rollback(
+                        post.push(ClusterDdlStep::with_rollback_if_new(
                             rewrite_trigger_ddl_for_cluster(
                                 &trig.create_sql,
                                 &trig.database,
@@ -1855,6 +1909,12 @@ fn plan_cluster_restore_ddl(
                                 dst_tbl,
                                 renamed,
                             )?,
+                            format!(
+                                "EXISTS TRIGGER {} ON {}.{}",
+                                quote_identifier(&trig.name),
+                                quote_identifier(dst_db),
+                                quote_identifier(dst_tbl)
+                            ),
                             vec![format!(
                                 "DROP TRIGGER IF EXISTS {} ON {}.{}",
                                 quote_identifier(&trig.name),
@@ -1905,8 +1965,13 @@ fn plan_cluster_restore_ddl(
                         quote_identifier(dst_tbl)
                     )));
                 }
-                target_list.push(ClusterDdlStep::with_rollback(
+                target_list.push(ClusterDdlStep::with_rollback_if_new(
                     rewritten_mv,
+                    format!(
+                        "EXISTS MATERIALIZED VIEW {}.{}",
+                        quote_identifier(dst_db),
+                        quote_identifier(dst_tbl)
+                    ),
                     vec![format!(
                         "DROP MATERIALIZED VIEW IF EXISTS {}.{} SYNC",
                         quote_identifier(dst_db),
@@ -1947,8 +2012,13 @@ fn plan_cluster_restore_ddl(
             // Standalone sequences before base tables (for `DEFAULT nextval(...)`).
             for seq in &catalog.sequences {
                 if !seq.owned && seq.database.eq_ignore_ascii_case(src_db) {
-                    pre.push(ClusterDdlStep::with_rollback(
+                    pre.push(ClusterDdlStep::with_rollback_if_new(
                         rewrite_sequence_ddl_for_cluster(&seq.create_sql, dst_db)?,
+                        format!(
+                            "EXISTS SEQUENCE {}.{}",
+                            quote_identifier(dst_db),
+                            quote_identifier(&seq.name)
+                        ),
                         vec![format!(
                             "DROP SEQUENCE IF EXISTS {}.{}",
                             quote_identifier(dst_db),
@@ -1981,6 +2051,7 @@ fn plan_cluster_restore_ddl(
                 catalog,
                 &[(src_db.as_str(), dst_db, renamed)],
                 opts.mode,
+                false,
                 &mut pre,
                 &mut post,
                 &mut has_destructive_replace,
@@ -2001,8 +2072,13 @@ fn plan_cluster_restore_ddl(
             // Standalone sequences before base tables.
             for seq in &catalog.sequences {
                 if !seq.owned {
-                    pre.push(ClusterDdlStep::with_rollback(
+                    pre.push(ClusterDdlStep::with_rollback_if_new(
                         rewrite_sequence_ddl_for_cluster(&seq.create_sql, &seq.database)?,
+                        format!(
+                            "EXISTS SEQUENCE {}.{}",
+                            quote_identifier(&seq.database),
+                            quote_identifier(&seq.name)
+                        ),
                         vec![format!(
                             "DROP SEQUENCE IF EXISTS {}.{}",
                             quote_identifier(&seq.database),
@@ -2037,6 +2113,7 @@ fn plan_cluster_restore_ddl(
                 catalog,
                 &db_pairs,
                 opts.mode,
+                true,
                 &mut pre,
                 &mut post,
                 &mut has_destructive_replace,
@@ -2052,10 +2129,12 @@ fn plan_cluster_restore_ddl(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn append_views_mvs_and_dependents_for_cluster(
     catalog: &CatalogManifestDto,
     db_mappings: &[(&str, &str, bool)],
     mode: ClusterRestoreMode,
+    include_table_functions: bool,
     pre: &mut Vec<ClusterDdlStep>,
     post: &mut Vec<ClusterDdlStep>,
     has_destructive_replace: &mut bool,
@@ -2250,8 +2329,13 @@ fn append_views_mvs_and_dependents_for_cluster(
                         quote_identifier(&v.name)
                     )));
                 }
-                pre.push(ClusterDdlStep::with_rollback(
+                pre.push(ClusterDdlStep::with_rollback_if_new(
                     v.sql.clone(),
+                    format!(
+                        "EXISTS VIEW {}.{}",
+                        quote_identifier(&v.dst_db),
+                        quote_identifier(&v.name)
+                    ),
                     vec![format!(
                         "DROP VIEW IF EXISTS {}.{}",
                         quote_identifier(&v.dst_db),
@@ -2269,8 +2353,13 @@ fn append_views_mvs_and_dependents_for_cluster(
                         quote_identifier(&m.name)
                     )));
                 }
-                pre.push(ClusterDdlStep::with_rollback(
+                pre.push(ClusterDdlStep::with_rollback_if_new(
                     m.sql.clone(),
+                    format!(
+                        "EXISTS MATERIALIZED VIEW {}.{}",
+                        quote_identifier(&m.dst_db),
+                        quote_identifier(&m.name)
+                    ),
                     vec![format!(
                         "DROP MATERIALIZED VIEW IF EXISTS {}.{} SYNC",
                         quote_identifier(&m.dst_db),
@@ -2291,8 +2380,13 @@ fn append_views_mvs_and_dependents_for_cluster(
                 quote_identifier(&m.name)
             )));
         }
-        post.push(ClusterDdlStep::with_rollback(
+        post.push(ClusterDdlStep::with_rollback_if_new(
             m.sql.clone(),
+            format!(
+                "EXISTS MATERIALIZED VIEW {}.{}",
+                quote_identifier(&m.dst_db),
+                quote_identifier(&m.name)
+            ),
             vec![format!(
                 "DROP MATERIALIZED VIEW IF EXISTS {}.{} SYNC",
                 quote_identifier(&m.dst_db),
@@ -2301,9 +2395,11 @@ fn append_views_mvs_and_dependents_for_cluster(
         ));
     }
 
-    for func in &catalog.functions {
-        if func.kind == "table" {
-            post.push(ClusterDdlStep::no_rollback(func.create_sql.clone()));
+    if include_table_functions {
+        for func in &catalog.functions {
+            if func.kind == "table" {
+                post.push(ClusterDdlStep::no_rollback(func.create_sql.clone()));
+            }
         }
     }
 
@@ -2331,8 +2427,13 @@ fn append_views_mvs_and_dependents_for_cluster(
                     quote_identifier(&v.name)
                 )));
             }
-            post.push(ClusterDdlStep::with_rollback(
+            post.push(ClusterDdlStep::with_rollback_if_new(
                 v.sql.clone(),
+                format!(
+                    "EXISTS VIEW {}.{}",
+                    quote_identifier(&v.dst_db),
+                    quote_identifier(&v.name)
+                ),
                 vec![format!(
                     "DROP VIEW IF EXISTS {}.{}",
                     quote_identifier(&v.dst_db),
@@ -2354,8 +2455,13 @@ fn append_views_mvs_and_dependents_for_cluster(
                     quote_identifier(&dict.name)
                 )));
             }
-            post.push(ClusterDdlStep::with_rollback(
+            post.push(ClusterDdlStep::with_rollback_if_new(
                 rewrite_dict_ddl_for_cluster(&dict.create_sql, src_db, dst_db, renamed)?,
+                format!(
+                    "EXISTS DICTIONARY {}.{}",
+                    quote_identifier(dst_db),
+                    quote_identifier(&dict.name)
+                ),
                 vec![format!(
                     "DROP DICTIONARY IF EXISTS {}.{}",
                     quote_identifier(dst_db),
@@ -2375,7 +2481,7 @@ fn append_views_mvs_and_dependents_for_cluster(
                     quote_identifier(&trig.table)
                 )));
             }
-            post.push(ClusterDdlStep::with_rollback(
+            post.push(ClusterDdlStep::with_rollback_if_new(
                 rewrite_trigger_ddl_for_cluster(
                     &trig.create_sql,
                     &trig.database,
@@ -2383,6 +2489,12 @@ fn append_views_mvs_and_dependents_for_cluster(
                     &trig.table,
                     renamed,
                 )?,
+                format!(
+                    "EXISTS TRIGGER {} ON {}.{}",
+                    quote_identifier(&trig.name),
+                    quote_identifier(dst_db),
+                    quote_identifier(&trig.table)
+                ),
                 vec![format!(
                     "DROP TRIGGER IF EXISTS {} ON {}.{}",
                     quote_identifier(&trig.name),
@@ -2410,13 +2522,18 @@ fn append_views_mvs_and_dependents_for_cluster(
                     quote_identifier(&proc_def.name)
                 )));
             }
-            post.push(ClusterDdlStep::with_rollback(
+            post.push(ClusterDdlStep::with_rollback_if_new(
                 rewrite_proc_ddl_for_cluster(
                     &proc_def.create_sql,
                     &proc_def.database,
                     dst_db,
                     renamed,
                 )?,
+                format!(
+                    "EXISTS PROCEDURE {}.{}",
+                    quote_identifier(dst_db),
+                    quote_identifier(&proc_def.name)
+                ),
                 vec![format!(
                     "DROP PROCEDURE IF EXISTS {}.{}",
                     quote_identifier(dst_db),
@@ -2680,6 +2797,9 @@ fn rewrite_trigger_ddl_for_cluster(
         name: dst_table.to_owned(),
     };
     if renamed && !src_db.eq_ignore_ascii_case(dst_db) {
+        if let Some(when) = &mut ct.when {
+            rewrite_expr_database(when, src_db, dst_db);
+        }
         rewrite_trigger_actions_database(&mut ct.body, src_db, dst_db);
     }
     Ok(format_create_trigger(&ct, Layout::OneLine))
@@ -2704,6 +2824,11 @@ fn rewrite_proc_ddl_for_cluster(
     cp.uuid = None;
     cp.name.schema = Some(dst_db.to_owned());
     if renamed && !src_db.eq_ignore_ascii_case(dst_db) {
+        for param in &mut cp.params {
+            if let Some(default) = &mut param.default {
+                rewrite_expr_database(default, src_db, dst_db);
+            }
+        }
         rewrite_proc_block_database(&mut cp.body, src_db, dst_db);
     }
     Ok(format_create_procedure(&cp, Layout::OneLine))

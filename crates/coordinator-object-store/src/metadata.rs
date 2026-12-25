@@ -432,6 +432,79 @@ impl ObjectMetadataIndex {
             .unwrap_or_else(PoisonError::into_inner) = next;
     }
 
+    /**
+     * Transition into [`MetadataSyncState::Syncing`] for `generation` and return the previously
+     * synced generation so a failed upload can preserve it.
+     */
+    pub fn begin_remote_sync(&self, generation: u64) -> u64 {
+        let mut sync = self
+            .sync_state
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let prev = match *sync {
+            MetadataSyncState::Disabled => return 0,
+            MetadataSyncState::InSync {
+                generation: synced_gen,
+            } => synced_gen,
+            MetadataSyncState::Dirty {
+                last_synced_generation,
+                ..
+            }
+            | MetadataSyncState::Failed {
+                last_synced_generation,
+                ..
+            } => last_synced_generation,
+            MetadataSyncState::Syncing { .. } => 0,
+        };
+        *sync = MetadataSyncState::Syncing { generation };
+        prev
+    }
+
+    /**
+     * Finalize a remote metadata snapshot upload atomically against live `state.generation`:
+     * if newer local commits landed while the upload was in flight, transition directly to
+     * [`MetadataSyncState::Dirty`] instead of falsely reporting [`MetadataSyncState::InSync`].
+     */
+    pub fn finish_remote_sync(
+        &self,
+        synced_generation: u64,
+        previous_synced_generation: u64,
+        result: Result<()>,
+    ) -> Result<()> {
+        // Lock `state` before `sync_state` (never reversed anywhere) so a concurrent `apply_op`
+        // cannot increment `generation` without either this call or `apply_op` marking `Dirty`.
+        let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        let mut sync = self
+            .sync_state
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if matches!(*sync, MetadataSyncState::Disabled) {
+            return result;
+        }
+        match result {
+            Ok(()) => {
+                if state.generation > synced_generation {
+                    *sync = MetadataSyncState::Dirty {
+                        generation: state.generation,
+                        last_synced_generation: synced_generation,
+                    };
+                } else {
+                    *sync = MetadataSyncState::InSync {
+                        generation: synced_generation,
+                    };
+                }
+                Ok(())
+            }
+            Err(err) => {
+                *sync = MetadataSyncState::Failed {
+                    last_synced_generation: previous_synced_generation,
+                    reason: err.message().to_string(),
+                };
+                Err(err)
+            }
+        }
+    }
+
     /** Increment the active reader handle count for `blob_id` (prevents GC while open). */
     pub fn pin_open_handle(&self, blob_id: u128) {
         let mut handles = self
@@ -743,11 +816,13 @@ impl ObjectMetadataIndex {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
 
-        // Apply to a validated state first (check invariants before touching WAL).
+        // Validate preconditions read-only before touching the WAL, then persist the WAL frame
+        // BEFORE mutating in-memory state so a WAL I/O failure never leaves memory diverged.
+        validate_op(&state, &op)?;
+        append_wal_frame(&mut wal, &encoded)?;
         apply_op_to_state(&mut state, &op, Some(&handles))?;
         drop(handles);
 
-        append_wal_frame(&mut wal, &encoded)?;
         if wal.bytes >= WAL_COMPACT_THRESHOLD_BYTES {
             write_checkpoint(&self.dir, &state)?;
             reset_wal(&self.dir, &mut wal)?;
@@ -787,6 +862,190 @@ impl ObjectMetadataIndex {
             MetadataSyncState::Syncing { .. } => {}
         }
         Ok(())
+    }
+}
+
+fn is_descendant_path(ancestor: &str, candidate: &str) -> bool {
+    !ancestor.is_empty()
+        && candidate.len() > ancestor.len()
+        && candidate.starts_with(ancestor)
+        && candidate.as_bytes()[ancestor.len()] == b'/'
+}
+
+fn validate_dir_creatable(root: &DirNode, path: &str) -> Result<()> {
+    if path.is_empty() {
+        return Ok(());
+    }
+    let mut cur = root;
+    for comp in path.split('/') {
+        if cur.files.contains_key(comp) {
+            return Err(Error::new(
+                ErrorCode::IoError,
+                format!("cannot create directory {path:?}: file exists at component {comp:?}"),
+            ));
+        }
+        let Some(next) = cur.subdirs.get(comp) else {
+            return Ok(());
+        };
+        cur = next;
+    }
+    Ok(())
+}
+
+fn validate_op(state: &MetaState, op: &MetaWalOp) -> Result<()> {
+    match op {
+        MetaWalOp::CreateDir { path } => validate_dir_creatable(&state.root, path),
+        MetaWalOp::PutFile { path, .. } => {
+            let (parent, name) = split_parent(path);
+            let dir = find_dir(&state.root, parent).ok_or_else(|| {
+                Error::new(
+                    ErrorCode::IoError,
+                    format!("parent directory for {path:?} does not exist"),
+                )
+            })?;
+            if dir.subdirs.contains_key(name) {
+                return Err(Error::new(
+                    ErrorCode::IoError,
+                    format!("cannot create file {path:?}: a directory exists there"),
+                ));
+            }
+            Ok(())
+        }
+        MetaWalOp::AttachBlob { path, .. } => {
+            let (parent, name) = split_parent(path);
+            validate_dir_creatable(&state.root, parent)?;
+            if let Some(dir) = find_dir(&state.root, parent)
+                && dir.subdirs.contains_key(name)
+            {
+                return Err(Error::new(
+                    ErrorCode::IoError,
+                    format!("cannot attach remote blob at {path:?}: directory exists"),
+                ));
+            }
+            Ok(())
+        }
+        MetaWalOp::HardLink { from, to } => {
+            let (fp, fn_) = split_parent(from);
+            let fdir = find_dir(&state.root, fp).ok_or_else(|| {
+                Error::new(
+                    ErrorCode::IoError,
+                    format!("hard_link source {from:?} does not exist"),
+                )
+            })?;
+            if !fdir.files.contains_key(fn_) {
+                return Err(Error::new(
+                    ErrorCode::IoError,
+                    format!("hard_link source {from:?} does not exist or is a directory"),
+                ));
+            }
+            let (tp, tn) = split_parent(to);
+            let tdir = find_dir(&state.root, tp).ok_or_else(|| {
+                Error::new(
+                    ErrorCode::IoError,
+                    format!("hard_link target directory for {to:?} does not exist"),
+                )
+            })?;
+            if tdir.files.contains_key(tn) || tdir.subdirs.contains_key(tn) {
+                return Err(Error::new(
+                    ErrorCode::IoError,
+                    format!("hard_link target {to:?} already exists"),
+                ));
+            }
+            Ok(())
+        }
+        MetaWalOp::RenameFile {
+            from,
+            to,
+            allow_overwrite,
+        } => {
+            if from == to {
+                return Ok(());
+            }
+            let (fp, fn_) = split_parent(from);
+            let (tp, tn) = split_parent(to);
+            let fdir = find_dir(&state.root, fp).ok_or_else(|| {
+                Error::new(
+                    ErrorCode::IoError,
+                    format!("rename source {from:?} missing"),
+                )
+            })?;
+            if !fdir.files.contains_key(fn_) {
+                return Err(Error::new(
+                    ErrorCode::IoError,
+                    format!("rename source {from:?} missing or is directory"),
+                ));
+            }
+            let tdir = find_dir(&state.root, tp).ok_or_else(|| {
+                Error::new(
+                    ErrorCode::IoError,
+                    format!("rename target directory for {to:?} missing"),
+                )
+            })?;
+            if tdir.subdirs.contains_key(tn) {
+                return Err(Error::new(
+                    ErrorCode::IoError,
+                    format!("rename target {to:?} is a directory"),
+                ));
+            }
+            if !allow_overwrite && tdir.files.contains_key(tn) {
+                return Err(Error::new(
+                    ErrorCode::IoError,
+                    format!("rename_new target {to:?} already exists"),
+                ));
+            }
+            Ok(())
+        }
+        MetaWalOp::RenameDir { from, to } => {
+            if from == to {
+                return Ok(());
+            }
+            if is_descendant_path(from, to) {
+                return Err(Error::new(
+                    ErrorCode::IoError,
+                    format!("cannot rename directory {from:?} into its own subdirectory {to:?}"),
+                ));
+            }
+            let (fp, fn_) = split_parent(from);
+            let (tp, tn) = split_parent(to);
+            let fdir = find_dir(&state.root, fp).ok_or_else(|| {
+                Error::new(
+                    ErrorCode::IoError,
+                    format!("rename_dir source {from:?} does not exist"),
+                )
+            })?;
+            if !fdir.subdirs.contains_key(fn_) {
+                return Err(Error::new(
+                    ErrorCode::IoError,
+                    format!("rename_dir source {from:?} is not a directory"),
+                ));
+            }
+            let tdir = find_dir(&state.root, tp).ok_or_else(|| {
+                Error::new(
+                    ErrorCode::IoError,
+                    format!("rename_dir target directory for {to:?} does not exist"),
+                )
+            })?;
+            if tdir.files.contains_key(tn) || tdir.subdirs.contains_key(tn) {
+                return Err(Error::new(
+                    ErrorCode::IoError,
+                    format!("rename_dir target {to:?} already exists"),
+                ));
+            }
+            Ok(())
+        }
+        MetaWalOp::RemoveFile { path, .. } => {
+            let (parent, name) = split_parent(path);
+            if let Some(dir) = find_dir(&state.root, parent)
+                && dir.subdirs.contains_key(name)
+            {
+                return Err(Error::new(
+                    ErrorCode::IoError,
+                    format!("cannot remove_file {path:?}: it is a directory"),
+                ));
+            }
+            Ok(())
+        }
+        MetaWalOp::RemoveDir { .. } | MetaWalOp::GcDone { .. } => Ok(()),
     }
 }
 
@@ -962,6 +1221,12 @@ fn apply_op_to_state(
         MetaWalOp::RenameDir { from, to } => {
             if from == to {
                 return Ok(());
+            }
+            if is_descendant_path(from, to) {
+                return Err(Error::new(
+                    ErrorCode::IoError,
+                    format!("cannot rename directory {from:?} into its own subdirectory {to:?}"),
+                ));
             }
             let (fp, fn_) = split_parent(from);
             let (tp, tn) = split_parent(to);
@@ -1206,22 +1471,21 @@ fn write_checkpoint(dir: &Path, state: &MetaState) -> Result<()> {
 
 fn append_wal_frame(wal: &mut WalWriter, payload: &[u8]) -> Result<()> {
     let crc = crc32c::crc32c(payload);
-    let mut header = [0u8; 8];
-    header[..4].copy_from_slice(&(payload.len() as u32).to_be_bytes());
-    header[4..8].copy_from_slice(&crc.to_be_bytes());
-    wal.file.write_all(&header).map_err(|err| {
-        Error::new(
+    let mut frame = Vec::with_capacity(8 + payload.len());
+    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&crc.to_be_bytes());
+    frame.extend_from_slice(payload);
+    let prev_bytes = wal.bytes;
+    if let Err(err) = wal.file.write_all(&frame) {
+        // Roll back any partially written frame so subsequent WAL appends remain aligned.
+        let _ = wal.file.set_len(prev_bytes);
+        let _ = wal.file.seek(SeekFrom::End(0));
+        return Err(Error::new(
             ErrorCode::IoError,
-            format!("failed writing metadata WAL header: {err}"),
-        )
-    })?;
-    wal.file.write_all(payload).map_err(|err| {
-        Error::new(
-            ErrorCode::IoError,
-            format!("failed writing metadata WAL payload: {err}"),
-        )
-    })?;
-    wal.bytes = wal.bytes.saturating_add(8 + payload.len() as u64);
+            format!("failed writing metadata WAL frame: {err}"),
+        ));
+    }
+    wal.bytes = wal.bytes.saturating_add(frame.len() as u64);
     Ok(())
 }
 
@@ -1275,6 +1539,7 @@ fn replay_wal_inner(
             ),
         )
     })?;
+    let total_len = file.metadata().map(|m| m.len()).unwrap_or(0);
     let mut valid_offset = 0u64;
     let mut header = [0u8; 8];
     loop {
@@ -1290,6 +1555,12 @@ fn replay_wal_inner(
         }
         let len = u32::from_be_bytes(header[..4].try_into().expect("4 bytes")) as usize;
         let expected_crc = u32::from_be_bytes(header[4..8].try_into().expect("4 bytes"));
+        // Bound the frame length by the remaining file bytes before allocating so a corrupt
+        // torn header cannot trigger a multi-GiB allocation on startup.
+        let remaining = total_len.saturating_sub(valid_offset.saturating_add(8));
+        if (len as u64) > remaining {
+            break;
+        }
         let mut payload = vec![0u8; len];
         if file.read_exact(&mut payload).is_err() {
             // Torn tail from crash: stop at the last valid frame boundary.
@@ -1304,12 +1575,9 @@ fn replay_wal_inner(
         let _ = apply_op_to_state(state, &op, None);
         valid_offset += 8 + len as u64;
     }
-    if truncate_torn_tail {
-        let total_len = file.metadata().map(|m| m.len()).unwrap_or(valid_offset);
-        if total_len > valid_offset {
-            let _ = file.set_len(valid_offset);
-            let _ = file.sync_all();
-        }
+    if truncate_torn_tail && total_len > valid_offset {
+        let _ = file.set_len(valid_offset);
+        let _ = file.sync_all();
     }
     Ok(valid_offset)
 }

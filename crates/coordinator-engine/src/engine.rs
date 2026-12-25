@@ -1360,11 +1360,12 @@ impl SqlEngine {
     }
 
     fn native_input_statement(
-        &self,
+        &mut self,
         statement: &coordinator_sql::Statement,
         prefix: &str,
         format: &str,
     ) -> Result<coordinator_sql::Statement> {
+        self.refresh_snapshot();
         let coordinator_sql::Statement::Insert(insert) = statement else {
             return Err(Error::new(
                 ErrorCode::UnsupportedFeature,
@@ -1384,7 +1385,10 @@ impl SqlEngine {
                     format!("Unknown database {name}"),
                 )
             })?,
-            None => self.current,
+            None => self
+                .snapshot
+                .owner_db(&insert_table.name)?
+                .unwrap_or(self.current),
         };
         let table = self
             .snapshot
@@ -1417,13 +1421,13 @@ impl SqlEngine {
                 .map(|column| (column.name.clone(), column.data_type.clone()))
                 .collect::<Vec<_>>()
         };
-        let structure = columns
+        let structure_raw = columns
             .iter()
             .map(|(name, ty)| format!("`{}` {ty}", name.replace('`', "``")))
             .collect::<Vec<_>>()
-            .join(", ")
-            .replace('\'', "''");
-        let sql = format!("{prefix} SELECT * FROM input('{structure}') FORMAT {format}");
+            .join(", ");
+        let structure = coordinator_sql::quote_string(structure_raw.as_bytes());
+        let sql = format!("{prefix} SELECT * FROM input({structure}) FORMAT {format}");
         let mut ast = parse(&sql)?;
         Ok(ast.statements.remove(0))
     }
@@ -1793,6 +1797,7 @@ impl SqlEngine {
                 match &mut batch.mode {
                     InputBatchMode::DirectStorage => {
                         engine.session.finish_statement()?;
+                        engine.wait_semi_sync_if_needed()?;
                         if engine.tx.is_active() {
                             if let coordinator_sql::Statement::Insert(ins) = statement
                                 && let Some(target_table) = ins.target.as_table()
@@ -1931,6 +1936,22 @@ impl SqlEngine {
         }
     }
 
+    /** Wait for semi-sync replication acknowledgments after a committed local write. */
+    fn wait_semi_sync_if_needed(&self) -> Result<()> {
+        if !self.tx.is_active()
+            && !coordinator_files::QueryIo::current().is_some_and(|io| io.suppress_replication())
+            && let Some(admin) = self.replication_admin.as_ref().and_then(|a| a.upgrade())
+            && let Some(sink) =
+                coordinator_replication::ReplicationHookSlot::of(self.session.files()).sink()
+        {
+            let (_, head_lsn) = sink.head_lsn();
+            if head_lsn > 0 {
+                admin.wait_semi_sync(head_lsn)?;
+            }
+        }
+        Ok(())
+    }
+
     fn finish_batch(&mut self) -> Result<()> {
         if let Some(batch) = &self.input_batch {
             let prefix = batch.prefix.clone();
@@ -1951,18 +1972,9 @@ impl SqlEngine {
         }
         self.rt.finish_batch_query();
         if result.is_ok()
-            && !self.tx.is_active()
-            && !coordinator_files::QueryIo::current().is_some_and(|io| io.suppress_replication())
-            && let Some(admin) = self.replication_admin.as_ref().and_then(|a| a.upgrade())
-            && let Some(sink) =
-                coordinator_replication::ReplicationHookSlot::of(self.session.files()).sink()
+            && let Err(error) = self.wait_semi_sync_if_needed()
         {
-            let (_, head_lsn) = sink.head_lsn();
-            if head_lsn > 0
-                && let Err(error) = admin.wait_semi_sync(head_lsn)
-            {
-                result = Err(error);
-            }
+            result = Err(error);
         }
         if result.is_err() {
             self.tx.mark_aborted(self.session.files());
@@ -1996,8 +2008,11 @@ impl SqlEngine {
             log.snapshot_runtime(&self.rt);
         }
         self.rt.finish_batch_query();
+        self.tx.mark_aborted(self.session.files());
         self.session.abort_statement();
-        self.settle_maintenance();
+        if !self.tx.is_active() {
+            self.settle_maintenance();
+        }
         self.session.end_statement();
         self.session.unpin_snapshot();
         if let Some(log) = self.batch_log.take_for_emit() {
@@ -2017,8 +2032,11 @@ impl SqlEngine {
             log.snapshot_runtime(&self.rt);
         }
         self.rt.finish_batch_query();
+        self.tx.mark_aborted(self.session.files());
         self.session.abort_statement();
-        self.settle_maintenance();
+        if !self.tx.is_active() {
+            self.settle_maintenance();
+        }
         self.session.end_statement();
         self.session.unpin_snapshot();
         match std::mem::take(&mut self.batch_log) {
@@ -2193,6 +2211,9 @@ impl Engine for SqlEngine {
         let ctx = ServerContext::of(self);
         let mut sibling = ctx.connect()?;
         sibling.reset_for_request(Some(&self.current_name), Arc::clone(&self.access))?;
+        sibling
+            .rt
+            .set_base_client_info(self.rt.client_info().clone());
         sibling.sync_system_user_scope();
         Ok(Box::new(sibling))
     }

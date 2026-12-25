@@ -186,7 +186,9 @@ impl<R: Read> Read for EofReader<R> {
                 })?;
                 self.state = EofState::Metadata {
                     remaining: length,
-                    bytes: Vec::with_capacity(length.min(64 * 1024 * 1024)),
+                    // Cap initial capacity so a spoofed 4-byte length prefix cannot preallocate
+                    // tens of megabytes before `MemoryReader` accounts for the actual bytes read.
+                    bytes: Vec::with_capacity(length.min(64 * 1024)),
                 };
                 Ok(read)
             }

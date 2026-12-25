@@ -373,11 +373,16 @@ fn left(call: &Call, args: &[DataType]) -> Result<(Body, DataType)> {
     Ok((
         body(|values| {
             let text = bytes(&values[0]);
-            let n = signed(&values[1]);
-            let end = if n >= 0 {
-                (n as usize).min(text.len())
-            } else {
-                text.len().saturating_sub(n.unsigned_abs() as usize)
+            let end = match &values[1] {
+                Value::UInt64(n) => (*n).min(text.len() as u64) as usize,
+                other => {
+                    let n = signed(other);
+                    if n >= 0 {
+                        (n as usize).min(text.len())
+                    } else {
+                        text.len().saturating_sub(n.unsigned_abs() as usize)
+                    }
+                }
             };
             Ok(Value::string(&text[..end]))
         }),
@@ -400,8 +405,14 @@ fn right(call: &Call, args: &[DataType]) -> Result<(Body, DataType)> {
     Ok((
         body(|values| {
             let text = bytes(&values[0]);
-            let n = signed(&values[1]);
-            Ok(Value::string(right_bytes(text, n)))
+            let slice = match &values[1] {
+                Value::UInt64(n) => {
+                    let take = (*n).min(text.len() as u64) as usize;
+                    &text[text.len() - take..]
+                }
+                other => right_bytes(text, signed(other)),
+            };
+            Ok(Value::string(slice))
         }),
         DataType::String,
     ))

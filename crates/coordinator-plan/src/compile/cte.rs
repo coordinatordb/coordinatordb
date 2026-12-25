@@ -413,6 +413,9 @@ pub(crate) fn inline_single_use(plan: &mut Plan) {
             CtePlan::Materialized { body, .. } => count_references(body, &mut references),
             CtePlan::Recursive { seed, step, .. } => {
                 count_references(seed, &mut references);
+                // `step` runs once per recursion round; count its CTE references twice so
+                // any CTE it reads stays materialized rather than re-running each round.
+                count_references(step, &mut references);
                 count_references(step, &mut references);
             }
         }
@@ -444,9 +447,8 @@ pub(crate) fn inline_single_use(plan: &mut Plan) {
     for cte in &mut plan.ctes {
         match cte {
             CtePlan::Materialized { body, .. } => inline_references(body, &bodies),
-            CtePlan::Recursive { seed, step, .. } => {
+            CtePlan::Recursive { seed, .. } => {
                 inline_references(seed, &bodies);
-                inline_references(step, &bodies);
             }
         }
     }
@@ -538,10 +540,13 @@ fn count_insert_references(insert: &crate::plan::Insert, references: &mut [usize
 }
 
 fn inline_references(node: &mut PlanNode, bodies: &[Option<PlanNode>]) {
-    if let PlanNode::CteScan { id, .. } = node
+    let mut hops = 0usize;
+    while let PlanNode::CteScan { id, .. } = node
+        && hops < bodies.len()
         && let Some(Some(body)) = bodies.get(*id)
     {
         *node = body.clone();
+        hops += 1;
     }
     match node {
         PlanNode::Filter { input, .. }

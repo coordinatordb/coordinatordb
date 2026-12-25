@@ -10,7 +10,6 @@
  */
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1215,18 +1214,16 @@ fn try_reuse_base_unit_file(
     backup_path: &str,
     dest: &BackupDestinationIO,
 ) -> Result<Option<BackupFileEntry>> {
-    // Local destination: verify base file exists with exact size, try hardlink -> fallback to reference.
+    // Local destination: verify base file is within allowed roots without symlink escapes and
+    // matches exact size, then try hardlink -> fallback to reference.
     if dest.remote_bucket_root().is_none() {
         let Some(base_path) = &base_ref.local_abs_path else {
             return Ok(None);
         };
-        let Ok(meta) = fs::symlink_metadata(base_path) else {
+        let Some(canonical_base) = dest.validate_local_base_file(base_path, item.size) else {
             return Ok(None);
         };
-        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() != item.size {
-            return Ok(None);
-        }
-        if dest.try_hardlink_from(base_path, backup_path)? {
+        if dest.try_hardlink_from(&canonical_base, backup_path)? {
             return Ok(Some(BackupFileEntry {
                 rel_path: item.rel_path.clone(),
                 backup_path: backup_path.to_owned(),
@@ -1244,7 +1241,7 @@ fn try_reuse_base_unit_file(
             size: item.size,
             crc32c: base_ref.crc32c,
             storage: BackupFileStorage::Reference,
-            origin_location: Some(base_path.to_string_lossy().into_owned()),
+            origin_location: Some(canonical_base.to_string_lossy().into_owned()),
             origin_key: None,
             remote_bucket_root: None,
         }));
@@ -1281,13 +1278,10 @@ fn try_reuse_base_snapshot(
         let Some(base_path) = &base_snap.local_abs_path else {
             return Ok(None);
         };
-        let Ok(meta) = fs::symlink_metadata(base_path) else {
+        let Some(canonical_base) = dest.validate_local_base_file(base_path, base_snap.size) else {
             return Ok(None);
         };
-        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() != base_snap.size {
-            return Ok(None);
-        }
-        if dest.try_hardlink_from(base_path, backup_path)? {
+        if dest.try_hardlink_from(&canonical_base, backup_path)? {
             return Ok(Some(BackupSnapshotFileEntry {
                 backup_path: backup_path.to_owned(),
                 size: base_snap.size,
@@ -1309,7 +1303,7 @@ fn try_reuse_base_snapshot(
             sequence,
             compression: base_snap.compression.clone(),
             storage: BackupFileStorage::Reference,
-            origin_location: Some(base_path.to_string_lossy().into_owned()),
+            origin_location: Some(canonical_base.to_string_lossy().into_owned()),
             origin_key: None,
             remote_bucket_root: None,
         }));

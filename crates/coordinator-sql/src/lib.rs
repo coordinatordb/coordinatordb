@@ -53,8 +53,8 @@ pub use normalized::{
 pub use parser::{highlight_keywords, parse_backup_destination_text, parse_qualified_name_text};
 pub use redact::{redact_backup_destination, redact_sql_secrets};
 pub use rewrite::{
-    collect_select_table_refs, rewrite_proc_block_database, rewrite_qname_database,
-    rewrite_select_database, rewrite_trigger_actions_database,
+    collect_select_table_refs, rewrite_expr_database, rewrite_proc_block_database,
+    rewrite_qname_database, rewrite_select_database, rewrite_trigger_actions_database,
 };
 pub use token::{
     LossyTokens, ParamToken, QuoteKind, Token, TokenKind, is_ident_continue, is_ident_start,

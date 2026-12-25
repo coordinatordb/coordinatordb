@@ -87,10 +87,7 @@ pub(crate) fn build<'e>(
                 && let Some(input_schema) = plan_schema(&window.input, env)?
                 && let Some(bound) =
                     super::window::top_n::row_number_filter_bound(predicate, input_schema.len())
-            {
-                let top_scope =
-                    begin_fast("WindowTopN", format!("per_partition: {bound}"), input, env);
-                let cursor = super::window::top_n::block_window_top_n(
+                && let Some(cursor) = super::window::top_n::block_window_top_n(
                     window,
                     env,
                     input_schema,
@@ -99,7 +96,10 @@ pub(crate) fn build<'e>(
                         partition_limit: None,
                         required: None,
                     },
-                );
+                )?
+            {
+                let top_scope =
+                    begin_fast("WindowTopN", format!("per_partition: {bound}"), input, env);
                 let cursor = finish_block(cursor, env, top_scope);
                 return Ok(Some(finish_block(
                     Box::new(BlockFilter {
@@ -126,11 +126,8 @@ pub(crate) fn build<'e>(
                 && let Some(bound) =
                     super::window::top_n::row_number_filter_bound(predicate, win_reg)
             {
-                let proj_scope = begin_node(input, env);
-                let top_scope =
-                    begin_fast("WindowTopN", format!("per_partition: {bound}"), source, env);
                 let required = window_required_columns(window, exprs, input_schema.len());
-                let cursor = super::window::top_n::block_window_top_n(
+                if let Some(cursor) = super::window::top_n::block_window_top_n(
                     window,
                     env,
                     input_schema,
@@ -139,28 +136,32 @@ pub(crate) fn build<'e>(
                         partition_limit: None,
                         required: Some(required),
                     },
-                );
-                let cursor = finish_block(cursor, env, top_scope);
-                let projected = finish_block(
-                    Box::new(BlockProject {
-                        input: cursor,
-                        exprs,
-                        types,
+                )? {
+                    let proj_scope = begin_node(input, env);
+                    let top_scope =
+                        begin_fast("WindowTopN", format!("per_partition: {bound}"), source, env);
+                    let cursor = finish_block(cursor, env, top_scope);
+                    let projected = finish_block(
+                        Box::new(BlockProject {
+                            input: cursor,
+                            exprs,
+                            types,
+                            env,
+                            schema: Arc::new(BlockSchema::new(types.to_vec())),
+                        }),
                         env,
-                        schema: Arc::new(BlockSchema::new(types.to_vec())),
-                    }),
-                    env,
-                    proj_scope,
-                );
-                return Ok(Some(finish_block(
-                    Box::new(BlockFilter {
-                        input: projected,
-                        predicate,
+                        proj_scope,
+                    );
+                    return Ok(Some(finish_block(
+                        Box::new(BlockFilter {
+                            input: projected,
+                            predicate,
+                            env,
+                        }),
                         env,
-                    }),
-                    env,
-                    filter_scope,
-                )));
+                        filter_scope,
+                    )));
+                }
             }
             if let PlanNode::SortingKeyScan(scan) = input.as_ref()
                 && scan.prewhere.is_none()
@@ -524,26 +525,26 @@ pub(crate) fn build<'e>(
                         input_schema.len(),
                     )
                 {
-                    let proj_scope = begin_node(input, env);
-                    let top_scope = begin_fast("WindowTopN", "", source, env);
                     top_n.required =
                         Some(window_required_columns(window, exprs, input_schema.len()));
-                    let inner = finish_block(
-                        super::window::top_n::block_window_top_n(window, env, input_schema, top_n),
-                        env,
-                        top_scope,
-                    );
-                    return Ok(Some(finish_block(
-                        Box::new(BlockProject {
-                            input: inner,
-                            exprs,
-                            types,
+                    if let Some(top_cursor) =
+                        super::window::top_n::block_window_top_n(window, env, input_schema, top_n)?
+                    {
+                        let proj_scope = begin_node(input, env);
+                        let top_scope = begin_fast("WindowTopN", "", source, env);
+                        let inner = finish_block(top_cursor, env, top_scope);
+                        return Ok(Some(finish_block(
+                            Box::new(BlockProject {
+                                input: inner,
+                                exprs,
+                                types,
+                                env,
+                                schema: Arc::new(BlockSchema::new(types.to_vec())),
+                            }),
                             env,
-                            schema: Arc::new(BlockSchema::new(types.to_vec())),
-                        }),
-                        env,
-                        proj_scope,
-                    )));
+                            proj_scope,
+                        )));
+                    }
                 }
                 if let Some(order) = super::window::ordered_window(window, &mapped, retain) {
                     let proj_scope = begin_node(input, env);
@@ -577,13 +578,11 @@ pub(crate) fn build<'e>(
                     retain,
                     input_schema.len(),
                 )
+                && let Some(top_cursor) =
+                    super::window::top_n::block_window_top_n(window, env, input_schema, top_n)?
             {
                 let fp = begin_fast("WindowTopN", "", node, env);
-                return Ok(Some(finish_block(
-                    super::window::top_n::block_window_top_n(window, env, input_schema, top_n),
-                    env,
-                    fp,
-                )));
+                return Ok(Some(finish_block(top_cursor, env, fp)));
             }
             // Fuse `Sort(partition, rn ASC LIMIT N) -> [Project ->] Filter(rn <= K) -> [Project ->] Window(ROW_NUMBER())`
             // into one streaming bounded Top-N pass with both per-partition and global partition cutoffs.
@@ -1877,8 +1876,11 @@ fn try_fused_sort_filter_window_top_n<'e>(
     } else if let Some(&(exprs, _)) = outer_projs.last() {
         top_n.required = Some(window_required_columns(window, exprs, input_schema.len()));
     }
-    let mut cursor: Box<dyn BlockCursor + 'e> =
-        super::window::top_n::block_window_top_n(window, env, input_schema, top_n);
+    let Some(mut cursor) =
+        super::window::top_n::block_window_top_n(window, env, input_schema, top_n)?
+    else {
+        return Ok(None);
+    };
     for (exprs, types) in inner_projs.into_iter().rev() {
         cursor = Box::new(BlockProject {
             input: cursor,

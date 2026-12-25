@@ -200,11 +200,11 @@ pub(super) fn block_lateral_join<'e>(
     };
     let left_width = left_schema.types().len();
     let mut types = left_schema.types().to_vec();
-    for ty in &lj.right_types {
-        if lj.right_fill.is_empty() {
-            types.push(ty.clone());
-        } else {
+    for (i, ty) in lj.right_types.iter().enumerate() {
+        if lj.right_fill.get(i).is_some_and(Value::is_null) {
             types.push(ty.make_nullable());
+        } else {
+            types.push(ty.clone());
         }
     }
     let schema = Arc::new(BlockSchema::new(types));

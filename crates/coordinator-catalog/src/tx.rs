@@ -1426,9 +1426,20 @@ impl AtomicCatalog {
         }
         let uuid = create.uuid.map_or_else(new_uuid, Ok)?;
         let definition = SequenceDef::from_create_ast(create, uuid)?;
-        self.reserve_staged_uuid(overlay, &snapshot, uuid)?;
-        self.files
-            .assign_path_owner(&table_data_path(uuid), &encode_filename(&database))?;
+        let prev_staged_len = overlay.staged_uuids.len();
+        if let Err(err) = self
+            .reserve_staged_uuid(overlay, &snapshot, uuid)
+            .and_then(|()| {
+                self.files
+                    .assign_path_owner(&table_data_path(uuid), &encode_filename(&database))
+            })
+        {
+            if overlay.staged_uuids.len() > prev_staged_len {
+                self.release_staged_uuids(&overlay.staged_uuids[prev_staged_len..]);
+                overlay.staged_uuids.truncate(prev_staged_len);
+            }
+            return Err(err);
+        }
         let key = (db, definition.name.to_ascii_lowercase());
         Arc::make_mut(&mut overlay.tx_state)
             .sequences
@@ -2244,10 +2255,21 @@ impl AtomicCatalog {
                 &mut plan,
                 |seq_uuid| self.validate_new_uuid(&snapshot, seq_uuid),
             )?;
+        let prev_staged_len = overlay.staged_uuids.len();
         for seq in &added_sequences {
-            self.reserve_staged_uuid(overlay, &snapshot, seq.uuid)?;
-            self.files
-                .assign_path_owner(&table_data_path(seq.uuid), &encode_filename(&database))?;
+            if let Err(err) = self
+                .reserve_staged_uuid(overlay, &snapshot, seq.uuid)
+                .and_then(|()| {
+                    self.files
+                        .assign_path_owner(&table_data_path(seq.uuid), &encode_filename(&database))
+                })
+            {
+                if overlay.staged_uuids.len() > prev_staged_len {
+                    self.release_staged_uuids(&overlay.staged_uuids[prev_staged_len..]);
+                    overlay.staged_uuids.truncate(prev_staged_len);
+                }
+                return Err(err);
+            }
         }
         for seq in &dropped_sequences {
             if let Some((_, base_seq)) = overlay.base_state.sequences.by_uuid(seq.uuid) {
@@ -2357,6 +2379,7 @@ impl AtomicCatalog {
             if drop_obj.kind == StagedDropKind::Table {
                 crate::constraints::check_parent_available(&final_snapshot, drop_obj.uuid)?;
                 crate::constraints::check_source_available(&final_snapshot, drop_obj.uuid)?;
+                crate::constraints::check_mv_target_available(&final_snapshot, drop_obj.uuid)?;
             }
         }
 
@@ -2531,6 +2554,57 @@ impl AtomicCatalog {
                         "Transaction conflicted with a concurrent DDL change on database {name}"
                     ),
                 ));
+            }
+        }
+        // 2b. Every database referenced by this tx must not have been concurrently dropped,
+        // and any database dropped by this tx must not have concurrent object additions/changes.
+        for &db in &overlay.touched_databases {
+            let in_base = overlay.base_state.database_ids.contains_key(&db);
+            if !in_base {
+                continue;
+            }
+            let in_tx = overlay.tx_state.database_ids.contains_key(&db);
+            let in_live = live.state.database_ids.contains_key(&db);
+            if in_tx && !in_live {
+                return Err(Error::new(
+                    ErrorCode::TransactionConflict,
+                    "Transaction conflicted with a concurrent DROP DATABASE",
+                ));
+            }
+            if !in_tx {
+                if !in_live {
+                    return Err(Error::new(
+                        ErrorCode::TransactionConflict,
+                        "Transaction conflicted with a concurrent DROP DATABASE",
+                    ));
+                }
+                let tables_changed = overlay.base_state.tables.identities.get(&db)
+                    != live.state.tables.identities.get(&db);
+                let views_changed = overlay.base_state.views.identities.get(&db)
+                    != live.state.views.identities.get(&db);
+                let mvs_changed = overlay.base_state.materialized_views.identities.get(&db)
+                    != live.state.materialized_views.identities.get(&db);
+                let dicts_changed = overlay.base_state.dictionaries.identities.get(&db)
+                    != live.state.dictionaries.identities.get(&db);
+                let seqs_changed = overlay.base_state.sequences.identities.get(&db)
+                    != live.state.sequences.identities.get(&db);
+                let trigs_changed = overlay.base_state.triggers.identities.get(&db)
+                    != live.state.triggers.identities.get(&db);
+                let procs_changed = overlay.base_state.procedures.identities.get(&db)
+                    != live.state.procedures.identities.get(&db);
+                if tables_changed
+                    || views_changed
+                    || mvs_changed
+                    || dicts_changed
+                    || seqs_changed
+                    || trigs_changed
+                    || procs_changed
+                {
+                    return Err(Error::new(
+                        ErrorCode::TransactionConflict,
+                        "Transaction conflicted with a concurrent DDL change inside dropped database",
+                    ));
+                }
             }
         }
         // 3. Every touched `(db, name)` object slot must match base_state in live.state.
@@ -3131,9 +3205,33 @@ impl AtomicCatalog {
             }
         }
 
-        // 7. Write new dictionaries.
+        // 7. Write new or modified dictionaries (e.g., source table renamed) and remove old paths.
+        for ((db, _), dict) in before.dictionaries.iter() {
+            if let Some((new_db, new_dict)) = after.dictionaries.by_uuid(dict.uuid) {
+                let old_path =
+                    dictionary_path(&db_name_of(before, *db).unwrap_or_default(), &dict.name);
+                let new_path = dictionary_path(
+                    &db_name_of(after, new_db).unwrap_or_default(),
+                    &new_dict.name,
+                );
+                if old_path != new_path {
+                    ops.push(CatalogFileOp::RemoveFile { path: old_path });
+                }
+            }
+        }
         for ((db, _), dict) in after.dictionaries.iter() {
-            if before.dictionaries.by_uuid(dict.uuid).is_none() {
+            let unchanged =
+                before
+                    .dictionaries
+                    .by_uuid(dict.uuid)
+                    .is_some_and(|(old_db, old_dict)| {
+                        old_db == *db
+                            && old_dict.name == dict.name
+                            && old_dict.source == dict.source
+                            && old_dict.source_uuid == dict.source_uuid
+                            && old_dict.key == dict.key
+                    });
+            if !unchanged {
                 let db_name = db_name_of(after, *db).unwrap_or_default();
                 let create = CreateDictionary {
                     if_not_exists: false,
@@ -3153,7 +3251,20 @@ impl AtomicCatalog {
             }
         }
 
-        // 7b. Write new or modified sequences.
+        // 7b. Write new or modified sequences (and remove old paths on rename with same UUID).
+        for ((db, _), seq) in before.sequences.iter() {
+            if let Some((new_db, new_seq)) = after.sequences.by_uuid(seq.uuid) {
+                let old_path =
+                    sequence_path(&db_name_of(before, *db).unwrap_or_default(), &seq.name);
+                let new_path = sequence_path(
+                    &db_name_of(after, new_db).unwrap_or_default(),
+                    &new_seq.name,
+                );
+                if old_path != new_path {
+                    ops.push(CatalogFileOp::RemoveFile { path: old_path });
+                }
+            }
+        }
         for ((db, _), seq) in after.sequences.iter() {
             let unchanged = before
                 .sequences

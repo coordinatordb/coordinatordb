@@ -1287,7 +1287,7 @@ impl NodeCoordinator {
                         settings,
                     )
                     .and_then(collect_local_stream),
-                RoutePlan::InsertFunctionDistributed => {
+                RoutePlan::InsertFunctionDistributed | RoutePlan::LocalWithDistributedReads => {
                     self.run_select_distributed(local, &current_db, stmt_sql, settings)
                 }
                 RoutePlan::InsertObjectCluster { call, insert } => {
@@ -1526,7 +1526,7 @@ impl NodeCoordinator {
                     stmt_sql,
                     settings,
                 ),
-            RoutePlan::InsertFunctionDistributed => self
+            RoutePlan::InsertFunctionDistributed | RoutePlan::LocalWithDistributedReads => self
                 .run_select_distributed(local, &current_db, stmt_sql, settings)
                 .map(|res| Box::new(ChunkedResultStream::new(res)) as Box<dyn LocalBlockStream>),
             RoutePlan::InsertObjectCluster { call, insert } => self
@@ -2644,6 +2644,7 @@ impl NodeCoordinator {
             | RoutePlan::InsertValues { .. }
             | RoutePlan::InsertSelect { .. }
             | RoutePlan::InsertFunctionDistributed
+            | RoutePlan::LocalWithDistributedReads
             | RoutePlan::InsertObjectCluster { .. } => {
                 let exec_start = Instant::now();
                 let res = self.execute_query(local, inner_sql, settings)?;
@@ -3250,16 +3251,28 @@ impl NodeCoordinator {
         };
 
         let local_res = local.query_local(&local_sql, settings);
+        let mut remote_err: Option<Error> = None;
         if let Some(pending) = pending {
             for outcome in pending.wait() {
-                if let Err(err) = outcome.result
-                    && self.config.on_node_error == OnNodeError::Fail
-                {
-                    return Err(err);
+                if let Err(err) = outcome.result {
+                    if !is_transport_error(&err) || self.config.on_node_error == OnNodeError::Fail {
+                        if remote_err.is_none() {
+                            remote_err = Some(err);
+                        }
+                    } else {
+                        self.log(
+                            ClusterLogLevel::Warning,
+                            &format!("Remote shard cluster object export failed (skipped): {err}"),
+                        );
+                    }
                 }
             }
         }
-        local_res
+        let local_ok = local_res?;
+        if let Some(err) = remote_err {
+            return Err(err);
+        }
+        Ok(local_ok)
     }
 
     /**
@@ -3835,7 +3848,7 @@ impl NodeCoordinator {
                 "SET TRANSACTION can only be used in transaction blocks.",
             ));
         };
-        self.dtx_manager.set_mode(gtx_id, mode)?;
+        self.dtx_manager.validate_set_mode(gtx_id, mode)?;
         let Some(rec) = self.dtx_manager.get(gtx_id) else {
             return Err(Error::new(
                 ErrorCode::InvalidTransactionState,
@@ -3846,16 +3859,16 @@ impl NodeCoordinator {
             TransactionMode::ReadWrite => "SET TRANSACTION READ WRITE",
             TransactionMode::ReadOnly => "SET TRANSACTION READ ONLY",
         };
-        let remote_endpoints = rec.enlisted_remote_endpoints();
-        let pending = if remote_endpoints.is_empty() {
+        let remote_members = rec.enlisted_remote_members();
+        let pending = if remote_members.is_empty() {
             None
         } else {
             let current_db = local.current_database().to_owned();
-            let tasks: Vec<_> = remote_endpoints
-                .into_iter()
-                .map(|ep| {
+            let tasks: Vec<_> = remote_members
+                .iter()
+                .map(|m| {
                     (
-                        ep,
+                        m.endpoint.clone(),
                         gtx_id,
                         current_db.clone(),
                         sql.to_owned(),
@@ -3867,16 +3880,26 @@ impl NodeCoordinator {
         };
         let local_res = local.query_local(sql, settings);
         let remote_results = pending.map(|p| p.wait()).unwrap_or_default();
+        let mut first_remote_err: Option<Error> = None;
+        for (member, res) in remote_members.iter().zip(remote_results) {
+            if let Err(err) = res {
+                if is_transport_error(&err) {
+                    self.mark_remote_offline(member, &err);
+                }
+                if first_remote_err.is_none() {
+                    first_remote_err = Some(err);
+                }
+            }
+        }
         if let Err(err) = local_res {
             self.mark_dtx_aborted(local, gtx_id);
             return Err(err);
         }
-        for res in remote_results {
-            if let Err(err) = res {
-                self.mark_dtx_aborted(local, gtx_id);
-                return Err(err);
-            }
+        if let Some(err) = first_remote_err {
+            self.mark_dtx_aborted(local, gtx_id);
+            return Err(err);
         }
+        self.dtx_manager.set_mode(gtx_id, mode)?;
         Ok(())
     }
 
@@ -3888,7 +3911,7 @@ impl NodeCoordinator {
                 "SAVEPOINT can only be used in transaction blocks.",
             ));
         };
-        self.dtx_manager.push_savepoint(gtx_id, name)?;
+        self.dtx_manager.validate_push_savepoint(gtx_id)?;
         let Some(rec) = self.dtx_manager.get(gtx_id) else {
             return Err(Error::new(
                 ErrorCode::InvalidTransactionState,
@@ -3896,10 +3919,12 @@ impl NodeCoordinator {
             ));
         };
         let sp_sql = format!("SAVEPOINT {}", coordinator_sql::quote_identifier(name));
-        let remote_endpoints = rec.enlisted_remote_endpoints();
-        let pending = if remote_endpoints.is_empty() {
+        let remote_members = rec.enlisted_remote_members();
+        let pending = if remote_members.is_empty() {
             None
         } else {
+            let remote_endpoints: Vec<_> =
+                remote_members.iter().map(|m| m.endpoint.clone()).collect();
             Some(Arc::clone(&self.transport).start_tx_savepoint_many(
                 remote_endpoints,
                 gtx_id,
@@ -3909,16 +3934,26 @@ impl NodeCoordinator {
         };
         let local_res = local.query_local(&sp_sql, &[]);
         let remote_results = pending.map(|p| p.wait()).unwrap_or_default();
+        let mut first_remote_err: Option<Error> = None;
+        for (member, res) in remote_members.iter().zip(remote_results) {
+            if let Err(err) = res {
+                if is_transport_error(&err) {
+                    self.mark_remote_offline(member, &err);
+                }
+                if first_remote_err.is_none() {
+                    first_remote_err = Some(err);
+                }
+            }
+        }
         if let Err(err) = local_res {
             self.mark_dtx_aborted(local, gtx_id);
             return Err(err);
         }
-        for res in remote_results {
-            if let Err(err) = res {
-                self.mark_dtx_aborted(local, gtx_id);
-                return Err(err);
-            }
+        if let Some(err) = first_remote_err {
+            self.mark_dtx_aborted(local, gtx_id);
+            return Err(err);
         }
+        self.dtx_manager.push_savepoint(gtx_id, name)?;
         Ok(())
     }
 
@@ -3934,7 +3969,8 @@ impl NodeCoordinator {
                 "ROLLBACK TO SAVEPOINT can only be used in transaction blocks.",
             ));
         };
-        self.dtx_manager.rollback_to_savepoint(gtx_id, name)?;
+        self.dtx_manager
+            .validate_rollback_to_savepoint(gtx_id, name)?;
         let Some(rec) = self.dtx_manager.get(gtx_id) else {
             return Err(Error::new(
                 ErrorCode::InvalidTransactionState,
@@ -3945,10 +3981,12 @@ impl NodeCoordinator {
             "ROLLBACK TO SAVEPOINT {}",
             coordinator_sql::quote_identifier(name)
         );
-        let remote_endpoints = rec.enlisted_remote_endpoints();
-        let pending = if remote_endpoints.is_empty() {
+        let remote_members = rec.enlisted_remote_members();
+        let pending = if remote_members.is_empty() {
             None
         } else {
+            let remote_endpoints: Vec<_> =
+                remote_members.iter().map(|m| m.endpoint.clone()).collect();
             Some(Arc::clone(&self.transport).start_tx_savepoint_many(
                 remote_endpoints,
                 gtx_id,
@@ -3958,16 +3996,26 @@ impl NodeCoordinator {
         };
         let local_res = local.query_local(&sp_sql, &[]);
         let remote_results = pending.map(|p| p.wait()).unwrap_or_default();
+        let mut first_remote_err: Option<Error> = None;
+        for (member, res) in remote_members.iter().zip(remote_results) {
+            if let Err(err) = res {
+                if is_transport_error(&err) {
+                    self.mark_remote_offline(member, &err);
+                }
+                if first_remote_err.is_none() {
+                    first_remote_err = Some(err);
+                }
+            }
+        }
         if let Err(err) = local_res {
             self.mark_dtx_aborted(local, gtx_id);
             return Err(err);
         }
-        for res in remote_results {
-            if let Err(err) = res {
-                self.mark_dtx_aborted(local, gtx_id);
-                return Err(err);
-            }
+        if let Some(err) = first_remote_err {
+            self.mark_dtx_aborted(local, gtx_id);
+            return Err(err);
         }
+        self.dtx_manager.rollback_to_savepoint(gtx_id, name)?;
         Ok(())
     }
 
@@ -3983,7 +4031,7 @@ impl NodeCoordinator {
                 "RELEASE SAVEPOINT can only be used in transaction blocks.",
             ));
         };
-        self.dtx_manager.release_savepoint(gtx_id, name)?;
+        self.dtx_manager.validate_release_savepoint(gtx_id, name)?;
         let Some(rec) = self.dtx_manager.get(gtx_id) else {
             return Err(Error::new(
                 ErrorCode::InvalidTransactionState,
@@ -3994,10 +4042,12 @@ impl NodeCoordinator {
             "RELEASE SAVEPOINT {}",
             coordinator_sql::quote_identifier(name)
         );
-        let remote_endpoints = rec.enlisted_remote_endpoints();
-        let pending = if remote_endpoints.is_empty() {
+        let remote_members = rec.enlisted_remote_members();
+        let pending = if remote_members.is_empty() {
             None
         } else {
+            let remote_endpoints: Vec<_> =
+                remote_members.iter().map(|m| m.endpoint.clone()).collect();
             Some(Arc::clone(&self.transport).start_tx_savepoint_many(
                 remote_endpoints,
                 gtx_id,
@@ -4007,16 +4057,26 @@ impl NodeCoordinator {
         };
         let local_res = local.query_local(&sp_sql, &[]);
         let remote_results = pending.map(|p| p.wait()).unwrap_or_default();
+        let mut first_remote_err: Option<Error> = None;
+        for (member, res) in remote_members.iter().zip(remote_results) {
+            if let Err(err) = res {
+                if is_transport_error(&err) {
+                    self.mark_remote_offline(member, &err);
+                }
+                if first_remote_err.is_none() {
+                    first_remote_err = Some(err);
+                }
+            }
+        }
         if let Err(err) = local_res {
             self.mark_dtx_aborted(local, gtx_id);
             return Err(err);
         }
-        for res in remote_results {
-            if let Err(err) = res {
-                self.mark_dtx_aborted(local, gtx_id);
-                return Err(err);
-            }
+        if let Some(err) = first_remote_err {
+            self.mark_dtx_aborted(local, gtx_id);
+            return Err(err);
         }
+        self.dtx_manager.release_savepoint(gtx_id, name)?;
         Ok(())
     }
 
@@ -4102,7 +4162,14 @@ impl NodeCoordinator {
             local.abort_prepared_tx();
             local.set_active_dtx_id(None);
             let commit_res = if let Some(ep) = dirty_remote.first() {
-                self.transport.tx_commit(ep, gtx_id)
+                let res = self.transport.tx_commit(ep, gtx_id);
+                if let Err(ref err) = res
+                    && is_transport_error(err)
+                    && let Some(member) = rec.find_pinned_remote(&ep.id)
+                {
+                    self.mark_remote_offline(&member, err);
+                }
+                res
             } else {
                 Ok(())
             };

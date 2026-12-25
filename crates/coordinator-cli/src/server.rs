@@ -1652,7 +1652,7 @@ async fn greet_async(
             match authentication {
                 Err(error) => error,
                 Ok(()) => {
-                    if (is_metastore || is_replication)
+                    if (local_only || is_metastore || is_replication)
                         && !authenticated_as_node
                         && !users.is_empty()
                         && !users.statement_allowed(user, Privilege::System, "system", "*")
@@ -1660,7 +1660,7 @@ async fn greet_async(
                         auth_counters.record_native_failure();
                         Error::new(
                             ErrorCode::AccessDenied,
-                            "Inter-node metastore/replication session requires node secret or SYSTEM privilege",
+                            "Inter-node session requires node secret or SYSTEM privilege",
                         )
                     } else if is_metastore {
                         if let Some(host) = metastore {
@@ -1729,12 +1729,24 @@ async fn greet_async(
                             .unwrap_or_else(|_| Err(Error::internal("session open task failed")));
                         match opened {
                             Ok(db) => {
-                                write_frame_with_limit_async(
-                                    stream,
-                                    &hello_response(VERSION, &current, max_message_size as u32),
-                                    max_message_size,
+                                match tokio::time::timeout(
+                                    HELLO_TIMEOUT,
+                                    write_frame_with_limit_async(
+                                        stream,
+                                        &hello_response(VERSION, &current, max_message_size as u32),
+                                        max_message_size,
+                                    ),
                                 )
-                                .await?;
+                                .await
+                                {
+                                    Ok(res) => res?,
+                                    Err(_) => {
+                                        return Err(Error::new(
+                                            ErrorCode::TimeoutExceeded,
+                                            "HELLO reply write timed out",
+                                        ));
+                                    }
+                                }
                                 let connection =
                                     addresses.and_then(|(peer_address, local_address)| {
                                         connections.register(
@@ -1801,12 +1813,24 @@ async fn greet_async(
         Ok(_) => Error::new(ErrorCode::ProtocolError, "expected a hello request"),
         Err(error) => error,
     };
-    write_frame_with_limit_async(
-        stream,
-        &refuse(peer, &refusal, max_message_size),
-        max_message_size,
+    match tokio::time::timeout(
+        HELLO_TIMEOUT,
+        write_frame_with_limit_async(
+            stream,
+            &refuse(peer, &refusal, max_message_size),
+            max_message_size,
+        ),
     )
-    .await?;
+    .await
+    {
+        Ok(res) => res?,
+        Err(_) => {
+            return Err(Error::new(
+                ErrorCode::TimeoutExceeded,
+                "HELLO refusal write timed out",
+            ));
+        }
+    }
     Ok(None)
 }
 
@@ -3952,7 +3976,8 @@ fn run_query(
         .map(|connection| connection.start_query(id));
     db.begin_query(id, process_client.clone(), cancellation);
     // Only the log drops the trailing whitespace; the engine runs the SQL as sent.
-    let logged = sql.trim_end();
+    let logged = coordinator_sql::redact_sql_secrets(sql.trim_end());
+    let logged = logged.as_ref();
     EXECUTE_QUERY.write(
         Level::Debug,
         Some(&id),
@@ -4095,7 +4120,8 @@ fn run_query_params(
         .as_ref()
         .map(|connection| connection.start_query(id));
     db.begin_query(id, process_client.clone(), cancellation);
-    let logged = sql.trim_end();
+    let logged = coordinator_sql::redact_sql_secrets(sql.trim_end());
+    let logged = logged.as_ref();
     EXECUTE_QUERY.write(
         Level::Debug,
         Some(&id),
@@ -4351,7 +4377,8 @@ fn run_query_stream(
         .as_ref()
         .map(|connection| connection.start_query(id));
     db.begin_query(id, process_client.clone(), cancellation);
-    let logged = sql.trim_end();
+    let logged = coordinator_sql::redact_sql_secrets(sql.trim_end());
+    let logged = logged.as_ref();
     EXECUTE_QUERY.write(
         Level::Debug,
         Some(&id),

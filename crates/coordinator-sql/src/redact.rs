@@ -114,6 +114,19 @@ pub fn redact_sql_secrets(sql: &str) -> Cow<'_, str> {
             at_stmt_start = false;
         }
 
+        // Recognize `BACKUP/RESTORE {TABLE|DATABASE|ALL}` even when preceded by log prefixes,
+        // error wrappers (`(in query: BACKUP ...)`), or procedure/`DO` block wrappers.
+        if !in_backup_or_restore
+            && i + 1 < tokens.len()
+            && is_unquoted_ident_eq_any(sql, &tokens[i], &["backup", "restore"])
+            && matches!(
+                tokens[i + 1].kind,
+                TokenKind::Keyword(Keyword::Table | Keyword::Database | Keyword::All)
+            )
+        {
+            in_backup_or_restore = true;
+        }
+
         // 1. Named `secret_access_key = '...'` and `session_token = '...'` assignments.
         if i + 2 < tokens.len()
             && matches!(tokens[i + 1].kind, TokenKind::Eq)

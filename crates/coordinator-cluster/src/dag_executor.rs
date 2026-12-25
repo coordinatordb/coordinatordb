@@ -302,6 +302,7 @@ pub(crate) struct PreparedDagRoot {
     dag_config: DagPlanConfig,
     sql: String,
     params: QueryParams,
+    gtx_id: Option<u128>,
     remote_streams: Vec<(Arc<RemoteMember>, Box<dyn RemoteResultStream>)>,
     remote_endpoints: Vec<NodeEndpoint>,
     prepared_inboxes: bool,
@@ -707,7 +708,11 @@ impl NodeCoordinator {
                 rows: vec![vec![Value::string(text)]],
             });
         }
-        let workers = self.live_remote_workers()?;
+        let workers = if let Some(gtx) = local.active_dtx_id() {
+            self.dtx_pinned_workers(gtx)?
+        } else {
+            self.live_remote_workers()?
+        };
         let params = QueryParams::empty();
         let cluster_stats =
             self.collect_cluster_stats_for_sql(local, select_sql, settings, &params, &workers)?;
@@ -1247,7 +1252,12 @@ impl NodeCoordinator {
                 let mut sources: Vec<Box<dyn LocalBlockStream + '_>> =
                     Vec::with_capacity(1 + remote_streams.len());
                 sources.push(measured_local);
-                let on_node_error = self.config().on_node_error;
+                // Inside an active distributed transaction, never silently skip a failed shard.
+                let on_node_error = if gtx_id.is_some() {
+                    OnNodeError::Fail
+                } else {
+                    self.config().on_node_error
+                };
                 for (member, rstream, open_ns) in remote_streams {
                     let counters = SharedShardCounters::new(member.shard_id.clone(), open_ns);
                     all_counters.push(Arc::clone(&counters));
@@ -1682,6 +1692,7 @@ impl NodeCoordinator {
             dag_config,
             sql: stmt_sql.to_owned(),
             params,
+            gtx_id,
             remote_streams,
             remote_endpoints,
             prepared_inboxes: needs_exchange,
@@ -1786,7 +1797,12 @@ impl NodeCoordinator {
         let mut sources: Vec<Box<dyn LocalBlockStream + 'a>> =
             Vec::with_capacity(1 + root.remote_streams.len());
         sources.push(local_stream);
-        let on_node_error = self.config().on_node_error;
+        // Inside an active distributed transaction, never silently skip a failed shard.
+        let on_node_error = if root.gtx_id.is_some() {
+            OnNodeError::Fail
+        } else {
+            self.config().on_node_error
+        };
         for (member, rstream) in root.remote_streams {
             let transport_cb = Arc::clone(self.transport());
             let member_cb = Arc::clone(&member);

@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::sync::{Arc, RwLock};
+use url::{Host, Url};
 
 use coordinator_files::{
     DEFAULT_MULTIPART_CHUNK_SIZE, DEFAULT_OBJECT_MAX_CONCURRENCY, DEFAULT_OBJECT_MAX_RETRIES,
@@ -303,28 +304,42 @@ impl ObjectConnectionRegistry {
             validate_inline_endpoint(ep, params.allow_http, self.block_private_networks)?;
         }
         let backend = match params.kind {
-            ObjectStoreKind::S3 => ObjectBackend::from_inline_s3(
-                &params.bucket,
-                &params.region,
-                params.endpoint.as_deref(),
-                params.force_path_style,
-                params.allow_http,
-                params.access_key_id.clone(),
-                params.secret_access_key.clone(),
-                params.session_token.clone(),
-                params.nosign,
-                params.request_timeout_ms,
-                params.max_retries,
-                params.multipart_chunk_size,
-                params.max_concurrency,
-                self.runtime()?,
-            )?,
+            ObjectStoreKind::S3 => {
+                validate_inline_bucket(&params.bucket)?;
+                validate_inline_region(&params.region)?;
+                ObjectBackend::from_inline_s3(
+                    &params.bucket,
+                    &params.region,
+                    params.endpoint.as_deref(),
+                    params.force_path_style,
+                    params.allow_http,
+                    params.access_key_id.clone(),
+                    params.secret_access_key.clone(),
+                    params.session_token.clone(),
+                    params.nosign,
+                    params.request_timeout_ms,
+                    params.max_retries,
+                    params.multipart_chunk_size,
+                    params.max_concurrency,
+                    self.runtime()?,
+                )?
+            }
             ObjectStoreKind::R2 => {
-                if params.account_id.trim().is_empty() && params.endpoint.is_none() {
-                    return Err(Error::new(
-                        ErrorCode::InvalidArgument,
-                        "r2() with an inline r2:// URL requires SETTINGS account_id = '...'",
-                    ));
+                validate_inline_bucket(&params.bucket)?;
+                if params.endpoint.is_none() {
+                    if params.account_id.trim().is_empty() {
+                        return Err(Error::new(
+                            ErrorCode::InvalidArgument,
+                            "r2() with an inline r2:// URL requires SETTINGS account_id = '...'",
+                        ));
+                    }
+                    validate_r2_account_id(&params.account_id)?;
+                    let resolved = params.jurisdiction.endpoint_url(&params.account_id);
+                    validate_inline_endpoint(
+                        &resolved,
+                        params.allow_http,
+                        self.block_private_networks,
+                    )?;
                 }
                 ObjectBackend::from_inline_r2(
                     &params.bucket,
@@ -354,9 +369,60 @@ impl ObjectConnectionRegistry {
     }
 }
 
+fn validate_inline_bucket(bucket: &str) -> Result<()> {
+    if bucket.is_empty()
+        || bucket.bytes().any(|b| {
+            b.is_ascii_control()
+                || b.is_ascii_whitespace()
+                || matches!(b, b'/' | b'\\' | b'?' | b'#' | b'@' | b':')
+        })
+    {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            format!("Invalid object storage bucket name {bucket:?}"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_inline_region(region: &str) -> Result<()> {
+    if region.is_empty()
+        || !region
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            format!("Invalid object storage region {region:?}"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_r2_account_id(account_id: &str) -> Result<()> {
+    if account_id.is_empty()
+        || account_id.len() > 63
+        || account_id.starts_with('-')
+        || account_id.ends_with('-')
+        || !account_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            format!("Invalid Cloudflare R2 account_id {account_id:?}: must be a single DNS label"),
+        ));
+    }
+    Ok(())
+}
+
 /**
  * Validate an inline SQL object-storage endpoint against SSRF rules (always blocks link-local
  * and cloud metadata ranges; in server mode also blocks loopback, RFC1918, CGNAT, and ULA).
+ *
+ * Uses WHATWG `url::Url` parsing (matching the underlying HTTP client) so parser differentials
+ * such as `?@`, `#@`, backslash separators, and non-canonical IPv4 encodings cannot bypass
+ * host and IP checks.
  */
 pub fn validate_inline_endpoint(
     endpoint: &str,
@@ -364,12 +430,13 @@ pub fn validate_inline_endpoint(
     block_private_networks: bool,
 ) -> Result<()> {
     let trimmed = endpoint.trim();
-    let (scheme, rest) = trimmed.split_once("://").ok_or_else(|| {
+    let parsed = Url::parse(trimmed).map_err(|err| {
         Error::new(
             ErrorCode::InvalidArgument,
-            format!("Invalid object storage endpoint {trimmed:?}: missing scheme"),
+            format!("Invalid object storage endpoint {trimmed:?}: {err}"),
         )
     })?;
+    let scheme = parsed.scheme();
     if !matches!(scheme, "http" | "https") {
         return Err(Error::new(
             ErrorCode::InvalidArgument,
@@ -382,72 +449,76 @@ pub fn validate_inline_endpoint(
             "http:// object storage endpoint requires SETTINGS allow_http = 1",
         ));
     }
-    let authority = rest.split('/').next().unwrap_or("");
-    let host_port = authority.rsplit('@').next().unwrap_or(authority);
-    let (host, port) = split_host_port(host_port, if scheme == "https" { 443 } else { 80 })?;
-    let clean_host = host.trim_start_matches('[').trim_end_matches(']');
-    if clean_host.is_empty() {
-        return Err(Error::new(
-            ErrorCode::InvalidArgument,
-            "Object storage endpoint host must not be empty",
-        ));
+    let port = parsed
+        .port_or_known_default()
+        .unwrap_or(if scheme == "https" { 443 } else { 80 });
+    match parsed.host() {
+        Some(Host::Ipv4(v4)) => check_ip(IpAddr::V4(v4), block_private_networks)?,
+        Some(Host::Ipv6(v6)) => check_ip(IpAddr::V6(v6), block_private_networks)?,
+        Some(Host::Domain(domain)) => {
+            let normalized = domain.trim_end_matches('.');
+            if normalized.is_empty() {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    "Object storage endpoint host must not be empty",
+                ));
+            }
+            if let Ok(ip) = normalized.parse::<IpAddr>() {
+                check_ip(ip, block_private_networks)?;
+            } else {
+                let lower = normalized.to_ascii_lowercase();
+                if lower == "metadata.google.internal" || lower == "metadata.goog" {
+                    return Err(Error::new(
+                        ErrorCode::AccessDenied,
+                        format!("Access to cloud metadata endpoint {normalized:?} is denied"),
+                    ));
+                }
+                if block_private_networks
+                    && (lower == "localhost"
+                        || lower.ends_with(".localhost")
+                        || lower.ends_with(".internal"))
+                {
+                    return Err(Error::new(
+                        ErrorCode::AccessDenied,
+                        format!("Access to private network endpoint {normalized:?} is denied"),
+                    ));
+                }
+                // Resolve DNS when possible to block DNS rebinding to private/metadata ranges.
+                if let Ok(addrs) = (normalized, port).to_socket_addrs() {
+                    for addr in addrs {
+                        check_ip(addr.ip(), block_private_networks)?;
+                    }
+                }
+            }
+        }
+        None => {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                "Object storage endpoint host must not be empty",
+            ));
+        }
     }
-    if let Ok(ip) = clean_host.parse::<IpAddr>() {
-        check_ip(ip, block_private_networks)?;
-        return Ok(());
-    }
-    if block_private_networks
-        && (clean_host.eq_ignore_ascii_case("localhost")
-            || clean_host.to_ascii_lowercase().ends_with(".localhost")
-            || clean_host.to_ascii_lowercase().ends_with(".internal"))
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
     {
         return Err(Error::new(
-            ErrorCode::AccessDenied,
-            format!("Access to private network endpoint {clean_host:?} is denied"),
+            ErrorCode::InvalidArgument,
+            format!(
+                "Object storage endpoint {trimmed:?} must not contain credentials, query, or fragment"
+            ),
         ));
-    }
-    // Resolve DNS when possible to block DNS rebinding to private/metadata ranges.
-    if let Ok(addrs) = (clean_host, port).to_socket_addrs() {
-        for addr in addrs {
-            check_ip(addr.ip(), block_private_networks)?;
-        }
     }
     Ok(())
 }
 
-fn split_host_port(host_port: &str, default_port: u16) -> Result<(&str, u16)> {
-    if let Some(rest) = host_port.strip_prefix('[') {
-        let end = rest.find(']').ok_or_else(|| {
-            Error::new(ErrorCode::InvalidArgument, "Invalid IPv6 host in endpoint")
-        })?;
-        let host = &host_port[..end + 2];
-        let after = &rest[end + 1..];
-        let port = if let Some(p) = after.strip_prefix(':') {
-            p.parse::<u16>()
-                .map_err(|_| Error::new(ErrorCode::InvalidArgument, "Invalid endpoint port"))?
-        } else {
-            default_port
-        };
-        Ok((host, port))
-    } else if let Some((host, p)) = host_port.rsplit_once(':') {
-        let port = p
-            .parse::<u16>()
-            .map_err(|_| Error::new(ErrorCode::InvalidArgument, "Invalid endpoint port"))?;
-        Ok((host, port))
-    } else {
-        Ok((host_port, default_port))
-    }
-}
-
 fn check_ip(ip: IpAddr, block_private_networks: bool) -> Result<()> {
     let forbidden = match ip {
-        IpAddr::V4(v4) => {
-            is_link_local_or_metadata_v4(v4) || (block_private_networks && is_private_v4(v4))
-        }
+        IpAddr::V4(v4) => is_forbidden_v4(v4, block_private_networks),
         IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                is_link_local_or_metadata_v4(mapped)
-                    || (block_private_networks && is_private_v4(mapped))
+            if let Some(embedded) = extract_embedded_v4(v6) {
+                is_forbidden_v4(embedded, block_private_networks)
             } else {
                 is_link_local_v6(v6) || (block_private_networks && is_private_v6(v6))
             }
@@ -462,8 +533,42 @@ fn check_ip(ip: IpAddr, block_private_networks: bool) -> Result<()> {
     Ok(())
 }
 
+fn is_forbidden_v4(v4: Ipv4Addr, block_private_networks: bool) -> bool {
+    is_link_local_or_metadata_v4(v4) || (block_private_networks && is_private_v4(v4))
+}
+
+fn extract_embedded_v4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
+    if let Some(mapped) = v6.to_ipv4_mapped() {
+        return Some(mapped);
+    }
+    let segs = v6.segments();
+    // NAT64 well-known prefix 64:ff9b::/96.
+    if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0] {
+        return Some(Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            segs[6] as u8,
+            (segs[7] >> 8) as u8,
+            segs[7] as u8,
+        ));
+    }
+    // Deprecated IPv4-compatible IPv6 (::a.b.c.d), excluding :: and ::1.
+    if !v6.is_unspecified() && !v6.is_loopback() && segs[..6] == [0, 0, 0, 0, 0, 0] {
+        return Some(Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            segs[6] as u8,
+            (segs[7] >> 8) as u8,
+            segs[7] as u8,
+        ));
+    }
+    None
+}
+
 fn is_link_local_or_metadata_v4(ip: Ipv4Addr) -> bool {
-    ip.is_link_local() || ip.is_unspecified() || ip.is_broadcast() || ip.is_multicast()
+    ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.octets()[0] == 0
+        || ip.is_broadcast()
+        || ip.is_multicast()
 }
 
 fn is_private_v4(ip: Ipv4Addr) -> bool {

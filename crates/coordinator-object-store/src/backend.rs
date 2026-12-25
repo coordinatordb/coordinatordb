@@ -886,7 +886,7 @@ impl ObjectBackend {
                 }
             }
         })?;
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Bytes>>(4);
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes>>(4);
         let metrics_stream = Arc::clone(&self.metrics);
         let key_err = key.to_string();
         self.runtime.handle.spawn(async move {
@@ -897,19 +897,22 @@ impl ObjectBackend {
                         metrics_stream
                             .get_bytes
                             .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                        if tx.send(Ok(bytes)).is_err() {
+                        if tx.send(Ok(bytes)).await.is_err() {
                             break;
                         }
                     }
                     Err(err) => {
                         metrics_stream.has_failed.store(true, Ordering::Relaxed);
-                        let _ = tx.send(Err(obj_err("GetObjectStream", &key_err, err)));
+                        let _ = tx
+                            .send(Err(obj_err("GetObjectStream", &key_err, err)))
+                            .await;
                         break;
                     }
                 }
             }
         });
         Ok(ObjectStreamReader {
+            runtime: Arc::clone(&self.runtime),
             rx,
             current: Bytes::new(),
             offset: 0,
@@ -1298,7 +1301,8 @@ pub struct RemoteObjectMeta {
 
 /** Bounded streaming `Read` over an async `object_store` body stream. */
 pub struct ObjectStreamReader {
-    rx: std::sync::mpsc::Receiver<Result<Bytes>>,
+    runtime: Arc<RuntimeBridge>,
+    rx: tokio::sync::mpsc::Receiver<Result<Bytes>>,
     current: Bytes,
     offset: usize,
     finished: bool,
@@ -1310,19 +1314,19 @@ impl Read for ObjectStreamReader {
             return Ok(0);
         }
         while self.offset >= self.current.len() {
-            match self.rx.recv() {
-                Ok(Ok(bytes)) => {
+            match self.runtime.block_on(self.rx.recv()) {
+                Some(Ok(bytes)) => {
                     if bytes.is_empty() {
                         continue;
                     }
                     self.current = bytes;
                     self.offset = 0;
                 }
-                Ok(Err(err)) => {
+                Some(Err(err)) => {
                     self.finished = true;
                     return Err(io::Error::other(err));
                 }
-                Err(_) => {
+                None => {
                     self.finished = true;
                     return Ok(0);
                 }

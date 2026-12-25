@@ -1551,7 +1551,7 @@ fn partition_rows<I: WindowInput + ?Sized>(
             let task_count = worker_count.saturating_mul(4).min(groups.len());
             let chunk_size = groups.len().div_ceil(task_count);
             let keys = Arc::new(keys);
-            let deadline = rt.deadline();
+            let check = rt.statement_check();
             let process = rt.query_status();
             let mut processors = Vec::with_capacity(task_count);
             let mut iter = groups.into_iter();
@@ -1562,19 +1562,13 @@ fn partition_rows<I: WindowInput + ?Sized>(
                 }
                 let keys = Arc::clone(&keys);
                 let first = first.clone();
+                let check = check.clone();
                 let process = process.clone();
                 processors.push(Processor::new(Vec::new(), move || {
                     let _process_thread = process.as_ref().map(QueryStatus::enter_thread);
                     let mut out = Vec::with_capacity(chunk.len());
                     for rows in chunk {
-                        if let Some(limit) = deadline
-                            && std::time::Instant::now() >= limit
-                        {
-                            return Err(coordinator_types::Error::new(
-                                coordinator_types::ErrorCode::TimeoutExceeded,
-                                "Timeout exceeded: elapsed query execution time",
-                            ));
-                        }
+                        check.check()?;
                         out.push(Partition::from_numeric(
                             rows,
                             &keys,
@@ -1593,19 +1587,19 @@ fn partition_rows<I: WindowInput + ?Sized>(
             }
             partitions
         } else {
-            groups
-                .into_iter()
-                .map(|rows| {
-                    Partition::from_numeric(
-                        rows,
-                        &keys,
-                        unique_order,
-                        ordered_tail,
-                        peer_mode,
-                        first.clone(),
-                    )
-                })
-                .collect()
+            let mut partitions = Vec::with_capacity(groups.len());
+            for rows in groups {
+                rt.check_deadline()?;
+                partitions.push(Partition::from_numeric(
+                    rows,
+                    &keys,
+                    unique_order,
+                    ordered_tail,
+                    peer_mode,
+                    first.clone(),
+                ));
+            }
+            partitions
         };
         drop(key_scratch);
         let retained: u64 = first_bytes
@@ -1619,6 +1613,7 @@ fn partition_rows<I: WindowInput + ?Sized>(
     }
     let mut parts = Vec::with_capacity(groups.len());
     for group in groups {
+        rt.check_deadline()?;
         let mut rows = Vec::with_capacity(group.len());
         for i in group {
             let key_vals = order_columns
@@ -2001,9 +1996,14 @@ fn eval_default_frame<C: WindowContext, I: WindowInput + ?Sized>(
 ) -> Result<()> {
     let mut state = WindowAccumulator::new(call, ctx.memory())?;
     let mut args = Vec::with_capacity(call.args.len());
+    let mut steps = 0usize;
     for group in 0..part.num_groups() {
         let (low, high) = part.group_bounds(group);
         for position in low..high {
+            if steps.is_multiple_of(1024) {
+                ctx.check_deadline()?;
+            }
+            steps += 1;
             step_row(
                 call,
                 all_rows,
@@ -2036,7 +2036,11 @@ fn eval_general_frame<C: WindowContext, I: WindowInput + ?Sized>(
     let mut state = WindowAccumulator::new(call, ctx.memory())?;
     let mut previous = None;
     let mut args = Vec::with_capacity(call.args.len());
+    let mut steps = 0usize;
     for position in 0..part.len() {
+        if position.is_multiple_of(256) {
+            ctx.check_deadline()?;
+        }
         let frame: Frame = frame::frame_positions(part, position, resolved, &wf.order_by);
         let reuse = (resolved.exclude == FrameExclude::NoOthers)
             .then(|| frame.range())
@@ -2046,6 +2050,10 @@ fn eval_general_frame<C: WindowContext, I: WindowInput + ?Sized>(
                 if previous_start == start && previous_end <= end =>
             {
                 for frame_position in previous_end + 1..=end {
+                    if steps.is_multiple_of(1024) {
+                        ctx.check_deadline()?;
+                    }
+                    steps += 1;
                     step_row(
                         call,
                         all_rows,
@@ -2059,6 +2067,10 @@ fn eval_general_frame<C: WindowContext, I: WindowInput + ?Sized>(
             _ => {
                 state = WindowAccumulator::new(call, ctx.memory())?;
                 for frame_position in frame.positions() {
+                    if steps.is_multiple_of(1024) {
+                        ctx.check_deadline()?;
+                    }
+                    steps += 1;
                     step_row(
                         call,
                         all_rows,

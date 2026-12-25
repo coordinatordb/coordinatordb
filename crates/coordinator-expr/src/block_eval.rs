@@ -3321,6 +3321,84 @@ fn eval_int_slot_to_i64(
     Ok(Some(Column::new(Arc::new(ColumnBuffer::from_i64(out)))))
 }
 
+fn all_int_slots_infallible(node: &JsonTemplateNode<'_>, block: &Block) -> bool {
+    match node {
+        JsonTemplateNode::IntSlot { expr, .. } => is_infallible_int_expr(expr, block),
+        JsonTemplateNode::Object(entries) => entries
+            .iter()
+            .all(|(_, child)| all_int_slots_infallible(child, block)),
+    }
+}
+
+fn non_target_int_slots_infallible(
+    node: &JsonTemplateNode<'_>,
+    path: &[&[u8]],
+    block: &Block,
+) -> bool {
+    match (node, path) {
+        (JsonTemplateNode::IntSlot { .. }, []) => true,
+        (JsonTemplateNode::IntSlot { expr, .. }, _) => is_infallible_int_expr(expr, block),
+        (JsonTemplateNode::Object(entries), [head, tail @ ..]) => {
+            entries.iter().all(|(k, child)| {
+                if k.as_slice() == *head {
+                    non_target_int_slots_infallible(child, tail, block)
+                } else {
+                    all_int_slots_infallible(child, block)
+                }
+            })
+        }
+        (JsonTemplateNode::Object(entries), []) => entries
+            .iter()
+            .all(|(_, child)| all_int_slots_infallible(child, block)),
+    }
+}
+
+fn is_infallible_int_expr(expr: &EvalExpr, block: &Block) -> bool {
+    match expr {
+        EvalExpr::Column(reg) => block
+            .column(*reg)
+            .is_ok_and(|col| !col.data_type().holds_null()),
+        EvalExpr::Literal(v) => !v.is_null(),
+        EvalExpr::Arith {
+            op,
+            call,
+            left,
+            right,
+        } => {
+            if call.result_type().holds_null()
+                || !matches!(
+                    call.result_type(),
+                    DataType::UInt8
+                        | DataType::UInt16
+                        | DataType::UInt32
+                        | DataType::UInt64
+                        | DataType::Int8
+                        | DataType::Int16
+                        | DataType::Int32
+                        | DataType::Int64
+                )
+            {
+                return false;
+            }
+            let op_ok = match op {
+                ArithmeticOp::Plus
+                | ArithmeticOp::Minus
+                | ArithmeticOp::Multiply
+                | ArithmeticOp::BitAnd
+                | ArithmeticOp::BitOr
+                | ArithmeticOp::BitXor => true,
+                ArithmeticOp::Modulo => {
+                    matches!(right.as_ref(), EvalExpr::Literal(Value::UInt64(n)) if *n != 0)
+                        || matches!(right.as_ref(), EvalExpr::Literal(Value::Int64(n)) if *n > 0)
+                }
+                _ => false,
+            };
+            op_ok && is_infallible_int_expr(left, block) && is_infallible_int_expr(right, block)
+        }
+        _ => false,
+    }
+}
+
 fn constructed_json_extract_int(
     doc: &EvalExpr,
     path_args: &[EvalExpr],
@@ -3340,81 +3418,76 @@ fn constructed_json_extract_int(
         && arm.cmp.is_none()
         && let Some(then_tpl) = parse_json_int_template(&arm.then)
         && let Some(else_tpl) = parse_json_int_template(otherwise)
+        && non_target_int_slots_infallible(&then_tpl, &path, block)
+        && non_target_int_slots_infallible(&else_tpl, &path, block)
     {
         let n = block.rows();
-        let then_col = match lookup_json_template(&then_tpl, &path) {
-            Some(JsonTemplateNode::IntSlot { expr, ty }) => {
-                let Some(c) = eval_int_slot_to_i64(expr, ty, block, ctx)? else {
-                    return Ok(None);
-                };
-                Some(c)
-            }
+        let then_slot = match lookup_json_template(&then_tpl, &path) {
+            Some(JsonTemplateNode::IntSlot { expr, ty }) => Some((*expr, ty)),
             _ => None,
         };
-        let else_col = match lookup_json_template(&else_tpl, &path) {
-            Some(JsonTemplateNode::IntSlot { expr, ty }) => {
-                let Some(c) = eval_int_slot_to_i64(expr, ty, block, ctx)? else {
-                    return Ok(None);
-                };
-                Some(c)
-            }
+        let else_slot = match lookup_json_template(&else_tpl, &path) {
+            Some(JsonTemplateNode::IntSlot { expr, ty }) => Some((*expr, ty)),
             _ => None,
         };
-        if then_col.is_none() && else_col.is_none() {
+        let cond_mask = eval_cond_mask_bytes(&arm.when, block, ctx)?;
+        if then_slot.is_none() && else_slot.is_none() {
             return Ok(Some(Column::constant(DataType::Int64, Value::Int64(0), n)));
         }
-        let cond_col = eval_block_auto(&arm.when, block, ctx)?;
-        let mut out = Vec::with_capacity(n);
-        let cond_dense = cond_col.buffer().and_then(|(buf, sel)| {
-            if buf.view().nulls.is_none()
-                && let ColumnView::UInt8(vals) = buf.view().values
-            {
-                Some((vals, sel))
-            } else {
-                None
+        let mut out = vec![0i64; n];
+        let eval_branch = |slot: Option<(&EvalExpr, &DataType)>,
+                           want_true: bool,
+                           out: &mut [i64],
+                           ctx: &mut dyn EvalContext|
+         -> Result<bool> {
+            let Some((expr, ty)) = slot else {
+                return Ok(true);
+            };
+            if is_infallible_int_expr(expr, block) {
+                let Some(col) = eval_int_slot_to_i64(expr, ty, block, ctx)? else {
+                    return Ok(false);
+                };
+                if let Some((buf, sel)) = col.buffer()
+                    && buf.view().nulls.is_none()
+                    && let ColumnView::Int64(vals) = buf.view().values
+                {
+                    for (r, &m) in cond_mask.iter().enumerate() {
+                        if (m != 0) == want_true {
+                            out[r] = vals[sel.source_row(r)];
+                        }
+                    }
+                } else {
+                    for (r, &m) in cond_mask.iter().enumerate() {
+                        if (m != 0) == want_true {
+                            out[r] = col.as_i64(r).unwrap_or(0);
+                        }
+                    }
+                }
+                return Ok(true);
             }
-        });
-        let then_dense = then_col.as_ref().and_then(|c| {
-            c.buffer().and_then(|(buf, sel)| {
-                if buf.view().nulls.is_none()
-                    && let ColumnView::Int64(vals) = buf.view().values
-                {
-                    Some((vals, sel))
-                } else {
-                    None
-                }
-            })
-        });
-        let else_dense = else_col.as_ref().and_then(|c| {
-            c.buffer().and_then(|(buf, sel)| {
-                if buf.view().nulls.is_none()
-                    && let ColumnView::Int64(vals) = buf.view().values
-                {
-                    Some((vals, sel))
-                } else {
-                    None
-                }
-            })
-        });
-        for r in 0..n {
-            let truthy = match cond_dense {
-                Some((vals, sel)) => vals[sel.source_row(r)] != 0,
-                None => !cond_col.is_null(r) && cond_col.as_u64(r).unwrap_or(0) != 0,
+            // Evaluate potentially fallible branch expressions only on the rows that take
+            // that branch so CASE short-circuiting is preserved.
+            let rows: Vec<u32> = cond_mask
+                .iter()
+                .enumerate()
+                .filter_map(|(r, &m)| ((m != 0) == want_true).then_some(r as u32))
+                .collect();
+            if rows.is_empty() {
+                return Ok(true);
+            }
+            let selected = block.selected(RowSelection::indices(rows.clone()))?;
+            let Some(col) = eval_int_slot_to_i64(expr, ty, &selected, ctx)? else {
+                return Ok(false);
             };
-            let v = if truthy {
-                match (then_dense, &then_col) {
-                    (Some((vals, sel)), _) => vals[sel.source_row(r)],
-                    (None, Some(c)) => c.as_i64(r).unwrap_or(0),
-                    (None, None) => 0,
-                }
-            } else {
-                match (else_dense, &else_col) {
-                    (Some((vals, sel)), _) => vals[sel.source_row(r)],
-                    (None, Some(c)) => c.as_i64(r).unwrap_or(0),
-                    (None, None) => 0,
-                }
-            };
-            out.push(v);
+            for (pos, &row) in rows.iter().enumerate() {
+                out[row as usize] = col.as_i64(pos).unwrap_or(0);
+            }
+            Ok(true)
+        };
+        if !eval_branch(then_slot, true, &mut out, ctx)?
+            || !eval_branch(else_slot, false, &mut out, ctx)?
+        {
+            return Ok(None);
         }
         return Ok(Some(Column::new(Arc::new(ColumnBuffer::from_i64(out)))));
     }
@@ -3424,6 +3497,9 @@ fn constructed_json_extract_int(
     let Some(template) = parse_json_int_template(doc) else {
         return Ok(None);
     };
+    if !non_target_int_slots_infallible(&template, &path, block) {
+        return Ok(None);
+    }
     let Some(target) = lookup_json_template(&template, &path) else {
         return Ok(Some(Column::constant(
             DataType::Int64,
@@ -3954,9 +4030,10 @@ fn eval_padded_uint(
     Ok(Column::new(Arc::new(buf)))
 }
 
-fn static_json_has_path(expr: &EvalExpr, path: &[&[u8]]) -> Option<bool> {
+fn static_json_has_path(expr: &EvalExpr, path: &[&[u8]], block: &Block) -> Option<bool> {
     let template = parse_json_int_template(expr)?;
-    Some(lookup_json_template(&template, path).is_some())
+    all_int_slots_infallible(&template, block)
+        .then(|| lookup_json_template(&template, path).is_some())
 }
 
 fn constructed_json_has_path(
@@ -3968,7 +4045,7 @@ fn constructed_json_has_path(
     let Some(path) = literal_json_path(path_args) else {
         return Ok(None);
     };
-    if let Some(found) = static_json_has_path(doc, &path) {
+    if let Some(found) = static_json_has_path(doc, &path, block) {
         return Ok(Some(Column::constant(
             DataType::UInt8,
             Value::UInt64(u64::from(found)),
@@ -3983,10 +4060,11 @@ fn constructed_json_has_path(
     } = doc
         && let [arm] = whens.as_slice()
         && arm.cmp.is_none()
-        && let Some(then_has) = static_json_has_path(&arm.then, &path)
-        && let Some(else_has) = static_json_has_path(otherwise, &path)
+        && let Some(then_has) = static_json_has_path(&arm.then, &path, block)
+        && let Some(else_has) = static_json_has_path(otherwise, &path, block)
     {
         let n = block.rows();
+        let cond_mask = eval_cond_mask_bytes(&arm.when, block, ctx)?;
         if then_has == else_has {
             return Ok(Some(Column::constant(
                 DataType::UInt8,
@@ -3994,28 +4072,10 @@ fn constructed_json_has_path(
                 n,
             )));
         }
-        let cond_col = eval_block_auto(&arm.when, block, ctx)?;
-        let mut out = Vec::with_capacity(n);
-        if let Some((buf, sel)) = cond_col.buffer()
-            && buf.view().nulls.is_none()
-            && let ColumnView::UInt8(vals) = buf.view().values
-        {
-            if let Some(dense) = sel.contiguous(vals) {
-                for &v in dense {
-                    out.push(u8::from(if v != 0 { then_has } else { else_has }));
-                }
-            } else {
-                for r in 0..n {
-                    let v = vals[sel.source_row(r)];
-                    out.push(u8::from(if v != 0 { then_has } else { else_has }));
-                }
-            }
-        } else {
-            for r in 0..n {
-                let truthy = !cond_col.is_null(r) && cond_col.as_u64(r).unwrap_or(0) != 0;
-                out.push(u8::from(if truthy { then_has } else { else_has }));
-            }
-        }
+        let out = cond_mask
+            .into_iter()
+            .map(|m| u8::from(if m != 0 { then_has } else { else_has }))
+            .collect();
         return Ok(Some(Column::new(Arc::new(ColumnBuffer::from_u8(
             &DataType::UInt8,
             out,
@@ -4088,7 +4148,8 @@ fn collect_json_tpl_pieces<'a>(
                             | DataType::Int16
                             | DataType::Int32
                             | DataType::Int64
-                    ) =>
+                    )
+                    && is_infallible_int_expr(&args[0], block) =>
             {
                 let signed = matches!(
                     arg_ty,
@@ -4160,34 +4221,17 @@ fn plain_json_ascii(bytes: &[u8]) -> bool {
 }
 
 /**
- * Verify that every `PlainString` slot sits strictly inside a JSON string value literal
- * (preceded by `"` and followed by `"` not followed by `:`), and that all rows of those
- * columns contain only plain JSON-safe ASCII bytes (no quotes, backslashes, or controls).
+ * Verify that every `PlainString` column in `pieces` contains only plain JSON-safe ASCII bytes
+ * across all rows of `block` (no quotes, backslashes, or control characters). Exact JSON value
+ * position validation for both `PlainString` and `Int` slots is performed against each assembled
+ * probe document by [`json_slots_are_value_invariant`].
  */
 fn validate_json_string_slots(pieces: &[JsonTplPiece<'_>], block: &Block) -> Result<bool> {
     let mut checked_cols = Vec::new();
-    for (idx, piece) in pieces.iter().enumerate() {
+    for piece in pieces {
         let JsonTplPiece::PlainString(reg) = *piece else {
             continue;
         };
-        let Some(JsonTplPiece::Lit(prev)) = idx.checked_sub(1).and_then(|i| pieces.get(i)) else {
-            return Ok(false);
-        };
-        let Some(JsonTplPiece::Lit(next)) = pieces.get(idx + 1) else {
-            return Ok(false);
-        };
-        if !prev.ends_with(b"\"") || !next.starts_with(b"\"") {
-            return Ok(false);
-        }
-        // Reject object-key positions (`"...":`) because arbitrary dynamic keys could collide
-        // with sibling keys and alter duplicate-key behavior.
-        let after_quote = next[1..]
-            .iter()
-            .copied()
-            .find(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'));
-        if after_quote == Some(b':') {
-            return Ok(false);
-        }
         if checked_cols.contains(&reg) {
             continue;
         }
@@ -4211,17 +4255,105 @@ fn validate_json_string_slots(pieces: &[JsonTplPiece<'_>], block: &Block) -> Res
     Ok(true)
 }
 
+/**
+ * Verify against a valid assembled JSON probe that every dynamic slot is structurally
+ * invariant to its runtime value:
+ * - A `PlainString` slot must sit strictly inside a JSON string **value** (not an object key
+ *   and not immediately after an unescaped backslash).
+ * - An `Int` slot must either sit strictly inside a JSON string **value** or occupy an entire
+ *   standalone JSON number token.
+ */
+fn json_slots_are_value_invariant(json: &[u8], slots: &[(usize, usize, bool)]) -> bool {
+    let mut i = 0usize;
+    let mut slot_idx = 0usize;
+    while i < json.len() {
+        let b = json[i];
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            if slot_idx < slots.len() && slots[slot_idx].0 < i + 1 {
+                return false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            let str_start = i;
+            i += 1;
+            let mut str_end = i;
+            let mut escape_hits_slot = false;
+            while i < json.len() {
+                if json[i] == b'\\' {
+                    let esc_target = i + 1;
+                    if slots[slot_idx..]
+                        .iter()
+                        .take_while(|&&(s, _, _)| s <= esc_target)
+                        .any(|&(s, e, _)| s <= esc_target && esc_target < e)
+                    {
+                        escape_hits_slot = true;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if json[i] == b'"' {
+                    str_end = i;
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            let mut j = i;
+            while j < json.len() && matches!(json[j], b' ' | b'\t' | b'\r' | b'\n') {
+                j += 1;
+            }
+            let is_key = json.get(j) == Some(&b':');
+            while slot_idx < slots.len() && slots[slot_idx].0 < i {
+                let (s, e, _) = slots[slot_idx];
+                if is_key || escape_hits_slot || !(s > str_start && e <= str_end) {
+                    return false;
+                }
+                slot_idx += 1;
+            }
+            continue;
+        }
+        if b == b'-' || b.is_ascii_digit() {
+            let num_start = i;
+            i += 1;
+            while i < json.len()
+                && matches!(json[i], b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')
+            {
+                i += 1;
+            }
+            let num_end = i;
+            while slot_idx < slots.len() && slots[slot_idx].0 < num_end {
+                let (s, e, is_int) = slots[slot_idx];
+                if !is_int || s != num_start || e != num_end {
+                    return false;
+                }
+                slot_idx += 1;
+            }
+            continue;
+        }
+        if slot_idx < slots.len() && slots[slot_idx].0 < i + 1 {
+            return false;
+        }
+        i += 1;
+    }
+    slot_idx == slots.len()
+}
+
 fn assemble_json_probe(
     pieces: &[JsonTplPiece<'_>],
     mask: usize,
     alt_probe: bool,
     out: &mut Vec<u8>,
+    slots: &mut Vec<(usize, usize, bool)>,
 ) {
     out.clear();
+    slots.clear();
     for piece in pieces {
         match *piece {
             JsonTplPiece::Lit(bytes) => out.extend_from_slice(bytes),
             JsonTplPiece::Int { signed } => {
+                let start = out.len();
                 if !alt_probe {
                     out.push(b'0');
                 } else if signed {
@@ -4229,13 +4361,16 @@ fn assemble_json_probe(
                 } else {
                     out.extend_from_slice(b"42");
                 }
+                slots.push((start, out.len(), true));
             }
             JsonTplPiece::PlainString(_) => {
+                let start = out.len();
                 if !alt_probe {
                     out.push(b'x');
                 } else {
                     out.extend_from_slice(b"yz");
                 }
+                slots.push((start, out.len(), false));
             }
             JsonTplPiece::Cond {
                 cond_idx,
@@ -4432,10 +4567,16 @@ fn constructed_json_length(
     let mut table = [0u64; 8];
     let mut buf_a = Vec::with_capacity(128);
     let mut buf_b = Vec::with_capacity(128);
+    let mut slots_a = Vec::new();
+    let mut slots_b = Vec::new();
     for (mask, slot) in table.iter_mut().enumerate().take(combos) {
-        assemble_json_probe(&pieces, mask, false, &mut buf_a);
-        assemble_json_probe(&pieces, mask, true, &mut buf_b);
-        if !coordinator_types::json_valid(&buf_a) || !coordinator_types::json_valid(&buf_b) {
+        assemble_json_probe(&pieces, mask, false, &mut buf_a, &mut slots_a);
+        assemble_json_probe(&pieces, mask, true, &mut buf_b, &mut slots_b);
+        if !coordinator_types::json_valid(&buf_a)
+            || !coordinator_types::json_valid(&buf_b)
+            || !json_slots_are_value_invariant(&buf_a, &slots_a)
+            || !json_slots_are_value_invariant(&buf_b, &slots_b)
+        {
             return Ok(None);
         }
         let len_a = if path.is_empty() {
@@ -4495,10 +4636,16 @@ fn constructed_json_has_path_template(
     let mut table = [0u8; 8];
     let mut buf_a = Vec::with_capacity(128);
     let mut buf_b = Vec::with_capacity(128);
+    let mut slots_a = Vec::new();
+    let mut slots_b = Vec::new();
     for (mask, slot) in table.iter_mut().enumerate().take(combos) {
-        assemble_json_probe(&pieces, mask, false, &mut buf_a);
-        assemble_json_probe(&pieces, mask, true, &mut buf_b);
-        if !coordinator_types::json_valid(&buf_a) || !coordinator_types::json_valid(&buf_b) {
+        assemble_json_probe(&pieces, mask, false, &mut buf_a, &mut slots_a);
+        assemble_json_probe(&pieces, mask, true, &mut buf_b, &mut slots_b);
+        if !coordinator_types::json_valid(&buf_a)
+            || !coordinator_types::json_valid(&buf_b)
+            || !json_slots_are_value_invariant(&buf_a, &slots_a)
+            || !json_slots_are_value_invariant(&buf_b, &slots_b)
+        {
             return Ok(None);
         }
         let has_a = u8::from(select_json_node_path(&buf_a, &path).is_some());
@@ -4531,12 +4678,21 @@ fn constructed_json_valid(
     let mut table = [0u8; 8];
     let mut buf_a = Vec::with_capacity(128);
     let mut buf_b = Vec::with_capacity(128);
+    let mut slots_a = Vec::new();
+    let mut slots_b = Vec::new();
     for (mask, slot) in table.iter_mut().enumerate().take(combos) {
-        assemble_json_probe(&pieces, mask, false, &mut buf_a);
-        assemble_json_probe(&pieces, mask, true, &mut buf_b);
+        assemble_json_probe(&pieces, mask, false, &mut buf_a, &mut slots_a);
+        assemble_json_probe(&pieces, mask, true, &mut buf_b, &mut slots_b);
         let va = u8::from(coordinator_types::json_valid(&buf_a));
         let vb = u8::from(coordinator_types::json_valid(&buf_b));
         if va != vb {
+            return Ok(None);
+        }
+        if !slots_a.is_empty()
+            && (va == 0
+                || !json_slots_are_value_invariant(&buf_a, &slots_a)
+                || !json_slots_are_value_invariant(&buf_b, &slots_b))
+        {
             return Ok(None);
         }
         *slot = va;
@@ -7846,15 +8002,25 @@ fn fused_masked_unsigned_cast(
         && let Some((name_in, _, _)) = k_in.signature()
         && matches!(name_in, "to_uint32" | "to_uint64")
     {
+        // Do not drop an inner 32-bit truncation when the outer target is 64-bit UInt64.
+        if name_in == "to_uint32" && *ty == DataType::UInt64 {
+            return Ok(None);
+        }
         inner = only;
     }
 
+    let is_unsigned_int = |t: &DataType| {
+        matches!(
+            t,
+            DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64
+        )
+    };
     let extract_bit_and = |expr: &EvalExpr| -> Option<(usize, u64)> {
         match expr {
             EvalExpr::Func { kernel, args, .. }
-                if kernel
-                    .signature()
-                    .is_some_and(|(n, _, _)| n.eq_ignore_ascii_case("bit_and")) =>
+                if kernel.signature().is_some_and(|(n, types, _)| {
+                    n.eq_ignore_ascii_case("bit_and") && types.iter().all(is_unsigned_int)
+                }) =>
             {
                 match args.as_slice() {
                     [EvalExpr::Column(reg), EvalExpr::Literal(lit)]
@@ -7866,14 +8032,20 @@ fn fused_masked_unsigned_cast(
             }
             EvalExpr::Arith {
                 op: ArithmeticOp::BitAnd,
+                call,
                 left,
                 right,
-                ..
-            } => match (left.as_ref(), right.as_ref()) {
-                (EvalExpr::Column(reg), EvalExpr::Literal(lit))
-                | (EvalExpr::Literal(lit), EvalExpr::Column(reg)) => Some((*reg, lit.as_u64()?)),
-                _ => None,
-            },
+            } if call.arg_types().iter().all(is_unsigned_int)
+                && is_unsigned_int(call.result_type()) =>
+            {
+                match (left.as_ref(), right.as_ref()) {
+                    (EvalExpr::Column(reg), EvalExpr::Literal(lit))
+                    | (EvalExpr::Literal(lit), EvalExpr::Column(reg)) => {
+                        Some((*reg, lit.as_u64()?))
+                    }
+                    _ => None,
+                }
+            }
             _ => None,
         }
     };
@@ -7888,11 +8060,28 @@ fn fused_masked_unsigned_cast(
         (reg, mask, 0u64, Combine::Plus)
     } else if let EvalExpr::Arith {
         op: op @ (ArithmeticOp::Plus | ArithmeticOp::BitOr | ArithmeticOp::BitXor),
+        call,
         left,
         right,
-        ..
     } = inner
     {
+        // Preserve narrower integer wrapping semantics: `Plus` must not wrap narrower than
+        // the fused output width (64-bit for UInt64; at least 32-bit for UInt32/IPv4).
+        if !call.arg_types().iter().all(is_unsigned_int) {
+            return Ok(None);
+        }
+        let width_ok = if *op == ArithmeticOp::Plus {
+            if *ty == DataType::UInt64 {
+                *call.result_type() == DataType::UInt64
+            } else {
+                matches!(call.result_type(), DataType::UInt32 | DataType::UInt64)
+            }
+        } else {
+            is_unsigned_int(call.result_type())
+        };
+        if !width_ok {
+            return Ok(None);
+        }
         let combine = match op {
             ArithmeticOp::Plus => Combine::Plus,
             ArithmeticOp::BitOr => Combine::BitOr,
@@ -7917,7 +8106,7 @@ fn fused_masked_unsigned_cast(
     };
 
     let col = block.column(reg)?;
-    if col.data_type().holds_null() {
+    if !is_unsigned_int(col.data_type()) {
         return Ok(None);
     }
     let Some((buffer, selection)) = col.buffer() else {

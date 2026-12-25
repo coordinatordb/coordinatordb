@@ -43,7 +43,9 @@ pub(crate) fn compile_explain_with_options(
         root: relation.node,
         result_columns: relation.names.clone(),
         result_types: relation.types.clone(),
-        ctes: ctx.ctes[first_cte..].to_vec(),
+        // Keep full CTE indexing so `CteScan { id }` resolves to the exact slot even when
+        // EXPLAIN is nested inside a query that already registered outer CTEs.
+        ctes: ctx.ctes.clone(),
         subqueries: ctx.subqueries[first_subquery..].to_vec(),
         mutates: false,
         generated: Vec::new(),
@@ -643,14 +645,17 @@ impl Description<'_> {
                 self.unary("Set operation", &op.left, predicate);
                 self.node(&op.right, predicate);
             }
-            PlanNode::CteScan { id, .. } if self.visited.insert(*id) => match &self.ctes[*id] {
-                CtePlan::Materialized { body, name, .. } => self.unary(name, body, "expression"),
-                CtePlan::Recursive {
+            PlanNode::CteScan { id, .. } if self.visited.insert(*id) => match self.ctes.get(*id) {
+                Some(CtePlan::Materialized { body, name, .. }) => {
+                    self.unary(name, body, "expression")
+                }
+                Some(CtePlan::Recursive {
                     seed, step, name, ..
-                } => {
+                }) => {
                     self.unary(name, seed, "expression");
                     self.node(step, "expression");
                 }
+                None => self.text.push_str("Read CTE\n"),
             },
             PlanNode::CteScan { .. } | PlanNode::RecursiveScan { .. } => {
                 self.text.push_str("Read CTE\n")

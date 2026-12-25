@@ -399,25 +399,25 @@ impl CheckpointImage {
         let segment_count = cursor.read_u32()?;
         let root_exists = cursor.read_u8()? != 0;
         let dir_count = cursor.read_u32()? as usize;
-        let mut dirs = Vec::with_capacity(dir_count);
+        let mut dirs = Vec::with_capacity(dir_count.min(cursor.remaining() / 4));
         for _ in 0..dir_count {
             dirs.push(cursor.read_str()?);
         }
         let file_count = cursor.read_u32()? as usize;
-        let mut files = Vec::with_capacity(file_count);
+        let mut files = Vec::with_capacity(file_count.min(cursor.remaining() / 12));
         for _ in 0..file_count {
             let path = cursor.read_str()?;
             let inode_id = cursor.read_u64()?;
             files.push((path, inode_id));
         }
         let inode_count = cursor.read_u32()? as usize;
-        let mut inodes = Vec::with_capacity(inode_count);
+        let mut inodes = Vec::with_capacity(inode_count.min(cursor.remaining() / 21));
         for _ in 0..inode_count {
             let id = cursor.read_u64()?;
             let len = cursor.read_u64()?;
             let is_data = cursor.read_u8()? != 0;
             let ext_count = cursor.read_u32()? as usize;
-            let mut extents = Vec::with_capacity(ext_count);
+            let mut extents = Vec::with_capacity(ext_count.min(cursor.remaining() / 28));
             for _ in 0..ext_count {
                 extents.push(FileExtent {
                     logical_offset: cursor.read_u64()?,
@@ -635,7 +635,7 @@ fn decode_wal_op(cursor: &mut Cursor<'_>) -> Result<WalOp> {
             let inode_id = cursor.read_u64()?;
             let len = cursor.read_u64()?;
             let count = cursor.read_u32()? as usize;
-            let mut extents = Vec::with_capacity(count);
+            let mut extents = Vec::with_capacity(count.min(cursor.remaining() / 28));
             for _ in 0..count {
                 extents.push(FileExtent {
                     logical_offset: cursor.read_u64()?,
@@ -723,6 +723,10 @@ impl<'a> Cursor<'a> {
 
     fn is_empty(&self) -> bool {
         self.bytes.is_empty()
+    }
+
+    fn remaining(&self) -> usize {
+        self.bytes.len()
     }
 
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {

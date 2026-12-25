@@ -102,7 +102,9 @@ impl ZoneRules {
         if let Some(rule) = &rule {
             let after = changes.last().map_or(i64::MIN, |c| c.0);
             let first_year = match changes.last() {
-                Some(&(t, off)) => year_of(t + off as i64) - 1,
+                Some(&(t, off)) => year_of(t.saturating_add(i64::from(off)))
+                    .saturating_sub(1)
+                    .clamp(1800, GENERATE_THROUGH_YEAR + 1),
                 None => 1900,
             };
             for year in first_year..=GENERATE_THROUGH_YEAR {
@@ -125,7 +127,7 @@ impl ZoneRules {
             }
             transitions.push(t);
             offsets.push(off);
-            thresholds.push(t + previous as i64);
+            thresholds.push(t.saturating_add(i64::from(previous)));
             previous = off;
         }
         let mut offset_bounds = (initial, initial);
@@ -511,9 +513,20 @@ impl PosixRule {
         let Some(dst) = &self.dst else {
             return Vec::new();
         };
-        let start = dst.start.0.day_in(year) * SECONDS_PER_DAY + dst.start.1 as i64
-            - self.std_offset as i64;
-        let end = dst.end.0.day_in(year) * SECONDS_PER_DAY + dst.end.1 as i64 - dst.offset as i64;
+        let start = dst
+            .start
+            .0
+            .day_in(year)
+            .saturating_mul(SECONDS_PER_DAY)
+            .saturating_add(i64::from(dst.start.1))
+            .saturating_sub(i64::from(self.std_offset));
+        let end = dst
+            .end
+            .0
+            .day_in(year)
+            .saturating_mul(SECONDS_PER_DAY)
+            .saturating_add(i64::from(dst.end.1))
+            .saturating_sub(i64::from(dst.offset));
         let mut out = vec![(start, dst.offset), (end, self.std_offset)];
         out.sort_by_key(|c| c.0);
         out
@@ -526,7 +539,7 @@ impl PosixRule {
         // Include `year + 1` as well as `year - 1`: a transition near Jan 1 with a
         // positive offset or negative RFC 8536 transition time can fall in late Dec.
         let mut best = i64::MIN;
-        for y in [year - 1, year, year + 1] {
+        for y in [year.saturating_sub(1), year, year.saturating_add(1)] {
             for (t, off) in self.transitions_in(y) {
                 if t <= utc && t > best {
                     best = t;
@@ -543,7 +556,7 @@ impl PosixRule {
         let mut offset = self.std_offset;
         let mut best = i64::MIN;
         let previous_of = |t: i64| self.offset_at(t.saturating_sub(1));
-        for y in [year - 1, year, year + 1] {
+        for y in [year.saturating_sub(1), year, year.saturating_add(1)] {
             for (t, off) in self.transitions_in(y) {
                 let threshold = t.saturating_add(previous_of(t) as i64);
                 if threshold <= local && threshold > best {

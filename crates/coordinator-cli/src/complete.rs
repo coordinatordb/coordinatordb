@@ -195,7 +195,7 @@ fn trailing_state(text: &str) -> Trailing {
     while index < bytes.len() {
         let rest = &bytes[index + 1..];
         index = match (bytes[index], rest.first()) {
-            (b'\'', _) => match closing_quote(bytes, index + 1, b'\'') {
+            (b'\'', _) => match closing_string_quote(bytes, index + 1) {
                 Some(end) => end,
                 None => return Trailing::Literal,
             },
@@ -219,6 +219,32 @@ fn trailing_state(text: &str) -> Trailing {
         };
     }
     Trailing::Code
+}
+
+/**
+ * The offset just past the `'` that closes a SQL string literal starting at `from`,
+ * recognizing both `''` and backslash escapes (`\'`, `\\`) matching the SQL tokenizer.
+ */
+fn closing_string_quote(bytes: &[u8], mut i: usize) -> Option<usize> {
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                if i + 1 >= bytes.len() {
+                    return None;
+                }
+                i += 2;
+            }
+            b'\'' => {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                } else {
+                    return Some(i + 1);
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
 }
 
 /**
@@ -702,9 +728,9 @@ fn quote_identifier(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-/** `text` as a `'...'` string literal, with `'` doubled. */
+/** `text` as a properly escaped SQL string literal. */
 fn quote_literal(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "''"))
+    coordinator_sql::quote_string(text.as_bytes())
 }
 
 /** The candidates being collected for one prefix. */

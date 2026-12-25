@@ -157,8 +157,13 @@ pub(in crate::ops) fn try_block_window_projected<'e>(
                 DataType::String | DataType::FixedString(_)
             );
         let is_unsigned_part = unsigned_window_key(part_ty);
+        let serial_input = match window.input.as_ref() {
+            PlanNode::Parallel { input } => input.as_ref(),
+            other => other,
+        };
         if let Some(is_mean) = is_mean
             && (is_string_part || is_unsigned_part)
+            && crate::ops::block::build(serial_input, env, &[])?.is_some()
         {
             let (schema, out_reg) = if projected_cols.is_some() {
                 (Arc::new(BlockSchema::new(vec![DataType::Float64])), 0)
@@ -585,7 +590,9 @@ fn whole_frame_matches(wf: &WindowFunc) -> bool {
     }
     matches!(wf.frame.start, PlanBound::UnboundedPreceding)
         && (matches!(wf.frame.end, PlanBound::UnboundedFollowing)
-            || (wf.order_by.is_empty() && matches!(wf.frame.end, PlanBound::CurrentRow)))
+            || (wf.order_by.is_empty()
+                && wf.frame.units != PlanUnits::Rows
+                && matches!(wf.frame.end, PlanBound::CurrentRow)))
 }
 
 pub(super) fn classify_whole_func(wf: &WindowFunc) -> Option<(usize, WholeWinFunc)> {
@@ -731,6 +738,13 @@ fn try_projected_whole_partition<'e>(
     let Some(val_col) = shared_val_col else {
         return Ok(None);
     };
+    let serial_input = match window.input.as_ref() {
+        PlanNode::Parallel { input } => input.as_ref(),
+        other => other,
+    };
+    if crate::ops::block::build(serial_input, env, &[])?.is_none() {
+        return Ok(None);
+    }
     let (schema, out_slots): (Arc<BlockSchema>, Vec<(usize, WholeWinFunc)>) =
         if let Some(cols) = projected_cols {
             let slots = cols
@@ -1053,22 +1067,22 @@ impl ProjectedWholePartitionCursor<'_> {
                     PlanNode::Parallel { input } => input.as_ref(),
                     other => other,
                 };
-                if let Some(mut cursor) = crate::ops::block::build(serial, self.env, &[])? {
-                    let mut seq = 0u128;
-                    while let Some(block) = cursor.next_block(rt)? {
-                        rt.check_deadline()?;
-                        let rows = block.rows();
-                        state.ingest_block(
-                            &block,
-                            seq,
-                            part_col,
-                            val_col,
-                            order_spec,
-                            need_endpoints,
-                            need_stats,
-                        )?;
-                        seq += rows as u128;
-                    }
+                let mut cursor = crate::ops::block::build(serial, self.env, &[])?
+                    .ok_or_else(|| Error::internal("expected block-capable whole-window input"))?;
+                let mut seq = 0u128;
+                while let Some(block) = cursor.next_block(rt)? {
+                    rt.check_deadline()?;
+                    let rows = block.rows();
+                    state.ingest_block(
+                        &block,
+                        seq,
+                        part_col,
+                        val_col,
+                        order_spec,
+                        need_endpoints,
+                        need_stats,
+                    )?;
+                    seq += rows as u128;
                 }
                 vec![state]
             }
@@ -1086,19 +1100,19 @@ impl ProjectedWholePartitionCursor<'_> {
                 PlanNode::Parallel { input } => input.as_ref(),
                 other => other,
             };
-            if let Some(mut cursor) = crate::ops::block::build(serial, self.env, &[])? {
-                while let Some(block) = cursor.next_block(rt)? {
-                    rt.check_deadline()?;
-                    state.ingest_block(
-                        &block,
-                        0,
-                        part_col,
-                        val_col,
-                        order_spec,
-                        need_endpoints,
-                        need_stats,
-                    )?;
-                }
+            let mut cursor = crate::ops::block::build(serial, self.env, &[])?
+                .ok_or_else(|| Error::internal("expected block-capable whole-window input"))?;
+            while let Some(block) = cursor.next_block(rt)? {
+                rt.check_deadline()?;
+                state.ingest_block(
+                    &block,
+                    0,
+                    part_col,
+                    val_col,
+                    order_spec,
+                    need_endpoints,
+                    need_stats,
+                )?;
             }
             vec![state]
         };
@@ -1237,19 +1251,26 @@ impl PeerPart {
                 self.sums.resize(new_len, 0.0);
             }
             let c = &mut self.counts[idx];
-            if *c < u32::MAX {
+            if *c < u32::MAX && (self.overflow.is_empty() || !self.overflow.contains_key(&ord)) {
                 *c += 1;
                 self.sums[idx] += val;
                 return Ok(());
             }
-            // Promote u32-saturated dense slot into u64 overflow preserving accumulated state.
-            let prev_sum = self.sums[idx];
-            *c = 0;
-            self.sums[idx] = 0.0;
-            let e = self.overflow.entry(ord).or_insert((0, 0.0));
-            e.0 += u64::from(u32::MAX) + 1;
-            e.1 += prev_sum + val;
-            return Ok(());
+            if *c == u32::MAX {
+                // Promote u32-saturated dense slot into u64 overflow preserving accumulated state.
+                let prev_sum = self.sums[idx];
+                *c = 0;
+                self.sums[idx] = 0.0;
+                let before = self.overflow.capacity();
+                let e = self.overflow.entry(ord).or_insert((0, 0.0));
+                e.0 += u64::from(u32::MAX) + 1;
+                e.1 += prev_sum + val;
+                let after = self.overflow.capacity();
+                if after > before {
+                    held.grow(((after - before) * (size_of::<(u64, (u64, f64))>() + 1)) as u64)?;
+                }
+                return Ok(());
+            }
         }
         let before = self.overflow.capacity();
         let e = self.overflow.entry(ord).or_insert((0, 0.0));
@@ -1274,6 +1295,16 @@ impl PeerPart {
             if oc == 0 {
                 continue;
             }
+            let ord = idx as u64;
+            if !self.overflow.is_empty()
+                && let Some(e) = self.overflow.get_mut(&ord)
+            {
+                e.0 += u64::from(self.counts[idx]) + u64::from(oc);
+                e.1 += self.sums[idx] + os;
+                self.counts[idx] = 0;
+                self.sums[idx] = 0.0;
+                continue;
+            }
             let total = u64::from(self.counts[idx]) + u64::from(oc);
             if total <= u64::from(u32::MAX) {
                 self.counts[idx] = total as u32;
@@ -1282,16 +1313,32 @@ impl PeerPart {
                 let prev_sum = self.sums[idx];
                 self.counts[idx] = 0;
                 self.sums[idx] = 0.0;
-                let e = self.overflow.entry(idx as u64).or_insert((0, 0.0));
+                let before = self.overflow.capacity();
+                let e = self.overflow.entry(ord).or_insert((0, 0.0));
                 e.0 += total;
                 e.1 += prev_sum + os;
+                let after = self.overflow.capacity();
+                if after > before {
+                    held.grow(((after - before) * (size_of::<(u64, (u64, f64))>() + 1)) as u64)?;
+                }
             }
         }
         for (ord, (oc, os)) in other.overflow {
+            let mut add_c = oc;
+            let mut add_s = os;
+            if let Ok(idx) = usize::try_from(ord)
+                && idx < self.counts.len()
+                && self.counts[idx] != 0
+            {
+                add_c += u64::from(self.counts[idx]);
+                add_s += self.sums[idx];
+                self.counts[idx] = 0;
+                self.sums[idx] = 0.0;
+            }
             let before = self.overflow.capacity();
             let e = self.overflow.entry(ord).or_insert((0, 0.0));
-            e.0 += oc;
-            e.1 += os;
+            e.0 += add_c;
+            e.1 += add_s;
             let after = self.overflow.capacity();
             if after > before {
                 held.grow(((after - before) * (size_of::<(u64, (u64, f64))>() + 1)) as u64)?;
@@ -1493,11 +1540,11 @@ impl ProjectedPeerRangeCursor<'_> {
                 PlanNode::Parallel { input } => input.as_ref(),
                 other => other,
             };
-            if let Some(mut cursor) = crate::ops::block::build(serial, self.env, &[])? {
-                while let Some(block) = cursor.next_block(rt)? {
-                    rt.check_deadline()?;
-                    state.ingest_block(&block, part_col, order_col, val_col, is_string_part)?;
-                }
+            let mut cursor = crate::ops::block::build(serial, self.env, &[])?
+                .ok_or_else(|| Error::internal("expected block-capable peer-range window input"))?;
+            while let Some(block) = cursor.next_block(rt)? {
+                rt.check_deadline()?;
+                state.ingest_block(&block, part_col, order_col, val_col, is_string_part)?;
             }
             vec![state]
         };
@@ -1819,19 +1866,43 @@ impl LagPartition {
                                 });
                             }
                         } else {
-                            let mut prefix = Vec::with_capacity(n + 1);
-                            prefix.push(0.0);
-                            let mut running = 0.0;
-                            for &v in ordered {
-                                running += v;
-                                prefix.push(running);
-                            }
+                            // Two-stack sliding window queue (SWAG) avoids floating-point
+                            // subtraction so non-finite values never poison later frames.
+                            let cap = prec.saturating_add(foll).saturating_add(1).min(n);
+                            let mut front: Vec<f64> = Vec::with_capacity(cap);
+                            let mut back: Vec<f64> = Vec::with_capacity(cap);
+                            let mut back_sum = 0.0;
+                            let mut cur_lo = 0usize;
+                            let mut cur_hi = 0usize;
                             for i in 0..n {
                                 let lo = i.saturating_sub(prec);
-                                let hi = i.saturating_add(foll).min(n - 1);
-                                let sum = prefix[hi + 1] - prefix[lo];
+                                let hi_excl = i.saturating_add(foll).saturating_add(1).min(n);
+                                while cur_hi < hi_excl {
+                                    let v = ordered[cur_hi];
+                                    back_sum = if back.is_empty() { v } else { back_sum + v };
+                                    back.push(v);
+                                    cur_hi += 1;
+                                }
+                                while cur_lo < lo {
+                                    if front.is_empty() {
+                                        let mut suffix = 0.0;
+                                        while let Some(v) = back.pop() {
+                                            suffix = if front.is_empty() { v } else { v + suffix };
+                                            front.push(suffix);
+                                        }
+                                        back_sum = 0.0;
+                                    }
+                                    front.pop();
+                                    cur_lo += 1;
+                                }
+                                let sum = match (front.last().copied(), back.is_empty()) {
+                                    (Some(f), true) => f,
+                                    (Some(f), false) => f + back_sum,
+                                    (None, false) => back_sum,
+                                    (None, true) => 0.0,
+                                };
                                 out.push(if is_avg {
-                                    sum / ((hi - lo + 1) as f64)
+                                    sum / ((hi_excl - lo) as f64)
                                 } else {
                                     sum
                                 });

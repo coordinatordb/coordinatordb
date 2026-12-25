@@ -684,8 +684,13 @@ fn download_blob_to_file(
             if n == 0 {
                 break;
             }
-            crc = crc32c::crc32c_append(crc, &buf[..n]);
             total = total.saturating_add(n as u64);
+            if total > expected_size {
+                return Err(Error::format(format!(
+                    "backup blob {remote_key:?} exceeds expected size of {expected_size} bytes"
+                )));
+            }
+            crc = crc32c::crc32c_append(crc, &buf[..n]);
             file.write_all(&buf[..n]).map_err(|err| {
                 Error::new(
                     ErrorCode::IoError,
@@ -744,8 +749,13 @@ fn stream_copy_blob(
         if n == 0 {
             break;
         }
-        crc = crc32c::crc32c_append(crc, &buf[..n]);
         total = total.saturating_add(n as u64);
+        if total > expected_size {
+            return Err(Error::format(format!(
+                "backup blob {source_key:?} exceeds expected size of {expected_size} bytes"
+            )));
+        }
+        crc = crc32c::crc32c_append(crc, &buf[..n]);
         writer
             .write_all(&buf[..n])
             .map_err(|err| map_stream_io_error("writing remote backup blob", target_key, err))?;
@@ -807,8 +817,14 @@ fn verify_local_blob_and_upload(
         if n == 0 {
             break;
         }
-        crc = crc32c::crc32c_append(crc, &buf[..n]);
         total = total.saturating_add(n as u64);
+        if total > expected_size {
+            return Err(Error::format(format!(
+                "backup blob {:?} exceeds expected size of {expected_size} bytes",
+                src_path.display().to_string()
+            )));
+        }
+        crc = crc32c::crc32c_append(crc, &buf[..n]);
     }
     let label = src_path.display().to_string();
     verify_size_and_crc(&label, total, expected_size, crc, expected_crc32c)?;
@@ -1068,14 +1084,16 @@ impl<W: Write> Write for Crc32cWriter<W> {
                 "backup or restore job was cancelled",
             )));
         }
-        if let Some(limiter) = &self.limiter {
-            static NO_CANCEL: AtomicBool = AtomicBool::new(false);
-            let flag = self.cancel.as_deref().unwrap_or(&NO_CANCEL);
-            limiter.acquire(buf.len(), flag).map_err(io::Error::other)?;
-        }
         let n = self.inner.write(buf)?;
-        self.crc = crc32c::crc32c_append(self.crc, &buf[..n]);
-        self.bytes = self.bytes.saturating_add(n as u64);
+        if n > 0 {
+            if let Some(limiter) = &self.limiter {
+                static NO_CANCEL: AtomicBool = AtomicBool::new(false);
+                let flag = self.cancel.as_deref().unwrap_or(&NO_CANCEL);
+                limiter.acquire(n, flag).map_err(io::Error::other)?;
+            }
+            self.crc = crc32c::crc32c_append(self.crc, &buf[..n]);
+            self.bytes = self.bytes.saturating_add(n as u64);
+        }
         Ok(n)
     }
 

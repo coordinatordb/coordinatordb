@@ -154,9 +154,14 @@ impl FileStore for DiskFiles {
         let creates_root = !self.root.is_dir();
         fs::create_dir_all(self.full(path)).map_err(|e| io_error("create directory", path, e))?;
         if creates_root && let Some(parent) = self.root.parent() {
-            File::open(parent)
+            let sync_target = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            File::open(sync_target)
                 .and_then(|dir| dir.sync_all())
-                .map_err(|e| io_error("sync directory", &parent.display().to_string(), e))?;
+                .map_err(|e| io_error("sync directory", &sync_target.display().to_string(), e))?;
         }
         Ok(())
     }
@@ -207,9 +212,16 @@ impl FileStore for DiskFiles {
         check_path(from, false)?;
         check_path(to, false)?;
         // A hard link fails with `File exists` atomically, where a check before `rename(2)`
-        // would race; removing the old name then completes the move.
-        fs::hard_link(self.full(from), self.full(to)).map_err(|e| io_error("rename", from, e))?;
-        fs::remove_file(self.full(from)).map_err(|e| io_error("rename", from, e))
+        // would race; removing the old name then completes the move. If removing `from` fails,
+        // unlink the newly created `to` so callers never see a half-published target after `Err`.
+        let from_full = self.full(from);
+        let to_full = self.full(to);
+        fs::hard_link(&from_full, &to_full).map_err(|e| io_error("rename", from, e))?;
+        if let Err(e) = fs::remove_file(&from_full) {
+            let _ = fs::remove_file(&to_full);
+            return Err(io_error("rename", from, e));
+        }
+        Ok(())
     }
 
     fn hard_link(&self, from: &str, to: &str) -> Result<()> {
@@ -264,7 +276,11 @@ impl FileStore for DiskFiles {
                 std::io::Error::last_os_error(),
             ));
         }
-        let fragment = stats.f_frsize as u64;
+        let fragment = if stats.f_frsize > 0 {
+            stats.f_frsize as u64
+        } else {
+            stats.f_bsize as u64
+        };
         Ok(Some(DiskSpace {
             free: (stats.f_bavail as u64).saturating_mul(fragment),
             total: (stats.f_blocks as u64).saturating_mul(fragment),

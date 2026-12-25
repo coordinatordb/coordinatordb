@@ -183,15 +183,29 @@ impl ParticipantTxHub {
         conn.execute(begin_sql)?;
 
         let idle_timeout = Duration::from_millis(idle_timeout_ms.max(5_000));
+        let mut map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(existing) = map.get(&gtx_id).cloned() {
+            drop(map);
+            conn.abort_prepared_tx();
+            let guard = existing.lock().unwrap_or_else(PoisonError::into_inner);
+            return match &*guard {
+                ParticipantTxState::Active { .. } => Ok(()),
+                ParticipantTxState::Prepared { .. } => Err(Error::new(
+                    ErrorCode::InvalidTransactionState,
+                    format!("distributed transaction {gtx_id:032x} is already prepared"),
+                )),
+                ParticipantTxState::Finalized { .. } => Err(Error::new(
+                    ErrorCode::InvalidTransactionState,
+                    format!("distributed transaction {gtx_id:032x} has already finished"),
+                )),
+            };
+        }
         let entry = Arc::new(Mutex::new(ParticipantTxState::Active {
             conn,
             idle_timeout,
             last_touched: Instant::now(),
         }));
-        self.entries
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(gtx_id, entry);
+        map.insert(gtx_id, entry);
         Ok(())
     }
 
@@ -384,27 +398,43 @@ impl ParticipantTxHub {
             finalized_at: Instant::now(),
         };
         let prev = std::mem::replace(&mut *guard, placeholder);
-        let res = match prev {
-            ParticipantTxState::Prepared { mut conn, .. } => conn.commit_prepared_tx(),
+        match prev {
+            ParticipantTxState::Prepared {
+                mut conn,
+                prepared_at,
+            } => match conn.commit_prepared_tx() {
+                Ok(()) => {
+                    *guard = ParticipantTxState::Finalized {
+                        committed: true,
+                        finalized_at: Instant::now(),
+                    };
+                    Ok(())
+                }
+                Err(err) => {
+                    // Preserve `Prepared` so Phase-3 coordinator retries or the watchdog can
+                    // retry committing once the transient I/O error clears.
+                    *guard = ParticipantTxState::Prepared { conn, prepared_at };
+                    Err(err)
+                }
+            },
             // 1PC single-dirty-shard optimization: commit directly without Phase 1.
-            ParticipantTxState::Active { mut conn, .. } => conn.execute("COMMIT"),
+            ParticipantTxState::Active { mut conn, .. } => match conn.execute("COMMIT") {
+                Ok(()) => {
+                    *guard = ParticipantTxState::Finalized {
+                        committed: true,
+                        finalized_at: Instant::now(),
+                    };
+                    Ok(())
+                }
+                Err(err) => {
+                    *guard = ParticipantTxState::Finalized {
+                        committed: false,
+                        finalized_at: Instant::now(),
+                    };
+                    Err(err)
+                }
+            },
             ParticipantTxState::Finalized { .. } => unreachable!(),
-        };
-        match res {
-            Ok(()) => {
-                *guard = ParticipantTxState::Finalized {
-                    committed: true,
-                    finalized_at: Instant::now(),
-                };
-                Ok(())
-            }
-            Err(err) => {
-                *guard = ParticipantTxState::Finalized {
-                    committed: false,
-                    finalized_at: Instant::now(),
-                };
-                Err(err)
-            }
         }
     }
 
@@ -542,8 +572,10 @@ impl ParticipantTxHub {
                                 committed: true,
                                 finalized_at: Instant::now(),
                             };
-                            if let ParticipantTxState::Prepared { mut conn, .. } =
-                                std::mem::replace(&mut *guard, placeholder)
+                            if let ParticipantTxState::Prepared {
+                                mut conn,
+                                prepared_at,
+                            } = std::mem::replace(&mut *guard, placeholder)
                             {
                                 DTX_LOG.write(
                                     Level::Information,
@@ -560,6 +592,7 @@ impl ParticipantTxHub {
                                             "Watchdog failed to commit {gtx_id:032x}: {err}"
                                         ),
                                     );
+                                    *guard = ParticipantTxState::Prepared { conn, prepared_at };
                                 }
                             }
                         }
@@ -597,8 +630,10 @@ impl ParticipantTxHub {
                                         committed: true,
                                         finalized_at: Instant::now(),
                                     };
-                                    if let ParticipantTxState::Prepared { mut conn, .. } =
-                                        std::mem::replace(&mut *guard, placeholder)
+                                    if let ParticipantTxState::Prepared {
+                                        mut conn,
+                                        prepared_at,
+                                    } = std::mem::replace(&mut *guard, placeholder)
                                     {
                                         DTX_LOG.write(
                                             Level::Information,
@@ -615,6 +650,8 @@ impl ParticipantTxHub {
                                                     "Watchdog failed to commit {gtx_id:032x}: {err}"
                                                 ),
                                             );
+                                            *guard =
+                                                ParticipantTxState::Prepared { conn, prepared_at };
                                         }
                                     }
                                 }

@@ -189,8 +189,8 @@ impl ReplicationLog {
     pub fn fence_if_stale(&self, peer_epoch: u64) -> Result<bool> {
         let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         if peer_epoch > g.epoch {
+            write_state_meta(&g.root, &g.shard_id, g.epoch, g.head_lsn, true)?;
             g.fenced = true;
-            write_state_meta(&g.root, &g.shard_id, g.epoch, g.head_lsn, g.fenced)?;
             self.appended.notify_all();
             return Ok(true);
         }
@@ -200,8 +200,8 @@ impl ReplicationLog {
     /** Unconditionally fence this primary log and wake any sleeping replication senders. */
     pub fn force_fence(&self) -> Result<()> {
         let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        write_state_meta(&g.root, &g.shard_id, g.epoch, g.head_lsn, true)?;
         g.fenced = true;
-        write_state_meta(&g.root, &g.shard_id, g.epoch, g.head_lsn, g.fenced)?;
         self.appended.notify_all();
         Ok(())
     }
@@ -226,11 +226,12 @@ impl ReplicationLog {
                 ),
             ));
         }
+        let next_head = g.head_lsn.max(base_lsn);
+        write_state_meta(&g.root, &g.shard_id, new_epoch, next_head, false)?;
         g.epoch = new_epoch;
-        g.head_lsn = g.head_lsn.max(base_lsn);
-        g.min_lsn = g.head_lsn.saturating_add(1);
+        g.head_lsn = next_head;
+        g.min_lsn = next_head.saturating_add(1);
         g.fenced = false;
-        write_state_meta(&g.root, &g.shard_id, g.epoch, g.head_lsn, g.fenced)?;
         self.appended.notify_all();
         Ok((g.epoch, g.head_lsn))
     }
@@ -280,8 +281,8 @@ impl ReplicationLog {
             g.segments.push(SegmentMeta {
                 id: next_id,
                 path,
-                first_lsn: lsn,
-                last_lsn: lsn,
+                first_lsn: 0,
+                last_lsn: 0,
                 bytes: LOG_MAGIC.len() as u64,
                 created_ms: ts_ms,
             });
@@ -294,7 +295,12 @@ impl ReplicationLog {
         let seg_id = g.active_segment_id;
         let file = g.active_file.as_mut().expect("active segment opened");
         file.seek(SeekFrom::Start(offset))?;
-        file.write_all(&frame)?;
+        if let Err(err) = file.write_all(&frame) {
+            // Roll back any partial frame so a subsequent smaller write cannot leave
+            // trailing garbage that breaks recovery checksums.
+            let _ = file.set_len(offset);
+            return Err(err.into());
+        }
         if sync {
             file.sync_data()?;
         }
@@ -405,8 +411,17 @@ impl ReplicationLog {
             }
             let victim = g.segments.remove(0);
             total_bytes = total_bytes.saturating_sub(victim.bytes);
-            for lsn in victim.first_lsn..=victim.last_lsn {
-                g.index.remove(&lsn);
+            if victim.first_lsn > 0 && victim.first_lsn <= victim.last_lsn {
+                // Remove only indexed entries actually stored in `victim` (O(entries),
+                // avoiding O(last_lsn - first_lsn) stalls if an LSN gap followed promotion).
+                let to_remove: Vec<u64> = g
+                    .index
+                    .range(victim.first_lsn..=victim.last_lsn)
+                    .filter_map(|(&lsn, &(sid, _, _))| (sid == victim.id).then_some(lsn))
+                    .collect();
+                for lsn in to_remove {
+                    g.index.remove(&lsn);
+                }
             }
             let _ = fs::remove_file(&victim.path);
             removed += 1;

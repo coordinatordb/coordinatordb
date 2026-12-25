@@ -46,11 +46,11 @@ pub(super) fn try_partition_dict_lag_filter_aggregate<'e>(
         return Ok(None);
     }
     let agg_call = &aggregate.aggregates[0];
-    if !agg_call.args.is_empty()
+    if !agg_call.func.is_row_count()
+        || !agg_call.args.is_empty()
         || agg_call.distinct
         || agg_call.filter.is_some()
         || agg_call.bound.return_type != DataType::UInt64
-        || !agg_call.bound.kernel.can_skip_group()
     {
         return Ok(None);
     }
@@ -180,17 +180,20 @@ pub(super) fn try_partition_dict_lag_filter_aggregate<'e>(
     if g0_is_win == g1_is_win {
         return Ok(None);
     }
-    // Check `predicate` is `win_col != <string literal>`.
+    // Check `predicate` is `win_col != <string literal>` under binary collation.
     let EvalExpr::Compare {
         op: coordinator_types::ComparisonOp::NotEquals,
         null_safe: false,
         left,
         right,
-        ..
+        call,
     } = predicate
     else {
         return Ok(None);
     };
+    if call.source().collation.whole != Collation::Binary {
+        return Ok(None);
+    }
     let exclude_bytes = match (left.as_ref(), right.as_ref()) {
         (EvalExpr::Column(c), EvalExpr::Literal(Value::String(b)))
             if resolve_pre(*c) == Some(true) =>
@@ -342,6 +345,7 @@ impl DictLagWorker {
         part_col: usize,
         val_col: usize,
         order_spec: LagOrderSpec,
+        seq_base: u64,
     ) -> Result<()> {
         let n = block.rows();
         if n == 0 {
@@ -455,7 +459,7 @@ impl DictLagWorker {
                     self.push(
                         self.row_parts[row],
                         self.scratch_k0[row],
-                        row as u64,
+                        seq_base.saturating_add(row as u64),
                         self.row_codes[row],
                     );
                 }
@@ -509,9 +513,14 @@ impl BlockCursor for ParallelDictLagFilterAggCursor<'_> {
             make_worker.clone(),
             move |state: &mut DictLagWorker,
                   block: Block,
-                  _base_first: u128,
+                  base_first: u128,
                   _ctx: &mut WorkerCtx<'_>| {
-                state.ingest_block(&block, part_col, val_col, order_spec)
+                // Pack `(morsel << 32) | row_in_morsel` so single-key tie-breaking preserves
+                // deterministic global scan order across blocks and worker threads.
+                let morsel = (base_first >> 80) as u64;
+                let row_off = (base_first & 0xffff_ffff) as u64;
+                let seq_base = (morsel << 32) | row_off;
+                state.ingest_block(&block, part_col, val_col, order_spec, seq_base)
             },
         )? {
             results
@@ -522,9 +531,12 @@ impl BlockCursor for ParallelDictLagFilterAggCursor<'_> {
                 other => other,
             };
             if let Some(mut cursor) = crate::ops::block::build(serial, self.env, &[])? {
+                let mut seq_base = 0u64;
                 while let Some(block) = cursor.next_block(rt)? {
                     rt.check_deadline()?;
-                    state.ingest_block(&block, part_col, val_col, order_spec)?;
+                    let rows = block.rows() as u64;
+                    state.ingest_block(&block, part_col, val_col, order_spec, seq_base)?;
+                    seq_base = seq_base.saturating_add(rows);
                 }
             }
             vec![state]
@@ -628,9 +640,12 @@ impl BlockCursor for ParallelDictLagFilterAggCursor<'_> {
         let lead = self.lead;
         let g0_is_win = self.g0_is_win;
 
+        type TransitionCounts = (Vec<u64>, hashbrown::HashMap<(u32, u32), u64>);
+        let check = rt.statement_check();
         let run_slice = move |jobs: Vec<PartPayload>,
-                              remaps: &[Vec<u32>]|
-              -> (Vec<u64>, hashbrown::HashMap<(u32, u32), u64>) {
+                              remaps: &[Vec<u32>],
+                              check: &coordinator_functions::StatementCheck|
+              -> Result<TransitionCounts> {
             let mut matrix = if use_matrix {
                 vec![0u64; stride * stride]
             } else {
@@ -649,6 +664,7 @@ impl BlockCursor for ParallelDictLagFilterAggCursor<'_> {
                 }
             };
             for job in jobs {
+                check.check()?;
                 match job {
                     PartPayload::Narrow(chunks) => {
                         let total: usize = chunks.iter().map(|(_, v)| v.len()).sum();
@@ -711,7 +727,7 @@ impl BlockCursor for ParallelDictLagFilterAggCursor<'_> {
                     }
                 }
             }
-            (matrix, map)
+            Ok((matrix, map))
         };
 
         let worker_count = rt
@@ -732,14 +748,15 @@ impl BlockCursor for ParallelDictLagFilterAggCursor<'_> {
                     }
                     let remaps = Arc::clone(&remaps);
                     let process = process.clone();
+                    let check = check.clone();
                     processors.push(Processor::new(Vec::new(), move || {
                         let _thread = process.as_ref().map(QueryStatus::enter_thread);
-                        Ok(run_slice(slice, &remaps))
+                        run_slice(slice, &remaps, &check)
                     }));
                 }
                 crate::pipeline::run(worker_count, processors)?
             } else {
-                vec![run_slice(part_jobs, &remaps)]
+                vec![run_slice(part_jobs, &remaps, &check)?]
             };
         drop(workers);
 
@@ -1219,9 +1236,15 @@ impl<'e> ParallelKeyLagFilterAggCursor<'e> {
             outer: NO_OUTER,
         };
         let offset_val = eval(self.offset_expr, &[], &mut eval_ctx)?;
-        let offset = integer_value(&offset_val)
-            .and_then(|v| usize::try_from(v).ok())
-            .unwrap_or(0);
+        let raw_offset = integer_value(&offset_val).unwrap_or(0);
+        let (lead, offset) = if raw_offset < 0 {
+            (
+                !self.lead,
+                usize::try_from(raw_offset.unsigned_abs()).unwrap_or(usize::MAX),
+            )
+        } else {
+            (self.lead, usize::try_from(raw_offset).unwrap_or(usize::MAX))
+        };
         let default_val = eval(self.default_expr, &[], &mut eval_ctx)?;
 
         let part_col = self.part_col;
@@ -1301,7 +1324,6 @@ impl<'e> ParallelKeyLagFilterAggCursor<'e> {
         let desc0 = self.desc0;
         let lag_expr = Arc::new(self.lag_expr.clone());
         let default_val = Arc::new(default_val);
-        let lead = self.lead;
         let win_reg = self.win_reg;
         let win_ty = self.win_ty.clone();
         let win_schema = Arc::clone(&self.win_schema);

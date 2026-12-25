@@ -12,7 +12,9 @@
 use coordinator_columns::{Block, Column};
 use coordinator_fileformat::input::InputColumn;
 use coordinator_fileformat::output::OutputBatch;
-use coordinator_types::{DataType, Result, TextStyle, write_json_string, write_text};
+use coordinator_types::{
+    DataType, Result, TextStyle, write_f32_text, write_f64_text, write_json_string, write_text,
+};
 use std::io::Write;
 
 /**
@@ -90,29 +92,55 @@ fn write_column(column: &Column, row: usize, out: &mut Vec<u8>) -> Result<()> {
     }
     let ty = column.data_type();
     let mut base = ty;
-    while let DataType::LowCardinality(inner) | DataType::Nullable(inner) = base {
-        base = inner;
+    loop {
+        match base {
+            DataType::LowCardinality(inner) | DataType::Nullable(inner) => base = inner,
+            DataType::SimpleAggregateFunction(signature) => base = &signature.args[0],
+            _ => break,
+        }
     }
     match base {
-        DataType::Bool => out.extend_from_slice(if column.as_u64(row) == Some(1) {
-            b"true"
-        } else {
-            b"false"
-        }),
+        DataType::Bool => {
+            if let Some(value) = column.as_u64(row) {
+                out.extend_from_slice(if value != 0 { b"true" } else { b"false" });
+            } else {
+                write_text(ty, &column.value(row)?, TextStyle::Json, out);
+            }
+        }
         DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64 => {
-            let value = column.as_u64(row).expect("an unsigned column has a value");
-            out.extend_from_slice(itoa::Buffer::new().format(value).as_bytes());
+            if let Some(value) = column.as_u64(row) {
+                out.extend_from_slice(itoa::Buffer::new().format(value).as_bytes());
+            } else {
+                write_text(ty, &column.value(row)?, TextStyle::Json, out);
+            }
         }
         DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 => {
-            let value = column.as_i64(row).expect("a signed column has a value");
-            out.extend_from_slice(itoa::Buffer::new().format(value).as_bytes());
-        }
-        DataType::Float32 | DataType::Float64 => {
-            let value = column.as_f64(row).expect("a floating column has a value");
-            if value.is_finite() {
-                out.extend_from_slice(ryu::Buffer::new().format(value).as_bytes());
+            if let Some(value) = column.as_i64(row) {
+                out.extend_from_slice(itoa::Buffer::new().format(value).as_bytes());
             } else {
-                out.extend_from_slice(b"null");
+                write_text(ty, &column.value(row)?, TextStyle::Json, out);
+            }
+        }
+        DataType::Float16 | DataType::BFloat16 | DataType::Float32 => {
+            if let Some(value) = column.as_f64(row) {
+                if value.is_finite() {
+                    write_f32_text(value as f32, out);
+                } else {
+                    out.extend_from_slice(b"null");
+                }
+            } else {
+                write_text(ty, &column.value(row)?, TextStyle::Json, out);
+            }
+        }
+        DataType::Float64 => {
+            if let Some(value) = column.as_f64(row) {
+                if value.is_finite() {
+                    write_f64_text(value, out);
+                } else {
+                    out.extend_from_slice(b"null");
+                }
+            } else {
+                write_text(ty, &column.value(row)?, TextStyle::Json, out);
             }
         }
         DataType::String => write_json_string(column.as_bytes(row).unwrap_or_default(), out),

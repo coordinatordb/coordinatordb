@@ -610,23 +610,28 @@ impl MemoryTxState {
         let mut prepared_tables: Vec<PreparedMemoryTable> = Vec::with_capacity(tx.dirty.len());
         let mut journal_records: Vec<(u128, u64, VersionChange)> = Vec::new();
         let mut final_indexes: BTreeMap<u128, Arc<TableIndex>> = BTreeMap::new();
-        let mut newly_created_files: Vec<u128> = Vec::new();
+        struct CreatedFilesGuard<'a> {
+            files: &'a dyn FileStore,
+            uuids: Vec<u128>,
+        }
+        impl Drop for CreatedFilesGuard<'_> {
+            fn drop(&mut self) {
+                cleanup_created_memory_files(self.files, &self.uuids);
+            }
+        }
+        let mut created_files_guard = CreatedFilesGuard {
+            files,
+            uuids: Vec::new(),
+        };
 
         // Prepare newly created tables' persistence files first (safe to remove on abort).
         let mut created_tables: Vec<(u128, TableDef, Arc<MemTable>, Option<Persistence>)> =
             Vec::new();
         for (&uuid, (def, mem)) in &tx.created {
             let persistence = if def.storage.own_files && files.durable() {
-                match Persistence::create(files, uuid) {
-                    Ok(p) => {
-                        newly_created_files.push(uuid);
-                        Some(p)
-                    }
-                    Err(err) => {
-                        cleanup_created_memory_files(files, &newly_created_files);
-                        return Err(err);
-                    }
-                }
+                let p = Persistence::create(files, uuid)?;
+                created_files_guard.uuids.push(uuid);
+                Some(p)
             } else {
                 None
             };
@@ -664,7 +669,6 @@ impl MemoryTxState {
                 Some(timeout) => match staged.table.lock_tx_commit_timeout(timeout) {
                     Some(g) => g,
                     None => {
-                        cleanup_created_memory_files(files, &newly_created_files);
                         return Err(Error::new(
                             ErrorCode::TransactionConflict,
                             format!(
@@ -678,14 +682,12 @@ impl MemoryTxState {
             };
             commit_guards.push(guard);
             if staged.table.is_gone() {
-                cleanup_created_memory_files(files, &newly_created_files);
                 return Err(Error::new(
                     ErrorCode::TransactionConflict,
                     format!("table {} was dropped concurrently", staged.name),
                 ));
             }
             if staged.table.schema_generation() != staged.base_schema_gen {
-                cleanup_created_memory_files(files, &newly_created_files);
                 return Err(Error::new(
                     ErrorCode::TransactionConflict,
                     format!("table {} schema changed concurrently", staged.name),
@@ -698,7 +700,6 @@ impl MemoryTxState {
                 .ok_or_else(|| Error::internal("existing dirty Memory table missing baseline"))?;
 
             if live_entry.logical_seq != base_entry.logical_seq {
-                cleanup_created_memory_files(files, &newly_created_files);
                 return Err(Error::new(
                     ErrorCode::TransactionConflict,
                     format!(
@@ -727,7 +728,6 @@ impl MemoryTxState {
                         .is_some_and(|old| live_entry.version.holds(old))
                 });
                 if !can_rebase {
-                    cleanup_created_memory_files(files, &newly_created_files);
                     return Err(Error::new(
                         ErrorCode::TransactionConflict,
                         format!(
@@ -807,7 +807,6 @@ impl MemoryTxState {
                         .existing(child_id)
                         .map_or(0, |t| t.committed_entry().logical_seq);
                     if live_logical != snap_logical {
-                        cleanup_created_memory_files(files, &newly_created_files);
                         return Err(Error::new(
                             ErrorCode::TransactionConflict,
                             format!(
@@ -836,7 +835,6 @@ impl MemoryTxState {
                 commit_indexes.insert(id, idx);
             }
             if let Err(err) = validate_foreign_keys(&effective_defs, &commit_indexes) {
-                cleanup_created_memory_files(files, &newly_created_files);
                 // If an untouched parent changed concurrently, surface as `TransactionConflict`.
                 let parent_raced = tx.snapshot.iter().any(|(&id, snap)| {
                     !tx.dirty.contains_key(&id)
@@ -854,25 +852,21 @@ impl MemoryTxState {
             }
         }
 
-        // Persist durable group frame(s) and pre-encode replication frames.
+        // Pre-encode replication frames before durable persistence so persistence is the last fallible step.
         let repl_slot = coordinator_replication::ReplicationHookSlot::of(files);
         let capture_repl = repl_slot.sink().is_some();
         let mut repl_frames: Vec<(u128, u64, Vec<u8>)> = Vec::new();
         if !journal_records.is_empty() {
-            let persist_res = if multi_engine {
-                mgr.append_prepared_tx(files, tx_id, &journal_records)
-            } else {
-                mgr.append_committed_group(files, &journal_records)
-            };
-            if let Err(err) = persist_res {
-                cleanup_created_memory_files(files, &newly_created_files);
-                return Err(err);
-            }
             if capture_repl {
                 for (table_id, commit, change) in &journal_records {
                     let encoded = crate::format::encode_frame(*commit, change)?;
                     repl_frames.push((*table_id, *commit, encoded));
                 }
+            }
+            if multi_engine {
+                mgr.append_prepared_tx(files, tx_id, &journal_records)?;
+            } else {
+                mgr.append_committed_group(files, &journal_records)?;
             }
         }
 
@@ -884,6 +878,7 @@ impl MemoryTxState {
             .map(|(_, d)| d.clone())
             .collect();
         let dropped: Vec<u128> = tx.dropped.iter().copied().collect();
+        let newly_created_files = std::mem::take(&mut created_files_guard.uuids);
         drop(borrow);
         *self.lock_active() = None;
 
@@ -930,15 +925,18 @@ struct PreparedMemoryTx {
 }
 
 impl PreparedEngineTx for PreparedMemoryTx {
-    fn publish_ram(&mut self, _commit_lsn: u64) {
+    fn publish_ram(&mut self, commit_lsn: u64) {
+        let mut snapshot_updates: BTreeMap<u128, CommittedEntry> = BTreeMap::new();
         // 1. Install newly created tables into `MemoryStore`.
         for (uuid, _def, mem, persistence) in self.created_tables.drain(..) {
             mem.attach_persistence(persistence);
-            self.store.install_arc(uuid, mem);
+            let entry = mem.committed_entry();
+            self.store.install_arc_local(uuid, mem);
+            snapshot_updates.insert(uuid, entry);
         }
-        // 2. Publish every modified table's new `Arc<Version>` and sequences.
+        // 2. Publish every modified table's new `Arc<Version>` and sequences locally.
         for item in &self.prepared_tables {
-            item.table.publish_tx_version(
+            item.table.publish_tx_version_local(
                 Arc::clone(&item.version),
                 item.sequence,
                 item.logical_seq,
@@ -946,8 +944,22 @@ impl PreparedEngineTx for PreparedMemoryTx {
             if item.schema_touched && !item.is_created {
                 item.table.note_schema_change();
             }
+            snapshot_updates.insert(
+                item.table_id,
+                CommittedEntry {
+                    version: Arc::clone(&item.version),
+                    logical_seq: item.logical_seq,
+                    physical_seq: item.sequence,
+                },
+            );
         }
-        // 3. Install updated constraint indexes.
+        // 3. Atomically publish all created/modified tables at `commit_lsn` so concurrent
+        //    transactions and LSN-pinned snapshots never observe a torn multi-table commit.
+        if !snapshot_updates.is_empty() {
+            self.store
+                .publish_snapshot_at(snapshot_updates, Some(commit_lsn));
+        }
+        // 4. Install updated constraint indexes.
         if !self.final_indexes.is_empty() {
             let indexes = std::mem::take(&mut self.final_indexes);
             self.mgr.install_indexes(indexes);

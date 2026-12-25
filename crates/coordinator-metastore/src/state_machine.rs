@@ -471,11 +471,27 @@ impl StateMachineInner {
                         break;
                     }
                 }
+                // Trim any orphaned front entries left over from older snapshots.
+                while let Some(front) = self.state.dtx_decision_order.front() {
+                    if !self.state.dtx_decisions.contains_key(front) {
+                        self.state.dtx_decision_order.pop_front();
+                    } else {
+                        break;
+                    }
+                }
                 MetaResponse::ok(self.state.catalog_version, self.state.topology_version, 0)
             }
 
             MetaCommand::PruneDistributedTxDecision { gtx_id } => {
-                self.state.dtx_decisions.remove(&gtx_id);
+                if self.state.dtx_decisions.remove(&gtx_id).is_some()
+                    && let Some(pos) = self
+                        .state
+                        .dtx_decision_order
+                        .iter()
+                        .position(|id| *id == gtx_id)
+                {
+                    self.state.dtx_decision_order.remove(pos);
+                }
                 MetaResponse::ok(self.state.catalog_version, self.state.topology_version, 0)
             }
         }

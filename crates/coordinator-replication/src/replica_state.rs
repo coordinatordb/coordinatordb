@@ -101,17 +101,19 @@ impl ReplicaStateStore {
                 ),
             ));
         }
+        let mut next = g.clone();
         let mut dirty = false;
-        if g.shard_id.is_empty() {
-            g.shard_id = shard_id.to_owned();
+        if next.shard_id.is_empty() {
+            next.shard_id = shard_id.to_owned();
             dirty = true;
         }
-        if incoming_epoch > g.epoch {
-            g.epoch = incoming_epoch;
+        if incoming_epoch > next.epoch {
+            next.epoch = incoming_epoch;
             dirty = true;
         }
         if dirty {
-            write_replica_meta(&self.root, &g)?;
+            write_replica_meta(&self.root, &next)?;
+            *g = next;
         }
         Ok(g.clone())
     }
@@ -125,10 +127,12 @@ impl ReplicaStateStore {
                 format!("stale replication epoch {epoch} < {}", g.epoch),
             ));
         }
-        g.epoch = epoch;
-        g.applied_lsn = g.applied_lsn.max(lsn);
-        g.last_applied_unix_ms = unix_now_ms();
-        write_replica_meta_sync(&self.root, &g, sync)?;
+        let mut next = g.clone();
+        next.epoch = epoch;
+        next.applied_lsn = next.applied_lsn.max(lsn);
+        next.last_applied_unix_ms = unix_now_ms();
+        write_replica_meta_sync(&self.root, &next, sync)?;
+        *g = next;
         Ok(g.clone())
     }
 
@@ -138,10 +142,12 @@ impl ReplicaStateStore {
      */
     pub fn promote(&self) -> Result<(u64, u64)> {
         let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        let new_epoch = g.epoch.max(1).saturating_add(1);
-        g.epoch = new_epoch;
-        g.promoted = true;
-        write_replica_meta(&self.root, &g)?;
+        let mut next = g.clone();
+        let new_epoch = next.epoch.max(1).saturating_add(1);
+        next.epoch = new_epoch;
+        next.promoted = true;
+        write_replica_meta(&self.root, &next)?;
+        *g = next;
         Ok((new_epoch, g.applied_lsn))
     }
 
@@ -152,10 +158,12 @@ impl ReplicaStateStore {
      */
     pub fn promote_to_epoch(&self, target_epoch: u64) -> Result<(u64, u64)> {
         let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        let next_epoch = g.epoch.max(target_epoch);
-        g.epoch = next_epoch;
-        g.promoted = true;
-        write_replica_meta(&self.root, &g)?;
+        let mut next = g.clone();
+        let next_epoch = next.epoch.max(target_epoch);
+        next.epoch = next_epoch;
+        next.promoted = true;
+        write_replica_meta(&self.root, &next)?;
+        *g = next;
         Ok((next_epoch, g.applied_lsn))
     }
 
@@ -173,13 +181,15 @@ impl ReplicaStateStore {
         reset_applied_lsn: bool,
     ) -> Result<()> {
         let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        g.shard_id = shard_id.to_owned();
-        g.epoch = g.epoch.max(committed_epoch);
+        let mut next = g.clone();
+        next.shard_id = shard_id.to_owned();
+        next.epoch = next.epoch.max(committed_epoch);
         if reset_applied_lsn {
-            g.applied_lsn = 0;
+            next.applied_lsn = 0;
         }
-        g.promoted = false;
-        write_replica_meta(&self.root, &g)?;
+        next.promoted = false;
+        write_replica_meta(&self.root, &next)?;
+        *g = next;
         Ok(())
     }
 
@@ -192,12 +202,14 @@ impl ReplicaStateStore {
                 format!("cannot bootstrap from stale epoch {epoch} < {}", g.epoch),
             ));
         }
-        g.shard_id = shard_id.to_owned();
-        g.epoch = epoch;
-        g.applied_lsn = snapshot_lsn;
-        g.last_applied_unix_ms = unix_now_ms();
-        g.promoted = false;
-        write_replica_meta(&self.root, &g)?;
+        let mut next = g.clone();
+        next.shard_id = shard_id.to_owned();
+        next.epoch = epoch;
+        next.applied_lsn = snapshot_lsn;
+        next.last_applied_unix_ms = unix_now_ms();
+        next.promoted = false;
+        write_replica_meta(&self.root, &next)?;
+        *g = next;
         Ok(())
     }
 }

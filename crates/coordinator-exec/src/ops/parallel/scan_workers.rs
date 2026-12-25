@@ -268,6 +268,21 @@ where
             let range_start = worker_id * total_morsels / threads;
             let range_end = (worker_id + 1) * total_morsels / threads;
             crate::pipeline::Processor::new(Vec::new(), move || {
+                struct CancelOnAbort<'a> {
+                    cancel: &'a AtomicBool,
+                    armed: bool,
+                }
+                impl Drop for CancelOnAbort<'_> {
+                    fn drop(&mut self) {
+                        if self.armed {
+                            self.cancel.store(true, Atomic::Relaxed);
+                        }
+                    }
+                }
+                let mut abort_guard = CancelOnAbort {
+                    cancel: &cancel,
+                    armed: true,
+                };
                 let _cpu = crate::profile::WorkerCpuGuard::start(profile_node.as_ref());
                 let _thread = process.as_ref().map(QueryStatus::enter_thread);
                 let mut ctx = WorkerCtx::new(worker_id)
@@ -328,6 +343,7 @@ where
                         break;
                     }
                 }
+                abort_guard.armed = false;
                 Ok((state, first_err))
             })
         })

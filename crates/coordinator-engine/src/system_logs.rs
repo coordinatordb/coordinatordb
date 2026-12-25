@@ -48,6 +48,9 @@ pub const DEFAULT_CLIENT_HISTORY_FLUSH_INTERVAL_MS: u64 = 7_500;
 /** Default batch threshold that triggers an early background flush for `client_history`. */
 pub const DEFAULT_CLIENT_HISTORY_FLUSH_BATCH_SIZE: usize = 256;
 
+/** Hard floor on the in-memory `system.client_history` buffer cap so repeated flush errors cannot OOM. */
+const DEFAULT_CLIENT_HISTORY_MAX_BUFFER_ROWS: usize = 16_384;
+
 /** Default `MergeColumns` TTL retention window for `system.client_history` in days (6 months). */
 pub const DEFAULT_CLIENT_HISTORY_TTL_DAYS: u32 = 180;
 
@@ -541,6 +544,14 @@ impl SystemLogService {
             .map_or(0, |buf| buf.dropped_rows.load(Ordering::Relaxed))
     }
 
+    /** Effective RAM cap on buffered `system.client_history` rows. */
+    fn client_history_max_buffer_rows(&self) -> usize {
+        self.client_history_config
+            .max_entries_per_user
+            .max(self.client_history_config.flush_batch_size)
+            .max(DEFAULT_CLIENT_HISTORY_MAX_BUFFER_ROWS)
+    }
+
     /** Capture point-in-time buffer and flush metrics for `query_log` and `client_history`. */
     pub(crate) fn metrics_snapshot(&self) -> crate::metrics::SystemLogMetricsSnapshot {
         let query_log = if let Some(buf) = self.query_log_buffer.as_ref() {
@@ -567,7 +578,7 @@ impl SystemLogService {
             crate::metrics::SystemLogBufferSnapshot {
                 enabled: self.client_history_config.enabled,
                 buffered_rows,
-                max_buffer_rows: 0,
+                max_buffer_rows: self.client_history_max_buffer_rows() as u64,
                 dropped_rows_total: buf.dropped_rows.load(Ordering::Relaxed),
                 flushed_rows_total: buf.flushed_rows.load(Ordering::Relaxed),
                 flush_errors_total: buf.flush_errors.load(Ordering::Relaxed),
@@ -781,14 +792,20 @@ impl SystemLogService {
         }
         self.seed_next_id_if_needed(engine)?;
 
+        let max_buffer_rows = self.client_history_max_buffer_rows();
         let (added, should_trigger) = {
             let mut state = buf.lock_state();
             let mut last = state.last_by_user.get(user).cloned();
             let mut added = 0usize;
+            let mut dropped = 0u64;
             for &raw_command in commands {
                 let redacted = coordinator_sql::redact_sql_secrets(raw_command);
                 let command: &str = redacted.as_ref();
                 if command.is_empty() || last.as_deref() == Some(command) {
+                    continue;
+                }
+                if state.pending.len().saturating_add(state.in_flight.len()) >= max_buffer_rows {
+                    dropped += 1;
                     continue;
                 }
                 let entry_id = state.next_entry_id;
@@ -803,6 +820,9 @@ impl SystemLogService {
                 last = Some(command.to_owned());
                 added += 1;
             }
+            if dropped > 0 {
+                buf.dropped_rows.fetch_add(dropped, Ordering::Relaxed);
+            }
             if added > 0 {
                 if let Some(last) = last {
                     state.last_by_user.insert(user.to_owned(), last);
@@ -811,11 +831,12 @@ impl SystemLogService {
             }
             (
                 added,
-                state.pending.len() >= self.client_history_config.flush_batch_size,
+                state.pending.len() >= self.client_history_config.flush_batch_size
+                    || (dropped > 0 && !state.pending.is_empty()),
             )
         };
 
-        if added > 0 {
+        if added > 0 || should_trigger {
             self.ensure_client_history_scheduler_started();
             if should_trigger {
                 let guard = self
@@ -916,13 +937,21 @@ impl SystemLogService {
     ) -> Result<()> {
         match target {
             SystemLogTarget::All => {
-                self.flush_client_history_with_components(
+                // Flush both independent log tables so a failure on one does not leave the
+                // other unflushed on `SYSTEM FLUSH LOGS`.
+                let history_result = self.flush_client_history_with_components(
                     catalog,
                     files,
                     registry,
                     ensure_empty_table,
-                )?;
-                self.flush_query_log_with_components(catalog, files, registry, ensure_empty_table)
+                );
+                let query_result = self.flush_query_log_with_components(
+                    catalog,
+                    files,
+                    registry,
+                    ensure_empty_table,
+                );
+                history_result.and(query_result)
             }
             SystemLogTarget::ClientHistory => self.flush_client_history_with_components(
                 catalog,
@@ -970,41 +999,34 @@ impl SystemLogService {
             return Ok(());
         }
 
-        let write_result = (|| -> Result<()> {
-            let mut internal = SqlEngine::open_internal(
-                Arc::clone(catalog),
-                Arc::clone(files),
-                Arc::clone(registry),
-                self.planner.clone(),
-            )?;
-            ensure_client_history_table(&mut internal, &self.client_history_config)?;
-            if !batch.is_empty() {
-                append_client_history_rows(&mut internal, &batch)?;
-            }
-            Ok(())
-        })();
+        // Restores `in_flight` rows back into `pending` (bounded by `max_buffer_rows`) on both
+        // returned errors and panics so `in_flight` and `has_pending` can never leak.
+        let mut restore_guard = ClientHistoryFlushGuard {
+            buf,
+            max_buffer_rows: self.client_history_max_buffer_rows(),
+            completed: false,
+        };
+
+        let mut internal = SqlEngine::open_internal(
+            Arc::clone(catalog),
+            Arc::clone(files),
+            Arc::clone(registry),
+            self.planner.clone(),
+        )?;
+        ensure_client_history_table(&mut internal, &self.client_history_config)?;
+        if !batch.is_empty() {
+            append_client_history_rows(&mut internal, &batch)?;
+        }
 
         let mut state = buf.lock_state();
-        match write_result {
-            Ok(()) => {
-                if !batch.is_empty() {
-                    buf.flushed_rows
-                        .fetch_add(batch.len() as u64, Ordering::Relaxed);
-                }
-                state.in_flight.clear();
-                buf.update_pending_flag(&state);
-                Ok(())
-            }
-            Err(error) => {
-                buf.flush_errors.fetch_add(1, Ordering::Relaxed);
-                // Put unpersisted rows back in front of any newer entries so nothing is lost.
-                let mut restored = std::mem::take(&mut state.in_flight);
-                restored.append(&mut state.pending);
-                state.pending = restored;
-                buf.update_pending_flag(&state);
-                Err(error)
-            }
+        if !batch.is_empty() {
+            buf.flushed_rows
+                .fetch_add(batch.len() as u64, Ordering::Relaxed);
         }
+        state.in_flight.clear();
+        buf.update_pending_flag(&state);
+        restore_guard.completed = true;
+        Ok(())
     }
 
     fn flush_query_log_with_components(
@@ -1041,48 +1063,35 @@ impl SystemLogService {
             return Ok(());
         }
 
-        let write_result = (|| -> Result<()> {
-            let mut internal = SqlEngine::open_internal(
-                Arc::clone(catalog),
-                Arc::clone(files),
-                Arc::clone(registry),
-                self.planner.clone(),
-            )?;
-            ensure_query_log_table(&mut internal, &self.query_log_config)?;
-            if !batch.is_empty() {
-                append_query_log_rows(&mut internal, &batch)?;
-            }
-            Ok(())
-        })();
+        // Restores `batch` back into `pending` and resets `in_flight_len` on both returned
+        // errors and panics so buffer capacity and `has_pending` cannot permanently leak.
+        let mut restore_guard = QueryLogFlushGuard {
+            buf,
+            max_buffer_rows: self.query_log_config.max_buffer_rows,
+            batch,
+            completed: false,
+        };
+
+        let mut internal = SqlEngine::open_internal(
+            Arc::clone(catalog),
+            Arc::clone(files),
+            Arc::clone(registry),
+            self.planner.clone(),
+        )?;
+        ensure_query_log_table(&mut internal, &self.query_log_config)?;
+        if !restore_guard.batch.is_empty() {
+            append_query_log_rows(&mut internal, &restore_guard.batch)?;
+        }
 
         let mut state = buf.lock_state();
-        match write_result {
-            Ok(()) => {
-                if !batch.is_empty() {
-                    buf.flushed_rows
-                        .fetch_add(batch.len() as u64, Ordering::Relaxed);
-                }
-                state.in_flight_len = 0;
-                buf.update_pending_flag(&state);
-                Ok(())
-            }
-            Err(error) => {
-                buf.flush_errors.fetch_add(1, Ordering::Relaxed);
-                // Restore unpersisted rows without cloning while respecting max_buffer_rows so
-                // repeated flush failures cannot grow RAM unboundedly.
-                let mut restored = batch;
-                restored.append(&mut state.pending);
-                if restored.len() > self.query_log_config.max_buffer_rows {
-                    let excess = restored.len() - self.query_log_config.max_buffer_rows;
-                    restored.drain(..excess);
-                    buf.dropped_rows.fetch_add(excess as u64, Ordering::Relaxed);
-                }
-                state.pending = restored;
-                state.in_flight_len = 0;
-                buf.update_pending_flag(&state);
-                Err(error)
-            }
+        if !restore_guard.batch.is_empty() {
+            buf.flushed_rows
+                .fetch_add(restore_guard.batch.len() as u64, Ordering::Relaxed);
         }
+        state.in_flight_len = 0;
+        buf.update_pending_flag(&state);
+        restore_guard.completed = true;
+        Ok(())
     }
 
     /** Periodic background flush invoked by the shared scheduler. */
@@ -1173,6 +1182,68 @@ impl SystemLogService {
             state.seeded = true;
         }
         Ok(())
+    }
+}
+
+/** RAII guard that restores unpersisted `client_history` rows on error or panic unwind. */
+struct ClientHistoryFlushGuard<'a> {
+    buf: &'a ClientHistoryBuffer,
+    max_buffer_rows: usize,
+    completed: bool,
+}
+
+impl Drop for ClientHistoryFlushGuard<'_> {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        self.buf.flush_errors.fetch_add(1, Ordering::Relaxed);
+        let mut state = self.buf.lock_state();
+        // Put unpersisted rows back in front of any newer entries while respecting the buffer cap
+        // so repeated flush failures cannot grow RAM unboundedly.
+        let mut restored = std::mem::take(&mut state.in_flight);
+        restored.append(&mut state.pending);
+        if restored.len() > self.max_buffer_rows {
+            let excess = restored.len() - self.max_buffer_rows;
+            restored.drain(..excess);
+            self.buf
+                .dropped_rows
+                .fetch_add(excess as u64, Ordering::Relaxed);
+        }
+        state.pending = restored;
+        self.buf.update_pending_flag(&state);
+    }
+}
+
+/** RAII guard that restores unpersisted `query_log` rows and clears `in_flight_len` on error or panic unwind. */
+struct QueryLogFlushGuard<'a> {
+    buf: &'a QueryLogBuffer,
+    max_buffer_rows: usize,
+    batch: Vec<QueryLogEntry>,
+    completed: bool,
+}
+
+impl Drop for QueryLogFlushGuard<'_> {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        self.buf.flush_errors.fetch_add(1, Ordering::Relaxed);
+        let mut state = self.buf.lock_state();
+        // Restore unpersisted rows without cloning while respecting `max_buffer_rows` so
+        // repeated flush failures cannot grow RAM unboundedly.
+        let mut restored = std::mem::take(&mut self.batch);
+        restored.append(&mut state.pending);
+        if restored.len() > self.max_buffer_rows {
+            let excess = restored.len() - self.max_buffer_rows;
+            restored.drain(..excess);
+            self.buf
+                .dropped_rows
+                .fetch_add(excess as u64, Ordering::Relaxed);
+        }
+        state.pending = restored;
+        state.in_flight_len = 0;
+        self.buf.update_pending_flag(&state);
     }
 }
 

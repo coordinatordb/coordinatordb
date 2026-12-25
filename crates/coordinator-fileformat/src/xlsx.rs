@@ -22,6 +22,9 @@ use crate::input::{InputColumn, InputConfig, InputSchema};
 use crate::options::FormatOptions;
 use crate::source::ReadSeek;
 
+/** Maximum column count permitted by the OOXML worksheet specification (`A`..`XFD`). */
+const MAX_XLSX_COLUMNS: usize = 16_384;
+
 /** One bounded inclusive 0-based worksheet cell rectangle (`A1:D10`). */
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CellRange {
@@ -60,6 +63,15 @@ impl CellRange {
             return Err(Error::new(
                 ErrorCode::InvalidArgument,
                 format!("Invalid xlsx_range '{spec}': start cell must precede end cell"),
+            ));
+        }
+        let range_width = u64::from(end_col - start_col) + 1;
+        if range_width > MAX_XLSX_COLUMNS as u64 {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "Invalid xlsx_range '{spec}': column span {range_width} exceeds maximum {MAX_XLSX_COLUMNS}"
+                ),
             ));
         }
         Ok(Self {
@@ -367,27 +379,43 @@ pub fn infer_schema(
         let min_col = row_cells.iter().map(|(c, _)| *c).min().unwrap_or(0);
         let origin = *col_origin.get_or_insert(min_col);
         let max_col = row_cells.iter().map(|(c, _)| *c).max().unwrap_or(origin);
-        let width = (max_col.saturating_sub(origin) + 1) as usize;
+        let width_u64 = u64::from(max_col.saturating_sub(origin)) + 1;
+        if width_u64 > MAX_XLSX_COLUMNS as u64 {
+            return Err(Error::new(
+                ErrorCode::FormatError,
+                format!(
+                    "XLSX worksheet '{sheet_name}' column span {width_u64} exceeds maximum {MAX_XLSX_COLUMNS}"
+                ),
+            ));
+        }
+        let width = width_u64 as usize;
         if let Some(r) = range {
-            let range_width = (r.end_col - r.start_col + 1) as usize;
+            let range_width = (u64::from(r.end_col - r.start_col) + 1) as usize;
             if kinds.len() < range_width {
+                let extra = (range_width - kinds.len()) * std::mem::size_of::<InferredKind>();
+                held.grow(extra as u64)?;
                 kinds.resize(range_width, InferredKind::Unknown);
             }
         }
         if options.xlsx_header && header_names.is_none() {
-            let mut names = vec![String::new(); width.max(kinds.len())];
+            let target_len = width.max(kinds.len());
+            let base_bytes =
+                (target_len as u64).saturating_mul(std::mem::size_of::<String>() as u64);
+            held.grow(base_bytes)?;
+            let mut names = vec![String::new(); target_len];
+            let mut text_bytes = 0u64;
             for (col, cell) in row_cells.drain(..) {
                 if col >= origin {
                     let idx = (col - origin) as usize;
-                    if idx >= names.len() {
-                        names.resize(idx + 1, String::new());
-                    }
-                    names[idx] = cell.as_header_text();
+                    let text = cell.as_header_text();
+                    text_bytes = text_bytes.saturating_add(text.capacity() as u64);
+                    names[idx] = text;
                 }
             }
-            let name_bytes: u64 = names.iter().map(|s| s.capacity() as u64 + 24).sum();
-            held.grow(name_bytes)?;
+            held.grow(text_bytes)?;
             if kinds.len() < names.len() {
+                let extra = (names.len() - kinds.len()) * std::mem::size_of::<InferredKind>();
+                held.grow(extra as u64)?;
                 kinds.resize(names.len(), InferredKind::Unknown);
             }
             *header_names = Some(names);
@@ -395,14 +423,13 @@ pub fn infer_schema(
         }
 
         if kinds.len() < width {
+            let extra = (width - kinds.len()) * std::mem::size_of::<InferredKind>();
+            held.grow(extra as u64)?;
             kinds.resize(width, InferredKind::Unknown);
         }
         for (col, cell) in row_cells.drain(..) {
             if col >= origin {
                 let idx = (col - origin) as usize;
-                if idx >= kinds.len() {
-                    kinds.resize(idx + 1, InferredKind::Unknown);
-                }
                 let cell_kind = InferredKind::from_cell(&cell);
                 kinds[idx] = kinds[idx].merge(cell_kind);
             }
@@ -440,6 +467,14 @@ pub fn infer_schema(
             break;
         }
         current_row_idx = Some(r);
+        if current_row_cells.len() >= MAX_XLSX_COLUMNS {
+            return Err(Error::new(
+                ErrorCode::FormatError,
+                format!(
+                    "XLSX worksheet '{sheet_name}' row exceeds maximum {MAX_XLSX_COLUMNS} columns"
+                ),
+            ));
+        }
         current_row_cells.push((c, OwnedCell::from_ref(cell.get_value())));
     }
     if !current_row_cells.is_empty() && sampled_rows < preview_limit {
@@ -683,9 +718,13 @@ fn produce_xlsx_batches(
         // Fill gap rows if `xlsx_skip_empty_rows` is false.
         if !options.xlsx_skip_empty_rows
             && let Some(prev) = last_emitted_row
-            && row_idx > prev + 1
+            && let Some(gap_start) = prev.checked_add(1)
+            && row_idx > gap_start
         {
-            for _ in (prev + 1)..row_idx {
+            for _ in gap_start..row_idx {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(false);
+                }
                 let empty_row: Row = default_values.clone();
                 *batch_bytes += row_bytes(&empty_row);
                 batch.push(empty_row);
@@ -753,6 +792,14 @@ fn produce_xlsx_batches(
             return Ok(());
         }
         current_row_idx = Some(r);
+        if current_row_cells.len() >= MAX_XLSX_COLUMNS {
+            return Err(Error::new(
+                ErrorCode::FormatError,
+                format!(
+                    "XLSX worksheet '{sheet_name}' row exceeds maximum {MAX_XLSX_COLUMNS} columns"
+                ),
+            ));
+        }
         current_row_cells.push((c, OwnedCell::from_ref(cell.get_value())));
     }
 

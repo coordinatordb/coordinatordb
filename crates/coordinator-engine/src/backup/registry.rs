@@ -541,13 +541,14 @@ impl BackupRegistry {
         }
         let record = handle.snapshot();
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        inner.active.remove(&handle.id);
-        let limit = self.history_limit.load(Ordering::Relaxed);
-        if limit > 0 {
-            while inner.history.len() >= limit {
-                inner.history.pop_front();
+        if inner.active.remove(&handle.id).is_some() {
+            let limit = self.history_limit.load(Ordering::Relaxed);
+            if limit > 0 {
+                while inner.history.len() >= limit {
+                    inner.history.pop_front();
+                }
+                inner.history.push_back(record);
             }
-            inner.history.push_back(record);
         }
     }
 

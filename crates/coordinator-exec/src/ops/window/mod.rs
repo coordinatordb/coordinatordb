@@ -341,20 +341,47 @@ fn set_reservation(held: &mut Reservation, target: u64) -> Result<()> {
     Ok(())
 }
 
-fn eval_const_usize(expr: &EvalExpr) -> Option<usize> {
+/**
+ * Return `true` when `aggregate` can execute via `DenseGroups` (`from_dictionary` when
+ * ungrouped, `DenseGroups::new` when grouped) inside parallel window fast paths.
+ */
+fn dense_window_aggregate_supported(a: &coordinator_plan::Aggregate) -> bool {
+    if a.group_by.is_empty() {
+        a.aggregates.iter().all(|call| {
+            call.order_by.is_empty()
+                && (!call.distinct
+                    || (call
+                        .arg_collations
+                        .iter()
+                        .all(|c| *c == coordinator_types::Collation::Binary)
+                        && call
+                            .bound
+                            .kernel
+                            .dense_distinct_groups(&call.arg_types)
+                            .is_some()))
+        })
+    } else {
+        crate::ops::aggregate::dense_grouping(a)
+    }
+}
+
+fn eval_const_value(expr: &EvalExpr) -> Option<Value> {
     match expr {
-        EvalExpr::Literal(v) => integer_value(v).and_then(|n| usize::try_from(n).ok()),
-        EvalExpr::Cast { operand, .. } => eval_const_usize(operand),
+        EvalExpr::Literal(v) => Some(v.clone()),
+        EvalExpr::Cast { caster, operand } => caster.cast(eval_const_value(operand)?).ok(),
         _ => None,
     }
 }
 
+fn eval_const_usize(expr: &EvalExpr) -> Option<usize> {
+    integer_value(&eval_const_value(expr)?).and_then(|n| usize::try_from(n).ok())
+}
+
 fn eval_const_f64(expr: &EvalExpr) -> Option<f64> {
-    match expr {
-        EvalExpr::Literal(Value::Float64(v)) => Some(*v),
-        EvalExpr::Literal(Value::Int64(v)) => Some(*v as f64),
-        EvalExpr::Literal(Value::UInt64(v)) => Some(*v as f64),
-        EvalExpr::Cast { operand, .. } => eval_const_f64(operand),
+    match eval_const_value(expr)? {
+        Value::Float64(v) => Some(v),
+        Value::Int64(v) => Some(v as f64),
+        Value::UInt64(v) => Some(v as f64),
         _ => None,
     }
 }
@@ -372,11 +399,7 @@ fn is_repeatable_parallel_scan(mut node: &PlanNode) -> bool {
 }
 
 fn eval_const_u64(expr: &EvalExpr) -> Option<u64> {
-    match expr {
-        EvalExpr::Literal(v) => integer_value(v).and_then(|n| u64::try_from(n).ok()),
-        EvalExpr::Cast { operand, .. } => eval_const_u64(operand),
-        _ => None,
-    }
+    integer_value(&eval_const_value(expr)?).and_then(|n| u64::try_from(n).ok())
 }
 
 impl BlockCursor for BlockWindowCursor<'_> {
@@ -469,6 +492,7 @@ impl WindowCursor<'_> {
         let mut rows = Vec::new();
         let held = self.held.insert(Reservation::new(rt.memory()));
         while let Some(row) = self.input.next_row(rt)? {
+            rt.check_deadline()?;
             held.grow(row_bytes(&row))?;
             rows.push(row);
         }
@@ -731,7 +755,9 @@ fn window_runs_anywhere(function: &WindowFunc) -> bool {
     let frame = bound(&function.frame.start) && bound(&function.frame.end);
     let kind = match &function.kind {
         WindowFuncKind::Aggregate(call) => {
-            call.args.iter().all(runs_anywhere) && call.filter.as_ref().is_none_or(runs_anywhere)
+            call.args.iter().all(runs_anywhere)
+                && call.filter.as_ref().is_none_or(runs_anywhere)
+                && call.order_by.iter().all(|key| runs_anywhere(&key.expr))
         }
         WindowFuncKind::RowNumber
         | WindowFuncKind::Rank

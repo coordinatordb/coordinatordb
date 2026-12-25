@@ -447,6 +447,7 @@ impl<'e> ParallelCursor<'e> {
                 exchange: Mutex::new(Exchange {
                     base: 0,
                     slots: VecDeque::new(),
+                    fatal_error: None,
                 }),
                 space: Condvar::new(),
                 ready: Condvar::new(),

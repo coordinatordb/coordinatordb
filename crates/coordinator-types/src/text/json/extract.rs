@@ -214,9 +214,17 @@ fn scalar(ty: &DataType, node: &Node, exact: bool) -> Result<Value> {
         DataType::Time64(precision) => match node {
             // An integer is a count of ticks, as the decimal underneath holds it.
             Node::Int(v) => Ok(Value::Int64(*v)),
-            Node::Float(x) => Ok(Value::Int64(
-                (x * ticks_per_second(*precision) as f64).trunc() as i64,
-            )),
+            Node::Float(x) => {
+                let t = (x * ticks_per_second(*precision) as f64).trunc();
+                if t.is_finite() && t >= i64::MIN as f64 && t < i64::MAX as f64 {
+                    Ok(Value::Int64(t as i64))
+                } else {
+                    Err(Error::new(
+                        ErrorCode::DecimalOverflow,
+                        format!("{} is out of the range of {ty}", node_text(node)),
+                    ))
+                }
+            }
             Node::String(s) => parse_time64(s, *precision)
                 .map(Value::Int64)
                 .map_err(|_| cannot_parse_here("Time64", s)),

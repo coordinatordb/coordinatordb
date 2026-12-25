@@ -48,7 +48,7 @@ impl TableFunction for Url {
         let uri: ureq::http::Uri = outer_url.parse().map_err(|error| {
             Error::new(
                 ErrorCode::InvalidArgument,
-                format!("Invalid URL {outer_url}: {error}"),
+                format!("Invalid URL {}: {error}", sanitize_url_for_error(outer_url)),
             )
         })?;
         if !matches!(uri.scheme_str(), Some("http" | "https")) || uri.authority().is_none() {
@@ -72,7 +72,7 @@ impl TableFunction for Url {
             None => Compression::Auto,
         };
         let resources = host.resources();
-        validate_url_literal(&uri, resources.url.block_private_networks)?;
+        validate_url_literal(outer_url, resources.url.block_private_networks)?;
         let agent = agent(&resources.url);
         let initial_columns = match args.get(2) {
             Some(arg) => super::structure::parse(&super::format::constant_string(arg)?)?,
@@ -411,7 +411,10 @@ impl UrlSource {
             .map_err(|_| {
                 Error::new(
                     ErrorCode::ProtocolError,
-                    format!("URL {url} returned a non-text Content-Encoding header"),
+                    format!(
+                        "URL {} returned a non-text Content-Encoding header",
+                        sanitize_url_for_error(&url)
+                    ),
                 )
             })?
             && !encoding.eq_ignore_ascii_case("identity")
@@ -420,7 +423,10 @@ impl UrlSource {
         {
             return Err(Error::new(
                 ErrorCode::UnsupportedFeature,
-                format!("URL {url} returned unsupported Content-Encoding {encoding}"),
+                format!(
+                    "URL {} returned unsupported Content-Encoding {encoding}",
+                    sanitize_url_for_error(&url)
+                ),
             ));
         }
         Ok(Box::new(UrlReader {
@@ -461,7 +467,8 @@ impl RangeByteSource for HttpRangeSource {
                 return Err(Error::new(
                     ErrorCode::ProtocolError,
                     format!(
-                        "URL {final_url} ignored Range header and returned HTTP {status} instead of 206"
+                        "URL {} ignored Range header and returned HTTP {status} instead of 206",
+                        sanitize_url_for_error(&final_url)
                     ),
                 ));
             }
@@ -474,7 +481,10 @@ impl RangeByteSource for HttpRangeSource {
         if !has_identity_content_encoding(&response)? {
             return Err(Error::new(
                 ErrorCode::UnsupportedFeature,
-                format!("URL {final_url} returned compressed Content-Encoding on a Range response"),
+                format!(
+                    "URL {} returned compressed Content-Encoding on a Range response",
+                    sanitize_url_for_error(&final_url)
+                ),
             ));
         }
         let mut reader = UrlReader {
@@ -490,7 +500,8 @@ impl RangeByteSource for HttpRangeSource {
             return Err(Error::new(
                 ErrorCode::ProtocolError,
                 format!(
-                    "URL {final_url} returned more bytes than requested for Range {header_value}"
+                    "URL {} returned more bytes than requested for Range {header_value}",
+                    sanitize_url_for_error(&final_url)
                 ),
             ));
         }
@@ -530,7 +541,10 @@ fn send_with_redirects(
             if redirects == config.max_redirects {
                 return Err(Error::new(
                     ErrorCode::IoError,
-                    format!("URL {initial_url} exceeded the redirect limit"),
+                    format!(
+                        "URL {} exceeded the redirect limit",
+                        sanitize_url_for_error(initial_url)
+                    ),
                 ));
             }
             let location = response
@@ -539,14 +553,20 @@ fn send_with_redirects(
                 .ok_or_else(|| {
                     Error::new(
                         ErrorCode::ProtocolError,
-                        format!("URL {url} redirected without a Location header"),
+                        format!(
+                            "URL {} redirected without a Location header",
+                            sanitize_url_for_error(&url)
+                        ),
                     )
                 })?
                 .to_str()
                 .map_err(|_| {
                     Error::new(
                         ErrorCode::ProtocolError,
-                        format!("URL {url} returned a non-text Location header"),
+                        format!(
+                            "URL {} returned a non-text Location header",
+                            sanitize_url_for_error(&url)
+                        ),
                     )
                 })?;
             url = redirect_target(&url, location)?;
@@ -592,7 +612,8 @@ fn http_status_error(
     Ok(Error::new(
         ErrorCode::IoError,
         format!(
-            "URL {url} returned HTTP {status}{}",
+            "URL {} returned HTTP {status}{}",
+            sanitize_url_for_error(&url),
             diagnostic_suffix(&diagnostic)
         ),
     ))
@@ -727,10 +748,10 @@ impl Read for UrlReader {
                     std::io::ErrorKind::InvalidData => ErrorCode::ProtocolError,
                     _ => ErrorCode::IoError,
                 });
-            std::io::Error::other(
-                Error::new(code, error.to_string())
-                    .with_context(format!("Cannot read URL {}", self.url)),
-            )
+            std::io::Error::other(Error::new(code, error.to_string()).with_context(format!(
+                "Cannot read URL {}",
+                sanitize_url_for_error(&self.url)
+            )))
         })
     }
 }
@@ -758,19 +779,61 @@ fn redirect_target(base: &str, location: &str) -> Result<String> {
     Ok(target.into())
 }
 
-/** Reject blocked literal IP hosts at bind time before any network I/O occurs. */
-fn validate_url_literal(uri: &ureq::http::Uri, block_private: bool) -> Result<()> {
-    let Some(host) = uri.host() else {
-        return Err(Error::new(
-            ErrorCode::InvalidArgument,
-            "URL source requires a host",
-        ));
+/**
+ * Redact embedded basic-auth passwords and sensitive pre-signed query tokens before
+ * formatting a URL into error messages or query logs.
+ */
+fn sanitize_url_for_error(raw: &str) -> String {
+    let Ok(mut parsed) = ::url::Url::parse(raw) else {
+        return raw.to_owned();
     };
-    let bare = host.trim_start_matches('[').trim_end_matches(']');
-    if let Ok(ip) = bare.parse::<IpAddr>() {
-        check_ip_allowed(host, ip, block_private)?;
+    if parsed.password().is_some() {
+        let _ = parsed.set_password(Some("***"));
     }
-    Ok(())
+    if parsed.query().is_some() {
+        let mut redacted_any = false;
+        let pairs: Vec<(String, String)> = parsed
+            .query_pairs()
+            .map(|(k, v)| {
+                let lower = k.to_ascii_lowercase();
+                let sensitive = lower.contains("signature")
+                    || lower.contains("token")
+                    || lower.contains("secret")
+                    || lower.contains("password")
+                    || lower.contains("credential")
+                    || lower.contains("auth")
+                    || matches!(
+                        lower.as_str(),
+                        "sig" | "sas" | "key" | "api_key" | "apikey" | "x-api-key"
+                    );
+                if sensitive {
+                    redacted_any = true;
+                    (k.into_owned(), "***".to_owned())
+                } else {
+                    (k.into_owned(), v.into_owned())
+                }
+            })
+            .collect();
+        if redacted_any {
+            let mut serializer = parsed.query_pairs_mut();
+            serializer.clear();
+            for (k, v) in pairs {
+                serializer.append_pair(&k, &v);
+            }
+        }
+    }
+    parsed.into()
+}
+
+/** Reject blocked literal IP hosts and known local/metadata hostnames at bind time before any network I/O. */
+fn validate_url_literal(raw_url: &str, block_private: bool) -> Result<()> {
+    let parsed = ::url::Url::parse(raw_url).map_err(|error| {
+        Error::new(
+            ErrorCode::InvalidArgument,
+            format!("Invalid URL {}: {error}", sanitize_url_for_error(raw_url)),
+        )
+    })?;
+    check_parsed_host_static(&parsed, block_private)
 }
 
 /**
@@ -786,37 +849,74 @@ fn validate_url_target(url: &str, block_private: bool) -> Result<()> {
     let parsed = ::url::Url::parse(url).map_err(|error| {
         Error::new(
             ErrorCode::InvalidArgument,
-            format!("Invalid URL {url}: {error}"),
+            format!("Invalid URL {}: {error}", sanitize_url_for_error(url)),
         )
     })?;
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| Error::new(ErrorCode::InvalidArgument, "URL source requires a host"))?;
+    check_parsed_host_static(&parsed, block_private)?;
+    let Some(::url::Host::Domain(domain)) = parsed.host() else {
+        return Ok(());
+    };
     let port = parsed.port_or_known_default().unwrap_or(80);
-    let bare = host.trim_start_matches('[').trim_end_matches(']');
-    if let Ok(ip) = bare.parse::<IpAddr>() {
-        return check_ip_allowed(host, ip, block_private);
-    }
-    if block_private && (bare.eq_ignore_ascii_case("localhost") || bare.ends_with(".localhost")) {
-        return Err(Error::new(
-            ErrorCode::AccessDenied,
-            format!("URL target {host} is a blocked local address"),
-        ));
-    }
-    if let Ok(addrs) = (bare, port).to_socket_addrs() {
+    if let Ok(addrs) = (domain, port).to_socket_addrs() {
         for addr in addrs {
-            check_ip_allowed(host, addr.ip(), block_private)?;
+            check_ip_allowed(domain, addr.ip(), block_private)?;
         }
     }
     Ok(())
+}
+
+/** Validate literal IP (after WHATWG normalization) and well-known metadata/local hostnames. */
+fn check_parsed_host_static(parsed: &::url::Url, block_private: bool) -> Result<()> {
+    match parsed.host() {
+        Some(::url::Host::Ipv4(v4)) => {
+            check_ip_allowed(&v4.to_string(), IpAddr::V4(v4), block_private)
+        }
+        Some(::url::Host::Ipv6(v6)) => {
+            check_ip_allowed(&v6.to_string(), IpAddr::V6(v6), block_private)
+        }
+        Some(::url::Host::Domain(domain)) => {
+            let normalized = domain.trim_end_matches('.').to_ascii_lowercase();
+            if normalized.is_empty() {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    "URL source requires a host",
+                ));
+            }
+            if let Ok(ip) = normalized.parse::<IpAddr>() {
+                return check_ip_allowed(domain, ip, block_private);
+            }
+            // Always block well-known cloud metadata hostnames even when private networks are allowed.
+            if normalized == "metadata.google.internal" || normalized == "metadata.goog" {
+                return Err(Error::new(
+                    ErrorCode::AccessDenied,
+                    format!("URL target {domain} is a blocked metadata address"),
+                ));
+            }
+            if block_private
+                && (normalized == "localhost"
+                    || normalized.ends_with(".localhost")
+                    || normalized.ends_with(".internal"))
+            {
+                return Err(Error::new(
+                    ErrorCode::AccessDenied,
+                    format!("URL target {domain} is a blocked local address"),
+                ));
+            }
+            Ok(())
+        }
+        None => Err(Error::new(
+            ErrorCode::InvalidArgument,
+            "URL source requires a host",
+        )),
+    }
 }
 
 fn check_ip_allowed(host: &str, ip: IpAddr, block_private: bool) -> Result<()> {
     let blocked = match ip {
         IpAddr::V4(v4) => is_blocked_v4(v4, block_private),
         IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                is_blocked_v4(mapped, block_private)
+            if let Some(embedded) = extract_embedded_v4(v6) {
+                is_blocked_v4(embedded, block_private)
             } else {
                 is_blocked_v6(v6, block_private)
             }
@@ -829,6 +929,42 @@ fn check_ip_allowed(host: &str, ip: IpAddr, block_private: bool) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/** Extract an embedded IPv4 address from IPv4-mapped, IPv4-compatible, NAT64, or 6to4 IPv6 addresses. */
+fn extract_embedded_v4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
+    if let Some(mapped) = v6.to_ipv4_mapped() {
+        return Some(mapped);
+    }
+    let s = v6.segments();
+    // Deprecated IPv4-compatible IPv6 (`::a.b.c.d`, excluding `::` and `::1`).
+    if s[0..6] == [0, 0, 0, 0, 0, 0] && !(s[6] == 0 && s[7] <= 1) {
+        return Some(Ipv4Addr::new(
+            (s[6] >> 8) as u8,
+            s[6] as u8,
+            (s[7] >> 8) as u8,
+            s[7] as u8,
+        ));
+    }
+    // NAT64 well-known prefix `64:ff9b::/96` (RFC 6052).
+    if s[0] == 0x0064 && s[1] == 0xff9b && s[2..6] == [0, 0, 0, 0] {
+        return Some(Ipv4Addr::new(
+            (s[6] >> 8) as u8,
+            s[6] as u8,
+            (s[7] >> 8) as u8,
+            s[7] as u8,
+        ));
+    }
+    // 6to4 `2002::/16` (RFC 3056).
+    if s[0] == 0x2002 {
+        return Some(Ipv4Addr::new(
+            (s[1] >> 8) as u8,
+            s[1] as u8,
+            (s[2] >> 8) as u8,
+            s[2] as u8,
+        ));
+    }
+    None
 }
 
 fn is_blocked_v4(ip: Ipv4Addr, block_private: bool) -> bool {
@@ -853,7 +989,9 @@ fn is_blocked_v4(ip: Ipv4Addr, block_private: bool) -> bool {
 fn is_blocked_v6(ip: Ipv6Addr, block_private: bool) -> bool {
     let segments = ip.segments();
     let is_link_local = (segments[0] & 0xFFC0) == 0xFE80;
-    if ip.is_unspecified() || ip.is_multicast() || is_link_local {
+    // Always block AWS IPv6 IMDS (`fd00:ec2::254`) alongside link-local/unspecified/multicast.
+    let is_aws_imds = ip == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
+    if ip.is_unspecified() || ip.is_multicast() || is_link_local || is_aws_imds {
         return true;
     }
     if block_private {
@@ -887,7 +1025,8 @@ fn transport_code(error: &ureq::Error) -> ErrorCode {
 
 fn transport_error(url: &str, error: ureq::Error) -> Error {
     let code = transport_code(&error);
-    Error::new(code, error.to_string()).with_context(format!("Cannot fetch URL {url}"))
+    Error::new(code, error.to_string())
+        .with_context(format!("Cannot fetch URL {}", sanitize_url_for_error(url)))
 }
 
 fn diagnostic_suffix(diagnostic: &[u8]) -> String {

@@ -4,7 +4,7 @@ use coordinator_columns::{Block, BlockSchema, Column, ColumnBuffer, ColumnView};
 use coordinator_expr::{EvalContext, EvalExpr, eval_block_auto};
 use coordinator_plan::{PlanNode, Window, WindowFunc, WindowFuncKind, runs_anywhere};
 use coordinator_system::QueryStatus;
-use coordinator_types::{Collation, DataType, Error, Result, Row, Value};
+use coordinator_types::{Collation, DataType, Error, NullOrder, Result, Row, Value};
 
 use crate::BlockCursor;
 use crate::context::EvalCtx;
@@ -204,6 +204,7 @@ pub(super) fn try_partition_rank_filter_aggregate<'e>(
         is_string_part,
         val_col,
         desc: order_key.desc,
+        null_order: order_key.order().null_order(),
         kind,
         pre_slots,
         pre_schema,
@@ -378,6 +379,7 @@ struct ParallelRankFilterAggCursor<'e> {
     is_string_part: bool,
     val_col: usize,
     desc: bool,
+    null_order: NullOrder,
     kind: FastRankKind,
     pre_slots: Vec<Option<RankPreSlot>>,
     pre_schema: Arc<BlockSchema>,
@@ -490,6 +492,7 @@ impl<'e> ParallelRankFilterAggCursor<'e> {
         let a_arc = Arc::new(self.a.clone());
         let part_ty = self.part_ty.clone();
         let desc = self.desc;
+        let null_order = self.null_order;
         let kind = self.kind;
         let pre_slots: Arc<[Option<RankPreSlot>]> = Arc::from(self.pre_slots.as_slice());
         let pre_schema = Arc::clone(&self.pre_schema);
@@ -521,11 +524,21 @@ impl<'e> ParallelRankFilterAggCursor<'e> {
                     }
                     merged
                 };
-                if desc {
-                    vals.sort_unstable_by(|a, b| b.total_cmp(a));
-                } else {
-                    vals.sort_unstable_by(|a, b| a.total_cmp(b));
-                }
+                vals.sort_unstable_by(|a, b| {
+                    let ord = match (a.is_nan(), b.is_nan()) {
+                        (true, true) => std::cmp::Ordering::Equal,
+                        (true, false) => match null_order {
+                            NullOrder::Greatest => std::cmp::Ordering::Greater,
+                            NullOrder::Least => std::cmp::Ordering::Less,
+                        },
+                        (false, true) => match null_order {
+                            NullOrder::Greatest => std::cmp::Ordering::Less,
+                            NullOrder::Least => std::cmp::Ordering::Greater,
+                        },
+                        (false, false) => a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal),
+                    };
+                    if desc { ord.reverse() } else { ord }
+                });
                 let n = vals.len();
                 let eq = |a: f64, b: f64| a == b || (a.is_nan() && b.is_nan());
                 // Stream sorted values in 8192-row chunks while tracking peer-run boundaries.

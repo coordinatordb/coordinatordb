@@ -1215,9 +1215,8 @@ pub(crate) fn stop(
                     }
                     (true, Some(grace_secs)) => {
                         let grace = Duration::from_secs(grace_secs);
-                        if !send_signal_or_already_exited(sup_pid, libc::SIGTERM)?
-                            || wait_until_all_stopped(&[&sup_path, &pid_path], sup_pid, grace)?
-                        {
+                        let _ = send_signal_or_already_exited(sup_pid, libc::SIGTERM)?;
+                        if wait_until_all_stopped(&[&sup_path, &pid_path], sup_pid, grace)? {
                             StopOutcome::Graceful
                         } else {
                             force_kill_supervised(sup_pid, &sup_path, &pid_path)?;
@@ -1227,9 +1226,8 @@ pub(crate) fn stop(
                     (false, timeout) => {
                         let wait_secs = timeout.unwrap_or(DEFAULT_STOP_TIMEOUT_SECS);
                         let grace = Duration::from_secs(wait_secs);
-                        if !send_signal_or_already_exited(sup_pid, libc::SIGTERM)?
-                            || wait_until_all_stopped(&[&sup_path, &pid_path], sup_pid, grace)?
-                        {
+                        let _ = send_signal_or_already_exited(sup_pid, libc::SIGTERM)?;
+                        if wait_until_all_stopped(&[&sup_path, &pid_path], sup_pid, grace)? {
                             StopOutcome::Graceful
                         } else {
                             return Err(Error::new(

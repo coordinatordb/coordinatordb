@@ -315,8 +315,14 @@ pub fn infer_value_type(value: &Value) -> DataType {
                     entries.iter().map(|(k, _)| infer_value_type(k)).collect();
                 let val_types: Vec<DataType> =
                     entries.iter().map(|(_, v)| infer_value_type(v)).collect();
-                let key =
+                let raw_key =
                     least_supertype(&key_types, SupertypeMode::Strict).unwrap_or(DataType::String);
+                // Map keys cannot be Nullable or LowCardinality(Nullable).
+                let key = if raw_key.is_only_null() {
+                    DataType::String
+                } else {
+                    raw_key.remove_low_cardinality().remove_nullable().clone()
+                };
                 let val = least_supertype(&val_types, SupertypeMode::Strict).unwrap_or(
                     DataType::Dynamic {
                         max_types: DEFAULT_DYNAMIC_TYPES,
@@ -325,7 +331,9 @@ pub fn infer_value_type(value: &Value) -> DataType {
                 DataType::Map(Arc::new(MapDef { key, value: val }))
             }
         }
-        Value::Dynamic(inner) => inner.0.clone(),
+        Value::Dynamic(_) => DataType::Dynamic {
+            max_types: DEFAULT_DYNAMIC_TYPES,
+        },
         Value::Json(_) => DataType::Json(Arc::new(JsonDef::default())),
         Value::Bitmap(_) => DataType::Bitmap,
         Value::Variant(_) | Value::AggState(_) => DataType::String,
@@ -360,20 +368,26 @@ pub fn coerce_param_value(value: Value, from_ty: &DataType, target: &DataType) -
     if from_ty == target {
         return Ok(value);
     }
-    if matches!(from_ty, DataType::String | DataType::FixedString(_)) {
-        let bytes = value.as_bytes().unwrap_or_default();
-        if target.is_nullable() {
-            if bytes == b"\\N" {
-                return Ok(Value::Null);
-            }
-            let inner = target.remove_nullable();
-            if matches!(inner, DataType::String) {
-                return Ok(Value::String(bytes.into()));
-            }
-            return read_text_checked(inner, bytes);
+    let from_base = from_ty.base();
+    if matches!(from_base, DataType::String | DataType::FixedString(_)) {
+        let raw_bytes = value.as_bytes().unwrap_or_default();
+        let target_base = target.base();
+        let bytes = if matches!(from_base, DataType::FixedString(_))
+            && !matches!(target_base, DataType::String)
+        {
+            let end = raw_bytes.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+            &raw_bytes[..end]
+        } else {
+            raw_bytes
+        };
+        if target.holds_null() && bytes == b"\\N" {
+            return Ok(Value::Null);
         }
-        if matches!(target, DataType::String) {
-            return Ok(Value::String(bytes.into()));
+        if matches!(target_base, DataType::String) {
+            return Ok(Value::String(raw_bytes.into()));
+        }
+        if target.is_nullable_or_lc_nullable() {
+            return read_text_checked(target_base, bytes);
         }
         return read_text_checked(target, bytes);
     }

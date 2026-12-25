@@ -472,6 +472,16 @@ fn parse_target(
     })
 }
 
+fn validate_object_key_path(path: &str) -> Result<()> {
+    if path.contains('\\') || path.split('/').any(|seg| seg == "..") {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            "Object key path must not contain '..' or '\\'",
+        ));
+    }
+    Ok(())
+}
+
 fn join_under_prefix(base_prefix: &str, relative: &str) -> Result<String> {
     let trimmed = relative.trim_start_matches('/');
     if trimmed.is_empty() {
@@ -480,12 +490,7 @@ fn join_under_prefix(base_prefix: &str, relative: &str) -> Result<String> {
             "Object key path must not be empty",
         ));
     }
-    if trimmed.split('/').any(|seg| seg == "..") {
-        return Err(Error::new(
-            ErrorCode::InvalidArgument,
-            "Object key path must not contain '..'",
-        ));
-    }
+    validate_object_key_path(trimmed)?;
     let base = base_prefix.trim_matches('/');
     if base.is_empty() {
         Ok(trimmed.to_string())
@@ -550,7 +555,24 @@ fn parse_inline_url(
                     format!("Object URL {raw_url:?} is missing an object path"),
                 )
             })?;
-            let host = authority.split(':').next().unwrap_or(authority);
+            if authority.contains('@')
+                || authority.contains('?')
+                || authority.contains('#')
+                || authority.contains('\\')
+            {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    format!("Invalid authority in object URL {raw_url:?}"),
+                ));
+            }
+            let host = if authority.starts_with('[') {
+                authority
+                    .split_once(']')
+                    .map(|(h, _)| &h[1..])
+                    .unwrap_or(authority)
+            } else {
+                authority.split(':').next().unwrap_or(authority)
+            };
             // Virtual-hosted AWS S3 URL: <bucket>.s3[.<region>].amazonaws.com/<key>
             if let Some(prefix) = host.strip_suffix(".amazonaws.com") {
                 if let Some((b, s3_part)) = prefix.split_once(".s3.") {
@@ -621,6 +643,16 @@ fn parse_inline_url(
                     format!("R2 URL {raw_url:?} must include /<bucket>/<key>"),
                 )
             })?;
+            if authority.contains('@')
+                || authority.contains('?')
+                || authority.contains('#')
+                || authority.contains('\\')
+            {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    format!("Invalid authority in R2 URL {raw_url:?}"),
+                ));
+            }
             let (b, k) = path
                 .trim_start_matches('/')
                 .split_once('/')
@@ -673,12 +705,7 @@ fn parse_inline_url(
             format!("Object URL {raw_url:?} must include a non-empty bucket and key"),
         ));
     }
-    if key.split('/').any(|seg| seg == "..") {
-        return Err(Error::new(
-            ErrorCode::InvalidArgument,
-            "Object key path must not contain '..'",
-        ));
-    }
+    validate_object_key_path(&key)?;
     if scheme_lower == "http" {
         allow_http = true;
     }
@@ -724,6 +751,11 @@ fn resolve_matching_objects(
         } else {
             expanded_patterns.push(raw.clone());
         }
+    }
+    // Re-validate after brace expansion so patterns like `{.,..}/secret.parquet` cannot
+    // construct `..` traversal segments that escape a named connection's `base_prefix`.
+    for item in &expanded_patterns {
+        validate_object_key_path(item)?;
     }
 
     let mut direct_keys = Vec::new();
@@ -862,11 +894,12 @@ fn bind_object_read(
                 .map(|spec| format!("::{}", spec.member_pattern.as_deref().unwrap_or("*")))
                 .unwrap_or_default();
             let cache_key = format!(
-                "{}{}{}?etag={}",
+                "{}{}{}?etag={}#{:?}",
                 parsed.client.display_uri(),
                 first.key,
                 member_key,
-                first.e_tag.as_deref().unwrap_or("")
+                first.e_tag.as_deref().unwrap_or(""),
+                compression
             );
             let cache_format = format.map_or("auto", InputFormat::name);
             let schema = match resources.cache.get(

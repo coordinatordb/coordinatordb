@@ -437,7 +437,7 @@ impl SqlEngine {
             Statement::Describe(name) => self.exec_describe(name),
             Statement::Exists(object) => self.exec_exists(object),
             Statement::KillMutation { selection, mode } => {
-                self.exec_kill_mutation(selection, *mode).map(Some)
+                self.exec_kill_mutation(selection, *mode, params).map(Some)
             }
             Statement::Backup(backup) => self.exec_backup(backup, params).map(Some),
             Statement::Restore(restore) => self.exec_restore(restore, params).map(Some),

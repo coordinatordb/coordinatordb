@@ -20,7 +20,9 @@ struct Audit {
 pub(crate) fn init(path: Option<&Path>) -> CliResult<()> {
     let audit = match path {
         Some(path) => {
-            if let Some(parent) = path.parent() {
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
                 std::fs::create_dir_all(parent)?;
             }
             let file = std::fs::OpenOptions::new()

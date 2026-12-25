@@ -1637,9 +1637,13 @@ impl PartSet {
         meta.ttl.disk = disk.to_string();
         let tmp = format!("{dir}/tmp_disk_meta_{}", next_tmp());
         files.create_dir(&tmp)?;
-        let new_meta_len = meta.write(files, &tmp, true)?;
-        files.rename(&format!("{tmp}/{META_FILE}"), &format!("{dir}/{META_FILE}"))?;
-        files.remove_dir(&tmp)?;
+        let new_meta_len = (|| -> Result<u64> {
+            let len = meta.write(files, &tmp, true)?;
+            files.rename(&format!("{tmp}/{META_FILE}"), &format!("{dir}/{META_FILE}"))?;
+            Ok(len)
+        })();
+        let _ = files.remove_dir(&tmp);
+        let new_meta_len = new_meta_len?;
         files.sync_dir(&dir)?;
         let mut inner = self.inner();
         let mut active = inner.active.to_vec();
@@ -1689,28 +1693,30 @@ impl PartSet {
                     format!("table {} was dropped on replica", self.table_id),
                 ));
             }
-            let covered = inner.active.iter().any(|existing| {
-                existing.name.partition == name.partition
-                    && existing.name.min_block <= name.min_block
-                    && existing.name.max_block >= name.max_block
-                    && (existing.name.level > name.level
-                        || (existing.name.min_block == name.min_block
-                            && existing.name.max_block == name.max_block
-                            && existing.name.mutation >= name.mutation))
-            });
+            let covered = inner
+                .active
+                .iter()
+                .any(|existing| existing.name.contains(&name));
             if covered {
                 (true, Vec::new())
             } else {
-                let replaced: Vec<PartName> = inner
-                    .active
-                    .iter()
-                    .filter(|existing| {
-                        existing.name.partition == name.partition
-                            && existing.name.min_block >= name.min_block
-                            && existing.name.max_block <= name.max_block
-                    })
-                    .map(|existing| existing.name)
-                    .collect();
+                let mut replaced = Vec::new();
+                for existing in inner.active.iter() {
+                    if name.contains(&existing.name) {
+                        replaced.push(existing.name);
+                    } else if existing.name.partition == name.partition
+                        && existing.name.min_block <= name.max_block
+                        && name.min_block <= existing.name.max_block
+                    {
+                        let existing_name = existing.name;
+                        drop(inner);
+                        let _ = files.remove_dir(&tmp_full);
+                        return Err(Error::format(format!(
+                            "replicated part {name} of table {} intersects active part {existing_name} without containment",
+                            self.table_id
+                        )));
+                    }
+                }
                 (false, replaced)
             }
         };
@@ -1728,13 +1734,19 @@ impl PartSet {
         {
             meta.ttl.disk = "default".to_owned();
             let tmp_meta = format!("{tmp_full}/tmp_repl_meta_{}", next_tmp());
-            files.create_dir(&tmp_meta)?;
-            meta.write(files, &tmp_meta, sync)?;
-            files.rename(
-                &format!("{tmp_meta}/{META_FILE}"),
-                &format!("{tmp_full}/{META_FILE}"),
-            )?;
+            let adapt_res = (|| -> Result<()> {
+                files.create_dir(&tmp_meta)?;
+                meta.write(files, &tmp_meta, sync)?;
+                files.rename(
+                    &format!("{tmp_meta}/{META_FILE}"),
+                    &format!("{tmp_full}/{META_FILE}"),
+                )
+            })();
             let _ = files.remove_dir(&tmp_meta);
+            if let Err(err) = adapt_res {
+                let _ = files.remove_dir(&tmp_full);
+                return Err(err);
+            }
         }
 
         // Validate every file and recorded byte length before publishing.
@@ -1746,10 +1758,29 @@ impl PartSet {
             }
         };
 
-        if files.exists(&final_full)? {
-            let _ = files.remove_dir(&final_full);
+        // Remove any stale outdated tracking, cached handles, drop tombstone, or leftover
+        // directory under `name` so cleanup or restart recovery cannot later delete the new part.
+        {
+            let mut inner = self.inner();
+            inner.outdated.retain(|old| old.entry.name != name);
         }
-        files.rename_dir(&tmp_full, &final_full)?;
+        files.caches().get::<PartCache>().evict(self.table_id, name);
+        let marker = drop_marker_path(self.table_id, &name);
+        if files.exists(&marker)? {
+            files.remove_file(&marker)?;
+        }
+        if files.exists(&final_full)? {
+            let stale = part_dir(self.table_id, &format!("tmp_delete_{name}_{}", next_tmp()));
+            if files.rename_dir(&final_full, &stale).is_ok() {
+                let _ = files.remove_dir(&stale);
+            } else {
+                let _ = files.remove_dir(&final_full);
+            }
+        }
+        if let Err(err) = files.rename_dir(&tmp_full, &final_full) {
+            let _ = files.remove_dir(&tmp_full);
+            return Err(err);
+        }
         if sync {
             files.sync_dir(&table_dir(self.table_id))?;
         }
@@ -1952,7 +1983,15 @@ impl PartSet {
         let mut attached_sources: Vec<String> = Vec::with_capacity(candidates.len());
         for (dir_name, parsed) in candidates {
             let src = format!("{detached_root}/{dir_name}");
-            let meta = PartMeta::read(files, &src)?;
+            let meta = match PartMeta::read(files, &src) {
+                Ok(meta) => meta,
+                Err(err) => {
+                    for b in &staged_blocks {
+                        let _ = files.remove_dir(&part_dir(self.table_id, &b.tmp_dir));
+                    }
+                    return Err(err);
+                }
+            };
             if meta.key_columns != expected_key.names
                 || meta.primary_len != expected_key.primary_len
                 || meta.partition.partition_id != parsed.partition

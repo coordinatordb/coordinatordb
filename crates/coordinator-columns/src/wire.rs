@@ -298,6 +298,7 @@ pub fn decode_block_wire(
             }
             COL_TAG_CONSTANT => {
                 let value = read_value(ty, &mut cursor)?;
+                reservation.grow(coordinator_types::value_bytes(&value) as u64)?;
                 columns.push(Some(Column::constant(ty.clone(), value, row_count)));
             }
             COL_TAG_STREAMS => {

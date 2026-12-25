@@ -174,15 +174,21 @@ impl QueryWorkerPool {
             let worker = thread::Builder::new()
                 .name(format!("cdb-query-{id}"))
                 .spawn(move || {
+                    struct ReadyGuard(Arc<(Mutex<usize>, Condvar)>);
+                    impl Drop for ReadyGuard {
+                        fn drop(&mut self) {
+                            let mut done = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
+                            *done += 1;
+                            self.0.1.notify_one();
+                        }
+                    }
                     // Pre-open each worker's reusable stateless connection on thread startup so
                     // cold HTTP requests & concurrent bursts skip connection setup on the hot path.
+                    // The guard ensures `QueryWorkerPool::start` cannot deadlock if startup panics.
+                    let ready_guard = ReadyGuard(ready_tx);
                     let mut stateless_conn: Option<Connection> =
                         Connection::open_with_context(&context).ok();
-                    {
-                        let mut done = ready_tx.0.lock().unwrap_or_else(PoisonError::into_inner);
-                        *done += 1;
-                        ready_tx.1.notify_one();
-                    }
+                    drop(ready_guard);
                     while let Some(job) = work.take(id) {
                         let _active = ActiveWorkerGuard::enter(&work.active);
                         match job {

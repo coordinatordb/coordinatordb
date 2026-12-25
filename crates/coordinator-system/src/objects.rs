@@ -211,7 +211,7 @@ pub(crate) fn objects<'c>(
                     }
                     if let Some(def) = catalog
                         .table_in(db, name)?
-                        .filter(|table| table.name == name)
+                        .filter(|table| table.name == name && !is_inner_mv_table_name(&table.name))
                     {
                         out.push(Object::Table { database, def });
                     } else if include.views

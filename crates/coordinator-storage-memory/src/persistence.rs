@@ -37,6 +37,30 @@ pub struct GroupCommit {
     ready: Condvar,
 }
 
+/** RAII guard ensuring a panicking group-commit leader never leaves `running = true` forever. */
+struct LeaderGuard<'a> {
+    group: &'a GroupCommit,
+    in_flight: Vec<Arc<Pending>>,
+    finished: bool,
+}
+
+impl Drop for LeaderGuard<'_> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let mut queue = self.group.queue();
+        for item in self.in_flight.drain(..) {
+            let mut slot = GroupCommit::result(&item);
+            if slot.is_none() {
+                *slot = Some(Err(Error::internal("Memory group commit leader panicked")));
+            }
+        }
+        queue.running = false;
+        self.group.ready.notify_all();
+    }
+}
+
 impl GroupCommit {
     fn queue(&self) -> MutexGuard<'_, Queue> {
         self.queue.lock().unwrap_or_else(PoisonError::into_inner)
@@ -64,39 +88,50 @@ impl GroupCommit {
         });
         let mut queue = self.queue();
         queue.pending.push_back(Arc::clone(&pending));
-        if queue.running {
-            while Self::result(&pending).is_none() {
-                queue = self
-                    .ready
-                    .wait(queue)
-                    .unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(result) = Self::result(&pending).take() {
+                return result;
             }
-            return Self::result(&pending)
-                .take()
-                .expect("the result was present");
+            if !queue.running {
+                queue.running = true;
+                break;
+            }
+            queue = self
+                .ready
+                .wait(queue)
+                .unwrap_or_else(PoisonError::into_inner);
         }
-        queue.running = true;
+        let mut guard = LeaderGuard {
+            group: self,
+            in_flight: Vec::new(),
+            finished: false,
+        };
         loop {
             let batch = queue.pending.drain(..).collect::<Vec<_>>();
             if batch.is_empty() {
                 queue.running = false;
+                guard.finished = true;
+                self.ready.notify_all();
                 return Self::result(&pending)
                     .take()
                     .expect("the leader synchronized its own file");
             }
+            guard.in_flight = batch;
             drop(queue);
-            let width = batch.len();
-            let results = batch
+            let width = guard.in_flight.len();
+            let results = guard
+                .in_flight
                 .iter()
                 .map(|item| item.file.sync())
                 .collect::<Vec<_>>();
             queue = self.queue();
-            for (item, result) in batch.iter().zip(results) {
+            for (item, result) in guard.in_flight.iter().zip(results) {
                 *Self::result(item) = Some(result);
             }
             self.ready.notify_all();
             drop(queue);
-            for item in batch {
+            let completed = std::mem::take(&mut guard.in_flight);
+            for item in completed {
                 if let Some(observer) = &item.observer {
                     observer.group_sync(&item.name, width);
                 }

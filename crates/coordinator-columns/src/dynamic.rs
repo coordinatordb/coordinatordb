@@ -38,7 +38,9 @@ use coordinator_fileformat::leb128::{read_var_uint_with_eof, write_var_uint};
 use coordinator_fileformat::type_codec::{read_type, read_type_with_eof, write_type};
 use coordinator_fileformat::value_codec::{read_value, write_value};
 use coordinator_memory::Reservation;
-use coordinator_types::{DataType, ErrorCode, JsonDef, JsonObject, MAX_TYPE_DEPTH, Result, Value};
+use coordinator_types::{
+    DataType, ErrorCode, JsonDef, JsonObject, MAX_TYPE_DEPTH, Result, Value, value_bytes,
+};
 
 use crate::native::{
     self, NULL_DISCRIMINATOR, Prefix, align_values, check_count_with_eof, read_offsets,
@@ -223,8 +225,12 @@ pub(crate) fn write_dynamic(
  */
 pub(crate) fn read_dynamic_prefix(input: &mut &[u8], eof: ErrorCode) -> Result<DynamicPrefix> {
     let version = read_u64_with_eof(input, eof)?;
-    if version == DYNAMIC_V1 {
-        read_var_uint_with_eof(input, eof)?;
+    match version {
+        DYNAMIC_V1 => {
+            read_var_uint_with_eof(input, eof)?;
+        }
+        DYNAMIC_V2 | DYNAMIC_V3 => {}
+        _ => return Err(corrupt(format!("Dynamic serialization version {version}"))),
     }
     let count = read_var_uint_with_eof(input, eof)?;
     // With SharedVariant and the NULL discriminator, a Variant's discriminators hold 254 types.
@@ -576,10 +582,14 @@ pub(crate) fn read_json_data(
     let ends = read_offsets(rows, input, eof)?;
     let total = ends.last().copied().unwrap_or(0);
     check_count_with_eof(&DataType::String, total, input.len(), eof)?;
+    reserve_values(total as usize, memory)?;
     let mut paths = Vec::with_capacity(total as usize);
     for _ in 0..total {
         let path = std::str::from_utf8(read_string(input, eof)?)
             .map_err(|_| corrupt("a JSON path is not UTF-8"))?;
+        if let Some(mem) = memory.as_deref_mut() {
+            mem.grow(path.len() as u64)?;
+        }
         paths.push(Box::<str>::from(path));
     }
     // The offsets increase (`read_offsets` checked), so the rows take the paths in order.
@@ -587,7 +597,11 @@ pub(crate) fn read_json_data(
     let mut paths = paths.into_iter();
     for (object, &end) in objects.iter_mut().zip(&ends) {
         for path in paths.by_ref().take((end - start) as usize) {
-            object.push((path, decode_shared(read_string(input, eof)?)?));
+            let value = decode_shared(read_string(input, eof)?)?;
+            if let Some(mem) = memory.as_deref_mut() {
+                mem.grow(value_bytes(&value) as u64)?;
+            }
+            object.push((path, value));
         }
         start = end;
     }

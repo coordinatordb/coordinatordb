@@ -42,6 +42,7 @@ struct Group {
     operations: Vec<Operation>,
     created: BTreeSet<String>,
     snapshots: Vec<(String, u32)>,
+    next_blob: u32,
 }
 
 impl Group {
@@ -49,29 +50,54 @@ impl Group {
         if let Operation::SetLen(path, _) = &operation
             && self.created.contains(path)
         {
+            // File length changed after creation; invalidate any earlier pre-close snapshot
+            // so the final post-truncate bytes are captured instead.
+            self.snapshots.retain(|(p, _)| p != path);
             return;
         }
         match &operation {
             Operation::CreateFile(path) => {
+                self.snapshots.retain(|(p, _)| p != path);
                 self.created.insert(path.clone());
             }
             Operation::RemoveFile(path) => {
                 self.created.remove(path);
+                self.snapshots.retain(|(p, _)| p != path);
             }
             Operation::RemoveDir(path) => {
                 self.created.retain(|created| !inside(created, path));
+                self.snapshots.retain(|(p, _)| !inside(p, path));
             }
             Operation::Rename(from, to) | Operation::RenameNew(from, to) => {
+                self.snapshots.retain(|(p, _)| p != to);
+                for (p, _) in &mut self.snapshots {
+                    if p == from {
+                        *p = to.clone();
+                    }
+                }
                 if self.created.remove(from) {
                     self.created.insert(to.clone());
+                } else {
+                    self.created.remove(to);
                 }
             }
             Operation::HardLink(from, to) => {
+                if let Some(&(_, idx)) = self.snapshots.iter().find(|(p, _)| p == from)
+                    && !self.snapshots.iter().any(|(p, _)| p == to)
+                {
+                    self.snapshots.push((to.clone(), idx));
+                }
                 if self.created.contains(from) {
                     self.created.insert(to.clone());
                 }
             }
             Operation::RenameDir(from, to) => {
+                self.snapshots.retain(|(p, _)| !inside(p, to));
+                for (p, _) in &mut self.snapshots {
+                    if inside(p, from) {
+                        *p = format!("{to}{}", &p[from.len()..]);
+                    }
+                }
                 let moved: Vec<String> = self
                     .created
                     .iter()
@@ -86,6 +112,12 @@ impl Group {
             _ => {}
         }
         self.operations.push(operation);
+    }
+
+    fn alloc_blob_index(&mut self) -> u32 {
+        let index = self.next_blob;
+        self.next_blob = self.next_blob.saturating_add(1);
+        index
     }
 }
 
@@ -164,7 +196,7 @@ impl RecoveryJournal {
             {
                 return;
             }
-            let index = group.snapshots.len() as u32;
+            let index = group.alloc_blob_index();
             let destination = root
                 .join("recovery")
                 .join("groups")
@@ -234,7 +266,8 @@ impl RecoveryJournal {
                 continue;
             }
             let source = files.open_read(path)?;
-            let index = group.snapshots.len() as u32;
+            let index = group.next_blob;
+            group.next_blob = group.next_blob.saturating_add(1);
             let destination = blobs.join(index.to_string());
             snapshot_from_store_file(source.as_ref(), &destination)?;
             group.snapshots.push((path.clone(), index));
@@ -288,6 +321,9 @@ impl RecoveryJournal {
         let mut groups = self.groups.lock().unwrap_or_else(PoisonError::into_inner);
         let group = groups.entry(id).or_default();
         if group.created.contains(path) {
+            // If an earlier handle already snapshotted this newly created file, invalidate
+            // that stale snapshot so the post-write content is captured on close or commit.
+            group.snapshots.retain(|(p, _)| p != path);
             return;
         }
         group.record(Operation::Write(path.to_string(), offset, data.to_vec()));

@@ -1154,6 +1154,8 @@ pub struct Runtime {
     process_external: bool,
     /** Client metadata and id supplied by a server, or local defaults. */
     client: ClientInfo,
+    /** Session-level client metadata restored by [`finish_query`](Self::finish_query) (e.g. for sibling sessions). */
+    base_client: ClientInfo,
     query_id: Option<QueryId>,
     /** Transport-owned cancellation, independent of statement registration timing. */
     cancellation: QueryCancellation,
@@ -1226,6 +1228,7 @@ impl Runtime {
             process_deferred: false,
             process_external: false,
             client: ClientInfo::default(),
+            base_client: ClientInfo::default(),
             query_id: None,
             cancellation: QueryCancellation::default(),
             table_function_resources: None,
@@ -1475,6 +1478,15 @@ impl Runtime {
         &self.client
     }
 
+    /**
+     * Set the session-level client metadata (e.g. inherited by a sibling session) so
+     * authorization and system-table scoping keep the caller's user identity across statements.
+     */
+    pub fn set_base_client_info(&mut self, client: ClientInfo) {
+        self.base_client = client.clone();
+        self.client = client;
+    }
+
     /** Server-supplied query identifier if [`set_query_context`](Self::set_query_context) is active. */
     pub fn current_query_id(&self) -> Option<QueryId> {
         self.query_id
@@ -1614,13 +1626,14 @@ impl Runtime {
         self.process_deferred = false;
         self.process_external = false;
         self.query_id = None;
-        self.client = ClientInfo::default();
+        self.client = self.base_client.clone();
         self.cancellation = QueryCancellation::default();
         self.statement_uptime_secs = None;
     }
 
     /** Restore request-local state while preserving the process registries and spill root. */
     pub fn reset_for_request(&mut self, settings: QuerySettings) {
+        self.base_client = ClientInfo::default();
         self.finish_query();
         self.current_database = "default".into();
         self.connection_id = QueryId::random().bits();
@@ -1984,10 +1997,19 @@ impl Runtime {
         }
     }
 
-    pub(crate) fn clear_subquery_cache(&mut self) {
+    /**
+     * Drop cached subquery and materialized-CTE results after a sub-statement stages
+     * writes (e.g. inside triggers or before `AFTER` triggers) so subsequent read-your-own-writes
+     * queries observe the freshly staged snapshot instead of stale cached values.
+     */
+    pub(crate) fn invalidate_read_caches(&mut self) {
         self.materialized_ctes.clear();
         self.subquery_cache.clear();
         self.correlated_subquery_cache.clear();
+    }
+
+    pub(crate) fn clear_subquery_cache(&mut self) {
+        self.invalidate_read_caches();
         self.runtime_filters.clear();
     }
 

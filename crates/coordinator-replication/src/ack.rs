@@ -111,7 +111,7 @@ impl AckTracker {
         let entry = g
             .entry(peer_id.to_owned())
             .or_insert_with(|| PeerProgress::new(peer_id.to_owned()));
-        entry.epoch = epoch;
+        entry.epoch = entry.epoch.max(epoch);
         entry.sent_lsn = entry.sent_lsn.max(lsn);
         entry.bytes_sent = entry.bytes_sent.saturating_add(bytes);
     }
@@ -123,6 +123,9 @@ impl AckTracker {
         let entry = g
             .entry(peer_id.to_owned())
             .or_insert_with(|| PeerProgress::new(peer_id.to_owned()));
+        if epoch < entry.epoch {
+            return;
+        }
         entry.epoch = epoch;
         entry.sent_lsn = entry.sent_lsn.max(lsn);
         entry.acked_lsn = entry.acked_lsn.max(lsn);

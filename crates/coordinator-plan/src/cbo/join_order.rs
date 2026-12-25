@@ -695,7 +695,7 @@ fn add_transitive_edges(leaves: &[ClusterLeaf], edges: &mut Vec<EqEdge>) {
         }
     }
 
-    let mut eq_pairs: Vec<(usize, usize, usize, DataType)> = Vec::new();
+    let mut eq_pairs: Vec<(usize, usize, usize)> = Vec::new();
     for (edge_idx, e) in edges.iter().enumerate() {
         if e.collation != Collation::Binary {
             continue;
@@ -714,15 +714,15 @@ fn add_transitive_edges(leaves: &[ClusterLeaf], edges: &mut Vec<EqEdge>) {
         {
             continue;
         }
-        eq_pairs.push((edge_idx, *l, *r, e.key_type.clone()));
+        eq_pairs.push((edge_idx, *l, *r));
     }
     if eq_pairs.len() < 2 {
         return;
     }
 
-    for (_, l, r, _) in &eq_pairs {
-        let rl = find(&mut parent, *l);
-        let rr = find(&mut parent, *r);
+    for &(_, l, r) in &eq_pairs {
+        let rl = find(&mut parent, l);
+        let rr = find(&mut parent, r);
         if rl != rr {
             if rl < rr {
                 parent[rr] = rl;
@@ -735,29 +735,29 @@ fn add_transitive_edges(leaves: &[ClusterLeaf], edges: &mut Vec<EqEdge>) {
     // Group participating registers by their equivalence class root (deterministic BTreeMap)
     // and tag existing edges with their equivalence class root so redundant derived keys are
     // never emitted or double-counted across the same join cut.
-    let mut classes: std::collections::BTreeMap<usize, Vec<(usize, DataType)>> =
+    let mut classes: std::collections::BTreeMap<usize, Vec<usize>> =
         std::collections::BTreeMap::new();
     let mut seen_regs = std::collections::BTreeSet::new();
-    for &(edge_idx, l, r, ref ty) in &eq_pairs {
+    for &(edge_idx, l, r) in &eq_pairs {
         let root = find(&mut parent, l);
         edges[edge_idx].eq_class = Some(root);
         for reg in [l, r] {
             if seen_regs.insert(reg) {
-                classes.entry(root).or_default().push((reg, ty.clone()));
+                classes.entry(root).or_default().push(reg);
             }
         }
     }
 
     let mut derived = Vec::new();
     for (root, mut members) in classes {
-        members.sort_by_key(|(r, _)| *r);
+        members.sort_unstable();
         if members.len() < 3 {
             continue;
         }
         for i in 0..members.len() {
             for j in (i + 1)..members.len() {
-                let (r1, ref ty1) = members[i];
-                let (r2, _) = members[j];
+                let r1 = members[i];
+                let r2 = members[j];
                 let l1 = reg_to_leaf[r1];
                 let l2 = reg_to_leaf[r2];
                 if l1 == l2 {
@@ -771,12 +771,20 @@ fn add_transitive_edges(leaves: &[ClusterLeaf], edges: &mut Vec<EqEdge>) {
                     )
                 });
                 if !already {
+                    let (Some(t1), Some(t2)) = (&reg_type[r1], &reg_type[r2]) else {
+                        continue;
+                    };
+                    let key_type = if t1.holds_null() || t2.holds_null() {
+                        t1.make_nullable()
+                    } else {
+                        t1.remove_nullable().clone()
+                    };
                     derived.push(EqEdge {
                         left_expr: EvalExpr::Column(r1),
                         right_expr: EvalExpr::Column(r2),
                         left_leaves: vec![l1],
                         right_leaves: vec![l2],
-                        key_type: ty1.clone(),
+                        key_type,
                         collation: Collation::Binary,
                         derived: true,
                         eq_class: Some(root),

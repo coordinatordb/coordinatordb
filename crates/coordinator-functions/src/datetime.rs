@@ -93,10 +93,11 @@ pub(crate) fn parts_number(ty: &DataType, integer: i64, zone: &TimeZone) -> Resu
         DataType::Date | DataType::Date32 => Ok(Parts {
             days: integer,
             second_of_day: 0,
-            seconds: integer * SECONDS_PER_DAY,
+            seconds: integer.saturating_mul(SECONDS_PER_DAY),
         }),
         DataType::DateTime(_) => {
-            let (days, second_of_day) = split_seconds(integer + i64::from(zone.offset_at(integer)));
+            let (days, second_of_day) =
+                split_seconds(integer.saturating_add(i64::from(zone.offset_at(integer))));
             Ok(Parts {
                 days,
                 second_of_day,
@@ -106,7 +107,8 @@ pub(crate) fn parts_number(ty: &DataType, integer: i64, zone: &TimeZone) -> Resu
         DataType::DateTime64(precision, _) => {
             let scale = ticks_per_second(*precision);
             let seconds = integer.div_euclid(scale);
-            let (days, second_of_day) = split_seconds(seconds + i64::from(zone.offset_at(seconds)));
+            let (days, second_of_day) =
+                split_seconds(seconds.saturating_add(i64::from(zone.offset_at(seconds))));
             Ok(Parts {
                 days,
                 second_of_day,
@@ -149,14 +151,14 @@ fn time_diff(call: &Call, args: &[DataType]) -> Result<(Body, DataType)> {
                     _ => 0,
                 };
                 match types[i] {
-                    DataType::Date | DataType::Date32 => value * SECONDS_PER_DAY,
+                    DataType::Date | DataType::Date32 => value.saturating_mul(SECONDS_PER_DAY),
                     DataType::DateTime64(precision, _) => {
                         value.div_euclid(ticks_per_second(precision))
                     }
                     _ => value,
                 }
             };
-            Ok(Value::Int64(seconds(1) - seconds(0)))
+            Ok(Value::Int64(seconds(1).saturating_sub(seconds(0))))
         }),
         DataType::Int64,
     ))

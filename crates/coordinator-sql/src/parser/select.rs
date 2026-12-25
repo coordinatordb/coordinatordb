@@ -530,13 +530,13 @@ impl<'a> Parser<'a> {
         }
         if self.check(&TokenKind::LParen) {
             if *self.kind_at(1) == TokenKind::RParen {
-                let (saved_pos, saved_depth) = (self.pos, self.depth);
+                let cp = self.checkpoint();
                 self.bump(); // '('
                 self.bump(); // ')'
                 if allow_paren_set || !self.continues_expr() {
                     return Ok(GroupingElement::Set(Vec::new()));
                 }
-                (self.pos, self.depth) = (saved_pos, saved_depth);
+                self.restore(cp);
             } else if allow_paren_set && let Some(exprs) = self.try_parse_paren_grouping_set()? {
                 return Ok(GroupingElement::Set(exprs));
             }
@@ -560,14 +560,14 @@ impl<'a> Parser<'a> {
      * actually opens a parenthesized subexpression such as `(a + b) * 2`.
      */
     fn try_parse_paren_grouping_set(&mut self) -> Result<Option<Vec<Expr>>> {
-        let (saved_pos, saved_depth) = (self.pos, self.depth);
+        let cp = self.checkpoint();
         self.bump(); // '('
         let mut exprs = Vec::new();
         if !self.check(&TokenKind::RParen) {
             match self.parse_expr() {
                 Ok(first) => exprs.push(first),
                 Err(_) => {
-                    (self.pos, self.depth) = (saved_pos, saved_depth);
+                    self.restore(cp);
                     return Ok(None);
                 }
             }
@@ -575,7 +575,7 @@ impl<'a> Parser<'a> {
                 match self.parse_expr() {
                     Ok(next) => exprs.push(next),
                     Err(_) => {
-                        (self.pos, self.depth) = (saved_pos, saved_depth);
+                        self.restore(cp);
                         return Ok(None);
                     }
                 }
@@ -586,7 +586,7 @@ impl<'a> Parser<'a> {
         {
             return Ok(Some(exprs));
         }
-        (self.pos, self.depth) = (saved_pos, saved_depth);
+        self.restore(cp);
         Ok(None)
     }
 
@@ -1639,7 +1639,7 @@ impl<'a> Parser<'a> {
      * [`Self::parse_expr`] handles them unchanged.
      */
     fn try_parse_nested_table_function(&mut self) -> Result<Option<TableFunctionArg>> {
-        let start = self.pos;
+        let cp = self.checkpoint();
         let name = if matches!(self.kind(), TokenKind::Keyword(_) | TokenKind::Ident)
             && self
                 .tokens
@@ -1653,12 +1653,19 @@ impl<'a> Parser<'a> {
             return Ok(None);
         };
         if !self.eat(&TokenKind::LParen) {
-            self.pos = start;
+            self.restore(cp);
             return Ok(None);
         }
-        let Ok((args, has_special)) = self.parse_table_function_args() else {
-            self.pos = start;
-            return Ok(None);
+        self.enter()?;
+        let parsed = self.parse_table_function_args();
+        self.leave();
+        let (args, has_special) = match parsed {
+            Ok(result) => result,
+            Err(err) if err.error_code() == ErrorCode::SqlLimitExceeded => return Err(err),
+            Err(_) => {
+                self.restore(cp);
+                return Ok(None);
+            }
         };
         if !has_special
             || !self.eat(&TokenKind::RParen)
@@ -1666,7 +1673,7 @@ impl<'a> Parser<'a> {
                 || self.check(&TokenKind::RParen)
                 || self.check_kw(Keyword::Else))
         {
-            self.pos = start;
+            self.restore(cp);
             return Ok(None);
         }
         Ok(Some(TableFunctionArg::TableFunction { name, args }))

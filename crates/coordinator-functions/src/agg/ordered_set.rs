@@ -159,8 +159,8 @@ impl AggregateAccumulator for PercentileContAcc {
             return Ok(Value::Null);
         }
         let pos = self.fraction * (n - 1) as f64;
-        let lo = pos.floor() as usize;
-        let hi = pos.ceil() as usize;
+        let lo = (pos.floor() as usize).min(n - 1);
+        let hi = (pos.ceil() as usize).min(n - 1);
         let frac = pos - lo as f64;
         let (a, b) = (self.values[lo], self.values[hi]);
         let result = if lo == hi || a == b {
@@ -184,12 +184,12 @@ impl AggregateAccumulator for PercentileContAcc {
     }
 
     fn merge_state(&mut self, input: &mut &[u8]) -> Result<()> {
-        let count = read_var_uint(input)? as usize;
+        let count = usize::try_from(read_var_uint(input)?)
+            .ok()
+            .filter(|&n| n <= input.len() / 8)
+            .ok_or_else(|| Error::format("truncated percentile_cont state"))?;
         self.values.reserve(count);
         for _ in 0..count {
-            if input.len() < 8 {
-                return Err(Error::format("truncated percentile_cont state"));
-            }
             let (head, rest) = input.split_at(8);
             *input = rest;
             self.values
@@ -311,8 +311,9 @@ impl AggregateAccumulator for PercentileDiscAcc {
     }
 
     fn merge_state(&mut self, input: &mut &[u8]) -> Result<()> {
-        let count = read_var_uint(input)? as usize;
-        self.values.reserve(count);
+        let count = usize::try_from(read_var_uint(input)?)
+            .map_err(|_| Error::format("percentile_disc state count overflows usize"))?;
+        self.values.reserve(count.min(input.len()));
         for _ in 0..count {
             let value = coordinator_fileformat::value_codec::read_value(&self.ty, input)
                 .map_err(in_state)?;
@@ -487,7 +488,8 @@ impl AggregateAccumulator for ModeAcc {
     }
 
     fn merge_state(&mut self, input: &mut &[u8]) -> Result<()> {
-        let len = read_var_uint(input)? as usize;
+        let len = usize::try_from(read_var_uint(input)?)
+            .map_err(|_| Error::format("mode state count overflows usize"))?;
         for _ in 0..len {
             let value = coordinator_fileformat::value_codec::read_value(&self.ty, input)
                 .map_err(in_state)?;

@@ -272,6 +272,15 @@ impl Shared {
         self.ready.notify_one();
     }
 
+    /** Record an unrecoverable rows-mode worker failure and wake the consumer and siblings. */
+    pub(super) fn fail_rows(&self, error: Error) {
+        self.cancel.store(true, Atomic::Relaxed);
+        let mut exchange = self.lock();
+        exchange.fatal_error.get_or_insert(error);
+        self.space.notify_all();
+        self.ready.notify_one();
+    }
+
     /** Read, transform and hand over one morsel as blocks. */
     pub(super) fn each_block(
         &self,
@@ -318,6 +327,8 @@ pub(super) struct Exchange {
     pub(super) base: usize,
     /** The slots of morsels `base..base + slots.len()`. */
     pub(super) slots: VecDeque<Slot>,
+    /** Fatal worker error (e.g. a panic outside per-morsel guards) that aborted rows mode. */
+    pub(super) fatal_error: Option<Error>,
 }
 
 impl Exchange {
@@ -386,8 +397,8 @@ pub(super) struct Workers {
     _slots: crate::worker::WorkerSlots,
     /** What they share. */
     pub(super) shared: Arc<Shared>,
-    /** Their result channels, taken by [`finish`](Workers::finish). */
-    handles: Vec<mpsc::Receiver<Finished>>,
+    /** Their result channels, drained in lane order by [`finish`](Workers::finish). */
+    handles: VecDeque<mpsc::Receiver<Finished>>,
     /** The statement's reduction lane starts after its scan progress is registered. */
     inline_lane: Option<(usize, MorselIter, mpsc::Sender<Finished>)>,
 }
@@ -448,7 +459,7 @@ impl Workers {
         let mut workers = Workers {
             _slots: slots,
             shared: Arc::clone(shared),
-            handles: Vec::with_capacity(threads),
+            handles: VecDeque::with_capacity(threads),
             inline_lane: None,
         };
         let caller = std::thread::current().id();
@@ -463,7 +474,7 @@ impl Workers {
                 MorselIter::Dynamic
             };
             let (send, receive) = mpsc::channel();
-            workers.handles.push(receive);
+            workers.handles.push_back(receive);
             if inline && n + 1 == threads {
                 workers.inline_lane = Some((n, iter, send));
                 continue;
@@ -502,7 +513,9 @@ impl Workers {
         }
         let mut outcomes = Vec::with_capacity(self.handles.len());
         let mut first_error: Option<(u128, Error)> = None;
-        for handle in std::mem::take(&mut self.handles) {
+        // Drain one handle at a time so an early disconnect still leaves remaining
+        // handles for `Drop` to stop and join before releasing `WorkerSlots`.
+        while let Some(handle) = self.handles.pop_front() {
             let (outcome, error) = crate::worker::WorkerPool::receive(&handle)
                 .map_err(|_| Error::internal("a parallel query worker stopped without a result"))?;
             outcomes.push(outcome);
@@ -572,8 +585,14 @@ fn work(shared: &Shared, n: usize, mut iter: MorselIter, on_caller: bool) -> Fin
         }
     }));
     ran.unwrap_or_else(|panic| {
+        let error = panic_error(&panic);
+        if shared.candidate.is_none()
+            && matches!(shared.segment.top, Top::Rows | Top::Distinct { .. })
+        {
+            shared.fail_rows(error.clone());
+        }
         // A panic outside a morsel (in the final sort of a thread's rows) has no place.
-        (Outcome::Rows, Some((u128::MAX, panic_error(&panic))))
+        (Outcome::Rows, Some((u128::MAX, error)))
     })
 }
 

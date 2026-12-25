@@ -520,17 +520,7 @@ pub(in crate::ops) fn try_block_window_lag_aggregate<'e>(
         PlanNode::Parallel { input } => input.as_ref(),
         other => other,
     };
-    let mut leaf = serial_input;
-    let direct_scan = loop {
-        match leaf {
-            PlanNode::Parallel { input }
-            | PlanNode::Filter { input, .. }
-            | PlanNode::Project { input, .. } => leaf = input,
-            PlanNode::SortingKeyScan(_) | PlanNode::SeqScan(_) => break true,
-            _ => break false,
-        }
-    };
-    if !direct_scan && crate::ops::block::build(serial_input, env, &[])?.is_none() {
+    if crate::ops::block::build(serial_input, env, &[])?.is_none() {
         return Ok(None);
     }
 
@@ -834,6 +824,7 @@ impl<const HMAX: usize, const WMAX: usize> StreamLagWorker<HMAX, WMAX> {
         part_col: usize,
         val_col: usize,
         order_spec: LagOrderSpec,
+        strict: bool,
         h: usize,
         max_prec: usize,
         all_full_frame: bool,
@@ -849,7 +840,9 @@ impl<const HMAX: usize, const WMAX: usize> StreamLagWorker<HMAX, WMAX> {
         if n == 0 {
             return Ok(());
         }
-        // Verify exact ascending monotonicity of order key(s) within this block.
+        // Verify monotonicity of order key(s) within this block. When `strict` is set
+        // (flipped `ORDER BY ... DESC` streaming), ties are also rejected because reversing
+        // an ascending scan would invert stable scan-order tie-breaking.
         let mut prev = self.last_key;
         let mut has_prev = self.has_rows;
         match order_spec {
@@ -863,14 +856,14 @@ impl<const HMAX: usize, const WMAX: usize> StreamLagWorker<HMAX, WMAX> {
                     if !has_prev {
                         self.first_key = first_k;
                         self.has_rows = true;
-                    } else if first_k < prev {
+                    } else if first_k < prev || (strict && first_k == prev) {
                         self.aborted = true;
                         global_abort.store(true, std::sync::atomic::Ordering::Relaxed);
                         return Ok(());
                     }
                     let mut p = ks[0];
                     for &k in &ks[1..] {
-                        if k < p {
+                        if k < p || (strict && k == p) {
                             self.aborted = true;
                             global_abort.store(true, std::sync::atomic::Ordering::Relaxed);
                             return Ok(());
@@ -885,7 +878,7 @@ impl<const HMAX: usize, const WMAX: usize> StreamLagWorker<HMAX, WMAX> {
                         if !has_prev {
                             self.first_key = cur;
                             has_prev = true;
-                        } else if cur < prev {
+                        } else if cur < prev || (strict && cur == prev) {
                             ok = false;
                         }
                         prev = cur;
@@ -910,14 +903,14 @@ impl<const HMAX: usize, const WMAX: usize> StreamLagWorker<HMAX, WMAX> {
                     if !has_prev {
                         self.first_key = first_k;
                         self.has_rows = true;
-                    } else if first_k < prev {
+                    } else if first_k < prev || (strict && first_k == prev) {
                         self.aborted = true;
                         global_abort.store(true, std::sync::atomic::Ordering::Relaxed);
                         return Ok(());
                     }
                     let mut p = ks[0];
                     for &k in &ks[1..] {
-                        if k < p {
+                        if k < p || (strict && k == p) {
                             self.aborted = true;
                             global_abort.store(true, std::sync::atomic::Ordering::Relaxed);
                             return Ok(());
@@ -932,7 +925,7 @@ impl<const HMAX: usize, const WMAX: usize> StreamLagWorker<HMAX, WMAX> {
                         if !has_prev {
                             self.first_key = cur;
                             has_prev = true;
-                        } else if cur < prev {
+                        } else if cur < prev || (strict && cur == prev) {
                             ok = false;
                         }
                         prev = cur;
@@ -961,7 +954,7 @@ impl<const HMAX: usize, const WMAX: usize> StreamLagWorker<HMAX, WMAX> {
                     if !has_prev {
                         self.first_key = cur;
                         has_prev = true;
-                    } else if cur < prev {
+                    } else if cur < prev || (strict && cur == prev) {
                         ok = false;
                     }
                     prev = cur;
@@ -1073,6 +1066,7 @@ impl<const HMAX: usize, const WMAX: usize> StreamLagWorker<HMAX, WMAX> {
 
 fn stitch_stream_workers<const HMAX: usize, const WMAX: usize>(
     workers: Vec<StreamLagWorker<HMAX, WMAX>>,
+    strict: bool,
     h: usize,
     max_prec: usize,
     ops: &[ProjectedWindowOp],
@@ -1085,7 +1079,7 @@ fn stitch_stream_workers<const HMAX: usize, const WMAX: usize>(
         }
         if w.has_rows {
             if let Some(pl) = prev_last
-                && w.first_key < pl
+                && (w.first_key < pl || (strict && w.first_key == pl))
             {
                 return None;
             }
@@ -1409,10 +1403,12 @@ fn reduce_lag_bucket(
     order_spec: LagOrderSpec,
     fn_ops: &[ProjectedWindowOp],
     agg_ops: &[FusedLagAggOp],
-) -> FusedLagAggState {
+    check: &coordinator_functions::StatementCheck,
+) -> Result<FusedLagAggState> {
     let mut part_map = hashbrown::HashMap::<u64, usize>::new();
     let mut parts: Vec<LagPartition> = Vec::new();
     for raw in slices {
+        check.check()?;
         let len = raw.vals.len();
         if len == 0 {
             continue;
@@ -1484,7 +1480,10 @@ fn reduce_lag_bucket(
     let mut outs = vec![Vec::<f64>::new(); k];
     let mut acc = FusedLagAggState::new(agg_ops.len());
     let mut row_vals = [0.0f64; 4];
-    for part in parts {
+    for (part_idx, part) in parts.into_iter().enumerate() {
+        if part_idx.is_multiple_of(256) {
+            check.check()?;
+        }
         for buf in &mut outs {
             buf.clear();
         }
@@ -1497,7 +1496,7 @@ fn reduce_lag_bucket(
             acc.step_row(agg_ops, &row_vals[..k]);
         }
     }
-    acc
+    Ok(acc)
 }
 
 struct FusedLagAggregateCursor<'e> {
@@ -1585,6 +1584,7 @@ impl FusedLagAggregateCursor<'_> {
                                 part_col,
                                 val_col,
                                 order_spec,
+                                flip,
                                 h,
                                 max_prec,
                                 all_full_frame,
@@ -1611,6 +1611,7 @@ impl FusedLagAggregateCursor<'_> {
                                 part_col,
                                 val_col,
                                 order_spec,
+                                flip,
                                 h,
                                 max_prec,
                                 all_full_frame,
@@ -1627,6 +1628,7 @@ impl FusedLagAggregateCursor<'_> {
                 };
                 Ok(stitch_stream_workers(
                     workers,
+                    flip,
                     h,
                     max_prec,
                     &eff_ops,
@@ -1654,7 +1656,9 @@ impl FusedLagAggregateCursor<'_> {
         let order_spec = self.order_spec;
         let memory = rt.memory().clone();
 
-        let worker_results = crate::ops::parallel::run_scan_workers(
+        // Use ordered scan ranges so concatenating worker slices per bucket preserves
+        // exact scan order for deterministic tie-breaking on equal order keys.
+        let worker_results = crate::ops::parallel::run_scan_workers_ordered(
             self.window_input,
             self.env,
             rt,
@@ -1678,11 +1682,11 @@ impl FusedLagAggregateCursor<'_> {
                 PlanNode::Parallel { input } => input.as_ref(),
                 other => other,
             };
-            if let Some(mut cursor) = crate::ops::block::build(serial, self.env, &[])? {
-                while let Some(block) = cursor.next_block(rt)? {
-                    rt.check_deadline()?;
-                    state.ingest_block(&block, part_col, val_col, order_spec)?;
-                }
+            let mut cursor = crate::ops::block::build(serial, self.env, &[])?
+                .ok_or_else(|| Error::internal("expected block-capable lag window input"))?;
+            while let Some(block) = cursor.next_block(rt)? {
+                rt.check_deadline()?;
+                state.ingest_block(&block, part_col, val_col, order_spec)?;
             }
             vec![state]
         };
@@ -1707,6 +1711,7 @@ impl FusedLagAggregateCursor<'_> {
 
         let fn_ops_arc: Arc<[ProjectedWindowOp]> = self.fn_ops.clone().into();
         let agg_ops_arc: Arc<[FusedLagAggOp]> = self.agg_ops.clone().into();
+        let check = rt.statement_check();
         let mut total = FusedLagAggState::new(self.agg_ops.len());
         if non_empty.len() > 1 && workers_cfg > 1 && crate::worker::WorkerPool::available() {
             let worker_count = workers_cfg
@@ -1719,9 +1724,10 @@ impl FusedLagAggregateCursor<'_> {
                     let process = process.clone();
                     let fn_ops = Arc::clone(&fn_ops_arc);
                     let agg_ops = Arc::clone(&agg_ops_arc);
+                    let check = check.clone();
                     Processor::new(Vec::new(), move || {
                         let _thread = process.as_ref().map(QueryStatus::enter_thread);
-                        Ok(reduce_lag_bucket(slices, order_spec, &fn_ops, &agg_ops))
+                        reduce_lag_bucket(slices, order_spec, &fn_ops, &agg_ops, &check)
                     })
                 })
                 .collect();
@@ -1730,7 +1736,8 @@ impl FusedLagAggregateCursor<'_> {
             }
         } else {
             for slices in non_empty {
-                let partial = reduce_lag_bucket(slices, order_spec, &self.fn_ops, &self.agg_ops);
+                let partial =
+                    reduce_lag_bucket(slices, order_spec, &self.fn_ops, &self.agg_ops, &check)?;
                 total.merge(&partial, &self.agg_ops);
             }
         }
@@ -1762,16 +1769,14 @@ impl FusedLagAggregateCursor<'_> {
                         if total.has_num[i] {
                             Value::Float64(total.mins[i])
                         } else {
-                            let mut acc = call.bound.kernel.new_accumulator();
-                            acc.finalize(&mut eval_ctx)?
+                            Value::Float64(f64::NAN)
                         }
                     }
                     FusedLagAggOp::Max(_) => {
                         if total.has_num[i] {
                             Value::Float64(total.maxs[i])
                         } else {
-                            let mut acc = call.bound.kernel.new_accumulator();
-                            acc.finalize(&mut eval_ctx)?
+                            Value::Float64(f64::NAN)
                         }
                     }
                 }

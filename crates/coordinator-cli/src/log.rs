@@ -387,6 +387,11 @@ struct Destination {
      * disk is reported once, not once per record.
      */
     failing: bool,
+    /**
+     * `true` when `rotate` moved `path` to `.1` but opening the new `path` failed, so
+     * `file` still points at `.1` and must be reopened before writing again.
+     */
+    needs_reopen: bool,
 }
 
 /** The source of the records about the log files themselves. */
@@ -420,6 +425,7 @@ impl Destination {
             count,
             archives,
             failing: false,
+            needs_reopen: false,
         })
     }
 
@@ -433,10 +439,26 @@ impl Destination {
      * reported on the console only, as an `Error` record of the source `Logger`.
      */
     fn write(&mut self, record: &[u8]) {
+        if self.needs_reopen {
+            match File::options().create(true).append(true).open(&self.path) {
+                Ok(file) => {
+                    self.file = file;
+                    self.len = self.file.metadata().map(|m| m.len()).unwrap_or(0);
+                    self.needs_reopen = false;
+                }
+                Err(error) => {
+                    self.report("cannot reopen log", &error);
+                    return;
+                }
+            }
+        }
         let len = record.len() as u64;
         if self.len > 0 && self.len.saturating_add(len) > self.limit {
             if let Err(error) = self.rotate() {
                 self.report("cannot rotate log", &error);
+                if self.needs_reopen {
+                    return;
+                }
             }
             self.len = 0;
         }
@@ -464,7 +486,9 @@ impl Destination {
         }
         fs::rename(&self.path, self.archive(1))?;
         self.archives += 1;
+        self.needs_reopen = true;
         self.file = File::options().create(true).append(true).open(&self.path)?;
+        self.needs_reopen = false;
         Ok(())
     }
 

@@ -305,14 +305,18 @@ pub fn read_decimal_prefix(
     if negative {
         x = x.wrapping_neg();
     }
-    let scale = scale as i32;
-    if digits + exponent > max_digits - scale {
+    let digits_i64 = i64::from(digits);
+    let exponent_i64 = i64::from(exponent);
+    let scale_i64 = i64::from(scale);
+    let max_digits_i64 = i64::from(max_digits);
+    if digits_i64 + exponent_i64 > max_digits_i64 - scale_i64 {
         return Err(overflow(format!(
             "Decimal value is too big: {digits} digits were read: {x}e{exponent}. Expected to read decimal with scale {scale} and precision {max_digits}"
         )));
     }
-    let unscaled = if scale + exponent < 0 {
-        let divisor = -exponent - scale;
+    let shift = scale_i64 + exponent_i64;
+    let unscaled = if shift < 0 {
+        let divisor = -shift;
         if divisor >= 76 {
             I256::ZERO
         } else {
@@ -320,9 +324,12 @@ pub fn read_decimal_prefix(
                 .map(|(q, _)| q)
                 .unwrap_or(I256::ZERO)
         }
+    } else if shift > 76 {
+        // Reachable only when `digits == 0` (`x == 0`); avoid out-of-bounds `POW10` indexing.
+        I256::ZERO
     } else {
         // digits + exponent <= precision - scale, so the product has at most 76 digits.
-        x.wrapping_mul(pow10((scale + exponent) as u32))
+        x.wrapping_mul(pow10(shift as u32))
     };
     Ok(DecimalPrefix {
         unscaled,

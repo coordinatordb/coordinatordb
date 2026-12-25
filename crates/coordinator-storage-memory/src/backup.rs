@@ -149,6 +149,9 @@ impl TableBackupHandle for MemoryBackupHandle {
 
 fn write_all_io(writer: &mut dyn Write, bytes: &[u8]) -> Result<()> {
     writer.write_all(bytes).map_err(|e| {
+        if let Some(inner) = e.get_ref().and_then(|err| err.downcast_ref::<Error>()) {
+            return inner.clone();
+        }
         Error::io(format!(
             "failed to write Memory backup snapshot stream: {e}"
         ))

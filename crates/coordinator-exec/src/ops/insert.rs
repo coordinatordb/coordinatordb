@@ -118,6 +118,7 @@ impl InsertCursor<'_> {
                 rt,
             )?;
             self.storage.stage_substatement()?;
+            rt.invalidate_read_caches();
         }
         let table = self.storage.writable(self.catalog, node.db, def)?;
         let view = self.storage.view();
@@ -220,6 +221,7 @@ impl InsertCursor<'_> {
         }
         if has_after_row || has_after_stmt {
             self.storage.stage_substatement()?;
+            rt.invalidate_read_caches();
             for row in &after_rows {
                 run_after_row_triggers(
                     &node.triggers.after_row,
@@ -273,6 +275,7 @@ impl InsertCursor<'_> {
                 rt,
             )?;
             self.storage.stage_substatement()?;
+            rt.invalidate_read_caches();
         }
         let table = self.storage.writable(self.catalog, node.db, def)?;
         let view = self.storage.view();
@@ -752,6 +755,7 @@ impl InsertCursor<'_> {
         }
         if !after_events.is_empty() || has_after_stmt {
             self.storage.stage_substatement()?;
+            rt.invalidate_read_caches();
             for event in &after_events {
                 match event {
                     AfterConflictEvent::Insert(row) => run_after_row_triggers(

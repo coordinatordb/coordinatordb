@@ -421,19 +421,28 @@ fn compute_next_value(counter: &SequenceCounter, def: &SequenceDef) -> Result<(i
 
 /** Compute the furthest value in the current cache chunk without wrapping past min/max. */
 fn compute_cache_limit(first_value: i128, def: &SequenceDef) -> i128 {
-    let extra_steps = i128::from(def.cache.saturating_sub(1));
+    let extra_steps = u128::from(def.cache.saturating_sub(1));
     if extra_steps == 0 {
         return first_value;
     }
     if def.increment > 0 {
-        let max_steps = (def.max_value - first_value) / def.increment;
-        let steps = extra_steps.min(max_steps.max(0));
-        first_value + steps * def.increment
+        if def.max_value <= first_value {
+            return first_value;
+        }
+        let distance = def.max_value.abs_diff(first_value);
+        let inc = def.increment as u128;
+        let steps = extra_steps.min(distance / inc);
+        // `steps * inc <= distance`, so adding it stays within `[first_value, def.max_value]`.
+        first_value.wrapping_add_unsigned(steps * inc)
     } else {
-        let abs_inc = -def.increment;
-        let max_steps = (first_value - def.min_value) / abs_inc;
-        let steps = extra_steps.min(max_steps.max(0));
-        first_value - steps * abs_inc
+        if first_value <= def.min_value {
+            return first_value;
+        }
+        let distance = first_value.abs_diff(def.min_value);
+        let abs_inc = def.increment.unsigned_abs();
+        let steps = extra_steps.min(distance / abs_inc);
+        // `steps * abs_inc <= distance`, so subtracting it stays within `[def.min_value, first_value]`.
+        first_value.wrapping_sub_unsigned(steps * abs_inc)
     }
 }
 

@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use coordinator_types::{DataType, Result, TupleDef, Value};
-use h3o::{CellIndex, LatLng, Resolution, max_grid_disk_size};
+use h3o::{CellIndex, LatLng, Resolution};
 
 use crate::registry::{Arity, FunctionRegistry};
 use crate::signature::{illegal_argument, is_native_integer, is_numeric};
@@ -203,8 +203,11 @@ fn build_h3_grid_disk(name: &str, args: &[DataType]) -> Result<(GeoBody, DataTyp
             let k_u64 = parse_nonneg_u64(&vals[1], "k", &fname)?;
             let k = u32::try_from(k_u64)
                 .map_err(|_| invalid_arg(&fname, format!("k={k_u64} is too large")))?;
-            let est = max_grid_disk_size(k);
-            if est > MAX_H3_OUTPUT_CELLS {
+            // Compute the upper bound `3 * k * (k + 1) + 1` in u128 so large `u32`
+            // radii cannot overflow `u64` inside `h3o::max_grid_disk_size`.
+            let k128 = u128::from(k);
+            let est = 3u128 * k128 * (k128 + 1) + 1;
+            if est > u128::from(MAX_H3_OUTPUT_CELLS) {
                 return Err(too_large_array(
                     &fname,
                     format!(

@@ -901,7 +901,13 @@ impl SqlEngine {
             r.state = "committing";
         });
 
-        tx_log.resolve_in_doubt_tx(&*files, prep.gtx_id, prep.tx_id, true, true)?;
+        if let Err(err) = tx_log.resolve_in_doubt_tx(&*files, prep.gtx_id, prep.tx_id, true, true) {
+            TxRegistry::of(&*files).update(prep.tx_id, |r| {
+                r.state = "prepared";
+            });
+            self.tx = SessionTxState::Prepared(prep);
+            return Err(err);
+        }
 
         {
             let ram_guard = tx_log.begin_ram_publish();

@@ -1489,13 +1489,13 @@ pub(crate) fn call(
                             "to_yyyymm" => (year * 100 + month) as u64,
                             "to_yyyymmdd" => (year * 10000 + month * 100 + day) as u64,
                             "to_yyyymmdd_hhmmss" => {
-                                (year * 10000000000
-                                    + month * 100000000
-                                    + day * 1000000
-                                    + i64::from(parts.second_of_day / 3600) * 10000
-                                    + i64::from((parts.second_of_day / 60) % 60) * 100
-                                    + i64::from(parts.second_of_day % 60))
-                                    as u64
+                                let packed = i128::from(year) * 10_000_000_000
+                                    + i128::from(month) * 100_000_000
+                                    + i128::from(day) * 1_000_000
+                                    + i128::from(parts.second_of_day / 3600) * 10_000
+                                    + i128::from((parts.second_of_day / 60) % 60) * 100
+                                    + i128::from(parts.second_of_day % 60);
+                                packed.clamp(0, i128::from(u64::MAX)) as u64
                             }
                             _ => unreachable!(),
                         }
@@ -1527,6 +1527,9 @@ pub(crate) fn call(
                 zone_of(base)
             };
             let week_mode = if call.name.as_ref() == "start_of_week" && args.len() > 1 {
+                if !crate::signature::is_native_integer(&types[1]) {
+                    return Ok(None);
+                }
                 let Some(value) = call.constant(1) else {
                     return Ok(None);
                 };
@@ -1692,7 +1695,7 @@ pub(crate) fn call(
                 };
                 if call.name.as_ref() == "start_of_day" {
                     output.push_u64(
-                        zone.local_to_utc(days * SECONDS_PER_DAY)
+                        zone.local_to_utc(days.saturating_mul(SECONDS_PER_DAY))
                             .clamp(0, i64::from(u32::MAX)) as u64,
                     )?;
                 } else {

@@ -851,17 +851,82 @@ pub(crate) fn compile_merge_with_parent(
         source_built.expect("MERGE always has a USING source");
     let source_marker_col = target_base + n + 1 + source_width;
 
-    // Bind ON condition and clauses over the combined [outer..., target, source] scope.
+    let has_by_source = stmt
+        .clauses
+        .iter()
+        .any(|c| c.match_kind == MergeMatchKind::NotMatchedBySource);
+    let has_by_target = stmt
+        .clauses
+        .iter()
+        .any(|c| c.match_kind == MergeMatchKind::NotMatchedByTarget);
+
+    // Bind ON condition over the non-null-extended [outer..., target, source] scope.
     let scope = Scope::with_parent_and_coalesced(&combined_sources, &shifted_coalesced, parent);
     refuse_agg_or_window_in_dml(ctx, &stmt.on, "MERGE ON")?;
     let bound_on = bind_condition(&scope, ctx, &stmt.on, "MERGE ON")?;
+
+    // For NOT MATCHED BY SOURCE (and RETURNING when such a clause exists), the FULL JOIN
+    // pads the source side with NULLs, so source columns must bind as Nullable.
+    let by_source_sources: Vec<Source<'_>> = if has_by_source {
+        combined_sources
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let mut s = s.shifted(0);
+                if i > 0 {
+                    s.mark_null_extended();
+                }
+                s
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let by_source_coalesced: Vec<Coalesced> = if has_by_source {
+        shifted_coalesced
+            .iter()
+            .map(|c| Coalesced {
+                data_type: c.data_type.make_nullable(),
+                ..c.clone()
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let by_source_scope = has_by_source.then(|| {
+        Scope::with_parent_and_coalesced(&by_source_sources, &by_source_coalesced, parent)
+    });
+
+    // For NOT MATCHED [BY TARGET], the RIGHT/FULL JOIN pads the target side with NULLs,
+    // so target columns must bind as Nullable inside those clauses.
+    let by_target_sources: Vec<Source<'_>> = if has_by_target {
+        combined_sources
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let mut s = s.shifted(0);
+                if i == 0 {
+                    s.mark_null_extended();
+                }
+                s
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let by_target_scope = has_by_target
+        .then(|| Scope::with_parent_and_coalesced(&by_target_sources, &shifted_coalesced, parent));
 
     let defaults = bind_defaults(ctx, db, td)?;
     let checks = compile_checks(ctx, td)?;
     let nested = compile_nested_sizes(td, None);
 
+    // Target columns are always populated before RETURNING runs (INSERT fills `row[base..base+n]`
+    // with the new row), whereas source columns are NULL-padded whenever a NOT MATCHED BY SOURCE
+    // clause is present.
+    let returning_scope = by_source_scope.as_ref().unwrap_or(&scope);
     let (returning, result_columns, result_types) = if let Some(ret_cols) = &stmt.returning {
-        let (plan, names, types) = compile_returning(ctx, &scope, ret_cols)?;
+        let (plan, names, types) = compile_returning(ctx, returning_scope, ret_cols)?;
         (Some(plan), names, types)
     } else {
         (None, Vec::new(), Vec::new())
@@ -889,19 +954,30 @@ pub(crate) fn compile_merge_with_parent(
     let mut all_update_col_indices: Vec<usize> = Vec::new();
     let mut compiled_clauses = Vec::with_capacity(stmt.clauses.len());
     for clause in &stmt.clauses {
+        let clause_scope = match clause.match_kind {
+            MergeMatchKind::Matched => &scope,
+            MergeMatchKind::NotMatchedBySource => by_source_scope.as_ref().unwrap_or(&scope),
+            MergeMatchKind::NotMatchedByTarget => by_target_scope.as_ref().unwrap_or(&scope),
+        };
         let condition = clause
             .condition
             .as_ref()
             .map(|cond| {
                 refuse_agg_or_window_in_dml(ctx, cond, "MERGE WHEN")?;
-                bind_condition(&scope, ctx, cond, "MERGE WHEN")
+                bind_condition(clause_scope, ctx, cond, "MERGE WHEN")
             })
             .transpose()?;
 
         let action = match &clause.action {
             MergeAction::Update(assignments) => {
-                let bound =
-                    bind_update_assignments(ctx, td, &defaults, &scope, target_base, assignments)?;
+                let bound = bind_update_assignments(
+                    ctx,
+                    td,
+                    &defaults,
+                    clause_scope,
+                    target_base,
+                    assignments,
+                )?;
                 let (mut derived, mut updated_columns) =
                     compile_update_derived(ctx, td, &bound, &checks, ret_exprs)?;
                 let col_names: Vec<&str> = updated_columns
@@ -959,7 +1035,7 @@ pub(crate) fn compile_merge_with_parent(
                     td,
                     &defaults,
                     &checks,
-                    &scope,
+                    clause_scope,
                     columns,
                     *overriding,
                     values,
@@ -1004,14 +1080,6 @@ pub(crate) fn compile_merge_with_parent(
         types: marker_types,
     };
 
-    let has_by_source = stmt
-        .clauses
-        .iter()
-        .any(|c| c.match_kind == MergeMatchKind::NotMatchedBySource);
-    let has_by_target = stmt
-        .clauses
-        .iter()
-        .any(|c| c.match_kind == MergeMatchKind::NotMatchedByTarget);
     let join_type = if has_by_source {
         JoinType::Full
     } else if has_by_target {

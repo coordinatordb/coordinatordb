@@ -74,7 +74,7 @@ pub(crate) fn valid(text: &[u8]) -> bool {
     }
     let mut parser = Parser { text, pos: 0 };
     parser.space();
-    if parser.skip_element(0).is_err() {
+    if parser.skip_element(0, 0).is_err() {
         return false;
     }
     parser.space();
@@ -94,7 +94,7 @@ pub(crate) fn array_length(text: &[u8]) -> Option<u64> {
     if !parser.eat(b']') {
         loop {
             parser.space();
-            parser.skip_element(1).ok()?;
+            parser.skip_element(0, 1).ok()?;
             length += 1;
             parser.space();
             if parser.eat(b']') {
@@ -145,7 +145,10 @@ pub(crate) fn container_length(text: &[u8]) -> u64 {
                 }
                 parser.space();
             }
-            if parser.skip_element(1).is_err() {
+            if parser
+                .skip_element(usize::from(object), usize::from(!object))
+                .is_err()
+            {
                 return 0;
             }
             length += 1;
@@ -269,23 +272,22 @@ impl Parser<'_> {
     }
 
     /** Validate an element without retaining an object or array tree or allocating strings. */
-    fn skip_element(&mut self, depth: usize) -> Result<(), ParseFail> {
-        if depth > MAX_DEPTH {
-            return Err(ParseFail::TooDeep);
-        }
+    fn skip_element(&mut self, objects: usize, arrays: usize) -> Result<(), ParseFail> {
         match self.peek().ok_or(ParseFail::Syntax)? {
             b'[' | b'{' => {
                 let object = self.eat(b'{');
-                if object {
-                    if depth + 1 >= MAX_DEPTH {
+                let (next_objects, next_arrays) = if object {
+                    if objects + arrays + 1 >= MAX_DEPTH {
                         return Err(ParseFail::TooDeep);
                     }
+                    (objects + 1, arrays)
                 } else {
-                    if depth + 1 > MAX_DEPTH {
+                    if arrays + 1 > MAX_DEPTH {
                         return Err(ParseFail::TooDeep);
                     }
                     self.pos += 1;
-                }
+                    (objects, arrays + 1)
+                };
                 let end = if object { b'}' } else { b']' };
                 self.space();
                 if self.eat(end) {
@@ -304,7 +306,7 @@ impl Parser<'_> {
                         }
                         self.space();
                     }
-                    self.skip_element(depth + 1)?;
+                    self.skip_element(next_objects, next_arrays)?;
                     self.space();
                     if self.eat(end) {
                         return Ok(());

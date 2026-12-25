@@ -608,6 +608,15 @@ impl<'a, 'input> File<'a, 'input> {
                 ),
             ));
         }
+        if cfg.heartbeat_interval_ms >= cfg.election_timeout_min_ms {
+            return Err(self.invalid(
+                el,
+                format_args!(
+                    "<heartbeat_interval_ms> ({}) must be less than <election_timeout_min_ms> ({})",
+                    cfg.heartbeat_interval_ms, cfg.election_timeout_min_ms
+                ),
+            ));
+        }
         Ok(cfg)
     }
 

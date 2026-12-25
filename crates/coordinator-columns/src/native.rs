@@ -399,6 +399,7 @@ pub(crate) fn read_data(
                 memory,
             )?;
             align_values(total as usize, &keys, memory)?;
+            check_count_with_eof(&def.value, total, input.len(), eof)?;
             reserve_values(total as usize, memory)?;
             read_data(
                 &def.value,

@@ -771,17 +771,25 @@ impl CatalogApplier {
         let mut ordered: Vec<_> = state.canonical_objects.values().collect();
         ordered.sort_by_key(|obj| (object_apply_priority(obj.kind), obj.catalog_version));
         for obj in ordered {
-            if let Err(err) = self.context.apply_replicated_ddl(&obj.db, &obj.create_sql)
-                && !is_idempotent_ddl_error(&err, DdlOp::CreateOrReplace)
-            {
-                META_LOG.write(
-                    crate::log::Level::Warning,
-                    None,
-                    format_args!(
-                        "Snapshot catalog reconciliation skipped {}.{} ({:?}): {err}",
-                        obj.db, obj.name, obj.kind
-                    ),
-                );
+            if let Err(err) = self.context.apply_replicated_ddl(&obj.db, &obj.create_sql) {
+                if is_transient_ddl_error(&err) {
+                    *self.state.lock().unwrap_or_else(PoisonError::into_inner) =
+                        CatalogApplierState::Failed {
+                            version: obj.catalog_version,
+                            reason: err.message().to_owned(),
+                        };
+                    return Err(err);
+                }
+                if !is_idempotent_ddl_error(&err, DdlOp::CreateOrReplace) {
+                    META_LOG.write(
+                        crate::log::Level::Warning,
+                        None,
+                        format_args!(
+                            "Snapshot catalog reconciliation skipped {}.{} ({:?}): {err}",
+                            obj.db, obj.name, obj.kind
+                        ),
+                    );
+                }
             }
         }
         Ok(())
@@ -1154,7 +1162,18 @@ fn prepare_ddl_for_metastore(
             })
         }
         Statement::Drop(d) => {
-            let (db, name) = resolve_qualified(&d.name, current_db);
+            let (db, name) = if d.kind == DropKind::Trigger {
+                let db = d
+                    .table
+                    .as_ref()
+                    .and_then(|t| t.schema.as_deref())
+                    .or(d.name.schema.as_deref())
+                    .unwrap_or(current_db)
+                    .to_owned();
+                (db, d.name.name.clone())
+            } else {
+                resolve_qualified(&d.name, current_db)
+            };
             let kind = match d.kind {
                 DropKind::Table => DdlObjectKind::Table,
                 DropKind::View => DdlObjectKind::View,
@@ -1373,9 +1392,13 @@ impl MetastoreHost {
         let mut last_topo_ver = 0u64;
         loop {
             let state = Arc::clone(&rx.borrow_and_update());
+            let mut needs_retry = false;
             if state.initialized && state.topology_version > last_topo_ver {
-                last_topo_ver = state.topology_version;
-                self.project_topology_and_failover(&state).await;
+                if self.project_topology_and_failover(&state).await {
+                    last_topo_ver = state.topology_version;
+                } else {
+                    needs_retry = true;
+                }
             }
             if state.catalog_version > self.applier.applied_version() {
                 let applier = Arc::clone(&self.applier);
@@ -1384,12 +1407,14 @@ impl MetastoreHost {
                 match tokio::task::spawn_blocking(move || applier.catch_up(&st)).await {
                     Ok(Ok(ver)) => svc.set_applied_catalog_version(ver),
                     Ok(Err(err)) => {
+                        needs_retry = true;
                         META_LOG.error(format_args!(
                             "CatalogApplier failed at committed version {}: {err}",
                             state.catalog_version
                         ));
                     }
                     Err(err) => {
+                        needs_retry = true;
                         META_LOG.error(format_args!("CatalogApplier task panicked: {err}"));
                     }
                 }
@@ -1397,17 +1422,36 @@ impl MetastoreHost {
             if self.shutdown.load(Ordering::Acquire) {
                 break;
             }
-            if rx.changed().await.is_err() {
+            if needs_retry {
+                // Retry after a short backoff even if no further Raft entries arrive, so a
+                // transient promotion/demotion or catalog I/O failure self-heals automatically.
+                tokio::select! {
+                    res = rx.changed() => {
+                        if res.is_err() {
+                            break;
+                        }
+                    }
+                    () = tokio::time::sleep(Duration::from_millis(500)) => {}
+                }
+            } else if rx.changed().await.is_err() {
                 break;
             }
         }
     }
 
-    async fn project_topology_and_failover(&self, state: &MetastoreState) {
+    /**
+     * Project Raft topology into the local coordinator and drive shard promotion/demotion.
+     *
+     * # Returns
+     *
+     * `true` when all local role transitions completed cleanly, or `false` when a promotion
+     * or demotion failed and the caller must retry.
+     */
+    async fn project_topology_and_failover(&self, state: &MetastoreState) -> bool {
         self.transport.update_peer_tls(state);
         let self_id = self.service.node_id();
         let Some(self_rec) = state.nodes.get(self_id) else {
-            return;
+            return true;
         };
 
         let mut local_shard_primary_ep: Option<NodeEndpoint> = None;
@@ -1465,6 +1509,7 @@ impl MetastoreHost {
 
         // Drive automatic shard promotion / self-healing demotion in `ReplicationService`
         // off the Tokio I/O thread so disk `fsync` never stalls Raft heartbeats.
+        let mut role_transition_ok = true;
         if let Some(repl) = &self.replication {
             repl.set_metastore_owns_ddl(!remote_shards.is_empty());
             if local_shard_primary == self_id {
@@ -1478,11 +1523,13 @@ impl MetastoreHost {
                 {
                     Ok(Ok(())) => {}
                     Ok(Err(err)) => {
+                        role_transition_ok = false;
                         META_LOG.error(format_args!(
                             "Failed to promote local node '{self_id_owned}' to primary at epoch {local_shard_epoch}: {err}"
                         ));
                     }
                     Err(err) => {
+                        role_transition_ok = false;
                         META_LOG.error(format_args!(
                             "Promote task panicked for node '{self_id_owned}': {err}"
                         ));
@@ -1509,11 +1556,13 @@ impl MetastoreHost {
                             });
                         }
                         Ok(Err(err)) => {
+                            role_transition_ok = false;
                             META_LOG.error(format_args!(
                                 "Failed to demote local node '{self_id_owned}' to replica at epoch {local_shard_epoch}: {err}"
                             ));
                         }
                         Err(err) => {
+                            role_transition_ok = false;
                             META_LOG.error(format_args!(
                                 "Demote task panicked for node '{self_id_owned}': {err}"
                             ));
@@ -1522,6 +1571,7 @@ impl MetastoreHost {
                 }
             }
         }
+        role_transition_ok
     }
 
     fn endpoint_for_record(&self, rec: &MetaNodeRecord) -> NodeEndpoint {

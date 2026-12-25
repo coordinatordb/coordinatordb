@@ -32,9 +32,15 @@ impl SqlEngine {
             create.storage = Some(clause);
         }
         let proposed = self.catalog.build_table(&create, 0)?;
-        self.planner
-            .computed_columns_in(&self.snapshot, &proposed)?;
-        self.planner.ttl_in(&self.snapshot, &proposed)?;
+        let validate_snap;
+        let table_snap = if db == DatabaseId::TEMPORARY {
+            &self.snapshot
+        } else {
+            validate_snap = self.snapshot.without_temporary();
+            &validate_snap
+        };
+        self.planner.computed_columns_in(table_snap, &proposed)?;
+        self.planner.ttl_in(table_snap, &proposed)?;
         let created = if db == DatabaseId::TEMPORARY {
             self.temporary.create_table(&self.catalog, &create)?;
             None
@@ -369,14 +375,14 @@ impl SqlEngine {
             name: create.name.name.clone(),
             sql: coordinator_sql::format_create_view(&definition, None, Layout::OneLine),
         };
+        let persistent_snap = self.snapshot.without_temporary();
         let validate_snap = if existing_view.is_some() {
-            self.snapshot
-                .clone()
+            persistent_snap
                 .in_database(db, std::sync::Arc::from(database.as_str()))
                 .with_views(vec![proposed.clone()])
                 .in_database(self.current, std::sync::Arc::clone(&self.current_name))
         } else {
-            self.snapshot.clone()
+            persistent_snap
         };
         self.planner.view_columns_with_access(
             &validate_snap,
@@ -890,10 +896,12 @@ impl SqlEngine {
                 format!("Materialized view {} is already refreshing", mv.name),
             ));
         }
+        let mut claim_guard = refresh_reg.claim_guard(mv.uuid);
         let started = std::time::Instant::now();
         let outcome =
             self.refresh_materialized_view_claimed(db, &mv.name, stmt.concurrently, stmt.with_data);
         let elapsed = started.elapsed().as_millis() as u64;
+        claim_guard.disarm();
         match outcome {
             Ok(written_rows) => {
                 refresh_reg.finish_refresh(
@@ -1346,8 +1354,15 @@ impl SqlEngine {
                 )
             })?;
 
+        let validate_snap;
+        let trigger_snap = if is_temp {
+            &self.snapshot
+        } else {
+            validate_snap = self.snapshot.without_temporary();
+            &validate_snap
+        };
         self.planner.validate_trigger(
-            &self.snapshot,
+            trigger_snap,
             db,
             &td,
             create,

@@ -40,6 +40,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const REPL_LOG: Logger = Logger::new("Replication");
 /** Target payload chunk size when streaming part/bootstrap files over TCP/TLS frames. */
 const STREAM_CHUNK_BYTES: usize = 512 * 1024;
+/** Hard ceiling on peer-advertised frame sizes (256 MiB) to prevent 4 GiB OOM DoS. */
+const MAX_PEER_FRAME_CAP: usize = 256 * 1024 * 1024;
+/** Hard upper bound on a single Memory table bootstrap snapshot image (2 GiB). */
+const MAX_BOOTSTRAP_MEMORY_BYTES: usize = 2 * 1024 * 1024 * 1024;
+/** Maximum initial pre-allocation for an incoming Memory bootstrap buffer (4 MiB). */
+const MAX_BOOTSTRAP_MEMORY_PREALLOC: usize = 4 * 1024 * 1024;
 const BOOTSTRAP_KIND_MERGECOLUMNS: u8 = 0;
 const BOOTSTRAP_KIND_MEMORY: u8 = 1;
 const BOOTSTRAP_KIND_MERGECOLUMNS_BLOB_REF: u8 = 2;
@@ -709,6 +715,7 @@ impl ReplicationService {
                 rel_path,
                 blob_ref,
             } => {
+                validate_replicated_rel_path(rel_path)?;
                 let Some(in_flight) = session.in_flight_entry.as_mut() else {
                     return Err(Error::new(
                         ErrorCode::ProtocolError,
@@ -752,7 +759,7 @@ impl ReplicationService {
                 ack_durable,
                 sha256,
             } => {
-                let Some(in_flight) = session.in_flight_entry.take() else {
+                let Some(mut in_flight) = session.in_flight_entry.take() else {
                     return Err(Error::new(
                         ErrorCode::ProtocolError,
                         "received REQUEST_REPL_COMMIT without an active REQUEST_REPL_ENTRY",
@@ -791,18 +798,26 @@ impl ReplicationService {
                     } = &in_flight.entry
                     {
                         for part in parts {
-                            if let Some((tmp_name, _)) =
-                                in_flight.staged_dirs.get(&(*table_id, part.name.clone()))
-                            {
-                                self.context.apply_replicated_part(
+                            let key = (*table_id, part.name.clone());
+                            if let Some((tmp_name, _)) = in_flight.staged_dirs.get(&key).cloned() {
+                                if let Err(err) = self.context.apply_replicated_part(
                                     *table_id,
-                                    tmp_name,
+                                    &tmp_name,
                                     &part.name,
                                     ack_durable,
-                                )?;
+                                ) {
+                                    cleanup_staged_dirs(
+                                        self.context.files().as_ref(),
+                                        &in_flight.staged_dirs,
+                                    );
+                                    return Err(err);
+                                }
+                                in_flight.staged_dirs.remove(&key);
                             }
                         }
                     }
+                    // Clean up any leftover staged directories not referenced by the entry.
+                    cleanup_staged_dirs(self.context.files().as_ref(), &in_flight.staged_dirs);
                     store.record_applied(epoch, lsn, ack_durable)?;
                 } else {
                     cleanup_staged_dirs(self.context.files().as_ref(), &in_flight.staged_dirs);
@@ -935,6 +950,7 @@ impl ReplicationService {
                         Ok(vec![STATUS_OK])
                     }
                     BOOTSTRAP_KIND_MERGECOLUMNS_BLOB_REF => {
+                        validate_replicated_rel_path(rel_path)?;
                         let parsed = decode_remote_blob_ref(data).ok_or_else(|| {
                             Error::new(
                                 ErrorCode::ProtocolError,
@@ -970,17 +986,41 @@ impl ReplicationService {
                         Ok(vec![STATUS_OK, 1])
                     }
                     BOOTSTRAP_KIND_MEMORY => {
+                        let offset_usize = usize::try_from(offset).map_err(|_| {
+                            Error::new(
+                                ErrorCode::ProtocolError,
+                                "memory bootstrap chunk offset overflows address space",
+                            )
+                        })?;
+                        let end = offset_usize.checked_add(data.len()).ok_or_else(|| {
+                            Error::new(
+                                ErrorCode::ProtocolError,
+                                "memory bootstrap chunk range overflows address space",
+                            )
+                        })?;
+                        if end > MAX_BOOTSTRAP_MEMORY_BYTES
+                            || (total_len > 0 && (end as u64) > total_len)
+                        {
+                            return Err(Error::new(
+                                ErrorCode::ProtocolError,
+                                format!(
+                                    "memory bootstrap chunk end {end} exceeds allowed size (total_len={total_len}, limit={MAX_BOOTSTRAP_MEMORY_BYTES})"
+                                ),
+                            ));
+                        }
+                        let prealloc = usize::try_from(total_len)
+                            .unwrap_or(MAX_BOOTSTRAP_MEMORY_PREALLOC)
+                            .min(MAX_BOOTSTRAP_MEMORY_PREALLOC);
                         bs.hasher.update(data);
                         bs.bytes = bs.bytes.saturating_add(data.len() as u64);
                         let buf = bs
                             .memory_buffers
                             .entry(table_id)
-                            .or_insert_with(|| Vec::with_capacity(total_len as usize));
-                        let end = (offset as usize).saturating_add(data.len());
+                            .or_insert_with(|| Vec::with_capacity(prealloc));
                         if buf.len() < end {
                             buf.resize(end, 0);
                         }
-                        buf[offset as usize..end].copy_from_slice(data);
+                        buf[offset_usize..end].copy_from_slice(data);
                         if finish_part {
                             let bytes = bs.memory_buffers.remove(&table_id).unwrap_or_default();
                             self.context.import_memory_snapshot(table_id, &bytes)?;
@@ -1006,6 +1046,7 @@ impl ReplicationService {
                     ));
                 };
                 if bs.epoch != epoch || bs.snapshot_lsn != snapshot_lsn {
+                    cleanup_staged_dirs(self.context.files().as_ref(), &bs.staged_parts);
                     return Err(Error::new(
                         ErrorCode::ProtocolError,
                         "REQUEST_REPL_BOOTSTRAP_END epoch/lsn mismatch",
@@ -1013,11 +1054,13 @@ impl ReplicationService {
                 }
                 let actual: [u8; 32] = bs.hasher.finalize().into();
                 if actual != sha256 {
+                    cleanup_staged_dirs(self.context.files().as_ref(), &bs.staged_parts);
                     return Err(Error::new(
                         ErrorCode::ChecksumDoesntMatch,
                         "bootstrap snapshot SHA-256 mismatch",
                     ));
                 }
+                cleanup_staged_dirs(self.context.files().as_ref(), &bs.staged_parts);
                 store.reset_for_bootstrap(&bs.shard_id, epoch, snapshot_lsn)?;
                 self.note_receiver_applied(snapshot_lsn, bs.bytes);
                 Ok(repl_ack_response(epoch, snapshot_lsn))
@@ -1125,6 +1168,11 @@ impl ReplicationService {
                     backoff_ms = 100;
                 }
                 Err(err) => {
+                    if self.stop.load(Ordering::Acquire) || gen_stop.load(Ordering::Acquire) {
+                        // A newer sender generation or demotion has already retired this worker;
+                        // do not clobber the active generation's `AckTracker` state.
+                        break;
+                    }
                     if err.error_code() == ErrorCode::ReadOnly
                         && (err.message().contains("fenced stale primary")
                             || err.message().contains("fenced stale epoch")
@@ -1782,6 +1830,31 @@ fn cleanup_staged_dirs(
     }
 }
 
+/**
+ * Validate that a replicated part file `rel_path` stays strictly inside its staged directory.
+ *
+ * # Errors
+ *
+ * Returns [`ErrorCode::ProtocolError`] if `rel_path` is empty, absolute, contains a NUL byte or
+ * backslash, or includes a `.`, `..`, or empty path segment.
+ */
+fn validate_replicated_rel_path(rel_path: &str) -> Result<(), Error> {
+    if rel_path.is_empty()
+        || rel_path.starts_with('/')
+        || rel_path.contains('\\')
+        || rel_path.contains('\0')
+        || rel_path
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(Error::new(
+            ErrorCode::ProtocolError,
+            format!("invalid replicated relative path '{rel_path}'"),
+        ));
+    }
+    Ok(())
+}
+
 fn write_staged_file_chunk(
     files: &dyn coordinator_files::FileStore,
     full_stage_dir: &str,
@@ -1789,12 +1862,7 @@ fn write_staged_file_chunk(
     offset: u64,
     data: &[u8],
 ) -> Result<(), Error> {
-    if rel_path.contains("..") || rel_path.starts_with('/') {
-        return Err(Error::new(
-            ErrorCode::ProtocolError,
-            format!("invalid replicated relative path '{rel_path}'"),
-        ));
-    }
+    validate_replicated_rel_path(rel_path)?;
     let full_path = format!("{full_stage_dir}/{rel_path}");
     if let Some((parent, _)) = rel_path.rsplit_once('/') {
         let parent_dir = format!("{full_stage_dir}/{parent}");
@@ -1888,9 +1956,15 @@ impl ReplClientConn {
             ));
         }
 
+        let advertised = usize::try_from(hello.max_message_size).unwrap_or(MAX_PEER_FRAME_CAP);
+        let max_message_size = if advertised == 0 {
+            MAX_FRAME
+        } else {
+            advertised.min(MAX_PEER_FRAME_CAP)
+        };
         Ok(Self {
             stream,
-            max_message_size: hello.max_message_size as usize,
+            max_message_size,
             label,
         })
     }

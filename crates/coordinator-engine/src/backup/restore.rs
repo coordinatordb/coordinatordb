@@ -28,7 +28,7 @@ use coordinator_sql::{
     RestoreTarget, Statement, TableConstraintKind, collect_select_table_refs,
     format_create_dictionary, format_create_materialized_view, format_create_procedure,
     format_create_sequence, format_create_table, format_create_trigger, format_create_view,
-    quote_identifier, rewrite_proc_block_database, rewrite_select_database,
+    quote_identifier, rewrite_expr_database, rewrite_proc_block_database, rewrite_select_database,
     rewrite_trigger_actions_database,
 };
 use coordinator_storage::{EngineRegistry, RestoreTableMode};
@@ -909,6 +909,15 @@ fn verify_backup_payloads_before_replace(
                             crc = crc32c::crc32c_append(crc, &buf[..n]);
                         }
                         total = total.saturating_add(n as u64);
+                        if total > entry.size {
+                            return Err(Error::new(
+                                ErrorCode::BackupCorrupted,
+                                format!(
+                                    "Backup file {:?} exceeds expected size of {} bytes",
+                                    entry.backup_path, entry.size
+                                ),
+                            ));
+                        }
                     }
                     if total != entry.size {
                         return Err(Error::new(
@@ -956,6 +965,15 @@ fn verify_backup_payloads_before_replace(
                         crc = crc32c::crc32c_append(crc, &buf[..n]);
                     }
                     total = total.saturating_add(n as u64);
+                    if total > snap.size {
+                        return Err(Error::new(
+                            ErrorCode::BackupCorrupted,
+                            format!(
+                                "Snapshot file {:?} exceeds expected size of {} bytes",
+                                snap.backup_path, snap.size
+                            ),
+                        ));
+                    }
                 }
                 if total != snap.size {
                     return Err(Error::new(
@@ -1925,12 +1943,22 @@ fn restore_unit_file(
         if n == 0 {
             break;
         }
+        let next_offset = offset.saturating_add(n as u64);
+        if next_offset > entry.size {
+            return Err(Error::new(
+                ErrorCode::BackupCorrupted,
+                format!(
+                    "Backup file {:?} exceeds expected size of {} bytes",
+                    entry.backup_path, entry.size
+                ),
+            ));
+        }
         limiter.acquire(n, cancel)?;
         if verify_checksums {
             crc = crc32c::crc32c_append(crc, &buf[..n]);
         }
         dst_file.write_all_at(&buf[..n], offset)?;
-        offset = offset.saturating_add(n as u64);
+        offset = next_offset;
         job.add_bytes_written(n as u64);
     }
 
@@ -2007,17 +2035,43 @@ fn restore_snapshot_stream_file(
             if n == 0 {
                 break;
             }
+            let next_offset = out_offset.saturating_add(n as u64);
+            if next_offset > snap.uncompressed_size {
+                return Err(Error::new(
+                    ErrorCode::BackupCorrupted,
+                    format!(
+                        "Snapshot file {:?} decompressed output exceeds expected {} bytes",
+                        snap.backup_path, snap.uncompressed_size
+                    ),
+                ));
+            }
             dst_file.write_all_at(&buf[..n], out_offset)?;
-            out_offset = out_offset.saturating_add(n as u64);
+            out_offset = next_offset;
         }
         let mut metered_back = decoder.finish().into_inner();
-        // Drain any trailing bytes so `bytes_read` and `crc32c` cover the full stored stream.
+        // Drain any trailing bytes so `bytes_read` and `crc32c` cover the full stored stream,
+        // aborting immediately if trailing bytes exceed the manifest's declared `snap.size`.
         let mut drain_buf = [0u8; 64];
-        while metered_back
-            .read(&mut drain_buf)
-            .map_err(|e| map_restore_io_error(&snap.backup_path, e))?
-            > 0
-        {}
+        let mut drained = 0u64;
+        loop {
+            check_cancelled(cancel)?;
+            let n = metered_back
+                .read(&mut drain_buf)
+                .map_err(|e| map_restore_io_error(&snap.backup_path, e))?;
+            if n == 0 {
+                break;
+            }
+            drained = drained.saturating_add(n as u64);
+            if drained > snap.size {
+                return Err(Error::new(
+                    ErrorCode::BackupCorrupted,
+                    format!(
+                        "Snapshot file {:?} exceeds expected stored size of {} bytes",
+                        snap.backup_path, snap.size
+                    ),
+                ));
+            }
+        }
         let (_, read_bytes, crc) = metered_back.into_parts();
         (read_bytes, crc)
     } else {
@@ -2030,8 +2084,18 @@ fn restore_snapshot_stream_file(
             if n == 0 {
                 break;
             }
+            let next_offset = out_offset.saturating_add(n as u64);
+            if next_offset > snap.uncompressed_size || next_offset > snap.size {
+                return Err(Error::new(
+                    ErrorCode::BackupCorrupted,
+                    format!(
+                        "Snapshot file {:?} exceeds expected size of {} bytes",
+                        snap.backup_path, snap.size
+                    ),
+                ));
+            }
             dst_file.write_all_at(&buf[..n], out_offset)?;
-            out_offset = out_offset.saturating_add(n as u64);
+            out_offset = next_offset;
             job.add_bytes_written(n as u64);
         }
         let (_, read_bytes, crc) = reader.into_parts();
@@ -2110,21 +2174,28 @@ fn restore_sequence_states(
         }
     };
 
-    // Merge max sequence state across all slices (handles multi-shard cluster backup restored to 1 node).
-    let mut merged: BTreeMap<(String, String), (i128, bool)> = BTreeMap::new();
+    // Merge most-advanced sequence state across all slices (max for ascending sequences,
+    // min for descending `INCREMENT BY -N` sequences).
+    let mut merged: BTreeMap<(String, String), (i128, bool, bool)> = BTreeMap::new();
     for seq in &selected_catalog.sequences {
+        let descending = sequence_sql_is_descending(&seq.create_sql);
         merged.insert(
             (seq.database.clone(), seq.name.clone()),
-            (seq.last_value, seq.is_called),
+            (seq.last_value, seq.is_called, descending),
         );
     }
     for slice in slices {
         for seq in &slice.manifest.catalog.sequences {
             let key = (map_slice_db(&seq.database), seq.name.clone());
-            if let Some((val, called)) = merged.get_mut(&key)
+            if let Some((val, called, descending)) = merged.get_mut(&key)
                 && seq.is_called
             {
-                if !*called || seq.last_value > *val {
+                let more_advanced = if *descending {
+                    seq.last_value < *val
+                } else {
+                    seq.last_value > *val
+                };
+                if !*called || more_advanced {
                     *val = seq.last_value;
                 }
                 *called = true;
@@ -2137,10 +2208,10 @@ fn restore_sequence_states(
     let seq_store = SequenceStateStore::of(plan.files.as_ref());
 
     for seq in &selected_catalog.sequences {
-        let (last_value, is_called) = merged
+        let (last_value, is_called, _) = merged
             .get(&(seq.database.clone(), seq.name.clone()))
             .copied()
-            .unwrap_or((seq.last_value, seq.is_called));
+            .unwrap_or((seq.last_value, seq.is_called, false));
         if !is_called {
             continue;
         }
@@ -2181,6 +2252,15 @@ fn restore_sequence_states(
         }
     }
     Ok(())
+}
+
+fn sequence_sql_is_descending(create_sql: &str) -> bool {
+    if let Ok(parsed) = coordinator_sql::parse(create_sql)
+        && let Some(Statement::CreateSequence(cs)) = parsed.statements.first()
+    {
+        return cs.options.increment.is_some_and(|inc| inc < 0);
+    }
+    false
 }
 
 fn find_table_in_manifest<'a>(
@@ -2417,6 +2497,9 @@ fn rewrite_trigger_entry(
             name: out.table.clone(),
         };
         if renamed && trig.database != dst_db {
+            if let Some(when) = &mut ct.when {
+                rewrite_expr_database(when, &trig.database, dst_db);
+            }
             rewrite_trigger_actions_database(&mut ct.body, &trig.database, dst_db);
         }
         out.create_sql = format_create_trigger(&ct, Layout::OneLine);
@@ -2439,6 +2522,11 @@ fn rewrite_procedure_entry(
         cp.if_not_exists = true;
         cp.name.schema = Some(dst_db.to_owned());
         if renamed && proc_def.database != dst_db {
+            for param in &mut cp.params {
+                if let Some(default) = &mut param.default {
+                    rewrite_expr_database(default, &proc_def.database, dst_db);
+                }
+            }
             rewrite_proc_block_database(&mut cp.body, &proc_def.database, dst_db);
         }
         out.create_sql = format_create_procedure(&cp, Layout::OneLine);

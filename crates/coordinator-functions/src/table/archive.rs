@@ -52,9 +52,11 @@ impl MemberCursor {
 enum ArchiveCursorState {
     PendingOpen(Option<Box<dyn FnOnce() -> Result<InputAccess> + Send>>),
     Active {
-        stream: ArchiveStream,
+        // Keep `current` BEFORE `stream` so the member reader drops before `ArchiveStream::drop`
+        // joins the archive producer thread.
         current: Option<MemberCursor>,
         current_member: Option<(String, Option<u64>)>,
+        stream: ArchiveStream,
     },
     Done,
 }

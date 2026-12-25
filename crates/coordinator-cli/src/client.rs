@@ -121,12 +121,17 @@ fn statement_format_options(base: &FormatOptions, sql: &str) -> CliResult<(Forma
 
 #[cfg(unix)]
 fn reopen_terminal_input() -> io::Result<()> {
-    use std::os::fd::IntoRawFd;
+    use std::os::fd::{AsRawFd, IntoRawFd};
     if io::stdin().is_terminal() {
         return Ok(());
     }
     let tty = std::fs::OpenOptions::new().read(true).open("/dev/tty")?;
-    if unsafe { libc::dup2(tty.into_raw_fd(), 0) } < 0 {
+    let fd = tty.as_raw_fd();
+    if fd == 0 {
+        let _ = tty.into_raw_fd();
+        return Ok(());
+    }
+    if unsafe { libc::dup2(fd, 0) } < 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
@@ -703,14 +708,13 @@ impl Session {
             return Ok(false);
         }
         execute_script(script, policy, |sql, query_format, formatted_insert| {
-            let (format_options, is_set) = statement_format_options(&self.format_options, sql)?;
-            let mut statement = StatementOptions {
-                settings: &self.settings,
-                format_options: &format_options,
-                output_format: None,
-                stdout_terminal: self.stdout_terminal,
-            };
             if let Some(insert) = formatted_insert {
+                let statement = StatementOptions {
+                    settings: &self.settings,
+                    format_options: &self.format_options,
+                    output_format: None,
+                    stdout_terminal: self.stdout_terminal,
+                };
                 return submit_insert(
                     &self.stream,
                     out,
@@ -721,6 +725,20 @@ impl Session {
                     statement,
                 );
             }
+            let (format_options, is_set) = match statement_format_options(&self.format_options, sql)
+            {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    eprintln!("{}", OneLine(error));
+                    return Ok(false);
+                }
+            };
+            let mut statement = StatementOptions {
+                settings: &self.settings,
+                format_options: &format_options,
+                output_format: None,
+                stdout_terminal: self.stdout_terminal,
+            };
             let format = if vertical {
                 if query_format.is_some() {
                     eprintln!(
@@ -1383,7 +1401,8 @@ fn submit_insert(
         max_message_size,
     )
     .map_err(closed)?;
-    for chunk in insert.data.as_bytes().chunks(64 * 1024) {
+    let chunk_size = (64 * 1024).min(max_message_size.saturating_sub(1)).max(1);
+    for chunk in insert.data.as_bytes().chunks(chunk_size) {
         write_insert_data(&mut stream, chunk, max_message_size).map_err(closed)?;
     }
     let values_terminated =
@@ -1393,7 +1412,7 @@ fn submit_insert(
             write_insert_data(&mut stream, b"\n", max_message_size).map_err(closed)?;
         }
         let mut input = io::stdin().lock();
-        let mut chunk = [0u8; 64 * 1024];
+        let mut chunk = vec![0u8; chunk_size];
         loop {
             let read = io::Read::read(&mut input, &mut chunk)?;
             if read == 0 {

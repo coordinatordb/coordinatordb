@@ -149,6 +149,7 @@ impl<'a> Parser<'a> {
         if let TokenKind::Str(text) = self.kind().clone() {
             self.bump();
             let mut inner = Parser::new(&text)?;
+            inner.depth = self.depth;
             let block = inner.parse_proc_block()?;
             // Optional trailing semicolon(s) inside a dollar-quoted body.
             while inner.eat(&TokenKind::Semicolon) {}

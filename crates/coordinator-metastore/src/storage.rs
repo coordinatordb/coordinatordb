@@ -193,11 +193,17 @@ impl LogStoreInner {
         frame.extend_from_slice(&crc.to_be_bytes());
         frame.extend_from_slice(&payload);
 
+        let prev_size = self.segments.last().map_or(0, |seg| seg.size_bytes);
         let file = self
             .active_file
             .as_mut()
             .ok_or_else(|| io::Error::other("missing active WAL segment"))?;
-        file.write_all(&frame)?;
+        if let Err(err) = file.write_all(&frame) {
+            // Roll back any partially written frame so subsequent WAL appends stay aligned.
+            let _ = file.set_len(prev_size);
+            let _ = file.seek(SeekFrom::End(0));
+            return Err(err);
+        }
 
         if let Some(seg) = self.segments.last_mut() {
             seg.size_bytes = seg.size_bytes.saturating_add(frame.len() as u64);
@@ -366,12 +372,15 @@ impl RaftLogStorage<MetaTypeConfig> for FileLogStore {
         let inner = Arc::clone(&self.inner);
         let res = tokio::task::spawn_blocking(move || {
             let mut guard = inner.lock().unwrap_or_else(PoisonError::into_inner);
+            for entry in &batch {
+                guard.write_record(&WalRecord::Append(entry.clone()))?;
+            }
+            guard.sync_active()?;
             for entry in batch {
                 let idx = entry.index();
-                guard.write_record(&WalRecord::Append(entry.clone()))?;
                 guard.entries.insert(idx, entry);
             }
-            guard.sync_active()
+            Ok(())
         })
         .await
         .map_err(|e| io::Error::other(e.to_string()))

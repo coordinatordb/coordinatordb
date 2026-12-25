@@ -358,7 +358,9 @@ fn run_loop(
                     }
                     ChildReadyOutcome::Failed(error) => {
                         drop(pipe_read);
-                        let _ = reap_child_within(&mut child, Duration::from_secs(2));
+                        if reap_child_within(&mut child, Duration::from_secs(2)).is_none() {
+                            terminate_hung_child(&mut child, &launch.target.data_dir);
+                        }
                         if is_initial {
                             if let Some(notifier) = initial_notifier.take() {
                                 notifier.notify_error(&error);
@@ -392,6 +394,9 @@ fn run_loop(
                     ChildReadyOutcome::ExitedEarly => {
                         drop(pipe_read);
                         let status = reap_child_within(&mut child, Duration::from_secs(2));
+                        if status.is_none() {
+                            terminate_hung_child(&mut child, &launch.target.data_dir);
+                        }
                         let log_hint = launch
                             .supervisor_log
                             .as_deref()
@@ -479,6 +484,12 @@ fn run_loop(
                     }
                     ChildReadyOutcome::StopRequested => {
                         drop(pipe_read);
+                        if is_initial && let Some(notifier) = initial_notifier.take() {
+                            notifier.notify_error(&Error::new(
+                                ErrorCode::QueryWasCancelled,
+                                "background server startup was interrupted by a stop signal",
+                            ));
+                        }
                         stop_child_gracefully(&mut child);
                         phase = SupervisorPhase::Stopping;
                     }
@@ -810,12 +821,16 @@ fn monitor_running_child(
         match pipe_read.read(&mut scratch) {
             Ok(0) => {
                 // Pipe EOF: child closed heartbeat channel or died; reap to capture exit status.
-                let status = reap_child_within(child, Duration::from_secs(2));
-                let detail = match status {
-                    Some(exit) => format!("exited unexpectedly ({})", describe_exit(exit)),
-                    None => "closed its heartbeat channel unexpectedly".to_owned(),
+                // If the child is still alive after closing its heartbeat pipe, treat it as hung
+                // so the supervisor terminates and reaps it before spawning a replacement.
+                return match reap_child_within(child, Duration::from_secs(2)) {
+                    Some(exit) => {
+                        ChildLoss::Exited(format!("exited unexpectedly ({})", describe_exit(exit)))
+                    }
+                    None => ChildLoss::Hung(
+                        "closed its heartbeat channel unexpectedly and did not exit".to_owned(),
+                    ),
                 };
-                return ChildLoss::Exited(detail);
             }
             Ok(_) => {
                 last_heartbeat = Instant::now();

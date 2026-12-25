@@ -3184,7 +3184,11 @@ impl AggregateAccumulator for ArgExtremumAcc {
         if read_flag(input, "the value flag of an argMin/argMax state")? {
             let value = coordinator_fileformat::value_codec::read_value(&self.value_type, input)
                 .map_err(in_state)?;
-            read_flag(input, "the key flag of an argMin/argMax state")?;
+            if !read_flag(input, "the key flag of an argMin/argMax state")? {
+                return Err(super::state::corrupt(
+                    "argMin/argMax state has a value without a key",
+                ));
+            }
             let key = coordinator_fileformat::value_codec::read_value(&self.key_type, input)
                 .map_err(in_state)?;
             if self.wins(&key) {

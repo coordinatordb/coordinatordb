@@ -826,8 +826,60 @@ fn match_from(
     if steps.len() == 1 {
         return Some(start);
     }
+    // Explicit-stack DFS avoids thread stack overflow on long patterns while keeping
+    // the exact same earliest-match semantics and `(step_idx, prev_idx)` memoization.
+    struct Frame {
+        step_idx: usize,
+        prev_idx: usize,
+        next_candidate: usize,
+    }
     let mut failed: HashSet<(usize, usize)> = HashSet::new();
-    match_step(events, steps, 1, start, ts_mult, &mut failed)
+    let mut stack = vec![Frame {
+        step_idx: 1,
+        prev_idx: start,
+        next_candidate: start + 1,
+    }];
+    while let Some(frame) = stack.last_mut() {
+        let step_idx = frame.step_idx;
+        let prev_idx = frame.prev_idx;
+        if failed.contains(&(step_idx, prev_idx)) {
+            stack.pop();
+            continue;
+        }
+        let step = &steps[step_idx];
+        let limit = if step.wildcard_before {
+            events.len()
+        } else {
+            (prev_idx + 2).min(events.len())
+        };
+        let prev_ts = events[prev_idx].0;
+        let mut matched: Option<usize> = None;
+        while frame.next_candidate < limit {
+            let idx = frame.next_candidate;
+            frame.next_candidate += 1;
+            if step_matches_cond(step, events[idx].1)
+                && step_matches_time(step, prev_ts, events[idx].0, ts_mult)
+            {
+                matched = Some(idx);
+                break;
+            }
+        }
+        match matched {
+            Some(idx) if step_idx + 1 == steps.len() => return Some(idx),
+            Some(idx) => {
+                stack.push(Frame {
+                    step_idx: step_idx + 1,
+                    prev_idx: idx,
+                    next_candidate: idx + 1,
+                });
+            }
+            None => {
+                failed.insert((step_idx, prev_idx));
+                stack.pop();
+            }
+        }
+    }
+    None
 }
 
 #[inline]
@@ -847,55 +899,6 @@ fn step_matches_time(step: &PatternStep, prev_ts: i128, cur_ts: i128, ts_mult: i
     step.time_checks
         .iter()
         .all(|&(cmp, target)| cmp.check(delta, target))
-}
-
-fn match_step(
-    events: &[(i128, u32)],
-    steps: &[PatternStep],
-    step_idx: usize,
-    prev_idx: usize,
-    ts_mult: i128,
-    failed: &mut HashSet<(usize, usize)>,
-) -> Option<usize> {
-    if failed.contains(&(step_idx, prev_idx)) {
-        return None;
-    }
-    let step = &steps[step_idx];
-    let prev_ts = events[prev_idx].0;
-    let next_start = prev_idx + 1;
-    if next_start >= events.len() {
-        failed.insert((step_idx, prev_idx));
-        return None;
-    }
-
-    if !step.wildcard_before {
-        let idx = next_start;
-        if step_matches_cond(step, events[idx].1)
-            && step_matches_time(step, prev_ts, events[idx].0, ts_mult)
-        {
-            if step_idx + 1 == steps.len() {
-                return Some(idx);
-            }
-            if let Some(end) = match_step(events, steps, step_idx + 1, idx, ts_mult, failed) {
-                return Some(end);
-            }
-        }
-    } else {
-        for idx in next_start..events.len() {
-            if step_matches_cond(step, events[idx].1)
-                && step_matches_time(step, prev_ts, events[idx].0, ts_mult)
-            {
-                if step_idx + 1 == steps.len() {
-                    return Some(idx);
-                }
-                if let Some(end) = match_step(events, steps, step_idx + 1, idx, ts_mult, failed) {
-                    return Some(end);
-                }
-            }
-        }
-    }
-    failed.insert((step_idx, prev_idx));
-    None
 }
 
 #[derive(Debug)]

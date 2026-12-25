@@ -10,6 +10,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use coordinator_catalog::{SkippingIndex, SkippingIndexKind, TableDef};
@@ -43,11 +44,13 @@ use crate::block::{Block, BlockRef};
 use crate::columns::{BlockLayout, ReadColumn};
 use crate::version::Version;
 
-const VEC_MAGIC: &[u8; 4] = b"MVI\x01";
-const TXT_MAGIC: &[u8; 4] = b"MTI\x01";
+const VEC_MAGIC: &[u8; 4] = b"MVI\x02";
+const TXT_MAGIC: &[u8; 4] = b"MTI\x02";
 const ROW_FIELD: &str = "_coordinator_row";
 const TEXT_FIELD: &str = "_coordinator_text";
 const WRITER_MEMORY: usize = 32 << 20;
+
+static NEXT_INDEX_TMP: AtomicU64 = AtomicU64::new(1);
 
 type CacheKey = (u64, u128, usize);
 
@@ -104,16 +107,24 @@ impl SearchIndexCache {
                 "vector_for requires a vector_similarity index",
             ));
         };
+        let content_hash = column_fingerprint(&block.block, column_name)?;
         let file_name = vector_file_name(table_id, index.id, block.id());
         let built = if files.durable()
             && files.exists(&file_name)?
             && let Ok(loaded) = read_store_file(files, &file_name)
                 .and_then(|bytes| MemoryVectorIndex::from_bytes(def, &index.data_type, &bytes))
             && loaded.rows == block.block.rows
+            && loaded.content_hash == content_hash
         {
             loaded
         } else {
-            let built = build_vector_index(def, &index.data_type, &block.block, column_name)?;
+            let built = build_vector_index(
+                def,
+                &index.data_type,
+                &block.block,
+                column_name,
+                content_hash,
+            )?;
             if files.durable() {
                 let bytes = built.to_bytes()?;
                 write_store_file(files, table_id, &file_name, &bytes)?;
@@ -147,16 +158,18 @@ impl SearchIndexCache {
         let SkippingIndexKind::FullText(def) = index.kind else {
             return Err(Error::internal("text_for requires a full_text index"));
         };
+        let content_hash = column_fingerprint(&block.block, column_name)?;
         let file_name = text_file_name(table_id, index.id, block.id());
         let built = if files.durable()
             && files.exists(&file_name)?
             && let Ok(loaded) = read_store_file(files, &file_name)
                 .and_then(|bytes| MemoryTextIndex::from_bytes(def, &bytes))
             && loaded.doc_lengths.len() as u64 == block.block.rows
+            && loaded.content_hash == content_hash
         {
             loaded
         } else {
-            let built = build_text_index(def, &block.block, column_name)?;
+            let built = build_text_index(def, &block.block, column_name, content_hash)?;
             if files.durable() {
                 let bytes = built.to_bytes()?;
                 write_store_file(files, table_id, &file_name, &bytes)?;
@@ -249,12 +262,83 @@ fn read_store_file(files: &dyn FileStore, path: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/** Compute a deterministic 64-bit content fingerprint of `column_name` inside `block`. */
+fn column_fingerprint(block: &Block, column_name: &str) -> Result<u64> {
+    let Some(col_idx) = block.schema.index_of(column_name) else {
+        return Err(Error::internal(format!(
+            "indexed column {column_name} missing from memory block"
+        )));
+    };
+    let column = &block.columns[col_idx];
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    mix(&mut hash, &block.rows.to_le_bytes());
+    for row in 0..block.rows as usize {
+        let val = column.value(row)?;
+        mix_value_hash(&mut hash, &val, mix);
+    }
+    Ok(hash)
+}
+
+fn mix_value_hash(hash: &mut u64, val: &Value, mix: impl Fn(&mut u64, &[u8]) + Copy) {
+    match val {
+        Value::Null => mix(hash, &[0]),
+        Value::String(bytes) => {
+            mix(hash, &[1]);
+            mix(hash, &(bytes.len() as u64).to_le_bytes());
+            mix(hash, bytes);
+        }
+        Value::Float64(v) => {
+            mix(hash, &[2]);
+            mix(hash, &v.to_bits().to_le_bytes());
+        }
+        Value::Int64(v) => {
+            mix(hash, &[3]);
+            mix(hash, &v.to_le_bytes());
+        }
+        Value::UInt64(v) => {
+            mix(hash, &[4]);
+            mix(hash, &v.to_le_bytes());
+        }
+        Value::Array(elems) => {
+            mix(hash, &[5]);
+            mix(hash, &(elems.len() as u64).to_le_bytes());
+            for elem in elems {
+                mix_value_hash(hash, elem, mix);
+            }
+        }
+        other => {
+            mix(hash, &[6]);
+            let text = format!("{other:?}");
+            mix(hash, &(text.len() as u64).to_le_bytes());
+            mix(hash, text.as_bytes());
+        }
+    }
+}
+
 fn write_store_file(files: &dyn FileStore, table_id: u128, path: &str, bytes: &[u8]) -> Result<()> {
     let dir = table_data_path(table_id);
     files.create_dir(&dir)?;
-    let file = files.create(path)?;
-    file.write_all_at(bytes, 0)?;
-    file.sync()
+    let tmp = format!(
+        "{path}.tmp.{}",
+        NEXT_INDEX_TMP.fetch_add(1, AtomicOrdering::Relaxed)
+    );
+    let write_res = (|| -> Result<()> {
+        let file = files.create(&tmp)?;
+        file.write_all_at(bytes, 0)?;
+        file.sync()?;
+        files.rename(&tmp, path)?;
+        files.sync_dir(&dir)
+    })();
+    if write_res.is_err() {
+        let _ = files.remove_file(&tmp);
+    }
+    write_res
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -328,6 +412,7 @@ pub struct MemoryVectorIndex {
     def: VectorIndexDef,
     scalar: VectorScalar,
     rows: u64,
+    content_hash: u64,
     hnsw: RwLock<LiveHnsw>,
     exact: Arc<[u8]>,
 }
@@ -401,11 +486,12 @@ impl MemoryVectorIndex {
             .index
             .save_to_buffer(&mut graph)
             .map_err(ffi_error(ErrorCode::InternalError))?;
-        let mut out = Vec::with_capacity(25 + graph.len() + self.exact.len());
+        let mut out = Vec::with_capacity(33 + graph.len() + self.exact.len());
         out.extend_from_slice(VEC_MAGIC);
         out.push(self.scalar.tag());
         out.extend_from_slice(&self.def.dimensions.to_le_bytes());
         out.extend_from_slice(&self.rows.to_le_bytes());
+        out.extend_from_slice(&self.content_hash.to_le_bytes());
         out.extend_from_slice(&(graph.len() as u64).to_le_bytes());
         out.extend_from_slice(&graph);
         out.extend_from_slice(&self.exact);
@@ -413,7 +499,7 @@ impl MemoryVectorIndex {
     }
 
     fn from_bytes(def: VectorIndexDef, data_type: &DataType, bytes: &[u8]) -> Result<Self> {
-        if bytes.len() < 25 || &bytes[..4] != VEC_MAGIC {
+        if bytes.len() < 33 || &bytes[..4] != VEC_MAGIC {
             return Err(Error::format("invalid memory vector index header"));
         }
         let scalar = VectorScalar::from_data_type(data_type)?;
@@ -425,27 +511,31 @@ impl MemoryVectorIndex {
             return Err(Error::format("memory vector index dimension mismatch"));
         }
         let rows = u64::from_le_bytes(bytes[9..17].try_into().unwrap());
-        let graph_len = u64::from_le_bytes(bytes[17..25].try_into().unwrap()) as usize;
-        let graph_end = 25usize
+        let content_hash = u64::from_le_bytes(bytes[17..25].try_into().unwrap());
+        let graph_len = usize::try_from(u64::from_le_bytes(bytes[25..33].try_into().unwrap()))
+            .map_err(|_| Error::format("memory vector index graph length overflow"))?;
+        let graph_end = 33usize
             .checked_add(graph_len)
             .ok_or_else(|| Error::format("memory vector index graph overflow"))?;
-        let exact_len = (rows as usize)
-            .checked_mul(dims as usize)
+        let exact_len = usize::try_from(rows)
+            .ok()
+            .and_then(|r| r.checked_mul(dims as usize))
             .and_then(|n| n.checked_mul(scalar.size()))
             .ok_or_else(|| Error::format("memory vector index exact size overflow"))?;
-        if graph_end + exact_len != bytes.len() {
+        if graph_end.checked_add(exact_len) != Some(bytes.len()) {
             return Err(Error::format("memory vector index payload length mismatch"));
         }
         let index =
             HnswIndex::new(&hnsw_options(def)).map_err(ffi_error(ErrorCode::FormatError))?;
         index
-            .load_from_buffer(&bytes[25..graph_end])
+            .load_from_buffer(&bytes[33..graph_end])
             .map_err(ffi_error(ErrorCode::FormatError))?;
         let exact = Arc::from(&bytes[graph_end..]);
         Ok(Self {
             def,
             scalar,
             rows,
+            content_hash,
             hnsw: RwLock::new(LiveHnsw {
                 index,
                 expansion_search: 0,
@@ -485,6 +575,7 @@ fn build_vector_index(
     data_type: &DataType,
     block: &Block,
     column_name: &str,
+    content_hash: u64,
 ) -> Result<MemoryVectorIndex> {
     let scalar = VectorScalar::from_data_type(data_type)?;
     let Some(col_idx) = block.schema.index_of(column_name) else {
@@ -547,6 +638,7 @@ fn build_vector_index(
         def,
         scalar,
         rows,
+        content_hash,
         hnsw: RwLock::new(LiveHnsw {
             index,
             expansion_search: 64,
@@ -986,6 +1078,7 @@ impl SegmentCollector for RowVecSegmentCollector {
  */
 pub struct MemoryTextIndex {
     def: TextIndexDef,
+    content_hash: u64,
     directory: TrackedDirectory,
     index: TantivyIndex,
     reader: IndexReader,
@@ -1197,6 +1290,7 @@ impl MemoryTextIndex {
     fn to_bytes(&self) -> Result<Vec<u8>> {
         let mut out = Vec::new();
         out.extend_from_slice(TXT_MAGIC);
+        out.extend_from_slice(&self.content_hash.to_le_bytes());
         out.extend_from_slice(&self.tokens.to_le_bytes());
         let paths = self.directory.paths();
         out.extend_from_slice(&(paths.len() as u64).to_le_bytes());
@@ -1238,33 +1332,35 @@ impl MemoryTextIndex {
     }
 
     fn from_bytes(def: TextIndexDef, bytes: &[u8]) -> Result<Self> {
-        if bytes.len() < 12 || &bytes[..4] != TXT_MAGIC {
+        if bytes.len() < 20 || &bytes[..4] != TXT_MAGIC {
             return Err(Error::format("invalid memory full-text index header"));
         }
         let mut pos = 4usize;
+        let content_hash = read_u64(bytes, &mut pos)?;
         let tokens = read_u64(bytes, &mut pos)?;
-        let file_count = read_u64(bytes, &mut pos)? as usize;
+        let file_count = read_bounded_count(bytes, &mut pos, 16)?;
         let directory = TrackedDirectory::default();
         for _ in 0..file_count {
             let name = read_str(bytes, &mut pos)?;
-            let data_len = read_u64(bytes, &mut pos)? as usize;
+            let data_len = usize::try_from(read_u64(bytes, &mut pos)?)
+                .map_err(|_| Error::format("memory text index file length overflow"))?;
             let data = read_slice(bytes, &mut pos, data_len)?;
             directory
                 .atomic_write(Path::new(name), data)
                 .map_err(tantivy_io_error)?;
         }
-        let doc_count = read_u64(bytes, &mut pos)? as usize;
+        let doc_count = read_bounded_count(bytes, &mut pos, 4)?;
         let mut doc_lengths = Vec::with_capacity(doc_count);
         for _ in 0..doc_count {
             doc_lengths.push(read_u32(bytes, &mut pos)?);
         }
-        let term_count = read_u64(bytes, &mut pos)? as usize;
+        let term_count = read_bounded_count(bytes, &mut pos, 16)?;
         let mut term_ids = HashMap::with_capacity(term_count);
         let mut postings = Vec::with_capacity(term_count);
         for id in 0..term_count {
             let term = read_str(bytes, &mut pos)?.to_owned();
             term_ids.insert(term, id as u32);
-            let list_len = read_u64(bytes, &mut pos)? as usize;
+            let list_len = read_bounded_count(bytes, &mut pos, 8)?;
             let mut list = Vec::with_capacity(list_len);
             for _ in 0..list_len {
                 let row = read_u32(bytes, &mut pos)?;
@@ -1284,6 +1380,7 @@ impl MemoryTextIndex {
         let reader = index.reader().map_err(tantivy_error)?;
         Ok(Self {
             def,
+            content_hash,
             directory,
             index,
             reader,
@@ -1384,6 +1481,7 @@ fn build_text_index(
     def: TextIndexDef,
     block: &Block,
     column_name: &str,
+    content_hash: u64,
 ) -> Result<MemoryTextIndex> {
     let Some(col_idx) = block.schema.index_of(column_name) else {
         return Err(Error::internal(format!(
@@ -1464,6 +1562,7 @@ fn build_text_index(
     let reader = index.reader().map_err(tantivy_error)?;
     Ok(MemoryTextIndex {
         def,
+        content_hash,
         directory,
         index,
         reader,
@@ -1512,8 +1611,20 @@ fn read_u64(bytes: &[u8], pos: &mut usize) -> Result<u64> {
     ))
 }
 
+fn read_bounded_count(bytes: &[u8], pos: &mut usize, min_entry_bytes: usize) -> Result<usize> {
+    let raw = read_u64(bytes, pos)?;
+    let count = usize::try_from(raw)
+        .map_err(|_| Error::format("memory text index entry count overflow"))?;
+    let max_possible = bytes.len().saturating_sub(*pos) / min_entry_bytes.max(1);
+    if count > max_possible {
+        return Err(Error::format("truncated memory text index payload"));
+    }
+    Ok(count)
+}
+
 fn read_str<'a>(bytes: &'a [u8], pos: &mut usize) -> Result<&'a str> {
-    let len = read_u64(bytes, pos)? as usize;
+    let len = usize::try_from(read_u64(bytes, pos)?)
+        .map_err(|_| Error::format("memory text index string length overflow"))?;
     let slice = read_slice(bytes, pos, len)?;
     std::str::from_utf8(slice).map_err(|_| Error::format("non-UTF-8 string in memory text index"))
 }

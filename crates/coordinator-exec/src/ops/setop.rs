@@ -944,6 +944,7 @@ impl BlockSetOp<'_> {
         let mut right = self.right.take().expect("set right input present");
         let mut held = Reservation::new(rt.memory());
         while let Some(block) = right.next_block(rt)? {
+            rt.check_deadline()?;
             for row in 0..block.rows() {
                 let key = self.key(&block, row);
                 let bytes = key.iter().map(BlockKey::bytes).sum::<u64>();
@@ -1002,8 +1003,11 @@ impl BlockCursor for BlockSetOp<'_> {
         for row in 0..block.rows() {
             let key = self.key(&block, row);
             let bytes = key.iter().map(BlockKey::bytes).sum::<u64>();
-            let keep = match &mut self.state {
-                BlockSetState::Union { seen } => seen.as_mut().expect("distinct union").insert(key),
+            let (keep, charge) = match &mut self.state {
+                BlockSetState::Union { seen } => {
+                    let inserted = seen.as_mut().expect("distinct union").insert(key);
+                    (inserted, inserted)
+                }
                 BlockSetState::Count {
                     counts,
                     keep_matched,
@@ -1019,19 +1023,25 @@ impl BlockCursor for BlockSetOp<'_> {
                         }
                         None => false,
                     };
-                    matched == *keep_matched
+                    // `counts` only shrinks during the left scan; do not charge emitted left rows.
+                    (matched == *keep_matched, false)
                 }
                 BlockSetState::Exists {
                     right_keys,
                     emitted,
                     keep_present,
                     ..
-                } => right_keys.contains(&key) == *keep_present && emitted.insert(key),
-            };
-            if keep {
-                if let Some(held) = &mut self.held {
-                    held.grow(bytes)?;
+                } => {
+                    let keep = right_keys.contains(&key) == *keep_present && emitted.insert(key);
+                    (keep, keep)
                 }
+            };
+            if charge {
+                self.held
+                    .get_or_insert_with(|| Reservation::new(rt.memory()))
+                    .grow(bytes)?;
+            }
+            if keep {
                 indices.push(row as u32);
             }
         }
@@ -1126,6 +1136,7 @@ pub(super) fn try_build_shared_union_scan(
             || !scan.lengths.is_empty()
             || !scan.null_maps.is_empty()
             || !scan.partition_filter.is_empty()
+            || !scan.runtime_filters.is_empty()
         {
             return None;
         }

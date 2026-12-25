@@ -1,5 +1,49 @@
 # Changelog
 
+## [0.1.36] - 2026-12-25
+
+### Fixed
+
+- **Security, access control, and server hardening across HTTP, native TCP, cluster RPC, backups, and replication:**
+  - Hardened server and CLI paths in `coordinator-cli`:
+    - Blocked path traversal on replicated part relative paths and backup/restore file destinations
+    - Capped peer-advertised replication frame sizes and Memory bootstrap buffer allocations to prevent OOM denial-of-service
+    - Fixed audit log secret redaction, daemon/supervisor lifecycle cleanup, and cluster/metastore transport error handling
+    - Cleaned up staged replication directories on commit, mismatch, and error paths
+  - Fixed backup and restore safety in `coordinator-engine`, `coordinator-cluster`, and `coordinator-object-store`:
+    - Enforced destination allowlists, archive extraction path/size guards, and atomic manifest/registry updates
+    - Preserved rollback and cleanup semantics across single-node and distributed backup/restore flows
+  - Fixed cluster routing, distributed transactions, and Raft metastore resilience in `coordinator-cluster`, `coordinator-metastore`, and `coordinator-replication`:
+    - Prevented stale in-memory replica state mutations before durable metadata writes succeeded
+    - Fixed Raft failover, transport framing, distributed DAG execution, and 2PC participant recovery edge cases
+- **Storage durability, crash recovery, and catalog consistency:**
+  - Hardened container, WAL, disk, and lock handling in `coordinator-files` and `coordinator-catalog`:
+    - Fixed atomic catalog writes, constraint validation, sequence persistence, and transaction commit/abort cleanup
+    - Fixed container format validation, recovery replay, disk selection, and lock release edge cases
+  - Fixed storage engine correctness in `coordinator-storage-mergecolumns` and `coordinator-storage-memory`:
+    - Hardened part loading, mutation/TTL application, compaction, and concurrent version visibility
+  - Fixed columnar wire/stream codecs and Arrow/file-format readers in `coordinator-columns`, `coordinator-arrow`, `coordinator-fileformat`, and `coordinator-output`:
+    - Added bounds and overflow checks for binary blocks, native wire decoding, LowCardinality/Dynamic columns, Arrow IPC, archives, Protobuf, and XLSX inputs
+- **SQL parsing, planning, expressions, and built-in functions:**
+  - Fixed SQL parser, planner, and CBO edge cases in `coordinator-sql`, `coordinator-plan`, and `coordinator-expr`:
+    - Fixed lambda register scoping (`visit_column_refs` and `replace_columns`) for nested capturing and non-capturing lambdas
+    - Fixed CTE indexing in `EXPLAIN` / `viewExplain`, TTL `GROUP BY` `ORDER BY` virtual-column validation, and higher-order/subcolumn binding
+    - Fixed CBO selectivity/join-ordering edge cases and block expression evaluation
+  - Fixed type, numeric, JSON, calendar, timezone, and function edge cases in `coordinator-types` and `coordinator-functions`:
+    - Prevented `Decimal` prefix shift out-of-bounds panics on zero literals with extreme exponents
+    - Hardened JSON extraction/parsing, TZif/calendar math, query parameter validation, datetime arithmetic/windows, H3 geo functions, composite/map/string functions, and aggregate kernels (`topk`, ordered-set, collection, event, and stats)
+- **Query execution, parallel workers, and window fast paths (`coordinator-exec`):**
+  - Fixed window function fast paths for correctness, determinism, and memory/cancellation safety:
+    - Fixed `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` without `ORDER BY` being misclassified as a whole-partition frame
+    - Replaced `Float64` prefix-sum subtraction in wide sliding `ROWS` `sum`/`avg` windows with a subtraction-free two-stack sliding queue (SWAG) so `NaN`/`Inf` values never poison later frames
+    - Fixed `NaN`-only `min`/`max` returning `0.0` instead of `NaN` in fused window aggregates and fixed `Float64` `NaN`/`NULLS FIRST|LAST` ordering in parallel rank-filter and `ORDER BY` Top-N windows
+    - Fixed `PeerPart` `u32` overflow splitting peer groups, flipped `ORDER BY ... DESC` streaming tie reversal, negative `lag`/`lead` offset direction, and global sequence tie-breaking (`base + row` instead of `base | row`)
+    - Verified block-cursor capability before selecting projected/fused/Top-N window fast paths so unsupported inputs fall back cleanly instead of returning empty results or failing at runtime
+    - Fixed cross-worker `ScalarLayout` mismatch handling and per-worker memory reservation handoff during merges
+  - Fixed set operations, ranked window limits, column sorting, parallel scans, DML, and runtime checks:
+    - Fixed memory tracking and deadline/cancellation checks in `BlockSetOp`, `rank_low_cardinality_string_key`, `WindowCursor`, `ParallelRankFilterAggCursor`, and parallel partition/bucket workers
+    - Prevented arm 0 runtime filters from leaking into other `UNION ALL` arms in shared scans and ensured `call.order_by` registers are preserved and remapped in `ranked_window_limit`
+
 ## [0.1.35] - 2026-12-25
 
 ### Added
@@ -1375,6 +1419,7 @@
 
 - **Documentation intro:** Fixed introductory documentation copy.
 
+[0.1.36]: https://github.com/coordinatordb/coordinatordb/compare/0.1.35...0.1.36
 [0.1.35]: https://github.com/coordinatordb/coordinatordb/compare/0.1.34...0.1.35
 [0.1.34]: https://github.com/coordinatordb/coordinatordb/compare/0.1.33...0.1.34
 [0.1.33]: https://github.com/coordinatordb/coordinatordb/compare/0.1.32...0.1.33

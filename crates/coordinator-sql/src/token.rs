@@ -249,7 +249,14 @@ pub(crate) fn statement_prefix_len(sql: &str) -> Result<Option<usize>> {
     let mut previous: Option<Token> = None;
     let mut block_depth: usize = 0;
     let mut case_depth: usize = 0;
-    let mut is_proc_stmt = false;
+    let mut paren_depth: usize = 0;
+    // Track whether the statement header permits compound `BEGIN ... END` blocks (`DO`,
+    // `CREATE [OR REPLACE] PROCEDURE`, or `CREATE [OR REPLACE] TRIGGER`). Ordinary queries
+    // and DDL such as `SELECT begin FROM t; SELECT 2;` or `CREATE TABLE t (begin Int64);`
+    // must not treat the non-reserved keyword `begin` as opening a compound block.
+    let mut create_header_stage: u8 = 0;
+    let mut allows_blocks = false;
+    let mut allows_declare = false;
     let mut in_declare = false;
     let mut pending_end = false;
     loop {
@@ -271,40 +278,92 @@ pub(crate) fn statement_prefix_len(sql: &str) -> Result<Option<usize>> {
                 }
             }
         }
+        if previous.is_none() {
+            match token.kind {
+                TokenKind::Keyword(Keyword::Do) => {
+                    allows_blocks = true;
+                    allows_declare = true;
+                }
+                TokenKind::Keyword(Keyword::Create) => {
+                    create_header_stage = 1;
+                }
+                _ => {}
+            }
+        } else if create_header_stage > 0 {
+            create_header_stage = match (create_header_stage, &token.kind) {
+                (1, TokenKind::Keyword(Keyword::Or)) => 2,
+                (2, TokenKind::Keyword(Keyword::Replace)) => 3,
+                (1 | 3, TokenKind::Ident) if token.text(sql).eq_ignore_ascii_case("procedure") => {
+                    allows_blocks = true;
+                    allows_declare = true;
+                    0
+                }
+                (1 | 3, TokenKind::Ident) if token.text(sql).eq_ignore_ascii_case("trigger") => {
+                    allows_blocks = true;
+                    0
+                }
+                _ => 0,
+            };
+        }
         match token.kind {
             TokenKind::Semicolon if block_depth == 0 && !in_declare => {
                 return Ok(Some(token.end));
             }
             TokenKind::Eof if previous.is_none() => return Ok(None),
             TokenKind::Eof => return Ok(Some(sql.len())),
-            TokenKind::Keyword(Keyword::Do) if previous.is_none() => {
-                is_proc_stmt = true;
+            TokenKind::LParen => {
+                paren_depth += 1;
+            }
+            TokenKind::RParen => {
+                paren_depth = paren_depth.saturating_sub(1);
             }
             TokenKind::Ident
-                if block_depth == 0 && token.text(sql).eq_ignore_ascii_case("procedure") =>
-            {
-                is_proc_stmt = true;
-            }
-            TokenKind::Ident
-                if is_proc_stmt
+                if allows_declare
                     && block_depth == 0
+                    && paren_depth == 0
                     && token.text(sql).eq_ignore_ascii_case("declare") =>
             {
                 in_declare = true;
             }
-            TokenKind::Keyword(Keyword::Begin) if previous.is_some() => {
+            TokenKind::Keyword(Keyword::Begin)
+                if allows_blocks
+                    && paren_depth == 0
+                    && opens_compound_block(sql, block_depth, previous.as_ref()) =>
+            {
                 in_declare = false;
                 block_depth += 1;
             }
-            TokenKind::Keyword(Keyword::Case) => {
+            TokenKind::Keyword(Keyword::Case) if allows_blocks => {
                 case_depth += 1;
             }
-            TokenKind::Keyword(Keyword::End) if block_depth > 0 || case_depth > 0 => {
+            TokenKind::Keyword(Keyword::End)
+                if allows_blocks && (block_depth > 0 || case_depth > 0) =>
+            {
                 pending_end = true;
             }
             _ => {}
         }
         previous = Some(token);
+    }
+}
+
+/**
+ * Whether a `BEGIN` token inside a `DO` / `CREATE PROCEDURE` / `CREATE TRIGGER` statement
+ * opens a compound `BEGIN ... END` block rather than appearing as a column or table name
+ * (e.g. `ON begin` or `SELECT begin FROM t`).
+ */
+fn opens_compound_block(sql: &str, block_depth: usize, previous: Option<&Token>) -> bool {
+    let Some(prev) = previous else {
+        return false;
+    };
+    if block_depth == 0 {
+        !matches!(prev.kind, TokenKind::Dot | TokenKind::Keyword(Keyword::On))
+    } else {
+        matches!(
+            prev.kind,
+            TokenKind::Semicolon
+                | TokenKind::Keyword(Keyword::Begin | Keyword::Then | Keyword::Else | Keyword::Do)
+        ) || (matches!(prev.kind, TokenKind::Ident) && prev.text(sql).eq_ignore_ascii_case("loop"))
     }
 }
 

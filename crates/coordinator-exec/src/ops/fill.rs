@@ -248,7 +248,7 @@ fn negate_delta(val: &Value, ty: &DataType) -> Result<(Value, DataType)> {
                     "WITH FILL STALENESS overflow",
                 )
             })?;
-            Ok((Value::from_i128(neg), DataType::Int128))
+            Ok((Value::from_i128(neg), ty.clone()))
         }
         Value::UInt128(_) => {
             let n = i128::try_from(val.as_u128().unwrap_or(0)).map_err(|_| {
@@ -264,6 +264,24 @@ fn negate_delta(val: &Value, ty: &DataType) -> Result<(Value, DataType)> {
                 )
             })?;
             Ok((Value::from_i128(neg), DataType::Int128))
+        }
+        Value::Int256(n) => {
+            if **n == coordinator_types::I256::MIN {
+                return Err(Error::new(
+                    ErrorCode::ArgumentOutOfBound,
+                    "WITH FILL STALENESS overflow",
+                ));
+            }
+            Ok((Value::Int256(Box::new(n.wrapping_neg())), ty.clone()))
+        }
+        Value::UInt256(n) => {
+            let neg = coordinator_types::I256::from_sign_magnitude(true, **n).ok_or_else(|| {
+                Error::new(
+                    ErrorCode::ArgumentOutOfBound,
+                    "WITH FILL STALENESS overflow",
+                )
+            })?;
+            Ok((Value::Int256(Box::new(neg)), DataType::Int256))
         }
         _ => Err(Error::new(
             ErrorCode::IllegalTypeOfArgument,

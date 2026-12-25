@@ -165,6 +165,7 @@ impl UpdateCursor<'_> {
                 rt,
             )?;
             self.storage.stage_substatement()?;
+            rt.invalidate_read_caches();
         }
         // Open target as writable FIRST so the scan reuses the exact same handle and snapshot.
         let _ = self.storage.writable(self.catalog, node.db, def)?;
@@ -275,6 +276,7 @@ impl UpdateCursor<'_> {
         }
         if has_after_row || has_after_stmt {
             self.storage.stage_substatement()?;
+            rt.invalidate_read_caches();
             for (old_row, new_row) in &after_rows {
                 run_after_row_triggers(
                     &node.triggers.after_row,
@@ -336,6 +338,7 @@ impl DeleteCursor<'_> {
                 rt,
             )?;
             self.storage.stage_substatement()?;
+            rt.invalidate_read_caches();
         }
         let _ = self.storage.writable(self.catalog, node.db, def)?;
         let view = self.storage.view();
@@ -400,6 +403,7 @@ impl DeleteCursor<'_> {
         }
         if has_after_row || has_after_stmt {
             self.storage.stage_substatement()?;
+            rt.invalidate_read_caches();
             for old_row in &after_rows {
                 run_after_row_triggers(
                     &node.triggers.after_row,
@@ -475,6 +479,7 @@ impl MergeCursor<'_> {
                 rt,
             )?;
             self.storage.stage_substatement()?;
+            rt.invalidate_read_caches();
         }
         // Open target as writable FIRST so the join's target scan shares the same snapshot.
         let _ = self.storage.writable(self.catalog, node.db, def)?;
@@ -797,6 +802,7 @@ impl MergeCursor<'_> {
             || !node.delete_triggers.after_statement.is_empty();
         if !after_events.is_empty() || has_after_stmt {
             self.storage.stage_substatement()?;
+            rt.invalidate_read_caches();
             for event in &after_events {
                 match event {
                     AfterMergeEvent::Delete(old) => run_after_row_triggers(

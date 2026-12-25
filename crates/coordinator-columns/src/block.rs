@@ -344,23 +344,22 @@ impl Column {
         }
     }
 
-    /** Borrow a string accessor for a whole block. Contiguous variable-length data
-     * needs only its byte offsets. The caller handles the column's null map. */
+    /** Borrow a string accessor for a whole block, returning `None` for NULL or non-string rows. */
     pub fn string_reader<'a>(&'a self) -> impl Fn(usize) -> Option<&'a [u8]> + 'a {
         let native = self.buffer().and_then(|(buffer, selection)| {
             let view = buffer.view();
             let crate::ColumnView::Strings { ends, bytes } = view.values else {
                 return None;
             };
-            if view.nulls.is_some() && matches!(selection, RowSelection::Indices(_)) {
-                return None;
-            }
-            Some((ends, bytes, selection))
+            Some((ends, bytes, view.nulls, selection))
         });
         let constant = self.constant_value().and_then(Value::as_bytes);
         move |row| {
-            if let Some((ends, bytes, selection)) = native {
+            if let Some((ends, bytes, nulls, selection)) = native {
                 let i = selection.source_row(row);
+                if nulls.is_some_and(|n| n[i] != 0) {
+                    return None;
+                }
                 let lo = if i == 0 { 0 } else { ends.end(i - 1) };
                 Some(&bytes[lo..ends.end(i)])
             } else {

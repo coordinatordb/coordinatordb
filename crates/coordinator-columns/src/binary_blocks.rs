@@ -453,11 +453,13 @@ impl BinaryBlockDecoder {
                 }
             };
             if rows != 0 {
-                let reserved = self
-                    .progress
-                    .as_ref()
-                    .expect("block progress was initialized")
-                    .column_reserved;
+                let reserved = std::mem::take(
+                    &mut self
+                        .progress
+                        .as_mut()
+                        .expect("block progress was initialized")
+                        .column_reserved,
+                );
                 self.settle_column_reservation(reserved);
             }
             self.consume(used)?;

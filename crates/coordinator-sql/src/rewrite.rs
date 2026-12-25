@@ -5,13 +5,15 @@
 
 use std::collections::HashSet;
 
-use crate::ast_ddl::TriggerAction;
-use crate::ast_dml::{Delete, Insert, InsertSource, InsertTarget, Merge, Update};
-use crate::ast_expr::{Expr, FunctionArgs, InRhs};
+use crate::ast_ddl::{CreateTableBody, TableConstraintKind, TriggerAction};
+use crate::ast_dml::{
+    ConflictAction, Delete, Insert, InsertSource, InsertTarget, Merge, MergeAction, Update,
+};
+use crate::ast_expr::{Expr, FrameBound, FunctionArgs, InRhs, OverClause, WindowSpec};
 use crate::ast_proc::{ProcBlock, ProcStmt};
 use crate::ast_select::{
-    Distinct, FromClause, JoinConstraint, JoinTree, ResultColumn, Select, SelectBody, SelectCore,
-    TableOrSubquery,
+    Distinct, FromClause, InterpolateClause, InterpolateValue, JoinConstraint, JoinTree,
+    OrderingTerm, ResultColumn, Select, SelectBody, SelectCore, TableFunctionArg, TableOrSubquery,
 };
 use crate::ast_stmt::{QualifiedName, Statement};
 
@@ -54,16 +56,21 @@ pub fn rewrite_trigger_actions_database(actions: &mut [TriggerAction], src_db: &
             TriggerAction::Update(upd) => rewrite_update_database(upd, src_db, dst_db),
             TriggerAction::Delete(del) => rewrite_delete_database(del, src_db, dst_db),
             TriggerAction::Merge(merge) => rewrite_merge_database(merge, src_db, dst_db),
-            TriggerAction::SetNew { value, .. } => rewrite_expr_database(value, src_db, dst_db),
-            TriggerAction::ReturnNull
-            | TriggerAction::Return
-            | TriggerAction::RaiseException(_) => {}
+            TriggerAction::SetNew { value, .. } | TriggerAction::RaiseException(value) => {
+                rewrite_expr_database(value, src_db, dst_db);
+            }
+            TriggerAction::ReturnNull | TriggerAction::Return => {}
         }
     }
 }
 
 /** Rewrite all `src_db`-qualified references inside a stored procedure block to `dst_db`. */
 pub fn rewrite_proc_block_database(block: &mut ProcBlock, src_db: &str, dst_db: &str) {
+    for decl in &mut block.declarations {
+        if let Some(default) = &mut decl.default {
+            rewrite_expr_database(default, src_db, dst_db);
+        }
+    }
     rewrite_proc_stmts_database(&mut block.body, src_db, dst_db);
     for handler in &mut block.exceptions {
         rewrite_proc_stmts_database(&mut handler.body, src_db, dst_db);
@@ -92,52 +99,177 @@ fn rewrite_select_body_database(body: &mut SelectBody, src_db: &str, dst_db: &st
     }
 }
 
+fn rewrite_result_columns_database(cols: &mut [ResultColumn], src_db: &str, dst_db: &str) {
+    for col in cols {
+        match col {
+            ResultColumn::Expr { expr, .. } => rewrite_expr_database(expr, src_db, dst_db),
+            ResultColumn::Star(mods) | ResultColumn::TableStar(_, mods) => {
+                for (expr, _) in &mut mods.replace {
+                    rewrite_expr_database(expr, src_db, dst_db);
+                }
+            }
+        }
+    }
+}
+
+fn rewrite_ordering_term_database(term: &mut OrderingTerm, src_db: &str, dst_db: &str) {
+    rewrite_expr_database(&mut term.expr, src_db, dst_db);
+    if let Some(fill) = &mut term.with_fill {
+        if let Some(e) = &mut fill.from {
+            rewrite_expr_database(e, src_db, dst_db);
+        }
+        if let Some(e) = &mut fill.to {
+            rewrite_expr_database(e, src_db, dst_db);
+        }
+        if let Some(e) = &mut fill.step {
+            rewrite_expr_database(e, src_db, dst_db);
+        }
+        if let Some(e) = &mut fill.staleness {
+            rewrite_expr_database(e, src_db, dst_db);
+        }
+    }
+}
+
+fn rewrite_window_spec_database(spec: &mut WindowSpec, src_db: &str, dst_db: &str) {
+    for expr in &mut spec.partition_by {
+        rewrite_expr_database(expr, src_db, dst_db);
+    }
+    for term in &mut spec.order_by {
+        rewrite_ordering_term_database(term, src_db, dst_db);
+    }
+    if let Some(frame) = &mut spec.frame {
+        match &mut frame.start {
+            FrameBound::Preceding(e) | FrameBound::Following(e) => {
+                rewrite_expr_database(e, src_db, dst_db);
+            }
+            FrameBound::UnboundedPreceding
+            | FrameBound::CurrentRow
+            | FrameBound::UnboundedFollowing => {}
+        }
+        if let Some(FrameBound::Preceding(e) | FrameBound::Following(e)) = &mut frame.end {
+            rewrite_expr_database(e, src_db, dst_db);
+        }
+    }
+}
+
+fn rewrite_table_function_args_database(args: &mut [TableFunctionArg], src_db: &str, dst_db: &str) {
+    for arg in args {
+        rewrite_table_function_arg_database(arg, src_db, dst_db);
+    }
+}
+
+fn rewrite_table_function_arg_database(arg: &mut TableFunctionArg, src_db: &str, dst_db: &str) {
+    match arg {
+        TableFunctionArg::Expr(expr) => rewrite_expr_database(expr, src_db, dst_db),
+        TableFunctionArg::Select(sel) | TableFunctionArg::Explain { select: sel, .. } => {
+            rewrite_select_database(sel, src_db, dst_db);
+        }
+        TableFunctionArg::TableFunction { args, .. } => {
+            rewrite_table_function_args_database(args, src_db, dst_db);
+        }
+        TableFunctionArg::Else { query, fallback } => {
+            rewrite_table_function_arg_database(query, src_db, dst_db);
+            rewrite_table_function_arg_database(fallback, src_db, dst_db);
+        }
+        TableFunctionArg::Settings(_) => {}
+    }
+}
+
 fn rewrite_select_core_database(core: &mut SelectCore, src_db: &str, dst_db: &str) {
     match core {
         SelectCore::Query {
             distinct,
             columns,
             from,
+            array_joins,
             where_clause,
+            group_by,
+            group_by_modifiers: _,
             having,
+            windows,
             qualify,
             order_by,
-            ..
+            interpolate,
+            limit_by,
+            limit,
         } => {
             if let Distinct::On(exprs) = distinct {
                 for e in exprs {
                     rewrite_expr_database(e, src_db, dst_db);
                 }
             }
-            for col in columns {
-                if let ResultColumn::Expr { expr, .. } = col {
-                    rewrite_expr_database(expr, src_db, dst_db);
-                }
-            }
+            rewrite_result_columns_database(columns, src_db, dst_db);
             if let Some(f) = from {
                 rewrite_from_clause_database(f, src_db, dst_db);
+            }
+            for aj in array_joins {
+                for item in &mut aj.items {
+                    rewrite_expr_database(&mut item.expr, src_db, dst_db);
+                }
             }
             if let Some(w) = where_clause {
                 rewrite_expr_database(w, src_db, dst_db);
             }
+            for elem in group_by {
+                elem.visit_exprs_mut(&mut |e| rewrite_expr_database(e, src_db, dst_db));
+            }
             if let Some(h) = having {
                 rewrite_expr_database(h, src_db, dst_db);
+            }
+            for (_, spec) in windows {
+                rewrite_window_spec_database(spec, src_db, dst_db);
             }
             if let Some(q) = qualify {
                 rewrite_expr_database(q, src_db, dst_db);
             }
             for term in order_by {
-                rewrite_expr_database(&mut term.expr, src_db, dst_db);
+                rewrite_ordering_term_database(term, src_db, dst_db);
+            }
+            if let Some(InterpolateClause::Columns(items)) = interpolate {
+                for item in items {
+                    if let Some(InterpolateValue::Expr(e)) = &mut item.value {
+                        rewrite_expr_database(e, src_db, dst_db);
+                    }
+                }
+            }
+            if let Some(lb) = limit_by {
+                rewrite_expr_database(&mut lb.limit, src_db, dst_db);
+                if let Some(off) = &mut lb.offset {
+                    rewrite_expr_database(off, src_db, dst_db);
+                }
+                for e in &mut lb.by {
+                    rewrite_expr_database(e, src_db, dst_db);
+                }
+            }
+            if let Some(lim) = limit {
+                if let Some(e) = &mut lim.limit {
+                    rewrite_expr_database(e, src_db, dst_db);
+                }
+                if let Some(e) = &mut lim.offset {
+                    rewrite_expr_database(e, src_db, dst_db);
+                }
             }
         }
-        SelectCore::Values { rows, order_by, .. } => {
+        SelectCore::Values {
+            rows,
+            order_by,
+            limit,
+        } => {
             for row in rows {
                 for e in row {
                     rewrite_expr_database(e, src_db, dst_db);
                 }
             }
             for term in order_by {
-                rewrite_expr_database(&mut term.expr, src_db, dst_db);
+                rewrite_ordering_term_database(term, src_db, dst_db);
+            }
+            if let Some(lim) = limit {
+                if let Some(e) = &mut lim.limit {
+                    rewrite_expr_database(e, src_db, dst_db);
+                }
+                if let Some(e) = &mut lim.offset {
+                    rewrite_expr_database(e, src_db, dst_db);
+                }
             }
         }
     }
@@ -172,14 +304,28 @@ fn rewrite_table_or_subquery_database(tref: &mut TableOrSubquery, src_db: &str, 
             rewrite_select_database(select, src_db, dst_db);
         }
         TableOrSubquery::Join(tree) => rewrite_join_tree_database(tree, src_db, dst_db),
-        TableOrSubquery::Pivot { source, .. } | TableOrSubquery::Unpivot { source, .. } => {
+        TableOrSubquery::Pivot { source, spec, .. } => {
+            rewrite_table_or_subquery_database(source, src_db, dst_db);
+            for agg in &mut spec.aggregates {
+                rewrite_expr_database(&mut agg.expr, src_db, dst_db);
+            }
+            for val in &mut spec.values {
+                for expr in &mut val.values {
+                    rewrite_expr_database(expr, src_db, dst_db);
+                }
+            }
+        }
+        TableOrSubquery::Unpivot { source, .. } => {
             rewrite_table_or_subquery_database(source, src_db, dst_db);
         }
-        TableOrSubquery::TableFunction { .. } => {}
+        TableOrSubquery::TableFunction { args, .. } => {
+            rewrite_table_function_args_database(args, src_db, dst_db);
+        }
     }
 }
 
-fn rewrite_expr_database(expr: &mut Expr, src_db: &str, dst_db: &str) {
+/** Rewrite all `src_db`-qualified references inside an [`Expr`] (including subqueries) to `dst_db`. */
+pub fn rewrite_expr_database(expr: &mut Expr, src_db: &str, dst_db: &str) {
     match expr {
         Expr::Column { schema, .. } => {
             if schema
@@ -204,6 +350,7 @@ fn rewrite_expr_database(expr: &mut Expr, src_db: &str, dst_db: &str) {
             args,
             order_by,
             filter,
+            over,
             ..
         } => {
             if let FunctionArgs::List(list) = args {
@@ -212,10 +359,13 @@ fn rewrite_expr_database(expr: &mut Expr, src_db: &str, dst_db: &str) {
                 }
             }
             for term in order_by {
-                rewrite_expr_database(&mut term.expr, src_db, dst_db);
+                rewrite_ordering_term_database(term, src_db, dst_db);
             }
             if let Some(f) = filter {
                 rewrite_expr_database(f, src_db, dst_db);
+            }
+            if let Some(OverClause::Spec(spec)) = over {
+                rewrite_window_spec_database(spec, src_db, dst_db);
             }
         }
         Expr::Like {
@@ -289,8 +439,11 @@ fn rewrite_insert_database(ins: &mut Insert, src_db: &str, dst_db: &str) {
             rewrite_select_database(&mut cte.select, src_db, dst_db);
         }
     }
-    if let InsertTarget::Table(name) = &mut ins.target {
-        rewrite_qname_database(name, src_db, dst_db);
+    match &mut ins.target {
+        InsertTarget::Table(name) => rewrite_qname_database(name, src_db, dst_db),
+        InsertTarget::Function { args, .. } => {
+            rewrite_table_function_args_database(args, src_db, dst_db);
+        }
     }
     match &mut ins.source {
         InsertSource::Select(sel) | InsertSource::SelectWithFormat(sel, _) => {
@@ -304,6 +457,22 @@ fn rewrite_insert_database(ins: &mut Insert, src_db: &str, dst_db: &str) {
             }
         }
         InsertSource::DefaultValues | InsertSource::Format(_) => {}
+    }
+    if let Some(oc) = &mut ins.on_conflict
+        && let ConflictAction::DoUpdate {
+            assignments,
+            where_clause,
+        } = &mut oc.action
+    {
+        for (_, expr) in assignments {
+            rewrite_expr_database(expr, src_db, dst_db);
+        }
+        if let Some(w) = where_clause {
+            rewrite_expr_database(w, src_db, dst_db);
+        }
+    }
+    if let Some(returning) = &mut ins.returning {
+        rewrite_result_columns_database(returning, src_db, dst_db);
     }
 }
 
@@ -323,6 +492,9 @@ fn rewrite_update_database(upd: &mut Update, src_db: &str, dst_db: &str) {
     if let Some(w) = &mut upd.selection {
         rewrite_expr_database(w, src_db, dst_db);
     }
+    if let Some(returning) = &mut upd.returning {
+        rewrite_result_columns_database(returning, src_db, dst_db);
+    }
 }
 
 fn rewrite_delete_database(del: &mut Delete, src_db: &str, dst_db: &str) {
@@ -338,6 +510,9 @@ fn rewrite_delete_database(del: &mut Delete, src_db: &str, dst_db: &str) {
     if let Some(w) = &mut del.where_clause {
         rewrite_expr_database(w, src_db, dst_db);
     }
+    if let Some(returning) = &mut del.returning {
+        rewrite_result_columns_database(returning, src_db, dst_db);
+    }
 }
 
 fn rewrite_merge_database(merge: &mut Merge, src_db: &str, dst_db: &str) {
@@ -349,11 +524,41 @@ fn rewrite_merge_database(merge: &mut Merge, src_db: &str, dst_db: &str) {
     rewrite_qname_database(&mut merge.target, src_db, dst_db);
     rewrite_table_or_subquery_database(&mut merge.source, src_db, dst_db);
     rewrite_expr_database(&mut merge.on, src_db, dst_db);
+    for clause in &mut merge.clauses {
+        if let Some(cond) = &mut clause.condition {
+            rewrite_expr_database(cond, src_db, dst_db);
+        }
+        match &mut clause.action {
+            MergeAction::Update(assignments) => {
+                for (_, expr) in assignments {
+                    rewrite_expr_database(expr, src_db, dst_db);
+                }
+            }
+            MergeAction::Insert {
+                values: Some(vals), ..
+            } => {
+                for expr in vals {
+                    rewrite_expr_database(expr, src_db, dst_db);
+                }
+            }
+            MergeAction::Insert { values: None, .. }
+            | MergeAction::Delete
+            | MergeAction::DoNothing => {}
+        }
+    }
+    if let Some(returning) = &mut merge.returning {
+        rewrite_result_columns_database(returning, src_db, dst_db);
+    }
 }
 
 fn rewrite_proc_stmts_database(stmts: &mut [ProcStmt], src_db: &str, dst_db: &str) {
     for stmt in stmts {
         match stmt {
+            ProcStmt::Declare(decl) => {
+                if let Some(default) = &mut decl.default {
+                    rewrite_expr_database(default, src_db, dst_db);
+                }
+            }
             ProcStmt::SelectInto { query, .. } => rewrite_select_database(query, src_db, dst_db),
             ProcStmt::If {
                 branches,
@@ -375,15 +580,33 @@ fn rewrite_proc_stmts_database(stmts: &mut [ProcStmt], src_db: &str, dst_db: &st
                 rewrite_proc_stmts_database(body, src_db, dst_db);
             }
             ProcStmt::ForRange {
-                start, end, body, ..
+                start,
+                end,
+                step,
+                body,
+                ..
             } => {
                 rewrite_expr_database(start, src_db, dst_db);
                 rewrite_expr_database(end, src_db, dst_db);
+                if let Some(step) = step {
+                    rewrite_expr_database(step, src_db, dst_db);
+                }
                 rewrite_proc_stmts_database(body, src_db, dst_db);
             }
             ProcStmt::ForQuery { query, body, .. } => {
                 rewrite_select_database(query, src_db, dst_db);
                 rewrite_proc_stmts_database(body, src_db, dst_db);
+            }
+            ProcStmt::Exit { when, .. } | ProcStmt::Continue { when, .. } => {
+                if let Some(cond) = when {
+                    rewrite_expr_database(cond, src_db, dst_db);
+                }
+            }
+            ProcStmt::RaiseException { message, args } => {
+                rewrite_expr_database(message, src_db, dst_db);
+                for arg in args {
+                    rewrite_expr_database(arg, src_db, dst_db);
+                }
             }
             ProcStmt::Block(nested) => rewrite_proc_block_database(nested, src_db, dst_db),
             ProcStmt::Call(call) => {
@@ -399,14 +622,65 @@ fn rewrite_proc_stmts_database(stmts: &mut [ProcStmt], src_db: &str, dst_db: &st
                 Statement::Update(upd) => rewrite_update_database(upd, src_db, dst_db),
                 Statement::Delete(del) => rewrite_delete_database(del, src_db, dst_db),
                 Statement::Merge(merge) => rewrite_merge_database(merge, src_db, dst_db),
-                Statement::Truncate { table, .. } => rewrite_qname_database(table, src_db, dst_db),
+                Statement::Truncate { table, .. } | Statement::Optimize { table, .. } => {
+                    rewrite_qname_database(table, src_db, dst_db);
+                }
+                Statement::CreateTable(ct) => {
+                    if !ct.temp {
+                        rewrite_qname_database(&mut ct.name, src_db, dst_db);
+                    }
+                    match &mut ct.body {
+                        CreateTableBody::AsSelect(sel) => {
+                            rewrite_select_database(sel, src_db, dst_db);
+                        }
+                        CreateTableBody::Columns { constraints, .. } => {
+                            for tc in constraints {
+                                if let TableConstraintKind::ForeignKey(fk) = &mut tc.kind {
+                                    rewrite_qname_database(&mut fk.references, src_db, dst_db);
+                                }
+                            }
+                        }
+                    }
+                }
+                Statement::CreateView(cv) => {
+                    if !cv.temp {
+                        rewrite_qname_database(&mut cv.name, src_db, dst_db);
+                    }
+                    rewrite_select_database(&mut cv.select, src_db, dst_db);
+                }
+                Statement::CreateMaterializedView(cmv) => {
+                    rewrite_qname_database(&mut cmv.name, src_db, dst_db);
+                    if let Some(to) = &mut cmv.to {
+                        rewrite_qname_database(to, src_db, dst_db);
+                    }
+                    rewrite_select_database(&mut cmv.select, src_db, dst_db);
+                }
+                Statement::RefreshMaterializedView(rmv) => {
+                    rewrite_qname_database(&mut rmv.name, src_db, dst_db);
+                }
+                Statement::Drop(drop) => {
+                    if !drop.temporary {
+                        rewrite_qname_database(&mut drop.name, src_db, dst_db);
+                    }
+                    if let Some(table) = &mut drop.table {
+                        rewrite_qname_database(table, src_db, dst_db);
+                    }
+                }
+                Statement::RenameTable { from, to } => {
+                    rewrite_qname_database(from, src_db, dst_db);
+                    rewrite_qname_database(to, src_db, dst_db);
+                }
+                Statement::ChangeTable(ct) => {
+                    rewrite_qname_database(&mut ct.name, src_db, dst_db);
+                }
+                Statement::Execute { args, .. } => {
+                    for arg in args {
+                        rewrite_expr_database(arg, src_db, dst_db);
+                    }
+                }
                 _ => {}
             },
-            ProcStmt::Declare(_)
-            | ProcStmt::Exit { .. }
-            | ProcStmt::Continue { .. }
-            | ProcStmt::Return
-            | ProcStmt::RaiseException { .. } => {}
+            ProcStmt::Return => {}
         }
     }
 }
@@ -452,6 +726,92 @@ fn collect_select_body_refs(
     }
 }
 
+fn collect_result_columns_refs(
+    cols: &[ResultColumn],
+    default_db: &str,
+    cte_names: &mut HashSet<String>,
+    out: &mut Vec<(String, String)>,
+) {
+    for col in cols {
+        match col {
+            ResultColumn::Expr { expr, .. } => collect_expr_refs(expr, default_db, cte_names, out),
+            ResultColumn::Star(mods) | ResultColumn::TableStar(_, mods) => {
+                for (expr, _) in &mods.replace {
+                    collect_expr_refs(expr, default_db, cte_names, out);
+                }
+            }
+        }
+    }
+}
+
+fn collect_ordering_term_refs(
+    term: &OrderingTerm,
+    default_db: &str,
+    cte_names: &mut HashSet<String>,
+    out: &mut Vec<(String, String)>,
+) {
+    collect_expr_refs(&term.expr, default_db, cte_names, out);
+    if let Some(fill) = &term.with_fill {
+        for e in [&fill.from, &fill.to, &fill.step, &fill.staleness]
+            .into_iter()
+            .flatten()
+        {
+            collect_expr_refs(e, default_db, cte_names, out);
+        }
+    }
+}
+
+fn collect_window_spec_refs(
+    spec: &WindowSpec,
+    default_db: &str,
+    cte_names: &mut HashSet<String>,
+    out: &mut Vec<(String, String)>,
+) {
+    for expr in &spec.partition_by {
+        collect_expr_refs(expr, default_db, cte_names, out);
+    }
+    for term in &spec.order_by {
+        collect_ordering_term_refs(term, default_db, cte_names, out);
+    }
+    if let Some(frame) = &spec.frame {
+        match &frame.start {
+            FrameBound::Preceding(e) | FrameBound::Following(e) => {
+                collect_expr_refs(e, default_db, cte_names, out);
+            }
+            FrameBound::UnboundedPreceding
+            | FrameBound::CurrentRow
+            | FrameBound::UnboundedFollowing => {}
+        }
+        if let Some(FrameBound::Preceding(e) | FrameBound::Following(e)) = &frame.end {
+            collect_expr_refs(e, default_db, cte_names, out);
+        }
+    }
+}
+
+fn collect_table_function_arg_refs(
+    arg: &TableFunctionArg,
+    default_db: &str,
+    cte_names: &mut HashSet<String>,
+    out: &mut Vec<(String, String)>,
+) {
+    match arg {
+        TableFunctionArg::Expr(expr) => collect_expr_refs(expr, default_db, cte_names, out),
+        TableFunctionArg::Select(sel) | TableFunctionArg::Explain { select: sel, .. } => {
+            collect_select_refs_inner(sel, default_db, cte_names, out);
+        }
+        TableFunctionArg::TableFunction { args, .. } => {
+            for a in args {
+                collect_table_function_arg_refs(a, default_db, cte_names, out);
+            }
+        }
+        TableFunctionArg::Else { query, fallback } => {
+            collect_table_function_arg_refs(query, default_db, cte_names, out);
+            collect_table_function_arg_refs(fallback, default_db, cte_names, out);
+        }
+        TableFunctionArg::Settings(_) => {}
+    }
+}
+
 fn collect_select_core_refs(
     core: &SelectCore,
     default_db: &str,
@@ -463,46 +823,95 @@ fn collect_select_core_refs(
             distinct,
             columns,
             from,
+            array_joins,
             where_clause,
+            group_by,
+            group_by_modifiers: _,
             having,
+            windows,
             qualify,
             order_by,
-            ..
+            interpolate,
+            limit_by,
+            limit,
         } => {
             if let Distinct::On(exprs) = distinct {
                 for e in exprs {
                     collect_expr_refs(e, default_db, cte_names, out);
                 }
             }
-            for col in columns {
-                if let ResultColumn::Expr { expr, .. } = col {
-                    collect_expr_refs(expr, default_db, cte_names, out);
-                }
-            }
+            collect_result_columns_refs(columns, default_db, cte_names, out);
             if let Some(f) = from {
                 collect_join_tree_refs(f, default_db, cte_names, out);
+            }
+            for aj in array_joins {
+                for item in &aj.items {
+                    collect_expr_refs(&item.expr, default_db, cte_names, out);
+                }
             }
             if let Some(w) = where_clause {
                 collect_expr_refs(w, default_db, cte_names, out);
             }
+            for elem in group_by {
+                elem.visit_exprs(&mut |e| collect_expr_refs(e, default_db, cte_names, out));
+            }
             if let Some(h) = having {
                 collect_expr_refs(h, default_db, cte_names, out);
+            }
+            for (_, spec) in windows {
+                collect_window_spec_refs(spec, default_db, cte_names, out);
             }
             if let Some(q) = qualify {
                 collect_expr_refs(q, default_db, cte_names, out);
             }
             for term in order_by {
-                collect_expr_refs(&term.expr, default_db, cte_names, out);
+                collect_ordering_term_refs(term, default_db, cte_names, out);
+            }
+            if let Some(InterpolateClause::Columns(items)) = interpolate {
+                for item in items {
+                    if let Some(InterpolateValue::Expr(e)) = &item.value {
+                        collect_expr_refs(e, default_db, cte_names, out);
+                    }
+                }
+            }
+            if let Some(lb) = limit_by {
+                collect_expr_refs(&lb.limit, default_db, cte_names, out);
+                if let Some(off) = &lb.offset {
+                    collect_expr_refs(off, default_db, cte_names, out);
+                }
+                for e in &lb.by {
+                    collect_expr_refs(e, default_db, cte_names, out);
+                }
+            }
+            if let Some(lim) = limit {
+                if let Some(e) = &lim.limit {
+                    collect_expr_refs(e, default_db, cte_names, out);
+                }
+                if let Some(e) = &lim.offset {
+                    collect_expr_refs(e, default_db, cte_names, out);
+                }
             }
         }
-        SelectCore::Values { rows, order_by, .. } => {
+        SelectCore::Values {
+            rows,
+            order_by,
+            limit,
+        } => {
             for row in rows {
                 for e in row {
                     collect_expr_refs(e, default_db, cte_names, out);
                 }
             }
             for term in order_by {
-                collect_expr_refs(&term.expr, default_db, cte_names, out);
+                collect_ordering_term_refs(term, default_db, cte_names, out);
+            }
+            if let Some(lim) = limit {
+                if let Some(e) = &lim.limit {
+                    collect_expr_refs(e, default_db, cte_names, out);
+                }
+                if let Some(e) = &lim.offset {
+                    collect_expr_refs(e, default_db, cte_names, out);
+                }
             }
         }
     }
@@ -549,10 +958,25 @@ fn collect_table_or_subquery_refs(
             collect_select_refs_inner(select, default_db, cte_names, out);
         }
         TableOrSubquery::Join(tree) => collect_join_tree_refs(tree, default_db, cte_names, out),
-        TableOrSubquery::Pivot { source, .. } | TableOrSubquery::Unpivot { source, .. } => {
+        TableOrSubquery::Pivot { source, spec, .. } => {
+            collect_table_or_subquery_refs(source, default_db, cte_names, out);
+            for agg in &spec.aggregates {
+                collect_expr_refs(&agg.expr, default_db, cte_names, out);
+            }
+            for val in &spec.values {
+                for expr in &val.values {
+                    collect_expr_refs(expr, default_db, cte_names, out);
+                }
+            }
+        }
+        TableOrSubquery::Unpivot { source, .. } => {
             collect_table_or_subquery_refs(source, default_db, cte_names, out);
         }
-        TableOrSubquery::TableFunction { .. } => {}
+        TableOrSubquery::TableFunction { args, .. } => {
+            for arg in args {
+                collect_table_function_arg_refs(arg, default_db, cte_names, out);
+            }
+        }
     }
 }
 
@@ -580,6 +1004,7 @@ fn collect_expr_refs(
             args,
             order_by,
             filter,
+            over,
             ..
         } => {
             if let FunctionArgs::List(list) = args {
@@ -588,10 +1013,13 @@ fn collect_expr_refs(
                 }
             }
             for term in order_by {
-                collect_expr_refs(&term.expr, default_db, cte_names, out);
+                collect_ordering_term_refs(term, default_db, cte_names, out);
             }
             if let Some(f) = filter {
                 collect_expr_refs(f, default_db, cte_names, out);
+            }
+            if let Some(OverClause::Spec(spec)) = over {
+                collect_window_spec_refs(spec, default_db, cte_names, out);
             }
         }
         Expr::Like {

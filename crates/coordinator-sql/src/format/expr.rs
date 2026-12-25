@@ -500,7 +500,20 @@ impl Writer {
             Literal::Null => self.push("NULL"),
             Literal::Number(n) => self.push(&format_number(n)),
             Literal::Text(text) => self.push(&quote_string(text.as_bytes())),
-            Literal::Blob(bytes) => self.push(&quote_string(bytes)),
+            Literal::Blob(bytes) => {
+                if std::str::from_utf8(bytes).is_ok() {
+                    self.push(&quote_string(bytes));
+                } else {
+                    use std::fmt::Write as _;
+                    let mut hex = String::with_capacity(bytes.len() * 2 + 3);
+                    hex.push_str("x'");
+                    for b in bytes {
+                        let _ = write!(&mut hex, "{b:02X}");
+                    }
+                    hex.push('\'');
+                    self.push(&hex);
+                }
+            }
             Literal::CurrentDate => self.push("CURRENT_DATE"),
             Literal::CurrentTimestamp => self.push("CURRENT_TIMESTAMP"),
             Literal::True => self.push("true"),

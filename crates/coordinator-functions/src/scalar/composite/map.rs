@@ -34,7 +34,7 @@ pub(super) fn register(reg: &mut FunctionRegistry) {
         Arity::Exact(1),
         scalar_with(super::sees_all, values),
     );
-    let contains = scalar_with(super::sees_all, contains);
+    let contains = scalar_with(super::element_defaults, contains);
     reg.add_scalar("map_contains_key", Arity::Exact(2), contains);
     reg.add_scalar(
         "map_from_arrays",
@@ -219,8 +219,11 @@ fn contains(call: &Call, args: &[DataType]) -> Result<(Body, DataType)> {
     let DataType::Map(def) = &args[0] else {
         return Err(illegal_argument(&call.name, 0, &args[0]));
     };
-    let matcher = super::KeyMatcher::new(def.key.remove_low_cardinality(), &args[1])
-        .ok_or_else(|| illegal_argument(&call.name, 1, &args[1]))?;
+    let matcher = super::KeyMatcher::new(
+        def.key.remove_low_cardinality(),
+        args[1].remove_low_cardinality(),
+    )
+    .ok_or_else(|| illegal_argument(&call.name, 1, &args[1]))?;
     Ok((
         body(move |values| {
             let Value::Map(entries) = &values[0] else {

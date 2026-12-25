@@ -2672,6 +2672,7 @@ impl<'a> Parser<'a> {
             if let TokenKind::Str(text) = self.kind().clone() {
                 self.bump();
                 let mut inner = Parser::new(&text)?;
+                inner.depth = self.depth;
                 let actions = inner.parse_trigger_body_root()?;
                 if inner.kind() != &TokenKind::Eof {
                     return inner.error("unexpected token after trigger body");
@@ -2748,8 +2749,15 @@ impl<'a> Parser<'a> {
         Ok(actions)
     }
 
-    /** Parse one action inside a trigger body. */
+    /** Parse one action inside a trigger body, guarded against deep `IF` nesting. */
     fn parse_trigger_action(&mut self) -> Result<TriggerAction> {
+        self.enter()?;
+        let result = self.parse_trigger_action_inner();
+        self.leave();
+        result
+    }
+
+    fn parse_trigger_action_inner(&mut self) -> Result<TriggerAction> {
         if self.eat_kw(Keyword::Set) {
             let qualifier = self.parse_ident()?;
             if qualifier.eq_ignore_ascii_case("old") {

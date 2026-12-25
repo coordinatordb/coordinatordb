@@ -168,7 +168,7 @@ impl AggregateAccumulator for ProductAcc {
         let other_count = u64::from_le_bytes(read_array(input)?);
         if other_count > 0 {
             self.prod *= other_prod;
-            self.count += other_count;
+            self.count = self.count.saturating_add(other_count);
         }
         Ok(())
     }
@@ -233,7 +233,7 @@ impl GroupAggregate for DenseProduct {
             if s.1 > 0 {
                 let d = &mut self.states[dst as usize];
                 d.0 *= s.0;
-                d.1 += s.1;
+                d.1 = d.1.saturating_add(s.1);
             }
         }
         Ok(())
@@ -317,7 +317,7 @@ impl MomentState {
             + delta4 * (na * nb * (na * na - na * nb + nb * nb) / (n * n * n))
             + 6.0 * delta2 * ((na * na * other.m2 + nb * nb * self.m2) / (n * n))
             + 4.0 * delta * ((na * other.m3 - nb * self.m3) / n);
-        self.n += other.n;
+        self.n = self.n.saturating_add(other.n);
         self.mean = mean;
         self.m2 = m2;
         self.m3 = m3;
@@ -602,7 +602,7 @@ impl RegrState {
         self.m2_x += other.m2_x + dx * dx * factor;
         self.m2_y += other.m2_y + dy * dy * factor;
         self.c_xy += other.c_xy + dx * dy * factor;
-        self.n += other.n;
+        self.n = self.n.saturating_add(other.n);
     }
 
     #[inline]

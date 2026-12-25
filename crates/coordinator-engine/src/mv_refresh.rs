@@ -86,6 +86,11 @@ pub(crate) fn compute_next_due_ms(
         RefreshTrigger::After => now_ms.saturating_add(period),
         RefreshTrigger::Every => {
             if let Some(prev) = prev_due_ms {
+                // A manual refresh that runs ahead of the next scheduled tick keeps the
+                // upcoming aligned tick intact instead of skipping it.
+                if prev > now_ms {
+                    return prev;
+                }
                 let mut next = prev.saturating_add(period);
                 if next <= now_ms {
                     let missed = (now_ms - next) / period + 1;
@@ -206,6 +211,28 @@ impl MvRefreshRegistry {
         self.global_paused.load(Ordering::Acquire)
     }
 
+    /** Initialize `next_due_ms` if absent and report whether `mv` is currently due without claiming. */
+    pub(crate) fn is_due_or_init(
+        &self,
+        mv: &MaterializedViewDef,
+        schedule: &RefreshSchedule,
+        now_ms: i64,
+    ) -> bool {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = entries.entry(mv.uuid).or_default();
+        if entry.paused || entry.in_flight {
+            return false;
+        }
+        let due = match entry.next_due_ms {
+            Some(due) => due,
+            None => {
+                entry.next_due_ms = Some(compute_next_due_ms(schedule, now_ms, None));
+                return false;
+            }
+        };
+        now_ms >= due
+    }
+
     /** Check whether a scheduled MV is due and atomically claim its in-flight guard. */
     pub(crate) fn try_claim_due(
         &self,
@@ -242,6 +269,27 @@ impl MvRefreshRegistry {
         }
         entry.in_flight = true;
         true
+    }
+
+    /** Release `in_flight` on panic unwind without recording a normal completion. */
+    pub(crate) fn abort_in_flight(&self, view_uuid: u128, reason: &str) {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = entries.get_mut(&view_uuid)
+            && entry.in_flight
+        {
+            entry.in_flight = false;
+            entry.retry_count = entry.retry_count.saturating_add(1);
+            entry.last_exception = reason.to_string();
+        }
+    }
+
+    /** Create an RAII guard that releases `in_flight` if a refresh unwinds before completing. */
+    pub(crate) fn claim_guard(self: &Arc<Self>, view_uuid: u128) -> MvClaimGuard {
+        MvClaimGuard {
+            reg: Arc::clone(self),
+            uuid: view_uuid,
+            finished: false,
+        }
     }
 
     /** Record the completion of a manual or scheduled refresh. */
@@ -315,6 +363,29 @@ impl MvRefreshRegistry {
             }
         }
         snap
+    }
+}
+
+/** RAII guard releasing `MvRefreshRegistry`'s `in_flight` flag if a refresh unwinds unexpectedly. */
+pub(crate) struct MvClaimGuard {
+    reg: Arc<MvRefreshRegistry>,
+    uuid: u128,
+    finished: bool,
+}
+
+impl MvClaimGuard {
+    /** Mark the refresh as normally finalized so dropping this guard is a no-op. */
+    pub(crate) fn disarm(&mut self) {
+        self.finished = true;
+    }
+}
+
+impl Drop for MvClaimGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.reg
+                .abort_in_flight(self.uuid, "Materialized view refresh aborted unexpectedly");
+        }
     }
 }
 
@@ -509,32 +580,33 @@ impl MaterializedViewScheduler {
             return;
         };
         let now_ms = now_epoch_ms();
-        let due_mvs: Vec<(DatabaseId, String, u128, RefreshSchedule)> = mvs
+        let candidates: Vec<(DatabaseId, String, u128, RefreshSchedule)> = mvs
             .into_iter()
             .filter_map(|mv| {
                 let sched = mv.refresh_schedule()?.clone();
-                if refresh_reg.try_claim_due(mv, &sched, now_ms) {
-                    Some((mv.db, mv.name.clone(), mv.uuid, sched))
-                } else {
-                    None
-                }
+                // Peek due MVs before opening an internal session; claim one at a time below so
+                // a failure or panic on one MV never leaves other MVs stuck `in_flight`.
+                Some((mv.db, mv.name.clone(), mv.uuid, sched))
             })
             .collect();
+        if candidates.is_empty() {
+            return;
+        }
+        let mut due_mvs = Vec::new();
+        for (db, name, uuid, sched) in candidates {
+            let Some(mv) = snap.materialized_view_in(db, &name).ok().flatten() else {
+                continue;
+            };
+            if refresh_reg.is_due_or_init(mv, &sched, now_ms) {
+                due_mvs.push((db, name, uuid, sched));
+            }
+        }
         if due_mvs.is_empty() {
             return;
         }
         let Ok(mut engine) =
             SqlEngine::open_internal(catalog, files, registry, self.planner.clone())
         else {
-            for (_, _, uuid, sched) in due_mvs {
-                refresh_reg.finish_refresh(
-                    uuid,
-                    Some(&sched),
-                    0,
-                    0,
-                    Some("Failed to open internal session for materialized view refresh"),
-                );
-            }
             return;
         };
         if let Some(root) = &self.spill_root {
@@ -544,6 +616,13 @@ impl MaterializedViewScheduler {
         // `pause_background_maintenance`); keep replication guards active so writes replicate.
         engine.bypass_replication_guards = false;
         for (db, name, uuid, sched) in due_mvs {
+            let Some(mv) = snap.materialized_view_in(db, &name).ok().flatten() else {
+                continue;
+            };
+            if !refresh_reg.try_claim_due(mv, &sched, now_epoch_ms()) {
+                continue;
+            }
+            let mut guard = refresh_reg.claim_guard(uuid);
             let started = std::time::Instant::now();
             match engine.refresh_materialized_view_claimed(db, &name, true, true) {
                 Ok(written_rows) => {
@@ -555,6 +634,7 @@ impl MaterializedViewScheduler {
                     refresh_reg.finish_refresh(uuid, Some(&sched), elapsed, 0, Some(err.message()));
                 }
             }
+            guard.disarm();
             engine.session.abort_statement();
             engine.session.end_statement();
             let _ = engine.catalog.collect_dropped();

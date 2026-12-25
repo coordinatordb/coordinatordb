@@ -495,22 +495,27 @@ impl ContainerInner {
             }
         }
 
-        // Encode pending operations under `state_write()` and check whether they fit in the current WAL extent.
-        type WalFlushBatch = (Vec<(u32, u64, Vec<u8>)>, u64, Vec<u32>);
-        let (writes, end_seq, wal_segs): WalFlushBatch = {
-            let mut state = self.state_write();
+        if sync {
+            self.pool.sync_all_dirty()?;
+        }
+
+        // Encode pending operations under `state_read()` without mutating WAL cursors yet.
+        // Because `wal_io` serializes all flushes and checkpoints, concurrent writers can only
+        // append new entries after `batch_len` in `pending_ops`; `generation`, `extents`,
+        // `cursor`, and `next_seq` remain stable until we commit them after the disk write.
+        let (batch_len, bytes, needed, wal_seg, phys_off, end_seq) = {
+            let state = self.state_read();
             if state.wal.pending_ops.is_empty() {
                 let flushed = state.wal.flushed_seq;
                 let wal_seg = state.wal.current_extent().segment_id;
-                (Vec::new(), flushed, vec![wal_seg])
+                (0usize, Vec::new(), 0u64, wal_seg, 0u64, flushed)
             } else {
                 let generation = state.generation;
-                let mut seq = state.wal.next_seq;
-                let mut encoded = Vec::with_capacity(state.wal.pending_ops.len() * 64);
+                let batch_len = state.wal.pending_ops.len();
+                let mut encoded = Vec::with_capacity(batch_len * 64);
                 let end_seq = state.wal.pending_ops.last().expect("non-empty").0;
-                for (_, op) in &state.wal.pending_ops {
+                for (seq, (_, op)) in (state.wal.next_seq..).zip(state.wal.pending_ops.iter()) {
                     encode_wal_record(generation, seq, op, &mut encoded);
-                    seq += 1;
                 }
                 let needed = encoded.len() as u64;
                 let cur_ext = state.wal.current_extent();
@@ -522,40 +527,45 @@ impl ContainerInner {
                     drop(state);
                     return self.checkpoint_under_wal_lock();
                 }
-                state.wal.pending_ops.clear();
-                state.wal.next_seq = seq;
                 let write_off = cur_ext.phys_offset + state.wal.cursor;
                 encoded.extend_from_slice(&[0u8; 8]);
-                state.wal.cursor += needed;
-                state.wal.total_written += needed;
                 (
-                    vec![(cur_ext.segment_id, write_off, encoded)],
+                    batch_len,
+                    encoded,
+                    needed,
+                    cur_ext.segment_id,
+                    write_off,
                     end_seq,
-                    vec![cur_ext.segment_id],
                 )
             }
         };
 
-        if sync {
-            self.pool.sync_all_dirty()?;
-        }
-        for (seg_id, phys_off, bytes) in writes {
-            let file = self.pool.get(seg_id)?;
-            file.write_all_at(&bytes, phys_off)
-                .map_err(|e| fs_io_error("write WAL", &self.pool.segment_path(seg_id), e))?;
-            self.pool.mark_dirty(seg_id);
-        }
-        if sync {
-            for seg_id in wal_segs {
-                self.pool.sync_segment(seg_id)?;
+        if batch_len > 0 {
+            let file = self.pool.get(wal_seg)?;
+            if let Err(e) = file.write_all_at(&bytes, phys_off) {
+                // Restore the zero sentinel at `phys_off` so a partial write never corrupts
+                // WAL termination while keeping `pending_ops`, `cursor`, and `next_seq` intact.
+                let _ = file.write_all_at(&[0u8; 8], phys_off);
+                return Err(fs_io_error(
+                    "write WAL",
+                    &self.pool.segment_path(wal_seg),
+                    e,
+                ));
             }
-        }
-        {
+            self.pool.mark_dirty(wal_seg);
             let mut state = self.state_write();
+            state.wal.pending_ops.drain(..batch_len);
+            state.wal.next_seq += batch_len as u64;
+            state.wal.cursor += needed;
+            state.wal.total_written += needed;
             if end_seq > state.wal.flushed_seq {
                 state.wal.flushed_seq = end_seq;
             }
-            if sync && end_seq > state.wal.synced_seq {
+        }
+        if sync {
+            self.pool.sync_segment(wal_seg)?;
+            let mut state = self.state_write();
+            if end_seq > state.wal.synced_seq {
                 state.wal.synced_seq = end_seq;
             }
         }
@@ -1483,12 +1493,15 @@ impl FileStore for ContainerStore {
             state.defer_free_extents(freed);
             inode
         };
-        self.inner.flush_wal_page_cache()?;
-        Ok(Box::new(ContainerWriteFile {
+        let handle = ContainerWriteFile {
             inner: Arc::clone(&self.inner),
             inode,
             path: path.to_owned(),
-        }))
+        };
+        // Construct `handle` before flushing WAL so an error drops it and releases
+        // `write_handles` and `open_handles` cleanly.
+        self.inner.flush_wal_page_cache()?;
+        Ok(Box::new(handle))
     }
 
     fn exists(&self, path: &str) -> Result<bool> {
@@ -2046,37 +2059,46 @@ impl StoreFile for ContainerWriteFile {
                     };
 
                     // Write payload bytes directly to the unreferenced physical extents (lock-free!).
+                    // If any write fails, return every newly allocated extent to the allocator.
                     let mut written = 0usize;
                     let mut new_live = Vec::with_capacity(phys_exts.len());
                     let mut logical = cursor;
                     let mut unused_exts = Vec::new();
-                    for phys in phys_exts {
-                        if written < need as usize {
-                            let take = ((need as usize) - written).min(phys.len as usize);
-                            let file = self.inner.pool.get(phys.segment_id)?;
-                            file.write_all_at(
-                                &data[data_pos + written..data_pos + written + take],
-                                phys.phys_offset,
-                            )
-                            .map_err(|e| {
-                                Error::new(
-                                    ErrorCode::IoError,
-                                    format!("cannot write {}: {e}", self.path),
+                    let write_result: Result<()> = (|| {
+                        for &phys in &phys_exts {
+                            if written < need as usize {
+                                let take = ((need as usize) - written).min(phys.len as usize);
+                                let file = self.inner.pool.get(phys.segment_id)?;
+                                file.write_all_at(
+                                    &data[data_pos + written..data_pos + written + take],
+                                    phys.phys_offset,
                                 )
-                            })?;
-                            self.inner.pool.mark_dirty(phys.segment_id);
-                            new_live.push(LiveExtent {
-                                logical_offset: logical,
-                                segment_id: phys.segment_id,
-                                phys_offset: phys.phys_offset,
-                                used_len: take as u64,
-                                reserved_len: phys.len,
-                            });
-                            logical += take as u64;
-                            written += take;
-                        } else {
-                            unused_exts.push(phys);
+                                .map_err(|e| {
+                                    Error::new(
+                                        ErrorCode::IoError,
+                                        format!("cannot write {}: {e}", self.path),
+                                    )
+                                })?;
+                                self.inner.pool.mark_dirty(phys.segment_id);
+                                new_live.push(LiveExtent {
+                                    logical_offset: logical,
+                                    segment_id: phys.segment_id,
+                                    phys_offset: phys.phys_offset,
+                                    used_len: take as u64,
+                                    reserved_len: phys.len,
+                                });
+                                logical += take as u64;
+                                written += take;
+                            } else {
+                                unused_exts.push(phys);
+                            }
                         }
+                        Ok(())
+                    })();
+                    if let Err(err) = write_result {
+                        let mut state = self.inner.state_write();
+                        let _ = state.free_unpublished_extents(phys_exts);
+                        return Err(err);
                     }
 
                     // Attach newly written extents to the inode (handling any concurrent race safely).

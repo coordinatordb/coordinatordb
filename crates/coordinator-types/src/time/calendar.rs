@@ -43,7 +43,7 @@ impl CivilDate {
      * The date; days before the epoch give earlier dates, so `-1` is 1969-12-31.
      */
     pub const fn from_days(days: i64) -> CivilDate {
-        let z = days + 719_468;
+        let z = days as i128 + 719_468;
         let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
         let doe = z - era * 146_097; // [0, 146096]
         let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
@@ -51,7 +51,14 @@ impl CivilDate {
         let mp = (5 * doy + 2) / 153; // [0, 11], March first
         let day = (doy - (153 * mp + 2) / 5 + 1) as u8;
         let month = if mp < 10 { mp + 3 } else { mp - 9 } as u8;
-        let year = (yoe + era * 400 + if month <= 2 { 1 } else { 0 }) as i32;
+        let year_wide = yoe + era * 400 + if month <= 2 { 1 } else { 0 };
+        let year = if year_wide < i32::MIN as i128 {
+            i32::MIN
+        } else if year_wide > i32::MAX as i128 {
+            i32::MAX
+        } else {
+            year_wide as i32
+        };
         CivilDate { year, month, day }
     }
 
@@ -99,7 +106,7 @@ pub const fn days_in_month(year: i64, month: u8) -> u8 {
 /** The day of the week of day number `days`: 1 = Monday .. 7 = Sunday (ISO 8601). */
 pub const fn iso_weekday(days: i64) -> u8 {
     // 1970-01-01 was a Thursday (4).
-    ((days + 3).rem_euclid(7) + 1) as u8
+    ((days.rem_euclid(7) + 3) % 7 + 1) as u8
 }
 
 /**

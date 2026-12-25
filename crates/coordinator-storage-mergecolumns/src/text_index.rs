@@ -277,11 +277,22 @@ impl LoadedTextIndex {
         let mut input = Input { bytes, at: 4 };
         let tokens = input.u64()?;
         let files = input.count()?;
+        // Each file entry stores at least a 4-byte path length and an 8-byte data length.
+        if files > input.remaining() / 12 {
+            return Err(Error::format("full-text index file count exceeds payload"));
+        }
         let directory = RamDirectory::create();
         let mut memory = 0;
         for _ in 0..files {
             let path = input.text()?.to_owned();
-            if path.is_empty() || path.contains("../") || path.starts_with('/') {
+            if path.is_empty()
+                || path == ".."
+                || path.contains("../")
+                || path.contains("/..")
+                || path.starts_with('/')
+                || path.contains('\\')
+                || path.contains('\0')
+            {
                 return Err(Error::format("unsafe full-text index filename"));
             }
             let len = input.usize()?;
@@ -289,15 +300,25 @@ impl LoadedTextIndex {
             memory += path.len() + data.len();
             directory
                 .atomic_write(Path::new(&path), data)
-                .map_err(index_error)?;
+                .map_err(format_error)?;
         }
         let documents_count = input.count()?;
+        // Each document entry stores at least row (8B) + length (8B) + term count (4B).
+        if documents_count > input.remaining() / 20 {
+            return Err(Error::format(
+                "full-text index document count exceeds payload",
+            ));
+        }
         let mut documents = Vec::with_capacity(documents_count);
         let mut term_ids = HashMap::new();
         for _ in 0..documents_count {
             let row = input.u64()?;
             let length = input.u64()?;
             let terms_count = input.count()?;
+            // Each term entry stores at least a 4-byte string length and a 4-byte frequency.
+            if terms_count > input.remaining() / 8 {
+                return Err(Error::format("full-text index term count exceeds payload"));
+            }
             let mut terms = Vec::with_capacity(terms_count);
             for _ in 0..terms_count {
                 let term = input.text()?.to_owned();
@@ -524,6 +545,10 @@ struct Input<'a> {
 }
 
 impl Input<'_> {
+    fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.at)
+    }
+
     fn take(&mut self, len: usize) -> Result<&[u8]> {
         let end = self
             .at

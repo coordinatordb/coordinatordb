@@ -1851,6 +1851,7 @@ impl NodeTransport for NativeNodeTransport {
             conn: Some(conn),
             timeout: endpoint_timeout(endpoint),
             label: format!("{} ({})", endpoint.id, endpoint.address),
+            broken: false,
         }))
     }
 
@@ -2198,6 +2199,7 @@ impl NodeTransport for NativeNodeTransport {
             conn: Some(conn),
             timeout: endpoint_timeout(endpoint),
             label: format!("{} ({})", endpoint.id, endpoint.address),
+            broken: false,
         }))
     }
 
@@ -3239,6 +3241,8 @@ struct NativeInsertStream {
     conn: Option<NativeNodeConn>,
     timeout: Duration,
     label: String,
+    /** Set if any `send_chunk` call failed, preventing returning a desynchronized socket to the pool. */
+    broken: bool,
 }
 
 impl RemoteInsertStream for NativeInsertStream {
@@ -3249,8 +3253,13 @@ impl RemoteInsertStream for NativeInsertStream {
                 "remote insert stream already closed",
             )
         })?;
-        self.runtime
-            .block_on(conn.send_insert_data_async(data, self.timeout, &self.label))
+        let res =
+            self.runtime
+                .block_on(conn.send_insert_data_async(data, self.timeout, &self.label));
+        if res.is_err() {
+            self.broken = true;
+        }
+        res
     }
 
     fn finish(mut self: Box<Self>) -> Result<(), Error> {
@@ -3260,6 +3269,15 @@ impl RemoteInsertStream for NativeInsertStream {
                 "remote insert stream already closed",
             )
         })?;
+        if self.broken || conn.last_transport_broken {
+            return Err(Error::new(
+                ErrorCode::IoError,
+                format!(
+                    "node {} insert stream cannot finish after prior write error",
+                    self.label
+                ),
+            ));
+        }
         match self
             .runtime
             .block_on(conn.finish_insert_async(self.timeout, &self.label))
@@ -3269,7 +3287,7 @@ impl RemoteInsertStream for NativeInsertStream {
                 Ok(())
             }
             Err(err) => {
-                if !is_transport_error(&err) {
+                if !conn.last_transport_broken {
                     self.pool.checkin(conn);
                 }
                 Err(err)
@@ -3592,6 +3610,42 @@ impl NativeNodeConn {
         }
     }
 
+    /** Unpack a `STATUS_OK` / `STATUS_ERROR` frame, marking the socket unusable on framing/status corruption. */
+    fn unpack_status<'a>(&mut self, frame: &'a [u8], label: &str) -> Result<&'a [u8], Error> {
+        let Some((&status, body)) = frame.split_first() else {
+            self.last_transport_broken = true;
+            return Err(Error::new(
+                ErrorCode::ProtocolError,
+                format!("node {label} sent an empty response frame"),
+            ));
+        };
+        match status {
+            STATUS_OK => Ok(body),
+            STATUS_ERROR => {
+                let err = decode_status_error(body, label);
+                if err.error_code() == ErrorCode::ProtocolError && decode_error(body).is_none() {
+                    self.last_transport_broken = true;
+                }
+                Err(err)
+            }
+            other => {
+                self.last_transport_broken = true;
+                Err(Error::new(
+                    ErrorCode::ProtocolError,
+                    format!("node {label} sent unknown response status {other}"),
+                ))
+            }
+        }
+    }
+
+    /** Mark the connection unusable if a peer response failed protocol decoding (not a clean `STATUS_ERROR`). */
+    fn guard_wire_decode<T>(&mut self, frame: &[u8], res: Result<T, Error>) -> Result<T, Error> {
+        if res.is_err() && frame.first().copied() != Some(STATUS_ERROR) {
+            self.last_transport_broken = true;
+        }
+        res
+    }
+
     async fn probe_status_async(
         &mut self,
         endpoint: &NodeEndpoint,
@@ -3611,13 +3665,14 @@ impl NativeNodeConn {
                 "closed the connection during status probe",
             )
             .await?;
-        let body = unpack_status(&frame, &label)?;
-        let payload = decode_node_status(body).ok_or_else(|| {
-            Error::new(
+        let body = self.unpack_status(&frame, &label)?;
+        let Some(payload) = decode_node_status(body) else {
+            self.last_transport_broken = true;
+            return Err(Error::new(
                 ErrorCode::ProtocolError,
                 format!("node {label} sent an invalid node status response"),
-            )
-        })?;
+            ));
+        };
         let mut epoch = 0u64;
         let mut applied_lsn = 0u64;
         let mut lag_ms = 0u64;
@@ -3697,13 +3752,14 @@ impl NativeNodeConn {
                 "closed the connection during query",
             )
             .await?;
-        let body = unpack_status(&frame, &label)?;
-        let decoded = decode_result(body).ok_or_else(|| {
-            Error::new(
+        let body = self.unpack_status(&frame, &label)?;
+        let Some(decoded) = decode_result(body) else {
+            self.last_transport_broken = true;
+            return Err(Error::new(
                 ErrorCode::ProtocolError,
                 format!("node {label} sent an invalid query result"),
-            )
-        })?;
+            ));
+        };
         let columns: Vec<String> = decoded.columns.iter().map(|s| (*s).to_owned()).collect();
         let types = decoded.types.clone();
         let mut rows = Vec::with_capacity(decoded.row_count);
@@ -3747,23 +3803,31 @@ impl NativeNodeConn {
             )
             .await?;
         let Some((&status, body)) = frame.split_first() else {
+            self.last_transport_broken = true;
             return Err(Error::new(
                 ErrorCode::ProtocolError,
                 format!("node {label} sent an empty stream header"),
             ));
         };
         match status {
-            STATUS_STREAM_HEADER => decode_stream_header(body).ok_or_else(|| {
-                Error::new(
-                    ErrorCode::ProtocolError,
-                    format!("node {label} sent an invalid stream header"),
-                )
-            }),
+            STATUS_STREAM_HEADER => match decode_stream_header(body) {
+                Some(header) => Ok(header),
+                None => {
+                    self.last_transport_broken = true;
+                    Err(Error::new(
+                        ErrorCode::ProtocolError,
+                        format!("node {label} sent an invalid stream header"),
+                    ))
+                }
+            },
             STATUS_ERROR => Err(decode_status_error(body, &label)),
-            other => Err(Error::new(
-                ErrorCode::ProtocolError,
-                format!("node {label} sent unexpected stream header status {other}"),
-            )),
+            other => {
+                self.last_transport_broken = true;
+                Err(Error::new(
+                    ErrorCode::ProtocolError,
+                    format!("node {label} sent unexpected stream header status {other}"),
+                ))
+            }
         }
     }
 
@@ -3819,7 +3883,7 @@ impl NativeNodeConn {
                 "closed the connection during INSERT",
             )
             .await?;
-        let _ = unpack_status(&frame, label)?;
+        let _ = self.unpack_status(&frame, label)?;
         Ok(())
     }
 
@@ -3845,13 +3909,15 @@ impl NativeNodeConn {
                 "closed connection during table stats",
             )
             .await?;
-        let body = unpack_status(&frame, &label)?;
-        decode_table_stats(body).ok_or_else(|| {
-            Error::new(
+        let body = self.unpack_status(&frame, &label)?;
+        let Some(stats) = decode_table_stats(body) else {
+            self.last_transport_broken = true;
+            return Err(Error::new(
                 ErrorCode::ProtocolError,
                 format!("node {label} sent invalid table stats payload"),
-            )
-        })
+            ));
+        };
+        Ok(stats)
     }
 
     async fn shuffle_prepare_async(
@@ -3875,7 +3941,7 @@ impl NativeNodeConn {
                 "closed connection during shuffle prepare",
             )
             .await?;
-        let _ = unpack_status(&frame, &label)?;
+        let _ = self.unpack_status(&frame, &label)?;
         Ok(())
     }
 
@@ -3900,7 +3966,7 @@ impl NativeNodeConn {
                 "closed connection during DAG stage scatter",
             )
             .await?;
-        let _ = unpack_status(&frame, &label)?;
+        let _ = self.unpack_status(&frame, &label)?;
         Ok(())
     }
 
@@ -3932,7 +3998,7 @@ impl NativeNodeConn {
                 "closed connection during shuffle push",
             )
             .await?;
-        let _ = unpack_status(&frame, label)?;
+        let _ = self.unpack_status(&frame, label)?;
         Ok(())
     }
 
@@ -3964,7 +4030,7 @@ impl NativeNodeConn {
                 "closed connection during shuffle EOF",
             )
             .await?;
-        let _ = unpack_status(&frame, label)?;
+        let _ = self.unpack_status(&frame, label)?;
         Ok(())
     }
 
@@ -3990,23 +4056,31 @@ impl NativeNodeConn {
             )
             .await?;
         let Some((&status, body)) = frame.split_first() else {
+            self.last_transport_broken = true;
             return Err(Error::new(
                 ErrorCode::ProtocolError,
                 format!("node {label} sent empty DAG stage stream header"),
             ));
         };
         match status {
-            STATUS_STREAM_HEADER => decode_stream_header(body).ok_or_else(|| {
-                Error::new(
-                    ErrorCode::ProtocolError,
-                    format!("node {label} sent invalid DAG stage stream header"),
-                )
-            }),
+            STATUS_STREAM_HEADER => match decode_stream_header(body) {
+                Some(header) => Ok(header),
+                None => {
+                    self.last_transport_broken = true;
+                    Err(Error::new(
+                        ErrorCode::ProtocolError,
+                        format!("node {label} sent invalid DAG stage stream header"),
+                    ))
+                }
+            },
             STATUS_ERROR => Err(decode_status_error(body, &label)),
-            other => Err(Error::new(
-                ErrorCode::ProtocolError,
-                format!("node {label} sent unexpected DAG stage stream status {other}"),
-            )),
+            other => {
+                self.last_transport_broken = true;
+                Err(Error::new(
+                    ErrorCode::ProtocolError,
+                    format!("node {label} sent unexpected DAG stage stream status {other}"),
+                ))
+            }
         }
     }
 
@@ -4032,7 +4106,7 @@ impl NativeNodeConn {
                 "closed connection during shuffle abort",
             )
             .await?;
-        let _ = unpack_status(&frame, &label)?;
+        let _ = self.unpack_status(&frame, &label)?;
         Ok(())
     }
 
@@ -4067,7 +4141,7 @@ impl NativeNodeConn {
                 "closed connection during tx begin",
             )
             .await?;
-        let _ = unpack_status(&frame, &label)?;
+        let _ = self.unpack_status(&frame, &label)?;
         Ok(())
     }
 
@@ -4102,13 +4176,14 @@ impl NativeNodeConn {
                 "closed connection during tx query",
             )
             .await?;
-        let body = unpack_status(&frame, &label)?;
-        let decoded = decode_result(body).ok_or_else(|| {
-            Error::new(
+        let body = self.unpack_status(&frame, &label)?;
+        let Some(decoded) = decode_result(body) else {
+            self.last_transport_broken = true;
+            return Err(Error::new(
                 ErrorCode::ProtocolError,
                 format!("node {label} sent invalid tx query result"),
-            )
-        })?;
+            ));
+        };
         let columns: Vec<String> = decoded.columns.iter().map(|s| (*s).to_owned()).collect();
         let types = decoded.types.clone();
         let mut rows = Vec::with_capacity(decoded.row_count);
@@ -4156,23 +4231,31 @@ impl NativeNodeConn {
             )
             .await?;
         let Some((&status, body)) = frame.split_first() else {
+            self.last_transport_broken = true;
             return Err(Error::new(
                 ErrorCode::ProtocolError,
                 format!("node {label} sent empty tx query stream header"),
             ));
         };
         match status {
-            STATUS_STREAM_HEADER => decode_stream_header(body).ok_or_else(|| {
-                Error::new(
-                    ErrorCode::ProtocolError,
-                    format!("node {label} sent invalid tx query stream header"),
-                )
-            }),
+            STATUS_STREAM_HEADER => match decode_stream_header(body) {
+                Some(header) => Ok(header),
+                None => {
+                    self.last_transport_broken = true;
+                    Err(Error::new(
+                        ErrorCode::ProtocolError,
+                        format!("node {label} sent invalid tx query stream header"),
+                    ))
+                }
+            },
             STATUS_ERROR => Err(decode_status_error(body, &label)),
-            other => Err(Error::new(
-                ErrorCode::ProtocolError,
-                format!("node {label} sent unexpected tx query stream status {other}"),
-            )),
+            other => {
+                self.last_transport_broken = true;
+                Err(Error::new(
+                    ErrorCode::ProtocolError,
+                    format!("node {label} sent unexpected tx query stream status {other}"),
+                ))
+            }
         }
     }
 
@@ -4225,7 +4308,7 @@ impl NativeNodeConn {
                 "closed connection during tx savepoint",
             )
             .await?;
-        let _ = unpack_status(&frame, &label)?;
+        let _ = self.unpack_status(&frame, &label)?;
         Ok(())
     }
 
@@ -4251,7 +4334,8 @@ impl NativeNodeConn {
                 "closed connection during tx prepare",
             )
             .await?;
-        decode_tx_prepare_response(&frame)
+        let res = decode_tx_prepare_response(&frame);
+        self.guard_wire_decode(&frame, res)
     }
 
     async fn tx_commit_async(
@@ -4275,7 +4359,7 @@ impl NativeNodeConn {
                 "closed connection during tx commit",
             )
             .await?;
-        let _ = unpack_status(&frame, &label)?;
+        let _ = self.unpack_status(&frame, &label)?;
         Ok(())
     }
 
@@ -4296,7 +4380,7 @@ impl NativeNodeConn {
                 "closed connection during tx abort",
             )
             .await?;
-        let _ = unpack_status(&frame, &label)?;
+        let _ = self.unpack_status(&frame, &label)?;
         Ok(())
     }
 
@@ -4324,7 +4408,8 @@ impl NativeNodeConn {
                 "closed connection during shard backup",
             )
             .await?;
-        decode_backup_shard_response(&frame)
+        let res = decode_backup_shard_response(&frame);
+        self.guard_wire_decode(&frame, res)
     }
 
     async fn restore_shard_async(
@@ -4349,7 +4434,8 @@ impl NativeNodeConn {
                 "closed connection during shard restore",
             )
             .await?;
-        decode_restore_shard_response(&frame)
+        let res = decode_restore_shard_response(&frame);
+        self.guard_wire_decode(&frame, res)
     }
 
     async fn kill_backup_async(
@@ -4373,7 +4459,8 @@ impl NativeNodeConn {
                 "closed connection during kill backup",
             )
             .await?;
-        decode_kill_backup_response(&frame)
+        let res = decode_kill_backup_response(&frame);
+        self.guard_wire_decode(&frame, res)
     }
 }
 

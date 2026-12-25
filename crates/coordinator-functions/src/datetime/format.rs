@@ -16,8 +16,11 @@ pub(super) fn register(reg: &mut FunctionRegistry) {
 }
 
 fn format_date_time(call: &Call, args: &[DataType]) -> Result<(Body, DataType)> {
-    if !args[0].is_date_or_date_time() || !args[1].is_string_or_fixed_string() {
+    if !args[0].is_date_or_date_time() {
         return Err(crate::signature::illegal_argument(&call.name, 0, &args[0]));
+    }
+    if !args[1].is_string_or_fixed_string() {
+        return Err(crate::signature::illegal_argument(&call.name, 1, &args[1]));
     }
     let dynamic_zone = args.len() == 3 && call.constant(2).is_none();
     if dynamic_zone && !args[2].is_string_or_fixed_string() {

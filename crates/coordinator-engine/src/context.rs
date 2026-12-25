@@ -767,7 +767,7 @@ impl ServerContext {
         // Gather all user tables, views, MVs, and sequences across all user databases.
         let seq_store = SequenceStateStore::of(self.shared.files.as_ref());
         let mut raw_tables: Vec<(String, &TableDef)> = Vec::new();
-        let mut raw_views: Vec<(String, String)> = Vec::new();
+        let mut raw_views: Vec<RawViewEntry> = Vec::new();
         let mut raw_mvs: Vec<(String, &coordinator_catalog::MaterializedViewDef)> = Vec::new();
         for db in snap.databases() {
             if db.temporary
@@ -806,16 +806,23 @@ impl ServerContext {
                 let home = |_t: &str| -> Result<Option<String>> { Ok(Some(db.name.clone())) };
                 let mut sql =
                     view_create_query(Some(&db.name), view, None, &home, Layout::OneLine)?;
+                let mut deps = Vec::new();
                 if let Ok(parsed) = coordinator_sql::parse(&sql)
                     && let Some(coordinator_sql::Statement::CreateView(cv)) =
                         parsed.statements.first()
                 {
                     let mut cv = (**cv).clone();
+                    deps = coordinator_sql::collect_select_table_refs(&cv.select, &db.name);
                     cv.if_not_exists = true;
                     cv.uuid = Some(view.uuid);
                     sql = coordinator_sql::format_create_view(&cv, None, Layout::OneLine);
                 }
-                raw_views.push((db.name.clone(), sql));
+                raw_views.push(RawViewEntry {
+                    db: db.name.clone(),
+                    name: view.name.clone(),
+                    deps,
+                    sql,
+                });
             }
             for mv in snap.materialized_views_in(db.id)? {
                 raw_mvs.push((db.name.clone(), mv));
@@ -863,8 +870,8 @@ impl ServerContext {
             }
         }
 
-        // Emit materialized views in dependency order before regular views so chained MVs
-        // and views reading from MVs replay cleanly regardless of alphabetical order.
+        // Emit materialized views in dependency order before regular views (also topologically
+        // sorted by view-on-view references) so chained MVs and stacked views replay cleanly.
         for (db_name, mv) in topo_sort_mvs(raw_mvs) {
             let mut ast = coordinator_catalog::parse_mv(mv)?;
             ast.name = coordinator_sql::QualifiedName {
@@ -879,7 +886,7 @@ impl ServerContext {
             let sql = coordinator_sql::format_create_materialized_view(&ast, None, Layout::OneLine);
             export.views.push((db_name, sql));
         }
-        export.views.extend(raw_views);
+        export.views.extend(topo_sort_views(raw_views));
         export.views.extend(table_udfs);
 
         let ordered = topo_sort_tables(raw_tables);
@@ -986,37 +993,46 @@ impl ServerContext {
                 ));
             }
         }
-        for (db, _) in &export.views {
+        // Drop regular views, then materialized views in reverse dependency order, then dictionaries.
+        {
             let temp = coordinator_catalog::TemporaryCatalog::default();
             let snap = self.shared.catalog.snapshot(DatabaseId::DEFAULT, &temp);
-            if let Some(db_id) = snap.db_of_schema(db)? {
-                for mv in snap.materialized_views_in(db_id)? {
-                    let _ = engine.run_program(&format!(
-                        "DROP MATERIALIZED VIEW IF EXISTS {}.{} SYNC",
-                        quote_identifier(db),
-                        quote_identifier(&mv.name)
-                    ));
-                }
-                for view in snap.views_in(db_id)? {
-                    let _ = engine.run_program(&format!(
-                        "DROP VIEW IF EXISTS {}.{}",
-                        quote_identifier(db),
-                        quote_identifier(&view.name)
-                    ));
+            let mut all_mvs: Vec<(String, &coordinator_catalog::MaterializedViewDef)> = Vec::new();
+            let mut all_views: Vec<(String, String)> = Vec::new();
+            let mut all_dicts: Vec<(String, String)> = Vec::new();
+            for db in &export.databases {
+                if let Some(db_id) = snap.db_of_schema(db)? {
+                    for view in snap.views_in(db_id)? {
+                        all_views.push((db.clone(), view.name.clone()));
+                    }
+                    for mv in snap.materialized_views_in(db_id)? {
+                        all_mvs.push((db.clone(), mv));
+                    }
+                    for dict in snap.dictionaries_in(db_id)? {
+                        all_dicts.push((db.clone(), dict.name.clone()));
+                    }
                 }
             }
-        }
-        for (db, _) in &export.dictionaries {
-            let temp = coordinator_catalog::TemporaryCatalog::default();
-            let snap = self.shared.catalog.snapshot(DatabaseId::DEFAULT, &temp);
-            if let Some(db_id) = snap.db_of_schema(db)? {
-                for dict in snap.dictionaries_in(db_id)? {
-                    let _ = engine.run_program(&format!(
-                        "DROP DICTIONARY IF EXISTS {}.{}",
-                        quote_identifier(db),
-                        quote_identifier(&dict.name)
-                    ));
-                }
+            for (db, name) in all_views {
+                let _ = engine.run_program(&format!(
+                    "DROP VIEW IF EXISTS {}.{}",
+                    quote_identifier(&db),
+                    quote_identifier(&name)
+                ));
+            }
+            for (db, mv) in topo_sort_mvs(all_mvs).into_iter().rev() {
+                let _ = engine.run_program(&format!(
+                    "DROP MATERIALIZED VIEW IF EXISTS {}.{} SYNC",
+                    quote_identifier(&db),
+                    quote_identifier(&mv.name)
+                ));
+            }
+            for (db, name) in all_dicts {
+                let _ = engine.run_program(&format!(
+                    "DROP DICTIONARY IF EXISTS {}.{}",
+                    quote_identifier(&db),
+                    quote_identifier(&name)
+                ));
             }
         }
         // Drop tables in reverse topological order (FK children before parents).
@@ -1245,12 +1261,15 @@ impl ServerContext {
         committed: bool,
     ) -> Result<()> {
         let files = self.shared.files.as_ref();
-        let tx_log = coordinator_files::TxCommitLog::of(files);
-        tx_log.resolve_in_doubt_tx(files, gtx_id, local_tx_id, committed, true)?;
         let ctx = coordinator_storage::ReadCtx::new(&self.shared.files);
+        // Apply or abort every storage engine's prepared state BEFORE marking `gtx_id`
+        // resolved in `tx_commit.log`, so an error or crash mid-reconciliation keeps the
+        // transaction in `in_doubt_distributed_txs()` for safe idempotent retry.
         for engine in self.shared.registry.engines() {
             let _ = engine.reconcile_prepared_tx(ctx, local_tx_id, committed)?;
         }
+        let tx_log = coordinator_files::TxCommitLog::of(files);
+        tx_log.resolve_in_doubt_tx(files, gtx_id, local_tx_id, committed, true)?;
         Ok(())
     }
 }
@@ -1348,6 +1367,57 @@ pub(crate) fn topo_sort_mvs<'a>(
             }
             visited.insert(key.clone());
             ordered.push((db.clone(), *mv));
+        }
+        visiting.remove(key);
+    }
+
+    for key in by_name.keys() {
+        visit(key, &by_name, &mut visited, &mut visiting, &mut ordered);
+    }
+    ordered
+}
+
+struct RawViewEntry {
+    db: String,
+    name: String,
+    deps: Vec<(String, String)>,
+    sql: String,
+}
+
+fn topo_sort_views(views: Vec<RawViewEntry>) -> Vec<(String, String)> {
+    let by_name: BTreeMap<(String, String), RawViewEntry> = views
+        .into_iter()
+        .map(|entry| {
+            let key = (
+                entry.db.to_ascii_lowercase(),
+                entry.name.to_ascii_lowercase(),
+            );
+            (key, entry)
+        })
+        .collect();
+    let mut visited = HashSet::new();
+    let mut visiting = HashSet::new();
+    let mut ordered = Vec::with_capacity(by_name.len());
+
+    fn visit(
+        key: &(String, String),
+        by_name: &BTreeMap<(String, String), RawViewEntry>,
+        visited: &mut HashSet<(String, String)>,
+        visiting: &mut HashSet<(String, String)>,
+        ordered: &mut Vec<(String, String)>,
+    ) {
+        if visited.contains(key) || !visiting.insert(key.clone()) {
+            return;
+        }
+        if let Some(entry) = by_name.get(key) {
+            for (dep_db, dep_name) in &entry.deps {
+                let dep_key = (dep_db.to_ascii_lowercase(), dep_name.to_ascii_lowercase());
+                if &dep_key != key && by_name.contains_key(&dep_key) {
+                    visit(&dep_key, by_name, visited, visiting, ordered);
+                }
+            }
+            visited.insert(key.clone());
+            ordered.push((entry.db.clone(), entry.sql.clone()));
         }
         visiting.remove(key);
     }

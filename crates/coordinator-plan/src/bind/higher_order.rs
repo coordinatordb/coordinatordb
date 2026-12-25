@@ -125,6 +125,14 @@ impl LambdaBinder for CallBinder<'_, '_, '_, '_, '_> {
                 ),
             ));
         }
+        for (i, param) in parameters.iter().enumerate() {
+            if parameters[..i].iter().any(|prev| prev == param) {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    format!("Duplicate lambda parameter {param}"),
+                ));
+            }
+        }
         let base = self.scope.outer_row_width_for_child();
         let columns = parameters
             .iter()

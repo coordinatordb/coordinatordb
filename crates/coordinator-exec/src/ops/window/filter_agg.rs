@@ -18,7 +18,7 @@ use super::lag_filter_agg::{
 };
 use super::projected::{WholeWinFunc, classify_whole_func};
 use super::rank_filter_agg::try_partition_rank_filter_aggregate;
-use super::{NO_OUTER, is_repeatable_parallel_scan};
+use super::{NO_OUTER, dense_window_aggregate_supported, is_repeatable_parallel_scan};
 
 /**
  * Two-pass streaming parallel execution for order-insensitive `Aggregate` over
@@ -36,10 +36,13 @@ pub(in crate::ops) fn try_block_window_filter_aggregate<'e>(
 ) -> Result<Option<Box<dyn BlockCursor + 'e>>> {
     if aggregate.phase != coordinator_plan::AggregatePhase::Single
         || !aggregate.grouping_sets.is_empty()
-        || aggregate
-            .aggregates
-            .iter()
-            .any(|call| !call.order_by.is_empty())
+        || !dense_window_aggregate_supported(aggregate)
+        || !aggregate.group_by.iter().all(runs_anywhere)
+        || aggregate.aggregates.iter().any(|call| {
+            !call.order_by.is_empty()
+                || !call.args.iter().all(runs_anywhere)
+                || call.filter.as_ref().is_some_and(|f| !runs_anywhere(f))
+        })
     {
         return Ok(None);
     }
@@ -1019,16 +1022,15 @@ impl<'e> ParallelWholeWindowFilterAggCursor<'e> {
                         if total.has_num[i] {
                             Value::Float64(total.mins[i])
                         } else {
-                            let mut acc = call.bound.kernel.new_accumulator();
-                            acc.finalize(&mut eval_ctx)?
+                            // `total.matched > 0` with no non-NaN value means every matched row was NaN.
+                            Value::Float64(f64::NAN)
                         }
                     }
                     FusedWholeAggOp::Max(_) => {
                         if total.has_num[i] {
                             Value::Float64(total.maxs[i])
                         } else {
-                            let mut acc = call.bound.kernel.new_accumulator();
-                            acc.finalize(&mut eval_ctx)?
+                            Value::Float64(f64::NAN)
                         }
                     }
                 }

@@ -512,7 +512,15 @@ impl SqlEngine {
                 ),
             ));
         }
-        let evaluated = self.eval_execute_args(args, &QueryParams::empty())?;
+        self.session.end_statement();
+        self.session.pin_snapshot();
+        self.refresh_snapshot();
+        self.rt.set_current_database(&self.current_name);
+        let evaluated = self.eval_execute_args(args, &QueryParams::empty());
+        self.session.abort_statement();
+        self.session.end_statement();
+        self.session.unpin_snapshot();
+        let evaluated = evaluated?;
         let params = QueryParams::positional_typed(evaluated).with_declared_types(declared_types);
         format_substituted_statement(&statement, &source, &params)
     }
@@ -667,7 +675,7 @@ fn value_to_sql_expr(value: &Value, ty: &DataType) -> Expr {
             }
         };
     }
-    if let DataType::Nullable(inner) = ty {
+    if let DataType::Nullable(inner) | DataType::LowCardinality(inner) = ty {
         return Expr::Cast {
             expr: Box::new(value_to_sql_expr(value, inner)),
             type_name: ty.to_string(),
@@ -678,6 +686,75 @@ fn value_to_sql_expr(value: &Value, ty: &DataType) -> Expr {
             Ok(text) => Expr::Literal(Literal::Text(text.to_owned())),
             Err(_) => Expr::Literal(Literal::Blob(bytes.to_vec())),
         },
+        (DataType::FixedString(_), Value::String(bytes)) => {
+            let lit = match std::str::from_utf8(bytes) {
+                Ok(text) => Expr::Literal(Literal::Text(text.to_owned())),
+                Err(_) => Expr::Literal(Literal::Blob(bytes.to_vec())),
+            };
+            Expr::Cast {
+                expr: Box::new(lit),
+                type_name: ty.to_string(),
+            }
+        }
+        (DataType::Array(elem), Value::Array(items)) => {
+            let exprs = items
+                .iter()
+                .map(|item| value_to_sql_expr(item, elem))
+                .collect();
+            Expr::Cast {
+                expr: Box::new(Expr::Array(exprs)),
+                type_name: ty.to_string(),
+            }
+        }
+        (DataType::Tuple(def), Value::Tuple(items)) if items.len() == def.elements.len() => {
+            let args = items
+                .iter()
+                .zip(def.elements.iter())
+                .map(|(item, elem_ty)| value_to_sql_expr(item, elem_ty))
+                .collect();
+            Expr::Cast {
+                expr: Box::new(Expr::Function {
+                    name: "tuple".to_owned(),
+                    params: Vec::new(),
+                    distinct: false,
+                    args: FunctionArgs::List(args),
+                    order_by: Vec::new(),
+                    within_group: false,
+                    null_treatment: None,
+                    filter: None,
+                    over: None,
+                }),
+                type_name: ty.to_string(),
+            }
+        }
+        (DataType::Map(def), Value::Map(entries)) => {
+            // `CAST(String AS Map(...))` is unsupported, so build the map directly via `map(...)`
+            // (or `[]` when empty) and cast to the exact target `Map(K, V)` type.
+            let inner = if entries.is_empty() {
+                Expr::Array(Vec::new())
+            } else {
+                let mut args = Vec::with_capacity(entries.len() * 2);
+                for (k, v) in entries {
+                    args.push(value_to_sql_expr(k, &def.key));
+                    args.push(value_to_sql_expr(v, &def.value));
+                }
+                Expr::Function {
+                    name: "map".to_owned(),
+                    params: Vec::new(),
+                    distinct: false,
+                    args: FunctionArgs::List(args),
+                    order_by: Vec::new(),
+                    within_group: false,
+                    null_treatment: None,
+                    filter: None,
+                    over: None,
+                }
+            };
+            Expr::Cast {
+                expr: Box::new(inner),
+                type_name: ty.to_string(),
+            }
+        }
         (DataType::Bool, Value::UInt64(v)) => Expr::Literal(if *v == 0 {
             Literal::False
         } else {
@@ -754,6 +831,11 @@ fn scan_statement(stmt: &Statement, out: &mut ParamScan) -> Result<()> {
             if let Some(with) = &insert.with {
                 for cte in &with.ctes {
                     scan_select(&cte.select, out)?;
+                }
+            }
+            if let coordinator_sql::InsertTarget::Function { args, .. } = &insert.target {
+                for arg in args {
+                    scan_table_function_arg(arg, out)?;
                 }
             }
             match &insert.source {
@@ -1330,6 +1412,11 @@ fn substitute_statement(stmt: &mut Statement, params: &QueryParams) -> Result<()
             if let Some(with) = &mut insert.with {
                 for cte in &mut with.ctes {
                     substitute_select(&mut cte.select, params)?;
+                }
+            }
+            if let coordinator_sql::InsertTarget::Function { args, .. } = &mut insert.target {
+                for arg in args {
+                    substitute_table_function_arg(arg, params)?;
                 }
             }
             match &mut insert.source {

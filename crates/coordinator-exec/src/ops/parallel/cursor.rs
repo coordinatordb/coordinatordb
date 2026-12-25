@@ -418,6 +418,7 @@ impl<'e> ParallelCursor<'e> {
             exchange: Mutex::new(Exchange {
                 base: 0,
                 slots: VecDeque::new(),
+                fatal_error: None,
             }),
             space: Condvar::new(),
             ready: Condvar::new(),
@@ -1294,6 +1295,12 @@ impl RowsStream {
                 exchange.base += 1;
                 shared.space.notify_all();
                 continue;
+            }
+            if let Some(e) = exchange.fatal_error.take() {
+                self.done = true;
+                drop(exchange);
+                shared.stop();
+                return Err(e);
             }
             exchange = shared
                 .ready

@@ -1427,7 +1427,7 @@ fn extract_error_query_hint(
 fn worker_log_fields(work: &RequestWork) -> (String, &'static str) {
     let logged = match work {
         RequestWork::Query { sql, .. } | RequestWork::Transaction { sql } => {
-            sql.trim_end().to_owned()
+            coordinator_sql::redact_sql_secrets(sql.trim_end()).into_owned()
         }
         RequestWork::Insert { prefix, format } => format!("{prefix} FORMAT {format}"),
     };

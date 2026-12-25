@@ -624,7 +624,8 @@ fn compile_sql_udaf_parts(
 
         let mut merge_bound = bind_udaf_merge(ctx, &merge_param_names, merge_body, &state_ty)?;
         for _ in 0..MAX_UDAF_STATE_ITERS {
-            let next_ty = widen_state_type(&state_ty, &merge_bound.ty)?;
+            let after_step = widen_state_type(&state_ty, &step_bound.ty)?;
+            let next_ty = widen_state_type(&after_step, &merge_bound.ty)?;
             if next_ty == state_ty {
                 break;
             }
@@ -1304,8 +1305,10 @@ fn collect_body_called_functions(body: &SelectBody, out: &mut BTreeSet<String>) 
                 where_clause,
                 group_by,
                 having,
+                windows,
                 qualify,
                 order_by,
+                interpolate,
                 limit_by,
                 limit,
                 ..
@@ -1342,11 +1345,35 @@ fn collect_body_called_functions(body: &SelectBody, out: &mut BTreeSet<String>) 
                 if let Some(h) = having {
                     collect_called_functions(h, out);
                 }
+                for (_, spec) in windows {
+                    collect_window_spec_called_functions(spec, out);
+                }
                 if let Some(q) = qualify {
                     collect_called_functions(q, out);
                 }
                 for term in order_by {
                     collect_called_functions(&term.expr, out);
+                    if let Some(fill) = &term.with_fill {
+                        if let Some(e) = &fill.from {
+                            collect_called_functions(e, out);
+                        }
+                        if let Some(e) = &fill.to {
+                            collect_called_functions(e, out);
+                        }
+                        if let Some(e) = &fill.step {
+                            collect_called_functions(e, out);
+                        }
+                        if let Some(e) = &fill.staleness {
+                            collect_called_functions(e, out);
+                        }
+                    }
+                }
+                if let Some(coordinator_sql::InterpolateClause::Columns(items)) = interpolate {
+                    for item in items {
+                        if let Some(coordinator_sql::InterpolateValue::Expr(e)) = &item.value {
+                            collect_called_functions(e, out);
+                        }
+                    }
                 }
                 if let Some(lb) = limit_by {
                     collect_called_functions(&lb.limit, out);
@@ -1469,21 +1496,7 @@ fn collect_called_functions(expr: &Expr, out: &mut BTreeSet<String>) {
                 collect_called_functions(filter, out);
             }
             if let Some(OverClause::Spec(spec)) = over {
-                for expr in &spec.partition_by {
-                    collect_called_functions(expr, out);
-                }
-                for term in &spec.order_by {
-                    collect_called_functions(&term.expr, out);
-                }
-                if let Some(frame) = &spec.frame {
-                    for bound in std::iter::once(&frame.start).chain(frame.end.iter()) {
-                        if let coordinator_sql::FrameBound::Preceding(e)
-                        | coordinator_sql::FrameBound::Following(e) = bound
-                        {
-                            collect_called_functions(e, out);
-                        }
-                    }
-                }
+                collect_window_spec_called_functions(spec, out);
             }
         }
         Expr::Unary { expr, .. }
@@ -1561,5 +1574,26 @@ fn collect_called_functions(expr: &Expr, out: &mut BTreeSet<String>) {
             collect_select_called_functions(s, out);
         }
         Expr::Literal(_) | Expr::Param(_) | Expr::Default | Expr::Column { .. } => {}
+    }
+}
+
+fn collect_window_spec_called_functions(
+    spec: &coordinator_sql::WindowSpec,
+    out: &mut BTreeSet<String>,
+) {
+    for expr in &spec.partition_by {
+        collect_called_functions(expr, out);
+    }
+    for term in &spec.order_by {
+        collect_called_functions(&term.expr, out);
+    }
+    if let Some(frame) = &spec.frame {
+        for bound in std::iter::once(&frame.start).chain(frame.end.iter()) {
+            if let coordinator_sql::FrameBound::Preceding(e)
+            | coordinator_sql::FrameBound::Following(e) = bound
+            {
+                collect_called_functions(e, out);
+            }
+        }
     }
 }

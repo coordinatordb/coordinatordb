@@ -590,10 +590,19 @@ impl BackupDestinationIO {
                 }
             }
         }
-        Ok(DestinationLockGuard {
+        let guard = DestinationLockGuard {
             dest: Arc::clone(self),
             released: AtomicBool::new(false),
-        })
+        };
+        // Re-check manifest existence after acquiring `.backup.lock` to close the TOCTOU window
+        // where a concurrent backup finished and released its lock right after our pre-check.
+        if self.exists_file(BACKUP_MANIFEST_FILE)? || self.exists_file(CLUSTER_MANIFEST_FILE)? {
+            return Err(Error::new(
+                ErrorCode::BackupAlreadyExists,
+                format!("Backup already exists at {}", self.redacted),
+            ));
+        }
+        Ok(guard)
     }
 
     fn remove_lock_file(&self) {
@@ -967,6 +976,50 @@ impl BackupDestinationIO {
     }
 
     /**
+     * Validate a local `base_backup` candidate file before hardlinking or referencing it in
+     * an incremental backup.
+     *
+     * Enforces that `base_path` has no `..` traversal, resolves inside `<backups><allowed_path>`
+     * or `<backups><allowed_disk>`, does not traverse symlinks, is a regular file, and matches
+     * `expected_size` bytes. Returns the validated canonical path on success, or `None` when the
+     * candidate cannot safely be reused (causing the caller to fall back to a fresh copy).
+     */
+    pub(crate) fn validate_local_base_file(
+        &self,
+        base_path: &Path,
+        expected_size: u64,
+    ) -> Option<PathBuf> {
+        let DestinationBackend::Local { allowed_roots, .. } = &self.inner else {
+            return None;
+        };
+        let resolved = resolve_and_check_local_path(base_path, allowed_roots).ok()?;
+        let raw_meta = fs::symlink_metadata(base_path).ok()?;
+        if raw_meta.file_type().is_symlink() || !raw_meta.is_file() {
+            return None;
+        }
+        for root in allowed_roots {
+            if let Ok(rel) = base_path.strip_prefix(root)
+                && let Some(rel_str) = rel.to_str()
+                && !rel_str.is_empty()
+            {
+                let checked = resolve_local_file_within_root(root, rel_str, false)
+                    .ok()
+                    .flatten()?;
+                let meta = fs::symlink_metadata(&checked).ok()?;
+                if meta.file_type().is_symlink() || !meta.is_file() || meta.len() != expected_size {
+                    return None;
+                }
+                return Some(checked);
+            }
+        }
+        let meta = fs::symlink_metadata(&resolved).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() != expected_size {
+            return None;
+        }
+        Some(resolved)
+    }
+
+    /**
      * Attempt to hardlink `base_abs` into `rel_path` on a local destination.
      * Returns `Ok(true)` on success, `Ok(false)` when cross-device (`EXDEV`) or non-local.
      */
@@ -1075,16 +1128,25 @@ impl BackupDestinationIO {
                 created_root,
                 ..
             } => {
-                for file in tracker.local_files {
+                for file in &tracker.local_files {
                     let _ = fs::remove_file(file);
                 }
                 if created_root.load(Ordering::Acquire) {
                     let _ = fs::remove_dir_all(root_dir);
                 } else {
-                    // Remove empty `data/` subdirectory if we created it inside a pre-existing root.
-                    let data_dir = root_dir.join("data");
-                    if data_dir.is_dir() {
-                        let _ = fs::remove_dir_all(&data_dir);
+                    // Prune only empty directories under `root_dir` that held files created by
+                    // this job; never recursively delete pre-existing contents in `root_dir`.
+                    for file in &tracker.local_files {
+                        let mut dir = file.parent();
+                        while let Some(cur) = dir {
+                            if cur == root_dir || !cur.starts_with(root_dir) {
+                                break;
+                            }
+                            if fs::remove_dir(cur).is_err() {
+                                break;
+                            }
+                            dir = cur.parent();
+                        }
                     }
                 }
             }

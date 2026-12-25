@@ -9,11 +9,12 @@
  * bounded [`InputSpool`] limited by `max_input_temp_file_bytes` and deleted immediately on drop.
  */
 
+use std::collections::VecDeque;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 
 use coordinator_types::{Error, ErrorCode, Result};
@@ -279,11 +280,13 @@ impl Default for ArchiveOpenOptions {
 
 /**
  * Streaming iterator over matched files inside a `.zip`, `.tar`, `.tar.gz`, `.tar.zst`, or `.7z`
- * archive. Dropping the stream cancels the producer thread promptly.
+ * archive. Dropping the stream cancels the producer thread promptly without deadlocking even
+ * if a previously returned sequential [`ArchiveMember`] is still alive.
  */
 pub struct ArchiveStream {
     rx: Receiver<Result<ArchiveMember>>,
     cancel: Arc<AtomicBool>,
+    active_pipe: Arc<Mutex<Option<Arc<ChunkPipe>>>>,
     handle: Option<JoinHandle<()>>,
     done: bool,
 }
@@ -303,11 +306,20 @@ impl ArchiveStream {
     ) -> Result<Self> {
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_worker = Arc::clone(&cancel);
+        let active_pipe: Arc<Mutex<Option<Arc<ChunkPipe>>>> = Arc::new(Mutex::new(None));
+        let active_pipe_worker = Arc::clone(&active_pipe);
         let (tx, rx) = mpsc::sync_channel::<Result<ArchiveMember>>(1);
         let handle = std::thread::Builder::new()
             .name(format!("archive-{}", spec.kind.name()))
             .spawn(move || {
-                let result = run_archive_producer(access, &spec, &options, &cancel_worker, &tx);
+                let result = run_archive_producer(
+                    access,
+                    &spec,
+                    &options,
+                    &cancel_worker,
+                    &active_pipe_worker,
+                    &tx,
+                );
                 if let Err(error) = result {
                     let _ = tx.send(Err(error));
                 }
@@ -321,6 +333,7 @@ impl ArchiveStream {
         Ok(Self {
             rx,
             cancel,
+            active_pipe,
             handle: Some(handle),
             done: false,
         })
@@ -347,7 +360,19 @@ impl ArchiveStream {
 
 impl Drop for ArchiveStream {
     fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
+        // Set `cancel` under `active_pipe`'s mutex so a concurrently registered `ChunkPipe`
+        // can never miss cancellation and deadlock `handle.join()` while waiting on a full pipe.
+        let pipe = {
+            let mut slot = self
+                .active_pipe
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            self.cancel.store(true, Ordering::Release);
+            slot.take()
+        };
+        if let Some(pipe) = pipe {
+            pipe.cancel();
+        }
         let (_, dummy) = mpsc::sync_channel(0);
         let _ = std::mem::replace(&mut self.rx, dummy);
         if let Some(handle) = self.handle.take() {
@@ -371,14 +396,15 @@ fn run_archive_producer(
     spec: &ArchiveSpec,
     options: &ArchiveOpenOptions,
     cancel: &Arc<AtomicBool>,
+    active_pipe: &Arc<Mutex<Option<Arc<ChunkPipe>>>>,
     tx: &SyncSender<Result<ArchiveMember>>,
 ) -> Result<()> {
     match spec.kind {
         ArchiveKind::Tar | ArchiveKind::TarGzip | ArchiveKind::TarZstd => {
-            produce_tar(access, spec, options, cancel, tx)
+            produce_tar(access, spec, options, cancel, active_pipe, tx)
         }
-        ArchiveKind::Zip => produce_zip(access, spec, options, cancel, tx),
-        ArchiveKind::SevenZ => produce_sevenz(access, spec, options, cancel, tx),
+        ArchiveKind::Zip => produce_zip(access, spec, options, cancel, active_pipe, tx),
+        ArchiveKind::SevenZ => produce_sevenz(access, spec, options, cancel, active_pipe, tx),
     }
 }
 
@@ -431,6 +457,7 @@ fn stream_reader_to_member(
     reader: &mut dyn Read,
     options: &ArchiveOpenOptions,
     cancel: &Arc<AtomicBool>,
+    active_pipe: &Arc<Mutex<Option<Arc<ChunkPipe>>>>,
     tx: &SyncSender<Result<ArchiveMember>>,
 ) -> Result<bool> {
     if member_needs_random_access(&name, options) {
@@ -450,9 +477,35 @@ fn stream_reader_to_member(
             .is_ok());
     }
 
-    let (chunk_tx, chunk_rx) = mpsc::sync_channel::<Result<Vec<u8>>>(STREAM_CHANNEL_CAPACITY);
+    let pipe = Arc::new(ChunkPipe::new());
+    {
+        let mut slot = active_pipe.lock().unwrap_or_else(PoisonError::into_inner);
+        if cancel.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        *slot = Some(Arc::clone(&pipe));
+    }
+
+    struct ActivePipeGuard<'a> {
+        pipe: Arc<ChunkPipe>,
+        slot: &'a Mutex<Option<Arc<ChunkPipe>>>,
+    }
+    impl Drop for ActivePipeGuard<'_> {
+        fn drop(&mut self) {
+            self.pipe.close_producer();
+            let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
+            if slot.as_ref().is_some_and(|p| Arc::ptr_eq(p, &self.pipe)) {
+                *slot = None;
+            }
+        }
+    }
+    let _pipe_guard = ActivePipeGuard {
+        pipe: Arc::clone(&pipe),
+        slot: active_pipe.as_ref(),
+    };
+
     let member_reader = ChannelReader {
-        rx: chunk_rx,
+        pipe: Arc::clone(&pipe),
         buffer: Vec::new(),
         position: 0,
         done: false,
@@ -470,20 +523,21 @@ fn stream_reader_to_member(
 
     let mut scratch = vec![0u8; STREAM_CHUNK_BYTES];
     loop {
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.load(Ordering::Acquire) {
             return Ok(false);
         }
         match reader.read(&mut scratch) {
             Ok(0) => return Ok(true),
             Ok(read) => {
-                if chunk_tx.send(Ok(scratch[..read].to_vec())).is_err() {
-                    // Consumer dropped this member early (e.g. schema preview or LIMIT).
+                if !pipe.push(Ok(scratch[..read].to_vec())) {
+                    // Consumer dropped this member early (e.g. schema preview or LIMIT) or
+                    // `ArchiveStream` was dropped.
                     return Ok(false);
                 }
             }
             Err(error) => {
                 let err = io_to_decompress_error(error);
-                let _ = chunk_tx.send(Err(err));
+                let _ = pipe.push(Err(err));
                 return Ok(false);
             }
         }
@@ -495,6 +549,7 @@ fn produce_tar(
     spec: &ArchiveSpec,
     options: &ArchiveOpenOptions,
     cancel: &Arc<AtomicBool>,
+    active_pipe: &Arc<Mutex<Option<Arc<ChunkPipe>>>>,
     tx: &SyncSender<Result<ArchiveMember>>,
 ) -> Result<()> {
     let raw_reader: Box<dyn Read + Send> = match access {
@@ -550,7 +605,7 @@ fn produce_tar(
             return Err(multiple_files_error(&spec.outer));
         }
         let size = entry.header().size().ok();
-        if !stream_reader_to_member(name, size, &mut entry, options, cancel, tx)? {
+        if !stream_reader_to_member(name, size, &mut entry, options, cancel, active_pipe, tx)? {
             return Ok(());
         }
     }
@@ -562,6 +617,7 @@ fn produce_zip(
     spec: &ArchiveSpec,
     options: &ArchiveOpenOptions,
     cancel: &Arc<AtomicBool>,
+    active_pipe: &Arc<Mutex<Option<Arc<ChunkPipe>>>>,
     tx: &SyncSender<Result<ArchiveMember>>,
 ) -> Result<()> {
     let seekable = ensure_random_access(access, options, cancel)?;
@@ -622,7 +678,7 @@ fn produce_zip(
                 ),
             )
         })?;
-        if !stream_reader_to_member(name, size, &mut entry, options, cancel, tx)? {
+        if !stream_reader_to_member(name, size, &mut entry, options, cancel, active_pipe, tx)? {
             return Ok(());
         }
     }
@@ -634,6 +690,7 @@ fn produce_sevenz(
     spec: &ArchiveSpec,
     options: &ArchiveOpenOptions,
     cancel: &Arc<AtomicBool>,
+    active_pipe: &Arc<Mutex<Option<Arc<ChunkPipe>>>>,
     tx: &SyncSender<Result<ArchiveMember>>,
 ) -> Result<()> {
     let seekable = ensure_random_access(access, options, cancel)?;
@@ -681,7 +738,7 @@ fn produce_sevenz(
         }
         remaining_matches -= 1;
         let size = Some(entry.size());
-        match stream_reader_to_member(name, size, entry_reader, options, cancel, tx) {
+        match stream_reader_to_member(name, size, entry_reader, options, cancel, active_pipe, tx) {
             Ok(true) => {
                 if remaining_matches == 0 {
                     Ok(EntryDecision::Stop)
@@ -730,11 +787,104 @@ fn io_to_decompress_error(error: io::Error) -> Error {
     )
 }
 
+struct ChunkPipeState {
+    chunks: VecDeque<Result<Vec<u8>>>,
+    producer_closed: bool,
+    consumer_closed: bool,
+    cancelled: bool,
+}
+
+/** Bounded producer-consumer pipe that wakes both sides immediately on cancel or drop. */
+struct ChunkPipe {
+    state: Mutex<ChunkPipeState>,
+    changed: Condvar,
+}
+
+impl ChunkPipe {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(ChunkPipeState {
+                chunks: VecDeque::with_capacity(STREAM_CHANNEL_CAPACITY),
+                producer_closed: false,
+                consumer_closed: false,
+                cancelled: false,
+            }),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn push(&self, item: Result<Vec<u8>>) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        while state.chunks.len() >= STREAM_CHANNEL_CAPACITY
+            && !state.consumer_closed
+            && !state.cancelled
+        {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        if state.consumer_closed || state.cancelled {
+            return false;
+        }
+        state.chunks.push_back(item);
+        drop(state);
+        self.changed.notify_all();
+        true
+    }
+
+    fn pop(&self) -> Option<Result<Vec<u8>>> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(chunk) = state.chunks.pop_front() {
+                drop(state);
+                self.changed.notify_all();
+                return Some(chunk);
+            }
+            if state.producer_closed || state.cancelled {
+                return None;
+            }
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn close_producer(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.producer_closed = true;
+        drop(state);
+        self.changed.notify_all();
+    }
+
+    fn close_consumer(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.consumer_closed = true;
+        state.chunks.clear();
+        drop(state);
+        self.changed.notify_all();
+    }
+
+    fn cancel(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.cancelled = true;
+        drop(state);
+        self.changed.notify_all();
+    }
+}
+
 struct ChannelReader {
-    rx: Receiver<Result<Vec<u8>>>,
+    pipe: Arc<ChunkPipe>,
     buffer: Vec<u8>,
     position: usize,
     done: bool,
+}
+
+impl Drop for ChannelReader {
+    fn drop(&mut self) {
+        self.pipe.close_consumer();
+    }
 }
 
 impl Read for ChannelReader {
@@ -757,16 +907,16 @@ impl Read for ChannelReader {
             if self.done {
                 return Ok(0);
             }
-            match self.rx.recv() {
-                Ok(Ok(chunk)) => {
+            match self.pipe.pop() {
+                Some(Ok(chunk)) => {
                     self.buffer = chunk;
                     self.position = 0;
                 }
-                Ok(Err(error)) => {
+                Some(Err(error)) => {
                     self.done = true;
                     return Err(io::Error::other(error));
                 }
-                Err(_) => {
+                None => {
                     self.done = true;
                     return Ok(0);
                 }

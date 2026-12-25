@@ -361,6 +361,15 @@ pub(crate) fn check_playground_path(
     host: &dyn TableFunctionBindContext,
     requested: &str,
 ) -> Result<()> {
+    let allowed = host.playground_files_namespace();
+    check_playground_path_for_namespace(allowed.as_deref(), requested)
+}
+
+/** Reject private Playground paths outside `allowed` namespace (works on canonicalized paths too). */
+pub(crate) fn check_playground_path_for_namespace(
+    allowed: Option<&str>,
+    requested: &str,
+) -> Result<()> {
     if !is_playground_path(requested) {
         return Ok(());
     }
@@ -369,10 +378,9 @@ pub(crate) fn check_playground_path(
         .filter(|component| !matches!(component, std::path::Component::CurDir));
     components.next();
     let namespace = components.next();
-    let allowed = host.playground_files_namespace();
     if namespace
         .zip(allowed)
-        .is_some_and(|(namespace, allowed)| namespace.as_os_str() == allowed.as_str())
+        .is_some_and(|(namespace, allowed)| namespace.as_os_str() == allowed)
     {
         return Ok(());
     }

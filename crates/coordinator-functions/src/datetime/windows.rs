@@ -220,11 +220,13 @@ fn utc_ns_to_value(
 ) -> Value {
     match target_ty {
         DataType::Date => {
-            let (days, _) = split_seconds(utc_seconds + i64::from(zone.offset_at(utc_seconds)));
+            let (days, _) =
+                split_seconds(utc_seconds.saturating_add(i64::from(zone.offset_at(utc_seconds))));
             Value::UInt64(days.clamp(0, i64::from(u16::MAX)) as u64)
         }
         DataType::Date32 => {
-            let (days, _) = split_seconds(utc_seconds + i64::from(zone.offset_at(utc_seconds)));
+            let (days, _) =
+                split_seconds(utc_seconds.saturating_add(i64::from(zone.offset_at(utc_seconds))));
             Value::Int64(days)
         }
         DataType::DateTime(_) => Value::UInt64(utc_seconds.clamp(0, i64::from(u32::MAX)) as u64),

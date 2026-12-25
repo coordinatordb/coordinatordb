@@ -56,6 +56,7 @@ pub(crate) struct BufferedRangeReader {
     window: Vec<u8>,
     tail_start: u64,
     tail: Vec<u8>,
+    memory: MemoryTracker,
     held: Reservation,
     check: Option<StatementCheck>,
 }
@@ -92,6 +93,7 @@ impl BufferedRangeReader {
             window: Vec::new(),
             tail_start: len,
             tail: Vec::new(),
+            memory: memory.clone(),
             held: Reservation::new(memory),
             check,
         }
@@ -157,19 +159,27 @@ impl Read for BufferedRangeReader {
         let in_tail_zone = self.len > 0 && self.pos >= self.len.saturating_sub(TAIL_PREFETCH_BYTES);
         if in_tail_zone && self.tail.is_empty() {
             let start = self.len.saturating_sub(TAIL_PREFETCH_BYTES);
+            let mut prefetch_held = Reservation::new(&self.memory);
+            prefetch_held
+                .grow(self.len - start)
+                .map_err(io::Error::other)?;
             let bytes = self
                 .source
                 .read_range(start..self.len)
                 .map_err(io::Error::other)?;
             self.tail_start = start;
             self.tail = bytes;
+            drop(prefetch_held);
             self.update_reservation()?;
             return Ok(self.serve_from_cache(buf).unwrap_or(0));
         }
 
-        // Large single read (larger than the read-ahead window): fetch directly to avoid double buffering.
+        // Large single read (larger than the read-ahead window): fetch directly to avoid double
+        // buffering, while reserving the transient response buffer against `MemoryTracker`.
         let want = (buf.len() as u64).min(remaining);
         if want >= READ_AHEAD_BYTES {
+            let mut transient_held = Reservation::new(&self.memory);
+            transient_held.grow(want).map_err(io::Error::other)?;
             let end = self.pos + want;
             let bytes = self
                 .source
@@ -182,12 +192,15 @@ impl Read for BufferedRangeReader {
         }
 
         let end = (self.pos + READ_AHEAD_BYTES.max(want)).min(self.len);
+        let mut fetch_held = Reservation::new(&self.memory);
+        fetch_held.grow(end - self.pos).map_err(io::Error::other)?;
         let bytes = self
             .source
             .read_range(self.pos..end)
             .map_err(io::Error::other)?;
         self.window_start = self.pos;
         self.window = bytes;
+        drop(fetch_held);
         self.update_reservation()?;
         Ok(self.serve_from_cache(buf).unwrap_or(0))
     }
@@ -200,13 +213,13 @@ impl Seek for BufferedRangeReader {
             SeekFrom::End(delta) => (self.len as i128) + (delta as i128),
             SeekFrom::Current(delta) => (self.pos as i128) + (delta as i128),
         };
-        if target < 0 {
-            return Err(io::Error::new(
+        let pos = u64::try_from(target).map_err(|_| {
+            io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "invalid seek to a negative position",
-            ));
-        }
-        self.pos = target as u64;
+                "invalid seek to a negative or overflowing position",
+            )
+        })?;
+        self.pos = pos;
         Ok(self.pos)
     }
 }

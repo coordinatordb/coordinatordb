@@ -1101,6 +1101,7 @@ pub(crate) fn recover(
         let file = files.create(GROUP_FILE)?;
         file.write_all_at(&group_base(), 0)?;
         file.sync()?;
+        files.sync_dir("")?;
     }
     let file = files.open(GROUP_FILE)?;
     let mut header = [0u8; GROUP_BASE as usize];
@@ -1216,12 +1217,25 @@ pub(crate) fn reconcile_prepared_tx(
     let manager = files.caches().get::<ConstraintManager>();
     let _gate = manager.write_owned_timeout(None);
     let mut modified = Vec::new();
-    for (uuid, commit, change) in records {
+    let mut iter = records.into_iter();
+    while let Some((uuid, commit, change)) = iter.next() {
         if let Some(table) = store.existing(uuid) {
             let _lock = table.lock_tx_commit();
-            table.recover_group_change(commit, &change)?;
+            if let Err(err) = table.recover_group_change(commit, &change) {
+                let mut remaining = vec![(uuid, commit, change)];
+                remaining.extend(iter);
+                in_doubt_cache
+                    .pending
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .entry(tx_id)
+                    .or_default()
+                    .extend(remaining);
+                return Err(err);
+            }
             store.sync_snapshot(uuid, &table);
             manager.publish_versions([(uuid, table.current())]);
+            manager.invalidate_index(uuid);
             modified.push(uuid);
         }
     }
@@ -1241,6 +1255,7 @@ fn open_group_journal(files: &dyn FileStore) -> Result<GroupJournal> {
         let file = files.create(GROUP_FILE)?;
         file.write_all_at(&group_base(), 0)?;
         file.sync()?;
+        files.sync_dir("")?;
     }
     let file = files.open(GROUP_FILE)?;
     let mut header = [0u8; GROUP_BASE as usize];
@@ -1255,23 +1270,26 @@ fn open_group_journal(files: &dyn FileStore) -> Result<GroupJournal> {
     let mut offset = GROUP_BASE;
     let mut sequence = 0u64;
     while offset < len {
-        if len - offset < GROUP_FRAME_HEADER as u64 {
+        if len - offset < (GROUP_FRAME_HEADER + 4) as u64 {
             break;
         }
         let mut prefix = [0u8; GROUP_FRAME_HEADER];
         read_at(&*file, offset, &mut prefix)?;
         let frame_len = u64::from_le_bytes(prefix[..8].try_into().expect("length"));
-        if frame_len < GROUP_FRAME_HEADER as u64 || frame_len > len - offset {
+        if frame_len < (GROUP_FRAME_HEADER + 4) as u64 || frame_len > len - offset {
             break;
         }
-        let frame_seq = u64::from_le_bytes(prefix[8..16].try_into().expect("sequence"));
+        let size =
+            usize::try_from(frame_len).map_err(|_| Error::format("Memory group is too large"))?;
+        let mut bytes = vec![0u8; size];
+        read_at(&*file, offset, &mut bytes)?;
         let next_sequence = sequence
             .checked_add(1)
             .ok_or_else(|| Error::format("Memory constraint group sequence overflows"))?;
-        if frame_seq != next_sequence {
-            return Err(Error::format("Memory constraint group sequence is invalid"));
+        if decode_group(&bytes, next_sequence).is_err() {
+            break;
         }
-        sequence = frame_seq;
+        sequence = next_sequence;
         offset += frame_len;
     }
     if offset != len {

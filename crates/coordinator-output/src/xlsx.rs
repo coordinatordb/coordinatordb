@@ -139,10 +139,14 @@ fn write_cell(
     if matches!(value, Value::Null) {
         return Ok(());
     }
-    let inner = match data_type {
-        DataType::Nullable(inner) => inner.as_ref(),
-        other => other,
-    };
+    let mut inner = data_type;
+    loop {
+        match inner {
+            DataType::Nullable(next) | DataType::LowCardinality(next) => inner = next.as_ref(),
+            DataType::SimpleAggregateFunction(signature) => inner = &signature.args[0],
+            _ => break,
+        }
+    }
     match (inner, value) {
         (DataType::Bool, Value::UInt64(v)) => {
             sheet
@@ -164,7 +168,10 @@ fn write_cell(
                 .write_number(row, col, *v as f64)
                 .map_err(xlsx_write_error)?;
         }
-        (DataType::Float32 | DataType::Float64, Value::Float64(v)) if v.is_finite() => {
+        (
+            DataType::Float16 | DataType::BFloat16 | DataType::Float32 | DataType::Float64,
+            Value::Float64(v),
+        ) if v.is_finite() => {
             sheet.write_number(row, col, *v).map_err(xlsx_write_error)?;
         }
         (DataType::String, Value::String(bytes)) => {

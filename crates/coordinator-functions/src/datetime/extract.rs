@@ -291,14 +291,15 @@ fn extraction(call: &Call, args: &[DataType], kind: ExtractKind) -> Result<(Body
                 ExtractKind::YearMonthDay => {
                     Value::UInt64((year * 10000 + month * 100 + day) as u64)
                 }
-                ExtractKind::YearMonthDayHourMinuteSecond => Value::UInt64(
-                    (year * 10000000000
-                        + month * 100000000
-                        + day * 1000000
-                        + hour * 10000
-                        + minute * 100
-                        + second) as u64,
-                ),
+                ExtractKind::YearMonthDayHourMinuteSecond => {
+                    let packed = i128::from(year) * 10_000_000_000
+                        + i128::from(month) * 100_000_000
+                        + i128::from(day) * 1_000_000
+                        + i128::from(hour) * 10_000
+                        + i128::from(minute) * 100
+                        + i128::from(second);
+                    Value::UInt64(packed.clamp(0, i128::from(u64::MAX)) as u64)
+                }
             })
         }),
         output,
@@ -328,6 +329,9 @@ fn start_of(call: &Call, args: &[DataType], kind: StartKind) -> Result<(Body, Da
     };
     let source = args[0].clone();
     let week_mode = if matches!(kind, StartKind::Week) && args.len() > 1 {
+        if !is_native_integer(&args[1]) {
+            return Err(crate::signature::illegal_argument(&call.name, 1, &args[1]));
+        }
         integer_constant(call, 1)?
     } else {
         0
@@ -364,7 +368,7 @@ fn start_of(call: &Call, args: &[DataType], kind: StartKind) -> Result<(Body, Da
             };
             if matches!(kind, StartKind::Day) {
                 Ok(Value::UInt64(
-                    zone.local_to_utc(days * 86_400)
+                    zone.local_to_utc(days.saturating_mul(86_400))
                         .clamp(0, i64::from(u32::MAX)) as u64,
                 ))
             } else {

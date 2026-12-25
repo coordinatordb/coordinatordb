@@ -186,9 +186,19 @@ fn read_block_ref(input: &mut &[u8]) -> Result<BlockRef> {
         types.push(ty);
     }
     let deleted = read_var_uint(input)?;
+    if deleted > rows || (rows != 0 && deleted == rows) {
+        return Err(Error::format(
+            "Memory journal has an invalid deleted row count",
+        ));
+    }
     let mut removed = RoaringTreemap::new();
     for _ in 0..deleted {
-        removed.insert(read_var_uint(input)?);
+        let row = read_var_uint(input)?;
+        if row >= rows || !removed.insert(row) {
+            return Err(Error::format(
+                "Memory journal has an out-of-range or duplicate deleted row index",
+            ));
+        }
     }
     let column_count = usize::try_from(read_var_uint(input)?)
         .map_err(|_| Error::format("Memory column count is out of range"))?;

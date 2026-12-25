@@ -367,6 +367,10 @@ fn ranked_window_limit<'a>(
                 || !call.filter.as_ref().is_none_or(|f| {
                     coordinator_plan::runs_anywhere(f) && coordinator_plan::safe_to_defer(f)
                 })
+                || !call.order_by.iter().all(|k| {
+                    coordinator_plan::runs_anywhere(&k.expr)
+                        && coordinator_plan::safe_to_defer(&k.expr)
+                })
             {
                 return Ok(None);
             }
@@ -472,6 +476,9 @@ fn ranked_window_limit<'a>(
         if let Some(f) = &call.filter {
             output.extend(coordinator_expr::column_refs(f));
         }
+        for key in &call.order_by {
+            output.extend(coordinator_expr::column_refs(&key.expr));
+        }
         for key in &wf.order_by {
             output.extend(coordinator_expr::column_refs(&key.expr));
         }
@@ -519,6 +526,9 @@ fn ranked_window_limit<'a>(
                 }
                 if let Some(f) = &mut call.filter {
                     coordinator_expr::replace_columns(f, &mut |col| remap_col(col));
+                }
+                for key in &mut call.order_by {
+                    coordinator_expr::replace_columns(&mut key.expr, &mut |col| remap_col(col));
                 }
             }
             RankedWindowKind::RowsFrame {

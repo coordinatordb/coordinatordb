@@ -84,6 +84,11 @@ fn start_interval(call: &Call, args: &[DataType]) -> Result<(Body, DataType)> {
         if args.len() > 3 {
             return Err(crate::signature::illegal_argument(&call.name, 3, &args[3]));
         }
+        if let Some(origin_ty) = args.get(2)
+            && !is_native_integer(origin_ty)
+        {
+            return Err(crate::signature::illegal_argument(&call.name, 2, origin_ty));
+        }
         let output = args[0].clone();
         return Ok((
             body(move |values| {
@@ -532,46 +537,65 @@ fn align_days(
     count: i64,
     origin: Option<&super::Parts>,
 ) -> i64 {
-    let origin_days = origin.map_or(if unit == IntervalKind::Week { 4 } else { 0 }, |parts| {
-        parts.days
-    });
+    let origin_days = i128::from(
+        origin.map_or(if unit == IntervalKind::Week { 4 } else { 0 }, |parts| {
+            parts.days
+        }),
+    );
     match unit {
         IntervalKind::Day | IntervalKind::Week => {
             let step = if unit == IntervalKind::Week {
-                count.saturating_mul(7)
+                i128::from(count) * 7
             } else {
-                count
+                i128::from(count)
             };
-            (parts.days - origin_days).div_euclid(step) * step + origin_days
+            let aligned = (i128::from(parts.days) - origin_days)
+                .div_euclid(step)
+                .saturating_mul(step)
+                .saturating_add(origin_days);
+            aligned.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
         }
         IntervalKind::Month | IntervalKind::Quarter | IntervalKind::Year => {
             let date = civil(parts);
             let months = match unit {
-                IntervalKind::Month => count,
-                IntervalKind::Quarter => count.saturating_mul(3),
-                _ => count.saturating_mul(12),
+                IntervalKind::Month => i128::from(count),
+                IntervalKind::Quarter => i128::from(count) * 3,
+                _ => i128::from(count) * 12,
             };
-            let index = i64::from(date.year) * 12 + i64::from(date.month) - 1;
+            let index = i128::from(date.year) * 12 + i128::from(date.month) - 1;
             let origin_index = origin.map_or(
                 if unit == IntervalKind::Year {
-                    0
+                    0i128
                 } else {
                     1900 * 12
                 },
                 |parts| {
                     let date = civil(parts);
-                    i64::from(date.year) * 12 + i64::from(date.month) - 1
+                    i128::from(date.year) * 12 + i128::from(date.month) - 1
                 },
             );
-            let aligned = (index - origin_index).div_euclid(months) * months + origin_index;
-            let day = origin.map_or(1, |parts| civil(parts).day);
-            days_from_civil(
-                aligned.div_euclid(12),
-                aligned.rem_euclid(12) + 1,
-                i64::from(day),
-            )
+            let aligned = (index - origin_index)
+                .div_euclid(months)
+                .saturating_mul(months)
+                .saturating_add(origin_index);
+            let year = aligned.div_euclid(12).clamp(-1_000_000_000, 1_000_000_000) as i64;
+            let month = aligned.rem_euclid(12) as i64 + 1;
+            let day = i64::from(origin.map_or(1, |parts| civil(parts).day))
+                .min(days_in_month(year, month));
+            days_from_civil(year, month, day)
         }
         _ => unreachable!("subday intervals require DateTime input"),
+    }
+}
+
+fn days_in_month(year: i64, month: i64) -> i64 {
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => 30,
     }
 }
 
@@ -582,41 +606,52 @@ fn align_seconds(
     zone: &TimeZone,
     origin: Option<&super::Parts>,
 ) -> i64 {
-    let local = parts.seconds + i64::from(zone.offset_at(parts.seconds));
-    let origin_local = origin.map_or(0, |parts| {
-        parts.seconds + i64::from(zone.offset_at(parts.seconds))
+    let local = i128::from(parts.seconds) + i128::from(zone.offset_at(parts.seconds));
+    let origin_local = origin.map_or(0i128, |parts| {
+        i128::from(parts.seconds) + i128::from(zone.offset_at(parts.seconds))
     });
-    match unit {
+    let aligned = match unit {
         IntervalKind::Second | IntervalKind::Minute if origin.is_none() => {
-            align_epoch_seconds(local, unit, count)
+            return align_epoch_seconds(
+                local.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64,
+                unit,
+                count,
+            );
         }
         IntervalKind::Hour if origin.is_none() => {
-            let day = parts.days * 86_400;
-            let step = count.saturating_mul(3600);
-            (local - day).div_euclid(step) * step + day
+            let day = i128::from(parts.days) * 86_400;
+            let step = i128::from(count) * 3600;
+            (local - day)
+                .div_euclid(step)
+                .saturating_mul(step)
+                .saturating_add(day)
         }
         IntervalKind::Second | IntervalKind::Minute | IntervalKind::Hour => {
             let seconds = match unit {
-                IntervalKind::Second => count,
-                IntervalKind::Minute => count.saturating_mul(60),
-                _ => count.saturating_mul(3600),
+                IntervalKind::Second => i128::from(count),
+                IntervalKind::Minute => i128::from(count) * 60,
+                _ => i128::from(count) * 3600,
             };
-            (local - origin_local).div_euclid(seconds) * seconds + origin_local
+            (local - origin_local)
+                .div_euclid(seconds)
+                .saturating_mul(seconds)
+                .saturating_add(origin_local)
         }
-        _ => {
-            align_days(parts, unit, count, origin) * 86_400
-                + origin.map_or(0, |parts| i64::from(parts.second_of_day))
-        }
-    }
+        _ => i128::from(align_days(parts, unit, count, origin))
+            .saturating_mul(86_400)
+            .saturating_add(origin.map_or(0, |parts| i128::from(parts.second_of_day))),
+    };
+    aligned.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
 }
 
 fn align_epoch_seconds(seconds: i64, unit: IntervalKind, count: i64) -> i64 {
     let step = if unit == IntervalKind::Second {
-        count
+        i128::from(count)
     } else {
-        count.saturating_mul(60)
+        i128::from(count) * 60
     };
-    seconds.div_euclid(step) * step
+    let aligned = i128::from(seconds).div_euclid(step).saturating_mul(step);
+    aligned.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
 }
 
 fn date_diff(call: &Call, args: &[DataType]) -> Result<(Body, DataType)> {

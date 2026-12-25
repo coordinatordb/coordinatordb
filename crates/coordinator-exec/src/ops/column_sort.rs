@@ -1049,15 +1049,21 @@ fn rank_low_cardinality_string_key(
     arena_lens: &[usize],
     desc: bool,
     total_rows: usize,
-) -> Option<Vec<u32>> {
+    rt: &Runtime,
+    held: &mut Reservation,
+) -> Result<Option<(Vec<u32>, u64)>> {
     const MAX_DICT: usize = 4096;
+    let rank_bytes = (total_rows * size_of::<u32>()) as u64;
+    held.grow(rank_bytes)?;
     let mut short: HashMap<u128, u32> = HashMap::new();
     let mut long: HashMap<Box<[u8]>, u32> = HashMap::new();
     let mut entries: Vec<Box<[u8]>> = Vec::new();
     let mut raw_ids: Vec<u32> = Vec::with_capacity(total_rows);
     for (bi, cols) in dense_blocks.iter().enumerate() {
+        rt.check_deadline()?;
         let KeySlice::String { ends, bytes, start } = &cols[0] else {
-            return None;
+            held.shrink(rank_bytes);
+            return Ok(None);
         };
         let rows = arena_lens[bi];
         for r in 0..rows {
@@ -1069,7 +1075,8 @@ fn rank_low_cardinality_string_key(
                     id
                 } else {
                     if entries.len() >= MAX_DICT {
-                        return None;
+                        held.shrink(rank_bytes);
+                        return Ok(None);
                     }
                     let id = entries.len() as u32;
                     short.insert(sk, id);
@@ -1080,7 +1087,8 @@ fn rank_low_cardinality_string_key(
                 id
             } else {
                 if entries.len() >= MAX_DICT {
-                    return None;
+                    held.shrink(rank_bytes);
+                    return Ok(None);
                 }
                 let id = entries.len() as u32;
                 let owned: Box<[u8]> = Box::from(slice);
@@ -1105,7 +1113,7 @@ fn rank_low_cardinality_string_key(
     for id in &mut raw_ids {
         *id = rank_of[*id as usize];
     }
-    Some(raw_ids)
+    Ok(Some((raw_ids, rank_bytes)))
 }
 
 fn sort_packed_numeric_keys(
@@ -1140,8 +1148,14 @@ fn sort_packed_numeric_keys(
 
     if leading_binary_string {
         let arena_lens: Vec<usize> = arena.iter().map(Block::rows).collect();
-        let Some(ranks) =
-            rank_low_cardinality_string_key(dense_blocks, &arena_lens, keys[0].desc, total_rows)
+        let Some((ranks, rank_bytes)) = rank_low_cardinality_string_key(
+            dense_blocks,
+            &arena_lens,
+            keys[0].desc,
+            total_rows,
+            rt,
+            held,
+        )?
         else {
             return Ok(None);
         };
@@ -1159,6 +1173,7 @@ fn sort_packed_numeric_keys(
                 }
             }
             drop(ranks);
+            held.shrink(rank_bytes);
             let sorted = if use_parallel {
                 parallel_sample_sort(packed, workers, process, |(_, b, r)| (b, r))?
             } else {
@@ -1191,6 +1206,7 @@ fn sort_packed_numeric_keys(
                 }
             }
             drop(ranks);
+            held.shrink(rank_bytes);
             let sorted = if use_parallel {
                 parallel_sample_sort(packed, workers, process, |(_, _, b, r)| (b, r))?
             } else {
@@ -1226,6 +1242,7 @@ fn sort_packed_numeric_keys(
             }
         }
         drop(ranks);
+        held.shrink(rank_bytes);
         let sorted = if use_parallel {
             parallel_sample_sort(packed, workers, process, |(_, _, _, b, r)| (b, r))?
         } else {

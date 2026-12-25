@@ -1711,14 +1711,17 @@ fn resolve_row_sort_target(
     columns: &[ResultColumn],
     has_star: bool,
 ) -> Option<SortTarget> {
-    // 1. Ordinal `ORDER BY 1` when no star precedes the column.
-    if !has_star
-        && let Expr::Literal(Literal::Number(num)) = sort_expr
+    // 1. Bare positive integer literal is a 1-based ordinal into the expanded output columns.
+    //    Resolve it directly to `VisibleIndex` even when `*` is present; otherwise
+    //    `plan_row_query` would append `<pos> AS __cdb_sort_0`, projecting a constant literal
+    //    and breaking coordinator k-way merge ordering.
+    if let Expr::Literal(Literal::Number(num)) = sort_expr
         && let NumberValue::UInt64(pos) = num.value
+        && let Ok(pos) = usize::try_from(pos)
         && pos >= 1
-        && (pos as usize) <= columns.len()
+        && (has_star || pos <= columns.len())
     {
-        return Some(SortTarget::VisibleIndex((pos as usize) - 1));
+        return Some(SortTarget::VisibleIndex(pos - 1));
     }
 
     // 2. Explicit alias match (works even when `*` is present in the SELECT list).

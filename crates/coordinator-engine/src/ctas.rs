@@ -14,7 +14,14 @@ impl SqlEngine {
         _source: &str,
     ) -> Result<Option<QueryResult>> {
         let db = self.create_target_db(create.temp, &create.name)?;
-        if self.snapshot.table_in(db, &create.name.name)?.is_some() && create.if_not_exists {
+        if create.if_not_exists
+            && (self.snapshot.table_in(db, &create.name.name)?.is_some()
+                || self.snapshot.view_in(db, &create.name.name)?.is_some()
+                || self
+                    .snapshot
+                    .materialized_view_in(db, &create.name.name)?
+                    .is_some())
+        {
             return Ok(None);
         }
         let columns = ctas_columns_with_access(

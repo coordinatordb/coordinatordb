@@ -279,9 +279,15 @@ pub(crate) fn encode(
     }
 }
 
-/** The bytes left in the streams `inputs` has not reached: a bound on the values they hold. */
-fn bytes_left(inputs: &IterMut<'_, &[u8]>) -> usize {
-    inputs.as_slice().iter().map(|input| input.len()).sum()
+/** The bytes left in the next `streams` streams of `inputs` after skipping `skip`: a bound on the values they hold. */
+fn bytes_left(inputs: &IterMut<'_, &[u8]>, skip: usize, streams: usize) -> usize {
+    inputs
+        .as_slice()
+        .iter()
+        .skip(skip)
+        .take(streams)
+        .map(|input| input.len())
+        .sum()
 }
 
 /**
@@ -339,7 +345,7 @@ pub(crate) fn read(
         Layout::Array(element) => {
             let ends = read_sizes(rows, inputs.next().ok_or_else(|| missing_stream(ty))?)?;
             let total = ends.last().copied().unwrap_or(0);
-            check_count(element, total, bytes_left(inputs))?;
+            check_count(element, total, bytes_left(inputs, 0, count(element)))?;
             let mut items = Vec::with_capacity(total as usize);
             read(element, total as usize, inputs, &mut items)?;
             native::split_arrays(&ends, items, out);
@@ -348,7 +354,14 @@ pub(crate) fn read(
         Layout::Map(def) => {
             let ends = read_sizes(rows, inputs.next().ok_or_else(|| missing_stream(ty))?)?;
             let total = ends.last().copied().unwrap_or(0);
-            check_count(&def.key, total, bytes_left(inputs))?;
+            let key_streams = count(&def.key);
+            let val_streams = count(&def.value);
+            check_count(&def.key, total, bytes_left(inputs, 0, key_streams))?;
+            check_count(
+                &def.value,
+                total,
+                bytes_left(inputs, key_streams, val_streams),
+            )?;
             let (mut keys, mut entries) = (
                 Vec::with_capacity(total as usize),
                 Vec::with_capacity(total as usize),

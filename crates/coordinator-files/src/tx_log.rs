@@ -59,6 +59,7 @@ pub struct TxCommitLog {
 struct LogState {
     offset: u64,
     initialized: bool,
+    needs_dir_sync: bool,
 }
 
 impl Default for TxCommitLog {
@@ -331,7 +332,6 @@ impl TxCommitLog {
             .log_state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let mut created = false;
         let file = if !state.initialized {
             if files.exists(TX_COMMIT_LOG_PATH)? {
                 let f = files.open(TX_COMMIT_LOG_PATH)?;
@@ -349,7 +349,7 @@ impl TxCommitLog {
                 f.write_all_at(MAGIC, 0)?;
                 state.offset = MAGIC.len() as u64;
                 state.initialized = true;
-                created = true;
+                state.needs_dir_sync = true;
                 f
             }
         } else {
@@ -363,14 +363,19 @@ impl TxCommitLog {
         let crc = crc32c::crc32c(&rec[..25]);
         rec[25..29].copy_from_slice(&crc.to_le_bytes());
 
-        file.write_all_at(&rec, state.offset)?;
+        let prev_offset = state.offset;
+        if let Err(err) = file.write_all_at(&rec, prev_offset) {
+            let _ = file.set_len(prev_offset);
+            return Err(err);
+        }
         if sync {
             file.sync()?;
-            if created {
+            if state.needs_dir_sync {
                 files.sync_dir("")?;
+                state.needs_dir_sync = false;
             }
         }
-        state.offset += RECORD_LEN as u64;
+        state.offset = prev_offset + RECORD_LEN as u64;
         Ok(())
     }
 

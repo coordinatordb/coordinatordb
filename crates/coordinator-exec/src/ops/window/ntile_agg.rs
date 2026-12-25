@@ -11,7 +11,7 @@ use crate::runtime::Runtime;
 
 use super::accumulate::pack_short_window_string;
 use super::engine::unsigned_window_key;
-use super::{NO_OUTER, ranking, window_runs_anywhere};
+use super::{NO_OUTER, dense_window_aggregate_supported, ranking, window_runs_anywhere};
 
 /** Maximum distinct partitions for two-pass parallel presorted `ntile(K)` aggregation. */
 const MAX_NTILE_PARTITIONS: usize = 4096;
@@ -236,7 +236,7 @@ pub(in crate::ops) fn try_block_window_ntile_aggregate<'e>(
     if a.phase != coordinator_plan::AggregatePhase::Single
         || !a.grouping_sets.is_empty()
         || !a.group_collations.iter().all(|c| *c == Collation::Binary)
-        || (!a.group_by.is_empty() && !crate::ops::aggregate::dense_grouping(a))
+        || !dense_window_aggregate_supported(a)
         || !a.group_by.iter().all(runs_anywhere)
         || a.aggregates.iter().any(|call| {
             !call.order_by.is_empty()

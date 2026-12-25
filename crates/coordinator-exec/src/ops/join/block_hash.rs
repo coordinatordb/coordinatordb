@@ -1639,7 +1639,12 @@ impl<'a> FloatOperand<'a> {
 
 impl ParallelProbe {
     fn check(&self) -> Result<()> {
-        if self.cancel.load(Ordering::Relaxed) {
+        if self.cancel.load(Ordering::Relaxed)
+            || self
+                .process
+                .as_ref()
+                .is_some_and(|process| process.is_cancelled())
+        {
             return Err(coordinator_types::Error::new(
                 coordinator_types::ErrorCode::QueryWasCancelled,
                 "Query was cancelled",

@@ -396,6 +396,8 @@ impl SqlEngine {
                 .as_deref()
                 .or_else(|| catalog.database_name(db))
                 .unwrap_or(&self.current_name);
+            self.statement_access()
+                .check_table(db_name, &object.name.name)?;
             let def = catalog
                 .procedure_in(db, &object.name.name)?
                 .ok_or_else(|| {
@@ -598,13 +600,17 @@ impl SqlEngine {
                         .as_deref()
                         .or_else(|| db.and_then(|id| catalog.database_name(id)))
                         .unwrap_or(&self.current_name);
-                    self.statement_access()
-                        .check_table(db_name, &object.name.name)?;
-                    db.is_some_and(|db| {
-                        catalog
-                            .trigger_in(db, &object.name.name)
-                            .is_ok_and(|t| t.is_some())
-                    })
+                    if let Some(def) =
+                        db.and_then(|id| catalog.trigger_in(id, &object.name.name).ok().flatten())
+                    {
+                        self.statement_access()
+                            .check_table(db_name, &def.table_name)?;
+                        true
+                    } else {
+                        self.statement_access()
+                            .check_table(db_name, &object.name.name)?;
+                        false
+                    }
                 }
             }
             ObjectKind::Procedure => {
@@ -612,6 +618,14 @@ impl SqlEngine {
                     Some(schema) => catalog.resolve_database(schema),
                     None => Some(self.current),
                 };
+                let db_name = object
+                    .name
+                    .schema
+                    .as_deref()
+                    .or_else(|| db.and_then(|id| catalog.database_name(id)))
+                    .unwrap_or(&self.current_name);
+                self.statement_access()
+                    .check_table(db_name, &object.name.name)?;
                 db.is_some_and(|db| {
                     catalog
                         .procedure_in(db, &object.name.name)
@@ -741,9 +755,9 @@ fn like_condition(like: &LikeFilter) -> String {
     format!("object_name {not}LIKE {}", sql_string(&like.pattern))
 }
 
-/** `text` as a string literal of the rewritten query: quoted, `'` doubled. */
+/** `text` as a properly escaped SQL string literal of the rewritten query. */
 fn sql_string(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "''"))
+    coordinator_sql::quote_string(text.as_bytes())
 }
 
 /** `UNKNOWN_TABLE` `Unknown table <name>`, the name as written. */

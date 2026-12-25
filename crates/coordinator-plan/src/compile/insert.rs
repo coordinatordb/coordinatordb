@@ -185,21 +185,54 @@ pub fn compile_insert_with_parent(
                     }
                 }
                 for row in rows {
+                    // Bind non-DEFAULT cells first so mixed-row Nullable columns with
+                    // row-dependent DEFAULT expressions can inline sibling column values
+                    // without disturbing explicit NULLs in other rows of the same batch.
+                    let mut explicit_cells: Vec<Option<EvalExpr>> = vec![None; width];
+                    for (k, cell_expr) in row.iter().enumerate() {
+                        if !matches!(cell_expr, Expr::Default) {
+                            let one = [vec![cell_expr.clone()]];
+                            let (mut single, _) = bind_values_rows(ctx, &one, parent)?;
+                            let bound = single.remove(0).remove(0);
+                            explicit_cells[k] =
+                                Some(write_values_cell(registry, bound, &targets[k])?);
+                        }
+                    }
+                    let mut row_by_col: Vec<Option<EvalExpr>> = vec![None; n];
+                    for (k, cell) in explicit_cells.iter().enumerate() {
+                        let target_col = columns.as_ref().map_or(k, |c| c[k]);
+                        row_by_col[target_col] = cell.clone();
+                    }
                     let mut eval_row = Vec::with_capacity(width);
                     for (k, cell_expr) in row.iter().enumerate() {
                         let target_col = columns.as_ref().map_or(k, |c| c[k]);
                         if matches!(cell_expr, Expr::Default) {
-                            eval_row.push(bind_values_default_cell(
-                                td,
-                                &defaults,
-                                target_col,
-                                override_user_cols[target_col],
-                            ));
+                            if !override_user_cols[target_col]
+                                && td.columns[target_col].identity.is_none()
+                                && td.columns[target_col]
+                                    .data_type
+                                    .is_nullable_or_lc_nullable()
+                                && matches!(&defaults[target_col], Some(BoundDefault::Row(_)))
+                            {
+                                let mut visiting = vec![false; n];
+                                eval_row.push(resolve_values_row_default(
+                                    td,
+                                    &defaults,
+                                    &row_by_col,
+                                    target_col,
+                                    &mut visiting,
+                                ));
+                            } else {
+                                eval_row.push(bind_values_default_cell(
+                                    td,
+                                    &defaults,
+                                    target_col,
+                                    override_user_cols[target_col],
+                                ));
+                            }
                         } else {
-                            let one = [vec![cell_expr.clone()]];
-                            let (mut single, _) = bind_values_rows(ctx, &one, parent)?;
-                            let bound = single.remove(0).remove(0);
-                            eval_row.push(write_values_cell(registry, bound, &targets[k])?);
+                            eval_row
+                                .push(explicit_cells[k].take().expect("bound non-DEFAULT cell"));
                         }
                     }
                     eval_rows.push(eval_row);
@@ -1029,6 +1062,75 @@ pub(crate) fn bind_values_default_cell(
         }
         None => EvalExpr::Literal(td.columns[target_col].data_type.default_value()),
     }
+}
+
+/**
+ * Inline a row-dependent `DEFAULT` expression for a single `VALUES` row when `target_col`
+ * is `Nullable` and only some rows in the batch pass `DEFAULT` (so a batch-wide `RowFill`
+ * cannot run without clobbering explicit `NULL`s in sibling rows).
+ */
+fn resolve_values_row_default(
+    td: &TableDef,
+    defaults: &[Option<BoundDefault>],
+    row_by_col: &[Option<EvalExpr>],
+    target_col: usize,
+    visiting: &mut [bool],
+) -> EvalExpr {
+    fn try_resolve(
+        td: &TableDef,
+        defaults: &[Option<BoundDefault>],
+        row_by_col: &[Option<EvalExpr>],
+        target_col: usize,
+        visiting: &mut [bool],
+    ) -> Option<EvalExpr> {
+        if visiting[target_col] {
+            return None;
+        }
+        let Some(BoundDefault::Row(base)) = &defaults[target_col] else {
+            return Some(EvalExpr::Literal(
+                td.columns[target_col].data_type.default_value(),
+            ));
+        };
+        visiting[target_col] = true;
+        let mut expr = base.clone();
+        let mut ok = true;
+        coordinator_expr::replace_columns(&mut expr, &mut |col_idx| {
+            // Registers past the table width belong to inner lambda parameters.
+            if col_idx >= td.columns.len() {
+                return None;
+            }
+            if let Some(bound) = &row_by_col[col_idx] {
+                return Some(bound.clone());
+            }
+            if td.columns[col_idx].generated.is_some() {
+                ok = false;
+                return None;
+            }
+            match &defaults[col_idx] {
+                Some(BoundDefault::Value(e)) => Some(e.clone()),
+                Some(BoundDefault::Row(e)) if td.columns[col_idx].identity.is_some() => {
+                    Some(e.clone())
+                }
+                Some(BoundDefault::Row(_)) => {
+                    if let Some(resolved) = try_resolve(td, defaults, row_by_col, col_idx, visiting)
+                    {
+                        Some(resolved)
+                    } else {
+                        ok = false;
+                        None
+                    }
+                }
+                None => Some(EvalExpr::Literal(
+                    td.columns[col_idx].data_type.default_value(),
+                )),
+            }
+        });
+        visiting[target_col] = false;
+        ok.then_some(expr)
+    }
+
+    try_resolve(td, defaults, row_by_col, target_col, visiting)
+        .unwrap_or(EvalExpr::Literal(Value::Null))
 }
 
 pub(crate) fn default_injections(

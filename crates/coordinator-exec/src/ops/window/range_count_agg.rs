@@ -18,7 +18,7 @@ use crate::pipeline::Processor;
 use crate::runtime::Runtime;
 
 use super::engine::{unsigned_window_key, visit_unsigned_window_keys};
-use super::{NO_OUTER, eval_const_u64, set_reservation};
+use super::{NO_OUTER, dense_window_aggregate_supported, eval_const_u64, set_reservation};
 
 /**
  * Compact parallel cursor for order-insensitive `Aggregate` (ungrouped or `GROUP BY` one binary
@@ -37,8 +37,11 @@ pub(in crate::ops) fn try_block_window_range_count_aggregate<'e>(
     if aggregate.phase != coordinator_plan::AggregatePhase::Single
         || !aggregate.grouping_sets.is_empty()
         || aggregate.group_by.len() > 1
+        || !dense_window_aggregate_supported(aggregate)
         || aggregate.aggregates.iter().any(|call| {
             !call.order_by.is_empty()
+                || !call.args.iter().all(runs_anywhere)
+                || call.filter.as_ref().is_some_and(|f| !runs_anywhere(f))
                 || !call.func.merges_in_any_order_with_params(
                     &call.params,
                     &call.arg_types,

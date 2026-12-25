@@ -14,6 +14,9 @@ use crate::registry::{Arity, FunctionRegistry};
 use crate::signature::illegal_argument;
 use crate::value_text::text_of;
 
+/** Maximum output length permitted by `array_resize` (matches `groupArrayInsertAt`). */
+const MAX_ARRAY_SIZE: u64 = 0x00ff_ffff;
+
 #[derive(Debug, Clone, Copy)]
 enum Kind {
     Concat,
@@ -262,6 +265,7 @@ fn build(call: &Call, args: &[DataType], kind: Kind) -> Result<(Body, DataType)>
         Kind::PushBack | Kind::PushFront => {
             let (element, mut planned) = super::common(&[first_element.clone(), args[1].clone()])?;
             target = Some(planned.pop().expect("one target caster"));
+            casters = planned;
             DataType::array(element)
         }
         Kind::Resize => {
@@ -270,6 +274,7 @@ fn build(call: &Call, args: &[DataType], kind: Kind) -> Result<(Body, DataType)>
                 let (element, mut planned) =
                     super::common(&[first_element.clone(), args[2].clone()])?;
                 target = Some(planned.pop().expect("one target caster"));
+                casters = planned;
                 DataType::array(element)
             } else {
                 args[0].clone()
@@ -513,7 +518,11 @@ impl Plan {
                 ))
             }
             Kind::PushBack | Kind::PushFront => {
-                let mut out = arrays[0].to_vec();
+                let elem_caster = self.casters.first().expect("array element caster");
+                let mut out = Vec::with_capacity(arrays[0].len() + 1);
+                for value in arrays[0] {
+                    out.push(elem_caster.cast(value.clone())?);
+                }
                 let value = self
                     .target
                     .as_ref()
@@ -536,6 +545,16 @@ impl Plan {
                 Ok(Value::Array(out.into_boxed_slice()))
             }
             Kind::Resize => {
+                if let Value::UInt64(n) = values[1]
+                    && n > MAX_ARRAY_SIZE
+                {
+                    return Err(Error::new(
+                        ErrorCode::TooLargeArraySize,
+                        format!(
+                            "Too large array size for array_resize: {n} (maximum: {MAX_ARRAY_SIZE})"
+                        ),
+                    ));
+                }
                 let size = integer(
                     &self
                         .size
@@ -543,7 +562,23 @@ impl Plan {
                         .expect("resize size caster")
                         .cast(values[1].clone())?,
                 );
-                let mut out = arrays[0].to_vec();
+                if size > i128::from(MAX_ARRAY_SIZE) {
+                    return Err(Error::new(
+                        ErrorCode::TooLargeArraySize,
+                        format!(
+                            "Too large array size for array_resize: {size} (maximum: {MAX_ARRAY_SIZE})"
+                        ),
+                    ));
+                }
+                let mut out = if let Some(elem_caster) = self.casters.first() {
+                    let mut cast = Vec::with_capacity(arrays[0].len());
+                    for value in arrays[0] {
+                        cast.push(elem_caster.cast(value.clone())?);
+                    }
+                    cast
+                } else {
+                    arrays[0].to_vec()
+                };
                 if size < 0 {
                     let keep = size.unsigned_abs().min(out.len() as u128) as usize;
                     out = out.split_off(out.len() - keep);

@@ -687,13 +687,121 @@ fn same_dispatch<S: coordinator_types::KernelSource + PartialEq>(
         && left.result_type() == right.result_type()
 }
 
-/** Collect every register an expression reads, including nested and higher-order arguments. */
+/**
+ * Visit every outer register reference in `expr`, skipping lambda parameter registers.
+ *
+ * Non-capturing lambdas reference only their own parameters and are skipped; capturing
+ * lambdas only expose outer registers strictly below `parameter_base`.
+ */
+pub fn visit_column_refs(expr: &EvalExpr, visit: &mut impl FnMut(usize)) {
+    visit_column_refs_below(expr, usize::MAX, visit);
+}
+
+fn visit_column_refs_below(expr: &EvalExpr, limit: usize, visit: &mut impl FnMut(usize)) {
+    use EvalExpr as E;
+    let mut walk = |child: &E| visit_column_refs_below(child, limit, visit);
+    match expr {
+        E::Column(index) => {
+            if *index < limit {
+                visit(*index);
+            }
+        }
+        E::Literal(_) | E::Now(_) | E::ScalarSubquery(_) | E::Exists { .. } => {}
+        E::Unary { operand, .. }
+        | E::Cast { operand, .. }
+        | E::Subcolumn { operand, .. }
+        | E::IsNull(operand)
+        | E::NotNull(operand) => walk(operand),
+        E::Arith { left, right, .. }
+        | E::Concat { left, right }
+        | E::Compare { left, right, .. }
+        | E::NullIf { left, right, .. }
+        | E::And(left, right)
+        | E::Or(left, right) => {
+            walk(left);
+            walk(right);
+        }
+        E::Logic { args, .. } | E::Coalesce(args) | E::Array(args) | E::Tuple(args) => {
+            for arg in args {
+                walk(arg);
+            }
+        }
+        E::Between {
+            subject, low, high, ..
+        } => {
+            walk(subject);
+            walk(low);
+            walk(high);
+        }
+        E::InList { subject, items, .. } => {
+            walk(subject);
+            for item in items {
+                walk(item);
+            }
+        }
+        E::InSubquery { subject, .. } => walk(subject),
+        E::InSubqueryRow { subjects, .. } => {
+            for subject in subjects {
+                walk(subject);
+            }
+        }
+        E::Case {
+            operand,
+            whens,
+            else_expr,
+            ..
+        } => {
+            if let Some(operand) = operand {
+                walk(operand);
+            }
+            for when in whens {
+                walk(&when.when);
+                walk(&when.then);
+            }
+            if let Some(otherwise) = else_expr {
+                walk(otherwise);
+            }
+        }
+        E::Like {
+            subject,
+            pattern,
+            escape,
+            ..
+        } => {
+            walk(subject);
+            walk(pattern);
+            if let Some(escape) = escape {
+                walk(escape);
+            }
+        }
+        E::Func { args, .. } => {
+            for arg in args {
+                walk(arg);
+            }
+        }
+        E::HigherOrderFunc { args, lambdas, .. } => {
+            for arg in args {
+                walk(arg);
+            }
+            for lambda in lambdas {
+                if lambda.captures {
+                    visit_column_refs_below(&lambda.body, limit.min(lambda.parameter_base), visit);
+                }
+            }
+        }
+        E::Map(entries) => {
+            for (key, value) in entries {
+                walk(key);
+                walk(value);
+            }
+        }
+    }
+}
+
+/** Collect every outer register an expression reads, skipping lambda parameter registers. */
 pub fn column_refs(expr: &EvalExpr) -> Vec<usize> {
     let mut refs = Vec::new();
-    replace_columns(&mut expr.clone(), &mut |index| {
-        refs.push(index);
-        None
-    });
+    visit_column_refs(expr, &mut |index| refs.push(index));
     refs
 }
 
@@ -913,7 +1021,15 @@ fn shift_columns_below(expr: &mut EvalExpr, columns: &[usize], amount: usize, li
     }
 }
 
-/** Substitute register references in an expression, leaving other nodes intact. */
+/**
+ * Substitute outer register references in an expression, leaving lambda parameter
+ * registers intact.
+ *
+ * Non-capturing lambdas reference only their own rebased parameters and are skipped.
+ * Capturing lambdas substitute only outer registers strictly below `parameter_base` and
+ * re-anchor `parameter_base` (plus parameter slots and nested capturing lambda bases)
+ * whenever a substitution changes the required captured prefix width.
+ */
 pub fn replace_columns(expr: &mut EvalExpr, replace: &mut impl FnMut(usize) -> Option<EvalExpr>) {
     use EvalExpr as E;
     let mut shift = |expr: &mut E| replace_columns(expr, replace);
@@ -1001,13 +1117,400 @@ pub fn replace_columns(expr: &mut EvalExpr, replace: &mut impl FnMut(usize) -> O
                 shift(arg);
             }
             for lambda in lambdas {
-                shift(&mut lambda.body);
+                if !lambda.captures {
+                    continue;
+                }
+                let old_base = lambda.parameter_base;
+                let mut slots = Vec::new();
+                let mut required_base = 0usize;
+                collect_lambda_replacements(
+                    &mut lambda.body,
+                    old_base,
+                    replace,
+                    &mut slots,
+                    &mut required_base,
+                );
+                if slots.is_empty() {
+                    continue;
+                }
+                let new_base = required_base;
+                let delta = new_base as isize - old_base as isize;
+                let sentinel_start = usize::MAX - slots.len() + 1;
+                finish_lambda_replace(
+                    &mut lambda.body,
+                    old_base,
+                    delta,
+                    sentinel_start,
+                    &mut slots,
+                );
+                lambda.parameter_base = new_base;
+                if new_base == 0 {
+                    lambda.captures = false;
+                }
             }
         }
         E::Map(entries) => {
             for (key, value) in entries {
                 shift(key);
                 shift(value);
+            }
+        }
+    }
+}
+
+/** Minimum outer row width needed to evaluate `expr` (including top-level capturing lambdas). */
+fn required_outer_width(expr: &EvalExpr) -> usize {
+    fn walk(expr: &EvalExpr, limit: usize, width: &mut usize) {
+        use EvalExpr as E;
+        match expr {
+            E::Column(index) => {
+                if *index < limit {
+                    *width = (*width).max(*index + 1);
+                }
+            }
+            E::Literal(_) | E::Now(_) | E::ScalarSubquery(_) | E::Exists { .. } => {}
+            E::Unary { operand, .. }
+            | E::Cast { operand, .. }
+            | E::Subcolumn { operand, .. }
+            | E::IsNull(operand)
+            | E::NotNull(operand) => walk(operand, limit, width),
+            E::Arith { left, right, .. }
+            | E::Concat { left, right }
+            | E::Compare { left, right, .. }
+            | E::NullIf { left, right, .. }
+            | E::And(left, right)
+            | E::Or(left, right) => {
+                walk(left, limit, width);
+                walk(right, limit, width);
+            }
+            E::Logic { args, .. } | E::Coalesce(args) | E::Array(args) | E::Tuple(args) => {
+                for arg in args {
+                    walk(arg, limit, width);
+                }
+            }
+            E::Between {
+                subject, low, high, ..
+            } => {
+                walk(subject, limit, width);
+                walk(low, limit, width);
+                walk(high, limit, width);
+            }
+            E::InList { subject, items, .. } => {
+                walk(subject, limit, width);
+                for item in items {
+                    walk(item, limit, width);
+                }
+            }
+            E::InSubquery { subject, .. } => walk(subject, limit, width),
+            E::InSubqueryRow { subjects, .. } => {
+                for subject in subjects {
+                    walk(subject, limit, width);
+                }
+            }
+            E::Case {
+                operand,
+                whens,
+                else_expr,
+                ..
+            } => {
+                if let Some(operand) = operand {
+                    walk(operand, limit, width);
+                }
+                for when in whens {
+                    walk(&when.when, limit, width);
+                    walk(&when.then, limit, width);
+                }
+                if let Some(otherwise) = else_expr {
+                    walk(otherwise, limit, width);
+                }
+            }
+            E::Like {
+                subject,
+                pattern,
+                escape,
+                ..
+            } => {
+                walk(subject, limit, width);
+                walk(pattern, limit, width);
+                if let Some(escape) = escape {
+                    walk(escape, limit, width);
+                }
+            }
+            E::Func { args, .. } => {
+                for arg in args {
+                    walk(arg, limit, width);
+                }
+            }
+            E::HigherOrderFunc { args, lambdas, .. } => {
+                for arg in args {
+                    walk(arg, limit, width);
+                }
+                for lambda in lambdas {
+                    if lambda.captures {
+                        if limit == usize::MAX {
+                            *width = (*width).max(lambda.parameter_base);
+                        }
+                        walk(&lambda.body, limit.min(lambda.parameter_base), width);
+                    }
+                }
+            }
+            E::Map(entries) => {
+                for (key, value) in entries {
+                    walk(key, limit, width);
+                    walk(value, limit, width);
+                }
+            }
+        }
+    }
+
+    let mut width = 0usize;
+    walk(expr, usize::MAX, &mut width);
+    width
+}
+
+/**
+ * Collect replacements for outer registers strictly below `limit` inside a capturing
+ * lambda body, storing each replacement in `slots` behind a high sentinel index so the
+ * subsequent shift pass cannot confuse newly inserted registers with lambda parameters.
+ */
+fn collect_lambda_replacements(
+    expr: &mut EvalExpr,
+    limit: usize,
+    replace: &mut impl FnMut(usize) -> Option<EvalExpr>,
+    slots: &mut Vec<Option<EvalExpr>>,
+    required_base: &mut usize,
+) {
+    use EvalExpr as E;
+    match expr {
+        E::Column(index) => {
+            if *index < limit {
+                if let Some(replacement) = replace(*index) {
+                    *required_base = (*required_base).max(required_outer_width(&replacement));
+                    let slot = slots.len();
+                    slots.push(Some(replacement));
+                    *index = usize::MAX - slot;
+                } else {
+                    *required_base = (*required_base).max(*index + 1);
+                }
+            }
+        }
+        E::Literal(_) | E::Now(_) | E::ScalarSubquery(_) | E::Exists { .. } => {}
+        E::Unary { operand, .. }
+        | E::Cast { operand, .. }
+        | E::Subcolumn { operand, .. }
+        | E::IsNull(operand)
+        | E::NotNull(operand) => {
+            collect_lambda_replacements(operand, limit, replace, slots, required_base);
+        }
+        E::Arith { left, right, .. }
+        | E::Concat { left, right }
+        | E::Compare { left, right, .. }
+        | E::NullIf { left, right, .. }
+        | E::And(left, right)
+        | E::Or(left, right) => {
+            collect_lambda_replacements(left, limit, replace, slots, required_base);
+            collect_lambda_replacements(right, limit, replace, slots, required_base);
+        }
+        E::Logic { args, .. } | E::Coalesce(args) | E::Array(args) | E::Tuple(args) => {
+            for arg in args {
+                collect_lambda_replacements(arg, limit, replace, slots, required_base);
+            }
+        }
+        E::Between {
+            subject, low, high, ..
+        } => {
+            collect_lambda_replacements(subject, limit, replace, slots, required_base);
+            collect_lambda_replacements(low, limit, replace, slots, required_base);
+            collect_lambda_replacements(high, limit, replace, slots, required_base);
+        }
+        E::InList { subject, items, .. } => {
+            collect_lambda_replacements(subject, limit, replace, slots, required_base);
+            for item in items {
+                collect_lambda_replacements(item, limit, replace, slots, required_base);
+            }
+        }
+        E::InSubquery { subject, .. } => {
+            collect_lambda_replacements(subject, limit, replace, slots, required_base);
+        }
+        E::InSubqueryRow { subjects, .. } => {
+            for subject in subjects {
+                collect_lambda_replacements(subject, limit, replace, slots, required_base);
+            }
+        }
+        E::Case {
+            operand,
+            whens,
+            else_expr,
+            ..
+        } => {
+            if let Some(operand) = operand {
+                collect_lambda_replacements(operand, limit, replace, slots, required_base);
+            }
+            for when in whens {
+                collect_lambda_replacements(&mut when.when, limit, replace, slots, required_base);
+                collect_lambda_replacements(&mut when.then, limit, replace, slots, required_base);
+            }
+            if let Some(otherwise) = else_expr {
+                collect_lambda_replacements(otherwise, limit, replace, slots, required_base);
+            }
+        }
+        E::Like {
+            subject,
+            pattern,
+            escape,
+            ..
+        } => {
+            collect_lambda_replacements(subject, limit, replace, slots, required_base);
+            collect_lambda_replacements(pattern, limit, replace, slots, required_base);
+            if let Some(escape) = escape {
+                collect_lambda_replacements(escape, limit, replace, slots, required_base);
+            }
+        }
+        E::Func { args, .. } => {
+            for arg in args {
+                collect_lambda_replacements(arg, limit, replace, slots, required_base);
+            }
+        }
+        E::HigherOrderFunc { args, lambdas, .. } => {
+            for arg in args {
+                collect_lambda_replacements(arg, limit, replace, slots, required_base);
+            }
+            for lambda in lambdas {
+                if lambda.captures {
+                    collect_lambda_replacements(
+                        &mut lambda.body,
+                        limit.min(lambda.parameter_base),
+                        replace,
+                        slots,
+                        required_base,
+                    );
+                }
+            }
+        }
+        E::Map(entries) => {
+            for (key, value) in entries {
+                collect_lambda_replacements(key, limit, replace, slots, required_base);
+                collect_lambda_replacements(value, limit, replace, slots, required_base);
+            }
+        }
+    }
+}
+
+/**
+ * Shift lambda parameter registers (`>= old_base`) and nested capturing lambda bases by
+ * `delta`, while materializing placeholder slots (`>= sentinel_start`) in one pass.
+ */
+fn finish_lambda_replace(
+    expr: &mut EvalExpr,
+    old_base: usize,
+    delta: isize,
+    sentinel_start: usize,
+    slots: &mut [Option<EvalExpr>],
+) {
+    use EvalExpr as E;
+    match expr {
+        E::Column(index) => {
+            if *index >= sentinel_start {
+                let slot = usize::MAX - *index;
+                *expr = slots[slot]
+                    .take()
+                    .expect("lambda replacement placeholder visited once");
+            } else if *index >= old_base {
+                *index = (*index as isize + delta) as usize;
+            }
+        }
+        E::Literal(_) | E::Now(_) | E::ScalarSubquery(_) | E::Exists { .. } => {}
+        E::Unary { operand, .. }
+        | E::Cast { operand, .. }
+        | E::Subcolumn { operand, .. }
+        | E::IsNull(operand)
+        | E::NotNull(operand) => {
+            finish_lambda_replace(operand, old_base, delta, sentinel_start, slots);
+        }
+        E::Arith { left, right, .. }
+        | E::Concat { left, right }
+        | E::Compare { left, right, .. }
+        | E::NullIf { left, right, .. }
+        | E::And(left, right)
+        | E::Or(left, right) => {
+            finish_lambda_replace(left, old_base, delta, sentinel_start, slots);
+            finish_lambda_replace(right, old_base, delta, sentinel_start, slots);
+        }
+        E::Logic { args, .. } | E::Coalesce(args) | E::Array(args) | E::Tuple(args) => {
+            for arg in args {
+                finish_lambda_replace(arg, old_base, delta, sentinel_start, slots);
+            }
+        }
+        E::Between {
+            subject, low, high, ..
+        } => {
+            finish_lambda_replace(subject, old_base, delta, sentinel_start, slots);
+            finish_lambda_replace(low, old_base, delta, sentinel_start, slots);
+            finish_lambda_replace(high, old_base, delta, sentinel_start, slots);
+        }
+        E::InList { subject, items, .. } => {
+            finish_lambda_replace(subject, old_base, delta, sentinel_start, slots);
+            for item in items {
+                finish_lambda_replace(item, old_base, delta, sentinel_start, slots);
+            }
+        }
+        E::InSubquery { subject, .. } => {
+            finish_lambda_replace(subject, old_base, delta, sentinel_start, slots);
+        }
+        E::InSubqueryRow { subjects, .. } => {
+            for subject in subjects {
+                finish_lambda_replace(subject, old_base, delta, sentinel_start, slots);
+            }
+        }
+        E::Case {
+            operand,
+            whens,
+            else_expr,
+            ..
+        } => {
+            if let Some(operand) = operand {
+                finish_lambda_replace(operand, old_base, delta, sentinel_start, slots);
+            }
+            for when in whens {
+                finish_lambda_replace(&mut when.when, old_base, delta, sentinel_start, slots);
+                finish_lambda_replace(&mut when.then, old_base, delta, sentinel_start, slots);
+            }
+            if let Some(otherwise) = else_expr {
+                finish_lambda_replace(otherwise, old_base, delta, sentinel_start, slots);
+            }
+        }
+        E::Like {
+            subject,
+            pattern,
+            escape,
+            ..
+        } => {
+            finish_lambda_replace(subject, old_base, delta, sentinel_start, slots);
+            finish_lambda_replace(pattern, old_base, delta, sentinel_start, slots);
+            if let Some(escape) = escape {
+                finish_lambda_replace(escape, old_base, delta, sentinel_start, slots);
+            }
+        }
+        E::Func { args, .. } => {
+            for arg in args {
+                finish_lambda_replace(arg, old_base, delta, sentinel_start, slots);
+            }
+        }
+        E::HigherOrderFunc { args, lambdas, .. } => {
+            for arg in args {
+                finish_lambda_replace(arg, old_base, delta, sentinel_start, slots);
+            }
+            for lambda in lambdas {
+                if lambda.captures {
+                    lambda.parameter_base = (lambda.parameter_base as isize + delta) as usize;
+                    finish_lambda_replace(&mut lambda.body, old_base, delta, sentinel_start, slots);
+                }
+            }
+        }
+        E::Map(entries) => {
+            for (key, value) in entries {
+                finish_lambda_replace(key, old_base, delta, sentinel_start, slots);
+                finish_lambda_replace(value, old_base, delta, sentinel_start, slots);
             }
         }
     }

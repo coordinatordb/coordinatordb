@@ -538,6 +538,10 @@ impl MaintenanceTask for MergeTask {
             Ok(Some(finished)) => finished,
             Ok(None) => return Ok(Ran::Cancelled),
             Err(error) if error.error_code() == ErrorCode::ServerMemoryLimitExceeded => {
+                // Remove partial output so the rescheduled retry can recreate `tmp_dir` cleanly.
+                if !self.tmp_dir.is_empty() {
+                    let _ = self.files.remove_dir(&part_dir(id, &self.tmp_dir));
+                }
                 return Ok(Ran::Retry);
             }
             Err(error) => return Err(error),
@@ -666,6 +670,10 @@ impl MaintenanceTask for MutateTask {
             Ok((MutationRun::Stale, _)) => self.remove_tmp(),
             Ok((MutationRun::Cancelled, _)) => return Ok(Ran::Cancelled),
             Err(e) if e.error_code() == ErrorCode::ServerMemoryLimitExceeded => {
+                // Remove partial temp/stage directories while keeping `self.tmp_dir` for the retry.
+                if !self.tmp_dir.is_empty() {
+                    remove_tmp(&*self.files, self.set.table_id(), &self.tmp_dir);
+                }
                 return Ok(Ran::Retry);
             }
             Err(e) => {

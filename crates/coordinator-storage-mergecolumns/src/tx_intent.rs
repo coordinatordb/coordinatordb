@@ -170,13 +170,20 @@ pub(crate) fn write_pending(
     let path = intent_path(tx_id);
     let stage = format!("{path}.tmp");
     let payload = encode(tx_id, parts);
-    let file = files.create(&stage)?;
-    file.write_all_at(&payload, 0)?;
-    if sync {
-        file.sync()?;
+    let write_res = (|| -> Result<()> {
+        let file = files.create(&stage)?;
+        file.write_all_at(&payload, 0)?;
+        if sync {
+            file.sync()?;
+        }
+        drop(file);
+        files.rename_new(&stage, &path)?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = files.remove_file(&stage);
+        return Err(err);
     }
-    drop(file);
-    files.rename_new(&stage, &path)?;
     if sync {
         files.sync_dir("")?;
     }
@@ -254,6 +261,7 @@ pub(crate) fn recover(files: &dyn FileStore) -> Result<()> {
 }
 
 fn apply_committed_parts(files: &dyn FileStore, parts: &[TxCommitPart]) -> Result<()> {
+    let mut synced_tables = BTreeSet::new();
     for part in parts {
         let tmp = part_dir(part.table_id, &part.tmp_dir);
         let final_path = part_dir(part.table_id, &part.final_name.to_string());
@@ -261,6 +269,15 @@ fn apply_committed_parts(files: &dyn FileStore, parts: &[TxCommitPart]) -> Resul
             files.rename_dir(&tmp, &final_path)?;
         } else if files.exists(&tmp)? {
             let _ = files.remove_dir(&tmp);
+        }
+        synced_tables.insert(part.table_id);
+    }
+    // Sync every affected table directory before callers unlink `tx_mc_<tx_id>.pending`
+    // so promoted final part names cannot vanish on a power loss after intent removal.
+    for table_id in synced_tables {
+        let dir = table_dir(table_id);
+        if files.exists(&dir)? {
+            files.sync_dir(&dir)?;
         }
     }
     Ok(())
@@ -322,14 +339,30 @@ pub(crate) fn reconcile_tx(
     for part in &parts {
         affected.insert(part.table_id);
     }
-    if committed {
-        apply_committed_parts(files, &parts)?;
-    } else {
-        rollback_uncommitted_parts(files, &parts)?;
-    }
-    if files.exists(&intent_file)? {
-        files.remove_file(&intent_file)?;
-        let _ = files.sync_dir("");
+    let disk_res = (|| -> Result<()> {
+        if committed {
+            apply_committed_parts(files, &parts)?;
+        } else {
+            rollback_uncommitted_parts(files, &parts)?;
+        }
+        if files.exists(&intent_file)? {
+            files.remove_file(&intent_file)?;
+            let _ = files.sync_dir("");
+        }
+        Ok(())
+    })();
+    if let Err(err) = disk_res {
+        // Restore the in-doubt intent and hidden-part markers so a retry can finish
+        // reconciliation and aborted parts never become visible after a transient I/O error.
+        let mut guard = in_doubt_cache
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for part in &parts {
+            guard.hidden_parts.insert((part.table_id, part.final_name));
+        }
+        guard.intents.insert(tx_id, (intent_file, parts));
+        return Err(err);
     }
     if committed {
         Ok(affected.into_iter().collect())

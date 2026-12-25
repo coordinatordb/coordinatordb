@@ -1321,15 +1321,38 @@ impl MetastoreService {
                     .await;
                     return;
                 }
+                // No surviving node is a voter yet (e.g. removing the sole voter in a 2-node
+                // cluster where the remaining node is still a Learner). Promote one surviving
+                // node to voter first so leadership can transfer on the next tick.
+                if let Some(replacement) = state
+                    .nodes
+                    .values()
+                    .min_by(|a, b| a.node_id.cmp(&b.node_id))
+                {
+                    let mut next_voters = current_voters.clone();
+                    next_voters.insert(replacement.raft_id);
+                    let _ = tokio::time::timeout(
+                        rpc_limit,
+                        self.raft.change_membership(next_voters, true),
+                    )
+                    .await;
+                    return;
+                }
                 continue;
             }
             if current_voters.contains(&stale_id) && current_voters.len() > 1 {
-                current_voters.remove(&stale_id);
-                let _ = tokio::time::timeout(
-                    rpc_limit,
-                    self.raft.change_membership(current_voters.clone(), false),
-                )
-                .await;
+                let mut next_voters = current_voters.clone();
+                next_voters.remove(&stale_id);
+                if matches!(
+                    tokio::time::timeout(
+                        rpc_limit,
+                        self.raft.change_membership(next_voters.clone(), false),
+                    )
+                    .await,
+                    Ok(Ok(_))
+                ) {
+                    current_voters = next_voters;
+                }
             } else {
                 let _ = tokio::time::timeout(
                     rpc_limit,

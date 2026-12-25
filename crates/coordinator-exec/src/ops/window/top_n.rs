@@ -45,11 +45,11 @@ pub(crate) struct RowNumberTopN {
     /** Maximum rows retained per partition (`row_number() <= per_partition`). */
     pub(crate) per_partition: usize,
     /**
-     * When `Some((descending, total_limit))`, rows are also ordered by the single partition
-     * key and `row_number() ASC` and truncated to `total_limit`, allowing partitions past
-     * the cumulative cutoff to be skipped during the scan.
+     * When `Some((descending, null_order, total_limit))`, rows are also ordered by the single
+     * partition key and `row_number() ASC` and truncated to `total_limit`, allowing partitions
+     * past the cumulative cutoff to be skipped during the scan.
      */
-    pub(crate) partition_limit: Option<(bool, usize)>,
+    pub(crate) partition_limit: Option<(bool, NullOrder, usize)>,
     /**
      * Optional bitmask of input registers needed by the window and any fused outer projection,
      * allowing upstream join workers to skip materializing unused columns.
@@ -250,7 +250,7 @@ pub(crate) fn ordered_row_number_top_n(
     if !coordinator_expr::same_expression(&part_key.expr, part_expr)
         || part_key.ty != wf.partition_types[0]
         || part_key.collation != wf.partition_collations[0]
-        || part_key.ty.is_nullable()
+        || part_key.ty.holds_null()
     {
         return None;
     }
@@ -259,22 +259,30 @@ pub(crate) fn ordered_row_number_top_n(
     }
     Some(RowNumberTopN {
         per_partition: retain,
-        partition_limit: Some((part_key.desc, retain)),
+        partition_limit: Some((part_key.desc, part_key.order().null_order(), retain)),
         required: None,
     })
 }
 
-/** Build a streaming bounded Top-N cursor for a single `ROW_NUMBER()` window. */
+/**
+ * Build a streaming bounded Top-N cursor for a single `ROW_NUMBER()` window.
+ *
+ * Returns `Ok(None)` when `w.input` has no block cursor so callers fall back cleanly to
+ * the row executor instead of failing during execution.
+ */
 pub(crate) fn block_window_top_n<'e>(
     w: &'e Window,
     env: Env<'e>,
     input_schema: Arc<BlockSchema>,
     config: RowNumberTopN,
-) -> Box<dyn BlockCursor + 'e> {
+) -> Result<Option<Box<dyn BlockCursor + 'e>>> {
+    if super::super::block::build(&w.input, env, &[])?.is_none() {
+        return Ok(None);
+    }
     let mut output_types = input_schema.types().to_vec();
     output_types.push(DataType::UInt64);
     let output_schema = Arc::new(BlockSchema::new(output_types));
-    Box::new(BlockWindowTopNCursor {
+    Ok(Some(Box::new(BlockWindowTopNCursor {
         w,
         env,
         input_schema,
@@ -284,7 +292,7 @@ pub(crate) fn block_window_top_n<'e>(
         held: None,
         position: 0,
         done: false,
-    })
+    })))
 }
 
 struct BlockWindowTopNCursor<'e> {
@@ -1221,7 +1229,7 @@ impl BlockWindowTopNCursor<'_> {
         let order1 = wf.order_by.get(1).cloned();
         let input_schema = Arc::clone(&self.input_schema);
         let shared_cutoff = if !string_part {
-            partition_limit.map(|(desc, total_limit)| {
+            partition_limit.map(|(desc, _, total_limit)| {
                 Arc::new(SharedPartitionCutoff::new(desc, limit, total_limit))
             })
         } else {
@@ -1396,7 +1404,7 @@ impl BlockWindowTopNCursor<'_> {
                 for row in 0..work_rows {
                     let p = state.part_buf[row];
                     if !string_part
-                        && let (Some((desc, _)), Some(cut)) = (partition_limit, state.cutoff)
+                        && let (Some((desc, _, _)), Some(cut)) = (partition_limit, state.cutoff)
                         && past_u64_cutoff(p, cut, desc)
                     {
                         continue;
@@ -1472,12 +1480,27 @@ impl BlockWindowTopNCursor<'_> {
         };
 
         let scalar_layout = states.iter().find_map(|s| s.scalar_layout);
+        let normalize_entry = |mut entry: FastEntry, worker_layout: Option<ScalarLayout>| {
+            if worker_layout != scalar_layout
+                && let FastRow::Scalars(bits) = entry.row
+                && let Some(layout) = worker_layout
+            {
+                let mut out = vec![None; self.input_schema.len()];
+                for (&c, &word) in layout.cols[..layout.len].iter().zip(&bits[..layout.len]) {
+                    out[c] = Some(decode_scalar_value(&self.input_schema.types()[c], word));
+                }
+                entry.bytes = size_of::<FastEntry>() as u64 + row_mem_bytes(&out);
+                entry.row = FastRow::Heap(out);
+            }
+            entry
+        };
 
         if string_part {
             let mut merged: hashbrown::HashMap<Option<Box<[u8]>>, FastHeap> =
                 hashbrown::HashMap::new();
             for mut worker in states {
                 rt.check_deadline()?;
+                let worker_layout = worker.scalar_layout;
                 let labels = worker.label_bytes;
                 for (idx, slot) in worker.dense.into_iter().enumerate() {
                     if let Some(h) = slot {
@@ -1485,6 +1508,7 @@ impl BlockWindowTopNCursor<'_> {
                         let target = merged.entry(key).or_insert_with(FastHeap::new);
                         for entry in h.heap {
                             worker.held.shrink(entry.bytes);
+                            let entry = normalize_entry(entry, worker_layout);
                             target.push(entry, limit, held)?;
                         }
                     }
@@ -1498,6 +1522,7 @@ impl BlockWindowTopNCursor<'_> {
                     let target = merged.entry(key).or_insert_with(FastHeap::new);
                     for entry in h.heap {
                         worker.held.shrink(entry.bytes);
+                        let entry = normalize_entry(entry, worker_layout);
                         target.push(entry, limit, held)?;
                     }
                 }
@@ -1514,18 +1539,22 @@ impl BlockWindowTopNCursor<'_> {
                     (k, items)
                 })
                 .collect();
-            if let Some((desc, _)) = partition_limit {
+            if let Some((desc, null_order, _)) = partition_limit {
+                let null_left = match null_order {
+                    NullOrder::Greatest => Ordering::Greater,
+                    NullOrder::Least => Ordering::Less,
+                };
                 groups.sort_unstable_by(|a, b| {
                     let cmp = match (&a.0, &b.0) {
                         (Some(x), Some(y)) => x.cmp(y),
                         (None, None) => Ordering::Equal,
-                        (Some(_), None) => Ordering::Less,
-                        (None, Some(_)) => Ordering::Greater,
+                        (Some(_), None) => null_left.reverse(),
+                        (None, Some(_)) => null_left,
                     };
                     if desc { cmp.reverse() } else { cmp }
                 });
             }
-            let max_total = partition_limit.map_or(usize::MAX, |(_, n)| n);
+            let max_total = partition_limit.map_or(usize::MAX, |(_, _, n)| n);
             let mut rows_out: Vec<FastRow> = Vec::new();
             let mut ranks_out: Vec<u64> = Vec::new();
             for (_, items) in groups {
@@ -1548,10 +1577,11 @@ impl BlockWindowTopNCursor<'_> {
         // skipping partitions past the final global cutoff and shrinking worker reservations
         // before growing the merge reservation so peak memory never doubles.
         let final_cut = shared_cutoff.as_ref().and_then(|s| s.current());
-        let cut_desc = partition_limit.is_some_and(|(desc, _)| desc);
+        let cut_desc = partition_limit.is_some_and(|(desc, _, _)| desc);
         let mut merged: hashbrown::HashMap<u64, FastHeap> = hashbrown::HashMap::new();
         for mut worker in states {
             rt.check_deadline()?;
+            let worker_layout = worker.scalar_layout;
             for (idx, slot) in worker.dense.into_iter().enumerate() {
                 if let Some(h) = slot {
                     let k = idx as u64;
@@ -1565,6 +1595,7 @@ impl BlockWindowTopNCursor<'_> {
                     let target = merged.entry(k).or_insert_with(FastHeap::new);
                     for entry in h.heap {
                         worker.held.shrink(entry.bytes);
+                        let entry = normalize_entry(entry, worker_layout);
                         target.push(entry, limit, held)?;
                     }
                 }
@@ -1580,6 +1611,7 @@ impl BlockWindowTopNCursor<'_> {
                 let target = merged.entry(k).or_insert_with(FastHeap::new);
                 for entry in h.heap {
                     worker.held.shrink(entry.bytes);
+                    let entry = normalize_entry(entry, worker_layout);
                     target.push(entry, limit, held)?;
                 }
             }
@@ -1597,11 +1629,11 @@ impl BlockWindowTopNCursor<'_> {
                 (k, items)
             })
             .collect();
-        if let Some((desc, _)) = partition_limit {
+        if let Some((desc, _, _)) = partition_limit {
             groups.sort_unstable_by(|a, b| if desc { b.0.cmp(&a.0) } else { a.0.cmp(&b.0) });
         }
 
-        let max_total = partition_limit.map_or(usize::MAX, |(_, n)| n);
+        let max_total = partition_limit.map_or(usize::MAX, |(_, _, n)| n);
         let mut rows_out: Vec<FastRow> = Vec::new();
         let mut ranks_out: Vec<u64> = Vec::new();
         for (_, items) in groups {
@@ -1662,7 +1694,7 @@ impl BlockWindowTopNCursor<'_> {
                 for (col, key) in order_cols.iter().zip(order_spec.iter()) {
                     ord_buf.push(column_key(col, row, key.collation));
                 }
-                let seq = base | (row as u128);
+                let seq = base + (row as u128);
                 let accept = match state.heaps.get(&key_buf) {
                     None => true,
                     Some(heap) if heap.len() < limit => true,
@@ -1767,11 +1799,12 @@ impl BlockWindowTopNCursor<'_> {
 
         let mut merged: hashbrown::HashMap<Vec<BlockKey>, BinaryHeap<GenericEntry>> =
             hashbrown::HashMap::new();
-        for worker in states {
+        for mut worker in states {
             rt.check_deadline()?;
             for (k, h) in worker.heaps {
                 let target = merged.entry(k).or_default();
                 for entry in h {
+                    worker.held.shrink(entry.bytes);
                     if target.len() < limit {
                         held.grow(entry.bytes)?;
                         target.push(entry);
@@ -1788,6 +1821,7 @@ impl BlockWindowTopNCursor<'_> {
                     }
                 }
             }
+            worker.held.settle();
         }
         if merged.is_empty() {
             return Ok(None);
@@ -1801,16 +1835,16 @@ impl BlockWindowTopNCursor<'_> {
                 (k, items)
             })
             .collect();
-        if let Some((desc, _)) = partition_limit {
+        if let Some((desc, null_order, _)) = partition_limit {
             let p_ty = &wf.partition_types[0];
             let p_coll = wf.partition_collations[0];
             groups.sort_unstable_by(|a, b| {
-                let cmp = a.0[0].compare(&b.0[0], p_ty, NullOrder::Greatest, p_coll);
+                let cmp = a.0[0].compare(&b.0[0], p_ty, null_order, p_coll);
                 if desc { cmp.reverse() } else { cmp }
             });
         }
 
-        let max_total = partition_limit.map_or(usize::MAX, |(_, n)| n);
+        let max_total = partition_limit.map_or(usize::MAX, |(_, _, n)| n);
         let mut rows_out = Vec::new();
         let mut ranks_out = Vec::new();
         for (_, items) in groups {
@@ -1937,7 +1971,7 @@ impl BlockSeqs {
     #[inline]
     fn get(&self, row: usize) -> u128 {
         match self {
-            Self::Base(base) => *base | (row as u128),
+            Self::Base(base) => *base + (row as u128),
             Self::Explicit(seqs) => seqs[row],
         }
     }
@@ -2189,7 +2223,7 @@ pub(super) fn build_ordered_window_streaming(
                     (block.clone(), BlockSeqs::Base(base))
                 } else {
                     let seqs =
-                        BlockSeqs::Explicit(indices.iter().map(|&i| base | (i as u128)).collect());
+                        BlockSeqs::Explicit(indices.iter().map(|&i| base + (i as u128)).collect());
                     (
                         block.selected(coordinator_columns::RowSelection::indices(indices))?,
                         seqs,
@@ -2244,15 +2278,22 @@ pub(super) fn build_ordered_window_streaming(
         return Ok(None);
     };
 
-    // Group winning partition blocks from all workers without materializing non-winning partitions.
-    let mut merged: hashbrown::HashMap<Box<[u8]>, Vec<(Block, BlockSeqs)>> =
+    // Group winning partition blocks from all workers without materializing non-winning partitions,
+    // transferring per-worker reservations into `held` so peak memory stays tracked.
+    type MergedPartitionBlocks = (Vec<(Block, BlockSeqs)>, u64);
+    let mut merged: hashbrown::HashMap<Box<[u8]>, MergedPartitionBlocks> =
         hashbrown::HashMap::new();
-    for worker in states {
+    for mut worker in states {
         rt.check_deadline()?;
         for (k, pbuf) in worker.parts {
-            let entry = merged.entry(k).or_default();
-            entry.extend(pbuf.blocks);
+            let part_bytes = pbuf.bytes;
+            worker.held.shrink(part_bytes);
+            held.grow(part_bytes)?;
+            let entry = merged.entry(k).or_insert_with(|| (Vec::new(), 0));
+            entry.0.extend(pbuf.blocks);
+            entry.1 += part_bytes;
         }
+        worker.held.settle();
     }
     if merged.is_empty() {
         return Ok(Some(None));
@@ -2283,7 +2324,7 @@ pub(super) fn build_ordered_window_streaming(
         if remaining == 0 {
             break;
         }
-        let Some(entries) = merged.remove(&key) else {
+        let Some((entries, part_bytes)) = merged.remove(&key) else {
             continue;
         };
         let total_part_rows: usize = entries.iter().map(|(b, _)| b.rows()).sum();
@@ -2372,9 +2413,14 @@ pub(super) fn build_ordered_window_streaming(
         }
         rows.truncate(count);
         let selected = part_block.selected(coordinator_columns::RowSelection::indices(rows))?;
+        drop(part_block);
+        held.shrink(part_bytes);
         held.grow(selected.allocated_bytes())?;
         retained_blocks.push(selected);
         total_emitted += count;
+    }
+    for (_, (_, part_bytes)) in merged.drain() {
+        held.shrink(part_bytes);
     }
 
     if total_emitted == 0 {

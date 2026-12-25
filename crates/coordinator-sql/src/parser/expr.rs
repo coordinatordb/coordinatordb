@@ -851,13 +851,13 @@ impl<'a> Parser<'a> {
      * that is not such pairs: `INTERVAL '1 fortnight'`.
      */
     fn try_parse_interval(&mut self) -> Result<Option<Expr>> {
-        let (saved_pos, saved_depth) = (self.pos, self.depth);
+        let cp = self.checkpoint();
         self.bump(); // INTERVAL
         let string_at = self.pos;
         let expr = match self.parse_expr() {
             Ok(expr) => expr,
             Err(_) => {
-                (self.pos, self.depth) = (saved_pos, saved_depth);
+                self.restore(cp);
                 return Ok(None);
             }
         };
@@ -873,7 +873,7 @@ impl<'a> Parser<'a> {
                 self.parse_interval_text(text, string_at).map(Some)
             }
             _ => {
-                (self.pos, self.depth) = (saved_pos, saved_depth);
+                self.restore(cp);
                 Ok(None)
             }
         }

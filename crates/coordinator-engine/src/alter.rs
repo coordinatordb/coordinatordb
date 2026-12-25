@@ -968,13 +968,14 @@ impl SqlEngine {
         &mut self,
         selection: &Expr,
         mode: KillMode,
+        params: &QueryParams,
     ) -> Result<QueryResult> {
         let sql = format!(
             "SELECT database_name, table_name, mutation_id, change_command FROM system.table_changes WHERE {}",
             format_expr(selection)
         );
         let ast = parse(&sql)?;
-        let found = self.run_statement(&ast.statements[0], &sql)?;
+        let found = self.run_statement_with_params(&ast.statements[0], &sql, params)?;
         let mut rows = Vec::new();
         for row in found.map(|result| result.rows).unwrap_or_default() {
             let status = match mode {

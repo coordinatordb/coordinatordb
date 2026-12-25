@@ -211,13 +211,27 @@ impl SystemTable for Columns {
         out: &mut Vec<Row>,
     ) -> Result<()> {
         match object {
-            Object::Table { database, def } => table_rows(ctx, *database, def, need, out),
+            Object::Table { database, def } => table_rows(
+                ctx,
+                database.name(),
+                &def.name,
+                database.db().unwrap_or(DatabaseId::DEFAULT),
+                def,
+                need,
+                out,
+            ),
             Object::View { database, def } => view_rows(ctx, *database, def, need, out),
             Object::MaterializedView { database, def } => {
                 if let Some(target) = ctx.catalog().table_by_uuid(def.target_table_uuid) {
-                    let mut virtual_def = target.clone();
-                    virtual_def.name = def.name.clone();
-                    table_rows(ctx, *database, &virtual_def, need, out)
+                    table_rows(
+                        ctx,
+                        database.name(),
+                        &def.name,
+                        def.target_db,
+                        target,
+                        need,
+                        out,
+                    )
                 } else {
                     Ok(())
                 }
@@ -280,21 +294,22 @@ struct ColumnFacts {
  */
 fn table_rows(
     ctx: &dyn SystemContext<'_>,
-    database: Database<'_>,
+    display_database: &str,
+    display_table: &str,
+    storage_db: DatabaseId,
     def: &TableDef,
     need: &Need,
     out: &mut Vec<Row>,
 ) -> Result<()> {
-    let db = database.db().unwrap_or(DatabaseId::DEFAULT);
     let parts = if need.any(SIZES) || need.get(SERIALIZATION_HINT) {
-        ctx.parts(db, def)?
+        ctx.parts(storage_db, def)?
     } else {
         None
     };
     let mut sizes = vec![(0u64, 0u64, 0u64); def.columns.len()];
     if need.any(SIZES) {
         for part in parts.iter().flatten().filter(|p| p.active) {
-            let Some(part_sizes) = ctx.part_sizes(db, def, &part.name)? else {
+            let Some(part_sizes) = ctx.part_sizes(storage_db, def, &part.name)? else {
                 continue;
             };
             for (position, data, uncompressed, marks) in part_sizes.columns {
@@ -346,8 +361,8 @@ fn table_rows(
             collation: column.collation.clone().unwrap_or_default(),
         };
         out.push(column_row(
-            database.name(),
-            &def.name,
+            display_database,
+            display_table,
             &column.name,
             &column.data_type,
             i,

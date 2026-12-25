@@ -165,6 +165,14 @@ impl DistributedTxRecord {
         self.savepoints.iter().map(|sp| sp.name.clone()).collect()
     }
 
+    /** Remote shard primaries that have actually been enlisted so far. */
+    pub(crate) fn enlisted_remote_members(&self) -> Vec<Arc<RemoteMember>> {
+        self.enlisted_remotes
+            .values()
+            .map(|p| Arc::clone(&p.member))
+            .collect()
+    }
+
     /** Endpoints of remote shard primaries that have actually been enlisted so far. */
     pub(crate) fn enlisted_remote_endpoints(&self) -> Vec<NodeEndpoint> {
         self.enlisted_remotes
@@ -339,6 +347,34 @@ impl DistributedTxManager {
         }
     }
 
+    /** Validate `SET TRANSACTION` preconditions without mutating `gtx_id` metadata. */
+    pub(crate) fn validate_set_mode(
+        &self,
+        gtx_id: u128,
+        mode: TransactionMode,
+    ) -> Result<(), Error> {
+        let active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(rec) = active.get(&gtx_id) else {
+            return Err(Error::new(
+                ErrorCode::InvalidTransactionState,
+                "SET TRANSACTION can only be used in transaction blocks.",
+            ));
+        };
+        if rec.state != DistributedTxState::Active {
+            return Err(Error::new(
+                ErrorCode::InvalidTransactionState,
+                "Current transaction is aborted, commands ignored until end of transaction block.",
+            ));
+        }
+        if mode == TransactionMode::ReadOnly && rec.has_any_dirty() {
+            return Err(Error::new(
+                ErrorCode::InvalidTransactionState,
+                "Cannot change transaction access mode after writes have occurred.",
+            ));
+        }
+        Ok(())
+    }
+
     /** Update access mode (`SET TRANSACTION READ WRITE | READ ONLY`), enforcing clean state for `READ ONLY`. */
     pub(crate) fn set_mode(&self, gtx_id: u128, mode: TransactionMode) -> Result<(), Error> {
         let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
@@ -361,6 +397,24 @@ impl DistributedTxManager {
             ));
         }
         rec.mode = mode;
+        Ok(())
+    }
+
+    /** Validate `SAVEPOINT` preconditions without pushing onto the savepoint stack. */
+    pub(crate) fn validate_push_savepoint(&self, gtx_id: u128) -> Result<(), Error> {
+        let active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(rec) = active.get(&gtx_id) else {
+            return Err(Error::new(
+                ErrorCode::InvalidTransactionState,
+                "SAVEPOINT can only be used in transaction blocks.",
+            ));
+        };
+        if rec.state != DistributedTxState::Active {
+            return Err(Error::new(
+                ErrorCode::InvalidTransactionState,
+                "Current transaction is aborted, commands ignored until end of transaction block.",
+            ));
+        }
         Ok(())
     }
 
@@ -390,6 +444,37 @@ impl DistributedTxManager {
             local_dirty: rec.local_dirty,
             dirty_remote_ids,
         });
+        Ok(())
+    }
+
+    /**
+     * Validate that savepoint `name` exists on `gtx_id` before sending rollback RPCs.
+     *
+     * Marks `gtx_id` as `Aborted` if `name` does not exist, matching PostgreSQL semantics.
+     */
+    pub(crate) fn validate_rollback_to_savepoint(
+        &self,
+        gtx_id: u128,
+        name: &str,
+    ) -> Result<(), Error> {
+        let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(rec) = active.get_mut(&gtx_id) else {
+            return Err(Error::new(
+                ErrorCode::InvalidTransactionState,
+                "ROLLBACK TO SAVEPOINT can only be used in transaction blocks.",
+            ));
+        };
+        let exists = rec
+            .savepoints
+            .iter()
+            .any(|sp| sp.name.eq_ignore_ascii_case(name));
+        if !exists {
+            rec.state = DistributedTxState::Aborted;
+            return Err(Error::new(
+                ErrorCode::UnknownSavepoint,
+                format!("Savepoint {name} does not exist."),
+            ));
+        }
         Ok(())
     }
 
@@ -425,6 +510,34 @@ impl DistributedTxManager {
             };
         }
         rec.state = DistributedTxState::Active;
+        Ok(())
+    }
+
+    /** Validate `RELEASE SAVEPOINT` preconditions without mutating the savepoint stack. */
+    pub(crate) fn validate_release_savepoint(&self, gtx_id: u128, name: &str) -> Result<(), Error> {
+        let active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(rec) = active.get(&gtx_id) else {
+            return Err(Error::new(
+                ErrorCode::InvalidTransactionState,
+                "RELEASE SAVEPOINT can only be used in transaction blocks.",
+            ));
+        };
+        if rec.state != DistributedTxState::Active {
+            return Err(Error::new(
+                ErrorCode::InvalidTransactionState,
+                "Current transaction is aborted, commands ignored until end of transaction block.",
+            ));
+        }
+        if !rec
+            .savepoints
+            .iter()
+            .any(|sp| sp.name.eq_ignore_ascii_case(name))
+        {
+            return Err(Error::new(
+                ErrorCode::UnknownSavepoint,
+                format!("Savepoint {name} does not exist."),
+            ));
+        }
         Ok(())
     }
 

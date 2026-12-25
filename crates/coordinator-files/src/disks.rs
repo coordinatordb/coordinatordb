@@ -807,6 +807,12 @@ impl FileStore for DiskRegistry {
             self.mark_moved(dir, disk);
             return Ok(());
         }
+        if target.exists(dir)? {
+            return Err(Error::new(
+                ErrorCode::IoError,
+                format!("destination part {dir} already exists on disk {disk}"),
+            ));
+        }
         let source = self.store(&source_name)?;
         let owner = source
             .path_owner(dir)
@@ -823,27 +829,34 @@ impl FileStore for DiskRegistry {
             target.assign_path_owner(&tmp, owner)?;
         }
         self.locate(&tmp, disk);
-        self.copy_dir(&**source, &**target, dir, &tmp)?;
-        let intent = self.write_intent(&source_name, dir, &tmp, disk, id)?;
-        if target.exists(dir)? {
-            return Err(Error::new(
-                ErrorCode::IoError,
-                format!("destination part {dir} already exists on disk {disk}"),
-            ));
+        if let Err(err) = self.copy_dir(&**source, &**target, dir, &tmp) {
+            let _ = target.remove_dir(&tmp);
+            self.forget(&tmp);
+            return Err(err);
         }
-        target.rename_dir(&tmp, dir)?;
+        let intent = self.write_intent(&source_name, dir, &tmp, disk, id)?;
+        if let Err(err) = target.rename_dir(&tmp, dir) {
+            if !target.exists(dir).unwrap_or(false) {
+                let _ = target.remove_dir(&tmp);
+                let _ = self.default.remove_file(&intent);
+            }
+            self.forget(&tmp);
+            return Err(err);
+        }
         target.sync_dir(dir)?;
+        self.forget(&tmp);
         self.mark_moved(dir, disk);
         self.moves().insert(dir.to_string(), (source_name, intent));
         Ok(())
     }
 
     fn finish_move(&self, dir: &str) -> Result<()> {
-        let Some((source, intent)) = self.moves().remove(dir) else {
+        let Some((source, intent)) = self.moves().get(dir).cloned() else {
             return Ok(());
         };
         self.store(&source)?.remove_dir(dir)?;
         self.default.remove_file(&intent)?;
+        self.moves().remove(dir);
         Ok(())
     }
 

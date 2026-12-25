@@ -408,7 +408,7 @@ impl TopKAcc {
         if count > self.set.capacity as u64 {
             return Err(super::state::corrupt("too many topK counters"));
         }
-        let mut counters = Vec::with_capacity(count as usize);
+        let mut counters = Vec::with_capacity(count.min(input.len() as u64) as usize);
         for _ in 0..count {
             let key = match &self.ty {
                 DataType::String => Value::string(read_string(input)?),

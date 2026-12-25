@@ -1703,6 +1703,7 @@ pub(crate) fn rewrite_duplicate_insensitive_over_distinct(aggregate: &mut Aggreg
     }
     let is_key_only_agg = |inner: &Aggregate| {
         inner.phase == crate::AggregatePhase::Single
+            && !inner.group_by.is_empty()
             && inner.aggregates.is_empty()
             && inner.having.is_none()
             && inner.grouping_sets.is_empty()
@@ -1833,12 +1834,14 @@ pub(crate) fn rewrite_count_over_distinct(
                 proj_in.as_ref(),
                 PlanNode::Aggregate(inner)
                     if inner.phase == crate::AggregatePhase::Single
+                        && !inner.group_by.is_empty()
                         && inner.aggregates.is_empty()
                         && inner.having.is_none()
                         && inner.grouping_sets.is_empty()
                         && inner.totals_set_id.is_none()
                         && inner.key_limit.is_none()
                         && inner.group_collations.iter().all(|c| c.is_binary())
+                        && inner.group_by.iter().all(crate::runs_anywhere)
             ) =>
         {
             let PlanNode::Aggregate(inner) = proj_in.as_ref() else {
@@ -1863,12 +1866,14 @@ pub(crate) fn rewrite_count_over_distinct(
         }
         PlanNode::Aggregate(inner)
             if inner.phase == crate::AggregatePhase::Single
+                && !inner.group_by.is_empty()
                 && inner.aggregates.is_empty()
                 && inner.having.is_none()
                 && inner.grouping_sets.is_empty()
                 && inner.totals_set_id.is_none()
                 && inner.key_limit.is_none()
-                && inner.group_collations.iter().all(|c| c.is_binary()) =>
+                && inner.group_collations.iter().all(|c| c.is_binary())
+                && inner.group_by.iter().all(crate::runs_anywhere) =>
         {
             (
                 inner.group_types.clone(),

@@ -347,6 +347,7 @@ fn exec_actions<'e>(
                     rt.check_deadline()?;
                 }
                 storage.stage_substatement()?;
+                rt.invalidate_read_caches();
             }
         }
     }

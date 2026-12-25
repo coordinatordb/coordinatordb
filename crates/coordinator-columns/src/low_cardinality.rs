@@ -21,7 +21,7 @@ use std::collections::HashMap;
 
 use coordinator_fileformat::value_codec::{read_value_with_eof, write_value};
 use coordinator_memory::Reservation;
-use coordinator_types::{DataType, Error, ErrorCode, Result, Value};
+use coordinator_types::{DataType, Error, ErrorCode, Result, Value, value_bytes};
 
 use crate::native::{align_values, reserve_values};
 use crate::{corrupt, read_u64_with_eof, take_with_eof};
@@ -178,28 +178,63 @@ pub(crate) fn read_data(
     eof: ErrorCode,
     memory: &mut Option<&mut Reservation>,
 ) -> Result<()> {
-    read_granules_with_eof(
+    struct State<'a, 'b> {
+        keys: Vec<Value>,
+        keys_bytes: u64,
+        memory: &'a mut Option<&'b mut Reservation>,
+    }
+    let mut state = State {
+        keys: Vec::new(),
+        keys_bytes: 0,
+        memory,
+    };
+    let res = read_granules_with_eof(
         rows,
         input,
-        &mut Vec::new(),
-        |keys, count, input| {
-            reserve_values(count, memory)?;
-            keys.clear();
-            for _ in 0..count {
-                keys.push(read_value_with_eof(inner, input, eof)?);
+        &mut state,
+        |state, count, input| {
+            if let Some(mem) = state.memory.as_deref_mut()
+                && state.keys_bytes > 0
+            {
+                mem.shrink(state.keys_bytes);
+                state.keys_bytes = 0;
             }
-            align_values(count, keys, memory)
+            let before = state.memory.as_deref().map_or(0, |m| m.bytes());
+            reserve_values(count, state.memory)?;
+            state.keys.clear();
+            for _ in 0..count {
+                state.keys.push(read_value_with_eof(inner, input, eof)?);
+            }
+            align_values(count, &state.keys, state.memory)?;
+            if let Some(mem) = state.memory.as_deref() {
+                state.keys_bytes = mem.bytes().saturating_sub(before);
+            }
+            Ok(())
         },
-        |keys, index| {
-            out.push(if nullable && index == 0 {
-                Value::Null
+        |state, index| {
+            if nullable && index == 0 {
+                if let Some(mem) = state.memory.as_deref_mut() {
+                    mem.grow(value_bytes(&Value::Null) as u64)?;
+                }
+                out.push(Value::Null);
             } else {
-                keys[index].clone()
-            });
+                // Charge memory before cloning so a dictionary with large keys repeated across
+                // many rows cannot bypass the statement memory limit.
+                if let Some(mem) = state.memory.as_deref_mut() {
+                    mem.grow(value_bytes(&state.keys[index]) as u64)?;
+                }
+                out.push(state.keys[index].clone());
+            }
             Ok(())
         },
         eof,
-    )
+    );
+    if let Some(mem) = state.memory.as_deref_mut()
+        && state.keys_bytes > 0
+    {
+        mem.shrink(state.keys_bytes);
+    }
+    res
 }
 
 /**

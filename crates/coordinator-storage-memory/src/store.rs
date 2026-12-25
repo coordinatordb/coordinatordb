@@ -215,8 +215,11 @@ impl MemTable {
         state.persistence = persistence;
     }
 
-    /** Replace the live version and sequences during Phase 3 RAM publication (caller holds `lock_tx_commit`). */
-    pub(crate) fn publish_tx_version(
+    /**
+     * Replace this table's live version and sequences during Phase 3 RAM publication without
+     * publishing an individual store snapshot (caller publishes all tx tables atomically at `commit_lsn`).
+     */
+    pub(crate) fn publish_tx_version_local(
         &self,
         version: Arc<Version>,
         sequence: u64,
@@ -230,7 +233,6 @@ impl MemTable {
             persistence.last_commit = sequence;
         }
         drop(state);
-        self.publish_store_snapshot(&version, logical_seq, sequence);
         self.publish_constraint_snapshot(&version);
     }
 
@@ -626,7 +628,16 @@ impl MemTable {
             }
         }
         if let Some(store) = store_ref {
-            store.publish_snapshot(store_updates);
+            let tx_log = store.tx_log();
+            let ram_guard = tx_log
+                .as_ref()
+                .filter(|log| log.oldest_active_snapshot_lsn().is_some())
+                .map(|log| log.begin_ram_publish());
+            let commit_lsn = ram_guard.as_ref().map(|g| g.commit_lsn());
+            store.publish_snapshot_at(store_updates, commit_lsn);
+            if let Some(guard) = ram_guard {
+                guard.publish();
+            }
         }
         drop(states);
         drop(tx_locks);
@@ -989,10 +1000,42 @@ impl MemoryStore {
             .snapshot
             .write()
             .unwrap_or_else(PoisonError::into_inner);
-        if guard.contains_key(&table_id) {
-            let mut next = (**guard).clone();
-            next.remove(&table_id);
-            *guard = Arc::new(next);
+        if !guard.contains_key(&table_id) {
+            return;
+        }
+        let prev = Arc::clone(&*guard);
+        let mut next = (**guard).clone();
+        next.remove(&table_id);
+        let published = Arc::new(next);
+        *guard = Arc::clone(&published);
+
+        let oldest_active = self
+            .tx_log
+            .get()
+            .and_then(|log| log.oldest_active_snapshot_lsn());
+        if let Some(oldest) = oldest_active {
+            let mut history = self
+                .lsn_history
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            if history.range(..=oldest).next_back().is_none() {
+                history.insert(0, prev);
+            }
+            let visible = self.tx_log.get().map_or(0, |log| log.visible_lsn());
+            let prev_max = history.keys().next_back().copied().unwrap_or(0);
+            let lsn = visible.max(prev_max).max(oldest).saturating_add(1);
+            history.insert(lsn, published);
+            if let Some(&floor) = history.range(..=oldest).next_back().map(|(k, _)| k) {
+                history.retain(|&k, _| k >= floor);
+            }
+        } else {
+            let mut history = self
+                .lsn_history
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !history.is_empty() {
+                history.clear();
+            }
         }
     }
 
@@ -1016,12 +1059,13 @@ impl MemoryStore {
         self.publish_snapshot([(table_id, entry)]);
     }
 
-    /** Install a pre-built `Arc<MemTable>` created inside a committed transaction. */
-    pub fn install_arc(self: &Arc<Self>, table_id: u128, shared: Arc<MemTable>) {
+    /**
+     * Install a pre-built `Arc<MemTable>` created inside a committed transaction without
+     * publishing an intermediate snapshot (caller publishes the full transaction batch atomically).
+     */
+    pub(crate) fn install_arc_local(self: &Arc<Self>, table_id: u128, shared: Arc<MemTable>) {
         shared.set_store(table_id, Arc::clone(self));
-        let entry = shared.committed_entry();
         self.tables().insert(table_id, shared);
-        self.publish_snapshot([(table_id, entry)]);
     }
 
     /** Refresh `table_id`'s entry in the shared MVCC snapshot after startup recovery. */

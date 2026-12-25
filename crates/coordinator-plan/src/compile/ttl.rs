@@ -343,6 +343,9 @@ fn rollup_assignments(
         if let Some(filter) = &call.filter {
             collect_column_refs(filter, &mut reads);
         }
+        for key in &call.order_by {
+            collect_column_refs(&key.expr, &mut reads);
+        }
         reject_virtual_reads(def, &reads, "TTL SET")?;
         Caster::new(&result, &def.columns[position].data_type, CastMode::Cast)?;
         out.push((position, call));

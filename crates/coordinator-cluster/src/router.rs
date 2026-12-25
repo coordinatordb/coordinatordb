@@ -115,6 +115,12 @@ pub(crate) enum RoutePlan {
     },
     /** `INSERT INTO FUNCTION s3/r2(...) SELECT ...` reading distributed user tables via Level-2 provider. */
     InsertFunctionDistributed,
+    /**
+     * Local/temporary table write (`CREATE TEMPORARY TABLE ... AS SELECT`, `INSERT INTO temp ...`,
+     * or `UPDATE`/`DELETE` on a temporary table) whose read side references distributed user
+     * tables or views and therefore must run on the coordinator with `DistributedTableProvider`.
+     */
+    LocalWithDistributedReads,
     /** `INSERT INTO FUNCTION s3Cluster/r2Cluster(...) SELECT ...`: parallel per-shard export. */
     InsertObjectCluster {
         call: ObjectClusterCall,
@@ -362,6 +368,12 @@ fn classify_statement_inner(
         }
         Statement::CreateTable(ct) => {
             if ct.temp || is_local_object(&ct.name, current_db, &is_temp) {
+                if let CreateTableBody::AsSelect(select) = &ct.body
+                    && (select_references_user_table(select, current_db, &is_temp)
+                        || select_references_view(select, current_db, &is_temp, &is_view))
+                {
+                    return Ok(RoutePlan::LocalWithDistributedReads);
+                }
                 return Ok(RoutePlan::LocalOnly);
             }
             if let CreateTableBody::Columns { columns, .. } = &ct.body
@@ -373,7 +385,9 @@ fn classify_statement_inner(
                 ));
             }
             if let CreateTableBody::AsSelect(select) = &ct.body {
-                if select_references_user_table(select, current_db, &is_temp) {
+                if select_references_user_table(select, current_db, &is_temp)
+                    || select_references_view(select, current_db, &is_temp, &is_view)
+                {
                     let (db, table) = resolve_table(&ct.name, current_db);
                     return Ok(RoutePlan::CreateTableAsSelect {
                         db,
@@ -582,14 +596,21 @@ fn classify_statement_inner(
             let modern =
                 u.from.is_some() || u.with.is_some() || u.returning.is_some() || u.alias.is_some();
             if modern {
-                let (with_uses_user, ctes) =
-                    with_references_user_table(u.with.as_ref(), current_db, &is_temp);
-                let from_uses_user = u.from.as_ref().is_some_and(|f| {
+                let (with_uses_dist, ctes) =
+                    with_references_distributed(u.with.as_ref(), current_db, &is_temp, &is_view);
+                let from_uses_dist = u.from.as_ref().is_some_and(|f| {
                     join_tree_references_user_table(f, current_db, &is_temp, &ctes)
+                        || join_tree_references_view(f, current_db, &is_temp, &is_view, &ctes)
+                });
+                let exprs_use_dist = u.assignments.iter().any(|(_, e)| {
+                    expr_references_distributed(e, current_db, &is_temp, &is_view, &ctes)
+                }) || u.selection.as_ref().is_some_and(|e| {
+                    expr_references_distributed(e, current_db, &is_temp, &is_view, &ctes)
                 });
                 if is_local_object(&u.table, current_db, &is_temp)
-                    && !with_uses_user
-                    && !from_uses_user
+                    && !with_uses_dist
+                    && !from_uses_dist
+                    && !exprs_use_dist
                 {
                     Ok(RoutePlan::LocalOnly)
                 } else {
@@ -599,23 +620,54 @@ fn classify_statement_inner(
                     ))
                 }
             } else if is_local_object(&u.table, current_db, &is_temp) {
-                Ok(RoutePlan::LocalOnly)
+                let reads_dist = u.assignments.iter().any(|(_, e)| {
+                    expr_references_distributed(e, current_db, &is_temp, &is_view, &[])
+                }) || u.selection.as_ref().is_some_and(|e| {
+                    expr_references_distributed(e, current_db, &is_temp, &is_view, &[])
+                });
+                if reads_dist {
+                    Ok(RoutePlan::LocalWithDistributedReads)
+                } else {
+                    Ok(RoutePlan::LocalOnly)
+                }
             } else {
-                Ok(RoutePlan::DmlBroadcast)
+                // Broadcasting an UPDATE whose SET or WHERE subqueries read user tables, views,
+                // or session-local temp tables would evaluate each shard in isolation and
+                // silently produce partial or inconsistent updates.
+                let has_cross_shard_subquery = u.assignments.iter().any(|(_, e)| {
+                    expr_references_distributed(e, current_db, &is_temp, &is_view, &[])
+                        || expr_references_temp_table(e, current_db, &is_temp, &[])
+                }) || u.selection.as_ref().is_some_and(|e| {
+                    expr_references_distributed(e, current_db, &is_temp, &is_view, &[])
+                        || expr_references_temp_table(e, current_db, &is_temp, &[])
+                });
+                if has_cross_shard_subquery {
+                    Err(Error::new(
+                        ErrorCode::UnsupportedFeature,
+                        "UPDATE with subqueries referencing cluster or temporary tables is not supported across distributed shards",
+                    ))
+                } else {
+                    Ok(RoutePlan::DmlBroadcast)
+                }
             }
         }
         Statement::Delete(d) => {
             let modern =
                 d.using.is_some() || d.with.is_some() || d.returning.is_some() || d.alias.is_some();
             if modern {
-                let (with_uses_user, ctes) =
-                    with_references_user_table(d.with.as_ref(), current_db, &is_temp);
-                let using_uses_user = d.using.as_ref().is_some_and(|u| {
+                let (with_uses_dist, ctes) =
+                    with_references_distributed(d.with.as_ref(), current_db, &is_temp, &is_view);
+                let using_uses_dist = d.using.as_ref().is_some_and(|u| {
                     join_tree_references_user_table(u, current_db, &is_temp, &ctes)
+                        || join_tree_references_view(u, current_db, &is_temp, &is_view, &ctes)
+                });
+                let where_uses_dist = d.where_clause.as_ref().is_some_and(|e| {
+                    expr_references_distributed(e, current_db, &is_temp, &is_view, &ctes)
                 });
                 if is_local_object(&d.table, current_db, &is_temp)
-                    && !with_uses_user
-                    && !using_uses_user
+                    && !with_uses_dist
+                    && !using_uses_dist
+                    && !where_uses_dist
                 {
                     Ok(RoutePlan::LocalOnly)
                 } else {
@@ -625,19 +677,38 @@ fn classify_statement_inner(
                     ))
                 }
             } else if is_local_object(&d.table, current_db, &is_temp) {
-                Ok(RoutePlan::LocalOnly)
+                let reads_dist = d.where_clause.as_ref().is_some_and(|e| {
+                    expr_references_distributed(e, current_db, &is_temp, &is_view, &[])
+                });
+                if reads_dist {
+                    Ok(RoutePlan::LocalWithDistributedReads)
+                } else {
+                    Ok(RoutePlan::LocalOnly)
+                }
             } else {
-                Ok(RoutePlan::DmlBroadcast)
+                let has_cross_shard_subquery = d.where_clause.as_ref().is_some_and(|e| {
+                    expr_references_distributed(e, current_db, &is_temp, &is_view, &[])
+                        || expr_references_temp_table(e, current_db, &is_temp, &[])
+                });
+                if has_cross_shard_subquery {
+                    Err(Error::new(
+                        ErrorCode::UnsupportedFeature,
+                        "DELETE with subqueries referencing cluster or temporary tables is not supported across distributed shards",
+                    ))
+                } else {
+                    Ok(RoutePlan::DmlBroadcast)
+                }
             }
         }
         Statement::Merge(m) => {
-            let (with_uses_user, ctes) =
-                with_references_user_table(m.with.as_ref(), current_db, &is_temp);
-            let source_uses_user =
-                source_references_user_table(&m.source, current_db, &is_temp, &ctes);
+            let (with_uses_dist, ctes) =
+                with_references_distributed(m.with.as_ref(), current_db, &is_temp, &is_view);
+            let source_uses_dist =
+                source_references_user_table(&m.source, current_db, &is_temp, &ctes)
+                    || source_references_view(&m.source, current_db, &is_temp, &is_view, &ctes);
             if is_local_object(&m.target, current_db, &is_temp)
-                && !with_uses_user
-                && !source_uses_user
+                && !with_uses_dist
+                && !source_uses_dist
             {
                 Ok(RoutePlan::LocalOnly)
             } else {
@@ -655,17 +726,16 @@ fn classify_statement_inner(
                         insert: ins.clone(),
                     });
                 }
-                let (with_uses_user, ctes) =
-                    with_references_user_table(ins.with.as_ref(), current_db, &is_temp);
-                let src_uses_user = match &ins.source {
-                    InsertSource::Select(select) | InsertSource::SelectWithFormat(select, _) => {
-                        select_references_user_table_with_ctes(select, current_db, &is_temp, &ctes)
-                    }
-                    InsertSource::Values(_)
-                    | InsertSource::DefaultValues
-                    | InsertSource::Format(_) => false,
-                };
-                if with_uses_user || src_uses_user {
+                let (with_uses_dist, ctes) =
+                    with_references_distributed(ins.with.as_ref(), current_db, &is_temp, &is_view);
+                let src_uses_dist = insert_source_references_distributed(
+                    &ins.source,
+                    current_db,
+                    &is_temp,
+                    &is_view,
+                    &ctes,
+                );
+                if with_uses_dist || src_uses_dist {
                     return Ok(RoutePlan::InsertFunctionDistributed);
                 }
                 return Ok(RoutePlan::LocalOnly);
@@ -676,19 +746,18 @@ fn classify_statement_inner(
                 .expect("non-function INSERT target is a table");
             let modern = ins.on_conflict.is_some() || ins.replace || ins.returning.is_some();
             if modern {
-                let (with_uses_user, ctes) =
-                    with_references_user_table(ins.with.as_ref(), current_db, &is_temp);
-                let src_uses_user = match &ins.source {
-                    InsertSource::Select(select) | InsertSource::SelectWithFormat(select, _) => {
-                        select_references_user_table_with_ctes(select, current_db, &is_temp, &ctes)
-                    }
-                    InsertSource::Values(_)
-                    | InsertSource::DefaultValues
-                    | InsertSource::Format(_) => false,
-                };
+                let (with_uses_dist, ctes) =
+                    with_references_distributed(ins.with.as_ref(), current_db, &is_temp, &is_view);
+                let src_uses_dist = insert_source_references_distributed(
+                    &ins.source,
+                    current_db,
+                    &is_temp,
+                    &is_view,
+                    &ctes,
+                );
                 if is_local_object(target_table, current_db, &is_temp)
-                    && !with_uses_user
-                    && !src_uses_user
+                    && !with_uses_dist
+                    && !src_uses_dist
                 {
                     return Ok(RoutePlan::LocalOnly);
                 }
@@ -698,13 +767,39 @@ fn classify_statement_inner(
                 ));
             }
             if is_local_object(target_table, current_db, &is_temp) {
+                let (with_uses_dist, ctes) =
+                    with_references_distributed(ins.with.as_ref(), current_db, &is_temp, &is_view);
+                let src_uses_dist = insert_source_references_distributed(
+                    &ins.source,
+                    current_db,
+                    &is_temp,
+                    &is_view,
+                    &ctes,
+                );
+                if with_uses_dist || src_uses_dist {
+                    return Ok(RoutePlan::LocalWithDistributedReads);
+                }
                 return Ok(RoutePlan::LocalOnly);
             }
             let (db, table) = resolve_table(target_table, current_db);
             match &ins.source {
-                InsertSource::Values(_) | InsertSource::DefaultValues => {
-                    Ok(RoutePlan::InsertValues { db, table })
+                InsertSource::Values(rows) => {
+                    let has_cross_shard_subquery = rows.iter().any(|row| {
+                        row.iter().any(|e| {
+                            expr_references_distributed(e, current_db, &is_temp, &is_view, &[])
+                                || expr_references_temp_table(e, current_db, &is_temp, &[])
+                        })
+                    });
+                    if has_cross_shard_subquery {
+                        Err(Error::new(
+                            ErrorCode::UnsupportedFeature,
+                            "INSERT ... VALUES with subqueries referencing cluster or temporary tables is not supported; use INSERT ... SELECT instead",
+                        ))
+                    } else {
+                        Ok(RoutePlan::InsertValues { db, table })
+                    }
                 }
+                InsertSource::DefaultValues => Ok(RoutePlan::InsertValues { db, table }),
                 InsertSource::Select(select) => {
                     let mut merged_select = (**select).clone();
                     if let Some(ins_with) = &ins.with {
@@ -818,28 +913,86 @@ pub(crate) fn extract_streaming_insert_target(
     Ok(Some((stmt, db, table)))
 }
 
-/** Inspect a DML `WITH` clause for user-table references and return the defined CTE names. */
-fn with_references_user_table(
+/** Inspect a DML `WITH` clause for distributed user-table or view references and return CTE names. */
+fn with_references_distributed(
     with: Option<&coordinator_sql::With>,
     current_db: &str,
     is_temp: &impl Fn(&str) -> bool,
+    is_view: &impl Fn(&str, &str) -> bool,
 ) -> (bool, Vec<String>) {
     let mut ctes = Vec::new();
-    let mut uses_user = false;
+    let mut uses_dist = false;
     if let Some(with) = with {
         for cte in &with.ctes {
             if with.recursive {
                 ctes.push(cte.name.to_ascii_lowercase());
             }
-            if select_references_user_table_with_ctes(&cte.select, current_db, is_temp, &ctes) {
-                uses_user = true;
+            if select_references_user_table_with_ctes(&cte.select, current_db, is_temp, &ctes)
+                || select_references_view_with_ctes(
+                    &cte.select,
+                    current_db,
+                    is_temp,
+                    is_view,
+                    &ctes,
+                )
+            {
+                uses_dist = true;
             }
             if !with.recursive {
                 ctes.push(cte.name.to_ascii_lowercase());
             }
         }
     }
-    (uses_user, ctes)
+    (uses_dist, ctes)
+}
+
+/** Whether `expr` references any distributed user table or view (e.g. via subqueries). */
+fn expr_references_distributed(
+    expr: &Expr,
+    current_db: &str,
+    is_temp: &impl Fn(&str) -> bool,
+    is_view: &impl Fn(&str, &str) -> bool,
+    ctes: &[String],
+) -> bool {
+    expr_references_user_table(expr, current_db, is_temp, ctes)
+        || expr_references_view(expr, current_db, is_temp, is_view, ctes)
+}
+
+/** Whether `expr` references any session-local temporary table or view (e.g. via subqueries). */
+fn expr_references_temp_table(
+    expr: &Expr,
+    current_db: &str,
+    is_temp: &impl Fn(&str) -> bool,
+    ctes: &[String],
+) -> bool {
+    expr_references_view(
+        expr,
+        current_db,
+        &|_| false,
+        &|db, table| db.eq_ignore_ascii_case(current_db) && is_temp(table),
+        ctes,
+    )
+}
+
+/** Whether an `INSERT` source references any distributed user table or view. */
+fn insert_source_references_distributed(
+    source: &InsertSource,
+    current_db: &str,
+    is_temp: &impl Fn(&str) -> bool,
+    is_view: &impl Fn(&str, &str) -> bool,
+    ctes: &[String],
+) -> bool {
+    match source {
+        InsertSource::Select(select) | InsertSource::SelectWithFormat(select, _) => {
+            select_references_user_table_with_ctes(select, current_db, is_temp, ctes)
+                || select_references_view_with_ctes(select, current_db, is_temp, is_view, ctes)
+        }
+        InsertSource::Values(rows) => rows.iter().any(|row| {
+            row.iter()
+                .any(|e| expr_references_distributed(e, current_db, is_temp, is_view, ctes))
+        }),
+        InsertSource::DefaultValues | InsertSource::Format(_) => false,
+    }
 }
 
 /** Whether `select` references any non-system, non-temporary table (ignoring CTE names). */

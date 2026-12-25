@@ -441,16 +441,30 @@ pub(crate) fn width_bucket(call: &Call, args: &[DataType]) -> Result<(Body, Data
                 } else if x >= max_val {
                     count + 1
                 } else {
-                    let frac = (x - min_val) / (max_val - min_val);
-                    ((frac * (count as f64)).floor() as i64 + 1).clamp(1, count)
+                    let span = max_val - min_val;
+                    let frac = if span.is_finite() {
+                        (x - min_val) / span
+                    } else {
+                        (x * 0.5 - min_val * 0.5) / (max_val * 0.5 - min_val * 0.5)
+                    };
+                    ((frac * (count as f64)).floor() as i64)
+                        .saturating_add(1)
+                        .clamp(1, count)
                 }
             } else if x > min_val {
                 0
             } else if x <= max_val {
                 count + 1
             } else {
-                let frac = (min_val - x) / (min_val - max_val);
-                ((frac * (count as f64)).floor() as i64 + 1).clamp(1, count)
+                let span = min_val - max_val;
+                let frac = if span.is_finite() {
+                    (min_val - x) / span
+                } else {
+                    (min_val * 0.5 - x * 0.5) / (min_val * 0.5 - max_val * 0.5)
+                };
+                ((frac * (count as f64)).floor() as i64)
+                    .saturating_add(1)
+                    .clamp(1, count)
             };
             Ok(Value::Int64(bucket))
         }),

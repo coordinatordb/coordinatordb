@@ -198,6 +198,16 @@ pub(crate) const MAX_JOIN_TABLES: u32 = 64;
  */
 pub(crate) const MAX_EXPR_DEPTH: u32 = 1000;
 
+/** Saved parser state for speculative parsing and clean backtracking. */
+#[derive(Clone, Copy)]
+pub(crate) struct ParserCheckpoint {
+    pos: usize,
+    depth: u32,
+    nesting: u32,
+    next_anon_param: u32,
+    had_collation_error: bool,
+}
+
 /**
  * The parser state: the source text, its full token stream, and a cursor into it.
  *
@@ -305,6 +315,32 @@ impl<'a> Parser<'a> {
     /** Leave one level of recursive descent, balancing a successful [`Parser::enter`]. */
     pub(crate) fn leave(&mut self) {
         self.depth -= 1;
+    }
+
+    /**
+     * Capture parser cursor and auxiliary state before speculative parsing so backtracking
+     * restores token position, recursion depth, bracket nesting, anonymous `?` numbering,
+     * and deferred collation errors cleanly.
+     */
+    pub(crate) fn checkpoint(&self) -> ParserCheckpoint {
+        ParserCheckpoint {
+            pos: self.pos,
+            depth: self.depth,
+            nesting: self.nesting,
+            next_anon_param: self.next_anon_param,
+            had_collation_error: self.collation_error.is_some(),
+        }
+    }
+
+    /** Restore parser state captured by [`Parser::checkpoint`]. */
+    pub(crate) fn restore(&mut self, cp: ParserCheckpoint) {
+        self.pos = cp.pos;
+        self.depth = cp.depth;
+        self.nesting = cp.nesting;
+        self.next_anon_param = cp.next_anon_param;
+        if !cp.had_collation_error {
+            self.collation_error = None;
+        }
     }
 
     /**

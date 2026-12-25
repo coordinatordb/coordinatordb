@@ -282,7 +282,16 @@ pub(crate) fn load_vector(
     };
     match loaded {
         Ok(index) => Ok(Some(index)),
-        Err(error) if error.error_code() == coordinator_types::ErrorCode::FormatError => Ok(None),
+        Err(error)
+            if matches!(
+                error.error_code(),
+                coordinator_types::ErrorCode::FormatError
+                    | coordinator_types::ErrorCode::ChecksumDoesntMatch
+                    | coordinator_types::ErrorCode::CannotDecompress
+            ) =>
+        {
+            Ok(None)
+        }
         Err(error) => Err(error),
     }
 }
@@ -331,7 +340,16 @@ pub(crate) fn load_text(
     };
     match loaded {
         Ok(index) => Ok(Some(index)),
-        Err(error) if error.error_code() == coordinator_types::ErrorCode::FormatError => Ok(None),
+        Err(error)
+            if matches!(
+                error.error_code(),
+                coordinator_types::ErrorCode::FormatError
+                    | coordinator_types::ErrorCode::ChecksumDoesntMatch
+                    | coordinator_types::ErrorCode::CannotDecompress
+            ) =>
+        {
+            Ok(None)
+        }
         Err(error) => Err(error),
     }
 }
@@ -350,6 +368,7 @@ fn load_file(reader: &PartReader<'_>, def: &SkippingIndex, ordinal: u64) -> Resu
     let (data_name, mark_name) = file_names(def.id);
     let data = files.open(&format!("{dir}/{data_name}"))?;
     let marks = files.open(&format!("{dir}/{mark_name}"))?;
+    let data_len = data.len()?;
     if ordinal
         .checked_mul(MARK_BYTES)
         .is_none_or(|end| end >= meta.marks_bytes)
@@ -360,7 +379,10 @@ fn load_file(reader: &PartReader<'_>, def: &SkippingIndex, ordinal: u64) -> Resu
     marks.read_exact_at(&mut mark, ordinal * MARK_BYTES)?;
     let offset = u64::from_le_bytes(mark[..8].try_into().expect("mark offset"));
     let len = u64::from_le_bytes(mark[8..].try_into().expect("mark length"));
-    if offset.checked_add(len).is_none_or(|end| end > meta.bytes) {
+    if offset
+        .checked_add(len)
+        .is_none_or(|end| end > meta.bytes || end > data_len)
+    {
         return Err(Error::format("index mark outside payload"));
     }
     let mut encoded =
@@ -481,7 +503,7 @@ fn visit_index<T>(
     let Some(&last) = selected.last() else {
         return Ok(false);
     };
-    let step = def.granularity as u64;
+    let step = (def.granularity as u64).max(1);
     if !meta.invalid.is_empty()
         && selected
             .iter()
@@ -493,7 +515,8 @@ fn visit_index<T>(
     let (data_name, mark_name) = file_names(def.id);
     let data = files.open(&format!("{dir}/{data_name}"))?;
     let marks = files.open(&format!("{dir}/{mark_name}"))?;
-    let count = reader.meta().granules.div_ceil(def.granularity as u64);
+    let data_len = data.len()?;
+    let count = reader.meta().granules.div_ceil(step);
     if count.checked_mul(MARK_BYTES) != Some(meta.marks_bytes) {
         return Err(Error::format("invalid data skipping index mark count"));
     }
@@ -533,7 +556,8 @@ fn visit_index<T>(
                         .try_into()
                         .expect("mark length"),
                 );
-                if offset.checked_add(len).is_none_or(|end| end > meta.bytes) {
+                let bound = meta.bytes.min(data_len);
+                if offset.checked_add(len).is_none_or(|end| end > bound) {
                     return Err(Error::format("data skipping index mark outside payload"));
                 }
                 let end = offset + len;
@@ -544,7 +568,7 @@ fn visit_index<T>(
                         .get(read + next)
                         .is_some_and(|&g| g / step == block + 1);
                     let ahead = if adjacent {
-                        (64 << 10).min(meta.bytes - offset)
+                        (64 << 10).min(bound - offset)
                     } else {
                         0
                     };

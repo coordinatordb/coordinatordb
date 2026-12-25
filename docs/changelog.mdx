@@ -15,6 +15,29 @@ navigation:
 
 All notable changes to CoordinatorDB are documented on this page. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). See [Installation](./get-started/installation.mdx) to download or update `coordinatordb`.
 
+<Update label="December 25, 2026" description="v0.1.36" tags={["SQL", "Storage", "Cluster", "Security", "Operations"]}>
+  ## Engine Reliability, Security, and Query Execution Hardening
+
+  ### Fixed
+
+  - **Server security, replication, backups, and cluster resilience:**
+    - Blocked relative path traversal in replicated part chunks, backup/restore file destinations, and archive extraction
+    - Capped peer-advertised replication frame sizes and `Memory` bootstrap pre-allocations to prevent unbounded memory growth from malformed traffic
+    - Cleaned up staged replication directories on checksum mismatch, fencing, and apply failures, and kept in-memory replica metadata unchanged until durable writes succeed
+    - Hardened Raft metastore failover, distributed transaction recovery, backup allowlist enforcement, and secret redaction across logs and system tables
+  - **Storage durability, crash recovery, and file formats:**
+    - Fixed edge cases in container format validation, WAL recovery, disk selection, file locks, atomic catalog commits, sequence persistence, and constraint checks
+    - Hardened `MergeColumns` and `Memory` storage internals along with columnar wire decoders, Arrow IPC, Protobuf, and XLSX readers against truncated or out-of-bounds payloads
+  - **SQL planner, expressions, types, and built-in functions:**
+    - Made lambda column-reference collection and register rewriting scope-aware across nested capturing and non-capturing lambdas
+    - Fixed nested `EXPLAIN` CTE indexing, TTL `ORDER BY` virtual-column validation, decimal zero-literal extreme-exponent parsing, JSON/TZif/calendar edge cases, and scalar/aggregate function error handling
+  - **Window functions, set operations, and parallel query execution:**
+    - Fixed `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` without `ORDER BY` so it computes a running frame rather than a whole-partition aggregate
+    - Replaced `Float64` prefix-sum subtraction in wide sliding `ROWS` `sum`/`avg` windows with a subtraction-free sliding queue so `NaN` and `±Inf` never poison later rows
+    - Fixed `NaN`-only `min`/`max` results, `NULLS FIRST`/`NULLS LAST` ordering on `Float` window keys, negative `lag`/`lead` offsets, peer-group `u32` counter overflow, and deterministic scan-order tie-breaking across parallel workers
+    - Ensured window fast paths verify block-cursor support up front and track memory reservations and cancellation deadlines consistently across parallel workers and set operations
+</Update>
+
 <Update label="December 25, 2026" description="v0.1.35" tags={["SQL", "Storage", "Cluster", "Operations"]}>
   ## Online SQL Backups & Restores
 

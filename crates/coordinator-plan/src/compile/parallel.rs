@@ -128,9 +128,10 @@ fn mark(node: &mut PlanNode, catalog: &dyn Catalog, prepared_scalars: &[bool]) {
         }
         PlanNode::LateralJoin(lj) => {
             mark(&mut lj.left, catalog, prepared_scalars);
-            if let crate::LateralRight::Subquery(sub) = &mut lj.right {
-                mark(sub, catalog, prepared_scalars);
-            }
+            // `LateralRight::Subquery` executes once per left row with a non-zero outer
+            // register prefix (`base_offset > 0`), so it must stay outside the parallel
+            // post-pass (just like correlated subqueries and recursive CTE steps).
+            let _ = matches!(&lj.right, crate::LateralRight::Subquery(_));
         }
         PlanNode::SetOp(s) => {
             s.shared_input = shared_set_scan(s, catalog);

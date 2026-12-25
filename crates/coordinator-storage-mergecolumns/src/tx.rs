@@ -580,6 +580,34 @@ impl MergeColumnsTxState {
             extra_parts = tw.finish_staged(w, files)?;
         }
 
+        // Pre-read staged part metas BEFORE mutating `table` so any I/O error preserves
+        // statement atomicity and cleans up the newly written temp directories.
+        let mut prepared_parts: Vec<StagedPart> = Vec::with_capacity(extra_parts.len());
+        for (idx, new_part) in extra_parts.iter().enumerate() {
+            let dir = part_dir(table_id, &new_part.tmp_dir);
+            let meta = match PartMeta::read(files, &dir) {
+                Ok(meta) => Arc::new(meta),
+                Err(err) => {
+                    for part in &extra_parts[idx..] {
+                        let _ = files.remove_dir(&part_dir(table_id, &part.tmp_dir));
+                    }
+                    for staged in prepared_parts {
+                        let _ = files.remove_dir(&part_dir(table_id, &staged.tmp_dir));
+                    }
+                    return Err(err);
+                }
+            };
+            let id = next_tmp();
+            let synth_name = TxTableState::synthetic_name(new_part.entry.name.partition, id);
+            let mut entry = new_part.entry.clone();
+            entry.name = synth_name;
+            prepared_parts.push(StagedPart {
+                tmp_dir: new_part.tmp_dir.clone(),
+                entry,
+                meta,
+            });
+        }
+
         // Now apply all deltas infallibly into `table`.
         for (name, del_rows, delta_patch, touched_cols, touched_granules) in per_part {
             if !del_rows.is_empty() {
@@ -605,19 +633,7 @@ impl MergeColumnsTxState {
                 *grans |= &touched_granules;
             }
         }
-        for new_part in extra_parts {
-            let id = next_tmp();
-            let dir = part_dir(table_id, &new_part.tmp_dir);
-            let meta = Arc::new(PartMeta::read(files, &dir)?);
-            let synth_name = TxTableState::synthetic_name(new_part.entry.name.partition, id);
-            let mut entry = new_part.entry;
-            entry.name = synth_name;
-            table.staged_parts.push(StagedPart {
-                tmp_dir: new_part.tmp_dir,
-                entry,
-                meta,
-            });
-        }
+        table.staged_parts.extend(prepared_parts);
         table.dirty = true;
         table.invalidate_cache();
         Ok(affected_rows)
@@ -648,7 +664,7 @@ impl MergeColumnsTxState {
         let table = Self::ensure_table(tx, files, shape, set)?;
 
         // Pre-read staged part metas before mutating `table` so failure leaves overlay untouched.
-        let mut prepared_parts = Vec::with_capacity(extra_parts.len());
+        let mut prepared_parts: Vec<StagedPart> = Vec::with_capacity(extra_parts.len());
         for new_part in extra_parts {
             let id = next_tmp();
             let dir = part_dir(table_id, &new_part.tmp_dir);
@@ -1345,9 +1361,11 @@ impl MergeColumnsTxState {
             let from = part_dir(part.table_id, &part.tmp_dir);
             let to = part_dir(part.table_id, &part.final_name.to_string());
             if let Err(err) = files.rename_dir(&from, &to) {
-                rollback_moved_parts(files, &all_commit_parts[..moved_count]);
+                let rolled_back = rollback_moved_parts(files, &all_commit_parts[..moved_count]);
                 cleanup_temp_dirs(files, &temp_dirs_created);
-                if let Some(path) = &intent_path {
+                // Keep `tx_mc_<tx_id>.pending` if any final directory could not be moved back
+                // so startup recovery cleans up the uncommitted part instead of loading it.
+                if rolled_back && let Some(path) = &intent_path {
                     tx_intent::remove_intent(files, path);
                 }
                 return Err(err);
@@ -1359,9 +1377,9 @@ impl MergeColumnsTxState {
                 all_commit_parts.iter().map(|p| p.table_id).collect();
             for table_id in synced_tables {
                 if let Err(err) = files.sync_dir(&table_dir(table_id)) {
-                    rollback_moved_parts(files, &all_commit_parts[..moved_count]);
+                    let rolled_back = rollback_moved_parts(files, &all_commit_parts[..moved_count]);
                     cleanup_temp_dirs(files, &temp_dirs_created);
-                    if let Some(path) = &intent_path {
+                    if rolled_back && let Some(path) = &intent_path {
                         tx_intent::remove_intent(files, path);
                     }
                     return Err(err);
@@ -1481,7 +1499,7 @@ impl PreparedEngineTx for PreparedMergeColumnsTx {
     }
 
     fn abort(self: Box<Self>, files: &dyn FileStore) {
-        rollback_moved_parts(files, &self.all_commit_parts);
+        let rolled_back = rollback_moved_parts(files, &self.all_commit_parts);
         cleanup_temp_dirs(files, &self.temp_dirs_created);
         for part in &self.all_commit_parts {
             let _ = files.remove_dir(&part_dir(part.table_id, &part.tmp_dir));
@@ -1494,21 +1512,47 @@ impl PreparedEngineTx for PreparedMergeColumnsTx {
                 plan.set.unpin_merge(*pin);
             }
         }
-        if let Some(path) = &self.intent_path {
+        // Only delete the pending intent if every final directory was rolled back cleanly;
+        // otherwise startup recovery must finish cleaning up any stranded final directories.
+        if rolled_back && let Some(path) = &self.intent_path {
             tx_intent::remove_intent(files, path);
         }
         drop(self._commit_guards);
     }
 }
 
-fn rollback_moved_parts(files: &dyn FileStore, moved: &[TxCommitPart]) {
+/**
+ * Move already-renamed final part directories back to their temporary paths.
+ *
+ * # Returns
+ *
+ * `true` if every final directory was moved back (or did not exist), `false` if any
+ * directory could not be restored and must remain tracked by `tx_mc_<tx_id>.pending`.
+ */
+fn rollback_moved_parts(files: &dyn FileStore, moved: &[TxCommitPart]) -> bool {
+    let mut complete = true;
     for part in moved.iter().rev() {
         let from = part_dir(part.table_id, &part.final_name.to_string());
         let to = part_dir(part.table_id, &part.tmp_dir);
-        if files.exists(&from).unwrap_or(false) && !files.exists(&to).unwrap_or(false) {
-            let _ = files.rename_dir(&from, &to);
+        match files.exists(&from) {
+            Ok(true) => match files.exists(&to) {
+                Ok(false) => {
+                    if files.rename_dir(&from, &to).is_err() {
+                        complete = false;
+                    }
+                }
+                Ok(true) => {
+                    if files.remove_dir(&from).is_err() {
+                        complete = false;
+                    }
+                }
+                Err(_) => complete = false,
+            },
+            Ok(false) => {}
+            Err(_) => complete = false,
         }
     }
+    complete
 }
 
 fn cleanup_temp_dirs(files: &dyn FileStore, dirs: &[(u128, String)]) {
