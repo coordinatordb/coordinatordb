@@ -999,11 +999,11 @@ fn bandwidth_throttling_and_conflict_modes() {
     db.execute(
         "CREATE TABLE paced (id UInt64, pad String CODEC(NONE))
          ENGINE = MergeColumns ORDER BY id;
-         INSERT INTO paced SELECT number, repeat('P', 4096) FROM numbers(64);",
+         INSERT INTO paced SELECT number, concat(to_string(number), repeat('P', 4096)) FROM numbers(64);",
     )
     .unwrap();
 
-    // ~256 KiB uncompressed payload throttled to 256 KiB/s should take noticeably > 200ms.
+    // ~256 KiB unique uncompressed payload throttled to 256 KiB/s should take ~1s (>= 200ms).
     let paced_bk = bk_root.join("paced_bk");
     let started = Instant::now();
     db.query(&format!(

@@ -949,7 +949,9 @@ impl BandwidthLimiter {
         Self {
             bytes_per_sec,
             state: Mutex::new(TokenBucketState {
-                tokens: capacity,
+                // Start empty so `max_bandwidth` paces transfers smoothly from the first byte
+                // instead of permitting an unthrottled 1-second initial burst.
+                tokens: 0.0,
                 capacity,
                 last_refill: Instant::now(),
             }),
