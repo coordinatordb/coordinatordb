@@ -31,6 +31,14 @@ pub const DEFAULT_OBJECT_REQUEST_TIMEOUT_MS: u64 = 30_000;
 pub const DEFAULT_OBJECT_MAX_RETRIES: usize = 3;
 /** Default remote GC grace period in seconds when `shared_bucket` is enabled (1 hour). */
 pub const DEFAULT_SHARED_GC_GRACE_PERIOD_SEC: u64 = 3_600;
+/** Default maximum concurrent active online backup/restore jobs. */
+pub const DEFAULT_BACKUP_MAX_CONCURRENT_JOBS: usize = 4;
+/** Default per-job worker concurrency for online backup/restore transfers. */
+pub const DEFAULT_BACKUP_MAX_CONCURRENCY: usize = 4;
+/** Upper bound on per-job worker concurrency for online backup/restore transfers. */
+pub const MAX_BACKUP_CONCURRENCY: usize = 64;
+/** Default number of completed/failed/cancelled backup jobs retained in `system.backups`. */
+pub const DEFAULT_BACKUP_HISTORY_LIMIT: usize = 1024;
 
 /** Jurisdiction selector for Cloudflare R2 S3-compatible endpoints. */
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -988,4 +996,98 @@ fn validate_connection_common(name: &str, common: &ObjectConnectionCommon) -> Re
 /** Construct one configuration error with a stable cause code. */
 fn config_error(message: impl Into<String>) -> Error {
     Error::new(ErrorCode::ConfigurationError, message.into())
+}
+
+/**
+ * Server-level `<backups>` configuration governing online SQL `BACKUP` and `RESTORE`.
+ *
+ * # Examples
+ *
+ * ```
+ * use coordinator_files::{BackupsConfig, StorageConfig};
+ *
+ * let cfg = BackupsConfig::default();
+ * assert!(cfg.validate(&StorageConfig::default()).is_ok());
+ * ```
+ */
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupsConfig {
+    /** Allowed local filesystem root directories for `File('<path>')` destinations. */
+    pub allowed_paths: Vec<PathBuf>,
+    /** Allowed local disk names (from `<storage><disks>`) for `Disk('<disk>', '<subpath>')`. */
+    pub allowed_disks: BTreeSet<String>,
+    /** Maximum concurrent active backup/restore jobs (`>= 1`, default `4`). */
+    pub max_concurrent_jobs: usize,
+    /** Default per-job worker concurrency (`1..=64`, default `4`). */
+    pub default_max_concurrency: usize,
+    /** Default per-job bandwidth cap in bytes/sec (`0` = unlimited). */
+    pub default_max_bandwidth: u64,
+    /** Maximum completed/cancelled/failed job entries retained in `system.backups` (default `1024`). */
+    pub history_limit: usize,
+}
+
+impl Default for BackupsConfig {
+    fn default() -> Self {
+        Self {
+            allowed_paths: Vec::new(),
+            allowed_disks: BTreeSet::new(),
+            max_concurrent_jobs: DEFAULT_BACKUP_MAX_CONCURRENT_JOBS,
+            default_max_concurrency: DEFAULT_BACKUP_MAX_CONCURRENCY,
+            default_max_bandwidth: 0,
+            history_limit: DEFAULT_BACKUP_HISTORY_LIMIT,
+        }
+    }
+}
+
+impl BackupsConfig {
+    /**
+     * Validate concurrency bounds, allowed local paths, and allowed local disks against `storage`.
+     *
+     * # Errors
+     *
+     * Returns `CONFIGURATION_ERROR` if any bound is out of range, an allowed path is empty,
+     * or an allowed disk does not exist as a local disk in `storage`.
+     */
+    pub fn validate(&self, storage: &StorageConfig) -> Result<()> {
+        if self.max_concurrent_jobs == 0 {
+            return Err(config_error(
+                "backups.max_concurrent_jobs must be at least 1",
+            ));
+        }
+        if self.default_max_concurrency == 0
+            || self.default_max_concurrency > MAX_BACKUP_CONCURRENCY
+        {
+            return Err(config_error(format!(
+                "backups.default_max_concurrency must be between 1 and {MAX_BACKUP_CONCURRENCY}, got {}",
+                self.default_max_concurrency
+            )));
+        }
+        for path in &self.allowed_paths {
+            if path.as_os_str().is_empty() {
+                return Err(config_error("backups.allowed_path must not be empty"));
+            }
+        }
+        for disk_name in &self.allowed_disks {
+            if disk_name.trim().is_empty() {
+                return Err(config_error("backups.allowed_disk must not be empty"));
+            }
+            if disk_name == "default" {
+                continue;
+            }
+            match storage.disks.iter().find(|d| d.name == *disk_name) {
+                Some(disk) if matches!(disk.kind, DiskKind::Local { .. }) => {}
+                Some(_) => {
+                    return Err(config_error(format!(
+                        "backups.allowed_disk '{disk_name}' must be a local disk, not an object storage disk"
+                    )));
+                }
+                None => {
+                    return Err(config_error(format!(
+                        "backups.allowed_disk references unknown disk '{disk_name}'"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
 }

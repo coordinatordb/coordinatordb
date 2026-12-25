@@ -228,6 +228,7 @@ impl SystemTable for Columns {
             }
             Object::Database(_)
             | Object::AsyncInsert(_)
+            | Object::Backup(_)
             | Object::Connection(_)
             | Object::Node(_)
             | Object::Metastore(_)

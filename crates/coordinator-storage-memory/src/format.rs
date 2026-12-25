@@ -54,8 +54,8 @@ pub fn empty_base(table_id: u128) -> Vec<u8> {
     base_header(table_id, BASE_SIZE as u64, 0, 1, 0)
 }
 
-/** Validate a base header and locate its index and journal. */
-pub fn read_base(bytes: &[u8], table_id: u128) -> Result<Base> {
+/** Validate a base header and locate its index and journal, returning its embedded table UUID. */
+pub fn read_base_any_uuid(bytes: &[u8]) -> Result<(u128, Base)> {
     if bytes.len() != BASE_SIZE || &bytes[..8] != MAGIC {
         return Err(Error::format("invalid Memory base header"));
     }
@@ -64,13 +64,12 @@ pub fn read_base(bytes: &[u8], table_id: u128) -> Result<Base> {
             "unsupported Memory persistence format version",
         ));
     }
-    if bytes[12..16] != [0; 4]
-        || u128::from_be_bytes(bytes[16..32].try_into().unwrap_or_default()) != table_id
-    {
+    if bytes[12..16] != [0; 4] {
         return Err(Error::format(
-            "Memory persistence file has invalid reserved bytes or table UUID",
+            "Memory persistence file has invalid reserved bytes",
         ));
     }
+    let embedded_id = u128::from_be_bytes(bytes[16..32].try_into().unwrap_or_default());
     let base = Base {
         journal: u64::from_le_bytes(bytes[32..40].try_into().unwrap_or_default()),
         commit: u64::from_le_bytes(bytes[40..48].try_into().unwrap_or_default()),
@@ -87,6 +86,17 @@ pub fn read_base(bytes: &[u8], table_id: u128) -> Result<Base> {
         || (base.blocks == 0 && base.commit == 0 && base.next_block != 1)
     {
         return Err(Error::format("invalid Memory base"));
+    }
+    Ok((embedded_id, base))
+}
+
+/** Validate a base header and locate its index and journal. */
+pub fn read_base(bytes: &[u8], table_id: u128) -> Result<Base> {
+    let (embedded_id, base) = read_base_any_uuid(bytes)?;
+    if embedded_id != table_id {
+        return Err(Error::format(
+            "Memory persistence file has invalid reserved bytes or table UUID",
+        ));
     }
     Ok(base)
 }

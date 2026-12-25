@@ -1,4 +1,5 @@
 mod background;
+mod backup;
 mod cache;
 mod codec;
 #[cfg(test)]
@@ -39,7 +40,8 @@ use coordinator_files::FileStore;
 use coordinator_memory::MemoryTracker;
 use coordinator_sql::{Literal, NumberLiteral, NumberValue, Setting, StorageClause};
 use coordinator_storage::{
-    EngineCacheStats, EngineState, ReadCtx, StorageEngine, StorageTable, readonly_setting,
+    EngineCacheStats, EngineState, ReadCtx, RestoreTableMode, StorageEngine, StorageTable,
+    TableBackupHandle, TableRestoreSession, readonly_setting,
 };
 use coordinator_types::{Error, ErrorCode, Result};
 
@@ -504,6 +506,38 @@ impl StorageEngine for MergeColumnsEngine {
         table_id: u128,
     ) -> Result<Vec<coordinator_replication::PartRef>> {
         replication::active_parts_snapshot(files, table_id)
+    }
+
+    fn supports_online_backup(&self) -> bool {
+        true
+    }
+
+    fn backup_supports_partitions(&self) -> bool {
+        true
+    }
+
+    fn backup_table_has_data(&self, files: &dyn FileStore, table: &TableDef) -> Result<bool> {
+        backup::table_has_data(files, table)
+    }
+
+    fn pin_table_backup(
+        &self,
+        files: &Arc<dyn FileStore>,
+        table: &TableDef,
+        snapshot_lsn: u64,
+        partition_ids: Option<&[String]>,
+    ) -> Result<Box<dyn TableBackupHandle>> {
+        backup::pin_table_backup(files, table, snapshot_lsn, partition_ids)
+    }
+
+    fn restore_table_begin(
+        &self,
+        files: &Arc<dyn FileStore>,
+        table: &TableDef,
+        mode: RestoreTableMode,
+        partition_ids: Option<&[String]>,
+    ) -> Result<Box<dyn TableRestoreSession>> {
+        backup::restore_table_begin(files, table, mode, partition_ids)
     }
 
     fn cache_stats(&self, files: &dyn FileStore) -> Vec<EngineCacheStats> {

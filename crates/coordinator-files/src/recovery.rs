@@ -545,6 +545,17 @@ impl FileStore for RecoveryFiles {
     fn attach_remote_blob(&self, path: &str, blob: &RemoteBlobRef) -> Result<bool> {
         self.inner.attach_remote_blob(path, blob)
     }
+    fn copy_remote_blob(
+        &self,
+        path: &str,
+        src_bucket_root: &str,
+        src_key: &str,
+        expected_size: u64,
+        crc32c: u32,
+    ) -> Result<bool> {
+        self.inner
+            .copy_remote_blob(path, src_bucket_root, src_key, expected_size, crc32c)
+    }
     fn set_remote_gc_enabled(&self, enabled: bool) {
         self.inner.set_remote_gc_enabled(enabled)
     }

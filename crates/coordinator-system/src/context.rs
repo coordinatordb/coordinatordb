@@ -498,6 +498,55 @@ pub trait AsyncInsertSource: Send + Sync {
     fn snapshot(&self) -> Vec<SystemAsyncInsert>;
 }
 
+/** One live or recently finished online backup/restore job exposed by `system.backups`. */
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SystemBackup {
+    /** Unique backup or restore job identifier. */
+    pub id: String,
+    /** Operation kind: `"BACKUP"` or `"RESTORE"`. */
+    pub operation: String,
+    /** Explicit lifecycle state: `"queued"`, `"running"`, `"cancelling"`, `"completed"`, `"cancelled"`, or `"failed"`. */
+    pub status: String,
+    /** Human-readable scope description (e.g. `"TABLE default.t"`, `"DATABASE db"`, `"ALL"`). */
+    pub target_scope: String,
+    /** Redacted destination string without inline credentials. */
+    pub destination: String,
+    /** Wall-clock UTC start timestamp in milliseconds since Unix epoch. */
+    pub started_at_ms: i64,
+    /** Wall-clock UTC completion timestamp in milliseconds, or `None` while active. */
+    pub finished_at_ms: Option<i64>,
+    /** Total number of planned files. */
+    pub files_total: u64,
+    /** Number of files physically copied or transferred. */
+    pub files_copied: u64,
+    /** Number of files reused from a base backup via hardlink or reference. */
+    pub files_reused: u64,
+    /** Total planned payload size in bytes. */
+    pub bytes_total: u64,
+    /** Number of bytes written or transferred so far. */
+    pub bytes_written: u64,
+    /** Bytes currently held by active table snapshot pins (`0` when completed). */
+    pub pinned_bytes: u64,
+    /** Completion progress percentage in `0.0..=100.0`. */
+    pub progress_pct: f64,
+    /** Redacted base backup location for incremental backups, or `None`. */
+    pub base_backup: Option<String>,
+    /** Numeric `ErrorCode` if failed or cancelled, otherwise `0`. */
+    pub error_code: u16,
+    /** Error message if failed or cancelled, otherwise empty string. */
+    pub error_message: String,
+    /** Authenticated user that started the job. */
+    pub user_name: String,
+    /** `true` for coordinator-level cluster jobs, `false` for single-node jobs. */
+    pub is_cluster: bool,
+}
+
+/** The engine-owned registry read by `system.backups`. */
+pub trait BackupSource: Send + Sync {
+    /** Clone one consistent snapshot of active and recently finished backup/restore jobs. */
+    fn snapshot(&self) -> Vec<SystemBackup>;
+}
+
 /** One materialized view refresh record exposed through `system.materialized_view_refreshes`. */
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SystemMvRefresh {
@@ -668,6 +717,11 @@ pub trait SystemContext<'c> {
 
     /** Live and recently finished async insert buckets (`system.async_inserts`). */
     fn async_inserts(&self) -> Vec<SystemAsyncInsert> {
+        Vec::new()
+    }
+
+    /** Active and recently finished online backup/restore jobs (`system.backups`). */
+    fn backups(&self) -> Vec<SystemBackup> {
         Vec::new()
     }
 

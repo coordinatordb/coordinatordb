@@ -1323,6 +1323,42 @@ impl FileStore for ObjectFileStore {
         Ok(true)
     }
 
+    fn copy_remote_blob(
+        &self,
+        path: &str,
+        src_bucket_root: &str,
+        src_key: &str,
+        expected_size: u64,
+        crc32c: u32,
+    ) -> Result<bool> {
+        if self.inner.read_only || self.inner.backend.bucket_root_identity() != src_bucket_root {
+            return Ok(false);
+        }
+        validate_path(path, false)?;
+        let Some(meta) = self.inner.backend.head(src_key)? else {
+            return Err(Error::new(
+                ErrorCode::BackupCorrupted,
+                format!("Remote backup object {src_key:?} is missing"),
+            ));
+        };
+        if meta.size != expected_size {
+            return Err(Error::new(
+                ErrorCode::BackupCorrupted,
+                format!(
+                    "Remote backup object {src_key:?} size mismatch: expected {expected_size}, got {}",
+                    meta.size
+                ),
+            ));
+        }
+        let blob_id = coordinator_types::new_uuid()?;
+        let dst_key = self.inner.backend.blob_key(blob_id);
+        self.inner.backend.copy_object(src_key, &dst_key)?;
+        self.inner
+            .metadata
+            .put_file(path, blob_id, dst_key, expected_size, crc32c)?;
+        Ok(true)
+    }
+
     fn set_remote_gc_enabled(&self, enabled: bool) {
         if self.inner.shared_bucket {
             self.inner.gc_enabled.store(enabled, Ordering::Release);

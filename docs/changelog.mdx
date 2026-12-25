@@ -2,7 +2,7 @@
 title: "Changelog"
 description: "Release history for CoordinatorDB covering new SQL features, storage improvements, replication, and bug fixes."
 language: en
-updatedAt: "2026-12-24T00:00:00Z"
+updatedAt: "2026-12-25T00:00:00Z"
 editable: false
 rss: true
 updatesPerPage: 5
@@ -15,8 +15,60 @@ navigation:
 
 All notable changes to CoordinatorDB are documented on this page. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). See [Installation](./get-started/installation.mdx) to download or update `coordinatordb`.
 
+<Update label="December 25, 2026" description="v0.1.35" tags={["SQL", "Storage", "Cluster", "Operations"]}>
+  ## Online SQL Backups & Restores
+
+  ### Added
+
+  - **Online SQL Backups & Restores (`BACKUP`, `RESTORE`, `KILL BACKUP`, `system.backups`) for single nodes and distributed clusters (see [BACKUP & RESTORE](./sql/statements/backup-restore.mdx) and [Backup & Restore](./operations/storage/backup-and-restore.mdx)):**
+    - Added live SQL backup, restore, and cancellation statements that run without stopping `coordinatordb serve` or blocking concurrent writes:
+      - `BACKUP TABLE [db.]table [PARTITION ...] | DATABASE db | ALL TO File(...) | Disk(...) | S3(...) | R2(...) [SETTINGS ...]`
+      - `RESTORE TABLE [db.]table [AS ...] [PARTITION ...] | DATABASE db [AS ...] | ALL FROM File(...) | Disk(...) | S3(...) | R2(...) [SETTINGS ...]`
+      - `KILL BACKUP 'job_id'`
+    - Supported all three persistent engines and full catalog object restoration:
+      - `MergeColumns` (raw immutable parts, sorting keys, partitions, skipping/search indexes, projections, TTL, and mutations)
+      - Persistent `Memory` (optional `compression = 'zstd'`, preserving `UNIQUE` and `FOREIGN KEY` constraints)
+      - `VectorStore` (immutable segments, HNSW vector search, payload indexes, BM25 full-text search, and tombstones)
+      - Catalog objects: `VIEW`, owned and `TO` `MATERIALIZED VIEW`, `DICTIONARY`, scalar/aggregate/table `FUNCTION`, `SEQUENCE` and `IDENTITY` counters, `TRIGGER` (preserving enabled/disabled state), and `PROCEDURE`
+    - Added point-in-time snapshot isolation, incremental chains, throttling, async execution, and integrity checks:
+      - Flushes pending `async_insert` buffers before pinning `snapshot_lsn` and releases each table's `SnapshotPin` immediately as that table finishes (`system.backups.pinned_bytes`)
+      - Incremental `SETTINGS base_backup = '...'` chains with local hard links or flat remote S3/R2 references plus same-bucket server-side `CopyObject`
+      - Supported `SETTINGS` options:
+        - `async = 1`
+        - `id`
+        - `max_bandwidth`
+        - `max_concurrency`
+        - `verify_checksums`
+        - `mode = 'create' | 'replace' | 'append'`
+        - `allow_non_empty_tables`
+        - `structure_only`
+      - End-to-end CRC32C verification (`BACKUP_CORRUPTED` on tampering without modifying live tables) and automatic redaction of inline S3/R2 credentials in `system.query_log`, `system.backups`, and logs
+    - Added `<backups>` security allowlists in `config.xml`, `<backup>` / `<restore>` RBAC privileges in `users.xml`, and `system.backups` monitoring (filtered to the current user without `<system>true</system>`)
+    - Added distributed cluster backup & restore over native wire protocol v21:
+      - Raft `catalog_version` alignment, parallel direct-to-destination per-shard backups (`<dest>/shards/<shard_id>/`), and atomic `cluster_backup.json` (`CDBCLUSTERBACKUP1`) publication
+      - Cascading `KILL BACKUP` / error cleanup, incremental cluster backups, cross-topology shard restore (with optional `strict_topology = 1`), and single-node restore of cluster backups
+    - Added 8 new error codes:
+      - `BACKUP_ALREADY_EXISTS`
+      - `BACKUP_NOT_FOUND`
+      - `BACKUP_TABLE_NOT_EMPTY`
+      - `BACKUP_DESTINATION_NOT_ALLOWED`
+      - `BACKUP_SCHEMA_MISMATCH`
+      - `BACKUP_CORRUPTED`
+      - `BACKUP_WAS_CANCELLED`
+      - `TOO_MANY_BACKUPS`
+    - Updated documentation:
+      - [BACKUP & RESTORE](./sql/statements/backup-restore.mdx)
+      - [Statements Overview](./sql/statements/overview.mdx)
+      - [System Tables and Metadata](./sql/meta/overview.mdx)
+      - [Backup, Restore, and PITR](./operations/storage/backup-and-restore.mdx)
+      - [Configuration Overview](./operations/configuration/overview.mdx)
+      - [Security Overview](./operations/security/overview.mdx)
+      - [Error Codes](./operations/error-codes.mdx)
+      - [Glossary](./glossary.mdx)
+</Update>
+
 <Update label="December 24, 2026" description="v0.1.34" tags={["CLI", "Operations"]}>
-  ## Executable Renamed to `coordinatordb`
+  ## Executable Rename (`coordinatordb`)
 
   ### Changed
 

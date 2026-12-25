@@ -741,6 +741,20 @@ pub(crate) fn collect_statement_tables(
         } => {
             out.insert(qualify_object(current_db, table, false));
         }
+        Statement::Backup(backup) => {
+            if let coordinator_sql::BackupTarget::Table { name, .. } = &backup.target {
+                out.insert(qualify_object(current_db, name, false));
+            }
+        }
+        Statement::Restore(restore) => {
+            if let coordinator_sql::RestoreTarget::Table { name, target, .. } = &restore.target {
+                out.insert(qualify_object(
+                    current_db,
+                    target.as_ref().unwrap_or(name),
+                    false,
+                ));
+            }
+        }
         _ => {}
     }
 }

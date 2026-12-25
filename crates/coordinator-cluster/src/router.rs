@@ -12,10 +12,11 @@ use crate::object_cluster::{
     ObjectClusterCall, detect_insert_object_cluster, detect_select_object_cluster,
 };
 use coordinator_sql::{
-    ChangeCommand, ColumnConstraintKind, CompoundOp, CreateTable, CreateTableBody, DropKind,
-    ExplainOptions, Expr, FunctionArgs, InRhs, InsertSource, InsertTarget, JoinTree, Layout,
-    QualifiedName, ResultColumn, Select, SelectBody, SelectCore, Statement, TableFunctionArg,
-    TableOrSubquery, With, format_select, format_statement, parse,
+    BackupStatement, BackupTarget, ChangeCommand, ColumnConstraintKind, CompoundOp, CreateTable,
+    CreateTableBody, DropKind, ExplainOptions, Expr, FunctionArgs, InRhs, InsertSource,
+    InsertTarget, JoinTree, Layout, QualifiedName, RestoreStatement, RestoreTarget, ResultColumn,
+    Select, SelectBody, SelectCore, Statement, TableFunctionArg, TableOrSubquery, With,
+    format_select, format_statement, parse,
 };
 use coordinator_types::{Error, ErrorCode, Result};
 
@@ -119,6 +120,12 @@ pub(crate) enum RoutePlan {
         call: ObjectClusterCall,
         insert: Box<coordinator_sql::Insert>,
     },
+    /** `BACKUP TABLE / DATABASE / ALL TO <dest>`: coordinated parallel shard backup. */
+    BackupCluster(Box<BackupStatement>),
+    /** `RESTORE TABLE / DATABASE / ALL FROM <dest>`: Raft DDL + parallel shard restore. */
+    RestoreCluster(Box<RestoreStatement>),
+    /** `KILL BACKUP <id_expr>`: cancel local/cluster backup job and broadcast cancel to shards. */
+    KillBackup { id_expr: Expr },
 }
 
 /** Whether `db` is a strictly local system database that is never distributed. */
@@ -216,6 +223,32 @@ fn classify_statement_inner(
         | Statement::KillMutation { .. }
         | Statement::Prepare { .. }
         | Statement::Deallocate { .. } => Ok(RoutePlan::LocalOnly),
+
+        Statement::KillBackup { id } => Ok(RoutePlan::KillBackup {
+            id_expr: id.clone(),
+        }),
+
+        Statement::Backup(backup) => match &backup.target {
+            BackupTarget::Table { name, .. } if is_local_object(name, current_db, &is_temp) => {
+                Ok(RoutePlan::LocalOnly)
+            }
+            BackupTarget::Database { name } if is_system_database(name) => Ok(RoutePlan::LocalOnly),
+            _ => Ok(RoutePlan::BackupCluster(backup.clone())),
+        },
+
+        Statement::Restore(restore) => match &restore.target {
+            RestoreTarget::Table { name, target, .. }
+                if is_local_object(target.as_ref().unwrap_or(name), current_db, &is_temp) =>
+            {
+                Ok(RoutePlan::LocalOnly)
+            }
+            RestoreTarget::Database { name, target }
+                if is_system_database(target.as_deref().unwrap_or(name)) =>
+            {
+                Ok(RoutePlan::LocalOnly)
+            }
+            _ => Ok(RoutePlan::RestoreCluster(restore.clone())),
+        },
 
         Statement::System {
             action: coordinator_sql::SystemAction::FlushAsyncInsertQueue,

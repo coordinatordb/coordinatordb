@@ -559,6 +559,20 @@ impl Inner {
         self.active = Arc::new(PartVersion::new(entries));
     }
 
+    fn seed_history_before_publish(&mut self, oldest_active: Option<u64>) {
+        if let Some(oldest) = oldest_active
+            && self.history.range(..=oldest).next_back().is_none()
+        {
+            self.history.insert(
+                0,
+                VersionedView {
+                    parts: Arc::clone(&self.active),
+                    pending: Arc::clone(&self.pending),
+                },
+            );
+        }
+    }
+
     fn record_history(&mut self, lsn: u64, oldest_active: Option<u64>) {
         if oldest_active.is_some() || !self.history.is_empty() {
             self.history.insert(
@@ -801,6 +815,178 @@ impl PartSet {
     }
 
     /**
+     * Snapshot the table's active parts as of `snapshot_lsn`, returning the immutable
+     * [`PartVersion`] and per-part [`PartLease`] guards that prevent background cleanup
+     * from removing those parts until dropped.
+     *
+     * # Errors
+     *
+     * * `UNKNOWN_TABLE` if the table has already been dropped.
+     * * `IO_ERROR` / `FORMAT_ERROR` if initial directory loading fails.
+     */
+    pub(crate) fn active_at_lsn(
+        &self,
+        files: &dyn FileStore,
+        table_name: &str,
+        snapshot_lsn: u64,
+    ) -> Result<(Arc<PartVersion>, Vec<PartLease>)> {
+        let mut inner = self.inner();
+        self.ensure_loaded(files, &mut inner)?;
+        self.check_there(&inner, table_name)?;
+        let version = inner
+            .history
+            .range(..=snapshot_lsn)
+            .next_back()
+            .map(|(_, v)| Arc::clone(&v.parts))
+            .unwrap_or_else(|| Arc::clone(&inner.active));
+        let leases = version.iter().map(PartLease::new).collect();
+        Ok((version, leases))
+    }
+
+    /**
+     * Atomically publish validated parts from an online backup restore session.
+     *
+     * Allocates fresh monotonic block numbers from `next_block` so restored parts never collide
+     * with existing active parts, outdated parts still held by readers, or historical mutations.
+     * Uses [`crate::insert_intent::PendingInsert`] when publishing multiple parts and crash-safe
+     * `.drop_part_` tombstones when replacing existing parts in [`RestoreTableMode::Replace`].
+     */
+    pub(crate) fn publish_backup_restore(
+        &self,
+        files: &dyn FileStore,
+        table: &TableDef,
+        mode: coordinator_storage::RestoreTableMode,
+        partition_ids: Option<&[String]>,
+        staged_parts: Vec<(String, PartEntry)>,
+        sync: bool,
+    ) -> Result<()> {
+        let _commit = self.commit();
+        let (first, replaced) = {
+            let mut inner = self.inner();
+            self.ensure_loaded(files, &mut inner)?;
+            self.check_there(&inner, &table.name)?;
+            let replaced = match mode {
+                coordinator_storage::RestoreTableMode::Replace => inner
+                    .active
+                    .iter()
+                    .filter(|part| {
+                        partition_ids.is_none_or(|ids| {
+                            ids.iter().any(|id| {
+                                id == part.name.partition.as_str()
+                                    || id == part.partition.partition_value.as_ref()
+                            })
+                        })
+                    })
+                    .map(|part| part.name)
+                    .collect(),
+                coordinator_storage::RestoreTableMode::Create
+                | coordinator_storage::RestoreTableMode::Append => Vec::new(),
+            };
+            let first = inner.next_block;
+            inner.next_block += staged_parts.len() as u64;
+            (first, replaced)
+        };
+
+        let mut staged_names: Vec<(String, PartName)> = Vec::with_capacity(staged_parts.len());
+        let mut entries: Vec<PartEntry> = Vec::with_capacity(staged_parts.len());
+        for (offset, (tmp_dir, entry)) in staged_parts.into_iter().enumerate() {
+            let new_name =
+                PartName::new_partition_block(entry.name.partition, first + offset as u64);
+            staged_names.push((tmp_dir, new_name));
+            entries.push(PartEntry {
+                name: new_name,
+                ..entry
+            });
+        }
+
+        let committed_intent = if staged_names.is_empty() {
+            None
+        } else if staged_names.len() == 1 {
+            let (tmp_dir, final_name) = &staged_names[0];
+            files.rename_dir(
+                &part_dir(self.table_id, tmp_dir),
+                &part_dir(self.table_id, &final_name.to_string()),
+            )?;
+            if sync {
+                files.sync_dir(&table_dir(self.table_id))?;
+            }
+            None
+        } else {
+            let serial = next_tmp();
+            let pending = match crate::insert_intent::PendingInsert::write(
+                files,
+                self.table_id,
+                serial,
+                &staged_names,
+                sync,
+                sync,
+            ) {
+                Ok(pending) => pending,
+                Err(error) => {
+                    for (tmp_dir, _) in &staged_names {
+                        let _ = files.remove_dir(&part_dir(self.table_id, tmp_dir));
+                    }
+                    return Err(error);
+                }
+            };
+            Some(pending.commit(files, sync, || {})?)
+        };
+
+        let covered_outdated = if replaced.is_empty() {
+            Vec::new()
+        } else {
+            let covered = self.outdated_covered_by(&replaced);
+            for name in replaced.iter().chain(&covered) {
+                write_drop_marker(files, self.table_id, name)?;
+            }
+            if sync {
+                files.sync_dir(&table_dir(self.table_id))?;
+            }
+            covered
+        };
+
+        if !covered_outdated.is_empty() {
+            let mut inner = self.inner();
+            for existing in &mut inner.outdated {
+                if covered_outdated.contains(&existing.entry.name) {
+                    existing.at = NO_LIFETIME;
+                }
+            }
+        }
+
+        let part_refs: Vec<_> = entries
+            .iter()
+            .map(|entry| crate::replication::part_ref(&entry.name))
+            .collect();
+        self.swap_with_notify_and_history(files, entries, &replaced, true, false);
+
+        if !replaced.is_empty() {
+            files.caches().get::<PartCache>().evict_table(self.table_id);
+        }
+
+        let sync_error = committed_intent.and_then(|committed| committed.finish(files));
+        if let Some(error) = sync_error {
+            return Err(error);
+        }
+
+        let repl_slot = coordinator_replication::ReplicationHookSlot::of(files);
+        if mode == coordinator_storage::RestoreTableMode::Replace && !replaced.is_empty() {
+            if let Some(pids) = partition_ids {
+                for pid in pids {
+                    let _ = repl_slot.emit_mergecolumns_drop_partition(self.table_id, pid);
+                }
+            } else {
+                let _ = repl_slot.emit_mergecolumns_truncate(self.table_id);
+            }
+        }
+        if !part_refs.is_empty() {
+            let _ = repl_slot.emit_mergecolumns_parts(self.table_id, part_refs, None);
+        }
+
+        Ok(())
+    }
+
+    /**
      * Read the table's view as of `snapshot_lsn`, preserving Snapshot Isolation across
      * multiple statements and multiple tables in one transaction.
      */
@@ -893,6 +1079,7 @@ impl PartSet {
         }
         active.extend(added.into_iter().map(Arc::new));
         active.sort_by_key(|a| a.name);
+        inner.seed_history_before_publish(oldest_active);
         inner.publish_parts(active);
         inner.outdated.extend(outdated);
         if let Some(shape) = new_shape {
@@ -948,6 +1135,7 @@ impl PartSet {
         }
         active.extend(added.into_iter().map(Arc::new));
         active.sort_by_key(|a| a.name);
+        inner.seed_history_before_publish(oldest_active);
         inner.publish_parts(active);
         inner.outdated.extend(outdated);
         if let Some(guard) = ram_guard {
@@ -1928,6 +2116,7 @@ impl PartSet {
                 active.push(Arc::clone(part));
             }
         }
+        inner.seed_history_before_publish(oldest_active);
         inner.publish_parts(active);
         inner.outdated.extend(outdated);
         if let Some(guard) = ram_guard {
@@ -2007,6 +2196,7 @@ impl PartSet {
         }
         active.extend(added.into_iter().map(Arc::new));
         active.sort_by_key(|a| a.name);
+        inner.seed_history_before_publish(oldest_active);
         inner.publish_parts(active);
         inner.outdated.extend(outdated);
         if tx_log.is_some() {
@@ -3088,6 +3278,14 @@ fn load(files: &dyn FileStore, table_id: u128, settings: &Settings) -> Result<Lo
  * The file store's and `meta`'s errors; `FORMAT_ERROR` for a file that is missing or of another
  * length. [`is_damage`] tells which of them say the part is broken.
  */
+pub(crate) fn validate_part_dir(
+    files: &dyn FileStore,
+    dir: &str,
+    name: PartName,
+) -> Result<PartEntry> {
+    read_part(files, dir, name)
+}
+
 fn read_part(files: &dyn FileStore, dir: &str, name: PartName) -> Result<PartEntry> {
     let length = |file: String| -> Result<u64> {
         let path = format!("{dir}/{file}");

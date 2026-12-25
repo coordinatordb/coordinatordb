@@ -15,6 +15,8 @@ pub enum Privilege {
     Optimize,
     System,
     Execute,
+    Backup,
+    Restore,
 }
 
 impl Privilege {
@@ -30,6 +32,8 @@ impl Privilege {
             Self::Optimize => "OPTIMIZE",
             Self::System => "SYSTEM",
             Self::Execute => "EXECUTE",
+            Self::Backup => "BACKUP",
+            Self::Restore => "RESTORE",
         }
     }
 }

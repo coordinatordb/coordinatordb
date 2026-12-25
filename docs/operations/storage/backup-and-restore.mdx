@@ -1,6 +1,6 @@
 ---
 title: "Backup, Restore, and Point-in-Time Recovery (PITR)"
-description: "Create offline backups for local and S3 / Cloudflare R2 disks, run incremental or remote backups, and restore to a point in time."
+description: "Run live online SQL BACKUP and RESTORE across single nodes and clusters, create offline backups for local and S3 / Cloudflare R2 disks, and restore to a point in time."
 language: en
 navigation:
   label: "Backup & Restore"
@@ -8,11 +8,91 @@ navigation:
 
 # Backup, Restore, and Point-in-Time Recovery (PITR)
 
-CoordinatorDB provides offline `backup` and `restore` commands for local disks and AWS S3 / Cloudflare R2 object storage, plus an optional recovery journal for point-in-time recovery. Every backup captures checkpointed `.cdb` container files and durable copies of all live object-storage blobs alongside a GC-clean metadata checkpoint (`meta.ckpt`), isolating backups from subsequent merges, mutations, `DROP TABLE`, and remote garbage collection.
+CoordinatorDB supports two complementary backup workflows:
 
-## Creating an Offline Backup
+- **Online SQL backups (`BACKUP`, `RESTORE`, `KILL BACKUP`)** — run live while `coordinatordb serve` is serving reads and writes, capturing point-in-time snapshots across `MergeColumns`, `Memory`, and `VectorStore` tables, full catalog metadata, incremental chains, partitions, and distributed clusters.
+- **Offline physical backups (`coordinatordb backup` / `coordinatordb restore`)** — capture checkpointed `.cdb` containers and object-storage blobs while the server is stopped, with optional recovery-journal Point-in-Time Recovery (PITR).
 
-Stop `coordinatordb serve` first — `backup` locks `system-head.cdb`. The `--to` directory must not exist:
+## Online SQL Backups (Live Server)
+
+Online SQL backups never block concurrent writes or background merges. Before taking a snapshot, CoordinatorDB flushes pending `async_insert` buffers for the target scope, pins a consistent `snapshot_lsn`, copies immutable files in bounded 256 KiB chunks with CRC32C checksums, releases each table's snapshot pin immediately once that table finishes copying, and publishes `backup.json` (or `cluster_backup.json` in a cluster) atomically as the final step.
+
+### 1. Configure `<backups>` in `config.xml`
+
+Local `File(...)` and `Disk(...)` destinations are disabled by default until you explicitly allow them in `config.xml`:
+
+```xml
+<coordinator>
+  <backups>
+    <allowed_path>/var/backups/coordinatordb</allowed_path>
+    <allowed_disk>backup_disk</allowed_disk>
+    <max_concurrent_jobs>4</max_concurrent_jobs>
+    <max_concurrency>4</max_concurrency>
+    <max_bandwidth>0</max_bandwidth>
+    <history_size>1024</history_size>
+  </backups>
+</coordinator>
+```
+
+For RBAC when `users.xml` is enabled, grant `<backup>` and `<restore>` on the relevant databases or tables (see [Security Overview](../security/overview.mdx)).
+
+### 2. Run Full, Incremental, or Partition Backups
+
+```sql
+-- Full database backup to a local allowed directory
+BACKUP DATABASE analytics
+TO File('/var/backups/coordinatordb/analytics-2026-12-24');
+
+-- Incremental backup to a named S3 connection (reuses unchanged parts with zero extra storage)
+BACKUP ALL
+TO S3('backup_s3', 'daily/2026-12-25')
+SETTINGS base_backup = 'daily/2026-12-24';
+
+-- Single partition backup with background execution and rate limiting
+BACKUP TABLE analytics.events PARTITION 202612
+TO R2('dr_r2', 'partitions/202612')
+SETTINGS async = 1, id = 'part_202612', max_bandwidth = '100MiB';
+```
+
+Track active and completed jobs in `system.backups`, or cancel a running job cleanly (releasing its snapshot pins and removing partial files):
+
+```sql
+SELECT id, operation, status, progress_pct, files_copied, files_reused, pinned_bytes, is_cluster
+FROM system.backups
+ORDER BY started_at DESC;
+
+KILL BACKUP 'part_202612';
+```
+
+### 3. Restore Online Backups
+
+```sql
+-- Restore into a fresh server or alongside an existing table using AS
+RESTORE ALL
+FROM S3('backup_s3', 'daily/2026-12-25');
+
+RESTORE TABLE analytics.events AS analytics.events_staging
+FROM File('/var/backups/coordinatordb/analytics-2026-12-24');
+
+-- Replace a single partition in place without touching other partitions
+RESTORE TABLE analytics.events PARTITION 202612
+FROM R2('dr_r2', 'partitions/202612')
+SETTINGS mode = 'replace';
+```
+
+Every restored file is verified against its recorded size and CRC32C checksum (`verify_checksums = 1` by default). Any tampering or truncation raises `BACKUP_CORRUPTED` (`2004`) and aborts staging without modifying live tables.
+
+### 4. Distributed Cluster Backups
+
+On a multi-shard cluster, `BACKUP` aligns `catalog_version` across shards via the embedded Raft metastore, fans out directly to every primary shard over native protocol v21 so each shard writes straight to `<destination>/shards/<shard_id>/` (avoiding coordinator bottlenecks), and atomically writes `cluster_backup.json` (`CDBCLUSTERBACKUP1`) last.
+
+`RESTORE` applies canonical DDL once across the cluster and restores shard slices in parallel. If the target cluster has a different shard count or shard IDs, slices are distributed automatically across live shards unless you pass `SETTINGS strict_topology = 1` (which enforces an exact shard match). You can also restore a multi-shard cluster backup onto a single standalone node.
+
+See the full SQL syntax, destinations, and settings reference in [`BACKUP`, `RESTORE`, and `KILL BACKUP`](../../sql/statements/backup-restore.mdx).
+
+## Creating an Offline Backup (`coordinatordb backup`)
+
+Stop `coordinatordb serve` first — `coordinatordb backup` locks `system-head.cdb`. The `--to` directory must not exist:
 
 ```bash
 # Single-disk database

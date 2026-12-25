@@ -14,6 +14,7 @@ use coordinator_replication::PartRef;
 use coordinator_sql::{CreateIndex, Setting, StorageClause};
 use coordinator_types::{DataType, Error, ErrorCode, Result};
 
+use crate::backup::{RestoreTableMode, TableBackupHandle, TableRestoreSession};
 use crate::ctx::{ReadCtx, WriteCtx};
 use crate::table::StorageTable;
 use crate::tx::PreparedEngineTx;
@@ -487,6 +488,89 @@ pub trait StorageEngine: Send + Sync + 'static {
      */
     fn cache_stats(&self, _files: &dyn FileStore) -> Vec<crate::EngineCacheStats> {
         Vec::new()
+    }
+
+    /** Whether this engine supports online SQL `BACKUP` and `RESTORE`. */
+    fn supports_online_backup(&self) -> bool {
+        false
+    }
+
+    /** Whether this engine supports `PARTITION` filtering during online `BACKUP` and `RESTORE`. */
+    fn backup_supports_partitions(&self) -> bool {
+        false
+    }
+
+    /**
+     * Return whether `table` currently holds any committed data (parts, segments, or rows)
+     * without scanning table payloads.
+     *
+     * Used by `RESTORE` to enforce `BACKUP_TABLE_NOT_EMPTY` before touching storage.
+     *
+     * # Errors
+     *
+     * Returns `UNSUPPORTED_FEATURE` when the engine does not implement online backup/restore,
+     * or `IO_ERROR` / `FORMAT_ERROR` if metadata cannot be inspected.
+     */
+    fn backup_table_has_data(&self, _files: &dyn FileStore, _table: &TableDef) -> Result<bool> {
+        Err(Error::new(
+            ErrorCode::UnsupportedFeature,
+            format!(
+                "table engine {} does not support online backup",
+                self.name()
+            ),
+        ))
+    }
+
+    /**
+     * Pin a point-in-time snapshot of `table` at `snapshot_lsn` for online backup.
+     *
+     * The returned [`TableBackupHandle`] holds the table's snapshot pin until dropped,
+     * allowing the coordinator to release each table's pin immediately after its files
+     * finish copying.
+     *
+     * # Errors
+     *
+     * Returns `UNSUPPORTED_FEATURE` when the engine does not implement online backup or
+     * when `partition_ids` is supplied for an engine without partition support.
+     */
+    fn pin_table_backup(
+        &self,
+        _files: &Arc<dyn FileStore>,
+        _table: &TableDef,
+        _snapshot_lsn: u64,
+        _partition_ids: Option<&[String]>,
+    ) -> Result<Box<dyn TableBackupHandle>> {
+        Err(Error::new(
+            ErrorCode::UnsupportedFeature,
+            format!(
+                "table engine {} does not support online backup",
+                self.name()
+            ),
+        ))
+    }
+
+    /**
+     * Open a transactional staging session to restore `table` under `mode`.
+     *
+     * # Errors
+     *
+     * Returns `UNSUPPORTED_FEATURE` when the engine does not implement online restore or
+     * when `partition_ids` is supplied for an engine without partition support.
+     */
+    fn restore_table_begin(
+        &self,
+        _files: &Arc<dyn FileStore>,
+        _table: &TableDef,
+        _mode: RestoreTableMode,
+        _partition_ids: Option<&[String]>,
+    ) -> Result<Box<dyn TableRestoreSession>> {
+        Err(Error::new(
+            ErrorCode::UnsupportedFeature,
+            format!(
+                "table engine {} does not support online restore",
+                self.name()
+            ),
+        ))
     }
 }
 

@@ -3,12 +3,12 @@
  * versions, and deferred segment cleanup via [`SnapshotPins`].
  */
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use coordinator_catalog::TableDef;
-use coordinator_files::FileStore;
+use coordinator_files::{FileStore, TxCommitLog};
 use coordinator_snapshot::SnapshotPins;
 use coordinator_types::{Error, ErrorCode, Result, table_data_path};
 use roaring::RoaringBitmap;
@@ -48,21 +48,21 @@ impl Version {
 
 /** One persisted segment reference inside `manifest.bin`. */
 #[derive(Debug, Clone)]
-struct ManifestEntry {
-    seg_id: u64,
-    tomb_rev: u64,
+pub(crate) struct ManifestEntry {
+    pub(crate) seg_id: u64,
+    pub(crate) tomb_rev: u64,
 }
 
 /** Persisted table manifest (`store/<3hex>/<uuid>/manifest.bin`). */
 #[derive(Debug, Clone)]
-struct Manifest {
-    next_seg_id: u64,
-    generation: u64,
-    entries: Vec<ManifestEntry>,
+pub(crate) struct Manifest {
+    pub(crate) next_seg_id: u64,
+    pub(crate) generation: u64,
+    pub(crate) entries: Vec<ManifestEntry>,
 }
 
 impl Manifest {
-    fn from_version(v: &Version) -> Self {
+    pub(crate) fn from_version(v: &Version) -> Self {
         Self {
             next_seg_id: v.next_seg_id,
             generation: v.generation,
@@ -77,7 +77,7 @@ impl Manifest {
         }
     }
 
-    fn encode(&self) -> Vec<u8> {
+    pub(crate) fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(32 + self.entries.len() * 16);
         out.extend_from_slice(MANIFEST_MAGIC);
         out.extend_from_slice(&self.next_seg_id.to_le_bytes());
@@ -92,7 +92,7 @@ impl Manifest {
         out
     }
 
-    fn decode(bytes: &[u8]) -> Result<Self> {
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
         if bytes.len() < 28 || &bytes[..4] != MANIFEST_MAGIC {
             return Err(Error::format("invalid VectorStore manifest magic"));
         }
@@ -126,12 +126,18 @@ impl Manifest {
     }
 }
 
+struct VersionState {
+    current: Arc<Version>,
+    lsn_history: BTreeMap<u64, Arc<Version>>,
+}
+
 /** Shared live state for one `VectorStore` table. */
 pub struct SharedTable {
     #[allow(dead_code)]
     pub table_id: u128,
     pub root_dir: String,
-    current: Mutex<Arc<Version>>,
+    /** Current snapshot and MVCC LSN history guarded together so snapshot reads never race `publish`. */
+    versions: Mutex<VersionState>,
     /** Serializes manifest writes, segment creation IDs, deletes, and compaction publication. */
     pub write_lock: Mutex<()>,
     /** Whether background compaction is currently running on this table. */
@@ -147,7 +153,10 @@ impl SharedTable {
         Self {
             table_id,
             root_dir: table_data_path(table_id),
-            current: Mutex::new(version),
+            versions: Mutex::new(VersionState {
+                current: version,
+                lsn_history: BTreeMap::new(),
+            }),
             write_lock: Mutex::new(()),
             compacting: AtomicBool::new(false),
             next_seg_id: AtomicU64::new(init_next),
@@ -166,7 +175,24 @@ impl SharedTable {
     }
 
     pub fn current(&self) -> Arc<Version> {
-        Arc::clone(&self.current.lock().unwrap_or_else(PoisonError::into_inner))
+        Arc::clone(
+            &self
+                .versions
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .current,
+        )
+    }
+
+    /**
+     * Return the committed [`Version`] visible at `snapshot_lsn` without racing [`Self::publish`].
+     */
+    pub(crate) fn version_at_lsn(&self, snapshot_lsn: u64) -> Arc<Version> {
+        let state = self.versions.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, ver)) = state.lsn_history.range(..=snapshot_lsn).next_back() {
+            return Arc::clone(ver);
+        }
+        Arc::clone(&state.current)
     }
 
     pub fn is_gone(&self) -> bool {
@@ -208,8 +234,40 @@ impl SharedTable {
         if sync {
             files.sync_dir(&self.root_dir)?;
         }
+        let tx_log = TxCommitLog::of(files.as_ref());
         let published = Arc::new(next);
-        *self.current.lock().unwrap_or_else(PoisonError::into_inner) = Arc::clone(&published);
+        {
+            // Lock `versions` BEFORE inspecting `oldest_active_snapshot_lsn()` so a snapshot
+            // pinned concurrently cannot miss `(0, prev)` seeding or observe a cleared history.
+            let mut state = self.versions.lock().unwrap_or_else(PoisonError::into_inner);
+            let oldest_active = tx_log.oldest_active_snapshot_lsn();
+            let ram_guard = oldest_active.map(|_| tx_log.begin_ram_publish());
+            let prev = Arc::clone(&state.current);
+            state.current = Arc::clone(&published);
+            if let Some(oldest) = oldest_active {
+                if state.lsn_history.range(..=oldest).next_back().is_none() {
+                    state.lsn_history.insert(0, prev);
+                }
+                if let Some(ref guard) = ram_guard {
+                    state
+                        .lsn_history
+                        .insert(guard.commit_lsn(), Arc::clone(&published));
+                }
+                if let Some(&floor) = state
+                    .lsn_history
+                    .range(..=oldest)
+                    .next_back()
+                    .map(|(k, _)| k)
+                {
+                    state.lsn_history.retain(|&k, _| k >= floor);
+                }
+            } else if !state.lsn_history.is_empty() {
+                state.lsn_history.clear();
+            }
+            if let Some(guard) = ram_guard {
+                guard.publish();
+            }
+        }
 
         if !obsolete_dirs.is_empty() {
             let files_ref = Arc::clone(files);
@@ -300,7 +358,9 @@ impl VectorStoreRegistry {
             // Clean up any uncommitted / orphaned segment directories left by a prior crash.
             if files.exists(&root)? {
                 for name in files.list(&root)? {
-                    if name.starts_with("seg_") && !live_seg_names.contains(&name) {
+                    if (name.starts_with("seg_") && !live_seg_names.contains(&name))
+                        || name.starts_with("tmp_restore_")
+                    {
                         let _ = files.remove_dir(&format!("{root}/{name}"));
                     } else if name == "manifest.bin.tmp" {
                         let _ = files.remove_file(&format!("{root}/{name}"));
@@ -325,6 +385,14 @@ impl VectorStoreRegistry {
             .unwrap_or_else(PoisonError::into_inner)
             .insert(table_id, Arc::clone(&shared));
         Ok(shared)
+    }
+
+    pub fn existing(&self, table_id: u128) -> Option<Arc<SharedTable>> {
+        self.tables
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&table_id)
+            .cloned()
     }
 
     pub fn table(&self, table_id: u128) -> Arc<SharedTable> {

@@ -12,12 +12,14 @@ use crate::log::{Level, Logger};
 use crate::protocol::{
     ClientMetadata, HELLO_FLAG_LOCAL_ONLY, PROTOCOL_VERSION, STATUS_ERROR, STATUS_OK,
     STATUS_STREAM_BATCH, STATUS_STREAM_BLOCK, STATUS_STREAM_END, STATUS_STREAM_HEADER,
-    decode_error, decode_hello, decode_node_status, decode_result, decode_stream_batch,
+    decode_backup_shard_response, decode_error, decode_hello, decode_kill_backup_response,
+    decode_node_status, decode_restore_shard_response, decode_result, decode_stream_batch,
     decode_stream_block, decode_stream_header, decode_table_stats, decode_tx_prepare_response,
-    read_frame_with_limit_async, write_dag_stage_scatter_with_limit,
+    read_frame_with_limit_async, write_backup_shard_with_limit, write_dag_stage_scatter_with_limit,
     write_dag_stage_stream_with_limit, write_hello_with_flags, write_insert_data, write_insert_end,
-    write_insert_with_limit, write_node_status, write_query_settings_with_limit,
-    write_query_stream_settings_with_limit, write_query_stream_with_limit, write_query_with_limit,
+    write_insert_with_limit, write_kill_backup_with_limit, write_node_status,
+    write_query_settings_with_limit, write_query_stream_settings_with_limit,
+    write_query_stream_with_limit, write_query_with_limit, write_restore_shard_with_limit,
     write_shuffle_abort_with_limit, write_shuffle_eof_with_limit, write_shuffle_prepare_with_limit,
     write_shuffle_push_with_limit, write_table_stats_with_limit, write_tx_abort_with_limit,
     write_tx_begin_with_limit, write_tx_commit_with_limit, write_tx_insert_with_limit,
@@ -27,16 +29,20 @@ use crate::protocol::{
 use crate::server::{InsertDecoder, append_insert_rows, flush_insert_rows};
 use crate::tls::{self, AsyncClientStream, ClientStream, TlsClientCache};
 use coordinator::{
-    ClusterStats, Connection, DagPlanConfig, DataType, DistributedDag, DistributedTableProvider,
-    Error, ErrorCode, ExchangeSource, QueryParams, QueryResult, QueryStream, ServerContext,
-    TableDef, TableStatsSnapshot,
+    BackupJobRegistration, BackupOperation, ClusterBackupHandle, ClusterStats, Connection,
+    DagPlanConfig, DataType, DistributedDag, DistributedTableProvider, Error, ErrorCode,
+    ExchangeSource, QueryParams, QueryResult, QueryStream, ServerContext, ShardBackupOptions,
+    ShardBackupReport, ShardRestoreOptions, ShardRestoreReport, TableDef, TableStatsSnapshot,
 };
+use coordinator_cluster::transport::ChannelShardStream;
 use coordinator_cluster::{
-    ClusterLogHook, ClusterLogLevel, DagStageScatterRequest, DagStageStreamRequest,
-    LocalBlockStream, LocalDiskProbe, LocalExecutor, MERGED_STREAM_CHANNEL_CAPACITY,
-    MergedStreamItem, MultiShardStream, NodeAuth, NodeEndpoint, NodeStatusInfo, NodeTransport,
-    OnNodeError, PendingBatch, RemoteInsertStream, RemoteResultStream, ShardFallbackOutcome,
-    ShardFallbackRequest, ShufflePrepareRequest, ShufflePushSink, StreamShardEvent,
+    ClusterBackupJobSpec, ClusterBackupMonitor, ClusterLogHook, ClusterLogLevel,
+    DagStageScatterRequest, DagStageStreamRequest, LocalBlockStream, LocalDiskProbe, LocalExecutor,
+    MERGED_STREAM_CHANNEL_CAPACITY, MergedStreamItem, MultiShardStream, NodeAuth, NodeEndpoint,
+    NodeStatusInfo, NodeTransport, OnNodeError, PendingBatch, PendingShardStream,
+    RemoteInsertStream, RemoteResultStream, ShardBackupRequest, ShardBackupResult,
+    ShardFallbackOutcome, ShardFallbackRequest, ShardRestoreRequest, ShardRestoreResult,
+    ShardSequenceState, ShufflePrepareRequest, ShufflePushSink, StreamShardEvent,
     TimedRemoteStream, TxSavepointOp, is_missing_object_error, is_transport_error,
 };
 use coordinator_columns::{Block, BlockSchema};
@@ -122,6 +128,14 @@ impl<'a> ConnectionLocalExecutor<'a> {
 impl LocalExecutor for ConnectionLocalExecutor<'_> {
     fn current_database(&self) -> &str {
         self.db.current_database()
+    }
+
+    fn current_user(&self) -> &str {
+        self.db.current_user()
+    }
+
+    fn has_system_privilege(&self) -> bool {
+        self.db.has_system_privilege()
     }
 
     fn has_temporary_object(&self, name: &str) -> bool {
@@ -374,6 +388,302 @@ impl LocalExecutor for ConnectionLocalExecutor<'_> {
             exchange_source,
         )?;
         Ok(Box::new(LocalQueryStreamAdapter { stream }))
+    }
+
+    fn execute_shard_backup(
+        &mut self,
+        req: &ShardBackupRequest,
+    ) -> Result<ShardBackupResult, Error> {
+        run_connection_shard_backup(self.db, req)
+    }
+
+    fn execute_shard_restore(
+        &mut self,
+        req: &ShardRestoreRequest,
+    ) -> Result<ShardRestoreResult, Error> {
+        run_connection_shard_restore(self.db, req)
+    }
+
+    fn kill_local_backup(&self, backup_id: &str) -> Result<bool, Error> {
+        self.db.kill_local_backup(backup_id)
+    }
+
+    fn backup_acquire_lock(
+        &self,
+        dest: &coordinator_sql::BackupDestination,
+    ) -> Result<Box<dyn Send + Sync>, Error> {
+        let guard = self.db.backup_acquire_lock(dest)?;
+        Ok(Box::new(guard))
+    }
+
+    fn backup_write_manifest(
+        &self,
+        dest: &coordinator_sql::BackupDestination,
+        rel_path: &str,
+        bytes: &[u8],
+    ) -> Result<(), Error> {
+        self.db.backup_write_manifest(dest, rel_path, bytes)
+    }
+
+    fn backup_read_manifest(
+        &self,
+        dest: &coordinator_sql::BackupDestination,
+        rel_path: &str,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        self.db.backup_read_manifest(dest, rel_path)
+    }
+
+    fn backup_remove_prefix(
+        &self,
+        dest: &coordinator_sql::BackupDestination,
+        rel_prefix: &str,
+    ) -> Result<(), Error> {
+        self.db.backup_remove_prefix(dest, rel_prefix)
+    }
+
+    fn register_cluster_backup_job(
+        &self,
+        spec: ClusterBackupJobSpec,
+    ) -> Result<Arc<dyn ClusterBackupMonitor>, Error> {
+        let handle = self.db.register_cluster_backup_job(BackupJobRegistration {
+            id: spec.id,
+            operation: if spec.is_restore {
+                BackupOperation::Restore
+            } else {
+                BackupOperation::Backup
+            },
+            target_scope: spec.target_scope,
+            destination: spec.destination,
+            base_backup: spec.base_backup,
+            user_name: spec.user_name,
+            is_cluster: true,
+        })?;
+        Ok(Arc::new(EngineClusterBackupMonitor { handle }))
+    }
+
+    fn spawn_local_backup_executor(&self) -> Result<Box<dyn LocalExecutor + Send>, Error> {
+        let sibling = self.db.open_sibling()?;
+        Ok(Box::new(OwnedConnectionLocalExecutor { db: sibling }))
+    }
+}
+
+/** Adapter bridging [`coordinator::ClusterBackupHandle`] into [`ClusterBackupMonitor`]. */
+struct EngineClusterBackupMonitor {
+    handle: ClusterBackupHandle,
+}
+
+impl ClusterBackupMonitor for EngineClusterBackupMonitor {
+    fn is_cancelled(&self) -> bool {
+        self.handle.job().is_cancelled()
+    }
+
+    fn request_cancel(&self) {
+        let _ = self.handle.job().request_cancel();
+    }
+
+    fn set_totals(&self, files_total: u64, bytes_total: u64) {
+        self.handle.job().set_totals(files_total, bytes_total);
+    }
+
+    fn add_progress(&self, files_copied: u64, files_reused: u64, bytes_written: u64) {
+        self.handle.job().add_files_copied(files_copied);
+        self.handle.job().add_files_reused(files_reused, 0);
+        self.handle.job().add_bytes_written(bytes_written);
+    }
+
+    fn complete(&self) {
+        self.handle.complete();
+    }
+
+    fn fail(&self, error: &Error) {
+        self.handle.fail(error);
+    }
+}
+
+/** Owned sibling [`Connection`] implementing [`LocalExecutor`] for async cluster backups. */
+struct OwnedConnectionLocalExecutor {
+    db: Connection,
+}
+
+impl LocalExecutor for OwnedConnectionLocalExecutor {
+    fn current_database(&self) -> &str {
+        self.db.current_database()
+    }
+
+    fn current_user(&self) -> &str {
+        self.db.current_user()
+    }
+
+    fn has_system_privilege(&self) -> bool {
+        self.db.has_system_privilege()
+    }
+
+    fn has_temporary_object(&self, name: &str) -> bool {
+        self.db.has_temporary_object(name)
+    }
+
+    fn is_view(&self, db: &str, name: &str) -> bool {
+        self.db.is_view(db, name)
+    }
+
+    fn is_aggregate_udf(&self, name: &str) -> bool {
+        self.db.is_aggregate_udf(name)
+    }
+
+    fn table_def(&self, db: &str, name: &str) -> Option<TableDef> {
+        self.db.table_def(db, name)
+    }
+
+    fn query_local(&mut self, sql: &str, settings: &[Setting]) -> Result<QueryResult, Error> {
+        ConnectionLocalExecutor::new(&mut self.db).query_local(sql, settings)
+    }
+
+    fn insert_local_tsv(
+        &mut self,
+        prefix: &str,
+        tsv_bytes: &[u8],
+        settings: &[Setting],
+    ) -> Result<(), Error> {
+        ConnectionLocalExecutor::new(&mut self.db).insert_local_tsv(prefix, tsv_bytes, settings)
+    }
+
+    fn execute_shard_backup(
+        &mut self,
+        req: &ShardBackupRequest,
+    ) -> Result<ShardBackupResult, Error> {
+        run_connection_shard_backup(&mut self.db, req)
+    }
+
+    fn execute_shard_restore(
+        &mut self,
+        req: &ShardRestoreRequest,
+    ) -> Result<ShardRestoreResult, Error> {
+        run_connection_shard_restore(&mut self.db, req)
+    }
+
+    fn kill_local_backup(&self, backup_id: &str) -> Result<bool, Error> {
+        self.db.kill_local_backup(backup_id)
+    }
+
+    fn backup_acquire_lock(
+        &self,
+        dest: &coordinator_sql::BackupDestination,
+    ) -> Result<Box<dyn Send + Sync>, Error> {
+        let guard = self.db.backup_acquire_lock(dest)?;
+        Ok(Box::new(guard))
+    }
+
+    fn backup_write_manifest(
+        &self,
+        dest: &coordinator_sql::BackupDestination,
+        rel_path: &str,
+        bytes: &[u8],
+    ) -> Result<(), Error> {
+        self.db.backup_write_manifest(dest, rel_path, bytes)
+    }
+
+    fn backup_read_manifest(
+        &self,
+        dest: &coordinator_sql::BackupDestination,
+        rel_path: &str,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        self.db.backup_read_manifest(dest, rel_path)
+    }
+
+    fn backup_remove_prefix(
+        &self,
+        dest: &coordinator_sql::BackupDestination,
+        rel_prefix: &str,
+    ) -> Result<(), Error> {
+        self.db.backup_remove_prefix(dest, rel_prefix)
+    }
+}
+
+/** Execute one [`ShardBackupRequest`] on a local [`Connection`] (shared by coordinator & RPC handler). */
+pub(crate) fn run_connection_shard_backup(
+    db: &mut Connection,
+    req: &ShardBackupRequest,
+) -> Result<ShardBackupResult, Error> {
+    if !req.current_db.is_empty() && db.current_database() != req.current_db {
+        db.execute(&format!("USE {}", quote_identifier(&req.current_db)))?;
+    }
+    let mut ast = coordinator_sql::parse(&req.canonical_sql)?;
+    let Some(coordinator_sql::Statement::Backup(stmt)) = ast.statements.pop() else {
+        return Err(Error::new(
+            ErrorCode::ProtocolError,
+            "expected BACKUP statement in shard backup request",
+        ));
+    };
+    let report = db.execute_shard_backup(
+        &stmt,
+        &ShardBackupOptions {
+            backup_id: req.backup_id.clone(),
+            subpath: req.subpath.clone(),
+            base_subpath: req.base_subpath.clone(),
+        },
+    )?;
+    Ok(convert_backup_report(report))
+}
+
+/** Execute one [`ShardRestoreRequest`] on a local [`Connection`] (shared by coordinator & RPC handler). */
+pub(crate) fn run_connection_shard_restore(
+    db: &mut Connection,
+    req: &ShardRestoreRequest,
+) -> Result<ShardRestoreResult, Error> {
+    if !req.current_db.is_empty() && db.current_database() != req.current_db {
+        db.execute(&format!("USE {}", quote_identifier(&req.current_db)))?;
+    }
+    let mut ast = coordinator_sql::parse(&req.canonical_sql)?;
+    let Some(coordinator_sql::Statement::Restore(stmt)) = ast.statements.pop() else {
+        return Err(Error::new(
+            ErrorCode::ProtocolError,
+            "expected RESTORE statement in shard restore request",
+        ));
+    };
+    let report = db.execute_shard_restore(
+        &stmt,
+        &ShardRestoreOptions {
+            restore_id: req.restore_id.clone(),
+            subpaths: req.subpaths.clone(),
+            skip_ddl: req.skip_ddl,
+        },
+    )?;
+    Ok(convert_restore_report(report))
+}
+
+fn convert_backup_report(report: ShardBackupReport) -> ShardBackupResult {
+    ShardBackupResult {
+        backup_id: report.backup_id,
+        snapshot_lsn: report.snapshot_lsn,
+        files_total: report.files_total,
+        files_copied: report.files_copied,
+        files_reused: report.files_reused,
+        bytes_total: report.bytes_total,
+        bytes_written: report.bytes_written,
+        sequences: report
+            .sequences
+            .into_iter()
+            .map(|s| ShardSequenceState {
+                database: s.database,
+                name: s.name,
+                uuid: s.uuid,
+                owned: s.owned,
+                owned_by_table: s.owned_by_table,
+                owned_by_column: s.owned_by_column,
+                create_sql: s.create_sql,
+                last_value: s.last_value,
+                is_called: s.is_called,
+                generation: s.generation,
+            })
+            .collect(),
+    }
+}
+
+fn convert_restore_report(report: ShardRestoreReport) -> ShardRestoreResult {
+    ShardRestoreResult {
+        restore_id: report.restore_id,
+        files_copied: report.files_copied,
+        bytes_written: report.bytes_written,
     }
 }
 
@@ -1152,6 +1462,84 @@ impl NativeNodeTransport {
         }
     }
 
+    async fn backup_shard_async(
+        &self,
+        endpoint: &NodeEndpoint,
+        req: &ShardBackupRequest,
+    ) -> Result<ShardBackupResult, Error> {
+        let (pool, mut conn, from_pool) = self.acquire_async(endpoint).await?;
+        match conn.backup_shard_async(req, endpoint).await {
+            Ok(report) => {
+                pool.checkin(conn);
+                Ok(report)
+            }
+            Err(_) if from_pool && conn.last_stale_retryable => {
+                let mut fresh = NativeNodeConn::connect_async(endpoint, &self.tls_cache).await?;
+                let report = fresh.backup_shard_async(req, endpoint).await?;
+                pool.checkin(fresh);
+                Ok(report)
+            }
+            Err(err) => {
+                if !conn.last_transport_broken {
+                    pool.checkin(conn);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn restore_shard_async(
+        &self,
+        endpoint: &NodeEndpoint,
+        req: &ShardRestoreRequest,
+    ) -> Result<ShardRestoreResult, Error> {
+        let (pool, mut conn, from_pool) = self.acquire_async(endpoint).await?;
+        match conn.restore_shard_async(req, endpoint).await {
+            Ok(report) => {
+                pool.checkin(conn);
+                Ok(report)
+            }
+            Err(_) if from_pool && conn.last_stale_retryable => {
+                let mut fresh = NativeNodeConn::connect_async(endpoint, &self.tls_cache).await?;
+                let report = fresh.restore_shard_async(req, endpoint).await?;
+                pool.checkin(fresh);
+                Ok(report)
+            }
+            Err(err) => {
+                if !conn.last_transport_broken {
+                    pool.checkin(conn);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn kill_backup_async(
+        &self,
+        endpoint: &NodeEndpoint,
+        backup_id: &str,
+    ) -> Result<bool, Error> {
+        let (pool, mut conn, from_pool) = self.acquire_async(endpoint).await?;
+        match conn.kill_backup_async(backup_id, endpoint).await {
+            Ok(cancelled) => {
+                pool.checkin(conn);
+                Ok(cancelled)
+            }
+            Err(_) if from_pool && conn.last_stale_retryable => {
+                let mut fresh = NativeNodeConn::connect_async(endpoint, &self.tls_cache).await?;
+                let cancelled = fresh.kill_backup_async(backup_id, endpoint).await?;
+                pool.checkin(fresh);
+                Ok(cancelled)
+            }
+            Err(err) => {
+                if !conn.last_transport_broken {
+                    pool.checkin(conn);
+                }
+                Err(err)
+            }
+        }
+    }
+
     async fn begin_insert_async(
         &self,
         endpoint: &NodeEndpoint,
@@ -1660,6 +2048,136 @@ impl NodeTransport for NativeNodeTransport {
                 },
                 |_, msg| Err(Error::internal(format!("tx_abort task failed: {msg}"))),
             ),
+        ))
+    }
+
+    fn backup_shard(
+        &self,
+        endpoint: &NodeEndpoint,
+        req: &ShardBackupRequest,
+    ) -> Result<ShardBackupResult, Error> {
+        self.runtime
+            .block_on(self.backup_shard_async(endpoint, req))
+    }
+
+    fn restore_shard(
+        &self,
+        endpoint: &NodeEndpoint,
+        req: &ShardRestoreRequest,
+    ) -> Result<ShardRestoreResult, Error> {
+        self.runtime
+            .block_on(self.restore_shard_async(endpoint, req))
+    }
+
+    fn kill_backup(&self, endpoint: &NodeEndpoint, backup_id: &str) -> Result<bool, Error> {
+        self.runtime
+            .block_on(self.kill_backup_async(endpoint, backup_id))
+    }
+
+    fn start_backup_shard_many(
+        self: Arc<Self>,
+        tasks: Vec<(NodeEndpoint, ShardBackupRequest)>,
+        on_first_error: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Box<dyn PendingShardStream<Result<ShardBackupResult, Error>>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        if tasks.is_empty() {
+            return Box::new(ChannelShardStream::new(rx));
+        }
+        let runtime = self.runtime.clone();
+        let transport = Arc::clone(&self);
+        runtime.spawn(async move {
+            let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut set = JoinSet::new();
+            for (idx, (ep, req)) in tasks.into_iter().enumerate() {
+                let transport = Arc::clone(&transport);
+                set.spawn(async move { (idx, transport.backup_shard_async(&ep, &req).await) });
+            }
+            while let Some(joined) = set.join_next().await {
+                let (idx, res) = match joined {
+                    Ok(pair) => pair,
+                    Err(join_err) => (
+                        usize::MAX,
+                        Err(Error::internal(format!(
+                            "backup_shard task failed: {join_err}"
+                        ))),
+                    ),
+                };
+                if res.is_err()
+                    && let Some(cb) = on_first_error.as_ref()
+                    && !fired.swap(true, Ordering::AcqRel)
+                {
+                    let cb = Arc::clone(cb);
+                    tokio::task::spawn_blocking(move || cb());
+                }
+                if tx.send((idx, res)).is_err() {
+                    break;
+                }
+            }
+        });
+        Box::new(ChannelShardStream::new(rx))
+    }
+
+    fn start_restore_shard_many(
+        self: Arc<Self>,
+        tasks: Vec<(NodeEndpoint, ShardRestoreRequest)>,
+        on_first_error: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Box<dyn PendingShardStream<Result<ShardRestoreResult, Error>>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        if tasks.is_empty() {
+            return Box::new(ChannelShardStream::new(rx));
+        }
+        let runtime = self.runtime.clone();
+        let transport = Arc::clone(&self);
+        runtime.spawn(async move {
+            let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut set = JoinSet::new();
+            for (idx, (ep, req)) in tasks.into_iter().enumerate() {
+                let transport = Arc::clone(&transport);
+                set.spawn(async move { (idx, transport.restore_shard_async(&ep, &req).await) });
+            }
+            while let Some(joined) = set.join_next().await {
+                let (idx, res) = match joined {
+                    Ok(pair) => pair,
+                    Err(join_err) => (
+                        usize::MAX,
+                        Err(Error::internal(format!(
+                            "restore_shard task failed: {join_err}"
+                        ))),
+                    ),
+                };
+                if res.is_err()
+                    && let Some(cb) = on_first_error.as_ref()
+                    && !fired.swap(true, Ordering::AcqRel)
+                {
+                    let cb = Arc::clone(cb);
+                    tokio::task::spawn_blocking(move || cb());
+                }
+                if tx.send((idx, res)).is_err() {
+                    break;
+                }
+            }
+        });
+        Box::new(ChannelShardStream::new(rx))
+    }
+
+    fn kill_backup_many(
+        self: Arc<Self>,
+        targets: Vec<NodeEndpoint>,
+        backup_id: String,
+    ) -> Vec<Result<bool, Error>> {
+        if targets.is_empty() {
+            return Vec::new();
+        }
+        let runtime = self.runtime.clone();
+        let backup_id = Arc::new(backup_id);
+        runtime.block_on(run_ordered_join_set(
+            targets,
+            move |ep| {
+                let transport = Arc::clone(&self);
+                let backup_id = Arc::clone(&backup_id);
+                async move { transport.kill_backup_async(&ep, &backup_id).await }
+            },
+            |_, msg| Err(Error::internal(format!("kill_backup task failed: {msg}"))),
         ))
     }
 
@@ -3780,6 +4298,82 @@ impl NativeNodeConn {
             .await?;
         let _ = unpack_status(&frame, &label)?;
         Ok(())
+    }
+
+    async fn backup_shard_async(
+        &mut self,
+        req: &ShardBackupRequest,
+        endpoint: &NodeEndpoint,
+    ) -> Result<ShardBackupResult, Error> {
+        let write_timeout = endpoint_timeout(endpoint);
+        // Backups may transfer large data volumes; allow long server-side execution while
+        // still respecting peer disconnects and explicit KILL BACKUP cancellation.
+        let read_timeout = write_timeout.max(Duration::from_secs(3_600));
+        let label = format!("{} ({})", endpoint.id, endpoint.address);
+        let mut buf = Vec::with_capacity(256 + req.canonical_sql.len());
+        write_backup_shard_with_limit(&mut buf, req, self.max_message_size)
+            .map_err(|e| map_io_error(e, &label, "encode backup shard"))?;
+        self.write_all_timed(&buf, write_timeout, &label, "send backup shard")
+            .await?;
+        let frame = self
+            .read_frame_timed(
+                self.max_message_size,
+                read_timeout,
+                &label,
+                "read backup shard response",
+                "closed connection during shard backup",
+            )
+            .await?;
+        decode_backup_shard_response(&frame)
+    }
+
+    async fn restore_shard_async(
+        &mut self,
+        req: &ShardRestoreRequest,
+        endpoint: &NodeEndpoint,
+    ) -> Result<ShardRestoreResult, Error> {
+        let write_timeout = endpoint_timeout(endpoint);
+        let read_timeout = write_timeout.max(Duration::from_secs(3_600));
+        let label = format!("{} ({})", endpoint.id, endpoint.address);
+        let mut buf = Vec::with_capacity(256 + req.canonical_sql.len());
+        write_restore_shard_with_limit(&mut buf, req, self.max_message_size)
+            .map_err(|e| map_io_error(e, &label, "encode restore shard"))?;
+        self.write_all_timed(&buf, write_timeout, &label, "send restore shard")
+            .await?;
+        let frame = self
+            .read_frame_timed(
+                self.max_message_size,
+                read_timeout,
+                &label,
+                "read restore shard response",
+                "closed connection during shard restore",
+            )
+            .await?;
+        decode_restore_shard_response(&frame)
+    }
+
+    async fn kill_backup_async(
+        &mut self,
+        backup_id: &str,
+        endpoint: &NodeEndpoint,
+    ) -> Result<bool, Error> {
+        let timeout = endpoint_timeout(endpoint);
+        let label = format!("{} ({})", endpoint.id, endpoint.address);
+        let mut buf = Vec::with_capacity(8 + backup_id.len());
+        write_kill_backup_with_limit(&mut buf, backup_id, self.max_message_size)
+            .map_err(|e| map_io_error(e, &label, "encode kill backup"))?;
+        self.write_all_timed(&buf, timeout, &label, "send kill backup")
+            .await?;
+        let frame = self
+            .read_frame_timed(
+                self.max_message_size,
+                timeout,
+                &label,
+                "read kill backup response",
+                "closed connection during kill backup",
+            )
+            .await?;
+        decode_kill_backup_response(&frame)
     }
 }
 

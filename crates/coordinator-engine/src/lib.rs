@@ -8,6 +8,7 @@ use std::sync::Arc;
 mod alter;
 mod async_insert;
 mod background;
+pub mod backup;
 mod context;
 mod ctas;
 mod database;
@@ -37,10 +38,23 @@ pub use async_insert::{
     DEFAULT_ASYNC_INSERT_MAX_CONCURRENT_FLUSHES, DEFAULT_ASYNC_INSERT_MAX_QUEUE_MEMORY,
     MAX_ASYNC_INSERT_CONCURRENT_FLUSHES,
 };
+pub use backup::{
+    BACKUP_MANIFEST_FILE, BACKUP_MANIFEST_VERSION, BackupCatalogManifest, BackupCompression,
+    BackupDatabaseEntry, BackupDestinationLock, BackupDictionaryEntry, BackupFileEntry,
+    BackupFileStorage, BackupFunctionEntry, BackupInlineFileEntry, BackupJobHandle, BackupJobPhase,
+    BackupJobRegistration, BackupManifest, BackupMaterializedViewEntry, BackupOperation,
+    BackupProcedureEntry, BackupRegistry, BackupScopeManifest, BackupSequenceEntry, BackupSettings,
+    BackupSnapshotFileEntry, BackupState, BackupStatsManifest, BackupTableEntry,
+    BackupTriggerEntry, BackupUnitEntry, BackupViewEntry, CLUSTER_BACKUP_FORMAT,
+    CLUSTER_MANIFEST_FILE, ClusterBackupHandle, ClusterBackupManifest, ClusterShardManifestEntry,
+    ONLINE_BACKUP_FORMAT, RestoreConflictMode, RestorePhase, RestoreSettings, ShardBackupOptions,
+    ShardBackupReport, ShardRestoreOptions, ShardRestoreReport,
+};
 pub use context::{
     BootstrapCatalogExport, BootstrapSequenceInfo, BootstrapTableInfo, MetastoreAdmin,
     ReplicationAdmin, ServerContext,
 };
+pub use coordinator_files::BackupsConfig;
 pub use coordinator_functions::ObjectStorageKind;
 pub use coordinator_object_store::ObjectConnectionRegistry;
 pub use coordinator_storage::{
@@ -86,7 +100,10 @@ pub use coordinator_plan::{
     format_distributed_dag,
 };
 pub use coordinator_plan::{Plan, Planner};
-pub use coordinator_sql::{Expr, Setting, Statement, StatementPrefix, TableFunctionArg, parse};
+pub use coordinator_sql::{
+    BackupDestination, BackupStatement, Expr, RestoreStatement, Setting, Statement,
+    StatementPrefix, TableFunctionArg, parse,
+};
 pub use coordinator_system::{
     ClientInfo, ConnectionSource, DistributedTransactionSource, INTERFACE_HTTP, INTERFACE_TCP,
     MetastoreSource, NodeSource, ProcessMetrics, QueryCancellation, QueryId, ReplicationSource,
@@ -133,6 +150,8 @@ pub struct EngineConfig {
     pub query_log: QueryLogConfig,
     /** Configuration and default session settings for asynchronous insert buffering. */
     pub async_insert: AsyncInsertConfig,
+    /** Server-level `<backups>` configuration governing online SQL `BACKUP` and `RESTORE`. */
+    pub backups: coordinator_files::BackupsConfig,
     /**
      * When `true` (network server default), blocks `url()` from connecting to loopback,
      * RFC1918, CGNAT, and IPv6 ULA addresses to prevent SSRF. Link-local / cloud metadata
@@ -158,6 +177,7 @@ impl Default for EngineConfig {
             client_history: ClientHistoryConfig::default(),
             query_log: QueryLogConfig::disabled(),
             async_insert: AsyncInsertConfig::default(),
+            backups: coordinator_files::BackupsConfig::default(),
             block_private_url_networks: false,
         }
     }
@@ -717,6 +737,104 @@ pub trait Engine: Send {
             coordinator_types::ErrorCode::UnsupportedFeature,
             "object storage cluster listing is not supported by this engine",
         ))
+    }
+
+    /** Execute a shard-local online backup into `<dest>/<opts.subpath>` (cluster Stage 3 hook). */
+    fn execute_shard_backup(
+        &mut self,
+        _stmt: &coordinator_sql::BackupStatement,
+        _opts: &ShardBackupOptions,
+    ) -> Result<ShardBackupReport> {
+        Err(coordinator_types::Error::new(
+            coordinator_types::ErrorCode::UnsupportedFeature,
+            "shard-local online backup is not supported by this engine",
+        ))
+    }
+
+    /** Execute a shard-local online restore from one or more slice subpaths (cluster Stage 3 hook). */
+    fn execute_shard_restore(
+        &mut self,
+        _stmt: &coordinator_sql::RestoreStatement,
+        _opts: &ShardRestoreOptions,
+    ) -> Result<ShardRestoreReport> {
+        Err(coordinator_types::Error::new(
+            coordinator_types::ErrorCode::UnsupportedFeature,
+            "shard-local online restore is not supported by this engine",
+        ))
+    }
+
+    /** Cancel a local backup/restore job by ID unconditionally (cluster Stage 3 hook). */
+    fn kill_local_backup(&self, _backup_id: &str) -> Result<bool> {
+        Ok(false)
+    }
+
+    /** Acquire an exclusive root `.backup.lock` at `dest` for a cluster backup job. */
+    fn backup_acquire_lock(
+        &self,
+        _dest: &coordinator_sql::BackupDestination,
+    ) -> Result<BackupDestinationLock> {
+        Err(coordinator_types::Error::new(
+            coordinator_types::ErrorCode::UnsupportedFeature,
+            "backup destination locking is not supported by this engine",
+        ))
+    }
+
+    /** Atomically publish a coordinator-level manifest file (e.g. `cluster_backup.json`). */
+    fn backup_write_manifest(
+        &self,
+        _dest: &coordinator_sql::BackupDestination,
+        _rel_path: &str,
+        _bytes: &[u8],
+    ) -> Result<()> {
+        Err(coordinator_types::Error::new(
+            coordinator_types::ErrorCode::UnsupportedFeature,
+            "backup manifest write is not supported by this engine",
+        ))
+    }
+
+    /** Read a backup manifest file from `dest`, returning `Ok(None)` if absent. */
+    fn backup_read_manifest(
+        &self,
+        _dest: &coordinator_sql::BackupDestination,
+        _rel_path: &str,
+    ) -> Result<Option<Vec<u8>>> {
+        Err(coordinator_types::Error::new(
+            coordinator_types::ErrorCode::UnsupportedFeature,
+            "backup manifest read is not supported by this engine",
+        ))
+    }
+
+    /** Best-effort removal of a relative prefix under `dest` (cluster abort cleanup). */
+    fn backup_remove_prefix(
+        &self,
+        _dest: &coordinator_sql::BackupDestination,
+        _rel_prefix: &str,
+    ) -> Result<()> {
+        Err(coordinator_types::Error::new(
+            coordinator_types::ErrorCode::UnsupportedFeature,
+            "backup prefix removal is not supported by this engine",
+        ))
+    }
+
+    /** Register a coordinator-level distributed backup/restore job in `system.backups`. */
+    fn register_cluster_backup_job(
+        &self,
+        _reg: BackupJobRegistration,
+    ) -> Result<ClusterBackupHandle> {
+        Err(coordinator_types::Error::new(
+            coordinator_types::ErrorCode::UnsupportedFeature,
+            "cluster backup job registration is not supported by this engine",
+        ))
+    }
+
+    /** Authenticated username of this SQL session. */
+    fn current_user(&self) -> &str {
+        "default"
+    }
+
+    /** Whether this session user holds `Privilege::System` on `system.*`. */
+    fn has_system_privilege(&self) -> bool {
+        true
     }
 }
 

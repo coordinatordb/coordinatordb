@@ -20,6 +20,7 @@
  *   a nested expression, subquery, or statement can hit one.
  */
 
+mod backup;
 mod ddl;
 mod dml;
 mod expr;
@@ -37,6 +38,8 @@ use crate::keyword::Keyword;
 use crate::token::{Token, TokenKind, formatted_insert_prefix, statement_prefix_len, tokenize};
 use coordinator_types::{Error, ErrorCode, Result};
 use std::cell::RefCell;
+
+pub use backup::parse_backup_destination_text;
 
 /**
  * Parse a whole SQL program into an [`Ast`]. Entry point behind the crate's
@@ -766,6 +769,12 @@ impl<'a> Parser<'a> {
         if self.at_ident_eq("kill") {
             return self.parse_kill();
         }
+        if self.at_ident_eq("backup") {
+            return self.parse_backup();
+        }
+        if self.at_ident_eq("restore") {
+            return self.parse_restore();
+        }
         // `START`, `SAVEPOINT`, and `RELEASE` are not reserved keywords: they start statements only here.
         if self.at_ident_eq("start") {
             return self.parse_start_transaction();
@@ -940,8 +949,14 @@ impl<'a> Parser<'a> {
      */
     fn parse_kill(&mut self) -> Result<Statement> {
         self.bump();
+        if self.at_ident_eq("backup") {
+            self.mark_keyword(self.pos);
+            self.bump();
+            let id = self.parse_expr()?;
+            return Ok(Statement::KillBackup { id });
+        }
         if !self.at_ident_eq("mutation") {
-            return self.error("expected MUTATION after KILL");
+            return self.error("expected MUTATION or BACKUP after KILL");
         }
         self.bump();
         self.expect_kw(Keyword::Where)?;

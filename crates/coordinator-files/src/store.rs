@@ -807,6 +807,31 @@ pub trait FileStore: Send + Sync {
     }
 
     /**
+     * Server-side copy an existing remote object at `src_key` (in `src_bucket_root`) into a
+     * fresh live-disk-owned blob registered at `path`, isolating live GC from external backup
+     * objects while avoiding host data transfer.
+     *
+     * Returns `Ok(true)` if the target disk matches `src_bucket_root` and copied the object,
+     * or `Ok(false)` to fall back to streaming bytes.
+     *
+     * # Errors
+     *
+     * Returns `BACKUP_CORRUPTED` if `src_key` is missing or its size differs from
+     * `expected_size`, or `OBJECT_STORAGE_ERROR` on remote failure.
+     */
+    fn copy_remote_blob(
+        &self,
+        path: &str,
+        src_bucket_root: &str,
+        src_key: &str,
+        expected_size: u64,
+        crc32c: u32,
+    ) -> Result<bool> {
+        let _ = (path, src_bucket_root, src_key, expected_size, crc32c);
+        Ok(false)
+    }
+
+    /**
      * Toggle remote object garbage collection across shared-bucket object disks.
      * Replicas disable remote GC so they never delete blobs owned by the shard primary;
      * failover promotion re-enables it on the new primary.

@@ -941,5 +941,8 @@ fn stmt_kind(s: &Statement) -> &'static str {
         Statement::Deallocate { .. } => "DEALLOCATE",
         Statement::CreateMaterializedView(_) => "CREATE MATERIALIZED VIEW",
         Statement::RefreshMaterializedView(_) => "REFRESH MATERIALIZED VIEW",
+        Statement::Backup(_) => "BACKUP",
+        Statement::Restore(_) => "RESTORE",
+        Statement::KillBackup { .. } => "KILL BACKUP",
     }
 }

@@ -68,6 +68,8 @@ Users are **fail-closed by default**: a user without `<admin>true</admin>` or as
 | `<drop>` | `DROP` DDL |
 | `<change>` | `CHANGE TABLE` (and `RENAME TABLE` source) |
 | `<optimize>` | `OPTIMIZE TABLE` |
+| `<backup>` | Online SQL `BACKUP TABLE`, `BACKUP DATABASE`, and `BACKUP ALL` on matching objects (`database.table`, `database.*`, `*.*`) |
+| `<restore>` | Online SQL `RESTORE TABLE`, `RESTORE DATABASE`, and `RESTORE ALL` on matching target objects (`database.table`, `database.*`, `*.*`) |
 | `<execute>` | `CALL` stored procedures (`<procedure>db.name</procedure>`, `<procedure>db.*</procedure>`, `<procedure>*.*</procedure>`, `<table>...</table>`, or `true`/`false`) and anonymous `DO` blocks |
 | `<system>` | `true`/`false`: `SYSTEM` (including server-wide `SYSTEM FLUSH ASYNC INSERT QUEUE`), `KILL MUTATION`, `file()`, `url()`, `filesystem()`, `s3()`, `r2()`, `s3Cluster()`, `r2Cluster()`, and authenticated [Prometheus `/metrics`](../metrics.mdx) scrapes (`<require_auth>true</require_auth>`) |
 
@@ -75,7 +77,7 @@ Users are **fail-closed by default**: a user without `<admin>true</admin>` or as
 
 - **Admin vs roles**: a `<user>` cannot set both `<admin>true</admin>` and `<roles>` (fails startup with `CONFIGURATION_ERROR`).
 - **Wildcards**: `*.*` and `database.*` are supported, while `*.table` is rejected.
-- **`system.*` visibility**: public `system.*` catalog tables remain readable to authenticated users even without explicit table grants; `system.running_queries`, `system.transactions`, and `system.client_connections` filter rows to the current user unless `<system>true</system>` is granted; `system.client_history` and `system.query_log` require `<system>true</system>` or an explicit `<select><table>system.client_history</table></select>` / `<select><table>system.query_log</table></select>` grant.
+- **`system.*` visibility**: public `system.*` catalog tables remain readable to authenticated users even without explicit table grants; `system.running_queries`, `system.transactions`, `system.backups`, and `system.client_connections` filter rows to the current user unless `<system>true</system>` is granted; `system.client_history` and `system.query_log` require `<system>true</system>` or an explicit `<select><table>system.client_history</table></select>` / `<select><table>system.query_log</table></select>` grant.
 - **SSRF & sandbox limits**: in server mode, `url()` blocks loopback and private networks (link-local and cloud metadata addresses are always blocked), and `protobuf_schema_directory` is restricted to `<data_dir>/user_files/`.
 
 Restart the server after editing `users.xml`. Invalid XML or unknown tags fail startup immediately with `CONFIGURATION_ERROR`.

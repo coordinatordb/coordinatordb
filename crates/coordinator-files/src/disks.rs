@@ -769,6 +769,19 @@ impl FileStore for DiskRegistry {
         Ok(true)
     }
 
+    fn copy_remote_blob(
+        &self,
+        path: &str,
+        src_bucket_root: &str,
+        src_key: &str,
+        expected_size: u64,
+        crc32c: u32,
+    ) -> Result<bool> {
+        let disk = self.disk_of(path)?;
+        self.store(&disk)?
+            .copy_remote_blob(path, src_bucket_root, src_key, expected_size, crc32c)
+    }
+
     fn set_remote_gc_enabled(&self, enabled: bool) {
         for store in self.disks.values() {
             store.set_remote_gc_enabled(enabled);

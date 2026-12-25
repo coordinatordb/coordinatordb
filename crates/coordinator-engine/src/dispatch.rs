@@ -439,6 +439,9 @@ impl SqlEngine {
             Statement::KillMutation { selection, mode } => {
                 self.exec_kill_mutation(selection, *mode).map(Some)
             }
+            Statement::Backup(backup) => self.exec_backup(backup, params).map(Some),
+            Statement::Restore(restore) => self.exec_restore(restore, params).map(Some),
+            Statement::KillBackup { id } => self.exec_kill_backup(id, params).map(Some),
             Statement::Select(_) | Statement::Insert(_) => {
                 self.plan_and_collect_with_params(statement, params)
             }
@@ -575,7 +578,9 @@ impl SqlEngine {
             | Statement::Execute { .. }
             | Statement::Deallocate { .. }
             | Statement::Call(_)
-            | Statement::Do(_) => true,
+            | Statement::Do(_)
+            | Statement::Backup(_)
+            | Statement::KillBackup { .. } => true,
             Statement::CreateTable(ct) => ct.temp || is_temp_or_system(&ct.name),
             Statement::CreateView(cv) => cv.temp || is_temp_or_system(&cv.name),
             Statement::CreateMaterializedView(mv) => is_temp_or_system(&mv.name),
@@ -612,7 +617,8 @@ impl SqlEngine {
             Statement::CreateProcedure(cp) => is_temp_or_system(&cp.name),
             Statement::CreateDatabase(_)
             | Statement::DropDatabase(_)
-            | Statement::KillMutation { .. } => false,
+            | Statement::KillMutation { .. }
+            | Statement::Restore(_) => false,
         };
         if !allowed {
             return Err(Error::new(
@@ -828,6 +834,59 @@ impl SqlEngine {
                 &self.current_name,
                 "*",
             )?,
+            Statement::Backup(backup) => {
+                match &backup.target {
+                    coordinator_sql::BackupTarget::Table { name, .. } => {
+                        check(Privilege::Backup, name)?
+                    }
+                    coordinator_sql::BackupTarget::Database { name } => self
+                        .statement_access()
+                        .check_statement(Privilege::Backup, name, "*")?,
+                    coordinator_sql::BackupTarget::All => {
+                        self.statement_access()
+                            .check_statement(Privilege::Backup, "*", "*")?
+                    }
+                }
+                match &backup.destination {
+                    coordinator_sql::BackupDestination::S3Inline { .. } => self
+                        .statement_access()
+                        .check_statement(Privilege::System, "external", "s3")?,
+                    coordinator_sql::BackupDestination::R2Inline { .. } => self
+                        .statement_access()
+                        .check_statement(Privilege::System, "external", "r2")?,
+                    _ => {}
+                }
+            }
+            Statement::Restore(restore) => {
+                match &restore.target {
+                    coordinator_sql::RestoreTarget::Table { name, target, .. } => {
+                        check(Privilege::Restore, target.as_ref().unwrap_or(name))?
+                    }
+                    coordinator_sql::RestoreTarget::Database { name, target } => {
+                        self.statement_access().check_statement(
+                            Privilege::Restore,
+                            target.as_deref().unwrap_or(name),
+                            "*",
+                        )?
+                    }
+                    coordinator_sql::RestoreTarget::All => self
+                        .statement_access()
+                        .check_statement(Privilege::Restore, "*", "*")?,
+                }
+                match &restore.destination {
+                    coordinator_sql::BackupDestination::S3Inline { .. } => self
+                        .statement_access()
+                        .check_statement(Privilege::System, "external", "s3")?,
+                    coordinator_sql::BackupDestination::R2Inline { .. } => self
+                        .statement_access()
+                        .check_statement(Privilege::System, "external", "r2")?,
+                    _ => {}
+                }
+            }
+            Statement::KillBackup { .. } => {
+                // Users with `SYSTEM` on `system.*` can cancel any job; otherwise ownership is
+                // verified against the target job in `exec_kill_backup`.
+            }
             _ => {}
         }
         Ok(())

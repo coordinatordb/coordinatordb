@@ -1,4 +1,5 @@
 mod async_inserts;
+mod backups;
 mod column;
 mod columns;
 mod connections;
@@ -41,13 +42,13 @@ mod tests;
 
 pub use column::{SystemAliasKind, SystemColumn, column_position};
 pub use context::{
-    AsyncInsertSource, ConnectionSource, DistributedTransactionSource, MetastoreSource,
-    MvRefreshSource, NodeSource, OnReadCounts, PartSizes, ReplicationSource,
-    StorageConnectionSource, SystemAsyncInsert, SystemConnection, SystemContext, SystemDisk,
-    SystemDistributedTransaction, SystemMetastore, SystemMutation, SystemMvRefresh, SystemNode,
-    SystemPart, SystemProcedure, SystemReplicationStatus, SystemSequence, SystemStorageCache,
-    SystemStorageConnection, SystemStoragePolicy, SystemTransaction, SystemTrigger,
-    SystemTtlPartInfo, SystemTtlRangeInfo, Totals, TransactionSource,
+    AsyncInsertSource, BackupSource, ConnectionSource, DistributedTransactionSource,
+    MetastoreSource, MvRefreshSource, NodeSource, OnReadCounts, PartSizes, ReplicationSource,
+    StorageConnectionSource, SystemAsyncInsert, SystemBackup, SystemConnection, SystemContext,
+    SystemDisk, SystemDistributedTransaction, SystemMetastore, SystemMutation, SystemMvRefresh,
+    SystemNode, SystemPart, SystemProcedure, SystemReplicationStatus, SystemSequence,
+    SystemStorageCache, SystemStorageConnection, SystemStoragePolicy, SystemTransaction,
+    SystemTrigger, SystemTtlPartInfo, SystemTtlRangeInfo, Totals, TransactionSource,
 };
 /** A storage clause setting, as [`SystemContext::recorded_settings`] returns them. */
 pub use coordinator_sql::Setting;

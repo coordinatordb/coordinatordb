@@ -1140,6 +1140,8 @@ pub struct Runtime {
     mv_refreshes: Option<Arc<dyn coordinator_system::MvRefreshSource>>,
     /** The async insert queue source exposed through `system.async_inserts`, if any. */
     async_inserts: Option<Arc<dyn coordinator_system::AsyncInsertSource>>,
+    /** The online backup/restore job registry exposed through `system.backups`, if any. */
+    backups: Option<Arc<dyn coordinator_system::BackupSource>>,
     /** The running-query registry exposed through `system.running_queries`. */
     processes: Arc<ProcessList>,
     /** The current statement's registration, kept across streaming batches when needed. */
@@ -1217,6 +1219,7 @@ impl Runtime {
             distributed_transactions: None,
             mv_refreshes: None,
             async_inserts: None,
+            backups: None,
             processes: ProcessList::global(),
             process_guard: None,
             process: None,
@@ -1425,6 +1428,16 @@ impl Runtime {
     /** The async insert queue source, borrowed for one system-table context. */
     pub(crate) fn async_insert_source(&self) -> Option<&dyn coordinator_system::AsyncInsertSource> {
         self.async_inserts.as_deref()
+    }
+
+    /** Expose `source` through `system.backups`; `None` leaves the table empty. */
+    pub fn set_backup_source(&mut self, source: Option<Arc<dyn coordinator_system::BackupSource>>) {
+        self.backups = source;
+    }
+
+    /** The online backup/restore job registry, borrowed for one system-table context. */
+    pub(crate) fn backup_source(&self) -> Option<&dyn coordinator_system::BackupSource> {
+        self.backups.as_deref()
     }
 
     /** The active-transaction source, borrowed for one system-table context. */

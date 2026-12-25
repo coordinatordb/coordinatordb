@@ -11,6 +11,7 @@
  * `FileStore`.
  */
 
+mod backup;
 mod codec;
 mod compaction;
 mod graph;
@@ -23,11 +24,14 @@ mod store;
 mod table;
 mod text;
 
+use std::sync::Arc;
+
 use coordinator_catalog::{Capabilities, Capability, IndexDef, SkippingIndexKind, TableDef};
 use coordinator_files::FileStore;
 use coordinator_sql::StorageClause;
 use coordinator_storage::{
-    EngineState, ReadCtx, ReplicationBootstrapMode, StorageEngine, StorageTable, WriteCtx,
+    EngineState, ReadCtx, ReplicationBootstrapMode, RestoreTableMode, StorageEngine, StorageTable,
+    TableBackupHandle, TableRestoreSession, WriteCtx,
 };
 use coordinator_types::{Error, ErrorCode, Result};
 
@@ -219,5 +223,37 @@ impl StorageEngine for VectorStoreEngine {
 
     fn tx_lock_order(&self) -> u8 {
         30
+    }
+
+    fn supports_online_backup(&self) -> bool {
+        true
+    }
+
+    fn backup_supports_partitions(&self) -> bool {
+        false
+    }
+
+    fn backup_table_has_data(&self, files: &dyn FileStore, table: &TableDef) -> Result<bool> {
+        backup::table_has_data(files, table)
+    }
+
+    fn pin_table_backup(
+        &self,
+        files: &Arc<dyn FileStore>,
+        table: &TableDef,
+        snapshot_lsn: u64,
+        partition_ids: Option<&[String]>,
+    ) -> Result<Box<dyn TableBackupHandle>> {
+        backup::pin_table_backup(files, table, snapshot_lsn, partition_ids)
+    }
+
+    fn restore_table_begin(
+        &self,
+        files: &Arc<dyn FileStore>,
+        table: &TableDef,
+        mode: RestoreTableMode,
+        partition_ids: Option<&[String]>,
+    ) -> Result<Box<dyn TableRestoreSession>> {
+        backup::restore_table_begin(files, table, mode, partition_ids)
     }
 }

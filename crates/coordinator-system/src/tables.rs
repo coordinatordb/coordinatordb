@@ -314,6 +314,7 @@ impl SystemTable for Tables {
             }
             Object::Database(_)
             | Object::AsyncInsert(_)
+            | Object::Backup(_)
             | Object::Connection(_)
             | Object::Node(_)
             | Object::Metastore(_)
@@ -803,6 +804,9 @@ pub fn create_query_of<'c>(
         )),
         Object::Transaction(_) => Err(Error::internal(
             "transaction metadata has no CREATE TABLE statement",
+        )),
+        Object::Backup(_) => Err(Error::internal(
+            "backup metadata has no CREATE TABLE statement",
         )),
         Object::DistributedTransaction(_) => Err(Error::internal(
             "distributed transaction metadata has no CREATE TABLE statement",

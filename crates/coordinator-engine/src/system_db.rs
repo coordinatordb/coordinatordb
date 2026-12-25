@@ -195,6 +195,33 @@ pub(crate) fn system_ddl(stmt: &Statement, catalog: &CatalogSnapshot) -> Option<
                 format!("Unknown table {DATABASE}.{}", table.name),
             ))),
         },
+        Statement::Backup(backup) => match &backup.target {
+            coordinator_sql::BackupTarget::Table { name, .. } if in_system(name) => {
+                Some(Err(read_only_database()))
+            }
+            coordinator_sql::BackupTarget::Database { name }
+                if name.eq_ignore_ascii_case(DATABASE) =>
+            {
+                Some(Err(read_only_database()))
+            }
+            _ => None,
+        },
+        Statement::Restore(restore) => match &restore.target {
+            coordinator_sql::RestoreTarget::Table { name, target, .. }
+                if system_target(target.as_ref().unwrap_or(name)) =>
+            {
+                Some(Err(read_only_database()))
+            }
+            coordinator_sql::RestoreTarget::Database { name, target }
+                if target
+                    .as_deref()
+                    .unwrap_or(name)
+                    .eq_ignore_ascii_case(DATABASE) =>
+            {
+                Some(Err(read_only_database()))
+            }
+            _ => None,
+        },
         _ => None,
     }
 }

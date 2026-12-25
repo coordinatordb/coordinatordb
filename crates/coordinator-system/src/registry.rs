@@ -4,6 +4,7 @@
  */
 
 use crate::async_inserts::AsyncInserts;
+use crate::backups::Backups;
 use crate::columns::Columns;
 use crate::connections::Connections;
 use crate::databases::Databases;
@@ -34,8 +35,9 @@ use crate::triggers::Triggers;
 pub const DATABASE: &str = "system";
 
 /** Every system table, by name (bytes), the order `system.table_catalog` lists them in. */
-static TABLES: [&dyn SystemTable; 25] = [
+static TABLES: [&dyn SystemTable; 26] = [
     &AsyncInserts,
+    &Backups,
     &Connections,
     &Columns,
     &Formats,

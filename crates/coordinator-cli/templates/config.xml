@@ -163,6 +163,20 @@
     <history_size>1024</history_size>
   </async_insert>
 
+  <!-- Online SQL BACKUP and RESTORE security allowlists and defaults.
+       Local File(...) and Disk(...) backups are disabled by default until at least one
+       <allowed_path> or <allowed_disk> is explicitly configured; relative <allowed_path>
+       entries resolve against this file's directory.
+  <backups>
+    <allowed_path>backups</allowed_path>
+    <allowed_disk>default</allowed_disk>
+    <max_concurrent_jobs>4</max_concurrent_jobs>
+    <max_concurrency>4</max_concurrency>
+    <max_bandwidth>0</max_bandwidth>
+    <history_size>1024</history_size>
+  </backups>
+  -->
+
   <!-- Optional multi-node cluster & per-shard replication configuration with shards,
        replicas, and per-server secrets. When omitted (or when no remote <node>/<replica>
        entries exist and <role> is primary), this server handles queries strictly locally.

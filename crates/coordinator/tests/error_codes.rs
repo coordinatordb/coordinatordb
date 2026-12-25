@@ -213,6 +213,16 @@ fn cases() -> Vec<Case> {
         case(UnknownSetting, "CREATE TABLE x(a Int64) ENGINE = Memory SETTINGS absent = 1"),
         case(CheckViolation, "INSERT INTO t VALUES (3, 'c', NULL)"),
         case(ReadOnly, "INSERT INTO mcg(k, a, f) VALUES (1, 2, 4)"),
+        case(
+            BackupDestinationNotAllowed,
+            "BACKUP TABLE t TO File('/tmp/coordinator_denied_backup')",
+        ),
+        case(
+            BackupDestinationNotAllowed,
+            "BACKUP TABLE t TO Disk('default', 'denied_backup')",
+        ),
+        case(BackupNotFound, "KILL BACKUP 'nonexistent-backup-job-1'"),
+        case(BackupNotFound, "KILL BACKUP 'nonexistent-backup-job-2'"),
         case(ReadOnly, "INSERT INTO mck(a, k) VALUES (1, 2)"),
 
         case(SyntaxError, "SELEC 1"),
@@ -1065,6 +1075,30 @@ const NOT_REACHABLE_FROM_SQL: &[(ErrorCode, &str)] = &[
         ErrorCode::AsyncInsertTimeout,
         "`async_insert_queue_full_and_timeout` in `async_insert`: waiting async insert exceeded wait_for_async_insert_timeout",
     ),
+    (
+        ErrorCode::BackupAlreadyExists,
+        "`backup_error_codes_requiring_allowed_path` below: requires configured <backups><allowed_path>",
+    ),
+    (
+        ErrorCode::BackupTableNotEmpty,
+        "`backup_error_codes_requiring_allowed_path` below: requires configured <backups><allowed_path>",
+    ),
+    (
+        ErrorCode::BackupSchemaMismatch,
+        "`backup_error_codes_requiring_allowed_path` below: requires configured <backups><allowed_path>",
+    ),
+    (
+        ErrorCode::BackupCorrupted,
+        "`backup_error_codes_requiring_allowed_path` below: requires configured <backups><allowed_path>",
+    ),
+    (
+        ErrorCode::BackupWasCancelled,
+        "`backup_error_codes_cancellation_and_concurrency_limit` below: requires throttled async backup + KILL BACKUP",
+    ),
+    (
+        ErrorCode::TooManyBackups,
+        "`backup_error_codes_cancellation_and_concurrency_limit` below: requires <backups><max_concurrent_jobs> saturation",
+    ),
 ];
 
 fn snapshot(db: &mut Connection) -> Vec<String> {
@@ -1384,5 +1418,137 @@ fn docs_list_exactly_the_registry() {
         doc_rows(&doc),
         registry,
         "docs/operations/error-codes.mdx registry tables"
+    );
+}
+
+#[test]
+fn backup_error_codes_requiring_allowed_path() {
+    let tmp = TempDb::new();
+    let db_dir = tmp.path.join("db");
+    let backup_root = tmp.path.join("backups");
+    std::fs::create_dir_all(&backup_root).expect("create backup root");
+
+    let cfg = coordinator::EngineConfig {
+        backups: coordinator::BackupsConfig {
+            allowed_paths: vec![backup_root.clone()],
+            ..coordinator::BackupsConfig::default()
+        },
+        ..coordinator::EngineConfig::default()
+    };
+    let mut db = Connection::open_with_config(&db_dir, cfg).expect("open db with backup root");
+    db.execute(
+        "CREATE TABLE items(id Int64, name String) ENGINE = MergeColumns ORDER BY id;
+         INSERT INTO items VALUES (1, 'alpha'), (2, 'beta');
+         CREATE TABLE incompatible(id Int64, score Float64) ENGINE = MergeColumns ORDER BY id;",
+    )
+    .expect("seed backup tables");
+
+    let bkp_dir = backup_root.join("bkp1");
+    let bkp_path = bkp_dir.to_string_lossy().replace('\'', "''");
+    db.execute(&format!("BACKUP TABLE items TO File('{bkp_path}')"))
+        .expect("initial backup succeeds");
+
+    // 1131 BACKUP_ALREADY_EXISTS: writing a second backup into the same destination.
+    let err = db
+        .execute(&format!("BACKUP TABLE items TO File('{bkp_path}')"))
+        .unwrap_err();
+    assert_eq!(err.error_code(), ErrorCode::BackupAlreadyExists, "{err}");
+
+    // 1133 BACKUP_TABLE_NOT_EMPTY: restoring in default mode='create' over a non-empty table.
+    let err = db
+        .execute(&format!("RESTORE TABLE items FROM File('{bkp_path}')"))
+        .unwrap_err();
+    assert_eq!(err.error_code(), ErrorCode::BackupTableNotEmpty, "{err}");
+
+    // 1135 BACKUP_SCHEMA_MISMATCH: appending into an existing table with an incompatible schema.
+    let err = db
+        .execute(&format!(
+            "RESTORE TABLE items AS incompatible FROM File('{bkp_path}') SETTINGS mode = 'append'"
+        ))
+        .unwrap_err();
+    assert_eq!(err.error_code(), ErrorCode::BackupSchemaMismatch, "{err}");
+
+    // 2004 BACKUP_CORRUPTED: corrupting backup.json and attempting to restore.
+    let bad_dir = backup_root.join("corrupt");
+    std::fs::create_dir_all(&bad_dir).expect("create corrupt dir");
+    std::fs::write(bad_dir.join("backup.json"), b"{not valid json")
+        .expect("write corrupt manifest");
+    let bad_path = bad_dir.to_string_lossy().replace('\'', "''");
+    let err = db
+        .execute(&format!("RESTORE TABLE items FROM File('{bad_path}')"))
+        .unwrap_err();
+    assert_eq!(err.error_code(), ErrorCode::BackupCorrupted, "{err}");
+}
+
+#[test]
+fn backup_error_codes_cancellation_and_concurrency_limit() {
+    let tmp = TempDb::new();
+    let db_dir = tmp.path.join("db");
+    let backup_root = tmp.path.join("backups");
+    std::fs::create_dir_all(&backup_root).expect("create backup root");
+
+    let cfg = coordinator::EngineConfig {
+        backups: coordinator::BackupsConfig {
+            allowed_paths: vec![backup_root.clone()],
+            max_concurrent_jobs: 1,
+            ..coordinator::BackupsConfig::default()
+        },
+        ..coordinator::EngineConfig::default()
+    };
+    let mut db = Connection::open_with_config(&db_dir, cfg).expect("open db with backup limit");
+    db.execute(
+        "CREATE TABLE big(id UInt64, pad String CODEC(NONE)) ENGINE = MergeColumns ORDER BY id;
+         INSERT INTO big SELECT number, repeat('x', 4096) FROM numbers(64);
+         INSERT INTO big SELECT number + 64, repeat('y', 4096) FROM numbers(64);",
+    )
+    .expect("seed throttled backup table");
+
+    let bkp1 = backup_root
+        .join("slow1")
+        .to_string_lossy()
+        .replace('\'', "''");
+    let bkp2 = backup_root
+        .join("slow2")
+        .to_string_lossy()
+        .replace('\'', "''");
+
+    // Start an async, heavily throttled backup so it holds the single concurrency slot.
+    db.execute(&format!(
+        "BACKUP TABLE big TO File('{bkp1}') SETTINGS async = 1, id = 'slow_job_1', max_bandwidth = '1KiB', max_concurrency = 1"
+    ))
+    .expect("start slow async backup");
+
+    // 6011 TOO_MANY_BACKUPS: second concurrent backup rejected while max_concurrent_jobs = 1.
+    let err = db
+        .execute(&format!(
+            "BACKUP TABLE big TO File('{bkp2}') SETTINGS id = 'slow_job_2'"
+        ))
+        .unwrap_err();
+    assert_eq!(err.error_code(), ErrorCode::TooManyBackups, "{err}");
+
+    // 6010 BACKUP_WAS_CANCELLED: KILL BACKUP cancels the active throttled job.
+    db.execute("KILL BACKUP 'slow_job_1'")
+        .expect("kill active backup");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut observed_code = 0u64;
+    while std::time::Instant::now() < deadline {
+        let rows = db
+            .query("SELECT status, error_code FROM system.backups WHERE id = 'slow_job_1'")
+            .expect("query system.backups")
+            .rows;
+        if let Some(row) = rows.first() {
+            let status = String::from_utf8_lossy(row[0].as_bytes().unwrap_or_default());
+            if status == "cancelled" {
+                if let Value::UInt64(code) = row[1] {
+                    observed_code = code;
+                }
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(
+        observed_code,
+        u64::from(ErrorCode::BackupWasCancelled.number())
     );
 }

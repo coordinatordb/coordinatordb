@@ -15,6 +15,7 @@
  * - [`format`] — the SQL text of an AST.
  */
 
+pub mod ast_backup;
 pub mod ast_ddl;
 pub mod ast_dml;
 pub mod ast_expr;
@@ -26,8 +27,10 @@ pub mod keyword;
 mod normalized;
 mod parser;
 pub mod redact;
+pub mod rewrite;
 pub mod token;
 
+pub use ast_backup::*;
 pub use ast_ddl::*;
 pub use ast_dml::*;
 pub use ast_expr::*;
@@ -35,19 +38,24 @@ pub use ast_proc::*;
 pub use ast_select::*;
 pub use ast_stmt::*;
 pub use format::{
-    Layout, TypedColumn, back_quote, can_format_proc_embedded_sql, format_call,
-    format_change_command, format_change_sequence, format_column_def, format_create_dictionary,
-    format_create_function, format_create_materialized_view, format_create_procedure,
-    format_create_sequence, format_create_table, format_create_trigger, format_create_view,
-    format_do, format_expr, format_number, format_refresh_materialized_view, format_select,
+    Layout, TypedColumn, back_quote, can_format_proc_embedded_sql, format_backup,
+    format_backup_destination, format_call, format_change_command, format_change_sequence,
+    format_column_def, format_create_dictionary, format_create_function,
+    format_create_materialized_view, format_create_procedure, format_create_sequence,
+    format_create_table, format_create_trigger, format_create_view, format_do, format_expr,
+    format_number, format_refresh_materialized_view, format_restore, format_select,
     format_statement, format_storage_clause, quote_identifier, quote_string,
 };
 pub use keyword::Keyword;
 pub use normalized::{
     normalized_query_hash, normalized_query_hash_with_names, query_kind, sip_hash64,
 };
-pub use parser::{highlight_keywords, parse_qualified_name_text};
-pub use redact::redact_sql_secrets;
+pub use parser::{highlight_keywords, parse_backup_destination_text, parse_qualified_name_text};
+pub use redact::{redact_backup_destination, redact_sql_secrets};
+pub use rewrite::{
+    collect_select_table_refs, rewrite_proc_block_database, rewrite_qname_database,
+    rewrite_select_database, rewrite_trigger_actions_database,
+};
 pub use token::{
     LossyTokens, ParamToken, QuoteKind, Token, TokenKind, is_ident_continue, is_ident_start,
     statement_recovery_offset, tokenize, tokenize_lossy,

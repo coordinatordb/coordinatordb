@@ -20,7 +20,7 @@ use coordinator_files::{
 };
 use coordinator_snapshot::SnapshotPins;
 use coordinator_types::{Error, ErrorCode, Result};
-use object_store::memory::InMemory;
+pub use object_store::memory::InMemory;
 use tokio::runtime::Handle as RuntimeHandle;
 
 pub use backend::{
@@ -28,9 +28,10 @@ pub use backend::{
     ObjectStreamReader, RemoteObjectMeta, RuntimeBridge,
 };
 pub use backup::{
-    ObjectBackupStorageKind, ObjectBackupSummary, ObjectBackupTarget, ObjectBaseBackup,
-    ObjectRestoreSource, ObjectRestoreSummary, backup_object_disk, load_source_snapshot,
-    local_blob_path, normalize_remote_prefix, prefixes_overlap_live_namespace, restore_object_disk,
+    BandwidthLimiter, Crc32cReader, Crc32cWriter, ObjectBackupStorageKind, ObjectBackupSummary,
+    ObjectBackupTarget, ObjectBaseBackup, ObjectRestoreSource, ObjectRestoreSummary,
+    backup_object_disk, load_source_snapshot, local_blob_path, normalize_remote_prefix,
+    prefixes_overlap_live_namespace, restore_object_disk,
 };
 pub use cache::LocalBlockCache;
 pub use metadata::{

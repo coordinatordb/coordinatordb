@@ -3,6 +3,7 @@
  * operations, transactions, and maintenance commands.
  */
 
+use crate::ast_backup::{BackupStatement, RestoreStatement};
 use crate::ast_ddl::{
     ChangeSequence, ChangeTable, CreateDictionary, CreateFunction, CreateIndex,
     CreateMaterializedView, CreateSequence, CreateTable, CreateTrigger, CreateView, Drop,
@@ -304,6 +305,15 @@ pub enum Statement {
     Deallocate {
         /** Prepared statement name, or `None` for `DEALLOCATE ALL`. */
         name: Option<String>,
+    },
+    /** `BACKUP {TABLE | DATABASE | ALL} ... TO <destination> [SETTINGS ...]`. */
+    Backup(Box<BackupStatement>),
+    /** `RESTORE {TABLE | DATABASE | ALL} ... FROM <destination> [SETTINGS ...]`. */
+    Restore(Box<RestoreStatement>),
+    /** `KILL BACKUP <expr>`: cancel an active backup or restore job by ID. */
+    KillBackup {
+        /** Job ID expression (typically a string literal or bind parameter). */
+        id: Expr,
     },
 }
 

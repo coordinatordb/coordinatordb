@@ -1,16 +1,28 @@
-/*! Lexical SQL secret redaction for logs, `system.processes`, and `system.client_history`. */
+/*!
+ * Lexical SQL secret redaction for logs, `system.processes`, `system.query_log`,
+ * `system.client_history`, and `system.backups`.
+ */
 
 use std::borrow::Cow;
 
-use crate::token::{TokenKind, tokenize_lossy};
+use crate::format::quote_string;
+use crate::keyword::Keyword;
+use crate::token::{Token, TokenKind, tokenize_lossy};
 
 /**
- * Redact sensitive credential values (`secret_access_key`, `session_token`) in SQL text
- * before writing queries to logs, `system.processes`, or `system.client_history`.
+ * Redact sensitive credential values in SQL text before writing queries to logs,
+ * `system.running_queries`, `system.query_log`, `system.client_history`, or `system.backups`.
+ *
+ * Redacts:
+ * 1. Named `secret_access_key = '...'` and `session_token = '...'` assignments anywhere in SQL.
+ * 2. Positional 3rd (`secret_key`) and 4th (`session_token`) string arguments of `S3(...)` and
+ *    `R2(...)` destination specs inside `BACKUP` and `RESTORE` statements.
+ * 3. Inline `S3(...)` / `R2(...)` credential strings nested inside `base_backup = '...'`.
  *
  * Uses the native SQL lexer so whitespace, comments, quotes, and identifier case are handled
- * accurately without false positives on ordinary queries. Returns `Cow::Borrowed(sql)` with
- * zero allocations when no secret setting assignment is present.
+ * accurately without false positives on ordinary queries or `s3(conn, path, format)` table
+ * functions. Returns `Cow::Borrowed(sql)` with zero allocations when no secret pattern is
+ * present.
  *
  * # Examples
  *
@@ -22,59 +34,306 @@ use crate::token::{TokenKind, tokenize_lossy};
  *     redact_sql_secrets(sql),
  *     "SELECT * FROM r2('r2://b/a.parquet', SETTINGS secret_access_key = '***')"
  * );
+ *
+ * let backup = "BACKUP ALL TO S3('s3://b/pfx', 'AKIA123', 'my-secret', 'tok-999')";
+ * assert_eq!(
+ *     redact_sql_secrets(backup),
+ *     "BACKUP ALL TO S3('s3://b/pfx', 'AKIA123', '***', '***')"
+ * );
  * ```
  */
 pub fn redact_sql_secrets(sql: &str) -> Cow<'_, str> {
-    let lower_hint = sql.as_bytes();
-    if !contains_ascii_icase(lower_hint, b"secret_access_key")
-        && !contains_ascii_icase(lower_hint, b"session_token")
-    {
+    let bytes = sql.as_bytes();
+    let has_named_secret = contains_ascii_icase(bytes, b"secret_access_key")
+        || contains_ascii_icase(bytes, b"session_token");
+    let has_backup_dest = (contains_ascii_icase(bytes, b"backup")
+        || contains_ascii_icase(bytes, b"restore"))
+        && (contains_ascii_icase(bytes, b"s3") || contains_ascii_icase(bytes, b"r2"));
+    if !has_named_secret && !has_backup_dest {
         return Cow::Borrowed(sql);
     }
 
     let lossy = tokenize_lossy(sql);
     let tokens = &lossy.tokens;
-    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut replacements: Vec<(usize, usize, Cow<'static, str>)> = Vec::new();
     let mut i = 0;
-    while i + 2 < tokens.len() {
-        let is_secret_key = match &tokens[i].kind {
-            TokenKind::Ident => {
-                let slice = &sql[tokens[i].start..tokens[i].end];
-                slice.eq_ignore_ascii_case("secret_access_key")
-                    || slice.eq_ignore_ascii_case("session_token")
+    let mut at_stmt_start = true;
+    let mut in_backup_or_restore = false;
+
+    while i < tokens.len() {
+        if matches!(tokens[i].kind, TokenKind::Semicolon) {
+            at_stmt_start = true;
+            in_backup_or_restore = false;
+            i += 1;
+            continue;
+        }
+
+        if at_stmt_start {
+            if matches!(tokens[i].kind, TokenKind::Keyword(Keyword::Explain)) {
+                i += 1;
+                if i < tokens.len()
+                    && matches!(tokens[i].kind, TokenKind::Keyword(Keyword::Analyze))
+                {
+                    i += 1;
+                }
+                if i < tokens.len() && matches!(tokens[i].kind, TokenKind::LParen) {
+                    i = skip_balanced_parens(tokens, i);
+                }
+                continue;
             }
-            TokenKind::QuotedIdent { value, .. } => {
-                value.eq_ignore_ascii_case("secret_access_key")
-                    || value.eq_ignore_ascii_case("session_token")
+            if matches!(tokens[i].kind, TokenKind::Keyword(Keyword::Prepare)) {
+                i += 1;
+                // Skip statement name identifier.
+                if i < tokens.len()
+                    && matches!(
+                        tokens[i].kind,
+                        TokenKind::Ident | TokenKind::QuotedIdent { .. } | TokenKind::Keyword(_)
+                    )
+                {
+                    i += 1;
+                }
+                // Skip optional `(Type1, Type2, ...)` parameter type list.
+                if i < tokens.len() && matches!(tokens[i].kind, TokenKind::LParen) {
+                    i = skip_balanced_parens(tokens, i);
+                }
+                // Skip `AS`, staying at statement start so `BACKUP` / `RESTORE` is recognized.
+                if i < tokens.len() && matches!(tokens[i].kind, TokenKind::Keyword(Keyword::As)) {
+                    i += 1;
+                    continue;
+                }
             }
-            _ => false,
-        };
-        if is_secret_key
+            if matches!(tokens[i].kind, TokenKind::Ident) {
+                let word = &sql[tokens[i].start..tokens[i].end];
+                if word.eq_ignore_ascii_case("backup") || word.eq_ignore_ascii_case("restore") {
+                    in_backup_or_restore = true;
+                }
+            }
+            at_stmt_start = false;
+        }
+
+        // 1. Named `secret_access_key = '...'` and `session_token = '...'` assignments.
+        if i + 2 < tokens.len()
             && matches!(tokens[i + 1].kind, TokenKind::Eq)
             && matches!(tokens[i + 2].kind, TokenKind::Str(_))
         {
-            spans.push((tokens[i + 2].start, tokens[i + 2].end));
-            i += 3;
+            if is_ident_eq_any(sql, &tokens[i], &["secret_access_key", "session_token"]) {
+                replacements.push((
+                    tokens[i + 2].start,
+                    tokens[i + 2].end,
+                    Cow::Borrowed("'***'"),
+                ));
+                i += 3;
+                continue;
+            }
+            if in_backup_or_restore
+                && is_ident_eq_any(sql, &tokens[i], &["base_backup"])
+                && let TokenKind::Str(inner) = &tokens[i + 2].kind
+                && let Cow::Owned(redacted_inner) = redact_destination_text(inner)
+            {
+                replacements.push((
+                    tokens[i + 2].start,
+                    tokens[i + 2].end,
+                    Cow::Owned(quote_string(redacted_inner.as_bytes())),
+                ));
+                i += 3;
+                continue;
+            }
+        }
+
+        // 2. Positional `S3(url, ak, sk[, token])` / `R2(url, ak, sk[, token])` inside BACKUP / RESTORE.
+        if in_backup_or_restore
+            && i + 1 < tokens.len()
+            && is_unquoted_ident_eq_any(sql, &tokens[i], &["s3", "r2"])
+            && matches!(tokens[i + 1].kind, TokenKind::LParen)
+            && let Some((close_idx, secret_spans)) = collect_object_dest_secret_spans(tokens, i + 1)
+        {
+            for (start, end) in secret_spans {
+                replacements.push((start, end, Cow::Borrowed("'***'")));
+            }
+            i = close_idx + 1;
             continue;
         }
+
         i += 1;
     }
 
-    if spans.is_empty() {
+    if replacements.is_empty() {
         return Cow::Borrowed(sql);
     }
 
+    Cow::Owned(apply_replacements(sql, replacements))
+}
+
+/**
+ * Redact inline credentials inside a standalone backup destination string such as
+ * `"S3('s3://b/p', 'ak', 'sk')"` or `"R2('r2://b/p', 'ak', 'sk', 'tok')"` (used for
+ * `SETTINGS base_backup = '...'`, `system.backups`, manifests, and `Debug` output).
+ *
+ * Returns `Cow::Borrowed(dest)` with zero allocations when no credential pattern is present.
+ *
+ * # Examples
+ *
+ * ```
+ * use coordinator_sql::redact_backup_destination;
+ *
+ * assert_eq!(
+ *     redact_backup_destination("S3('s3://bucket/base', 'AKIA1', 'my-secret', 'tok-1')"),
+ *     "S3('s3://bucket/base', 'AKIA1', '***', '***')"
+ * );
+ * ```
+ */
+pub fn redact_backup_destination(dest: &str) -> Cow<'_, str> {
+    let inner = redact_destination_text(dest);
+    match inner {
+        Cow::Borrowed(s) => redact_sql_secrets(s),
+        Cow::Owned(s) => match redact_sql_secrets(&s) {
+            Cow::Borrowed(_) => Cow::Owned(s),
+            Cow::Owned(both) => Cow::Owned(both),
+        },
+    }
+}
+
+/**
+ * Redact inline credentials inside a standalone destination string such as
+ * `"S3('s3://b/p', 'ak', 'sk')"` (used for `base_backup = '...'`).
+ */
+fn redact_destination_text(dest: &str) -> Cow<'_, str> {
+    let bytes = dest.as_bytes();
+    if !contains_ascii_icase(bytes, b"s3") && !contains_ascii_icase(bytes, b"r2") {
+        return Cow::Borrowed(dest);
+    }
+    let lossy = tokenize_lossy(dest);
+    let tokens = &lossy.tokens;
+    if tokens.len() >= 2
+        && is_unquoted_ident_eq_any(dest, &tokens[0], &["s3", "r2"])
+        && matches!(tokens[1].kind, TokenKind::LParen)
+        && let Some((_, spans)) = collect_object_dest_secret_spans(tokens, 1)
+        && !spans.is_empty()
+    {
+        let replacements = spans
+            .into_iter()
+            .map(|(s, e)| (s, e, Cow::Borrowed("'***'")))
+            .collect();
+        return Cow::Owned(apply_replacements(dest, replacements));
+    }
+    Cow::Borrowed(dest)
+}
+
+/**
+ * Given `lparen_idx` pointing at `(` of an `S3(...)` or `R2(...)` backup destination call,
+ * return `(rparen_idx, spans_to_redact)` where 3-arg calls redact arg 2 (`secret_key`) and
+ * 4-arg calls redact args 2 and 3 (`secret_key` and `session_token`).
+ */
+fn collect_object_dest_secret_spans(
+    tokens: &[Token],
+    lparen_idx: usize,
+) -> Option<(usize, Vec<(usize, usize)>)> {
+    let mut depth = 0usize;
+    let mut args: Vec<Vec<usize>> = Vec::new();
+    let mut current: Vec<usize> = Vec::new();
+    let mut j = lparen_idx;
+
+    while j < tokens.len() {
+        match tokens[j].kind {
+            TokenKind::LParen => {
+                if depth > 0 {
+                    current.push(j);
+                }
+                depth += 1;
+            }
+            TokenKind::RParen => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    if !current.is_empty() {
+                        args.push(current);
+                    }
+                    break;
+                }
+                current.push(j);
+            }
+            TokenKind::Comma if depth == 1 => {
+                args.push(std::mem::take(&mut current));
+            }
+            TokenKind::Eof => return None,
+            _ => {
+                if depth >= 1 {
+                    current.push(j);
+                }
+            }
+        }
+        j += 1;
+    }
+
+    if depth != 0 {
+        return None;
+    }
+
+    let mut spans = Vec::new();
+    if matches!(args.len(), 3 | 4)
+        && args
+            .iter()
+            .all(|arg| arg.len() == 1 && matches!(tokens[arg[0]].kind, TokenKind::Str(_)))
+    {
+        let sk_tok = &tokens[args[2][0]];
+        spans.push((sk_tok.start, sk_tok.end));
+        if args.len() == 4 {
+            let st_tok = &tokens[args[3][0]];
+            spans.push((st_tok.start, st_tok.end));
+        }
+    }
+    Some((j, spans))
+}
+
+fn skip_balanced_parens(tokens: &[Token], start: usize) -> usize {
+    let mut depth = 0usize;
+    let mut i = start;
+    while i < tokens.len() {
+        match tokens[i].kind {
+            TokenKind::LParen => depth += 1,
+            TokenKind::RParen => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return i + 1;
+                }
+            }
+            TokenKind::Eof => break,
+            _ => {}
+        }
+        i += 1;
+    }
+    i
+}
+
+fn is_ident_eq_any(sql: &str, token: &Token, names: &[&str]) -> bool {
+    match &token.kind {
+        TokenKind::Ident => {
+            let slice = &sql[token.start..token.end];
+            names.iter().any(|n| slice.eq_ignore_ascii_case(n))
+        }
+        TokenKind::QuotedIdent { value, .. } => names.iter().any(|n| value.eq_ignore_ascii_case(n)),
+        _ => false,
+    }
+}
+
+fn is_unquoted_ident_eq_any(sql: &str, token: &Token, names: &[&str]) -> bool {
+    matches!(token.kind, TokenKind::Ident)
+        && names
+            .iter()
+            .any(|n| sql[token.start..token.end].eq_ignore_ascii_case(n))
+}
+
+fn apply_replacements(sql: &str, replacements: Vec<(usize, usize, Cow<'static, str>)>) -> String {
     let mut out = String::with_capacity(sql.len());
     let mut cursor = 0usize;
-    for (start, end) in spans {
+    for (start, end, replacement) in replacements {
         if start >= cursor && end <= sql.len() {
             out.push_str(&sql[cursor..start]);
-            out.push_str("'***'");
+            out.push_str(&replacement);
             cursor = end;
         }
     }
     out.push_str(&sql[cursor..]);
-    Cow::Owned(out)
+    out
 }
 
 fn contains_ascii_icase(haystack: &[u8], needle: &[u8]) -> bool {
@@ -104,5 +363,67 @@ mod tests {
     fn preserves_plain_queries_without_allocation() {
         let sql = "SELECT id, name FROM orders WHERE amount > 10";
         assert!(matches!(redact_sql_secrets(sql), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn does_not_redact_s3_table_function_format_arg() {
+        let sql = "SELECT * FROM s3('logs_s3', '2026/*.parquet', 'Parquet')";
+        assert!(matches!(redact_sql_secrets(sql), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn redacts_backup_and_restore_inline_s3_and_r2_credentials() {
+        let sql3 = "BACKUP TABLE analytics.events TO S3('https://s3.example.com/bucket/b1', 'AKIA123', 'my-secret')";
+        assert_eq!(
+            redact_sql_secrets(sql3),
+            "BACKUP TABLE analytics.events TO S3('https://s3.example.com/bucket/b1', 'AKIA123', '***')"
+        );
+
+        let sql4 = "RESTORE DATABASE analytics FROM r2('r2://bucket/b1', 'AKIA123', 'my-secret', 'sts-token-77')";
+        assert_eq!(
+            redact_sql_secrets(sql4),
+            "RESTORE DATABASE analytics FROM r2('r2://bucket/b1', 'AKIA123', '***', '***')"
+        );
+
+        let named = "BACKUP ALL TO S3('prod_s3', 'daily/2026-12-24')";
+        assert!(matches!(redact_sql_secrets(named), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn redacts_base_backup_setting_inline_credentials_and_explain_backup() {
+        let sql = "BACKUP ALL TO S3('s3://b/inc', 'AK', 'SK1') SETTINGS base_backup = 'S3(''s3://b/base'', ''AK'', ''SK0'', ''TOK0'')'";
+        let redacted = redact_sql_secrets(sql);
+        assert!(!redacted.contains("SK1"));
+        assert!(!redacted.contains("SK0"));
+        assert!(!redacted.contains("TOK0"));
+        assert!(redacted.contains("'***'"));
+
+        let explained = "EXPLAIN BACKUP ALL TO S3('s3://b/p', 'AK', 'TOPSECRET')";
+        assert_eq!(
+            redact_sql_secrets(explained),
+            "EXPLAIN BACKUP ALL TO S3('s3://b/p', 'AK', '***')"
+        );
+    }
+
+    #[test]
+    fn redacts_prepare_backup_and_restore_inline_credentials() {
+        let prep_bk = "PREPARE p AS BACKUP ALL TO S3('s3://b/p', 'AK', 'SK_SECRET', 'TOK_SECRET') SETTINGS base_backup = 'R2(''r2://b/base'', ''AK0'', ''SK0'', ''TOK0'')'";
+        let redacted = redact_sql_secrets(prep_bk);
+        assert!(!redacted.contains("SK_SECRET"));
+        assert!(!redacted.contains("TOK_SECRET"));
+        assert!(!redacted.contains("SK0"));
+        assert!(!redacted.contains("TOK0"));
+
+        let prep_typed =
+            "PREPARE p(Int64) AS RESTORE TABLE db.t FROM R2('r2://b/p', 'AK', 'TOP_SECRET')";
+        assert_eq!(
+            redact_sql_secrets(prep_typed),
+            "PREPARE p(Int64) AS RESTORE TABLE db.t FROM R2('r2://b/p', 'AK', '***')"
+        );
+
+        assert_eq!(
+            redact_backup_destination("S3('s3://b/base', 'AK', 'SECRET', 'TOKEN')"),
+            "S3('s3://b/base', 'AK', '***', '***')"
+        );
     }
 }

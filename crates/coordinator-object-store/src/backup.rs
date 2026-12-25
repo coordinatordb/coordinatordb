@@ -19,9 +19,10 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use coordinator_types::{Error, ErrorCode, Result};
 use serde::{Deserialize, Serialize};
@@ -911,4 +912,314 @@ where
         return Err(err);
     }
     Ok(())
+}
+
+/** Maximum sleep slice while waiting for bandwidth tokens so cancellation wakes up promptly. */
+const THROTTLE_POLL_SLICE: Duration = Duration::from_millis(20);
+
+/**
+ * Thread-safe token-bucket I/O bandwidth limiter shared across concurrent workers of a
+ * backup or restore job.
+ *
+ * When `bytes_per_sec == 0`, [`Self::acquire`] is a zero-lock fast path that only checks
+ * the cancellation flag.
+ */
+#[derive(Debug)]
+pub struct BandwidthLimiter {
+    bytes_per_sec: u64,
+    state: Mutex<TokenBucketState>,
+}
+
+#[derive(Debug)]
+struct TokenBucketState {
+    tokens: f64,
+    capacity: f64,
+    last_refill: Instant,
+}
+
+impl BandwidthLimiter {
+    /** Create a limiter capped at `bytes_per_sec` (`0` disables throttling). */
+    pub fn new(bytes_per_sec: u64) -> Self {
+        let capacity = if bytes_per_sec == 0 {
+            0.0
+        } else {
+            // Allow up to 1 second burst (at least 256 KiB) so 256 KiB chunks never stall forever.
+            (bytes_per_sec as f64).max(STREAM_BUF_BYTES as f64)
+        };
+        Self {
+            bytes_per_sec,
+            state: Mutex::new(TokenBucketState {
+                tokens: capacity,
+                capacity,
+                last_refill: Instant::now(),
+            }),
+        }
+    }
+
+    /** Configured bandwidth limit in bytes per second (`0` = unlimited). */
+    pub const fn bytes_per_sec(&self) -> u64 {
+        self.bytes_per_sec
+    }
+
+    /**
+     * Acquire permission to transfer `bytes` bytes, sleeping in short 20 ms slices while
+     * checking `cancel` so `KILL BACKUP` interrupts throttled jobs promptly.
+     *
+     * # Errors
+     *
+     * Returns `BACKUP_WAS_CANCELLED` if `cancel` becomes `true`.
+     */
+    pub fn acquire(&self, bytes: usize, cancel: &AtomicBool) -> Result<()> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::new(
+                ErrorCode::BackupWasCancelled,
+                "backup or restore job was cancelled",
+            ));
+        }
+        if self.bytes_per_sec == 0 || bytes == 0 {
+            return Ok(());
+        }
+        let rate = self.bytes_per_sec as f64;
+        let mut remaining = bytes as f64;
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(Error::new(
+                    ErrorCode::BackupWasCancelled,
+                    "backup or restore job was cancelled",
+                ));
+            }
+            let wait = {
+                let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                let now = Instant::now();
+                let elapsed = now.duration_since(guard.last_refill).as_secs_f64();
+                if elapsed > 0.0 {
+                    guard.tokens = (guard.tokens + elapsed * rate).min(guard.capacity);
+                    guard.last_refill = now;
+                }
+                if guard.tokens >= remaining {
+                    guard.tokens -= remaining;
+                    return Ok(());
+                }
+                if guard.tokens > 0.0 {
+                    remaining -= guard.tokens;
+                    guard.tokens = 0.0;
+                }
+                let needed_secs = (remaining / rate).min(THROTTLE_POLL_SLICE.as_secs_f64());
+                Duration::from_secs_f64(needed_secs.max(0.001))
+            };
+            thread::sleep(wait);
+        }
+    }
+}
+
+/**
+ * Streaming [`Write`] adapter that incrementally computes CRC32C, counts bytes written,
+ * and optionally enforces a [`BandwidthLimiter`] and cooperative cancellation flag.
+ */
+pub struct Crc32cWriter<W: Write> {
+    inner: W,
+    crc: u32,
+    bytes: u64,
+    limiter: Option<Arc<BandwidthLimiter>>,
+    cancel: Option<Arc<AtomicBool>>,
+}
+
+impl<W: Write> Crc32cWriter<W> {
+    /** Wrap `inner` with incremental CRC32C accounting and optional throttling/cancellation. */
+    pub fn new(
+        inner: W,
+        limiter: Option<Arc<BandwidthLimiter>>,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Self {
+        Self {
+            inner,
+            crc: 0,
+            bytes: 0,
+            limiter,
+            cancel,
+        }
+    }
+
+    /** Current cumulative CRC32C checksum over all bytes written so far. */
+    pub const fn crc32c(&self) -> u32 {
+        self.crc
+    }
+
+    /** Total number of bytes written so far. */
+    pub const fn bytes_written(&self) -> u64 {
+        self.bytes
+    }
+
+    /** Consume the adapter and return `(inner, bytes_written, crc32c)`. */
+    pub fn into_parts(self) -> (W, u64, u32) {
+        (self.inner, self.bytes, self.crc)
+    }
+}
+
+impl<W: Write> Write for Crc32cWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if let Some(cancel) = &self.cancel
+            && cancel.load(Ordering::Relaxed)
+        {
+            return Err(io::Error::other(Error::new(
+                ErrorCode::BackupWasCancelled,
+                "backup or restore job was cancelled",
+            )));
+        }
+        if let Some(limiter) = &self.limiter {
+            static NO_CANCEL: AtomicBool = AtomicBool::new(false);
+            let flag = self.cancel.as_deref().unwrap_or(&NO_CANCEL);
+            limiter.acquire(buf.len(), flag).map_err(io::Error::other)?;
+        }
+        let n = self.inner.write(buf)?;
+        self.crc = crc32c::crc32c_append(self.crc, &buf[..n]);
+        self.bytes = self.bytes.saturating_add(n as u64);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/**
+ * Streaming [`Read`] adapter that incrementally computes CRC32C, counts bytes read,
+ * and optionally enforces a [`BandwidthLimiter`] and cooperative cancellation flag.
+ */
+pub struct Crc32cReader<R: Read> {
+    inner: R,
+    crc: u32,
+    bytes: u64,
+    limiter: Option<Arc<BandwidthLimiter>>,
+    cancel: Option<Arc<AtomicBool>>,
+}
+
+impl<R: Read> Crc32cReader<R> {
+    /** Wrap `inner` with incremental CRC32C accounting and optional throttling/cancellation. */
+    pub fn new(
+        inner: R,
+        limiter: Option<Arc<BandwidthLimiter>>,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Self {
+        Self {
+            inner,
+            crc: 0,
+            bytes: 0,
+            limiter,
+            cancel,
+        }
+    }
+
+    /** Current cumulative CRC32C checksum over all bytes read so far. */
+    pub const fn crc32c(&self) -> u32 {
+        self.crc
+    }
+
+    /** Total number of bytes read so far. */
+    pub const fn bytes_read(&self) -> u64 {
+        self.bytes
+    }
+
+    /** Consume the adapter and return `(inner, bytes_read, crc32c)`. */
+    pub fn into_parts(self) -> (R, u64, u32) {
+        (self.inner, self.bytes, self.crc)
+    }
+}
+
+impl<R: Read> Read for Crc32cReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if let Some(cancel) = &self.cancel
+            && cancel.load(Ordering::Relaxed)
+        {
+            return Err(io::Error::other(Error::new(
+                ErrorCode::BackupWasCancelled,
+                "backup or restore job was cancelled",
+            )));
+        }
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            if let Some(limiter) = &self.limiter {
+                static NO_CANCEL: AtomicBool = AtomicBool::new(false);
+                let flag = self.cancel.as_deref().unwrap_or(&NO_CANCEL);
+                limiter.acquire(n, flag).map_err(io::Error::other)?;
+            }
+            self.crc = crc32c::crc32c_append(self.crc, &buf[..n]);
+            self.bytes = self.bytes.saturating_add(n as u64);
+        }
+        Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod online_helper_tests {
+    use super::*;
+    use bytes::Bytes;
+    use coordinator_files::ObjectStoreKind;
+    use object_store::memory::InMemory;
+
+    #[test]
+    fn bandwidth_limiter_fast_path_and_cancellation() {
+        let unlimited = BandwidthLimiter::new(0);
+        let cancel = AtomicBool::new(false);
+        assert!(unlimited.acquire(1024 * 1024, &cancel).is_ok());
+
+        cancel.store(true, Ordering::Relaxed);
+        let err = unlimited.acquire(16, &cancel).unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::BackupWasCancelled);
+
+        let limited = BandwidthLimiter::new(1024 * 1024);
+        let active = AtomicBool::new(false);
+        assert!(limited.acquire(1024, &active).is_ok());
+    }
+
+    #[test]
+    fn crc32c_reader_and_writer_match_full_checksum() {
+        let payload = b"online backup streaming payload with crc32c verification";
+        let expected = crc32c::crc32c(payload);
+
+        let mut writer = Crc32cWriter::new(Vec::new(), None, None);
+        writer.write_all(payload).unwrap();
+        let (buf, written, write_crc) = writer.into_parts();
+        assert_eq!(written, payload.len() as u64);
+        assert_eq!(write_crc, expected);
+        assert_eq!(buf, payload);
+
+        let mut reader = Crc32cReader::new(&buf[..], None, None);
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).unwrap();
+        let (_, read_len, read_crc) = reader.into_parts();
+        assert_eq!(read_len, payload.len() as u64);
+        assert_eq!(read_crc, expected);
+    }
+
+    #[test]
+    fn atomic_create_and_delete_prefix_on_in_memory_backend() {
+        let rt = crate::shared_object_runtime().unwrap();
+        let mem = Arc::new(InMemory::new());
+        let backend = ObjectBackend::from_in_memory(
+            ObjectStoreKind::S3,
+            "s3:memory:test",
+            "s3://test/",
+            "",
+            mem,
+            rt,
+            5 * 1024 * 1024,
+            4,
+        );
+        assert!(
+            backend
+                .put_atomic_create("b1/backup.json", Bytes::from_static(b"{}"))
+                .unwrap()
+        );
+        assert!(
+            !backend
+                .put_atomic_create("b1/backup.json", Bytes::from_static(b"{}"))
+                .unwrap()
+        );
+        backend
+            .put_single("b1/data/a.bin", Bytes::from_static(b"1234"))
+            .unwrap();
+        assert_eq!(backend.delete_prefix("b1", 100).unwrap(), 2);
+        assert!(backend.head("b1/backup.json").unwrap().is_none());
+    }
 }

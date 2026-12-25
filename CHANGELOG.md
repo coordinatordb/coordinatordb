@@ -1,5 +1,57 @@
 # Changelog
 
+## [0.1.35] - 2026-12-25
+
+### Added
+
+- **Online SQL Backups & Restores (`BACKUP`, `RESTORE`, `KILL BACKUP`, `system.backups`) across single nodes and distributed clusters (`coordinator-types`, `coordinator-sql`, `coordinator-plan`, `coordinator-system`, `coordinator-exec`, `coordinator-files`, `coordinator-object-store`, `coordinator-storage`, `coordinator-storage-mergecolumns`, `coordinator-storage-memory`, `coordinator-storage-vectorstore`, `coordinator-engine`, `coordinator`, `coordinator-cluster`, `coordinator-cli`):**
+  - Added SQL statements with context-sensitive keywords, canonical formatting, and automatic secret redaction for inline `S3(...)` / `R2(...)` credentials across `system.query_log`, `system.client_history`, `system.backups`, and logs:
+    - `BACKUP TABLE [db.]table [PARTITION expr | PARTITION ID 'id'] | DATABASE db | ALL TO File(...) | Disk(...) | S3(...) | R2(...) [SETTINGS ...]`
+    - `RESTORE TABLE [db.]table [AS [target_db.]target_table] [PARTITION ...] | DATABASE db [AS target_db] | ALL FROM File(...) | Disk(...) | S3(...) | R2(...) [SETTINGS ...]`
+    - `KILL BACKUP 'job_id'`
+  - Added neutral storage backup/restore contracts (`TableBackupHandle`, `TableRestoreSession`, `RestoreTableMode`) in `coordinator-storage` implemented across all three persistent engines:
+    - `MergeColumns`: raw immutable parts pinned at `snapshot_lsn` with zero recompression, `PARTITION` filtering, zero-copy `RemoteBlobRef` support, and atomic `Create`/`Replace`/`Append` staging via `PendingInsert`
+    - `Memory`: point-in-time `Arc<Version>` streaming (`CMEMORY\0`) with optional `compression = 'zstd'` and full `UNIQUE` / `FOREIGN KEY` constraint and search-index restoration
+    - `VectorStore`: immutable `seg_*` segments with synthetic pinned `manifest.bin`, exact tombstone revision preservation, and segment prewarming on restore
+  - Added full catalog backup & restore preserving dependency order, `AS` database/table AST rewriting (including trigger and procedure bodies), and sequence state:
+    - `DATABASE`, `TABLE`, `INDEX`, `PROJECTION`, `TTL`
+    - `VIEW`, owned and `TO` `MATERIALIZED VIEW`
+    - `DICTIONARY`, scalar/aggregate/table `FUNCTION`, `SEQUENCE` and `IDENTITY` counters, `TRIGGER` (preserving enabled/disabled state), and `PROCEDURE`
+  - Added live snapshot isolation, incremental chains, throttling, async execution, and safety controls:
+    - Flushes pending `async_insert` buffers before pinning `snapshot_lsn` and releases each table's `SnapshotPin` immediately upon completing that table (`pinned_bytes` telemetry)
+    - Incremental `base_backup` chains using local hard links or flat remote S3/R2 references plus same-bucket server-side `CopyObject`
+    - Bounded 256 KiB streaming buffers tracked by `MemoryTracker`, token-bucket `max_bandwidth` throttling, `max_concurrency` worker cap, `async = 1` background execution, cooperative `KILL BACKUP` cleanup, and CRC32C verification (`BACKUP_CORRUPTED` on tampering without touching live tables)
+    - Restore conflict controls (`mode = 'create' | 'replace' | 'append'`, `allow_non_empty_tables`, `structure_only`)
+  - Added `<backups>` security allowlists and defaults in `config.xml`, RBAC privileges (`<backup>` and `<restore>` in `users.xml`), and the `system.backups` virtual table (per-user filtered unless `<system>true</system>`):
+    - `<allowed_path>`
+    - `<allowed_disk>`
+    - `<max_concurrent_jobs>`
+    - `<max_concurrency>`
+    - `<max_bandwidth>`
+    - `<history_size>`
+  - Added distributed cluster backup & restore orchestration (`coordinator-cluster`, native protocol v21):
+    - New inter-node RPCs: `REQUEST_BACKUP_SHARD` (`49`), `REQUEST_RESTORE_SHARD` (`50`), and `REQUEST_KILL_BACKUP` (`51`)
+    - Raft `catalog_version` alignment, parallel direct-to-destination shard writes (`<dest>/shards/<shard_id>/`), atomic `cluster_backup.json` (`CDBCLUSTERBACKUP1`) publication, cascading abort/cleanup on error or `KILL BACKUP`, cross-topology shard slice restore (with opt-in `strict_topology = 1`), and single-node restore of cluster backups
+  - Added 8 new error codes in `coordinator-types` (`knowledge/errors.md`, `docs/operations/error-codes.mdx`):
+    - `1131` `BACKUP_ALREADY_EXISTS`
+    - `1132` `BACKUP_NOT_FOUND`
+    - `1133` `BACKUP_TABLE_NOT_EMPTY`
+    - `1134` `BACKUP_DESTINATION_NOT_ALLOWED`
+    - `1135` `BACKUP_SCHEMA_MISMATCH`
+    - `2004` `BACKUP_CORRUPTED`
+    - `6010` `BACKUP_WAS_CANCELLED`
+    - `6011` `TOO_MANY_BACKUPS`
+  - Updated documentation:
+    - `docs/sql/statements/backup-restore.mdx`
+    - `docs/sql/statements/overview.mdx`
+    - `docs/sql/meta/overview.mdx`
+    - `docs/operations/storage/backup-and-restore.mdx`
+    - `docs/operations/configuration/overview.mdx`
+    - `docs/operations/security/overview.mdx`
+    - `docs/operations/error-codes.mdx`
+    - `docs/navigation.json`
+    - `docs/glossary.mdx`
+
 ## [0.1.34] - 2026-12-24
 
 ### Changed
@@ -1323,7 +1375,7 @@
 
 - **Documentation intro:** Fixed introductory documentation copy.
 
-[0.1.33]: https://github.com/coordinatordb/coordinatordb/compare/0.1.32...0.1.33
+[0.1.35]: https://github.com/coordinatordb/coordinatordb/compare/0.1.34...0.1.35
 [0.1.34]: https://github.com/coordinatordb/coordinatordb/compare/0.1.33...0.1.34
 [0.1.33]: https://github.com/coordinatordb/coordinatordb/compare/0.1.32...0.1.33
 [0.1.32]: https://github.com/coordinatordb/coordinatordb/compare/0.1.31...0.1.32

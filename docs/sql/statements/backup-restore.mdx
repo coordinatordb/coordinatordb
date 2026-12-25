@@ -1,0 +1,147 @@
+---
+title: "BACKUP, RESTORE, and KILL BACKUP Statements"
+description: "Take consistent online SQL backups, run incremental and partition backups, monitor jobs in system.backups, cancel jobs with KILL BACKUP, and restore single-node or distributed cluster backups."
+language: en
+navigation:
+  label: "BACKUP & RESTORE"
+---
+
+# BACKUP, RESTORE, and KILL BACKUP Statements
+
+Online SQL backups copy a point-in-time snapshot of live tables, databases, or an entire server without stopping `coordinatordb serve` or blocking concurrent writes. Every backup works across `MergeColumns`, persistent `Memory`, and `VectorStore` tables and captures catalog definitions (`VIEW`, `MATERIALIZED VIEW`, `DICTIONARY`, `FUNCTION`, `SEQUENCE` counters, `TRIGGER`, and `PROCEDURE`).
+
+## Examples
+
+Back up a single table or a whole database to an allowed local directory:
+
+```sql
+BACKUP TABLE analytics.events
+TO File('/var/backups/coordinatordb/events-2026-12-24');
+
+BACKUP DATABASE analytics
+TO File('/var/backups/coordinatordb/analytics-2026-12-24');
+```
+
+Take an incremental backup to a named S3 or Cloudflare R2 connection, reusing unchanged parts:
+
+```sql
+BACKUP ALL
+TO S3('backup_s3', 'daily/2026-12-24');
+
+BACKUP ALL
+TO S3('backup_s3', 'daily/2026-12-25')
+SETTINGS base_backup = 'daily/2026-12-24';
+```
+
+Run a throttled backup in the background, inspect progress in `system.backups`, and cancel it if needed:
+
+```sql
+BACKUP DATABASE analytics
+TO R2('dr_r2', 'nightly/2026-12-25')
+SETTINGS async = 1, id = 'nightly_20261225', max_bandwidth = '100MiB';
+
+SELECT id, status, progress_pct, files_copied, files_reused, pinned_bytes
+FROM system.backups
+WHERE id = 'nightly_20261225';
+
+KILL BACKUP 'nightly_20261225';
+```
+
+Restore a table side by side with `AS`, or replace a single partition in place:
+
+```sql
+RESTORE TABLE analytics.events AS analytics.events_restored
+FROM File('/var/backups/coordinatordb/events-2026-12-24');
+
+RESTORE TABLE analytics.events PARTITION 202601
+FROM S3('backup_s3', 'daily/2026-12-25')
+SETTINGS mode = 'replace';
+```
+
+## Syntax
+
+```sql
+BACKUP TABLE [db.]table [PARTITION expr | PARTITION ID 'id']
+  TO destination
+  [SETTINGS name = value, ...];
+
+BACKUP DATABASE db
+  TO destination
+  [SETTINGS name = value, ...];
+
+BACKUP ALL
+  TO destination
+  [SETTINGS name = value, ...];
+
+RESTORE TABLE [db.]table [AS [target_db.]target_table] [PARTITION expr | PARTITION ID 'id']
+  FROM destination
+  [SETTINGS name = value, ...];
+
+RESTORE DATABASE db [AS target_db]
+  FROM destination
+  [SETTINGS name = value, ...];
+
+RESTORE ALL
+  FROM destination
+  [SETTINGS name = value, ...];
+
+KILL BACKUP 'job_id';
+```
+
+## Destinations
+
+| Destination | Description |
+| --- | --- |
+| `File('/path/to/backup')` | Local directory inside an allowed `<backups><allowed_path>` root in `config.xml`. |
+| `Disk('disk_name', 'subpath')` | Relative subdirectory on a configured disk listed in `<backups><allowed_disk>`. |
+| `S3('connection_name', 'prefix')` | Named S3 connection from `<connections>` in `config.xml` plus a backup prefix. |
+| `S3('url' [, 'access_key', 'secret_key' [, 'session_token']])` | Inline S3 URL and optional credentials (secrets are automatically redacted to `'***'` in logs and `system.*`). |
+| `R2('connection_name', 'prefix')` | Named Cloudflare R2 connection from `<connections>` plus a backup prefix. |
+| `R2('url' [, 'access_key', 'secret_key' [, 'session_token']])` | Inline Cloudflare R2 URL and optional credentials (secrets are automatically redacted). |
+
+<Note>
+  Local `File(...)` and `Disk(...)` backups are fail-closed by default. Configure `<backups><allowed_path>` or `<backups><allowed_disk>` in `config.xml` before running local SQL backups.
+</Note>
+
+## Settings
+
+| Setting | Type | Default | Applies To | Description |
+| --- | --- | --- | --- | --- |
+| `async` | `0` / `1` | `0` | `BACKUP`, `RESTORE` | Run in the background pool and return immediately with `status = 'running'`. |
+| `id` | string | UUID | `BACKUP`, `RESTORE` | Custom job identifier (`1..=128` ASCII letters, digits, `_`, or `-`). |
+| `base_backup` | string | `NULL` | `BACKUP` | Previous completed backup location/prefix for incremental reuse (local hard links or flat remote references). |
+| `max_bandwidth` | bytes/sec or size string (e.g. `'100MiB'`) | server default (`0`) | `BACKUP`, `RESTORE` | Token-bucket I/O rate limit in bytes per second (`0` = unlimited). |
+| `max_concurrency` | integer (`1..=64`) | server default (`4`) | `BACKUP`, `RESTORE` | Maximum parallel file copy workers for this job. |
+| `verify_checksums` | `0` / `1` | `1` | `BACKUP`, `RESTORE` | Compute and verify CRC32C checksums for every file. |
+| `compression` | `'none'` \| `'zstd'` | `'none'` | `BACKUP` | Compress `Memory` snapshot streams (`MergeColumns` and `VectorStore` files are copied raw with zero recompression). |
+| `mode` | `'create'` \| `'replace'` \| `'append'` | `'create'` | `RESTORE` | Conflict policy: fail on non-empty targets (`'create'`), replace data atomically (`'replace'`), or append rows (`'append'`). |
+| `allow_non_empty_tables` | `0` / `1` | `0` | `RESTORE` | Allow `mode = 'create'` to append into an existing non-empty table with a compatible schema instead of raising `BACKUP_TABLE_NOT_EMPTY`. |
+| `structure_only` | `0` / `1` | `0` | `RESTORE` | Restore only DDL and catalog objects without loading table data. |
+| `strict_topology` | `0` / `1` | `0` | `RESTORE` | In a cluster, fail with `BACKUP_SCHEMA_MISMATCH` if backup shards do not match live shards. |
+
+## Result Columns
+
+Both `BACKUP` and `RESTORE` return a single summary row:
+
+| Column | Type | Description |
+| --- | --- | --- |
+| `id` | `String` | Unique job identifier (usable with `system.backups` and `KILL BACKUP`). |
+| `status` | `String` | `'completed'` for synchronous runs, or `'running'` / `'queued'` for `async = 1`. |
+| `files_copied` | `UInt64` | Number of files physically transferred. |
+| `files_reused` | `UInt64` | Number of unchanged files reused from `base_backup`. |
+| `bytes_written` | `UInt64` | Total bytes transferred. |
+| `duration_ms` | `UInt64` | Elapsed execution time in milliseconds. |
+| `location` | `String` | Redacted backup destination (never contains inline secrets). |
+
+## Notes
+
+- **Snapshot consistency:** Before pinning the snapshot, `BACKUP` flushes pending `async_insert` buffers for the target scope, captures one consistent `snapshot_lsn`, and holds per-table snapshot pins that release immediately as each table finishes copying (`system.backups.pinned_bytes` drops toward `0`).
+- **Transaction & scope rules:** `BACKUP` and `RESTORE` cannot run inside an open `BEGIN ... COMMIT` transaction (`INVALID_TRANSACTION_STATE`). `system.*` tables cannot be backed up (`READ_ONLY`), and `TEMPORARY` tables are excluded (`UNSUPPORTED_FEATURE`).
+- **Access control:** Requires `<backup>` for `BACKUP` and `<restore>` for `RESTORE` in `users.xml` (or `<admin>true</admin>`). Without `<system>true</system>`, `system.backups` shows only jobs initiated by the current user.
+- **Distributed clusters:** On a multi-shard cluster, `BACKUP` aligns catalog versions across shards, writes every shard directly in parallel to `<destination>/shards/<shard_id>/`, and atomically publishes `cluster_backup.json` last. `RESTORE` reapplies canonical DDL and restores shard payloads onto matching or different cluster topologies (or even onto a single node).
+
+## See Also
+
+- [Backup, Restore, and Point-in-Time Recovery](../../operations/storage/backup-and-restore.mdx)
+- [System Tables and Metadata](../meta/overview.mdx)
+- [Security Overview](../../operations/security/overview.mdx)

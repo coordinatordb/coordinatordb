@@ -8,6 +8,10 @@ navigation:
 
 # Back Up Data and Recover to Any Point in Time
 
+<Tip>
+  Need zero-downtime backups while the server keeps accepting writes? Use live SQL [`BACKUP`, `RESTORE`, and `KILL BACKUP`](../../sql/statements/backup-restore.mdx) with `File(...)`, `Disk(...)`, `S3(...)`, or `R2(...)` destinations — including incremental chains, partition backups, and distributed cluster backups. The steps below cover offline physical backups and recovery-journal Point-in-Time Recovery (PITR).
+</Tip>
+
 ## 1. Enable the Recovery Journal (`config.xml`)
 
 Set `<recovery_journal>` inside `<storage>` (ideally on a separate disk) so CoordinatorDB records every committed storage change under `<recovery_journal>/recovery/`:

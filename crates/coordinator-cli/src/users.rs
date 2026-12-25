@@ -438,6 +438,8 @@ fn parse_roles(file: &File<'_, '_>, roles: Node<'_, '_>) -> CliResult<BTreeMap<S
                 "optimize" => Privilege::Optimize,
                 "system" => Privilege::System,
                 "execute" => Privilege::Execute,
+                "backup" => Privilege::Backup,
+                "restore" => Privilege::Restore,
                 _ => {
                     return Err(
                         file.invalid(child, format_args!("unknown privilege <{key}> in <role>"))
@@ -505,6 +507,33 @@ fn parse_role_grants(
                 return Err(file.invalid(
                     object,
                     format_args!("expected <procedure> or <table> in <execute> for role {role}"),
+                ));
+            }
+            let (database, name) = parse_target(file, object, role)?;
+            insert_target(&mut grants, database, name, false);
+        }
+        return Ok(grants);
+    }
+    if matches!(privilege, Privilege::Backup | Privilege::Restore) {
+        file.no_attributes(grant)?;
+        let has_elements = grant.children().any(|n| n.is_element());
+        if !has_elements {
+            let value = file.value(grant)?;
+            let allowed = parse_bool(file, grant, value)?;
+            return Ok(Grants {
+                all: allowed,
+                ..Grants::default()
+            });
+        }
+        let mut grants = Grants::default();
+        for object in file.elements(grant)? {
+            if object.tag_name().name() != "table" {
+                return Err(file.invalid(
+                    object,
+                    format_args!(
+                        "expected <table> in <{}> for role {role}",
+                        grant.tag_name().name()
+                    ),
                 ));
             }
             let (database, name) = parse_target(file, object, role)?;
@@ -1136,5 +1165,44 @@ mod tests {
         assert!(!users.has_admin_or_system("auditor"));
         assert!(!users.has_admin_or_system("plain"));
         assert!(!users.has_admin_or_system("nonexistent"));
+    }
+
+    #[test]
+    fn backup_and_restore_privileges_enforce_table_db_and_wildcard_grants() {
+        let hash = "b".repeat(64);
+        let users = parse_text(&format!(
+            "<coordinator>\
+               <roles>\
+                 <role>\
+                   <name>backup_scoped</name>\
+                   <backup><table>analytics.*</table><table>default.events</table></backup>\
+                   <restore><table>staging.*</table></restore>\
+                 </role>\
+                 <role>\
+                   <name>backup_all</name>\
+                   <backup>true</backup>\
+                   <restore>false</restore>\
+                 </role>\
+               </roles>\
+               <users>\
+                 <user><name>scoped</name><password_sha256>{hash}</password_sha256><roles><role>backup_scoped</role></roles></user>\
+                 <user><name>global</name><password_sha256>{hash}</password_sha256><roles><role>backup_all</role></roles></user>\
+               </users>\
+             </coordinator>"
+        ))
+        .unwrap();
+
+        use coordinator::SelectAccess;
+        assert!(users.statement_allowed("scoped", Privilege::Backup, "analytics", "sales"));
+        assert!(users.statement_allowed("scoped", Privilege::Backup, "analytics", "*"));
+        assert!(users.statement_allowed("scoped", Privilege::Backup, "default", "events"));
+        assert!(!users.statement_allowed("scoped", Privilege::Backup, "default", "other"));
+        assert!(!users.statement_allowed("scoped", Privilege::Backup, "*", "*"));
+
+        assert!(users.statement_allowed("scoped", Privilege::Restore, "staging", "sales"));
+        assert!(!users.statement_allowed("scoped", Privilege::Restore, "analytics", "sales"));
+
+        assert!(users.statement_allowed("global", Privilege::Backup, "*", "*"));
+        assert!(!users.statement_allowed("global", Privilege::Restore, "default", "events"));
     }
 }

@@ -61,7 +61,7 @@ docker run -d \
 
 ## Image Details
 
-- **Tags**: `:latest` (newest stable), `:<major>.<minor>` (for example `:0.1`), or exact versions (for example `:0.1.34`).
+- **Tags**: `:latest` (newest stable), `:<major>.<minor>` (for example `:0.1`), or exact versions (for example `:0.1.35`).
 - **Runtime**: distroless Wolfi/glibc base (`cgr.dev/chainguard/glibc-dynamic`, non-root `10001:10001`) with CA certificates, a built-in `coordinatordb ping` health check, and no shell or `curl`. Run `docker exec -it coordinatordb coordinatordb client` or `docker exec coordinatordb coordinatordb ping` directly instead of `sh`.
 - **Data volume**: `.cdb` containers and metadata persist in `/var/lib/coordinatordb/data` inside the `/var/lib/coordinatordb` volume.
 - **Ports**: native TCP/TLS listens on `0.0.0.0:24700`. The HTTP SQL API and Playground (`:24702`) bind to loopback inside the container — place an HTTPS reverse proxy sidecar in front (see [Reverse Proxy](../../server/reverse-proxy.mdx)), or use `--network host` on Linux.

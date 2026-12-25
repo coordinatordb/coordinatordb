@@ -58,6 +58,10 @@ pub struct SqlEngine {
     pub(crate) mv_scheduler: Option<Arc<crate::mv_refresh::MaterializedViewScheduler>>,
     /** External S3/R2 `<connections>` provider shared across statements and `system.storage_connections`. */
     pub(crate) object_storage: Arc<crate::object_storage::EngineObjectStorage>,
+    /** Server-level `<backups>` allowlists, concurrency, and history limits. */
+    pub(crate) backups: Arc<coordinator_files::BackupsConfig>,
+    /** Configured storage disks/volumes/policies (used for live object-disk prefix overlap checks). */
+    pub(crate) storage_config: Arc<coordinator_files::StorageConfig>,
     /** Whether `url()` and inline object endpoints reject private/loopback networks (SSRF protection). */
     pub(crate) block_private_url_networks: bool,
     /** Late-bound server replication administration controller (absent on embedded connections). */
@@ -207,6 +211,7 @@ impl SqlEngine {
         config.client_history.validate()?;
         config.query_log.validate()?;
         config.async_insert.validate()?;
+        config.backups.validate(&config.storage)?;
         crate::background::configure_pool(
             config.background_threads,
             config.background_tasks_per_thread,
@@ -363,11 +368,17 @@ impl SqlEngine {
         let object_storage = Arc::new(crate::object_storage::EngineObjectStorage::new(
             object_registry,
         ));
+        let backup_registry = crate::backup::BackupRegistry::of(&*files);
+        backup_registry.configure(
+            config.backups.max_concurrent_jobs,
+            config.backups.history_limit,
+        );
         let mut rt = Runtime::with_config(crate::memory::server_memory(), request_defaults.clone());
         rt.set_sequence_files(Arc::clone(&files));
         rt.set_transaction_source(Some(crate::tx::TxRegistrySource::of(&*files)));
         rt.set_mv_refresh_source(Some(crate::mv_refresh::MvRefreshRegistry::of(&*files)));
         rt.set_async_insert_source(Some(async_inserts.queue_source()));
+        rt.set_backup_source(Some(backup_registry));
         rt.set_storage_connection_source(Some(
             Arc::clone(&object_storage) as Arc<dyn coordinator_system::StorageConnectionSource>
         ));
@@ -396,6 +407,8 @@ impl SqlEngine {
             system_logs,
             mv_scheduler: Some(mv_scheduler),
             object_storage,
+            backups: Arc::new(config.backups),
+            storage_config: Arc::new(config.storage),
             block_private_url_networks: config.block_private_url_networks,
             replication_admin: Some(replication_admin),
             metastore_admin: None,
@@ -458,6 +471,7 @@ impl SqlEngine {
                         as Arc<dyn coordinator_system::AsyncInsertSource>
                 }),
         ));
+        rt.set_backup_source(Some(crate::backup::BackupRegistry::of(&*shared.files)));
         rt.set_storage_connection_source(Some(Arc::clone(&shared.object_storage)
             as Arc<dyn coordinator_system::StorageConnectionSource>));
         Ok(Self {
@@ -491,6 +505,8 @@ impl SqlEngine {
                 .as_ref()
                 .map(crate::mv_refresh::MaterializedViewScheduler::clone_owner),
             object_storage: Arc::clone(&shared.object_storage),
+            backups: Arc::clone(&shared.backups),
+            storage_config: Arc::clone(&shared.storage_config),
             block_private_url_networks: shared.block_private_url_networks,
             replication_admin: Some(Arc::clone(&shared.replication_admin)),
             metastore_admin: Some(Arc::clone(&shared.metastore_admin)),
@@ -535,6 +551,7 @@ impl SqlEngine {
         rt.set_mv_refresh_source(Some(crate::mv_refresh::MvRefreshRegistry::of(&*files)));
         rt.set_async_insert_source(Some(AsyncInsertQueue::of_or_default(&*files)
             as Arc<dyn coordinator_system::AsyncInsertSource>));
+        rt.set_backup_source(Some(crate::backup::BackupRegistry::of(&*files)));
         rt.set_storage_connection_source(Some(
             Arc::clone(&object_storage) as Arc<dyn coordinator_system::StorageConnectionSource>
         ));
@@ -560,6 +577,8 @@ impl SqlEngine {
             system_logs: None,
             mv_scheduler: None,
             object_storage,
+            backups: Arc::new(coordinator_files::BackupsConfig::default()),
+            storage_config: Arc::new(coordinator_files::StorageConfig::default()),
             block_private_url_networks: true,
             replication_admin: None,
             metastore_admin: None,
@@ -2864,5 +2883,78 @@ impl Engine for SqlEngine {
             kind,
             args,
         )
+    }
+
+    fn execute_shard_backup(
+        &mut self,
+        stmt: &coordinator_sql::BackupStatement,
+        opts: &crate::backup::ShardBackupOptions,
+    ) -> Result<crate::backup::ShardBackupReport> {
+        self.execute_shard_backup_inner(stmt, opts)
+    }
+
+    fn execute_shard_restore(
+        &mut self,
+        stmt: &coordinator_sql::RestoreStatement,
+        opts: &crate::backup::ShardRestoreOptions,
+    ) -> Result<crate::backup::ShardRestoreReport> {
+        self.execute_shard_restore_inner(stmt, opts)
+    }
+
+    fn kill_local_backup(&self, backup_id: &str) -> Result<bool> {
+        self.kill_local_backup_inner(backup_id)
+    }
+
+    fn backup_acquire_lock(
+        &self,
+        dest: &coordinator_sql::BackupDestination,
+    ) -> Result<crate::backup::BackupDestinationLock> {
+        self.backup_acquire_lock_inner(dest)
+    }
+
+    fn backup_write_manifest(
+        &self,
+        dest: &coordinator_sql::BackupDestination,
+        rel_path: &str,
+        bytes: &[u8],
+    ) -> Result<()> {
+        self.backup_write_manifest_inner(dest, rel_path, bytes)
+    }
+
+    fn backup_read_manifest(
+        &self,
+        dest: &coordinator_sql::BackupDestination,
+        rel_path: &str,
+    ) -> Result<Option<Vec<u8>>> {
+        self.backup_read_manifest_inner(dest, rel_path)
+    }
+
+    fn backup_remove_prefix(
+        &self,
+        dest: &coordinator_sql::BackupDestination,
+        rel_prefix: &str,
+    ) -> Result<()> {
+        self.backup_remove_prefix_inner(dest, rel_prefix)
+    }
+
+    fn register_cluster_backup_job(
+        &self,
+        reg: crate::backup::BackupJobRegistration,
+    ) -> Result<crate::backup::ClusterBackupHandle> {
+        self.register_cluster_backup_job_inner(reg)
+    }
+
+    fn current_user(&self) -> &str {
+        self.rt.user()
+    }
+
+    fn has_system_privilege(&self) -> bool {
+        self.statement_access()
+            .check_statement(
+                coordinator_plan::Privilege::System,
+                coordinator_system::DATABASE,
+                "*",
+            )
+            .is_ok()
     }
 }

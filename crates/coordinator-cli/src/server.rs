@@ -54,7 +54,8 @@
 
 use crate::cluster_transport::{
     ConnectionLocalExecutor, NativeNodeTransport, ServerDiskProbe, cluster_log_hook,
-    hash_node_secret, verify_node_secret,
+    hash_node_secret, run_connection_shard_backup, run_connection_shard_restore,
+    verify_node_secret,
 };
 use crate::complete::complete;
 use crate::connections::{ConnectionGuard, Connections, client_info, unix_seconds};
@@ -68,12 +69,12 @@ use crate::playground::PlaygroundManager;
 use crate::prometheus::{PrometheusServer, PrometheusState};
 use crate::protocol::{
     ClientMetadata, HELLO_FLAG_LOCAL_ONLY, HELLO_FLAG_METASTORE, HELLO_FLAG_REPLICATION,
-    NodeStatusPayload, PROTOCOL_VERSION, Request, STATUS_ERROR, STATUS_OK, binary_size,
-    completion_response_with_limit, decode_error, decode_request, emit_stream_block_frames,
-    error_response_with_limit, hello_response, history_append_response,
-    history_response_with_limit, node_status_response, ok_empty_response,
-    read_frame_with_limit_async, result_response_with_limit, stream_end_response,
-    stream_header_response, table_stats_response, tx_prepare_response,
+    NodeStatusPayload, PROTOCOL_VERSION, Request, STATUS_ERROR, STATUS_OK, backup_shard_response,
+    binary_size, completion_response_with_limit, decode_error, decode_request,
+    emit_stream_block_frames, error_response_with_limit, hello_response, history_append_response,
+    history_response_with_limit, kill_backup_response, node_status_response, ok_empty_response,
+    read_frame_with_limit_async, restore_shard_response, result_response_with_limit,
+    stream_end_response, stream_header_response, table_stats_response, tx_prepare_response,
     write_frame_with_limit_async,
 };
 use crate::replication::{ReplicationService, ReplicationSessionState};
@@ -465,6 +466,7 @@ pub fn serve(
         client_history: values.client_history.clone(),
         query_log: values.query_log.clone(),
         async_insert: values.async_insert.clone(),
+        backups: values.backups.clone(),
         block_private_url_networks: true,
     };
     let max_message_size = values.native.max_message_size as usize;
@@ -2026,6 +2028,24 @@ async fn dispatch_native_request(
             };
             RouteKind::FastResponse(payload)
         }
+        Ok(Request::KillBackup { backup_id }) => {
+            let payload = if !client.local_only {
+                refuse(
+                    peer,
+                    &Error::new(
+                        ErrorCode::AccessDenied,
+                        "cluster kill backup RPC requires an authenticated inter-node session",
+                    ),
+                    max_message_size,
+                )
+            } else {
+                match client.db.kill_local_backup(backup_id) {
+                    Ok(cancelled) => kill_backup_response(cancelled),
+                    Err(err) => refuse(peer, &err, max_message_size),
+                }
+            };
+            RouteKind::FastResponse(payload)
+        }
         Ok(Request::MetastoreRpc { .. }) => RouteKind::FastResponse(refuse(
             peer,
             &Error::new(
@@ -3366,6 +3386,56 @@ fn execute_worker_request(
             }
             match client.dtx_hub.abort(gtx_id) {
                 Ok(()) => ok_empty_response(),
+                Err(err) => refuse(peer, &err, max_message_size),
+            }
+        }
+        Ok(Request::BackupShard(req)) => {
+            if !client.local_only {
+                return refuse(
+                    peer,
+                    &Error::new(
+                        ErrorCode::AccessDenied,
+                        "distributed backup shard RPC requires an authenticated inter-node session",
+                    ),
+                    max_message_size,
+                );
+            }
+            if req.catalog_version > 0
+                && let Some(nodes) = client.nodes.as_ref()
+                && let Err(err) = nodes.wait_for_catalog_version(req.catalog_version)
+            {
+                return refuse(peer, &err, max_message_size);
+            }
+            match run_connection_shard_backup(&mut client.db, &req) {
+                Ok(report) => match backup_shard_response(&report, max_message_size) {
+                    Ok(payload) => payload,
+                    Err(err) => refuse(peer, &err, max_message_size),
+                },
+                Err(err) => refuse(peer, &err, max_message_size),
+            }
+        }
+        Ok(Request::RestoreShard(req)) => {
+            if !client.local_only {
+                return refuse(
+                    peer,
+                    &Error::new(
+                        ErrorCode::AccessDenied,
+                        "distributed restore shard RPC requires an authenticated inter-node session",
+                    ),
+                    max_message_size,
+                );
+            }
+            if req.catalog_version > 0
+                && let Some(nodes) = client.nodes.as_ref()
+                && let Err(err) = nodes.wait_for_catalog_version(req.catalog_version)
+            {
+                return refuse(peer, &err, max_message_size);
+            }
+            match run_connection_shard_restore(&mut client.db, &req) {
+                Ok(report) => match restore_shard_response(&report, max_message_size) {
+                    Ok(payload) => payload,
+                    Err(err) => refuse(peer, &err, max_message_size),
+                },
                 Err(err) => refuse(peer, &err, max_message_size),
             }
         }

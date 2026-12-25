@@ -1,3 +1,4 @@
+mod backup;
 mod block;
 mod columns;
 mod compact;
@@ -24,10 +25,11 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use coordinator_catalog::{Capabilities, Capability, ColumnCommandsPlan, IndexDef, TableDef};
-use coordinator_files::FileStore;
+use coordinator_files::{FileStore, TxCommitLog};
 use coordinator_sql::StorageClause;
 use coordinator_storage::{
-    EngineState, PreparedEngineTx, ReadCtx, StorageEngine, StorageTable, WriteCtx,
+    EngineState, PreparedEngineTx, ReadCtx, RestoreTableMode, StorageEngine, StorageTable,
+    TableBackupHandle, TableRestoreSession, WriteCtx,
 };
 use coordinator_types::{Error, ErrorCode, Result};
 
@@ -158,6 +160,7 @@ impl StorageEngine for MemoryEngine {
             .then(|| Persistence::create(ctx.files(), table.storage.table_id))
             .transpose()?;
         let store = ctx.files().caches().get::<MemoryStore>();
+        store.bind_tx_log(TxCommitLog::of(ctx.files()));
         store.created(table.storage.table_id, persistence);
         let shared = store.table(table.storage.table_id);
         shared.set_replication(
@@ -245,6 +248,11 @@ impl StorageEngine for MemoryEngine {
         table: &TableDef,
         indexes: &[&IndexDef],
     ) -> Result<Box<dyn StorageTable>> {
+        state
+            .files()
+            .caches()
+            .get::<MemoryStore>()
+            .bind_tx_log(TxCommitLog::of(state.files()));
         Ok(Box::new(MemoryTable::open(
             state,
             table,
@@ -374,6 +382,38 @@ impl StorageEngine for MemoryEngine {
         snapshot_bytes: &[u8],
     ) -> Result<()> {
         replication::import_table_snapshot(files, table, snapshot_bytes)
+    }
+
+    fn supports_online_backup(&self) -> bool {
+        true
+    }
+
+    fn backup_supports_partitions(&self) -> bool {
+        false
+    }
+
+    fn backup_table_has_data(&self, files: &dyn FileStore, table: &TableDef) -> Result<bool> {
+        backup::table_has_data(files, table)
+    }
+
+    fn pin_table_backup(
+        &self,
+        files: &Arc<dyn FileStore>,
+        table: &TableDef,
+        snapshot_lsn: u64,
+        partition_ids: Option<&[String]>,
+    ) -> Result<Box<dyn TableBackupHandle>> {
+        backup::pin_table_backup(files, table, snapshot_lsn, partition_ids)
+    }
+
+    fn restore_table_begin(
+        &self,
+        files: &Arc<dyn FileStore>,
+        table: &TableDef,
+        mode: RestoreTableMode,
+        partition_ids: Option<&[String]>,
+    ) -> Result<Box<dyn TableRestoreSession>> {
+        backup::restore_table_begin(files, table, mode, partition_ids)
     }
 }
 

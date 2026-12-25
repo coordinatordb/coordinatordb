@@ -70,7 +70,8 @@ use coordinator::{
 };
 use coordinator_cluster::{
     ClusterStats, DagGroupByMode, DagJoinMode, DagPlanConfig, DagStageOutputTarget,
-    DagStageScatterRequest, DagStageStreamRequest, PlannerSettings, ShuffleInputSpec, ShuffleMode,
+    DagStageScatterRequest, DagStageStreamRequest, PlannerSettings, ShardBackupRequest,
+    ShardBackupResult, ShardRestoreRequest, ShardRestoreResult, ShuffleInputSpec, ShuffleMode,
     ShufflePrepareRequest, TxSavepointOp,
 };
 use coordinator_columns::{
@@ -117,16 +118,15 @@ pub const MIN_FRAME: usize = 1024;
 /**
  * The protocol version this build speaks. It changes whenever a frame layout or the
  * meaning of a kind or status byte changes; client and server must speak the same
- * version. Version 18 adds embedded Raft metastore RPCs over [`HELLO_FLAG_METASTORE`]
- * ([`REQUEST_RAFT_VOTE`], [`REQUEST_RAFT_PRE_VOTE`], [`REQUEST_RAFT_APPEND`],
- * [`REQUEST_RAFT_SNAPSHOT`], [`REQUEST_RAFT_TRANSFER_LEADER`],
- * [`REQUEST_RAFT_CLIENT_WRITE`], [`REQUEST_RAFT_HEARTBEAT`]).
+ * version. Version 21 adds distributed cluster backup/restore RPCs over
+ * [`HELLO_FLAG_LOCAL_ONLY`] ([`REQUEST_BACKUP_SHARD`], [`REQUEST_RESTORE_SHARD`],
+ * [`REQUEST_KILL_BACKUP`]).
  *
  * Keep the error response layout (see [`error_response`]) in every later version:
  * a server refuses a hello of another version with an error response, and the
  * client can print that refusal only if it can still read it.
  */
-pub const PROTOCOL_VERSION: u32 = 20;
+pub const PROTOCOL_VERSION: u32 = 21;
 
 /** HELLO session flag: execute all statements locally only (never forward to `<cluster>`). */
 pub const HELLO_FLAG_LOCAL_ONLY: u8 = 0x01;
@@ -277,6 +277,12 @@ pub const REQUEST_TX_COMMIT: u8 = 46;
 pub const REQUEST_TX_ABORT: u8 = 47;
 /** Request kind: attach one zero-copy shared-bucket [`RemoteBlobRef`](coordinator_files::RemoteBlobRef) for a replicated `MergeColumns` part file. */
 pub const REQUEST_REPL_BLOB_REF: u8 = 48;
+/** Request kind: execute a shard-local online backup into `<dest>/<subpath>` (`HELLO_FLAG_LOCAL_ONLY`). */
+pub const REQUEST_BACKUP_SHARD: u8 = 49;
+/** Request kind: execute a shard-local online restore from assigned subpaths (`HELLO_FLAG_LOCAL_ONLY`). */
+pub const REQUEST_RESTORE_SHARD: u8 = 50;
+/** Request kind: cancel an active local backup or restore job by ID (`HELLO_FLAG_LOCAL_ONLY`). */
+pub const REQUEST_KILL_BACKUP: u8 = 51;
 
 /** Response status: the request succeeded; the rest is its result. */
 pub const STATUS_OK: u8 = 0;
@@ -511,6 +517,14 @@ pub enum Request<'a> {
     /** Abort an active or prepared participant transaction `gtx_id`. */
     TxAbort {
         gtx_id: u128,
+    },
+    /** Execute a shard-local online backup (`REQUEST_BACKUP_SHARD`). */
+    BackupShard(Box<ShardBackupRequest>),
+    /** Execute a shard-local online restore (`REQUEST_RESTORE_SHARD`). */
+    RestoreShard(Box<ShardRestoreRequest>),
+    /** Cancel an active local backup/restore job by ID (`REQUEST_KILL_BACKUP`). */
+    KillBackup {
+        backup_id: &'a str,
     },
     /**
      * Open the session: the client speaks protocol version `protocol`, `flags` carries
@@ -1830,6 +1844,157 @@ pub fn decode_tx_prepare_response(payload: &[u8]) -> Result<bool, Error> {
     }
 }
 
+/** Send a [`REQUEST_BACKUP_SHARD`] frame executing one shard's portion of a cluster backup. */
+pub fn write_backup_shard_with_limit(
+    writer: &mut impl Write,
+    req: &ShardBackupRequest,
+    max_message: usize,
+) -> io::Result<()> {
+    let json = serde_json::to_vec(req)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
+    let kind = [REQUEST_BACKUP_SHARD];
+    write_parts(
+        writer,
+        &[&kind, &json],
+        ErrorCode::RequestTooLarge,
+        max_message,
+    )
+}
+
+/** Send a [`REQUEST_RESTORE_SHARD`] frame executing one shard's portion of a cluster restore. */
+pub fn write_restore_shard_with_limit(
+    writer: &mut impl Write,
+    req: &ShardRestoreRequest,
+    max_message: usize,
+) -> io::Result<()> {
+    let json = serde_json::to_vec(req)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
+    let kind = [REQUEST_RESTORE_SHARD];
+    write_parts(
+        writer,
+        &[&kind, &json],
+        ErrorCode::RequestTooLarge,
+        max_message,
+    )
+}
+
+/** Send a [`REQUEST_KILL_BACKUP`] frame cancelling an active backup/restore job on a shard. */
+pub fn write_kill_backup_with_limit(
+    writer: &mut impl Write,
+    backup_id: &str,
+    max_message: usize,
+) -> io::Result<()> {
+    let mut payload = Vec::with_capacity(3 + backup_id.len());
+    payload.push(REQUEST_KILL_BACKUP);
+    push_short_str(&mut payload, backup_id);
+    write_parts(writer, &[&payload], ErrorCode::RequestTooLarge, max_message)
+}
+
+/** Encode a successful [`REQUEST_BACKUP_SHARD`] JSON response payload. */
+pub fn backup_shard_response(
+    report: &ShardBackupResult,
+    max_message: usize,
+) -> Result<Vec<u8>, Error> {
+    let json = serde_json::to_vec(report)
+        .map_err(|err| Error::internal(format!("failed encoding shard backup response: {err}")))?;
+    if 1 + json.len() > max_message {
+        return Err(Error::new(
+            ErrorCode::ResponseTooLarge,
+            result_too_large(max_message),
+        ));
+    }
+    let mut payload = Vec::with_capacity(1 + json.len());
+    payload.push(STATUS_OK);
+    payload.extend_from_slice(&json);
+    Ok(payload)
+}
+
+/** Decode a [`REQUEST_BACKUP_SHARD`] JSON response payload (`Ok(report)` or server error). */
+pub fn decode_backup_shard_response(payload: &[u8]) -> Result<ShardBackupResult, Error> {
+    match payload.first().copied() {
+        Some(STATUS_OK) => serde_json::from_slice(&payload[1..]).map_err(|err| {
+            Error::new(
+                ErrorCode::ProtocolError,
+                format!("invalid shard backup response payload: {err}"),
+            )
+        }),
+        Some(STATUS_ERROR) => Err(decode_wire_error(&payload[1..], "shard backup")),
+        _ => Err(Error::new(
+            ErrorCode::ProtocolError,
+            "invalid shard backup response",
+        )),
+    }
+}
+
+/** Encode a successful [`REQUEST_RESTORE_SHARD`] JSON response payload. */
+pub fn restore_shard_response(
+    report: &ShardRestoreResult,
+    max_message: usize,
+) -> Result<Vec<u8>, Error> {
+    let json = serde_json::to_vec(report)
+        .map_err(|err| Error::internal(format!("failed encoding shard restore response: {err}")))?;
+    if 1 + json.len() > max_message {
+        return Err(Error::new(
+            ErrorCode::ResponseTooLarge,
+            result_too_large(max_message),
+        ));
+    }
+    let mut payload = Vec::with_capacity(1 + json.len());
+    payload.push(STATUS_OK);
+    payload.extend_from_slice(&json);
+    Ok(payload)
+}
+
+/** Decode a [`REQUEST_RESTORE_SHARD`] JSON response payload (`Ok(report)` or server error). */
+pub fn decode_restore_shard_response(payload: &[u8]) -> Result<ShardRestoreResult, Error> {
+    match payload.first().copied() {
+        Some(STATUS_OK) => serde_json::from_slice(&payload[1..]).map_err(|err| {
+            Error::new(
+                ErrorCode::ProtocolError,
+                format!("invalid shard restore response payload: {err}"),
+            )
+        }),
+        Some(STATUS_ERROR) => Err(decode_wire_error(&payload[1..], "shard restore")),
+        _ => Err(Error::new(
+            ErrorCode::ProtocolError,
+            "invalid shard restore response",
+        )),
+    }
+}
+
+/** Encode a successful [`REQUEST_KILL_BACKUP`] response (`STATUS_OK` + `cancelled` byte). */
+pub fn kill_backup_response(cancelled: bool) -> Vec<u8> {
+    vec![STATUS_OK, u8::from(cancelled)]
+}
+
+/** Decode a [`REQUEST_KILL_BACKUP`] response (`Ok(cancelled)` or server error). */
+pub fn decode_kill_backup_response(payload: &[u8]) -> Result<bool, Error> {
+    match payload.first().copied() {
+        Some(STATUS_OK) if payload.len() == 2 => Ok(payload[1] != 0),
+        Some(STATUS_ERROR) => Err(decode_wire_error(&payload[1..], "kill backup")),
+        _ => Err(Error::new(
+            ErrorCode::ProtocolError,
+            "invalid kill backup response",
+        )),
+    }
+}
+
+fn decode_wire_error(body: &[u8], context: &str) -> Error {
+    if let Some((code_num, text)) = decode_error(body) {
+        let code = ErrorCode::from_number(code_num).unwrap_or(ErrorCode::InternalError);
+        let message = text
+            .strip_prefix("CoordinatorDB::Exception [")
+            .and_then(|rest| rest.split_once("]: ").map(|(_, msg)| msg))
+            .unwrap_or(text);
+        Error::new(code, message.to_owned())
+    } else {
+        Error::new(
+            ErrorCode::ProtocolError,
+            format!("invalid {context} error response"),
+        )
+    }
+}
+
 /** Send a [`REQUEST_SHUFFLE_ABORT`] frame tearing down `exchange_id` on a worker. */
 pub fn write_shuffle_abort_with_limit(
     writer: &mut impl Write,
@@ -2783,6 +2948,24 @@ pub fn decode_request(payload: &[u8]) -> Result<Request<'_>, Error> {
                 return Err(invalid("invalid tx abort"));
             }
             Ok(Request::TxAbort { gtx_id })
+        }
+        REQUEST_BACKUP_SHARD => {
+            let req: ShardBackupRequest = serde_json::from_slice(body)
+                .map_err(|_| invalid("invalid backup shard request"))?;
+            Ok(Request::BackupShard(Box::new(req)))
+        }
+        REQUEST_RESTORE_SHARD => {
+            let req: ShardRestoreRequest = serde_json::from_slice(body)
+                .map_err(|_| invalid("invalid restore shard request"))?;
+            Ok(Request::RestoreShard(Box::new(req)))
+        }
+        REQUEST_KILL_BACKUP => {
+            let mut r = body;
+            let backup_id = take_str_ref(&mut r).ok_or_else(|| invalid("invalid kill backup"))?;
+            if !r.is_empty() {
+                return Err(invalid("invalid kill backup"));
+            }
+            Ok(Request::KillBackup { backup_id })
         }
         REQUEST_HELLO => {
             let (protocol, body) = body
@@ -3850,7 +4033,7 @@ mod tests {
         });
         assert_eq!(
             payload,
-            b"\x02\x00\x00\x00\x14\x00\x00\x050.1.0\x00\x03cli\
+            b"\x02\x00\x00\x00\x15\x00\x00\x050.1.0\x00\x03cli\
               \x00\x02\x00\x04\x00\x05\x00\x00\x00\x00\x00\x00\x00\x2a\
               oshostagent\x00\x05alice\x00\x06secretdefault"
         );
@@ -3872,7 +4055,7 @@ mod tests {
         let response = hello_response("0.1.0", "data", MAX_FRAME as u32);
         assert_eq!(
             response,
-            b"\x00\x00\x00\x00\x14\x01\x00\x00\x00\x00\x050.1.0data"
+            b"\x00\x00\x00\x00\x15\x01\x00\x00\x00\x00\x050.1.0data"
         );
         let hello = ServerHello {
             protocol: PROTOCOL_VERSION,
@@ -3923,14 +4106,14 @@ mod tests {
                 "invalid completion request",
             ),
             (b"\x02\x00\x00", "invalid hello request"),
-            (b"\x02\x00\x00\x00\x14", "invalid hello request"),
-            (b"\x02\x00\x00\x00\x14\x00\xFF", "invalid hello request"),
+            (b"\x02\x00\x00\x00\x15", "invalid hello request"),
+            (b"\x02\x00\x00\x00\x15\x00\xFF", "invalid hello request"),
             (
-                b"\x02\x00\x00\x00\x14\x00\x00\x010",
+                b"\x02\x00\x00\x00\x15\x00\x00\x010",
                 "invalid hello request",
             ),
             (
-                b"\x02\x00\x00\x00\x14\x00\x00\x010\x00\x01\xFF",
+                b"\x02\x00\x00\x00\x15\x00\x00\x010\x00\x01\xFF",
                 "invalid hello request",
             ),
             (b"\x08\x00\x00", "invalid history request"),
@@ -4817,5 +5000,79 @@ mod tests {
         ));
         let decoded_err = decode_tx_prepare_response(&err_frame).unwrap_err();
         assert_eq!(decoded_err.error_code(), ErrorCode::TransactionConflict);
+    }
+
+    #[test]
+    fn backup_shard_restore_shard_and_kill_backup_frames_roundtrip() {
+        let mut wire = Vec::new();
+        let backup_req = ShardBackupRequest {
+            backup_id: "bkp-1".to_owned(),
+            catalog_version: 42,
+            shard_id: "shard-1".to_owned(),
+            subpath: "shards/shard-1".to_owned(),
+            base_subpath: Some("shards/shard-1".to_owned()),
+            current_db: "analytics".to_owned(),
+            canonical_sql: "BACKUP DATABASE analytics TO File('/tmp/bkp')".to_owned(),
+        };
+        write_backup_shard_with_limit(&mut wire, &backup_req, MAX_FRAME).unwrap();
+        let frame = read_frame(&mut wire.as_slice()).unwrap().unwrap();
+        assert_eq!(
+            decode_request(&frame).unwrap(),
+            Request::BackupShard(Box::new(backup_req))
+        );
+
+        let bkp_report = ShardBackupResult {
+            backup_id: "bkp-1".to_owned(),
+            snapshot_lsn: 99,
+            files_total: 10,
+            files_copied: 7,
+            files_reused: 3,
+            bytes_total: 4096,
+            bytes_written: 2048,
+            sequences: Vec::new(),
+        };
+        let encoded_bkp = backup_shard_response(&bkp_report, MAX_FRAME).unwrap();
+        assert_eq!(
+            decode_backup_shard_response(&encoded_bkp).unwrap(),
+            bkp_report
+        );
+
+        wire.clear();
+        let restore_req = ShardRestoreRequest {
+            restore_id: "rst-1".to_owned(),
+            catalog_version: 43,
+            shard_id: "shard-1".to_owned(),
+            subpaths: vec!["shards/shard-1".to_owned()],
+            skip_ddl: true,
+            current_db: "analytics".to_owned(),
+            canonical_sql: "RESTORE DATABASE analytics FROM File('/tmp/bkp')".to_owned(),
+        };
+        write_restore_shard_with_limit(&mut wire, &restore_req, MAX_FRAME).unwrap();
+        let frame = read_frame(&mut wire.as_slice()).unwrap().unwrap();
+        assert_eq!(
+            decode_request(&frame).unwrap(),
+            Request::RestoreShard(Box::new(restore_req))
+        );
+
+        let rst_report = ShardRestoreResult {
+            restore_id: "rst-1".to_owned(),
+            files_copied: 10,
+            bytes_written: 4096,
+        };
+        let encoded_rst = restore_shard_response(&rst_report, MAX_FRAME).unwrap();
+        assert_eq!(
+            decode_restore_shard_response(&encoded_rst).unwrap(),
+            rst_report
+        );
+
+        wire.clear();
+        write_kill_backup_with_limit(&mut wire, "bkp-1", MAX_FRAME).unwrap();
+        let frame = read_frame(&mut wire.as_slice()).unwrap().unwrap();
+        assert_eq!(
+            decode_request(&frame).unwrap(),
+            Request::KillBackup { backup_id: "bkp-1" }
+        );
+        assert!(decode_kill_backup_response(&kill_backup_response(true)).unwrap());
+        assert!(!decode_kill_backup_response(&kill_backup_response(false)).unwrap());
     }
 }

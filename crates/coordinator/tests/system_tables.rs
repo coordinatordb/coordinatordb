@@ -867,6 +867,7 @@ fn builtin_system_tables_refuse_writes() {
         "INSERT INTO system.table_catalog(object_name) VALUES ('x')",
         "INSERT INTO system.storage_targets(disk_name) VALUES ('x')",
         "INSERT INTO system.errors(error_name) VALUES ('x')",
+        "INSERT INTO system.backups(id) VALUES ('x')",
         "CHANGE TABLE system.data_parts UPDATE row_count = 0 WHERE 1",
         "CHANGE TABLE system.column_catalog DELETE WHERE 1",
         "CHANGE TABLE system.database_catalog ADD COLUMN q UInt8",
@@ -892,6 +893,7 @@ fn builtin_system_tables_refuse_writes() {
         ),
         [
             "async_inserts",
+            "backups",
             "client_connections",
             "column_catalog",
             "data_formats",

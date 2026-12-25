@@ -906,6 +906,29 @@ fn scan_statement(stmt: &Statement, out: &mut ParamScan) -> Result<()> {
             Ok(())
         }
         Statement::KillMutation { selection, .. } => scan_expr(selection, out),
+        Statement::KillBackup { id } => scan_expr(id, out),
+        Statement::Backup(backup) => {
+            if let coordinator_sql::BackupTarget::Table {
+                partition: Some(part),
+                ..
+            } = &backup.target
+                && let coordinator_sql::PartitionTarget::Expr(expr) = part.as_ref()
+            {
+                scan_expr(expr, out)?;
+            }
+            Ok(())
+        }
+        Statement::Restore(restore) => {
+            if let coordinator_sql::RestoreTarget::Table {
+                partition: Some(part),
+                ..
+            } = &restore.target
+                && let coordinator_sql::PartitionTarget::Expr(expr) = part.as_ref()
+            {
+                scan_expr(expr, out)?;
+            }
+            Ok(())
+        }
         _ => Ok(()),
     }
 }
@@ -1459,6 +1482,29 @@ fn substitute_statement(stmt: &mut Statement, params: &QueryParams) -> Result<()
             Ok(())
         }
         Statement::KillMutation { selection, .. } => substitute_expr(selection, params),
+        Statement::KillBackup { id } => substitute_expr(id, params),
+        Statement::Backup(backup) => {
+            if let coordinator_sql::BackupTarget::Table {
+                partition: Some(part),
+                ..
+            } = &mut backup.target
+                && let coordinator_sql::PartitionTarget::Expr(expr) = part.as_mut()
+            {
+                substitute_expr(expr, params)?;
+            }
+            Ok(())
+        }
+        Statement::Restore(restore) => {
+            if let coordinator_sql::RestoreTarget::Table {
+                partition: Some(part),
+                ..
+            } = &mut restore.target
+                && let coordinator_sql::PartitionTarget::Expr(expr) = part.as_mut()
+            {
+                substitute_expr(expr, params)?;
+            }
+            Ok(())
+        }
         _ => Ok(()),
     }
 }

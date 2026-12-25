@@ -49,11 +49,13 @@
  * ```
  */
 
+mod backup;
 mod ddl;
 mod expr;
 mod proc;
 mod query;
 
+pub use backup::{format_backup, format_backup_destination, format_restore};
 pub use ddl::{
     TypedColumn, format_change_sequence, format_create_dictionary, format_create_function,
     format_create_materialized_view, format_create_sequence, format_create_table,
@@ -180,6 +182,9 @@ pub fn format_statement(stmt: &Statement, layout: Layout) -> Option<String> {
             }
             w.push(" ENGINE = Atomic");
         }
+        Statement::Backup(backup) => w.backup_stmt(backup),
+        Statement::Restore(restore) => w.restore_stmt(restore),
+        Statement::KillBackup { id } => w.kill_backup_stmt(id),
         _ => return None,
     }
     Some(w.finish())

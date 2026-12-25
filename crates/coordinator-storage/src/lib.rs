@@ -1,3 +1,4 @@
+pub mod backup;
 mod ctx;
 mod engine;
 pub mod maintenance;
@@ -15,6 +16,10 @@ pub use skipping::{
 mod table;
 mod tx;
 
+pub use backup::{
+    BackupFileItem, BackupInlineFile, BackupPayloadKind, BackupUnit, RestoreTableMode,
+    TableBackupHandle, TableRestoreSession,
+};
 pub use ctx::{ReadCtx, WriteCtx};
 pub use engine::{
     EngineState, IndexKind, ReplicationBootstrapMode, StorageEngine, invalid_setting_value,

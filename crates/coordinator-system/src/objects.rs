@@ -13,9 +13,10 @@ use coordinator_types::{
 };
 
 use crate::context::{
-    SystemAsyncInsert, SystemConnection, SystemContext, SystemDisk, SystemDistributedTransaction,
-    SystemMetastore, SystemMvRefresh, SystemNode, SystemProcedure, SystemReplicationStatus,
-    SystemSequence, SystemStorageCache, SystemStorageConnection, SystemTransaction, SystemTrigger,
+    SystemAsyncInsert, SystemBackup, SystemConnection, SystemContext, SystemDisk,
+    SystemDistributedTransaction, SystemMetastore, SystemMvRefresh, SystemNode, SystemProcedure,
+    SystemReplicationStatus, SystemSequence, SystemStorageCache, SystemStorageConnection,
+    SystemTransaction, SystemTrigger,
 };
 use crate::filter::SystemFilter;
 use crate::process_list::SystemProcess;
@@ -102,6 +103,7 @@ pub enum Object<'c> {
     Database(Database<'c>),
     SystemTable(SystemTableId),
     AsyncInsert(SystemAsyncInsert),
+    Backup(SystemBackup),
     Connection(SystemConnection),
     Node(SystemNode),
     Metastore(SystemMetastore),
@@ -261,6 +263,7 @@ pub(crate) fn object_name<'a, 'c: 'a>(object: &'a Object<'c>) -> &'a str {
         Object::Database(database) => database.name(),
         Object::SystemTable(id) => id.table().name(),
         Object::AsyncInsert(_) => "async_inserts",
+        Object::Backup(job) => &job.id,
         Object::Connection(_) => "client_connections",
         Object::Node(node) => &node.node_id,
         Object::Metastore(meta) => &meta.node_id,

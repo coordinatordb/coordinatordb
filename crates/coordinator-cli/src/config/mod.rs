@@ -63,9 +63,9 @@
  * ```
  *
  * The root element is `<coordinator>` and contains only logical sections: `<storage>`,
- * `<connections>`, `<native>`, `<http>`, `<security>`, `<limits>`, `<cache>`, `<background>`,
- * `<metrics>`, `<client_history>`, `<async_insert>`, `<cluster>`, and `<logger>`. Every
- * section and option may be left out, which keeps its default.
+ * `<connections>`, `<backups>`, `<native>`, `<http>`, `<security>`, `<limits>`, `<cache>`,
+ * `<background>`, `<metrics>`, `<client_history>`, `<async_insert>`, `<cluster>`, and `<logger>`.
+ * Every section and option may be left out, which keeps its default.
  *
  * The file is read strictly: an unknown or repeated element, an attribute, text
  * outside a value, an element inside a value, or an invalid value is a
@@ -268,6 +268,8 @@ pub struct Config {
     pub query_log: coordinator::QueryLogConfig,
     /** `<async_insert>`: server-wide asynchronous insert buffering defaults and limits. */
     pub async_insert: coordinator::AsyncInsertConfig,
+    /** `<backups>`: server-wide online SQL backup allowlists, throttling, and concurrency bounds. */
+    pub backups: coordinator::BackupsConfig,
     /** `<cluster>`: optional multi-node shards, replicas, and per-node secrets. */
     pub cluster: ClusterConfig,
     /** `<logger>`: the log files and their rotation. */
@@ -289,6 +291,7 @@ impl Default for Config {
             client_history: engine.client_history,
             query_log: coordinator::QueryLogConfig::default(),
             async_insert: engine.async_insert,
+            backups: engine.backups,
             cluster: ClusterConfig::default(),
             logger: LoggerConfig::default(),
         }
@@ -310,6 +313,7 @@ enum RootSection {
     ClientHistory,
     QueryLog,
     AsyncInsert,
+    Backups,
     Cluster,
     Logger,
 }
@@ -420,6 +424,7 @@ pub(super) fn parse_with_env(
             "client_history" => RootSection::ClientHistory,
             "query_log" => RootSection::QueryLog,
             "async_insert" => RootSection::AsyncInsert,
+            "backups" => RootSection::Backups,
             "cluster" => RootSection::Cluster,
             "logger" => RootSection::Logger,
             _ => {
@@ -443,6 +448,7 @@ pub(super) fn parse_with_env(
             RootSection::ClientHistory => config.client_history = file.client_history(section)?,
             RootSection::QueryLog => config.query_log = file.query_log(section)?,
             RootSection::AsyncInsert => config.async_insert = file.async_insert(section)?,
+            RootSection::Backups => config.backups = file.backups(section)?,
             RootSection::Cluster => config.cluster = file.cluster(section)?,
             RootSection::Logger => config.logger = file.logger(section)?,
         }
@@ -470,6 +476,10 @@ pub(super) fn parse_with_env(
     config
         .async_insert
         .validate()
+        .map_err(|error| file.invalid(root, format_args!("{}", error.message())))?;
+    config
+        .backups
+        .validate(&config.storage.layout)
         .map_err(|error| file.invalid(root, format_args!("{}", error.message())))?;
     Ok(config)
 }
@@ -840,6 +850,112 @@ impl<'a, 'input> File<'a, 'input> {
         Ok(config)
     }
 
+    /** Validate `<backups>` and build its [`coordinator::BackupsConfig`]. */
+    fn backups(&self, section: Node<'a, 'input>) -> CliResult<coordinator::BackupsConfig> {
+        self.no_attributes(section)?;
+        let mut config = coordinator::BackupsConfig::default();
+        let mut seen = BTreeSet::new();
+        for option in self.elements(section)? {
+            let key = option.tag_name().name();
+            match key {
+                "allowed_path" => {
+                    let value = self.value(option)?;
+                    if value.contains('\0') {
+                        return Err(self.invalid(
+                            option,
+                            format_args!("<allowed_path> must not contain NUL bytes"),
+                        ));
+                    }
+                    let path = PathBuf::from(value);
+                    let resolved = if path.is_absolute() {
+                        path
+                    } else {
+                        self.path.parent().unwrap_or(Path::new(".")).join(path)
+                    };
+                    if !config.allowed_paths.contains(&resolved) {
+                        config.allowed_paths.push(resolved);
+                    }
+                }
+                "allowed_disk" => {
+                    let value = self.value(option)?;
+                    if !config.allowed_disks.insert(value.to_owned()) {
+                        return Err(self.invalid(
+                            option,
+                            format_args!("<allowed_disk> \"{value}\" is repeated"),
+                        ));
+                    }
+                }
+                "max_concurrent_jobs" => {
+                    if !seen.insert(key) {
+                        return Err(self.invalid(option, format_args!("<{key}> is repeated")));
+                    }
+                    let value = self.value(option)?;
+                    config.max_concurrent_jobs = parse_count(value)
+                        .filter(|&n| n >= 1)
+                        .ok_or_else(|| {
+                            self.invalid(
+                                option,
+                                format_args!(
+                                    "<max_concurrent_jobs> must be a positive integer, not \"{value}\""
+                                ),
+                            )
+                        })?;
+                }
+                "max_concurrency" => {
+                    if !seen.insert(key) {
+                        return Err(self.invalid(option, format_args!("<{key}> is repeated")));
+                    }
+                    let value = self.value(option)?;
+                    config.default_max_concurrency = parse_count(value)
+                        .filter(|&n| (1..=coordinator_files::MAX_BACKUP_CONCURRENCY).contains(&n))
+                        .ok_or_else(|| {
+                            self.invalid(
+                                option,
+                                format_args!(
+                                    "<max_concurrency> must be an integer between 1 and {}, not \"{value}\"",
+                                    coordinator_files::MAX_BACKUP_CONCURRENCY
+                                ),
+                            )
+                        })?;
+                }
+                "max_bandwidth" => {
+                    if !seen.insert(key) {
+                        return Err(self.invalid(option, format_args!("<{key}> is repeated")));
+                    }
+                    let value = self.value(option)?;
+                    config.default_max_bandwidth = parse_size_or_zero(value).ok_or_else(|| {
+                        self.invalid(
+                            option,
+                            format_args!(
+                                "<max_bandwidth> must be a nonnegative byte rate, not \"{value}\""
+                            ),
+                        )
+                    })?;
+                }
+                "history_size" => {
+                    if !seen.insert(key) {
+                        return Err(self.invalid(option, format_args!("<{key}> is repeated")));
+                    }
+                    let value = self.value(option)?;
+                    config.history_limit = parse_count(value).ok_or_else(|| {
+                        self.invalid(
+                            option,
+                            format_args!(
+                                "<history_size> must be a nonnegative integer, not \"{value}\""
+                            ),
+                        )
+                    })?;
+                }
+                _ => {
+                    return Err(
+                        self.invalid(option, format_args!("unknown setting <{key}> in <backups>"))
+                    );
+                }
+            }
+        }
+        Ok(config)
+    }
+
     /**
      * The child elements of `parent`, after checking that nothing else but comments
      * and whitespace sits between them.
@@ -1175,6 +1291,7 @@ pub(super) mod tests {
                 client_history: coordinator::ClientHistoryConfig::default(),
                 query_log: coordinator::QueryLogConfig::default(),
                 async_insert: coordinator::AsyncInsertConfig::default(),
+                backups: coordinator::BackupsConfig::default(),
                 cluster: ClusterConfig::default(),
                 logger: LoggerConfig {
                     level: Some(Level::Debug),
@@ -1971,6 +2088,68 @@ pub(super) mod tests {
             (
                 "<metrics><prometheus><path attr=\"x\">/metrics</path></prometheus></metrics>",
                 "<path> takes no attributes",
+            ),
+        ] {
+            let err = parse_text(&format!("<coordinator>{body}</coordinator>")).unwrap_err();
+            assert_eq!(err.error_code(), ErrorCode::ConfigurationError, "{body}");
+            assert!(err.message().contains(expected), "{body}: {err}");
+        }
+    }
+
+    #[test]
+    fn backups_section_parses_and_validates() {
+        let cfg = parse_text(
+            "<coordinator>\
+               <storage>\
+                 <disks><disk><name>archive</name><path>archive-data</path></disk></disks>\
+               </storage>\
+               <backups>\
+                 <allowed_path>backups</allowed_path>\
+                 <allowed_path>/var/backups/cdb</allowed_path>\
+                 <allowed_disk>default</allowed_disk>\
+                 <allowed_disk>archive</allowed_disk>\
+                 <max_concurrent_jobs>2</max_concurrent_jobs>\
+                 <max_concurrency>8</max_concurrency>\
+                 <max_bandwidth>100M</max_bandwidth>\
+                 <history_size>256</history_size>\
+               </backups>\
+             </coordinator>",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.backups.allowed_paths,
+            vec![
+                PathBuf::from("/etc/coordinator/backups"),
+                PathBuf::from("/var/backups/cdb"),
+            ]
+        );
+        assert!(cfg.backups.allowed_disks.contains("default"));
+        assert!(cfg.backups.allowed_disks.contains("archive"));
+        assert_eq!(cfg.backups.max_concurrent_jobs, 2);
+        assert_eq!(cfg.backups.default_max_concurrency, 8);
+        assert_eq!(cfg.backups.default_max_bandwidth, 100 << 20);
+        assert_eq!(cfg.backups.history_limit, 256);
+
+        for (body, expected) in [
+            (
+                "<backups><allowed_disk>missing_disk</allowed_disk></backups>",
+                "unknown disk 'missing_disk'",
+            ),
+            (
+                "<backups><max_concurrent_jobs>0</max_concurrent_jobs></backups>",
+                "<max_concurrent_jobs> must be a positive integer",
+            ),
+            (
+                "<backups><max_concurrency>0</max_concurrency></backups>",
+                "<max_concurrency> must be an integer between 1 and 64",
+            ),
+            (
+                "<backups><max_bandwidth>-1</max_bandwidth></backups>",
+                "<max_bandwidth> must be a nonnegative byte rate",
+            ),
+            (
+                "<backups><unknown>1</unknown></backups>",
+                "unknown setting <unknown> in <backups>",
             ),
         ] {
             let err = parse_text(&format!("<coordinator>{body}</coordinator>")).unwrap_err();

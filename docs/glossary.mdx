@@ -187,7 +187,7 @@ related:
 
 ## N
 
-**Native wire protocol**: CoordinatorDB's binary TCP/TLS protocol (v20, default port `24700`) carrying framed columnar blocks, authentication, bind parameters, distributed transactions, and Raft metastore traffic over one port. [More info](./server/protocol.mdx)
+**Native wire protocol**: CoordinatorDB's binary TCP/TLS protocol (v21, default port `24700`) carrying framed columnar blocks, authentication, bind parameters, distributed transactions, Raft metastore traffic, and distributed online shard backup/restore RPCs over one port. [More info](./server/protocol.mdx)
 
 **Nested type**: Columnar wrapper (`Nested(col1 T1, col2 T2, ...)`) storing repeating lists of named fields inside a single row as parallel arrays. [More info](./sql/data-types/nested.mdx)
 
@@ -198,6 +198,8 @@ related:
 **Object storage disk**: Remote AWS S3 (`<type>s3</type>`) or Cloudflare R2 (`<type>r2</type>`) disk storing immutable `MergeColumns` part files as write-once blobs (`<prefix>/blobs/<2hex>/<uuid>.blob`) indexed by local metadata (`meta.ckpt` + `meta.wal`) with optional remote `_meta/` sync for fast cold starts. [More info](./operations/storage/disks-and-policies.mdx)
 
 **ON CONFLICT (UPSERT)**: Atomic conflict resolution on `INSERT` (`ON CONFLICT [(cols)] DO NOTHING | DO UPDATE SET ...` with `excluded.*`) alongside `REPLACE INTO`. [More info](./sql/statements/insert.mdx)
+
+**Online SQL backup (`BACKUP` / `RESTORE` / `KILL BACKUP`)**: Consistent point-in-time live backup and restore executed directly via SQL across `MergeColumns`, `Memory`, and `VectorStore` tables and catalog objects (`VIEW`, `MATERIALIZED VIEW`, `DICTIONARY`, `FUNCTION`, `SEQUENCE`, `TRIGGER`, `PROCEDURE`) without stopping the server or blocking writes. Supports `File(...)`, `Disk(...)`, `S3(...)`, and `R2(...)` destinations, incremental `base_backup` chains, `PARTITION` scope, `max_bandwidth` throttling, `async = 1` execution, `system.backups`, CRC32C verification, secret redaction, `<backup>`/`<restore>` RBAC, and distributed cluster orchestration (`cluster_backup.json`). [More info](./sql/statements/backup-restore.mdx)
 
 **OPTIMIZE TABLE**: SQL statement that merges `MergeColumns` data parts (with optional `FINAL` compaction and delete/TTL materialization) or compacts a persistent `Memory` table's journal. [More info](./sql/statements/optimize.mdx)
 

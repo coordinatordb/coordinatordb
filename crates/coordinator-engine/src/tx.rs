@@ -210,15 +210,19 @@ fn statement_writes_state(statement: &Statement) -> bool {
             | Statement::CreateIndex(_)
             | Statement::Drop(_)
             | Statement::RenameTable { .. }
+            | Statement::Restore(_)
     )
 }
 
 /** Whether `statement` is a maintenance command forbidden inside an explicit transaction. */
 fn is_forbidden_in_tx(statement: &Statement) -> bool {
     match statement {
-        Statement::Optimize { .. } | Statement::System { .. } | Statement::KillMutation { .. } => {
-            true
-        }
+        Statement::Optimize { .. }
+        | Statement::System { .. }
+        | Statement::KillMutation { .. }
+        | Statement::Backup(_)
+        | Statement::Restore(_)
+        | Statement::KillBackup { .. } => true,
         Statement::ChangeTable(alter) => alter.commands.iter().any(|cmd| {
             cmd.is_partition_command()
                 || matches!(

@@ -267,6 +267,8 @@ pub(crate) struct Shared {
     pub(crate) system_logs: Option<Arc<SystemLogService>>,
     pub(crate) mv_scheduler: Option<Arc<crate::mv_refresh::MaterializedViewScheduler>>,
     pub(crate) object_storage: Arc<crate::object_storage::EngineObjectStorage>,
+    pub(crate) backups: Arc<coordinator_files::BackupsConfig>,
+    pub(crate) storage_config: Arc<coordinator_files::StorageConfig>,
     pub(crate) block_private_url_networks: bool,
     pub(crate) started_at: std::time::Instant,
     pub(crate) metrics: Arc<QueryMetrics>,
@@ -319,6 +321,8 @@ impl ServerContext {
                     .as_ref()
                     .map(crate::mv_refresh::MaterializedViewScheduler::clone_owner),
                 object_storage: Arc::clone(&engine.object_storage),
+                backups: Arc::clone(&engine.backups),
+                storage_config: Arc::clone(&engine.storage_config),
                 block_private_url_networks: engine.block_private_url_networks,
                 started_at: engine.rt.server_started_at(),
                 metrics: Arc::clone(&engine.metrics),
@@ -334,6 +338,16 @@ impl ServerContext {
     /** Shared virtual [`FileStore`] backing this server's databases. */
     pub fn files(&self) -> Arc<dyn FileStore> {
         Arc::clone(&self.shared.files)
+    }
+
+    /** Shared server-level `<backups>` configuration. */
+    pub fn backups_config(&self) -> Arc<coordinator_files::BackupsConfig> {
+        Arc::clone(&self.shared.backups)
+    }
+
+    /** Shared per-database [`crate::backup::BackupRegistry`] backing `system.backups`. */
+    pub fn backup_registry(&self) -> Arc<crate::backup::BackupRegistry> {
+        crate::backup::BackupRegistry::of(self.shared.files.as_ref())
     }
 
     /**
@@ -1252,7 +1266,9 @@ fn inject_table_uuid_and_ine(sql: &str, table_id: u128) -> Result<String> {
     Ok(sql.to_owned())
 }
 
-fn topo_sort_tables<'a>(tables: Vec<(String, &'a TableDef)>) -> Vec<(String, &'a TableDef)> {
+pub(crate) fn topo_sort_tables<'a>(
+    tables: Vec<(String, &'a TableDef)>,
+) -> Vec<(String, &'a TableDef)> {
     let by_id: BTreeMap<u128, (String, &'a TableDef)> = tables
         .into_iter()
         .map(|(db, def)| (def.storage.table_id, (db, def)))
@@ -1291,7 +1307,7 @@ fn topo_sort_tables<'a>(tables: Vec<(String, &'a TableDef)>) -> Vec<(String, &'a
     ordered
 }
 
-fn topo_sort_mvs<'a>(
+pub(crate) fn topo_sort_mvs<'a>(
     mvs: Vec<(String, &'a coordinator_catalog::MaterializedViewDef)>,
 ) -> Vec<(String, &'a coordinator_catalog::MaterializedViewDef)> {
     let by_name: BTreeMap<
@@ -1342,7 +1358,7 @@ fn topo_sort_mvs<'a>(
     ordered
 }
 
-fn topo_sort_user_functions<'a>(
+pub(crate) fn topo_sort_user_functions<'a>(
     funcs: Vec<&'a coordinator_catalog::UserFunctionDef>,
 ) -> Vec<&'a coordinator_catalog::UserFunctionDef> {
     let by_name: BTreeMap<String, &'a coordinator_catalog::UserFunctionDef> =

@@ -735,6 +735,49 @@ impl ObjectBackend {
     }
 
     /**
+     * Atomically create a new remote object with `PutMode::Create`, returning `Ok(true)` if
+     * the object was created or `Ok(false)` if an object already exists at `key`.
+     *
+     * Used for atomic manifest publication (`backup.json` / `cluster_backup.json`) so callers
+     * can map `Ok(false)` directly to `BACKUP_ALREADY_EXISTS` without inspecting error text.
+     *
+     * # Errors
+     *
+     * Returns `OBJECT_STORAGE_ERROR` on invalid keys or remote transport/permission failures.
+     */
+    pub fn put_atomic_create(&self, key: &str, data: Bytes) -> Result<bool> {
+        let obj_path = parse_key(key)?;
+        let len = data.len() as u64;
+        let store = Arc::clone(&self.store);
+        let metrics = Arc::clone(&self.metrics);
+        self.runtime.block_on(async move {
+            match store
+                .put_opts(
+                    &obj_path,
+                    PutPayload::from(data),
+                    PutOptions {
+                        mode: PutMode::Create,
+                        ..Default::default()
+                    },
+                )
+                .await
+            {
+                Ok(_) => {
+                    metrics.put_requests.fetch_add(1, Ordering::Relaxed);
+                    metrics.put_bytes.fetch_add(len, Ordering::Relaxed);
+                    metrics.has_failed.store(false, Ordering::Relaxed);
+                    Ok(true)
+                }
+                Err(object_store::Error::AlreadyExists { .. }) => Ok(false),
+                Err(err) => {
+                    metrics.has_failed.store(true, Ordering::Relaxed);
+                    Err(obj_err("PUT(Create)", key, err))
+                }
+            }
+        })
+    }
+
+    /**
      * Fetch object metadata (`HEAD`), returning `Ok(None)` when the key does not exist.
      *
      * # Errors
@@ -1102,6 +1145,23 @@ impl ObjectBackend {
             metrics.has_failed.store(false, Ordering::Relaxed);
             Ok(deleted)
         })
+    }
+
+    /**
+     * List up to `max_entries` objects under `prefix` and delete them in batches.
+     *
+     * # Errors
+     *
+     * Returns `SQL_LIMIT_EXCEEDED` if the prefix holds more than `max_entries` objects, or
+     * `OBJECT_STORAGE_ERROR` on remote list/delete failures.
+     */
+    pub fn delete_prefix(&self, prefix: &str, max_entries: usize) -> Result<usize> {
+        let entries = self.list_prefix(prefix, max_entries)?;
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        let keys: Vec<String> = entries.into_iter().map(|m| m.key).collect();
+        self.delete_batch(&keys)
     }
 }
 

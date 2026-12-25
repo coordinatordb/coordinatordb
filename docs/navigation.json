@@ -389,6 +389,7 @@
           "group": "Statements",
           "page": "sql/statements/overview",
           "pages": [
+            "sql/statements/backup-restore",
             "sql/statements/change-table",
             "sql/statements/create-database",
             "sql/statements/create-dictionary",

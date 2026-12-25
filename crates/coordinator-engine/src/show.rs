@@ -118,6 +118,7 @@ impl SqlEngine {
                 ),
                 Object::Database(_)
                 | Object::AsyncInsert(_)
+                | Object::Backup(_)
                 | Object::Connection(_)
                 | Object::Disk(_)
                 | Object::StorageCache(_)

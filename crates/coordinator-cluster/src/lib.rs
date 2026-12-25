@@ -8,6 +8,7 @@
  * `system.nodes` snapshots via [`coordinator_system::NodeSource`].
  */
 
+pub mod backup;
 pub mod coordinator;
 pub mod dag_executor;
 pub(crate) mod distributed_table;
@@ -24,6 +25,7 @@ pub mod topology;
 pub mod transport;
 pub(crate) mod worker_pool;
 
+pub use backup::{ClusterBackupState, ClusterRestoreState};
 pub use coordinator::{
     ClusterLogHook, ClusterLogLevel, MetastoreBridge, NodeCoordinator, StreamingInsertTarget,
     make_create_table_if_not_exists,
@@ -57,11 +59,13 @@ pub use topology::{
     SelfNodeConfig, Topology, TopologySnapshot,
 };
 pub use transport::{
-    CollectedResultStream, DagStageOutputTarget, DagStageScatterRequest, DagStageStreamRequest,
-    DistributedTxDecisionKind, LocalBlockStream, LocalDiskProbe, LocalExecutor,
-    MERGED_STREAM_CHANNEL_CAPACITY, MergedStreamItem, MultiShardStream, NodeStatusInfo,
-    NodeTransport, PendingBatch, RemoteInsertStream, RemoteResultStream, ShardFallbackOutcome,
-    ShardFallbackRequest, ShuffleInputSpec, ShuffleMode, ShufflePrepareRequest, ShufflePushSink,
+    ClusterBackupJobSpec, ClusterBackupMonitor, CollectedResultStream, DagStageOutputTarget,
+    DagStageScatterRequest, DagStageStreamRequest, DistributedTxDecisionKind, LocalBlockStream,
+    LocalDiskProbe, LocalExecutor, MERGED_STREAM_CHANNEL_CAPACITY, MergedStreamItem,
+    MultiShardStream, NodeStatusInfo, NodeTransport, PendingBatch, PendingShardStream,
+    RemoteInsertStream, RemoteResultStream, ShardBackupRequest, ShardBackupResult,
+    ShardFallbackOutcome, ShardFallbackRequest, ShardPoll, ShardRestoreRequest, ShardRestoreResult,
+    ShardSequenceState, ShuffleInputSpec, ShuffleMode, ShufflePrepareRequest, ShufflePushSink,
     StreamShardEvent, TimedRemoteStream, TxSavepointOp, collect_remote_stream,
     is_missing_object_error, is_transport_error,
 };

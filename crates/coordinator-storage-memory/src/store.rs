@@ -5,9 +5,10 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, Weak};
 use std::time::Duration;
 
+use coordinator_files::TxCommitLog;
 use coordinator_snapshot::SnapshotPins;
 use coordinator_storage::{OwnedLock, OwnedLockGuard};
 use coordinator_types::{DataType, Error, ErrorCode, Result};
@@ -234,6 +235,16 @@ impl MemTable {
     }
 
     fn publish_store_snapshot(&self, version: &Arc<Version>, logical_seq: u64, physical_seq: u64) {
+        self.publish_store_snapshot_at(version, logical_seq, physical_seq, None);
+    }
+
+    fn publish_store_snapshot_at(
+        &self,
+        version: &Arc<Version>,
+        logical_seq: u64,
+        physical_seq: u64,
+        commit_lsn: Option<u64>,
+    ) {
         let target = self
             .store
             .lock()
@@ -241,15 +252,27 @@ impl MemTable {
             .as_ref()
             .and_then(|(uuid, store)| store.upgrade().map(|s| (*uuid, s)));
         if let Some((uuid, store)) = target {
-            store.publish_snapshot([(
-                uuid,
-                CommittedEntry {
-                    version: Arc::clone(version),
-                    logical_seq,
-                    physical_seq,
-                },
-            )]);
+            store.publish_snapshot_at(
+                [(
+                    uuid,
+                    CommittedEntry {
+                        version: Arc::clone(version),
+                        logical_seq,
+                        physical_seq,
+                    },
+                )],
+                commit_lsn,
+            );
         }
+    }
+
+    fn store_tx_log(&self) -> Option<Arc<TxCommitLog>> {
+        self.store
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(|(_, store)| store.upgrade())
+            .and_then(|store| store.tx_log())
     }
 
     /** Attach the replication hook slot for this table's UUID. */
@@ -515,11 +538,20 @@ impl MemTable {
         if let Some(observer) = observer {
             observer.reached(name, Point::BeforePublish);
         }
+        let tx_log = self.store_tx_log();
+        let ram_guard = tx_log
+            .as_ref()
+            .filter(|log| log.oldest_active_snapshot_lsn().is_some())
+            .map(|log| log.begin_ram_publish());
+        let commit_lsn = ram_guard.as_ref().map(|g| g.commit_lsn());
         let version = Arc::new(prepared.version);
         self.change(name, |current| *current = Arc::clone(&version))?;
         state.sequence = sequence;
         state.logical_seq = next_logical;
-        self.publish_store_snapshot(&version, next_logical, sequence);
+        self.publish_store_snapshot_at(&version, next_logical, sequence, commit_lsn);
+        if let Some(guard) = ram_guard {
+            guard.publish();
+        }
         self.publish_constraint_snapshot(&version);
         if let (Some((table_id, slot)), Some(frame)) = (repl_target, repl_frame) {
             let _ = slot.emit_memory_frame(table_id, sequence, frame);
@@ -708,6 +740,113 @@ impl MemTable {
         table
     }
 
+    /**
+     * Atomically replace this table's version and optional persistence handle during online
+     * backup restore (`Create` / `Replace`).
+     *
+     * Runs `validate` and `install_file` inside the table's commit locks (after acquiring any
+     * constraint writer gate) so concurrent writers cannot interleave between validation and
+     * publication, while existing readers continue reading their prior `Arc<Version>`.
+     */
+    pub(crate) fn replace_for_restore(
+        &self,
+        name: &str,
+        mut version: Version,
+        base_commit: u64,
+        validate: impl FnOnce(&Version) -> Result<()>,
+        install_file: impl FnOnce(u64) -> Result<Option<Persistence>>,
+    ) -> Result<Arc<Version>> {
+        let _gate = self.write_gate();
+        let _tx_lock = self.lock_tx_commit();
+        let mut state = self.lock_commit();
+        self.check_live(name)?;
+
+        let mut blocks = crate::version::BlockList::default();
+        for block in version.blocks.iter() {
+            let schema = self.schema(&block.block.schema.names, &block.block.schema.types);
+            let mut block = block.clone();
+            if !Arc::ptr_eq(&schema, &block.block.schema) {
+                block.block = Arc::new(Block::of_shared(
+                    block.id(),
+                    schema,
+                    block.block.columns.clone(),
+                ));
+            }
+            blocks.push(block);
+        }
+        version.blocks = blocks;
+
+        validate(&version)?;
+
+        let next_sequence = state.sequence.max(base_commit).saturating_add(1);
+        let new_persistence = install_file(next_sequence)?;
+
+        let tx_log = self.store_tx_log();
+        let ram_guard = tx_log
+            .as_ref()
+            .filter(|log| log.oldest_active_snapshot_lsn().is_some())
+            .map(|log| log.begin_ram_publish());
+        let commit_lsn = ram_guard.as_ref().map(|g| g.commit_lsn());
+
+        let published = Arc::new(version);
+        *self.locked() = Arc::clone(&published);
+        state.sequence = next_sequence;
+        state.logical_seq = state.logical_seq.saturating_add(1);
+        if let Some(persistence) = new_persistence {
+            state.persistence = Some(persistence);
+        }
+        let logical_seq = state.logical_seq;
+        self.publish_store_snapshot_at(&published, logical_seq, next_sequence, commit_lsn);
+        if let Some(guard) = ram_guard {
+            guard.publish();
+        }
+        self.publish_constraint_snapshot(&published);
+        Ok(published)
+    }
+
+    /**
+     * Atomically append restored blocks into this table (`RestoreTableMode::Append`),
+     * validating constraints inside the commit lock before durably appending the journal frame.
+     */
+    pub(crate) fn append_for_restore(
+        &self,
+        name: &str,
+        restored: &Version,
+        validate: impl FnOnce(&Version) -> Result<()>,
+    ) -> Result<(Vec<crate::block::BlockRef>, Arc<Version>)> {
+        let mut added = Vec::new();
+        let ((), published) = self.commit(name, &None, |base| {
+            let mut next = base.clone();
+            let mut change = VersionChange::new(base);
+            for src in restored.blocks.iter() {
+                let id = next.next_block;
+                next.next_block = next
+                    .next_block
+                    .checked_add(1)
+                    .ok_or_else(|| Error::internal("Memory block id space exhausted"))?;
+                let schema = self.schema(&src.block.schema.names, &src.block.schema.types);
+                let block = Block::of_shared(id, schema, src.block.columns.clone());
+                let block_ref = crate::block::BlockRef {
+                    block: Arc::new(block),
+                    removed: src.removed.clone(),
+                    deleted: src.deleted,
+                };
+                next.blocks.push(block_ref.clone());
+                change.adds.push(block_ref.clone());
+                added.push(block_ref);
+            }
+            next.recount()?;
+            change.next_block = next.next_block;
+            validate(&next)?;
+            Ok(Prepared {
+                version: next,
+                change,
+                value: (),
+            })
+        })?;
+        Ok((added, published))
+    }
+
     /** Reset a newly created table and attach its optional durable writer. */
     fn created(&self, persistence: Option<Persistence>) {
         *self.locked() = Arc::new(Version::default());
@@ -730,6 +869,10 @@ pub struct MemoryStore {
     tables: Mutex<HashMap<u128, Arc<MemTable>>>,
     /** Atomically replaced on every single-table or multi-table commit for MVCC Snapshot Isolation. */
     snapshot: RwLock<Arc<BTreeMap<u128, CommittedEntry>>>,
+    /** Optional per-database transaction commit log for cross-engine `snapshot_lsn` pinning. */
+    tx_log: OnceLock<Arc<TxCommitLog>>,
+    /** Point-in-time snapshots keyed by commit LSN; empty whenever no LSN snapshot is pinned. */
+    lsn_history: RwLock<BTreeMap<u64, Arc<BTreeMap<u128, CommittedEntry>>>>,
 }
 
 impl MemoryStore {
@@ -737,22 +880,107 @@ impl MemoryStore {
         self.tables.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /** Bind this database's [`TxCommitLog`] once so commits preserve LSN history while pinned. */
+    pub(crate) fn bind_tx_log(&self, tx_log: Arc<TxCommitLog>) {
+        let _ = self.tx_log.set(tx_log);
+    }
+
+    pub(crate) fn tx_log(&self) -> Option<Arc<TxCommitLog>> {
+        self.tx_log.get().cloned()
+    }
+
     /** Return an immutable MVCC snapshot of every committed Memory table in this database. */
     pub fn snapshot(&self) -> Arc<BTreeMap<u128, CommittedEntry>> {
         Arc::clone(&self.snapshot.read().unwrap_or_else(PoisonError::into_inner))
     }
 
+    /**
+     * Return the committed snapshot entry of `table_id` as of `snapshot_lsn`.
+     *
+     * When a global [`TxCommitLog`] snapshot pin was held at `snapshot_lsn`, concurrent commits
+     * with `commit_lsn > snapshot_lsn` are excluded; otherwise falls back to the current committed
+     * entry in O(1) without blocking writers.
+     */
+    pub(crate) fn snapshot_at_lsn(
+        &self,
+        table_id: u128,
+        snapshot_lsn: u64,
+    ) -> Option<CommittedEntry> {
+        {
+            let history = self
+                .lsn_history
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !history.is_empty()
+                && let Some((_, snap)) = history.range(..=snapshot_lsn).next_back()
+            {
+                return snap.get(&table_id).cloned();
+            }
+        }
+        if let Some(entry) = self
+            .snapshot
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&table_id)
+            .cloned()
+        {
+            return Some(entry);
+        }
+        self.existing(table_id).map(|t| t.committed_entry())
+    }
+
     /** Atomically publish committed entries into the shared MVCC snapshot map. */
     pub fn publish_snapshot(&self, updates: impl IntoIterator<Item = (u128, CommittedEntry)>) {
+        self.publish_snapshot_at(updates, None);
+    }
+
+    pub(crate) fn publish_snapshot_at(
+        &self,
+        updates: impl IntoIterator<Item = (u128, CommittedEntry)>,
+        commit_lsn: Option<u64>,
+    ) {
         let mut guard = self
             .snapshot
             .write()
             .unwrap_or_else(PoisonError::into_inner);
+        let prev = Arc::clone(&*guard);
         let mut next = (**guard).clone();
         for (uuid, entry) in updates {
             next.insert(uuid, entry);
         }
-        *guard = Arc::new(next);
+        let published = Arc::new(next);
+        *guard = Arc::clone(&published);
+
+        let oldest_active = self
+            .tx_log
+            .get()
+            .and_then(|log| log.oldest_active_snapshot_lsn());
+        if let Some(oldest) = oldest_active {
+            let mut history = self
+                .lsn_history
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            if history.range(..=oldest).next_back().is_none() {
+                history.insert(0, prev);
+            }
+            let lsn = commit_lsn.unwrap_or_else(|| {
+                let visible = self.tx_log.get().map_or(0, |log| log.visible_lsn());
+                let prev_max = history.keys().next_back().copied().unwrap_or(0);
+                visible.max(prev_max).max(oldest).saturating_add(1)
+            });
+            history.insert(lsn, published);
+            if let Some(&floor) = history.range(..=oldest).next_back().map(|(k, _)| k) {
+                history.retain(|&k, _| k >= floor);
+            }
+        } else {
+            let mut history = self
+                .lsn_history
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !history.is_empty() {
+                history.clear();
+            }
+        }
     }
 
     /** Remove a retired table UUID from the shared MVCC snapshot map. */

@@ -8,7 +8,7 @@ navigation:
 
 # System Tables and Metadata
 
-CoordinatorDB exposes live metadata and server state through 25 read-only virtual tables plus two persistent `MergeColumns` log tables (`system.client_history` and `system.query_log`) in the `system` database.
+CoordinatorDB exposes live metadata and server state through 26 read-only virtual tables plus two persistent `MergeColumns` log tables (`system.client_history` and `system.query_log`) in the `system` database.
 
 ## Examples
 
@@ -105,6 +105,7 @@ LIMIT 4;
 | Table | Purpose |
 | --- | --- |
 | `system.async_inserts` | Active `Collecting`/`Flushing` async insert buckets and recent `Completed`/`Failed` flush history. |
+| `system.backups` | Live online SQL `BACKUP` and `RESTORE` jobs (progress, `files_copied`/`files_reused`, `pinned_bytes`, status) and recent completion history (scoped to current user without `<system>` privilege). |
 | `system.running_queries` | Currently executing queries, elapsed time, memory use, and progress. |
 | `system.transactions` | Open local explicit transactions, access modes, and savepoints. |
 | `system.distributed_transactions` | Active cluster-wide 2PC transactions, coordinators, participants, states, and savepoints. |

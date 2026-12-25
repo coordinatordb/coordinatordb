@@ -140,14 +140,14 @@ pub trait MetastoreBridge: Send + Sync {
 
 /** Shared cluster coordinator owned by one `coordinatordb serve` process. */
 pub struct NodeCoordinator {
-    topology: Arc<Topology>,
-    config: ClusterConfig,
+    pub(crate) topology: Arc<Topology>,
+    pub(crate) config: ClusterConfig,
     placement: Box<dyn PlacementPolicy>,
-    transport: Arc<dyn NodeTransport>,
+    pub(crate) transport: Arc<dyn NodeTransport>,
     disk_probe: Arc<dyn LocalDiskProbe>,
     exchange_hub: Arc<ExchangeHub>,
     dtx_manager: Arc<DistributedTxManager>,
-    log_hook: ClusterLogHook,
+    pub(crate) log_hook: ClusterLogHook,
     local_repl_probe: RwLock<Option<LocalReplicationProbe>>,
     epoch_fence_hook: RwLock<Option<EpochFenceHook>>,
     metastore: RwLock<Option<Arc<dyn MetastoreBridge>>>,
@@ -1293,6 +1293,15 @@ impl NodeCoordinator {
                 RoutePlan::InsertObjectCluster { call, insert } => {
                     self.run_insert_object_cluster(local, &current_db, &call, &insert, settings)
                 }
+                RoutePlan::BackupCluster(backup) => {
+                    self.run_backup_cluster(local, &current_db, &backup)
+                }
+                RoutePlan::RestoreCluster(restore) => {
+                    self.run_restore_cluster(local, &current_db, &restore)
+                }
+                RoutePlan::KillBackup { id_expr } => {
+                    self.run_kill_backup(local, &id_expr, stmt_sql, settings)
+                }
             };
             match stmt_res {
                 Ok(res) => last_result = res,
@@ -1522,6 +1531,15 @@ impl NodeCoordinator {
                 .map(|res| Box::new(ChunkedResultStream::new(res)) as Box<dyn LocalBlockStream>),
             RoutePlan::InsertObjectCluster { call, insert } => self
                 .run_insert_object_cluster(local, &current_db, &call, &insert, settings)
+                .map(|res| Box::new(ChunkedResultStream::new(res)) as Box<dyn LocalBlockStream>),
+            RoutePlan::BackupCluster(backup) => self
+                .run_backup_cluster(local, &current_db, &backup)
+                .map(|res| Box::new(ChunkedResultStream::new(res)) as Box<dyn LocalBlockStream>),
+            RoutePlan::RestoreCluster(restore) => self
+                .run_restore_cluster(local, &current_db, &restore)
+                .map(|res| Box::new(ChunkedResultStream::new(res)) as Box<dyn LocalBlockStream>),
+            RoutePlan::KillBackup { id_expr } => self
+                .run_kill_backup(local, &id_expr, stmt_sql, settings)
                 .map(|res| Box::new(ChunkedResultStream::new(res)) as Box<dyn LocalBlockStream>),
         };
         match stream_res {
@@ -4431,9 +4449,12 @@ fn is_dtx_control_stmt(stmt: &Statement) -> bool {
 
 fn is_forbidden_in_dtx(stmt: &Statement) -> bool {
     match stmt {
-        Statement::Optimize { .. } | Statement::System { .. } | Statement::KillMutation { .. } => {
-            true
-        }
+        Statement::Optimize { .. }
+        | Statement::System { .. }
+        | Statement::KillMutation { .. }
+        | Statement::Backup(_)
+        | Statement::Restore(_)
+        | Statement::KillBackup { .. } => true,
         Statement::ChangeTable(alter) => alter.commands.iter().any(|cmd| {
             cmd.is_partition_command()
                 || matches!(

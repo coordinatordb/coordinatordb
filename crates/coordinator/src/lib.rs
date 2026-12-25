@@ -26,27 +26,37 @@
  */
 
 pub use coordinator_engine::{
-    AsyncInsertConfig, AsyncInsertFlushStats, AsyncInsertMetricsSnapshot, BootstrapCatalogExport,
-    BootstrapSequenceInfo, BootstrapTableInfo, ClientHistoryConfig, ClientInfo,
-    ClusterMetricsSnapshot, ClusterStats, ConnectionSource, DEFAULT_ASYNC_INSERT_HISTORY_SIZE,
-    DEFAULT_ASYNC_INSERT_MAX_CONCURRENT_FLUSHES, DEFAULT_ASYNC_INSERT_MAX_QUEUE_MEMORY,
-    DEFAULT_DAG_BROADCAST_THRESHOLD_BYTES, DEFAULT_QUERY_LOG_FLUSH_BATCH_SIZE,
-    DEFAULT_QUERY_LOG_FLUSH_INTERVAL_MS, DEFAULT_QUERY_LOG_MAX_BUFFER_ROWS,
-    DEFAULT_QUERY_LOG_MAX_QUERY_TEXT_BYTES, DEFAULT_QUERY_LOG_MIN_DURATION_MS,
-    DEFAULT_QUERY_LOG_TTL_DAYS, DagGroupByMode, DagJoinMode, DagPlanConfig, DagStage,
-    DistributedDag, DistributedTableProvider, DistributedTransactionSource, EngineCacheStats,
-    EngineConfig, ExchangeRouting, ExchangeSource, GatherSortKey, INTERFACE_HTTP, INTERFACE_TCP,
-    MAX_ASYNC_INSERT_CONCURRENT_FLUSHES, MAX_CLIENT_HISTORY_ENTRIES,
-    MIN_CLIENT_HISTORY_FLUSH_INTERVAL_MS, MIN_QUERY_LOG_FLUSH_INTERVAL_MS,
-    MaintenanceMetricsSnapshot, MemoryMetricsSnapshot, MetastoreAdmin, MetastoreSource,
-    MvRefreshMetricsSnapshot, NodeSource, ObjectConnectionRegistry, ObjectStorageKind,
-    OutputChannel, PlannerSettings, Privilege, ProcessMetrics, QUERY_DURATION_BUCKETS_SEC,
-    QUERY_LOG_TABLE, QUERY_SETTINGS, QueryCancellation, QueryCountKey, QueryHistogramSnapshot,
-    QueryId, QueryLogConfig, QueryMetricsSnapshot, QueryStream, ReplicationAdmin,
-    ReplicationBootstrapMode, ReplicationSource, RunningQueriesSnapshot, ScheduledHandle,
-    SelectAccess, ServerContext, SpillBytesSnapshot, StageInput, StageOutput, StagePlacement,
-    StatementPrefix, StorageMetricsSnapshot, StreamBatch, StreamBlock, StreamMetadata,
-    SystemConnection, SystemDistributedTransaction, SystemLogBufferSnapshot,
+    AsyncInsertConfig, AsyncInsertFlushStats, AsyncInsertMetricsSnapshot, BACKUP_MANIFEST_FILE,
+    BACKUP_MANIFEST_VERSION, BackupCatalogManifest, BackupCompression, BackupDatabaseEntry,
+    BackupDestination, BackupDestinationLock, BackupDictionaryEntry, BackupFileEntry,
+    BackupFileStorage, BackupFunctionEntry, BackupInlineFileEntry, BackupJobHandle, BackupJobPhase,
+    BackupJobRegistration, BackupManifest, BackupMaterializedViewEntry, BackupOperation,
+    BackupProcedureEntry, BackupRegistry, BackupScopeManifest, BackupSequenceEntry, BackupSettings,
+    BackupSnapshotFileEntry, BackupState, BackupStatement, BackupStatsManifest, BackupTableEntry,
+    BackupTriggerEntry, BackupUnitEntry, BackupViewEntry, BackupsConfig, BootstrapCatalogExport,
+    BootstrapSequenceInfo, BootstrapTableInfo, CLUSTER_BACKUP_FORMAT, CLUSTER_MANIFEST_FILE,
+    ClientHistoryConfig, ClientInfo, ClusterBackupHandle, ClusterBackupManifest,
+    ClusterMetricsSnapshot, ClusterShardManifestEntry, ClusterStats, ConnectionSource,
+    DEFAULT_ASYNC_INSERT_HISTORY_SIZE, DEFAULT_ASYNC_INSERT_MAX_CONCURRENT_FLUSHES,
+    DEFAULT_ASYNC_INSERT_MAX_QUEUE_MEMORY, DEFAULT_DAG_BROADCAST_THRESHOLD_BYTES,
+    DEFAULT_QUERY_LOG_FLUSH_BATCH_SIZE, DEFAULT_QUERY_LOG_FLUSH_INTERVAL_MS,
+    DEFAULT_QUERY_LOG_MAX_BUFFER_ROWS, DEFAULT_QUERY_LOG_MAX_QUERY_TEXT_BYTES,
+    DEFAULT_QUERY_LOG_MIN_DURATION_MS, DEFAULT_QUERY_LOG_TTL_DAYS, DagGroupByMode, DagJoinMode,
+    DagPlanConfig, DagStage, DistributedDag, DistributedTableProvider,
+    DistributedTransactionSource, EngineCacheStats, EngineConfig, ExchangeRouting, ExchangeSource,
+    GatherSortKey, INTERFACE_HTTP, INTERFACE_TCP, MAX_ASYNC_INSERT_CONCURRENT_FLUSHES,
+    MAX_CLIENT_HISTORY_ENTRIES, MIN_CLIENT_HISTORY_FLUSH_INTERVAL_MS,
+    MIN_QUERY_LOG_FLUSH_INTERVAL_MS, MaintenanceMetricsSnapshot, MemoryMetricsSnapshot,
+    MetastoreAdmin, MetastoreSource, MvRefreshMetricsSnapshot, NodeSource, ONLINE_BACKUP_FORMAT,
+    ObjectConnectionRegistry, ObjectStorageKind, OutputChannel, PlannerSettings, Privilege,
+    ProcessMetrics, QUERY_DURATION_BUCKETS_SEC, QUERY_LOG_TABLE, QUERY_SETTINGS, QueryCancellation,
+    QueryCountKey, QueryHistogramSnapshot, QueryId, QueryLogConfig, QueryMetricsSnapshot,
+    QueryStream, ReplicationAdmin, ReplicationBootstrapMode, ReplicationSource,
+    RestoreConflictMode, RestorePhase, RestoreSettings, RestoreStatement, RunningQueriesSnapshot,
+    ScheduledHandle, SelectAccess, ServerContext, ShardBackupOptions, ShardBackupReport,
+    ShardRestoreOptions, ShardRestoreReport, SpillBytesSnapshot, StageInput, StageOutput,
+    StagePlacement, StatementPrefix, StorageMetricsSnapshot, StreamBatch, StreamBlock,
+    StreamMetadata, SystemConnection, SystemDistributedTransaction, SystemLogBufferSnapshot,
     SystemLogMetricsSnapshot, SystemMetastore, SystemNode, SystemReplicationStatus, TableDef,
     TableStatsSnapshot, TableStorageMetric, TransactionMetricsSnapshot, format_distributed_dag,
     format_options_with_settings, hostname, is_query_setting, open_file_limit, parse_query_setting,
@@ -994,5 +1004,75 @@ impl Connection {
         args: &[coordinator_engine::TableFunctionArg],
     ) -> Result<Vec<(String, u64)>> {
         self.engine.list_cluster_object_keys(kind, args)
+    }
+
+    /** Execute a shard-local online backup into `<dest>/<opts.subpath>` (cluster Stage 3 hook). */
+    pub fn execute_shard_backup(
+        &mut self,
+        stmt: &BackupStatement,
+        opts: &ShardBackupOptions,
+    ) -> Result<ShardBackupReport> {
+        self.engine.execute_shard_backup(stmt, opts)
+    }
+
+    /** Execute a shard-local online restore from one or more slice subpaths (cluster Stage 3 hook). */
+    pub fn execute_shard_restore(
+        &mut self,
+        stmt: &RestoreStatement,
+        opts: &ShardRestoreOptions,
+    ) -> Result<ShardRestoreReport> {
+        self.engine.execute_shard_restore(stmt, opts)
+    }
+
+    /** Cancel a local backup/restore job by ID unconditionally (cluster Stage 3 hook). */
+    pub fn kill_local_backup(&self, backup_id: &str) -> Result<bool> {
+        self.engine.kill_local_backup(backup_id)
+    }
+
+    /** Acquire an exclusive root `.backup.lock` at `dest` for a cluster backup job. */
+    pub fn backup_acquire_lock(&self, dest: &BackupDestination) -> Result<BackupDestinationLock> {
+        self.engine.backup_acquire_lock(dest)
+    }
+
+    /** Atomically publish a coordinator-level manifest file (e.g. `cluster_backup.json`). */
+    pub fn backup_write_manifest(
+        &self,
+        dest: &BackupDestination,
+        rel_path: &str,
+        bytes: &[u8],
+    ) -> Result<()> {
+        self.engine.backup_write_manifest(dest, rel_path, bytes)
+    }
+
+    /** Read a backup manifest file from `dest`, returning `Ok(None)` if absent. */
+    pub fn backup_read_manifest(
+        &self,
+        dest: &BackupDestination,
+        rel_path: &str,
+    ) -> Result<Option<Vec<u8>>> {
+        self.engine.backup_read_manifest(dest, rel_path)
+    }
+
+    /** Best-effort removal of a relative prefix under `dest` (cluster abort cleanup). */
+    pub fn backup_remove_prefix(&self, dest: &BackupDestination, rel_prefix: &str) -> Result<()> {
+        self.engine.backup_remove_prefix(dest, rel_prefix)
+    }
+
+    /** Register a coordinator-level distributed backup/restore job in `system.backups`. */
+    pub fn register_cluster_backup_job(
+        &self,
+        reg: BackupJobRegistration,
+    ) -> Result<ClusterBackupHandle> {
+        self.engine.register_cluster_backup_job(reg)
+    }
+
+    /** Return the authenticated username bound to this SQL session. */
+    pub fn current_user(&self) -> &str {
+        self.engine.current_user()
+    }
+
+    /** Return whether this session user holds `Privilege::System` on `system.*`. */
+    pub fn has_system_privilege(&self) -> bool {
+        self.engine.has_system_privilege()
     }
 }

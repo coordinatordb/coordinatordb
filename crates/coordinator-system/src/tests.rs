@@ -175,6 +175,7 @@ struct CountingContext<'c> {
     sizes: RefCell<Vec<String>>,
     connections: Vec<crate::SystemConnection>,
     async_inserts: Vec<crate::SystemAsyncInsert>,
+    backups: Vec<crate::SystemBackup>,
     disks: Vec<crate::SystemDisk>,
     errors: Vec<coordinator_types::SystemError>,
     nodes: Vec<crate::SystemNode>,
@@ -205,6 +206,27 @@ impl<'c> CountingContext<'c> {
                 flush_duration_ms: 12,
                 error_code: 0,
                 error_message: String::new(),
+            }],
+            backups: vec![crate::SystemBackup {
+                id: "backup-001".into(),
+                operation: "BACKUP".into(),
+                status: "completed".into(),
+                target_scope: "TABLE default.events".into(),
+                destination: "File('/backups/b1')".into(),
+                started_at_ms: 1_700_000_000_000,
+                finished_at_ms: Some(1_700_000_001_500),
+                files_total: 10,
+                files_copied: 7,
+                files_reused: 3,
+                bytes_total: 4096,
+                bytes_written: 3072,
+                pinned_bytes: 0,
+                progress_pct: 100.0,
+                base_backup: Some("File('/backups/b0')".into()),
+                error_code: 0,
+                error_message: String::new(),
+                user_name: "default".into(),
+                is_cluster: false,
             }],
             disks: vec![crate::SystemDisk {
                 name: "default".into(),
@@ -284,6 +306,9 @@ impl<'c> SystemContext<'c> for CountingContext<'c> {
     }
     fn async_inserts(&self) -> Vec<crate::SystemAsyncInsert> {
         self.async_inserts.clone()
+    }
+    fn backups(&self) -> Vec<crate::SystemBackup> {
+        self.backups.clone()
     }
     fn nodes(&self) -> Vec<crate::SystemNode> {
         self.nodes.clone()
@@ -436,6 +461,7 @@ fn schemas_parse_and_aliases_resolve() {
         names,
         [
             "async_inserts",
+            "backups",
             "client_connections",
             "column_catalog",
             "data_formats",
@@ -466,8 +492,8 @@ fn schemas_parse_and_aliases_resolve() {
     assert_eq!(
         widths,
         [
-            15, 14, 26, 17, 70, 9, 9, 11, 14, 13, 22, 3, 6, 14, 48, 16, 3, 16, 14, 14, 15, 44, 18,
-            10, 11
+            15, 19, 14, 26, 17, 70, 9, 9, 11, 14, 13, 22, 3, 6, 14, 48, 16, 3, 16, 14, 14, 15, 44,
+            18, 10, 11
         ]
     );
     for t in all() {
@@ -649,6 +675,7 @@ fn objects_come_by_database_then_name() {
         ("default", "t2"),
         ("default", "v"),
         ("system", "async_inserts"),
+        ("system", "backups"),
         ("system", "client_connections"),
         ("system", "column_catalog"),
         ("system", "data_formats"),
@@ -1119,4 +1146,42 @@ fn async_inserts_expose_snapshot_columns() {
             Value::string(""),
         ]]
     );
+}
+
+#[test]
+fn backups_expose_snapshot_columns_and_id_filter() {
+    let catalog = wide_catalog(0);
+    let ctx = CountingContext::new(&catalog);
+    let full = scan(&ctx, "backups", &SystemFilter::all(), None);
+    assert_eq!(
+        full,
+        [vec![
+            Value::string("backup-001"),
+            Value::string("BACKUP"),
+            Value::string("completed"),
+            Value::string("TABLE default.events"),
+            Value::string("File('/backups/b1')"),
+            Value::Int64(1_700_000_000_000),
+            Value::Int64(1_700_000_001_500),
+            Value::UInt64(10),
+            Value::UInt64(7),
+            Value::UInt64(3),
+            Value::UInt64(4096),
+            Value::UInt64(3072),
+            Value::UInt64(0),
+            Value::Float64(100.0),
+            Value::string("File('/backups/b0')"),
+            Value::UInt64(0),
+            Value::string(""),
+            Value::string("default"),
+            Value::UInt64(0),
+        ]]
+    );
+
+    let id_col = position("backups", "id");
+    assert_eq!(
+        scan(&ctx, "backups", &filter(&[(id_col, &["backup-001"])]), None),
+        full
+    );
+    assert!(scan(&ctx, "backups", &filter(&[(id_col, &["missing"])]), None).is_empty());
 }

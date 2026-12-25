@@ -9,9 +9,10 @@ use coordinator_catalog::TableDef;
 use coordinator_columns::{Block, BlockSchema, NullKeyPolicy, WireCompression};
 use coordinator_files::DiskSpace;
 use coordinator_plan::{ClusterStats, DagPlanConfig, DistributedDag};
-use coordinator_sql::Setting;
+use coordinator_sql::{BackupDestination, Setting};
 use coordinator_storage::{DistributedTableProvider, ExchangeSource, TableStatsSnapshot};
 use coordinator_types::{Collation, DataType, Error, ErrorCode, QueryParams, QueryResult};
+use serde::{Deserialize, Serialize};
 use std::sync::{Arc, mpsc};
 
 /** Savepoint action forwarded across distributed transaction participants. */
@@ -333,6 +334,201 @@ pub trait ShufflePushSink: Send {
 
     /** Send `REQUEST_SHUFFLE_EOF` and return the connection to the pool. */
     fn finish(self: Box<Self>) -> Result<(), Error>;
+}
+
+/**
+ * Per-shard online backup RPC request (`REQUEST_BACKUP_SHARD`) sent by a cluster
+ * coordinator so each primary shard writes directly to `<dest>/<subpath>`.
+ */
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShardBackupRequest {
+    /** Cluster-wide backup job identifier shared across all shards. */
+    pub backup_id: String,
+    /** Minimum Raft metastore `catalog_version` the shard must apply before pinning. */
+    pub catalog_version: u64,
+    /** Logical shard identifier (`local_shard_id` or `RemoteShard::id`). */
+    pub shard_id: String,
+    /** Relative destination subpath assigned to this shard (e.g. `shards/shard-1`). */
+    pub subpath: String,
+    /** Optional relative subpath under `base_backup` for incremental shard backup. */
+    pub base_subpath: Option<String>,
+    /** Coordinator session's current database name. */
+    pub current_db: String,
+    /** Canonical `BACKUP ... TO <dest> [SETTINGS ...]` SQL without `async`/`id`. */
+    pub canonical_sql: String,
+}
+
+impl std::fmt::Debug for ShardBackupRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShardBackupRequest")
+            .field("backup_id", &self.backup_id)
+            .field("catalog_version", &self.catalog_version)
+            .field("shard_id", &self.shard_id)
+            .field("subpath", &self.subpath)
+            .field("base_subpath", &self.base_subpath)
+            .field("current_db", &self.current_db)
+            .field(
+                "canonical_sql",
+                &coordinator_sql::redact_sql_secrets(&self.canonical_sql),
+            )
+            .finish()
+    }
+}
+
+/** Point-in-time sequence state reported by one shard for cluster manifest aggregation. */
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShardSequenceState {
+    pub database: String,
+    pub name: String,
+    pub uuid: String,
+    pub owned: bool,
+    #[serde(default)]
+    pub owned_by_table: Option<String>,
+    #[serde(default)]
+    pub owned_by_column: Option<String>,
+    pub create_sql: String,
+    pub last_value: i128,
+    pub is_called: bool,
+    pub generation: u64,
+}
+
+/** Completion summary returned by a shard after executing `REQUEST_BACKUP_SHARD`. */
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShardBackupResult {
+    pub backup_id: String,
+    pub snapshot_lsn: u64,
+    pub files_total: u64,
+    pub files_copied: u64,
+    pub files_reused: u64,
+    pub bytes_total: u64,
+    pub bytes_written: u64,
+    #[serde(default)]
+    pub sequences: Vec<ShardSequenceState>,
+}
+
+/**
+ * Per-shard online restore RPC request (`REQUEST_RESTORE_SHARD`) sent by a cluster
+ * coordinator after linearizing catalog DDL across the cluster.
+ */
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShardRestoreRequest {
+    /** Cluster-wide restore job identifier shared across all shards. */
+    pub restore_id: String,
+    /** Minimum Raft metastore `catalog_version` containing the restored DDL. */
+    pub catalog_version: u64,
+    /** Logical shard identifier receiving this restore work. */
+    pub shard_id: String,
+    /** Ordered backup slice subpaths to restore (`""` for single-node backup root). */
+    pub subpaths: Vec<String>,
+    /** Whether to skip catalog DDL (already applied cluster-wide via Raft metastore). */
+    pub skip_ddl: bool,
+    /** Coordinator session's current database name. */
+    pub current_db: String,
+    /** Canonical `RESTORE ... FROM <dest> [SETTINGS ...]` SQL without `async`/`id`. */
+    pub canonical_sql: String,
+}
+
+impl std::fmt::Debug for ShardRestoreRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShardRestoreRequest")
+            .field("restore_id", &self.restore_id)
+            .field("catalog_version", &self.catalog_version)
+            .field("shard_id", &self.shard_id)
+            .field("subpaths", &self.subpaths)
+            .field("skip_ddl", &self.skip_ddl)
+            .field("current_db", &self.current_db)
+            .field(
+                "canonical_sql",
+                &coordinator_sql::redact_sql_secrets(&self.canonical_sql),
+            )
+            .finish()
+    }
+}
+
+/** Completion summary returned by a shard after executing `REQUEST_RESTORE_SHARD`. */
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShardRestoreResult {
+    pub restore_id: String,
+    pub files_copied: u64,
+    pub bytes_written: u64,
+}
+
+/** Registration descriptor for one coordinator-level cluster backup/restore job. */
+#[derive(Debug, Clone)]
+pub struct ClusterBackupJobSpec {
+    pub id: String,
+    pub is_restore: bool,
+    pub target_scope: String,
+    pub destination: String,
+    pub base_backup: Option<String>,
+    pub user_name: String,
+}
+
+/**
+ * Live monitor handle updating coordinator-side `system.backups` (`is_cluster = true`)
+ * and exposing cooperative `KILL BACKUP` cancellation to the cluster orchestrator.
+ */
+pub trait ClusterBackupMonitor: Send + Sync {
+    /** Whether `KILL BACKUP` has requested cancellation of this cluster job. */
+    fn is_cancelled(&self) -> bool;
+
+    /** Request cooperative cancellation (used when a remote shard fails while local shard runs). */
+    fn request_cancel(&self) {}
+
+    /** Update aggregate planned file and byte totals. */
+    fn set_totals(&self, files_total: u64, bytes_total: u64);
+
+    /** Record incremental copied/reused file and byte progress from completed shards. */
+    fn add_progress(&self, files_copied: u64, files_reused: u64, bytes_written: u64);
+
+    /** Mark the cluster job completed and archive it in `system.backups`. */
+    fn complete(&self);
+
+    /** Mark the cluster job failed or cancelled and archive it in `system.backups`. */
+    fn fail(&self, error: &Error);
+}
+
+/** Explicit poll state returned by [`PendingShardStream::next_timeout`]. */
+#[derive(Debug)]
+pub enum ShardPoll<T> {
+    /** Shard at index `0` finished with outcome `1`. */
+    Item(usize, T),
+    /** No shard finished within the poll timeout; callers may check cancellation flags. */
+    Timeout,
+    /** Every shard in this batch has delivered its completion result. */
+    Closed,
+}
+
+/**
+ * Streaming completion handle for concurrent per-shard backup/restore RPCs so the cluster
+ * coordinator can observe each shard's outcome immediately as it finishes and cancel siblings
+ * on the first error without waiting for slow shards.
+ */
+pub trait PendingShardStream<T>: Send {
+    /** Wait up to `timeout` for the next shard completion. */
+    fn next_timeout(&mut self, timeout: std::time::Duration) -> ShardPoll<T>;
+}
+
+/** Channel-backed [`PendingShardStream`] driven by either `ClusterWorkerPool` or Tokio `JoinSet`. */
+pub struct ChannelShardStream<T> {
+    rx: mpsc::Receiver<(usize, T)>,
+}
+
+impl<T: Send> ChannelShardStream<T> {
+    /** Construct a [`ChannelShardStream`] receiving `(shard_index, outcome)` pairs. */
+    pub fn new(rx: mpsc::Receiver<(usize, T)>) -> Self {
+        Self { rx }
+    }
+}
+
+impl<T: Send> PendingShardStream<T> for ChannelShardStream<T> {
+    fn next_timeout(&mut self, timeout: std::time::Duration) -> ShardPoll<T> {
+        match self.rx.recv_timeout(timeout) {
+            Ok((idx, item)) => ShardPoll::Item(idx, item),
+            Err(mpsc::RecvTimeoutError::Timeout) => ShardPoll::Timeout,
+            Err(mpsc::RecvTimeoutError::Disconnected) => ShardPoll::Closed,
+        }
+    }
 }
 
 /**
@@ -726,6 +922,116 @@ pub trait NodeTransport: Send + Sync + 'static {
     ) -> Box<dyn PendingBatch<Result<(), Error>>> {
         let transport = self;
         ClusterWorkerPool::global().run_batch(targets, move |ep| transport.tx_abort(&ep, gtx_id))
+    }
+
+    /** Execute a shard-local online backup RPC on `endpoint` (`REQUEST_BACKUP_SHARD`). */
+    fn backup_shard(
+        &self,
+        _endpoint: &NodeEndpoint,
+        _req: &ShardBackupRequest,
+    ) -> Result<ShardBackupResult, Error> {
+        Err(Error::new(
+            ErrorCode::UnsupportedFeature,
+            "distributed backup shard RPC is not supported by this transport",
+        ))
+    }
+
+    /** Execute a shard-local online restore RPC on `endpoint` (`REQUEST_RESTORE_SHARD`). */
+    fn restore_shard(
+        &self,
+        _endpoint: &NodeEndpoint,
+        _req: &ShardRestoreRequest,
+    ) -> Result<ShardRestoreResult, Error> {
+        Err(Error::new(
+            ErrorCode::UnsupportedFeature,
+            "distributed restore shard RPC is not supported by this transport",
+        ))
+    }
+
+    /** Cancel an active backup or restore job on `endpoint` (`REQUEST_KILL_BACKUP`). */
+    fn kill_backup(&self, _endpoint: &NodeEndpoint, _backup_id: &str) -> Result<bool, Error> {
+        Ok(false)
+    }
+
+    /**
+     * Launch concurrent `REQUEST_BACKUP_SHARD` RPCs across all target primary shards,
+     * streaming each shard's completion as soon as it finishes and invoking `on_first_error`
+     * at most once when any shard returns an error so siblings can be cancelled immediately.
+     */
+    fn start_backup_shard_many(
+        self: Arc<Self>,
+        tasks: Vec<(NodeEndpoint, ShardBackupRequest)>,
+        on_first_error: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Box<dyn PendingShardStream<Result<ShardBackupResult, Error>>> {
+        let (tx, rx) = mpsc::channel();
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        for (idx, (ep, req)) in tasks.into_iter().enumerate() {
+            let transport = Arc::clone(&self);
+            let tx = tx.clone();
+            let on_err = on_first_error.clone();
+            let fired = Arc::clone(&fired);
+            let _ = std::thread::Builder::new()
+                .name(format!("cdb-bkp-sh-{idx}"))
+                .spawn(move || {
+                    let res = transport.backup_shard(&ep, &req);
+                    if res.is_err()
+                        && let Some(cb) = on_err
+                        && !fired.swap(true, std::sync::atomic::Ordering::AcqRel)
+                    {
+                        cb();
+                    }
+                    let _ = tx.send((idx, res));
+                });
+        }
+        drop(tx);
+        Box::new(ChannelShardStream::new(rx))
+    }
+
+    /**
+     * Launch concurrent `REQUEST_RESTORE_SHARD` RPCs across all target primary shards,
+     * streaming each shard's completion as soon as it finishes and invoking `on_first_error`
+     * at most once when any shard returns an error so siblings can be cancelled immediately.
+     */
+    fn start_restore_shard_many(
+        self: Arc<Self>,
+        tasks: Vec<(NodeEndpoint, ShardRestoreRequest)>,
+        on_first_error: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Box<dyn PendingShardStream<Result<ShardRestoreResult, Error>>> {
+        let (tx, rx) = mpsc::channel();
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        for (idx, (ep, req)) in tasks.into_iter().enumerate() {
+            let transport = Arc::clone(&self);
+            let tx = tx.clone();
+            let on_err = on_first_error.clone();
+            let fired = Arc::clone(&fired);
+            let _ = std::thread::Builder::new()
+                .name(format!("cdb-rst-sh-{idx}"))
+                .spawn(move || {
+                    let res = transport.restore_shard(&ep, &req);
+                    if res.is_err()
+                        && let Some(cb) = on_err
+                        && !fired.swap(true, std::sync::atomic::Ordering::AcqRel)
+                    {
+                        cb();
+                    }
+                    let _ = tx.send((idx, res));
+                });
+        }
+        drop(tx);
+        Box::new(ChannelShardStream::new(rx))
+    }
+
+    /** Broadcast `REQUEST_KILL_BACKUP` to every target shard concurrently. */
+    fn kill_backup_many(
+        self: Arc<Self>,
+        targets: Vec<NodeEndpoint>,
+        backup_id: String,
+    ) -> Vec<Result<bool, Error>> {
+        let transport = self;
+        let backup_id = Arc::new(backup_id);
+        ClusterWorkerPool::global()
+            .run_batch(targets, move |ep| transport.kill_backup(&ep, &backup_id))
+            .wait()
     }
 
     /** Drop idle connections for `node_id` after a transport failure or offline transition. */
@@ -1213,6 +1519,16 @@ pub trait LocalExecutor {
     /** Currently selected SQL database on this session. */
     fn current_database(&self) -> &str;
 
+    /** Authenticated username bound to this SQL session. */
+    fn current_user(&self) -> &str {
+        "default"
+    }
+
+    /** Whether this session user holds `Privilege::System` on `system.*`. */
+    fn has_system_privilege(&self) -> bool {
+        true
+    }
+
     /** Whether `name` is a session-local `TEMPORARY` table or view. */
     fn has_temporary_object(&self, name: &str) -> bool;
 
@@ -1490,6 +1806,110 @@ pub trait LocalExecutor {
             "object storage cluster listing is not supported by this executor",
         ))
     }
+
+    /** Execute a shard-local online backup into `<dest>/<req.subpath>`. */
+    fn execute_shard_backup(
+        &mut self,
+        _req: &ShardBackupRequest,
+    ) -> Result<ShardBackupResult, Error> {
+        Err(Error::new(
+            ErrorCode::UnsupportedFeature,
+            "shard-local online backup is not supported by this executor",
+        ))
+    }
+
+    /** Execute a shard-local online restore from `req.subpaths`. */
+    fn execute_shard_restore(
+        &mut self,
+        _req: &ShardRestoreRequest,
+    ) -> Result<ShardRestoreResult, Error> {
+        Err(Error::new(
+            ErrorCode::UnsupportedFeature,
+            "shard-local online restore is not supported by this executor",
+        ))
+    }
+
+    /** Cancel a local backup/restore job unconditionally by `backup_id`. */
+    fn kill_local_backup(&self, _backup_id: &str) -> Result<bool, Error> {
+        Ok(false)
+    }
+
+    /**
+     * Acquire an exclusive root `.backup.lock` at `dest` before dispatching shard backups,
+     * returning an RAII guard that removes `.backup.lock` when dropped.
+     */
+    fn backup_acquire_lock(
+        &self,
+        _dest: &BackupDestination,
+    ) -> Result<Box<dyn Send + Sync>, Error> {
+        Ok(Box::new(()))
+    }
+
+    /** Atomically publish a coordinator-level manifest file (e.g. `cluster_backup.json`). */
+    fn backup_write_manifest(
+        &self,
+        _dest: &BackupDestination,
+        _rel_path: &str,
+        _bytes: &[u8],
+    ) -> Result<(), Error> {
+        Err(Error::new(
+            ErrorCode::UnsupportedFeature,
+            "cluster backup manifest write is not supported by this executor",
+        ))
+    }
+
+    /** Read a backup manifest file from `dest`, returning `Ok(None)` when absent. */
+    fn backup_read_manifest(
+        &self,
+        _dest: &BackupDestination,
+        _rel_path: &str,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        Err(Error::new(
+            ErrorCode::UnsupportedFeature,
+            "cluster backup manifest read is not supported by this executor",
+        ))
+    }
+
+    /** Best-effort removal of a relative prefix under `dest` (cluster abort cleanup). */
+    fn backup_remove_prefix(
+        &self,
+        _dest: &BackupDestination,
+        _rel_prefix: &str,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
+
+    /** Register a coordinator-level distributed backup/restore job in `system.backups`. */
+    fn register_cluster_backup_job(
+        &self,
+        _spec: ClusterBackupJobSpec,
+    ) -> Result<Arc<dyn ClusterBackupMonitor>, Error> {
+        Ok(Arc::new(NoopClusterBackupMonitor))
+    }
+
+    /**
+     * Spawn an owned sibling [`LocalExecutor`] for asynchronous (`SETTINGS async = 1`)
+     * distributed cluster backup/restore execution on a background thread.
+     */
+    fn spawn_local_backup_executor(&self) -> Result<Box<dyn LocalExecutor + Send>, Error> {
+        Err(Error::new(
+            ErrorCode::UnsupportedFeature,
+            "asynchronous cluster backup execution is not supported by this executor",
+        ))
+    }
+}
+
+/** Fallback no-op [`ClusterBackupMonitor`] used by minimal mock executors in unit tests. */
+struct NoopClusterBackupMonitor;
+
+impl ClusterBackupMonitor for NoopClusterBackupMonitor {
+    fn is_cancelled(&self) -> bool {
+        false
+    }
+    fn set_totals(&self, _files_total: u64, _bytes_total: u64) {}
+    fn add_progress(&self, _files_copied: u64, _files_reused: u64, _bytes_written: u64) {}
+    fn complete(&self) {}
+    fn fail(&self, _error: &Error) {}
 }
 
 /** Callback that samples local filesystem free/total disk bytes for the server data dir. */

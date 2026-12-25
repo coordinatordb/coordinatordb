@@ -30,6 +30,8 @@
     <role>
       <name>operator</name>
       <optimize><table>*.*</table></optimize>
+      <backup><table>*.*</table></backup>
+      <restore><table>*.*</table></restore>
       <system>true</system>
     </role>
   </roles>

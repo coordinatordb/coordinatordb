@@ -476,6 +476,16 @@ error_codes! {
     UnknownNode = 1129, "UNKNOWN_NODE";
     /** `SYSTEM ADD NODE` tried to register a node ID that already exists in the metastore. */
     NodeAlreadyExists = 1130, "NODE_ALREADY_EXISTS";
+    /** A backup manifest or lock already exists at the target destination, or the backup job ID is already in use. */
+    BackupAlreadyExists = 1131, "BACKUP_ALREADY_EXISTS";
+    /** A backup manifest, base backup, requested table/database/partition inside a backup, or backup job ID was not found. */
+    BackupNotFound = 1132, "BACKUP_NOT_FOUND";
+    /** `RESTORE` with `mode = 'create'` encountered an existing non-empty table while `allow_non_empty_tables = 0`. */
+    BackupTableNotEmpty = 1133, "BACKUP_TABLE_NOT_EMPTY";
+    /** A backup path, disk name, or remote prefix violates configured backup allow-lists or overlaps a live object-storage namespace. */
+    BackupDestinationNotAllowed = 1134, "BACKUP_DESTINATION_NOT_ALLOWED";
+    /** An existing table's schema, engine, or partitioning is incompatible with the backup, or cluster shard topology does not match under `strict_topology = 1`. */
+    BackupSchemaMismatch = 1135, "BACKUP_SCHEMA_MISMATCH";
 
     // 2000–2999: the database file or a table's data file is corrupt.
 
@@ -495,6 +505,8 @@ error_codes! {
      * them and fails, as the engine refuses the table.
      */
     TooManyUnexpectedDataParts = 2003, "TOO_MANY_UNEXPECTED_DATA_PARTS";
+    /** A backup manifest has an unsupported format or version, malformed JSON, a missing referenced file, or a size/CRC32C checksum mismatch. */
+    BackupCorrupted = 2004, "BACKUP_CORRUPTED";
 
     // 3000–3999: input/output.
 
@@ -571,6 +583,10 @@ error_codes! {
     AsyncInsertQueueFull = 6008, "ASYNC_INSERT_QUEUE_FULL";
     /** Waiting for an async insert batch to flush exceeded `wait_for_async_insert_timeout`. */
     AsyncInsertTimeout = 6009, "ASYNC_INSERT_TIMEOUT";
+    /** An active `BACKUP` or `RESTORE` job was cancelled via `KILL BACKUP`, query cancellation, or cluster abort. */
+    BackupWasCancelled = 6010, "BACKUP_WAS_CANCELLED";
+    /** The number of concurrent backup/restore jobs reached the configured `max_concurrent_jobs` limit. */
+    TooManyBackups = 6011, "TOO_MANY_BACKUPS";
 }
 
 impl ErrorCode {
@@ -790,6 +806,14 @@ mod tests {
         (3005, "UNKNOWN_STORAGE_CONNECTION"),
         (6008, "ASYNC_INSERT_QUEUE_FULL"),
         (6009, "ASYNC_INSERT_TIMEOUT"),
+        (1131, "BACKUP_ALREADY_EXISTS"),
+        (1132, "BACKUP_NOT_FOUND"),
+        (1133, "BACKUP_TABLE_NOT_EMPTY"),
+        (1134, "BACKUP_DESTINATION_NOT_ALLOWED"),
+        (1135, "BACKUP_SCHEMA_MISMATCH"),
+        (2004, "BACKUP_CORRUPTED"),
+        (6010, "BACKUP_WAS_CANCELLED"),
+        (6011, "TOO_MANY_BACKUPS"),
     ];
 
     #[test]
