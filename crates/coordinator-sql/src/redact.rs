@@ -43,12 +43,15 @@ use crate::token::{Token, TokenKind, tokenize_lossy};
  * ```
  */
 pub fn redact_sql_secrets(sql: &str) -> Cow<'_, str> {
-    let bytes = sql.as_bytes();
-    let has_named_secret = contains_ascii_icase(bytes, b"secret_access_key")
-        || contains_ascii_icase(bytes, b"session_token");
-    let has_backup_dest = (contains_ascii_icase(bytes, b"backup")
-        || contains_ascii_icase(bytes, b"restore"))
-        && (contains_ascii_icase(bytes, b"s3") || contains_ascii_icase(bytes, b"r2"));
+    // Fast pre-filters using `str::find` (backed by precompiled SWAR `memchr`/`memchr2` in
+    // `core`) so multi-megabyte SQL strings without any secret keyword return in sub-millisecond
+    // time even in unoptimized debug builds.
+    let has_named_secret = sql.find('_').is_some()
+        && (contains_ascii_icase(sql, "secret_access_key")
+            || contains_ascii_icase(sql, "session_token"));
+    let has_backup_dest = sql.find(['2', '3']).is_some()
+        && (contains_ascii_icase(sql, "s3") || contains_ascii_icase(sql, "r2"))
+        && (contains_ascii_icase(sql, "backup") || contains_ascii_icase(sql, "restore"));
     if !has_named_secret && !has_backup_dest {
         return Cow::Borrowed(sql);
     }
@@ -198,8 +201,9 @@ pub fn redact_backup_destination(dest: &str) -> Cow<'_, str> {
  * `"S3('s3://b/p', 'ak', 'sk')"` (used for `base_backup = '...'`).
  */
 fn redact_destination_text(dest: &str) -> Cow<'_, str> {
-    let bytes = dest.as_bytes();
-    if !contains_ascii_icase(bytes, b"s3") && !contains_ascii_icase(bytes, b"r2") {
+    if dest.find(['2', '3']).is_none()
+        || (!contains_ascii_icase(dest, "s3") && !contains_ascii_icase(dest, "r2"))
+    {
         return Cow::Borrowed(dest);
     }
     let lossy = tokenize_lossy(dest);
@@ -336,13 +340,37 @@ fn apply_replacements(sql: &str, replacements: Vec<(usize, usize, Cow<'static, s
     out
 }
 
-fn contains_ascii_icase(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() || haystack.len() < needle.len() {
+fn contains_ascii_icase(haystack: &str, needle_lower: &str) -> bool {
+    let nlen = needle_lower.len();
+    if nlen == 0 || haystack.len() < nlen {
         return false;
     }
-    haystack
-        .windows(needle.len())
-        .any(|window| window.eq_ignore_ascii_case(needle))
+    let first = needle_lower.as_bytes()[0];
+    let first_lo = first.to_ascii_lowercase() as char;
+    let first_hi = first.to_ascii_uppercase() as char;
+    let mut offset = 0usize;
+    let limit = haystack.len() - nlen;
+    while offset <= limit {
+        // Slice from `offset..` (always a char boundary since `offset` advances past ASCII)
+        // rather than `..=limit` so multi-byte UTF-8 characters near `limit` never panic.
+        let rel = if first_lo == first_hi {
+            haystack[offset..].find(first_lo)
+        } else {
+            haystack[offset..].find([first_lo, first_hi])
+        };
+        let Some(rel) = rel else {
+            return false;
+        };
+        let pos = offset + rel;
+        if pos > limit {
+            return false;
+        }
+        if haystack.as_bytes()[pos..pos + nlen].eq_ignore_ascii_case(needle_lower.as_bytes()) {
+            return true;
+        }
+        offset = pos + 1;
+    }
+    false
 }
 
 #[cfg(test)]
