@@ -226,7 +226,7 @@ fn two_shard_cluster_xml(
              <placement>fill_local_first</placement>\n\
              <on_node_error>fail</on_node_error>\n\
              <timeout_ms>5000</timeout_ms>\n\
-             <health_interval_ms>150</health_interval_ms>\n\
+             <health_interval_ms>500</health_interval_ms>\n\
            </defaults>\n\
            <nodes>\n\
              <node>\n\
