@@ -2,6 +2,14 @@
 
 ## [0.1.37] - 2026-12-26
 
+### Changed
+
+- **CI, release pipeline, and build reproducibility hardening:**
+  - Aligned Node.js (`24`) and Rust (`1.98.1`) versions across `Dockerfile`, `rust-toolchain.toml`, `.github/workflows/ci.yml`, and `.github/workflows/release.yml`
+  - Added a dedicated `playground` build job to `.github/workflows/release.yml` and enforced `--locked` Cargo builds so every release binary bundles freshly built Playground assets with locked dependencies
+  - Pinned all GitHub Actions in `.github/workflows/ci.yml` and `.github/workflows/release.yml` to full 40-character commit SHAs and configured weekly Dependabot updates in `.github/dependabot.yml` across GitHub Actions, Cargo, npm, and Docker
+  - Expanded `.github/workflows/ci.yml` to run workspace tests on Linux ARM64 (`ubuntu-24.04-arm`) alongside x86_64, audit Playground dependencies with `npm audit`, verify checked-in Playground `dist/` assets stay in sync, and build and smoke-test `Dockerfile`
+
 ### Fixed
 
 - **End-to-end hardening across storage, cluster, object store, SQL, codecs, CLI, and Playground:**
