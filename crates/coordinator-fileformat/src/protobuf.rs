@@ -363,6 +363,15 @@ impl Decoder {
      * memory budget and return its exact limit error when it is exhausted.
      */
     pub fn push(&mut self, bytes: &[u8], finish: bool) -> Result<Vec<Row>> {
+        self.decode_with_limit(bytes, finish, None)
+    }
+
+    fn decode_with_limit(
+        &mut self,
+        bytes: &[u8],
+        finish: bool,
+        max_rows: Option<usize>,
+    ) -> Result<Vec<Row>> {
         if self.finished {
             return Err(Error::internal("Protobuf decoder finished twice"));
         }
@@ -377,7 +386,7 @@ impl Decoder {
         }
         self.memory.grow(bytes.len() as u64)?;
         self.buffer.extend_from_slice(bytes);
-        while self.pending.len() < self.max_pending_rows {
+        while max_rows.is_none_or(|limit| self.pending.len() < limit) {
             let input = &self.buffer[self.offset..];
             match next_message(input, self.max_record_bytes, finish)? {
                 Some((payload, used)) => {
@@ -393,7 +402,7 @@ impl Decoder {
                 None => break,
             }
         }
-        if finish && self.pending.is_empty() {
+        if finish && self.pending.is_empty() && self.offset == self.buffer.len() {
             self.finished = true;
         }
         Ok(self.drain_pending())
@@ -414,16 +423,20 @@ impl Decoder {
         let mut rows = self.drain_pending();
         let capacity = self.max_pending_rows;
         if rows.len() < capacity && self.offset < self.buffer.len() {
-            rows.extend(self.push(&[], false)?);
+            rows.extend(self.decode_with_limit(&[], false, Some(capacity - rows.len()))?);
         }
         let mut consumed = 0usize;
         while consumed < bytes.len() && rows.len() < capacity {
             let chunk = (bytes.len() - consumed).min(8192);
-            rows.extend(self.push(&bytes[consumed..consumed + chunk], false)?);
+            rows.extend(self.decode_with_limit(
+                &bytes[consumed..consumed + chunk],
+                false,
+                Some(capacity - rows.len()),
+            )?);
             consumed += chunk;
         }
         if finish && consumed == bytes.len() && rows.len() < capacity {
-            rows.extend(self.push(&[], true)?);
+            rows.extend(self.decode_with_limit(&[], true, Some(capacity - rows.len()))?);
         }
         if rows.len() > capacity {
             self.queue_rows(rows.split_off(capacity))?;
@@ -440,7 +453,10 @@ impl Decoder {
             ));
         }
         if self.pending.is_empty() {
-            let rows = self.push(bytes, finish)?;
+            if self.finished && bytes.is_empty() {
+                return Ok(None);
+            }
+            let rows = self.decode_with_limit(bytes, finish, Some(self.max_pending_rows))?;
             self.queue_rows(rows)?;
         }
         Ok(self.pop_pending())
@@ -591,15 +607,36 @@ fn resolve_schema_root(options: &FormatOptions) -> Result<PathBuf> {
         } else {
             let requested = Path::new(&options.protobuf_schema_directory);
             if requested.is_absolute() {
-                // Reject paths obviously outside the confinement root before touching the filesystem
-                // so attackers cannot probe existence of arbitrary host directories.
-                if !requested.starts_with(confined) && !requested.starts_with(&confined_canonical) {
+                // Lexically normalize `.` and `..` before checking prefix confinement so
+                // `<user_files>/../../etc` is rejected with `AccessDenied` without touching the
+                // filesystem (preventing host directory existence probing).
+                let mut normalized = PathBuf::new();
+                for component in requested.components() {
+                    match component {
+                        std::path::Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+                        std::path::Component::RootDir => {
+                            normalized.push(std::path::Component::RootDir.as_os_str());
+                        }
+                        std::path::Component::CurDir => {}
+                        std::path::Component::Normal(part) => normalized.push(part),
+                        std::path::Component::ParentDir => {
+                            if !normalized.pop() {
+                                return Err(Error::new(
+                                    ErrorCode::AccessDenied,
+                                    "protobuf_schema_directory must stay within user_files",
+                                ));
+                            }
+                        }
+                    }
+                }
+                if !normalized.starts_with(confined) && !normalized.starts_with(&confined_canonical)
+                {
                     return Err(Error::new(
                         ErrorCode::AccessDenied,
                         "protobuf_schema_directory must stay within user_files",
                     ));
                 }
-                requested.to_path_buf()
+                normalized
             } else {
                 // Lexically resolve relative segments before touching the filesystem so `../`
                 // escapes are rejected with `AccessDenied` without probing outside paths.
@@ -767,7 +804,7 @@ fn schema_imports(source: &str) -> Result<Vec<String>> {
     let mut offset = 0usize;
     while offset < bytes.len() {
         skip_schema_layout(bytes, &mut offset)?;
-        if offset == bytes.len() {
+        if offset >= bytes.len() {
             break;
         }
         if matches!(bytes[offset], b'\'' | b'"') {
@@ -798,28 +835,35 @@ fn schema_imports(source: &str) -> Result<Vec<String>> {
             }
             skip_schema_layout(bytes, &mut offset)?;
         }
-        if offset == bytes.len() || !matches!(bytes[offset], b'\'' | b'"') {
+        if offset >= bytes.len() || !matches!(bytes[offset], b'\'' | b'"') {
             return Err(invalid_schema());
         }
-        let quote = bytes[offset];
-        offset += 1;
-        let start = offset;
-        while offset < bytes.len() && bytes[offset] != quote {
-            if bytes[offset] == b'\\' {
-                return Err(Error::new(
-                    ErrorCode::InvalidArgument,
-                    "Escaped Protobuf import paths are not accepted; use normalized paths",
-                ));
-            }
+        // `protobuf-parse` concatenates adjacent string literals in `import` statements;
+        // concatenate them identically here so split paths like `import "a" ".proto";`
+        // cannot bypass import confinement or byte-limit validation.
+        let mut path = String::new();
+        while offset < bytes.len() && matches!(bytes[offset], b'\'' | b'"') {
+            let quote = bytes[offset];
             offset += 1;
+            let start = offset;
+            while offset < bytes.len() && bytes[offset] != quote {
+                if bytes[offset] == b'\\' {
+                    return Err(Error::new(
+                        ErrorCode::InvalidArgument,
+                        "Escaped Protobuf import paths are not accepted; use normalized paths",
+                    ));
+                }
+                offset += 1;
+            }
+            if offset >= bytes.len() {
+                return Err(invalid_schema());
+            }
+            path.push_str(
+                std::str::from_utf8(&bytes[start..offset]).map_err(|_| invalid_schema())?,
+            );
+            offset += 1;
+            skip_schema_layout(bytes, &mut offset)?;
         }
-        if offset == bytes.len() {
-            return Err(invalid_schema());
-        }
-        let path = std::str::from_utf8(&bytes[start..offset])
-            .map_err(|_| invalid_schema())?
-            .to_owned();
-        offset += 1;
         imports.push(path);
     }
     Ok(imports)
@@ -842,7 +886,7 @@ fn skip_schema_layout(bytes: &[u8], offset: &mut usize) -> Result<()> {
             while *offset + 1 < bytes.len() && &bytes[*offset..*offset + 2] != b"*/" {
                 *offset += 1;
             }
-            if *offset + 1 == bytes.len() {
+            if *offset + 1 >= bytes.len() {
                 return Err(invalid_schema());
             }
             *offset += 2;
@@ -1647,7 +1691,7 @@ fn encode_field(
                     &value,
                     ReflectValueBox::Message(message) if message_is_empty(&**message, 1)
                 );
-                if !binding.skip_defaults || !empty {
+                if !binding.skip_defaults || binding.target.is_nullable_or_lc_nullable() || !empty {
                     binding.field.set_singular_field(message, value);
                 }
             }

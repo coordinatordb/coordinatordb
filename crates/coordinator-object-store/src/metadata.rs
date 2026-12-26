@@ -5,7 +5,7 @@
  * queueing, and compressed `_meta/` snapshot export/import for zero-copy cold starts.
  */
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -289,6 +289,7 @@ impl ObjectMetadataSnapshot {
                     ),
                 )
             })?;
+            sync_dir(dir)?;
         }
         Ok(())
     }
@@ -308,6 +309,7 @@ pub struct ObjectMetadataIndex {
     state: RwLock<MetaState>,
     open_handles: Mutex<HashMap<u128, u32>>,
     wal: Mutex<WalWriter>,
+    in_flight_gc: Mutex<HashSet<u128>>,
     sync_state: RwLock<MetadataSyncState>,
 }
 
@@ -395,6 +397,7 @@ impl ObjectMetadataIndex {
                 file: wal_file,
                 bytes: wal_bytes,
             }),
+            in_flight_gc: Mutex::new(HashSet::new()),
             sync_state: RwLock::new(sync_state),
         })
     }
@@ -649,6 +652,9 @@ impl ObjectMetadataIndex {
     /**
      * Attach an existing shared-bucket remote blob at `path` (creating parent dirs as needed),
      * incrementing refcount if already tracked locally or inserting a new [`BlobRecord`].
+     *
+     * Returns `Ok(false)` if `blob_id` is currently being deleted by an in-flight GC sweep so
+     * the caller can fall back to copying bytes rather than attaching a blob mid-deletion.
      */
     pub fn attach_external_blob(
         &self,
@@ -657,14 +663,45 @@ impl ObjectMetadataIndex {
         remote_key: String,
         size: u64,
         crc32c: u32,
-    ) -> Result<()> {
-        self.apply_op(MetaWalOp::AttachBlob {
+    ) -> Result<bool> {
+        let op = MetaWalOp::AttachBlob {
             path: path.to_string(),
             blob_id,
             remote_key,
             size,
             crc32c,
-        })
+        };
+        let encoded = serde_json::to_vec(&op).map_err(|err| {
+            Error::internal(format!("failed to encode object metadata WAL op: {err}"))
+        })?;
+        let mut wal = self.wal.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        let handles = self
+            .open_handles
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        {
+            let in_flight = self
+                .in_flight_gc
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if in_flight.contains(&blob_id) {
+                return Ok(false);
+            }
+        }
+        validate_op(&state, &op)?;
+        append_wal_frame(&mut wal, &encoded)?;
+        apply_op_to_state(&mut state, &op, Some(&handles))?;
+        drop(handles);
+        if wal.bytes >= WAL_COMPACT_THRESHOLD_BYTES {
+            write_checkpoint(&self.dir, &state)?;
+            reset_wal(&self.dir, &mut wal)?;
+        }
+        let generation = state.generation;
+        drop(state);
+        drop(wal);
+        self.mark_sync_dirty(generation);
+        Ok(true)
     }
 
     /** O(1) zero-copy hard link incrementing the blob's reference count without touching S3/R2. */
@@ -716,16 +753,67 @@ impl ObjectMetadataIndex {
             .open_handles
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        let in_flight = self
+            .in_flight_gc
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         state
             .gc_queue
             .values()
             .filter(|entry| {
                 !handles.contains_key(&entry.blob_id)
+                    && !in_flight.contains(&entry.blob_id)
                     && now.saturating_sub(entry.queued_at_secs) >= grace_period_sec
             })
             .take(limit)
             .cloned()
             .collect()
+    }
+
+    /**
+     * Reserve up to `limit` eligible GC entries as in-flight so concurrent `attach_external_blob`
+     * cannot re-attach a blob while `delete_batch` is removing it from remote storage.
+     */
+    pub fn begin_gc_batch(&self, grace_period_sec: u64, limit: usize) -> Vec<GcEntry> {
+        let now = now_secs();
+        let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        let handles = self
+            .open_handles
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut in_flight = self
+            .in_flight_gc
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let batch: Vec<GcEntry> = state
+            .gc_queue
+            .values()
+            .filter(|entry| {
+                !handles.contains_key(&entry.blob_id)
+                    && !in_flight.contains(&entry.blob_id)
+                    && now.saturating_sub(entry.queued_at_secs) >= grace_period_sec
+            })
+            .take(limit)
+            .cloned()
+            .collect();
+        for entry in &batch {
+            in_flight.insert(entry.blob_id);
+        }
+        batch
+    }
+
+    /** Release in-flight GC reservations after `delete_batch` finishes (succeeded or failed). */
+    pub fn finish_gc_batch(&self, blob_ids: &[u128]) {
+        if blob_ids.is_empty() {
+            return;
+        }
+        let mut in_flight = self
+            .in_flight_gc
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for id in blob_ids {
+            in_flight.remove(id);
+        }
     }
 
     /** Record that `blob_ids` have been deleted from remote storage. */
@@ -832,6 +920,11 @@ impl ObjectMetadataIndex {
         drop(state);
         drop(wal);
 
+        self.mark_sync_dirty(generation);
+        Ok(())
+    }
+
+    fn mark_sync_dirty(&self, generation: u64) {
         let mut sync = self
             .sync_state
             .write()
@@ -861,7 +954,6 @@ impl ObjectMetadataIndex {
             }
             MetadataSyncState::Syncing { .. } => {}
         }
-        Ok(())
     }
 }
 
@@ -1466,6 +1558,28 @@ fn write_checkpoint(dir: &Path, state: &MetaState) -> Result<()> {
             format!("cannot publish metadata checkpoint: {err}"),
         )
     })?;
+    sync_dir(dir)?;
+    Ok(())
+}
+
+fn sync_dir(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let handle = File::open(dir).map_err(|err| {
+            Error::new(
+                ErrorCode::IoError,
+                format!("cannot open metadata dir {} for sync: {err}", dir.display()),
+            )
+        })?;
+        handle.sync_all().map_err(|err| {
+            Error::new(
+                ErrorCode::IoError,
+                format!("cannot sync metadata dir {}: {err}", dir.display()),
+            )
+        })?;
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
     Ok(())
 }
 

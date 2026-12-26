@@ -1319,7 +1319,13 @@ fn resolve_and_build_extra_from<'a>(
     )?;
     let extra_scope_0 = Scope::with_coalesced(&extra_sources_0, &extra_coalesced_0);
     let (extra_node, residual) = build_from(ctx, &extra_scope_0, &Some(tree.clone()), 0, None)?;
-    debug_assert!(residual.is_none());
+    let extra_node = match residual {
+        Some(predicate) => PlanNode::Filter {
+            input: Box::new(extra_node),
+            predicate,
+        },
+        None => extra_node,
+    };
     let extra_types: Vec<DataType> = extra_sources_0
         .iter()
         .flat_map(Source::register_types)

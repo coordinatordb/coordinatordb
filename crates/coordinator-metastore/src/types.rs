@@ -217,6 +217,16 @@ pub struct CanonicalObjectEntry {
     /** Canonical `CREATE ...` SQL (including explicit `UUID '...'` when applicable). */
     pub create_sql: String,
     pub catalog_version: u64,
+    /**
+     * Ordered `(catalog_version, db, canonical_sql)` schema-evolution DDLs (such as
+     * `CHANGE TABLE`) committed after `create_sql` so snapshot-recovering nodes reconstruct
+     * the exact evolved schema even after `ddl_history` compaction.
+     */
+    #[serde(default)]
+    pub alter_sqls: Vec<(u64, String, String)>,
+    /** Catalog version of the most recent `RENAME TABLE` on this object (`0` if never renamed). */
+    #[serde(default)]
+    pub renamed_at_version: u64,
 }
 
 /** One committed DDL entry in [`MetastoreState::ddl_history`]. */

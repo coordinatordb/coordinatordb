@@ -17,7 +17,7 @@
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use coordinator_files::{FileStore, StoreFile};
@@ -433,8 +433,12 @@ impl VectorGraph {
             }
 
             let first_id = order[0];
-            let entry_point = AtomicU32::new(first_id);
-            let cur_max_level = AtomicUsize::new(levels[first_id as usize] as usize);
+            // Pack `(max_level: u32, entry_point: u32)` in one `AtomicU64` so concurrent
+            // parallel inserts never observe or write a mismatched `(entry_point, max_level)`.
+            let entry_state = AtomicU64::new(pack_entry_state(
+                levels[first_id as usize] as usize,
+                first_id,
+            ));
             let next_pos = AtomicUsize::new(1);
 
             let workers = std::thread::available_parallelism()
@@ -451,8 +455,7 @@ impl VectorGraph {
                     vectors,
                     &l0,
                     &upper,
-                    &entry_point,
-                    &cur_max_level,
+                    &entry_state,
                     m,
                     m0,
                     ef_construction,
@@ -478,8 +481,7 @@ impl VectorGraph {
                                         vectors,
                                         &l0,
                                         &upper,
-                                        &entry_point,
-                                        &cur_max_level,
+                                        &entry_state,
                                         m,
                                         m0,
                                         ef_construction,
@@ -511,12 +513,9 @@ impl VectorGraph {
                 });
             }
 
-            (
-                entry_point.load(AtomicOrdering::Relaxed),
-                cur_max_level.load(AtomicOrdering::Relaxed) as u8,
-                l0,
-                upper_layers,
-            )
+            let (final_level, final_ep) =
+                unpack_entry_state(entry_state.load(AtomicOrdering::Relaxed));
+            (final_ep, final_level as u8, l0, upper_layers)
         };
 
         // Stream fixed-stride Layer 0 directly to disk in 1 MiB chunks (low peak write RAM).
@@ -633,7 +632,16 @@ impl VectorGraph {
         let entry_point = u32::from_le_bytes(header[12..16].try_into().unwrap());
         let max_level = header[16];
         let upper_offset = u64::from_le_bytes(header[17..25].try_into().unwrap());
-        if (m0 as usize) > MAX_M0 || upper_offset > file_len || file_len - upper_offset < 8 {
+        let l0_stride = (1 + m0 as usize) * 4;
+        let l0_bytes = u64::from(count) * (l0_stride as u64);
+        let expected_l0_end = (HEADER_LEN as u64)
+            .checked_add(l0_bytes)
+            .ok_or_else(|| Error::format("VectorStore graph Layer-0 byte size overflow"))?;
+        if (m0 as usize) > MAX_M0
+            || upper_offset < expected_l0_end
+            || upper_offset > file_len
+            || file_len - upper_offset < 8
+        {
             return Err(Error::format("corrupt VectorStore graph header"));
         }
         let upper_len_bytes = (file_len - upper_offset) as usize;
@@ -650,12 +658,19 @@ impl VectorGraph {
         }
         let mut pos = 0usize;
         let upper_count = read_u32(payload, &mut pos)? as usize;
-        let mut upper_layers = Vec::with_capacity(upper_count);
+        // Each upper layer encodes at least 12 bytes (n, e, and 1 offset entry).
+        if upper_count > payload.len().saturating_sub(pos) / 12 {
+            return Err(Error::format("corrupt VectorStore graph upper-layer count"));
+        }
+        let mut upper_layers = Vec::with_capacity(upper_count.min(64));
         for _ in 0..upper_count {
             let n = read_u32(payload, &mut pos)? as usize;
             let e = read_u32(payload, &mut pos)? as usize;
             let nodes = read_u32_vec(payload, &mut pos, n)?;
-            let offsets = read_u32_vec(payload, &mut pos, n + 1)?;
+            let offsets_len = n.checked_add(1).ok_or_else(|| {
+                Error::format("VectorStore graph upper-layer offset count overflow")
+            })?;
+            let offsets = read_u32_vec(payload, &mut pos, offsets_len)?;
             let edges = read_u32_vec(payload, &mut pos, e)?;
             upper_layers.push(UpperLayerCsr {
                 nodes,
@@ -663,8 +678,6 @@ impl VectorGraph {
                 edges,
             });
         }
-        let l0_stride = (1 + m0 as usize) * 4;
-        let l0_bytes = u64::from(count) * (l0_stride as u64);
         let l0_ram = if l0_bytes > 0 && l0_bytes <= L0_RAM_THRESHOLD_BYTES {
             let total_u32 = (count as usize) * (1 + m0 as usize);
             let mut ram = vec![0u32; total_u32];
@@ -708,6 +721,9 @@ impl VectorGraph {
     /** Return Layer-0 neighbors of `node` directly from flat RAM (zero-copy) or disk via `buf`. */
     #[inline]
     fn l0_neighbors<'a>(&'a self, node: u32, buf: &'a mut [u32; MAX_M0 + 1]) -> &'a [u32] {
+        if node >= self.count {
+            return &[];
+        }
         if let Some(ram) = self.l0_ram.get() {
             let row_u32 = 1 + (self.m0 as usize);
             let base = (node as usize) * row_u32;
@@ -1210,6 +1226,16 @@ pub fn exact_all_search(
     out
 }
 
+#[inline]
+fn pack_entry_state(level: usize, entry_point: u32) -> u64 {
+    ((level as u64) << 32) | u64::from(entry_point)
+}
+
+#[inline]
+fn unpack_entry_state(packed: u64) -> (usize, u32) {
+    ((packed >> 32) as usize, packed as u32)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn insert_node(
     id: u32,
@@ -1217,14 +1243,12 @@ fn insert_node(
     vectors: &QuantizedVectors,
     l0: &[Mutex<Vec<u32>>],
     upper: &[Vec<Option<Mutex<Vec<u32>>>>],
-    entry_point: &AtomicU32,
-    cur_max_level: &AtomicUsize,
+    entry_state: &AtomicU64,
     m: usize,
     m0: usize,
     ef_construction: usize,
 ) {
-    let mut ep = entry_point.load(AtomicOrdering::Acquire);
-    let top_level = cur_max_level.load(AtomicOrdering::Acquire);
+    let (top_level, mut ep) = unpack_entry_state(entry_state.load(AtomicOrdering::Acquire));
     let query = vectors.prepare_row_query(id as usize);
     let mut ep_dist = vectors.approx_order_distance(&query, ep as usize);
 
@@ -1302,9 +1326,18 @@ fn insert_node(
     }
 
     if level > top_level {
-        let prev = cur_max_level.fetch_max(level, AtomicOrdering::AcqRel);
-        if level > prev {
-            entry_point.store(id, AtomicOrdering::Release);
+        let desired = pack_entry_state(level, id);
+        let mut cur = entry_state.load(AtomicOrdering::Acquire);
+        while level > unpack_entry_state(cur).0 {
+            match entry_state.compare_exchange_weak(
+                cur,
+                desired,
+                AtomicOrdering::AcqRel,
+                AtomicOrdering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
         }
     }
 }
@@ -1439,7 +1472,10 @@ fn read_u32(buf: &[u8], pos: &mut usize) -> Result<u32> {
 }
 
 fn read_u32_vec(buf: &[u8], pos: &mut usize, count: usize) -> Result<Vec<u32>> {
-    let raw = read_slice(buf, pos, count * 4)?;
+    let byte_len = count
+        .checked_mul(4)
+        .ok_or_else(|| Error::format("VectorStore graph u32 vector size overflow"))?;
+    let raw = read_slice(buf, pos, byte_len)?;
     let mut out = vec![0u32; count];
     #[cfg(target_endian = "little")]
     if count > 0 {

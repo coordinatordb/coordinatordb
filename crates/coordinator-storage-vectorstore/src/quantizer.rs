@@ -52,6 +52,8 @@ pub enum QuantizedStorage {
         scales: Vec<f32>,
         file: Arc<dyn StoreFile>,
         codes_off: u64,
+        /** Sparse bitmap of zero-norm row IDs (0 bytes allocated when none exist). */
+        zero_norm_rows: roaring::RoaringBitmap,
     },
     /** 1-bit binary quantization around per-dimension mean (`ceil(dims/64)` u64 words/row). */
     Bq {
@@ -66,6 +68,8 @@ pub enum QuantizedStorage {
         words_per_vec: usize,
         file: Arc<dyn StoreFile>,
         bits_off: u64,
+        /** Sparse bitmap of zero-norm row IDs (0 bytes allocated when none exist). */
+        zero_norm_rows: roaring::RoaringBitmap,
     },
     /** Raw `f32` (normalized for cosine). */
     F32 { data: Vec<f32>, zero_norm: Vec<u8> },
@@ -73,6 +77,8 @@ pub enum QuantizedStorage {
     DiskF32 {
         file: Arc<dyn StoreFile>,
         data_off: u64,
+        /** Sparse bitmap of zero-norm row IDs (0 bytes allocated when none exist). */
+        zero_norm_rows: roaring::RoaringBitmap,
     },
     /** Raw `f16` bits (`u16`). */
     F16 { data: Vec<u16>, zero_norm: Vec<u8> },
@@ -187,10 +193,12 @@ impl QuantizedVectors {
                         mins[d] = 0.0;
                         maxs[d] = 0.0;
                     }
-                    let span = maxs[d] - mins[d];
-                    if span > 0.0 {
-                        scales[d] = span / 255.0;
-                        inv_scales[d] = 255.0 / span;
+                    // Compute span in f64 so large finite ranges like [-2e38, 2e38] never
+                    // overflow f32::MAX to INFINITY and poison distances with NaN.
+                    let span = f64::from(maxs[d]) - f64::from(mins[d]);
+                    if span > 0.0 && span.is_finite() {
+                        scales[d] = (span / 255.0) as f32;
+                        inv_scales[d] = (255.0 / span) as f32;
                     }
                 }
                 let mut codes = vec![0u8; count * dims];
@@ -198,7 +206,9 @@ impl QuantizedVectors {
                     let v = &src[i * dims..(i + 1) * dims];
                     let dst = &mut codes[i * dims..(i + 1) * dims];
                     for d in 0..dims {
-                        let q = ((v[d] - mins[d]) * inv_scales[d]).round().clamp(0.0, 255.0);
+                        let q = ((f64::from(v[d]) - f64::from(mins[d])) * f64::from(inv_scales[d]))
+                            .round()
+                            .clamp(0.0, 255.0);
                         dst[d] = q as u8;
                     }
                 }
@@ -458,6 +468,7 @@ impl QuantizedVectors {
                     scales,
                     file,
                     codes_off,
+                    zero_norm_rows,
                     ..
                 },
                 PreparedQuery::Sq8 {
@@ -467,7 +478,9 @@ impl QuantizedVectors {
                     q_norm_zero,
                 },
             ) => {
-                if *q_norm_zero {
+                if *q_norm_zero
+                    || (!zero_norm_rows.is_empty() && zero_norm_rows.contains(row as u32))
+                {
                     return f32::INFINITY;
                 }
                 let off = *codes_off + (row as u64) * (self.dims as u64);
@@ -515,6 +528,7 @@ impl QuantizedVectors {
                     words_per_vec,
                     file,
                     bits_off,
+                    zero_norm_rows,
                     ..
                 },
                 PreparedQuery::Bq {
@@ -522,7 +536,9 @@ impl QuantizedVectors {
                     q_norm_zero,
                 },
             ) => {
-                if *q_norm_zero {
+                if *q_norm_zero
+                    || (!zero_norm_rows.is_empty() && zero_norm_rows.contains(row as u32))
+                {
                     return f32::INFINITY;
                 }
                 let wpv = *words_per_vec;
@@ -579,13 +595,19 @@ impl QuantizedVectors {
                 }
             }
             (
-                QuantizedStorage::DiskF32 { file, data_off },
+                QuantizedStorage::DiskF32 {
+                    file,
+                    data_off,
+                    zero_norm_rows,
+                },
                 PreparedQuery::F32 {
                     data: qdata,
                     q_norm_zero,
                 },
             ) => {
-                if *q_norm_zero {
+                if *q_norm_zero
+                    || (!zero_norm_rows.is_empty() && zero_norm_rows.contains(row as u32))
+                {
                     return f32::INFINITY;
                 }
                 let byte_len = self.dims * 4;
@@ -855,15 +877,22 @@ impl QuantizedVectors {
                 let mins = read_f32_direct(file.as_ref(), &mut off, dims, &mut dummy_crc)?;
                 let scales = read_f32_direct(file.as_ref(), &mut off, dims, &mut dummy_crc)?;
                 let codes_off = off;
-                let expected = codes_off + (count as u64) * (dims as u64) + (count as u64) + 4;
+                let zero_norm_off = codes_off + (count as u64) * (dims as u64);
+                let expected = zero_norm_off + (count as u64) + 4;
                 if file_len != expected {
                     return Err(Error::format("truncated VectorStore SQ8 quantized file"));
                 }
+                let zero_norm_rows = if metric == VectorMetric::CosineDistance {
+                    read_zero_norm_bitmap(file.as_ref(), zero_norm_off, count)?
+                } else {
+                    roaring::RoaringBitmap::new()
+                };
                 QuantizedStorage::DiskSq8 {
                     mins,
                     scales,
                     file,
                     codes_off,
+                    zero_norm_rows,
                 }
             }
             2 => {
@@ -873,24 +902,41 @@ impl QuantizedVectors {
                 let wpv = u32::from_le_bytes(wpv_b) as usize;
                 let means = read_f32_direct(file.as_ref(), &mut off, dims, &mut dummy_crc)?;
                 let bits_off = off;
-                let expected = bits_off + (count as u64) * (wpv as u64) * 8 + (count as u64) + 4;
+                let zero_norm_off = bits_off + (count as u64) * (wpv as u64) * 8;
+                let expected = zero_norm_off + (count as u64) + 4;
                 if file_len != expected {
                     return Err(Error::format("truncated VectorStore BQ quantized file"));
                 }
+                let zero_norm_rows = if metric == VectorMetric::CosineDistance {
+                    read_zero_norm_bitmap(file.as_ref(), zero_norm_off, count)?
+                } else {
+                    roaring::RoaringBitmap::new()
+                };
                 QuantizedStorage::DiskBq {
                     means,
                     words_per_vec: wpv,
                     file,
                     bits_off,
+                    zero_norm_rows,
                 }
             }
             3 => {
                 let data_off = off;
-                let expected = data_off + (count as u64) * (dims as u64) * 4 + (count as u64) + 4;
+                let zero_norm_off = data_off + (count as u64) * (dims as u64) * 4;
+                let expected = zero_norm_off + (count as u64) + 4;
                 if file_len != expected {
                     return Err(Error::format("truncated VectorStore F32 quantized file"));
                 }
-                QuantizedStorage::DiskF32 { file, data_off }
+                let zero_norm_rows = if metric == VectorMetric::CosineDistance {
+                    read_zero_norm_bitmap(file.as_ref(), zero_norm_off, count)?
+                } else {
+                    roaring::RoaringBitmap::new()
+                };
+                QuantizedStorage::DiskF32 {
+                    file,
+                    data_off,
+                    zero_norm_rows,
+                }
             }
             _ => return Self::open(files, path),
         };
@@ -1071,6 +1117,29 @@ impl QuantizedVectors {
             storage,
         })
     }
+}
+
+/** Scan persisted `zero_norm` flags into a sparse RoaringBitmap (0 bytes when all vectors are non-zero). */
+fn read_zero_norm_bitmap(
+    file: &dyn StoreFile,
+    zero_norm_off: u64,
+    count: usize,
+) -> Result<roaring::RoaringBitmap> {
+    let mut bm = roaring::RoaringBitmap::new();
+    const CHUNK: usize = 64 * 1024;
+    let mut buf = vec![0u8; count.min(CHUNK)];
+    let mut pos = 0usize;
+    while pos < count {
+        let take = (count - pos).min(buf.len());
+        file.read_exact_at(&mut buf[..take], zero_norm_off + pos as u64)?;
+        for (i, &flag) in buf[..take].iter().enumerate() {
+            if flag != 0 {
+                bm.insert((pos + i) as u32);
+            }
+        }
+        pos += take;
+    }
+    Ok(bm)
 }
 
 /** Extract query values as `Vec<f32>` and `Vec<f64>` from a `Value::Array`. */

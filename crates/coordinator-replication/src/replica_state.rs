@@ -272,11 +272,18 @@ fn write_replica_meta_sync(root: &Path, progress: &ReplicaProgress, sync: bool) 
     let tmp = root.join("replica.meta.tmp");
     let final_path = root.join("replica.meta");
     let mut file = File::create(&tmp)?;
-    file.write_all(&buf)?;
-    if sync {
-        file.sync_all()?;
+    let write_res = file
+        .write_all(&buf)
+        .and_then(|()| if sync { file.sync_all() } else { Ok(()) });
+    if let Err(err) = write_res {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
     }
     drop(file);
     fs::rename(&tmp, &final_path)?;
+    if sync {
+        crate::log::sync_dir(root)?;
+    }
     Ok(())
 }

@@ -500,16 +500,26 @@ fn write_state_file(
     generation: u64,
 ) -> Result<()> {
     let dir = table_data_path(uuid);
-    files.create_dir(&dir)?;
     let path = format!("{dir}/{STATE_FILE}");
+    let created_dir = !files.exists(&path)?;
+    files.create_dir(&dir)?;
     let tmp = format!("{path}.tmp");
     let encoded = encode_state(value, is_called, generation);
     let file = files.create(&tmp)?;
-    file.write_all_at(&encoded, 0)?;
-    file.sync()?;
+    if let Err(err) = file.write_all_at(&encoded, 0).and_then(|()| file.sync()) {
+        drop(file);
+        let _ = files.remove_file(&tmp);
+        return Err(err);
+    }
     drop(file);
     files.rename(&tmp, &path)?;
     files.sync_dir(&dir)?;
+    if created_dir && let Some((parent, _)) = dir.rsplit_once('/') {
+        let _ = files.sync_dir(parent);
+        if let Some((grandparent, _)) = parent.rsplit_once('/') {
+            let _ = files.sync_dir(grandparent);
+        }
+    }
     Ok(())
 }
 

@@ -701,22 +701,55 @@ impl<'e> FillMachine<'e> {
                     // 1. Close inner tails strictly below `d`.
                     if d + 1 < self.keys.len() {
                         self.schedule_closing_tails(&prev_keys, d + 1)?;
+                        for level in (d + 1)..self.keys.len() {
+                            self.last_real_at_level[level] = None;
+                        }
                     }
-                    // 2. Fill gap at `d` between `prev_keys[d]` and `new_keys[d]`.
-                    if self.keys[d].fill.is_some()
-                        && !prev_keys[d].is_null()
-                        && !new_keys[d].is_null()
-                        && let Some(next_val) = self.keys[d].advance(&prev_keys[d])?
-                    {
-                        let staleness_base = self.last_real_at_level[d].clone();
-                        self.push_gap_job(
-                            d,
-                            prev_keys[..d].to_vec(),
-                            next_val,
-                            Some(new_keys[d].clone()),
-                            staleness_base.as_ref(),
-                            true,
-                        );
+                    // 2. Fill gap at `d` between `prev_keys[d]` and `new_keys[d]`
+                    //    (including closing tail before NULL under NULLS LAST, and leading
+                    //    fill after NULL under NULLS FIRST).
+                    if let Some(spec) = &self.keys[d].fill {
+                        match (prev_keys[d].is_null(), new_keys[d].is_null()) {
+                            (false, false) => {
+                                if let Some(next_val) = self.keys[d].advance(&prev_keys[d])? {
+                                    let staleness_base = self.last_real_at_level[d].clone();
+                                    self.push_gap_job(
+                                        d,
+                                        prev_keys[..d].to_vec(),
+                                        next_val,
+                                        Some(new_keys[d].clone()),
+                                        staleness_base.as_ref(),
+                                        true,
+                                    );
+                                }
+                            }
+                            (false, true) => {
+                                if let Some(next_val) = self.keys[d].advance(&prev_keys[d])? {
+                                    let staleness_base = self.last_real_at_level[d].clone();
+                                    self.push_gap_job(
+                                        d,
+                                        prev_keys[..d].to_vec(),
+                                        next_val,
+                                        None,
+                                        staleness_base.as_ref(),
+                                        true,
+                                    );
+                                }
+                            }
+                            (true, false) => {
+                                if let Some(from_val) = spec.from.clone() {
+                                    self.push_gap_job(
+                                        d,
+                                        new_keys[..d].to_vec(),
+                                        from_val,
+                                        Some(new_keys[d].clone()),
+                                        None,
+                                        true,
+                                    );
+                                }
+                            }
+                            (true, true) => {}
+                        }
                     }
                     // 3. Leading fills for inner keys `d + 1 ..` up to `new_keys[inner]`.
                     if d + 1 < self.keys.len() {

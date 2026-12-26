@@ -27,6 +27,10 @@ pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const REPLAY_BYTES: usize = 4 * 1024 * 1024;
 /** Output chunks buffered for each browser before it is considered too slow. */
 const OUTPUT_CHUNKS: usize = 256;
+/** Maximum simultaneous Playground console child processes across all users. */
+const MAX_PLAYGROUND_SESSIONS_TOTAL: usize = 64;
+/** Maximum simultaneous Playground console child processes per authenticated user. */
+const MAX_PLAYGROUND_SESSIONS_PER_USER: usize = 16;
 /** The HttpOnly cookie that authenticates a WebSocket reconnect. */
 pub(crate) const SESSION_COOKIE: &str = "coordinatordb_playground";
 
@@ -365,6 +369,32 @@ impl PlaygroundManager {
         self: &Arc<Self>,
         credentials: ConsoleCredentials,
     ) -> Result<ConsoleTicket, Error> {
+        self.reap();
+        {
+            let sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+            if sessions.len() >= MAX_PLAYGROUND_SESSIONS_TOTAL {
+                return Err(Error::new(
+                    ErrorCode::TooManyConnections,
+                    format!(
+                        "Too many simultaneous Playground sessions. Maximum: {MAX_PLAYGROUND_SESSIONS_TOTAL}"
+                    ),
+                ));
+            }
+            let user_count = sessions
+                .values()
+                .filter(|s| s.user == credentials.username)
+                .count();
+            if user_count >= MAX_PLAYGROUND_SESSIONS_PER_USER {
+                return Err(Error::new(
+                    ErrorCode::TooManyConnections,
+                    format!(
+                        "Too many simultaneous Playground sessions for user '{}'. Maximum: {MAX_PLAYGROUND_SESSIONS_PER_USER}",
+                        credentials.username
+                    ),
+                ));
+            }
+        }
+        let username = credentials.username.clone();
         let session = ConsoleSession::start(
             &self.executable,
             self.native,
@@ -375,10 +405,19 @@ impl PlaygroundManager {
         )?;
         let id = format!("{:032x}", QueryId::random().bits());
         let token = session.token.clone();
-        self.sessions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(id.clone(), session);
+        let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        let user_count = sessions.values().filter(|s| s.user == username).count();
+        if sessions.len() >= MAX_PLAYGROUND_SESSIONS_TOTAL
+            || user_count >= MAX_PLAYGROUND_SESSIONS_PER_USER
+        {
+            drop(sessions);
+            drop(session);
+            return Err(Error::new(
+                ErrorCode::TooManyConnections,
+                "Too many simultaneous Playground sessions",
+            ));
+        }
+        sessions.insert(id.clone(), session);
         Ok(ConsoleTicket { id, token })
     }
 
@@ -577,7 +616,13 @@ impl PlaygroundManager {
     /** Delete one file without touching a table created from it. */
     pub(crate) fn delete_file(&self, user: &str, name: &str) -> Result<(), Error> {
         let path = self.file(user, name)?;
-        std::fs::remove_file(path)?;
+        std::fs::remove_file(&path)?;
+        // Drop any pending import pointing at this path so the idle reaper cannot later
+        // delete a newly uploaded file that reused the same name.
+        self.uploads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|_, pending| !(pending.user == user && pending.file == path));
         Ok(())
     }
 

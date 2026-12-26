@@ -272,18 +272,28 @@ pub fn format_column_def(column: &ColumnDef) -> String {
 }
 
 /**
- * The words the engine back-quotes even though they are well-formed identifiers: the
- * keywords that would read as part of the query's syntax in a select list (compared
- * case-insensitively).
+ * Additional words the engine back-quotes alongside [`crate::keyword::Keyword::is_reserved`]
+ * even though they are well-formed identifiers: literal keywords and structural words that
+ * would otherwise change meaning when parsed back in expressions or select lists.
  */
-const QUOTED_WORDS: [&str; 7] = [
-    "all", "distinct", "from", "null", "select", "table", "values",
+const QUOTED_WORDS: [&str; 11] = [
+    "all",
+    "current_date",
+    "current_timestamp",
+    "distinct",
+    "false",
+    "from",
+    "null",
+    "select",
+    "table",
+    "true",
+    "values",
 ];
 
 /**
  * `name` as an identifier in SQL text: as it is when it is a word the engine writes
- * bare (an ASCII letter or `_`, then letters, digits, or `_`, and not one of the
- * [`QUOTED_WORDS`]), else back-quoted with `\` and `` ` `` escaped.
+ * bare (an ASCII letter or `_`, then letters, digits, or `_`, and neither a reserved
+ * keyword nor one of [`QUOTED_WORDS`]), else back-quoted with `\` and `` ` `` escaped.
  *
  * # Examples
  *
@@ -304,7 +314,9 @@ pub fn quote_identifier(name: &str) -> String {
         && bytes[1..]
             .iter()
             .all(|b| b.is_ascii_alphanumeric() || *b == b'_');
-    if well_formed && !QUOTED_WORDS.iter().any(|w| w.eq_ignore_ascii_case(name)) {
+    let must_quote = QUOTED_WORDS.iter().any(|w| w.eq_ignore_ascii_case(name))
+        || crate::keyword::Keyword::lookup(name).is_some_and(crate::keyword::Keyword::is_reserved);
+    if well_formed && !must_quote {
         name.to_string()
     } else {
         back_quote(name)

@@ -33,6 +33,7 @@ impl TableFunction for Filesystem {
             Some(arg) => constant_string(arg)?,
             None => String::new(),
         };
+        super::check_playground_path(host, &requested)?;
         let is_playground = super::is_playground_path(&requested);
         if !is_playground {
             host.check_external_source("filesystem")?;
@@ -57,6 +58,12 @@ impl TableFunction for Filesystem {
             .strip_prefix(&all_files)
             .expect("confined filesystem path remains inside its root")
             .to_string_lossy();
+        if is_playground && !super::is_playground_path(&relative) {
+            return Err(Error::new(
+                ErrorCode::AccessDenied,
+                "Playground path must stay inside the user's Playground namespace",
+            ));
+        }
         super::check_playground_path(host, &relative)?;
         Ok(BoundTableFunction::stream(
             columns(),

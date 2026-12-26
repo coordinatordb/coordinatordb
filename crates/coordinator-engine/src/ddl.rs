@@ -327,7 +327,9 @@ impl SqlEngine {
             let (_created, replaced_uuid) =
                 self.temporary
                     .create_view(&self.catalog, &formatted, &home_database)?;
-            if let Some(old_uuid) = replaced_uuid {
+            if let Some(old_uuid) = replaced_uuid
+                && !self.tx.is_active()
+            {
                 self.catalog.retire_temporary(old_uuid);
             }
             self.refresh_snapshot();
@@ -1555,7 +1557,8 @@ impl SqlEngine {
                     &drop.name.name,
                     &effective_table.name,
                     drop.if_exists,
-                )? {
+                )? && !self.tx.is_active()
+                {
                     self.catalog.retire_temporary(trig.uuid);
                 }
                 self.refresh_snapshot();
@@ -1648,6 +1651,7 @@ impl SqlEngine {
                 if let Some(seq) = self
                     .temporary
                     .drop_sequence(&drop.name.name, drop.if_exists)?
+                    && !self.tx.is_active()
                 {
                     self.rt.temp_sequence_store().remove(seq.uuid, None);
                     self.catalog.retire_temporary(seq.uuid);
@@ -1664,6 +1668,7 @@ impl SqlEngine {
                 if let Some(seq) = self
                     .temporary
                     .drop_sequence(&drop.name.name, drop.if_exists)?
+                    && !self.tx.is_active()
                 {
                     self.rt.temp_sequence_store().remove(seq.uuid, None);
                     self.catalog.retire_temporary(seq.uuid);

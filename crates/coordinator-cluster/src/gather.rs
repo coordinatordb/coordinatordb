@@ -180,7 +180,7 @@ struct CursorSlot {
 enum GatherMode<'a> {
     /** Pass-through O(1)-memory streaming across unsorted shard streams. */
     Unsorted {
-        sources: Vec<Box<dyn LocalBlockStream + 'a>>,
+        sources: Vec<Option<Box<dyn LocalBlockStream + 'a>>>,
         current_idx: usize,
     },
     /** Streaming k-way merge over K already-sorted shard streams (O(K) memory). */
@@ -231,7 +231,7 @@ impl<'a> GatherStream<'a> {
 
         let mode = if spec.sort_keys.is_empty() {
             GatherMode::Unsorted {
-                sources,
+                sources: sources.into_iter().map(Some).collect(),
                 current_idx: 0,
             }
         } else {
@@ -344,16 +344,20 @@ impl<'a> GatherStream<'a> {
                 } => {
                     if *current_idx >= sources.len() {
                         None
-                    } else {
-                        match sources[*current_idx].next_block() {
+                    } else if let Some(stream) = sources[*current_idx].as_mut() {
+                        match stream.next_block() {
                             Ok(Some(block)) => Some(Ok(block)),
                             Ok(None) => {
                                 // Drop the finished stream immediately to free its channel/connection.
+                                sources[*current_idx] = None;
                                 *current_idx += 1;
                                 continue;
                             }
                             Err(err) => Some(Err(err)),
                         }
+                    } else {
+                        *current_idx += 1;
+                        continue;
                     }
                 }
                 GatherMode::Sorted { .. } => unreachable!(),

@@ -236,13 +236,25 @@ impl SharedTable {
         }
         let tx_log = TxCommitLog::of(files.as_ref());
         let published = Arc::new(next);
-        {
+        let obsolete_tombs = {
             // Lock `versions` BEFORE inspecting `oldest_active_snapshot_lsn()` so a snapshot
             // pinned concurrently cannot miss `(0, prev)` seeding or observe a cleared history.
             let mut state = self.versions.lock().unwrap_or_else(PoisonError::into_inner);
             let oldest_active = tx_log.oldest_active_snapshot_lsn();
             let ram_guard = oldest_active.map(|_| tx_log.begin_ram_publish());
             let prev = Arc::clone(&state.current);
+            // Collect superseded `tomb_<old_rev>.roar` files for live segments whose
+            // tombstone revision advanced so old files do not accumulate unboundedly.
+            let mut obsolete_tombs = Vec::new();
+            for old_seg in &prev.segments {
+                if old_seg.tomb_rev > 0
+                    && published.segments.iter().any(|new_seg| {
+                        new_seg.meta.id == old_seg.meta.id && new_seg.tomb_rev > old_seg.tomb_rev
+                    })
+                {
+                    obsolete_tombs.push(self.tomb_path(old_seg.meta.id, old_seg.tomb_rev));
+                }
+            }
             state.current = Arc::clone(&published);
             if let Some(oldest) = oldest_active {
                 if state.lsn_history.range(..=oldest).next_back().is_none() {
@@ -267,11 +279,15 @@ impl SharedTable {
             if let Some(guard) = ram_guard {
                 guard.publish();
             }
-        }
+            obsolete_tombs
+        };
 
-        if !obsolete_dirs.is_empty() {
+        if !obsolete_dirs.is_empty() || !obsolete_tombs.is_empty() {
             let files_ref = Arc::clone(files);
             files.snapshots().retire_after_readers(move || {
+                for tomb in obsolete_tombs {
+                    let _ = files_ref.remove_file(&tomb);
+                }
                 for dir in obsolete_dirs {
                     let _ = files_ref.remove_dir(&dir);
                 }
@@ -351,7 +367,25 @@ impl VectorStoreRegistry {
                 let seg_dir = tmp_shared.seg_dir(e.seg_id);
                 let tombstones =
                     tmp_shared.read_tombstones(files.as_ref(), e.seg_id, e.tomb_rev)?;
-                let seg = Segment::open(Arc::clone(files), seg_dir, table, e.tomb_rev, tombstones)?;
+                let seg = Segment::open(
+                    Arc::clone(files),
+                    seg_dir.clone(),
+                    table,
+                    e.tomb_rev,
+                    tombstones,
+                )?;
+                // Prune any superseded or orphaned `tomb_*.roar` files inside this live segment.
+                let live_tomb = (e.tomb_rev > 0).then(|| format!("tomb_{:08}.roar", e.tomb_rev));
+                if let Ok(entries) = files.list(&seg_dir) {
+                    for fname in entries {
+                        if fname.starts_with("tomb_")
+                            && fname.ends_with(".roar")
+                            && live_tomb.as_deref() != Some(fname.as_str())
+                        {
+                            let _ = files.remove_file(&format!("{seg_dir}/{fname}"));
+                        }
+                    }
+                }
                 live_seg_names.push(format!("seg_{:012}", e.seg_id));
                 segments.push(Arc::new(seg));
             }

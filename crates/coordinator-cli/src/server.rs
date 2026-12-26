@@ -84,8 +84,7 @@ use crate::tls::AsyncServerStream;
 use crate::{CliResult, PRODUCT, VERSION, config, log, system, users};
 use coordinator::{
     ClientInfo, Connection, DistributedTransactionSource, EngineConfig, Error, ErrorCode,
-    ErrorQueryContext, NodeSource, Privilege, QueryCancellation, QueryResult, SelectAccess,
-    ServerContext,
+    ErrorQueryContext, NodeSource, QueryCancellation, QueryResult, ServerContext,
 };
 use coordinator_cluster::{
     ClusterConfig, NodeCoordinator, StreamingInsertTarget, WireCompression,
@@ -990,6 +989,8 @@ fn listen(
         .and_then(|notifier| notifier.notify_ready(&runtime_metadata));
 
     let workers = runtime.workers();
+    let dtx_hub_shutdown = Arc::clone(&dtx_hub);
+    let mut metastore_shutdown = metastore.clone();
     runtime.block_on(async move {
         let shutdown = shutdown_signal();
         tokio::pin!(shutdown);
@@ -1091,6 +1092,11 @@ fn listen(
     // release `system-head.cdb` via `_owner`, and unlink/unlock `coordinatordb.pid` last.
     drop(_http_server);
     drop(_prometheus_server);
+    dtx_hub_shutdown.set_metastore(None);
+    if let Some(host) = metastore_shutdown.take() {
+        host.shutdown_blocking();
+        drop(host);
+    }
     drop(runtime);
     match _owner.flush_async_insert_queue_stats(None) {
         Ok(stats) => {
@@ -1655,12 +1661,12 @@ async fn greet_async(
                     if (local_only || is_metastore || is_replication)
                         && !authenticated_as_node
                         && !users.is_empty()
-                        && !users.statement_allowed(user, Privilege::System, "system", "*")
+                        && !users.is_admin(user)
                     {
                         auth_counters.record_native_failure();
                         Error::new(
                             ErrorCode::AccessDenied,
-                            "Inter-node session requires node secret or SYSTEM privilege",
+                            "Inter-node session requires node secret or admin privilege",
                         )
                     } else if is_metastore {
                         if let Some(host) = metastore {
@@ -3270,8 +3276,9 @@ fn execute_worker_request(
                             .current_database()
                             .eq_ignore_ascii_case(&req.current_db)
                     {
-                        let use_sql = format!("USE `{}`", req.current_db.replace('`', "``"));
-                        if let Err(error) = client.db.query(&use_sql) {
+                        let use_sql =
+                            format!("USE {}", coordinator_sql::quote_identifier(&req.current_db));
+                        if let Err(error) = client.db.execute(&use_sql) {
                             return refuse(peer, &error, max_message_size);
                         }
                     }
@@ -4597,8 +4604,9 @@ fn run_shuffle_stage(
                         .current_database()
                         .eq_ignore_ascii_case(&req.current_db)
                 {
-                    let use_sql = format!("USE `{}`", req.current_db.replace('`', "``"));
-                    conn.query(&use_sql)?;
+                    let use_sql =
+                        format!("USE {}", coordinator_sql::quote_identifier(&req.current_db));
+                    conn.execute(&use_sql)?;
                 }
                 let mut query = conn.execute_dag_stage_stream(
                     &req.sql,

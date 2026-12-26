@@ -410,42 +410,50 @@ impl MergeColumnsTable {
                         continue;
                     }
                     // Determine whether every updated stored column can be patched in-place.
-                    let mut patchable = true;
+                    // Tables with TTL rules route updates through atomic delete + append so
+                    // `PartMeta.ttl` bounds remain accurate for expiration and recompression.
+                    let has_ttl = !self.shape.ttl.get(files, &self.shape.def)?.is_empty();
+                    let mut patchable = !has_ttl;
                     let mut mapped_stored: Vec<(usize, String, DataType)> = Vec::new();
-                    for &pos in &upd.updated_columns {
-                        let col = &self.shape.def.columns[pos];
-                        if col.is_virtual_generated() {
-                            continue;
-                        }
-                        let in_partition = self
-                            .shape
-                            .def
-                            .storage
-                            .partition_key
-                            .as_ref()
-                            .is_some_and(|pk| pk.columns.contains(&pos));
-                        if self.shape.key.columns.contains(&pos) || in_partition {
-                            patchable = false;
-                            break;
-                        }
-                        match crate::columns::locate(
-                            meta,
-                            &col.name,
-                            &snapshot.schema.pending,
-                            dv,
-                            u64::MAX,
-                            pos,
-                        ) {
-                            Some(stored_idx) if meta.columns[stored_idx].ty == col.data_type => {
-                                mapped_stored.push((
-                                    pos,
-                                    meta.columns[stored_idx].name.clone(),
-                                    col.data_type.clone(),
-                                ));
+                    if patchable {
+                        for &pos in &upd.updated_columns {
+                            let col = &self.shape.def.columns[pos];
+                            if col.is_virtual_generated() {
+                                continue;
                             }
-                            _ => {
+                            let in_partition = self
+                                .shape
+                                .def
+                                .storage
+                                .partition_key
+                                .as_ref()
+                                .is_some_and(|pk| pk.columns.contains(&pos));
+                            if self.shape.key.columns.contains(&pos) || in_partition {
                                 patchable = false;
                                 break;
+                            }
+                            match crate::columns::locate(
+                                meta,
+                                &col.name,
+                                &snapshot.schema.pending,
+                                dv,
+                                u64::MAX,
+                                pos,
+                            ) {
+                                Some(stored_idx)
+                                    if !meta.columns[stored_idx].expired
+                                        && meta.columns[stored_idx].ty == col.data_type =>
+                                {
+                                    mapped_stored.push((
+                                        pos,
+                                        meta.columns[stored_idx].name.clone(),
+                                        col.data_type.clone(),
+                                    ));
+                                }
+                                _ => {
+                                    patchable = false;
+                                    break;
+                                }
                             }
                         }
                     }
@@ -829,16 +837,20 @@ impl MergeColumnsTable {
         selector: &Selector,
         partition: Option<&str>,
     ) -> Result<()> {
+        let mut stale_retries = 0usize;
         loop {
             let all_parts = self.set.active(files)?;
-            let parts: Vec<Arc<PartEntry>> = match partition {
-                Some(pid) => all_parts
-                    .iter()
-                    .filter(|p| p.name.partition.as_str() == pid)
-                    .cloned()
-                    .collect(),
-                None => all_parts.iter().cloned().collect(),
-            };
+            let parts: Vec<Arc<PartEntry>> = all_parts
+                .iter()
+                .filter(|p| {
+                    partition.is_none_or(|pid| p.name.partition.as_str() == pid)
+                        && !self.set.is_merge_pinned(&p.name)
+                })
+                .cloned()
+                .collect();
+            if parts.is_empty() {
+                return Ok(());
+            }
             let now = unix_seconds();
             let candidates: Vec<Candidate> = parts
                 .iter()
@@ -864,6 +876,10 @@ impl MergeColumnsTable {
                 return Ok(());
             };
             if self.merge(files, &parts[range])? == MergeOutcome::Published {
+                return Ok(());
+            }
+            stale_retries += 1;
+            if stale_retries >= 16 {
                 return Ok(());
             }
         }
@@ -1721,12 +1737,16 @@ impl StorageTable for MergeColumnsTable {
         }
         // Optimize each target partition independently down to a single merged part.
         let mut merged_partitions = std::collections::HashSet::new();
+        let mut stale_rounds = 0usize;
         loop {
             let active = self.set.active(files)?;
             let mut by_partition: BTreeMap<crate::partition::PartitionId, Vec<Arc<PartEntry>>> =
                 BTreeMap::new();
             for part in active.iter() {
                 if partition.is_some_and(|pid| part.name.partition.as_str() != pid) {
+                    continue;
+                }
+                if self.set.is_merge_pinned(&part.name) {
                     continue;
                 }
                 by_partition
@@ -1737,28 +1757,61 @@ impl StorageTable for MergeColumnsTable {
             if by_partition.is_empty() {
                 return Ok(());
             }
+            // If a concurrent mutation advanced some parts while leaving others behind,
+            // catch them up before merging so parts at differing mutation versions never combine.
+            let has_mixed_versions = by_partition.values().any(|parts| {
+                let versions = self.set.current_mutations(parts);
+                versions.windows(2).any(|w| w[0] != w[1])
+            });
+            if has_mixed_versions {
+                if !self.run_mutations(ctx)? {
+                    return Ok(());
+                }
+                continue;
+            }
             let mut did_work = false;
+            let mut published_any = false;
             for (pid, parts) in by_partition {
-                match parts.len() {
-                    0 => {}
-                    1 if merged_partitions.contains(&pid) => {}
-                    1 => {
+                let versions = self.set.current_mutations(&parts);
+                let mut same_ver_runs = Vec::new();
+                let mut start = 0;
+                for i in 1..parts.len() {
+                    if versions[i] != versions[i - 1] {
+                        same_ver_runs.push(start..i);
+                        start = i;
+                    }
+                }
+                same_ver_runs.push(start..parts.len());
+                if parts.len() == 1 {
+                    if !merged_partitions.contains(&pid) {
                         if self.merge(files, &parts)? == MergeOutcome::Published {
                             merged_partitions.insert(pid);
+                            published_any = true;
                         }
                         did_work = true;
                     }
-                    _ => {
-                        for run in parts.chunks(max_parts).filter(|run| run.len() >= 2) {
-                            self.merge(files, run)?;
+                } else {
+                    for range in same_ver_runs {
+                        for run in parts[range].chunks(max_parts).filter(|run| run.len() >= 2) {
+                            if self.merge(files, run)? == MergeOutcome::Published {
+                                published_any = true;
+                            }
+                            did_work = true;
                         }
-                        merged_partitions.insert(pid);
-                        did_work = true;
                     }
+                    merged_partitions.insert(pid);
                 }
             }
             if !did_work {
                 return Ok(());
+            }
+            if published_any {
+                stale_rounds = 0;
+            } else {
+                stale_rounds += 1;
+                if stale_rounds >= 16 {
+                    return Ok(());
+                }
             }
         }
     }
@@ -2401,13 +2454,12 @@ impl StorageTable for MergeColumnsTable {
     fn finish_statement(&self, ctx: &mut WriteCtx<'_>) -> Result<()> {
         let deletes: Vec<RowLocator> = self.row_deletes.borrow_mut().drain(..).collect();
         let updates: Vec<RowUpdate> = self.row_updates.borrow_mut().drain(..).collect();
-        let taken = self.write.borrow_mut().take();
         let result = if !deletes.is_empty() || !updates.is_empty() {
             (|| -> Result<()> {
                 let (per_part, reinserted) =
                     self.build_row_deltas(ctx.files(), &deletes, &updates)?;
                 let w = self.writer();
-                let mut write_opt = taken;
+                let mut write_opt = self.write.borrow_mut().take();
                 for row in reinserted {
                     let tw = write_opt.get_or_insert_with(|| TableWrite::new(&w));
                     if let Err(err) = tw.push(&w, ctx.files(), &self.set, row) {
@@ -2422,6 +2474,7 @@ impl StorageTable for MergeColumnsTable {
                 self.publish_row_deltas(ctx.files(), per_part, extra_parts)
             })()
         } else {
+            let taken = self.write.borrow_mut().take();
             match taken {
                 Some(mut write) => write.finish(&self.writer(), ctx.files(), &self.set),
                 None => Ok(()),
@@ -2448,13 +2501,12 @@ impl StorageTable for MergeColumnsTable {
     fn stage_statement(&self, ctx: &mut WriteCtx<'_>) -> Result<()> {
         let deletes: Vec<RowLocator> = self.row_deletes.borrow_mut().drain(..).collect();
         let updates: Vec<RowUpdate> = self.row_updates.borrow_mut().drain(..).collect();
-        let taken = self.write.borrow_mut().take();
         let result = if !deletes.is_empty() || !updates.is_empty() {
             (|| -> Result<()> {
                 let (per_part, reinserted) =
                     self.build_row_deltas(ctx.files(), &deletes, &updates)?;
                 let w = self.writer();
-                let mut write_opt = taken;
+                let mut write_opt = self.write.borrow_mut().take();
                 for row in reinserted {
                     let tw = write_opt.get_or_insert_with(|| TableWrite::new(&w));
                     if let Err(err) = tw.push(&w, ctx.files(), &self.set, row) {
@@ -2470,6 +2522,7 @@ impl StorageTable for MergeColumnsTable {
                     .stage_row_deltas(ctx.files(), &self.shape, &self.set, per_part, extra_parts)
             })()
         } else {
+            let taken = self.write.borrow_mut().take();
             match taken {
                 Some(mut write) => {
                     let new_parts = write.finish_staged(&self.writer(), ctx.files())?;

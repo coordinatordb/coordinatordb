@@ -386,7 +386,10 @@ fn eval_const_f64(expr: &EvalExpr) -> Option<f64> {
     }
 }
 
-fn is_repeatable_parallel_scan(mut node: &PlanNode) -> bool {
+fn is_repeatable_parallel_scan(mut node: &PlanNode, env: Env<'_>) -> bool {
+    if !coordinator_plan::is_parallel_scan_chain(node, env.catalog, &env.plan.subqueries) {
+        return false;
+    }
     loop {
         match node {
             PlanNode::Parallel { input }

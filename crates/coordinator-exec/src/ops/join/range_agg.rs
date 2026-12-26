@@ -63,7 +63,8 @@ pub(super) fn build<'e>(
     join: &'e Join,
     env: Env<'e>,
 ) -> Result<Option<Box<dyn BlockCursor + 'e>>> {
-    if !matches!(join.join_type, JoinType::Inner)
+    if a.phase != coordinator_plan::AggregatePhase::Single
+        || !matches!(join.join_type, JoinType::Inner)
         || !a.group_by.is_empty()
         || a.having.is_some()
         || !a.grouping_sets.is_empty()
@@ -267,7 +268,7 @@ impl BuildCsr {
         };
         let slice = &self.values[start..end];
         let len = slice.len();
-        let pref = &self.prefix[start..=end];
+        let pref = &self.prefix[start..end];
         match op {
             RangeOp::Gt => {
                 // Match right < v: prefix of sorted slice.
@@ -279,7 +280,7 @@ impl BuildCsr {
                 if k == 0 {
                     (0, 0.0)
                 } else {
-                    (k as u64, pref[k] - pref[0])
+                    (k as u64, pref[k - 1])
                 }
             }
             RangeOp::Ge => {
@@ -292,7 +293,7 @@ impl BuildCsr {
                 if k == 0 {
                     (0, 0.0)
                 } else {
-                    (k as u64, pref[k] - pref[0])
+                    (k as u64, pref[k - 1])
                 }
             }
             RangeOp::Lt => {
@@ -305,8 +306,10 @@ impl BuildCsr {
                 let matched = len - k;
                 if matched == 0 {
                     (0, 0.0)
+                } else if k == 0 {
+                    (matched as u64, pref[len - 1])
                 } else {
-                    (matched as u64, pref[len] - pref[k])
+                    (matched as u64, pref[len - 1] - pref[k - 1])
                 }
             }
             RangeOp::Le => {
@@ -319,8 +322,10 @@ impl BuildCsr {
                 let matched = len - k;
                 if matched == 0 {
                     (0, 0.0)
+                } else if k == 0 {
+                    (matched as u64, pref[len - 1])
                 } else {
-                    (matched as u64, pref[len] - pref[k])
+                    (matched as u64, pref[len - 1] - pref[k - 1])
                 }
             }
         }
@@ -477,9 +482,8 @@ impl BlockCursor for RangeJoinAggCursor<'_> {
             pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
             let m = pairs.len();
             let mut values = Vec::with_capacity(m);
-            let mut prefix = Vec::with_capacity(m + 1);
-            held.grow(((m * 2 + 1) * size_of::<f64>()) as u64)?;
-            prefix.push(0.0);
+            let mut prefix = Vec::with_capacity(m);
+            held.grow((m * 2 * size_of::<f64>()) as u64)?;
             let span = max_key.saturating_sub(min_key).saturating_add(1);
             let use_dense =
                 span <= DENSE_KEY_SPAN_LIMIT && span <= (m as u64).saturating_mul(16).max(16_384);
@@ -487,10 +491,10 @@ impl BlockCursor for RangeJoinAggCursor<'_> {
                 let mut ranges = vec![(0u32, 0u32); span as usize];
                 held.grow((ranges.len() * size_of::<(u32, u32)>()) as u64)?;
                 let mut pos = 0usize;
-                let mut running = 0.0f64;
                 while pos < m {
                     let k = pairs[pos].0;
                     let start = pos;
+                    let mut running = 0.0f64;
                     while pos < m && pairs[pos].0 == k {
                         let v = pairs[pos].1;
                         values.push(v);
@@ -507,10 +511,10 @@ impl BlockCursor for RangeJoinAggCursor<'_> {
             } else {
                 let mut map = hashbrown::HashMap::new();
                 let mut pos = 0usize;
-                let mut running = 0.0f64;
                 while pos < m {
                     let k = pairs[pos].0;
                     let start = pos;
+                    let mut running = 0.0f64;
                     while pos < m && pairs[pos].0 == k {
                         let v = pairs[pos].1;
                         values.push(v);

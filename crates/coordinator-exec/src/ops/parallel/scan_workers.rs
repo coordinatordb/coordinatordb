@@ -167,6 +167,9 @@ where
     if threads <= 1 {
         return Ok(None);
     }
+    if !coordinator_plan::is_parallel_scan_chain(inner, env.catalog, &env.plan.subqueries) {
+        return Ok(None);
+    }
     let Some((mut segment, leaf)) = Segment::split(inner) else {
         return Ok(None);
     };

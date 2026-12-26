@@ -299,7 +299,7 @@ impl<'e> DirectJoinAggregate<'e> {
                     .collect();
                 let null_cols: Vec<Option<Column>> = null_types
                     .iter()
-                    .map(|ty| Some(Column::constant(ty.clone(), Value::Null, n)))
+                    .map(|ty| Some(Column::constant(ty.clone(), ty.default_value(), n)))
                     .collect();
                 let null_block = Block::new(Arc::new(BlockSchema::new(null_types)), null_cols, n)?;
                 let mut groups = crate::ops::aggregate::DenseGroups::from_dictionary(
@@ -1354,8 +1354,9 @@ fn probe_direct_float_int_block<C: EvalContext>(
                 for (row, (&ik, &fv)) in ikeys.iter().zip(fvals).enumerate() {
                     let idx = ik.wrapping_sub(dense_base) as usize;
                     if idx < dense_len {
-                        let (target_bits, _) = dense_unique[idx];
-                        if let Some(fbits) = canon_f64_bits(fv)
+                        let (target_bits, pos) = dense_unique[idx];
+                        if pos != usize::MAX
+                            && let Some(fbits) = canon_f64_bits(fv)
                             && fbits == target_bits
                         {
                             matched_rows.push(row as u32);
@@ -1377,8 +1378,8 @@ fn probe_direct_float_int_block<C: EvalContext>(
                     if idx >= dense_len {
                         continue;
                     }
-                    let (target_bits, _) = dense_unique[idx];
-                    if target_bits == u64::MAX {
+                    let (target_bits, pos) = dense_unique[idx];
+                    if pos == usize::MAX {
                         continue;
                     }
                     let Some(fbits) = (match float_native {
@@ -1469,7 +1470,7 @@ fn probe_direct_float_int_block<C: EvalContext>(
             let idx = ik.wrapping_sub(dense_base) as usize;
             if idx < dense_len {
                 let (target_bits, pos) = dense_unique[idx];
-                (fbits == target_bits).then_some(pos)
+                (pos != usize::MAX && fbits == target_bits).then_some(pos)
             } else {
                 None
             }

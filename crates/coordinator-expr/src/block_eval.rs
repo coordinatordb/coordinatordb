@@ -1830,10 +1830,11 @@ pub fn eval_block(
             Ok(Column::new(Arc::new(output)))
         }
         EvalExpr::Concat { left, right } => {
-            let left_type = DataType::String;
+            let left_type = expression_type(left, block).unwrap_or_else(|_| ty.clone());
+            let right_type = expression_type(right, block).unwrap_or_else(|_| ty.clone());
             let left = eval_block(left, &left_type, block, ctx)?;
-            let right = eval_block(right, &left_type, block, ctx)?;
-            concat(&left, &right, rows)
+            let right = eval_block(right, &right_type, block, ctx)?;
+            concat(&left, &right, ty, rows)
         }
         EvalExpr::Compare {
             op,
@@ -2024,11 +2025,17 @@ pub fn eval_block(
             logic(*op, &columns, ty, rows)
         }
         EvalExpr::IsNull(operand) => {
-            let operand = eval_block(operand, &expression_type(operand, block)?, block, ctx)?;
+            let Ok(operand_type) = expression_type(operand, block) else {
+                return eval_fallback(expr, ty, block, ctx);
+            };
+            let operand = eval_block(operand, &operand_type, block, ctx)?;
             null_test(&operand, false, ty)
         }
         EvalExpr::NotNull(operand) => {
-            let operand = eval_block(operand, &expression_type(operand, block)?, block, ctx)?;
+            let Ok(operand_type) = expression_type(operand, block) else {
+                return eval_fallback(expr, ty, block, ctx);
+            };
+            let operand = eval_block(operand, &operand_type, block, ctx)?;
             null_test(&operand, true, ty)
         }
         EvalExpr::InList {
@@ -2060,7 +2067,10 @@ pub fn eval_block(
                     | EvalExpr::Cast { .. }
             ) =>
         {
-            let subject = eval_block(subject, &expression_type(subject, block)?, block, ctx)?;
+            let Ok(subject_type) = expression_type(subject, block) else {
+                return eval_fallback(expr, ty, block, ctx);
+            };
+            let subject = eval_block(subject, &subject_type, block, ctx)?;
             if let Some(result) = typed_in_list(&subject, set, *negated, ty)? {
                 return Ok(result);
             }
@@ -2131,7 +2141,7 @@ pub fn eval_block(
             Ok(Column::new(Arc::new(output)))
         }
         EvalExpr::NullIf { left, right, call } => {
-            let left_type = expression_type(left, block)?;
+            let left_type = call.arg_types()[0].clone();
             let left = eval_block(left, &left_type, block, ctx)?;
             if left_type == DataType::UInt8
                 && ty.remove_nullable() == &DataType::UInt8
@@ -2216,7 +2226,9 @@ pub fn eval_block(
             subject,
             id,
         } => {
-            let subject_type = expression_type(subject, block)?;
+            let Ok(subject_type) = expression_type(subject, block) else {
+                return eval_fallback(expr, ty, block, ctx);
+            };
             let subject = eval_block(subject, &subject_type, block, ctx)?;
             if let Some(found) = ctx.eval_in_subquery_column(*id, &subject, *negated, ty)? {
                 return Ok(found);
@@ -2235,12 +2247,17 @@ pub fn eval_block(
             subjects,
             id,
         } => {
+            let Ok(subject_types) = subjects
+                .iter()
+                .map(|subject| expression_type(subject, block))
+                .collect::<Result<Vec<_>>>()
+            else {
+                return eval_fallback(expr, ty, block, ctx);
+            };
             let columns = subjects
                 .iter()
-                .map(|subject| {
-                    let ty = expression_type(subject, block)?;
-                    eval_block(subject, &ty, block, ctx)
-                })
+                .zip(&subject_types)
+                .map(|(subject, subject_ty)| eval_block(subject, subject_ty, block, ctx))
                 .collect::<Result<Vec<_>>>()?;
             if let Some(result) = ctx.eval_in_subquery_columns(*id, &columns, *negated, ty)? {
                 return Ok(result);
@@ -2335,7 +2352,11 @@ pub fn eval_block(
                 if remaining.is_empty() {
                     break;
                 }
-                let item_type = expression_type(item, block)?;
+                let item_type = match expression_type(item, block) {
+                    Ok(item_ty) => item_ty,
+                    Err(_) if matches!(item, EvalExpr::Literal(_)) => ty.make_nullable(),
+                    Err(_) => return eval_fallback(expr, ty, block, ctx),
+                };
                 let selected = if remaining.len() == rows {
                     block.clone()
                 } else {
@@ -2725,8 +2746,12 @@ fn decimal_digits_u64(v: u64) -> u64 {
 fn flatten_concat_parts<'a>(expr: &'a EvalExpr, out: &mut Vec<&'a EvalExpr>) -> bool {
     match expr {
         EvalExpr::Concat { left, right } => {
-            flatten_concat_parts(left, out);
-            flatten_concat_parts(right, out);
+            if !flatten_concat_parts(left, out) {
+                out.push(left);
+            }
+            if !flatten_concat_parts(right, out) {
+                out.push(right);
+            }
             true
         }
         EvalExpr::Func { kernel, args, .. }
@@ -3640,6 +3665,16 @@ fn constructed_uuid_from_padded_uint(
     {
         return Ok(None);
     }
+    // Never skip evaluating other `concat(...)` arguments if any argument could throw or
+    // have side effects (e.g. `to_string(int_div(1, 0))` or `nextval(...)`).
+    let all_infallible = args.iter().all(|arg| match arg {
+        EvalExpr::Literal(Value::String(_)) | EvalExpr::Column(_) => true,
+        _ => match_to_string_uint(arg)
+            .is_some_and(|(inner, _)| matches!(inner, EvalExpr::Column(_) | EvalExpr::Literal(_))),
+    });
+    if !all_infallible {
+        return Ok(None);
+    }
     let Some(spec) = match_padded_uint_concat(args) else {
         return Ok(None);
     };
@@ -4448,6 +4483,11 @@ fn eval_json_tpl_u64(
     let n = block.rows();
     let combos = 1usize << conds.len();
     if table[..combos].iter().all(|&v| v == table[0]) {
+        if n > 0 {
+            for &cond in conds {
+                let _ = eval_cond_mask_bytes(cond, block, ctx)?;
+            }
+        }
         return Ok(Column::constant(
             DataType::UInt64,
             Value::UInt64(table[0]),
@@ -4493,6 +4533,11 @@ fn eval_json_tpl_u8(
     let n = block.rows();
     let combos = 1usize << conds.len();
     if table[..combos].iter().all(|&v| v == table[0]) {
+        if n > 0 {
+            for &cond in conds {
+                let _ = eval_cond_mask_bytes(cond, block, ctx)?;
+            }
+        }
         return Ok(Column::constant(
             DataType::UInt8,
             Value::UInt64(u64::from(table[0])),
@@ -5215,6 +5260,16 @@ fn try_eval_split_concat_uint_token(
         .signature()
         .is_some_and(|(name, ..)| name == "concat")
     {
+        return Ok(None);
+    }
+    // Never skip evaluating other `concat(...)` arguments if any argument could throw or
+    // have side effects (e.g. `to_string(int_div(1, 0))` or `nextval(...)`).
+    let all_infallible = args.iter().all(|arg| match arg {
+        EvalExpr::Literal(Value::String(_)) | EvalExpr::Column(_) => true,
+        _ => match_to_string_uint(arg)
+            .is_some_and(|(inner, _)| matches!(inner, EvalExpr::Column(_) | EvalExpr::Literal(_))),
+    });
+    if !all_infallible {
         return Ok(None);
     }
     // Track exact token index across `concat` parts. `at_boundary` is true when the immediately
@@ -6444,7 +6499,9 @@ fn coalesce_numeric_block(
     }
     let mut item_types = Vec::with_capacity(items.len());
     for item in items {
-        let item_ty = expression_type(item, block)?;
+        let Ok(item_ty) = expression_type(item, block) else {
+            return Ok(None);
+        };
         let base = item_ty.remove_nullable();
         if base != ty && *base != DataType::Nothing {
             return Ok(None);
@@ -6614,6 +6671,7 @@ fn case_block(
     block: &Block,
     ctx: &mut dyn EvalContext,
 ) -> Result<Column> {
+    let operand_expr = operand;
     let rows = block.rows();
     fn label_condition(expr: &EvalExpr) -> bool {
         match expr {
@@ -6757,7 +6815,19 @@ fn case_block(
                 selected.rows(),
             )?
         } else {
-            let condition_type = expression_type(&arm.when, &selected)?;
+            let Ok(condition_type) = expression_type(&arm.when, &selected) else {
+                return eval_fallback(
+                    &EvalExpr::Case {
+                        operand: operand_expr.cloned().map(Box::new),
+                        whens: whens.to_vec(),
+                        else_expr: else_expr.cloned().map(Box::new),
+                        return_type: ty.clone(),
+                    },
+                    ty,
+                    block,
+                    ctx,
+                );
+            };
             eval_block(&arm.when, &condition_type, &selected, ctx)?
         };
         let mut matched = Vec::new();
@@ -6879,7 +6949,13 @@ pub fn expression_type(expr: &EvalExpr, block: &Block) -> Result<DataType> {
         }),
         EvalExpr::Unary { call, .. } => Ok(call.result_type().clone()),
         EvalExpr::Arith { call, .. } => Ok(call.result_type().clone()),
-        EvalExpr::Compare { call, .. } => Ok(call.result_type().clone()),
+        EvalExpr::Compare {
+            null_safe, call, ..
+        } => Ok(if *null_safe {
+            DataType::UInt8
+        } else {
+            call.result_type().clone()
+        }),
         EvalExpr::Between { ge, le, .. } => Ok(
             if ge.result_type().holds_null() || le.result_type().holds_null() {
                 DataType::UInt8.make_nullable()
@@ -6889,9 +6965,17 @@ pub fn expression_type(expr: &EvalExpr, block: &Block) -> Result<DataType> {
         ),
         EvalExpr::Logic { call, .. } => Ok(call.result_type().clone()),
         EvalExpr::Like { call, .. } => Ok(call.result_type().clone()),
-        EvalExpr::Concat { .. } => Ok(DataType::String),
+        EvalExpr::Concat { left, right } => Ok(
+            if expression_type(left, block).map_or(true, |ty| ty.holds_null())
+                || expression_type(right, block).map_or(true, |ty| ty.holds_null())
+            {
+                DataType::String.make_nullable()
+            } else {
+                DataType::String
+            },
+        ),
         EvalExpr::And(left, right) | EvalExpr::Or(left, right) => Ok(
-            if expression_type(left, block)?.holds_null()
+            if expression_type(left, block).map_or(true, |ty| ty.holds_null())
                 || expression_type(right, block).map_or(true, |ty| ty.holds_null())
             {
                 DataType::UInt8.make_nullable()
@@ -6976,6 +7060,10 @@ fn literal_value_type(value: &Value) -> Result<DataType> {
         Value::Null => Ok(DataType::Nothing.make_nullable()),
         Value::UInt64(_) => Ok(DataType::UInt64),
         Value::Int64(_) => Ok(DataType::Int64),
+        Value::UInt128(_) => Ok(DataType::UInt128),
+        Value::Int128(_) => Ok(DataType::Int128),
+        Value::UInt256(_) => Ok(DataType::UInt256),
+        Value::Int256(_) => Ok(DataType::Int256),
         Value::Float64(_) => Ok(DataType::Float64),
         Value::String(_) => Ok(DataType::String),
         Value::Tuple(items) => {
@@ -7070,6 +7158,9 @@ fn float_input(column: &Column) -> Option<FloatInput<'_>> {
     number_kind(column.data_type())?;
     match column {
         Column::Buffer { values, selection } => {
+            if column.data_type().holds_null() {
+                return None;
+            }
             let view = values.view();
             if view.nulls.is_some() {
                 return None;
@@ -7264,6 +7355,9 @@ fn uint_input(column: &Column) -> Option<UIntInput<'_>> {
     }
     match column {
         Column::Buffer { values, selection } => {
+            if column.data_type().holds_null() {
+                return None;
+            }
             let view = values.view();
             if view.nulls.is_some() {
                 return None;
@@ -7833,7 +7927,13 @@ fn native_arith(op: ArithmeticOp, args: &[DataType], result: &DataType) -> bool 
     match op {
         ArithmeticOp::Plus | ArithmeticOp::Minus | ArithmeticOp::Multiply => true,
         ArithmeticOp::Divide => result == NumberKind::Float,
-        ArithmeticOp::Modulo => result != NumberKind::Signed,
+        ArithmeticOp::Modulo => {
+            result == NumberKind::Float
+                || (result == NumberKind::Unsigned
+                    && args
+                        .iter()
+                        .all(|ty| number_kind(ty) == Some(NumberKind::Unsigned)))
+        }
         ArithmeticOp::BitAnd | ArithmeticOp::BitOr | ArithmeticOp::BitXor => {
             result != NumberKind::Float
         }
@@ -9344,17 +9444,24 @@ fn holds(op: ComparisonOp, ordering: Option<Ordering>) -> bool {
     }
 }
 
-fn concat(left: &Column, right: &Column, rows: usize) -> Result<Column> {
-    let mut output = ColumnBuffer::new(&DataType::String);
+fn concat(left: &Column, right: &Column, ty: &DataType, rows: usize) -> Result<Column> {
+    let mut output = ColumnBuffer::new(ty);
     output.reserve(rows);
     for row in 0..rows {
         if left.is_null(row) || right.is_null(row) {
             output.push_default();
             continue;
         }
-        let a = left.as_bytes(row).unwrap_or_default();
-        let b = right.as_bytes(row).unwrap_or_default();
-        output.push_parts([a, b])?;
+        match (left.as_bytes(row), right.as_bytes(row)) {
+            (Some(a), Some(b)) => output.push_parts([a, b])?,
+            _ => {
+                let lv = left.value(row)?;
+                let rv = right.value(row)?;
+                let a = lv.as_bytes().unwrap_or_default();
+                let b = rv.as_bytes().unwrap_or_default();
+                output.push_parts([a, b])?;
+            }
+        }
     }
     Ok(Column::new(Arc::new(output)))
 }
@@ -9367,7 +9474,15 @@ fn connective(
     block: &Block,
     ctx: &mut dyn EvalContext,
 ) -> Result<Column> {
-    let left_type = expression_type(left, block)?;
+    let left_expr = left;
+    let Ok(left_type) = expression_type(left, block) else {
+        let fallback_expr = if or {
+            EvalExpr::Or(Box::new(left.clone()), Box::new(right.clone()))
+        } else {
+            EvalExpr::And(Box::new(left.clone()), Box::new(right.clone()))
+        };
+        return eval_fallback(&fallback_expr, ty, block, ctx);
+    };
     let left = eval_block(left, &left_type, block, ctx)?;
     // A uniform comparison needs no row map. On a neutral block the right
     // predicate already produces the canonical SQL truth values.
@@ -9459,7 +9574,14 @@ fn connective(
         .map(|(row, _)| row as u32)
         .collect::<Vec<_>>();
     if !pending.is_empty() {
-        let right_type = expression_type(right, block)?;
+        let Ok(right_type) = expression_type(right, block) else {
+            let fallback_expr = if or {
+                EvalExpr::Or(Box::new(left_expr.clone()), Box::new(right.clone()))
+            } else {
+                EvalExpr::And(Box::new(left_expr.clone()), Box::new(right.clone()))
+            };
+            return eval_fallback(&fallback_expr, ty, block, ctx);
+        };
         let pending: Arc<[u32]> = pending.into();
         let selected = block.selected(RowSelection::indices(Arc::clone(&pending)))?;
         let right = eval_block(right, &right_type, &selected, ctx)?;
@@ -10166,9 +10288,8 @@ fn run_reduce_f64_div_nullif_sum_count(
             }
             (_, F64Src::Const(dc)) => {
                 if dc != bound {
-                    let inv = 1.0 / dc;
                     for &n in n_slice {
-                        sum += n * inv;
+                        sum += n / dc;
                     }
                     count += len as u64;
                 }

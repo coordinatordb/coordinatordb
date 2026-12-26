@@ -4,7 +4,7 @@ use coordinator_columns::{Block, BlockSchema, Column, ColumnBuffer, ColumnView};
 use coordinator_expr::{EvalExpr, eval, eval_block_auto, expression_type};
 use coordinator_plan::{PlanNode, Window, WindowFunc, WindowFuncKind, runs_anywhere};
 use coordinator_system::QueryStatus;
-use coordinator_types::{Collation, DataType, Error, Result, Row, Value};
+use coordinator_types::{Collation, DataType, Error, ErrorCode, Result, Row, Value};
 
 use crate::BlockCursor;
 use crate::context::EvalCtx;
@@ -515,11 +515,11 @@ impl BlockCursor for ParallelDictLagFilterAggCursor<'_> {
                   block: Block,
                   base_first: u128,
                   _ctx: &mut WorkerCtx<'_>| {
-                // Pack `(morsel << 32) | row_in_morsel` so single-key tie-breaking preserves
-                // deterministic global scan order across blocks and worker threads.
+                // Pack `(morsel << 42) | (block_in_morsel << 22)` so single-key tie-breaking
+                // preserves deterministic global scan order across morsels, blocks, and rows.
                 let morsel = (base_first >> 80) as u64;
-                let row_off = (base_first & 0xffff_ffff) as u64;
-                let seq_base = (morsel << 32) | row_off;
+                let block_in_morsel = ((base_first >> 48) & 0xffff_ffff) as u64;
+                let seq_base = ((morsel & 0x3f_ffff) << 42) | ((block_in_morsel & 0xf_ffff) << 22);
                 state.ingest_block(&block, part_col, val_col, order_spec, seq_base)
             },
         )? {
@@ -933,6 +933,29 @@ pub(super) fn try_partition_key_lag_filter_aggregate<'e>(
     ) {
         return Ok(None);
     }
+    // Only take the non-nullable fast path when `default_expr` evaluates to a concrete
+    // non-NULL value losslessly compatible with `win_ty` (NULL defaults must stay NULL).
+    let Some(default_val) = super::eval_const_value(default_expr) else {
+        return Ok(None);
+    };
+    let default_ok = match &win_ty {
+        DataType::Int64 => {
+            matches!(default_val, Value::Int64(_))
+                || matches!(default_val, Value::UInt64(v) if i64::try_from(v).is_ok())
+        }
+        DataType::UInt64 => {
+            matches!(default_val, Value::UInt64(_))
+                || matches!(default_val, Value::Int64(v) if v >= 0)
+        }
+        DataType::Float64 => matches!(
+            default_val,
+            Value::Float64(_) | Value::Int64(_) | Value::UInt64(_)
+        ),
+        _ => false,
+    };
+    if !default_ok {
+        return Ok(None);
+    }
     let mut win_types = input_schema.types().to_vec();
     win_types.push(win_ty.clone());
     let win_schema = Arc::new(BlockSchema::new(win_types));
@@ -1236,7 +1259,12 @@ impl<'e> ParallelKeyLagFilterAggCursor<'e> {
             outer: NO_OUTER,
         };
         let offset_val = eval(self.offset_expr, &[], &mut eval_ctx)?;
-        let raw_offset = integer_value(&offset_val).unwrap_or(0);
+        let raw_offset = integer_value(&offset_val).ok_or_else(|| {
+            Error::new(
+                ErrorCode::InvalidArgument,
+                "offset of lag/lead must be a non-null integer",
+            )
+        })?;
         let (lead, offset) = if raw_offset < 0 {
             (
                 !self.lead,

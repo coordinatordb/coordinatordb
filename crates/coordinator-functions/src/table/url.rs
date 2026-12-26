@@ -857,10 +857,17 @@ fn validate_url_target(url: &str, block_private: bool) -> Result<()> {
         return Ok(());
     };
     let port = parsed.port_or_known_default().unwrap_or(80);
-    if let Ok(addrs) = (domain, port).to_socket_addrs() {
-        for addr in addrs {
-            check_ip_allowed(domain, addr.ip(), block_private)?;
-        }
+    let addrs = (domain, port).to_socket_addrs().map_err(|error| {
+        Error::new(
+            ErrorCode::IoError,
+            format!(
+                "Cannot resolve URL host {}: {error}",
+                sanitize_url_for_error(url)
+            ),
+        )
+    })?;
+    for addr in addrs {
+        check_ip_allowed(domain, addr.ip(), block_private)?;
     }
     Ok(())
 }
@@ -1001,8 +1008,40 @@ fn is_blocked_v6(ip: Ipv6Addr, block_private: bool) -> bool {
     false
 }
 
+#[derive(Debug)]
+struct ValidatingResolver {
+    inner: ureq::unversioned::resolver::DefaultResolver,
+    block_private: bool,
+}
+
+impl ureq::unversioned::resolver::Resolver for ValidatingResolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> std::result::Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        let host = uri.host().unwrap_or_default();
+        let bare_host = host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(host);
+        let addrs = self.inner.resolve(uri, config, timeout)?;
+        if addrs.is_empty() {
+            return Err(ureq::Error::HostNotFound);
+        }
+        for addr in &addrs {
+            if let Err(err) = check_ip_allowed(bare_host, addr.ip(), self.block_private) {
+                return Err(ureq::Error::Other(Box::new(err)));
+            }
+        }
+        Ok(addrs)
+    }
+}
+
 fn agent(config: &UrlConfig) -> ureq::Agent {
-    let config = ureq::Agent::config_builder()
+    let block_private = config.block_private_networks;
+    let ureq_config = ureq::Agent::config_builder()
         .proxy(None)
         .http_status_as_error(false)
         .max_redirects(0)
@@ -1012,7 +1051,14 @@ fn agent(config: &UrlConfig) -> ureq::Agent {
         .timeout_per_read(Some(config.read_timeout))
         .tls_config(config.tls.clone())
         .build();
-    ureq::Agent::new_with_config(config)
+    ureq::Agent::with_parts(
+        ureq_config,
+        ureq::unversioned::transport::DefaultConnector::default(),
+        ValidatingResolver {
+            inner: ureq::unversioned::resolver::DefaultResolver::default(),
+            block_private,
+        },
+    )
 }
 
 fn transport_code(error: &ureq::Error) -> ErrorCode {
@@ -1024,6 +1070,11 @@ fn transport_code(error: &ureq::Error) -> ErrorCode {
 }
 
 fn transport_error(url: &str, error: ureq::Error) -> Error {
+    if let ureq::Error::Other(ref inner) = error
+        && let Some(db_err) = inner.downcast_ref::<Error>()
+    {
+        return db_err.clone();
+    }
     let code = transport_code(&error);
     Error::new(code, error.to_string())
         .with_context(format!("Cannot fetch URL {}", sanitize_url_for_error(url)))

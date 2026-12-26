@@ -234,6 +234,12 @@ impl TxCommitLog {
             if bytes.is_empty() {
                 state.offset = 0;
                 state.initialized = false;
+            } else if bytes.len() < MAGIC.len() && MAGIC.starts_with(&bytes) {
+                // Torn initial header written before any transaction ever committed; truncate cleanly.
+                file.set_len(0)?;
+                file.sync()?;
+                state.offset = 0;
+                state.initialized = false;
             } else {
                 if bytes.len() < MAGIC.len() || &bytes[..MAGIC.len()] != MAGIC {
                     return Err(Error::new(
@@ -369,7 +375,14 @@ impl TxCommitLog {
             return Err(err);
         }
         if sync {
-            file.sync()?;
+            if let Err(err) = file.sync() {
+                // Best-effort rollback of the unsynced tail; if truncation fails, advance
+                // `state.offset` so subsequent appends never overwrite an uncertain slot.
+                if file.set_len(prev_offset).is_err() {
+                    state.offset = prev_offset + RECORD_LEN as u64;
+                }
+                return Err(err);
+            }
             if state.needs_dir_sync {
                 files.sync_dir("")?;
                 state.needs_dir_sync = false;

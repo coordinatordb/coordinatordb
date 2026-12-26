@@ -141,7 +141,7 @@ export function buildExplainSql(rawSql: string, analyze: boolean): string {
     throw new Error("Enter a SQL query to inspect its execution plan.");
   }
   const prefix = analyze ? "EXPLAIN (ANALYZE, FORMAT JSON)" : "EXPLAIN (FORMAT JSON)";
-  return `${prefix} ${inner} FORMAT json_lines`;
+  return `${prefix} ${inner}\nFORMAT json_lines`;
 }
 
 /**

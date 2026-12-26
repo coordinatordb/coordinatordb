@@ -327,15 +327,17 @@ pub(in crate::ops) fn try_block_window_ntile_aggregate<'e>(
         other => other,
     };
     let mut leaf = serial_input;
-    let direct_scan = loop {
-        match leaf {
-            PlanNode::Parallel { input }
-            | PlanNode::Filter { input, .. }
-            | PlanNode::Project { input, .. } => leaf = input,
-            PlanNode::SortingKeyScan(_) | PlanNode::SeqScan(_) => break true,
-            _ => break false,
-        }
-    };
+    let direct_scan =
+        coordinator_plan::is_parallel_scan_chain(serial_input, env.catalog, &env.plan.subqueries)
+            && loop {
+                match leaf {
+                    PlanNode::Parallel { input }
+                    | PlanNode::Filter { input, .. }
+                    | PlanNode::Project { input, .. } => leaf = input,
+                    PlanNode::SortingKeyScan(_) | PlanNode::SeqScan(_) => break true,
+                    _ => break false,
+                }
+            };
     if !direct_scan && crate::ops::block::build(serial_input, env, &[])?.is_none() {
         return Ok(None);
     }

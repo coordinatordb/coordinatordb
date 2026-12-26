@@ -573,8 +573,23 @@ pub fn read_block_with_dict(
             if at + used != data.len() {
                 return Err(cannot_decompress("bytes follow an inner transformed block"));
             }
-            for transform in transforms.iter().rev() {
-                decoded = transform::decode(*transform, &decoded)?;
+            // Compute tight forward length upper bounds for each layer starting from the
+            // declared final `size` so stacked T64/Gorilla transforms cannot exponentially
+            // expand a tiny crafted payload before `decoded.len() != size` is checked.
+            let mut max_lens = Vec::with_capacity(transforms.len());
+            let mut cur_max = size;
+            for &transform in &transforms {
+                max_lens.push(cur_max);
+                cur_max = transform::max_encoded_len(transform, cur_max)?;
+            }
+            if decoded.len() > cur_max {
+                return Err(cannot_decompress(format!(
+                    "transformed payload length {} exceeds chain bound {cur_max}",
+                    decoded.len()
+                )));
+            }
+            for (&transform, &max_out) in transforms.iter().rev().zip(max_lens.iter().rev()) {
+                decoded = transform::decode_bounded(transform, &decoded, max_out)?;
             }
             if decoded.len() != size {
                 return Err(cannot_decompress(format!(

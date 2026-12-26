@@ -539,8 +539,8 @@ impl Reducer<'_, '_, '_> {
                             AggRecord {
                                 seq,
                                 key_vals,
+                                order_keys: vec![None; args.len()],
                                 args,
-                                order_keys: Vec::new(),
                             },
                         )?,
                         Updates::State(data) => {

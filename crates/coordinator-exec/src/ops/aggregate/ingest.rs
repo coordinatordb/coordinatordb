@@ -364,12 +364,8 @@ pub(super) fn encode_record_into(
     let key_types = a.output_key_types();
     write_values(&key_types, &record.key_vals, out)?;
     leb128::write_var_uint(record.args.len() as u64, out);
-    for ((call, args), okeys) in a
-        .aggregates
-        .iter()
-        .zip(&record.args)
-        .zip(&record.order_keys)
-    {
+    for (i, (call, args)) in a.aggregates.iter().zip(&record.args).enumerate() {
+        let okeys = record.order_keys.get(i).and_then(|o| o.as_ref());
         match args {
             Some(args) => {
                 out.push(1);
@@ -377,7 +373,7 @@ pub(super) fn encode_record_into(
                 if !call.order_by.is_empty() {
                     let order_types: Vec<DataType> =
                         call.order_by.iter().map(|k| k.ty.clone()).collect();
-                    let vals = okeys.as_deref().ok_or_else(|| {
+                    let vals = okeys.ok_or_else(|| {
                         Error::internal("ordered aggregate spill record is missing sort keys")
                     })?;
                     write_values(&order_types, vals, out)?;

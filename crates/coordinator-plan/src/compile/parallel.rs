@@ -57,18 +57,7 @@ const MAX_SINGLE_THREAD_ROWS: u64 = 65_409;
  * ```
  */
 pub(crate) fn mark_parallel(catalog: &dyn Catalog, plan: &mut Plan) {
-    let prepared_scalars = plan
-        .subqueries
-        .iter()
-        .map(|sub| {
-            !sub.correlated
-                && !sub.reads_working_table
-                && sub
-                    .in_key
-                    .as_ref()
-                    .is_none_or(|key| sub.deterministic && !key.casters.is_empty())
-        })
-        .collect::<Vec<_>>();
+    let prepared_scalars = compute_prepared_scalars(&plan.subqueries);
     mark(&mut plan.root, catalog, &prepared_scalars);
     for cte in &mut plan.ctes {
         match cte {
@@ -81,6 +70,39 @@ pub(crate) fn mark_parallel(catalog: &dyn Catalog, plan: &mut Plan) {
             mark(&mut sub.plan, catalog, &prepared_scalars);
         }
     }
+}
+
+fn compute_prepared_scalars(subqueries: &[crate::SubPlan]) -> Vec<bool> {
+    subqueries
+        .iter()
+        .map(|sub| {
+            !sub.correlated
+                && !sub.reads_working_table
+                && sub
+                    .in_key
+                    .as_ref()
+                    .is_none_or(|key| sub.deterministic && !key.casters.is_empty())
+        })
+        .collect()
+}
+
+/**
+ * Whether `node` (stripping a leading `PlanNode::Parallel`) is a deterministic,
+ * parallel-safe scan chain whose expressions only reference prepared uncorrelated scalars
+ * or top-level IN-subquery sets, and whose leaf scan supports parallel splits without
+ * virtual generated columns or row locators.
+ */
+pub fn is_parallel_scan_chain(
+    node: &PlanNode,
+    catalog: &dyn Catalog,
+    subqueries: &[crate::SubPlan],
+) -> bool {
+    let inner = match node {
+        PlanNode::Parallel { input } => input.as_ref(),
+        other => other,
+    };
+    let prepared_scalars = compute_prepared_scalars(subqueries);
+    is_parallel_chain(inner, catalog, &prepared_scalars)
 }
 
 /**

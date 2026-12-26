@@ -720,16 +720,19 @@ fn difference(call: &Call, args: &[DataType], age: bool) -> Result<(Body, DataTy
 fn unit_difference(start: &super::Parts, end: &super::Parts, unit: IntervalKind, age: bool) -> i64 {
     match unit {
         IntervalKind::Second | IntervalKind::Minute | IntervalKind::Hour => {
-            let scale = match unit {
+            let scale: i128 = match unit {
                 IntervalKind::Second => 1,
                 IntervalKind::Minute => 60,
                 _ => 3_600,
             };
-            (end.seconds - start.seconds) / scale
+            ((i128::from(end.seconds) - i128::from(start.seconds)) / scale) as i64
         }
-        IntervalKind::Day => end.days - start.days,
-        IntervalKind::Week if age => (end.days - start.days) / 7,
-        IntervalKind::Week => (end.days - 4).div_euclid(7) - (start.days - 4).div_euclid(7),
+        IntervalKind::Day => (i128::from(end.days) - i128::from(start.days)) as i64,
+        IntervalKind::Week if age => ((i128::from(end.days) - i128::from(start.days)) / 7) as i64,
+        IntervalKind::Week => {
+            ((i128::from(end.days) - 4).div_euclid(7) - (i128::from(start.days) - 4).div_euclid(7))
+                as i64
+        }
         IntervalKind::Month | IntervalKind::Quarter | IntervalKind::Year => {
             let a = civil(start);
             let b = civil(end);

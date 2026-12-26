@@ -616,6 +616,9 @@ impl SqlEngine {
         shard_opts: Option<&ShardRestoreOptions>,
     ) -> Result<RestoreExecutionPlan> {
         self.validate_restore_target(&stmt.target)?;
+        // Flush any buffered async inserts before restoring so stale pre-restore rows
+        // cannot flush afterward and overwrite or pollute restored tables.
+        self.flush_async_insert_all_barrier()?;
         let dest = self.resolve_backup_dest(&stmt.destination, false)?;
 
         let job_id = match &settings.id {

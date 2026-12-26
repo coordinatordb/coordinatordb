@@ -1470,8 +1470,9 @@ fn execute_cluster_restore_job(
         }
     }
 
-    // Commit cleanup: drop stashed-aside predecessor tables only after the entire restore succeeded.
-    for cleanup_sql in &planned_ddl.commit_cleanup_ddl {
+    // Commit cleanup: drop stashed-aside predecessor tables only after the entire restore succeeded,
+    // in reverse order so child tables with foreign keys are dropped before referenced parent tables.
+    for cleanup_sql in planned_ddl.commit_cleanup_ddl.iter().rev() {
         let _ = broadcast_cluster_ddl(ctx, local, current_db, cleanup_sql);
     }
 
@@ -2066,7 +2067,9 @@ fn plan_cluster_restore_ddl(
             }
             for func in &catalog.functions {
                 if func.kind != "table" {
-                    pre.push(ClusterDdlStep::no_rollback(func.create_sql.clone()));
+                    pre.push(ClusterDdlStep::no_rollback(
+                        rewrite_function_ddl_for_cluster(&func.create_sql)?,
+                    ));
                 }
             }
             // Standalone sequences before base tables.
@@ -2398,7 +2401,9 @@ fn append_views_mvs_and_dependents_for_cluster(
     if include_table_functions {
         for func in &catalog.functions {
             if func.kind == "table" {
-                post.push(ClusterDdlStep::no_rollback(func.create_sql.clone()));
+                post.push(ClusterDdlStep::no_rollback(
+                    rewrite_function_ddl_for_cluster(&func.create_sql)?,
+                ));
             }
         }
     }
@@ -2601,6 +2606,31 @@ fn cluster_table_schema_compatible(
     Ok(live_part == backup_part)
 }
 
+fn rewrite_function_ddl_for_cluster(create_sql: &str) -> Result<String, Error> {
+    let mut ast = parse(create_sql).map_err(|err| {
+        Error::new(
+            ErrorCode::BackupCorrupted,
+            format!("Corrupt CREATE FUNCTION DDL in cluster backup manifest: {err}"),
+        )
+    })?;
+    if ast.statements.len() != 1 {
+        return Err(Error::new(
+            ErrorCode::BackupCorrupted,
+            "Expected a single CREATE FUNCTION statement in cluster backup manifest",
+        ));
+    }
+    let Some(Statement::CreateFunction(cf)) = ast.statements.pop() else {
+        return Err(Error::new(
+            ErrorCode::BackupCorrupted,
+            "Expected CREATE FUNCTION DDL in cluster backup manifest",
+        ));
+    };
+    Ok(coordinator_sql::format_create_function(
+        &cf,
+        Layout::OneLine,
+    ))
+}
+
 fn rewrite_sequence_ddl_for_cluster(create_sql: &str, dst_db: &str) -> Result<String, Error> {
     let mut ast = parse(create_sql).map_err(|err| {
         Error::new(
@@ -2608,8 +2638,17 @@ fn rewrite_sequence_ddl_for_cluster(create_sql: &str, dst_db: &str) -> Result<St
             format!("Corrupt CREATE SEQUENCE DDL in cluster backup manifest: {err}"),
         )
     })?;
+    if ast.statements.len() != 1 {
+        return Err(Error::new(
+            ErrorCode::BackupCorrupted,
+            "Expected a single CREATE SEQUENCE statement in cluster backup manifest",
+        ));
+    }
     let Some(Statement::CreateSequence(mut cs)) = ast.statements.pop() else {
-        return Ok(create_sql.to_owned());
+        return Err(Error::new(
+            ErrorCode::BackupCorrupted,
+            "Expected CREATE SEQUENCE DDL in cluster backup manifest",
+        ));
     };
     cs.if_not_exists = true;
     cs.uuid = None;
@@ -2630,8 +2669,17 @@ fn rewrite_mv_ddl_for_cluster(
             format!("Corrupt CREATE MATERIALIZED VIEW DDL in cluster backup manifest: {err}"),
         )
     })?;
+    if ast.statements.len() != 1 {
+        return Err(Error::new(
+            ErrorCode::BackupCorrupted,
+            "Expected a single CREATE MATERIALIZED VIEW statement in cluster backup manifest",
+        ));
+    }
     let Some(Statement::CreateMaterializedView(mut cmv)) = ast.statements.pop() else {
-        return Ok(create_sql.to_owned());
+        return Err(Error::new(
+            ErrorCode::BackupCorrupted,
+            "Expected CREATE MATERIALIZED VIEW DDL in cluster backup manifest",
+        ));
     };
     cmv.if_not_exists = true;
     cmv.or_replace = false;
@@ -2672,6 +2720,12 @@ fn rewrite_table_ddl_for_cluster(
             format!("Corrupt CREATE TABLE DDL in cluster backup manifest: {err}"),
         )
     })?;
+    if ast.statements.len() != 1 {
+        return Err(Error::new(
+            ErrorCode::BackupCorrupted,
+            "Expected a single CREATE TABLE statement in cluster backup manifest",
+        ));
+    }
     let Some(Statement::CreateTable(mut ct)) = ast.statements.pop() else {
         return Err(Error::new(
             ErrorCode::BackupCorrupted,
@@ -2730,8 +2784,17 @@ fn rewrite_view_ddl_for_cluster(
             format!("Corrupt CREATE VIEW DDL in cluster backup manifest: {err}"),
         )
     })?;
+    if ast.statements.len() != 1 {
+        return Err(Error::new(
+            ErrorCode::BackupCorrupted,
+            "Expected a single CREATE VIEW statement in cluster backup manifest",
+        ));
+    }
     let Some(Statement::CreateView(mut cv)) = ast.statements.pop() else {
-        return Ok(create_sql.to_owned());
+        return Err(Error::new(
+            ErrorCode::BackupCorrupted,
+            "Expected CREATE VIEW DDL in cluster backup manifest",
+        ));
     };
     cv.if_not_exists = true;
     cv.uuid = None;
@@ -2754,8 +2817,17 @@ fn rewrite_dict_ddl_for_cluster(
             format!("Corrupt CREATE DICTIONARY DDL in cluster backup manifest: {err}"),
         )
     })?;
+    if ast.statements.len() != 1 {
+        return Err(Error::new(
+            ErrorCode::BackupCorrupted,
+            "Expected a single CREATE DICTIONARY statement in cluster backup manifest",
+        ));
+    }
     let Some(Statement::CreateDictionary(mut cd)) = ast.statements.pop() else {
-        return Ok(create_sql.to_owned());
+        return Err(Error::new(
+            ErrorCode::BackupCorrupted,
+            "Expected CREATE DICTIONARY DDL in cluster backup manifest",
+        ));
     };
     cd.if_not_exists = true;
     cd.uuid = None;
@@ -2786,8 +2858,17 @@ fn rewrite_trigger_ddl_for_cluster(
             format!("Corrupt CREATE TRIGGER DDL in cluster backup manifest: {err}"),
         )
     })?;
+    if ast.statements.len() != 1 {
+        return Err(Error::new(
+            ErrorCode::BackupCorrupted,
+            "Expected a single CREATE TRIGGER statement in cluster backup manifest",
+        ));
+    }
     let Some(Statement::CreateTrigger(mut ct)) = ast.statements.pop() else {
-        return Ok(create_sql.to_owned());
+        return Err(Error::new(
+            ErrorCode::BackupCorrupted,
+            "Expected CREATE TRIGGER DDL in cluster backup manifest",
+        ));
     };
     ct.if_not_exists = true;
     ct.uuid = None;
@@ -2817,8 +2898,17 @@ fn rewrite_proc_ddl_for_cluster(
             format!("Corrupt CREATE PROCEDURE DDL in cluster backup manifest: {err}"),
         )
     })?;
+    if ast.statements.len() != 1 {
+        return Err(Error::new(
+            ErrorCode::BackupCorrupted,
+            "Expected a single CREATE PROCEDURE statement in cluster backup manifest",
+        ));
+    }
     let Some(Statement::CreateProcedure(mut cp)) = ast.statements.pop() else {
-        return Ok(create_sql.to_owned());
+        return Err(Error::new(
+            ErrorCode::BackupCorrupted,
+            "Expected CREATE PROCEDURE DDL in cluster backup manifest",
+        ));
     };
     cp.if_not_exists = true;
     cp.uuid = None;

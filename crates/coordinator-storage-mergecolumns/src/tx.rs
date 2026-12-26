@@ -663,12 +663,26 @@ impl MergeColumnsTxState {
         let table_id = shape.def.storage.table_id;
         let table = Self::ensure_table(tx, files, shape, set)?;
 
-        // Pre-read staged part metas before mutating `table` so failure leaves overlay untouched.
+        // Pre-read staged part metas before mutating `table` so failure leaves overlay untouched
+        // and cleans up all newly staged temporary part directories.
         let mut prepared_parts: Vec<StagedPart> = Vec::with_capacity(extra_parts.len());
-        for new_part in extra_parts {
+        let mut iter = extra_parts.into_iter();
+        while let Some(new_part) = iter.next() {
             let id = next_tmp();
             let dir = part_dir(table_id, &new_part.tmp_dir);
-            let meta = Arc::new(PartMeta::read(files, &dir)?);
+            let meta = match PartMeta::read(files, &dir) {
+                Ok(meta) => Arc::new(meta),
+                Err(err) => {
+                    let _ = files.remove_dir(&dir);
+                    for remaining in iter {
+                        let _ = files.remove_dir(&part_dir(table_id, &remaining.tmp_dir));
+                    }
+                    for staged in prepared_parts {
+                        let _ = files.remove_dir(&part_dir(table_id, &staged.tmp_dir));
+                    }
+                    return Err(err);
+                }
+            };
             let synth_name = TxTableState::synthetic_name(new_part.entry.name.partition, id);
             let mut entry = new_part.entry;
             entry.name = synth_name;

@@ -12,9 +12,12 @@ pub(super) fn build<'e>(
     j: &'e Join,
     env: Env<'e>,
 ) -> Result<Option<Box<dyn BlockCursor + 'e>>> {
-    if !matches!(j.join_type, JoinType::Left | JoinType::Inner)
+    if a.phase != coordinator_plan::AggregatePhase::Single
+        || !matches!(j.join_type, JoinType::Left | JoinType::Inner)
         || j.on.is_some()
         || !a.group_by.is_empty()
+        || !a.grouping_sets.is_empty()
+        || a.totals_set_id.is_some()
         || a.having.is_some()
     {
         return Ok(None);
@@ -52,6 +55,7 @@ pub(super) fn build<'e>(
             !call.distinct
                 && call.filter.is_none()
                 && call.params.is_empty()
+                && call.order_by.is_empty()
                 && ((call.func.is_row_count() && call.args.is_empty())
                     || (call.bound.kernel.is_unsigned_sum()
                         && call.arg_types == [UInt64]
@@ -71,7 +75,9 @@ pub(super) fn build<'e>(
                 && s.prewhere.is_none()
                 && s.indexes.is_empty()
                 && s.projection_keys.is_empty()
+                && s.partition_filter.is_empty()
                 && s.vector.is_none()
+                && s.text.is_none()
                 && s.qbit.is_none()
                 && s.aggregate_projection.is_none() =>
         {

@@ -245,6 +245,12 @@ impl ReplicationLog {
      */
     pub fn append(&self, entry: ReplicationEntry, sync: bool) -> Result<(u64, u64)> {
         let payload = entry.encode();
+        if payload.len() > u32::MAX as usize {
+            return Err(Error::new(
+                ErrorCode::RequestTooLarge,
+                "replication entry payload exceeds 4 GiB frame limit",
+            ));
+        }
         let ts_ms = unix_now_ms();
         let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         if g.fenced {
@@ -277,6 +283,7 @@ impl ReplicationLog {
             file.write_all(LOG_MAGIC)?;
             if sync {
                 file.sync_data()?;
+                sync_dir(&g.root)?;
             }
             g.segments.push(SegmentMeta {
                 id: next_id,
@@ -301,8 +308,9 @@ impl ReplicationLog {
             let _ = file.set_len(offset);
             return Err(err.into());
         }
-        if sync {
-            file.sync_data()?;
+        if sync && let Err(err) = file.sync_data() {
+            let _ = file.set_len(offset);
+            return Err(err.into());
         }
 
         let active_bytes = offset.saturating_add(frame.len() as u64);
@@ -670,10 +678,21 @@ fn write_state_meta(
     let tmp = root.join("state.meta.tmp");
     let final_path = root.join("state.meta");
     let mut file = File::create(&tmp)?;
-    file.write_all(&buf)?;
-    file.sync_all()?;
+    if let Err(err) = file.write_all(&buf).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
     drop(file);
     fs::rename(&tmp, &final_path)?;
+    sync_dir(root)?;
+    Ok(())
+}
+
+pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
+    if let Ok(d) = File::open(dir) {
+        let _ = d.sync_all();
+    }
     Ok(())
 }
 

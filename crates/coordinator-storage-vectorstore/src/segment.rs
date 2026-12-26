@@ -6,8 +6,85 @@
 
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::{BinaryHeap, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+/** Process-wide warm quantized vector promotion budget (reclaimed automatically on Drop). */
+const WARM_QUANT_BUDGET_BYTES: u64 = 128 << 20;
+/** Maximum single-segment quantized file size eligible for warm background promotion. */
+const WARM_QUANT_MAX_SEG_BYTES: u64 = 64 << 20;
+/** Maximum concurrent background warm-promotion threads across all segments. */
+const MAX_WARM_THREADS: usize = 4;
+
+static WARM_QUANT_USED: AtomicU64 = AtomicU64::new(0);
+static WARM_THREADS_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+/** RAII claim against `WARM_QUANT_USED` shared across segment snapshots via `Arc`. */
+struct WarmQuantClaim(AtomicU64);
+
+impl WarmQuantClaim {
+    fn new() -> Arc<Self> {
+        Arc::new(Self(AtomicU64::new(0)))
+    }
+}
+
+impl Drop for WarmQuantClaim {
+    fn drop(&mut self) {
+        let claimed = *self.0.get_mut();
+        if claimed > 0 {
+            WARM_QUANT_USED.fetch_sub(claimed, Ordering::Relaxed);
+        }
+    }
+}
+
+fn try_reserve_warm_quant(bytes: u64) -> bool {
+    if bytes == 0 || bytes > WARM_QUANT_MAX_SEG_BYTES {
+        return false;
+    }
+    let mut cur = WARM_QUANT_USED.load(Ordering::Relaxed);
+    loop {
+        if cur.saturating_add(bytes) > WARM_QUANT_BUDGET_BYTES {
+            return false;
+        }
+        match WARM_QUANT_USED.compare_exchange_weak(
+            cur,
+            cur + bytes,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+struct WarmThreadGuard;
+
+impl WarmThreadGuard {
+    fn try_acquire() -> Option<Self> {
+        let mut cur = WARM_THREADS_ACTIVE.load(Ordering::Relaxed);
+        loop {
+            if cur >= MAX_WARM_THREADS {
+                return None;
+            }
+            match WARM_THREADS_ACTIVE.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for WarmThreadGuard {
+    fn drop(&mut self) {
+        WARM_THREADS_ACTIVE.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 use coordinator_catalog::{SkippingIndex, SkippingIndexKind, TableDef};
 use coordinator_columns::{Block, BlockSchema, Column, ColumnBuffer};
@@ -142,6 +219,7 @@ struct VectorIndexSlot {
     def: VectorIndexDef,
     disk_quantized: OnceLock<Arc<QuantizedVectors>>,
     quantized: Arc<OnceLock<Arc<QuantizedVectors>>>,
+    quant_budget: Arc<WarmQuantClaim>,
     warm_hits: AtomicU32,
     promoting: AtomicBool,
     l0_promoting: AtomicBool,
@@ -207,6 +285,7 @@ impl Segment {
                                 def: vdef,
                                 disk_quantized: OnceLock::new(),
                                 quantized: Arc::new(OnceLock::new()),
+                                quant_budget: WarmQuantClaim::new(),
                                 warm_hits: AtomicU32::new(0),
                                 promoting: AtomicBool::new(false),
                                 l0_promoting: AtomicBool::new(false),
@@ -288,6 +367,7 @@ impl Segment {
                     def: slot.def,
                     disk_quantized,
                     quantized: Arc::clone(&slot.quantized),
+                    quant_budget: Arc::clone(&slot.quant_budget),
                     warm_hits: AtomicU32::new(slot.warm_hits.load(Ordering::Relaxed)),
                     promoting: AtomicBool::new(slot.promoting.load(Ordering::Relaxed)),
                     l0_promoting: AtomicBool::new(slot.l0_promoting.load(Ordering::Relaxed)),
@@ -495,27 +575,35 @@ impl Segment {
         };
         let hits = slot.warm_hits.fetch_add(1, Ordering::Relaxed);
         // On warm queries (`hits >= 1`), asynchronously promote medium-large Layer-0 tables
-        // (`<= 20 MiB`) into flat RAM under the strict process-wide 72 MiB warm L0 budget.
+        // (`<= 20 MiB`) into flat RAM under the strict process-wide 72 MiB warm L0 budget
+        // and bounded warm-thread concurrency.
         if hits >= 1
             && let Some(g) = slot.graph.get()
             && !g.has_l0_ram()
             && g.l0_bytes() <= WARM_L0_MAX_SEG_BYTES
+            && let Some(thread_guard) = WarmThreadGuard::try_acquire()
             && slot
                 .l0_promoting
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
         {
             let g_clone = Arc::clone(g);
-            let _ = std::thread::Builder::new()
+            if std::thread::Builder::new()
                 .name("vs-l0-warm".into())
                 .spawn(move || {
+                    let _guard = thread_guard;
                     let _ = g_clone.try_promote_l0_ram_warm();
-                });
+                })
+                .is_err()
+            {
+                slot.l0_promoting.store(false, Ordering::Release);
+            }
         }
         if let Some(q) = slot.quantized.get() {
             return Ok(Some(Arc::clone(q)));
         }
         if hits >= 1
+            && let Some(thread_guard) = WarmThreadGuard::try_acquire()
             && slot
                 .promoting
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -524,15 +612,37 @@ impl Segment {
             let weak_files = Weak::clone(&self.files);
             let path = format!("{}/vquant_{index_id:032x}.bin", self.dir);
             let target = Arc::clone(&slot.quantized);
-            let _ = std::thread::Builder::new()
+            let claim = Arc::clone(&slot.quant_budget);
+            if std::thread::Builder::new()
                 .name("vs-warm".into())
                 .spawn(move || {
-                    if let Some(files) = weak_files.upgrade()
-                        && let Ok(q) = QuantizedVectors::open(files.as_ref(), &path)
-                    {
-                        let _ = target.set(Arc::new(q));
+                    let _guard = thread_guard;
+                    let Some(files) = weak_files.upgrade() else {
+                        return;
+                    };
+                    let Ok(file_len) = files.open_read(&path).and_then(|f| f.len()) else {
+                        return;
+                    };
+                    if !try_reserve_warm_quant(file_len) {
+                        return;
                     }
-                });
+                    match QuantizedVectors::open(files.as_ref(), &path) {
+                        Ok(q) => {
+                            if target.set(Arc::new(q)).is_ok() {
+                                claim.0.store(file_len, Ordering::Release);
+                            } else {
+                                WARM_QUANT_USED.fetch_sub(file_len, Ordering::Relaxed);
+                            }
+                        }
+                        Err(_) => {
+                            WARM_QUANT_USED.fetch_sub(file_len, Ordering::Relaxed);
+                        }
+                    }
+                })
+                .is_err()
+            {
+                slot.promoting.store(false, Ordering::Release);
+            }
         }
         if let Some(dq) = slot.disk_quantized.get() {
             return Ok(Some(Arc::clone(dq)));

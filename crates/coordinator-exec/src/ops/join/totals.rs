@@ -68,9 +68,12 @@ pub(super) fn build<'a>(
     join: &'a Join,
     env: Env<'a>,
 ) -> Result<Option<Box<dyn BlockCursor + 'a>>> {
-    if !matches!(join.join_type, JoinType::Inner)
+    if a.phase != coordinator_plan::AggregatePhase::Single
+        || !matches!(join.join_type, JoinType::Inner)
         || join.on.is_some()
         || !a.group_by.is_empty()
+        || !a.grouping_sets.is_empty()
+        || a.totals_set_id.is_some()
         || a.having.is_some()
     {
         return Ok(None);
@@ -104,7 +107,11 @@ pub(super) fn build<'a>(
     let mut right_value = None;
     let mut totals = Vec::new();
     for call in &a.aggregates {
-        if call.distinct || call.filter.is_some() || !call.params.is_empty() {
+        if call.distinct
+            || call.filter.is_some()
+            || !call.params.is_empty()
+            || !call.order_by.is_empty()
+        {
             return Ok(None);
         }
         if call.func.is_row_count() && call.args.is_empty() {

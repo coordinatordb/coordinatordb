@@ -143,7 +143,13 @@ fn write_column(column: &Column, row: usize, out: &mut Vec<u8>) -> Result<()> {
                 write_text(ty, &column.value(row)?, TextStyle::Json, out);
             }
         }
-        DataType::String => write_json_string(column.as_bytes(row).unwrap_or_default(), out),
+        DataType::String => {
+            if let Some(bytes) = column.as_bytes(row) {
+                write_json_string(bytes, out);
+            } else {
+                write_text(ty, &column.value(row)?, TextStyle::Json, out);
+            }
+        }
         _ => write_text(ty, &column.value(row)?, TextStyle::Json, out),
     }
     Ok(())

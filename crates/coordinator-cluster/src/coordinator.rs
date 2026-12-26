@@ -615,6 +615,7 @@ impl NodeCoordinator {
                         coord
                             .dtx_manager
                             .retry_pending_phase3(&coord.transport, bridge.as_ref());
+                        coord.exchange_hub.cleanup_expired();
                         drop(coord);
 
                         let (lock, cvar) = &*stop_signal;
@@ -1049,7 +1050,7 @@ impl NodeCoordinator {
      * (used by HTTP to keep native streaming output for local-only queries).
      */
     pub fn is_local_only_query(&self, local: &dyn LocalExecutor, sql: &str) -> bool {
-        if self.topology.snapshot().remote_shards.is_empty() {
+        if self.topology.snapshot().remote_shards.is_empty() && !self.has_metastore() {
             return true;
         }
         if local.active_dtx_id().is_some() {
@@ -1161,6 +1162,10 @@ impl NodeCoordinator {
                 }
                 return Err(err);
             }
+            let is_local_route = matches!(
+                route,
+                RoutePlan::LocalOnly | RoutePlan::LocalWithDistributedReads
+            );
             let stmt_res = match route {
                 RoutePlan::LocalOnly => local.query_local(stmt_sql, settings),
                 RoutePlan::DdlBroadcast {
@@ -1304,7 +1309,15 @@ impl NodeCoordinator {
                 }
             };
             match stmt_res {
-                Ok(res) => last_result = res,
+                Ok(res) => {
+                    if is_local_route
+                        && let Some(gtx) = active_gtx
+                        && statement_writes_dtx_state(stmt)
+                    {
+                        self.dtx_manager.mark_local_dirty(gtx);
+                    }
+                    last_result = res;
+                }
                 Err(err) => {
                     if let Some(gtx) = active_gtx {
                         self.mark_dtx_aborted(local, gtx);
@@ -1686,6 +1699,27 @@ impl NodeCoordinator {
                         else {
                             continue;
                         };
+                        if let Err(err) = self.ensure_schema_on_member(
+                            local,
+                            &pinned,
+                            &target_db,
+                            &table,
+                            &mut create_sql_cache,
+                        ) {
+                            if is_transport_error(&err) {
+                                self.log(
+                                    ClusterLogLevel::Warning,
+                                    &format!(
+                                        "Streaming INSERT schema sync on node '{}' failed (failing over): {err}",
+                                        pinned.endpoint.id
+                                    ),
+                                );
+                                last_err = Some(err);
+                                continue;
+                            }
+                            self.mark_dtx_aborted(local, gtx);
+                            return Err(err);
+                        }
                         if let Err(err) = self.ensure_remote_enlisted(gtx, &pinned, &current_db) {
                             if is_transport_error(&err) {
                                 self.log(
@@ -1707,7 +1741,7 @@ impl NodeCoordinator {
                             &current_db,
                             prefix,
                             format,
-                            settings,
+                            &effective_settings,
                         ) {
                             Ok(stream) => {
                                 self.dtx_manager.mark_remote_dirty(gtx, &pinned.endpoint.id);
@@ -2040,6 +2074,26 @@ impl NodeCoordinator {
                         else {
                             continue;
                         };
+                        if let Err(err) = self.ensure_schema_on_member(
+                            local,
+                            &pinned,
+                            target_db,
+                            table,
+                            &mut create_sql_cache,
+                        ) {
+                            if is_transport_error(&err) {
+                                self.log(
+                                    ClusterLogLevel::Warning,
+                                    &format!(
+                                        "INSERT schema sync on node '{}' failed (failing over): {err}",
+                                        pinned.endpoint.id
+                                    ),
+                                );
+                                last_err = Some(err);
+                                continue;
+                            }
+                            return Err(err);
+                        }
                         if let Err(err) = self.ensure_remote_enlisted(gtx, &pinned, current_db) {
                             if is_transport_error(&err) {
                                 self.log(
@@ -2059,7 +2113,7 @@ impl NodeCoordinator {
                             gtx,
                             current_db,
                             sql,
-                            settings,
+                            &effective_settings,
                         )?;
                         self.dtx_manager.mark_remote_dirty(gtx, &pinned.endpoint.id);
                         self.note_remote_written_bytes(&pinned, est_bytes);
@@ -2326,6 +2380,64 @@ impl NodeCoordinator {
             prefix.push(')');
         }
 
+        let in_tx = local.active_dtx_id().is_some();
+        if in_tx {
+            // Inside a DTX, drain `source_stream` BEFORE opening a remote `REQUEST_TX_INSERT`
+            // stream: otherwise a remote participant holding its per-tx mutex for `run_tx_insert`
+            // would circularly deadlock when `source_stream` sends `REQUEST_TX_QUERY_STREAM` to
+            // that same shard.
+            let mut buffered = Vec::new();
+            let mut any_rows = false;
+            {
+                let mut source_stream = self.execute_query_stream(local, select_sql, settings)?;
+                let batch_schema = schema(source_stream.columns(), source_stream.types());
+                while let Some(block) = source_stream.next_block()? {
+                    if block.rows() == 0 {
+                        continue;
+                    }
+                    any_rows = true;
+                    let rows = block.to_rows()?;
+                    let mut batch = Some(OwnedBatch { first_row: 0, rows });
+                    let mut src = FnBatchSource::new(batch_schema.clone(), || Ok(batch.take()));
+                    render(
+                        &mut src,
+                        Format::TSV,
+                        Style::Plain,
+                        &FormatOptions::default(),
+                        &mut buffered,
+                    )?;
+                }
+            }
+            if !any_rows || buffered.is_empty() {
+                return Ok(());
+            }
+            let est_bytes = (buffered.len() as u64).max(MIN_INSERT_BYTES_ESTIMATE);
+            match self.begin_streaming_insert(local, &prefix, "TSV", settings)? {
+                StreamingInsertTarget::Remote { member, mut stream } => {
+                    for chunk in buffered.chunks(INSERT_STREAM_CHUNK_BYTES) {
+                        if let Err(err) = stream.send_chunk(chunk) {
+                            if is_transport_error(&err) {
+                                self.mark_remote_offline(&member, &err);
+                            }
+                            return Err(err);
+                        }
+                    }
+                    if let Err(err) = stream.finish() {
+                        if is_transport_error(&err) {
+                            self.mark_remote_offline(&member, &err);
+                        }
+                        return Err(err);
+                    }
+                    self.note_remote_written_bytes(&member, est_bytes);
+                }
+                StreamingInsertTarget::Local => {
+                    local.insert_local_tsv(&prefix, &buffered, settings)?;
+                    self.note_local_written_bytes(est_bytes);
+                }
+            }
+            return Ok(());
+        }
+
         // Open the target sink before borrowing `local` for `source_stream`.
         let target = self.begin_streaming_insert(local, &prefix, "TSV", settings)?;
         enum ActiveSink {
@@ -2337,12 +2449,10 @@ impl NodeCoordinator {
             LocalBufferedFallback(Vec<u8>),
         }
 
-        let in_tx = local.active_dtx_id().is_some();
         let mut sink = match target {
             StreamingInsertTarget::Remote { member, stream } => {
                 ActiveSink::Remote { member, stream }
             }
-            StreamingInsertTarget::Local if in_tx => ActiveSink::LocalBufferedFallback(Vec::new()),
             StreamingInsertTarget::Local => {
                 match local.open_local_insert_stream(&prefix, "TSV", settings) {
                     Ok(stream) => ActiveSink::LocalStream(stream),
@@ -4316,8 +4426,13 @@ impl NodeCoordinator {
                 }
                 None => {
                     // Outcome genuinely unknown (Raft quorum unreachable during Phase 2):
-                    // clear session binding and report DISTRIBUTED_TX_OUTCOME_UNKNOWN.
-                    local.abort_prepared_tx();
+                    // preserve durable local Phase-1 prepared state for recovery rather than
+                    // aborting while remote shards may have committed.
+                    if local_prepared {
+                        local.detach_prepared_tx();
+                    } else {
+                        local.abort_prepared_tx();
+                    }
                     local.set_active_dtx_id(None);
                     self.dtx_manager.take(gtx_id);
                     return Err(Error::new(
@@ -4338,7 +4453,13 @@ impl NodeCoordinator {
             Some(Arc::clone(&self.transport).start_tx_commit_many(prepared_remote.clone(), gtx_id))
         };
         let local_commit_res = if local_prepared {
-            local.commit_prepared_tx()
+            let res = local.commit_prepared_tx();
+            if res.is_err() {
+                // Keep durable prepared state intact so local recovery commits it from Raft
+                // rather than letting disconnect abort a Raft-committed transaction.
+                local.detach_prepared_tx();
+            }
+            res
         } else {
             local.abort_prepared_tx();
             Ok(())
@@ -4375,7 +4496,8 @@ impl NodeCoordinator {
                 let _ = bridge.prune_dtx_decision(gtx_id);
             }
         } else if !failed_phase3.is_empty() {
-            self.dtx_manager.enqueue_phase3_retry(gtx_id, failed_phase3);
+            self.dtx_manager
+                .enqueue_phase3_retry(gtx_id, failed_phase3, local_commit_res.is_ok());
         }
 
         local.set_active_dtx_id(None);

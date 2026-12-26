@@ -21,7 +21,10 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::{Bound, RangeBounds};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, PoisonError};
+
+static NEXT_ATOMIC_TMP: AtomicU64 = AtomicU64::new(1);
 
 /** Target maximum size of one Raft WAL segment file before rolling over (16 MiB). */
 const DEFAULT_SEGMENT_BYTES: u64 = 16 * 1024 * 1024;
@@ -509,25 +512,33 @@ pub(crate) fn write_atomic_bytes(path: &Path, payload: &[u8]) -> io::Result<()> 
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
     fs::create_dir_all(parent)?;
     let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("meta");
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
+    let seq = NEXT_ATOMIC_TMP.fetch_add(1, AtomicOrdering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
 
     let crc = crc32c::crc32c(payload);
     let len = u32::try_from(payload.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "metadata exceeds 4 GiB"))?;
 
-    let mut file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&tmp_path)?;
-    file.write_all(&META_MAGIC)?;
-    file.write_all(&len.to_be_bytes())?;
-    file.write_all(&crc.to_be_bytes())?;
-    file.write_all(payload)?;
-    file.sync_all()?;
-    drop(file);
+    let write_res: io::Result<()> = (|| {
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp_path)?;
+        file.write_all(&META_MAGIC)?;
+        file.write_all(&len.to_be_bytes())?;
+        file.write_all(&crc.to_be_bytes())?;
+        file.write_all(payload)?;
+        file.sync_all()
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
 
-    fs::rename(&tmp_path, path)?;
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
     sync_dir(parent)?;
     Ok(())
 }

@@ -543,8 +543,24 @@ fn read_other(byte: u8, input: &mut &[u8], depth: usize, eof: ErrorCode) -> Resu
             def.typed_paths = typed.into();
             def.skip_paths = read_strings(input, eof)?;
             // The patterns compiled when the type was declared; one that does not compile now
-            // was not written by this engine.
-            def.skip_regexps = read_strings(input, eof)?
+            // was not written by this engine. Bound both pattern count and cumulative pattern
+            // bytes so untrusted `Dynamic` payloads cannot trigger OOM via regex compilation.
+            const MAX_JSON_SKIP_REGEXPS: usize = 256;
+            const MAX_JSON_SKIP_REGEXPS_BYTES: usize = 64 * 1024;
+            let raw_regexps = read_strings(input, eof)?;
+            if raw_regexps.len() > MAX_JSON_SKIP_REGEXPS {
+                return Err(corrupt(format!(
+                    "JSON type has {} SKIP REGEXP entries (limit {MAX_JSON_SKIP_REGEXPS})",
+                    raw_regexps.len()
+                )));
+            }
+            let total_pattern_bytes: usize = raw_regexps.iter().map(|p| p.len()).sum();
+            if total_pattern_bytes > MAX_JSON_SKIP_REGEXPS_BYTES {
+                return Err(corrupt(format!(
+                    "JSON SKIP REGEXP total length {total_pattern_bytes} exceeds limit {MAX_JSON_SKIP_REGEXPS_BYTES}"
+                )));
+            }
+            def.skip_regexps = raw_regexps
                 .iter()
                 .map(|p| {
                     coordinator_types::Regex::new(p)

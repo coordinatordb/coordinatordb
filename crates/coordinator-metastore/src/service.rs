@@ -548,6 +548,15 @@ impl MetastoreService {
                 }
             }
         }
+        let is_leader = self.raft.metrics().borrow_watched().current_leader == Some(self.raft_id);
+        if target_replica_id.is_none() && !is_leader {
+            return Err(Error::new(
+                ErrorCode::NoMetastoreQuorum,
+                format!(
+                    "cannot select healthy replica for shard '{shard_id}': metastore leader is unreachable"
+                ),
+            ));
+        }
         self.failover_shard_local(shard_id, target_replica_id).await
     }
 
@@ -777,6 +786,16 @@ impl MetastoreService {
             MetastoreRpcRequest::Heartbeat(hb) => {
                 let metrics = self.raft.metrics().borrow_watched().clone();
                 if metrics.current_leader != Some(self.raft_id) {
+                    if metrics.current_leader.is_none()
+                        && self.raft.is_initialized().await.unwrap_or(false)
+                    {
+                        // Distinguish an already-initialized node mid-election from an
+                        // uninitialized standby leaf so symmetric 2-node peers never split-brain.
+                        return MetastoreRpcResponse::Error {
+                            code: ErrorCode::NoMetastoreQuorum.number(),
+                            message: "metastore election in progress".to_owned(),
+                        };
+                    }
                     let leader_node = metrics
                         .current_leader
                         .and_then(|id| self.resolve_meta_node(id));
@@ -1071,7 +1090,7 @@ impl MetastoreService {
                     let Some(svc) = weak.upgrade() else {
                         return;
                     };
-                    Duration::from_millis(svc.config.election_timeout_max_ms.clamp(200, 800))
+                    Duration::from_millis(svc.config.election_timeout_max_ms.max(200))
                 };
                 let mut standby_confirmations = 0u32;
                 loop {

@@ -1578,6 +1578,12 @@ pub trait LocalExecutor {
     /** Abort a prepared (or active/aborted) local transaction. */
     fn abort_prepared_tx(&mut self) {}
 
+    /**
+     * Detach a Phase-1 prepared local transaction without rolling back or deleting its durable
+     * prepared state (used when Phase-2 Raft outcome is unknown or local Phase-3 commit fails).
+     */
+    fn detach_prepared_tx(&mut self) {}
+
     /** Look up the local catalog [`TableDef`] of `db.name`, if present. */
     fn table_def(&self, _db: &str, _name: &str) -> Option<TableDef> {
         None

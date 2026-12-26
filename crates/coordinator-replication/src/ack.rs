@@ -34,6 +34,7 @@ struct PeerProgress {
     peer_id: String,
     state: ReplicationState,
     epoch: u64,
+    acked_epoch: u64,
     sent_lsn: u64,
     acked_lsn: u64,
     bytes_sent: u64,
@@ -48,6 +49,7 @@ impl PeerProgress {
             peer_id,
             state: ReplicationState::Connecting,
             epoch: 0,
+            acked_epoch: 0,
             sent_lsn: 0,
             acked_lsn: 0,
             bytes_sent: 0,
@@ -123,10 +125,11 @@ impl AckTracker {
         let entry = g
             .entry(peer_id.to_owned())
             .or_insert_with(|| PeerProgress::new(peer_id.to_owned()));
-        if epoch < entry.epoch {
+        if epoch < entry.acked_epoch {
             return;
         }
-        entry.epoch = epoch;
+        entry.epoch = entry.epoch.max(epoch);
+        entry.acked_epoch = epoch;
         entry.sent_lsn = entry.sent_lsn.max(lsn);
         entry.acked_lsn = entry.acked_lsn.max(lsn);
         entry.state = ReplicationState::Streaming;
@@ -176,7 +179,7 @@ impl AckTracker {
         loop {
             let count = g
                 .values()
-                .filter(|p| p.epoch >= epoch && p.acked_lsn >= lsn)
+                .filter(|p| p.acked_epoch >= epoch && p.acked_lsn >= lsn)
                 .count();
             if count >= min_replicas {
                 return Ok(());

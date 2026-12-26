@@ -475,11 +475,11 @@ impl<'e> DirectJoinAggregate<'e> {
                 dense_base = fi_min_int;
                 let bytes = (len * size_of::<(u64, usize)>()) as u64;
                 held.grow(bytes)?;
-                dense_unique = vec![(u64::MAX, usize::MAX); len];
+                dense_unique = vec![(0u64, usize::MAX); len];
                 all_unique = true;
                 for (position, &(int_key, fbits)) in fi_keys.iter().enumerate() {
                     let slot = &mut dense_unique[(int_key - dense_base) as usize];
-                    if slot.0 != u64::MAX {
+                    if slot.1 != usize::MAX {
                         all_unique = false;
                         break;
                     }
@@ -716,7 +716,7 @@ impl<'e> DirectJoinAggregate<'e> {
             for &reg in &right_group_refs {
                 if let Some(ty) = null_types.get(reg) {
                     let mut buf = ColumnBuffer::new(ty);
-                    buf.push(Value::Null)?;
+                    buf.push(ty.default_value())?;
                     null_cols[reg] = Some(Column::new(Arc::new(buf)));
                 }
             }

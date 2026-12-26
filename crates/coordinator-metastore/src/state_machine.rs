@@ -184,6 +184,8 @@ impl StateMachineInner {
                                 name: object_name,
                                 create_sql: sql,
                                 catalog_version: next_ver,
+                                alter_sqls: Vec::new(),
+                                renamed_at_version: 0,
                             }
                         });
                     }
@@ -197,6 +199,8 @@ impl StateMachineInner {
                                 name: object_name,
                                 create_sql: sql,
                                 catalog_version: next_ver,
+                                alter_sqls: Vec::new(),
+                                renamed_at_version: 0,
                             },
                         );
                     }
@@ -210,8 +214,14 @@ impl StateMachineInner {
                                     name: object_name,
                                     create_sql: sql,
                                     catalog_version: next_ver,
+                                    alter_sqls: Vec::new(),
+                                    renamed_at_version: 0,
                                 },
                             );
+                        } else if let Some(entry) = self.state.canonical_objects.get_mut(&key) {
+                            // Retain post-CREATE schema-evolution DDLs (e.g. `CHANGE TABLE`) so
+                            // snapshot recovery replays them after `ddl_history` is compacted.
+                            entry.alter_sqls.push((next_ver, db, canonical_sql));
                         }
                     }
                     DdlOp::Drop => {
@@ -224,7 +234,7 @@ impl StateMachineInner {
                         }
                     }
                     DdlOp::Rename => {
-                        let _prev = self.state.canonical_objects.remove(&key);
+                        let prev = self.state.canonical_objects.remove(&key);
                         if let Some((new_db, new_name)) = rename_to
                             && let Some(sql) = snapshot_create_sql
                         {
@@ -241,6 +251,8 @@ impl StateMachineInner {
                                     name: new_name,
                                     create_sql: sql,
                                     catalog_version: next_ver,
+                                    alter_sqls: prev.map(|p| p.alter_sqls).unwrap_or_default(),
+                                    renamed_at_version: next_ver,
                                 },
                             );
                         }
@@ -453,6 +465,26 @@ impl StateMachineInner {
                         ),
                     );
                 }
+                // Never evict unpruned `Committed` records: an offline participant shard still
+                // depends on them to resolve its prepared state during recovery. Prefer evicting
+                // the oldest `Aborted` decision first; if every slot holds an unpruned `Committed`
+                // record, reject the proposal with backpressure instead of risking split-brain.
+                if self.state.dtx_decisions.len() >= MetastoreState::MAX_DTX_DECISIONS {
+                    if let Some(pos) = self.state.dtx_decision_order.iter().position(|id| {
+                        self.state.dtx_decisions.get(id).is_some_and(|rec| {
+                            rec.decision == crate::types::DistributedTxDecision::Aborted
+                        })
+                    }) {
+                        if let Some(evicted) = self.state.dtx_decision_order.remove(pos) {
+                            self.state.dtx_decisions.remove(&evicted);
+                        }
+                    } else {
+                        return MetaResponse::err(
+                            ErrorCode::TransactionConflict,
+                            "metastore distributed transaction decision log is full of unpruned committed decisions",
+                        );
+                    }
+                }
                 self.state.dtx_decisions.insert(
                     gtx_id,
                     crate::types::DistributedTxDecisionRecord {
@@ -464,13 +496,6 @@ impl StateMachineInner {
                     },
                 );
                 self.state.dtx_decision_order.push_back(gtx_id);
-                while self.state.dtx_decisions.len() > MetastoreState::MAX_DTX_DECISIONS {
-                    if let Some(oldest) = self.state.dtx_decision_order.pop_front() {
-                        self.state.dtx_decisions.remove(&oldest);
-                    } else {
-                        break;
-                    }
-                }
                 // Trim any orphaned front entries left over from older snapshots.
                 while let Some(front) = self.state.dtx_decision_order.front() {
                     if !self.state.dtx_decisions.contains_key(front) {
@@ -594,6 +619,16 @@ impl RaftSnapshotBuilder<MetaTypeConfig> for MetastoreSnapshotBuilder {
                 last_log_id: payload.last_applied_log,
                 last_membership: payload.last_membership,
             };
+            // Never let an older background `build_snapshot` overwrite a newer snapshot that
+            // arrived concurrently via `install_snapshot`.
+            if let Some((cur_meta, cur_bytes)) = &guard.current_snapshot
+                && cur_meta.last_log_id >= meta.last_log_id
+            {
+                return Ok(Snapshot {
+                    meta: cur_meta.clone(),
+                    snapshot: cur_bytes.clone(),
+                });
+            }
             guard.persist_snapshot(meta.clone(), compressed.clone())?;
             Ok(Snapshot {
                 meta,

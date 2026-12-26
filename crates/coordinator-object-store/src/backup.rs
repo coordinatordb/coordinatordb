@@ -640,17 +640,60 @@ fn link_or_copy_file(src: &Path, dst: &Path) -> Result<()> {
     match fs::hard_link(src, dst) {
         Ok(()) => Ok(()),
         Err(_) => {
-            fs::copy(src, dst).map_err(|err| {
-                Error::new(
-                    ErrorCode::IoError,
-                    format!(
-                        "failed copying incremental backup blob {} to {}: {err}",
-                        src.display(),
-                        dst.display()
-                    ),
-                )
-            })?;
-            Ok(())
+            let tmp = dst.with_extension("blob.tmp");
+            let copy_res = (|| -> Result<()> {
+                let mut reader = File::open(src).map_err(|err| {
+                    Error::new(
+                        ErrorCode::IoError,
+                        format!(
+                            "failed opening incremental backup blob {}: {err}",
+                            src.display()
+                        ),
+                    )
+                })?;
+                let mut writer = File::create(&tmp).map_err(|err| {
+                    Error::new(
+                        ErrorCode::IoError,
+                        format!(
+                            "failed creating temp incremental backup blob {}: {err}",
+                            tmp.display()
+                        ),
+                    )
+                })?;
+                std::io::copy(&mut reader, &mut writer).map_err(|err| {
+                    Error::new(
+                        ErrorCode::IoError,
+                        format!(
+                            "failed copying incremental backup blob {} to {}: {err}",
+                            src.display(),
+                            dst.display()
+                        ),
+                    )
+                })?;
+                writer.sync_all().map_err(|err| {
+                    Error::new(
+                        ErrorCode::IoError,
+                        format!(
+                            "failed syncing incremental backup blob {}: {err}",
+                            tmp.display()
+                        ),
+                    )
+                })?;
+                fs::rename(&tmp, dst).map_err(|err| {
+                    Error::new(
+                        ErrorCode::IoError,
+                        format!(
+                            "failed publishing incremental backup blob {}: {err}",
+                            dst.display()
+                        ),
+                    )
+                })?;
+                Ok(())
+            })();
+            if copy_res.is_err() {
+                let _ = fs::remove_file(&tmp);
+            }
+            copy_res
         }
     }
 }

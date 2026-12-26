@@ -72,20 +72,22 @@ impl SpillFile {
             "cdb-shuffle-{}-{exchange_id:032x}-{input_idx}-{seq}.spill",
             std::process::id()
         ));
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .map_err(|e| {
-                Error::new(
-                    ErrorCode::IoError,
-                    format!(
-                        "failed to create shuffle spill file {}: {e}",
-                        path.display()
-                    ),
-                )
-            })?;
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(&path).map_err(|e| {
+            Error::new(
+                ErrorCode::IoError,
+                format!(
+                    "failed to create shuffle spill file {}: {e}",
+                    path.display()
+                ),
+            )
+        })?;
         Ok(Self {
             path,
             file,
@@ -458,11 +460,21 @@ impl ExchangeHub {
                 Arc::new(ExchangeInbox::new(exchange_id, spec, buffer_bytes, timeout)),
             );
         }
-        let mut map = self
-            .exchanges
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        map.insert(exchange_id, ExchangeEntry { inboxes });
+        let displaced = {
+            let mut map = self
+                .exchanges
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            map.insert(exchange_id, ExchangeEntry { inboxes })
+        };
+        if let Some(old) = displaced {
+            for inbox in old.inboxes.values() {
+                inbox.abort(Error::new(
+                    ErrorCode::ProtocolError,
+                    "exchange_id replaced by new prepare",
+                ));
+            }
+        }
         Ok(())
     }
 

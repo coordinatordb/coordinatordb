@@ -190,7 +190,8 @@ pub(in crate::ops) fn try_block_window_lag_aggregate<'e>(
     aggregate: &'e coordinator_plan::Aggregate,
     env: Env<'e>,
 ) -> Result<Option<Box<dyn BlockCursor + 'e>>> {
-    if !aggregate.group_by.is_empty()
+    if aggregate.phase != coordinator_plan::AggregatePhase::Single
+        || !aggregate.group_by.is_empty()
         || !aggregate.grouping_sets.is_empty()
         || aggregate.having.is_some()
         || aggregate.totals_set_id.is_some()
@@ -636,7 +637,7 @@ fn eval_boundary_ops(buf: &[f64], idx: usize, ops: &[ProjectedWindowOp], out: &m
 
 #[derive(Clone)]
 struct StreamPart<const HMAX: usize, const WMAX: usize> {
-    len: u32,
+    len: u64,
     slot: u8,
     head: [f64; HMAX],
     ring: [f64; WMAX],
@@ -666,14 +667,15 @@ impl<const HMAX: usize, const WMAX: usize> StreamPart<HMAX, WMAX> {
         acc: &mut FusedLagAggState,
     ) {
         let win_len = h + 1;
-        let idx = self.len as usize;
-        self.len += 1;
-        if idx < h {
+        let cur_len = self.len;
+        self.len = self.len.saturating_add(1);
+        if cur_len < h as u64 {
+            let idx = cur_len as usize;
             self.head[idx] = v;
             self.ring[idx] = v;
             return;
         }
-        if idx == h {
+        if cur_len == h as u64 {
             self.ring[h] = v;
             self.slot = 0;
         } else {
@@ -1101,12 +1103,11 @@ fn stitch_stream_workers<const HMAX: usize, const WMAX: usize>(
         buf.clear();
         let mut eval_start = 0usize;
         for part in parts.iter().flatten() {
-            let m = part.len as usize;
-            if m == 0 {
+            if part.len == 0 {
                 continue;
             }
-            if m <= h {
-                buf.extend_from_slice(&part.head[..m]);
+            if part.len <= h as u64 {
+                buf.extend_from_slice(&part.head[..part.len as usize]);
             } else {
                 let base = buf.len();
                 buf.extend_from_slice(&part.head[..h]);
@@ -1404,14 +1405,28 @@ fn reduce_lag_bucket(
     fn_ops: &[ProjectedWindowOp],
     agg_ops: &[FusedLagAggOp],
     check: &coordinator_functions::StatementCheck,
+    memory: &MemoryTracker,
 ) -> Result<FusedLagAggState> {
     let mut part_map = hashbrown::HashMap::<u64, usize>::new();
     let mut parts: Vec<LagPartition> = Vec::new();
+    let mut held = Reservation::batched(memory);
+    let mut tracked_bytes = 0u64;
     for raw in slices {
         check.check()?;
         let len = raw.vals.len();
         if len == 0 {
             continue;
+        }
+        let per_row_bytes = match order_spec {
+            LagOrderSpec::OneU32 { .. } => size_of::<u32>() + size_of::<f64>(),
+            LagOrderSpec::OneU64 { .. } => size_of::<u64>() + size_of::<f64>(),
+            LagOrderSpec::U32ThenU64 { .. } => {
+                size_of::<u32>() + size_of::<u64>() + size_of::<f64>()
+            }
+        };
+        tracked_bytes = tracked_bytes.saturating_add((len * per_row_bytes) as u64);
+        if tracked_bytes > held.bytes() {
+            held.grow(tracked_bytes - held.bytes())?;
         }
         let parts_u32 = !raw.parts_u32.is_empty();
         match order_spec {
@@ -1478,11 +1493,18 @@ fn reduce_lag_bucket(
     }
     let k = fn_ops.len();
     let mut outs = vec![Vec::<f64>::new(); k];
+    let mut out_tracked = 0u64;
     let mut acc = FusedLagAggState::new(agg_ops.len());
     let mut row_vals = [0.0f64; 4];
     for (part_idx, part) in parts.into_iter().enumerate() {
         if part_idx.is_multiple_of(256) {
             check.check()?;
+        }
+        let part_rows = part.vals.len();
+        let need_out = (part_rows.saturating_mul(k).saturating_mul(size_of::<f64>())) as u64;
+        if need_out > out_tracked {
+            held.grow(need_out - out_tracked)?;
+            out_tracked = need_out;
         }
         for buf in &mut outs {
             buf.clear();
@@ -1694,12 +1716,15 @@ impl FusedLagAggregateCursor<'_> {
         let mut per_bucket: Vec<Vec<RawLagBucket>> = (0..bucket_count)
             .map(|_| Vec::with_capacity(workers.len()))
             .collect();
+        // Keep worker reservations alive while `RawLagBucket` slices remain resident during reduce.
+        let mut _worker_reservations: Vec<Reservation> = Vec::with_capacity(workers.len());
         for mut w in workers.drain(..) {
             for (b, raw) in w.buckets.drain(..).enumerate() {
                 if !raw.vals.is_empty() {
                     per_bucket[b].push(raw);
                 }
             }
+            _worker_reservations.push(w.held);
         }
         let non_empty: Vec<Vec<RawLagBucket>> = per_bucket
             .into_iter()
@@ -1725,9 +1750,10 @@ impl FusedLagAggregateCursor<'_> {
                     let fn_ops = Arc::clone(&fn_ops_arc);
                     let agg_ops = Arc::clone(&agg_ops_arc);
                     let check = check.clone();
+                    let memory = memory.clone();
                     Processor::new(Vec::new(), move || {
                         let _thread = process.as_ref().map(QueryStatus::enter_thread);
-                        reduce_lag_bucket(slices, order_spec, &fn_ops, &agg_ops, &check)
+                        reduce_lag_bucket(slices, order_spec, &fn_ops, &agg_ops, &check, &memory)
                     })
                 })
                 .collect();
@@ -1736,8 +1762,14 @@ impl FusedLagAggregateCursor<'_> {
             }
         } else {
             for slices in non_empty {
-                let partial =
-                    reduce_lag_bucket(slices, order_spec, &self.fn_ops, &self.agg_ops, &check)?;
+                let partial = reduce_lag_bucket(
+                    slices,
+                    order_spec,
+                    &self.fn_ops,
+                    &self.agg_ops,
+                    &check,
+                    &memory,
+                )?;
                 total.merge(&partial, &self.agg_ops);
             }
         }

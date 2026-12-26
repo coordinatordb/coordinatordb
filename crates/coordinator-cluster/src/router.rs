@@ -385,19 +385,16 @@ fn classify_statement_inner(
                 ));
             }
             if let CreateTableBody::AsSelect(select) = &ct.body {
-                if select_references_user_table(select, current_db, &is_temp)
-                    || select_references_view(select, current_db, &is_temp, &is_view)
-                {
-                    let (db, table) = resolve_table(&ct.name, current_db);
-                    return Ok(RoutePlan::CreateTableAsSelect {
-                        db,
-                        table,
-                        create_table: ct.clone(),
-                        source_select: select.clone(),
-                    });
-                }
-                // Local-only source (e.g. `numbers()`): execute once locally to avoid duplicating rows.
-                return Ok(RoutePlan::LocalOnly);
+                // Always route persistent CTAS through `CreateTableAsSelect` so table DDL is
+                // broadcast via Raft metastore (preventing local-only catalog split-brain) and
+                // rows are inserted once via shard placement.
+                let (db, table) = resolve_table(&ct.name, current_db);
+                return Ok(RoutePlan::CreateTableAsSelect {
+                    db,
+                    table,
+                    create_table: ct.clone(),
+                    source_select: select.clone(),
+                });
             }
             let (db, table) = resolve_table(&ct.name, current_db);
             Ok(RoutePlan::DdlBroadcast {
@@ -720,7 +717,15 @@ fn classify_statement_inner(
         }
         Statement::Insert(ins) => {
             if let InsertTarget::Function { .. } = &ins.target {
-                if let Some(call) = detect_insert_object_cluster(ins) {
+                if let Some(call) = detect_insert_object_cluster(ins)
+                    && is_shard_parallel_insert_source(
+                        ins,
+                        current_db,
+                        &is_temp,
+                        &is_view,
+                        is_aggregate_udf,
+                    )
+                {
                     return Ok(RoutePlan::InsertObjectCluster {
                         call,
                         insert: ins.clone(),
@@ -800,7 +805,7 @@ fn classify_statement_inner(
                     }
                 }
                 InsertSource::DefaultValues => Ok(RoutePlan::InsertValues { db, table }),
-                InsertSource::Select(select) => {
+                InsertSource::Select(select) | InsertSource::SelectWithFormat(select, _) => {
                     let mut merged_select = (**select).clone();
                     if let Some(ins_with) = &ins.with {
                         match &mut merged_select.with {
@@ -825,9 +830,7 @@ fn classify_statement_inner(
                         source_select: Box::new(merged_select),
                     })
                 }
-                InsertSource::Format(_) | InsertSource::SelectWithFormat(_, _) => {
-                    Ok(RoutePlan::LocalOnly)
-                }
+                InsertSource::Format(_) => Ok(RoutePlan::InsertValues { db, table }),
             }
         }
         Statement::Select(select) => {
@@ -1076,10 +1079,12 @@ fn core_references_user_table(
             where_clause,
             group_by,
             having,
+            windows,
             qualify,
             order_by,
             interpolate,
             limit_by,
+            limit,
             ..
         } => {
             from.as_ref()
@@ -1114,6 +1119,15 @@ fn core_references_user_table(
                 || having
                     .as_ref()
                     .is_some_and(|e| expr_references_user_table(e, current_db, is_temp, ctes))
+                || windows.iter().any(|(_, spec)| {
+                    spec.partition_by
+                        .iter()
+                        .any(|e| expr_references_user_table(e, current_db, is_temp, ctes))
+                        || spec
+                            .order_by
+                            .iter()
+                            .any(|o| expr_references_user_table(&o.expr, current_db, is_temp, ctes))
+                })
                 || qualify
                     .as_ref()
                     .is_some_and(|e| expr_references_user_table(e, current_db, is_temp, ctes))
@@ -1150,6 +1164,14 @@ fn core_references_user_table(
                             .iter()
                             .any(|e| expr_references_user_table(e, current_db, is_temp, ctes))
                 })
+                || limit.as_ref().is_some_and(|l| {
+                    l.limit
+                        .as_ref()
+                        .is_some_and(|e| expr_references_user_table(e, current_db, is_temp, ctes))
+                        || l.offset.as_ref().is_some_and(|e| {
+                            expr_references_user_table(e, current_db, is_temp, ctes)
+                        })
+                })
         }
     }
 }
@@ -1162,9 +1184,19 @@ fn join_tree_references_user_table(
 ) -> bool {
     match tree {
         JoinTree::Table(src) => source_references_user_table(src, current_db, is_temp, ctes),
-        JoinTree::Join { left, right, .. } => {
+        JoinTree::Join {
+            left,
+            right,
+            constraint,
+            ..
+        } => {
             join_tree_references_user_table(left, current_db, is_temp, ctes)
                 || source_references_user_table(right, current_db, is_temp, ctes)
+                || matches!(
+                    constraint,
+                    Some(coordinator_sql::JoinConstraint::On(expr))
+                        if expr_references_user_table(expr, current_db, is_temp, ctes)
+                )
         }
     }
 }
@@ -1752,6 +1784,101 @@ fn select_calls_temp_function(select: &Select, is_temp: &impl Fn(&str) -> bool) 
         }
     }
     body_calls_temp_function(&select.body, is_temp)
+}
+
+/**
+ * Return `true` only when an `INSERT INTO FUNCTION s3Cluster/r2Cluster(...)` source is an
+ * embarrassingly-parallel single-table shard scan that produces identical global output when
+ * broadcast independently to every shard.
+ *
+ * `VALUES`, `FORMAT`, `GROUP BY`, `DISTINCT`, `ORDER BY`, `LIMIT`, `JOIN`, `UNION`, views,
+ * aggregates, window functions, subqueries, and local/temporary/system sources must instead be
+ * evaluated once on the coordinator so shards never duplicate rows or emit partial aggregates.
+ */
+fn is_shard_parallel_insert_source(
+    ins: &coordinator_sql::Insert,
+    current_db: &str,
+    is_temp: &impl Fn(&str) -> bool,
+    is_view: &impl Fn(&str, &str) -> bool,
+    is_aggregate_udf: &dyn Fn(&str) -> bool,
+) -> bool {
+    use crate::merge::{expr_has_aggregate, expr_has_subquery, expr_has_window};
+
+    if ins.with.is_some() {
+        return false;
+    }
+    let InsertSource::Select(sel) = &ins.source else {
+        return false;
+    };
+    if sel.with.is_some() {
+        return false;
+    }
+    let SelectBody::Select(SelectCore::Query {
+        distinct,
+        columns,
+        from,
+        array_joins,
+        where_clause,
+        group_by,
+        having,
+        windows,
+        qualify,
+        order_by,
+        interpolate,
+        limit_by,
+        limit,
+        ..
+    }) = &sel.body
+    else {
+        return false;
+    };
+    if !matches!(distinct, coordinator_sql::Distinct::All)
+        || !group_by.is_empty()
+        || having.is_some()
+        || !windows.is_empty()
+        || qualify.is_some()
+        || !order_by.is_empty()
+        || interpolate.is_some()
+        || limit_by.is_some()
+        || limit.is_some()
+    {
+        return false;
+    }
+    let Some(JoinTree::Table(TableOrSubquery::Table { name, .. })) = from else {
+        return false;
+    };
+    if is_local_object(name, current_db, is_temp) {
+        return false;
+    }
+    let (db, tbl) = resolve_table(name, current_db);
+    if is_view(&db, &tbl) {
+        return false;
+    }
+    if body_calls_temp_function(&sel.body, &|fn_name| {
+        is_temp(fn_name) || is_aggregate_udf(fn_name) || is_sequence_function_name(fn_name)
+    }) {
+        return false;
+    }
+    let expr_disallowed =
+        |e: &Expr| expr_has_aggregate(e) || expr_has_window(e) || expr_has_subquery(e);
+    if columns.iter().any(|c| match c {
+        ResultColumn::Expr { expr, .. } => expr_disallowed(expr),
+        ResultColumn::Star(mods) | ResultColumn::TableStar(_, mods) => {
+            mods.replace.iter().any(|(e, _)| expr_disallowed(e))
+        }
+    }) {
+        return false;
+    }
+    if array_joins
+        .iter()
+        .any(|aj| aj.items.iter().any(|i| expr_disallowed(&i.expr)))
+    {
+        return false;
+    }
+    if where_clause.as_ref().is_some_and(expr_disallowed) {
+        return false;
+    }
+    true
 }
 
 fn body_calls_temp_function(body: &SelectBody, is_temp: &impl Fn(&str) -> bool) -> bool {

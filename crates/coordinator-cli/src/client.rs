@@ -443,12 +443,25 @@ impl<'a> RenderDestination<'a> {
         // On BSD/macOS, `lseek(0, SEEK_CUR)` succeeds on TTY character devices even though a
         // terminal is not a seekable regular file; keep terminals on the streaming path so
         // TTY-aware formats receive terminal context and dimensions.
+        // Duplicate fd 1 rather than opening `/dev/stdout` so Linux preserves the existing open
+        // file description (offset and `O_APPEND`), and stay on the streaming path when `O_APPEND`
+        // is set so `>>` appends are never clobbered by seeks.
         #[cfg(unix)]
-        if !io::stdout().is_terminal()
-            && let Ok(mut file) = std::fs::OpenOptions::new().write(true).open("/dev/stdout")
-            && file.stream_position().is_ok()
-        {
-            return Self::Seekable(Box::new(file));
+        if !io::stdout().is_terminal() {
+            use std::os::fd::FromRawFd;
+            // SAFETY: `fcntl(STDOUT_FILENO, F_GETFL)` queries status flags on fd 1 without mutating state.
+            let flags = unsafe { libc::fcntl(libc::STDOUT_FILENO, libc::F_GETFL) };
+            if flags >= 0 && (flags & libc::O_APPEND) == 0 {
+                // SAFETY: `dup(STDOUT_FILENO)` returns a newly owned fd (or -1 on error).
+                let dup_fd = unsafe { libc::dup(libc::STDOUT_FILENO) };
+                if dup_fd >= 0 {
+                    // SAFETY: `dup_fd` is a valid, freshly duplicated file descriptor owned solely by `file`.
+                    let mut file = unsafe { std::fs::File::from_raw_fd(dup_fd) };
+                    if file.stream_position().is_ok() {
+                        return Self::Seekable(Box::new(file));
+                    }
+                }
+            }
         }
         Self::Stream(Box::new(io::stdout()))
     }

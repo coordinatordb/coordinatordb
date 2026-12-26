@@ -306,10 +306,9 @@ fn row_key(def: &TableDef, block: &BlockRef, row: u64, columns: &[usize]) -> Res
     let mut key = Vec::with_capacity(columns.len());
     for &position in columns {
         let column = &def.columns[position];
-        let physical = block.block.schema.index_of(&column.name).ok_or_else(|| {
-            Error::format(format!("Memory block has no key column {}", column.name))
-        })?;
-        let value = block.block.columns[physical].value(row as usize)?;
+        let source =
+            crate::columns::ColumnSource::of(&block.block.schema, &column.name, &column.data_type)?;
+        let value = source.value(&block.block.columns, row as usize)?;
         if value.is_null() {
             return Ok(None);
         }
@@ -347,12 +346,8 @@ fn apply_actions(
                 }
                 RowAction::Set(values) => {
                     for (position, value) in values {
-                        let name = &def.columns[*position].name;
-                        let physical = old.block.schema.index_of(name).ok_or_else(|| {
-                            Error::format(format!("Memory block has no column {name}"))
-                        })?;
                         updates
-                            .entry(physical)
+                            .entry(*position)
                             .or_default()
                             .insert(id.row, value.clone());
                     }
@@ -362,23 +357,65 @@ fn apply_actions(
         let columns = if updates.is_empty() {
             None
         } else {
-            let mut columns = Vec::with_capacity(old.block.columns.len());
-            for (physical, column) in old.block.columns.iter().enumerate() {
-                let mut buffer = coordinator_columns::ColumnBuffer::new(column.data_type());
-                for row in 0..old.block.rows {
-                    if let Some(value) = updates.get(&physical).and_then(|rows| rows.get(&row)) {
-                        buffer.push(value.clone())?;
+            let mut names = old.block.schema.names.clone();
+            let mut types = old.block.schema.types.clone();
+            let mut columns = old.block.columns.clone();
+            let mut schema_changed = false;
+            for (position, row_vals) in updates {
+                let col_def = &def.columns[position];
+                let target_ty = &col_def.data_type;
+                let mut buffer = coordinator_columns::ColumnBuffer::new(target_ty);
+                buffer.reserve(old.block.rows as usize);
+                if let Some(physical) = old.block.schema.index_of(&col_def.name) {
+                    let cast = if types[physical] == *target_ty {
+                        None
                     } else {
-                        buffer.push_from(column, row as usize)?;
+                        schema_changed = true;
+                        Some(coordinator_types::Caster::new(
+                            &types[physical],
+                            target_ty,
+                            coordinator_types::CastMode::Cast,
+                        )?)
+                    };
+                    let src_col = &old.block.columns[physical];
+                    for row in 0..old.block.rows {
+                        if let Some(value) = row_vals.get(&row) {
+                            buffer.push(value.clone())?;
+                        } else if let Some(cast) = &cast {
+                            buffer.push(cast.cast(src_col.value(row as usize)?)?)?;
+                        } else {
+                            buffer.push_from(src_col, row as usize)?;
+                        }
                     }
+                    buffer.shrink_to_fit();
+                    columns[physical] = Arc::new(buffer);
+                    types[physical] = target_ty.clone();
+                } else {
+                    let source = crate::columns::ColumnSource::of(
+                        &old.block.schema,
+                        &col_def.name,
+                        target_ty,
+                    )?;
+                    for row in 0..old.block.rows {
+                        if let Some(value) = row_vals.get(&row) {
+                            buffer.push(value.clone())?;
+                        } else {
+                            buffer.push(source.value(&old.block.columns, row as usize)?)?;
+                        }
+                    }
+                    buffer.shrink_to_fit();
+                    names.push(col_def.name.clone());
+                    types.push(target_ty.clone());
+                    columns.push(Arc::new(buffer));
+                    schema_changed = true;
                 }
-                columns.push(Arc::new(buffer));
             }
-            Some(Block::of_shared(
-                old.id(),
-                Arc::clone(&old.block.schema),
-                columns,
-            ))
+            let schema = if schema_changed {
+                Arc::new(crate::block::BlockSchema { names, types })
+            } else {
+                Arc::clone(&old.block.schema)
+            };
+            Some(Block::of_shared(old.id(), schema, columns))
         };
         if deleted || columns.is_some() {
             version.apply_mutated(Mutated {

@@ -21,7 +21,7 @@ use coordinator_columns::{Block, BlockSchema, Column, ColumnBuffer};
 use coordinator_expr::EvalExpr;
 use coordinator_functions::TableFunctionContext;
 use coordinator_plan::{Aggregate, CtePlan, Join, JoinStrategy, JoinType, PlanNode};
-use coordinator_types::{Collation, ComparisonOp, DataType, Error, Result};
+use coordinator_types::{Collation, ComparisonOp, DataType, Error, ErrorCode, Result};
 
 use crate::env::Env;
 use crate::executor::BlockCursor;
@@ -44,7 +44,8 @@ pub(super) fn build<'e>(
     join: &'e Join,
     env: Env<'e>,
 ) -> Result<Option<Box<dyn BlockCursor + 'e>>> {
-    if !matches!(join.join_type, JoinType::Inner)
+    if a.phase != coordinator_plan::AggregatePhase::Single
+        || !matches!(join.join_type, JoinType::Inner)
         || a.having.is_some()
         || !a.grouping_sets.is_empty()
         || a.totals_set_id.is_some()
@@ -127,17 +128,20 @@ pub(super) fn build<'e>(
     {
         return Ok(None);
     }
-    // Check residual ON predicate: `a.label < b.label` or `a.label > b.label`.
+    // Check residual ON predicate: `a.label < b.label` or `a.label > b.label` under binary collation.
     let Some(EvalExpr::Compare {
         op,
         null_safe: false,
         left,
         right,
-        ..
+        call,
     }) = join.on.as_ref()
     else {
         return Ok(None);
     };
+    if !call.source().collation.whole.is_binary() {
+        return Ok(None);
+    }
     let left_label_reg = label_col;
     let right_label_reg = join.left_width + label_col;
     let want_left_less = match (op, left.as_ref(), right.as_ref()) {
@@ -379,8 +383,20 @@ impl BlockCursor for CooccurrenceCursor<'_> {
             .collect();
 
         let mut held = Reservation::new(rt.memory());
-        let mut counts = vec![0u64; num_labels * num_labels];
-        held.grow((counts.len() * size_of::<u64>()) as u64)?;
+        const MAX_DENSE_COUNT_LABELS: usize = 4_096;
+        let mut dense_counts: Vec<u64> = Vec::new();
+        let mut sparse_counts: hashbrown::HashMap<(usize, usize), u64> = hashbrown::HashMap::new();
+        let use_dense_counts = num_labels <= MAX_DENSE_COUNT_LABELS;
+        if use_dense_counts {
+            let cells = num_labels.checked_mul(num_labels).ok_or_else(|| {
+                Error::new(ErrorCode::QueryMemoryLimitExceeded, "label matrix overflow")
+            })?;
+            let bytes = cells.checked_mul(size_of::<u64>()).ok_or_else(|| {
+                Error::new(ErrorCode::QueryMemoryLimitExceeded, "label matrix overflow")
+            })?;
+            held.grow(bytes as u64)?;
+            dense_counts = vec![0u64; cells];
+        }
 
         // Check whether all workers' dense ranges fit cleanly in one merged dense bitmask table.
         let all_sparse_empty = states.iter().all(|s| s.sparse.is_empty());
@@ -392,14 +408,15 @@ impl BlockCursor for CooccurrenceCursor<'_> {
                 max_end = max_end.max(base.saturating_add(words.len() as u64));
             }
         }
-        if num_labels <= MAX_BITMASK_LABELS
+        if use_dense_counts
+            && num_labels <= MAX_BITMASK_LABELS
             && all_sparse_empty
             && min_base < max_end
             && max_end - min_base <= DENSE_ID_SPAN_LIMIT
         {
             let span = (max_end - min_base) as usize;
-            let mut merged_masks = vec![0u64; span];
             held.grow((span * size_of::<u64>()) as u64)?;
+            let mut merged_masks = vec![0u64; span];
             for s in &states {
                 rt.check_deadline()?;
                 let Some((base, words)) = &s.dense else {
@@ -439,8 +456,11 @@ impl BlockCursor for CooccurrenceCursor<'_> {
             // Transpose entity bitmasks into per-label bitsets (num_labels × ceil(span / 64) words)
             // so each label pair count is a tight SIMD-friendly AND + popcount loop.
             let word_count = span.div_ceil(64);
-            let mut label_bits = vec![0u64; num_labels * word_count];
-            held.grow((label_bits.len() * size_of::<u64>()) as u64)?;
+            let bit_words = num_labels.checked_mul(word_count).ok_or_else(|| {
+                Error::new(ErrorCode::QueryMemoryLimitExceeded, "label bitset overflow")
+            })?;
+            held.grow((bit_words * size_of::<u64>()) as u64)?;
+            let mut label_bits = vec![0u64; bit_words];
             for (entity_idx, &mask) in merged_masks.iter().enumerate() {
                 let mut m = mask;
                 let w = entity_idx >> 6;
@@ -460,12 +480,13 @@ impl BlockCursor for CooccurrenceCursor<'_> {
                     for (&a, &b) in row_i.iter().zip(row_j) {
                         shared += u64::from((a & b).count_ones());
                     }
-                    counts[i * num_labels + j] = shared;
+                    dense_counts[i * num_labels + j] = shared;
                 }
             }
         } else {
             // Exact general path: merge all entity -> global label sets and tally pairs.
             let mut entity_labels: hashbrown::HashMap<u64, Vec<usize>> = hashbrown::HashMap::new();
+            let mut tracked_entity_bytes = 0u64;
             for s in states {
                 rt.check_deadline()?;
                 let remap: Vec<usize> = s
@@ -479,19 +500,37 @@ impl BlockCursor for CooccurrenceCursor<'_> {
                             continue;
                         }
                         let list = entity_labels.entry(base + idx as u64).or_default();
+                        let before = list.capacity();
                         let mut m = word;
                         while m != 0 {
                             let bit = m.trailing_zeros() as usize;
                             list.push(remap[bit]);
                             m &= m - 1;
                         }
+                        if list.capacity() > before {
+                            tracked_entity_bytes = tracked_entity_bytes.saturating_add(
+                                ((list.capacity() - before) * size_of::<usize>()) as u64,
+                            );
+                        }
                     }
                 }
                 for (id, locals) in s.sparse {
                     let list = entity_labels.entry(id).or_default();
+                    let before = list.capacity();
                     for l in locals {
                         list.push(remap[l]);
                     }
+                    if list.capacity() > before {
+                        tracked_entity_bytes = tracked_entity_bytes.saturating_add(
+                            ((list.capacity() - before) * size_of::<usize>()) as u64,
+                        );
+                    }
+                }
+                let map_bytes =
+                    (entity_labels.capacity() * (size_of::<(u64, Vec<usize>)>() + 1)) as u64;
+                let total = tracked_entity_bytes.saturating_add(map_bytes);
+                if total > held.bytes() {
+                    held.grow(total - held.bytes())?;
                 }
             }
             for (_, mut labels) in entity_labels {
@@ -504,7 +543,19 @@ impl BlockCursor for CooccurrenceCursor<'_> {
                 for a_idx in 0..labels.len() {
                     let i = labels[a_idx];
                     for &j in &labels[a_idx + 1..] {
-                        counts[i * num_labels + j] += 1;
+                        if use_dense_counts {
+                            dense_counts[i * num_labels + j] += 1;
+                        } else {
+                            let cap_before = sparse_counts.capacity();
+                            *sparse_counts.entry((i, j)).or_insert(0) += 1;
+                            if sparse_counts.capacity() > cap_before {
+                                held.grow(
+                                    ((sparse_counts.capacity() - cap_before)
+                                        * (size_of::<((usize, usize), u64)>() + 1))
+                                        as u64,
+                                )?;
+                            }
+                        }
                     }
                 }
             }
@@ -514,9 +565,26 @@ impl BlockCursor for CooccurrenceCursor<'_> {
         let mut col1 = ColumnBuffer::new(&self.schema.types()[1]);
         let mut col2 = ColumnBuffer::new(&DataType::UInt64);
         let mut rows = 0usize;
-        for i in 0..num_labels {
-            for j in (i + 1)..num_labels {
-                let c = counts[i * num_labels + j];
+        if use_dense_counts {
+            for i in 0..num_labels {
+                for j in (i + 1)..num_labels {
+                    let c = dense_counts[i * num_labels + j];
+                    if c == 0 {
+                        continue;
+                    }
+                    let (first, second) = if self.first_less_second {
+                        (sorted_labels[i].as_ref(), sorted_labels[j].as_ref())
+                    } else {
+                        (sorted_labels[j].as_ref(), sorted_labels[i].as_ref())
+                    };
+                    col0.push_bytes(first)?;
+                    col1.push_bytes(second)?;
+                    col2.push_u64(c)?;
+                    rows += 1;
+                }
+            }
+        } else {
+            for ((i, j), c) in sparse_counts {
                 if c == 0 {
                     continue;
                 }

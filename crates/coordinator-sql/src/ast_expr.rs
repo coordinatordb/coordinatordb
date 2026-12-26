@@ -450,7 +450,23 @@ impl Literal {
         match self {
             Literal::Null => "NULL".to_string(),
             Literal::Number(n) => n.text.clone(),
-            Literal::Text(text) => format!("'{}'", text.replace('\'', "''")),
+            Literal::Text(text) => {
+                let mut out = String::with_capacity(text.len() + 2);
+                out.push('\'');
+                for ch in text.chars() {
+                    match ch {
+                        '\'' => out.push_str("''"),
+                        '\\' => out.push_str("\\\\"),
+                        '\0' => out.push_str("\\0"),
+                        '\n' => out.push_str("\\n"),
+                        '\r' => out.push_str("\\r"),
+                        '\t' => out.push_str("\\t"),
+                        _ => out.push(ch),
+                    }
+                }
+                out.push('\'');
+                out
+            }
             Literal::Blob(bytes) => format!(
                 "x'{}'",
                 bytes.iter().map(|b| format!("{b:02X}")).collect::<String>()

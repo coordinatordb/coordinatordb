@@ -1071,17 +1071,10 @@ pub(super) enum DirectIndex {
     },
 }
 
-/** Canonical IEEE-754 bit key for SQL float equality: `NaN` never matches (`None`),
- * and `-0.0` normalizes to `+0.0`. Never returns `u64::MAX` (a quiet NaN). */
+/** Bitwise IEEE-754 key matching CoordinatorDB hash-join float equality (`pack_join_key`). */
 #[inline]
 pub(super) fn canon_f64_bits(v: f64) -> Option<u64> {
-    if v.is_nan() {
-        None
-    } else if v == 0.0 {
-        Some(0.0f64.to_bits())
-    } else {
-        Some(v.to_bits())
-    }
+    Some(v.to_bits())
 }
 
 #[inline]

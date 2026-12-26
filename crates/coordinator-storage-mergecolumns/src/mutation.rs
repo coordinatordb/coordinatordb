@@ -31,6 +31,36 @@ use crate::part::{part_dir, table_dir};
 /** The start of the name of a mutation's file. */
 const FILE_PREFIX: &str = "mutation_";
 
+/** Escape `\\`, `\t`, and `\n` for single-line structured headers in `mutation_<N>.txt`. */
+fn push_escaped_field(value: &str, out: &mut String) {
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            other => out.push(other),
+        }
+    }
+}
+
+fn unescape_field(input: &str) -> Result<String> {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('\\') => out.push('\\'),
+                Some('t') => out.push('\t'),
+                Some('n') => out.push('\n'),
+                _ => return Err(Error::format("invalid escape in mutation header")),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Ok(out)
+}
+
 /** The end of the name of a mutation's file. */
 const FILE_SUFFIX: &str = ".txt";
 
@@ -318,13 +348,31 @@ pub fn write_file(
         Some(MutationBody::Columns(commands)) => {
             for command in commands {
                 match command {
+                    ColumnCommand::Drop(name) => {
+                        text.push_str("column drop: ");
+                        push_escaped_field(name, &mut text);
+                        text.push('\n');
+                    }
+                    ColumnCommand::Rename { from, to } => {
+                        text.push_str("column rename: ");
+                        push_escaped_field(from, &mut text);
+                        text.push('\t');
+                        push_escaped_field(to, &mut text);
+                        text.push('\n');
+                    }
+                    ColumnCommand::Modify { name, ty } => {
+                        text.push_str("column modify: ");
+                        push_escaped_field(name, &mut text);
+                        text.push('\t');
+                        push_escaped_field(&ty.to_string(), &mut text);
+                        text.push('\n');
+                    }
                     ColumnCommand::DropIndex(id) => {
                         text.push_str(&format!("retire index: {id:032x}\n"))
                     }
                     ColumnCommand::BuildIndex(id) => {
                         text.push_str(&format!("rebuild index: {id:032x}\n"))
                     }
-                    _ => {}
                 }
             }
         }
@@ -375,13 +423,44 @@ pub fn read_file(
         u128::from_str_radix(text, 16)
             .map_err(|_| Error::format("invalid index identity in mutation file"))
     };
+    let mut explicit_columns = Vec::new();
+    let mut has_column_header = false;
     let mut index_commands = Vec::new();
     let mut action = None;
     while let Some((line, rest)) = input.split_once('\n') {
-        if let Some(text) = line.strip_prefix("retire index: ") {
-            index_commands.push(ColumnCommand::DropIndex(parse_id(text)?));
+        if let Some(text) = line.strip_prefix("column drop: ") {
+            has_column_header = true;
+            explicit_columns.push(ColumnCommand::Drop(unescape_field(text)?));
+        } else if let Some(text) = line.strip_prefix("column rename: ") {
+            let (from, to) = text
+                .split_once('\t')
+                .ok_or_else(|| Error::format("invalid rename column mutation header"))?;
+            has_column_header = true;
+            explicit_columns.push(ColumnCommand::Rename {
+                from: unescape_field(from)?,
+                to: unescape_field(to)?,
+            });
+        } else if let Some(text) = line.strip_prefix("column modify: ") {
+            let (name, ty_name) = text
+                .split_once('\t')
+                .ok_or_else(|| Error::format("invalid modify column mutation header"))?;
+            let ty_str = unescape_field(ty_name)?;
+            let ty = DataType::from_name(&ty_str).map_err(|_| {
+                Error::format(format!("invalid column type '{ty_str}' in mutation"))
+            })?;
+            has_column_header = true;
+            explicit_columns.push(ColumnCommand::Modify {
+                name: unescape_field(name)?,
+                ty,
+            });
+        } else if let Some(text) = line.strip_prefix("retire index: ") {
+            let cmd = ColumnCommand::DropIndex(parse_id(text)?);
+            explicit_columns.push(cmd.clone());
+            index_commands.push(cmd);
         } else if let Some(text) = line.strip_prefix("rebuild index: ") {
-            index_commands.push(ColumnCommand::BuildIndex(parse_id(text)?));
+            let cmd = ColumnCommand::BuildIndex(parse_id(text)?);
+            explicit_columns.push(cmd.clone());
+            index_commands.push(cmd);
         } else if let Some(text) = line.strip_prefix("index action: ") {
             let (operation, id) = text
                 .split_once(' ')
@@ -401,13 +480,30 @@ pub fn read_file(
         input = rest;
     }
     let (create_time, texts, current_database) = parse_file(name, input.as_bytes())?;
-    let mut body = action.unwrap_or_else(|| body_of_texts(&texts));
-    if !index_commands.is_empty() {
-        let Body::Columns(columns) = &mut body else {
+    let body = if let Some(action) = action {
+        if !index_commands.is_empty() {
             return Err(Error::format("index change without a schema mutation"));
-        };
-        columns.extend(index_commands);
-    }
+        }
+        action
+    } else if has_column_header {
+        Body::Columns(explicit_columns)
+    } else {
+        let mut parsed = body_of_texts(&texts);
+        if !index_commands.is_empty() {
+            match &mut parsed {
+                Body::Columns(columns) => columns.extend(index_commands),
+                // Alias-only or multi-command schema mutations (e.g. `MODIFY COLUMN a ALIAS ...`
+                // without an explicit type, or `ADD COLUMN` + alias index rebuild) emit only
+                // `retire index:` / `rebuild index:` headers; preserve them instead of failing
+                // startup recovery.
+                Body::Invalid(_) | Body::Uncompiled => {
+                    parsed = Body::Columns(index_commands);
+                }
+                _ => return Err(Error::format("index change without a schema mutation")),
+            }
+        }
+        parsed
+    };
     Ok(MutationEntry {
         version,
         create_time,

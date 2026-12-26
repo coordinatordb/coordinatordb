@@ -369,20 +369,45 @@ pub(crate) fn mismatch(ty: &DataType, value: &Value) -> Error {
  * ```
  */
 pub fn read_value(ty: &DataType, input: &mut &[u8]) -> Result<Value> {
-    read_node(ty, input, 0, ErrorCode::FormatError)
+    let mut node_budget = initial_node_budget(input.len());
+    read_node(ty, input, 0, ErrorCode::FormatError, &mut node_budget)
 }
 
 /** Read a value, using `eof` when the bytes end before the value is complete. */
 pub fn read_value_with_eof(ty: &DataType, input: &mut &[u8], eof: ErrorCode) -> Result<Value> {
-    read_node(ty, input, 0, eof)
+    let mut node_budget = initial_node_budget(input.len());
+    read_node(ty, input, 0, eof, &mut node_budget)
+}
+
+fn initial_node_budget(_input_len: usize) -> usize {
+    MAX_EMPTY_ELEMENTS as usize
+}
+
+fn charge_empty_nodes(budget: &mut usize, count: usize) -> Result<()> {
+    match budget.checked_sub(count) {
+        Some(remaining) => {
+            *budget = remaining;
+            Ok(())
+        }
+        None => Err(corrupt("value exceeds the empty-element limit")),
+    }
 }
 
 /** [`read_value`] at nesting depth `depth`. */
-fn read_node(ty: &DataType, input: &mut &[u8], depth: usize, eof: ErrorCode) -> Result<Value> {
+fn read_node(
+    ty: &DataType,
+    input: &mut &[u8],
+    depth: usize,
+    eof: ErrorCode,
+    budget: &mut usize,
+) -> Result<Value> {
     if depth >= MAX_DEPTH {
         return Err(corrupt(format!(
             "a value nests deeper than {MAX_DEPTH} levels"
         )));
+    }
+    if fixed_size(ty) == Some(0) {
+        charge_empty_nodes(budget, 1)?;
     }
     let next = depth + 1;
     // Only the containers stay here, and every scalar is read in `read_scalar`: the
@@ -390,19 +415,21 @@ fn read_node(ty: &DataType, input: &mut &[u8], depth: usize, eof: ErrorCode) -> 
     // up to `MAX_DEPTH` times, and its stack frame is kept to what the containers need.
     Ok(match ty {
         DataType::Nullable(inner) => match read_byte(input, eof)? {
-            0 => read_node(inner, input, next, eof)?,
+            0 => read_node(inner, input, next, eof, budget)?,
             1 => Value::Null,
             other => return Err(bad_null_flag(other)),
         },
-        DataType::LowCardinality(inner) => read_node(inner, input, next, eof)?,
-        DataType::SimpleAggregateFunction(sig) => read_node(&sig.args[0], input, next, eof)?,
-        DataType::Array(element) => Value::Array(read_items(element, input, next, eof)?),
-        DataType::Tuple(def) => Value::Tuple(read_tuple(&def.elements, input, next, eof)?),
-        DataType::QBit(_) | DataType::Nested(_) | DataType::Map(_) | DataType::Variant(_) => {
-            read_composite(ty, input, next, eof)?
+        DataType::LowCardinality(inner) => read_node(inner, input, next, eof, budget)?,
+        DataType::SimpleAggregateFunction(sig) => {
+            read_node(&sig.args[0], input, next, eof, budget)?
         }
-        DataType::Dynamic { .. } => read_dynamic(input, next, eof)?,
-        DataType::Json(def) => read_json(def, input, next, eof)?,
+        DataType::Array(element) => Value::Array(read_items(element, input, next, eof, budget)?),
+        DataType::Tuple(def) => Value::Tuple(read_tuple(&def.elements, input, next, eof, budget)?),
+        DataType::QBit(_) | DataType::Nested(_) | DataType::Map(_) | DataType::Variant(_) => {
+            read_composite(ty, input, next, eof, budget)?
+        }
+        DataType::Dynamic { .. } => read_dynamic(input, next, eof, budget)?,
+        DataType::Json(def) => read_json(def, input, next, eof, budget)?,
         DataType::Geo(kind) => read_geo(*kind, input, next, eof)?,
         ty => read_scalar(ty, input, eof)?,
     })
@@ -417,10 +444,16 @@ fn bad_null_flag(flag: u8) -> Error {
  * The part of [`read_node`] for a `QBit`, `Nested`, `Map`, or `Variant` value, whose
  * elements are at nesting depth `depth`.
  */
-fn read_composite(ty: &DataType, input: &mut &[u8], depth: usize, eof: ErrorCode) -> Result<Value> {
+fn read_composite(
+    ty: &DataType,
+    input: &mut &[u8],
+    depth: usize,
+    eof: ErrorCode,
+    budget: &mut usize,
+) -> Result<Value> {
     Ok(match ty {
         DataType::QBit(def) => {
-            let items = read_items(&def.element, input, depth, eof)?;
+            let items = read_items(&def.element, input, depth, eof, budget)?;
             if items.len() != def.dimension as usize {
                 return Err(corrupt(format!(
                     "a {ty} value has {} elements",
@@ -433,9 +466,20 @@ fn read_composite(ty: &DataType, input: &mut &[u8], depth: usize, eof: ErrorCode
             let min_size =
                 usize::from(def.elements.iter().map(fixed_size).sum::<Option<usize>>() != Some(0));
             let count = read_count(input, min_size, eof)?;
+            if min_size == 0 && count > *budget {
+                return Err(corrupt(format!(
+                    "a count of {count} exceeds the empty-element limit"
+                )));
+            }
             let mut items = Vec::with_capacity(count);
             for _ in 0..count {
-                items.push(Value::Tuple(read_tuple(&def.elements, input, depth, eof)?));
+                items.push(Value::Tuple(read_tuple(
+                    &def.elements,
+                    input,
+                    depth,
+                    eof,
+                    budget,
+                )?));
             }
             Value::Array(items.into())
         }
@@ -443,8 +487,8 @@ fn read_composite(ty: &DataType, input: &mut &[u8], depth: usize, eof: ErrorCode
             let count = read_count(input, 1, eof)?;
             let mut entries = Vec::with_capacity(count);
             for _ in 0..count {
-                let key = read_node(&def.key, input, depth, eof)?;
-                entries.push((key, read_node(&def.value, input, depth, eof)?));
+                let key = read_node(&def.key, input, depth, eof, budget)?;
+                entries.push((key, read_node(&def.value, input, depth, eof, budget)?));
             }
             Value::Map(entries.into())
         }
@@ -455,7 +499,7 @@ fn read_composite(ty: &DataType, input: &mut &[u8], depth: usize, eof: ErrorCode
                     .members
                     .get(d as usize)
                     .ok_or_else(|| corrupt(format!("{ty} has no member {d}")))?;
-                Value::Variant(Box::new((d, read_node(member, input, depth, eof)?)))
+                Value::Variant(Box::new((d, read_node(member, input, depth, eof, budget)?)))
             }
         },
         ty => {
@@ -562,11 +606,18 @@ fn read_items(
     input: &mut &[u8],
     depth: usize,
     eof: ErrorCode,
+    budget: &mut usize,
 ) -> Result<Box<[Value]>> {
-    let count = read_count(input, usize::from(fixed_size(element) != Some(0)), eof)?;
+    let min_size = usize::from(fixed_size(element) != Some(0));
+    let count = read_count(input, min_size, eof)?;
+    if min_size == 0 && count > *budget {
+        return Err(corrupt(format!(
+            "a count of {count} exceeds the empty-element limit"
+        )));
+    }
     let mut items = Vec::with_capacity(count);
     for _ in 0..count {
-        items.push(read_node(element, input, depth, eof)?);
+        items.push(read_node(element, input, depth, eof, budget)?);
     }
     Ok(items.into())
 }
@@ -576,10 +627,11 @@ fn read_tuple(
     input: &mut &[u8],
     depth: usize,
     eof: ErrorCode,
+    budget: &mut usize,
 ) -> Result<Box<[Value]>> {
     types
         .iter()
-        .map(|ty| read_node(ty, input, depth, eof))
+        .map(|ty| read_node(ty, input, depth, eof, budget))
         .collect()
 }
 
@@ -588,7 +640,12 @@ fn read_tuple(
  * type is never one that holds NULL or another type's values (`Nullable`, `Variant`,
  * `Dynamic`), as the conversion into `Dynamic` unwraps them.
  */
-fn read_dynamic(input: &mut &[u8], depth: usize, eof: ErrorCode) -> Result<Value> {
+fn read_dynamic(
+    input: &mut &[u8],
+    depth: usize,
+    eof: ErrorCode,
+    budget: &mut usize,
+) -> Result<Value> {
     let ty = crate::type_codec::read_type_with_eof(input, eof)?;
     if ty == DataType::Nothing {
         return Ok(Value::Null);
@@ -601,7 +658,7 @@ fn read_dynamic(input: &mut &[u8], depth: usize, eof: ErrorCode) -> Result<Value
     {
         return Err(corrupt(format!("a Dynamic value has the type {ty}")));
     }
-    let value = read_node(&ty, input, depth, eof)?;
+    let value = read_node(&ty, input, depth, eof, budget)?;
     Ok(Value::Dynamic(Box::new((ty, value))))
 }
 
@@ -610,7 +667,13 @@ fn read_dynamic(input: &mut &[u8], depth: usize, eof: ErrorCode) -> Result<Value
  * is absent, and a declared path the bytes omit holds its type's default, so a declared
  * path is always present.
  */
-fn read_json(def: &JsonDef, input: &mut &[u8], depth: usize, eof: ErrorCode) -> Result<Value> {
+fn read_json(
+    def: &JsonDef,
+    input: &mut &[u8],
+    depth: usize,
+    eof: ErrorCode,
+    budget: &mut usize,
+) -> Result<Value> {
     let count = read_count(input, 2, eof)?;
     let mut paths: Vec<(Box<str>, Value)> = Vec::with_capacity(count);
     for _ in 0..count {
@@ -618,8 +681,8 @@ fn read_json(def: &JsonDef, input: &mut &[u8], depth: usize, eof: ErrorCode) -> 
             .map_err(|_| corrupt("a JSON path is not UTF-8"))?;
         let path: Box<str> = path.into();
         let value = match typed_path(def, &path) {
-            Some(ty) => read_node(ty, input, depth, eof)?,
-            None => match read_dynamic(input, depth, eof)? {
+            Some(ty) => read_node(ty, input, depth, eof, budget)?,
+            None => match read_dynamic(input, depth, eof, budget)? {
                 Value::Null => continue,
                 value => value,
             },

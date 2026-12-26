@@ -240,6 +240,7 @@ fn compile_trigger_ast(
     td: &TableDef,
     create: &CreateTrigger,
 ) -> Result<CompiledTrigger> {
+    let _cte_isolation = crate::compile::cte::IsolatedCteScope::enter();
     let has_insert = create
         .events
         .iter()

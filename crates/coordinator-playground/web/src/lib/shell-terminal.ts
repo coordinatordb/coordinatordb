@@ -112,6 +112,13 @@ export function mountTerminal(element: HTMLElement, options: TerminalOptions): S
   let pendingDatasetLines = 0;
   let reconnectTimer = 0;
   let files: ShellFiles;
+  const linkToken = (() => {
+    const bytes = new Uint8Array(12);
+    crypto.getRandomValues(bytes);
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  })();
+  const downloadPrefix = `/${linkToken}/download/`;
+  const dropPrefix = `/${linkToken}/drop/`;
 
   const terminal = new Terminal({
     cursorBlink: true,
@@ -121,12 +128,25 @@ export function mountTerminal(element: HTMLElement, options: TerminalOptions): S
     theme: themes[dark() ? "dark" : "light"],
     linkHandler: {
       activate: (_event, uri) => {
-        const link = new URL(uri, location.href);
+        let link: URL;
+        try {
+          link = new URL(uri, location.href);
+        } catch {
+          return;
+        }
         if (!["https:", "http:"].includes(link.protocol)) return;
-        if (link.origin === location.origin && link.pathname.startsWith("/download/")) {
-          files.download(decodeURIComponent(link.pathname.slice("/download/".length)));
-        } else if (link.origin === location.origin && link.pathname.startsWith("/drop/")) {
-          files.drop(decodeURIComponent(link.pathname.slice("/drop/".length)));
+        if (link.origin === location.origin && link.pathname.startsWith(downloadPrefix)) {
+          try {
+            files.download(decodeURIComponent(link.pathname.slice(downloadPrefix.length)));
+          } catch {
+            // Ignore malformed URI encoding in OSC-8 hyperlink.
+          }
+        } else if (link.origin === location.origin && link.pathname.startsWith(dropPrefix)) {
+          try {
+            files.drop(decodeURIComponent(link.pathname.slice(dropPrefix.length)));
+          } catch {
+            // Ignore malformed URI encoding in OSC-8 hyperlink.
+          }
         } else {
           window.open(link.href, "_blank", "noopener,noreferrer");
         }
@@ -232,6 +252,7 @@ export function mountTerminal(element: HTMLElement, options: TerminalOptions): S
     resume: () => {},
     canDrop: () => connected,
     cols: () => terminal.cols,
+    linkToken,
   });
 
   terminal.onData((data) => {

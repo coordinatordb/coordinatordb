@@ -446,20 +446,32 @@ impl LifecycleMerge {
     fn complete(
         &mut self,
         action: RowAction,
-        boundary: Option<Vec<Value>>,
+        mut boundary: Option<Vec<Value>>,
     ) -> Result<(Option<Vec<Value>>, RowAction)> {
-        if let RowAction::Rollup(index) = &action {
-            let rollup = self
-                .rollup
-                .as_mut()
-                .ok_or_else(|| Error::internal("a rollup rule has no streaming state"))?;
-            if rollup.rule != *index {
-                return Err(Error::internal("rollup rule index changed during merge"));
+        match &action {
+            RowAction::Rollup(index) => {
+                let rollup = self
+                    .rollup
+                    .as_mut()
+                    .ok_or_else(|| Error::internal("a rollup rule has no streaming state"))?;
+                if rollup.rule != *index {
+                    return Err(Error::internal("rollup rule index changed during merge"));
+                }
+                rollup.fold(&self.row)?;
+                rollup.note(&self.row);
             }
-            rollup.fold(&self.row)?;
-        }
-        if let Some(rollup) = &mut self.rollup {
-            rollup.note(&self.row);
+            RowAction::Keep => {
+                // Flush any active rollup group BEFORE emitting an unexpired kept row from
+                // the same `group_by` prefix so sorting-key order is preserved without
+                // overwriting the rolled-up rows' timestamp with an unrelated future row.
+                if boundary.is_none()
+                    && let Some(rollup) = &mut self.rollup
+                    && rollup.seen
+                {
+                    boundary = rollup.finish()?;
+                }
+            }
+            RowAction::Delete => {}
         }
         Ok((boundary, action))
     }

@@ -397,6 +397,15 @@ impl MergePlan {
                         if block.rows() == 0 {
                             continue;
                         }
+                        if block.columns().len() != total_cols {
+                            return Err(Error::new(
+                                ErrorCode::ProtocolError,
+                                format!(
+                                    "peer returned block with {} columns, expected {total_cols}",
+                                    block.columns().len()
+                                ),
+                            ));
+                        }
                         for mut row in block.to_rows()? {
                             if *distinct && !defer_distinct {
                                 let dedup_key = if *hidden_sort_count > 0 {
@@ -1109,6 +1118,15 @@ fn merge_aggregates_streaming<'a>(
                 if block.rows() == 0 {
                     continue;
                 }
+                if block.columns().len() != expected_node_cols {
+                    return Err(Error::new(
+                        ErrorCode::ProtocolError,
+                        format!(
+                            "peer returned block with {} columns, expected {expected_node_cols}",
+                            block.columns().len()
+                        ),
+                    ));
+                }
                 for row in block.to_rows()? {
                     let row_count = row[cnt_idx].as_u64().unwrap_or(0);
                     if row_count == 0 {
@@ -1174,6 +1192,15 @@ fn merge_aggregates_streaming<'a>(
         while let Some(block) = stream.next_block()? {
             if block.rows() == 0 {
                 continue;
+            }
+            if block.columns().len() != expected_node_cols {
+                return Err(Error::new(
+                    ErrorCode::ProtocolError,
+                    format!(
+                        "peer returned block with {} columns, expected {expected_node_cols}",
+                        block.columns().len()
+                    ),
+                ));
             }
             for row in block.to_rows()? {
                 let key: Vec<Value> = group_key_indices.iter().map(|&i| row[i].clone()).collect();
@@ -2002,7 +2029,7 @@ fn result_column_has_aggregate(col: &ResultColumn) -> bool {
     }
 }
 
-fn expr_has_aggregate(expr: &Expr) -> bool {
+pub(crate) fn expr_has_aggregate(expr: &Expr) -> bool {
     match expr {
         Expr::Function {
             name,
@@ -2081,7 +2108,7 @@ fn result_column_has_window(col: &ResultColumn) -> bool {
     }
 }
 
-fn expr_has_window(expr: &Expr) -> bool {
+pub(crate) fn expr_has_window(expr: &Expr) -> bool {
     match expr {
         Expr::Function {
             args,
@@ -2155,7 +2182,7 @@ fn result_column_has_subquery(col: &ResultColumn) -> bool {
     }
 }
 
-fn expr_has_subquery(expr: &Expr) -> bool {
+pub(crate) fn expr_has_subquery(expr: &Expr) -> bool {
     match expr {
         Expr::Subquery(_) | Expr::Exists { .. } => true,
         Expr::In { expr, rhs, .. } => {
@@ -2637,16 +2664,23 @@ fn eval_having_tri(expr: &HavingExpr, row: &[Value], types: &[DataType]) -> Opti
                 return None;
             }
             let mut matched = false;
+            let mut saw_unknown = false;
             for item in items {
                 let (iv, it) = eval_having_val(item, row, types);
-                if compare_having_values(BinaryOp::Eq, &sv, st.as_ref(), &iv, it.as_ref())
-                    == Some(true)
-                {
-                    matched = true;
-                    break;
+                match compare_having_values(BinaryOp::Eq, &sv, st.as_ref(), &iv, it.as_ref()) {
+                    Some(true) => {
+                        matched = true;
+                        break;
+                    }
+                    Some(false) => {}
+                    None => saw_unknown = true,
                 }
             }
-            Some(if *negated { !matched } else { matched })
+            if !matched && saw_unknown {
+                None
+            } else {
+                Some(if *negated { !matched } else { matched })
+            }
         }
         other => {
             let (v, ty) = eval_having_val(other, row, types);

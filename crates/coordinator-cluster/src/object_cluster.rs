@@ -287,9 +287,6 @@ fn replace_inline_url_key(url: &str, new_key: &str) -> Option<String> {
 }
 
 fn apply_shard_suffix(path: &str, shard_id: &str) -> String {
-    if path.contains("{shard}") {
-        return path.replace("{shard}", shard_id);
-    }
     let safe_shard: String = shard_id
         .chars()
         .map(|c| {
@@ -300,6 +297,9 @@ fn apply_shard_suffix(path: &str, shard_id: &str) -> String {
             }
         })
         .collect();
+    if path.contains("{shard}") {
+        return path.replace("{shard}", &safe_shard);
+    }
     let (dir, file) = match path.rsplit_once('/') {
         Some((d, f)) => (Some(d), f),
         None => (None, path),

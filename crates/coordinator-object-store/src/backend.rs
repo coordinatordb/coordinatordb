@@ -321,6 +321,7 @@ impl ObjectBackend {
             cfg.endpoint.as_deref(),
             cfg.force_path_style,
             cfg.allow_http,
+            None,
             cfg.common.normalized_prefix(),
             resolve_connection_s3_credentials(&cfg.common),
             cfg.common.credentials_from_env,
@@ -346,6 +347,7 @@ impl ObjectBackend {
             &cfg.common.bucket,
             &endpoint,
             cfg.allow_http,
+            None,
             cfg.common.normalized_prefix(),
             resolve_connection_r2_credentials(&cfg.common),
             cfg.common.request_timeout_ms,
@@ -365,6 +367,7 @@ impl ObjectBackend {
         endpoint: Option<&str>,
         force_path_style: bool,
         allow_http: bool,
+        block_private_networks: bool,
         access_key_id: Option<String>,
         secret_access_key: Option<String>,
         session_token: Option<String>,
@@ -383,6 +386,7 @@ impl ObjectBackend {
             endpoint,
             force_path_style,
             allow_http,
+            Some(block_private_networks),
             "",
             (access_key_id, secret_access_key, session_token),
             false,
@@ -404,6 +408,7 @@ impl ObjectBackend {
         jurisdiction: R2Jurisdiction,
         endpoint_override: Option<&str>,
         allow_http: bool,
+        block_private_networks: bool,
         access_key_id: Option<String>,
         secret_access_key: Option<String>,
         session_token: Option<String>,
@@ -427,6 +432,7 @@ impl ObjectBackend {
             bucket,
             &endpoint,
             allow_http,
+            Some(block_private_networks),
             "",
             creds,
             request_timeout_ms,
@@ -445,6 +451,7 @@ impl ObjectBackend {
         endpoint: Option<&str>,
         force_path_style: bool,
         allow_http: bool,
+        inline_ssrf_block_private: Option<bool>,
         prefix: &str,
         creds: (Option<String>, Option<String>, Option<String>),
         credentials_from_env: bool,
@@ -463,6 +470,14 @@ impl ObjectBackend {
             .with_allow_http(allow_http)
             .with_client_options(client_options(request_timeout_ms, allow_http))
             .with_retry(retry_config(max_retries));
+
+        if let Some(block_private) = inline_ssrf_block_private {
+            builder = builder.with_http_connector(InlineHttpConnector {
+                block_private_networks: block_private,
+                timeout_ms: request_timeout_ms,
+                allow_http,
+            });
+        }
 
         if let Some(ep) = endpoint {
             builder = builder.with_endpoint(ep);
@@ -525,6 +540,7 @@ impl ObjectBackend {
         bucket: &str,
         endpoint: &str,
         allow_http: bool,
+        inline_ssrf_block_private: Option<bool>,
         prefix: &str,
         creds: (Option<String>, Option<String>, Option<String>),
         request_timeout_ms: u64,
@@ -542,6 +558,14 @@ impl ObjectBackend {
             .with_allow_http(allow_http)
             .with_client_options(client_options(request_timeout_ms, allow_http))
             .with_retry(retry_config(max_retries));
+
+        if let Some(block_private) = inline_ssrf_block_private {
+            builder = builder.with_http_connector(InlineHttpConnector {
+                block_private_networks: block_private,
+                timeout_ms: request_timeout_ms,
+                allow_http,
+            });
+        }
 
         let (ak, sk, tok) = creds;
         if let (Some(ak), Some(sk)) = (ak, sk) {
@@ -1199,6 +1223,81 @@ fn client_options(timeout_ms: u64, allow_http: bool) -> ClientOptions {
     ClientOptions::new()
         .with_timeout(Duration::from_millis(timeout_ms))
         .with_allow_http(allow_http)
+}
+
+/**
+ * Custom [`object_store::client::HttpConnector`] for inline SQL S3/R2 endpoints that:
+ * 1. Disables automatic HTTP 30x redirects so an attacker endpoint cannot redirect into
+ *    cloud metadata or internal services.
+ * 2. Validates every DNS-resolved IP address at connect time via [`ValidatingReqwestResolver`]
+ *    to close DNS rebinding TOCTOU windows.
+ */
+#[derive(Debug)]
+struct InlineHttpConnector {
+    block_private_networks: bool,
+    timeout_ms: u64,
+    allow_http: bool,
+}
+
+#[derive(Debug)]
+struct ValidatingReqwestResolver {
+    block_private_networks: bool,
+}
+
+impl reqwest::dns::Resolve for ValidatingReqwestResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        let block_private = self.block_private_networks;
+        Box::pin(async move {
+            use std::net::{SocketAddr, ToSocketAddrs};
+            let resolved: std::result::Result<Vec<SocketAddr>, std::io::Error> =
+                tokio::task::spawn_blocking(move || {
+                    let addrs: Vec<SocketAddr> = (host.as_str(), 0).to_socket_addrs()?.collect();
+                    if addrs.is_empty() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::AddrNotAvailable,
+                            format!("host {host:?} resolved to no IP addresses"),
+                        ));
+                    }
+                    for addr in &addrs {
+                        crate::provider::check_ip(addr.ip(), block_private).map_err(|err| {
+                            std::io::Error::new(std::io::ErrorKind::PermissionDenied, err)
+                        })?;
+                    }
+                    Ok(addrs)
+                })
+                .await
+                .map_err(|err| std::io::Error::other(format!("DNS resolver task failed: {err}")))?;
+            let addrs = resolved?;
+            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+impl object_store::client::HttpConnector for InlineHttpConnector {
+    fn connect(
+        &self,
+        _options: &ClientOptions,
+    ) -> object_store::Result<object_store::client::HttpClient> {
+        let client = reqwest::ClientBuilder::new()
+            .redirect(reqwest::redirect::Policy::none())
+            .https_only(!self.allow_http)
+            .timeout(Duration::from_millis(self.timeout_ms))
+            .no_gzip()
+            .no_brotli()
+            .no_zstd()
+            .no_deflate()
+            .dns_resolver(Arc::new(ValidatingReqwestResolver {
+                block_private_networks: self.block_private_networks,
+            }))
+            .build()
+            .map_err(|err| object_store::Error::Generic {
+                store: "inline-object-store",
+                source: Box::new(err),
+            })?;
+        Ok(object_store::client::HttpClient::new(client))
+    }
 }
 
 fn retry_config(max_retries: usize) -> RetryConfig {

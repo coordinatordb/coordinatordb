@@ -229,10 +229,10 @@ impl MemTable {
         let mut state = self.lock_commit();
         state.sequence = sequence;
         state.logical_seq = logical_seq;
-        if let Some(persistence) = &mut state.persistence {
-            persistence.last_commit = sequence;
-        }
+        // Explicit transactions persist to `memory_groups.bin`, not `memory.bin`, so
+        // `persistence.last_commit` must keep tracking only ordinary `memory.bin` frames.
         drop(state);
+        self.search_cache.retain_version(&version);
         self.publish_constraint_snapshot(&version);
     }
 
@@ -554,6 +554,7 @@ impl MemTable {
         if let Some(guard) = ram_guard {
             guard.publish();
         }
+        self.search_cache.retain_version(&version);
         self.publish_constraint_snapshot(&version);
         if let (Some((table_id, slot)), Some(frame)) = (repl_target, repl_frame) {
             let _ = slot.emit_memory_frame(table_id, sequence, frame);
@@ -605,6 +606,7 @@ impl MemTable {
             *entry.table.locked() = Arc::clone(&entry.version);
             state.sequence = *commit;
             state.logical_seq += 1;
+            entry.table.search_cache.retain_version(&entry.version);
             if store_ref.is_none() {
                 store_ref = entry
                     .table
@@ -667,6 +669,7 @@ impl MemTable {
         state.logical_seq += 1;
         let logical_seq = state.logical_seq;
         self.publish_store_snapshot(&version, logical_seq, sequence);
+        self.search_cache.retain_version(&version);
         self.publish_constraint_snapshot(&version);
         Ok(true)
     }
@@ -811,6 +814,7 @@ impl MemTable {
         if let Some(guard) = ram_guard {
             guard.publish();
         }
+        self.search_cache.retain_version(&published);
         self.publish_constraint_snapshot(&published);
         Ok(published)
     }
@@ -950,14 +954,20 @@ impl MemoryStore {
         updates: impl IntoIterator<Item = (u128, CommittedEntry)>,
         commit_lsn: Option<u64>,
     ) {
+        let updates: Vec<(u128, CommittedEntry)> = updates.into_iter().collect();
         let mut guard = self
             .snapshot
             .write()
             .unwrap_or_else(PoisonError::into_inner);
         let prev = Arc::clone(&*guard);
         let mut next = (**guard).clone();
-        for (uuid, entry) in updates {
-            next.insert(uuid, entry);
+        for (uuid, entry) in &updates {
+            let should_update = next
+                .get(uuid)
+                .is_none_or(|cur| cur.physical_seq <= entry.physical_seq);
+            if should_update {
+                next.insert(*uuid, entry.clone());
+            }
         }
         let published = Arc::new(next);
         *guard = Arc::clone(&published);
@@ -979,7 +989,50 @@ impl MemoryStore {
                 let prev_max = history.keys().next_back().copied().unwrap_or(0);
                 visible.max(prev_max).max(oldest).saturating_add(1)
             });
-            history.insert(lsn, published);
+            if history
+                .keys()
+                .next_back()
+                .copied()
+                .is_some_and(|max_k| lsn < max_k)
+            {
+                // Out-of-order LSN publication: derive the snapshot at `lsn` from the
+                // latest entry `<= lsn` so commits with higher LSNs never leak backwards,
+                // then propagate these updates forward into entries with key `> lsn`.
+                let mut at_lsn = history
+                    .range(..=lsn)
+                    .next_back()
+                    .map(|(_, snap)| (**snap).clone())
+                    .unwrap_or_default();
+                for (uuid, entry) in &updates {
+                    let should_update = at_lsn
+                        .get(uuid)
+                        .is_none_or(|cur| cur.physical_seq <= entry.physical_seq);
+                    if should_update {
+                        at_lsn.insert(*uuid, entry.clone());
+                    }
+                }
+                history.insert(lsn, Arc::new(at_lsn));
+                for (_, future_snap) in
+                    history.range_mut((std::ops::Bound::Excluded(lsn), std::ops::Bound::Unbounded))
+                {
+                    let mut cloned = (**future_snap).clone();
+                    let mut changed = false;
+                    for (uuid, entry) in &updates {
+                        let should_update = cloned
+                            .get(uuid)
+                            .is_none_or(|cur| cur.physical_seq < entry.physical_seq);
+                        if should_update {
+                            cloned.insert(*uuid, entry.clone());
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        *future_snap = Arc::new(cloned);
+                    }
+                }
+            } else {
+                history.insert(lsn, published);
+            }
             if let Some(&floor) = history.range(..=oldest).next_back().map(|(k, _)| k) {
                 history.retain(|&k, _| k >= floor);
             }

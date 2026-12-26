@@ -26,6 +26,52 @@ use crate::payload_index::can_evaluate_filter_inline;
 use crate::segment::{Segment, SharedCosineCutoff};
 use crate::settings::Settings;
 
+/** Evaluate `pred` directly against live rows of `seg` into an exact bitmap fallback. */
+fn evaluate_filter_fallback(
+    seg: &Segment,
+    table: &TableDef,
+    pred: &EvalExpr,
+    filter_columns: &[usize],
+) -> Result<roaring::RoaringBitmap> {
+    let mut bm = roaring::RoaringBitmap::new();
+    let row_count = seg.meta.row_count;
+    if row_count == 0 {
+        return Ok(bm);
+    }
+    let schema = Arc::new(BlockSchema::new(
+        table
+            .columns
+            .iter()
+            .map(|c| c.data_type.clone())
+            .collect::<Vec<_>>(),
+    ));
+    let requested = (!filter_columns.is_empty()).then_some(filter_columns);
+    const CHUNK: usize = 4096;
+    let mut docs = Vec::with_capacity(CHUNK);
+    let mut doc_id = 0u32;
+    while doc_id < row_count {
+        docs.clear();
+        while doc_id < row_count && docs.len() < CHUNK {
+            if !seg.tombstones.contains(doc_id) {
+                docs.push(doc_id);
+            }
+            doc_id += 1;
+        }
+        if docs.is_empty() {
+            break;
+        }
+        let block = seg.read_block(table, &schema, &docs, requested, false)?;
+        let sel = coordinator_expr::eval_block_prewhere_selection(pred, &block)?;
+        let selected = sel.len(docs.len());
+        for i in 0..selected {
+            if let Some(&d) = docs.get(sel.source_row(i)) {
+                bm.insert(d);
+            }
+        }
+    }
+    Ok(bm)
+}
+
 /** Check whether any runtime filter in `filters` is Ready with zero matching keys. */
 fn any_runtime_filter_empty(filters: &[RuntimeFilterBinding]) -> bool {
     filters
@@ -902,7 +948,18 @@ impl VectorScanMorsels for SearchMorsels {
     ) -> Result<Box<dyn VectorCandidateCursor + '_>> {
         let seg = &self.segments[morsel];
         let allowed_owned = if let Some(pred) = &self.inline_predicate {
-            seg.evaluate_filter(&self.table, pred)?
+            match seg.evaluate_filter(&self.table, pred)? {
+                Some(bm) => Some(bm),
+                // Defense-in-depth: since `inline_filter_applied()` is true and the executor
+                // skips post-filtering, NEVER fall back to unfiltered search if bitmap evaluation
+                // returns `None`; evaluate `pred` directly over live segment rows instead.
+                None => Some(evaluate_filter_fallback(
+                    seg,
+                    &self.table,
+                    pred,
+                    filter_columns,
+                )?),
+            }
         } else {
             None
         };

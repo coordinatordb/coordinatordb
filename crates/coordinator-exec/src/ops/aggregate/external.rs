@@ -743,7 +743,7 @@ pub(in crate::ops) fn merge<'e>(
             input,
             pending: None,
             empty: true,
-            seen_empty_sets: 0,
+            seen_empty_sets: vec![false; a.grouping_sets.len()],
             next_empty_set: 0,
             held: Reservation::new(rt.memory()),
         }),
@@ -755,7 +755,7 @@ pub(super) struct ExternalGroups {
     input: SortedRuns<'static>,
     pending: Option<HeapItem<'static>>,
     empty: bool,
-    seen_empty_sets: u64,
+    seen_empty_sets: Vec<bool>,
     next_empty_set: usize,
     held: Reservation,
 }
@@ -804,9 +804,9 @@ impl ExternalGroups {
             };
             if !a.grouping_sets.is_empty()
                 && let Some(Value::UInt64(set_id)) = values.get(a.group_by.len())
-                && (*set_id as usize) < 64
+                && let Some(seen) = self.seen_empty_sets.get_mut(*set_id as usize)
             {
-                self.seen_empty_sets |= 1u64 << (*set_id as u32);
+                *seen = true;
             }
             if group.is_none() {
                 let mut state = GroupState::new(values, &a.aggregates);
@@ -852,7 +852,7 @@ impl ExternalGroups {
                     let set_id = self.next_empty_set;
                     self.next_empty_set += 1;
                     if a.grouping_sets[set_id].keys.is_empty()
-                        && (set_id >= 64 || (self.seen_empty_sets & (1u64 << set_id)) == 0)
+                        && !self.seen_empty_sets.get(set_id).copied().unwrap_or(false)
                     {
                         let mut key_vals = Vec::with_capacity(a.group_by.len() + 1);
                         for k in 0..a.group_by.len() {

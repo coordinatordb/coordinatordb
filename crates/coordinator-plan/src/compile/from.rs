@@ -310,6 +310,7 @@ fn resolve_leaf<'a>(
                 alias.as_deref(),
                 base_offset,
                 parent,
+                corr,
                 sources,
                 coalesced,
             )?;
@@ -1675,6 +1676,7 @@ fn resolve_correlated_derived<'a>(
     corr: CorrelationOut<'_>,
 ) -> Result<Option<Source<'a>>> {
     let cte_mark = plan_ctx.ctes.len();
+    let sub_start = plan_ctx.subqueries.len();
     let saw_corr = Cell::new(false);
     let corr_cols = RefCell::new(Vec::new());
     let nondet = Cell::new(false);
@@ -1687,8 +1689,27 @@ fn resolve_correlated_derived<'a>(
         Some(&corr_cols),
         Some(&nondet),
     )?;
+    for sub in &plan_ctx.subqueries[sub_start..] {
+        if !sub.deterministic {
+            nondet.set(true);
+        }
+        if sub.correlated {
+            let outer_refs = sub
+                .correlated_cols
+                .iter()
+                .copied()
+                .filter(|&col| col < base_offset);
+            let mut cols = corr_cols.borrow_mut();
+            let before = cols.len();
+            cols.extend(outer_refs);
+            if cols.len() > before {
+                saw_corr.set(true);
+            }
+        }
+    }
     if !saw_corr.get() {
         plan_ctx.ctes.truncate(cte_mark);
+        plan_ctx.subqueries.truncate(sub_start);
         return Ok(None);
     }
     if !column_aliases.is_empty() && column_aliases.len() != rel.names.len() {
@@ -1781,6 +1802,7 @@ fn resolve_lateral_subquery<'a>(
         return Ok(Source::derived(exposed_name, columns, base_offset));
     };
 
+    let sub_start = plan_ctx.subqueries.len();
     let saw_corr = Cell::new(false);
     let corr_cols = RefCell::new(Vec::new());
     let nondet = Cell::new(false);
@@ -1805,6 +1827,19 @@ fn resolve_lateral_subquery<'a>(
         Some(&corr_cols),
         Some(&nondet),
     )?;
+    for sub in &plan_ctx.subqueries[sub_start..] {
+        if !sub.deterministic {
+            nondet.set(true);
+        }
+        if sub.correlated {
+            corr_cols.borrow_mut().extend(
+                sub.correlated_cols
+                    .iter()
+                    .copied()
+                    .filter(|&col| col < base_offset),
+            );
+        }
+    }
     if !column_aliases.is_empty() && column_aliases.len() != rel.names.len() {
         return Err(Error::new(
             ErrorCode::ColumnCountMismatch,
@@ -1874,6 +1909,7 @@ fn resolve_lateral_table_function<'a>(
     alias: Option<&str>,
     base_offset: usize,
     parent: Option<&Scope>,
+    corr: CorrelationOut<'_>,
     left_sources: &[Source<'a>],
     coalesced: &[Coalesced],
 ) -> Result<Source<'a>> {
@@ -1889,6 +1925,7 @@ fn resolve_lateral_table_function<'a>(
             &exposed_name,
             base_offset,
             parent,
+            corr,
             left_sources,
             coalesced,
         );
@@ -1932,6 +1969,7 @@ fn resolve_lateral_table_function<'a>(
         ));
     }
 
+    let sub_start = plan_ctx.subqueries.len();
     let saw_corr = Cell::new(false);
     let corr_cols = RefCell::new(Vec::new());
     let nondet = Cell::new(false);
@@ -2077,7 +2115,27 @@ fn resolve_lateral_table_function<'a>(
         }
     }
 
+    for sub in &plan_ctx.subqueries[sub_start..] {
+        if !sub.deterministic {
+            nondet.set(true);
+        }
+        if sub.correlated {
+            let mut cols = corr_cols.borrow_mut();
+            let before = cols.len();
+            cols.extend(
+                sub.correlated_cols
+                    .iter()
+                    .copied()
+                    .filter(|&col| col < base_offset),
+            );
+            if cols.len() > before {
+                any_dynamic = true;
+            }
+        }
+    }
+
     if !any_dynamic && !saw_corr.get() {
+        plan_ctx.subqueries.truncate(sub_start);
         let bound = bind_table_function(plan_ctx, name, args)?;
         let columns = bound
             .columns
@@ -2127,6 +2185,27 @@ fn resolve_lateral_table_function<'a>(
     let mut correlated_cols = corr_cols.into_inner();
     correlated_cols.sort_unstable();
     correlated_cols.dedup();
+    if parent.is_some() {
+        let local_base = left_sources.first().map_or(base_offset, Source::base);
+        let outer_cols: Vec<usize> = correlated_cols
+            .iter()
+            .copied()
+            .filter(|&col| col < local_base)
+            .collect();
+        if !outer_cols.is_empty() {
+            if let Some(flag) = corr.saw_correlated {
+                flag.set(true);
+            }
+            if let Some(cols) = corr.correlated_cols {
+                cols.borrow_mut().extend(outer_cols);
+            }
+        }
+        if let Some(nd) = corr.nondet
+            && (!deterministic || nondet.get())
+        {
+            nd.set(true);
+        }
+    }
     Ok(Source::lateral_source(
         exposed_name,
         columns,
@@ -3141,8 +3220,15 @@ fn build_operand(
         _ => {
             let src = source_at(scope, *next)?;
             *next += 1;
-            let (node, _residual) =
+            let (node, residual) =
                 build_source_leaf(ctx, scope, catalog, tos, src, base_offset, None)?;
+            let node = match residual {
+                Some(predicate) => PlanNode::Filter {
+                    input: Box::new(node),
+                    predicate,
+                },
+                None => node,
+            };
             Ok((node, table_width(src)))
         }
     }
@@ -3314,8 +3400,20 @@ fn choose_right_and_strategy(
     left_width: usize,
     right_width: usize,
 ) -> Result<(PlanNode, JoinStrategy, Option<EvalExpr>)> {
-    let (right, _residual) =
+    let (right, residual) =
         build_source_leaf(ctx, scope, catalog, tos, right_src, base_offset, None)?;
+    let right = match residual {
+        Some(mut predicate) => {
+            if right_src.base() > 0 {
+                rebase_columns(&mut predicate, right_src.base());
+            }
+            PlanNode::Filter {
+                input: Box::new(right),
+                predicate,
+            }
+        }
+        None => right,
+    };
     let (strategy, on) =
         choose_join_strategy_for(join_type, on, base_offset, left_width, right_width)?;
     Ok((right, strategy, on))
@@ -3451,9 +3549,11 @@ fn build_source_leaf(
             };
             match pred {
                 Some(pred)
-                    if coordinator_expr::column_refs(&pred)
-                        .iter()
-                        .all(|&register| register < src.width()) =>
+                    if base_offset == 0
+                        && src.base() == 0
+                        && coordinator_expr::column_refs(&pred)
+                            .iter()
+                            .all(|&register| register < src.width()) =>
                 {
                     Ok((inline_derived_filter(ctx, body, pred)?, None))
                 }
@@ -3558,6 +3658,7 @@ fn inline_derived_filter(
             exprs,
             types,
         } if exprs.iter().all(|expr| matches!(expr, EvalExpr::Column(_)))
+            && !crate::cbo::join_order::expr_blocks_permutation_fold(&predicate)
             && coordinator_expr::column_refs(&predicate)
                 .iter()
                 .all(|register| *register < exprs.len()) =>
@@ -3785,6 +3886,7 @@ fn resolve_lateral_sql_udtf<'a>(
     exposed_name: &str,
     base_offset: usize,
     parent: Option<&Scope>,
+    corr: CorrelationOut<'_>,
     left_sources: &[Source<'a>],
     coalesced: &[Coalesced],
 ) -> Result<Source<'a>> {
@@ -3848,6 +3950,7 @@ fn resolve_lateral_sql_udtf<'a>(
         ));
     }
 
+    let sub_start = plan_ctx.subqueries.len();
     let saw_corr = Cell::new(false);
     let corr_cols = RefCell::new(Vec::new());
     let nondet = Cell::new(false);
@@ -3889,12 +3992,46 @@ fn resolve_lateral_sql_udtf<'a>(
     plan_ctx.udtf_params.pop();
     plan_ctx.udf_stack.pop();
     let rel = compiled?;
+    for sub in &plan_ctx.subqueries[sub_start..] {
+        if !sub.deterministic {
+            nondet.set(true);
+        }
+        if sub.correlated {
+            corr_cols.borrow_mut().extend(
+                sub.correlated_cols
+                    .iter()
+                    .copied()
+                    .filter(|&col| col < base_offset),
+            );
+        }
+    }
 
     let node = coerce_udtf_output(plan_ctx, &udf.name, rel.node, &rel.types, returns)?;
     let right_types: Vec<DataType> = returns.iter().map(|c| c.data_type.clone()).collect();
     let mut correlated_cols = corr_cols.into_inner();
     correlated_cols.sort_unstable();
     correlated_cols.dedup();
+    if parent.is_some() {
+        let local_base = left_sources.first().map_or(base_offset, Source::base);
+        let outer_cols: Vec<usize> = correlated_cols
+            .iter()
+            .copied()
+            .filter(|&col| col < local_base)
+            .collect();
+        if !outer_cols.is_empty() {
+            if let Some(flag) = corr.saw_correlated {
+                flag.set(true);
+            }
+            if let Some(cols) = corr.correlated_cols {
+                cols.borrow_mut().extend(outer_cols);
+            }
+        }
+        if let Some(nd) = corr.nondet
+            && nondet.get()
+        {
+            nd.set(true);
+        }
+    }
     let deterministic = !nondet.get()
         && !crate::compile::select::plan_reaches_materialized_body(&node)
         && !crate::compile::select::plan_reads_working_table(&node, &plan_ctx.ctes);
@@ -4473,7 +4610,9 @@ fn distribute_into_spine(
             if *placed {
                 continue;
             }
-            if refs_only_within(expr, rbase, hi, Some(&ctx.subqueries)) {
+            if refs_only_within(expr, rbase, hi, Some(&ctx.subqueries))
+                && is_pushable_join_side_pred(ctx, expr)
+            {
                 *placed = true;
                 let mut rebased = expr.clone();
                 rebase_columns(&mut rebased, rbase);

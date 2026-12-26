@@ -1,8 +1,10 @@
 /*! Seeded, block-wise random rows over a declared or generated schema. */
 
 use std::hash::Hasher;
+use std::mem::size_of;
 use std::sync::Arc;
 
+use coordinator_memory::{MemoryTracker, Reservation};
 use coordinator_types::{
     CastMode, Caster, DataType, DecimalWidth, Error, ErrorCode, I256, Result, Row, U256, Value,
     bf16_to_f32, f16_to_f64,
@@ -145,6 +147,7 @@ impl TableFunction for GenerateRandom {
                 max_string_length,
                 max_array_length,
                 null_threshold: ((null_ratio * 65_536.0).round() as i64).clamp(0, 65_536) as u32,
+                memory: host.resources().memory.clone(),
             }),
         ))
     }
@@ -225,6 +228,7 @@ struct RandomSource {
     max_string_length: u64,
     max_array_length: u64,
     null_threshold: u32,
+    memory: MemoryTracker,
 }
 
 impl TableFunctionSource for RandomSource {
@@ -242,6 +246,8 @@ impl TableFunctionSource for RandomSource {
             requested_seed: self.seed,
             rng: None,
             block: Vec::new(),
+            held: Reservation::new(&self.memory),
+            memory: self.memory.clone(),
             row: 0,
             block_rows: block_size.unwrap_or(BLOCK_ROWS).max(1),
             max_string_length: self.max_string_length,
@@ -256,6 +262,8 @@ struct RandomCursor {
     requested_seed: Option<u64>,
     rng: Option<Pcg64>,
     block: Vec<Vec<Value>>,
+    held: Reservation,
+    memory: MemoryTracker,
     row: usize,
     block_rows: usize,
     max_string_length: u64,
@@ -264,7 +272,14 @@ struct RandomCursor {
 }
 
 impl RandomCursor {
-    fn fill_block(&mut self) -> Result<()> {
+    fn fill_block(&mut self, memory: &MemoryTracker) -> Result<()> {
+        self.block.clear();
+        let tracker = if memory.limit() > 0 {
+            memory
+        } else {
+            &self.memory
+        };
+        self.held = Reservation::new(tracker);
         let rng = self.rng.as_mut().expect("RNG initialized on first pull");
         self.block = self
             .columns
@@ -277,6 +292,7 @@ impl RandomCursor {
                     self.max_string_length,
                     self.max_array_length,
                     self.null_threshold,
+                    &mut self.held,
                 )
             })
             .collect::<Result<Vec<_>>>()?;
@@ -297,7 +313,8 @@ impl TableFunctionCursor for RandomCursor {
             self.rng = Some(pcg(stream_seed));
         }
         if self.block.is_empty() {
-            self.fill_block()?;
+            ctx.check_deadline()?;
+            self.fill_block(&ctx.memory())?;
         }
         let row = self
             .block
@@ -307,6 +324,7 @@ impl TableFunctionCursor for RandomCursor {
         self.row += 1;
         if self.row == self.block_rows {
             self.block.clear();
+            self.held = Reservation::new(&self.memory);
         }
         Ok(Some(row))
     }
@@ -329,7 +347,17 @@ fn random_column(
     max_string: u64,
     max_array: u64,
     null_threshold: u32,
+    held: &mut Reservation,
 ) -> Result<Vec<Value>> {
+    let slot_bytes = (rows as u64)
+        .checked_mul(size_of::<Value>() as u64)
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::QueryMemoryLimitExceeded,
+                "generateRandom block size overflows memory",
+            )
+        })?;
+    held.grow(slot_bytes)?;
     let mut values = Vec::with_capacity(rows);
     match ty {
         DataType::Bool => {
@@ -414,16 +442,24 @@ fn random_column(
         DataType::String => {
             for _ in 0..rows {
                 let length = rng.next_u64() % (max_string + 1);
+                held.grow(length)?;
                 values.push(random_printable_string(rng, length));
             }
         }
         DataType::FixedString(size) => {
             let size = *size as usize;
-            let mut bytes = Vec::with_capacity(rows * size);
-            while bytes.len() < rows * size {
+            let total_bytes = rows.checked_mul(size).ok_or_else(|| {
+                Error::new(
+                    ErrorCode::QueryMemoryLimitExceeded,
+                    "generateRandom FixedString block overflows memory",
+                )
+            })?;
+            held.grow(total_bytes as u64)?;
+            let mut bytes = Vec::with_capacity(total_bytes);
+            while bytes.len() < total_bytes {
                 bytes.extend_from_slice(&rng.next_u64().to_le_bytes());
             }
-            bytes.truncate(rows * size);
+            bytes.truncate(total_bytes);
             for row in 0..rows {
                 values.push(Value::string(&bytes[row * size..(row + 1) * size]));
             }
@@ -467,8 +503,15 @@ fn random_column(
             }
         }
         DataType::Nullable(inner) => {
-            let mut nested =
-                random_column(inner, rows, rng, max_string, max_array, null_threshold)?;
+            let mut nested = random_column(
+                inner,
+                rows,
+                rng,
+                max_string,
+                max_array,
+                null_threshold,
+                held,
+            )?;
             for value in &mut nested {
                 if draw_null(rng, null_threshold) {
                     *value = Value::Null;
@@ -477,15 +520,37 @@ fn random_column(
             values = nested;
         }
         DataType::LowCardinality(inner) => {
-            values = random_column(inner, rows, rng, max_string, max_array, null_threshold)?;
+            values = random_column(
+                inner,
+                rows,
+                rng,
+                max_string,
+                max_array,
+                null_threshold,
+                held,
+            )?;
         }
         DataType::Array(inner) => {
             let lengths = (0..rows)
                 .map(|_| (rng.next_u64() % (max_array + 1)) as usize)
                 .collect::<Vec<_>>();
-            let total = lengths.iter().sum();
-            let nested =
-                random_column(inner, total, rng, max_string, max_array / 2, null_threshold)?;
+            let total = lengths.iter().try_fold(0usize, |acc, &len| {
+                acc.checked_add(len).ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::QueryMemoryLimitExceeded,
+                        "generateRandom Array block overflows memory",
+                    )
+                })
+            })?;
+            let nested = random_column(
+                inner,
+                total,
+                rng,
+                max_string,
+                max_array / 2,
+                null_threshold,
+                held,
+            )?;
             let mut offset = 0;
             for length in lengths {
                 values.push(Value::Array(
@@ -502,6 +567,7 @@ fn random_column(
                 max_string,
                 max_array,
                 null_threshold,
+                held,
             );
         }
         DataType::Tuple(def) => {
@@ -509,7 +575,15 @@ fn random_column(
                 .elements
                 .iter()
                 .map(|element| {
-                    random_column(element, rows, rng, max_string, max_array, null_threshold)
+                    random_column(
+                        element,
+                        rows,
+                        rng,
+                        max_string,
+                        max_array,
+                        null_threshold,
+                        held,
+                    )
                 })
                 .collect::<Result<Vec<_>>>()?;
             for row in 0..rows {
@@ -526,8 +600,23 @@ fn random_column(
             let lengths = (0..rows)
                 .map(|_| (rng.next_u64() % (max_array + 1)) as usize)
                 .collect::<Vec<_>>();
-            let total = lengths.iter().sum();
-            let keys = random_column(&def.key, total, rng, max_string, max_array, null_threshold)?;
+            let total = lengths.iter().try_fold(0usize, |acc, &len| {
+                acc.checked_add(len).ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::QueryMemoryLimitExceeded,
+                        "generateRandom Map block overflows memory",
+                    )
+                })
+            })?;
+            let keys = random_column(
+                &def.key,
+                total,
+                rng,
+                max_string,
+                max_array,
+                null_threshold,
+                held,
+            )?;
             let entries = random_column(
                 &def.value,
                 total,
@@ -535,6 +624,7 @@ fn random_column(
                 max_string,
                 max_array,
                 null_threshold,
+                held,
             )?;
             let mut offset = 0;
             for length in lengths {
@@ -565,7 +655,15 @@ fn random_column(
                 .iter()
                 .zip(counts)
                 .map(|(member, count)| {
-                    random_column(member, count, rng, max_string, max_array, null_threshold)
+                    random_column(
+                        member,
+                        count,
+                        rng,
+                        max_string,
+                        max_array,
+                        null_threshold,
+                        held,
+                    )
                 })
                 .collect::<Result<Vec<_>>>()?;
             let mut offsets = vec![0; def.members.len()];

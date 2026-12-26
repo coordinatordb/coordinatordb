@@ -1599,6 +1599,9 @@ pub(crate) fn fold_project_into_aggregate(aggregate: &mut Aggregate) {
     }
     let mut ref_counts = vec![0usize; exprs.len()];
     let mut count_expr = |e: &EvalExpr| -> bool {
+        if crate::cbo::join_order::expr_blocks_permutation_fold(e) {
+            return false;
+        }
         for r in coordinator_expr::column_refs(e) {
             if r >= ref_counts.len() {
                 return false;

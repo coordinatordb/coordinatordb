@@ -142,6 +142,12 @@ impl LocalBlockCache {
      * Returns `IO_ERROR` if the cache directory cannot be created.
      */
     pub fn open(cfg: &ObjectCacheConfig) -> Result<Self> {
+        if cfg.max_size > 0 && cfg.block_size == 0 {
+            return Err(Error::new(
+                ErrorCode::ConfigurationError,
+                "object cache block_size must be greater than zero when cache is enabled",
+            ));
+        }
         fs::create_dir_all(cfg.path.join("b")).map_err(|err| {
             Error::new(
                 ErrorCode::IoError,
@@ -292,17 +298,37 @@ impl LocalBlockCache {
                 .collect();
 
             // Register single-flight slots atomically for every chunk in our span.
+            // Guard with RAII so any panic during the remote GET releases all waiters
+            // instead of deadlocking them permanently in `InFlightSlot::wait()`.
+            struct InFlightGuard<'a> {
+                cache: &'a LocalBlockCache,
+                claimed: Vec<(CacheKey, Arc<InFlightSlot>)>,
+                completed: bool,
+            }
+            impl Drop for InFlightGuard<'_> {
+                fn drop(&mut self) {
+                    if !self.completed && !self.claimed.is_empty() {
+                        self.cache
+                            .release_inflight_err(&self.claimed, "remote object fetch aborted");
+                    }
+                }
+            }
             let claimed = self.claim_inflight_span(&span_keys);
             if claimed.is_empty() {
                 // Lost race to another thread for the lead chunk; retry loop to wait on it.
                 continue;
             }
+            let mut inflight_guard = InFlightGuard {
+                cache: self,
+                claimed,
+                completed: false,
+            };
 
-            let actual_end = chunk + (claimed.len() as u64) - 1;
+            let actual_end = chunk + (inflight_guard.claimed.len() as u64) - 1;
             let byte_start = chunk * self.block_size;
             let byte_end = ((actual_end + 1) * self.block_size).min(blob_size);
             self.misses
-                .fetch_add(claimed.len() as u64, Ordering::Relaxed);
+                .fetch_add(inflight_guard.claimed.len() as u64, Ordering::Relaxed);
 
             let fetched = backend.get_range(remote_key, byte_start..byte_end);
             match fetched {
@@ -313,11 +339,12 @@ impl LocalBlockCache {
                             "short remote range read for {remote_key}: expected {expected_span_len}, got {}",
                             span_bytes.len()
                         );
-                        self.release_inflight_err(&claimed, &msg);
+                        self.release_inflight_err(&inflight_guard.claimed, &msg);
+                        inflight_guard.completed = true;
                         return Err(Error::new(ErrorCode::ObjectStorageError, msg));
                     }
                     let mut rel = 0usize;
-                    for (idx, (k, slot)) in claimed.iter().enumerate() {
+                    for (idx, (k, slot)) in inflight_guard.claimed.iter().enumerate() {
                         let c_idx = chunk + idx as u64;
                         let c_len =
                             (blob_size - c_idx * self.block_size).min(self.block_size) as usize;
@@ -327,12 +354,14 @@ impl LocalBlockCache {
                         slot.finish_ok(slice.clone());
                         copy_chunk_into_dst(c_idx, self.block_size, offset, dst, &slice);
                     }
-                    self.clear_inflight_keys(&claimed);
+                    self.clear_inflight_keys(&inflight_guard.claimed);
+                    inflight_guard.completed = true;
                     chunk = actual_end + 1;
                 }
                 Err(err) => {
                     let msg = err.message().to_string();
-                    self.release_inflight_err(&claimed, &msg);
+                    self.release_inflight_err(&inflight_guard.claimed, &msg);
+                    inflight_guard.completed = true;
                     return Err(err);
                 }
             }

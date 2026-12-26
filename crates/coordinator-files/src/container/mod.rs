@@ -375,6 +375,13 @@ impl WalState {
 #[derive(Debug)]
 struct ContainerState {
     generation: u64,
+    /**
+     * Minimum generation for the next checkpoint superblock. Advanced past any
+     * superblock generation whose `write_all_at` succeeded before `fsync` failed,
+     * ensuring the next checkpoint uses the alternating superblock slot instead
+     * of overwriting an uncertain page-cache slot in place.
+     */
+    min_next_checkpoint_gen: u64,
     tree: FsTree,
     allocator: ExtentAllocator,
     checkpoint_extents: Vec<PhysExtent>,
@@ -495,11 +502,9 @@ impl ContainerInner {
             }
         }
 
-        if sync {
-            self.pool.sync_all_dirty()?;
-        }
-
-        // Encode pending operations under `state_read()` without mutating WAL cursors yet.
+        // Encode pending operations under `state_read()` BEFORE syncing dirty data segments,
+        // so every data write referenced by any `SetFileData` in `..batch_len` is guaranteed
+        // to be flushed by `sync_all_dirty()` before this WAL batch hits disk.
         // Because `wal_io` serializes all flushes and checkpoints, concurrent writers can only
         // append new entries after `batch_len` in `pending_ops`; `generation`, `extents`,
         // `cursor`, and `next_seq` remain stable until we commit them after the disk write.
@@ -539,6 +544,10 @@ impl ContainerInner {
                 )
             }
         };
+
+        if sync {
+            self.pool.sync_all_dirty()?;
+        }
 
         if batch_len > 0 {
             let file = self.pool.get(wal_seg)?;
@@ -638,7 +647,7 @@ impl ContainerInner {
             let wal_size = state.wal.extent_size;
             let wal_ext = state.allocator.allocate_head_contiguous(wal_size);
 
-            let new_gen = state.generation + 1;
+            let new_gen = (state.generation + 1).max(state.min_next_checkpoint_gen);
             let sb = Superblock {
                 db_uuid: self.db_uuid,
                 generation: new_gen,
@@ -721,7 +730,14 @@ impl ContainerInner {
                 )
             })?;
         self.pool.mark_dirty(HEAD_SEGMENT_ID);
-        self.pool.sync_segment(HEAD_SEGMENT_ID)?;
+        if let Err(err) = self.pool.sync_segment(HEAD_SEGMENT_ID) {
+            let mut state = self.state_write();
+            let next_min = new_gen.saturating_add(1);
+            if state.min_next_checkpoint_gen < next_min {
+                state.min_next_checkpoint_gen = next_min;
+            }
+            return Err(err);
+        }
 
         // 7. Commit new generation in memory, keep any concurrent ops newer than `snap_global_seq`,
         //    reclaim old checkpoint/WAL + pre-snapshot deferred frees, and safely shrink/prune
@@ -735,6 +751,7 @@ impl ContainerInner {
                 std::mem::replace(&mut state.checkpoint_extents, checkpoint_extents);
             let old_wal = std::mem::replace(&mut state.wal.extents, vec![new_wal_ext]);
             state.generation = new_gen;
+            state.min_next_checkpoint_gen = new_gen.saturating_add(1);
             state.wal.cursor = 0;
             state.wal.total_written = 0;
             state.wal.next_seq = 1;
@@ -782,42 +799,53 @@ impl ContainerInner {
     fn release_write_handle(&self, inode: &Arc<Inode>) {
         let prev_writers = inode.write_handles.fetch_sub(1, Ordering::AcqRel);
         if prev_writers == 1 {
-            let (trimmed, dirty_snapshot) = {
-                let mut body = inode.body.write().unwrap_or_else(PoisonError::into_inner);
-                let mut trimmed = Vec::new();
-                for ext in &mut body.extents {
-                    if ext.reserved_len > ext.used_len {
-                        trimmed.push(PhysExtent {
-                            segment_id: ext.segment_id,
-                            phys_offset: ext.phys_offset + ext.used_len,
-                            len: ext.reserved_len - ext.used_len,
-                        });
-                        ext.reserved_len = ext.used_len;
-                    }
-                }
-                body.extents.retain(|e| e.used_len > 0);
-                let snapshot = if body.wal_dirty {
-                    body.wal_dirty = false;
-                    let exts = body.extents.iter().map(|e| e.as_file_extent()).collect();
-                    Some((body.len, exts))
-                } else {
-                    None
-                };
-                (trimmed, snapshot)
-            };
-
+            // Acquire `state_write()` BEFORE `inode.body.write()` (matching lock order
+            // `state -> inode.body`) so `WalOp::SetFileData` ordering always matches
+            // `inode.body` mutation order and never races with concurrent writers/truncates.
+            let mut pushed_wal = false;
             {
                 let mut state = self.state_write();
-                if let Some((len, extents)) = dirty_snapshot {
+                let mut body = inode.body.write().unwrap_or_else(PoisonError::into_inner);
+                let mut trimmed = Vec::new();
+                if inode.write_count() == 0 {
+                    for ext in &mut body.extents {
+                        if ext.reserved_len > ext.used_len {
+                            trimmed.push(PhysExtent {
+                                segment_id: ext.segment_id,
+                                phys_offset: ext.phys_offset + ext.used_len,
+                                len: ext.reserved_len - ext.used_len,
+                            });
+                            ext.reserved_len = ext.used_len;
+                        }
+                    }
+                    body.extents.retain(|e| e.used_len > 0);
+                }
+                if body.wal_dirty {
+                    body.wal_dirty = false;
+                    let exts = body
+                        .extents
+                        .iter()
+                        .filter(|e| e.used_len > 0)
+                        .map(|e| e.as_file_extent())
+                        .collect();
+                    let len = body.len;
+                    drop(body);
                     state.push_wal(WalOp::SetFileData {
                         inode_id: inode.id,
                         len,
-                        extents,
+                        extents: exts,
                     });
+                    pushed_wal = true;
+                } else {
+                    drop(body);
                 }
-                let _ = state.free_unpublished_extents(trimmed);
+                if !trimmed.is_empty() {
+                    let _ = state.free_unpublished_extents(trimmed);
+                }
             }
-            let _ = self.flush_wal_page_cache();
+            if pushed_wal {
+                let _ = self.flush_wal_page_cache();
+            }
         }
         self.release_open_handle(inode);
     }
@@ -826,6 +854,15 @@ impl ContainerInner {
         let prev = inode.open_handles.fetch_sub(1, Ordering::AcqRel);
         if prev == 1 {
             let mut state = self.state_write();
+            if inode.open_count() == 0 {
+                let retired = {
+                    let mut body = inode.body.write().unwrap_or_else(PoisonError::into_inner);
+                    std::mem::take(&mut body.retired_extents)
+                };
+                if !retired.is_empty() {
+                    state.defer_free_extents(retired);
+                }
+            }
             let freed = state.tree.reap_if_unlinked(inode.id);
             if !freed.is_empty() {
                 state.defer_free_extents(freed);
@@ -963,6 +1000,7 @@ impl ContainerStore {
             let pool = SegmentPool::new(dir.clone(), prefix, db_uuid, Arc::new(head));
             let state = ContainerState {
                 generation: 1,
+                min_next_checkpoint_gen: 2,
                 tree: FsTree::new(false),
                 allocator,
                 checkpoint_extents: Vec::new(),
@@ -1090,6 +1128,30 @@ impl ContainerStore {
             }
             let total_len = usize::try_from(sb.checkpoint_total_len)
                 .map_err(|_| Error::format("checkpoint length exceeds addressable memory"))?;
+            // Validate every checkpoint extent fits within its on-disk segment file BEFORE
+            // allocating `chk_bytes` so a corrupt superblock cannot trigger an OOM abort.
+            for ext in &sb.checkpoint_extents {
+                let end = ext
+                    .phys_offset
+                    .checked_add(ext.len)
+                    .ok_or_else(|| Error::format("checkpoint extent offset overflow"))?;
+                let file = pool.get(ext.segment_id)?;
+                let file_len = file
+                    .metadata()
+                    .map_err(|e| {
+                        fs_io_error("inspect segment", &pool.segment_path(ext.segment_id), e)
+                    })?
+                    .len();
+                if end > file_len {
+                    return Err(Error::new(
+                        ErrorCode::FormatError,
+                        format!(
+                            "checkpoint extent exceeds segment {} length ({end} > {file_len})",
+                            ext.segment_id
+                        ),
+                    ));
+                }
+            }
             let mut chk_bytes = vec![0u8; total_len];
             let mut pos = 0usize;
             for ext in &sb.checkpoint_extents {
@@ -1231,6 +1293,7 @@ impl ContainerStore {
         let last_seq = next_seq - 1;
         let state = ContainerState {
             generation: sb.generation,
+            min_next_checkpoint_gen: sb.generation.saturating_add(1),
             tree,
             allocator,
             checkpoint_extents: sb.checkpoint_extents,
@@ -1385,6 +1448,7 @@ impl FileStore for ContainerStore {
                 .ok_or_else(|| io_error("open", path, "No such file or directory"))?;
             inode.open_handles.fetch_add(1, Ordering::AcqRel);
             inode.write_handles.fetch_add(1, Ordering::AcqRel);
+            inode.write_epoch.fetch_add(1, Ordering::Release);
             inode
         };
         Ok(Box::new(ContainerWriteFile {
@@ -1396,14 +1460,15 @@ impl FileStore for ContainerStore {
 
     fn open_read(&self, path: &str) -> Result<Arc<dyn StoreFile>> {
         check_path(path, false)?;
-        let (inode, segment_count) = {
+        let (inode, segment_count, epoch_before) = {
             let state = self.inner.state_read();
             let inode = state
                 .tree
                 .lookup_file(path)
                 .ok_or_else(|| io_error("open", path, "No such file or directory"))?;
             inode.open_handles.fetch_add(1, Ordering::AcqRel);
-            (inode, state.allocator.data_segment_count())
+            let epoch = inode.write_epoch.load(Ordering::Acquire);
+            (inode, state.allocator.data_segment_count(), epoch)
         };
 
         // Hot path: immutable committed file (zero active writers) -> lock-free extent snapshot!
@@ -1418,8 +1483,10 @@ impl FileStore for ContainerStore {
                     .collect();
                 (body.len, exts)
             };
-            // Re-check write_count after snapshotting in case a writer opened concurrently.
-            if inode.write_count() == 0 {
+            // Re-check write_count and write_epoch after snapshotting to prevent ABA races
+            // with writers that opened, mutated/truncated, and closed concurrently.
+            if inode.write_count() == 0 && inode.write_epoch.load(Ordering::Acquire) == epoch_before
+            {
                 let embed_fd = self.inner.pool.can_embed_fd(segment_count);
                 let storage = match extents.as_slice() {
                     [] => ReadExtents::Empty,
@@ -1816,7 +1883,8 @@ impl Drop for ContainerWriteFile {
 impl ContainerWriteFile {
     /** Record dirty inode length/extents in WAL and write to OS page cache (no fsync). */
     fn publish_inode_wal_page_cache(&self) -> Result<()> {
-        let dirty_snapshot = {
+        let pushed = {
+            let mut state = self.inner.state_write();
             let mut body = self
                 .inode
                 .body
@@ -1830,20 +1898,19 @@ impl ContainerWriteFile {
                     .filter(|e| e.used_len > 0)
                     .map(|e| e.as_file_extent())
                     .collect();
-                Some((body.len, exts))
-            } else {
-                None
-            }
-        };
-        if let Some((len, extents)) = dirty_snapshot {
-            {
-                let mut state = self.inner.state_write();
+                let len = body.len;
+                drop(body);
                 state.push_wal(WalOp::SetFileData {
                     inode_id: self.inode.id,
                     len,
-                    extents,
+                    extents: exts,
                 });
+                true
+            } else {
+                false
             }
+        };
+        if pushed {
             self.inner.flush_wal_page_cache()?;
         }
         Ok(())
@@ -2145,7 +2212,10 @@ impl StoreFile for ContainerWriteFile {
     }
 
     fn set_len(&self, new_len: u64) -> Result<()> {
-        let freed = {
+        let pushed = {
+            // Hold `state_write()` then `inode.body.write()` so WAL publication,
+            // open-handle retirement checks, and `deferred_frees` are atomic.
+            let mut state = self.inner.state_write();
             let mut body = self
                 .inode
                 .body
@@ -2180,19 +2250,47 @@ impl StoreFile for ContainerWriteFile {
             if body.len != new_len {
                 body.len = new_len;
                 body.wal_dirty = true;
+                self.inode.write_epoch.fetch_add(1, Ordering::Release);
             }
-            freed
+            // If concurrent handles exist (e.g. `ReadMode::Immutable` readers), keep
+            // detached extents retired on the inode until `open_handles` reaches zero.
+            if !freed.is_empty() {
+                if self.inode.open_count() > 1 {
+                    body.retired_extents.extend(freed);
+                } else {
+                    state.defer_free_extents(freed);
+                }
+            }
+            if body.wal_dirty {
+                body.wal_dirty = false;
+                let exts = body
+                    .extents
+                    .iter()
+                    .filter(|e| e.used_len > 0)
+                    .map(|e| e.as_file_extent())
+                    .collect();
+                let len = body.len;
+                drop(body);
+                state.push_wal(WalOp::SetFileData {
+                    inode_id: self.inode.id,
+                    len,
+                    extents: exts,
+                });
+                true
+            } else {
+                false
+            }
         };
 
-        if !freed.is_empty() {
-            let mut state = self.inner.state_write();
-            state.defer_free_extents(freed);
+        if pushed {
+            self.inner.flush_wal_page_cache()?;
         }
-        self.publish_inode_wal_page_cache()
+        Ok(())
     }
 
     fn sync(&self) -> Result<()> {
-        let dirty_snapshot = {
+        let target_seq = {
+            let mut state = self.inner.state_write();
             let mut body = self
                 .inode
                 .body
@@ -2206,20 +2304,15 @@ impl StoreFile for ContainerWriteFile {
                     .filter(|e| e.used_len > 0)
                     .map(|e| e.as_file_extent())
                     .collect();
-                Some((body.len, exts))
-            } else {
-                None
-            }
-        };
-        let target_seq = {
-            let mut state = self.inner.state_write();
-            if let Some((len, extents)) = dirty_snapshot {
+                let len = body.len;
+                drop(body);
                 Some(state.push_wal(WalOp::SetFileData {
                     inode_id: self.inode.id,
                     len,
-                    extents,
+                    extents: exts,
                 }))
             } else {
+                drop(body);
                 Some(state.wal.global_seq)
             }
         };

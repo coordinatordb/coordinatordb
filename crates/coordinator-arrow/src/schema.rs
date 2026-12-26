@@ -583,33 +583,45 @@ fn decode_value(array: &ArrayRef, index: usize, ty: &DataType, depth: usize) -> 
                 .as_any()
                 .downcast_ref::<Decimal32Array>()
                 .expect("decimal32 array");
-            let width = ty.decimal_width().unwrap_or(DecimalWidth::W32);
-            Ok(Value::from_decimal(
-                I256::from_i64(values.value(index) as i64),
-                width,
-            ))
+            let width = ty.base().decimal_width().unwrap_or(DecimalWidth::W32);
+            let unscaled = I256::from_i64(values.value(index) as i64);
+            if !coordinator_types::fits_width(unscaled, width) {
+                return Err(Error::new(
+                    ErrorCode::IncorrectData,
+                    format!("Arrow Decimal32 value overflows target {ty}"),
+                ));
+            }
+            Ok(Value::from_decimal(unscaled, width))
         }
         ArrowType::Decimal64(_, _) => {
             let values = array
                 .as_any()
                 .downcast_ref::<Decimal64Array>()
                 .expect("decimal64 array");
-            let width = ty.decimal_width().unwrap_or(DecimalWidth::W64);
-            Ok(Value::from_decimal(
-                I256::from_i64(values.value(index)),
-                width,
-            ))
+            let width = ty.base().decimal_width().unwrap_or(DecimalWidth::W64);
+            let unscaled = I256::from_i64(values.value(index));
+            if !coordinator_types::fits_width(unscaled, width) {
+                return Err(Error::new(
+                    ErrorCode::IncorrectData,
+                    format!("Arrow Decimal64 value overflows target {ty}"),
+                ));
+            }
+            Ok(Value::from_decimal(unscaled, width))
         }
         ArrowType::Decimal128(_, _) => {
             let values = array
                 .as_any()
                 .downcast_ref::<Decimal128Array>()
                 .expect("decimal128 array");
-            let width = ty.decimal_width().unwrap_or(DecimalWidth::W128);
-            Ok(Value::from_decimal(
-                I256::from_i128(values.value(index)),
-                width,
-            ))
+            let width = ty.base().decimal_width().unwrap_or(DecimalWidth::W128);
+            let unscaled = I256::from_i128(values.value(index));
+            if !coordinator_types::fits_width(unscaled, width) {
+                return Err(Error::new(
+                    ErrorCode::IncorrectData,
+                    format!("Arrow Decimal128 value overflows target {ty}"),
+                ));
+            }
+            Ok(Value::from_decimal(unscaled, width))
         }
         ArrowType::Decimal256(_, _) => {
             let values = array
@@ -621,7 +633,15 @@ fn decode_value(array: &ArrayRef, index: usize, ty: &DataType, depth: usize) -> 
             for (limb, &chunk) in limbs.iter_mut().zip(bytes.as_chunks::<8>().0) {
                 *limb = u64::from_le_bytes(chunk);
             }
-            Ok(Value::Int256(Box::new(I256(limbs))))
+            let width = ty.base().decimal_width().unwrap_or(DecimalWidth::W256);
+            let unscaled = I256(limbs);
+            if !coordinator_types::fits_width(unscaled, width) {
+                return Err(Error::new(
+                    ErrorCode::IncorrectData,
+                    format!("Arrow Decimal256 value overflows target {ty}"),
+                ));
+            }
+            Ok(Value::from_decimal(unscaled, width))
         }
         ArrowType::Utf8 => primitive!(StringArray, Value::string),
         ArrowType::LargeUtf8 => primitive!(LargeStringArray, Value::string),
@@ -837,7 +857,15 @@ fn decode_value(array: &ArrayRef, index: usize, ty: &DataType, depth: usize) -> 
                                 "Arrow map contains a null key",
                             ));
                         } else {
-                            decode_value(entries.column(0), entry, &def.key, depth + 1)?
+                            let decoded =
+                                decode_value(entries.column(0), entry, &def.key, depth + 1)?;
+                            if decoded.is_null() {
+                                return Err(Error::new(
+                                    ErrorCode::IncorrectData,
+                                    "Arrow map contains a null key",
+                                ));
+                            }
+                            decoded
                         };
                         let value = if entries.column(1).is_null(entry) {
                             Value::Null
@@ -862,6 +890,14 @@ fn decode_value(array: &ArrayRef, index: usize, ty: &DataType, depth: usize) -> 
                         .expect("dictionary array");
                     let values = dictionary.values();
                     if values.is_null(index_in_dictionary) {
+                        if !ty.holds_null() {
+                            return Err(Error::new(
+                                ErrorCode::IncorrectData,
+                                format!(
+                                    "Arrow dictionary contains a null value for non-nullable {ty}"
+                                ),
+                            ));
+                        }
                         Ok(Value::Null)
                     } else {
                         decode_value(
@@ -1070,14 +1106,21 @@ fn build_array(
             ))
         }
         ArrowType::Binary => {
-            let capacity: usize = values
-                .iter()
-                .map(|value| match value {
+            let capacity = values.iter().try_fold(0usize, |acc, value| {
+                let len = match value {
                     Value::String(bytes) => bytes.len(),
                     Value::Bitmap(bm) => bm.encoded_len(),
                     _ => 0,
-                })
-                .sum();
+                };
+                acc.checked_add(len)
+                    .filter(|&sum| sum <= i32::MAX as usize)
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::UnsupportedFeature,
+                            "Arrow Binary batch exceeds 2 GiB offset limit",
+                        )
+                    })
+            })?;
             let mut builder = arrow::array::BinaryBuilder::with_capacity(values.len(), capacity);
             let mut scratch = Vec::new();
             for value in values {
@@ -1149,11 +1192,30 @@ fn build_array(
             })
         }
         ArrowType::Time32(TimeUnit::Second) => {
-            numeric!(Time32SecondArray, Value::Int64, |value: &i64| *value as i32)
+            let values = values
+                .iter()
+                .map(|value| match value {
+                    Value::Null => Ok(None),
+                    Value::Int64(v) => i32::try_from(*v)
+                        .map(Some)
+                        .map_err(|_| invalid_value(ty, &Value::Int64(*v))),
+                    _ => Err(invalid_value(ty, value)),
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(Arc::new(Time32SecondArray::from_iter(values)))
         }
         ArrowType::Time32(TimeUnit::Millisecond) => {
-            numeric!(Time32MillisecondArray, Value::Int64, |value: &i64| *value
-                as i32)
+            let values = values
+                .iter()
+                .map(|value| match value {
+                    Value::Null => Ok(None),
+                    Value::Int64(v) => i32::try_from(*v)
+                        .map(Some)
+                        .map_err(|_| invalid_value(ty, &Value::Int64(*v))),
+                    _ => Err(invalid_value(ty, value)),
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(Arc::new(Time32MillisecondArray::from_iter(values)))
         }
         ArrowType::Time64(TimeUnit::Microsecond) => {
             numeric!(Time64MicrosecondArray, Value::Int64, |value: &i64| *value)

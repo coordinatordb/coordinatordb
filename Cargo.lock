@@ -1212,6 +1212,7 @@ dependencies = [
  "crc32c",
  "futures",
  "object_store",
+ "reqwest",
  "serde",
  "serde_json",
  "tempfile",

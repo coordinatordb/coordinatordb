@@ -1,6 +1,6 @@
 /*! Named local disks behind one root-relative store, with durable part moves. */
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -222,6 +222,9 @@ impl DiskRegistry {
 
     /** Record a directory or file's physical location for subsequent reads. */
     fn locate(&self, path: &str, disk: &str) {
+        if is_shared_structural_dir(path) {
+            return;
+        }
         self.locations().insert(path.to_string(), disk.to_string());
     }
 
@@ -235,16 +238,23 @@ impl DiskRegistry {
     fn mark_moved(&self, path: &str, disk: &str) {
         let mut locations = self.locations();
         locations.retain(|candidate, _| !path_within(candidate, path));
-        locations.insert(path.to_string(), disk.to_string());
+        if !is_shared_structural_dir(path) {
+            locations.insert(path.to_string(), disk.to_string());
+        }
     }
 
     /** Finish or roll forward every durable move left by an earlier process. */
     fn recover_moves(&self) -> Result<()> {
         for name in self.default.list(MOVE_JOURNAL)? {
+            let path = format!("{MOVE_JOURNAL}/{name}");
+            if name.ends_with(".intent.tmp") {
+                // Uncommitted temporary intent left by a crash before atomic rename; discard.
+                let _ = self.default.remove_file(&path);
+                continue;
+            }
             if !name.ends_with(".intent") {
                 continue;
             }
-            let path = format!("{MOVE_JOURNAL}/{name}");
             let file = self.default.open(&path)?;
             let mut bytes = vec![0; file.len()? as usize];
             file.read_exact_at(&mut bytes, 0)?;
@@ -267,9 +277,12 @@ impl DiskRegistry {
                     format!("cannot recover move of {dir}: destination is missing"),
                 ));
             }
+            // Persist the destination rename before removing the source copy.
+            destination.sync_dir(parent_dir(dir))?;
             self.mark_moved(dir, disk);
             self.store(source)?.remove_dir(dir)?;
             self.default.remove_file(&path)?;
+            self.default.sync_dir(MOVE_JOURNAL)?;
             self.moves().remove(*dir);
         }
         Ok(())
@@ -307,7 +320,7 @@ impl DiskRegistry {
         target.sync_dir(to)
     }
 
-    /** Write and sync the recovery record of a move. */
+    /** Write and sync the recovery record of a move atomically via temp file + rename. */
     fn write_intent(
         &self,
         source: &str,
@@ -317,12 +330,23 @@ impl DiskRegistry {
         id: u64,
     ) -> Result<String> {
         self.default.create_dir(MOVE_JOURNAL)?;
+        let tmp_path = format!("{MOVE_JOURNAL}/{id}.intent.tmp");
         let path = format!("{MOVE_JOURNAL}/{id}.intent");
-        self.default.create(&path)?.write_all_at(
-            format!("v1\n{source}\n{dir}\n{tmp}\n{disk}\n").as_bytes(),
-            0,
-        )?;
-        self.default.open(&path)?.sync()?;
+        let body = format!("v1\n{source}\n{dir}\n{tmp}\n{disk}\n");
+        let file = self.default.create(&tmp_path)?;
+        if let Err(err) = file
+            .write_all_at(body.as_bytes(), 0)
+            .and_then(|()| file.sync())
+        {
+            drop(file);
+            let _ = self.default.remove_file(&tmp_path);
+            return Err(err);
+        }
+        drop(file);
+        if let Err(err) = self.default.rename_new(&tmp_path, &path) {
+            let _ = self.default.remove_file(&tmp_path);
+            return Err(err);
+        }
         self.default.sync_dir(MOVE_JOURNAL)?;
         Ok(path)
     }
@@ -453,21 +477,35 @@ impl FileStore for DiskRegistry {
     }
 
     fn list(&self, path: &str) -> Result<Vec<String>> {
-        let mut names = BTreeSet::new();
+        let mut owners: HashMap<String, Option<&str>> = HashMap::new();
         for (disk, store) in self.disks.iter() {
             for name in store.list(path)? {
+                owners
+                    .entry(name)
+                    .and_modify(|existing| {
+                        // Entry exists on multiple disks: never pin it to a single disk.
+                        *existing = None;
+                    })
+                    .or_insert(Some(disk.as_str()));
+            }
+        }
+        for (name, unique_disk) in &owners {
+            if let Some(disk) = unique_disk
+                && *disk != "default"
+            {
                 let child = if path.is_empty() {
                     name.clone()
                 } else {
                     format!("{path}/{name}")
                 };
-                if !self.locations().contains_key(&child) {
+                if !is_shared_structural_dir(&child) && !self.locations().contains_key(&child) {
                     self.locate(&child, disk);
                 }
-                names.insert(name);
             }
         }
-        Ok(names.into_iter().collect())
+        let mut names: Vec<String> = owners.into_keys().collect();
+        names.sort();
+        Ok(names)
     }
 
     fn rename(&self, from: &str, to: &str) -> Result<()> {
@@ -479,13 +517,40 @@ impl FileStore for DiskRegistry {
             self.mark_moved(to, &source);
             return Ok(());
         }
-        let input = self.store(&source)?.open(from)?;
-        let output = self.store(&target)?.create(to)?;
-        let mut bytes = vec![0; input.len()? as usize];
-        input.read_exact_at(&mut bytes, 0)?;
-        output.write_all_at(&bytes, 0)?;
-        output.sync()?;
-        self.store(&source)?.remove_file(from)?;
+        let source_store = self.store(&source)?;
+        let target_store = self.store(&target)?;
+        let input = source_store.open(from)?;
+        let len = input.len()?;
+        let id = NEXT_MOVE.fetch_add(1, Ordering::Relaxed);
+        let tmp = format!("{to}.xmove_{id}.tmp");
+        let dst_parent = parent_dir(to);
+        if !dst_parent.is_empty() {
+            target_store.create_dir(dst_parent)?;
+        }
+        let output = target_store.create(&tmp)?;
+        let copy_res: Result<()> = (|| {
+            let mut offset = 0u64;
+            let mut buffer = vec![0u8; COPY_BUFFER.min(len.max(1) as usize)];
+            while offset < len {
+                let count = buffer.len().min((len - offset) as usize);
+                input.read_exact_at(&mut buffer[..count], offset)?;
+                output.write_all_at(&buffer[..count], offset)?;
+                offset += count as u64;
+            }
+            output.sync()
+        })();
+        drop(output);
+        if let Err(err) = copy_res {
+            let _ = target_store.remove_file(&tmp);
+            return Err(err);
+        }
+        if let Err(err) = target_store.rename(&tmp, to) {
+            let _ = target_store.remove_file(&tmp);
+            return Err(err);
+        }
+        target_store.sync_dir(dst_parent)?;
+        drop(input);
+        source_store.remove_file(from)?;
         self.forget(from);
         self.mark_moved(to, &target);
         Ok(())
@@ -539,16 +604,45 @@ impl FileStore for DiskRegistry {
     }
 
     fn disk_of(&self, path: &str) -> Result<String> {
-        let locations = self.locations();
-        if let Some(disk) = locations.get(path) {
-            return Ok(disk.clone());
-        }
-        let mut parent = path;
-        while let Some((prefix, _)) = parent.rsplit_once('/') {
-            if let Some(disk) = locations.get(prefix) {
+        {
+            let locations = self.locations();
+            if let Some(disk) = locations.get(path) {
                 return Ok(disk.clone());
             }
-            parent = prefix;
+            let mut parent = path;
+            while let Some((prefix, _)) = parent.rsplit_once('/') {
+                if let Some(disk) = locations.get(prefix) {
+                    return Ok(disk.clone());
+                }
+                parent = prefix;
+            }
+        }
+        // On cache miss (e.g. after clean restart), probe non-default disks for non-shared
+        // paths and their non-shared ancestors before defaulting to `"default"`.
+        if self.disks.len() > 1 && !path.is_empty() && !is_shared_structural_dir(path) {
+            let mut probe = path;
+            loop {
+                if self.default.exists(probe)? {
+                    return Ok("default".to_string());
+                }
+                for (disk, store) in self
+                    .disks
+                    .iter()
+                    .filter(|(disk, _)| disk.as_str() != "default")
+                {
+                    if store.exists(probe)? {
+                        self.locate(probe, disk);
+                        return Ok(disk.clone());
+                    }
+                }
+                let Some((parent, _)) = probe.rsplit_once('/') else {
+                    break;
+                };
+                if parent.is_empty() || is_shared_structural_dir(parent) {
+                    break;
+                }
+                probe = parent;
+            }
         }
         Ok("default".to_string())
     }
@@ -804,8 +898,8 @@ impl FileStore for DiskRegistry {
             return Ok(());
         }
         if self.moves().contains_key(dir) {
-            self.mark_moved(dir, disk);
-            return Ok(());
+            // Complete the prior move to `source_name` before starting a new move to `disk`.
+            self.finish_move(dir)?;
         }
         if target.exists(dir)? {
             return Err(Error::new(
@@ -843,6 +937,7 @@ impl FileStore for DiskRegistry {
             self.forget(&tmp);
             return Err(err);
         }
+        target.sync_dir(parent_dir(dir))?;
         target.sync_dir(dir)?;
         self.forget(&tmp);
         self.mark_moved(dir, disk);
@@ -867,6 +962,28 @@ impl FileStore for DiskRegistry {
     fn path_owner(&self, path: &str) -> Option<String> {
         self.default.path_owner(path)
     }
+}
+
+fn parent_dir(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(parent, _)| parent)
+}
+
+/**
+ * Shared structural directories that span multiple disks (root, `store`, `store/<3hex>`,
+ * `store/<3hex>/<uuid>`, `metadata`, `metadata/<db>`) must never be pinned to a single
+ * non-default disk in `Routing::locations`.
+ */
+fn is_shared_structural_dir(path: &str) -> bool {
+    if path.is_empty() || path == "store" || path == "metadata" {
+        return true;
+    }
+    if let Some(rest) = path.strip_prefix("store/") {
+        return rest.matches('/').count() <= 1;
+    }
+    if let Some(rest) = path.strip_prefix("metadata/") {
+        return !rest.contains('/');
+    }
+    false
 }
 
 #[cfg(test)]

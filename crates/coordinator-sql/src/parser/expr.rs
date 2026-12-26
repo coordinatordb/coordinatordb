@@ -586,6 +586,7 @@ impl<'a> Parser<'a> {
      * `.:` or `.^`, an element position beyond `u64`, or a malformed type after `::`.
      */
     fn parse_postfix(&mut self, mut expr: Expr, start: usize) -> Result<Expr> {
+        let mut folds = 0u32;
         loop {
             match self.kind() {
                 TokenKind::LBracket => {
@@ -634,6 +635,8 @@ impl<'a> Parser<'a> {
                 }
                 _ => break,
             }
+            folds += 1;
+            self.enforce_max(folds, MAX_EXPR_DEPTH, "expression tree is too large")?;
         }
         Ok(expr)
     }

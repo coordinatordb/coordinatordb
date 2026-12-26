@@ -509,7 +509,13 @@ impl SqlEngine {
         commands: &[ChangeCommand],
         sync: u64,
     ) -> Result<()> {
-        if self.tx.is_active() && db != DatabaseId::TEMPORARY {
+        if self.tx.is_active() {
+            if db == DatabaseId::TEMPORARY {
+                return Err(Error::new(
+                    ErrorCode::UnsupportedFeature,
+                    "CHANGE TABLE on a TEMPORARY table is not supported inside an active transaction",
+                ));
+            }
             return self.alter_columns_tx(db, at, commands);
         }
         loop {

@@ -630,7 +630,11 @@ impl NpyDecoder {
         if self.header.is_none() {
             match parse_header(&self.buffer[self.offset..], self.config.max_record_bytes)? {
                 Some((header, used)) => {
-                    if header.row_bytes > self.config.max_record_bytes {
+                    let row_mem = row_reservation(&header)?;
+                    if header.row_bytes > self.config.max_record_bytes
+                        || row_mem > self.config.max_record_bytes
+                        || (header.row_bytes == 0 && header.rows > self.config.max_record_bytes)
+                    {
                         return Err(record_too_large());
                     }
                     if header.needs_reorder() {
@@ -769,13 +773,17 @@ fn spool_limit() -> Error {
 }
 
 fn row_reservation(header: &Header) -> Result<usize> {
-    let inner_values = header.shape[1..]
-        .iter()
-        .try_fold(1usize, |product, dimension| product.checked_mul(*dimension))
-        .ok_or_else(shape_overflow)?;
-    inner_values
-        .checked_add(header.shape.len())
-        .and_then(|values| values.checked_mul(std::mem::size_of::<Value>()))
+    // Sum every level of the nested `Value::Array` tree so shapes with a huge outer
+    // dimension followed by a zero dimension (e.g. `(1, 1000000000, 0)`) account for
+    // every allocated `Value` node instead of collapsing to 0.
+    let mut nodes = 1usize;
+    let mut level = 1usize;
+    for &dimension in &header.shape[1..] {
+        level = level.checked_mul(dimension).ok_or_else(shape_overflow)?;
+        nodes = nodes.checked_add(level).ok_or_else(shape_overflow)?;
+    }
+    nodes
+        .checked_mul(std::mem::size_of::<Value>())
         .and_then(|values| values.checked_add(header.row_bytes))
         .ok_or_else(shape_overflow)
 }

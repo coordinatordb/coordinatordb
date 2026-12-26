@@ -364,12 +364,19 @@ async fn authenticate_playground_terminal(
     next.run(request).await
 }
 
+/** Maximum WebSocket frame/message sizes accepted on the Playground terminal socket. */
+const MAX_TERMINAL_WS_MESSAGE_BYTES: usize = 1024 * 1024;
+const MAX_TERMINAL_WS_FRAME_BYTES: usize = 256 * 1024;
+
 /** Upgrade one authenticated browser tab to its real console's ordered byte stream. */
 async fn playground_terminal(
     Extension(connection): Extension<ConsoleConnection>,
     upgrade: WebSocketUpgrade,
 ) -> Response {
-    upgrade.on_upgrade(move |socket| serve_playground_terminal(connection, socket))
+    upgrade
+        .max_message_size(MAX_TERMINAL_WS_MESSAGE_BYTES)
+        .max_frame_size(MAX_TERMINAL_WS_FRAME_BYTES)
+        .on_upgrade(move |socket| serve_playground_terminal(connection, socket))
 }
 
 async fn serve_playground_terminal(connection: ConsoleConnection, mut socket: WebSocket) {
@@ -429,8 +436,10 @@ async fn list_playground_files(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Extension(credentials): Extension<ConsoleCredentials>,
 ) -> Response {
-    match state.playground.files(&credentials.username) {
-        Ok(files) => {
+    let playground = Arc::clone(&state.playground);
+    let username = credentials.username.clone();
+    match tokio::task::spawn_blocking(move || playground.files(&username)).await {
+        Ok(Ok(files)) => {
             let entries = files
                 .into_iter()
                 .map(|file| {
@@ -444,7 +453,8 @@ async fn list_playground_files(
                 .join(",");
             json_response(&format!("[{entries}]"))
         }
-        Err(error) => request_error(&peer, error),
+        Ok(Err(error)) => request_error(&peer, error),
+        Err(_) => request_error(&peer, Error::internal("Playground file listing stopped")),
     }
 }
 
@@ -477,8 +487,12 @@ async fn upload_playground_file(
         Err(_) => return request_error(&peer, Error::internal("Playground upload writer stopped")),
     }
     let temporary = target.temporary.clone();
-    match state.playground.finish_upload(target, &name) {
-        Ok(file) => {
+    let playground = Arc::clone(&state.playground);
+    let upload_name = name.clone();
+    let finished =
+        tokio::task::spawn_blocking(move || playground.finish_upload(target, &upload_name)).await;
+    match finished {
+        Ok(Ok(file)) => {
             let command = format!("import {}", file.id);
             json_response(&format!(
                 "{{\"id\":{},\"fileName\":{},\"tableName\":{},\"command\":{}}}",
@@ -488,9 +502,13 @@ async fn upload_playground_file(
                 json_string(&command),
             ))
         }
-        Err(error) => {
+        Ok(Err(error)) => {
             let _ = std::fs::remove_file(temporary);
             request_error(&peer, error)
+        }
+        Err(_) => {
+            let _ = std::fs::remove_file(temporary);
+            request_error(&peer, Error::internal("Playground upload finalize stopped"))
         }
     }
 }
@@ -503,13 +521,17 @@ async fn delete_all_playground_files(
     request: Request,
 ) -> Response {
     let name = query_parameter(request.uri().query(), "name");
-    let result = match name {
-        Some(name) => state.playground.delete_file(&credentials.username, &name),
-        None => state.playground.delete_files(&credentials.username),
-    };
+    let playground = Arc::clone(&state.playground);
+    let username = credentials.username.clone();
+    let result = tokio::task::spawn_blocking(move || match name {
+        Some(name) => playground.delete_file(&username, &name),
+        None => playground.delete_files(&username),
+    })
+    .await;
     match result {
-        Ok(()) => Response::new(Body::empty()),
-        Err(error) => request_error(&peer, error),
+        Ok(Ok(())) => Response::new(Body::empty()),
+        Ok(Err(error)) => request_error(&peer, error),
+        Err(_) => request_error(&peer, Error::internal("Playground file deletion stopped")),
     }
 }
 
@@ -526,23 +548,24 @@ async fn download_playground_file(
             Error::new(ErrorCode::InvalidArgument, "Download requires a file name"),
         );
     };
-    let path = match state.playground.file(&credentials.username, &name) {
-        Ok(path) => path,
-        Err(error) => return request_error(&peer, error),
-    };
-    let size = match std::fs::metadata(&path) {
-        Ok(metadata) => metadata.len(),
-        Err(error) => return request_error(&peer, error.into()),
+    let playground = Arc::clone(&state.playground);
+    let username = credentials.username.clone();
+    let opened = tokio::task::spawn_blocking(move || -> Result<(std::fs::File, u64), Error> {
+        let path = playground.file(&username, &name)?;
+        let file = std::fs::File::open(&path)?;
+        let size = file.metadata()?.len();
+        Ok((file, size))
+    })
+    .await;
+    let (mut file, size) = match opened {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(error)) => return request_error(&peer, error),
+        Err(_) => {
+            return request_error(&peer, Error::internal("Playground download open stopped"));
+        }
     };
     let (sender, receiver) = async_mpsc::channel::<io::Result<Bytes>>(OUTPUT_CHUNKS);
     tokio::task::spawn_blocking(move || {
-        let mut file = match std::fs::File::open(path) {
-            Ok(file) => file,
-            Err(error) => {
-                let _ = sender.blocking_send(Err(error));
-                return;
-            }
-        };
         let mut buffer = [0; HTTP_CHUNK_BYTES];
         loop {
             match file.read(&mut buffer) {
@@ -570,6 +593,7 @@ async fn download_playground_file(
         .header(header::CONTENT_TYPE, "application/octet-stream")
         .header(header::CONTENT_LENGTH, size)
         .header(header::CACHE_CONTROL, "no-store")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .body(Body::from_stream(body))
         .expect("file download headers are valid")
 }
@@ -1249,12 +1273,24 @@ fn parse_request_sql(
     ))
 }
 
-/** Read a non-streaming SQL body without applying the native frame limit. */
+/** Hard ceiling for buffered non-streaming HTTP `POST /` SQL bodies (256 MiB). */
+const MAX_HTTP_SQL_BODY_BYTES: usize = 256 * 1024 * 1024;
+
+/** Read a non-streaming SQL body with a hard upper cap to prevent unbounded OOM allocations. */
 async fn collect_body(body: Body) -> coordinator::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     let mut input = body.into_data_stream();
     while let Some(frame) = input.next().await {
         let frame = frame.map_err(body_error)?;
+        if bytes.len().saturating_add(frame.len()) > MAX_HTTP_SQL_BODY_BYTES {
+            return Err(Error::new(
+                ErrorCode::RequestTooLarge,
+                format!(
+                    "HTTP SQL body exceeds the {} limit; pass the INSERT statement in ?query= to stream large payloads",
+                    crate::protocol::message_size(MAX_HTTP_SQL_BODY_BYTES)
+                ),
+            ));
+        }
         bytes.extend_from_slice(&frame);
     }
     Ok(bytes)
@@ -1429,7 +1465,9 @@ fn worker_log_fields(work: &RequestWork) -> (String, &'static str) {
         RequestWork::Query { sql, .. } | RequestWork::Transaction { sql } => {
             coordinator_sql::redact_sql_secrets(sql.trim_end()).into_owned()
         }
-        RequestWork::Insert { prefix, format } => format!("{prefix} FORMAT {format}"),
+        RequestWork::Insert { prefix, format } => {
+            coordinator_sql::redact_sql_secrets(&format!("{prefix} FORMAT {format}")).into_owned()
+        }
     };
     let statement = match work {
         RequestWork::Query {
@@ -2628,7 +2666,11 @@ pub(crate) fn authenticate_user(
 /** Map a known error cause to its early HTTP status without inspecting message text. */
 fn error_status(error: &Error) -> StatusCode {
     match error.error_code() {
+        ErrorCode::AuthenticationRequired | ErrorCode::AuthenticationFailed => {
+            StatusCode::UNAUTHORIZED
+        }
         ErrorCode::ReadOnly | ErrorCode::AccessDenied => StatusCode::FORBIDDEN,
+        ErrorCode::RequestTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
         ErrorCode::TransactionConflict => StatusCode::CONFLICT,
         ErrorCode::TooManyConnections
         | ErrorCode::TooManyQueries

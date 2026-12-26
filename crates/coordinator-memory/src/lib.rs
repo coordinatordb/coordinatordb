@@ -125,11 +125,10 @@ impl MemoryTracker {
 
     fn reserve_own(&self, bytes: u64) -> Result<()> {
         let budget = &self.0;
-        let now = budget
-            .used
-            .fetch_add(bytes, Ordering::Relaxed)
-            .saturating_add(bytes);
-        if budget.limit != 0 && now > budget.limit {
+        let prev = budget.used.fetch_add(bytes, Ordering::Relaxed);
+        let overflow = prev.checked_add(bytes).is_none();
+        let now = prev.saturating_add(bytes);
+        if overflow || (budget.limit != 0 && now > budget.limit) {
             budget.used.fetch_sub(bytes, Ordering::Relaxed);
             let (code, message) = match budget.kind {
                 Kind::Query => (
@@ -270,12 +269,13 @@ impl Reservation {
      */
     pub fn grow(&mut self, bytes: u64) -> Result<()> {
         let held = self.bytes.saturating_add(bytes);
+        let delta = held - self.bytes;
         if held > self.taken {
             self.taken += self.tracker.reserve_ahead(held - self.taken, self.ahead)?;
         }
         self.bytes = held;
         if self.spillable {
-            self.tracker.add_spillable(bytes);
+            self.tracker.add_spillable(delta);
         }
         Ok(())
     }

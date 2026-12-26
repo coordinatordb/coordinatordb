@@ -1901,8 +1901,8 @@ impl QuantileAcc {
                 for _ in 0..count {
                     let mean = f32::from_le_bytes(read_array(input)?);
                     let count = f32::from_le_bytes(read_array(input)?);
-                    if count <= 0.0 || count.is_nan() {
-                        return Err(super::state::corrupt("invalid t-digest centroid count"));
+                    if !mean.is_finite() || count <= 0.0 || !count.is_finite() {
+                        return Err(super::state::corrupt("invalid t-digest centroid"));
                     }
                     self.digest.add_centroid(Centroid { mean, count });
                 }
@@ -2402,6 +2402,9 @@ impl Digest {
     }
 
     fn quantile(&self, level: f64) -> f32 {
+        if self.centroids.is_empty() {
+            return f32::NAN;
+        }
         if self.centroids.len() == 1 {
             return self.centroids[0].mean;
         }

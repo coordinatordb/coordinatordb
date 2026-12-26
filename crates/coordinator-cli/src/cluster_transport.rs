@@ -174,6 +174,10 @@ impl LocalExecutor for ConnectionLocalExecutor<'_> {
         self.db.abort_prepared_tx();
     }
 
+    fn detach_prepared_tx(&mut self) {
+        self.db.detach_prepared_tx();
+    }
+
     fn table_def(&self, db: &str, name: &str) -> Option<TableDef> {
         self.db.table_def(db, name)
     }
@@ -1470,17 +1474,24 @@ impl NativeNodeTransport {
         let (pool, mut conn, from_pool) = self.acquire_async(endpoint).await?;
         match conn.backup_shard_async(req, endpoint).await {
             Ok(report) => {
+                if !req.current_db.is_empty() {
+                    conn.current_db = req.current_db.clone();
+                }
                 pool.checkin(conn);
                 Ok(report)
             }
-            Err(_) if from_pool && conn.last_stale_retryable => {
+            Err(_) if from_pool && conn.last_write_failed => {
                 let mut fresh = NativeNodeConn::connect_async(endpoint, &self.tls_cache).await?;
                 let report = fresh.backup_shard_async(req, endpoint).await?;
+                if !req.current_db.is_empty() {
+                    fresh.current_db = req.current_db.clone();
+                }
                 pool.checkin(fresh);
                 Ok(report)
             }
             Err(err) => {
                 if !conn.last_transport_broken {
+                    conn.current_db.clear();
                     pool.checkin(conn);
                 }
                 Err(err)
@@ -1496,17 +1507,24 @@ impl NativeNodeTransport {
         let (pool, mut conn, from_pool) = self.acquire_async(endpoint).await?;
         match conn.restore_shard_async(req, endpoint).await {
             Ok(report) => {
+                if !req.current_db.is_empty() {
+                    conn.current_db = req.current_db.clone();
+                }
                 pool.checkin(conn);
                 Ok(report)
             }
-            Err(_) if from_pool && conn.last_stale_retryable => {
+            Err(_) if from_pool && conn.last_write_failed => {
                 let mut fresh = NativeNodeConn::connect_async(endpoint, &self.tls_cache).await?;
                 let report = fresh.restore_shard_async(req, endpoint).await?;
+                if !req.current_db.is_empty() {
+                    fresh.current_db = req.current_db.clone();
+                }
                 pool.checkin(fresh);
                 Ok(report)
             }
             Err(err) => {
                 if !conn.last_transport_broken {
+                    conn.current_db.clear();
                     pool.checkin(conn);
                 }
                 Err(err)

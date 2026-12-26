@@ -457,6 +457,7 @@ struct ResolvedPaths {
     direct: Vec<String>,
     patterns: Vec<String>,
     skip_playground: bool,
+    require_playground: bool,
     playground_namespace: Option<String>,
 }
 
@@ -512,6 +513,7 @@ fn resolve_paths(
             direct,
             patterns,
             skip_playground: !private_glob,
+            require_playground: playground_only,
             playground_namespace: host.playground_files_namespace(),
         },
         playground_only,
@@ -525,6 +527,7 @@ struct PathCursor {
     matched: VecDeque<PathBuf>,
     scanned: bool,
     skip_playground: bool,
+    require_playground: bool,
     playground_namespace: Option<String>,
 }
 
@@ -537,14 +540,20 @@ impl PathCursor {
             matched: VecDeque::new(),
             scanned: false,
             skip_playground: resolved.skip_playground,
+            require_playground: resolved.require_playground,
             playground_namespace: resolved.playground_namespace,
         }
     }
 
     fn next_path(&mut self) -> Result<Option<PathBuf>> {
         if let Some(path) = self.direct.pop_front() {
-            return confined_path(&self.root, &path, self.playground_namespace.as_deref())
-                .map(Some);
+            return confined_path(
+                &self.root,
+                &path,
+                self.playground_namespace.as_deref(),
+                self.require_playground,
+            )
+            .map(Some);
         }
         if !self.scanned {
             self.scanned = true;
@@ -588,6 +597,7 @@ impl PathCursor {
                             &self.root,
                             &path,
                             self.playground_namespace.as_deref(),
+                            self.require_playground,
                         )?);
                     }
                 }
@@ -603,6 +613,7 @@ fn confined_path(
     root: &Path,
     relative: &str,
     playground_namespace: Option<&str>,
+    require_playground: bool,
 ) -> Result<PathBuf> {
     let relative_path = Path::new(relative);
     if relative_path.is_absolute()
@@ -618,13 +629,19 @@ fn confined_path(
             "File path must stay within the user-files directory",
         ));
     }
-    confined_existing_path(root, &root.join(relative_path), playground_namespace)
+    confined_existing_path(
+        root,
+        &root.join(relative_path),
+        playground_namespace,
+        require_playground,
+    )
 }
 
 fn confined_existing_path(
     root: &Path,
     path: &Path,
     playground_namespace: Option<&str>,
+    require_playground: bool,
 ) -> Result<PathBuf> {
     let path = path.canonicalize()?;
     if !path.starts_with(root) {
@@ -634,9 +651,16 @@ fn confined_existing_path(
         ));
     }
     // Re-check Playground namespace isolation AFTER canonicalization so a symlink inside
-    // `user_files` cannot traverse into another user's `.playground/<ns>/...` directory.
+    // `user_files` cannot traverse into another user's `.playground/<ns>/...` directory
+    // or escape `.playground/<ns>/...` when external-source authorization was bypassed.
     if let Ok(relative) = path.strip_prefix(root) {
         let rel_str = relative.to_string_lossy();
+        if require_playground && !super::is_playground_path(&rel_str) {
+            return Err(Error::new(
+                ErrorCode::AccessDenied,
+                "Playground path must stay inside the user's Playground namespace",
+            ));
+        }
         super::check_playground_path_for_namespace(playground_namespace, &rel_str)?;
     }
     Ok(path)

@@ -729,7 +729,10 @@ impl BoundedAcc {
                     let at = self.rng.random_fast(index as u64 + 1) as usize;
                     self.values.swap(index, at);
                 }
-                self.total = self.total.wrapping_add(other.total);
+                self.total = self.total.saturating_add(other.total);
+                if self.total == 0 {
+                    return;
+                }
                 for index in 0..self.max as usize {
                     let at = self.rng.random_fast(self.total);
                     if at < other.total {

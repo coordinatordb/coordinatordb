@@ -67,6 +67,7 @@ struct StagedFile {
     path: String,
     staging_dir: PathBuf,
     commit_lock: Mutex<()>,
+    write_gen: AtomicU64,
     state: Mutex<StagedWriteState>,
 }
 
@@ -76,6 +77,7 @@ impl StagedFile {
             path,
             staging_dir,
             commit_lock: Mutex::new(()),
+            write_gen: AtomicU64::new(0),
             state: Mutex::new(StagedWriteState::BufferingInMemory(Vec::new())),
         }
     }
@@ -96,10 +98,18 @@ impl StagedFile {
             .checked_add(data.len() as u64)
             .ok_or_else(|| Error::new(ErrorCode::IoError, "staged write offset overflow"))?;
 
-        // If already committed and written again, transition back to an in-memory/spilled buffer.
+        // Committed objects are immutable; reject post-commit writes rather than silently
+        // zeroing prior committed bytes or detaching from staging.
         if let StagedWriteState::Committed { .. } = &*state {
-            *state = StagedWriteState::BufferingInMemory(Vec::new());
+            return Err(Error::new(
+                ErrorCode::IoError,
+                format!(
+                    "cannot write to already committed staged file {}",
+                    self.path
+                ),
+            ));
         }
+        self.write_gen.fetch_add(1, Ordering::AcqRel);
 
         if let StagedWriteState::BufferingInMemory(buf) = &mut *state {
             if (end as usize) <= STAGING_MEM_LIMIT_BYTES {
@@ -177,7 +187,8 @@ impl StagedFile {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         match &mut *state {
             StagedWriteState::BufferingInMemory(buf) => {
-                if (new_len as usize) <= STAGING_MEM_LIMIT_BYTES {
+                self.write_gen.fetch_add(1, Ordering::AcqRel);
+                if usize::try_from(new_len).is_ok_and(|n| n <= STAGING_MEM_LIMIT_BYTES) {
                     buf.resize(new_len as usize, 0);
                     Ok(())
                 } else {
@@ -218,16 +229,17 @@ impl StagedFile {
                 }
             }
             StagedWriteState::SpilledToTempFile { file, len, .. } => {
+                self.write_gen.fetch_add(1, Ordering::AcqRel);
                 file.set_len(new_len).map_err(|err| {
                     Error::new(ErrorCode::IoError, format!("staging set_len failed: {err}"))
                 })?;
                 *len = new_len;
                 Ok(())
             }
-            StagedWriteState::Committed { .. } => {
-                *state = StagedWriteState::BufferingInMemory(vec![0u8; new_len as usize]);
-                Ok(())
-            }
+            StagedWriteState::Committed { .. } => Err(Error::new(
+                ErrorCode::IoError,
+                format!("cannot resize already committed staged file {}", self.path),
+            )),
             StagedWriteState::Aborted => Ok(()),
         }
     }
@@ -236,7 +248,18 @@ impl StagedFile {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         match &*state {
             StagedWriteState::BufferingInMemory(buf) => {
-                let end = offset as usize + dst.len();
+                let start = usize::try_from(offset).map_err(|_| {
+                    Error::format(format!(
+                        "staged file {} read offset {offset} overflows",
+                        self.path
+                    ))
+                })?;
+                let end = start.checked_add(dst.len()).ok_or_else(|| {
+                    Error::format(format!(
+                        "staged file {} read range overflows at offset {offset}",
+                        self.path
+                    ))
+                })?;
                 if end > buf.len() {
                     return Err(Error::format(format!(
                         "staged file {} ends at byte {}, before {} bytes at {offset}",
@@ -245,11 +268,17 @@ impl StagedFile {
                         dst.len()
                     )));
                 }
-                dst.copy_from_slice(&buf[offset as usize..end]);
+                dst.copy_from_slice(&buf[start..end]);
                 Ok(true)
             }
             StagedWriteState::SpilledToTempFile { file, len, .. } => {
-                if offset + dst.len() as u64 > *len {
+                let end = offset.checked_add(dst.len() as u64).ok_or_else(|| {
+                    Error::format(format!(
+                        "staged file {} read range overflows at offset {offset}",
+                        self.path
+                    ))
+                })?;
+                if end > *len {
                     return Err(Error::format(format!(
                         "staged file {} ends at byte {len}, before {} bytes at {offset}",
                         self.path,
@@ -378,9 +407,10 @@ impl ObjectStoreInner {
             AlreadyDone,
         }
 
-        let source = {
+        let (source, gen_before) = {
             let state = staged.state.lock().unwrap_or_else(PoisonError::into_inner);
-            match &*state {
+            let gen_before = staged.write_gen.load(Ordering::Acquire);
+            let src = match &*state {
                 StagedWriteState::BufferingInMemory(buf) => {
                     UploadSource::Memory(Bytes::copy_from_slice(buf))
                 }
@@ -396,7 +426,8 @@ impl ObjectStoreInner {
                 StagedWriteState::Committed { .. } | StagedWriteState::Aborted => {
                     UploadSource::AlreadyDone
                 }
-            }
+            };
+            (src, gen_before)
         };
 
         let (blob_id, remote_key, size, crc) = match source {
@@ -424,11 +455,35 @@ impl ObjectStoreInner {
             }
         };
 
-        self.metadata
-            .put_file(&staged.path, blob_id, remote_key.clone(), size, crc)?;
-
+        // Re-check under `staged.state` before publishing metadata so a concurrent `abort()`
+        // (from `remove_file`/`remove_dir`) or concurrent write never resurrects a deleted file
+        // or publishes a torn upload/CRC32C; best-effort delete the orphan remote blob on failure.
         {
             let mut state = staged.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if matches!(*state, StagedWriteState::Aborted) {
+                drop(state);
+                let _ = self.backend.delete_batch(&[remote_key]);
+                return Ok(());
+            }
+            if staged.write_gen.load(Ordering::Acquire) != gen_before {
+                drop(state);
+                let _ = self.backend.delete_batch(&[remote_key]);
+                return Err(Error::new(
+                    ErrorCode::IoError,
+                    format!(
+                        "staged file {} was modified concurrently during commit",
+                        staged.path
+                    ),
+                ));
+            }
+            if let Err(err) =
+                self.metadata
+                    .put_file(&staged.path, blob_id, remote_key.clone(), size, crc)
+            {
+                drop(state);
+                let _ = self.backend.delete_batch(&[remote_key]);
+                return Err(err);
+            }
             *state = StagedWriteState::Committed { size };
         }
         {
@@ -613,19 +668,21 @@ impl ObjectStoreInner {
             .unwrap_or_else(PoisonError::into_inner);
         let batch = self
             .metadata
-            .eligible_gc_batch(self.gc_grace_period_sec, GC_BATCH_LIMIT);
+            .begin_gc_batch(self.gc_grace_period_sec, GC_BATCH_LIMIT);
         if batch.is_empty() {
             return 0;
         }
         let keys: Vec<String> = batch.iter().map(|e| e.remote_key.clone()).collect();
         let ids: Vec<u128> = batch.iter().map(|e| e.blob_id).collect();
-        match self.backend.delete_batch(&keys) {
+        let deleted = match self.backend.delete_batch(&keys) {
             Ok(deleted) => {
-                let _ = self.metadata.mark_gc_done(ids);
+                let _ = self.metadata.mark_gc_done(ids.clone());
                 deleted
             }
             Err(_) => 0,
-        }
+        };
+        self.metadata.finish_gc_batch(&ids);
+        deleted
     }
 }
 
@@ -1319,8 +1376,7 @@ impl FileStore for ObjectFileStore {
             blob.remote_key.clone(),
             blob.size,
             blob.crc32c,
-        )?;
-        Ok(true)
+        )
     }
 
     fn copy_remote_blob(

@@ -1075,6 +1075,9 @@ impl SqlEngine {
                         Err(error) => settings_err = Some(error),
                     }
                 }
+                coordinator_sql::Statement::Rollback
+                | coordinator_sql::Statement::RollbackToSavepoint(_)
+                    if ran.is_ok() => {}
                 _ if !request.is_empty() => self.rt.set_query_settings(session_settings),
                 _ => {}
             }
@@ -1809,6 +1812,17 @@ impl SqlEngine {
                             {
                                 engine.note_tx_dml(db, &def);
                             }
+                            if let PlanNode::Insert(plan_ins) = &batch.plan.root {
+                                for mv in &plan_ins.mv_plans {
+                                    if let Ok(Some(def)) = engine
+                                        .snapshot
+                                        .table_in(mv.insert.db, &mv.insert.table)
+                                        .map(|o| o.cloned())
+                                    {
+                                        engine.note_tx_dml(mv.insert.db, &def);
+                                    }
+                                }
+                            }
                             engine.sync_tx_registry();
                         }
                     }
@@ -2138,6 +2152,11 @@ impl SqlEngine {
         if let Ok(sequences) = self.snapshot.sequences_in(DatabaseId::TEMPORARY) {
             for seq in sequences {
                 self.catalog.retire_temporary(seq.uuid);
+            }
+        }
+        if let Ok(triggers) = self.snapshot.triggers_in(DatabaseId::TEMPORARY) {
+            for trig in triggers {
+                self.catalog.retire_temporary(trig.uuid);
             }
         }
         self.rt.reset_sequence_session();

@@ -548,7 +548,18 @@ impl MemoryTable {
             version = appended.version;
             change.next_block = version.next_block;
             change.adds.extend(appended.change.adds);
-            change.removals.extend(appended.change.removals);
+            if !appended.change.removals.is_empty() {
+                let evicted: std::collections::HashSet<u64> =
+                    appended.change.removals.iter().copied().collect();
+                change
+                    .replacements
+                    .retain(|block| !evicted.contains(&block.id()));
+                for id in appended.change.removals {
+                    if !change.removals.contains(&id) {
+                        change.removals.push(id);
+                    }
+                }
+            }
         }
 
         Ok(Prepared {

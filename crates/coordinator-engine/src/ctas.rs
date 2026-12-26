@@ -34,9 +34,22 @@ impl SqlEngine {
         let mut typed = create.clone();
         typed.body = parse_ctas_body(&sql)?;
         self.create_table(&typed)?;
+        let target_name = if !create.temp && create.name.schema.is_none() {
+            let db_name = self
+                .snapshot
+                .database(db)
+                .map(|d| d.name.clone())
+                .unwrap_or_else(|| self.current_name.to_string());
+            coordinator_sql::QualifiedName {
+                schema: Some(db_name),
+                name: create.name.name.clone(),
+            }
+        } else {
+            create.name.clone()
+        };
         let insert = Statement::Insert(Box::new(Insert {
             with: None,
-            target: coordinator_sql::InsertTarget::Table(create.name.clone()),
+            target: coordinator_sql::InsertTarget::Table(target_name.clone()),
             columns: None,
             overriding: None,
             source: InsertSource::Select(Box::new(select.clone())),
@@ -53,7 +66,7 @@ impl SqlEngine {
                 sync: true,
                 kind: coordinator_sql::DropKind::Table,
                 if_exists: true,
-                name: create.name.clone(),
+                name: target_name,
             };
             if let Err(cleanup) = self.exec_drop(&drop) {
                 return Err(error.with_context(format!(

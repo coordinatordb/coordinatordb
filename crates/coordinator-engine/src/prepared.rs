@@ -383,6 +383,48 @@ impl SqlEngine {
             )
         };
 
+        let own_settings = crate::settings::statement_own_settings(&statement);
+        if !own_settings.is_empty() {
+            let prev_settings = self.rt.query_settings().clone();
+            let applied = crate::settings::with_settings(prev_settings.clone(), own_settings)?;
+            self.rt.set_query_settings(applied);
+            let resources =
+                std::sync::Arc::new(coordinator_functions::TableFunctionBindResources {
+                    format_options: self.statement_format_options(),
+                    spool_root: self.rt.temporary_root(),
+                    url: coordinator_functions::UrlConfig {
+                        block_private_networks: self.block_private_url_networks,
+                        ..Default::default()
+                    },
+                    memory: self.rt.memory().clone(),
+                    check: Some(self.rt.statement_check()),
+                    object_storage: Some(std::sync::Arc::clone(&self.object_storage)
+                        as std::sync::Arc<dyn coordinator_functions::ObjectStorageProvider>),
+                    ..Default::default()
+                });
+            let prev_rt_res = self
+                .rt
+                .set_table_function_resources(Some(resources.clone()));
+            let prev_stmt_res = self.statement_input.replace(resources);
+            let res = self.run_prepared_body(name, &statement, &source, has_params, cached, params);
+            self.statement_input = prev_stmt_res;
+            self.rt.set_table_function_resources(prev_rt_res);
+            self.rt.set_query_settings(prev_settings);
+            return res;
+        }
+        self.run_prepared_body(name, &statement, &source, has_params, cached, params)
+    }
+
+    fn run_prepared_body(
+        &mut self,
+        name: &str,
+        statement: &Statement,
+        source: &str,
+        has_params: bool,
+        cached: Option<CachedPlan>,
+        params: &QueryParams,
+    ) -> Result<Option<QueryResult>> {
+        let statement = statement.clone();
         let can_cache = !has_params
             && (matches!(statement, Statement::Select(_) | Statement::Insert(_))
                 || matches!(&statement, Statement::Explain { options, .. } if !options.analyze))
@@ -440,7 +482,7 @@ impl SqlEngine {
             return outcome;
         }
 
-        self.run_statement_with_params(&statement, &source, params)
+        self.run_statement_with_params(&statement, source, params)
     }
 
     /** Execute a pre-compiled [`Plan`] with full statement finish/abort, async insert, and trigger handling. */

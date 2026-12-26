@@ -37,6 +37,8 @@ impl BlockSchema {
     }
 }
 
+static NEXT_BLOCK_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /**
  * The rows of one statement: one [`ColumnBuffer`] per stored column, each in its column's own
  * encoding. Never changed once made, and shared by every version of the table that holds it; a
@@ -49,6 +51,8 @@ pub struct Block {
      * version lists its blocks in this order, and a row's position names its block by it.
      */
     pub id: u64,
+    /** Process-unique monotonic generation assigned on creation to prevent cache ABA collisions. */
+    pub(crate) generation: u64,
     /** The names and types of `columns`. */
     pub schema: Arc<BlockSchema>,
     /** The values of each stored column. */
@@ -82,8 +86,10 @@ impl Block {
     pub fn of_shared(id: u64, schema: Arc<BlockSchema>, columns: Vec<Arc<ColumnBuffer>>) -> Block {
         let rows = columns.first().map_or(0, |c| c.len() as u64);
         let bytes = columns.iter().map(|c| c.allocated_bytes()).sum();
+        let generation = NEXT_BLOCK_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Block {
             id,
+            generation,
             schema,
             columns,
             rows,

@@ -708,17 +708,35 @@ impl<'a> Source<'a> {
                 };
                 Ok(true)
             }
-            Source::Derived { base, columns, .. } => {
-                for (i, col) in columns.iter_mut().enumerate() {
+            Source::Derived {
+                base,
+                columns,
+                null_extended,
+                ..
+            } => {
+                let mut target_idx = None;
+                for (i, col) in columns.iter().enumerate() {
                     let reg = col.register.unwrap_or(*base + i);
                     if reg == orig_reg {
-                        col.register = Some(new_reg);
-                        col.data_type = new_type;
-                        col.collation = new_collation;
-                        return Ok(true);
+                        target_idx = Some(i);
+                        break;
                     }
                 }
-                Ok(false)
+                let Some(target_idx) = target_idx else {
+                    return Ok(false);
+                };
+                if *null_extended {
+                    for (i, col) in columns.iter_mut().enumerate() {
+                        if i != target_idx {
+                            col.data_type = col.data_type.make_nullable();
+                        }
+                    }
+                    *null_extended = false;
+                }
+                columns[target_idx].register = Some(new_reg);
+                columns[target_idx].data_type = new_type;
+                columns[target_idx].collation = new_collation;
+                Ok(true)
             }
         }
     }
@@ -862,6 +880,22 @@ pub struct ResolvedColumn {
      * NULL-extends its source.
      */
     pub data_type: DataType,
+    /**
+     * Component registers for an unqualified NATURAL/USING coalesced column (local or
+     * inherited through a parent scope), cleared when remapped to a single post-aggregate
+     * group-key register.
+     */
+    pub(crate) coalesced_regs: Option<Vec<usize>>,
+}
+
+impl ResolvedColumn {
+    /** Expression reading this column's value (`COALESCE` across USING/NATURAL copies when set). */
+    fn value_expr(&self) -> EvalExpr {
+        match &self.coalesced_regs {
+            Some(regs) => fold_coalesce(regs.clone()),
+            None => EvalExpr::Column(self.reg),
+        }
+    }
 }
 
 /**
@@ -1429,14 +1463,10 @@ impl<'a> Scope<'a> {
         table: Option<&str>,
         name: &str,
     ) -> Result<Option<EvalExpr>> {
-        if table.is_none()
-            && let Some(ev) = self.coalesced_value(name)
-        {
-            return Ok(Some(ev));
-        }
-        Ok(self
-            .try_resolve_column(table, name)?
-            .map(|rc| EvalExpr::Column(rc.reg)))
+        Ok(self.try_resolve_column(table, name)?.map(|rc| match table {
+            None => rc.value_expr(),
+            Some(_) => EvalExpr::Column(rc.reg),
+        }))
     }
 
     /**
@@ -1465,9 +1495,7 @@ impl<'a> Scope<'a> {
         }
         if let Some(rc) = self.try_resolve_column(table, name)? {
             let expr = match table {
-                None => self
-                    .coalesced_value(name)
-                    .unwrap_or(EvalExpr::Column(rc.reg)),
+                None => rc.value_expr(),
                 Some(_) => EvalExpr::Column(rc.reg),
             };
             return Ok(Some(Bound::new(expr, rc.data_type)));
@@ -1569,15 +1597,6 @@ impl<'a> Scope<'a> {
             scope = s.parent;
         }
         found
-    }
-
-    /**
-     * The value expression an UNqualified NATURAL/USING coalesced column `name` binds
-     * to, or `None` when `name` names no coalesced column: `COALESCE` over the column's
-     * component registers ([`Self::coalesced_regs`]).
-     */
-    fn coalesced_value(&self, name: &str) -> Option<EvalExpr> {
-        self.coalesced_regs(name).map(fold_coalesce)
     }
 
     /**
@@ -1724,6 +1743,7 @@ impl<'a> Scope<'a> {
                 data_type: self
                     .coalesced_type(name)
                     .unwrap_or_else(|| c.data_type.clone()),
+                coalesced_regs: self.coalesced_regs(name),
             }));
         }
         let mut found: Option<ResolvedColumn> = None;
@@ -1778,6 +1798,7 @@ impl<'a> Scope<'a> {
             Some(&gk) => Ok(ResolvedColumn {
                 reg: gk,
                 data_type: g.key_types[gk].clone(),
+                coalesced_regs: None,
                 ..rc
             }),
             None => Err(Error::new(
@@ -1868,7 +1889,12 @@ impl<'a> Scope<'a> {
                 // row as a prefix — indexes the same slot of the outer row the executor
                 // prepends. See `Scope::correlated_cols`.
                 if let Some(cols) = self.correlated_cols {
-                    cols.borrow_mut().push(resolved.reg);
+                    let mut cols = cols.borrow_mut();
+                    if let Some(regs) = &resolved.coalesced_regs {
+                        cols.extend(regs.iter().copied());
+                    } else {
+                        cols.push(resolved.reg);
+                    }
                 }
                 Ok(resolved)
             }
@@ -1916,7 +1942,12 @@ impl<'a> Scope<'a> {
                     }
                     // Collect the outer register, same as `resolve_via_parent`.
                     if let Some(cols) = self.correlated_cols {
-                        cols.borrow_mut().push(rc.reg);
+                        let mut cols = cols.borrow_mut();
+                        if let Some(regs) = &rc.coalesced_regs {
+                            cols.extend(regs.iter().copied());
+                        } else {
+                            cols.push(rc.reg);
+                        }
                     }
                 }
                 Ok(resolved)
@@ -2156,6 +2187,7 @@ fn column_in_source(src: &Source, name: &str) -> Result<Option<ResolvedColumn>> 
                         reg: src.column_register(i),
                         collation,
                         data_type: src.reference_type(base_column_type(table, i)),
+                        coalesced_regs: None,
                     }));
                 }
             }
@@ -2176,6 +2208,7 @@ fn column_in_source(src: &Source, name: &str) -> Result<Option<ResolvedColumn>> 
                         reg: src.column_register(i),
                         collation: col.collation,
                         data_type: src.reference_type(col.data_type.clone()),
+                        coalesced_regs: None,
                     }));
                 }
             }

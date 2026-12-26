@@ -236,6 +236,24 @@ impl DatabaseHub {
         Some((SYSTEM_DB_PREFIX.to_string(), self.system.clone()))
     }
 
+    /** Classify the target database prefix for `path` without creating a new container. */
+    fn target_prefix_for_write(&self, path: &str) -> String {
+        if let Some(prefix) = metadata_db_prefix(path) {
+            return prefix.to_owned();
+        }
+        if let Some(key) = store_table_key(path)
+            && let Some(prefix) = self
+                .table_routes
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&key)
+                .cloned()
+        {
+            return prefix;
+        }
+        SYSTEM_DB_PREFIX.to_string()
+    }
+
     fn route_for_write(&self, path: &str) -> Result<(String, ContainerStore)> {
         if let Some(prefix) = metadata_db_prefix(path) {
             let store = self.get_or_create_db(prefix)?;
@@ -349,25 +367,33 @@ impl DatabaseHub {
             ));
         }
         let input = src.open_read(from)?;
-        let len = usize::try_from(input.len()?)
-            .map_err(|_| Error::format("Cross-database file is too large to move"))?;
-        let mut bytes = vec![0u8; len];
-        if len > 0 {
-            input.read_exact_at(&mut bytes, 0)?;
-        }
-        drop(input);
+        let len = input.len()?;
 
         let dst_parent = to.rsplit_once('/').map_or("", |(p, _)| p);
         if !dst_parent.is_empty() {
             dst.create_dir(dst_parent)?;
         }
-        let tmp = format!("{to}.xmove.tmp");
+        let move_id = NEXT_XMOVE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = format!("{to}.xmove.{move_id}.tmp");
         let out = dst.create(&tmp)?;
-        if !bytes.is_empty() {
-            out.write_all_at(&bytes, 0)?;
-        }
-        out.sync()?;
+        let copy_res: Result<()> = (|| {
+            const COPY_CHUNK: usize = 64 * 1024;
+            let mut offset = 0u64;
+            let mut buf = vec![0u8; COPY_CHUNK.min(len.max(1) as usize)];
+            while offset < len {
+                let count = buf.len().min((len - offset) as usize);
+                input.read_exact_at(&mut buf[..count], offset)?;
+                out.write_all_at(&buf[..count], offset)?;
+                offset += count as u64;
+            }
+            out.sync()
+        })();
         drop(out);
+        drop(input);
+        if let Err(err) = copy_res {
+            let _ = dst.remove_file(&tmp);
+            return Err(err);
+        }
         if fail_if_exists {
             if let Err(err) = dst.rename_new(&tmp, to) {
                 let _ = dst.remove_file(&tmp);
@@ -388,11 +414,17 @@ impl DatabaseHub {
     }
 }
 
+static NEXT_XMOVE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /** Extract the encoded SQL database prefix from a `metadata/<db>...` path, if applicable. */
 fn metadata_db_prefix(path: &str) -> Option<&str> {
     let rest = path.strip_prefix("metadata/")?;
     let first = rest.split('/').next()?;
-    let trimmed = first.strip_suffix(".xmove.tmp").unwrap_or(first);
+    let trimmed = first
+        .split_once(".xmove.")
+        .map_or(first, |(base, _)| base)
+        .strip_suffix(".xmove.tmp")
+        .unwrap_or_else(|| first.split_once(".xmove.").map_or(first, |(base, _)| base));
     let trimmed = trimmed
         .strip_suffix(".sql.tmp")
         .or_else(|| trimmed.strip_suffix(".sql"))
@@ -731,7 +763,7 @@ impl FileStore for DatabaseDir {
                 format!("cannot hard link {from}: No such file or directory"),
             ));
         };
-        let (dst_prefix, _) = self.hub.route_for_write(to)?;
+        let dst_prefix = self.hub.target_prefix_for_write(to);
         if src_prefix != dst_prefix {
             return Err(Error::new(
                 ErrorCode::IoError,
@@ -750,7 +782,7 @@ impl FileStore for DatabaseDir {
                 format!("cannot rename {from}: Not a directory"),
             ));
         };
-        let (dst_prefix, _) = self.hub.route_for_write(to)?;
+        let dst_prefix = self.hub.target_prefix_for_write(to);
         if src_prefix != dst_prefix {
             return Err(Error::new(
                 ErrorCode::IoError,

@@ -204,6 +204,7 @@ impl DistributedTxRecord {
 struct PendingPhase3Commit {
     gtx_id: u128,
     remaining: Vec<NodeEndpoint>,
+    local_committed: bool,
 }
 
 /**
@@ -579,14 +580,23 @@ impl DistributedTxManager {
     }
 
     /** Enqueue remaining participants for background Phase-3 `COMMIT` delivery retry. */
-    pub(crate) fn enqueue_phase3_retry(&self, gtx_id: u128, remaining: Vec<NodeEndpoint>) {
+    pub(crate) fn enqueue_phase3_retry(
+        &self,
+        gtx_id: u128,
+        remaining: Vec<NodeEndpoint>,
+        local_committed: bool,
+    ) {
         if remaining.is_empty() {
             return;
         }
         self.pending_phase3
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push(PendingPhase3Commit { gtx_id, remaining });
+            .push(PendingPhase3Commit {
+                gtx_id,
+                remaining,
+                local_committed,
+            });
     }
 
     /**
@@ -620,13 +630,16 @@ impl DistributedTxManager {
                 }
             }
             if next_remaining.is_empty() {
-                if let Some(bridge) = metastore {
+                if item.local_committed
+                    && let Some(bridge) = metastore
+                {
                     let _ = bridge.prune_dtx_decision(item.gtx_id);
                 }
             } else {
                 still_pending.push(PendingPhase3Commit {
                     gtx_id: item.gtx_id,
                     remaining: next_remaining,
+                    local_committed: item.local_committed,
                 });
             }
         }

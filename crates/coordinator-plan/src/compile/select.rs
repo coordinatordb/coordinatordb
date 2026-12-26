@@ -1001,7 +1001,14 @@ fn compile_core(
                     set_returning: None,
                     udf_frame: None,
                 };
-                let (mut from_node, _) = build_from(ctx, &from_scope, from, base_offset, None)?;
+                let (from_node, residual) = build_from(ctx, &from_scope, from, base_offset, None)?;
+                let mut from_node = match residual {
+                    Some(predicate) => PlanNode::Filter {
+                        input: Box::new(from_node),
+                        predicate,
+                    },
+                    None => from_node,
+                };
                 let mut cur_width = sources
                     .iter()
                     .map(|source| source.base() + source.width())

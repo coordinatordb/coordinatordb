@@ -1814,19 +1814,31 @@ impl AtomicCatalog {
             self.discard_unpublished(&def);
             return Err(error);
         }
+        let mut written_seqs: Vec<String> = Vec::new();
+        for seq in &owned_sequences {
+            let seq_ast = seq.to_create_ast(None, false, true);
+            let seq_sql = format_create_sequence(&seq_ast, Layout::MultiLine);
+            let seq_path = sequence_path(&database, &seq.name);
+            if let Err(error) = write_atomic(&*self.files, &seq_path, &seq_sql) {
+                for p in &written_seqs {
+                    let _ = self.files.remove_file(p);
+                }
+                self.discard_unpublished(&def);
+                return Err(error);
+            }
+            written_seqs.push(seq_path);
+        }
         let sync_error = match write_atomic(&*self.files, &object_path(&database, &def.name), &sql)
         {
             Ok(error) => error,
             Err(error) => {
+                for p in &written_seqs {
+                    let _ = self.files.remove_file(p);
+                }
                 self.discard_unpublished(&def);
                 return Err(error);
             }
         };
-        for seq in &owned_sequences {
-            let seq_ast = seq.to_create_ast(None, false, true);
-            let seq_sql = format_create_sequence(&seq_ast, Layout::MultiLine);
-            let _ = write_atomic(&*self.files, &sequence_path(&database, &seq.name), &seq_sql)?;
-        }
         {
             let mut state = self
                 .shared
@@ -1930,9 +1942,16 @@ impl AtomicCatalog {
         metadata.uuid = Some(uuid);
         metadata.or_replace = false;
         metadata.if_not_exists = false;
+        let new_path = object_path(&database, &create.name.name);
+        if let Some(old) = existing_view
+            && old.name != create.name.name
+        {
+            let old_path = object_path(&database, &old.name);
+            let _ = self.files.rename(&old_path, &new_path);
+        }
         let sync_error = write_atomic(
             &*self.files,
-            &object_path(&database, &create.name.name),
+            &new_path,
             &format_create_view(&metadata, None, Layout::MultiLine),
         )?;
         let mut original = create.clone();
@@ -2051,11 +2070,14 @@ impl AtomicCatalog {
         original.name.name = create.name.name.clone();
         def.sql = format_create_materialized_view(&original, None, Layout::OneLine);
         let file_text = format_mv_metadata_file(&metadata, &def.definer);
-        let sync_error = write_atomic(
-            &*self.files,
-            &object_path(&database, &create.name.name),
-            &file_text,
-        )?;
+        let new_path = object_path(&database, &create.name.name);
+        if let Some(old) = existing_mv
+            && old.name != create.name.name
+        {
+            let old_path = object_path(&database, &old.name);
+            let _ = self.files.rename(&old_path, &new_path);
+        }
+        let sync_error = write_atomic(&*self.files, &new_path, &file_text)?;
         let replaced = existing_mv.cloned();
         let new_target_table = def.target_table.clone();
         let new_target_uuid = def.target_table_uuid;
@@ -2762,10 +2784,64 @@ impl AtomicCatalog {
                     meta_sql,
                 });
             }
+            struct PreparedSequenceMove {
+                old_key: (DatabaseId, String),
+                new_key: (DatabaseId, String),
+                seq: SequenceDef,
+                meta_sql: String,
+            }
+            let mut prepared_sequences: Vec<PreparedSequenceMove> = Vec::new();
+            if from_db != to_db {
+                for (seq_key, seq) in snapshot.state.sequences.iter() {
+                    if seq.owned_by_table_uuid == Some(renamed_uuid) && seq_key.0 == from_db {
+                        let new_key = (to_db, seq.name.to_ascii_lowercase());
+                        if snapshot.state.sequences.contains_key(&new_key) {
+                            return Err(Error::new(
+                                ErrorCode::ObjectAlreadyExists,
+                                format!(
+                                    "Cannot rename table to {to_database}.{to}: owned sequence {} already exists in database {to_database}",
+                                    seq.name
+                                ),
+                            ));
+                        }
+                        let seq_ast = seq.to_create_ast(None, false, true);
+                        let meta_sql = format_create_sequence(&seq_ast, Layout::MultiLine);
+                        prepared_sequences.push(PreparedSequenceMove {
+                            old_key: seq_key.clone(),
+                            new_key,
+                            seq: (**seq).clone(),
+                            meta_sql,
+                        });
+                    }
+                }
+            }
             let mut sync_error = self.rename_metadata(
                 &object_path(&from_database, &entry.table.name),
                 &object_path(&to_database, to),
             )?;
+            // Write updated owned sequence files in `to_db` before removing old copies in `from_db`.
+            if !prepared_sequences.is_empty() {
+                let _ = self
+                    .files
+                    .create_dir(&format!("{}/sequences", db_dir(&to_database)));
+                let old_seq_dir = format!("{}/sequences", db_dir(&from_database));
+                for item in &prepared_sequences {
+                    let err = write_atomic(
+                        &*self.files,
+                        &sequence_path(&to_database, &item.seq.name),
+                        &item.meta_sql,
+                    )?;
+                    if sync_error.is_none() {
+                        sync_error = err;
+                    }
+                    let _ = self
+                        .files
+                        .remove_file(&sequence_path(&from_database, &item.seq.name));
+                }
+                if sync_error.is_none() {
+                    sync_error = self.files.sync_dir(&old_seq_dir).err();
+                }
+            }
             // Write updated trigger files before removing old cross-DB copies so a crash or
             // write failure never destroys the only durable copy of a trigger.
             if !prepared_triggers.is_empty() && from_db != to_db {
@@ -2928,6 +3004,12 @@ impl AtomicCatalog {
                     state.materialized_views.insert(key, Arc::new(mv));
                 }
                 state.rebuild_mv_index();
+            }
+            if !prepared_sequences.is_empty() {
+                for item in prepared_sequences {
+                    state.sequences.remove(&item.old_key);
+                    state.sequences.insert(item.new_key, Arc::new(item.seq));
+                }
             }
             if !prepared_triggers.is_empty() {
                 for item in prepared_triggers {
@@ -3440,12 +3522,14 @@ impl AtomicCatalog {
         let definition = TriggerDef::from_create_ast(create, uuid, db, table_uuid, table_name);
         let meta_sql = definition.metadata_sql(Some(&database))?;
         let path = trigger_path(&database, &definition.name);
-        let sync_error = write_atomic(&*self.files, &path, &meta_sql)?;
         if let Some(prev) = &existing
             && prev.name != definition.name
         {
-            let _ = self.files.remove_file(&trigger_path(&database, &prev.name));
+            let _ = self
+                .files
+                .rename(&trigger_path(&database, &prev.name), &path);
         }
+        let sync_error = write_atomic(&*self.files, &path, &meta_sql)?;
         {
             let mut state = self
                 .shared
@@ -3583,14 +3667,14 @@ impl AtomicCatalog {
         let definition = ProcedureDef::from_create_ast(create, uuid, db);
         let meta_sql = definition.metadata_sql(Some(&database))?;
         let path = procedure_path(&database, &definition.name);
-        let sync_error = write_atomic(&*self.files, &path, &meta_sql)?;
         if let Some(prev) = &existing
             && prev.name != definition.name
         {
             let _ = self
                 .files
-                .remove_file(&procedure_path(&database, &prev.name));
+                .rename(&procedure_path(&database, &prev.name), &path);
         }
+        let sync_error = write_atomic(&*self.files, &path, &meta_sql)?;
         {
             let mut state = self
                 .shared
@@ -4227,6 +4311,18 @@ impl AtomicCatalog {
                 format!(
                     "Materialized view {} depends on a table in this database",
                     mv.name
+                ),
+            ));
+        }
+        if let Some(seq) = snapshot.sequences_in(db)?.into_iter().find(|seq| {
+            seq.owned_by_table_uuid
+                .is_some_and(|owner| !removed.contains(&owner))
+        }) {
+            return Err(Error::new(
+                ErrorCode::DependentObjectsExist,
+                format!(
+                    "Sequence {} in this database is owned by a table in another database",
+                    seq.name
                 ),
             ));
         }
@@ -4890,6 +4986,9 @@ impl ColumnTypes<'_> {
                     constraint.kind,
                     coordinator_sql::ColumnConstraintKind::Null
                         | coordinator_sql::ColumnConstraintKind::NotNull
+                        | coordinator_sql::ColumnConstraintKind::Default(
+                            coordinator_sql::DefaultValue::Literal(coordinator_sql::Literal::Null)
+                        )
                 )
             });
         }

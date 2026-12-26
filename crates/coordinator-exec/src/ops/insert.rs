@@ -468,7 +468,10 @@ impl InsertCursor<'_> {
                                 BeforeRowOutcome::Skip
                             )
                         {
-                            continue;
+                            return Err(Error::new(
+                                ErrorCode::UniqueViolation,
+                                "REPLACE cannot insert conflicting row because a BEFORE DELETE trigger skipped deleting the existing row",
+                            ));
                         }
                         if has_after_delete {
                             held.grow(row_bytes(&existing_row))?;

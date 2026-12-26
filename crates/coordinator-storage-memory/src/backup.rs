@@ -544,6 +544,12 @@ fn validate_block_schema_compat(table: &TableDef, block: &crate::block::BlockRef
     {
         if let Some(target_col) = table.columns.iter().find(|c| &c.name == name)
             && &target_col.data_type != ty
+            && coordinator_types::Caster::new(
+                ty,
+                &target_col.data_type,
+                coordinator_types::CastMode::Cast,
+            )
+            .is_err()
         {
             return Err(Error::new(
                 ErrorCode::BackupSchemaMismatch,

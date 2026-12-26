@@ -52,7 +52,7 @@ impl ClusterWorkerPool {
                                 guard.jobs.pop_front()
                             };
                             if let Some(job) = job {
-                                job();
+                                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
                             }
                         }
                     });

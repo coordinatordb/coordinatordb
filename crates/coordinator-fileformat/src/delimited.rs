@@ -425,14 +425,28 @@ impl PreviousByte for ValuesState {
 }
 
 fn heredoc_marker(row: &[u8]) -> Option<Vec<u8>> {
-    let mut end = row.len();
-    while end > 0 && (row[end - 1].is_ascii_alphanumeric() || row[end - 1] == b'_') {
-        end -= 1;
-    }
-    if end == 0 || row[end - 1] != b'$' || end == row.len() {
+    // `row` ends with the just-pushed `$`. Scan backwards across optional identifier tag bytes
+    // to locate the matching opening `$` of `$$` or `$tag$`.
+    let closing = row.len().checked_sub(1)?;
+    if row[closing] != b'$' {
         return None;
     }
-    Some(row[end - 1..].to_vec())
+    let mut start = closing;
+    while start > 0 && (row[start - 1].is_ascii_alphanumeric() || row[start - 1] == b'_') {
+        start -= 1;
+    }
+    if start == 0 || row[start - 1] != b'$' {
+        return None;
+    }
+    let opening = start - 1;
+    // Reject tags starting with a digit (e.g. `$1$`) or an opening `$` attached to an identifier.
+    if start < closing && row[start].is_ascii_digit() {
+        return None;
+    }
+    if opening > 0 && (row[opening - 1].is_ascii_alphanumeric() || row[opening - 1] == b'_') {
+        return None;
+    }
+    Some(row[opening..].to_vec())
 }
 
 fn csv_record(state: &mut CsvState) -> InputRecord {

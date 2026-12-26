@@ -623,6 +623,8 @@ impl MaterializedViewScheduler {
                 continue;
             }
             let mut guard = refresh_reg.claim_guard(uuid);
+            engine.session.pin_snapshot();
+            engine.refresh_snapshot();
             let started = std::time::Instant::now();
             match engine.refresh_materialized_view_claimed(db, &name, true, true) {
                 Ok(written_rows) => {
@@ -637,6 +639,7 @@ impl MaterializedViewScheduler {
             guard.disarm();
             engine.session.abort_statement();
             engine.session.end_statement();
+            engine.session.unpin_snapshot();
             let _ = engine.catalog.collect_dropped();
         }
     }

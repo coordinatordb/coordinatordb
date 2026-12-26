@@ -6,7 +6,7 @@
  */
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use coordinator_types::{Error, ErrorCode, Result};
@@ -49,6 +49,12 @@ impl LiveExtent {
 pub struct InodeBody {
     pub len: u64,
     pub extents: Vec<LiveExtent>,
+    /**
+     * Extents detached by `set_len` while concurrent readers may still hold
+     * lock-free snapshots (`ReadMode::Immutable`). Kept allocated until
+     * `open_handles` reaches zero, then moved to `ContainerState::deferred_frees`.
+     */
+    pub retired_extents: Vec<PhysExtent>,
     /** Whether `len` or committed `extents` changed since the last WAL record. */
     pub wal_dirty: bool,
 }
@@ -64,6 +70,11 @@ pub struct Inode {
     pub open_handles: AtomicU32,
     /** Active writable handles; when 0, `open_read` can take a lock-free snapshot. */
     pub write_handles: AtomicU32,
+    /**
+     * Monotonic epoch bumped whenever a write handle opens or truncates this inode,
+     * preventing ABA races in `open_read`'s lock-free immutable snapshot check.
+     */
+    pub write_epoch: AtomicU64,
 }
 
 impl Inode {
@@ -84,10 +95,12 @@ impl Inode {
             body: RwLock::new(InodeBody {
                 len,
                 extents: live,
+                retired_extents: Vec::new(),
                 wal_dirty: false,
             }),
             open_handles: AtomicU32::new(0),
             write_handles: AtomicU32::new(0),
+            write_epoch: AtomicU64::new(0),
         })
     }
 
@@ -219,6 +232,7 @@ impl FsTree {
                     out.push(ext.as_phys_extent());
                 }
             }
+            out.extend(body.retired_extents.iter().copied());
         }
         out
     }
@@ -577,12 +591,15 @@ impl FsTree {
             return Vec::new();
         }
         let slot = self.inodes.remove(&inode_id).expect("checked above");
-        let body = slot.inode.body.read().unwrap_or_else(|e| e.into_inner());
-        body.extents
+        let mut body = slot.inode.body.write().unwrap_or_else(|e| e.into_inner());
+        let mut freed: Vec<PhysExtent> = body
+            .extents
             .iter()
             .filter(|e| e.reserved_len > 0)
             .map(|e| e.as_phys_extent())
-            .collect()
+            .collect();
+        freed.append(&mut body.retired_extents);
+        freed
     }
 
     /** Apply a `SetFileData` WAL record during startup replay. */
@@ -612,12 +629,13 @@ impl FsTree {
             false
         };
         if remove && let Some(slot) = self.inodes.remove(&inode_id) {
-            let body = slot.inode.body.read().unwrap_or_else(|e| e.into_inner());
+            let mut body = slot.inode.body.write().unwrap_or_else(|e| e.into_inner());
             for ext in &body.extents {
                 if ext.reserved_len > 0 {
                     freed.push(ext.as_phys_extent());
                 }
             }
+            freed.append(&mut body.retired_extents);
         }
     }
 

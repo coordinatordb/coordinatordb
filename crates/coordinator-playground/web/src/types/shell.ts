@@ -25,6 +25,7 @@ export interface ShellFileHost {
   resume: () => void;
   canDrop: () => boolean;
   cols: () => number;
+  linkToken: string;
 }
 
 declare global {

@@ -1571,9 +1571,18 @@ impl PartSet {
                 && inputs
                     .iter()
                     .any(|input| inner.merge_pins.contains_key(&input.name));
+            // Never publish a merge combining inputs at different current mutation versions
+            // (which would stamp the output with the highest version and skip pending mutations
+            // on the lower-version input parts).
+            let merge_version_mismatch = work == Work::Merge && inputs.len() >= 2 && {
+                let first = inner.current_mutation(inputs[0].name);
+                inputs[1..]
+                    .iter()
+                    .any(|input| inner.current_mutation(input.name) != first)
+            };
             let mutation_there =
                 mutation.is_none_or(|number| inner.mutations.contains_key(&number));
-            if !inputs_active || merge_pinned || !mutation_there {
+            if !inputs_active || merge_pinned || merge_version_mismatch || !mutation_there {
                 return Ok((MergeOutcome::Stale, false));
             }
         }

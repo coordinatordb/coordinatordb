@@ -37,18 +37,52 @@ const TEXT_FIELD: &str = "_vs_text";
 const WRITER_MEMORY: usize = 32 << 20;
 
 const MAX_CACHED_TEXT_FILE_BYTES: usize = 8 << 20;
+/** Process-wide warm Tantivy file cache budget (reclaimed automatically on Drop). */
+const WARM_TEXT_BUDGET_BYTES: u64 = 64 << 20;
+static WARM_TEXT_USED: AtomicU64 = AtomicU64::new(0);
+
+fn try_reserve_warm_text(bytes: u64) -> bool {
+    if bytes == 0 {
+        return true;
+    }
+    let mut cur = WARM_TEXT_USED.load(AtomicOrdering::Relaxed);
+    loop {
+        if cur.saturating_add(bytes) > WARM_TEXT_BUDGET_BYTES {
+            return false;
+        }
+        match WARM_TEXT_USED.compare_exchange_weak(
+            cur,
+            cur + bytes,
+            AtomicOrdering::AcqRel,
+            AtomicOrdering::Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(actual) => cur = actual,
+        }
+    }
+}
 
 /**
  * `FileHandle` backed by a positioned [`StoreFile`] (`pread` over OS page cache),
  * automatically promoting hot Tantivy index files (`<= 8 MiB`, touched `>= 2` times)
- * to a zero-copy `OwnedBytes` slice cache so phrase & warm BM25 queries incur zero
- * syscalls and zero allocations while cold rare-term queries read only needed slices.
+ * to a zero-copy `OwnedBytes` slice cache under a strict process-wide 64 MiB cap so
+ * phrase & warm BM25 queries incur zero syscalls without unbounded RSS growth.
  */
 struct StoreFileHandle {
     file: Arc<dyn StoreFile>,
     len: usize,
     reads: AtomicU32,
     cached: OnceLock<OwnedBytes>,
+    cached_bytes: AtomicU64,
+}
+
+impl Drop for StoreFileHandle {
+    fn drop(&mut self) {
+        let claimed = *self.cached_bytes.get_mut();
+        if claimed > 0 {
+            WARM_TEXT_USED.fetch_sub(claimed, AtomicOrdering::Relaxed);
+        }
+    }
 }
 
 impl std::fmt::Debug for StoreFileHandle {
@@ -78,15 +112,21 @@ impl FileHandle for StoreFileHandle {
             self.len <= MAX_CACHED_TEXT_FILE_BYTES
                 && (hits >= 4 || len.saturating_mul(2) >= self.len)
         };
-        if promote {
+        if promote && try_reserve_warm_text(self.len as u64) {
             let mut full_buf = vec![0u8; self.len];
-            if self.len > 0 {
-                self.file
-                    .read_exact_at(&mut full_buf, 0)
-                    .map_err(|e| io::Error::other(e.to_string()))?;
+            if self.len > 0
+                && let Err(e) = self.file.read_exact_at(&mut full_buf, 0)
+            {
+                WARM_TEXT_USED.fetch_sub(self.len as u64, AtomicOrdering::Relaxed);
+                return Err(io::Error::other(e.to_string()));
             }
             let owned = OwnedBytes::new(full_buf);
-            let _ = self.cached.set(owned.clone());
+            if self.cached.set(owned.clone()).is_ok() {
+                self.cached_bytes
+                    .store(self.len as u64, AtomicOrdering::Release);
+            } else {
+                WARM_TEXT_USED.fetch_sub(self.len as u64, AtomicOrdering::Relaxed);
+            }
             return Ok(owned.slice(range));
         }
         let mut buf = vec![0u8; len];
@@ -212,6 +252,7 @@ impl Directory for FileStoreDirectory {
             len,
             reads: AtomicU32::new(0),
             cached: OnceLock::new(),
+            cached_bytes: AtomicU64::new(0),
         });
         self.handles
             .lock()

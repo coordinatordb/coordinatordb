@@ -887,6 +887,7 @@ pub fn infer_schema(
         config.max_record_bytes,
     );
     let mut columns: InputSchema = Vec::new();
+    let mut initialized = false;
     let mut rows = 0usize;
     let mut preview_bytes = 0usize;
     let mut eof = false;
@@ -903,10 +904,20 @@ pub fn infer_schema(
             let Some(row) = row else {
                 break;
             };
-            if columns.is_empty() {
+            if !initialized {
                 columns = (0..row.len())
                     .map(|index| InputColumn::new(format!("c{}", index + 1), DataType::Nothing))
                     .collect();
+                initialized = true;
+            } else if row.len() != columns.len() {
+                return Err(Error::new(
+                    ErrorCode::ColumnCountMismatch,
+                    format!(
+                        "message_pack row has {} columns, expected {}",
+                        row.len(),
+                        columns.len()
+                    ),
+                ));
             }
             for (column, value) in columns.iter_mut().zip(&row) {
                 let candidate = infer_pack(value, 1)?;

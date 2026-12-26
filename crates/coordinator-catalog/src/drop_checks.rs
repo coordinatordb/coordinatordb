@@ -2,7 +2,19 @@ use coordinator_sql::{Expr, FrameBound, FunctionArgs, InRhs, OverClause, WindowF
 
 pub fn expr_references_column(expr: &Expr, col: &str) -> bool {
     match expr {
-        Expr::Column { name, .. } => name.eq_ignore_ascii_case(col),
+        Expr::Column {
+            schema,
+            table,
+            name,
+        } => {
+            name.eq_ignore_ascii_case(col)
+                || table.as_deref().is_some_and(|t| {
+                    t.eq_ignore_ascii_case(col) || format!("{t}.{name}").eq_ignore_ascii_case(col)
+                })
+                || schema
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(col))
+        }
         Expr::Literal(_) | Expr::Param(_) | Expr::Default => false,
         Expr::Unary { expr, .. } | Expr::Lambda { body: expr, .. } => {
             expr_references_column(expr, col)
@@ -56,8 +68,13 @@ pub fn expr_references_column(expr: &Expr, col: &str) -> bool {
             expr_references_column(expr, col)
                 || match rhs {
                     InRhs::List(list) => list.iter().any(|e| expr_references_column(e, col)),
-                    InRhs::Table { args, .. } => {
-                        args.iter().any(|e| expr_references_column(e, col))
+                    InRhs::Table { name, args } => {
+                        name.name.eq_ignore_ascii_case(col)
+                            || name
+                                .schema
+                                .as_deref()
+                                .is_some_and(|s| s.eq_ignore_ascii_case(col))
+                            || args.iter().any(|e| expr_references_column(e, col))
                     }
                     // `IN (SELECT …)`: fail closed — a subquery we do not walk is treated
                     // as possibly referencing `col`, blocking the drop (see doc above).

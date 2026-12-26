@@ -275,10 +275,12 @@ impl InferredKind {
             OwnedCell::Bool(_) => Self::Bool,
             OwnedCell::Int(_) => Self::Int64,
             OwnedCell::Float(v) => {
+                // `i64::MIN as f64` is exact (-2^63), whereas `i64::MAX as f64` rounds up to
+                // +2^63, which does not fit in `i64`; use strict `<` for the upper bound.
                 if v.is_finite()
                     && v.fract() == 0.0
                     && *v >= i64::MIN as f64
-                    && *v <= i64::MAX as f64
+                    && *v < i64::MAX as f64
                 {
                     Self::Int64
                 } else {
@@ -739,19 +741,35 @@ fn produce_xlsx_batches(
         }
         last_emitted_row = Some(row_idx);
 
+        if !row_cells.is_sorted_by_key(|(c, _)| *c) {
+            row_cells.sort_by_key(|(c, _)| *c);
+        }
         // Emit full schema width; unprojected columns receive cheap defaults without cell parsing.
         let mut row: Row = Vec::with_capacity(schema.len());
+        let mut cell_pos = 0usize;
         for (col_idx, column) in schema.iter().enumerate() {
             if !included[col_idx] {
                 row.push(default_values[col_idx].clone());
                 continue;
             }
-            let target_col = origin.saturating_add(col_idx as u32);
-            let cell = row_cells
-                .iter()
-                .find(|(c, _)| *c == target_col)
-                .map(|(_, cell)| cell)
-                .unwrap_or(&OwnedCell::Empty);
+            let cell = match u32::try_from(col_idx)
+                .ok()
+                .and_then(|offset| origin.checked_add(offset))
+            {
+                Some(target_col) => {
+                    while cell_pos < row_cells.len() && row_cells[cell_pos].0 < target_col {
+                        cell_pos += 1;
+                    }
+                    if cell_pos < row_cells.len() && row_cells[cell_pos].0 == target_col {
+                        let found = &row_cells[cell_pos].1;
+                        cell_pos += 1;
+                        found
+                    } else {
+                        &OwnedCell::Empty
+                    }
+                }
+                None => &OwnedCell::Empty,
+            };
             row.push(convert_cell(cell, &column.data_type)?);
         }
         row_cells.clear();
@@ -853,7 +871,7 @@ fn convert_cell(cell: &OwnedCell, target: &DataType) -> Result<Value> {
             ) && v.is_finite()
                 && v.fract() == 0.0
                 && *v >= i64::MIN as f64
-                && *v <= i64::MAX as f64
+                && *v < i64::MAX as f64
             {
                 let caster = Caster::new(&DataType::Int64, inner, CastMode::Cast)?;
                 caster.cast(Value::Int64(*v as i64))?
@@ -956,6 +974,19 @@ mod tests {
         assert_eq!(
             CellRange::parse_a1("123").unwrap_err().error_code(),
             ErrorCode::InvalidArgument
+        );
+    }
+
+    #[test]
+    fn float_two_pow_63_is_not_truncated_as_i64() {
+        let two_pow_63 = (1u64 << 63) as f64;
+        assert_eq!(
+            InferredKind::from_cell(&OwnedCell::Float(two_pow_63)),
+            InferredKind::Float64
+        );
+        assert_eq!(
+            convert_cell(&OwnedCell::Float(two_pow_63), &DataType::UInt64).unwrap(),
+            Value::UInt64(1u64 << 63)
         );
     }
 }

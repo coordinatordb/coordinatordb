@@ -74,7 +74,8 @@ pub(super) fn build<'e>(
         JoinType::Inner => false,
         _ => return Ok(None),
     };
-    if join.on.is_some()
+    if a.phase != coordinator_plan::AggregatePhase::Single
+        || join.on.is_some()
         || a.having.is_some()
         || !a.grouping_sets.is_empty()
         || a.totals_set_id.is_some()

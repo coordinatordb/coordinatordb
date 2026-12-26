@@ -376,12 +376,22 @@ pub(crate) type FormattedInsertPrefix = (usize, usize, String, usize, usize);
 pub(crate) fn formatted_insert_prefix(sql: &str) -> Result<Option<FormattedInsertPrefix>> {
     let mut lexer = Lexer::new(sql);
     let mut previous: Option<Token> = None;
+    let mut paren_depth: usize = 0;
     loop {
         let token = lexer.next_token(previous.as_ref())?;
         match &token.kind {
             TokenKind::Eof | TokenKind::Semicolon => return Ok(None),
             TokenKind::Keyword(Keyword::Insert) if previous.is_none() => {}
-            TokenKind::Keyword(Keyword::Values) => {
+            TokenKind::LParen => {
+                paren_depth += 1;
+            }
+            TokenKind::RParen => {
+                paren_depth = paren_depth.saturating_sub(1);
+            }
+            TokenKind::Keyword(Keyword::Select | Keyword::With) if paren_depth == 0 => {
+                return Ok(None);
+            }
+            TokenKind::Keyword(Keyword::Values) if paren_depth == 0 => {
                 // `INSERT INTO t DEFAULT VALUES ...` is not a raw formatted payload.
                 if matches!(
                     previous.as_ref().map(|t| &t.kind),
@@ -459,7 +469,18 @@ pub(crate) fn formatted_insert_prefix(sql: &str) -> Result<Option<FormattedInser
                     consumed,
                 )));
             }
-            TokenKind::Ident if token.text(sql).eq_ignore_ascii_case("format") => {
+            TokenKind::Ident
+                if paren_depth == 0
+                    && token.text(sql).eq_ignore_ascii_case("format")
+                    && !matches!(
+                        previous.as_ref().map(|t| &t.kind),
+                        Some(
+                            TokenKind::Keyword(
+                                Keyword::Insert | Keyword::Into | Keyword::Table | Keyword::As
+                            ) | TokenKind::Dot
+                        )
+                    ) =>
+            {
                 let format_start = token.start;
                 let name = lexer.next_token(previous.as_ref())?;
                 if !matches!(name.kind, TokenKind::Ident | TokenKind::Keyword(_)) {

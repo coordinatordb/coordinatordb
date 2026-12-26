@@ -128,6 +128,8 @@ pub struct CatalogTxOverlay {
     pub(crate) touched_procedures: HashSet<(DatabaseId, String)>,
     /** Newly created sequence UUIDs staged inside this uncommitted transaction. */
     pub(crate) created_sequences: Vec<u128>,
+    /** Deferred `CHANGE SEQUENCE` state mutations applied only upon `COMMIT`. */
+    pub(crate) changed_sequences: Vec<(String, SequenceDef, Option<i128>)>,
     /** Database names created or dropped by this tx. */
     pub(crate) touched_db_names: HashSet<String>,
     /** User-defined function names created or dropped by this tx. */
@@ -142,6 +144,7 @@ pub struct CatalogSavepoint {
     staged_uuids_len: usize,
     created_tables_len: usize,
     created_sequences_len: usize,
+    changed_sequences_len: usize,
     altered_tables_len: usize,
     dropped_objects_len: usize,
     replication_ddls_len: usize,
@@ -161,6 +164,11 @@ impl CatalogTxOverlay {
     /** Whether this transaction has staged any persistent catalog DDL. */
     pub fn is_dirty(&self) -> bool {
         self.dirty
+    }
+
+    /** Whether this transaction recorded any pre-existing tables touched by DML/DDL. */
+    pub fn has_checked_tables(&self) -> bool {
+        !self.checked_tables.is_empty()
     }
 
     /** Base catalog version captured when the transaction started. */
@@ -215,6 +223,7 @@ impl CatalogTxOverlay {
             staged_uuids_len: self.staged_uuids.len(),
             created_tables_len: self.created_tables.len(),
             created_sequences_len: self.created_sequences.len(),
+            changed_sequences_len: self.changed_sequences.len(),
             altered_tables_len: self.altered_tables.len(),
             dropped_objects_len: self.dropped_objects.len(),
             replication_ddls_len: self.replication_ddls.len(),
@@ -469,6 +478,9 @@ pub struct PreparedCatalogTx {
     new_state: Arc<State>,
     file_ops: Vec<CatalogFileOp>,
     retire_drops: Vec<(u128, String, u64, String, bool)>,
+    changed_sequences: Vec<(String, SequenceDef, Option<i128>)>,
+    abandoned_created_tables: Vec<(u128, String, bool)>,
+    abandoned_created_sequences: Vec<u128>,
     staged_uuids: Vec<u128>,
     sync_wait_uuids: Vec<u128>,
 }
@@ -506,6 +518,7 @@ impl AtomicCatalog {
             staged_uuids: Vec::new(),
             created_tables: Vec::new(),
             created_sequences: Vec::new(),
+            changed_sequences: Vec::new(),
             altered_tables: Vec::new(),
             dropped_objects: Vec::new(),
             replication_ddls: Vec::new(),
@@ -529,6 +542,8 @@ impl AtomicCatalog {
         uuid: u128,
     ) -> Result<()> {
         self.validate_new_uuid(snapshot, uuid)?;
+        let live = self.plain_snapshot();
+        self.validate_new_uuid(&live, uuid)?;
         let mut staged = self
             .shared
             .staged_uuids
@@ -582,6 +597,7 @@ impl AtomicCatalog {
         let released: Vec<u128> = overlay.staged_uuids.drain(sp.staged_uuids_len..).collect();
         self.release_staged_uuids(&released);
         overlay.tx_state = Arc::clone(&sp.tx_state);
+        overlay.changed_sequences.truncate(sp.changed_sequences_len);
         overlay.altered_tables.truncate(sp.altered_tables_len);
         overlay.dropped_objects.truncate(sp.dropped_objects_len);
         overlay.replication_ddls.truncate(sp.replication_ddls_len);
@@ -1472,15 +1488,12 @@ impl AtomicCatalog {
             };
         };
         let (updated, restart) = existing.apply_change(change)?;
-        SequenceStateStore::of(&*self.files).apply_change(
-            Some(&*self.files),
-            Some(&database),
-            &updated,
-            restart,
-        )?;
         Arc::make_mut(&mut overlay.tx_state)
             .sequences
             .insert(key.clone(), Arc::new(updated.clone()));
+        overlay
+            .changed_sequences
+            .push((database, updated.clone(), restart));
         overlay.touched_databases.insert(db);
         overlay.touched_sequences.insert(key);
         overlay.dirty = true;
@@ -2155,6 +2168,35 @@ impl AtomicCatalog {
                 }
                 state.rebuild_mv_index();
             }
+            if from_db != to_db {
+                let owned_seq_keys: Vec<_> = state
+                    .sequences
+                    .iter()
+                    .filter(|(k, seq)| {
+                        k.0 == from_db && seq.owned_by_table_uuid == Some(renamed_uuid)
+                    })
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for seq_key in owned_seq_keys {
+                    let Some(seq) = state.sequences.get(&seq_key).cloned() else {
+                        continue;
+                    };
+                    let new_key = (to_db, seq.name.to_ascii_lowercase());
+                    if state.sequences.contains_key(&new_key) {
+                        return Err(Error::new(
+                            ErrorCode::ObjectAlreadyExists,
+                            format!(
+                                "Cannot rename table to {to_database}.{to}: owned sequence {} already exists in database {to_database}",
+                                seq.name
+                            ),
+                        ));
+                    }
+                    state.sequences.remove(&seq_key);
+                    state.sequences.insert(new_key.clone(), seq);
+                    overlay.touched_sequences.insert(seq_key);
+                    overlay.touched_sequences.insert(new_key);
+                }
+            }
             let trigger_keys: Vec<_> = state
                 .triggers
                 .iter()
@@ -2382,10 +2424,104 @@ impl AtomicCatalog {
                 crate::constraints::check_mv_target_available(&final_snapshot, drop_obj.uuid)?;
             }
         }
+        // Re-validate dictionary sources, materialized view targets, and triggers against
+        // `final_snapshot` so concurrent `DROP TABLE`/`RENAME TABLE` never leaves dangling metadata.
+        for dict in new_state.dictionaries.values() {
+            let Some((src_db, src_entry)) = new_state.tables.by_uuid(dict.source_uuid) else {
+                return Err(Error::new(
+                    ErrorCode::TransactionConflict,
+                    format!(
+                        "Transaction conflicted with a concurrent DROP TABLE on dictionary {} source",
+                        dict.name
+                    ),
+                ));
+            };
+            let src_db_name = new_state
+                .database_ids
+                .get(&src_db)
+                .map(|&i| new_state.databases[i].name.as_str());
+            if !src_entry.table.name.eq_ignore_ascii_case(&dict.source.name)
+                || dict
+                    .source
+                    .schema
+                    .as_deref()
+                    .is_some_and(|s| Some(s) != src_db_name)
+            {
+                return Err(Error::new(
+                    ErrorCode::TransactionConflict,
+                    format!(
+                        "Transaction conflicted with a concurrent RENAME TABLE on dictionary {} source",
+                        dict.name
+                    ),
+                ));
+            }
+        }
+        for mv in new_state.materialized_views.values() {
+            let Some((tgt_db, tgt_entry)) = new_state.tables.by_uuid(mv.target_table_uuid) else {
+                return Err(Error::new(
+                    ErrorCode::TransactionConflict,
+                    format!(
+                        "Transaction conflicted with a concurrent DROP TABLE on materialized view {} target",
+                        mv.name
+                    ),
+                ));
+            };
+            if tgt_db != mv.target_db
+                || !tgt_entry.table.name.eq_ignore_ascii_case(&mv.target_table)
+            {
+                return Err(Error::new(
+                    ErrorCode::TransactionConflict,
+                    format!(
+                        "Transaction conflicted with a concurrent RENAME TABLE on materialized view {} target",
+                        mv.name
+                    ),
+                ));
+            }
+        }
+        for trig in new_state.triggers.values() {
+            let Some((t_db, t_entry)) = new_state.tables.by_uuid(trig.table_uuid) else {
+                return Err(Error::new(
+                    ErrorCode::TransactionConflict,
+                    format!(
+                        "Transaction conflicted with a concurrent DROP TABLE on trigger {} target",
+                        trig.name
+                    ),
+                ));
+            };
+            if t_db != trig.db || !t_entry.table.name.eq_ignore_ascii_case(&trig.table_name) {
+                return Err(Error::new(
+                    ErrorCode::TransactionConflict,
+                    format!(
+                        "Transaction conflicted with a concurrent RENAME TABLE on trigger {} target",
+                        trig.name
+                    ),
+                ));
+            }
+        }
 
         // Compute deterministic, idempotent file operations transitioning `live.state` -> `new_state`.
         let (file_ops, retire_drops, sync_wait_uuids) =
             self.diff_catalog_files(&live.state, &new_state, overlay)?;
+
+        let abandoned_created_tables = overlay
+            .created_tables
+            .iter()
+            .filter(|t| new_state.tables.by_uuid(t.uuid).is_none())
+            .map(|t| (t.uuid, t.engine.clone(), t.own_files))
+            .collect();
+        let after_seq_uuids: HashSet<u128> = new_state.sequences.values().map(|s| s.uuid).collect();
+        let abandoned_created_sequences = overlay
+            .created_sequences
+            .iter()
+            .copied()
+            .filter(|u| !after_seq_uuids.contains(u))
+            .collect();
+        let changed_sequences = overlay
+            .changed_sequences
+            .iter()
+            .filter(|(_, def, _)| after_seq_uuids.contains(&def.uuid))
+            .cloned()
+            .collect();
 
         let intent_path = tx_catalog_intent_path(tx_id);
         let payload = encode_catalog_intent(tx_id, &file_ops);
@@ -2407,27 +2543,103 @@ impl AtomicCatalog {
             new_state,
             file_ops,
             retire_drops,
+            changed_sequences,
+            abandoned_created_tables,
+            abandoned_created_sequences,
             staged_uuids: overlay.staged_uuids.clone(),
             sync_wait_uuids,
         })
     }
 
     /**
-     * Phase 3 of two-phase transactional DDL commit: apply prepared metadata files
-     * idempotently, swap `Shared.state` (incrementing `version`), retire dropped objects,
-     * and remove `tx_catalog_<tx_id>.pending`.
+     * Verify that every pre-existing table touched by DML in `overlay` still exists at its
+     * exact base `metadata_revision`, database, and table name (caller must hold `lock_ddl()`).
+     *
+     * # Errors
+     *
+     * Returns `TRANSACTION_CONFLICT` if any touched table was concurrently altered, renamed,
+     * or dropped.
      */
-    pub fn publish_tx_catalog(&self, prepared: PreparedCatalogTx) -> Result<()> {
-        apply_file_ops_idempotent(&*self.files, &prepared.file_ops)?;
-        {
-            let mut state = self
-                .shared
-                .state
-                .write()
-                .unwrap_or_else(PoisonError::into_inner);
-            let mut next = (*prepared.new_state).clone();
-            next.version = state.version + 1;
-            *state = Arc::new(next);
+    pub fn check_tx_dml_conflicts(&self, overlay: &CatalogTxOverlay) -> Result<()> {
+        if overlay.checked_tables.is_empty() {
+            return Ok(());
+        }
+        let live = self.plain_snapshot();
+        if live.state.version == overlay.base_version {
+            return Ok(());
+        }
+        for (&uuid, &expected_rev) in &overlay.checked_tables {
+            let Some((live_db, live_entry)) = live.state.tables.by_uuid(uuid) else {
+                return Err(Error::new(
+                    ErrorCode::TransactionConflict,
+                    "Transaction conflicted with a concurrent DROP TABLE",
+                ));
+            };
+            let base_loc = overlay
+                .base_state
+                .tables
+                .by_uuid(uuid)
+                .map(|(db, e)| (db, e.table.name.to_ascii_lowercase()));
+            if live_entry.table.storage.metadata_revision != expected_rev
+                || base_loc != Some((live_db, live_entry.table.name.to_ascii_lowercase()))
+            {
+                return Err(Error::new(
+                    ErrorCode::TransactionConflict,
+                    format!(
+                        "Transaction conflicted with a concurrent DDL change on table {}",
+                        live_entry.table.name
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /**
+     * Phase 3a of two-phase transactional DDL commit: apply prepared metadata files
+     * idempotently on disk (must run outside the zero-I/O `ram_publish` critical section).
+     */
+    pub fn apply_tx_catalog_files(&self, prepared: &PreparedCatalogTx) -> Result<()> {
+        apply_file_ops_idempotent(&*self.files, &prepared.file_ops)
+    }
+
+    /**
+     * Phase 3b of two-phase transactional DDL commit: infallibly swap `Shared.state` in RAM
+     * (incrementing `version`) under `ram_publish` with zero disk I/O.
+     */
+    pub fn publish_tx_catalog_ram(&self, prepared: &PreparedCatalogTx) {
+        let mut state = self
+            .shared
+            .state
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut next = (*prepared.new_state).clone();
+        next.version = state.version + 1;
+        *state = Arc::new(next);
+    }
+
+    /**
+     * Phase 3c of two-phase transactional DDL commit: retire dropped objects, remove the
+     * pending catalog intent file, and release staged UUIDs after `ram_publish`.
+     */
+    pub fn finish_tx_catalog(&self, prepared: PreparedCatalogTx) {
+        let seq_store = SequenceStateStore::of(&*self.files);
+        for (db, updated, restart) in &prepared.changed_sequences {
+            let _ = seq_store.apply_change(Some(&*self.files), Some(db), updated, *restart);
+        }
+        for (uuid, engine, own_files) in &prepared.abandoned_created_tables {
+            self.binder.table_gone(&*self.files, *uuid, engine);
+            if *own_files {
+                let _ = self
+                    .files
+                    .remove_after_readers(vec![table_data_path(*uuid)]);
+            }
+        }
+        for &seq_uuid in &prepared.abandoned_created_sequences {
+            seq_store.remove(seq_uuid, Some(&*self.files));
+            let _ = self
+                .files
+                .remove_after_readers(vec![table_data_path(seq_uuid)]);
         }
         for (uuid, marker, due, engine, is_table) in &prepared.retire_drops {
             if *is_table {
@@ -2439,6 +2651,17 @@ impl AtomicCatalog {
         let _ = self.files.sync_dir("");
         self.release_staged_uuids(&prepared.staged_uuids);
         let _ = prepared.tx_id;
+    }
+
+    /**
+     * Phase 3 of two-phase transactional DDL commit: apply prepared metadata files
+     * idempotently, swap `Shared.state` (incrementing `version`), retire dropped objects,
+     * and remove `tx_catalog_<tx_id>.pending`.
+     */
+    pub fn publish_tx_catalog(&self, prepared: PreparedCatalogTx) -> Result<()> {
+        self.apply_tx_catalog_files(&prepared)?;
+        self.publish_tx_catalog_ram(&prepared);
+        self.finish_tx_catalog(prepared);
         Ok(())
     }
 
@@ -2511,6 +2734,14 @@ impl AtomicCatalog {
         overlay: &CatalogTxOverlay,
     ) -> Result<Arc<State>> {
         // 1. Every pre-existing table touched by DML/DDL must retain its exact revision & location.
+        for &uuid in &overlay.staged_uuids {
+            if self.validate_new_uuid(live, uuid).is_err() {
+                return Err(Error::new(
+                    ErrorCode::TransactionConflict,
+                    "Transaction conflicted with a concurrent object using the same UUID",
+                ));
+            }
+        }
         for (&uuid, &expected_rev) in &overlay.checked_tables {
             let Some((live_db, live_entry)) = live.state.tables.by_uuid(uuid) else {
                 return Err(Error::new(

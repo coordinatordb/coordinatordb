@@ -61,6 +61,9 @@ fn ranked_limit<'a>(
     let Some(RowBound::Known(RowCount::Head(n))) = limit else {
         return Ok(None);
     };
+    if *n == 0 {
+        return Ok(None);
+    }
     let skip = match offset {
         None => 0,
         Some(RowBound::Known(RowCount::Head(n))) => *n,
@@ -1253,6 +1256,9 @@ impl Best {
         Ok(())
     }
     fn offer(&mut self, item: Candidate) -> Result<()> {
+        if self.retain == 0 {
+            return Ok(());
+        }
         let bytes = item.bytes();
         let allow = |size| {
             if let Some((limit, overflow)) = &self.budget
@@ -1639,6 +1645,9 @@ impl RankVisitor for Best {
             }
             return bound.len() < self.order.len() || address < worst_address;
         }
+        if self.retain == 0 {
+            return false;
+        }
         if self.heap.len() < self.retain {
             return true;
         }
@@ -1884,6 +1893,9 @@ impl RankVisitor for Best {
                 part,
                 row: first + visible.source_row(kept.source_row(row)) as u64,
             };
+            if self.retain == 0 {
+                break;
+            }
             if self.heap.len() == self.retain {
                 let worst = self.heap.peek().unwrap();
                 let cmp = match &dense {

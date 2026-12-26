@@ -10,7 +10,7 @@
  */
 
 use std::collections::VecDeque;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
@@ -408,6 +408,35 @@ fn run_archive_producer(
     }
 }
 
+struct CancelReader<R> {
+    inner: R,
+    cancel: Arc<AtomicBool>,
+}
+
+impl<R: Read> Read for CancelReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "archive read cancelled",
+            ));
+        }
+        self.inner.read(buf)
+    }
+}
+
+impl<R: Seek> Seek for CancelReader<R> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "archive read cancelled",
+            ));
+        }
+        self.inner.seek(pos)
+    }
+}
+
 fn ensure_random_access(
     access: InputAccess,
     options: &ArchiveOpenOptions,
@@ -530,12 +559,16 @@ fn stream_reader_to_member(
             Ok(0) => return Ok(true),
             Ok(read) => {
                 if !pipe.push(Ok(scratch[..read].to_vec())) {
-                    // Consumer dropped this member early (e.g. schema preview or LIMIT) or
-                    // `ArchiveStream` was dropped.
-                    return Ok(false);
+                    // Stop the archive only if `ArchiveStream` itself was cancelled; when a
+                    // single member's reader closed early (e.g. Arrow IPC EOS marker or
+                    // trailing bytes), continue advancing to any remaining matched members.
+                    return Ok(!cancel.load(Ordering::Acquire));
                 }
             }
             Err(error) => {
+                if cancel.load(Ordering::Acquire) {
+                    return Ok(false);
+                }
                 let err = io_to_decompress_error(error);
                 let _ = pipe.push(Err(err));
                 return Ok(false);
@@ -553,8 +586,14 @@ fn produce_tar(
     tx: &SyncSender<Result<ArchiveMember>>,
 ) -> Result<()> {
     let raw_reader: Box<dyn Read + Send> = match access {
-        InputAccess::Sequential(r) => r,
-        InputAccess::RandomAccess(r) => Box::new(r),
+        InputAccess::Sequential(r) => Box::new(CancelReader {
+            inner: r,
+            cancel: Arc::clone(cancel),
+        }),
+        InputAccess::RandomAccess(r) => Box::new(CancelReader {
+            inner: r,
+            cancel: Arc::clone(cancel),
+        }),
     };
     let compression = match spec.kind {
         ArchiveKind::Tar => Compression::None,
@@ -573,13 +612,17 @@ fn produce_tar(
 
     let mut matched_count: usize = 0;
     for entry_result in entries {
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.load(Ordering::Acquire) {
             return Ok(());
         }
-        let mut entry = entry_result.map_err(|error| {
-            let err = io_to_decompress_error(error);
-            err.with_context(format!("Cannot read TAR archive '{}'", spec.outer))
-        })?;
+        let mut entry = match entry_result {
+            Ok(entry) => entry,
+            Err(_) if cancel.load(Ordering::Acquire) => return Ok(()),
+            Err(error) => {
+                let err = io_to_decompress_error(error);
+                return Err(err.with_context(format!("Cannot read TAR archive '{}'", spec.outer)));
+            }
+        };
         if !entry.header().entry_type().is_file() {
             continue;
         }
@@ -620,7 +663,10 @@ fn produce_zip(
     active_pipe: &Arc<Mutex<Option<Arc<ChunkPipe>>>>,
     tx: &SyncSender<Result<ArchiveMember>>,
 ) -> Result<()> {
-    let seekable = ensure_random_access(access, options, cancel)?;
+    let seekable = CancelReader {
+        inner: ensure_random_access(access, options, cancel)?,
+        cancel: Arc::clone(cancel),
+    };
     let mut archive = zip::ZipArchive::new(seekable).map_err(|error| {
         Error::new(
             ErrorCode::CannotDecompress,
@@ -693,7 +739,10 @@ fn produce_sevenz(
     active_pipe: &Arc<Mutex<Option<Arc<ChunkPipe>>>>,
     tx: &SyncSender<Result<ArchiveMember>>,
 ) -> Result<()> {
-    let seekable = ensure_random_access(access, options, cancel)?;
+    let seekable = CancelReader {
+        inner: ensure_random_access(access, options, cancel)?,
+        cancel: Arc::clone(cancel),
+    };
     let mut reader = SevenZReader::new_with_memory_limit(
         seekable,
         Password::empty(),
@@ -756,6 +805,9 @@ fn produce_sevenz(
 
     if let Some(error) = callback_error {
         return Err(error);
+    }
+    if cancel.load(Ordering::Acquire) {
+        return Ok(());
     }
     run_result.map_err(|error| {
         Error::new(
@@ -1044,5 +1096,49 @@ mod tests {
                 ("p2.csv".to_owned(), "2\n".to_owned())
             ]
         );
+    }
+
+    #[test]
+    fn early_member_reader_drop_still_yields_subsequent_members() {
+        let large_payload = vec![b'a'; STREAM_CHUNK_BYTES * 8];
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            for (name, payload) in [
+                ("first.csv", large_payload.as_slice()),
+                ("second.csv", b"ok\n".as_slice()),
+            ] {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(payload.len() as u64);
+                header.set_cksum();
+                builder.append_data(&mut header, name, payload).unwrap();
+            }
+            builder.finish().unwrap();
+        }
+        let spec = parse_archive_spec("data.tar :: *.csv").unwrap().unwrap();
+        let mut stream = ArchiveStream::open(
+            InputAccess::Sequential(Box::new(Cursor::new(tar_bytes))),
+            spec,
+            ArchiveOpenOptions::default(),
+        )
+        .unwrap();
+
+        let first = stream.next_member().unwrap().unwrap();
+        assert_eq!(first.name, "first.csv");
+        let mut first_reader = first.access.into_sequential().unwrap();
+        let mut prefix = [0u8; 4];
+        first_reader.read_exact(&mut prefix).unwrap();
+        drop(first_reader);
+
+        let second = stream.next_member().unwrap().unwrap();
+        assert_eq!(second.name, "second.csv");
+        let mut body = String::new();
+        second
+            .access
+            .into_sequential()
+            .unwrap()
+            .read_to_string(&mut body)
+            .unwrap();
+        assert_eq!(body, "ok\n");
     }
 }

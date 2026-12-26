@@ -46,13 +46,26 @@ struct Group {
 }
 
 impl Group {
+    /** Invalidate `path` and any hard-linked paths sharing the same pre-mutation blob index. */
+    fn invalidate_snapshot_for(&mut self, path: &str) {
+        let shared_idx = self
+            .snapshots
+            .iter()
+            .find(|(p, _)| p == path)
+            .map(|&(_, idx)| idx);
+        match shared_idx {
+            Some(idx) => self.snapshots.retain(|(p, i)| p != path && *i != idx),
+            None => self.snapshots.retain(|(p, _)| p != path),
+        }
+    }
+
     fn record(&mut self, operation: Operation) {
         if let Operation::SetLen(path, _) = &operation
             && self.created.contains(path)
         {
             // File length changed after creation; invalidate any earlier pre-close snapshot
-            // so the final post-truncate bytes are captured instead.
-            self.snapshots.retain(|(p, _)| p != path);
+            // (including hard-link aliases sharing the same blob) so post-truncate bytes are captured.
+            self.invalidate_snapshot_for(path);
             return;
         }
         match &operation {
@@ -126,6 +139,7 @@ pub struct RecoveryJournal {
     root: Option<PathBuf>,
     next: AtomicU64,
     commit_order: AtomicU64,
+    last_committed_ns: AtomicU64,
     groups: Mutex<HashMap<u64, Group>>,
 }
 
@@ -135,6 +149,7 @@ impl Default for RecoveryJournal {
             root: None,
             next: AtomicU64::new(1),
             commit_order: AtomicU64::new(1),
+            last_committed_ns: AtomicU64::new(0),
             groups: Mutex::new(HashMap::new()),
         }
     }
@@ -169,7 +184,26 @@ impl RecoveryJournal {
             root,
             next: AtomicU64::new(next.unwrap_or(1)),
             commit_order: AtomicU64::new(commit_order),
+            last_committed_ns: AtomicU64::new(0),
             groups: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /** Return a monotonically non-decreasing Unix timestamp in ns so NTP steps never invert replay order. */
+    fn monotonic_now_ns(&self) -> u64 {
+        let wall = now_ns();
+        let mut prev = self.last_committed_ns.load(Ordering::Relaxed);
+        loop {
+            let candidate = wall.max(prev);
+            match self.last_committed_ns.compare_exchange_weak(
+                prev,
+                candidate,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return candidate,
+                Err(actual) => prev = actual,
+            }
         }
     }
 
@@ -275,7 +309,7 @@ impl RecoveryJournal {
         let snapshots = group.snapshots;
         let mut manifest = Vec::new();
         manifest.extend_from_slice(MAGIC);
-        put_u64(&mut manifest, now_ns());
+        put_u64(&mut manifest, self.monotonic_now_ns());
         put_u64(&mut manifest, commit_order);
         put_u32(&mut manifest, group.operations.len() as u32);
         for operation in &group.operations {
@@ -286,12 +320,23 @@ impl RecoveryJournal {
             put_u32(&mut manifest, *index);
             put_string(&mut manifest, path);
         }
+        if sync {
+            // Sync every snapshot blob file before syncing the directory and manifest:
+            // POSIX directory fsync does not flush file payloads inside `blobs/`.
+            let mut synced_blobs = BTreeSet::new();
+            for (_, index) in &snapshots {
+                if synced_blobs.insert(*index) {
+                    let blob = std::fs::File::open(blobs.join(index.to_string()))?;
+                    blob.sync_all()?;
+                }
+            }
+            sync_directory(&blobs)?;
+        }
         let manifest_path = temporary.join("manifest");
         let mut file = std::fs::File::create(&manifest_path)?;
         file.write_all(&manifest)?;
         if sync {
             file.sync_all()?;
-            sync_directory(&blobs)?;
             sync_directory(&temporary)?;
         }
         std::fs::rename(&temporary, &final_dir)?;
@@ -321,9 +366,9 @@ impl RecoveryJournal {
         let mut groups = self.groups.lock().unwrap_or_else(PoisonError::into_inner);
         let group = groups.entry(id).or_default();
         if group.created.contains(path) {
-            // If an earlier handle already snapshotted this newly created file, invalidate
-            // that stale snapshot so the post-write content is captured on close or commit.
-            group.snapshots.retain(|(p, _)| p != path);
+            // If an earlier handle already snapshotted this newly created file (or a hard link
+            // sharing its blob), invalidate that stale snapshot so post-write content is captured.
+            group.invalidate_snapshot_for(path);
             return;
         }
         group.record(Operation::Write(path.to_string(), offset, data.to_vec()));
@@ -619,13 +664,15 @@ pub fn restore_groups(
     };
     let mut selected = Vec::new();
     for directory in directories {
-        let bytes = std::fs::read(directory.join("manifest"))?;
-        if bytes.len() as u64 > MAX_GROUP_BYTES {
+        let manifest_path = directory.join("manifest");
+        let manifest_len = std::fs::metadata(&manifest_path)?.len();
+        if manifest_len > MAX_GROUP_BYTES {
             return Err(Error::new(
                 ErrorCode::FormatError,
                 format!("Recovery manifest {} is too large", directory.display()),
             ));
         }
+        let bytes = std::fs::read(&manifest_path)?;
         let mut reader = Reader::new(&bytes);
         if reader.take(8)? != MAGIC {
             return Err(Error::new(

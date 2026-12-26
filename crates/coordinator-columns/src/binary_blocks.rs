@@ -437,6 +437,7 @@ impl BinaryBlockDecoder {
                     return Ok(());
                 }
                 let mut input = self.buffer.as_slice();
+                let mem_before = self.memory.bytes();
                 match read_column_with_budget(
                     &data_type,
                     rows,
@@ -447,9 +448,15 @@ impl BinaryBlockDecoder {
                 ) {
                     Ok(()) => self.buffer.len() - input.len(),
                     Err(error) if error.error_code() == ErrorCode::AttemptToReadAfterEof => {
+                        self.memory
+                            .shrink(self.memory.bytes().saturating_sub(mem_before));
                         return self.incomplete(finish, error);
                     }
-                    Err(error) => return Err(error),
+                    Err(error) => {
+                        self.memory
+                            .shrink(self.memory.bytes().saturating_sub(mem_before));
+                        return Err(error);
+                    }
                 }
             };
             if rows != 0 {

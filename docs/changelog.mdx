@@ -36,6 +36,19 @@ All notable changes to CoordinatorDB are documented on this page. The format is 
     - Replaced `Float64` prefix-sum subtraction in wide sliding `ROWS` `sum`/`avg` windows with a subtraction-free sliding queue so `NaN` and `±Inf` never poison later rows
     - Fixed `NaN`-only `min`/`max` results, `NULLS FIRST`/`NULLS LAST` ordering on `Float` window keys, negative `lag`/`lead` offsets, peer-group `u32` counter overflow, and deterministic scan-order tie-breaking across parallel workers
     - Ensured window fast paths verify block-cursor support up front and track memory reservations and cancellation deadlines consistently across parallel workers and set operations
+    - Fixed a panic on `ORDER BY ... LIMIT 0` in ranked top-N scans
+  - **Network, SSRF, Prometheus, and Playground protections:**
+    - Added connect-time DNS IP validation and disabled automatic redirects for `url()` and inline `S3`/`R2` connections while failing closed on DNS lookup errors
+    - Bounded concurrent Prometheus `/metrics` scrapes and open TCP connections and capped Playground terminal WebSocket message sizes
+    - Moved Playground file listing, finalization, deletion, and download open calls off async worker threads and prevented stale pending-import cleanup from deleting newly re-uploaded files
+    - Hardened Playground OSC-8 terminal links with per-session tokens and fixed `EXPLAIN` queries ending with `--` comments
+  - **Storage engines, cluster consensus, replication, and codecs:**
+    - Separated distributed read handles from local writable handles in `StorageSession` and bounded `RuntimeFilter` byte-key memory usage
+    - Fixed `Memory` storage MVCC snapshot ordering, explicit-transaction snapshot tracking, search-cache ABA collisions, and capped-table eviction
+    - Fixed `VectorStore` column-rename mutation capture, schema-rewrite compaction races, and binary index/graph size-overflow checks
+    - Closed 2-node Raft split-brain bootstrap, preserved `CHANGE TABLE` schema evolution across metastore snapshots, fixed distributed transaction `INSERT ... SELECT` deadlocks, and gated shard-parallel `INSERT INTO FUNCTION s3Cluster`/`r2Cluster` exports to simple single-table scans
+    - Deferred online replication bootstrap publication until full SHA-256 verification and avoided repeated re-bootstrap loops when starting replication with existing tables
+    - Blocked chained block-decompression expansion bombs, removed unchecked Arrow IPC validation skips, hardened Protobuf schema import confinement, and fixed SQL postfix depth limits and dollar-quoted secret redaction
 </Update>
 
 <Update label="December 25, 2026" description="v0.1.35" tags={["SQL", "Storage", "Cluster", "Operations"]}>

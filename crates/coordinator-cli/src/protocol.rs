@@ -2227,8 +2227,16 @@ pub async fn read_frame_with_limit_async(
         let error = Error::new(ErrorCode::ProtocolError, frame_too_large(max_message));
         return Err(io::Error::new(io::ErrorKind::InvalidData, error));
     }
-    let mut payload = vec![0u8; length];
-    reader.read_exact(&mut payload).await?;
+    // Grow `payload` incrementally in bounded chunks so a stalled peer sending only a
+    // 4-byte length prefix cannot pin `max_message` bytes of heap memory per connection.
+    const FRAME_READ_CHUNK: usize = 64 * 1024;
+    let mut payload = Vec::with_capacity(length.min(FRAME_READ_CHUNK));
+    while payload.len() < length {
+        let step = (length - payload.len()).min(FRAME_READ_CHUNK);
+        let start = payload.len();
+        payload.resize(start + step, 0);
+        reader.read_exact(&mut payload[start..start + step]).await?;
+    }
     Ok(Some(payload))
 }
 
@@ -2255,8 +2263,14 @@ pub fn read_frame_with_limit(
         let error = Error::new(ErrorCode::ProtocolError, frame_too_large(max_message));
         return Err(io::Error::new(io::ErrorKind::InvalidData, error));
     }
-    let mut payload = vec![0; length];
-    reader.read_exact(&mut payload)?;
+    const FRAME_READ_CHUNK: usize = 64 * 1024;
+    let mut payload = Vec::with_capacity(length.min(FRAME_READ_CHUNK));
+    while payload.len() < length {
+        let step = (length - payload.len()).min(FRAME_READ_CHUNK);
+        let start = payload.len();
+        payload.resize(start + step, 0);
+        reader.read_exact(&mut payload[start..start + step])?;
+    }
     Ok(Some(payload))
 }
 

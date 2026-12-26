@@ -19,6 +19,29 @@ use std::sync::Arc;
 
 use crate::engine::SqlEngine;
 
+/** Return statement-level `SETTINGS (...)` clauses attached directly to `stmt`. */
+pub(crate) fn statement_own_settings(stmt: &Statement) -> &[Setting] {
+    match stmt {
+        Statement::Select(select) => &select.settings[..],
+        Statement::Insert(insert) => &insert.settings[..],
+        Statement::Explain {
+            statement: inner, ..
+        } => match inner.as_ref() {
+            Statement::Select(select) => &select.settings[..],
+            Statement::Insert(insert) => &insert.settings[..],
+            Statement::Update(update) => &update.settings[..],
+            Statement::Delete(delete) => &delete.settings[..],
+            Statement::Merge(merge) => &merge.settings[..],
+            _ => &[],
+        },
+        Statement::ChangeTable(alter) => &alter.settings[..],
+        Statement::Update(update) => &update.settings[..],
+        Statement::Delete(delete) => &delete.settings[..],
+        Statement::Merge(merge) => &merge.settings[..],
+        _ => &[],
+    }
+}
+
 /** The literal domain accepted by one query setting. */
 #[derive(Clone, Copy)]
 pub enum QuerySettingKind {
@@ -454,12 +477,16 @@ impl SqlEngine {
                 .get::<coordinator_files::RecoveryJournal>();
             let complete = ran.is_err() || !deferred;
             if complete {
-                if status.recovery_dirty()
-                    && let Err(error) =
-                        journal.commit(self.session.files(), group, status.recovery_sync())
-                    && ran.is_ok()
-                {
-                    ran = Err(error);
+                if status.recovery_dirty() {
+                    if ran.is_ok() {
+                        if let Err(error) =
+                            journal.commit(self.session.files(), group, status.recovery_sync())
+                        {
+                            ran = Err(error);
+                        }
+                    } else {
+                        journal.abort(group);
+                    }
                 }
                 status.set_recovery_group(0);
             }
@@ -502,25 +529,7 @@ impl SqlEngine {
         source: &str,
         request: &[Setting],
     ) -> Result<StatementSettings> {
-        let own = match stmt {
-            Statement::Select(select) => &select.settings[..],
-            Statement::Insert(insert) => &insert.settings[..],
-            Statement::Explain {
-                statement: inner, ..
-            } => match inner.as_ref() {
-                Statement::Select(select) => &select.settings[..],
-                Statement::Insert(insert) => &insert.settings[..],
-                Statement::Update(update) => &update.settings[..],
-                Statement::Delete(delete) => &delete.settings[..],
-                Statement::Merge(merge) => &merge.settings[..],
-                _ => &[],
-            },
-            Statement::ChangeTable(alter) => &alter.settings[..],
-            Statement::Update(update) => &update.settings[..],
-            Statement::Delete(delete) => &delete.settings[..],
-            Statement::Merge(merge) => &merge.settings[..],
-            _ => &[],
-        };
+        let own = statement_own_settings(stmt);
         let session = self.rt.query_settings().clone();
         if !own.is_empty() {
             self.rt
@@ -565,7 +574,7 @@ impl SqlEngine {
             }
         }
         let resources = Arc::new(coordinator_functions::TableFunctionBindResources {
-            format_options: self.rt.query_settings().format_options.clone(),
+            format_options: self.statement_format_options(),
             spool_root: self.rt.temporary_root(),
             url: coordinator_functions::UrlConfig {
                 block_private_networks: self.block_private_url_networks,

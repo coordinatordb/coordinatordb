@@ -791,11 +791,41 @@ impl CatalogApplier {
                     );
                 }
             }
+            // Replay post-CREATE schema-evolution DDLs (such as `CHANGE TABLE`) that were
+            // pruned from `ddl_history` or preceded a `RENAME TABLE` (whose original name no
+            // longer exists in `ddl_history` replay).
+            for (ver, _alter_db, alter_sql) in &obj.alter_sqls {
+                if state.ddl_history_floor > 0
+                    && *ver >= state.ddl_history_floor
+                    && *ver >= obj.renamed_at_version
+                {
+                    continue;
+                }
+                let effective_sql = rewrite_alter_target_if_renamed(alter_sql, &obj.db, &obj.name);
+                if let Err(err) = self.context.apply_replicated_ddl(&obj.db, &effective_sql) {
+                    if is_transient_ddl_error(&err) {
+                        *self.state.lock().unwrap_or_else(PoisonError::into_inner) =
+                            CatalogApplierState::Failed {
+                                version: *ver,
+                                reason: err.message().to_owned(),
+                            };
+                        return Err(err);
+                    }
+                    META_LOG.write(
+                        crate::log::Level::Warning,
+                        None,
+                        format_args!(
+                            "Snapshot catalog reconciliation skipped alter v{ver} on {}.{}: {err}",
+                            obj.db, obj.name
+                        ),
+                    );
+                }
+            }
         }
         Ok(())
     }
 
-    fn wait_applied_for_proposer(&self, target: u64, timeout: Duration) -> Result<(), Error> {
+    fn wait_applied(&self, target: u64, timeout: Duration) -> Result<(), Error> {
         if self.applied_version() < target {
             let deadline = Instant::now() + timeout;
             let (lock, cvar) = &self.notify;
@@ -818,6 +848,11 @@ impl CatalogApplier {
                 guard = next;
             }
         }
+        Ok(())
+    }
+
+    fn wait_applied_for_proposer(&self, target: u64, timeout: Duration) -> Result<(), Error> {
+        self.wait_applied(target, timeout)?;
         let errs = self
             .recent_errors
             .lock()
@@ -936,6 +971,21 @@ struct PreparedDdl {
     op: DdlOp,
     snapshot_create_sql: Option<String>,
     rename_to: Option<(String, String)>,
+}
+
+fn rewrite_alter_target_if_renamed(alter_sql: &str, db: &str, name: &str) -> String {
+    if let Ok(parsed) = parse(alter_sql)
+        && let Some(Statement::ChangeTable(mut ct)) = parsed.statements.into_iter().next()
+    {
+        ct.name = QualifiedName {
+            schema: Some(db.to_owned()),
+            name: name.to_owned(),
+        };
+        if let Some(formatted) = format_statement(&Statement::ChangeTable(ct), Layout::OneLine) {
+            return formatted;
+        }
+    }
+    alter_sql.to_owned()
 }
 
 fn resolve_qualified(name: &QualifiedName, current_db: &str) -> (String, String) {
@@ -1261,7 +1311,7 @@ pub(crate) struct MetastoreHost {
     cluster_config: ClusterConfig,
     runtime_handle: Handle,
     context: Arc<ServerContext>,
-    coordinator: Option<Arc<NodeCoordinator>>,
+    coordinator: Option<std::sync::Weak<NodeCoordinator>>,
     replication: Option<Arc<ReplicationService>>,
     shutdown: Arc<AtomicBool>,
 }
@@ -1318,7 +1368,7 @@ impl MetastoreHost {
             cluster_config: cluster_config.clone(),
             runtime_handle: runtime_handle.clone(),
             context: Arc::clone(&context),
-            coordinator: coordinator.clone(),
+            coordinator: coordinator.as_ref().map(Arc::downgrade),
             replication,
             shutdown: Arc::new(AtomicBool::new(false)),
         });
@@ -1378,13 +1428,36 @@ impl MetastoreHost {
         Ok(out)
     }
 
-    /** Gracefully stop background tasks and the OpenRaft node. */
+    /** Gracefully stop background tasks and the OpenRaft node (non-blocking, safe in `Drop`). */
     pub(crate) fn shutdown(&self) {
-        self.shutdown.store(true, Ordering::Release);
+        if self.shutdown.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.detach_hooks();
         let svc = Arc::clone(&self.service);
         self.runtime_handle.spawn(async move {
             svc.shutdown().await;
         });
+    }
+
+    /** Gracefully stop background tasks and await OpenRaft shutdown before dropping the runtime. */
+    pub(crate) fn shutdown_blocking(&self) {
+        if self.shutdown.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.detach_hooks();
+        let svc = Arc::clone(&self.service);
+        self.runtime_handle.block_on(async move {
+            svc.shutdown().await;
+        });
+    }
+
+    fn detach_hooks(&self) {
+        if let Some(coord) = self.coordinator.as_ref().and_then(std::sync::Weak::upgrade) {
+            coord.set_metastore_bridge(None);
+        }
+        self.context.set_metastore_source(None);
+        self.context.set_metastore_admin(None);
     }
 
     async fn run_state_watcher(self: Arc<Self>) {
@@ -1496,7 +1569,7 @@ impl MetastoreHost {
             });
         }
 
-        if let Some(coord) = &self.coordinator {
+        if let Some(coord) = self.coordinator.as_ref().and_then(std::sync::Weak::upgrade) {
             coord.topology().apply_metastore_update(
                 state.topology_version,
                 self_rec.shard_id.clone(),
@@ -1602,21 +1675,22 @@ impl MetastoreHost {
             if self.shutdown.load(Ordering::Acquire) {
                 break;
             }
-            let (local_shard_id, default_role) = if let Some(coord) = &self.coordinator {
-                let snap = coord.topology().snapshot();
-                (snap.local_shard_id.clone(), snap.self_config.role)
-            } else {
-                let shard = match self.cluster_config.self_node.role {
-                    NodeRoleKind::Primary => self.cluster_config.self_node.id.clone(),
-                    NodeRoleKind::Replica => self
-                        .cluster_config
-                        .self_node
-                        .replica_of
-                        .clone()
-                        .unwrap_or_else(|| self.cluster_config.self_node.id.clone()),
+            let (local_shard_id, default_role) =
+                if let Some(coord) = self.coordinator.as_ref().and_then(std::sync::Weak::upgrade) {
+                    let snap = coord.topology().snapshot();
+                    (snap.local_shard_id.clone(), snap.self_config.role)
+                } else {
+                    let shard = match self.cluster_config.self_node.role {
+                        NodeRoleKind::Primary => self.cluster_config.self_node.id.clone(),
+                        NodeRoleKind::Replica => self
+                            .cluster_config
+                            .self_node
+                            .replica_of
+                            .clone()
+                            .unwrap_or_else(|| self.cluster_config.self_node.id.clone()),
+                    };
+                    (shard, self.cluster_config.self_node.role)
                 };
-                (shard, self.cluster_config.self_node.role)
-            };
             let (role, epoch, applied_lsn, is_fenced) = if let Some(repl) = &self.replication {
                 let (readonly, epoch, lsn, _, state_str) = repl.local_status_metrics();
                 (
@@ -1719,8 +1793,7 @@ impl MetastoreBridge for MetastoreHost {
         let state = self.service.state();
         let applied = self.applier.catch_up(&state)?;
         self.service.set_applied_catalog_version(applied);
-        self.applier
-            .wait_applied_for_proposer(target_version, timeout)?;
+        self.applier.wait_applied(target_version, timeout)?;
         Ok(())
     }
 

@@ -13,15 +13,15 @@ use std::sync::atomic::Ordering;
 
 use coordinator_catalog::{IndexDef, TableDef};
 use coordinator_storage::{
-    ColumnSizes, DataCommand, DataProgram, EngineState, MaintenanceBudget, MaintenanceTask,
-    MutationBody, NewMutation, OwnedTextScan, OwnedVectorScan, PartInfo, PartSizes, ReadCtx,
-    RowLocator, RowUpdate, ScanCursor, ScanMorsels, ScanRequest, StatsRequest, StorageTable,
-    TableStats, TtlPartInfo, VectorScanMorsels, WriteCtx,
+    ColumnCommand, ColumnSizes, DataCommand, DataProgram, EngineState, MaintenanceBudget,
+    MaintenanceTask, MutationBody, NewMutation, OwnedTextScan, OwnedVectorScan, PartInfo,
+    PartSizes, ReadCtx, RowLocator, RowUpdate, ScanCursor, ScanMorsels, ScanRequest, StatsRequest,
+    StorageTable, TableStats, TtlPartInfo, VectorScanMorsels, WriteCtx,
 };
 use coordinator_types::{Error, ErrorCode, Result, Row};
 
 use crate::ENGINE_NAME;
-use crate::compaction::{CompactTask, compact_all};
+use crate::compaction::{CompactTask, compact_all, rewrite_all_for_schema};
 use crate::scan::{CandidateProbe, SearchMorsels, SegmentRangeMorsels, SegmentsCursor};
 use crate::segment::build_segment;
 use crate::settings::Settings;
@@ -29,6 +29,8 @@ use crate::store::{SharedTable, VectorStoreRegistry, Version};
 
 /** Statement-scoped handle to one `VectorStore` table. */
 pub struct VectorStoreTable {
+    /** Immutable definition captured at open time so `def(&self)` needs zero `unsafe`. */
+    initial_def: TableDef,
     def: RefCell<TableDef>,
     settings: Cell<Settings>,
     shared: Arc<SharedTable>,
@@ -44,6 +46,8 @@ pub struct VectorStoreTable {
     staged_truncate: Cell<bool>,
     /** Pending mutation program staged via `add_mutation` / `commit_mutation`. */
     staged_mutation: RefCell<Option<Arc<DataProgram>>>,
+    /** Pending schema/index rewrite `(before_def, after_def, cmds)` staged via `add_mutation`. */
+    staged_schema_mutation: RefCell<Option<(TableDef, TableDef, Vec<ColumnCommand>)>>,
 }
 
 impl VectorStoreTable {
@@ -64,6 +68,7 @@ impl VectorStoreTable {
             .get::<VectorStoreRegistry>()
             .table(table.storage.table_id);
         Ok(Self {
+            initial_def: table.clone(),
             def: RefCell::new(table.clone()),
             settings: Cell::new(settings),
             shared,
@@ -73,6 +78,7 @@ impl VectorStoreTable {
             staged_updates: RefCell::new(Vec::new()),
             staged_truncate: Cell::new(false),
             staged_mutation: RefCell::new(None),
+            staged_schema_mutation: RefCell::new(None),
         })
     }
 
@@ -92,6 +98,7 @@ impl VectorStoreTable {
         self.staged_updates.borrow_mut().clear();
         self.staged_truncate.set(false);
         *self.staged_mutation.borrow_mut() = None;
+        *self.staged_schema_mutation.borrow_mut() = None;
     }
 
     /** Apply staged rows, deletes, updates, mutations, or truncate atomically. */
@@ -263,64 +270,114 @@ impl VectorStoreTable {
             }
         }
 
-        // Apply row deletes as per-segment Roaring tombstones.
+        // Validate every delete/update RowLocator BEFORE writing any tombstone or segment file.
+        // If compaction moved a segment or a concurrent writer already tombstoned a row,
+        // abort with `TRANSACTION_CONFLICT` to prevent lost deletes or duplicate rows.
+        let mut by_seg: HashMap<u64, Vec<u32>> = HashMap::new();
         if !deletes.is_empty() {
-            let mut by_seg: HashMap<u64, Vec<u32>> = HashMap::new();
+            let seg_by_id: HashMap<u64, &Arc<crate::segment::Segment>> =
+                next_segments.iter().map(|s| (s.meta.id, s)).collect();
             for loc in deletes {
-                by_seg
-                    .entry(loc.container)
-                    .or_default()
-                    .push(loc.row as u32);
+                let Some(seg) = seg_by_id.get(&loc.container) else {
+                    return Err(Error::new(
+                        ErrorCode::TransactionConflict,
+                        format!(
+                            "concurrent compaction or modification invalidated target segment {} in table {}",
+                            loc.container, table.name
+                        ),
+                    ));
+                };
+                let doc = u32::try_from(loc.row)
+                    .ok()
+                    .filter(|&d| d < seg.meta.row_count);
+                let Some(doc) = doc else {
+                    return Err(Error::new(
+                        ErrorCode::TransactionConflict,
+                        format!(
+                            "row locator ({}, {}) out of bounds in table {}",
+                            loc.container, loc.row, table.name
+                        ),
+                    ));
+                };
+                if seg.tombstones.contains(doc) {
+                    return Err(Error::new(
+                        ErrorCode::TransactionConflict,
+                        format!(
+                            "row ({}, {}) was already modified or deleted concurrently in table {}",
+                            loc.container, doc, table.name
+                        ),
+                    ));
+                }
+                by_seg.entry(loc.container).or_default().push(doc);
             }
-            for seg in &mut next_segments {
-                if let Some(docs) = by_seg.remove(&seg.meta.id) {
-                    let mut bm = (*seg.tombstones).clone();
-                    let before_len = bm.len();
-                    for d in docs {
-                        if d < seg.meta.row_count {
+        }
+
+        // Apply row deletes as per-segment Roaring tombstones, tracking newly written files for cleanup on error.
+        let mut written_tombs: Vec<String> = Vec::new();
+        let mut built_seg_dir: Option<String> = None;
+        let publish_result: Result<Arc<Version>> = (|| {
+            if !by_seg.is_empty() {
+                for seg in &mut next_segments {
+                    if let Some(docs) = by_seg.remove(&seg.meta.id) {
+                        let mut bm = (*seg.tombstones).clone();
+                        let before_len = bm.len();
+                        for d in docs {
                             bm.insert(d);
                         }
-                    }
-                    if bm.len() > before_len {
-                        let next_rev = seg.tomb_rev + 1;
-                        self.shared.write_tombstones(
-                            files.as_ref(),
-                            seg.meta.id,
-                            next_rev,
-                            &bm,
-                            settings.sync_on_insert,
-                        )?;
-                        let updated = seg.with_tombstones(&table, next_rev, Arc::new(bm))?;
-                        *seg = Arc::new(updated);
+                        if bm.len() > before_len {
+                            let next_rev = seg.tomb_rev + 1;
+                            self.shared.write_tombstones(
+                                files.as_ref(),
+                                seg.meta.id,
+                                next_rev,
+                                &bm,
+                                settings.sync_on_insert,
+                            )?;
+                            written_tombs.push(self.shared.tomb_path(seg.meta.id, next_rev));
+                            let updated = seg.with_tombstones(&table, next_rev, Arc::new(bm))?;
+                            *seg = Arc::new(updated);
+                        }
                     }
                 }
             }
-        }
 
-        // Flush any newly inserted or updated rows as a fresh immutable segment.
-        if !new_rows.is_empty() {
-            let seg_id = self.shared.alloc_seg_id();
-            let seg_dir = self.shared.seg_dir(seg_id);
-            let built = build_segment(
-                Arc::clone(&files),
-                seg_dir,
-                seg_id,
-                0,
-                &table,
-                settings,
-                &new_rows,
-            )?;
-            next_segments.push(built);
-        }
+            // Flush any newly inserted or updated rows as a fresh immutable segment.
+            if !new_rows.is_empty() {
+                let seg_id = self.shared.alloc_seg_id();
+                let seg_dir = self.shared.seg_dir(seg_id);
+                built_seg_dir = Some(seg_dir.clone());
+                let built = build_segment(
+                    Arc::clone(&files),
+                    seg_dir,
+                    seg_id,
+                    0,
+                    &table,
+                    settings,
+                    &new_rows,
+                )?;
+                next_segments.push(built);
+            }
 
-        let next = Version {
-            segments: next_segments,
-            next_seg_id: self.shared.high_water_seg_id().max(cur.next_seg_id),
-            generation: cur.generation + 1,
+            let next = Version {
+                segments: next_segments,
+                next_seg_id: self.shared.high_water_seg_id().max(cur.next_seg_id),
+                generation: cur.generation + 1,
+            };
+            self.shared
+                .publish(&files, next, Vec::new(), settings.sync_on_insert)
+        })();
+        let published = match publish_result {
+            Ok(published) => published,
+            Err(err) => {
+                if let Some(seg_dir) = built_seg_dir {
+                    let _ = files.remove_dir(&seg_dir);
+                }
+                for tomb in written_tombs {
+                    let _ = files.remove_file(&tomb);
+                }
+                return Err(err);
+            }
         };
-        let published = self
-            .shared
-            .publish(&files, next, Vec::new(), settings.sync_on_insert)?;
         *self.snapshot.borrow_mut() = Some(published);
         Ok(())
     }
@@ -328,9 +385,7 @@ impl VectorStoreTable {
 
 impl StorageTable for VectorStoreTable {
     fn def(&self) -> &TableDef {
-        // SAFETY: `def` is only mutated during exclusive DDL (`schema_changed` / `settings_changed`)
-        // when no concurrent read holds a `&TableDef` reference.
-        unsafe { &*self.def.as_ptr() }
+        &self.initial_def
     }
 
     fn supports_inline_candidate_filter(&self) -> bool {
@@ -488,6 +543,26 @@ impl StorageTable for VectorStoreTable {
 
     fn finish_statement(&self, ctx: &mut WriteCtx<'_>) -> Result<()> {
         self.commit_staged(ctx)
+    }
+
+    fn stage_statement(&self, _ctx: &mut WriteCtx<'_>) -> Result<()> {
+        self.clear_staged();
+        Err(Error::new(
+            ErrorCode::UnsupportedFeature,
+            format!(
+                "table engine {ENGINE_NAME} does not support writes inside explicit SQL transactions"
+            ),
+        ))
+    }
+
+    fn stage_truncate(&self, _ctx: ReadCtx<'_>) -> Result<()> {
+        self.clear_staged();
+        Err(Error::new(
+            ErrorCode::UnsupportedFeature,
+            format!(
+                "table engine {ENGINE_NAME} does not support TRUNCATE inside explicit SQL transactions"
+            ),
+        ))
     }
 
     fn rolled_back(&self, _ctx: ReadCtx<'_>) {
@@ -696,9 +771,9 @@ impl StorageTable for VectorStoreTable {
 
     fn add_mutation(
         &self,
-        ctx: ReadCtx<'_>,
+        _ctx: ReadCtx<'_>,
         mutation: NewMutation,
-        _after: Option<&TableDef>,
+        after: Option<&TableDef>,
     ) -> Result<u64> {
         let next_ver = self.shared.current().generation + 1;
         match mutation.body {
@@ -706,16 +781,17 @@ impl StorageTable for VectorStoreTable {
                 *self.staged_mutation.borrow_mut() = Some(program);
                 Ok(next_ver)
             }
-            MutationBody::Columns(_) | MutationBody::Index { .. } => {
-                // Re-compact existing segments so altered columns / newly added vector/text indexes materialize.
-                let table = self.def.borrow().clone();
-                let _ = compact_all(
-                    ctx.shared_files(),
-                    &self.shared,
-                    &table,
-                    self.settings.get(),
-                    None,
-                )?;
+            MutationBody::Columns(cmds) => {
+                let before_def = self.def.borrow().clone();
+                let target_def = after.cloned().unwrap_or_else(|| before_def.clone());
+                *self.staged_schema_mutation.borrow_mut() = Some((before_def, target_def, cmds));
+                Ok(next_ver)
+            }
+            MutationBody::Index { .. } => {
+                let before_def = self.def.borrow().clone();
+                let target_def = after.cloned().unwrap_or_else(|| before_def.clone());
+                *self.staged_schema_mutation.borrow_mut() =
+                    Some((before_def, target_def, Vec::new()));
                 Ok(next_ver)
             }
             MutationBody::Ttl(_) => Err(Error::new(
@@ -730,11 +806,25 @@ impl StorageTable for VectorStoreTable {
             let mut wctx = WriteCtx::new(ctx.shared_files());
             self.commit_staged(&mut wctx)?;
         }
+        if let Some((before_def, after_def, cmds)) = self.staged_schema_mutation.borrow_mut().take()
+        {
+            let _ = rewrite_all_for_schema(
+                ctx.shared_files(),
+                &self.shared,
+                &before_def,
+                &after_def,
+                &cmds,
+                self.settings.get(),
+            )?;
+            *self.def.borrow_mut() = after_def;
+            *self.snapshot.borrow_mut() = Some(self.shared.current());
+        }
         Ok(())
     }
 
     fn discard_mutation(&self, _ctx: ReadCtx<'_>, _version: u64) {
         *self.staged_mutation.borrow_mut() = None;
+        *self.staged_schema_mutation.borrow_mut() = None;
     }
 
     fn wait_mutation(&self, _ctx: ReadCtx<'_>, _version: u64) -> Result<()> {

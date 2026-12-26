@@ -870,9 +870,10 @@ impl ServerContext {
             }
         }
 
-        // Emit materialized views in dependency order before regular views (also topologically
-        // sorted by view-on-view references) so chained MVs and stacked views replay cleanly.
-        for (db_name, mv) in topo_sort_mvs(raw_mvs) {
+        // Jointly topologically sort materialized views and regular views by dependency order so
+        // MVs selecting from regular views, regular views selecting from MVs, chained MVs, and
+        // stacked views all replay cleanly in one pass.
+        for (db_name, mv) in raw_mvs {
             let mut ast = coordinator_catalog::parse_mv(mv)?;
             ast.name = coordinator_sql::QualifiedName {
                 schema: Some(db_name.clone()),
@@ -884,7 +885,12 @@ impl ServerContext {
             ast.inner_uuid = mv.owns_inner_table.then_some(mv.target_table_uuid);
             ast.populate = false;
             let sql = coordinator_sql::format_create_materialized_view(&ast, None, Layout::OneLine);
-            export.views.push((db_name, sql));
+            raw_views.push(RawViewEntry {
+                db: db_name,
+                name: mv.name.clone(),
+                deps: mv.dependencies.clone(),
+                sql,
+            });
         }
         export.views.extend(topo_sort_views(raw_views));
         export.views.extend(table_udfs);

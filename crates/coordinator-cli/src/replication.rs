@@ -890,12 +890,18 @@ impl ReplicationService {
                     self.context.apply_replicated_ddl(db, proc_sql)?;
                 }
 
+                let catalog_tables: std::collections::HashSet<u128> =
+                    catalog.tables.iter().map(|t| t.table_id).collect();
                 session.in_flight_bootstrap = Some(InFlightBootstrap {
                     shard_id: shard_id.to_owned(),
                     epoch,
                     snapshot_lsn,
+                    catalog_tables,
                     staged_parts: BTreeMap::new(),
+                    ready_parts: Vec::new(),
                     memory_buffers: BTreeMap::new(),
+                    ready_memory: Vec::new(),
+                    memory_buffered_bytes: 0,
                     hasher: Sha256::new(),
                     bytes: catalog_blob.len() as u64,
                 });
@@ -918,6 +924,12 @@ impl ReplicationService {
                         "received REQUEST_REPL_BOOTSTRAP_FILE without BOOTSTRAP_BEGIN",
                     ));
                 };
+                if !bs.catalog_tables.contains(&table_id) {
+                    return Err(Error::new(
+                        ErrorCode::ProtocolError,
+                        "bootstrap file references unknown table not in bootstrap catalog",
+                    ));
+                }
                 match kind {
                     BOOTSTRAP_KIND_MERGECOLUMNS => {
                         bs.hasher.update(data);
@@ -944,8 +956,12 @@ impl ReplicationService {
                         }
                         if finish_part {
                             bs.staged_parts.remove(&key);
-                            self.context
-                                .apply_replicated_part(table_id, &tmp_name, part_name, false)?;
+                            bs.ready_parts.push((
+                                table_id,
+                                tmp_name,
+                                part_name.to_owned(),
+                                full_stage_dir,
+                            ));
                         }
                         Ok(vec![STATUS_OK])
                     }
@@ -980,8 +996,12 @@ impl ReplicationService {
                         bs.bytes = bs.bytes.saturating_add(data.len() as u64);
                         if finish_part {
                             bs.staged_parts.remove(&key);
-                            self.context
-                                .apply_replicated_part(table_id, &tmp_name, part_name, false)?;
+                            bs.ready_parts.push((
+                                table_id,
+                                tmp_name,
+                                part_name.to_owned(),
+                                full_stage_dir,
+                            ));
                         }
                         Ok(vec![STATUS_OK, 1])
                     }
@@ -1008,9 +1028,31 @@ impl ReplicationService {
                                 ),
                             ));
                         }
+                        let existing_len = bs.memory_buffers.get(&table_id).map_or(0, Vec::len);
+                        let growth = end.saturating_sub(existing_len);
+                        let new_total =
+                            bs.memory_buffered_bytes
+                                .checked_add(growth)
+                                .ok_or_else(|| {
+                                    Error::new(
+                                        ErrorCode::ProtocolError,
+                                        "cumulative memory bootstrap size overflows",
+                                    )
+                                })?;
+                        if new_total > MAX_BOOTSTRAP_MEMORY_BYTES {
+                            return Err(Error::new(
+                                ErrorCode::ProtocolError,
+                                format!(
+                                    "cumulative memory bootstrap size {new_total} exceeds limit {MAX_BOOTSTRAP_MEMORY_BYTES}"
+                                ),
+                            ));
+                        }
                         let prealloc = usize::try_from(total_len)
                             .unwrap_or(MAX_BOOTSTRAP_MEMORY_PREALLOC)
-                            .min(MAX_BOOTSTRAP_MEMORY_PREALLOC);
+                            .min(MAX_BOOTSTRAP_MEMORY_PREALLOC)
+                            .min(
+                                MAX_BOOTSTRAP_MEMORY_BYTES.saturating_sub(bs.memory_buffered_bytes),
+                            );
                         bs.hasher.update(data);
                         bs.bytes = bs.bytes.saturating_add(data.len() as u64);
                         let buf = bs
@@ -1019,11 +1061,12 @@ impl ReplicationService {
                             .or_insert_with(|| Vec::with_capacity(prealloc));
                         if buf.len() < end {
                             buf.resize(end, 0);
+                            bs.memory_buffered_bytes = new_total;
                         }
                         buf[offset_usize..end].copy_from_slice(data);
                         if finish_part {
                             let bytes = bs.memory_buffers.remove(&table_id).unwrap_or_default();
-                            self.context.import_memory_snapshot(table_id, &bytes)?;
+                            bs.ready_memory.push((table_id, bytes));
                         }
                         Ok(vec![STATUS_OK])
                     }
@@ -1039,26 +1082,51 @@ impl ReplicationService {
                 snapshot_lsn,
                 sha256,
             } => {
-                let Some(bs) = session.in_flight_bootstrap.take() else {
+                let Some(mut bs) = session.in_flight_bootstrap.take() else {
                     return Err(Error::new(
                         ErrorCode::ProtocolError,
                         "received REQUEST_REPL_BOOTSTRAP_END without BOOTSTRAP_BEGIN",
                     ));
                 };
                 if bs.epoch != epoch || bs.snapshot_lsn != snapshot_lsn {
-                    cleanup_staged_dirs(self.context.files().as_ref(), &bs.staged_parts);
+                    cleanup_bootstrap_dirs(self.context.files().as_ref(), &bs);
                     return Err(Error::new(
                         ErrorCode::ProtocolError,
                         "REQUEST_REPL_BOOTSTRAP_END epoch/lsn mismatch",
                     ));
                 }
-                let actual: [u8; 32] = bs.hasher.finalize().into();
+                let actual: [u8; 32] = bs.hasher.clone().finalize().into();
                 if actual != sha256 {
-                    cleanup_staged_dirs(self.context.files().as_ref(), &bs.staged_parts);
+                    cleanup_bootstrap_dirs(self.context.files().as_ref(), &bs);
                     return Err(Error::new(
                         ErrorCode::ChecksumDoesntMatch,
                         "bootstrap snapshot SHA-256 mismatch",
                     ));
+                }
+                // Only publish staged parts and Memory snapshots AFTER the full stream SHA-256
+                // has been verified so corrupted snapshots are never exposed on the replica.
+                let ready_parts = std::mem::take(&mut bs.ready_parts);
+                let mut iter = ready_parts.into_iter();
+                while let Some((table_id, tmp_name, part_name, full_stage_dir)) = iter.next() {
+                    if let Err(err) = self
+                        .context
+                        .apply_replicated_part(table_id, &tmp_name, &part_name, false)
+                    {
+                        let files = self.context.files();
+                        let _ = files.remove_dir(&full_stage_dir);
+                        for (_, _, _, remaining_dir) in iter {
+                            let _ = files.remove_dir(&remaining_dir);
+                        }
+                        cleanup_bootstrap_dirs(files.as_ref(), &bs);
+                        return Err(err);
+                    }
+                }
+                let ready_memory = std::mem::take(&mut bs.ready_memory);
+                for (table_id, bytes) in ready_memory {
+                    if let Err(err) = self.context.import_memory_snapshot(table_id, &bytes) {
+                        cleanup_bootstrap_dirs(self.context.files().as_ref(), &bs);
+                        return Err(err);
+                    }
                 }
                 cleanup_staged_dirs(self.context.files().as_ref(), &bs.staged_parts);
                 store.reset_for_bootstrap(&bs.shard_id, epoch, snapshot_lsn)?;
@@ -1234,6 +1302,21 @@ impl ReplicationService {
             && head_lsn == 0
             && !self.context.export_bootstrap_catalog()?.tables.is_empty();
         let mut cursor_lsn = if reply.needs_bootstrap || has_preexisting_tables {
+            if has_preexisting_tables && log.head().1 == 0 {
+                // Advance the primary replication log to LSN >= 1 with a no-op checkpoint record
+                // before taking the bootstrap snapshot. Otherwise the replica would persist
+                // `applied_lsn = 0` and every subsequent reconnect before a new write would
+                // trigger a redundant full re-bootstrap loop.
+                log.append(
+                    ReplicationEntry::MergeColumnsParts {
+                        db: String::new(),
+                        table_id: 0,
+                        parts: Vec::new(),
+                        replace_range: None,
+                    },
+                    true,
+                )?;
+            }
             self.acks
                 .set_state(&endpoint.id, ReplicationState::Bootstrapping, "");
             let snap_lsn = self.run_online_bootstrap(&mut conn, endpoint, log)?;
@@ -1790,10 +1873,21 @@ struct InFlightBootstrap {
     shard_id: String,
     epoch: u64,
     snapshot_lsn: u64,
+    catalog_tables: std::collections::HashSet<u128>,
     staged_parts: BTreeMap<(u128, String), (String, String)>,
+    ready_parts: Vec<(u128, String, String, String)>,
     memory_buffers: BTreeMap<u128, Vec<u8>>,
+    ready_memory: Vec<(u128, Vec<u8>)>,
+    memory_buffered_bytes: usize,
     hasher: Sha256,
     bytes: u64,
+}
+
+fn cleanup_bootstrap_dirs(files: &dyn coordinator_files::FileStore, bs: &InFlightBootstrap) {
+    cleanup_staged_dirs(files, &bs.staged_parts);
+    for (_, _, _, full_dir) in &bs.ready_parts {
+        let _ = files.remove_dir(full_dir);
+    }
 }
 
 /** Per-TCP-connection staging state held by `server.rs` for `HELLO_FLAG_REPLICATION` sessions. */
@@ -1807,10 +1901,7 @@ impl ReplicationSessionState {
     pub(crate) fn clear_all(&mut self, context: &ServerContext) {
         self.clear_in_flight_entry(context);
         if let Some(bs) = self.in_flight_bootstrap.take() {
-            let files = context.files();
-            for (_, (_, full_dir)) in bs.staged_parts {
-                let _ = files.remove_dir(&full_dir);
-            }
+            cleanup_bootstrap_dirs(context.files().as_ref(), &bs);
         }
     }
 

@@ -109,6 +109,11 @@ impl Users {
         })
     }
 
+    /** Return whether `user` is an explicit administrator (`<admin>true</admin>`). */
+    pub(crate) fn is_admin(&self, user: &str) -> bool {
+        self.admins.contains(user)
+    }
+
     /** Return whether `user` is an administrator or holds the `<system>true</system>` privilege. */
     pub(crate) fn has_admin_or_system(&self, user: &str) -> bool {
         self.role_allows(user, Privilege::System, "system", "*", false)

@@ -457,7 +457,7 @@ impl SqlEngine {
         let _abandoned = self
             .catalog
             .rollback_tx_overlay_to(&mut tx.catalog_overlay, &sp.catalog);
-        self.retire_temp_tables_not_in(&sp.temporary);
+        self.retire_temp_objects_not_in(&self.temporary, &sp.temporary);
         self.temporary = sp.temporary;
         self.current = sp.current;
         self.current_name = sp.current_name;
@@ -544,7 +544,7 @@ impl SqlEngine {
         }
         let _ = tx_log.resolve_in_doubt_tx(&*files, prep.gtx_id, prep.tx_id, false, true);
         self.session.abort_tx();
-        self.retire_temp_tables_not_in(&prep.base_temporary);
+        self.retire_temp_objects_not_in(&self.temporary, &prep.base_temporary);
         self.temporary = prep.base_temporary;
         self.current = prep.base_current;
         self.current_name = prep.base_current_name;
@@ -558,7 +558,7 @@ impl SqlEngine {
     fn abort_taken_tx(&mut self, mut tx: Box<ActiveTx>) {
         self.session.abort_tx();
         let _ = self.catalog.abort_tx_overlay(&mut tx.catalog_overlay);
-        self.retire_temp_tables_not_in(&tx.base_temporary);
+        self.retire_temp_objects_not_in(&self.temporary, &tx.base_temporary);
         self.temporary = tx.base_temporary;
         self.current = tx.base_current;
         self.current_name = tx.base_current_name;
@@ -609,12 +609,14 @@ impl SqlEngine {
 
         let tx_id = tx.tx_id;
         let catalog_dirty = tx.catalog_overlay.is_dirty();
+        let has_checked_tables = tx.catalog_overlay.has_checked_tables();
         let dirty_engines = self.session.tx_dirty_engine_count();
 
         // Fast path: read-only / no-op transaction needs zero locks or I/O.
         if !catalog_dirty && dirty_engines == 0 {
             self.session.abort_tx();
             let _ = self.catalog.abort_tx_overlay(&mut tx.catalog_overlay);
+            self.retire_temp_objects_not_in(&tx.base_temporary, &self.temporary);
             TxRegistry::of(self.session.files()).unregister(tx_id);
             drop(tx.snapshot_guard);
             self.refresh_snapshot();
@@ -632,7 +634,8 @@ impl SqlEngine {
         let sync = true;
 
         // Phase 1: Acquire locks in strict global order (Catalog L0 -> Memory L10 -> MergeColumns L20).
-        let ddl_guard = catalog_dirty.then(|| self.catalog.lock_ddl());
+        let needs_ddl_lock = catalog_dirty || has_checked_tables;
+        let ddl_guard = needs_ddl_lock.then(|| self.catalog.lock_ddl());
 
         let prepared_catalog = if catalog_dirty {
             match self
@@ -647,6 +650,13 @@ impl SqlEngine {
                 }
             }
         } else {
+            if has_checked_tables
+                && let Err(err) = self.catalog.check_tx_dml_conflicts(&tx.catalog_overlay)
+            {
+                drop(ddl_guard);
+                self.abort_taken_tx(tx);
+                return Err(err);
+            }
             None
         };
 
@@ -676,25 +686,42 @@ impl SqlEngine {
             return Err(err);
         }
 
-        // Phase 3: Infallible RAM publication under `ram_publish` lock so all engines and
+        // Phase 3a: Apply prepared catalog metadata files on disk OUTSIDE `ram_publish`
+        // (keeping the `ram_publish` critical section strictly zero-I/O and infallible).
+        let mut catalog_pub_err = None;
+        if let Some(prep_cat) = &prepared_catalog
+            && let Err(err) = self.catalog.apply_tx_catalog_files(prep_cat)
+        {
+            catalog_pub_err = Some(err);
+        }
+
+        // Phase 3b: Infallible RAM publication under `ram_publish` lock so all engines and
         // catalog become visible simultaneously at `commit_lsn`.
         let mut sync_wait_uuids = Vec::new();
-        let mut catalog_pub_err = None;
         {
             let ram_guard = tx_log.begin_ram_publish();
             let commit_lsn = ram_guard.commit_lsn();
             for prep in &mut prepared_engines {
                 prep.publish_ram(commit_lsn);
             }
-            if let Some(prep_cat) = prepared_catalog {
+            if catalog_pub_err.is_none()
+                && let Some(prep_cat) = &prepared_catalog
+            {
                 sync_wait_uuids = prep_cat.sync_wait_uuids().to_vec();
-                if let Err(err) = self.catalog.publish_tx_catalog(prep_cat) {
-                    catalog_pub_err = Some(err);
-                }
+                self.catalog.publish_tx_catalog_ram(prep_cat);
             }
             ram_guard.publish();
         }
+        // Only finalize (deleting `tx_catalog_<tx_id>.pending` and retiring dropped objects)
+        // when `apply_tx_catalog_files` succeeded; otherwise preserve the pending intent file
+        // on disk so startup recovery can finish replaying the committed catalog files.
+        if catalog_pub_err.is_none()
+            && let Some(prep_cat) = prepared_catalog
+        {
+            self.catalog.finish_tx_catalog(prep_cat);
+        }
         drop(ddl_guard);
+        self.retire_temp_objects_not_in(&tx.base_temporary, &self.temporary);
 
         // End transaction session pins before releasing engine commit locks & waiting for SYNC drops.
         self.session.end_tx();
@@ -810,6 +837,7 @@ impl SqlEngine {
         if dirty_engines == 0 {
             self.session.abort_tx();
             let _ = self.catalog.abort_tx_overlay(&mut tx.catalog_overlay);
+            self.retire_temp_objects_not_in(&tx.base_temporary, &self.temporary);
             TxRegistry::of(self.session.files()).unregister(tx_id);
             drop(tx.snapshot_guard);
             self.refresh_snapshot();
@@ -823,6 +851,18 @@ impl SqlEngine {
         });
         let modified_tables = self.session.tx_modified_tables();
 
+        let ddl_guard = tx
+            .catalog_overlay
+            .has_checked_tables()
+            .then(|| self.catalog.lock_ddl());
+        if tx.catalog_overlay.has_checked_tables()
+            && let Err(err) = self.catalog.check_tx_dml_conflicts(&tx.catalog_overlay)
+        {
+            drop(ddl_guard);
+            self.abort_taken_tx(tx);
+            return Err(err);
+        }
+
         let prepared_engines = match self.session.prepare_tx_engines_with_timeout(
             tx_id,
             true, // Always persist durable prepared intents for 2PC crash recovery.
@@ -831,14 +871,17 @@ impl SqlEngine {
         ) {
             Ok(preps) => preps,
             Err(err) => {
+                drop(ddl_guard);
                 self.abort_taken_tx(tx);
                 return Err(err);
             }
         };
+        drop(ddl_guard);
 
         if prepared_engines.is_empty() {
             self.session.abort_tx();
             let _ = self.catalog.abort_tx_overlay(&mut tx.catalog_overlay);
+            self.retire_temp_objects_not_in(&tx.base_temporary, &self.temporary);
             TxRegistry::of(&*files).unregister(tx_id);
             drop(tx.snapshot_guard);
             self.refresh_snapshot();
@@ -925,6 +968,7 @@ impl SqlEngine {
         for uuid in prep.modified_tables {
             self.session.queue_maintenance(uuid);
         }
+        self.retire_temp_objects_not_in(&prep.base_temporary, &self.temporary);
 
         TxRegistry::of(&*files).unregister(prep.tx_id);
         drop(prep.snapshot_guard);
@@ -1051,10 +1095,12 @@ impl SqlEngine {
     }
 
     /**
-     * Retire any session-temporary tables that exist in `self.temporary` right now but were
-     * not present in `target` (used by `ROLLBACK` and `ROLLBACK TO SAVEPOINT`).
+     * Retire any session-temporary tables, views, sequences, and triggers present in
+     * `source` that are not present in `target` (used both by `ROLLBACK`/`ROLLBACK TO
+     * SAVEPOINT` to discard newly created temp objects, and by `COMMIT` to reclaim
+     * pre-existing temp objects dropped or replaced inside the transaction).
      */
-    fn retire_temp_tables_not_in(&self, target: &TemporaryCatalog) {
+    fn retire_temp_objects_not_in(&self, source: &TemporaryCatalog, target: &TemporaryCatalog) {
         let target_ids: HashSet<u128> = self
             .catalog
             .snapshot(DatabaseId::TEMPORARY, target)
@@ -1063,12 +1109,12 @@ impl SqlEngine {
             .into_iter()
             .map(|t| t.storage.table_id)
             .collect();
-        if let Ok(current_tables) = self
+        if let Ok(source_tables) = self
             .catalog
-            .snapshot(DatabaseId::TEMPORARY, &self.temporary)
+            .snapshot(DatabaseId::TEMPORARY, source)
             .tables_in(DatabaseId::TEMPORARY)
         {
-            for table in current_tables {
+            for table in source_tables {
                 if !target_ids.contains(&table.storage.table_id) {
                     if let Ok(engine) = self.registry.engine_of(&table.storage) {
                         engine.table_gone(self.session.files(), table.storage.table_id);
@@ -1088,12 +1134,12 @@ impl SqlEngine {
             .into_iter()
             .map(|v| v.uuid)
             .collect();
-        if let Ok(current_views) = self
+        if let Ok(source_views) = self
             .catalog
-            .snapshot(DatabaseId::TEMPORARY, &self.temporary)
+            .snapshot(DatabaseId::TEMPORARY, source)
             .views_in(DatabaseId::TEMPORARY)
         {
-            for view in current_views {
+            for view in source_views {
                 if !target_view_ids.contains(&view.uuid) {
                     self.catalog.retire_temporary(view.uuid);
                 }
@@ -1107,12 +1153,12 @@ impl SqlEngine {
             .into_iter()
             .map(|s| s.uuid)
             .collect();
-        if let Ok(current_seqs) = self
+        if let Ok(source_seqs) = self
             .catalog
-            .snapshot(DatabaseId::TEMPORARY, &self.temporary)
+            .snapshot(DatabaseId::TEMPORARY, source)
             .sequences_in(DatabaseId::TEMPORARY)
         {
-            for seq in current_seqs {
+            for seq in source_seqs {
                 if !target_seq_ids.contains(&seq.uuid) {
                     self.rt.temp_sequence_store().remove(seq.uuid, None);
                     self.catalog.retire_temporary(seq.uuid);
@@ -1127,12 +1173,12 @@ impl SqlEngine {
             .into_iter()
             .map(|t| t.uuid)
             .collect();
-        if let Ok(current_trigs) = self
+        if let Ok(source_trigs) = self
             .catalog
-            .snapshot(DatabaseId::TEMPORARY, &self.temporary)
+            .snapshot(DatabaseId::TEMPORARY, source)
             .triggers_in(DatabaseId::TEMPORARY)
         {
-            for trig in current_trigs {
+            for trig in source_trigs {
                 if !target_trig_ids.contains(&trig.uuid) {
                     self.catalog.retire_temporary(trig.uuid);
                 }

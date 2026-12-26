@@ -749,13 +749,19 @@ impl ReadyNotifier {
         {
             let raw = std::env::var(var_name).ok()?;
             let fd: RawFd = raw.trim().parse().ok()?;
-            if fd < 0 {
+            // Never claim stdin/stdout/stderr or negative descriptors, and verify the inherited
+            // descriptor is actually an open pipe (FIFO) before taking ownership.
+            if fd <= 2 {
                 return None;
             }
-            // SAFETY: internal contract set only by `start` or `supervisor` with a valid,
-            // uniquely owned pipe write descriptor inherited across `exec`. Setting
-            // `FD_CLOEXEC` prevents grandchildren from keeping the pipe open.
+            // SAFETY: `fstat` inspects the descriptor without mutating it; `fcntl` sets `FD_CLOEXEC`
+            // on the verified pipe descriptor before wrapping it in `File`.
             unsafe {
+                let mut stat: libc::stat = std::mem::zeroed();
+                if libc::fstat(fd, &mut stat) != 0 || (stat.st_mode & libc::S_IFMT) != libc::S_IFIFO
+                {
+                    return None;
+                }
                 let _ = libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
                 Some(Self {
                     file: File::from_raw_fd(fd),
@@ -925,10 +931,18 @@ fn inspect_single_lock_file<T>(
         Err(TryLockError::WouldBlock) => {
             let deadline = Instant::now() + METADATA_READ_RETRY;
             loop {
-                if let Ok(text) = fs::read_to_string(path)
-                    && let Some(metadata) = parse(&text)
-                {
-                    return Ok(LockProbe::Live(metadata));
+                match fs::read_to_string(path) {
+                    Ok(text) => {
+                        if let Some(metadata) = parse(&text) {
+                            return Ok(LockProbe::Live(metadata));
+                        }
+                    }
+                    Err(error) if error.kind() == ErrorKind::NotFound => {
+                        // The holder unlinked the PID file during clean shutdown while releasing
+                        // its lock; report `Missing` instead of failing with a spurious read error.
+                        return Ok(LockProbe::Missing);
+                    }
+                    Err(_) => {}
                 }
                 if Instant::now() >= deadline {
                     return Err(Error::new(
@@ -1117,7 +1131,23 @@ pub(crate) fn start(
             .map(|path| format!("; inspect {}", path.display()))
             .unwrap_or_default();
 
-        match read_ready_message(read_file, parent_wait, &log_hint)? {
+        let ready_msg = match read_ready_message(read_file, parent_wait, &log_hint) {
+            Ok(msg) => msg,
+            Err(err) => {
+                // Avoid leaving an orphaned background `serve`/supervisor running when startup
+                // times out or fails to report readiness.
+                if let Ok(raw_pid) = validate_signal_pid(child_pid) {
+                    let _ = send_signal_or_already_exited(raw_pid, libc::SIGTERM);
+                    if reap_briefly(&mut child, Duration::from_secs(2)).is_none() {
+                        let _ = send_signal_or_already_exited(raw_pid, libc::SIGKILL);
+                        let _ = reap_briefly(&mut child, Duration::from_secs(2));
+                    }
+                }
+                return Err(err);
+            }
+        };
+
+        match ready_msg {
             Some(ReadyMessage::Ready(metadata)) => {
                 println!("Started CoordinatorDB (pid {})", metadata.pid);
                 if let Some(supervisor_pid) = metadata.supervisor_pid {
@@ -1272,8 +1302,16 @@ pub(crate) fn stop(
                         {
                             StopOutcome::Graceful
                         } else {
-                            send_signal_or_already_exited(raw_pid, libc::SIGKILL)?;
-                            if !wait_until_all_stopped(&[&pid_path], raw_pid, FORCE_KILL_WAIT)? {
+                            // Re-verify the lock file still belongs to a live CoordinatorDB process
+                            // before escalating to `SIGKILL` so a recycled PID is never signaled.
+                            let mut target_pid = raw_pid;
+                            if let LockProbe::Live(live_meta) =
+                                inspect_single_lock_file(&pid_path, ServerMetadata::from_json)?
+                            {
+                                target_pid = validate_signal_pid(live_meta.pid)?;
+                                send_signal_or_already_exited(target_pid, libc::SIGKILL)?;
+                            }
+                            if !wait_until_all_stopped(&[&pid_path], target_pid, FORCE_KILL_WAIT)? {
                                 return Err(Error::new(
                                     ErrorCode::TimeoutExceeded,
                                     format!(
@@ -1319,21 +1357,24 @@ pub(crate) fn stop(
  */
 #[cfg(unix)]
 fn force_kill_supervised(sup_pid: libc::pid_t, sup_path: &Path, pid_path: &Path) -> CliResult<()> {
-    // Capture the freshest live child PID from the still-locked supervisor metadata
-    // BEFORE killing the supervisor, so we never target a stale PID from before `--timeout`.
+    // Re-probe the supervisor lock file right before escalating so we never send `SIGKILL`
+    // to a stale/recycled PID if the supervisor already exited during `--timeout`.
+    let mut killed_pids: Vec<libc::pid_t> = Vec::new();
     let fresh_sup_server_pid = if let LockProbe::Live(sup) =
         inspect_single_lock_file(sup_path, SupervisorMetadata::from_json)?
     {
+        let live_sup_pid = validate_signal_pid(sup.supervisor_pid)?;
+        // 1. Kill the live supervisor FIRST so it cannot respawn a replacement child.
+        send_signal_or_already_exited(live_sup_pid, libc::SIGKILL)?;
+        killed_pids.push(live_sup_pid);
         sup.server_pid
     } else {
+        let _ = sup_pid;
         None
     };
 
-    // 1. Kill supervisor first so it cannot respawn a replacement child.
-    send_signal_or_already_exited(sup_pid, libc::SIGKILL)?;
-
     // 2. Kill any currently locked `serve` child (or an in-flight starting child recorded
-    //    by the supervisor right before it was killed).
+    //    by the live supervisor right before it was killed).
     let mut server_pids = Vec::new();
     if let LockProbe::Live(meta) = inspect_single_lock_file(pid_path, ServerMetadata::from_json)? {
         server_pids.push(meta.pid);
@@ -1346,10 +1387,13 @@ fn force_kill_supervised(sup_pid: libc::pid_t, sup_path: &Path, pid_path: &Path)
     for pid in server_pids {
         if let Ok(raw_pid) = validate_signal_pid(pid) {
             let _ = send_signal_or_already_exited(raw_pid, libc::SIGKILL);
+            if !killed_pids.contains(&raw_pid) {
+                killed_pids.push(raw_pid);
+            }
         }
     }
 
-    if !wait_until_all_stopped(&[sup_path, pid_path], sup_pid, FORCE_KILL_WAIT)? {
+    if !wait_until_all_stopped_pids(&[sup_path, pid_path], &killed_pids, FORCE_KILL_WAIT)? {
         return Err(Error::new(
             ErrorCode::TimeoutExceeded,
             format!(
@@ -1769,6 +1813,15 @@ fn wait_until_all_stopped(
     primary_pid: libc::pid_t,
     timeout: Duration,
 ) -> CliResult<bool> {
+    wait_until_all_stopped_pids(lock_paths, &[primary_pid], timeout)
+}
+
+#[cfg(unix)]
+fn wait_until_all_stopped_pids(
+    lock_paths: &[&Path],
+    pids: &[libc::pid_t],
+    timeout: Duration,
+) -> CliResult<bool> {
     let deadline = Instant::now() + timeout;
     loop {
         let mut any_locked = false;
@@ -1780,7 +1833,7 @@ fn wait_until_all_stopped(
         }
         if !any_locked {
             let settle_until = (Instant::now() + Duration::from_millis(100)).min(deadline);
-            while is_process_alive(primary_pid) && Instant::now() < settle_until {
+            while pids.iter().any(|&pid| is_process_alive(pid)) && Instant::now() < settle_until {
                 std::thread::sleep(Duration::from_millis(10));
             }
             return Ok(true);

@@ -127,9 +127,11 @@ impl ShardFailoverController {
                 .filter(|l| l.heartbeat.shard_id == *shard_id);
             let primary_alive_age = primary_live.map(|l| now_ms.saturating_sub(l.last_seen_ms));
             let primary_fenced = primary_live.is_some_and(|l| l.heartbeat.is_fenced);
+            let primary_at_epoch = primary_live.is_some_and(|l| l.heartbeat.epoch >= shard.epoch);
 
-            let primary_healthy =
-                primary_alive_age.is_some_and(|age| age < self.suspect_after_ms) && !primary_fenced;
+            let primary_healthy = primary_alive_age.is_some_and(|age| age < self.suspect_after_ms)
+                && !primary_fenced
+                && primary_at_epoch;
             // When no heartbeat has ever arrived for a shard primary (e.g. newly added shard),
             // let `Suspected` wait for `failover_timeout_ms` from `since_ms` rather than failing over immediately.
             let primary_expired = primary_fenced

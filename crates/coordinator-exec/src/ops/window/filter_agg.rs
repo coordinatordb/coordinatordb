@@ -97,7 +97,7 @@ pub(in crate::ops) fn try_block_window_filter_aggregate<'e>(
     let PlanNode::Window(window) = after_pre else {
         return Ok(None);
     };
-    if !is_repeatable_parallel_scan(&window.input) {
+    if !is_repeatable_parallel_scan(&window.input, env) {
         return Ok(None);
     }
     let [wf] = window.functions.as_slice() else {

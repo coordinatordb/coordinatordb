@@ -6,6 +6,7 @@ use coordinator_types::{ArgType, DataType, Error, ErrorCode, FunctionDefaults, R
 use std::ffi::{c_char, c_int};
 
 const MAX_FIELD: usize = 1_000_000_000;
+const MAX_PRINTF_FIELD: usize = 16 * 1024 * 1024;
 unsafe extern "C" {
     fn snprintf(buffer: *mut c_char, size: usize, format: *const c_char, ...) -> c_int;
 }
@@ -259,7 +260,7 @@ fn decimal(text: &[u8]) -> Result<usize> {
             .and_then(|v| v.checked_add((digit - b'0') as usize))
             .ok_or_else(too_long)?;
     }
-    if value >= MAX_FIELD {
+    if value >= MAX_PRINTF_FIELD {
         return Err(too_long());
     }
     Ok(value)
@@ -301,7 +302,7 @@ impl Field {
                 ));
             }
         };
-        if value.unsigned_abs() >= MAX_FIELD as u64 {
+        if value.unsigned_abs() >= MAX_PRINTF_FIELD as u64 {
             return Err(too_long());
         }
         Ok(value)
@@ -399,6 +400,12 @@ impl Program {
                         if end >= MAX_FIELD {
                             return Err(too_long());
                         }
+                        out.try_reserve(bytes.len() + padding).map_err(|_| {
+                            Error::new(
+                                ErrorCode::QueryMemoryLimitExceeded,
+                                "Cannot allocate printf output buffer",
+                            )
+                        })?;
                         let left = width < 0 || flags.contains('-');
                         if !left {
                             out.resize(out.len() + padding, b' ');
@@ -426,6 +433,12 @@ impl Program {
                             if end >= MAX_FIELD {
                                 return Err(too_long());
                             }
+                            out.try_reserve(length as usize + 1).map_err(|_| {
+                                Error::new(
+                                    ErrorCode::QueryMemoryLimitExceeded,
+                                    "Cannot allocate printf output buffer",
+                                )
+                            })?;
                             out.resize(end + 1, 0);
                             unsafe {
                                 snprintf(

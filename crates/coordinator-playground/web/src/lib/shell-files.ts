@@ -72,7 +72,7 @@ export function installShellFiles(element: HTMLElement, host: ShellFileHost): Sh
     const links = files.map(({ fileName }) => {
       const text = listedName(fileName);
       const name = encodeURIComponent(fileName);
-      const link = (path: string, label: string) => `\x1b]8;;${location.origin}/${path}/${name}\x07${label}\x1b]8;;\x07`;
+      const link = (path: string, label: string) => `\x1b]8;;${location.origin}/${host.linkToken}/${path}/${name}\x07${label}\x1b]8;;\x07`;
       return link("drop", "\x1b[90m✕\x1b[0m") + " " + link("download", text) + " ".repeat(width - text.length - 2);
     });
     for (let i = 0; i < links.length; i += columns) print(links.slice(i, i + columns).join("").trimEnd());
@@ -87,7 +87,7 @@ export function installShellFiles(element: HTMLElement, host: ShellFileHost): Sh
         const uploaded = await uploadFile(file, name);
         if (!active) return;
         print(`Registered: ${listedName(uploaded.fileName)} (${file.size} bytes)`);
-        print(`Creating table from: ${uploaded.fileName}`);
+        print(`Creating table from: ${listedName(uploaded.fileName)}`);
         commands.push(uploaded.command);
         registered.push(uploaded.fileName);
       } catch (error) {

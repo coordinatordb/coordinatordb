@@ -313,6 +313,7 @@ impl ObjectConnectionRegistry {
                     params.endpoint.as_deref(),
                     params.force_path_style,
                     params.allow_http,
+                    self.block_private_networks,
                     params.access_key_id.clone(),
                     params.secret_access_key.clone(),
                     params.session_token.clone(),
@@ -347,6 +348,7 @@ impl ObjectConnectionRegistry {
                     params.jurisdiction,
                     params.endpoint.as_deref(),
                     params.allow_http,
+                    self.block_private_networks,
                     params.access_key_id.clone(),
                     params.secret_access_key.clone(),
                     params.session_token.clone(),
@@ -483,11 +485,25 @@ pub fn validate_inline_endpoint(
                         format!("Access to private network endpoint {normalized:?} is denied"),
                     ));
                 }
-                // Resolve DNS when possible to block DNS rebinding to private/metadata ranges.
-                if let Ok(addrs) = (normalized, port).to_socket_addrs() {
-                    for addr in addrs {
-                        check_ip(addr.ip(), block_private_networks)?;
-                    }
+                // Resolve DNS fail-closed to reject private/metadata ranges before connecting.
+                let addrs = (normalized, port).to_socket_addrs().map_err(|err| {
+                    Error::new(
+                        ErrorCode::IoError,
+                        format!("Cannot resolve object storage endpoint {normalized:?}: {err}"),
+                    )
+                })?;
+                let mut saw_any = false;
+                for addr in addrs {
+                    saw_any = true;
+                    check_ip(addr.ip(), block_private_networks)?;
+                }
+                if !saw_any {
+                    return Err(Error::new(
+                        ErrorCode::IoError,
+                        format!(
+                            "Object storage endpoint {normalized:?} resolved to no IP addresses"
+                        ),
+                    ));
                 }
             }
         }
@@ -513,14 +529,14 @@ pub fn validate_inline_endpoint(
     Ok(())
 }
 
-fn check_ip(ip: IpAddr, block_private_networks: bool) -> Result<()> {
+pub(crate) fn check_ip(ip: IpAddr, block_private_networks: bool) -> Result<()> {
     let forbidden = match ip {
         IpAddr::V4(v4) => is_forbidden_v4(v4, block_private_networks),
         IpAddr::V6(v6) => {
             if let Some(embedded) = extract_embedded_v4(v6) {
                 is_forbidden_v4(embedded, block_private_networks)
             } else {
-                is_link_local_v6(v6) || (block_private_networks && is_private_v6(v6))
+                is_link_local_or_metadata_v6(v6) || (block_private_networks && is_private_v6(v6))
             }
         }
     };
@@ -542,13 +558,34 @@ fn extract_embedded_v4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
         return Some(mapped);
     }
     let segs = v6.segments();
-    // NAT64 well-known prefix 64:ff9b::/96.
-    if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0] {
+    // IPv4-translated SIIT (`::ffff:0:0:0/96`, RFC 2765).
+    if segs[0..4] == [0, 0, 0, 0] && segs[4] == 0xffff && segs[5] == 0 {
         return Some(Ipv4Addr::new(
             (segs[6] >> 8) as u8,
             segs[6] as u8,
             (segs[7] >> 8) as u8,
             segs[7] as u8,
+        ));
+    }
+    // NAT64 well-known prefix `64:ff9b::/96` (RFC 6052) and local-use `64:ff9b:1::/48` (RFC 8215).
+    if segs[0] == 0x0064
+        && segs[1] == 0xff9b
+        && ((segs[2..6] == [0, 0, 0, 0]) || (segs[2] == 0x0001 && segs[3..6] == [0, 0, 0]))
+    {
+        return Some(Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            segs[6] as u8,
+            (segs[7] >> 8) as u8,
+            segs[7] as u8,
+        ));
+    }
+    // 6to4 (`2002::/16`, RFC 3056).
+    if segs[0] == 0x2002 {
+        return Some(Ipv4Addr::new(
+            (segs[1] >> 8) as u8,
+            segs[1] as u8,
+            (segs[2] >> 8) as u8,
+            segs[2] as u8,
         ));
     }
     // Deprecated IPv4-compatible IPv6 (::a.b.c.d), excluding :: and ::1.
@@ -564,9 +601,13 @@ fn extract_embedded_v4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
 }
 
 fn is_link_local_or_metadata_v4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    // Always block link-local / AWS+GCP+Azure IMDS (169.254.0.0/16), Alibaba metadata
+    // (100.100.100.200), unspecified (0.0.0.0/8), broadcast, and multicast.
     ip.is_link_local()
+        || octets == [100, 100, 100, 200]
         || ip.is_unspecified()
-        || ip.octets()[0] == 0
+        || octets[0] == 0
         || ip.is_broadcast()
         || ip.is_multicast()
 }
@@ -576,10 +617,15 @@ fn is_private_v4(ip: Ipv4Addr) -> bool {
     ip.is_loopback() || ip.is_private() || (octets[0] == 100 && (octets[1] & 0b1100_0000) == 64) // CGNAT 100.64.0.0/10
 }
 
-fn is_link_local_v6(ip: Ipv6Addr) -> bool {
-    (ip.segments()[0] & 0xffc0) == 0xfe80 || ip.is_unspecified() || ip.is_multicast()
+fn is_link_local_or_metadata_v6(ip: Ipv6Addr) -> bool {
+    // Always block link-local (`fe80::/10`), AWS EC2 IPv6 IMDS (`fd00:ec2::254`),
+    // unspecified, and multicast.
+    let is_aws_imds = ip == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
+    (ip.segments()[0] & 0xffc0) == 0xfe80 || is_aws_imds || ip.is_unspecified() || ip.is_multicast()
 }
 
 fn is_private_v6(ip: Ipv6Addr) -> bool {
-    ip.is_loopback() || (ip.segments()[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
+    let seg0 = ip.segments()[0];
+    // Loopback, ULA (`fc00::/7`), and deprecated site-local (`fec0::/10`).
+    ip.is_loopback() || (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfec0
 }

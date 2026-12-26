@@ -198,13 +198,14 @@ fn check_path(input: &str) -> Result<(), Error> {
     let Some((_, rest)) = input.split_once("://") else {
         return Err(invalid("connection string must use coordinatordb://"));
     };
-    let path = rest
-        .find('/')
-        .map(|start| &rest[start..])
-        .unwrap_or("")
+    let before_query = rest
         .split(['?', '#'])
         .next()
         .expect("split always returns its first segment");
+    let path = before_query
+        .find('/')
+        .map(|start| &before_query[start..])
+        .unwrap_or("");
     if path.is_empty() || path == "/" {
         return Ok(());
     }

@@ -373,6 +373,15 @@ pub(crate) fn check_playground_path_for_namespace(
     if !is_playground_path(requested) {
         return Ok(());
     }
+    if Path::new(requested)
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return Err(Error::new(
+            ErrorCode::AccessDenied,
+            "Access to another user's Playground files is denied",
+        ));
+    }
     let mut components = Path::new(requested)
         .components()
         .filter(|component| !matches!(component, std::path::Component::CurDir));

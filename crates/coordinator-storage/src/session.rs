@@ -28,6 +28,7 @@ pub struct StorageSession {
 struct OpenTable {
     uuid: u128,
     database: DatabaseId,
+    distributed: bool,
     table: Box<dyn StorageTable>,
 }
 impl StorageSession {
@@ -319,20 +320,25 @@ impl StorageSession {
         database: DatabaseId,
         def: &TableDef,
     ) -> Result<&dyn StorageTable> {
-        if let Some(open) = self
-            .open
-            .iter()
-            .find(|open| open.database == database && open.uuid == def.storage.table_id)
+        let provider = self.distributed_provider.borrow().clone();
+        let db_name = if provider.is_some()
+            && database != DatabaseId::TEMPORARY
+            && database != DatabaseId::SYSTEM
         {
+            catalog.database_name(database)
+        } else {
+            None
+        };
+        let want_distributed = provider.is_some() && db_name.is_some();
+        if let Some(open) = self.open.iter().find(|open| {
+            open.database == database
+                && open.uuid == def.storage.table_id
+                && open.distributed == want_distributed
+        }) {
             return Ok(&*open.table);
         }
         let mut table = self.reopen(catalog, database, def)?;
-        let provider = self.distributed_provider.borrow().clone();
-        if let Some(provider) = provider
-            && database != DatabaseId::TEMPORARY
-            && database != DatabaseId::SYSTEM
-            && let Some(db_name) = catalog.database_name(database)
-        {
+        if let (Some(provider), Some(db_name)) = (provider, db_name) {
             // Owned MV inner tables (`.inner_id.<uuid>`) carry per-shard UUIDs when
             // created via cluster DDL broadcast; address remote shards by the logical
             // materialized view name so each shard resolves its own inner table.
@@ -354,6 +360,7 @@ impl StorageSession {
             .push_get(Box::new(OpenTable {
                 uuid: def.storage.table_id,
                 database,
+                distributed: want_distributed,
                 table,
             }))
             .table)
@@ -364,12 +371,9 @@ impl StorageSession {
         database: DatabaseId,
         def: &TableDef,
     ) -> Result<&dyn StorageTable> {
-        if let Some((idx, open)) = self
-            .open
-            .iter()
-            .enumerate()
-            .find(|(_, open)| open.database == database && open.uuid == def.storage.table_id)
-        {
+        if let Some((idx, open)) = self.open.iter().enumerate().find(|(_, open)| {
+            open.database == database && open.uuid == def.storage.table_id && !open.distributed
+        }) {
             self.join_index(idx);
             return Ok(&*open.table);
         }
@@ -379,6 +383,7 @@ impl StorageSession {
         let opened = self.open.push_get(Box::new(OpenTable {
             uuid: def.storage.table_id,
             database,
+            distributed: false,
             table,
         }));
         self.join_index(idx);
@@ -391,6 +396,7 @@ impl StorageSession {
         self.open.push(Box::new(OpenTable {
             uuid: table_id,
             database: DatabaseId::DEFAULT,
+            distributed: false,
             table,
         }));
         self.join_index(idx);

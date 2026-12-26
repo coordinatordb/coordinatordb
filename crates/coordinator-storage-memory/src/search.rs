@@ -52,7 +52,7 @@ const WRITER_MEMORY: usize = 32 << 20;
 
 static NEXT_INDEX_TMP: AtomicU64 = AtomicU64::new(1);
 
-type CacheKey = (u64, u128, usize);
+type CacheKey = (u64, u128, u64);
 
 /** Process-wide RAM cache of immutable per-block vector and full-text indexes owned by one [`MemTable`](crate::store::MemTable). */
 #[derive(Default)]
@@ -63,24 +63,24 @@ pub struct SearchIndexCache {
 
 impl SearchIndexCache {
     fn key(block: &BlockRef, index_id: u128) -> CacheKey {
-        (block.id(), index_id, Arc::as_ptr(&block.block) as usize)
+        (block.id(), index_id, block.block.generation)
     }
 
-    /** Evict entries whose block pointer is no longer present in `version`. */
+    /** Evict entries whose block generation is no longer present in `version`. */
     pub fn retain_version(&self, version: &Version) {
-        let live: HashSet<(u64, usize)> = version
+        let live: HashSet<(u64, u64)> = version
             .blocks
             .iter()
-            .map(|b| (b.id(), Arc::as_ptr(&b.block) as usize))
+            .map(|b| (b.id(), b.block.generation))
             .collect();
         self.vectors
             .write()
             .unwrap_or_else(PoisonError::into_inner)
-            .retain(|&(id, _, ptr), _| live.contains(&(id, ptr)));
+            .retain(|&(id, _, gen_id), _| live.contains(&(id, gen_id)));
         self.texts
             .write()
             .unwrap_or_else(PoisonError::into_inner)
-            .retain(|&(id, _, ptr), _| live.contains(&(id, ptr)));
+            .retain(|&(id, _, gen_id), _| live.contains(&(id, gen_id)));
     }
 
     /** Return the live in-RAM HNSW index for `(block, index)`, loading from disk or building on miss. */
@@ -1869,9 +1869,8 @@ fn materialize_row(
     let mut out = vec![Value::Null; width];
     let schema = &block_ref.block.schema;
     for col in selected {
-        if let Some(pos) = schema.index_of(&col.name) {
-            out[col.position] = block_ref.block.columns[pos].value(row as usize)?;
-        }
+        let source = crate::columns::ColumnSource::of(schema, &col.name, &col.ty)?;
+        out[col.position] = source.value(&block_ref.block.columns, row as usize)?;
     }
     Ok(out)
 }

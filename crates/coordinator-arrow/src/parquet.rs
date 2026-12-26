@@ -521,6 +521,12 @@ impl<'a> ParquetWriter<'a> {
                 "parquet_bytes_per_group does not fit this platform",
             )
         })?;
+        if rows == 0 || bytes == 0 {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                "parquet_rows_per_group and parquet_bytes_per_group must be greater than zero",
+            ));
+        }
         let compression = match options.parquet_compression {
             ParquetCompression::None => Compression::UNCOMPRESSED,
             ParquetCompression::Gzip => Compression::GZIP(Default::default()),

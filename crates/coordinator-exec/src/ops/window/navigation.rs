@@ -26,7 +26,12 @@ pub(super) fn prepare_lag_lead(
     wf: &WindowFunc,
     args: &OffsetArgs<'_>,
 ) -> Result<(i64, Option<ResolvedFrame>)> {
-    let offset = super::integer_value(&eval_const(args.offset, env, rt)?).unwrap_or(0);
+    let offset = super::integer_value(&eval_const(args.offset, env, rt)?).ok_or_else(|| {
+        Error::new(
+            ErrorCode::InvalidArgument,
+            "offset of lag/lead must be a non-null integer",
+        )
+    })?;
     let resolved = if args.in_frame {
         Some(super::resolve_frame(&wf.frame, env, rt)?)
     } else {

@@ -1669,7 +1669,7 @@ fn remap_with_perm(expr: &mut EvalExpr, perm: &[usize]) {
     });
 }
 
-fn expr_blocks_permutation_fold(expr: &EvalExpr) -> bool {
+pub(crate) fn expr_blocks_permutation_fold(expr: &EvalExpr) -> bool {
     match expr {
         EvalExpr::ScalarSubquery(_)
         | EvalExpr::Exists { .. }

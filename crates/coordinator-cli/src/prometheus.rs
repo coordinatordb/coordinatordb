@@ -27,10 +27,16 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::net::{SocketAddr, TcpListener};
 use std::sync::Arc;
-use tokio::sync::oneshot;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 
 /** Prometheus Text Exposition Format 0.0.4 `Content-Type` header value. */
 pub(crate) const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
+
+/** Maximum concurrent blocking `/metrics` scrapes allowed on the shared Tokio blocking pool. */
+const MAX_CONCURRENT_SCRAPES: usize = 4;
+
+/** Maximum concurrent open TCP connections allowed on the dedicated Prometheus listener. */
+const MAX_PROMETHEUS_CONNECTIONS: usize = 64;
 
 /** Source logger for Prometheus listener lifecycle and scrape/auth diagnostics. */
 const PROMETHEUS_SERVER: Logger = Logger::new("PrometheusServer");
@@ -65,6 +71,102 @@ pub(crate) struct PrometheusServer {
     shutdown: Option<oneshot::Sender<()>>,
 }
 
+#[derive(Clone)]
+struct PrometheusRouterState {
+    state: Arc<PrometheusState>,
+    scrape_sem: Arc<Semaphore>,
+}
+
+#[derive(Clone, Copy)]
+struct PeerAddr(SocketAddr);
+
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, BoundedTcpListener>>
+    for PeerAddr
+{
+    fn connect_info(stream: axum::serve::IncomingStream<'_, BoundedTcpListener>) -> Self {
+        Self(*stream.remote_addr())
+    }
+}
+
+struct BoundedTcpListener {
+    inner: tokio::net::TcpListener,
+    permits: Arc<Semaphore>,
+}
+
+struct PermitTcpStream {
+    inner: tokio::net::TcpStream,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl tokio::io::AsyncRead for PermitTcpStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for PermitTcpStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+impl axum::serve::Listener for BoundedTcpListener {
+    type Io = PermitTcpStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            let permit = Arc::clone(&self.permits)
+                .acquire_owned()
+                .await
+                .expect("Prometheus connection semaphore is never closed");
+            match self.inner.accept().await {
+                Ok((stream, addr)) => {
+                    return (
+                        PermitTcpStream {
+                            inner: stream,
+                            _permit: permit,
+                        },
+                        addr,
+                    );
+                }
+                Err(error) => {
+                    drop(permit);
+                    PROMETHEUS_SERVER
+                        .error(format_args!("Prometheus listener accept error: {error}"));
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.inner.local_addr()
+    }
+}
+
 impl PrometheusServer {
     /**
      * Start the Prometheus `/metrics` listener on an already bound `listener`.
@@ -84,12 +186,22 @@ impl PrometheusServer {
         let listener = tokio::net::TcpListener::from_std(listener).map_err(|error| {
             Error::from(error).with_context("cannot register Prometheus metrics listener")
         })?;
-        let app = Router::new().fallback(handle_request).with_state(state);
+        let bounded_listener = BoundedTcpListener {
+            inner: listener,
+            permits: Arc::new(Semaphore::new(MAX_PROMETHEUS_CONNECTIONS)),
+        };
+        let router_state = PrometheusRouterState {
+            state,
+            scrape_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_SCRAPES)),
+        };
+        let app = Router::new()
+            .fallback(handle_request)
+            .with_state(router_state);
         let (shutdown, stopped) = oneshot::channel();
         let task = handle.spawn(async move {
             let server = axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<SocketAddr>(),
+                bounded_listener,
+                app.into_make_service_with_connect_info::<PeerAddr>(),
             )
             .with_graceful_shutdown(async move {
                 let _ = stopped.await;
@@ -120,10 +232,11 @@ impl Drop for PrometheusServer {
 
 /** Handle all HTTP requests on the dedicated Prometheus listener. */
 async fn handle_request(
-    State(state): State<Arc<PrometheusState>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    State(router_state): State<PrometheusRouterState>,
+    ConnectInfo(PeerAddr(peer)): ConnectInfo<PeerAddr>,
     request: Request,
 ) -> Response {
+    let state = &router_state.state;
     if request.uri().path() != state.path {
         return plain_response(StatusCode::NOT_FOUND, "Not Found\n");
     }
@@ -140,7 +253,7 @@ async fn handle_request(
         }
     };
     if state.require_auth
-        && let Some(rejection) = authorize_scrape(&state, request.headers(), peer)
+        && let Some(rejection) = authorize_scrape(state, request.headers(), peer)
     {
         return rejection;
     }
@@ -152,7 +265,13 @@ async fn handle_request(
             .body(Body::empty())
             .expect("Prometheus HEAD response headers are valid");
     }
-    let state_for_scrape = Arc::clone(&state);
+    let Ok(_scrape_permit) = Arc::clone(&router_state.scrape_sem).try_acquire_owned() else {
+        return plain_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Too many concurrent metrics scrapes\n",
+        );
+    };
+    let state_for_scrape = Arc::clone(state);
     match tokio::task::spawn_blocking(move || render_metrics(&state_for_scrape)).await {
         Ok(body) => Response::builder()
             .status(StatusCode::OK)

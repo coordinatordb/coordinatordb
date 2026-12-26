@@ -56,12 +56,50 @@ pub fn encode(transform: Transform, input: &[u8]) -> Result<Vec<u8>> {
     }
 }
 
-pub fn decode(transform: Transform, input: &[u8]) -> Result<Vec<u8>> {
+/** Maximum encoded byte length that `transform` can legitimately produce from `input_len` raw bytes. */
+pub fn max_encoded_len(transform: Transform, input_len: usize) -> Result<usize> {
+    let width = transform.width as usize;
     match transform.kind {
-        TransformKind::Delta => undo_delta(input, transform.width as usize, false),
-        TransformKind::DoubleDelta => undo_delta(input, transform.width as usize, true),
-        TransformKind::T64 => undo_t64(input, transform.width as usize),
-        TransformKind::Gorilla => undo_gorilla(input, transform.width as usize),
+        TransformKind::Delta | TransformKind::DoubleDelta => Ok(input_len),
+        TransformKind::T64 => input_len
+            .checked_add(2 + width)
+            .ok_or_else(|| corrupt("T64 encoded length bound overflows")),
+        TransformKind::Gorilla => {
+            let elements = input_len / width;
+            elements
+                .checked_mul(width + 1)
+                .and_then(|n| n.checked_add(8))
+                .ok_or_else(|| corrupt("Gorilla encoded length bound overflows"))
+        }
+    }
+}
+
+#[cfg(test)]
+pub fn decode(transform: Transform, input: &[u8]) -> Result<Vec<u8>> {
+    decode_bounded(transform, input, usize::MAX)
+}
+
+/** Decode `transform`, rejecting any header claiming more than `max_output_len` bytes before allocating. */
+pub fn decode_bounded(
+    transform: Transform,
+    input: &[u8],
+    max_output_len: usize,
+) -> Result<Vec<u8>> {
+    match transform.kind {
+        TransformKind::Delta => {
+            if input.len() > max_output_len {
+                return Err(corrupt("Delta output length exceeds bound"));
+            }
+            undo_delta(input, transform.width as usize, false)
+        }
+        TransformKind::DoubleDelta => {
+            if input.len() > max_output_len {
+                return Err(corrupt("DoubleDelta output length exceeds bound"));
+            }
+            undo_delta(input, transform.width as usize, true)
+        }
+        TransformKind::T64 => undo_t64(input, transform.width as usize, max_output_len),
+        TransformKind::Gorilla => undo_gorilla(input, transform.width as usize, max_output_len),
     }
 }
 
@@ -195,7 +233,7 @@ fn t64(input: &[u8], width: usize) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn undo_t64(input: &[u8], width: usize) -> Result<Vec<u8>> {
+fn undo_t64(input: &[u8], width: usize, max_output_len: usize) -> Result<Vec<u8>> {
     if input.len() < 2 + width || input[0] as usize != width {
         return Err(corrupt("invalid T64 header"));
     }
@@ -212,6 +250,11 @@ fn undo_t64(input: &[u8], width: usize) -> Result<Vec<u8>> {
     let output_len = count
         .checked_mul(width)
         .ok_or_else(|| corrupt("a T64 output length overflows"))?;
+    if output_len > max_output_len {
+        return Err(corrupt(format!(
+            "T64 output length {output_len} exceeds chain bound {max_output_len}"
+        )));
+    }
     let mut out = vec![0; output_len];
     for row in 0..count {
         let difference = read_uint(&payload[row * stored..(row + 1) * stored]);
@@ -244,17 +287,23 @@ fn gorilla(input: &[u8], width: usize) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn undo_gorilla(input: &[u8], width: usize) -> Result<Vec<u8>> {
+fn undo_gorilla(input: &[u8], width: usize, max_output_len: usize) -> Result<Vec<u8>> {
     if input.len() < 8 {
         return Err(corrupt("truncated Gorilla header"));
     }
-    let count = u64::from_le_bytes(input[..8].try_into().unwrap()) as usize;
+    let count = usize::try_from(u64::from_le_bytes(input[..8].try_into().unwrap()))
+        .map_err(|_| corrupt("a Gorilla count overflows"))?;
     if count > input.len() - 8 {
         return Err(corrupt("a Gorilla count exceeds its payload"));
     }
     let output_len = count
         .checked_mul(width)
         .ok_or_else(|| corrupt("a Gorilla output length overflows"))?;
+    if output_len > max_output_len {
+        return Err(corrupt(format!(
+            "Gorilla output length {output_len} exceeds chain bound {max_output_len}"
+        )));
+    }
     let mut at = 8;
     let mut out = vec![0; output_len];
     let mut previous = 0u128;

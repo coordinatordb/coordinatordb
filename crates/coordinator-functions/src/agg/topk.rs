@@ -173,10 +173,20 @@ impl SpaceSaving {
         Self {
             capacity,
             target: (capacity * 2).max(64),
-            counters: Vec::with_capacity((capacity * 2).max(64)),
+            counters: Vec::with_capacity(capacity.min(64)),
             positions: HashMap::new(),
-            alpha: vec![0; (capacity * 6).next_power_of_two()],
+            alpha: Vec::new(),
             ty,
+        }
+    }
+
+    fn alpha_len(&self) -> usize {
+        (self.capacity * 6).next_power_of_two()
+    }
+
+    fn ensure_alpha(&mut self) {
+        if self.alpha.is_empty() {
+            self.alpha.resize(self.alpha_len(), 0);
         }
     }
 
@@ -195,6 +205,7 @@ impl SpaceSaving {
             });
             return;
         }
+        self.ensure_alpha();
         let hash = top_hash(&self.ty, &key);
         let alpha = self.alpha[hash & (self.alpha.len() - 1)];
         self.push(Counter {
@@ -252,14 +263,18 @@ impl SpaceSaving {
                 });
             }
         }
-        for (left, right) in self.alpha.iter_mut().zip(&other.alpha) {
-            *left = left.saturating_add(*right).min(MAX_ALPHA);
+        if !other.alpha.is_empty() {
+            self.ensure_alpha();
+            for (left, right) in self.alpha.iter_mut().zip(&other.alpha) {
+                *left = left.saturating_add(*right).min(MAX_ALPHA);
+            }
         }
         self.truncate(true);
     }
 
     fn truncate(&mut self, rebuild: bool) {
         if self.counters.len() >= self.target {
+            self.ensure_alpha();
             self.counters
                 .select_nth_unstable_by(self.capacity, |a, b| compare(b, a));
             for counter in &self.counters[self.capacity..] {
@@ -423,16 +438,25 @@ impl TopKAcc {
             });
         }
         let alpha_count = read_var_uint(input)?;
-        if alpha_count < self.set.alpha.len() as u64 {
-            return Err(super::state::corrupt("short topK alpha map"));
-        }
-        let mut alpha = vec![0; self.set.alpha.len()];
-        for at in 0..alpha_count {
-            let value = read_var_uint(input)?;
-            if let Some(slot) = alpha.get_mut(at as usize) {
-                *slot = value;
+        let expected_alpha = self.set.alpha_len();
+        let alpha = if alpha_count == 0 {
+            Vec::new()
+        } else {
+            if alpha_count < expected_alpha as u64 {
+                return Err(super::state::corrupt("short topK alpha map"));
             }
-        }
+            if alpha_count > input.len() as u64 {
+                return Err(super::state::corrupt("truncated topK alpha map"));
+            }
+            let mut alpha = vec![0; expected_alpha];
+            for at in 0..alpha_count {
+                let value = read_var_uint(input)?;
+                if let Some(slot) = alpha.get_mut(at as usize) {
+                    *slot = value;
+                }
+            }
+            alpha
+        };
         if !counters.is_empty() {
             let mut other = SpaceSaving::new(self.set.capacity, self.ty.clone());
             other.counters = counters;

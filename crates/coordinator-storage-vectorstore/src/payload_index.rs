@@ -249,6 +249,9 @@ impl ColumnPayloadIndex {
                         (DataType::String, Value::String(s)) if s.len() <= 256 => {
                             encode_json_str_key(path.as_bytes(), s.as_ref())
                         }
+                        // Bail out on >256B strings (matching Map and scalar String indexes) so
+                        // `IS NULL`, `!=`, and `NOT IN` never silently drop or misclassify rows.
+                        (DataType::String, Value::String(_)) => return None,
                         (DataType::Int64, Value::Int64(n)) => {
                             encode_json_int_key(path.as_bytes(), *n)
                         }
@@ -508,9 +511,13 @@ impl ColumnPayloadIndex {
                 prev_v = Some(f);
                 vals.push((doc_id, f));
             }
-            if !min_v.is_finite() || !max_v.is_finite() {
+            if vals.is_empty() {
                 min_v = 0.0;
                 max_v = 0.0;
+            } else if !min_v.is_finite() || !max_v.is_finite() {
+                // Skip float payload indexing when any row holds +/-Infinity so range pruning
+                // never collapses `[min, max]` to `[0.0, 0.0]`.
+                return None;
             }
             let span = max_v - min_v;
             if !sorted_asc && vals.len() >= 256 && span > 0.0 && span.is_finite() {
@@ -1200,6 +1207,30 @@ pub fn can_evaluate_filter_inline(
                 })
         })
     };
+    let col_supports_numeric_scan = |table_col: usize| -> bool {
+        let Some(col_def) = table.columns.get(table_col) else {
+            return false;
+        };
+        let inner = col_def.data_type.remove_nullable().remove_low_cardinality();
+        if !col_def.data_type.is_nullable() || (!is_integer_like(inner) && !is_float_like(inner)) {
+            return true;
+        }
+        segments.iter().all(|seg| {
+            seg.meta
+                .columns
+                .iter()
+                .position(|c| c.name == col_def.name && c.data_type == col_def.data_type)
+                .is_some_and(|seg_col| {
+                    matches!(
+                        seg.meta.columns[seg_col].kind,
+                        crate::codec::ColumnStorageKind::Fixed { .. }
+                    ) || matches!(
+                        seg.load_payload_index(seg_col),
+                        Ok(Some(ColumnPayloadIndex::InvertedInt { .. }))
+                    )
+                })
+        })
+    };
     let can_compare = |op: ComparisonOp, left: &EvalExpr, right: &EvalExpr| -> bool {
         let Some(rhs) = extract_literal(right) else {
             return false;
@@ -1211,6 +1242,7 @@ pub fn can_evaluate_filter_inline(
             let ordered_ok = matches!(op, ComparisonOp::Equals | ComparisonOp::NotEquals)
                 || col_supports_ordered_str(col);
             return col_indexed_in_all(col, false)
+                && col_supports_numeric_scan(col)
                 && ordered_ok
                 && table.columns.get(col).is_some_and(|c| {
                     let inner = c.data_type.remove_nullable().remove_low_cardinality();
@@ -1275,6 +1307,20 @@ pub fn can_evaluate_filter_inline(
             return col_indexed_in_all(col, false) && rhs_ok;
         }
         if let Some((_, lon_col, lat_col, _, _, _, _, _)) = extract_geo_distance_call(left) {
+            let bounds_valid = |col: usize, lo: f64, hi: f64| -> bool {
+                let Some(col_def) = table.columns.get(col) else {
+                    return false;
+                };
+                segments.iter().all(|seg| {
+                    seg.meta
+                        .columns
+                        .iter()
+                        .position(|c| c.name == col_def.name && c.data_type == col_def.data_type)
+                        .and_then(|seg_col| seg.load_payload_index(seg_col).ok().flatten())
+                        .and_then(pidx_float_bounds)
+                        .is_some_and(|(min_v, max_v)| min_v >= lo && max_v <= hi)
+                })
+            };
             return matches!(op, ComparisonOp::Less | ComparisonOp::LessOrEquals)
                 && value_to_f64(rhs).is_some_and(f64::is_finite)
                 && col_indexed_in_all(lon_col, true)
@@ -1284,7 +1330,9 @@ pub fn can_evaluate_filter_inline(
                 })
                 && table.columns.get(lat_col).is_some_and(|c| {
                     is_float_like(c.data_type.remove_nullable().remove_low_cardinality())
-                });
+                })
+                && bounds_valid(lon_col, -180.0, 180.0)
+                && bounds_valid(lat_col, -90.0, 90.0);
         }
         if let Some(col) = extract_array_length_call(left) {
             return col_indexed_in_all(col, true)
@@ -1318,6 +1366,7 @@ pub fn can_evaluate_filter_inline(
         EvalExpr::Literal(_) => true,
         EvalExpr::Column(c) => {
             col_indexed_in_all(*c, false)
+                && col_supports_numeric_scan(*c)
                 && table.columns.get(*c).is_some_and(|cd| {
                     is_integer_like(cd.data_type.remove_nullable().remove_low_cardinality())
                 })
@@ -1362,14 +1411,33 @@ pub fn can_evaluate_filter_inline(
             high,
             ..
         } => {
-            (extract_column(subject).is_some_and(|c| {
+            let (Some(lo_val), Some(hi_val)) = (extract_literal(low), extract_literal(high)) else {
+                return false;
+            };
+            if *negated && (matches!(lo_val, Value::Null) || matches!(hi_val, Value::Null)) {
+                return false;
+            }
+            if matches!(lo_val, Value::Null) || matches!(hi_val, Value::Null) {
+                return true;
+            }
+            extract_column(subject).is_some_and(|c| {
                 col_indexed_in_all(c, *negated)
+                    && col_supports_numeric_scan(c)
                     && col_supports_ordered_str(c)
                     && table.columns.get(c).is_some_and(|cd| {
-                        !matches!(
-                            cd.data_type.remove_nullable().remove_low_cardinality(),
+                        let inner = cd.data_type.remove_nullable().remove_low_cardinality();
+                        if matches!(
+                            inner,
                             DataType::Array(_) | DataType::Map(_) | DataType::Json(_)
-                        )
+                        ) {
+                            return false;
+                        }
+                        if is_float_like(inner) {
+                            value_to_f64(lo_val).is_some() && value_to_f64(hi_val).is_some()
+                        } else {
+                            value_to_index_key(lo_val, &cd.data_type).is_some()
+                                && value_to_index_key(hi_val, &cd.data_type).is_some()
+                        }
                     })
             }) || extract_array_length_call(subject).is_some_and(|c| {
                 col_indexed_in_all(c, true)
@@ -1377,13 +1445,27 @@ pub fn can_evaluate_filter_inline(
                         .columns
                         .get(c)
                         .is_some_and(|cd| is_indexable_array(&cd.data_type))
+                    && value_to_i128(lo_val).is_some()
+                    && value_to_i128(hi_val).is_some()
             }) || (!*negated
                 && extract_json_subcolumn_for_table(table, subject).is_some_and(|(c, _, kind)| {
                     col_indexed_in_all(c, false)
-                        && matches!(kind, JsonLeafKind::Int64 | JsonLeafKind::String)
-                })))
-                && extract_literal(low).is_some()
-                && extract_literal(high).is_some()
+                        && match kind {
+                            JsonLeafKind::String => {
+                                matches!(lo_val, Value::String(_))
+                                    && matches!(hi_val, Value::String(_))
+                            }
+                            JsonLeafKind::Int64 => {
+                                value_to_i128(lo_val)
+                                    .and_then(|n| i64::try_from(n).ok())
+                                    .is_some()
+                                    && value_to_i128(hi_val)
+                                        .and_then(|n| i64::try_from(n).ok())
+                                        .is_some()
+                            }
+                            JsonLeafKind::Bool => false,
+                        }
+                }))
         }
         EvalExpr::InList {
             negated,
@@ -1946,7 +2028,13 @@ fn eval_filter_with_restrict(
                 return Ok(None);
             };
             if matches!(lo_val, Value::Null) || matches!(hi_val, Value::Null) {
-                return Ok(Some(RoaringBitmap::new()));
+                // Under 3-valued SQL logic, `x NOT BETWEEN NULL AND hi` is TRUE when `x > hi`
+                // and `x NOT BETWEEN lo AND NULL` is TRUE when `x < lo`; fall back for negated NULL bounds.
+                return Ok(if *negated {
+                    None
+                } else {
+                    Some(RoaringBitmap::new())
+                });
             }
             if !*negated
                 && let Some((col, path, kind)) = extract_json_subcolumn_for_source(source, subject)
@@ -4402,12 +4490,11 @@ fn scan_fixed_int_arith_compare(
         && width == 8
         && arith_op == ArithmeticOp::Modulo
         && cmp_op == ComparisonOp::Equals
-        && rhs > 0
-        && target >= 0
-        && (rhs as u64).is_power_of_two()
+        && let (Ok(rhs_u64), Ok(rem)) = (u64::try_from(rhs), u64::try_from(target))
+        && rhs_u64 > 0
+        && rhs_u64.is_power_of_two()
     {
-        let mask = (rhs as u64) - 1;
-        let rem = target as u64;
+        let mask = rhs_u64 - 1;
         while start < rows {
             let count = ((rows - start) as usize).min(CHUNK_ROWS);
             let byte_len = count * 8;
@@ -6396,7 +6483,10 @@ fn read_f64(buf: &[u8], pos: &mut usize) -> Result<f64> {
 }
 
 fn read_u32_vec(buf: &[u8], pos: &mut usize, count: usize) -> Result<Vec<u32>> {
-    let raw = read_slice(buf, pos, count * 4)?;
+    let byte_len = count
+        .checked_mul(4)
+        .ok_or_else(|| Error::format("VectorStore payload index u32 vector size overflow"))?;
+    let raw = read_slice(buf, pos, byte_len)?;
     let mut out = vec![0u32; count];
     #[cfg(target_endian = "little")]
     if count > 0 {
@@ -6412,7 +6502,10 @@ fn read_u32_vec(buf: &[u8], pos: &mut usize, count: usize) -> Result<Vec<u32>> {
 }
 
 fn read_i128_vec(buf: &[u8], pos: &mut usize, count: usize) -> Result<Vec<i128>> {
-    let raw = read_slice(buf, pos, count * 16)?;
+    let byte_len = count
+        .checked_mul(16)
+        .ok_or_else(|| Error::format("VectorStore payload index i128 vector size overflow"))?;
+    let raw = read_slice(buf, pos, byte_len)?;
     let mut out = vec![0i128; count];
     #[cfg(target_endian = "little")]
     if count > 0 {
@@ -6428,7 +6521,10 @@ fn read_i128_vec(buf: &[u8], pos: &mut usize, count: usize) -> Result<Vec<i128>>
 }
 
 fn read_i64_vec(buf: &[u8], pos: &mut usize, count: usize) -> Result<Vec<i64>> {
-    let raw = read_slice(buf, pos, count * 8)?;
+    let byte_len = count
+        .checked_mul(8)
+        .ok_or_else(|| Error::format("VectorStore payload index i64 vector size overflow"))?;
+    let raw = read_slice(buf, pos, byte_len)?;
     let mut out = vec![0i64; count];
     #[cfg(target_endian = "little")]
     if count > 0 {
@@ -6444,7 +6540,10 @@ fn read_i64_vec(buf: &[u8], pos: &mut usize, count: usize) -> Result<Vec<i64>> {
 }
 
 fn read_u64_vec(buf: &[u8], pos: &mut usize, count: usize) -> Result<Vec<u64>> {
-    let raw = read_slice(buf, pos, count * 8)?;
+    let byte_len = count
+        .checked_mul(8)
+        .ok_or_else(|| Error::format("VectorStore payload index u64 vector size overflow"))?;
+    let raw = read_slice(buf, pos, byte_len)?;
     let mut out = vec![0u64; count];
     #[cfg(target_endian = "little")]
     if count > 0 {

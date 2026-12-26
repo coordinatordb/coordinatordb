@@ -9,14 +9,14 @@
  *   conflicts during live R/W workloads!
  */
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use coordinator_catalog::TableDef;
 use coordinator_files::FileStore;
-use coordinator_storage::{Cancel, MaintenanceTask, Ran};
-use coordinator_types::{Result, Row};
+use coordinator_storage::{Cancel, ColumnCommand, MaintenanceTask, Ran};
+use coordinator_types::{CastMode, Caster, Result, Row, Value};
 
 use crate::segment::{Segment, build_segment};
 use crate::settings::Settings;
@@ -41,6 +41,171 @@ pub fn compact_all(
         return Ok(false);
     }
     compact_subset(files, shared, table, settings, &snapshot.segments, cancel)
+}
+
+/**
+ * Rewrite all active segments from `before_def` to `after_def` (even when only 1 segment
+ * with 0 tombstones exists), honoring `RENAME COLUMN`, `DROP COLUMN`, `MODIFY COLUMN`,
+ * added columns, and newly created vector/text/payload indexes.
+ */
+pub fn rewrite_all_for_schema(
+    files: &Arc<dyn FileStore>,
+    shared: &Arc<SharedTable>,
+    before_def: &TableDef,
+    after_def: &TableDef,
+    commands: &[ColumnCommand],
+    settings: Settings,
+) -> Result<bool> {
+    if shared.is_gone() {
+        return Ok(false);
+    }
+    let snapshot = shared.current();
+    if snapshot.segments.is_empty() {
+        return Ok(false);
+    }
+
+    // Track `after_col_name -> before_col_name` across renames and drops.
+    let mut dropped: HashSet<String> = HashSet::new();
+    let mut current_to_origin: HashMap<String, String> = before_def
+        .columns
+        .iter()
+        .map(|c| (c.name.clone(), c.name.clone()))
+        .collect();
+    for cmd in commands {
+        match cmd {
+            ColumnCommand::Drop(name) => {
+                if let Some(origin) = current_to_origin.remove(name) {
+                    dropped.insert(origin);
+                }
+            }
+            ColumnCommand::Rename { from, to } => {
+                if let Some(origin) = current_to_origin.remove(from) {
+                    current_to_origin.insert(to.clone(), origin);
+                }
+            }
+            ColumnCommand::Modify { .. }
+            | ColumnCommand::DropIndex(_)
+            | ColumnCommand::BuildIndex(_) => {}
+        }
+    }
+
+    let before_idx_by_name: HashMap<&str, usize> = before_def
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.name.as_str(), i))
+        .collect();
+
+    enum ColPlan {
+        Copy(usize),
+        Cast(usize, Caster),
+        Default(Value),
+    }
+    let mut col_plans = Vec::with_capacity(after_def.columns.len());
+    for after_col in &after_def.columns {
+        if let Some(origin) = current_to_origin.get(&after_col.name)
+            && !dropped.contains(origin)
+            && let Some(&old_idx) = before_idx_by_name.get(origin.as_str())
+        {
+            let old_ty = &before_def.columns[old_idx].data_type;
+            if old_ty == &after_col.data_type {
+                col_plans.push(ColPlan::Copy(old_idx));
+            } else {
+                let caster = Caster::new(old_ty, &after_col.data_type, CastMode::Cast)?;
+                col_plans.push(ColPlan::Cast(old_idx, caster));
+            }
+        } else {
+            let def_val = if after_col.data_type.is_nullable() {
+                Value::Null
+            } else {
+                after_col.data_type.default_value()
+            };
+            col_plans.push(ColPlan::Default(def_val));
+        }
+    }
+
+    loop {
+        if shared.is_gone() {
+            return Ok(false);
+        }
+        let snapshot = shared.current();
+        if snapshot.segments.is_empty() {
+            return Ok(false);
+        }
+
+        let targets = &snapshot.segments;
+        let seg_id = shared.alloc_seg_id();
+        let total_live: usize = targets.iter().map(|s| s.live_rows() as usize).sum();
+        let mut rows: Vec<Row> = Vec::with_capacity(total_live);
+        let mut scratch = Vec::new();
+        for seg in targets {
+            for d in 0..seg.meta.row_count {
+                if !seg.tombstones.is_empty() && seg.tombstones.contains(d) {
+                    continue;
+                }
+                let old_row = seg.read_row(before_def, d, None, &mut scratch)?;
+                let mut new_row = Vec::with_capacity(col_plans.len());
+                for plan in &col_plans {
+                    match plan {
+                        ColPlan::Copy(idx) => new_row.push(old_row[*idx].clone()),
+                        ColPlan::Cast(idx, caster) => {
+                            new_row.push(caster.cast(old_row[*idx].clone())?)
+                        }
+                        ColPlan::Default(val) => new_row.push(val.clone()),
+                    }
+                }
+                rows.push(new_row);
+            }
+        }
+
+        let max_level = targets.iter().map(|s| s.meta.level).max().unwrap_or(0);
+        let seg_dir = shared.seg_dir(seg_id);
+        let merged = if rows.is_empty() {
+            None
+        } else {
+            match build_segment(
+                Arc::clone(files),
+                seg_dir.clone(),
+                seg_id,
+                max_level.saturating_add(1),
+                after_def,
+                settings,
+                &rows,
+            ) {
+                Ok(seg) => Some(seg),
+                Err(err) => {
+                    let _ = files.remove_dir(&seg_dir);
+                    return Err(err);
+                }
+            }
+        };
+
+        let _guard = shared.write_lock.lock().unwrap();
+        if shared.is_gone() {
+            let _ = files.remove_dir(&seg_dir);
+            return Ok(false);
+        }
+        let cur = shared.current();
+        // Retry if any concurrent compaction, delete/update tombstone advance, or flush
+        // changed the table version while we were rewriting segments.
+        if cur.generation != snapshot.generation {
+            let _ = files.remove_dir(&seg_dir);
+            drop(_guard);
+            continue;
+        }
+        let next_segments = merged.into_iter().collect();
+        let obsolete_dirs: Vec<String> = targets.iter().map(|s| s.dir.clone()).collect();
+        let next = Version {
+            segments: next_segments,
+            next_seg_id: shared.high_water_seg_id().max(cur.next_seg_id),
+            generation: cur.generation + 1,
+        };
+        if let Err(err) = shared.publish(files, next, obsolete_dirs, settings.sync_on_insert) {
+            let _ = files.remove_dir(&seg_dir);
+            return Err(err);
+        }
+        return Ok(true);
+    }
 }
 
 /**
@@ -138,7 +303,7 @@ fn compact_subset(
     let merged = if rows.is_empty() {
         None
     } else {
-        Some(build_segment(
+        match build_segment(
             Arc::clone(files),
             seg_dir.clone(),
             seg_id,
@@ -146,7 +311,13 @@ fn compact_subset(
             table,
             settings,
             &rows,
-        )?)
+        ) {
+            Ok(seg) => Some(seg),
+            Err(err) => {
+                let _ = files.remove_dir(&seg_dir);
+                return Err(err);
+            }
+        }
     };
 
     let _guard = shared.write_lock.lock().unwrap();
@@ -184,7 +355,10 @@ fn compact_subset(
         next_seg_id: shared.high_water_seg_id().max(cur.next_seg_id),
         generation: cur.generation + 1,
     };
-    shared.publish(files, next, obsolete_dirs, settings.sync_on_insert)?;
+    if let Err(err) = shared.publish(files, next, obsolete_dirs, settings.sync_on_insert) {
+        let _ = files.remove_dir(&seg_dir);
+        return Err(err);
+    }
     Ok(true)
 }
 

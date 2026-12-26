@@ -128,7 +128,8 @@ impl RestoreRollbackLog {
 
     /** Drop stashed-aside predecessor tables only after the entire restore has succeeded. */
     fn finalize_commit(&mut self, internal: &mut SqlEngine) {
-        for (db, _, stash_name) in self.stashed_tables.drain(..) {
+        // Drop in reverse order so child FK stashes are removed before parent stashes.
+        for (db, _, stash_name) in self.stashed_tables.drain(..).rev() {
             let _ = internal.run_program(&format!(
                 "DROP TABLE IF EXISTS {}.{}",
                 quote_identifier(&db),
@@ -1284,7 +1285,9 @@ fn select_and_plan_scope(
                 .iter()
                 .map(|db| build_target_db_entry(&db.name))
                 .collect();
-            out_catalog.functions = canonical.functions.clone();
+            for func in &canonical.functions {
+                out_catalog.functions.push(validate_function_entry(func)?);
+            }
             for seq in &canonical.sequences {
                 out_catalog
                     .sequences
@@ -1442,7 +1445,11 @@ fn build_table_restore_plan(
                             ));
                         }
                         (true, false, RestoreTableMode::Replace)
-                    } else if (schema_ok && owned_by_mv.is_none()) || plan.skip_ddl {
+                    } else if plan.skip_ddl
+                        || (schema_ok
+                            && owned_by_mv.is_none()
+                            && matches!(plan.target, RestoreTarget::Table { .. }))
+                    {
                         (true, false, RestoreTableMode::Replace)
                     } else {
                         (false, true, RestoreTableMode::Create)
@@ -1550,10 +1557,10 @@ fn check_table_schema_compatible(
             ),
         )
     })?;
-    let Some(Statement::CreateTable(ct)) = parsed.statements.first() else {
+    let [Statement::CreateTable(ct)] = parsed.statements.as_slice() else {
         return Err(Error::new(
             ErrorCode::BackupCorrupted,
-            "Backup table DDL is not a CREATE TABLE statement",
+            "Backup table DDL must be a single CREATE TABLE statement",
         ));
     };
     let CreateTableBody::Columns { columns, .. } = &ct.body else {
@@ -1573,7 +1580,35 @@ fn check_table_schema_compatible(
             return Ok(false);
         }
     }
-    // Compare partition key presence/expressions if present.
+    // Compare sorting key (`ORDER BY`) expressions when present.
+    let backup_order = ct
+        .storage
+        .as_ref()
+        .and_then(|s| s.order_by.as_ref())
+        .map(|k| {
+            k.elements
+                .iter()
+                .map(coordinator_sql::format_expr)
+                .collect::<Vec<_>>()
+        });
+    let live_order = existing.storage.sorting_key.as_ref().map(|k| {
+        k.columns
+            .iter()
+            .filter_map(|&idx| existing.columns.get(idx).map(|c| c.name.clone()))
+            .collect::<Vec<_>>()
+    });
+    match (live_order, backup_order) {
+        (None, None) => {}
+        (Some(live), Some(bk)) if live.len() == bk.len() => {
+            for (l, b) in live.iter().zip(&bk) {
+                if !l.eq_ignore_ascii_case(b.trim_matches('`').trim_matches('"')) {
+                    return Ok(false);
+                }
+            }
+        }
+        (Some(_), None) | (None, Some(_)) | (Some(_), Some(_)) => return Ok(false),
+    }
+    // Compare partition key presence and expressions verbatim.
     let backup_part = ct
         .storage
         .as_ref()
@@ -1584,16 +1619,16 @@ fn check_table_schema_compatible(
                 .map(coordinator_sql::format_expr)
                 .collect::<Vec<_>>()
         });
-    let live_part = existing
-        .storage
-        .partition_key
-        .as_ref()
-        .map(|k| k.exprs.clone());
+    let live_part = existing.storage.partition_key.as_ref().map(|k| {
+        k.exprs
+            .iter()
+            .map(coordinator_sql::format_expr)
+            .collect::<Vec<_>>()
+    });
     match (live_part, backup_part) {
         (None, None) => {}
-        (Some(_), None) | (None, Some(_)) => return Ok(false),
-        (Some(a), Some(b)) if a.len() != b.len() => return Ok(false),
-        _ => {}
+        (Some(a), Some(b)) if a == b => {}
+        _ => return Ok(false),
     }
     Ok(true)
 }
@@ -2324,10 +2359,10 @@ fn rewrite_table_create_sql(
             ),
         )
     })?;
-    let Some(Statement::CreateTable(ct)) = parsed.statements.first() else {
+    let [Statement::CreateTable(ct)] = parsed.statements.as_slice() else {
         return Err(Error::new(
             ErrorCode::BackupCorrupted,
-            "Backup table DDL is not a CREATE TABLE statement",
+            "Backup table DDL must be a single CREATE TABLE statement",
         ));
     };
     let mut ct: CreateTable = (**ct).clone();
@@ -2366,6 +2401,29 @@ fn rewrite_table_create_sql(
     Ok(format_create_table(&ct, Layout::OneLine))
 }
 
+fn validate_function_entry(
+    func: &crate::backup::manifest::BackupFunctionEntry,
+) -> Result<crate::backup::manifest::BackupFunctionEntry> {
+    let parsed = coordinator_sql::parse(&func.create_sql).map_err(|e| {
+        Error::new(
+            ErrorCode::BackupCorrupted,
+            format!(
+                "Invalid CREATE FUNCTION DDL in backup manifest: {}",
+                e.message()
+            ),
+        )
+    })?;
+    let [Statement::CreateFunction(cf)] = parsed.statements.as_slice() else {
+        return Err(Error::new(
+            ErrorCode::BackupCorrupted,
+            "Backup function DDL must be a single CREATE FUNCTION statement",
+        ));
+    };
+    let mut out = func.clone();
+    out.create_sql = coordinator_sql::format_create_function(cf, Layout::OneLine);
+    Ok(out)
+}
+
 fn rewrite_sequence_entry(
     seq: &BackupSequenceEntry,
     dst_db: &str,
@@ -2374,15 +2432,26 @@ fn rewrite_sequence_entry(
     let mut out = seq.clone();
     out.database = dst_db.to_owned();
     out.uuid.clear();
-    if let Ok(parsed) = coordinator_sql::parse(&seq.create_sql)
-        && let Some(Statement::CreateSequence(cs)) = parsed.statements.first()
-    {
-        let mut cs = (**cs).clone();
-        cs.uuid = None;
-        cs.if_not_exists = true;
-        cs.name.schema = Some(dst_db.to_owned());
-        out.create_sql = format_create_sequence(&cs, Layout::OneLine);
-    }
+    let parsed = coordinator_sql::parse(&seq.create_sql).map_err(|e| {
+        Error::new(
+            ErrorCode::BackupCorrupted,
+            format!(
+                "Invalid CREATE SEQUENCE DDL in backup manifest: {}",
+                e.message()
+            ),
+        )
+    })?;
+    let [Statement::CreateSequence(cs)] = parsed.statements.as_slice() else {
+        return Err(Error::new(
+            ErrorCode::BackupCorrupted,
+            "Backup sequence DDL must be a single CREATE SEQUENCE statement",
+        ));
+    };
+    let mut cs = (**cs).clone();
+    cs.uuid = None;
+    cs.if_not_exists = true;
+    cs.name.schema = Some(dst_db.to_owned());
+    out.create_sql = format_create_sequence(&cs, Layout::OneLine);
     Ok(out)
 }
 
@@ -2393,18 +2462,29 @@ fn rewrite_view_entry(
 ) -> Result<crate::backup::manifest::BackupViewEntry> {
     let mut out = view.clone();
     out.database = dst_db.to_owned();
-    if let Ok(parsed) = coordinator_sql::parse(&view.create_sql)
-        && let Some(Statement::CreateView(cv)) = parsed.statements.first()
-    {
-        let mut cv = (**cv).clone();
-        cv.uuid = None;
-        cv.if_not_exists = true;
-        cv.name.schema = Some(dst_db.to_owned());
-        if renamed {
-            rewrite_select_database(&mut cv.select, &view.database, dst_db);
-        }
-        out.create_sql = format_create_view(&cv, None, Layout::OneLine);
+    let parsed = coordinator_sql::parse(&view.create_sql).map_err(|e| {
+        Error::new(
+            ErrorCode::BackupCorrupted,
+            format!(
+                "Invalid CREATE VIEW DDL in backup manifest: {}",
+                e.message()
+            ),
+        )
+    })?;
+    let [Statement::CreateView(cv)] = parsed.statements.as_slice() else {
+        return Err(Error::new(
+            ErrorCode::BackupCorrupted,
+            "Backup view DDL must be a single CREATE VIEW statement",
+        ));
+    };
+    let mut cv = (**cv).clone();
+    cv.uuid = None;
+    cv.if_not_exists = true;
+    cv.name.schema = Some(dst_db.to_owned());
+    if renamed {
+        rewrite_select_database(&mut cv.select, &view.database, dst_db);
     }
+    out.create_sql = format_create_view(&cv, None, Layout::OneLine);
     Ok(out)
 }
 
@@ -2419,35 +2499,46 @@ fn rewrite_mv_entry(
     if let Some(n) = dst_name {
         out.name = n.to_owned();
     }
-    if let Ok(parsed) = coordinator_sql::parse(&mv.create_sql)
-        && let Some(Statement::CreateMaterializedView(cmv)) = parsed.statements.first()
-    {
-        let mut cmv = (**cmv).clone();
-        cmv.if_not_exists = true;
-        cmv.populate = false;
-        if cmv.refresh.is_some() {
-            cmv.with_data = Some(false);
-        }
-        cmv.uuid = None;
-        cmv.inner_uuid = None;
-        out.uuid.clear();
-        out.inner_table_uuid = None;
-        cmv.name = QualifiedName {
-            schema: Some(dst_db.to_owned()),
-            name: out.name.clone(),
-        };
-        if renamed {
-            if let Some(to) = &mut cmv.to
-                && to.schema.as_deref() == Some(mv.database.as_str())
-            {
-                to.schema = Some(dst_db.to_owned());
-            }
-            if mv.database != dst_db {
-                rewrite_select_database(&mut cmv.select, &mv.database, dst_db);
-            }
-        }
-        out.create_sql = format_create_materialized_view(&cmv, None, Layout::OneLine);
+    let parsed = coordinator_sql::parse(&mv.create_sql).map_err(|e| {
+        Error::new(
+            ErrorCode::BackupCorrupted,
+            format!(
+                "Invalid CREATE MATERIALIZED VIEW DDL in backup manifest: {}",
+                e.message()
+            ),
+        )
+    })?;
+    let [Statement::CreateMaterializedView(cmv)] = parsed.statements.as_slice() else {
+        return Err(Error::new(
+            ErrorCode::BackupCorrupted,
+            "Backup materialized view DDL must be a single CREATE MATERIALIZED VIEW statement",
+        ));
+    };
+    let mut cmv = (**cmv).clone();
+    cmv.if_not_exists = true;
+    cmv.populate = false;
+    if cmv.refresh.is_some() {
+        cmv.with_data = Some(false);
     }
+    cmv.uuid = None;
+    cmv.inner_uuid = None;
+    out.uuid.clear();
+    out.inner_table_uuid = None;
+    cmv.name = QualifiedName {
+        schema: Some(dst_db.to_owned()),
+        name: out.name.clone(),
+    };
+    if renamed {
+        if let Some(to) = &mut cmv.to
+            && to.schema.as_deref() == Some(mv.database.as_str())
+        {
+            to.schema = Some(dst_db.to_owned());
+        }
+        if mv.database != dst_db {
+            rewrite_select_database(&mut cmv.select, &mv.database, dst_db);
+        }
+    }
+    out.create_sql = format_create_materialized_view(&cmv, None, Layout::OneLine);
     Ok(out)
 }
 
@@ -2458,19 +2549,30 @@ fn rewrite_dictionary_entry(
 ) -> Result<crate::backup::manifest::BackupDictionaryEntry> {
     let mut out = dict.clone();
     out.database = dst_db.to_owned();
-    if let Ok(parsed) = coordinator_sql::parse(&dict.create_sql)
-        && let Some(Statement::CreateDictionary(cd)) = parsed.statements.first()
-    {
-        let mut cd = cd.clone();
-        cd.uuid = None;
-        cd.source_uuid = None;
-        cd.if_not_exists = true;
-        cd.name.schema = Some(dst_db.to_owned());
-        if renamed && cd.source.schema.as_deref() == Some(dict.database.as_str()) {
-            cd.source.schema = Some(dst_db.to_owned());
-        }
-        out.create_sql = format_create_dictionary(&cd, Layout::OneLine);
+    let parsed = coordinator_sql::parse(&dict.create_sql).map_err(|e| {
+        Error::new(
+            ErrorCode::BackupCorrupted,
+            format!(
+                "Invalid CREATE DICTIONARY DDL in backup manifest: {}",
+                e.message()
+            ),
+        )
+    })?;
+    let [Statement::CreateDictionary(cd)] = parsed.statements.as_slice() else {
+        return Err(Error::new(
+            ErrorCode::BackupCorrupted,
+            "Backup dictionary DDL must be a single CREATE DICTIONARY statement",
+        ));
+    };
+    let mut cd = cd.clone();
+    cd.uuid = None;
+    cd.source_uuid = None;
+    cd.if_not_exists = true;
+    cd.name.schema = Some(dst_db.to_owned());
+    if renamed && cd.source.schema.as_deref() == Some(dict.database.as_str()) {
+        cd.source.schema = Some(dst_db.to_owned());
     }
+    out.create_sql = format_create_dictionary(&cd, Layout::OneLine);
     Ok(out)
 }
 
@@ -2485,25 +2587,36 @@ fn rewrite_trigger_entry(
     if let Some(t) = dst_table {
         out.table = t.to_owned();
     }
-    if let Ok(parsed) = coordinator_sql::parse(&trig.create_sql)
-        && let Some(Statement::CreateTrigger(ct)) = parsed.statements.first()
-    {
-        let mut ct = (**ct).clone();
-        ct.uuid = None;
-        ct.table_uuid = None;
-        ct.if_not_exists = true;
-        ct.table = QualifiedName {
-            schema: Some(dst_db.to_owned()),
-            name: out.table.clone(),
-        };
-        if renamed && trig.database != dst_db {
-            if let Some(when) = &mut ct.when {
-                rewrite_expr_database(when, &trig.database, dst_db);
-            }
-            rewrite_trigger_actions_database(&mut ct.body, &trig.database, dst_db);
+    let parsed = coordinator_sql::parse(&trig.create_sql).map_err(|e| {
+        Error::new(
+            ErrorCode::BackupCorrupted,
+            format!(
+                "Invalid CREATE TRIGGER DDL in backup manifest: {}",
+                e.message()
+            ),
+        )
+    })?;
+    let [Statement::CreateTrigger(ct)] = parsed.statements.as_slice() else {
+        return Err(Error::new(
+            ErrorCode::BackupCorrupted,
+            "Backup trigger DDL must be a single CREATE TRIGGER statement",
+        ));
+    };
+    let mut ct = (**ct).clone();
+    ct.uuid = None;
+    ct.table_uuid = None;
+    ct.if_not_exists = true;
+    ct.table = QualifiedName {
+        schema: Some(dst_db.to_owned()),
+        name: out.table.clone(),
+    };
+    if renamed && trig.database != dst_db {
+        if let Some(when) = &mut ct.when {
+            rewrite_expr_database(when, &trig.database, dst_db);
         }
-        out.create_sql = format_create_trigger(&ct, Layout::OneLine);
+        rewrite_trigger_actions_database(&mut ct.body, &trig.database, dst_db);
     }
+    out.create_sql = format_create_trigger(&ct, Layout::OneLine);
     Ok(out)
 }
 
@@ -2514,23 +2627,34 @@ fn rewrite_procedure_entry(
 ) -> Result<crate::backup::manifest::BackupProcedureEntry> {
     let mut out = proc_def.clone();
     out.database = dst_db.to_owned();
-    if let Ok(parsed) = coordinator_sql::parse(&proc_def.create_sql)
-        && let Some(Statement::CreateProcedure(cp)) = parsed.statements.first()
-    {
-        let mut cp = (**cp).clone();
-        cp.uuid = None;
-        cp.if_not_exists = true;
-        cp.name.schema = Some(dst_db.to_owned());
-        if renamed && proc_def.database != dst_db {
-            for param in &mut cp.params {
-                if let Some(default) = &mut param.default {
-                    rewrite_expr_database(default, &proc_def.database, dst_db);
-                }
+    let parsed = coordinator_sql::parse(&proc_def.create_sql).map_err(|e| {
+        Error::new(
+            ErrorCode::BackupCorrupted,
+            format!(
+                "Invalid CREATE PROCEDURE DDL in backup manifest: {}",
+                e.message()
+            ),
+        )
+    })?;
+    let [Statement::CreateProcedure(cp)] = parsed.statements.as_slice() else {
+        return Err(Error::new(
+            ErrorCode::BackupCorrupted,
+            "Backup procedure DDL must be a single CREATE PROCEDURE statement",
+        ));
+    };
+    let mut cp = (**cp).clone();
+    cp.uuid = None;
+    cp.if_not_exists = true;
+    cp.name.schema = Some(dst_db.to_owned());
+    if renamed && proc_def.database != dst_db {
+        for param in &mut cp.params {
+            if let Some(default) = &mut param.default {
+                rewrite_expr_database(default, &proc_def.database, dst_db);
             }
-            rewrite_proc_block_database(&mut cp.body, &proc_def.database, dst_db);
         }
-        out.create_sql = format_create_procedure(&cp, Layout::OneLine);
+        rewrite_proc_block_database(&mut cp.body, &proc_def.database, dst_db);
     }
+    out.create_sql = format_create_procedure(&cp, Layout::OneLine);
     Ok(out)
 }
 

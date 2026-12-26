@@ -2253,7 +2253,8 @@ impl PartsCursor<'_> {
                 let pruning = Pruning {
                     table: &self.schema.shape.def,
                     key: &self.schema.shape.key,
-                    projections: self.schema.pending.is_empty(),
+                    projections: self.schema.pending.is_empty()
+                        && !self.source.has_tx_changes(scan.part_name),
                     reader: &scan.reader,
                     mask: scan.mask.as_deref(),
                 };
@@ -2331,7 +2332,8 @@ impl PartsCursor<'_> {
                 let pruning = Pruning {
                     table: &self.schema.shape.def,
                     key: &self.schema.shape.key,
-                    projections: self.schema.pending.is_empty(),
+                    projections: self.schema.pending.is_empty()
+                        && !self.source.has_tx_changes(scan.part_name),
                     reader: &scan.reader,
                     mask: scan.mask.as_deref(),
                 };

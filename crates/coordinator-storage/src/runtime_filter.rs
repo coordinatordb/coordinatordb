@@ -957,7 +957,7 @@ impl RuntimeFilterData {
         if self.distinct_count == 0 {
             return false;
         }
-        if !self.key_kind.uses_bytes_storage() {
+        if self.key_kind != KeyKind::Bytes {
             return true;
         }
         self.may_contain_canonical_bytes(value)
@@ -2155,7 +2155,7 @@ impl RuntimeFilterBuilder {
         if self.is_bypassed() {
             return;
         }
-        if !self.key_kind.is_some_and(KeyKind::uses_bytes_storage) {
+        if self.key_kind != Some(KeyKind::Bytes) {
             self.mark_bypassed();
             return;
         }
@@ -2558,17 +2558,51 @@ impl RuntimeFilterBuilder {
             }
         }
 
-        if let BuildStage::Small {
+        let small_check = if let BuildStage::Small {
             set: SmallKeySet::Bytes(vec),
-        } = &mut self.stage
+        } = &self.stage
         {
             if vec.iter().any(|existing| existing.as_ref() == bytes) {
                 return;
             }
             if vec.len() < SMALL_SET_MAX_KEYS {
-                vec.push(bytes.into());
+                let cur_small_bytes: u64 = vec
+                    .iter()
+                    .map(|b| (b.len() + std::mem::size_of::<Box<[u8]>>()) as u64)
+                    .sum();
+                let add_bytes = (bytes.len() + std::mem::size_of::<Box<[u8]>>()) as u64;
+                let env_bytes = self.min_max.as_ref().map_or(0, MinMaxEnvelope::heap_bytes);
+                let needed = cur_small_bytes
+                    .saturating_add(add_bytes)
+                    .saturating_add(env_bytes);
+                Some(needed)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(needed) = small_check {
+            if needed <= self.max_bytes as u64 && self.resize_reservation(needed) {
+                if let BuildStage::Small {
+                    set: SmallKeySet::Bytes(vec),
+                } = &mut self.stage
+                {
+                    vec.push(bytes.into());
+                }
                 return;
             }
+            self.promote_from_small(hash_bytes(bytes));
+            return;
+        }
+
+        if matches!(
+            self.stage,
+            BuildStage::Small {
+                set: SmallKeySet::Bytes(_)
+            }
+        ) {
             self.promote_from_small(hash_bytes(bytes));
             return;
         }

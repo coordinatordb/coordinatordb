@@ -170,6 +170,29 @@ pub fn redact_sql_secrets(sql: &str) -> Cow<'_, str> {
             continue;
         }
 
+        // 3. Recursively redact secrets inside dollar-quoted bodies (`DO $$ ... $$`,
+        //    `CREATE PROCEDURE/FUNCTION ... AS $$ ... $$`).
+        if let TokenKind::Str(inner) = &tokens[i].kind {
+            let raw = &sql[tokens[i].start..tokens[i].end];
+            if raw.starts_with('$')
+                && let Some(close) = raw[1..].find('$')
+            {
+                let tag_len = close + 2;
+                if raw.len() >= tag_len * 2
+                    && raw[..tag_len] == raw[raw.len() - tag_len..]
+                    && let Cow::Owned(redacted_inner) = redact_sql_secrets(inner)
+                {
+                    replacements.push((
+                        tokens[i].start + tag_len,
+                        tokens[i].end - tag_len,
+                        Cow::Owned(redacted_inner),
+                    ));
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+
         i += 1;
     }
 

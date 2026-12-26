@@ -1411,7 +1411,14 @@ fn insert_csv_header_type(
     node: &mut CsvHeaderNode,
     path: &[&str],
     data_type: DataType,
+    depth: usize,
 ) -> Result<()> {
+    if depth > coordinator_types::MAX_TYPE_DEPTH {
+        return Err(Error::new(
+            ErrorCode::TooDeepRecursion,
+            "CSV tuple header exceeds the supported nesting depth",
+        ));
+    }
     let Some((name, rest)) = path.split_first() else {
         if node.data_type.is_some() || !node.children.is_empty() {
             return Err(Error::new(
@@ -1436,10 +1443,16 @@ fn insert_csv_header_type(
             node.children.len() - 1
         }
     };
-    insert_csv_header_type(&mut node.children[index].1, rest, data_type)
+    insert_csv_header_type(&mut node.children[index].1, rest, data_type, depth + 1)
 }
 
-fn csv_header_type(node: CsvHeaderNode) -> Result<DataType> {
+fn csv_header_type(node: CsvHeaderNode, depth: usize) -> Result<DataType> {
+    if depth > coordinator_types::MAX_TYPE_DEPTH {
+        return Err(Error::new(
+            ErrorCode::TooDeepRecursion,
+            "CSV tuple header exceeds the supported nesting depth",
+        ));
+    }
     if node.children.is_empty() {
         return node
             .data_type
@@ -1475,7 +1488,7 @@ fn csv_header_type(node: CsvHeaderNode) -> Result<DataType> {
             ));
         }
         names.push(name.into_boxed_str());
-        types.push(csv_header_type(child)?);
+        types.push(csv_header_type(child, depth + 1)?);
     }
     DataType::tuple(types, named.then_some(names))
 }
@@ -1493,11 +1506,11 @@ fn infer_csv_header_schema(flat: InputSchema) -> Result<InputSchema> {
                 roots.len() - 1
             }
         };
-        insert_csv_header_type(&mut roots[index].1, &path, column.data_type)?;
+        insert_csv_header_type(&mut roots[index].1, &path, column.data_type, 0)?;
     }
     roots
         .into_iter()
-        .map(|(name, node)| Ok(InputColumn::new(name, csv_header_type(node)?)))
+        .map(|(name, node)| Ok(InputColumn::new(name, csv_header_type(node, 0)?)))
         .collect()
 }
 
@@ -1584,6 +1597,16 @@ fn infer_scalar(text: &[u8]) -> DataType {
 }
 
 fn infer_array(text: &[u8]) -> Result<Option<DataType>> {
+    infer_array_depth(text, 0)
+}
+
+fn infer_array_depth(text: &[u8], depth: usize) -> Result<Option<DataType>> {
+    if depth >= coordinator_types::MAX_TYPE_DEPTH {
+        return Err(Error::new(
+            ErrorCode::TooDeepRecursion,
+            "Inferred array nesting exceeds the supported type depth",
+        ));
+    }
     let Some(inner) = text
         .strip_prefix(b"[")
         .and_then(|text| text.strip_suffix(b"]"))
@@ -1598,7 +1621,7 @@ fn infer_array(text: &[u8]) -> Result<Option<DataType>> {
     for item in elements {
         let item = trim_ascii(item);
         let candidate = if item.starts_with(b"[") {
-            infer_array(item)?.unwrap_or(DataType::String)
+            infer_array_depth(item, depth + 1)?.unwrap_or(DataType::String)
         } else if is_quoted(item) {
             DataType::String
         } else {
