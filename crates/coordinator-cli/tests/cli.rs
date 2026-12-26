@@ -1642,12 +1642,12 @@ fn server_logs_its_startup_and_every_client_session() {
         format!("Config file: {}", config.display())
     );
     assert_eq!(
-        take_level(&mut records, all, "Warning"),
-        "Authentication: disabled (no users configured); connections run as 'default' without a password."
-    );
-    assert_eq!(
         take_level(&mut records, all, "Information"),
         format!("Opening database {}", database.display())
+    );
+    assert_eq!(
+        take_level(&mut records, all, "Warning"),
+        "Authentication: disabled (no users configured); connections run as 'default' without a password."
     );
     let loaded_line = take_level(&mut records, all, "Information");
     let elapsed = loaded_line
@@ -8717,15 +8717,20 @@ fn live_http_and_native_tcp_rbac_without_restart() {
     let admin_auth = basic("cfg_admin", "admin-xml-pw");
     let ops_auth = basic("cfg_ops", "ops-xml-pw");
 
-    // Seed table via HTTP as config admin.
-    let setup = http_with_body(
-        &server.http_address,
-        "POST",
-        "/",
-        Some(&admin_auth),
-        b"CREATE TABLE items (id Int64, name String) ENGINE = Memory; INSERT INTO items VALUES (1, 'a'), (2, 'b');",
-    );
-    assert_eq!(setup.status, 200, "setup failed: {setup:?}");
+    // Seed table via HTTP as config admin (HTTP `/` executes one statement per request).
+    for sql in [
+        "CREATE TABLE items (id Int64, name String) ENGINE = Memory",
+        "INSERT INTO items VALUES (1, 'a'), (2, 'b')",
+    ] {
+        let setup = http_with_body(
+            &server.http_address,
+            "POST",
+            "/",
+            Some(&admin_auth),
+            sql.as_bytes(),
+        );
+        assert_eq!(setup.status, 200, "setup failed for `{sql}`: {setup:?}");
+    }
 
     // Config user with <alter> and <access> can ALTER TABLE and manage SQL roles/users live,
     // while config-defined users/roles remain read-only (READ_ONLY_ACCESS_ENTITY).
@@ -8738,14 +8743,24 @@ fn live_http_and_native_tcp_rbac_without_restart() {
     );
     assert_eq!(ops_alter.status, 200, "ops <alter> failed: {ops_alter:?}");
 
-    let ops_rbac = http_with_body(
-        &server.http_address,
-        "POST",
-        "/",
-        Some(&ops_auth),
-        b"CREATE ROLE reader; GRANT SELECT ON default.items TO reader; CREATE USER alice WITH PASSWORD 'initial-pw'; GRANT reader TO alice;",
-    );
-    assert_eq!(ops_rbac.status, 200, "ops <access> failed: {ops_rbac:?}");
+    for sql in [
+        "CREATE ROLE reader",
+        "GRANT SELECT ON default.items TO reader",
+        "CREATE USER alice WITH PASSWORD 'initial-pw'",
+        "GRANT reader TO alice",
+    ] {
+        let ops_rbac = http_with_body(
+            &server.http_address,
+            "POST",
+            "/",
+            Some(&ops_auth),
+            sql.as_bytes(),
+        );
+        assert_eq!(
+            ops_rbac.status, 200,
+            "ops <access> failed for `{sql}`: {ops_rbac:?}"
+        );
+    }
 
     let ro_drop = http_with_body(
         &server.http_address,

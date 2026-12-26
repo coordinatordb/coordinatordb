@@ -644,6 +644,24 @@ fn strip_underscores(s: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/**
+ * Unrecorded lexical error used inside [`Lexer`] so [`tokenize_lossy`] (used by secret
+ * redaction and editor highlighting) never pollutes global `system.errors` telemetry when
+ * scanning non-SQL prose or partial input. Converted into [`Error`] only on strict paths.
+ */
+struct LexError {
+    code: ErrorCode,
+    msg: Cow<'static, str>,
+}
+
+type LexResult<T> = std::result::Result<T, LexError>;
+
+impl From<LexError> for Error {
+    fn from(err: LexError) -> Self {
+        Error::new(err.code, err.msg)
+    }
+}
+
 impl<'a> Lexer<'a> {
     /** A lexer positioned at the start of `src`. */
     fn new(src: &'a str) -> Self {
@@ -674,8 +692,11 @@ impl<'a> Lexer<'a> {
      *
      * Always returns an error with `code` carrying `msg`.
      */
-    fn err<T>(&self, code: ErrorCode, msg: impl Into<Cow<'static, str>>) -> Result<T> {
-        Err(Error::new(code, msg))
+    fn err<T>(&self, code: ErrorCode, msg: impl Into<Cow<'static, str>>) -> LexResult<T> {
+        Err(LexError {
+            code,
+            msg: msg.into(),
+        })
     }
 
     /**
@@ -723,7 +744,7 @@ impl<'a> Lexer<'a> {
     }
 
     /** Read one token, leaving trailing whitespace and comments for the next call. */
-    fn next_token(&mut self, previous: Option<&Token>) -> Result<Token> {
+    fn next_token(&mut self, previous: Option<&Token>) -> LexResult<Token> {
         self.skip_trivia()?;
         let start = self.pos;
         self.token_start = start;
@@ -747,7 +768,7 @@ impl<'a> Lexer<'a> {
      * trailing block remains trivia, which the console distinguishes from a complete
      * statement when it needs more interactive input.
      */
-    fn skip_trivia(&mut self) -> Result<()> {
+    fn skip_trivia(&mut self) -> LexResult<()> {
         loop {
             match self.peek() {
                 Some(b) if is_space(b) => self.pos += 1,
@@ -808,7 +829,7 @@ impl<'a> Lexer<'a> {
      *
      * Returns the error of the scanner it dispatches to.
      */
-    fn next_kind(&mut self, b: u8, prev: Option<&Token>) -> Result<TokenKind> {
+    fn next_kind(&mut self, b: u8, prev: Option<&Token>) -> LexResult<TokenKind> {
         let after_dot = prev.is_some_and(|t| t.kind == TokenKind::Dot);
         match b {
             b'\'' => self.string_literal(),
@@ -910,16 +931,14 @@ impl<'a> Lexer<'a> {
     }
 
     /** Scan `$1`, `$2`, ... into [`TokenKind::Param`] with a 1-based `u32` index. */
-    fn positional_param(&mut self) -> Result<TokenKind> {
+    fn positional_param(&mut self) -> LexResult<TokenKind> {
         let len = self
             .positional_param_len()
             .expect("positional param dispatch checked digits");
         let digits = &self.src[self.pos + 1..self.pos + 1 + len];
-        let index: u32 = digits.parse().map_err(|_| {
-            Error::new(
-                ErrorCode::SyntaxError,
-                format!("positional query parameter ${digits} index is out of range"),
-            )
+        let index: u32 = digits.parse().map_err(|_| LexError {
+            code: ErrorCode::SyntaxError,
+            msg: format!("positional query parameter ${digits} index is out of range").into(),
         })?;
         if index == 0 {
             return self.err(
@@ -932,7 +951,7 @@ impl<'a> Lexer<'a> {
     }
 
     /** Scan `:name` or `@name` into [`TokenKind::Param`]. */
-    fn named_param(&mut self) -> Result<TokenKind> {
+    fn named_param(&mut self) -> LexResult<TokenKind> {
         let sigil = self.peek().expect("named param starts with ':' or '@'") as char;
         let start = self.pos + 1;
         if !self
@@ -959,7 +978,7 @@ impl<'a> Lexer<'a> {
     }
 
     /** Scan `{name:Type}` into [`TokenKind::Param`], handling nested type arguments. */
-    fn typed_named_param(&mut self) -> Result<TokenKind> {
+    fn typed_named_param(&mut self) -> LexResult<TokenKind> {
         self.pos += 1; // consume '{'
         while matches!(self.peek(), Some(b' ' | b'\t')) {
             self.pos += 1;
@@ -1064,7 +1083,7 @@ impl<'a> Lexer<'a> {
     }
 
     /** Read `$tag$...$tag$` as a string without interpreting escapes or semicolons. */
-    fn heredoc(&mut self) -> Result<TokenKind> {
+    fn heredoc(&mut self) -> LexResult<TokenKind> {
         let tag_len = self
             .heredoc_tag_len()
             .expect("heredoc dispatch checked the tag");
@@ -1095,7 +1114,7 @@ impl<'a> Lexer<'a> {
      *
      * Returns `INCOMPLETE_INPUT` if input ends before the closing quote.
      */
-    fn string_literal(&mut self) -> Result<TokenKind> {
+    fn string_literal(&mut self) -> LexResult<TokenKind> {
         self.pos += 1;
         let mut bytes = Vec::new();
         loop {
@@ -1123,7 +1142,7 @@ impl<'a> Lexer<'a> {
     }
 
     /** Decode one backslash escape; unknown escapes retain their backslash. */
-    fn escaped_byte(&mut self, out: &mut Vec<u8>) -> Result<()> {
+    fn escaped_byte(&mut self, out: &mut Vec<u8>) -> LexResult<()> {
         self.pos += 1;
         let Some(byte) = self.peek() else {
             return self.err(ErrorCode::IncompleteInput, "unterminated escape");
@@ -1157,7 +1176,7 @@ impl<'a> Lexer<'a> {
     }
 
     /** Quoted identifiers share string escapes; their decoded bytes must be UTF-8. */
-    fn quoted_ident(&mut self, delim: u8, quote: QuoteKind) -> Result<TokenKind> {
+    fn quoted_ident(&mut self, delim: u8, quote: QuoteKind) -> LexResult<TokenKind> {
         self.pos += 1;
         let mut bytes = Vec::new();
         loop {
@@ -1171,8 +1190,9 @@ impl<'a> Lexer<'a> {
                         bytes.push(delim);
                         self.pos += 1;
                     } else {
-                        let value = String::from_utf8(bytes).map_err(|_| {
-                            Error::new(ErrorCode::SyntaxError, "Identifier is not valid UTF-8")
+                        let value = String::from_utf8(bytes).map_err(|_| LexError {
+                            code: ErrorCode::SyntaxError,
+                            msg: Cow::Borrowed("Identifier is not valid UTF-8"),
                         })?;
                         return Ok(TokenKind::QuotedIdent { value, quote });
                     }
@@ -1194,7 +1214,7 @@ impl<'a> Lexer<'a> {
      * Returns `SYNTAX_ERROR` if a non-hex character appears before the closing quote or
      * the digit count is odd, and `INCOMPLETE_INPUT` if the closing quote is missing.
      */
-    fn blob_literal(&mut self) -> Result<TokenKind> {
+    fn blob_literal(&mut self) -> LexResult<TokenKind> {
         let binary = matches!(self.peek(), Some(b'b' | b'B'));
         self.pos += 2;
         let start = self.pos;
@@ -1249,7 +1269,7 @@ impl<'a> Lexer<'a> {
      * Returns `SYNTAX_ERROR` if an identifier character directly follows the number
      * (`123abc`, `1_`, `0x` with no hex digit).
      */
-    fn number(&mut self) -> Result<TokenKind> {
+    fn number(&mut self) -> LexResult<TokenKind> {
         let start = self.pos;
 
         // Hex integer: 0x / 0X followed by at least one hex digit.
@@ -1309,9 +1329,10 @@ impl<'a> Lexer<'a> {
             return Ok(TokenKind::Number(NumberValue::UInt64(v)));
         }
         // A real, or an integer too large for u64: the engine reads it as a Float64.
-        let v: f64 = text
-            .parse()
-            .map_err(|_| Error::new(ErrorCode::SyntaxError, format!("malformed number: {raw}")))?;
+        let v: f64 = text.parse().map_err(|_| LexError {
+            code: ErrorCode::SyntaxError,
+            msg: format!("malformed number: {raw}").into(),
+        })?;
         Ok(TokenKind::Number(NumberValue::Float64(v)))
     }
 
@@ -1324,7 +1345,7 @@ impl<'a> Lexer<'a> {
      * Returns `SYNTAX_ERROR` if an identifier character directly follows the digits
      * (`t.1e1`, `t.0x1`).
      */
-    fn element_position(&mut self) -> Result<TokenKind> {
+    fn element_position(&mut self) -> LexResult<TokenKind> {
         let start = self.pos;
         self.consume_digit_run(u8::is_ascii_digit);
         self.reject_trailing_ident_char()?;
@@ -1359,7 +1380,7 @@ impl<'a> Lexer<'a> {
      *
      * Returns `SYNTAX_ERROR` if the byte at the cursor can start an identifier.
      */
-    fn reject_trailing_ident_char(&mut self) -> Result<()> {
+    fn reject_trailing_ident_char(&mut self) -> LexResult<()> {
         if self.peek().is_some_and(is_ident_start) {
             return self.err(
                 ErrorCode::SyntaxError,
@@ -1395,7 +1416,7 @@ impl<'a> Lexer<'a> {
      * Returns `SYNTAX_ERROR` for `!` not followed by `=`, and for any byte that
      * starts no token.
      */
-    fn operator(&mut self, b: u8) -> Result<TokenKind> {
+    fn operator(&mut self, b: u8) -> LexResult<TokenKind> {
         let two = self.peek_at(1);
         let kind = match b {
             b'+' => {
