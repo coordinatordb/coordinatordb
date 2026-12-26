@@ -12,7 +12,7 @@ use roaring::RoaringTreemap;
 
 /**
  * The columns a block holds: a block keeps what the table had when the block was made, and a
- * read finds its columns by name ([`crate::columns`]), so `CHANGE TABLE` changes no block. One
+ * read finds its columns by name ([`crate::columns`]), so `ALTER TABLE` changes no block. One
  * value serves every block of the same columns ([`MemTable::schema`](crate::store::MemTable::schema)).
  *
  * # Examples

@@ -389,7 +389,7 @@ fn query_log_internal_queries_and_no_self_logging() {
     db.finish_query();
     db.execute("SYSTEM FLUSH LOGS system.query_log")
         .expect("flush");
-    db.execute("CHANGE TABLE system.query_log MODIFY TTL finished_at + INTERVAL 7 DAY DELETE")
+    db.execute("ALTER TABLE system.query_log MODIFY TTL finished_at + INTERVAL 7 DAY DELETE")
         .expect("modify ttl");
 
     let rows = rows_pipe(

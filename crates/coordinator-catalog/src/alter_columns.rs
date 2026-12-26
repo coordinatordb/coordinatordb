@@ -12,8 +12,8 @@
 use std::collections::HashSet;
 
 use coordinator_sql::{
-    ChangeCommand, ColumnConstraintKind, ColumnDef, ColumnPosition, CreateTable, CreateTableBody,
-    IndexedColumnTarget, Layout, Statement, TableConstraintKind, TtlAction, format_change_command,
+    AlterCommand, ColumnConstraintKind, ColumnDef, ColumnPosition, CreateTable, CreateTableBody,
+    IndexedColumnTarget, Layout, Statement, TableConstraintKind, TtlAction, format_alter_command,
     format_column_def, format_create_table, format_expr, parse,
 };
 use coordinator_types::{DataType, Error, ErrorCode, Result, split_nested_name};
@@ -72,14 +72,14 @@ pub(crate) struct AppliedCommands {
 fn parse_create(sql: &str) -> Result<CreateTable> {
     let ast = parse(sql).map_err(|e| {
         Error::internal(format!(
-            "CHANGE TABLE produced sql that does not parse: {}",
+            "ALTER TABLE produced sql that does not parse: {}",
             e.message()
         ))
     })?;
     match ast.statements.into_iter().next() {
         Some(Statement::CreateTable(create)) => Ok(*create),
         _ => Err(Error::internal(format!(
-            "CHANGE TABLE produced sql that is not a CREATE TABLE: {sql:?}"
+            "ALTER TABLE produced sql that is not a CREATE TABLE: {sql:?}"
         ))),
     }
 }
@@ -427,8 +427,8 @@ fn splice(
  *
  * ```ignore
  * let sql = "CREATE TABLE t(a Int64, b String) ENGINE = MergeColumns ORDER BY a";
- * let ast = parse("CHANGE TABLE t DROP COLUMN b, ADD COLUMN c Int64 FIRST")?;
- * let Statement::ChangeTable(alter) = &ast.statements[0] else { unreachable!() };
+ * let ast = parse("ALTER TABLE t DROP COLUMN b, ADD COLUMN c Int64 FIRST")?;
+ * let Statement::AlterTable(alter) = &ast.statements[0] else { unreachable!() };
  * let applied = apply_commands(sql, "t", &["a".to_string()], types, &alter.commands)?;
  * assert_eq!(applied.changes, [ColumnChange::Drop("b".to_string())]);
  * ```
@@ -438,7 +438,7 @@ pub(crate) fn apply_commands(
     owner: &str,
     keys: &[String],
     types: ColumnTypes<'_>,
-    commands: &[ChangeCommand],
+    commands: &[AlterCommand],
 ) -> Result<AppliedCommands> {
     let mut out = AppliedCommands {
         sql: sql.to_string(),
@@ -454,17 +454,17 @@ pub(crate) fn apply_commands(
         let create = parse_create(&out.sql)?;
         let columns = columns_of(&create)?;
         match command {
-            ChangeCommand::AddProjection { .. } | ChangeCommand::AddIndex { .. } => {
+            AlterCommand::AddProjection { .. } | AlterCommand::AddIndex { .. } => {
                 let mut create = create;
                 let CreateTableBody::Columns { constraints, .. } = &mut create.body else {
                     unreachable!()
                 };
                 let (name, if_not_exists, projection) = match command {
-                    ChangeCommand::AddIndex {
+                    AlterCommand::AddIndex {
                         index,
                         if_not_exists,
                     } => (&index.name, *if_not_exists, false),
-                    ChangeCommand::AddProjection {
+                    AlterCommand::AddProjection {
                         projection,
                         if_not_exists,
                     } => (&projection.name, *if_not_exists, true),
@@ -485,13 +485,13 @@ pub(crate) fn apply_commands(
                 }
                 let id = Some(coordinator_types::new_uuid()?);
                 let kind = match command {
-                    ChangeCommand::AddIndex { index, .. } => {
+                    AlterCommand::AddIndex { index, .. } => {
                         TableConstraintKind::Index(coordinator_sql::IndexDeclaration {
                             id,
                             ..index.clone()
                         })
                     }
-                    ChangeCommand::AddProjection { projection, .. } => {
+                    AlterCommand::AddProjection { projection, .. } => {
                         TableConstraintKind::Projection(coordinator_sql::ProjectionDeclaration {
                             id,
                             ..projection.clone()
@@ -502,13 +502,13 @@ pub(crate) fn apply_commands(
                 constraints.push(coordinator_sql::TableConstraint { name: None, kind });
                 out.sql = format_create_table(&create, Layout::MultiLine);
             }
-            ChangeCommand::DropProjection { name, if_exists }
-            | ChangeCommand::DropIndex { name, if_exists } => {
+            AlterCommand::DropProjection { name, if_exists }
+            | AlterCommand::DropIndex { name, if_exists } => {
                 let mut create = create;
                 let CreateTableBody::Columns { constraints, .. } = &mut create.body else {
                     unreachable!()
                 };
-                let projection = matches!(command, ChangeCommand::DropProjection { .. });
+                let projection = matches!(command, AlterCommand::DropProjection { .. });
                 let entry = constraints
                     .iter()
                     .enumerate()
@@ -527,10 +527,10 @@ pub(crate) fn apply_commands(
                 constraints.remove(at);
                 let id = id.ok_or_else(|| Error::format("Stored definition has no identity"))?;
                 out.changes.push(ColumnChange::DropIndex(id));
-                out.texts.push(format_change_command(command));
+                out.texts.push(format_alter_command(command));
                 out.sql = format_create_table(&create, Layout::MultiLine);
             }
-            ChangeCommand::AddColumn {
+            AlterCommand::AddColumn {
                 def,
                 if_not_exists,
                 position,
@@ -543,7 +543,7 @@ pub(crate) fn apply_commands(
                 {
                     return Err(Error::new(
                         ErrorCode::UnsupportedFeature,
-                        "Adding a UNIQUE constraint through CHANGE TABLE is not supported",
+                        "Adding a UNIQUE constraint through ALTER TABLE is not supported",
                     ));
                 }
                 if def.type_name.is_none() {
@@ -589,7 +589,7 @@ pub(crate) fn apply_commands(
                 out.sql = splice(&out.sql, columns, &texts, position.as_ref())?;
                 out.columns_changed = true;
             }
-            ChangeCommand::DropColumn {
+            AlterCommand::DropColumn {
                 name,
                 if_exists,
                 keyword,
@@ -636,7 +636,7 @@ pub(crate) fn apply_commands(
                     out.sql = alter_rewrite::remove_column_from_create(&out.sql, member)?;
                     out.changes.push(ColumnChange::Drop(member.clone()));
                     out.texts
-                        .push(format_change_command(&ChangeCommand::DropColumn {
+                        .push(format_alter_command(&AlterCommand::DropColumn {
                             name: member.clone(),
                             if_exists: false,
                             keyword: true,
@@ -644,7 +644,7 @@ pub(crate) fn apply_commands(
                 }
                 out.columns_changed = true;
             }
-            ChangeCommand::RenameColumn {
+            AlterCommand::RenameColumn {
                 from,
                 to,
                 if_exists,
@@ -717,7 +717,7 @@ pub(crate) fn apply_commands(
                     to: to.clone(),
                 });
                 out.texts
-                    .push(format_change_command(&ChangeCommand::RenameColumn {
+                    .push(format_alter_command(&AlterCommand::RenameColumn {
                         from: from.clone(),
                         to: to.clone(),
                         if_exists: false,
@@ -725,7 +725,7 @@ pub(crate) fn apply_commands(
                     }));
                 out.columns_changed = true;
             }
-            ChangeCommand::ModifyColumn {
+            AlterCommand::ModifyColumn {
                 def,
                 if_exists,
                 position,
@@ -752,7 +752,7 @@ pub(crate) fn apply_commands(
                 if adds_unique {
                     return Err(Error::new(
                         ErrorCode::UnsupportedFeature,
-                        "Adding a UNIQUE constraint through CHANGE TABLE is not supported",
+                        "Adding a UNIQUE constraint through ALTER TABLE is not supported",
                     ));
                 }
                 let merged = merged_column(&columns[index], def);
@@ -807,7 +807,7 @@ pub(crate) fn apply_commands(
                     let mut mutation_def = def.clone();
                     mutation_def.name = merged.name.clone();
                     out.texts
-                        .push(format_change_command(&ChangeCommand::ModifyColumn {
+                        .push(format_alter_command(&AlterCommand::ModifyColumn {
                             def: mutation_def,
                             if_exists: false,
                             position: None,
@@ -815,11 +815,11 @@ pub(crate) fn apply_commands(
                 }
                 out.columns_changed = true;
             }
-            ChangeCommand::ModifySetting(settings) => {
+            AlterCommand::ModifySetting(settings) => {
                 out.sql = alter_rewrite::modify_settings_in_create(&out.sql, settings)?;
                 out.settings_changed = true;
             }
-            ChangeCommand::ModifyTtl(rules) => {
+            AlterCommand::ModifyTtl(rules) => {
                 if rules.is_empty() {
                     return Err(Error::new(
                         ErrorCode::InvalidDefinition,
@@ -830,7 +830,7 @@ pub(crate) fn apply_commands(
                 create.storage.get_or_insert_with(Default::default).ttl = rules.clone();
                 out.sql = format_create_table(&create, Layout::MultiLine);
             }
-            ChangeCommand::RemoveTtl => {
+            AlterCommand::RemoveTtl => {
                 let mut create = parse_create(&out.sql)?;
                 if let Some(storage) = &mut create.storage {
                     storage.ttl.clear();
@@ -840,7 +840,7 @@ pub(crate) fn apply_commands(
                 }
                 out.sql = format_create_table(&create, Layout::MultiLine);
             }
-            ChangeCommand::RemoveColumnTtl { name, if_exists } => {
+            AlterCommand::RemoveColumnTtl { name, if_exists } => {
                 let mut create = parse_create(&out.sql)?;
                 let CreateTableBody::Columns { columns, .. } = &mut create.body else {
                     return Err(Error::internal("a stored CREATE TABLE has no column list"));
@@ -862,19 +862,19 @@ pub(crate) fn apply_commands(
                     .retain(|constraint| !matches!(constraint.kind, ColumnConstraintKind::Ttl(_)));
                 out.sql = format_create_table(&create, Layout::MultiLine);
             }
-            ChangeCommand::Delete { .. }
-            | ChangeCommand::Update { .. }
-            | ChangeCommand::ClearIndex { .. }
-            | ChangeCommand::RealizeProjection { .. }
-            | ChangeCommand::RealizeIndex { .. }
-            | ChangeCommand::RealizeTtl
-            | ChangeCommand::EnableTrigger { .. }
-            | ChangeCommand::DisableTrigger { .. }
-            | ChangeCommand::DropPartition { .. }
-            | ChangeCommand::DetachPartition { .. }
-            | ChangeCommand::AttachPartition { .. }
-            | ChangeCommand::AttachPart { .. }
-            | ChangeCommand::MovePartition { .. } => {
+            AlterCommand::Delete { .. }
+            | AlterCommand::Update { .. }
+            | AlterCommand::ClearIndex { .. }
+            | AlterCommand::RealizeProjection { .. }
+            | AlterCommand::RealizeIndex { .. }
+            | AlterCommand::RealizeTtl
+            | AlterCommand::EnableTrigger { .. }
+            | AlterCommand::DisableTrigger { .. }
+            | AlterCommand::DropPartition { .. }
+            | AlterCommand::DetachPartition { .. }
+            | AlterCommand::AttachPartition { .. }
+            | AlterCommand::AttachPart { .. }
+            | AlterCommand::MovePartition { .. } => {
                 return Err(Error::internal(
                     "a batch of column commands holds another command",
                 ));
@@ -1074,7 +1074,7 @@ fn require_keyword(keyword: bool, command: &str) -> Result<()> {
     }
     Err(Error::new(
         ErrorCode::SyntaxError,
-        format!("expected COLUMN after {command} in CHANGE TABLE"),
+        format!("expected COLUMN after {command} in ALTER TABLE"),
     ))
 }
 

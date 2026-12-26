@@ -1,6 +1,6 @@
 ---
 title: "Evolve a Live Table Schema Safely"
-description: "Add, modify, rename, and drop columns with CHANGE TABLE, rename tables with RENAME TABLE, and track mutations in system.table_changes."
+description: "Add, modify, rename, and drop columns with ALTER TABLE, rename tables with RENAME TABLE, and track mutations in system.table_changes."
 language: en
 navigation:
   label: "Evolve Table Schema"
@@ -23,10 +23,10 @@ INSERT INTO customers VALUES
 
 ## Add, Rename, Modify, and Drop Columns
 
-Combine multiple column actions in one `CHANGE TABLE` statement. Use `IF NOT EXISTS` and `IF EXISTS` for idempotent migrations:
+Combine multiple column actions in one `ALTER TABLE` statement. Use `IF NOT EXISTS` and `IF EXISTS` for idempotent migrations:
 
 ```sql
-CHANGE TABLE customers
+ALTER TABLE customers
     ADD COLUMN IF NOT EXISTS country String DEFAULT 'US' AFTER name,
     RENAME COLUMN IF EXISTS name TO full_name,
     MODIFY COLUMN IF EXISTS plan LowCardinality(String) DEFAULT 'free',
@@ -50,7 +50,7 @@ Existing rows read the new `DEFAULT` value (`'US'`) for `country`. Position adde
 
 ## Rename or Move a Table (`RENAME TABLE`)
 
-`RENAME TABLE` updates catalog metadata without copying data (`CHANGE TABLE ... RENAME TO ...` is not supported). Attached triggers and dictionaries stay valid.
+`RENAME TABLE` updates catalog metadata without copying data (`ALTER TABLE ... RENAME TO ...` is not supported). Attached triggers and dictionaries stay valid.
 
 ```sql
 RENAME TABLE customers TO active_customers;
@@ -61,13 +61,13 @@ RENAME TABLE default.active_customers TO analytics.customers;
 
 ## Track Mutations in `system.table_changes`
 
-Column schema edits wait by default (`wait_for_alter = 1`), whereas `CHANGE TABLE ... REALIZE INDEX`, `REALIZE PROJECTION`, `REALIZE TTL`, and `CHANGE TABLE ... UPDATE / DELETE` run asynchronously (`wait_for_mutations = 0`). Append `SETTINGS wait_for_mutations = 2` to wait for completion:
+Column schema edits wait by default (`wait_for_alter = 1`), whereas `ALTER TABLE ... REALIZE INDEX`, `REALIZE PROJECTION`, `REALIZE TTL`, and `ALTER TABLE ... UPDATE / DELETE` run asynchronously (`wait_for_mutations = 0`). Append `SETTINGS wait_for_mutations = 2` to wait for completion:
 
 ```sql
-CHANGE TABLE analytics.customers
+ALTER TABLE analytics.customers
     ADD INDEX IF NOT EXISTS idx_plan plan TYPE set(16);
 
-CHANGE TABLE analytics.customers
+ALTER TABLE analytics.customers
     REALIZE INDEX idx_plan
 SETTINGS wait_for_mutations = 2;
 ```
@@ -107,7 +107,7 @@ TEST;
 
 ## See Also
 
-- [CHANGE TABLE Statement](../../sql/statements/change-table.mdx)
+- [ALTER TABLE Statement](../../sql/statements/alter-table.mdx)
 - [RENAME TABLE Statement](../../sql/statements/rename.mdx)
 - [KILL MUTATION Statement](../../sql/statements/kill-mutation.mdx)
 - [System Tables and Metadata](../../sql/meta/overview.mdx)

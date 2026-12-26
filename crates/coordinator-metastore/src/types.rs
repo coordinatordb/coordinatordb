@@ -219,7 +219,7 @@ pub struct CanonicalObjectEntry {
     pub catalog_version: u64,
     /**
      * Ordered `(catalog_version, db, canonical_sql)` schema-evolution DDLs (such as
-     * `CHANGE TABLE`) committed after `create_sql` so snapshot-recovering nodes reconstruct
+     * `ALTER TABLE`) committed after `create_sql` so snapshot-recovering nodes reconstruct
      * the exact evolved schema even after `ddl_history` compaction.
      */
     #[serde(default)]

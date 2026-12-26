@@ -54,11 +54,9 @@ CREATE [TEMPORARY] SEQUENCE [IF NOT EXISTS] [database.]name
     [CACHE cache_size]
     [[NO] CYCLE];
 
-CHANGE SEQUENCE [IF EXISTS] [database.]name ... [RESTART [[WITH] val]];
+ALTER SEQUENCE [IF EXISTS] [database.]name ... [RESTART [[WITH] val]];
 DROP [TEMPORARY] SEQUENCE [IF EXISTS] [database.]name;
 ```
-
-> CoordinatorDB uses `CHANGE SEQUENCE` instead of `ALTER SEQUENCE`.
 
 ## Sequence Functions
 

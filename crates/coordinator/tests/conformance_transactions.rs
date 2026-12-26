@@ -128,7 +128,7 @@ fn a_failed_memory_mutation_changes_no_row() {
     exec(&mut db, "INSERT INTO u VALUES (5, 0), (15, 0)");
     assert_exec_error(
         &mut db,
-        "CHANGE TABLE u UPDATE b = 1 % (a - 15) WHERE 1",
+        "ALTER TABLE u UPDATE b = 1 % (a - 15) WHERE 1",
         ErrorCode::IllegalDivision,
     );
     assert_rows_unordered(
@@ -138,7 +138,7 @@ fn a_failed_memory_mutation_changes_no_row() {
     );
     assert_exec_error(
         &mut db,
-        "CHANGE TABLE u DELETE WHERE 1 % (a - 15) = 0",
+        "ALTER TABLE u DELETE WHERE 1 % (a - 15) = 0",
         ErrorCode::IllegalDivision,
     );
     assert_rows_unordered(

@@ -1,7 +1,7 @@
 /*!
  * `MergeColumns` survives a crash at every step of a write. For each step an `INSERT`, a
  * merge (`OPTIMIZE TABLE`, and a background merge on the maintenance pool), and a mutation
- * (`DELETE FROM`, `CHANGE TABLE ... UPDATE`, `... DROP COLUMN`) take (a merge started, a granule
+ * (`DELETE FROM`, `ALTER TABLE ... UPDATE`, `... DROP COLUMN`) take (a merge started, a granule
  * of it written, a part written under its temporary name and synced, the removed rows written,
  * a part renamed, the renames synced, the parts published) a child process (this test binary,
  * running [`crash_child`]) opens the database with an observer that aborts the process at that
@@ -110,11 +110,11 @@ fn crash_child() {
     let sql = match work.as_str() {
         "insert" => "INSERT INTO t VALUES (10, 'j'), (0, 'z')",
         "delete" => "DELETE FROM t WHERE k = 2",
-        "update" => "CHANGE TABLE t UPDATE v = 'u' WHERE k = 1 SETTINGS wait_for_mutations = 2",
-        "drop" => "CHANGE TABLE t DROP COLUMN v",
-        "rename" => "CHANGE TABLE t RENAME COLUMN v TO w",
-        "modify" => "CHANGE TABLE t MODIFY COLUMN v FixedString(2)",
-        "drop_add" => "CHANGE TABLE t DROP COLUMN v, ADD COLUMN v String",
+        "update" => "ALTER TABLE t UPDATE v = 'u' WHERE k = 1 SETTINGS wait_for_mutations = 2",
+        "drop" => "ALTER TABLE t DROP COLUMN v",
+        "rename" => "ALTER TABLE t RENAME COLUMN v TO w",
+        "modify" => "ALTER TABLE t MODIFY COLUMN v FixedString(2)",
+        "drop_add" => "ALTER TABLE t DROP COLUMN v, ADD COLUMN v String",
         "delete_again" => "DELETE FROM t WHERE k = 6",
         "delete_both" => "DELETE FROM t WHERE k IN (2, 3)",
         _ => "OPTIMIZE TABLE t FINAL",
@@ -320,7 +320,7 @@ fn the_inputs_of_a_merge_that_crashed_are_removed_after_the_reopen() {
     let dir = Dir::new();
     let mut db = crash(
         &dir,
-        &["CHANGE TABLE t MODIFY SETTING old_parts_retention = 0"],
+        &["ALTER TABLE t MODIFY SETTING old_parts_retention = 0"],
         "merge",
         "merge_renamed",
     );
@@ -343,7 +343,7 @@ fn the_inputs_of_a_merge_that_crashed_are_removed_after_the_reopen() {
 /** The steps come in the same order with every sync on, and leave the table the same way. */
 #[test]
 fn a_write_that_crashes_with_every_fsync_on_leaves_the_same_table() {
-    let setup = ["CHANGE TABLE t MODIFY SETTING sync_on_insert = 1, sync_on_rename = 1"];
+    let setup = ["ALTER TABLE t MODIFY SETTING sync_on_insert = 1, sync_on_rename = 1"];
     let before = ["1|a", "2|b", "3|c"];
     let after = ["0|z", "1|a", "2|b", "3|c", "10|j"];
     for (at, committed) in [
@@ -655,7 +655,7 @@ fn a_column_mutation_prepared_before_a_crash_keeps_the_original_schema_and_value
         assert!(!dir.0.join("column_alter.intent").exists());
         // A later legitimate mutation may reuse the aborted number after its intent is
         // durably gone. No stale intent may discard this one at the next reopen.
-        db.execute("CHANGE TABLE t RENAME COLUMN v TO w")
+        db.execute("ALTER TABLE t RENAME COLUMN v TO w")
             .expect("rename after recovery");
         drop(db);
         let mut db = coordinator_engine::open(&dir.0).expect("reopen the later committed alter");
@@ -734,7 +734,7 @@ fn a_crash_while_a_version_is_replaced_finishes_the_next_version() {
 fn a_crash_while_a_part_is_removed_leaves_nothing_behind() {
     let dir = crash_dir(
         "cleanup",
-        &["CHANGE TABLE t MODIFY SETTING old_parts_retention = 0"],
+        &["ALTER TABLE t MODIFY SETTING old_parts_retention = 0"],
         "removing",
     );
     let entries = table_entries(&dir);

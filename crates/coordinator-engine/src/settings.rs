@@ -1,6 +1,6 @@
 /*!
  * Query settings through SQL: `SET name = value[, ...]` for
- * the rest of the connection's session, and `SELECT`, `CHANGE TABLE` or `DELETE FROM` with
+ * the rest of the connection's session, and `SELECT`, `ALTER TABLE` or `DELETE FROM` with
  * `SETTINGS name = value[, ...]` for one statement over them (see [`QuerySettings`] for each
  * setting).
  *
@@ -34,7 +34,7 @@ pub(crate) fn statement_own_settings(stmt: &Statement) -> &[Setting] {
             Statement::Merge(merge) => &merge.settings[..],
             _ => &[],
         },
-        Statement::ChangeTable(alter) => &alter.settings[..],
+        Statement::AlterTable(alter) => &alter.settings[..],
         Statement::Update(update) => &update.settings[..],
         Statement::Delete(delete) => &delete.settings[..],
         Statement::Merge(merge) => &merge.settings[..],
@@ -747,7 +747,7 @@ fn statement_may_write_async(stmt: &Statement) -> bool {
             | Statement::Delete(_)
             | Statement::Merge(_)
             | Statement::Truncate { .. }
-            | Statement::ChangeTable(_)
+            | Statement::AlterTable(_)
             | Statement::CreateDatabase(_)
             | Statement::DropDatabase(_)
             | Statement::CreateTable(_)
@@ -757,7 +757,7 @@ fn statement_may_write_async(stmt: &Statement) -> bool {
             | Statement::CreateDictionary(_)
             | Statement::CreateFunction(_)
             | Statement::CreateSequence(_)
-            | Statement::ChangeSequence(_)
+            | Statement::AlterSequence(_)
             | Statement::CreateIndex(_)
             | Statement::Drop(_)
             | Statement::RenameTable { .. }

@@ -21,7 +21,7 @@ fn fixture() -> Connection {
 #[test]
 fn update_where_matches_single_row() {
     let mut db = fixture();
-    exec(&mut db, "CHANGE TABLE t UPDATE v=99 WHERE id=2");
+    exec(&mut db, "ALTER TABLE t UPDATE v=99 WHERE id=2");
     assert_rows(&mut db, "SELECT v FROM t WHERE id=2", &[vec![int(99)]]);
 
     assert_rows(
@@ -39,7 +39,7 @@ fn update_where_matches_single_row() {
 #[test]
 fn update_where_matches_multiple_rows() {
     let mut db = fixture();
-    exec(&mut db, "CHANGE TABLE t UPDATE v=0 WHERE name='a'");
+    exec(&mut db, "ALTER TABLE t UPDATE v=0 WHERE name='a'");
     assert_rows(
         &mut db,
         "SELECT id, v FROM t ORDER BY id",
@@ -55,7 +55,7 @@ fn update_where_matches_multiple_rows() {
 #[test]
 fn update_all_rows_no_where() {
     let mut db = fixture();
-    exec(&mut db, "CHANGE TABLE t UPDATE v=v+1 WHERE 1");
+    exec(&mut db, "ALTER TABLE t UPDATE v=v+1 WHERE 1");
     assert_rows(
         &mut db,
         "SELECT id, v FROM t ORDER BY id",
@@ -71,7 +71,7 @@ fn update_all_rows_no_where() {
 #[test]
 fn update_multiple_columns() {
     let mut db = fixture();
-    exec(&mut db, "CHANGE TABLE t UPDATE name='z', v=7 WHERE id=3");
+    exec(&mut db, "ALTER TABLE t UPDATE name='z', v=7 WHERE id=3");
     assert_rows(
         &mut db,
         "SELECT id, name, v FROM t WHERE id=3",
@@ -93,7 +93,7 @@ fn update_multiple_columns() {
 #[test]
 fn update_expression_of_same_column() {
     let mut db = fixture();
-    exec(&mut db, "CHANGE TABLE t UPDATE v=v*2 WHERE id=1");
+    exec(&mut db, "ALTER TABLE t UPDATE v=v*2 WHERE id=1");
     assert_rows(&mut db, "SELECT v FROM t WHERE id=1", &[vec![int(20)]]);
 
     assert_rows(
@@ -111,7 +111,7 @@ fn update_expression_of_same_column() {
 #[test]
 fn update_expression_of_other_column() {
     let mut db = fixture();
-    exec(&mut db, "CHANGE TABLE t UPDATE v = id*100 WHERE id=3");
+    exec(&mut db, "ALTER TABLE t UPDATE v = id*100 WHERE id=3");
     assert_rows(&mut db, "SELECT v FROM t WHERE id=3", &[vec![int(300)]]);
     assert_rows(
         &mut db,
@@ -128,7 +128,7 @@ fn update_expression_of_other_column() {
 #[test]
 fn update_set_column_to_null() {
     let mut db = fixture();
-    exec(&mut db, "CHANGE TABLE t UPDATE name=NULL WHERE id=1");
+    exec(&mut db, "ALTER TABLE t UPDATE name=NULL WHERE id=1");
     assert_rows(&mut db, "SELECT name FROM t WHERE id=1", &[vec![null()]]);
     assert_rows(
         &mut db,
@@ -145,14 +145,14 @@ fn update_set_column_to_null() {
 #[test]
 fn update_set_converts_text_to_the_column_type() {
     let mut db = fixture();
-    exec(&mut db, "CHANGE TABLE t UPDATE v='7' WHERE id=1");
+    exec(&mut db, "ALTER TABLE t UPDATE v='7' WHERE id=1");
     assert_rows(&mut db, "SELECT v FROM t WHERE id=1", &[vec![int(7)]]);
     assert_types(&mut db, "SELECT v FROM t WHERE id=1", &["Nullable(Int64)"]);
-    exec(&mut db, "CHANGE TABLE t UPDATE v='seven' WHERE id=2");
+    exec(&mut db, "ALTER TABLE t UPDATE v='seven' WHERE id=2");
     assert_rows(&mut db, "SELECT v FROM t WHERE id=2", &[vec![null()]]);
     assert_exec_error(
         &mut db,
-        "CHANGE TABLE t UPDATE id='seven' WHERE id=1",
+        "ALTER TABLE t UPDATE id='seven' WHERE id=1",
         ErrorCode::CannotParseText,
     );
     assert_rows(
@@ -165,7 +165,7 @@ fn update_set_converts_text_to_the_column_type() {
 #[test]
 fn update_where_or_predicate() {
     let mut db = fixture();
-    exec(&mut db, "CHANGE TABLE t UPDATE v=0 WHERE id=1 OR id=3");
+    exec(&mut db, "ALTER TABLE t UPDATE v=0 WHERE id=1 OR id=3");
     assert_rows(
         &mut db,
         "SELECT id, v FROM t ORDER BY id",
@@ -181,7 +181,7 @@ fn update_where_or_predicate() {
 #[test]
 fn update_no_matching_rows_is_not_an_error() {
     let mut db = fixture();
-    exec(&mut db, "CHANGE TABLE t UPDATE v=99 WHERE id=999");
+    exec(&mut db, "ALTER TABLE t UPDATE v=99 WHERE id=999");
     assert_rows(
         &mut db,
         "SELECT id, name, v FROM t ORDER BY id",
@@ -197,7 +197,7 @@ fn update_no_matching_rows_is_not_an_error() {
 #[test]
 fn update_where_null_leaves_all_rows_unchanged() {
     let mut db = fixture();
-    exec(&mut db, "CHANGE TABLE t UPDATE v=0 WHERE NULL");
+    exec(&mut db, "ALTER TABLE t UPDATE v=0 WHERE NULL");
     assert_rows(
         &mut db,
         "SELECT id, name, v FROM t ORDER BY id",
@@ -213,7 +213,7 @@ fn update_where_null_leaves_all_rows_unchanged() {
 #[test]
 fn update_evaluates_expressions_before_assigning() {
     let mut db = fixture();
-    exec(&mut db, "CHANGE TABLE t UPDATE v=id, id=v+100 WHERE id=2");
+    exec(&mut db, "ALTER TABLE t UPDATE v=id, id=v+100 WHERE id=2");
     assert_rows(
         &mut db,
         "SELECT id, name, v FROM t ORDER BY id",
@@ -230,7 +230,7 @@ fn update_evaluates_expressions_before_assigning() {
 #[test]
 fn delete_where_matches_single_row() {
     let mut db = fixture();
-    exec(&mut db, "CHANGE TABLE t DELETE WHERE id=2");
+    exec(&mut db, "ALTER TABLE t DELETE WHERE id=2");
     assert_rows(
         &mut db,
         "SELECT id FROM t ORDER BY id",
@@ -242,7 +242,7 @@ fn delete_where_matches_single_row() {
 #[test]
 fn delete_where_matches_multiple_rows() {
     let mut db = fixture();
-    exec(&mut db, "CHANGE TABLE t DELETE WHERE name='a'");
+    exec(&mut db, "ALTER TABLE t DELETE WHERE name='a'");
     assert_rows(
         &mut db,
         "SELECT id FROM t ORDER BY id",
@@ -254,7 +254,7 @@ fn delete_where_matches_multiple_rows() {
 #[test]
 fn delete_all_rows_no_where() {
     let mut db = fixture();
-    exec(&mut db, "CHANGE TABLE t DELETE WHERE 1");
+    exec(&mut db, "ALTER TABLE t DELETE WHERE 1");
     assert_scalar(&mut db, "SELECT count(*) FROM t", int(0));
     assert_rows(&mut db, "SELECT id FROM t ORDER BY id", EMPTY_ROWS);
 }
@@ -262,7 +262,7 @@ fn delete_all_rows_no_where() {
 #[test]
 fn delete_compound_where_predicate() {
     let mut db = fixture();
-    exec(&mut db, "CHANGE TABLE t DELETE WHERE id >= 2 AND id <= 3");
+    exec(&mut db, "ALTER TABLE t DELETE WHERE id >= 2 AND id <= 3");
     assert_rows(
         &mut db,
         "SELECT id FROM t ORDER BY id",
@@ -273,21 +273,21 @@ fn delete_compound_where_predicate() {
 #[test]
 fn delete_where_false_retains_all_rows() {
     let mut db = fixture();
-    exec(&mut db, "CHANGE TABLE t DELETE WHERE name='nope'");
+    exec(&mut db, "ALTER TABLE t DELETE WHERE name='nope'");
     assert_scalar(&mut db, "SELECT count(*) FROM t", int(4));
 }
 
 #[test]
 fn delete_where_null_retains_all_rows() {
     let mut db = fixture();
-    exec(&mut db, "CHANGE TABLE t DELETE WHERE NULL");
+    exec(&mut db, "ALTER TABLE t DELETE WHERE NULL");
     assert_scalar(&mut db, "SELECT count(*) FROM t", int(4));
 }
 
 #[test]
 fn delete_no_matching_rows_removes_nothing() {
     let mut db = fixture();
-    exec(&mut db, "CHANGE TABLE t DELETE WHERE id=999");
+    exec(&mut db, "ALTER TABLE t DELETE WHERE id=999");
     assert_scalar(&mut db, "SELECT count(*) FROM t", int(4));
     assert_rows(
         &mut db,
@@ -301,7 +301,7 @@ fn delete_where_in_subquery() {
     let mut db = fixture();
     exec(
         &mut db,
-        "CHANGE TABLE t DELETE WHERE id IN (SELECT id FROM t WHERE name='a')",
+        "ALTER TABLE t DELETE WHERE id IN (SELECT id FROM t WHERE name='a')",
     );
     assert_rows(
         &mut db,

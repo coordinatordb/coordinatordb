@@ -43,19 +43,19 @@ Pass either a partition value (`PARTITION 202601`) or its exact partition ID str
 
 ```sql
 -- Drop an old month instantly (active readers keep finishing safely)
-CHANGE TABLE events DROP PARTITION 202601;
-CHANGE TABLE events DROP PARTITION ID '202601';
+ALTER TABLE events DROP PARTITION 202601;
+ALTER TABLE events DROP PARTITION ID '202601';
 
 -- Hide a partition without deleting it (moves its parts to detached/)
-CHANGE TABLE events DETACH PARTITION 202602;
+ALTER TABLE events DETACH PARTITION 202602;
 
 -- Bring a detached partition or single part back
-CHANGE TABLE events ATTACH PARTITION 202602;
-CHANGE TABLE events ATTACH PART '202602_1_1_0';
+ALTER TABLE events ATTACH PARTITION 202602;
+ALTER TABLE events ATTACH PART '202602_1_1_0';
 
 -- Move a cold partition to another disk or volume
-CHANGE TABLE events MOVE PARTITION 202601 TO DISK 'cold';
-CHANGE TABLE events MOVE PARTITION 202601 TO VOLUME 'cold_volume';
+ALTER TABLE events MOVE PARTITION 202601 TO DISK 'cold';
+ALTER TABLE events MOVE PARTITION 202601 TO VOLUME 'cold_volume';
 
 -- Compact only one partition
 OPTIMIZE TABLE events PARTITION 202603 FINAL;

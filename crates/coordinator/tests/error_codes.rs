@@ -45,7 +45,7 @@ const FIXTURE: &str = "
     CREATE TABLE mck(a Int64, k Int64 REALIZED (a * 2)) ENGINE = MergeColumns ORDER BY k;
     CREATE TABLE memb(k Int64) ENGINE = Memory;
     INSERT INTO memb VALUES (1);
-    CHANGE TABLE memb ADD COLUMN b Int64;
+    ALTER TABLE memb ADD COLUMN b Int64;
     CREATE TABLE uk(id UInt64 UNIQUE, name String) ENGINE = Memory;
     INSERT INTO uk VALUES (1, 'one');
     CREATE TABLE fk(pid UInt64, FOREIGN KEY (pid) REFERENCES uk(id)) ENGINE = Memory;
@@ -99,13 +99,13 @@ fn case(code: ErrorCode, sql: impl Into<String>) -> Case {
 fn cases() -> Vec<Case> {
     use ErrorCode::*;
     let deep_expr = format!(
-        "CHANGE TABLE t UPDATE qty = {}1{} WHERE 1",
+        "ALTER TABLE t UPDATE qty = {}1{} WHERE 1",
         "(".repeat(1001),
         ")".repeat(1001)
     );
     let many_terms = format!("SELECT 1{}", " UNION ALL SELECT 1".repeat(500));
     let many_tables = format!(
-        "CHANGE TABLE t DELETE WHERE id IN (SELECT 1 FROM {})",
+        "ALTER TABLE t DELETE WHERE id IN (SELECT 1 FROM {})",
         (0..65)
             .map(|i| format!("t AS j{i}"))
             .collect::<Vec<_>>()
@@ -139,11 +139,11 @@ fn cases() -> Vec<Case> {
         case(StringTooLong, "SELECT printf('%1000000000s', 'x')"),
         case(UnknownDictionary, "SELECT * FROM dictionary('missing')"),
         case(UnknownDictionary, "SHOW CREATE DICTIONARY missing"),
-        case(UnknownProjection, "CHANGE TABLE mc DROP PROJECTION absent"),
-        case(UnknownProjection, "CHANGE TABLE mc REALIZE PROJECTION absent"),
+        case(UnknownProjection, "ALTER TABLE mc DROP PROJECTION absent"),
+        case(UnknownProjection, "ALTER TABLE mc REALIZE PROJECTION absent"),
         case(UnknownIndex, "DROP INDEX absent ON w"),
         case(UnknownIndex, "DROP INDEX another ON mcg"),
-        case(InvalidArgument, "CHANGE TABLE t ADD COLUMN key Int64 PRIMARY KEY"),
+        case(InvalidArgument, "ALTER TABLE t ADD COLUMN key Int64 PRIMARY KEY"),
         case(FunctionThrowIfValueIsNonZero, "SELECT throw_if(1)"),
         case(FunctionThrowIfValueIsNonZero, "SELECT throw_if(1, 'custom')"),
         case(TooLargeArraySize, "SELECT groupArrayInsertAt(number, 16777215) FROM numbers(2)"),
@@ -199,12 +199,12 @@ fn cases() -> Vec<Case> {
         case(IllegalTypeOfArgument, "SELECT topKWeighted(2)('x', 1.5)"),
         case(InvalidArgument, "SELECT topK(1, 1, 'wrong')(id) FROM t"),
         case(FormatError, "SELECT CAST(hex_decode('01') AS AggregateFunction(uniqTheta, UInt64))"),
-        case(InvalidArgument, "CHANGE TABLE t MODIFY COLUMN id Int64 PRIMARY KEY"),
+        case(InvalidArgument, "ALTER TABLE t MODIFY COLUMN id Int64 PRIMARY KEY"),
         case(InvalidDefinition, "CREATE TABLE x(a Int64, PRIMARY KEY (a), PRIMARY KEY (a))"),
         case(InvalidDefinition, "CREATE TABLE x(a Int64 PRIMARY KEY) PRIMARY KEY a"),
-        case(DependentObjectsExist, "CHANGE TABLE g DROP COLUMN a"),
-        case(UnknownColumn, "CHANGE TABLE t DROP COLUMN qty"),
-        case(DependentObjectsExist, "CHANGE TABLE ga DROP COLUMN a"),
+        case(DependentObjectsExist, "ALTER TABLE g DROP COLUMN a"),
+        case(UnknownColumn, "ALTER TABLE t DROP COLUMN qty"),
+        case(DependentObjectsExist, "ALTER TABLE ga DROP COLUMN a"),
         case(UnknownStorage, "CREATE TABLE x(a Int64) ENGINE = UnknownEngine"),
         case(InvalidEngineArguments, "CREATE TABLE x(a Int64) ENGINE = Memory(1)"),
         case(InvalidEngineArguments, "CREATE TABLE x(a Int64) ENGINE = Memory('x')"),
@@ -242,10 +242,10 @@ fn cases() -> Vec<Case> {
         case(UnknownTable, "SHOW CREATE TABLE nope"),
         case(UnknownTable, "SHOW CREATE TEMPORARY TABLE t"),
         case(UnknownColumn, "SELECT nope FROM t"),
-        case(UnknownColumn, "CHANGE TABLE t UPDATE nope = 1 WHERE 1"),
+        case(UnknownColumn, "ALTER TABLE t UPDATE nope = 1 WHERE 1"),
         case(UnknownColumn, "INSERT INTO t(nope) VALUES (1)"),
         case(UnknownColumn, "SELECT name.zz FROM t"),
-        case(UnknownColumn, "CHANGE TABLE t UPDATE qty = 1 WHERE qty.size0 = 1"),
+        case(UnknownColumn, "ALTER TABLE t UPDATE qty = 1 WHERE qty.size0 = 1"),
         case(UnknownColumn, "CREATE TABLE x(a Int64) ENGINE = MergeColumns ORDER BY (a, nope)"),
         case(UnknownDatabase, "SELECT * FROM aux.t"),
 
@@ -262,7 +262,7 @@ fn cases() -> Vec<Case> {
 
         case(UnknownFunction, "SELECT nope(1)"),
         case(UnknownFunction, "SELECT * FROM nope_tvf(1)"),
-        case(UnknownFunction, "CHANGE TABLE t UPDATE name = nope(name) WHERE 1"),
+        case(UnknownFunction, "ALTER TABLE t UPDATE name = nope(name) WHERE 1"),
         case(UnknownFunction, "CREATE TABLE typed(a AggregateFunction(nope, UInt8))"),
         case(UnknownFunction, "SELECT nopeState(qty) FROM t"),
 
@@ -271,7 +271,7 @@ fn cases() -> Vec<Case> {
         case(ObjectAlreadyExists, "CREATE VIEW v AS SELECT 1"),
 
         case(AmbiguousColumn, "SELECT id FROM t, c"),
-        case(AmbiguousColumn, "CHANGE TABLE t DELETE WHERE id IN (SELECT id FROM t, c)"),
+        case(AmbiguousColumn, "ALTER TABLE t DELETE WHERE id IN (SELECT id FROM t, c)"),
 
         case(NotAnAggregate, "SELECT name, row_number() OVER () FROM t GROUP BY qty"),
         case(
@@ -334,12 +334,12 @@ fn cases() -> Vec<Case> {
             cleanup: "DEALLOCATE ALL",
         },
         case(UnsupportedFeature, "INSERT INTO v VALUES (9, 'z')"),
-        case(UnsupportedFeature, "CHANGE TABLE v DELETE WHERE 1"),
+        case(UnsupportedFeature, "ALTER TABLE v DELETE WHERE 1"),
 
         case(ReadOnly, "INSERT INTO system.table_catalog(object_name) VALUES ('x')"),
-        case(ReadOnly, "CHANGE TABLE system.data_parts UPDATE row_count = 0 WHERE 1"),
-        case(ReadOnly, "CHANGE TABLE system.column_catalog DELETE WHERE 1"),
-        case(ReadOnly, "CHANGE TABLE system.table_catalog ADD COLUMN q UInt8"),
+        case(ReadOnly, "ALTER TABLE system.data_parts UPDATE row_count = 0 WHERE 1"),
+        case(ReadOnly, "ALTER TABLE system.column_catalog DELETE WHERE 1"),
+        case(ReadOnly, "ALTER TABLE system.table_catalog ADD COLUMN q UInt8"),
         case(ReadOnly, "RENAME TABLE system.table_catalog TO t2"),
         case(ReadOnly, "OPTIMIZE TABLE system.data_parts"),
         case(ReadOnly, "DROP TABLE system.table_catalog"),
@@ -348,7 +348,7 @@ fn cases() -> Vec<Case> {
         case(TypeMismatch, "SELECT id FROM t WHERE id = 'x'"),
 
         case(IncorrectData, "SELECT CAST('{\"a\":' AS JSON)"),
-        case(IncorrectData, "CHANGE TABLE t UPDATE name = to_string(CAST('{\"a\":\"x\"}' AS JSON(a UInt8))) WHERE id = 1"),
+        case(IncorrectData, "ALTER TABLE t UPDATE name = to_string(CAST('{\"a\":\"x\"}' AS JSON(a UInt8))) WHERE id = 1"),
         case(IncompleteInput, "SELECT 'abc"),
         case(IncompleteInput, "SELECT * FROM"),
         case(IncompleteInput, "INSERT INTO t VALUES ("),
@@ -356,9 +356,9 @@ fn cases() -> Vec<Case> {
         case(ColumnCountMismatch, "SELECT 1 UNION ALL SELECT 1, 2"),
         case(WrongArgumentCount, "SELECT abs()"),
 
-        case(WrongArgumentCount, "CHANGE TABLE t UPDATE name = upper() WHERE 1"),
+        case(WrongArgumentCount, "ALTER TABLE t UPDATE name = upper() WHERE 1"),
         case(FunctionMisuse, "SELECT * FROM t WHERE count(*) > 0"),
-        case(FunctionMisuse, "CHANGE TABLE t UPDATE qty = sum(qty) WHERE 1"),
+        case(FunctionMisuse, "ALTER TABLE t UPDATE qty = sum(qty) WHERE 1"),
 
         case(FunctionMisuse, "SELECT sumStateState(qty) FROM t"),
 
@@ -381,22 +381,22 @@ fn cases() -> Vec<Case> {
 
         case(DuplicateColumn, "CREATE TABLE twice(a Int64 NULL,  a Int64 NULL)"),
         case(DuplicateColumn, "INSERT INTO t(name, name) VALUES ('x', 'y')"),
-        case(DuplicateColumn, "CHANGE TABLE t ADD COLUMN name Int64 NULL"),
+        case(DuplicateColumn, "ALTER TABLE t ADD COLUMN name Int64 NULL"),
         case(UnknownType, "CREATE TABLE typed(a int32 NULL)"),
-        case(UnknownType, "CHANGE TABLE t ADD COLUMN u Nope NULL"),
+        case(UnknownType, "ALTER TABLE t ADD COLUMN u Nope NULL"),
         case(UnknownType, "SELECT CAST(1 AS Nope)"),
         case(InvalidTypeDefinition, "CREATE TABLE typed(a Decimal(77, 2) NULL)"),
         case(InvalidTypeDefinition, "CREATE TABLE typed(a Nullable(Int8) NULL)"),
         case(InvalidTypeDefinition, "CREATE TABLE typed(a Array(Int8) NULL)"),
         case(InvalidTypeDefinition, "CREATE TABLE typed(a LowCardinality(Decimal(9, 2)))"),
         case(InvalidTypeDefinition, "SELECT CAST('a' AS LowCardinality(Array(String)))"),
-        case(InvalidTypeDefinition, "CHANGE TABLE t UPDATE name = CAST(name AS FixedString(0)) WHERE 1"),
+        case(InvalidTypeDefinition, "ALTER TABLE t UPDATE name = CAST(name AS FixedString(0)) WHERE 1"),
         case(InvalidTypeDefinition, "CREATE TABLE typed(a SimpleAggregateFunction(sum, UInt8))"),
         case(InvalidArgument, "SELECT CAST('' AS AggregateFunction(sum(1), UInt64))"),
         case(InvalidTypeDefinition, "CREATE TABLE typed(j JSON(SKIP REGEXP '['))"),
         case(InvalidTypeDefinition, "SELECT CAST('{}' AS JSON(a.b UInt8, SKIP a))"),
         case(DataTypeCannotBeUsedInTables, "CREATE TABLE typed(a Nothing NULL)"),
-        case(DataTypeCannotBeUsedInTables, "CHANGE TABLE t ADD COLUMN u Array(Nullable(Nothing))"),
+        case(DataTypeCannotBeUsedInTables, "ALTER TABLE t ADD COLUMN u Array(Nullable(Nothing))"),
         case(IllegalTypeOfArgument, "CREATE TABLE typed(a Nullable(Int64) PRIMARY KEY)"),
         case(IllegalTypeOfArgument, "CREATE TABLE typed(a Int64 NULL,  PRIMARY KEY(a))"),
 
@@ -418,14 +418,14 @@ fn cases() -> Vec<Case> {
         case(UnknownTimezone, "CREATE TABLE typed(a DateTime('Mars/Olympus') NULL)"),
         case(UnknownTimezone, "SELECT CAST(1 AS DateTime64(3, 'Nope/Zone'))"),
         case(SuspiciousTypeForLowCardinality, "CREATE TABLE typed(a LowCardinality(Int8))"),
-        case(SuspiciousTypeForLowCardinality, "CHANGE TABLE t ADD COLUMN u LowCardinality(Float32)"),
+        case(SuspiciousTypeForLowCardinality, "ALTER TABLE t ADD COLUMN u LowCardinality(Float32)"),
         case(SuspiciousTypeForLowCardinality, "CREATE TABLE typed(a LowCardinality(Nullable(Date)))"),
         case(IncorrectResultOfScalarSubquery, "SELECT (SELECT [1] WHERE 0)"),
         case(IncorrectResultOfScalarSubquery, "SELECT id FROM t WHERE (SELECT [id] FROM t WHERE id < 0) = [1]"),
         case(CannotParseNumber, "SELECT CAST('x' AS Float64)"),
         case(CannotParseNumber, "SELECT CAST('-1' AS UInt8)"),
         case(CannotParseNumber, "SELECT CAST(name AS Float64) FROM t"),
-        case(CannotParseNumber, "CHANGE TABLE t UPDATE id = '+' WHERE id = 1"),
+        case(CannotParseNumber, "ALTER TABLE t UPDATE id = '+' WHERE id = 1"),
         case(CannotParseBool, "SELECT CAST('x' AS Bool)"),
         case(CannotParseBool, "SELECT CAST('[2]' AS Array(Bool))"),
         case(CannotParseBool, "SELECT CAST(name AS Bool) FROM t"),
@@ -467,7 +467,7 @@ fn cases() -> Vec<Case> {
         case(AttemptToReadAfterEof, "SELECT CAST('' AS Int32)"),
         case(AttemptToReadAfterEof, "SELECT CAST('' AS Decimal(9, 2))"),
         case(AttemptToReadAfterEof, "SELECT id FROM t WHERE id = ''"),
-        case(AttemptToReadAfterEof, "CHANGE TABLE t UPDATE id = '' WHERE id = 1"),
+        case(AttemptToReadAfterEof, "ALTER TABLE t UPDATE id = '' WHERE id = 1"),
         case(UnsupportedCollationLocale, "SELECT name FROM t ORDER BY name COLLATE 'xx'"),
         case(UnsupportedCollationLocale, "SELECT nosuch FROM nosuch ORDER BY 1 COLLATE 'de-u-ks-foo'"),
         case(UnsupportedCollationLocale, "INSERT INTO r SELECT name FROM t ORDER BY name COLLATE 'de_DE'"),
@@ -482,16 +482,16 @@ fn cases() -> Vec<Case> {
         case(BadCollation, "SELECT count() OVER (ORDER BY qty COLLATE 'sv') FROM t"),
         case(ExpectedAllOrDistinct, "SELECT 1 UNION SELECT 2"),
         case(ExpectedAllOrDistinct, "INSERT INTO r SELECT name FROM t UNION SELECT 'z'"),
-        case(ExpectedAllOrDistinct, "CHANGE TABLE t DELETE WHERE id IN (SELECT 1 UNION SELECT 2)"),
+        case(ExpectedAllOrDistinct, "ALTER TABLE t DELETE WHERE id IN (SELECT 1 UNION SELECT 2)"),
         case(TooDeepRecursion, "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n) SELECT count() FROM n"),
         case(
             TooDeepRecursion,
-            "CHANGE TABLE t UPDATE qty = (WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x FROM n) SELECT max(x) FROM n) WHERE 1",
+            "ALTER TABLE t UPDATE qty = (WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x FROM n) SELECT max(x) FROM n) WHERE 1",
         ),
         case(InvalidLimitExpression, "SELECT * FROM t LIMIT 'x'"),
         case(InvalidLimitExpression, "SELECT id FROM t LIMIT qty"),
         case(InvalidLimitExpression, "SELECT id FROM t LIMIT 1.5"),
-        case(InvalidLimitExpression, "CHANGE TABLE t DELETE WHERE id IN (SELECT id FROM t LIMIT 1 OFFSET NULL)"),
+        case(InvalidLimitExpression, "ALTER TABLE t DELETE WHERE id IN (SELECT id FROM t LIMIT 1 OFFSET NULL)"),
         case(UnknownStorage, "CREATE TABLE x(a Int64) ENGINE = Nope"),
 
         case(UnknownIndexType, "CREATE INDEX i ON t(name) TYPE nope"),
@@ -502,7 +502,7 @@ fn cases() -> Vec<Case> {
         case(UnknownSetting, "CREATE TABLE x(a Int64) ENGINE = Memory SETTINGS compress = 1"),
         case(
             UnknownSetting,
-            "CHANGE TABLE mem MODIFY SETTING max_rows_to_keep = 1",
+            "ALTER TABLE mem MODIFY SETTING max_rows_to_keep = 1",
         ),
         case(UnknownSetting, "SET max_threadz = 4"),
         case(UnknownSetting, "SELECT id FROM t SETTINGS Max_Workers = 1"),
@@ -540,49 +540,49 @@ fn cases() -> Vec<Case> {
         ),
         case(
             PartitioningNotSupportedByEngine,
-            "CHANGE TABLE mem DROP PARTITION 1",
+            "ALTER TABLE mem DROP PARTITION 1",
         ),
         case(
             PartitioningNotSupportedByEngine,
             "OPTIMIZE TABLE mem PARTITION 1",
         ),
-        case(UnknownPartition, "CHANGE TABLE mcp ATTACH PARTITION 999"),
-        case(UnknownPartition, "CHANGE TABLE mcp ATTACH PART '999_1_1_0'"),
+        case(UnknownPartition, "ALTER TABLE mcp ATTACH PARTITION 999"),
+        case(UnknownPartition, "ALTER TABLE mcp ATTACH PART '999_1_1_0'"),
         case(
             UnknownPartition,
-            "CHANGE TABLE mcp MOVE PARTITION 999 TO DISK 'default'",
+            "ALTER TABLE mcp MOVE PARTITION 999 TO DISK 'default'",
         ),
-        case(AlterOfColumnIsForbidden, "CHANGE TABLE mc DROP COLUMN k"),
-        case(AlterOfColumnIsForbidden, "CHANGE TABLE mc RENAME COLUMN k TO z"),
-        case(AlterOfColumnIsForbidden, "CHANGE TABLE mc MODIFY COLUMN k String"),
-        case(CannotUpdateColumn, "CHANGE TABLE mc UPDATE k = 5 WHERE 1"),
-        case(CannotUpdateColumn, "CHANGE TABLE mcg UPDATE f = 5 WHERE 1"),
-        case(CannotUpdateColumn, "CHANGE TABLE mck UPDATE a = 5 WHERE 1"),
+        case(AlterOfColumnIsForbidden, "ALTER TABLE mc DROP COLUMN k"),
+        case(AlterOfColumnIsForbidden, "ALTER TABLE mc RENAME COLUMN k TO z"),
+        case(AlterOfColumnIsForbidden, "ALTER TABLE mc MODIFY COLUMN k String"),
+        case(CannotUpdateColumn, "ALTER TABLE mc UPDATE k = 5 WHERE 1"),
+        case(CannotUpdateColumn, "ALTER TABLE mcg UPDATE f = 5 WHERE 1"),
+        case(CannotUpdateColumn, "ALTER TABLE mck UPDATE a = 5 WHERE 1"),
         Case {
             code: Unfinished,
-            sql: "CHANGE TABLE mcfail DELETE WHERE CAST(v AS UInt8) > 1 SETTINGS wait_for_mutations = 2".to_string(),
+            sql: "ALTER TABLE mcfail DELETE WHERE CAST(v AS UInt8) > 1 SETTINGS wait_for_mutations = 2".to_string(),
             cleanup: "KILL MUTATION WHERE table_name = 'mcfail' AND is_complete = 0",
         },
         Case {
             code: Unfinished,
-            sql: "CHANGE TABLE mcfail UPDATE v = 'z' WHERE CAST(v AS UInt8) > 1 SETTINGS wait_for_mutations = 2".to_string(),
+            sql: "ALTER TABLE mcfail UPDATE v = 'z' WHERE CAST(v AS UInt8) > 1 SETTINGS wait_for_mutations = 2".to_string(),
             cleanup: "KILL MUTATION WHERE table_name = 'mcfail' AND is_complete = 0",
         },
-        case(MultipleAssignmentsToColumn, "CHANGE TABLE mc UPDATE v = 'a', v = 'b' WHERE 1"),
-        case(MultipleAssignmentsToColumn, "CHANGE TABLE mem UPDATE k = 1, k = 2 WHERE 1"),
-        case(NotFoundColumnInBlock, "CHANGE TABLE mc DROP COLUMN nope"),
-        case(NotFoundColumnInBlock, "CHANGE TABLE mc RENAME COLUMN nope TO z"),
-        case(NotFoundColumnInBlock, "CHANGE TABLE mc MODIFY COLUMN nope Int64"),
-        case(NotFoundColumnInBlock, "CHANGE TABLE t RENAME COLUMN nope TO z"),
-        case(NotFoundColumnInBlock, "CHANGE TABLE t DROP COLUMN nope"),
-        case(IncompleteInput, "CHANGE TABLE mc DELETE"),
-        case(IncompleteInput, "CHANGE TABLE mc UPDATE v = 'x'"),
+        case(MultipleAssignmentsToColumn, "ALTER TABLE mc UPDATE v = 'a', v = 'b' WHERE 1"),
+        case(MultipleAssignmentsToColumn, "ALTER TABLE mem UPDATE k = 1, k = 2 WHERE 1"),
+        case(NotFoundColumnInBlock, "ALTER TABLE mc DROP COLUMN nope"),
+        case(NotFoundColumnInBlock, "ALTER TABLE mc RENAME COLUMN nope TO z"),
+        case(NotFoundColumnInBlock, "ALTER TABLE mc MODIFY COLUMN nope Int64"),
+        case(NotFoundColumnInBlock, "ALTER TABLE t RENAME COLUMN nope TO z"),
+        case(NotFoundColumnInBlock, "ALTER TABLE t DROP COLUMN nope"),
+        case(IncompleteInput, "ALTER TABLE mc DELETE"),
+        case(IncompleteInput, "ALTER TABLE mc UPDATE v = 'x'"),
         case(IncompleteInput, "KILL MUTATION"),
         case(IncompleteInput, "KILL MUTATION WHERE"),
 
-        case(ReadonlySetting, "CHANGE TABLE mc MODIFY SETTING index_step = 64"),
-        case(ReadonlySetting, "CHANGE TABLE mc MODIFY SETTING part_limit = 5, index_step = 4096"),
-        case(SettingConstraintViolation, "CHANGE TABLE mem MODIFY SETTING min_rows = 20"),
+        case(ReadonlySetting, "ALTER TABLE mc MODIFY SETTING index_step = 64"),
+        case(ReadonlySetting, "ALTER TABLE mc MODIFY SETTING part_limit = 5, index_step = 4096"),
+        case(SettingConstraintViolation, "ALTER TABLE mem MODIFY SETTING min_rows = 20"),
         case(SettingConstraintViolation, "CREATE TABLE x(a Int64) ENGINE = Memory SETTINGS min_bytes = 1"),
         case(
             SettingConstraintViolation,
@@ -604,27 +604,27 @@ fn cases() -> Vec<Case> {
             InvalidSettingValue,
             "CREATE TABLE x ENGINE = MergeColumns SETTINGS max_merge_parts = 1 AS SELECT 1 AS a",
         ),
-        case(InvalidSettingValue, "CHANGE TABLE mem MODIFY SETTING max_rows = -1"),
-        case(InvalidSettingValue, "CHANGE TABLE mc MODIFY SETTING part_limit = 'many'"),
+        case(InvalidSettingValue, "ALTER TABLE mem MODIFY SETTING max_rows = -1"),
+        case(InvalidSettingValue, "ALTER TABLE mc MODIFY SETTING part_limit = 'many'"),
         case(InvalidSettingValue, "SET max_workers = -1"),
         case(InvalidSettingValue, "SET max_workers = 2, merge_min_rows_per_task = 0"),
         case(InvalidSettingValue, "SELECT id FROM t SETTINGS max_query_memory = 'x'"),
-        case(CannotConvertType, "CHANGE TABLE t UPDATE name = NULL WHERE 1"),
+        case(CannotConvertType, "ALTER TABLE t UPDATE name = NULL WHERE 1"),
         case(CannotConvertType, "SELECT CAST(NULL AS Int8)"),
         case(CannotConvertType, "SELECT CAST([1] AS Int8)"),
         case(CannotParseText, "INSERT INTO t(id, name) VALUES ('x', 'q')"),
         case(CannotParseText, "SELECT CAST('x' AS Int8)"),
-        case(CannotParseText, "CHANGE TABLE t UPDATE id = 'x' WHERE id = 1"),
+        case(CannotParseText, "ALTER TABLE t UPDATE id = 'x' WHERE id = 1"),
         case(UnknownElementOfEnum, "SELECT CAST('z' AS Enum8('a' = 1))"),
         case(UnknownElementOfEnum, "SELECT CAST(5 AS Enum8('a' = 1))"),
         case(DecimalOverflow, "SELECT to_decimal32(1, 2) * to_decimal32(100000000, 0)"),
         case(DecimalOverflow, "SELECT CAST(1e20 AS Decimal(9, 0))"),
         case(TooLargeStringSize, "SELECT CAST('abc' AS FixedString(2))"),
-        case(TooLargeStringSize, "CHANGE TABLE t UPDATE name = CAST(name || 'xyz' AS FixedString(2)) WHERE 1"),
+        case(TooLargeStringSize, "ALTER TABLE t UPDATE name = CAST(name || 'xyz' AS FixedString(2)) WHERE 1"),
         case(IllegalDivision, "SELECT 1 % 0"),
-        case(IllegalDivision, "CHANGE TABLE t UPDATE qty = qty % 0 WHERE 1"),
+        case(IllegalDivision, "ALTER TABLE t UPDATE qty = qty % 0 WHERE 1"),
         case(SizesOfArraysDontMatch, "INSERT INTO nest VALUES (2, [1, 2], ['x'])"),
-        case(SizesOfArraysDontMatch, "CHANGE TABLE nest UPDATE n.a = [1, 2] WHERE 1"),
+        case(SizesOfArraysDontMatch, "ALTER TABLE nest UPDATE n.a = [1, 2] WHERE 1"),
         case(SizesOfArraysDontMatch, "SELECT nested(['a', 'b'], [1], [1, 2])"),
         case(SizesOfArraysDontMatch, "SELECT CAST([1, 2] AS QBit(Float32, 3))"),
 
@@ -632,7 +632,7 @@ fn cases() -> Vec<Case> {
 
         case(FormatError, "SELECT CAST(hex_decode('05') AS AggregateFunction(sum, UInt64))"),
         case(FormatError, "INSERT INTO st VALUES (2, hex_decode('05'))"),
-        case(FormatError, "CHANGE TABLE st UPDATE s = hex_decode('0500') WHERE 1"),
+        case(FormatError, "ALTER TABLE st UPDATE s = hex_decode('0500') WHERE 1"),
         case(QueryMemoryLimitExceeded, "SELECT id, name FROM t ORDER BY name SETTINGS max_query_memory = 1"),
         case(QueryMemoryLimitExceeded, "SELECT name, count() FROM t GROUP BY name SETTINGS max_query_memory = 1"),
         case(QueryMemoryLimitExceeded, "SELECT DISTINCT qty FROM t SETTINGS max_query_memory = 1"),
@@ -640,7 +640,7 @@ fn cases() -> Vec<Case> {
 
         Case {
             code: QueryMemoryLimitExceeded,
-            sql: "SET max_query_memory = 1; CHANGE TABLE t UPDATE qty = qty WHERE id IN (SELECT id FROM t GROUP BY id)".into(),
+            sql: "SET max_query_memory = 1; ALTER TABLE t UPDATE qty = qty WHERE id IN (SELECT id FROM t GROUP BY id)".into(),
             cleanup: "SET max_query_memory = 0",
         },
         Case {
@@ -859,11 +859,11 @@ fn engine_cases() -> Vec<Case> {
         ),
         case(
             AlterSettingsNotSupportedByEngine,
-            "CHANGE TABLE log MODIFY SETTING max_rows = 1",
+            "ALTER TABLE log MODIFY SETTING max_rows = 1",
         ),
         case(
             AlterSettingsNotSupportedByEngine,
-            "CHANGE TABLE keyed MODIFY SETTING max_rows = 1",
+            "ALTER TABLE keyed MODIFY SETTING max_rows = 1",
         ),
         case(
             InvalidSettingValue,
@@ -887,11 +887,11 @@ fn engine_cases() -> Vec<Case> {
         ),
         case(
             ColumnTypeNotSupportedByEngine,
-            "CHANGE TABLE keyed ADD COLUMN tags Array(String)",
+            "ALTER TABLE keyed ADD COLUMN tags Array(String)",
         ),
-        case(UnsupportedFeature, "CHANGE TABLE log ADD COLUMN c Int64"),
-        case(UnsupportedFeature, "CHANGE TABLE log RENAME COLUMN a TO z"),
-        case(UnsupportedFeature, "CHANGE TABLE log DROP COLUMN b"),
+        case(UnsupportedFeature, "ALTER TABLE log ADD COLUMN c Int64"),
+        case(UnsupportedFeature, "ALTER TABLE log RENAME COLUMN a TO z"),
+        case(UnsupportedFeature, "ALTER TABLE log DROP COLUMN b"),
     ]
 }
 
@@ -931,13 +931,13 @@ fn a_capability_refusal_names_the_engine_and_the_table() {
         coordinator_engine::open_in_memory_with(stub_registry()).expect("open stub engines");
     db.execute(ENGINE_FIXTURE).expect("engine fixture");
     for sql in [
-        "CHANGE TABLE log ADD COLUMN c Int64",
-        "CHANGE TABLE log DELETE WHERE a = 1",
+        "ALTER TABLE log ADD COLUMN c Int64",
+        "ALTER TABLE log DELETE WHERE a = 1",
     ] {
         let err = db.execute(sql).unwrap_err();
         assert_eq!(err.error_code(), ErrorCode::UnsupportedFeature);
         assert!(err.message().contains("Bare"), "{err}");
-        if sql == "CHANGE TABLE log ADD COLUMN c Int64" {
+        if sql == "ALTER TABLE log ADD COLUMN c Int64" {
             assert!(err.message().contains("log"), "{err}");
         }
     }
@@ -1149,7 +1149,7 @@ fn every_sql_reachable_code_is_raised_where_its_cause_is_detected() {
         before,
         "a failed statement changed the database"
     );
-    db.execute("INSERT INTO t VALUES (3, 'c', 3); CHANGE TABLE t DELETE WHERE id = 3")
+    db.execute("INSERT INTO t VALUES (3, 'c', 3); ALTER TABLE t DELETE WHERE id = 3")
         .expect("the connection still writes after the failures");
 }
 
@@ -1194,8 +1194,8 @@ fn one_cause_has_one_code_whatever_the_wording() {
     let statements = [
         "SELECT * FROM aux.t",
         "INSERT INTO aux.t VALUES (1)",
-        "CHANGE TABLE aux.t DELETE WHERE 1",
-        "CHANGE TABLE aux.t UPDATE a = 1 WHERE 1",
+        "ALTER TABLE aux.t DELETE WHERE 1",
+        "ALTER TABLE aux.t UPDATE a = 1 WHERE 1",
     ];
     for sql in statements {
         let err = db.execute(sql).unwrap_err();

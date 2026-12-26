@@ -16,7 +16,7 @@ use std::sync::{Arc, MutexGuard, PoisonError};
 
 use coordinator_files::{FileStore, TxCommitLog, checksum_crc32c};
 use coordinator_sql::{
-    ChangeCommand, ChangeSequence, CreateDatabase, CreateDictionary, CreateFunction,
+    AlterCommand, AlterSequence, CreateDatabase, CreateDictionary, CreateFunction,
     CreateMaterializedView, CreateProcedure, CreateSequence, CreateTable, CreateTableBody,
     CreateTrigger, CreateView, Layout, QualifiedName, Statement, TableConstraintKind,
     format_create_dictionary, format_create_materialized_view, format_create_sequence,
@@ -54,7 +54,7 @@ pub struct StagedCreatedTable {
     pub def: TableDef,
 }
 
-/** One staged `CHANGE TABLE` column/index/projection/TTL/setting modification. */
+/** One staged `ALTER TABLE` column/index/projection/TTL/setting modification. */
 #[derive(Clone, Debug)]
 pub struct StagedAlterTable {
     pub uuid: u128,
@@ -128,7 +128,7 @@ pub struct CatalogTxOverlay {
     pub(crate) touched_procedures: HashSet<(DatabaseId, String)>,
     /** Newly created sequence UUIDs staged inside this uncommitted transaction. */
     pub(crate) created_sequences: Vec<u128>,
-    /** Deferred `CHANGE SEQUENCE` state mutations applied only upon `COMMIT`. */
+    /** Deferred `ALTER SEQUENCE` state mutations applied only upon `COMMIT`. */
     pub(crate) changed_sequences: Vec<(String, SequenceDef, Option<i128>)>,
     /** Database names created or dropped by this tx. */
     pub(crate) touched_db_names: HashSet<String>,
@@ -1467,27 +1467,27 @@ impl AtomicCatalog {
         Ok((definition, true))
     }
 
-    /** Stage `CHANGE SEQUENCE` privately in `overlay`. Returns updated `(def, restart)` when found. */
-    pub fn stage_change_sequence(
+    /** Stage `ALTER SEQUENCE` privately in `overlay`. Returns updated `(def, restart)` when found. */
+    pub fn stage_alter_sequence(
         &self,
         overlay: &mut CatalogTxOverlay,
         db: DatabaseId,
-        change: &ChangeSequence,
+        alter: &AlterSequence,
     ) -> Result<Option<(SequenceDef, Option<i128>)>> {
         let snapshot = overlay.plain_snapshot(self);
         let database = Self::database_name(&snapshot, db)?;
-        let key = (db, change.name.name.to_ascii_lowercase());
+        let key = (db, alter.name.name.to_ascii_lowercase());
         let Some(existing) = snapshot.state.sequences.get(&key).cloned() else {
-            return if change.if_exists {
+            return if alter.if_exists {
                 Ok(None)
             } else {
                 Err(Error::new(
                     ErrorCode::UnknownTable,
-                    format!("Unknown sequence {database}.{}", change.name.name),
+                    format!("Unknown sequence {database}.{}", alter.name.name),
                 ))
             };
         };
-        let (updated, restart) = existing.apply_change(change)?;
+        let (updated, restart) = existing.apply_change(alter)?;
         Arc::make_mut(&mut overlay.tx_state)
             .sequences
             .insert(key.clone(), Arc::new(updated.clone()));
@@ -1763,7 +1763,7 @@ impl AtomicCatalog {
         Ok(Some((*definition).clone()))
     }
 
-    /** Stage `CHANGE TABLE ... ENABLE|DISABLE TRIGGER` privately in `overlay`. */
+    /** Stage `ALTER TABLE ... ENABLE|DISABLE TRIGGER` privately in `overlay`. */
     pub fn stage_set_triggers_enabled(
         &self,
         overlay: &mut CatalogTxOverlay,
@@ -2262,7 +2262,7 @@ impl AtomicCatalog {
         snapshot: &CatalogSnapshot,
         db: DatabaseId,
         name: &str,
-        commands: &[ChangeCommand],
+        commands: &[AlterCommand],
     ) -> Result<ColumnCommandsPlan> {
         let entry = snapshot
             .state
@@ -2272,13 +2272,13 @@ impl AtomicCatalog {
         self.plan_columns(snapshot, db, entry, commands)
     }
 
-    /** Stage `CHANGE TABLE` schema/index/projection/TTL/setting commands privately in `overlay`. */
+    /** Stage `ALTER TABLE` schema/index/projection/TTL/setting commands privately in `overlay`. */
     pub fn stage_alter_columns(
         &self,
         overlay: &mut CatalogTxOverlay,
         db: DatabaseId,
         name: &str,
-        commands: &[ChangeCommand],
+        commands: &[AlterCommand],
     ) -> Result<ColumnCommandsPlan> {
         let snapshot = overlay.plain_snapshot(self);
         let _database = Self::database_name(&snapshot, db)?;

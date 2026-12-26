@@ -343,7 +343,7 @@ fn transactional_ddl_create_drop_rename_alter_and_ctas() {
         .unwrap();
     c1.execute("INSERT INTO base VALUES (1, 'alpha')").unwrap();
 
-    // Rollback of CREATE TABLE, DROP TABLE, RENAME, CHANGE TABLE, CTAS, VIEW, FUNCTION, DATABASE.
+    // Rollback of CREATE TABLE, DROP TABLE, RENAME, ALTER TABLE, CTAS, VIEW, FUNCTION, DATABASE.
     c1.execute("BEGIN").unwrap();
     c1.execute("CREATE TABLE staged(x Int64) ENGINE = MergeColumns ORDER BY x")
         .unwrap();
@@ -361,7 +361,7 @@ fn transactional_ddl_create_drop_rename_alter_and_ctas() {
     c1.execute("CREATE FUNCTION f_staged AS (n) -> n + 1")
         .unwrap();
     c1.execute("CREATE DATABASE db_staged").unwrap();
-    c1.execute("CHANGE TABLE base ADD COLUMN extra Int64 DEFAULT 7")
+    c1.execute("ALTER TABLE base ADD COLUMN extra Int64 DEFAULT 7")
         .unwrap();
     assert_eq!(ints(&mut c1, "SELECT extra FROM base"), vec![7]);
     c1.execute("DROP TABLE base").unwrap();

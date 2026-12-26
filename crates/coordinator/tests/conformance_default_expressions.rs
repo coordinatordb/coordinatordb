@@ -106,7 +106,7 @@ fn a_failing_default_fails_the_statement_that_declares_it() {
     exec(&mut db, "INSERT INTO t VALUES (1, 2)");
     assert_exec_error(
         &mut db,
-        "CHANGE TABLE t ADD COLUMN a UInt8 DEFAULT to_uint8('x')",
+        "ALTER TABLE t ADD COLUMN a UInt8 DEFAULT to_uint8('x')",
         ErrorCode::CannotParseText,
     );
     assert_columns(&mut db, "SELECT * FROM t", &["id", "k"]);
@@ -125,12 +125,12 @@ fn an_added_column_reads_its_default_in_existing_rows() {
     exec(&mut db, "INSERT INTO t VALUES (1)");
     exec(
         &mut db,
-        "CHANGE TABLE t ADD COLUMN c Array(UInt8) DEFAULT [1, 2]",
+        "ALTER TABLE t ADD COLUMN c Array(UInt8) DEFAULT [1, 2]",
     );
 
     exec(
         &mut db,
-        "CHANGE TABLE t ADD COLUMN j String DEFAULT to_string([[1]])",
+        "ALTER TABLE t ADD COLUMN j String DEFAULT to_string([[1]])",
     );
     exec(&mut db, "INSERT INTO t (id) VALUES (2)");
     assert_rows(
@@ -313,10 +313,10 @@ fn a_column_a_default_reads_is_renamed_in_it_and_cannot_be_dropped() {
     );
     assert_exec_error(
         &mut db,
-        "CHANGE TABLE t DROP COLUMN a",
+        "ALTER TABLE t DROP COLUMN a",
         ErrorCode::DependentObjectsExist,
     );
-    exec(&mut db, "CHANGE TABLE t RENAME COLUMN a TO aa");
+    exec(&mut db, "ALTER TABLE t RENAME COLUMN a TO aa");
     assert_rows(
         &mut db,
         "SELECT default_clause_kind, default_sql FROM system.column_catalog \
@@ -335,7 +335,7 @@ fn an_added_column_computes_its_default_for_each_existing_row() {
         &mut db,
         "INSERT INTO t VALUES (1, 1), (2, 20), (3, 5), (4, 7)",
     );
-    exec(&mut db, "CHANGE TABLE t ADD COLUMN e Int64 DEFAULT a * 10");
+    exec(&mut db, "ALTER TABLE t ADD COLUMN e Int64 DEFAULT a * 10");
     exec(&mut db, "INSERT INTO t (id, a) VALUES (5, 9)");
     assert_rows(
         &mut db,
@@ -356,12 +356,12 @@ fn an_added_column_has_a_type() {
     exec(&mut db, "CREATE TABLE t (id Int64 PRIMARY KEY,   a Int64)");
     assert_exec_error(
         &mut db,
-        "CHANGE TABLE t ADD COLUMN c DEFAULT 'x'",
+        "ALTER TABLE t ADD COLUMN c DEFAULT 'x'",
         ErrorCode::InvalidArgument,
     );
     assert_exec_error(
         &mut db,
-        "CHANGE TABLE t ADD COLUMN c ALIAS (a + 1)",
+        "ALTER TABLE t ADD COLUMN c ALIAS (a + 1)",
         ErrorCode::InvalidArgument,
     );
     assert_columns(&mut db, "SELECT * FROM t", &["id", "a"]);
@@ -376,7 +376,7 @@ fn a_read_evaluates_an_added_default_without_changing_the_stored_rows() {
     );
     exec(
         &mut db,
-        "CHANGE TABLE t ADD COLUMN n UInt8 DEFAULT to_uint8(s)",
+        "ALTER TABLE t ADD COLUMN n UInt8 DEFAULT to_uint8(s)",
     );
     assert_query_error(&mut db, "SELECT n FROM t", ErrorCode::CannotParseText);
     assert_rows(
@@ -384,6 +384,6 @@ fn a_read_evaluates_an_added_default_without_changing_the_stored_rows() {
         "SELECT id, s FROM t ORDER BY id",
         &[vec![int(1), text("1")], vec![int(2), text("x")]],
     );
-    exec(&mut db, "CHANGE TABLE t DROP COLUMN n");
+    exec(&mut db, "ALTER TABLE t DROP COLUMN n");
     assert_columns(&mut db, "SELECT * FROM t", &["id", "s"]);
 }

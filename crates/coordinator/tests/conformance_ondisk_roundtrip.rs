@@ -109,17 +109,17 @@ fn projection_generations_survive_schema_changes_and_reopen() {
         exec(&mut db, "INSERT INTO t VALUES (1, 2, -3), (2, 2, 5)");
         exec(
             &mut db,
-            "CHANGE TABLE t ADD PROJECTION totals (SELECT k, sum(v) GROUP BY k)",
+            "ALTER TABLE t ADD PROJECTION totals (SELECT k, sum(v) GROUP BY k)",
         );
         assert_scalar(&mut db, coverage, Value::Array(vec![text("k")].into()));
-        exec(&mut db, "CHANGE TABLE t REALIZE PROJECTION totals");
-        exec(&mut db, "CHANGE TABLE t RENAME COLUMN k TO bucket");
+        exec(&mut db, "ALTER TABLE t REALIZE PROJECTION totals");
+        exec(&mut db, "ALTER TABLE t RENAME COLUMN k TO bucket");
         assert_exec_error(
             &mut db,
-            "CHANGE TABLE t DROP COLUMN bucket",
+            "ALTER TABLE t DROP COLUMN bucket",
             ErrorCode::DependentObjectsExist,
         );
-        exec(&mut db, "CHANGE TABLE t MODIFY COLUMN v Int64");
+        exec(&mut db, "ALTER TABLE t MODIFY COLUMN v Int64");
     }
     let mut db = tmp.open();
     let shown = query(&mut db, "SHOW CREATE TABLE t");
@@ -138,10 +138,10 @@ fn projection_generations_survive_schema_changes_and_reopen() {
     );
     exec(
         &mut db,
-        "CHANGE TABLE t DROP PROJECTION totals, ADD PROJECTION totals (SELECT bucket, min(v) GROUP BY bucket)",
+        "ALTER TABLE t DROP PROJECTION totals, ADD PROJECTION totals (SELECT bucket, min(v) GROUP BY bucket)",
     );
     assert_scalar(&mut db, coverage, Value::Array(vec![text("k")].into()));
-    exec(&mut db, "CHANGE TABLE t REALIZE PROJECTION totals");
+    exec(&mut db, "ALTER TABLE t REALIZE PROJECTION totals");
     assert_rows(
         &mut db,
         "SELECT bucket, min(v) FROM t GROUP BY bucket",
@@ -161,7 +161,7 @@ fn aggregate_projection_merges_covered_and_uncovered_parts() {
     exec(&mut db, "INSERT INTO t VALUES (9000, 0, 2, -11, 3)");
     exec(
         &mut db,
-        "CHANGE TABLE t ADD PROJECTION totals (SELECT tag, k, min(v), sum(v), count(*), max(v), count(n) GROUP BY tag, k)",
+        "ALTER TABLE t ADD PROJECTION totals (SELECT tag, k, min(v), sum(v), count(*), max(v), count(n) GROUP BY tag, k)",
     );
     exec(&mut db, "SYSTEM STOP MERGES t");
     exec(
@@ -208,7 +208,7 @@ fn ordered_projection_uses_addresses_for_ranges_and_bounded_sorts() {
     exec(&mut db, "INSERT INTO t VALUES (50000, 65536), (50001, 1)");
     exec(
         &mut db,
-        "CHANGE TABLE t ADD PROJECTION by_score (SELECT * ORDER BY score)",
+        "ALTER TABLE t ADD PROJECTION by_score (SELECT * ORDER BY score)",
     );
     exec(&mut db, "SYSTEM STOP MERGES t");
     exec(
@@ -544,7 +544,7 @@ fn update_persists_across_reopen() {
         let mut db = tmp.open();
         exec(&mut db, "CREATE TABLE t(a Int64 NULL,  b String NULL)");
         exec(&mut db, "INSERT INTO t VALUES (1, 'old'), (2, 'keep')");
-        exec(&mut db, "CHANGE TABLE t UPDATE b = 'new' WHERE a = 1");
+        exec(&mut db, "ALTER TABLE t UPDATE b = 'new' WHERE a = 1");
     }
 
     let mut db = tmp.open();
@@ -562,7 +562,7 @@ fn delete_persists_across_reopen() {
         let mut db = tmp.open();
         exec(&mut db, "CREATE TABLE t(a Int64 NULL)");
         exec(&mut db, "INSERT INTO t VALUES (1), (2), (3)");
-        exec(&mut db, "CHANGE TABLE t DELETE WHERE a = 2");
+        exec(&mut db, "ALTER TABLE t DELETE WHERE a = 2");
     }
 
     let mut db = tmp.open();

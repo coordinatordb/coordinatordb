@@ -1,6 +1,6 @@
 ---
 title: "Add Full-Text Search with BM25"
-description: "Index String columns with full_text, rank keyword matches with bm25(), and backfill existing tables using CHANGE TABLE ... REALIZE INDEX."
+description: "Index String columns with full_text, rank keyword matches with bm25(), and backfill existing tables using ALTER TABLE ... REALIZE INDEX."
 language: en
 navigation:
   label: "Add Full-Text Search"
@@ -54,7 +54,7 @@ LIMIT 3;
 
 ## 3. Add Full-Text Search to an Existing Table
 
-Add the index with `CREATE INDEX` (or `CHANGE TABLE ... ADD INDEX`) and backfill existing parts with `REALIZE INDEX`:
+Add the index with `CREATE INDEX` (or `ALTER TABLE ... ADD INDEX`) and backfill existing parts with `REALIZE INDEX`:
 
 ```sql
 CREATE TABLE support_notes (
@@ -69,7 +69,7 @@ INSERT INTO support_notes VALUES
 
 CREATE INDEX idx_note ON support_notes (note) TYPE full_text('simple');
 
-CHANGE TABLE support_notes
+ALTER TABLE support_notes
     REALIZE INDEX idx_note
     SETTINGS wait_for_mutations = 2;
 ```

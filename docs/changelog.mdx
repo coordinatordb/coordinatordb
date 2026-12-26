@@ -15,6 +15,28 @@ navigation:
 
 All notable changes to CoordinatorDB are documented on this page. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). See [Installation](./get-started/installation.mdx) to download or update `coordinatordb`.
 
+<Update label="December 26, 2026" description="v0.1.38" tags={["SQL", "Storage", "Performance", "Operations"]}>
+  ## Standard SQL ALTER Syntax and Faster Ranked Scans
+
+  ### Changed
+
+  - **Standard SQL `ALTER TABLE` and `ALTER SEQUENCE` syntax:**
+    - Replaced `CHANGE TABLE` and `CHANGE SEQUENCE` with standard SQL syntax (legacy `CHANGE TABLE` and `CHANGE SEQUENCE` syntax is no longer accepted):
+      - `ALTER TABLE` for schema changes, columns, indexes, projections, constraints, partitions, TTLs, table settings, triggers, and mutations (see [ALTER TABLE](./sql/statements/alter-table.mdx))
+      - `ALTER SEQUENCE` for sequence updates and restarts (see [CREATE SEQUENCE](./sql/statements/create-sequence.mdx))
+    - Reserved `ALTER` as a keyword and freed `change` to be used as an unquoted identifier
+    - Updated `query_kind` reporting in `system.query_log`, `system.processes`, and metrics from `"Change"` to `"Alter"`
+  - **Faster top-N window and ranked scans:**
+    - Added batched `read_progression_indices` decoding and widened sparse progression reads in `MergeColumns` to skip full-granule decompression on selective scans
+    - Extended Stage-0 encoded pushdown to evaluate both `PREWHERE` and ranked leading-key thresholds directly on repeating string cycles, dictionary-encoded strings, and RLE streams before sparse materialization
+    - Extended zero-allocation ranked scanning to index selections and short binary string keys with lazy leading-key counting and early secondary-key cutoff pruning
+
+  ### Fixed
+
+  - **Protobuf schema directory confinement on symlinked roots:**
+    - Allowed `protobuf_schema_directory` paths that resolve into `user_files` through OS-level symlink ancestors (such as `/var` to `/private/var` on macOS) while keeping strict `ACCESS_DENIED` confinement for outside or missing paths
+</Update>
+
 <Update label="December 26, 2026" description="v0.1.37" tags={["SQL", "Storage", "Cluster", "Security", "Operations"]}>
   ## Network, Storage, Cluster, and Codec Hardening
 

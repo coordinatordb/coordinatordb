@@ -1,6 +1,6 @@
 name: KILL MUTATION
 summary: stop mutations that have not finished
-see-also: CHANGE TABLE, DELETE, SELECT
+see-also: ALTER TABLE, DELETE, SELECT
 
 SYNOPSIS
        KILL MUTATION WHERE expr [SYNC | ASYNC | TEST]

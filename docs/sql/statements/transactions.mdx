@@ -8,7 +8,7 @@ navigation:
 
 # Transaction Management
 
-Transactions group multiple SQL statements so that either all of them succeed together or none of them take effect. CoordinatorDB supports multi-statement ACID transactions across `MergeColumns` tables, `Memory` tables, single-node DDL (`CREATE`, `CHANGE`, `DROP`), and multi-shard clusters.
+Transactions group multiple SQL statements so that either all of them succeed together or none of them take effect. CoordinatorDB supports multi-statement ACID transactions across `MergeColumns` tables, `Memory` tables, single-node DDL (`CREATE`, `ALTER`, `DROP`), and multi-shard clusters.
 
 ## Syntax
 
@@ -100,7 +100,7 @@ COMMIT;
 - **Conflict detection**: if two transactions change the same row concurrently, the first to commit wins and the second fails with `TRANSACTION_CONFLICT` and rolls back automatically.
 - **Disconnects**: if a client disconnects before `COMMIT`, the transaction rolls back automatically.
 - **HTTP**: multi-request transactions require a stateful HTTP session (`session_id`). Over stateless HTTP, `BEGIN; ...; COMMIT;` must complete within a single `POST` request.
-- Maintenance commands (`OPTIMIZE TABLE`, `SYSTEM ...`, `KILL MUTATION`, and `CHANGE TABLE` partition or `REALIZE` / `CLEAR INDEX` commands) cannot run inside an open transaction.
+- Maintenance commands (`OPTIMIZE TABLE`, `SYSTEM ...`, `KILL MUTATION`, and `ALTER TABLE` partition or `REALIZE` / `CLEAR INDEX` commands) cannot run inside an open transaction.
 
 ## Multi-Shard Cluster Transactions
 
@@ -110,7 +110,7 @@ In a cluster, `BEGIN`, `COMMIT`, `ROLLBACK`, `SET TRANSACTION`, and `SAVEPOINT` 
 - **Fast paths**: read-only transactions and single-shard writes commit without Raft overhead or contacting untouched shards.
 - **Atomic multi-shard commits**: multi-shard writes use two-phase commit (2PC) with the commit/abort decision persisted in the Raft metastore. Recovering shards resolve in-flight transactions from the metastore on startup.
 - **Autocommit multi-shard writes**: when `<cluster><defaults><on_node_error>fail</on_node_error></defaults></cluster>` is set, standalone `UPDATE`, `DELETE`, and `TRUNCATE` statements across shards run inside an atomic 2PC transaction.
-- **DDL restriction**: persistent `CREATE`, `CHANGE`, `DROP`, and `RENAME` statements cannot run inside a cluster transaction (`INVALID_TRANSACTION_STATE`). Session `TEMPORARY` tables and views are allowed.
+- **DDL restriction**: persistent `CREATE`, `ALTER`, `DROP`, and `RENAME` statements cannot run inside a cluster transaction (`INVALID_TRANSACTION_STATE`). Session `TEMPORARY` tables and views are allowed.
 - **Quorum loss during commit**: `COMMIT` returns `DISTRIBUTED_TX_OUTCOME_UNKNOWN` (`5012`); shards resolve the transaction from the metastore once quorum returns.
 - **Monitoring**: query `SELECT * FROM system.distributed_transactions;` to inspect active cluster transactions and enlisted participants.
 

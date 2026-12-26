@@ -24,5 +24,5 @@ RENAME TABLE [database.]old_name TO [database.]new_name;
 ## Notes
 
 - Triggers attached to the table and dictionaries pointing to it keep working after a rename.
-- Always use `RENAME TABLE` for tables (`CHANGE TABLE t RENAME TO ...` is not supported). To rename a column, use [`CHANGE TABLE ... RENAME COLUMN`](./change-table.mdx).
+- Always use `RENAME TABLE` for tables (`ALTER TABLE t RENAME TO ...` is not supported). To rename a column, use [`ALTER TABLE ... RENAME COLUMN`](./alter-table.mdx).
 - In clusters, `RENAME TABLE` is synchronized across every node through the built-in Raft metastore.

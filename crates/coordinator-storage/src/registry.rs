@@ -308,7 +308,7 @@ impl StorageBinder for EngineRegistry {
      * type (a `VIRTUAL` generated column is not stored), for an engine with
      * [`Capability::SortingKey`] the sorting key ([`resolve_sorting_key`]), and, for a new
      * one, the engine's check of the storage clause ([`StorageEngine::validate`]). A table
-     * whose settings `CHANGE TABLE ... MODIFY SETTING` changed needs
+     * whose settings `ALTER TABLE ... MODIFY SETTING` changed needs
      * [`Capability::AlterSettings`] and passes the engine's check of the change
      * ([`StorageEngine::validate_settings_change`]).
      *

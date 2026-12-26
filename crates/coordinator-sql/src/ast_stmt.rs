@@ -5,7 +5,7 @@
 
 use crate::ast_backup::{BackupStatement, RestoreStatement};
 use crate::ast_ddl::{
-    ChangeSequence, ChangeTable, CreateDictionary, CreateFunction, CreateIndex,
+    AlterSequence, AlterTable, CreateDictionary, CreateFunction, CreateIndex,
     CreateMaterializedView, CreateSequence, CreateTable, CreateTrigger, CreateView, Drop,
     PartitionTarget, RefreshMaterializedView, Setting,
 };
@@ -178,8 +178,8 @@ pub enum Statement {
     CreateFunction(Box<CreateFunction>),
     /** `CREATE [TEMPORARY] SEQUENCE`. */
     CreateSequence(Box<CreateSequence>),
-    /** `CHANGE SEQUENCE`. */
-    ChangeSequence(Box<ChangeSequence>),
+    /** `ALTER SEQUENCE`. */
+    AlterSequence(Box<AlterSequence>),
     /** `CREATE [OR REPLACE] TRIGGER`. */
     CreateTrigger(Box<CreateTrigger>),
     /** `CREATE [OR REPLACE] PROCEDURE`. */
@@ -190,8 +190,8 @@ pub enum Statement {
     Do(Box<DoStatement>),
     /** `DROP {TABLE|INDEX|VIEW|DICTIONARY|FUNCTION|SEQUENCE|TRIGGER|PROCEDURE}`. */
     Drop(Drop),
-    /** `CHANGE TABLE`. */
-    ChangeTable(Box<ChangeTable>),
+    /** `ALTER TABLE`. */
+    AlterTable(Box<AlterTable>),
     /**
      * `KILL MUTATION WHERE selection [SYNC | ASYNC | TEST]`: forget the
      * mutations of `system.table_changes` the selection holds for. It parses `kill` by spelling.

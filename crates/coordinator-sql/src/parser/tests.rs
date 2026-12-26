@@ -1142,14 +1142,13 @@ fn storage_clause_setting_values_are_literals() {
 }
 
 #[test]
-fn change_table_modify_setting() {
-    let Statement::ChangeTable(at) =
-        one("CHANGE TABLE main.t MODIFY SETTING a = 1, b = 'x', c = -2")
+fn alter_table_modify_setting() {
+    let Statement::AlterTable(at) = one("ALTER TABLE main.t MODIFY SETTING a = 1, b = 'x', c = -2")
     else {
         panic!()
     };
     assert_eq!(at.name.schema.as_deref(), Some("main"));
-    let ChangeCommand::ModifySetting(settings) = &at.commands[0] else {
+    let AlterCommand::ModifySetting(settings) = &at.commands[0] else {
         panic!("{:?}", at.commands)
     };
     let names: Vec<&str> = settings.iter().map(|s| s.name.as_str()).collect();
@@ -1160,43 +1159,37 @@ fn change_table_modify_setting() {
     };
     assert_eq!(c.text, "-2");
     // The words are not keywords: any case, and a setting may be named like them.
-    let Statement::ChangeTable(at) = one("change table t modify Setting setting = 1") else {
+    let Statement::AlterTable(at) = one("alter table t modify Setting setting = 1") else {
         panic!()
     };
-    assert!(matches!(&at.commands[0], ChangeCommand::ModifySetting(s) if s[0].name == "setting"));
+    assert!(matches!(&at.commands[0], AlterCommand::ModifySetting(s) if s[0].name == "setting"));
     for (sql, code) in [
-        ("CHANGE TABLE t MODIFY", ErrorCode::IncompleteInput),
-        ("CHANGE TABLE t MODIFY SETTING", ErrorCode::IncompleteInput),
+        ("ALTER TABLE t MODIFY", ErrorCode::IncompleteInput),
+        ("ALTER TABLE t MODIFY SETTING", ErrorCode::IncompleteInput),
+        ("ALTER TABLE t MODIFY SETTING a", ErrorCode::IncompleteInput),
         (
-            "CHANGE TABLE t MODIFY SETTING a",
+            "ALTER TABLE t MODIFY SETTING a = 1,",
             ErrorCode::IncompleteInput,
         ),
+        ("ALTER TABLE t MODIFY SETTING a = b", ErrorCode::SyntaxError),
         (
-            "CHANGE TABLE t MODIFY SETTING a = 1,",
-            ErrorCode::IncompleteInput,
-        ),
-        (
-            "CHANGE TABLE t MODIFY SETTING a = b",
+            "ALTER TABLE t MODIFY SETTINGS a = 1",
             ErrorCode::SyntaxError,
         ),
-        (
-            "CHANGE TABLE t MODIFY SETTINGS a = 1",
-            ErrorCode::SyntaxError,
-        ),
-        ("CHANGE TABLE t MODIFY nope a Int64", ErrorCode::SyntaxError),
-        ("CHANGE TABLE t SETTING a = 1", ErrorCode::SyntaxError),
+        ("ALTER TABLE t MODIFY nope a Int64", ErrorCode::SyntaxError),
+        ("ALTER TABLE t SETTING a = 1", ErrorCode::SyntaxError),
     ] {
         assert_eq!(parse_code(sql), code, "{sql}");
     }
-    let err = parse("CHANGE TABLE t MODIFY nope a Int64").unwrap_err();
+    let err = parse("ALTER TABLE t MODIFY nope a Int64").unwrap_err();
     assert_eq!(
         err.message(),
-        "expected COLUMN, TTL or SETTING after MODIFY, near 'nope' (byte offset 22)"
+        "expected COLUMN, TTL or SETTING after MODIFY, near 'nope' (byte offset 21)"
     );
-    let err = parse("CHANGE TABLE t SETTING a = 1").unwrap_err();
+    let err = parse("ALTER TABLE t SETTING a = 1").unwrap_err();
     assert_eq!(
         err.message(),
-        "expected ADD, ATTACH, CLEAR, DELETE, DETACH, DISABLE, DROP, ENABLE, LIGHTWEIGHT UPDATE, MODIFY, MOVE, REALIZE, REMOVE, RENAME or UPDATE in CHANGE TABLE, near 'SETTING' (byte offset 15)"
+        "expected ADD, ATTACH, CLEAR, DELETE, DETACH, DISABLE, DROP, ENABLE, LIGHTWEIGHT UPDATE, MODIFY, MOVE, REALIZE, REMOVE, RENAME or UPDATE in ALTER TABLE, near 'SETTING' (byte offset 14)"
     );
 }
 
@@ -1766,7 +1759,7 @@ fn a_column_needs_a_type_a_default_or_a_generation_expression() {
         "CREATE TABLE t(a DEFAULT 1)",
         "CREATE TABLE t(a Int64, b ALIAS a + 1)",
         "CREATE TABLE t(a Int64, b REALIZED a + 1)",
-        "CHANGE TABLE t ADD COLUMN c DEFAULT 'x'",
+        "ALTER TABLE t ADD COLUMN c DEFAULT 'x'",
     ] {
         assert!(parse(sql).is_ok(), "{sql}");
     }
@@ -1783,7 +1776,7 @@ fn a_column_needs_a_type_a_default_or_a_generation_expression() {
         );
     }
     // A statement that stops after the column may still get its type or DEFAULT.
-    for sql in ["CREATE TABLE t(a", "CHANGE TABLE t ADD COLUMN c"] {
+    for sql in ["CREATE TABLE t(a", "ALTER TABLE t ADD COLUMN c"] {
         assert_eq!(
             parse(sql).unwrap_err().error_code(),
             ErrorCode::IncompleteInput,
@@ -2123,7 +2116,7 @@ fn join_and_window_keywords_are_usable_as_names() {
     assert!(parse("SELECT node.full FROM node").is_ok());
     assert!(parse("SELECT 1 AS left, 2 AS window").is_ok());
     assert!(parse("SELECT left.* FROM left").is_ok());
-    assert!(parse("CHANGE TABLE node UPDATE left = 1 WHERE right = 2").is_ok());
+    assert!(parse("ALTER TABLE node UPDATE left = 1 WHERE right = 2").is_ok());
 }
 
 #[test]
@@ -2303,11 +2296,11 @@ fn a_written_column_may_be_a_dotted_nested_column_name() {
         &["id".to_string(), "n.a".to_string(), "n.b.c".to_string()]
     );
 
-    let Statement::ChangeTable(alter) = one("CHANGE TABLE t UPDATE n.a = [1], n.b = [2] WHERE 1")
+    let Statement::AlterTable(alter) = one("ALTER TABLE t UPDATE n.a = [1], n.b = [2] WHERE 1")
     else {
         panic!()
     };
-    let ChangeCommand::Update { assignments, .. } = &alter.commands[0] else {
+    let AlterCommand::Update { assignments, .. } = &alter.commands[0] else {
         panic!()
     };
     assert_eq!(assignments[0].0, "n.a");
@@ -2658,7 +2651,7 @@ fn a_statement_that_stops_too_early_is_incomplete_input() {
         "SELECT 1 +",
         "CREATE TABLE t(a",
         "SELECT * FROM t WHERE",
-        "CHANGE TABLE t UPDATE a =",
+        "ALTER TABLE t UPDATE a =",
     ] {
         let err = parse(sql).unwrap_err();
         assert_eq!(
@@ -3555,28 +3548,31 @@ fn parses_lightweight_update_and_truncate() {
 }
 
 #[test]
-fn change_table_replaces_alter_table() {
+fn alter_table_replaces_change_table() {
     for sql in [
-        "CHANGE TABLE t ADD COLUMN c Int64",
-        "CHANGE TABLE t DROP COLUMN c",
-        "CHANGE TABLE t RENAME COLUMN a TO b",
-        "CHANGE TABLE t MODIFY COLUMN c String",
-        "CHANGE TABLE t MODIFY SETTING index_step = 4096",
-        "CHANGE TABLE t UPDATE v = 1 WHERE id = 2",
-        "CHANGE TABLE t DELETE WHERE id = 2",
-        "change table t add column c Int64",
+        "ALTER TABLE t ADD COLUMN c Int64",
+        "ALTER TABLE t DROP COLUMN c",
+        "ALTER TABLE t RENAME COLUMN a TO b",
+        "ALTER TABLE t MODIFY COLUMN c String",
+        "ALTER TABLE t MODIFY SETTING index_step = 4096",
+        "ALTER TABLE t UPDATE v = 1 WHERE id = 2",
+        "ALTER TABLE t DELETE WHERE id = 2",
+        "alter table t add column c Int64",
     ] {
         assert!(
-            matches!(parse(sql).unwrap().statements[0], Statement::ChangeTable(_)),
+            matches!(parse(sql).unwrap().statements[0], Statement::AlterTable(_)),
             "{sql}"
         );
     }
     assert_eq!(
-        parse("ALTER TABLE t ADD COLUMN c Int64")
+        parse("CHANGE TABLE t ADD COLUMN c Int64")
             .unwrap_err()
             .error_code(),
         ErrorCode::SyntaxError
     );
+    // `change` is no longer a reserved keyword and may be used unquoted as an identifier.
+    assert!(parse("SELECT change FROM t").is_ok());
+    assert!(parse("CREATE TABLE change(change Int64)").is_ok());
 }
 
 #[test]
@@ -3614,26 +3610,25 @@ fn ttl_rules_parse_and_format_losslessly() {
 
     for (sql, expected) in [
         (
-            "CHANGE TABLE events MODIFY TTL ts + INTERVAL 1 DAY DELETE",
+            "ALTER TABLE events MODIFY TTL ts + INTERVAL 1 DAY DELETE",
             "MODIFY TTL ts + to_interval_day(1) DELETE",
         ),
-        ("CHANGE TABLE events REMOVE TTL", "REMOVE TTL"),
-        ("CHANGE TABLE events REALIZE TTL", "REALIZE TTL"),
+        ("ALTER TABLE events REMOVE TTL", "REMOVE TTL"),
+        ("ALTER TABLE events REALIZE TTL", "REALIZE TTL"),
         (
-            "CHANGE TABLE events MODIFY COLUMN v REMOVE TTL",
+            "ALTER TABLE events MODIFY COLUMN v REMOVE TTL",
             "MODIFY COLUMN v REMOVE TTL",
         ),
     ] {
-        let Statement::ChangeTable(change) = one(sql) else {
+        let Statement::AlterTable(alter) = one(sql) else {
             panic!()
         };
-        let command = crate::format_change_command(&change.commands[0]);
+        let command = crate::format_alter_command(&alter.commands[0]);
         assert_eq!(command, expected);
-        let Statement::ChangeTable(reparsed) = one(&format!("CHANGE TABLE events {command}"))
-        else {
+        let Statement::AlterTable(reparsed) = one(&format!("ALTER TABLE events {command}")) else {
             panic!()
         };
-        assert_eq!(command, crate::format_change_command(&reparsed.commands[0]));
+        assert_eq!(command, crate::format_alter_command(&reparsed.commands[0]));
     }
 }
 
@@ -3843,24 +3838,24 @@ fn sequence_ddl_identity_columns_and_insert_overriding() {
     assert_eq!(tseq.options.max_value, Some(None));
     assert_eq!(tseq.options.cycle, Some(false));
 
-    // CHANGE SEQUENCE (strictly CHANGE SEQUENCE; ALTER SEQUENCE must be rejected).
-    let ch =
-        parse_one("CHANGE SEQUENCE IF EXISTS order_seq INCREMENT BY 2 RESTART WITH 50 CACHE 8")
+    // ALTER SEQUENCE (strictly ALTER SEQUENCE; CHANGE SEQUENCE must be rejected).
+    let alt =
+        parse_one("ALTER SEQUENCE IF EXISTS order_seq INCREMENT BY 2 RESTART WITH 50 CACHE 8")
             .unwrap();
-    let Statement::ChangeSequence(ch_seq) = ch else {
-        panic!("expected ChangeSequence");
+    let Statement::AlterSequence(alt_seq) = alt else {
+        panic!("expected AlterSequence");
     };
-    assert!(ch_seq.if_exists);
-    assert_eq!(ch_seq.options.increment, Some(2));
-    assert_eq!(ch_seq.options.restart, Some(Some(50)));
-    assert_eq!(ch_seq.options.cache, Some(8));
-    let ch_formatted = crate::format_change_sequence(&ch_seq, crate::Layout::OneLine);
+    assert!(alt_seq.if_exists);
+    assert_eq!(alt_seq.options.increment, Some(2));
+    assert_eq!(alt_seq.options.restart, Some(Some(50)));
+    assert_eq!(alt_seq.options.cache, Some(8));
+    let alt_formatted = crate::format_alter_sequence(&alt_seq, crate::Layout::OneLine);
     assert_eq!(
-        parse_one(&ch_formatted).unwrap(),
-        Statement::ChangeSequence(ch_seq)
+        parse_one(&alt_formatted).unwrap(),
+        Statement::AlterSequence(alt_seq)
     );
     assert_eq!(
-        parse_code("ALTER SEQUENCE order_seq RESTART WITH 1"),
+        parse_code("CHANGE SEQUENCE order_seq RESTART WITH 1"),
         ErrorCode::SyntaxError
     );
 
@@ -4215,7 +4210,7 @@ fn phase_3c_analytical_joins_windows_operators_roundtrip() {
     assert_eq!(se("a & 1 = 0"), "(= (& a 1) 0)");
     assert_eq!(se("a + 1 << 2"), "(<< (+ a 1) 2)");
 
-    // Column-level COLLATE in CREATE TABLE and CHANGE TABLE round-trip.
+    // Column-level COLLATE in CREATE TABLE and ALTER TABLE round-trip.
     for ddl in [
         "CREATE TABLE words (id Int64, w String COLLATE 'de') ENGINE = Memory",
         "CREATE TABLE words (w Nullable(String) DEFAULT 'a' COLLATE 'en-u-ks-level1') ENGINE = Memory",
@@ -4233,7 +4228,7 @@ fn phase_3c_analytical_joins_windows_operators_roundtrip() {
         assert_eq!(format_create_table(&ct2, Layout::OneLine), formatted);
     }
 
-    assert!(parse("CHANGE TABLE words MODIFY COLUMN w COLLATE 'sv'").is_ok());
+    assert!(parse("ALTER TABLE words MODIFY COLUMN w COLLATE 'sv'").is_ok());
 
     // Invalid column COLLATE locale fails at parse time with UNSUPPORTED_COLLATION_LOCALE.
     let err = parse("CREATE TABLE words (w String COLLATE 'xx') ENGINE = Memory").unwrap_err();

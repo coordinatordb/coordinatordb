@@ -124,10 +124,10 @@ ON [database.]table_name
 
 ```sql
 -- Enable or disable triggers on a table
-CHANGE TABLE items DISABLE TRIGGER normalize_item;
-CHANGE TABLE items ENABLE TRIGGER normalize_item;
-CHANGE TABLE items DISABLE TRIGGER ALL;
-CHANGE TABLE items ENABLE TRIGGER ALL;
+ALTER TABLE items DISABLE TRIGGER normalize_item;
+ALTER TABLE items ENABLE TRIGGER normalize_item;
+ALTER TABLE items DISABLE TRIGGER ALL;
+ALTER TABLE items ENABLE TRIGGER ALL;
 
 -- Inspect trigger definitions and metadata
 SHOW CREATE TRIGGER normalize_item ON items;
@@ -148,7 +148,7 @@ DROP TRIGGER [IF EXISTS] normalize_item ON items;
 - **Schema lifecycle**:
   - `DROP TABLE` automatically drops all triggers attached to that table.
   - `RENAME TABLE` preserves all attached triggers and updates their target table reference.
-  - `CHANGE TABLE ... DROP COLUMN` refuses (`DEPENDENT_OBJECTS_EXIST`) if any trigger references that column in `UPDATE OF`.
+  - `ALTER TABLE ... DROP COLUMN` refuses (`DEPENDENT_OBJECTS_EXIST`) if any trigger references that column in `UPDATE OF`.
 - **Temporary tables**: triggers attached to `TEMPORARY` tables live in the session's temporary catalog (`is_session_scoped = 1` in `system.triggers`) and are dropped when the session ends.
 - **Replication**: trigger DDL replicates to replicas and is included in bootstrap catalog exports. Triggers execute only on the primary (not re-executed during replica WAL replay) so replicated state stays deterministic.
 - **Restrictions**: triggers cannot be attached to `VIEW`, `MATERIALIZED VIEW`, or `system.*` tables, and `OR REPLACE` cannot be combined with `IF NOT EXISTS`.

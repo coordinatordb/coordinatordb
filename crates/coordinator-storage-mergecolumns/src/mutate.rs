@@ -7,8 +7,8 @@
  *   name, leaves out those of a dropped one, and converts only a column whose type changed;
  * * `DELETE FROM` writes a new mask;
  * * `UPDATE` writes a sparse patch of only the rows and columns it changes;
- * * `CHANGE TABLE ... UPDATE` writes the columns it changes, every row of them;
- * * `CHANGE TABLE ... DELETE` writes the part anew without the rows ([`rewrite_part`]);
+ * * `ALTER TABLE ... UPDATE` writes the columns it changes, every row of them;
+ * * `ALTER TABLE ... DELETE` writes the part anew without the rows ([`rewrite_part`]);
  * * a part in which no row matches is cloned: it gets the version all the same, so the mutation
  *   counts as done for it, and no column is rewritten.
  *
@@ -768,7 +768,7 @@ enum Fate {
     Changed,
     /** `DELETE FROM` removed it: a new mask. */
     Marked,
-    /** `CHANGE TABLE ... DELETE` removed it: the part is written anew. */
+    /** `ALTER TABLE ... DELETE` removed it: the part is written anew. */
     Removed,
 }
 

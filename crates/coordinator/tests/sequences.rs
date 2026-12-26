@@ -1,6 +1,6 @@
 /*!
  * End-to-end integration tests for Phase 2 (Sequences and Auto-Increment):
- * - CREATE / CHANGE / DROP / SHOW CREATE / EXISTS SEQUENCE (persistent and TEMPORARY)
+ * - CREATE / ALTER / DROP / SHOW CREATE / EXISTS SEQUENCE (persistent and TEMPORARY)
  * - Int16 / Int32 / Int64 / UInt64 bounds, ascending/descending, CYCLE/NO CYCLE, CACHE, RESTART
  * - nextval / currval / lastval / setval session semantics, reset_for_request, READ ONLY guard
  * - Persistence across reopen and non-rollback of nextval on ROLLBACK
@@ -119,7 +119,7 @@ fn pairs(db: &mut Connection, sql: &str) -> Vec<(i64, String)> {
 }
 
 #[test]
-fn sequence_lifecycle_types_bounds_cycle_and_change() {
+fn sequence_lifecycle_types_bounds_cycle_and_alter() {
     let mut db = Connection::open_in_memory().expect("open");
 
     // Default Int64 ascending sequence.
@@ -184,14 +184,14 @@ fn sequence_lifecycle_types_bounds_cycle_and_change() {
         big_start + 3
     );
 
-    // CHANGE SEQUENCE updates increment/bounds/restart; ALTER SEQUENCE is rejected.
+    // ALTER SEQUENCE updates increment/bounds/restart; CHANGE SEQUENCE is rejected.
     assert_eq!(
-        db.execute("ALTER SEQUENCE s1 RESTART WITH 1")
+        db.execute("CHANGE SEQUENCE s1 RESTART WITH 1")
             .unwrap_err()
             .error_code(),
         ErrorCode::SyntaxError
     );
-    db.execute("CHANGE SEQUENCE s1 INCREMENT BY 10 RESTART WITH 200 CACHE 4")
+    db.execute("ALTER SEQUENCE s1 INCREMENT BY 10 RESTART WITH 200 CACHE 4")
         .unwrap();
     assert_eq!(scalar_i64(&mut db, "SELECT nextval('s1')"), 200);
     assert_eq!(scalar_i64(&mut db, "SELECT nextval('s1')"), 210);
@@ -299,11 +299,10 @@ fn transactional_sequence_ddl_and_savepoints() {
     db.execute("ROLLBACK").unwrap();
     assert_eq!(scalar_u64(&mut db, "EXISTS SEQUENCE tx_seq"), 0);
 
-    // Committed CREATE + CHANGE survives reopen.
+    // Committed CREATE + ALTER survives reopen.
     db.execute("BEGIN").unwrap();
     db.execute("CREATE SEQUENCE tx_keep START WITH 10").unwrap();
-    db.execute("CHANGE SEQUENCE tx_keep INCREMENT BY 5")
-        .unwrap();
+    db.execute("ALTER SEQUENCE tx_keep INCREMENT BY 5").unwrap();
     db.execute("COMMIT").unwrap();
     assert_eq!(scalar_i64(&mut db, "SELECT nextval('tx_keep')"), 10);
     assert_eq!(scalar_i64(&mut db, "SELECT nextval('tx_keep')"), 15);
@@ -470,7 +469,7 @@ fn identity_auto_increment_serial_and_overriding_on_memory_and_mergecolumns() {
         &mut db,
         "SELECT sequence_name FROM system.sequences WHERE owned_by_table = 'serials' AND owned_by_column = 'b'",
     );
-    db.execute("CHANGE TABLE serials DROP COLUMN b").unwrap();
+    db.execute("ALTER TABLE serials DROP COLUMN b").unwrap();
     assert_eq!(
         scalar_u64(
             &mut db,

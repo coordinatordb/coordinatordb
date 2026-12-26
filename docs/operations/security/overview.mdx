@@ -66,7 +66,7 @@ Users are **fail-closed by default**: a user without `<admin>true</admin>` or as
 | `<delete>` | `DELETE FROM` and `TRUNCATE TABLE` |
 | `<create>` | `CREATE` DDL (and `RENAME TABLE` target) |
 | `<drop>` | `DROP` DDL |
-| `<change>` | `CHANGE TABLE` (and `RENAME TABLE` source) |
+| `<change>` | `ALTER TABLE` (and `RENAME TABLE` source) |
 | `<optimize>` | `OPTIMIZE TABLE` |
 | `<backup>` | Online SQL `BACKUP TABLE`, `BACKUP DATABASE`, and `BACKUP ALL` on matching objects (`database.table`, `database.*`, `*.*`) |
 | `<restore>` | Online SQL `RESTORE TABLE`, `RESTORE DATABASE`, and `RESTORE ALL` on matching target objects (`database.table`, `database.*`, `*.*`) |

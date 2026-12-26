@@ -2,7 +2,7 @@
  * `MergeColumns` takes memory by the part, not by the table (Phase 2.3, 2.6, 3): the peak
  * heap of an `INSERT ... SELECT` holds at most `max_insert_batch_rows` rows however many
  * the source gives, a merge holds a granule and a block per input part however many rows
- * the parts hold, and a mutation (`CHANGE TABLE ... UPDATE`, `DELETE FROM`) streams its part a
+ * the parts hold, and a mutation (`ALTER TABLE ... UPDATE`, `DELETE FROM`) streams its part a
  * granule at a time, holding a `DELETE`'s removals in compressed bitmaps. A counting
  * allocator measures the peak; this binary has one test, so nothing else allocates while
  * it measures.
@@ -105,7 +105,7 @@ struct Peaks {
      */
     merge: usize,
     /**
-     * `CHANGE TABLE g UPDATE s = 'updated' WHERE 1` after the merge: every row of its one part.
+     * `ALTER TABLE g UPDATE s = 'updated' WHERE 1` after the merge: every row of its one part.
      * One part at both sizes: the pool mutates parts side by side, so a mutation of a table
      * holds as much as the parts it runs on at once do.
      */
@@ -169,7 +169,7 @@ fn measure(rows: u64) -> Peaks {
     let update = peak_of(|| {
         run(
             &mut db,
-            "CHANGE TABLE g UPDATE s = 'updated' WHERE 1 SETTINGS wait_for_mutations = 2",
+            "ALTER TABLE g UPDATE s = 'updated' WHERE 1 SETTINGS wait_for_mutations = 2",
         )
     });
     let delete = peak_of(|| run(&mut db, "DELETE FROM g WHERE k >= 1"));

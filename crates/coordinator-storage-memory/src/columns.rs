@@ -43,7 +43,7 @@ impl ColumnSource {
      *
      * # Errors
      *
-     * The errors of [`Caster::new`] for two types with no conversion, which `CHANGE TABLE`
+     * The errors of [`Caster::new`] for two types with no conversion, which `ALTER TABLE`
      * refused already.
      */
     pub fn of(schema: &BlockSchema, name: &str, ty: &DataType) -> Result<ColumnSource> {

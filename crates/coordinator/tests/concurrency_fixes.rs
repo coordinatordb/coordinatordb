@@ -217,7 +217,7 @@ fn statements_plan_against_the_schema_another_connection_committed() {
 
     run(&mut b, &["CREATE TABLE u(x Int64)"]);
     run(&mut a, &["INSERT INTO u VALUES (1)"]);
-    run(&mut b, &["CHANGE TABLE u ADD COLUMN y Int64 DEFAULT 7"]);
+    run(&mut b, &["ALTER TABLE u ADD COLUMN y Int64 DEFAULT 7"]);
     run(&mut a, &["INSERT INTO u VALUES (2, 8)"]);
     run(
         &mut b,
@@ -321,7 +321,7 @@ fn ddl_and_unrelated_writes_proceed_while_an_insert_reads_its_source() {
                 "CREATE TABLE created(x Int64) ENGINE = Memory",
                 "INSERT INTO created VALUES (7)",
                 "CREATE TABLE other.created(x Int64)",
-                "CHANGE TABLE other.created ADD COLUMN value String",
+                "ALTER TABLE other.created ADD COLUMN value String",
                 "DROP TABLE other.created",
                 "CREATE TEMPORARY TABLE session_rows(x Int64)",
                 "DROP TEMPORARY TABLE session_rows",

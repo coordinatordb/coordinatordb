@@ -70,9 +70,9 @@ When `hot_nvme` exceeds `85%` usage:
 To move a partition manually:
 
 ```sql
-CHANGE TABLE events MOVE PARTITION 202604 TO DISK 'r2_shared';
+ALTER TABLE events MOVE PARTITION 202604 TO DISK 'r2_shared';
 -- Or target a volume:
-CHANGE TABLE events MOVE PARTITION 202604 TO VOLUME 'cold_r2';
+ALTER TABLE events MOVE PARTITION 202604 TO VOLUME 'cold_r2';
 ```
 
 Moves are crash-safe: CoordinatorDB copies the part, records a durable move intent, publishes the new copy, and removes the original.

@@ -462,7 +462,7 @@ fn backup_and_restore_database_and_all_catalog_objects() {
              BEGIN INSERT INTO app.audit_on VALUES (NEW.amount); END;
          CREATE TRIGGER trg_off AFTER INSERT ON app.orders FOR EACH ROW
              BEGIN INSERT INTO app.audit_off VALUES (NEW.amount); END;
-         CHANGE TABLE app.orders DISABLE TRIGGER trg_off;
+         ALTER TABLE app.orders DISABLE TRIGGER trg_off;
          INSERT INTO app.orders (customer_id, amount) VALUES (1, 100), (2, 250);
          CREATE VIEW app.v_big_orders AS
              SELECT id, amount FROM app.orders WHERE amount >= 200;

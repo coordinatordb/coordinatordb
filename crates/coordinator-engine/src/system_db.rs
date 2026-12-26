@@ -26,7 +26,7 @@ use coordinator_types::{DatabaseId, Error, ErrorCode, Result};
  * # Examples
  *
  * ```ignore
- * let ast = coordinator_sql::parse("CHANGE TABLE system.data_parts ADD COLUMN q UInt8")?;
+ * let ast = coordinator_sql::parse("ALTER TABLE system.data_parts ADD COLUMN q UInt8")?;
  * let refused = system_ddl(&ast.statements[0], &snapshot).unwrap().unwrap_err();
  * assert_eq!(refused.message(), "Alter of type 'ADD_COLUMN' is not supported by storage SystemParts");
  * ```
@@ -174,7 +174,7 @@ pub(crate) fn system_ddl(stmt: &Statement, catalog: &CatalogSnapshot) -> Option<
                 DropKind::Function => None,
             }
         }
-        Statement::ChangeTable(at) if in_system(&at.name) && lookup(&at.name.name).is_some() => {
+        Statement::AlterTable(at) if in_system(&at.name) && lookup(&at.name.name).is_some() => {
             // The first command is the one a storage refuses.
             let write = match at.commands.first() {
                 Some(command) if command.changes_rows() => SystemWrite::Mutation,

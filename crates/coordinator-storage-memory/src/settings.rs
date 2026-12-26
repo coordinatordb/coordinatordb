@@ -50,7 +50,7 @@ enum Refusal<'s> {
 
 impl Settings {
     /**
-     * Check the storage clause of a new table, or the one `CHANGE TABLE ... MODIFY
+     * Check the storage clause of a new table, or the one `ALTER TABLE ... MODIFY
      * SETTING` gives a table, for `StorageEngine::validate`.
      *
      * # Returns

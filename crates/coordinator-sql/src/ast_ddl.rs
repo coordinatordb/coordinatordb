@@ -305,7 +305,7 @@ pub struct IdentitySpec {
     pub sequence_uuid: Option<u128>,
 }
 
-/** Shared options for `CREATE SEQUENCE`, `CHANGE SEQUENCE`, and `AS IDENTITY (...)`. */
+/** Shared options for `CREATE SEQUENCE`, `ALTER SEQUENCE`, and `AS IDENTITY (...)`. */
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SequenceOptions {
     /** Optional `AS Int16|Int32|Int64|UInt64` data type name. */
@@ -318,7 +318,7 @@ pub struct SequenceOptions {
     pub max_value: Option<Option<i128>>,
     /** `START [WITH] n`. */
     pub start: Option<i128>,
-    /** `RESTART` (`Some(None)`) or `RESTART [WITH] n` (`Some(Some(n))`) in `CHANGE SEQUENCE`. */
+    /** `RESTART` (`Some(None)`) or `RESTART [WITH] n` (`Some(Some(n))`) in `ALTER SEQUENCE`. */
     pub restart: Option<Option<i128>>,
     /** `CACHE n` (`n >= 1`). */
     pub cache: Option<u64>,
@@ -359,9 +359,9 @@ pub struct CreateSequence {
     pub owned_by_column: Option<String>,
 }
 
-/** `CHANGE SEQUENCE [IF EXISTS] name <options...>`. */
+/** `ALTER SEQUENCE [IF EXISTS] name <options...>`. */
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChangeSequence {
+pub struct AlterSequence {
     /** Whether `IF EXISTS` was written. */
     pub if_exists: bool,
     /** Sequence name, optionally schema-qualified. */
@@ -877,16 +877,16 @@ pub struct CreateTrigger {
 }
 
 // ---------------------------------------------------------------------------
-// CHANGE TABLE
+// ALTER TABLE
 // ---------------------------------------------------------------------------
 
-/** `CHANGE TABLE name command [, command ...] [SETTINGS name = value [, ...]]`. */
+/** `ALTER TABLE name command [, command ...] [SETTINGS name = value [, ...]]`. */
 #[derive(Debug, Clone, PartialEq)]
-pub struct ChangeTable {
+pub struct AlterTable {
     /** The table altered, optionally schema-qualified. */
     pub name: QualifiedName,
     /** The commands, in the order written; never empty. */
-    pub commands: Vec<ChangeCommand>,
+    pub commands: Vec<AlterCommand>,
     /** The statement's own query settings: `wait_for_mutations`, `wait_for_alter`. */
     pub settings: Vec<Setting>,
 }
@@ -900,9 +900,9 @@ pub enum ColumnPosition {
     After(String),
 }
 
-/** One command of `CHANGE TABLE`. */
+/** One command of `ALTER TABLE`. */
 #[derive(Debug, Clone, PartialEq)]
-pub enum ChangeCommand {
+pub enum AlterCommand {
     AddProjection {
         projection: ProjectionDeclaration,
         if_not_exists: bool,
@@ -1046,7 +1046,7 @@ pub enum PartitionTarget {
     Id(String),
 }
 
-/** Destination storage target for `CHANGE TABLE ... MOVE PARTITION`. */
+/** Destination storage target for `ALTER TABLE ... MOVE PARTITION`. */
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PartitionMoveTarget {
     /** Move all active parts of the partition to a named configured disk. */
@@ -1055,16 +1055,16 @@ pub enum PartitionMoveTarget {
     Volume(String),
 }
 
-impl ChangeCommand {
+impl AlterCommand {
     /** Whether the command manages physical table partitions. */
     pub fn is_partition_command(&self) -> bool {
         matches!(
             self,
-            ChangeCommand::DropPartition { .. }
-                | ChangeCommand::DetachPartition { .. }
-                | ChangeCommand::AttachPartition { .. }
-                | ChangeCommand::AttachPart { .. }
-                | ChangeCommand::MovePartition { .. }
+            AlterCommand::DropPartition { .. }
+                | AlterCommand::DetachPartition { .. }
+                | AlterCommand::AttachPartition { .. }
+                | AlterCommand::AttachPart { .. }
+                | AlterCommand::MovePartition { .. }
         )
     }
 
@@ -1072,12 +1072,12 @@ impl ChangeCommand {
     pub fn changes_rows(&self) -> bool {
         matches!(
             self,
-            ChangeCommand::Delete { .. }
-                | ChangeCommand::Update { .. }
-                | ChangeCommand::RealizeProjection { .. }
-                | ChangeCommand::RealizeIndex { .. }
-                | ChangeCommand::ClearIndex { .. }
-                | ChangeCommand::RealizeTtl
+            AlterCommand::Delete { .. }
+                | AlterCommand::Update { .. }
+                | AlterCommand::RealizeProjection { .. }
+                | AlterCommand::RealizeIndex { .. }
+                | AlterCommand::ClearIndex { .. }
+                | AlterCommand::RealizeTtl
         )
     }
 
@@ -1091,38 +1091,38 @@ impl ChangeCommand {
      * ```
      * use coordinator_sql::{parse, Statement};
      *
-     * let ast = parse("CHANGE TABLE t DROP COLUMN c").unwrap();
-     * let Statement::ChangeTable(alter) = &ast.statements[0] else { panic!() };
+     * let ast = parse("ALTER TABLE t DROP COLUMN c").unwrap();
+     * let Statement::AlterTable(alter) = &ast.statements[0] else { panic!() };
      * assert_eq!(alter.commands[0].kind(), "DROP_COLUMN");
      * ```
      */
     pub fn kind(&self) -> &'static str {
         match self {
-            ChangeCommand::RenameColumn { .. } => "RENAME_COLUMN",
-            ChangeCommand::AddProjection { .. } => "ADD_PROJECTION",
-            ChangeCommand::DropProjection { .. } => "DROP_PROJECTION",
-            ChangeCommand::RealizeProjection { .. } => "REALIZE_PROJECTION",
-            ChangeCommand::AddIndex { .. } => "ADD_INDEX",
-            ChangeCommand::DropIndex { .. } => "DROP_INDEX",
-            ChangeCommand::RealizeIndex { .. } => "REALIZE_INDEX",
-            ChangeCommand::ClearIndex { .. } => "CLEAR_INDEX",
-            ChangeCommand::AddColumn { .. } => "ADD_COLUMN",
-            ChangeCommand::DropColumn { .. } => "DROP_COLUMN",
-            ChangeCommand::ModifyColumn { .. } => "MODIFY_COLUMN",
-            ChangeCommand::Delete { .. } => "DELETE",
-            ChangeCommand::Update { .. } => "UPDATE",
-            ChangeCommand::ModifySetting(_) => "MODIFY_SETTING",
-            ChangeCommand::ModifyTtl(_) => "MODIFY_TTL",
-            ChangeCommand::RemoveTtl => "REMOVE_TTL",
-            ChangeCommand::RealizeTtl => "REALIZE_TTL",
-            ChangeCommand::RemoveColumnTtl { .. } => "MODIFY_COLUMN",
-            ChangeCommand::EnableTrigger { .. } => "ENABLE_TRIGGER",
-            ChangeCommand::DisableTrigger { .. } => "DISABLE_TRIGGER",
-            ChangeCommand::DropPartition { .. } => "DROP_PARTITION",
-            ChangeCommand::DetachPartition { .. } => "DETACH_PARTITION",
-            ChangeCommand::AttachPartition { .. } => "ATTACH_PARTITION",
-            ChangeCommand::AttachPart { .. } => "ATTACH_PART",
-            ChangeCommand::MovePartition { .. } => "MOVE_PARTITION",
+            AlterCommand::RenameColumn { .. } => "RENAME_COLUMN",
+            AlterCommand::AddProjection { .. } => "ADD_PROJECTION",
+            AlterCommand::DropProjection { .. } => "DROP_PROJECTION",
+            AlterCommand::RealizeProjection { .. } => "REALIZE_PROJECTION",
+            AlterCommand::AddIndex { .. } => "ADD_INDEX",
+            AlterCommand::DropIndex { .. } => "DROP_INDEX",
+            AlterCommand::RealizeIndex { .. } => "REALIZE_INDEX",
+            AlterCommand::ClearIndex { .. } => "CLEAR_INDEX",
+            AlterCommand::AddColumn { .. } => "ADD_COLUMN",
+            AlterCommand::DropColumn { .. } => "DROP_COLUMN",
+            AlterCommand::ModifyColumn { .. } => "MODIFY_COLUMN",
+            AlterCommand::Delete { .. } => "DELETE",
+            AlterCommand::Update { .. } => "UPDATE",
+            AlterCommand::ModifySetting(_) => "MODIFY_SETTING",
+            AlterCommand::ModifyTtl(_) => "MODIFY_TTL",
+            AlterCommand::RemoveTtl => "REMOVE_TTL",
+            AlterCommand::RealizeTtl => "REALIZE_TTL",
+            AlterCommand::RemoveColumnTtl { .. } => "MODIFY_COLUMN",
+            AlterCommand::EnableTrigger { .. } => "ENABLE_TRIGGER",
+            AlterCommand::DisableTrigger { .. } => "DISABLE_TRIGGER",
+            AlterCommand::DropPartition { .. } => "DROP_PARTITION",
+            AlterCommand::DetachPartition { .. } => "DETACH_PARTITION",
+            AlterCommand::AttachPartition { .. } => "ATTACH_PARTITION",
+            AlterCommand::AttachPart { .. } => "ATTACH_PART",
+            AlterCommand::MovePartition { .. } => "MOVE_PARTITION",
         }
     }
 
@@ -1130,7 +1130,7 @@ impl ChangeCommand {
      * The mutation `DELETE FROM ... WHERE selection` is: `UPDATE _row_exists = 0 WHERE selection`,
      * which only marks the rows removed, as `system.table_changes` shows it in the engine.
      */
-    pub fn lightweight_delete(selection: Expr) -> ChangeCommand {
+    pub fn lightweight_delete(selection: Expr) -> AlterCommand {
         let zero = crate::ast_expr::NumberLiteral {
             text: "0".to_string(),
             value: crate::ast_expr::NumberValue::UInt64(0),
@@ -1139,7 +1139,7 @@ impl ChangeCommand {
             "_row_exists".to_string(),
             Expr::Literal(crate::ast_expr::Literal::Number(zero)),
         )];
-        ChangeCommand::Update {
+        AlterCommand::Update {
             assignments,
             selection,
             lightweight: false,

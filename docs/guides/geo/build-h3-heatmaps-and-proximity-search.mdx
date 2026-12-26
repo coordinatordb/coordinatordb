@@ -109,11 +109,11 @@ Choose `k` large enough for the ring to cover the target radius (resolution `7` 
 On tables sorted by another key (such as a timestamp), add an H3 column with a `bloom_filter` skipping index and backfill existing parts:
 
 ```sql
-CHANGE TABLE rides
+ALTER TABLE rides
     ADD COLUMN IF NOT EXISTS h3_res6 UInt64 DEFAULT h3_lat_lng_to_cell(lat, lon, 6),
     ADD INDEX IF NOT EXISTS idx_h3_res6 h3_res6 TYPE bloom_filter;
 
-CHANGE TABLE rides REALIZE INDEX idx_h3_res6 SETTINGS wait_for_mutations = 2;
+ALTER TABLE rides REALIZE INDEX idx_h3_res6 SETTINGS wait_for_mutations = 2;
 ```
 
 ## See Also

@@ -17,7 +17,7 @@ Settings are organized into four layers. All setting names are case-sensitive an
 | Server config | `config.xml` + `coordinatordb serve` flags | Whole server process | At server startup |
 | Users & roles | `users.xml` | Auth and RBAC | At server startup |
 | Query settings | `config.xml` defaults, CLI flags, `SET`, `SETTINGS` | Current session or single query | Immediately |
-| Table settings | `CREATE TABLE ... SETTINGS` / `CHANGE TABLE ... MODIFY SETTING` | One table | Immediately (except `index_step`) |
+| Table settings | `CREATE TABLE ... SETTINGS` / `ALTER TABLE ... MODIFY SETTING` | One table | Immediately (except `index_step`) |
 
 ## Precedence for Query Settings
 
@@ -63,9 +63,9 @@ SETTINGS max_query_time = 30;
 | `max_sort_memory` | bytes (`>= 0`) | `0` | Spill threshold for `ORDER BY` (`0` keeps sorts in RAM). |
 | `max_group_by_memory` | bytes (`>= 0`) | `0` | Spill threshold for `GROUP BY` (`0` keeps aggregations in RAM). |
 | `merge_min_rows_per_task` | integer (`>= 1`) | `16384` | Minimum rows per parallel scan task (default: 2 granules of 8,192 rows). |
-| `wait_for_mutations` | integer (`>= 0`) | `0` | Nonzero waits for `CHANGE TABLE` mutations and `REALIZE` commands (`0` async). |
+| `wait_for_mutations` | integer (`>= 0`) | `0` | Nonzero waits for `ALTER TABLE` mutations and `REALIZE` commands (`0` async). |
 | `wait_for_deletes` | integer (`>= 0`) | `2` | Whether `DELETE FROM` waits for completion (`0` async). |
-| `wait_for_alter` | integer (`>= 0`) | `1` | Whether `CHANGE TABLE` column mutations wait for completion (`0` async). |
+| `wait_for_alter` | integer (`>= 0`) | `1` | Whether `ALTER TABLE` column mutations wait for completion (`0` async). |
 | `allow_unfiltered_mutations` | bool (`0` / `1`) | `0` | Allow `UPDATE` or `DELETE` without `WHERE` (blocked with `SYNTAX_ERROR` by default). |
 | `system_events_show_zero_values` | bool (`0` / `1`) | `0` | Include error codes with `0` occurrences in `system.errors`. |
 

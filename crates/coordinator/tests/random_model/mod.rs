@@ -613,7 +613,7 @@ fn changes_impl(engine: &str, kind: Kind, seed: u64, steps: u64, disk: bool) {
                 let query = if engine == "MergeColumns" && step % 2 == 0 {
                     format!("DELETE FROM m WHERE {condition}")
                 } else {
-                    format!("CHANGE TABLE m DELETE WHERE {condition}{sync}")
+                    format!("ALTER TABLE m DELETE WHERE {condition}{sync}")
                 };
                 execute(&mut db, seed, &query);
                 model.retain(|row| !p.holds(kind, row));
@@ -622,7 +622,7 @@ fn changes_impl(engine: &str, kind: Kind, seed: u64, steps: u64, disk: bool) {
                 execute(
                     &mut db,
                     seed,
-                    &format!("CHANGE TABLE m UPDATE v = 'u{step}' WHERE {condition}{sync}"),
+                    &format!("ALTER TABLE m UPDATE v = 'u{step}' WHERE {condition}{sync}"),
                 );
                 for row in &mut model {
                     if p.holds(kind, row) {
@@ -650,7 +650,7 @@ fn changes_impl(engine: &str, kind: Kind, seed: u64, steps: u64, disk: bool) {
                         &mut db,
                         seed,
                         &format!(
-                            "CHANGE TABLE m UPDATE k = {}, j = j + 1000 WHERE {condition}",
+                            "ALTER TABLE m UPDATE k = {}, j = j + 1000 WHERE {condition}",
                             key.sql
                         ),
                     );
@@ -667,7 +667,7 @@ fn changes_impl(engine: &str, kind: Kind, seed: u64, steps: u64, disk: bool) {
                     &mut db,
                     seed,
                     &format!(
-                        "CHANGE TABLE m UPDATE w = w + length(v) + 1000, v = v || 'x' WHERE {condition}{sync}"
+                        "ALTER TABLE m UPDATE w = w + length(v) + 1000, v = v || 'x' WHERE {condition}{sync}"
                     ),
                 );
                 for row in &mut model {
@@ -702,7 +702,7 @@ fn changes_impl(engine: &str, kind: Kind, seed: u64, steps: u64, disk: bool) {
                     &mut db,
                     seed,
                     &format!(
-                        "CHANGE TABLE m UPDATE v = CASE j % 5 {cases} END WHERE {condition}{sync}"
+                        "ALTER TABLE m UPDATE v = CASE j % 5 {cases} END WHERE {condition}{sync}"
                     ),
                 );
                 for row in &mut model {

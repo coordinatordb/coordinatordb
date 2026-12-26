@@ -1,6 +1,6 @@
 ---
 title: "How do I resolve TOO_MANY_PARTITIONS (code 1126) on bulk INSERT?"
-description: "Fix TOO_MANY_PARTITIONS by batching backfills by partition or raising max_partitions_per_insert_block with CHANGE TABLE ... MODIFY SETTING."
+description: "Fix TOO_MANY_PARTITIONS by batching backfills by partition or raising max_partitions_per_insert_block with ALTER TABLE ... MODIFY SETTING."
 language: en
 kbCategory: data-import
 navigation:
@@ -18,10 +18,10 @@ navigation:
 2. **Coarsen your partition key**:
    Prefer `to_yyyymm(ts)` (monthly) over per-day or per-hour partitions unless you explicitly drop data at finer granularity.
 3. **Raise the limit for controlled backfills**:
-   If a legitimate load must touch more than 100 partitions at once, raise the table setting with `CHANGE TABLE`:
+   If a legitimate load must touch more than 100 partitions at once, raise the table setting with `ALTER TABLE`:
 
    ```sql
-   CHANGE TABLE events MODIFY SETTING max_partitions_per_insert_block = 300;
+   ALTER TABLE events MODIFY SETTING max_partitions_per_insert_block = 300;
    ```
 
 ## Related

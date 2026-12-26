@@ -263,7 +263,7 @@ impl SequenceStateStore {
     }
 
     /**
-     * Synchronize counter state after `CHANGE SEQUENCE`.
+     * Synchronize counter state after `ALTER SEQUENCE`.
      *
      * When `restart` is `Some(val)`, resets the sequence to `(val, is_called = false)`.
      * Otherwise invalidates any preallocated cache tail so the next `nextval` observes

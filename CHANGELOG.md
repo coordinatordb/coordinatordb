@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.1.38] - 2026-12-26
+
+### Changed
+
+- **Standard SQL `ALTER TABLE` and `ALTER SEQUENCE` syntax (`coordinator-sql`, `coordinator-plan`, `coordinator-catalog`, `coordinator-engine`, `coordinator-cluster`, `coordinator-cli`, `coordinator-metastore`, `coordinator-storage*`, `coordinator-system`):**
+  - Replaced `CHANGE TABLE` and `CHANGE SEQUENCE` with standard SQL DDL syntax and removed the legacy keywords without keeping aliases:
+    - `ALTER TABLE` for all table schema, column, index, projection, constraint, partition, TTL, setting, trigger, and mutation statements
+    - `ALTER SEQUENCE` for sequence increment, bounds, and restart updates
+  - Reserved `ALTER` as a SQL keyword and removed `CHANGE` from the keyword table so `change` can now be used as an unquoted identifier
+  - Updated canonical query classification (`query_kind` in `system.query_log`, `system.processes`, and metrics) to report `"Alter"` instead of `"Change"`
+  - Updated CLI help (`\help alter table`) and documentation to use `ALTER TABLE` and `ALTER SEQUENCE`
+- **Faster top-N window and ranked scans (`coordinator-blocks`, `coordinator-columns`, `coordinator-storage-mergecolumns`, `coordinator-exec`):**
+  - Added batched `read_progression_indices` decoding in `coordinator-blocks` and widened sparse progression reading in `MergeColumns` (`kept <= rows / 8`) to avoid full-granule decompression of secondary sort columns
+  - Extended Stage-0 encoded pushdown (`try_eval_encoded_prewhere`) to combine `RankSelection` thresholds with `PREWHERE` directly over repeating string cycles, `StringPacked::Dict` blocks, and `RLE` streams before sparse materialization
+  - Added direct `Column::filter_string_cycles` filtering without intermediate `Vec<bool>` allocations
+  - Extended zero-allocation `RankedLimit` scanning (`block_numeric_native`) to `RowSelection::Indices` and short binary `String` leading keys, made `SharedLeadingCutoff` updates lazy once a cutoff is established, and added early `k1` tuple-cutoff pruning before reading `k2`
+
+### Fixed
+
+- **Protobuf schema directory confinement through OS symlinks (`coordinator-fileformat`):**
+  - Allowed `protobuf_schema_directory` paths that reach `user_files` through OS-level symlink ancestors (such as `/var` -> `/private/var` on macOS) while still rejecting missing or escaping paths with `ACCESS_DENIED` without probing outside host directories
+
 ## [0.1.37] - 2026-12-26
 
 ### Changed
@@ -1456,6 +1478,7 @@
 
 - **Documentation intro:** Fixed introductory documentation copy.
 
+[0.1.38]: https://github.com/coordinatordb/coordinatordb/compare/0.1.37...0.1.38
 [0.1.37]: https://github.com/coordinatordb/coordinatordb/compare/0.1.36...0.1.37
 [0.1.36]: https://github.com/coordinatordb/coordinatordb/compare/0.1.35...0.1.36
 [0.1.35]: https://github.com/coordinatordb/coordinatordb/compare/0.1.34...0.1.35

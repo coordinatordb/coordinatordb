@@ -799,10 +799,10 @@ fn cases() -> Vec<Case> {
             vec![
                 sql("CREATE TABLE t(a Int64, b String)"),
                 sql("INSERT INTO t VALUES (1, 'x'), (2, 'y'), (3, 'z')"),
-                sql("CHANGE TABLE t UPDATE b = 'changed' WHERE a = 2"),
-                sql("CHANGE TABLE t DELETE WHERE a = 1"),
+                sql("ALTER TABLE t UPDATE b = 'changed' WHERE a = 2"),
+                sql("ALTER TABLE t DELETE WHERE a = 1"),
                 rows("SELECT a, b FROM t ORDER BY a", &["2|changed", "3|z"]),
-                sql("CHANGE TABLE t DELETE WHERE 1"),
+                sql("ALTER TABLE t DELETE WHERE 1"),
                 sql("INSERT INTO t VALUES (4, 'w')"),
                 Step::Reopen,
                 rows("SELECT a, b FROM t ORDER BY a", &["4|w"]),
@@ -815,9 +815,9 @@ fn cases() -> Vec<Case> {
             vec![
                 sql("CREATE TABLE t(a Int64, b String, c Int64)"),
                 sql("INSERT INTO t VALUES (1, 'x', 10), (2, 'y', 20)"),
-                sql("CHANGE TABLE t ADD COLUMN d Int64 DEFAULT 7"),
-                sql("CHANGE TABLE t RENAME COLUMN b TO bb"),
-                sql("CHANGE TABLE t DROP COLUMN c"),
+                sql("ALTER TABLE t ADD COLUMN d Int64 DEFAULT 7"),
+                sql("ALTER TABLE t RENAME COLUMN b TO bb"),
+                sql("ALTER TABLE t DROP COLUMN c"),
                 sql("INSERT INTO t VALUES (3, 'z', 8)"),
                 rows("SELECT a, bb, d FROM t WHERE a = 3", &["3|z|8"]),
                 rows("SELECT a FROM t ORDER BY a", &["1", "2", "3"]),
@@ -1338,7 +1338,7 @@ fn probes() -> Vec<Probe> {
         probe(
             Mutations,
             Capabilities::EMPTY,
-            "CHANGE TABLE t DELETE WHERE a = 1",
+            "ALTER TABLE t DELETE WHERE a = 1",
         ),
         probe(
             Ttl,
@@ -1358,12 +1358,12 @@ fn probes() -> Vec<Probe> {
         probe(
             AlterColumns,
             Capabilities::EMPTY,
-            "CHANGE TABLE t ADD COLUMN c Nullable(Int64)",
+            "ALTER TABLE t ADD COLUMN c Nullable(Int64)",
         ),
         probe(
             AlterSettings,
             Capabilities::EMPTY,
-            "CHANGE TABLE t MODIFY SETTING x = 1",
+            "ALTER TABLE t MODIFY SETTING x = 1",
         ),
     ]
 }

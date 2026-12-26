@@ -300,7 +300,7 @@ impl ScanCursor for BlocksCursor {
      * # Errors
      *
      * `FORMAT_ERROR` from a buffer's value, which a value pushed by its type never meets; the
-     * errors of converting a value to the type `CHANGE TABLE` gave its column.
+     * errors of converting a value to the type `ALTER TABLE` gave its column.
      */
     fn next_row(&mut self) -> Result<Option<Row>> {
         if self.has_empty_runtime_filter() {

@@ -219,7 +219,7 @@ impl StateMachineInner {
                                 },
                             );
                         } else if let Some(entry) = self.state.canonical_objects.get_mut(&key) {
-                            // Retain post-CREATE schema-evolution DDLs (e.g. `CHANGE TABLE`) so
+                            // Retain post-CREATE schema-evolution DDLs (e.g. `ALTER TABLE`) so
                             // snapshot recovery replays them after `ddl_history` is compacted.
                             entry.alter_sqls.push((next_ver, db, canonical_sql));
                         }

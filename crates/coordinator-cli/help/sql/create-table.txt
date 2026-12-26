@@ -1,7 +1,7 @@
 name: CREATE TABLE
 summary: define a typed table
 aliases: CREATE TEMPORARY TABLE
-see-also: CHANGE TABLE, DROP, INSERT, OPTIMIZE
+see-also: ALTER TABLE, DROP, INSERT, OPTIMIZE
 
 SYNOPSIS
        CREATE [TEMPORARY] TABLE [IF NOT EXISTS] [database.]name

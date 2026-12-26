@@ -181,9 +181,9 @@ fn update_renumbers_the_new_value() {
         "CREATE TABLE t(id Int64,   a LowCardinality(String))",
     );
     exec(&mut db, "INSERT INTO t VALUES (1, 'p'), (2, 'q')");
-    exec(&mut db, "CHANGE TABLE t UPDATE a = 'r' WHERE id = 1");
-    exec(&mut db, "CHANGE TABLE t UPDATE a = a || '!' WHERE id = 2");
-    exec(&mut db, "CHANGE TABLE t UPDATE id = 3 WHERE id = 2");
+    exec(&mut db, "ALTER TABLE t UPDATE a = 'r' WHERE id = 1");
+    exec(&mut db, "ALTER TABLE t UPDATE a = a || '!' WHERE id = 2");
+    exec(&mut db, "ALTER TABLE t UPDATE id = 3 WHERE id = 2");
     assert_rows(
         &mut db,
         "SELECT id, a FROM t ORDER BY id",
@@ -268,7 +268,7 @@ fn two_connections_share_values_and_reject_failed_blocks() {
 }
 
 #[test]
-fn change_table_keeps_each_column_with_its_dictionary() {
+fn alter_table_keeps_each_column_with_its_dictionary() {
     let file = TempDb::new();
     let mut db = file.open();
     exec(
@@ -282,7 +282,7 @@ fn change_table_keeps_each_column_with_its_dictionary() {
 
     exec(
         &mut db,
-        "CHANGE TABLE t ADD COLUMN c LowCardinality(String) DEFAULT 'c0'",
+        "ALTER TABLE t ADD COLUMN c LowCardinality(String) DEFAULT 'c0'",
     );
     exec(&mut db, "INSERT INTO t VALUES ('a1', 'b2', 3, 'c1')");
     assert_rows(
@@ -295,8 +295,8 @@ fn change_table_keeps_each_column_with_its_dictionary() {
         ],
     );
 
-    exec(&mut db, "CHANGE TABLE t DROP COLUMN a");
-    exec(&mut db, "CHANGE TABLE t RENAME COLUMN b TO bb");
+    exec(&mut db, "ALTER TABLE t DROP COLUMN a");
+    exec(&mut db, "ALTER TABLE t RENAME COLUMN b TO bb");
     exec(&mut db, "RENAME TABLE t TO u");
     exec(&mut db, "INSERT INTO u VALUES ('b3', 4, 'c1')");
     let want = [

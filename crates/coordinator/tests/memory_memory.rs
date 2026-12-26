@@ -1,7 +1,7 @@
 /*!
  * The heap a `Memory` table holds (Phase 4, 5.2): its rows take the memory of their
  * columns' encoding, the background compaction gives back the memory of the rows an
- * `CHANGE TABLE ... DELETE` removed, and `DROP TABLE` gives back all of it once it commits.
+ * `ALTER TABLE ... DELETE` removed, and `DROP TABLE` gives back all of it once it commits.
  * A counting allocator measures the heap of every thread, the maintenance pool's too; this
  * binary has one test, so nothing else allocates while it measures.
  */
@@ -129,7 +129,7 @@ fn a_table_holds_its_columns_compaction_frees_removed_rows_and_drop_frees_all() 
     // Half the rows go; the mutation leaves the block half removed, and plans the
     // compaction that rewrites the block without them on the maintenance pool. The block
     // it replaces is freed once the compaction publishes.
-    run(&mut db, "CHANGE TABLE m DELETE WHERE k % 2 = 0");
+    run(&mut db, "ALTER TABLE m DELETE WHERE k % 2 = 0");
     assert_eq!(
         row(&mut db, "SELECT count() FROM m"),
         [Value::UInt64(ROWS / 2)]

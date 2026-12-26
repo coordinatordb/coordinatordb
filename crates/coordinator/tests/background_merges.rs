@@ -497,7 +497,7 @@ fn a_stream_of_mutations_lets_a_merge_through() {
     run(
         &mut db,
         &[
-            "CHANGE TABLE t MODIFY SETTING max_merge_bytes = 161061273600, max_merge_bytes_when_busy = 1048576",
+            "ALTER TABLE t MODIFY SETTING max_merge_bytes = 161061273600, max_merge_bytes_when_busy = 1048576",
         ],
     );
     let statements = stream.join().unwrap();
@@ -567,7 +567,7 @@ fn mutations_during_a_merge_wait_for_it_and_reach_the_merged_part() {
         &mut db,
         &[
             "DELETE FROM t WHERE k = 3 SETTINGS wait_for_deletes = 0",
-            "CHANGE TABLE t UPDATE v = 'B' WHERE k = 2",
+            "ALTER TABLE t UPDATE v = 'B' WHERE k = 2",
         ],
     );
     let path = dir.0.clone();

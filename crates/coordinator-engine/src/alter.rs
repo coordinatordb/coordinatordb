@@ -4,8 +4,8 @@ use std::sync::Arc;
 use coordinator_catalog::{Capability, Catalog, ColumnChange, TableDef};
 use coordinator_exec::compile_data_commands;
 use coordinator_sql::{
-    ChangeCommand, ChangeTable, Delete, Expr, KillMode, PartitionTarget, QualifiedName, Statement,
-    Update, format_change_command, format_expr, parse,
+    AlterCommand, AlterTable, Delete, Expr, KillMode, PartitionTarget, QualifiedName, Statement,
+    Update, format_alter_command, format_expr, parse,
 };
 use coordinator_storage::{
     ColumnCommand, DataProgram, MutationBody, NewMutation, PartitionCompilerSlot, StorageSet,
@@ -77,7 +77,7 @@ impl SqlEngine {
      *   `Alter of type 'X' is not supported by storage View.`
      * * The catalog's errors.
      */
-    pub(crate) fn refuse_view_alter(&self, db: DatabaseId, at: &ChangeTable) -> Result<()> {
+    pub(crate) fn refuse_view_alter(&self, db: DatabaseId, at: &AlterTable) -> Result<()> {
         let catalog = &self.snapshot;
         let is_view = catalog.view_in(db, &at.name.name)?.is_some();
         let is_mv = catalog.materialized_view_in(db, &at.name.name)?.is_some();
@@ -99,7 +99,7 @@ impl SqlEngine {
     }
 
     /**
-     * Run `CHANGE TABLE` on a table that changes through mutations, batch by batch (see the
+     * Run `ALTER TABLE` on a table that changes through mutations, batch by batch (see the
      * [module documentation](self)).
      *
      * # Errors
@@ -108,14 +108,14 @@ impl SqlEngine {
      * and of columns fail as [`alter_rows`](SqlEngine::alter_rows) and
      * [`alter_columns`](SqlEngine::alter_columns) say.
      */
-    pub(crate) fn exec_change(&mut self, db: DatabaseId, at: &ChangeTable) -> Result<()> {
-        self.exec_change_with_params(db, at, &QueryParams::empty())
+    pub(crate) fn exec_alter(&mut self, db: DatabaseId, at: &AlterTable) -> Result<()> {
+        self.exec_alter_with_params(db, at, &QueryParams::empty())
     }
 
-    pub(crate) fn exec_change_with_params(
+    pub(crate) fn exec_alter_with_params(
         &mut self,
         db: DatabaseId,
-        at: &ChangeTable,
+        at: &AlterTable,
         params: &QueryParams,
     ) -> Result<()> {
         let initial = self.table_now(db, &at.name)?;
@@ -123,18 +123,18 @@ impl SqlEngine {
             self.flush_async_insert_table_barrier(initial.storage.table_id)?;
         }
         let mut first = true;
-        let index_maintenance = |command: &ChangeCommand| {
+        let index_maintenance = |command: &AlterCommand| {
             matches!(
                 command,
-                ChangeCommand::RealizeIndex { .. }
-                    | ChangeCommand::ClearIndex { .. }
-                    | ChangeCommand::RealizeProjection { .. }
+                AlterCommand::RealizeIndex { .. }
+                    | AlterCommand::ClearIndex { .. }
+                    | AlterCommand::RealizeProjection { .. }
             )
         };
-        let trigger_toggle = |command: &ChangeCommand| {
+        let trigger_toggle = |command: &AlterCommand| {
             matches!(
                 command,
-                ChangeCommand::EnableTrigger { .. } | ChangeCommand::DisableTrigger { .. }
+                AlterCommand::EnableTrigger { .. } | AlterCommand::DisableTrigger { .. }
             )
         };
         for batch in at.commands.chunk_by(|a, b| {
@@ -152,8 +152,8 @@ impl SqlEngine {
             }
             if trigger_toggle(&batch[0]) {
                 let (name, enabled) = match &batch[0] {
-                    ChangeCommand::EnableTrigger { name } => (name.as_deref(), true),
-                    ChangeCommand::DisableTrigger { name } => (name.as_deref(), false),
+                    AlterCommand::EnableTrigger { name } => (name.as_deref(), true),
+                    AlterCommand::DisableTrigger { name } => (name.as_deref(), false),
                     _ => unreachable!(),
                 };
                 if db == DatabaseId::TEMPORARY {
@@ -223,8 +223,8 @@ impl SqlEngine {
     fn alter_partition(
         &mut self,
         db: DatabaseId,
-        at: &ChangeTable,
-        command: &ChangeCommand,
+        at: &AlterTable,
+        command: &AlterCommand,
         params: &QueryParams,
     ) -> Result<()> {
         let def = self.table_now(db, &at.name)?;
@@ -233,20 +233,20 @@ impl SqlEngine {
         let opened = self.session.table(&self.snapshot, db, &def)?;
         crate::background::cancel_table_maintenance(&self.session, table_id);
         let outcome = match command {
-            ChangeCommand::DropPartition { partition } => {
+            AlterCommand::DropPartition { partition } => {
                 let pid = self.resolve_partition_target(&def, opened, partition, params)?;
                 opened.drop_partition(self.session.read(), &pid)
             }
-            ChangeCommand::DetachPartition { partition } => {
+            AlterCommand::DetachPartition { partition } => {
                 let pid = self.resolve_partition_target(&def, opened, partition, params)?;
                 opened.detach_partition(self.session.read(), &pid)
             }
-            ChangeCommand::AttachPartition { partition } => {
+            AlterCommand::AttachPartition { partition } => {
                 let pid = self.resolve_partition_target(&def, opened, partition, params)?;
                 opened.attach_partition(self.session.read(), &pid)
             }
-            ChangeCommand::AttachPart { name } => opened.attach_part(self.session.read(), name),
-            ChangeCommand::MovePartition {
+            AlterCommand::AttachPart { name } => opened.attach_part(self.session.read(), name),
+            AlterCommand::MovePartition {
                 partition,
                 destination,
             } => {
@@ -273,20 +273,20 @@ impl SqlEngine {
     fn alter_rows(
         &mut self,
         db: DatabaseId,
-        at: &ChangeTable,
+        at: &AlterTable,
         initial: &TableDef,
         later: bool,
-        commands: &[ChangeCommand],
+        commands: &[AlterCommand],
         params: &QueryParams,
     ) -> Result<()> {
         if let [
-            command @ (ChangeCommand::RealizeIndex { name, if_exists }
-            | ChangeCommand::ClearIndex { name, if_exists }
-            | ChangeCommand::RealizeProjection { name, if_exists }),
+            command @ (AlterCommand::RealizeIndex { name, if_exists }
+            | AlterCommand::ClearIndex { name, if_exists }
+            | AlterCommand::RealizeProjection { name, if_exists }),
         ] = commands
         {
             let def = self.table_now(db, &at.name)?;
-            let (id, code, label) = if matches!(command, ChangeCommand::RealizeProjection { .. }) {
+            let (id, code, label) = if matches!(command, AlterCommand::RealizeProjection { .. }) {
                 def.require(Capability::Projection)?;
                 (
                     def.projections()
@@ -314,9 +314,9 @@ impl SqlEngine {
                     Err(Error::new(code, format!("{label} {name} does not exist")))
                 };
             };
-            let materialize = !matches!(command, ChangeCommand::ClearIndex { .. });
+            let materialize = !matches!(command, AlterCommand::ClearIndex { .. });
             let mutation = NewMutation {
-                commands: vec![format_change_command(command)],
+                commands: vec![format_alter_command(command)],
                 body: MutationBody::Index { id, materialize },
                 catalog_version: None,
             };
@@ -329,7 +329,7 @@ impl SqlEngine {
         }
         if commands
             .iter()
-            .any(|command| matches!(command, ChangeCommand::RealizeTtl))
+            .any(|command| matches!(command, AlterCommand::RealizeTtl))
         {
             if commands.len() != 1 {
                 return Err(Error::new(
@@ -350,7 +350,7 @@ impl SqlEngine {
                 db,
                 &def,
                 NewMutation {
-                    commands: vec![format_change_command(&ChangeCommand::RealizeTtl)],
+                    commands: vec![format_alter_command(&AlterCommand::RealizeTtl)],
                     body: MutationBody::Ttl(program),
                     catalog_version: None,
                 },
@@ -373,7 +373,7 @@ impl SqlEngine {
         if self.tx.is_active() {
             return self.stage_tx_data_mutation(db, &def, &program);
         }
-        let texts = commands.iter().map(format_change_command).collect();
+        let texts = commands.iter().map(format_alter_command).collect();
         let sync = self.rt.query_settings().wait_for_mutations;
         self.submit_mutation(
             db,
@@ -398,7 +398,7 @@ impl SqlEngine {
         &mut self,
         db: DatabaseId,
         def: &TableDef,
-        commands: &[ChangeCommand],
+        commands: &[AlterCommand],
         params: &QueryParams,
     ) -> Result<DataProgram> {
         let catalog = self.snapshot.clone();
@@ -505,15 +505,15 @@ impl SqlEngine {
     pub(crate) fn alter_columns(
         &mut self,
         db: DatabaseId,
-        at: &ChangeTable,
-        commands: &[ChangeCommand],
+        at: &AlterTable,
+        commands: &[AlterCommand],
         sync: u64,
     ) -> Result<()> {
         if self.tx.is_active() {
             if db == DatabaseId::TEMPORARY {
                 return Err(Error::new(
                     ErrorCode::UnsupportedFeature,
-                    "CHANGE TABLE on a TEMPORARY table is not supported inside an active transaction",
+                    "ALTER TABLE on a TEMPORARY table is not supported inside an active transaction",
                 ));
             }
             return self.alter_columns_tx(db, at, commands);
@@ -526,19 +526,19 @@ impl SqlEngine {
         }
     }
 
-    /** Stage a column/index/projection/TTL/setting `CHANGE TABLE` privately inside a transaction. */
+    /** Stage a column/index/projection/TTL/setting `ALTER TABLE` privately inside a transaction. */
     fn alter_columns_tx(
         &mut self,
         db: DatabaseId,
-        at: &ChangeTable,
-        commands: &[ChangeCommand],
+        at: &AlterTable,
+        commands: &[AlterCommand],
     ) -> Result<()> {
         self.refresh_snapshot();
         let before = self.table_now(db, &at.name)?;
         if commands.iter().any(|command| {
             matches!(
                 command,
-                ChangeCommand::AddIndex { .. } | ChangeCommand::DropIndex { .. }
+                AlterCommand::AddIndex { .. } | AlterCommand::DropIndex { .. }
             )
         }) {
             before.require(Capability::DataSkippingIndex)?;
@@ -546,7 +546,7 @@ impl SqlEngine {
         if commands.iter().any(|command| {
             matches!(
                 command,
-                ChangeCommand::AddProjection { .. } | ChangeCommand::DropProjection { .. }
+                AlterCommand::AddProjection { .. } | AlterCommand::DropProjection { .. }
             )
         }) {
             before.require(Capability::Projection)?;
@@ -564,18 +564,16 @@ impl SqlEngine {
                 .any(|i| i.name.eq_ignore_ascii_case(name))
         };
         if commands.iter().all(|command| match command {
-            ChangeCommand::AddProjection {
+            AlterCommand::AddProjection {
                 projection,
                 if_not_exists,
             } => *if_not_exists && has_projection(&projection.name),
-            ChangeCommand::DropProjection { name, if_exists } => {
-                *if_exists && !has_projection(name)
-            }
-            ChangeCommand::AddIndex {
+            AlterCommand::DropProjection { name, if_exists } => *if_exists && !has_projection(name),
+            AlterCommand::AddIndex {
                 index,
                 if_not_exists,
             } => *if_not_exists && exists(&index.name),
-            ChangeCommand::DropIndex { name, if_exists } => *if_exists && !exists(name),
+            AlterCommand::DropIndex { name, if_exists } => *if_exists && !exists(name),
             _ => false,
         }) {
             return Ok(());
@@ -627,8 +625,8 @@ impl SqlEngine {
     fn alter_columns_attempt(
         &mut self,
         db: DatabaseId,
-        at: &ChangeTable,
-        commands: &[ChangeCommand],
+        at: &AlterTable,
+        commands: &[AlterCommand],
         sync: u64,
     ) -> Result<bool> {
         let before = self.table_now(db, &at.name)?;
@@ -636,7 +634,7 @@ impl SqlEngine {
         if commands.iter().any(|command| {
             matches!(
                 command,
-                ChangeCommand::AddIndex { .. } | ChangeCommand::DropIndex { .. }
+                AlterCommand::AddIndex { .. } | AlterCommand::DropIndex { .. }
             )
         }) {
             before.require(Capability::DataSkippingIndex)?;
@@ -644,7 +642,7 @@ impl SqlEngine {
         if commands.iter().any(|command| {
             matches!(
                 command,
-                ChangeCommand::AddProjection { .. } | ChangeCommand::DropProjection { .. }
+                AlterCommand::AddProjection { .. } | AlterCommand::DropProjection { .. }
             )
         }) {
             before.require(Capability::Projection)?;
@@ -662,18 +660,16 @@ impl SqlEngine {
                 .any(|i| i.name.eq_ignore_ascii_case(name))
         };
         if commands.iter().all(|command| match command {
-            ChangeCommand::AddProjection {
+            AlterCommand::AddProjection {
                 projection,
                 if_not_exists,
             } => *if_not_exists && has_projection(&projection.name),
-            ChangeCommand::DropProjection { name, if_exists } => {
-                *if_exists && !has_projection(name)
-            }
-            ChangeCommand::AddIndex {
+            AlterCommand::DropProjection { name, if_exists } => *if_exists && !has_projection(name),
+            AlterCommand::AddIndex {
                 index,
                 if_not_exists,
             } => *if_not_exists && exists(&index.name),
-            ChangeCommand::DropIndex { name, if_exists } => *if_exists && !exists(name),
+            AlterCommand::DropIndex { name, if_exists } => *if_exists && !exists(name),
             _ => false,
         }) {
             return Ok(true);
@@ -724,7 +720,7 @@ impl SqlEngine {
             .any(|change| matches!(change, ColumnChange::Rename { .. }));
         let changes_columns = commands
             .iter()
-            .any(|command| !matches!(command, ChangeCommand::ModifySetting(_)));
+            .any(|command| !matches!(command, AlterCommand::ModifySetting(_)));
 
         for mutation in &pending {
             if renames || (changes_columns && mutation.renames) {
@@ -860,7 +856,7 @@ impl SqlEngine {
         let Some(selection) = &update.selection else {
             return Err(Error::new(ErrorCode::SyntaxError, "UPDATE requires WHERE"));
         };
-        let command = ChangeCommand::Update {
+        let command = AlterCommand::Update {
             assignments: update.assignments.clone(),
             selection: selection.clone(),
             lightweight: true,
@@ -874,7 +870,7 @@ impl SqlEngine {
             db,
             &def,
             NewMutation {
-                commands: vec![format_change_command(&command)],
+                commands: vec![format_alter_command(&command)],
                 body: MutationBody::Data(Arc::new(program)),
                 catalog_version: None,
             },
@@ -940,14 +936,14 @@ impl SqlEngine {
                 message,
             ));
         }
-        let command = ChangeCommand::lightweight_delete(selection.clone());
+        let command = AlterCommand::lightweight_delete(selection.clone());
         let commands = std::slice::from_ref(&command);
         let program = self.compile_commands(db, &def, commands, params)?;
         if self.tx.is_active() {
             return self.stage_tx_data_mutation(db, &def, &program);
         }
         let mutation = NewMutation {
-            commands: vec![format_change_command(&command)],
+            commands: vec![format_alter_command(&command)],
             body: MutationBody::Data(Arc::new(program)),
             catalog_version: None,
         };
@@ -1092,13 +1088,13 @@ impl SqlEngine {
         commands: &[String],
         current_database: &str,
     ) -> Result<MutationBody> {
-        let ast = parse(&format!("CHANGE TABLE t {}", commands.join(", ")))?;
-        let [Statement::ChangeTable(alter)] = ast.statements.as_slice() else {
+        let ast = parse(&format!("ALTER TABLE t {}", commands.join(", ")))?;
+        let [Statement::AlterTable(alter)] = ast.statements.as_slice() else {
             return Err(Error::internal(
                 "a mutation's commands read back as another statement",
             ));
         };
-        if matches!(alter.commands.as_slice(), [ChangeCommand::RealizeTtl]) {
+        if matches!(alter.commands.as_slice(), [AlterCommand::RealizeTtl]) {
             let program = self
                 .session
                 .files()

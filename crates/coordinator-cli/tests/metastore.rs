@@ -276,7 +276,7 @@ fn three_node_cluster_linearizable_ddl_and_offline_catchup() {
     // Stop node-3 while performing DDL on the surviving 2/3 quorum.
     n3.stop();
     n2.query_ok("CREATE TABLE events (id UInt64, msg String) ENGINE = MergeColumns ORDER BY id");
-    n1.query_ok("CHANGE TABLE events ADD COLUMN tag String DEFAULT 'v1'");
+    n1.query_ok("ALTER TABLE events ADD COLUMN tag String DEFAULT 'v1'");
 
     // Bring node-3 back online; Raft log replay must catch it up automatically.
     let n3_restarted = MetaNodeProcess::start(

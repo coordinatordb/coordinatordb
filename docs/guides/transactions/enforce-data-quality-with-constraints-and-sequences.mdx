@@ -119,10 +119,10 @@ SELECT currval('invoice_seq') AS last_in_session;
 | 1010 |
 :::
 
-Modify sequences with `CHANGE SEQUENCE` and inspect them in `system.sequences`:
+Modify sequences with `ALTER SEQUENCE` and inspect them in `system.sequences`:
 
 ```sql
-CHANGE SEQUENCE invoice_seq RESTART WITH 5000;
+ALTER SEQUENCE invoice_seq RESTART WITH 5000;
 SELECT database_name, sequence_name, last_value, increment_by FROM system.sequences;
 ```
 

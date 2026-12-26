@@ -202,7 +202,7 @@ fn a_row_holds_the_arrays_of_a_structure_at_one_length() {
     exec(&mut db, "INSERT INTO t VALUES (1, [1], ['x'])");
     assert_exec_error(
         &mut db,
-        "CHANGE TABLE t UPDATE `n.a` = [1, 2] WHERE 1",
+        "ALTER TABLE t UPDATE `n.a` = [1, 2] WHERE 1",
         ErrorCode::Unfinished,
     );
     assert_eq!(
@@ -218,7 +218,7 @@ fn a_row_holds_the_arrays_of_a_structure_at_one_length() {
     );
     exec(
         &mut db,
-        "CHANGE TABLE t UPDATE `n.a` = [1, 2], `n.b` = ['p', 'q'] WHERE 1",
+        "ALTER TABLE t UPDATE `n.a` = [1, 2], `n.b` = ['p', 'q'] WHERE 1",
     );
     assert_eq!(
         texts(&mut db, "SELECT to_string(n) FROM t"),
@@ -256,7 +256,7 @@ fn a_column_an_insert_leaves_out_takes_the_length_of_one_it_writes() {
     );
 }
 
-// --- CHANGE TABLE ----------------------------------------------------------------
+// --- ALTER TABLE ----------------------------------------------------------------
 
 #[test]
 fn a_column_added_to_a_structure_reads_old_rows_at_its_length() {
@@ -269,10 +269,10 @@ fn a_column_added_to_a_structure_reads_old_rows_at_its_length() {
         &mut db,
         "INSERT INTO t VALUES (1, [1, 2], ['x', 'y']), (2, [5, 6, 7], ['', '', ''])",
     );
-    exec(&mut db, "CHANGE TABLE t ADD COLUMN \"n.c\" Array(Int16)");
+    exec(&mut db, "ALTER TABLE t ADD COLUMN \"n.c\" Array(Int16)");
     exec(
         &mut db,
-        "CHANGE TABLE t ADD COLUMN m Nested(x UInt8, y UInt8)",
+        "ALTER TABLE t ADD COLUMN m Nested(x UInt8, y UInt8)",
     );
     assert_eq!(
         schema_sql(&mut db, "t"),
@@ -293,7 +293,7 @@ fn a_column_added_to_a_structure_reads_old_rows_at_its_length() {
     // A rewritten row keeps the length it read.
     exec(
         &mut db,
-        "CHANGE TABLE t UPDATE \"n.b\" = ['p', 'q'] WHERE id = 1",
+        "ALTER TABLE t UPDATE \"n.b\" = ['p', 'q'] WHERE id = 1",
     );
     assert_eq!(
         texts(&mut db, "SELECT to_string(n) FROM t WHERE id = 1"),
@@ -309,7 +309,7 @@ fn dropping_the_structure_drops_each_of_its_columns() {
         "CREATE TABLE t(id UInt8,  \"n.a\" UInt8,  \"n.b\" Array(UInt8),  \"n.c\" Array(UInt8),  k UInt8)",
     );
     exec(&mut db, "INSERT INTO t VALUES (1, 5, [1], [2], 3)");
-    exec(&mut db, "CHANGE TABLE t DROP COLUMN n");
+    exec(&mut db, "ALTER TABLE t DROP COLUMN n");
     assert_eq!(
         schema_sql(&mut db, "t"),
         "CREATE TABLE default.t (`id` UInt8, `k` UInt8) ENGINE = MergeColumns ORDER BY tuple() SETTINGS index_step = 8192"
@@ -320,7 +320,7 @@ fn dropping_the_structure_drops_each_of_its_columns() {
     );
     assert_exec_error(
         &mut db,
-        "CHANGE TABLE t DROP COLUMN n",
+        "ALTER TABLE t DROP COLUMN n",
         ErrorCode::NotFoundColumnInBlock,
     );
 }
@@ -334,7 +334,7 @@ fn a_rename_keeps_a_column_in_its_structure() {
     );
     let e = assert_exec_error(
         &mut db,
-        "CHANGE TABLE t RENAME COLUMN \"n.a\" TO x",
+        "ALTER TABLE t RENAME COLUMN \"n.a\" TO x",
         ErrorCode::InvalidDefinition,
     );
     assert_eq!(
@@ -343,7 +343,7 @@ fn a_rename_keeps_a_column_in_its_structure() {
     );
     let e = assert_exec_error(
         &mut db,
-        "CHANGE TABLE t RENAME COLUMN id TO \"q.id\"",
+        "ALTER TABLE t RENAME COLUMN id TO \"q.id\"",
         ErrorCode::InvalidDefinition,
     );
     assert_eq!(
@@ -352,7 +352,7 @@ fn a_rename_keeps_a_column_in_its_structure() {
     );
     let e = assert_exec_error(
         &mut db,
-        "CHANGE TABLE t RENAME COLUMN \"n.a\" TO \"m.a\"",
+        "ALTER TABLE t RENAME COLUMN \"n.a\" TO \"m.a\"",
         ErrorCode::InvalidDefinition,
     );
     assert_eq!(
@@ -361,12 +361,12 @@ fn a_rename_keeps_a_column_in_its_structure() {
     );
     let e = assert_exec_error(
         &mut db,
-        "CHANGE TABLE t RENAME COLUMN n TO k",
+        "ALTER TABLE t RENAME COLUMN n TO k",
         ErrorCode::UnsupportedFeature,
     );
     assert_eq!(e.message(), "Cannot rename whole Nested struct");
 
-    exec(&mut db, "CHANGE TABLE t RENAME COLUMN \"n.a\" TO \"n.z\"");
+    exec(&mut db, "ALTER TABLE t RENAME COLUMN \"n.a\" TO \"n.z\"");
     assert_types(
         &mut db,
         "SELECT n FROM t",

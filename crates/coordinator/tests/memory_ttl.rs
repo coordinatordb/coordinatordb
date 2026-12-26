@@ -106,10 +106,10 @@ fn memory_ttl_validation_refuses_unsupported_actions_and_relational_constraints(
         "CREATE TABLE plain(ts DateTime, v String) ENGINE = Memory",
     );
     for sql in [
-        "CHANGE TABLE plain MODIFY TTL ts + INTERVAL 1 DAY TO DISK 'cold'",
-        "CHANGE TABLE plain MODIFY TTL ts + INTERVAL 1 DAY TO VOLUME 'cold'",
-        "CHANGE TABLE plain MODIFY TTL ts + INTERVAL 1 DAY RECOMPRESS CODEC(LZ4)",
-        "CHANGE TABLE plain MODIFY TTL ts + INTERVAL 1 DAY GROUP BY ts SET v = any(v)",
+        "ALTER TABLE plain MODIFY TTL ts + INTERVAL 1 DAY TO DISK 'cold'",
+        "ALTER TABLE plain MODIFY TTL ts + INTERVAL 1 DAY TO VOLUME 'cold'",
+        "ALTER TABLE plain MODIFY TTL ts + INTERVAL 1 DAY RECOMPRESS CODEC(LZ4)",
+        "ALTER TABLE plain MODIFY TTL ts + INTERVAL 1 DAY GROUP BY ts SET v = any(v)",
     ] {
         assert_eq!(
             failure(&mut db, sql),
@@ -123,13 +123,13 @@ fn memory_ttl_validation_refuses_unsupported_actions_and_relational_constraints(
         "CREATE TABLE uniq(ts DateTime, id Int64, UNIQUE (id)) ENGINE = Memory",
     );
     assert_eq!(
-        failure(&mut db, "CHANGE TABLE uniq MODIFY TTL ts + INTERVAL 1 DAY"),
+        failure(&mut db, "ALTER TABLE uniq MODIFY TTL ts + INTERVAL 1 DAY"),
         ErrorCode::UnsupportedFeature
     );
     assert_eq!(
         failure(
             &mut db,
-            "CHANGE TABLE uniq ADD COLUMN v String TTL ts + INTERVAL 1 DAY",
+            "ALTER TABLE uniq ADD COLUMN v String TTL ts + INTERVAL 1 DAY",
         ),
         ErrorCode::UnsupportedFeature
     );
@@ -147,7 +147,7 @@ fn memory_ttl_deletes_expired_rows_with_predicates_and_persists_across_restart()
         run(&mut db, "SYSTEM STOP MERGES events");
         run(
             &mut db,
-            "CHANGE TABLE events MODIFY TTL \
+            "ALTER TABLE events MODIFY TTL \
              ts + INTERVAL 7 DAY DELETE WHERE kind = 'debug', \
              ts + INTERVAL 30 DAY DELETE WHERE kind != 'debug'",
         );
@@ -164,7 +164,7 @@ fn memory_ttl_deletes_expired_rows_with_predicates_and_persists_across_restart()
             rows(&mut db, "SELECT kind, v FROM events ORDER BY v"),
             ["debug|1", "audit|2", "debug|3", "audit|4"]
         );
-        run(&mut db, "CHANGE TABLE events REALIZE TTL");
+        run(&mut db, "ALTER TABLE events REALIZE TTL");
         assert_eq!(
             rows(&mut db, "SELECT kind, v FROM events ORDER BY v"),
             ["debug|3", "audit|4"]
@@ -206,15 +206,12 @@ fn memory_column_ttl_resets_expired_values_and_optimize_persists_it() {
             ["1|", "2|null_never_expires", "3|fresh"]
         );
 
-        run(
-            &mut db,
-            "CHANGE TABLE items MODIFY COLUMN secret REMOVE TTL",
-        );
+        run(&mut db, "ALTER TABLE items MODIFY COLUMN secret REMOVE TTL");
         run(
             &mut db,
             "INSERT INTO items VALUES (4, to_datetime('2020-01-01 00:00:00'), 'kept')",
         );
-        run(&mut db, "CHANGE TABLE items REALIZE TTL");
+        run(&mut db, "ALTER TABLE items REALIZE TTL");
         assert_eq!(
             rows(&mut db, "SELECT id, secret FROM items ORDER BY id"),
             ["1|", "2|null_never_expires", "3|fresh", "4|kept"]
@@ -274,7 +271,7 @@ fn temporary_memory_table_supports_column_only_and_table_ttl() {
          (1, to_datetime('2020-01-01 00:00:00'), 'expired'), \
          (2, to_datetime('2099-01-01 00:00:00'), 'live')",
     );
-    run(&mut db, "CHANGE TABLE tmp_col REALIZE TTL");
+    run(&mut db, "ALTER TABLE tmp_col REALIZE TTL");
     assert_eq!(
         rows(&mut db, "SELECT id, payload FROM tmp_col ORDER BY id"),
         ["1|", "2|live"]
@@ -341,8 +338,8 @@ fn memory_column_ttl_handles_modified_column_type_with_deleted_and_expired_rows(
          (3, to_datetime('2099-01-01 00:00:00'), '42')",
     );
     run(&mut db, "DELETE FROM items WHERE id = 1");
-    run(&mut db, "CHANGE TABLE items MODIFY COLUMN v Int64");
-    run(&mut db, "CHANGE TABLE items REALIZE TTL");
+    run(&mut db, "ALTER TABLE items MODIFY COLUMN v Int64");
+    run(&mut db, "ALTER TABLE items REALIZE TTL");
     assert_eq!(
         rows(&mut db, "SELECT id, v FROM items ORDER BY id"),
         ["2|0", "3|42"]

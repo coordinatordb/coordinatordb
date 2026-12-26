@@ -2,7 +2,7 @@
 
 use crate::storage::{Capability, StorageBinding};
 use coordinator_sql::{
-    ChangeSequence, CodecSpec, CreateProcedure, CreateSequence, CreateTrigger, Expr, IdentityKind,
+    AlterSequence, CodecSpec, CreateProcedure, CreateSequence, CreateTrigger, Expr, IdentityKind,
     ProcedureParam, QualifiedName, SequenceOptions, TriggerEvent, TriggerLevel, TriggerTiming,
     format_create_procedure, format_create_trigger,
 };
@@ -109,7 +109,7 @@ pub trait ColumnTypeInference: Send + Sync {
      * written: one that reads other columns of the row (`a + 1`, bound against `table`'s
      * columns), the clock (`CURRENT_TIMESTAMP`), or the session (`current_database()`).
      * Such a default has no value that a row written before the column
-     * existed could read, so `CHANGE TABLE ADD COLUMN` computes it for each existing row.
+     * existed could read, so `ALTER TABLE ADD COLUMN` computes it for each existing row.
      *
      * # Errors
      *
@@ -901,15 +901,15 @@ impl SequenceDef {
     }
 
     /**
-     * Apply a `CHANGE SEQUENCE` AST onto `self`, returning the updated definition and an
+     * Apply an `ALTER SEQUENCE` AST onto `self`, returning the updated definition and an
      * optional explicit restart value (`Some(v)` when `RESTART` or `RESTART WITH v` was given).
      *
      * # Errors
      *
      * `INVALID_DEFINITION` when the resulting sequence parameters violate bounds or invariants.
      */
-    pub fn apply_change(&self, change: &ChangeSequence) -> Result<(Self, Option<i128>)> {
-        let opts = &change.options;
+    pub fn apply_change(&self, alter: &AlterSequence) -> Result<(Self, Option<i128>)> {
+        let opts = &alter.options;
         let data_type = match opts.data_type.as_deref() {
             Some(ty_name) => Self::parse_data_type(ty_name)?,
             None => self.data_type.clone(),
@@ -1095,7 +1095,7 @@ impl SequenceDef {
  *
  * Persisted in `metadata/<db>/triggers/<name>.sql` using canonical `CREATE TRIGGER ...`
  * SQL with embedded `UUID` and target table `UUID`, so triggers survive `RENAME TABLE`,
- * `CHANGE TABLE ... ENABLE/DISABLE TRIGGER`, transactional DDL, and online bootstrap.
+ * `ALTER TABLE ... ENABLE/DISABLE TRIGGER`, transactional DDL, and online bootstrap.
  */
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TriggerDef {
@@ -1115,7 +1115,7 @@ pub struct TriggerDef {
     pub events: Vec<TriggerEvent>,
     /** `FOR EACH ROW` or `FOR EACH STATEMENT`. */
     pub level: TriggerLevel,
-    /** Whether the trigger is enabled (`CHANGE TABLE ... ENABLE/DISABLE TRIGGER`). */
+    /** Whether the trigger is enabled (`ALTER TABLE ... ENABLE/DISABLE TRIGGER`). */
     pub enabled: bool,
     /** Canonical user-visible `CREATE TRIGGER ...` SQL (without internal UUIDs). */
     pub sql: String,

@@ -97,7 +97,7 @@ fn delete_where_on_generated_column() {
     exec(&mut db, "CREATE TABLE t(a Int64 NULL,   b ALIAS (a + 1))");
     exec(&mut db, "INSERT INTO t(a) VALUES (5), (1), (3)");
 
-    exec(&mut db, "CHANGE TABLE t DELETE WHERE b = 2");
+    exec(&mut db, "ALTER TABLE t DELETE WHERE b = 2");
     assert_rows(
         &mut db,
         "SELECT a FROM t ORDER BY a",
@@ -147,7 +147,7 @@ fn alias_columns_are_not_writable() {
     exec(&mut db, "INSERT INTO t(a) VALUES (1)");
     let error = assert_exec_error(
         &mut db,
-        "CHANGE TABLE t UPDATE b = 5 WHERE 1",
+        "ALTER TABLE t UPDATE b = 5 WHERE 1",
         ErrorCode::UnknownColumn,
     );
     assert!(error.message().contains("b"));
@@ -182,7 +182,7 @@ fn update_base_column_recomputes_generated() {
     let mut db = mem();
     exec(&mut db, "CREATE TABLE t(a Int64 NULL,   b ALIAS (a + 1))");
     exec(&mut db, "INSERT INTO t(a) VALUES (5)");
-    exec(&mut db, "CHANGE TABLE t UPDATE a = 10 WHERE 1");
+    exec(&mut db, "ALTER TABLE t UPDATE a = 10 WHERE 1");
     assert_rows(&mut db, "SELECT a, b FROM t", &[vec![int(10), int(11)]]);
 }
 
@@ -240,7 +240,7 @@ fn update_recomputes_stored_generated_column() {
     );
     exec(&mut db, "INSERT INTO t(a) VALUES (5)");
     assert_scalar(&mut db, "SELECT s FROM t", int(10));
-    exec(&mut db, "CHANGE TABLE t UPDATE a = 7 WHERE 1");
+    exec(&mut db, "ALTER TABLE t UPDATE a = 7 WHERE 1");
     assert_scalar(&mut db, "SELECT s FROM t", int(14));
 }
 
@@ -364,7 +364,7 @@ fn stored_persists_and_virtual_recomputes_across_reopen() {
             &[vec![int(5), int(10), int(6)]],
         );
 
-        exec(&mut db, "CHANGE TABLE t UPDATE a = 8 WHERE 1");
+        exec(&mut db, "ALTER TABLE t UPDATE a = 8 WHERE 1");
         assert_rows(
             &mut db,
             "SELECT a, s, v FROM t",
@@ -398,7 +398,7 @@ fn stored_generated_depending_on_a_later_stored_generated_persists_across_reopen
             &[vec![int(4), int(40), int(41)]],
         );
 
-        exec(&mut db, "CHANGE TABLE t UPDATE a = 7 WHERE 1");
+        exec(&mut db, "ALTER TABLE t UPDATE a = 7 WHERE 1");
         assert_rows(
             &mut db,
             "SELECT a, s1, s2 FROM t",
@@ -438,7 +438,7 @@ fn drop_virtual_generated_column_preserves_sibling_values() {
         "SELECT a, b, c FROM t",
         &[vec![int(10), int(11), int(20)]],
     );
-    exec(&mut db, "CHANGE TABLE t DROP COLUMN b");
+    exec(&mut db, "ALTER TABLE t DROP COLUMN b");
     assert_rows(&mut db, "SELECT a, c FROM t", &[vec![int(10), int(20)]]);
 }
 
@@ -455,7 +455,7 @@ fn drop_column_after_virtual_generated_removes_correct_value() {
         "SELECT a, b, c, d FROM t2",
         &[vec![int(10), int(11), int(20), int(30)]],
     );
-    exec(&mut db, "CHANGE TABLE t2 DROP COLUMN c");
+    exec(&mut db, "ALTER TABLE t2 DROP COLUMN c");
     assert_rows(
         &mut db,
         "SELECT a, b, d FROM t2",
@@ -476,7 +476,7 @@ fn drop_stored_generated_column_removes_its_slot() {
         "SELECT a, s, c FROM t3",
         &[vec![int(5), int(10), int(99)]],
     );
-    exec(&mut db, "CHANGE TABLE t3 DROP COLUMN s");
+    exec(&mut db, "ALTER TABLE t3 DROP COLUMN s");
     assert_rows(&mut db, "SELECT a, c FROM t3", &[vec![int(5), int(99)]]);
 }
 
@@ -490,7 +490,7 @@ fn drop_virtual_generated_column_record_valid_across_reopen() {
             "CREATE TABLE t(a Int64 NULL,   b ALIAS (a + 1),   c Int64 NULL)",
         );
         exec(&mut db, "INSERT INTO t(a, c) VALUES (10, 20)");
-        exec(&mut db, "CHANGE TABLE t DROP COLUMN b");
+        exec(&mut db, "ALTER TABLE t DROP COLUMN b");
         assert_rows(&mut db, "SELECT a, c FROM t", &[vec![int(10), int(20)]]);
     }
     {

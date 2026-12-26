@@ -208,13 +208,13 @@ fn two_connections_see_all_of_a_statement_or_none_of_it() {
             || both_read(&mut a, &mut b, &["1|a", "2|b"]),
         );
         both_read(&mut a, &mut b, &["1|a", "2|b", "3|c", "4|d"]);
-        let update = "CHANGE TABLE m UPDATE v = 'z' WHERE k = 3 OR k IN (SELECT k FROM g)";
+        let update = "ALTER TABLE m UPDATE v = 'z' WHERE k = 3 OR k IN (SELECT k FROM g)";
         db.while_held(
             |c| run(c, &[update]),
             || both_read(&mut a, &mut b, &["1|a", "2|b", "3|c", "4|d"]),
         );
         both_read(&mut a, &mut b, &["1|a", "2|b", "3|z", "4|z"]);
-        let delete = "CHANGE TABLE m DELETE WHERE k = 1 OR k IN (SELECT k FROM g)";
+        let delete = "ALTER TABLE m DELETE WHERE k = 1 OR k IN (SELECT k FROM g)";
         db.while_held(
             |c| run(c, &[delete]),
             || both_read(&mut a, &mut b, &["1|a", "2|b", "3|z", "4|z"]),
@@ -224,7 +224,7 @@ fn two_connections_see_all_of_a_statement_or_none_of_it() {
         run(
             &mut b,
             &[
-                "CHANGE TABLE m UPDATE v = 'y' WHERE k = 3",
+                "ALTER TABLE m UPDATE v = 'y' WHERE k = 3",
                 "INSERT INTO m VALUES (5, 'e')",
             ],
         );
@@ -253,7 +253,7 @@ fn a_reader_keeps_its_snapshot_to_its_end() {
                     &mut writer,
                     &[
                         "INSERT INTO m VALUES (3)",
-                        "CHANGE TABLE m DELETE WHERE k = 1",
+                        "ALTER TABLE m DELETE WHERE k = 1",
                     ],
                 );
                 assert_eq!(rows(&mut writer, "SELECT k FROM m"), ["2", "3"], "{mode}");
@@ -291,7 +291,7 @@ fn a_statement_takes_each_table_at_its_first_read() {
                     &[
                         "INSERT INTO m VALUES (3)",
                         "INSERT INTO n VALUES (3)",
-                        "CHANGE TABLE n DELETE WHERE k = 1",
+                        "ALTER TABLE n DELETE WHERE k = 1",
                     ],
                 );
             },
@@ -317,7 +317,7 @@ fn a_statement_writes_from_every_commit_before_it() {
     run(&mut a, &["INSERT INTO m VALUES (2)"]);
     run(&mut b, &["INSERT INTO m VALUES (3)"]);
     run(&mut a, &["INSERT INTO m VALUES (4)"]);
-    run(&mut b, &["CHANGE TABLE m DELETE WHERE k = 1"]);
+    run(&mut b, &["ALTER TABLE m DELETE WHERE k = 1"]);
     assert_eq!(rows(&mut a, "SELECT k FROM m"), ["2", "3", "4"]);
     assert_eq!(rows(&mut b, "SELECT count() FROM m"), ["3"]);
 }
@@ -360,9 +360,9 @@ fn inserts_run_side_by_side_and_a_mutation_applies_to_what_it_finds() {
             "{mode}"
         );
 
-        let second = "CHANGE TABLE m DELETE WHERE k = 2";
+        let second = "ALTER TABLE m DELETE WHERE k = 2";
         db.while_held(
-            |c| run(c, &["CHANGE TABLE m DELETE WHERE k IN (SELECT k FROM g)"]),
+            |c| run(c, &["ALTER TABLE m DELETE WHERE k IN (SELECT k FROM g)"]),
             || {
                 ends(&db.start(second), second);
                 assert_eq!(
@@ -384,12 +384,12 @@ fn inserts_run_side_by_side_and_a_mutation_applies_to_what_it_finds() {
             "{mode}"
         );
 
-        let second = "CHANGE TABLE m UPDATE k = k + 100 WHERE k = 3";
+        let second = "ALTER TABLE m UPDATE k = k + 100 WHERE k = 3";
         db.while_held(
             |c| {
                 run(
                     c,
-                    &["CHANGE TABLE m DELETE WHERE k IN (SELECT k + 102 FROM g)"],
+                    &["ALTER TABLE m DELETE WHERE k IN (SELECT k + 102 FROM g)"],
                 )
             },
             || {
@@ -412,10 +412,10 @@ fn inserts_run_side_by_side_and_a_mutation_applies_to_what_it_finds() {
         assert_eq!(rows(&mut a, "SELECT k FROM n"), ["2", "3"], "{mode}");
         fails(
             &mut a,
-            "CHANGE TABLE n DELETE WHERE 1 % (k - 3) = 1",
+            "ALTER TABLE n DELETE WHERE 1 % (k - 3) = 1",
             ErrorCode::IllegalDivision,
         );
-        let after = "CHANGE TABLE n DELETE WHERE k = 2";
+        let after = "ALTER TABLE n DELETE WHERE k = 2";
         ends(&db.start(after), after);
         assert_eq!(rows(&mut a, "SELECT k FROM n"), ["3"], "{mode}");
     }
@@ -465,10 +465,7 @@ fn lowering_a_cap_publishes_without_waiting_for_an_existing_reader() {
     let seen = db.while_held(
         |c| rows(c, &read_then_hold("m")),
         || {
-            run(
-                &mut writer,
-                &["CHANGE TABLE m MODIFY SETTING max_rows = 10"],
-            );
+            run(&mut writer, &["ALTER TABLE m MODIFY SETTING max_rows = 10"]);
             assert_eq!(
                 rows(&mut writer, "SELECT count(), min(k) FROM m"),
                 ["10|40"]
@@ -503,25 +500,25 @@ fn a_failed_statement_leaves_nothing() {
     assert_eq!(rows(&mut db, "SELECT k, v FROM m"), all);
     fails(
         &mut db,
-        "CHANGE TABLE m UPDATE v = 1 % (k - 4) WHERE 1",
+        "ALTER TABLE m UPDATE v = 1 % (k - 4) WHERE 1",
         ErrorCode::IllegalDivision,
     );
     assert_eq!(rows(&mut db, "SELECT k, v FROM m ORDER BY k"), all);
     fails(
         &mut db,
-        "CHANGE TABLE m DELETE WHERE 1 % (k - 4) = 1",
+        "ALTER TABLE m DELETE WHERE 1 % (k - 4) = 1",
         ErrorCode::IllegalDivision,
     );
     assert_eq!(rows(&mut db, "SELECT k, v FROM m ORDER BY k"), all);
     assert_eq!(rows(&mut db, "SELECT count() FROM m"), ["3"]);
 
-    run(&mut db, &["CHANGE TABLE m UPDATE v = v + 1 WHERE k > 1"]);
+    run(&mut db, &["ALTER TABLE m UPDATE v = v + 1 WHERE k > 1"]);
     assert_eq!(
         rows(&mut db, "SELECT k, v FROM m ORDER BY k"),
         ["1|1", "2|3", "4|5"]
     );
 
-    run(&mut db, &["CHANGE TABLE m UPDATE v = v * 5 WHERE 1"]);
+    run(&mut db, &["ALTER TABLE m UPDATE v = v * 5 WHERE 1"]);
     assert_eq!(
         rows(&mut db, "SELECT k, v FROM m ORDER BY k"),
         ["1|5", "2|15", "4|25"]
@@ -674,7 +671,7 @@ fn drop_rename_and_create_as_select() {
     run(&mut writer, &["INSERT INTO g VALUES (1)"]);
     for statement in [
         "INSERT INTO w SELECT k FROM g",
-        "CHANGE TABLE w DELETE WHERE k IN (SELECT k FROM g)",
+        "ALTER TABLE w DELETE WHERE k IN (SELECT k FROM g)",
     ] {
         run(
             &mut writer,

@@ -670,8 +670,8 @@ fn rewrite_proc_stmts_database(stmts: &mut [ProcStmt], src_db: &str, dst_db: &st
                     rewrite_qname_database(from, src_db, dst_db);
                     rewrite_qname_database(to, src_db, dst_db);
                 }
-                Statement::ChangeTable(ct) => {
-                    rewrite_qname_database(&mut ct.name, src_db, dst_db);
+                Statement::AlterTable(at) => {
+                    rewrite_qname_database(&mut at.name, src_db, dst_db);
                 }
                 Statement::Execute { args, .. } => {
                     for arg in args {

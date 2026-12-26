@@ -51,8 +51,8 @@ Add skipping indexes for non-leading filter columns and backfill existing parts 
 CREATE INDEX idx_status ON events_fast (status) TYPE set(16) GRANULARITY 1;
 CREATE INDEX idx_created ON events_fast (created_at) TYPE minmax GRANULARITY 1;
 
-CHANGE TABLE events_fast REALIZE INDEX idx_status SETTINGS wait_for_mutations = 2;
-CHANGE TABLE events_fast REALIZE INDEX idx_created SETTINGS wait_for_mutations = 2;
+ALTER TABLE events_fast REALIZE INDEX idx_status SETTINGS wait_for_mutations = 2;
+ALTER TABLE events_fast REALIZE INDEX idx_created SETTINGS wait_for_mutations = 2;
 ```
 
 Verify pruning in `EXPLAIN` (`Index ...: granules X -> Y`):
@@ -66,13 +66,13 @@ Verify pruning in `EXPLAIN` (`Index ...: granules X -> Y`):
 For repeated aggregations or secondary sort orders, add and materialize a `PROJECTION`:
 
 ```sql
-CHANGE TABLE events_fast
+ALTER TABLE events_fast
 ADD PROJECTION by_status (
     SELECT status, count(), sum(amount)
     GROUP BY status
 );
 
-CHANGE TABLE events_fast REALIZE PROJECTION by_status SETTINGS wait_for_mutations = 2;
+ALTER TABLE events_fast REALIZE PROJECTION by_status SETTINGS wait_for_mutations = 2;
 ```
 
 ## Step 5. Check Part Fragmentation and Memory Caps

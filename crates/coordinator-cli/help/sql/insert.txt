@@ -1,6 +1,6 @@
 name: INSERT
 summary: append rows to a table
-see-also: CREATE TABLE, SELECT, CHANGE TABLE, SET, SYSTEM
+see-also: CREATE TABLE, SELECT, ALTER TABLE, SET, SYSTEM
 
 SYNOPSIS
        INSERT INTO [database.]table [(column, ...)]

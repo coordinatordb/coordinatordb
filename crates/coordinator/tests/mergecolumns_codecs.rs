@@ -376,12 +376,12 @@ fn zstd_dict_full_lifecycle_reopen_mutations_optimize_ttl_recompress_detach_atta
         );
 
         // DETACH PARTITION + ATTACH PARTITION preserves .zdict files intact.
-        run(&mut db, "CHANGE TABLE events DETACH PARTITION 2");
+        run(&mut db, "ALTER TABLE events DETACH PARTITION 2");
         assert_eq!(
             rows(&mut db, "SELECT count() FROM events WHERE p = 2"),
             ["0"]
         );
-        run(&mut db, "CHANGE TABLE events ATTACH PARTITION 2");
+        run(&mut db, "ALTER TABLE events ATTACH PARTITION 2");
         assert_eq!(
             rows(&mut db, "SELECT payload FROM events WHERE id = 2501"),
             ["{\"updated\":true}"]

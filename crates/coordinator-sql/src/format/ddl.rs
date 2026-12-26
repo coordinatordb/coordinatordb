@@ -10,7 +10,7 @@
 
 use super::{Layout, Writer, back_quote, quote_identifier, quote_string, type_text};
 use crate::ast_ddl::{
-    ChangeCommand, ChangeSequence, CodecSpec, ColumnConstraint, ColumnConstraintKind, ColumnDef,
+    AlterCommand, AlterSequence, CodecSpec, ColumnConstraint, ColumnConstraintKind, ColumnDef,
     ColumnPosition, CreateFunction, CreateFunctionBody, CreateMaterializedView, CreateSequence,
     CreateTable, CreateTableBody, CreateTrigger, CreateView, DefaultValue, ForeignKey,
     FunctionParam, IdentityKind, IndexedColumn, IndexedColumnTarget, PartitionMoveTarget,
@@ -196,15 +196,15 @@ pub fn format_create_sequence(create: &CreateSequence, layout: Layout) -> String
     w.finish()
 }
 
-/** Format a `CHANGE SEQUENCE` statement in canonical SQL syntax. */
-pub fn format_change_sequence(change: &ChangeSequence, layout: Layout) -> String {
+/** Format an `ALTER SEQUENCE` statement in canonical SQL syntax. */
+pub fn format_alter_sequence(alter: &AlterSequence, layout: Layout) -> String {
     let mut w = Writer::new(layout);
-    w.push("CHANGE SEQUENCE ");
-    if change.if_exists {
+    w.push("ALTER SEQUENCE ");
+    if alter.if_exists {
         w.push("IF EXISTS ");
     }
-    w.qualified(change.name.schema.as_deref(), &change.name.name);
-    w.sequence_options(&change.options);
+    w.qualified(alter.name.schema.as_deref(), &alter.name.name);
+    w.sequence_options(&alter.options);
     w.finish()
 }
 
@@ -542,13 +542,13 @@ impl Writer {
     }
 
     /**
-     * Write one command of `CHANGE TABLE`, as `system.table_changes` and a mutation's file show it:
+     * Write one command of `ALTER TABLE`, as `system.table_changes` and a mutation's file show it:
      * `DELETE WHERE a = 1`, ``MODIFY COLUMN `b` UInt8``.
      */
-    pub(crate) fn change_command(&mut self, command: &ChangeCommand) {
+    pub(crate) fn alter_command(&mut self, command: &AlterCommand) {
         let name_of = |name: &str| quote_identifier(name);
         match command {
-            ChangeCommand::AddProjection {
+            AlterCommand::AddProjection {
                 projection,
                 if_not_exists,
             } => {
@@ -559,7 +559,7 @@ impl Writer {
                 });
                 self.projection_declaration(projection);
             }
-            ChangeCommand::AddIndex {
+            AlterCommand::AddIndex {
                 index,
                 if_not_exists,
             } => {
@@ -570,16 +570,16 @@ impl Writer {
                 });
                 self.index_declaration(index);
             }
-            ChangeCommand::DropProjection { name, if_exists }
-            | ChangeCommand::RealizeProjection { name, if_exists }
-            | ChangeCommand::DropIndex { name, if_exists }
-            | ChangeCommand::ClearIndex { name, if_exists }
-            | ChangeCommand::RealizeIndex { name, if_exists } => {
+            AlterCommand::DropProjection { name, if_exists }
+            | AlterCommand::RealizeProjection { name, if_exists }
+            | AlterCommand::DropIndex { name, if_exists }
+            | AlterCommand::ClearIndex { name, if_exists }
+            | AlterCommand::RealizeIndex { name, if_exists } => {
                 self.push(match command {
-                    ChangeCommand::DropProjection { .. } => "DROP PROJECTION ",
-                    ChangeCommand::RealizeProjection { .. } => "REALIZE PROJECTION ",
-                    ChangeCommand::DropIndex { .. } => "DROP INDEX ",
-                    ChangeCommand::ClearIndex { .. } => "CLEAR INDEX ",
+                    AlterCommand::DropProjection { .. } => "DROP PROJECTION ",
+                    AlterCommand::RealizeProjection { .. } => "REALIZE PROJECTION ",
+                    AlterCommand::DropIndex { .. } => "DROP INDEX ",
+                    AlterCommand::ClearIndex { .. } => "CLEAR INDEX ",
                     _ => "REALIZE INDEX ",
                 });
                 if *if_exists {
@@ -587,14 +587,14 @@ impl Writer {
                 }
                 if matches!(
                     command,
-                    ChangeCommand::DropProjection { .. } | ChangeCommand::RealizeProjection { .. }
+                    AlterCommand::DropProjection { .. } | AlterCommand::RealizeProjection { .. }
                 ) {
                     self.push(&back_quote(name));
                 } else {
                     self.push(&name_of(name));
                 }
             }
-            ChangeCommand::RenameColumn {
+            AlterCommand::RenameColumn {
                 from,
                 to,
                 if_exists,
@@ -609,7 +609,7 @@ impl Writer {
                 self.push(" TO ");
                 self.push(&name_of(to));
             }
-            ChangeCommand::AddColumn {
+            AlterCommand::AddColumn {
                 def,
                 if_not_exists,
                 position,
@@ -623,7 +623,7 @@ impl Writer {
                 self.column_def(def);
                 self.column_position(position.as_ref());
             }
-            ChangeCommand::DropColumn {
+            AlterCommand::DropColumn {
                 name, if_exists, ..
             } => {
                 self.push(if *if_exists {
@@ -633,7 +633,7 @@ impl Writer {
                 });
                 self.push(&name_of(name));
             }
-            ChangeCommand::ModifyColumn {
+            AlterCommand::ModifyColumn {
                 def,
                 if_exists,
                 position,
@@ -646,11 +646,11 @@ impl Writer {
                 self.column_def(def);
                 self.column_position(position.as_ref());
             }
-            ChangeCommand::Delete { selection } => {
+            AlterCommand::Delete { selection } => {
                 self.push("DELETE WHERE ");
                 self.expr(selection, false);
             }
-            ChangeCommand::Update {
+            AlterCommand::Update {
                 assignments,
                 selection,
                 lightweight,
@@ -670,7 +670,7 @@ impl Writer {
                 self.push(" WHERE ");
                 self.expr(selection, false);
             }
-            ChangeCommand::ModifySetting(settings) => {
+            AlterCommand::ModifySetting(settings) => {
                 self.push("MODIFY SETTING ");
                 for (i, setting) in settings.iter().enumerate() {
                     if i > 0 {
@@ -681,13 +681,13 @@ impl Writer {
                     self.push(&setting.value.sql());
                 }
             }
-            ChangeCommand::ModifyTtl(rules) => {
+            AlterCommand::ModifyTtl(rules) => {
                 self.push("MODIFY TTL ");
                 self.ttl_rules(rules);
             }
-            ChangeCommand::RemoveTtl => self.push("REMOVE TTL"),
-            ChangeCommand::RealizeTtl => self.push("REALIZE TTL"),
-            ChangeCommand::RemoveColumnTtl { name, if_exists } => {
+            AlterCommand::RemoveTtl => self.push("REMOVE TTL"),
+            AlterCommand::RealizeTtl => self.push("REALIZE TTL"),
+            AlterCommand::RemoveColumnTtl { name, if_exists } => {
                 self.push(if *if_exists {
                     "MODIFY COLUMN IF EXISTS "
                 } else {
@@ -696,37 +696,37 @@ impl Writer {
                 self.push(&name_of(name));
                 self.push(" REMOVE TTL");
             }
-            ChangeCommand::EnableTrigger { name } => {
+            AlterCommand::EnableTrigger { name } => {
                 self.push("ENABLE TRIGGER ");
                 match name {
                     Some(n) => self.push(&name_of(n)),
                     None => self.push("ALL"),
                 }
             }
-            ChangeCommand::DisableTrigger { name } => {
+            AlterCommand::DisableTrigger { name } => {
                 self.push("DISABLE TRIGGER ");
                 match name {
                     Some(n) => self.push(&name_of(n)),
                     None => self.push("ALL"),
                 }
             }
-            ChangeCommand::DropPartition { partition } => {
+            AlterCommand::DropPartition { partition } => {
                 self.push("DROP PARTITION ");
                 self.partition_target(partition);
             }
-            ChangeCommand::DetachPartition { partition } => {
+            AlterCommand::DetachPartition { partition } => {
                 self.push("DETACH PARTITION ");
                 self.partition_target(partition);
             }
-            ChangeCommand::AttachPartition { partition } => {
+            AlterCommand::AttachPartition { partition } => {
                 self.push("ATTACH PARTITION ");
                 self.partition_target(partition);
             }
-            ChangeCommand::AttachPart { name } => {
+            AlterCommand::AttachPart { name } => {
                 self.push("ATTACH PART ");
                 self.push(&quote_string(name.as_bytes()));
             }
-            ChangeCommand::MovePartition {
+            AlterCommand::MovePartition {
                 partition,
                 destination,
             } => {

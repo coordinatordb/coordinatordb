@@ -1,6 +1,6 @@
 ---
 title: "Audit and Validate Writes with Triggers"
-description: "Normalize incoming rows with BEFORE triggers, skip rows with RETURN NULL, scope updates with UPDATE OF and WHEN, and manage triggers with CHANGE TABLE."
+description: "Normalize incoming rows with BEFORE triggers, skip rows with RETURN NULL, scope updates with UPDATE OF and WHEN, and manage triggers with ALTER TABLE."
 language: en
 navigation:
   label: "Audit & Validate with Triggers"
@@ -95,7 +95,7 @@ SELECT id, title, priority, rev FROM tickets WHERE id = 1;
 | 1 | Login fails | 2 | 2 |
 :::
 
-> Because `bump_ticket_rev` references `priority` and `status` in `UPDATE OF`, `CHANGE TABLE tickets DROP COLUMN priority` fails with `DEPENDENT_OBJECTS_EXIST` (`1035`) until the trigger is dropped or replaced.
+> Because `bump_ticket_rev` references `priority` and `status` in `UPDATE OF`, `ALTER TABLE tickets DROP COLUMN priority` fails with `DEPENDENT_OBJECTS_EXIST` (`1035`) until the trigger is dropped or replaced.
 
 ## Audit with `AFTER` Row and Statement Triggers
 
@@ -129,12 +129,12 @@ EXECUTE INSERT INTO batch_log VALUES (now(), 'tickets_insert_batch');
 ## Disable, Inspect, and Drop Triggers
 
 ```sql
-CHANGE TABLE tickets DISABLE TRIGGER bump_ticket_rev;
-CHANGE TABLE tickets DISABLE TRIGGER ALL;
+ALTER TABLE tickets DISABLE TRIGGER bump_ticket_rev;
+ALTER TABLE tickets DISABLE TRIGGER ALL;
 
 -- Run bulk import...
 
-CHANGE TABLE tickets ENABLE TRIGGER ALL;
+ALTER TABLE tickets ENABLE TRIGGER ALL;
 ```
 
 Inspect or drop triggers:
@@ -152,6 +152,6 @@ DROP TRIGGER IF EXISTS log_ticket_batches ON tickets;
 ## See Also
 
 - [CREATE TRIGGER](../../sql/statements/create-trigger.mdx)
-- [CHANGE TABLE](../../sql/statements/change-table.mdx)
+- [ALTER TABLE](../../sql/statements/alter-table.mdx)
 - [Transactions, Triggers, and Stored Procedures](./transactions-triggers-procedures.mdx)
 - [Enforce Data Quality with Constraints and Sequences](./enforce-data-quality-with-constraints-and-sequences.mdx)

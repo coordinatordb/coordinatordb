@@ -279,7 +279,7 @@ fn a_failed_insert_publishes_none_of_its_blocks_and_leaves_no_other_file() {
 
     run(
         &mut db,
-        &["CHANGE TABLE t MODIFY SETTING max_insert_batch_rows = 2"],
+        &["ALTER TABLE t MODIFY SETTING max_insert_batch_rows = 2"],
     );
     fails(
         &mut db,
@@ -340,7 +340,7 @@ fn an_insert_started_before_column_rename_refuses_stale_publication() {
     writer
         .query_batch_records_with_settings("INSERT INTO t", "csv", &["1,10".to_owned()], &[], false)
         .unwrap();
-    run(&mut ddl, &["CHANGE TABLE t RENAME COLUMN a TO b"]);
+    run(&mut ddl, &["ALTER TABLE t RENAME COLUMN a TO b"]);
 
     let error = writer
         .query_batch_records_with_settings("INSERT INTO t", "csv", &["2,20".to_owned()], &[], true)
@@ -558,7 +558,7 @@ fn a_reader_does_not_see_a_removal_committed_after_it_began() {
             &mut writer,
             &[
                 "DELETE FROM t WHERE k <= 3",
-                "CHANGE TABLE t UPDATE v = 'x' WHERE k = 5 SETTINGS wait_for_mutations = 2",
+                "ALTER TABLE t UPDATE v = 'x' WHERE k = 5 SETTINGS wait_for_mutations = 2",
             ],
         );
         assert_eq!(
@@ -609,7 +609,7 @@ fn a_failed_mutation_leaves_the_part_it_failed_on_as_it_was() {
     let want = ["1|a", "2|b", "3|c"];
     for (sql, code) in [
         (
-            "CHANGE TABLE t UPDATE k = k * 4 WHERE 1",
+            "ALTER TABLE t UPDATE k = k * 4 WHERE 1",
             ErrorCode::CannotUpdateColumn,
         ),
         ("DELETE FROM t", ErrorCode::SyntaxError),
@@ -629,8 +629,8 @@ fn a_failed_mutation_leaves_the_part_it_failed_on_as_it_was() {
 
     for sql in [
         "DELETE FROM t WHERE 1 % (k - 3) = 0",
-        "CHANGE TABLE t DELETE WHERE 1 % (k - 3) = 0 SETTINGS wait_for_mutations = 2",
-        "CHANGE TABLE t UPDATE v = 'x' WHERE 1 % (k - 3) = 0 SETTINGS wait_for_mutations = 2",
+        "ALTER TABLE t DELETE WHERE 1 % (k - 3) = 0 SETTINGS wait_for_mutations = 2",
+        "ALTER TABLE t UPDATE v = 'x' WHERE 1 % (k - 3) = 0 SETTINGS wait_for_mutations = 2",
     ] {
         fails(&mut db, sql, ErrorCode::Unfinished);
         assert_eq!(

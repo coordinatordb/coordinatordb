@@ -146,7 +146,7 @@ impl VectorStoreTable {
 
         let mut next_segments = cur.segments.clone();
 
-        // Execute synchronous DataProgram mutation (CHANGE TABLE DELETE/UPDATE or DELETE FROM).
+        // Execute synchronous DataProgram mutation (ALTER TABLE DELETE/UPDATE or DELETE FROM).
         if let Some(program) = mutation {
             let mut scratch = Vec::new();
             match program.commands.as_slice() {

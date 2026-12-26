@@ -31,7 +31,7 @@ CREATE INDEX IF NOT EXISTS idx_status
     ON orders (lower(status))
     TYPE bloom_filter(0.01);
 
-CHANGE TABLE orders REALIZE INDEX idx_status SETTINGS wait_for_mutations = 2;
+ALTER TABLE orders REALIZE INDEX idx_status SETTINGS wait_for_mutations = 2;
 ```
 
 Add full-text and vector similarity indexes:
@@ -68,9 +68,9 @@ CREATE INDEX [IF NOT EXISTS] index_name
 
 ## Notes
 
-- `CREATE INDEX` applies to new inserts automatically. To index existing rows, run `CHANGE TABLE table_name REALIZE INDEX index_name SETTINGS wait_for_mutations = 2;` (see [`CHANGE TABLE`](./change-table.mdx)).
+- `CREATE INDEX` applies to new inserts automatically. To index existing rows, run `ALTER TABLE table_name REALIZE INDEX index_name SETTINGS wait_for_mutations = 2;` (see [`ALTER TABLE`](./alter-table.mdx)).
 - `GRANULARITY` defaults to `1` (`100_000_000` for `vector_similarity`).
-- Indexes can also be declared inline in [`CREATE TABLE`](./create-table.mdx) or added with `CHANGE TABLE ... ADD INDEX`.
+- Indexes can also be declared inline in [`CREATE TABLE`](./create-table.mdx) or added with `ALTER TABLE ... ADD INDEX`.
 - Supported on `MergeColumns` and `VectorStore` tables.
 - `CREATE UNIQUE INDEX` is not supported — use a `UNIQUE` constraint on a `Memory` table instead (see [Constraints](../constraints.mdx)).
 - Remove an index with [`DROP INDEX`](./drop.mdx).

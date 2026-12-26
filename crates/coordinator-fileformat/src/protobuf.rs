@@ -631,10 +631,22 @@ fn resolve_schema_root(options: &FormatOptions) -> Result<PathBuf> {
                 }
                 if !normalized.starts_with(confined) && !normalized.starts_with(&confined_canonical)
                 {
-                    return Err(Error::new(
-                        ErrorCode::AccessDenied,
-                        "protobuf_schema_directory must stay within user_files",
-                    ));
+                    // Allow OS-level symlink aliases to the confined root (such as `/var` ->
+                    // `/private/var` on macOS) while mapping any error or out-of-root target
+                    // to `AccessDenied` so outside host paths cannot be probed for existence.
+                    let resolved = normalized.canonicalize().map_err(|_| {
+                        Error::new(
+                            ErrorCode::AccessDenied,
+                            "protobuf_schema_directory must stay within user_files",
+                        )
+                    })?;
+                    if !resolved.starts_with(&confined_canonical) {
+                        return Err(Error::new(
+                            ErrorCode::AccessDenied,
+                            "protobuf_schema_directory must stay within user_files",
+                        ));
+                    }
+                    return Ok(resolved);
                 }
                 normalized
             } else {

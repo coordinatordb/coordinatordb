@@ -373,7 +373,7 @@ fn update_of_a_view_is_rejected() {
     exec(&mut db, "CREATE VIEW v AS SELECT a, b FROM t");
     let _ = assert_exec_error(
         &mut db,
-        "CHANGE TABLE v UPDATE b = 'q' WHERE a = 1",
+        "ALTER TABLE v UPDATE b = 'q' WHERE a = 1",
         ErrorCode::UnsupportedFeature,
     );
 }
@@ -385,7 +385,7 @@ fn delete_from_a_view_is_rejected() {
     exec(&mut db, "CREATE VIEW v AS SELECT a, b FROM t");
     let _ = assert_exec_error(
         &mut db,
-        "CHANGE TABLE v DELETE WHERE a = 1",
+        "ALTER TABLE v DELETE WHERE a = 1",
         ErrorCode::UnsupportedFeature,
     );
 }

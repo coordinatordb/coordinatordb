@@ -92,14 +92,14 @@ LIMIT 2;
 
 ## 4. Add an HNSW Index to an Existing Table
 
-Attach the index with `CHANGE TABLE ... ADD INDEX` and build it across existing parts with `REALIZE INDEX`:
+Attach the index with `ALTER TABLE ... ADD INDEX` and build it across existing parts with `REALIZE INDEX`:
 
 ```sql
-CHANGE TABLE catalog_items
+ALTER TABLE catalog_items
     ADD INDEX IF NOT EXISTS idx_emb_l2 embedding
     TYPE vector_similarity('hnsw', 'l2_distance', 3);
 
-CHANGE TABLE catalog_items
+ALTER TABLE catalog_items
     REALIZE INDEX idx_emb_l2
     SETTINGS wait_for_mutations = 2;
 ```

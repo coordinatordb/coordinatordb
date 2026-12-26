@@ -53,7 +53,9 @@ mod zstd_dict;
 
 pub use alp::{decode_alp, try_pack_alp, write_alp_block};
 pub use bitpack::{BitPackMode, decode_bitpack, try_pack_bitpack, write_bitpack_block};
-pub use numeric::{NumericStream, is_progression_stream, pack_numeric, read_progression};
+pub use numeric::{
+    NumericStream, is_progression_stream, pack_numeric, read_progression, read_progression_indices,
+};
 pub use rle::{
     decode_rle, filter_rle_runs, read_rle_range, rle_constant_value, rle_is_all_one,
     rle_is_all_zero, try_pack_rle, write_rle_block,

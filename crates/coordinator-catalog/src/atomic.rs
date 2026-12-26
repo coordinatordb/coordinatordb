@@ -7,7 +7,7 @@ use crate::{
 };
 use coordinator_files::{FileStore, MemFiles};
 use coordinator_sql::{
-    ChangeCommand, ChangeSequence, ColumnConstraint, ColumnConstraintKind, CreateDatabase,
+    AlterCommand, AlterSequence, ColumnConstraint, ColumnConstraintKind, CreateDatabase,
     CreateDictionary, CreateFunction, CreateFunctionBody, CreateMaterializedView, CreateProcedure,
     CreateSequence, CreateTable, CreateTableBody, CreateTrigger, CreateView, FunctionParam,
     IdentityKind, IdentitySpec, Layout, QualifiedName, SequenceOptions, Statement,
@@ -2312,12 +2312,12 @@ impl AtomicCatalog {
         snapshot: &CatalogSnapshot,
         db: DatabaseId,
         before: &Entry,
-        commands: &[ChangeCommand],
+        commands: &[AlterCommand],
     ) -> Result<ColumnCommandsPlan> {
         let triggers = snapshot.triggers_on_table(before.table.storage.table_id);
         if !triggers.is_empty() {
             for cmd in commands {
-                if let ChangeCommand::DropColumn { name, .. } = cmd {
+                if let AlterCommand::DropColumn { name, .. } = cmd {
                     for trig in &triggers {
                         let used = trig.events.iter().any(|ev| match ev {
                             coordinator_sql::TriggerEvent::Update { columns } => {
@@ -2437,7 +2437,7 @@ impl AtomicCatalog {
                             .any(|&i| def.columns[i].name.eq_ignore_ascii_case(name))
                 });
                 let changed_alias = commands.iter().any(|command| {
-                    let ChangeCommand::ModifyColumn { def: column, .. } = command else {
+                    let AlterCommand::ModifyColumn { def: column, .. } = command else {
                         return false;
                     };
                     index
@@ -2470,14 +2470,14 @@ impl AtomicCatalog {
                 if applied.texts.is_empty() {
                     applied.texts = commands
                         .iter()
-                        .map(coordinator_sql::format_change_command)
+                        .map(coordinator_sql::format_alter_command)
                         .collect();
                 }
             }
         }
         let purpose = if commands
             .iter()
-            .all(|command| matches!(command, ChangeCommand::ModifySetting(_)))
+            .all(|command| matches!(command, AlterCommand::ModifySetting(_)))
         {
             BindPurpose::ModifySettings {
                 engine: &before.table.storage.engine,
@@ -2525,7 +2525,7 @@ impl AtomicCatalog {
         &self,
         db: DatabaseId,
         name: &str,
-        commands: &[ChangeCommand],
+        commands: &[AlterCommand],
     ) -> Result<ColumnCommandsPlan> {
         let snapshot = self.plain_snapshot();
         let entry = snapshot
@@ -2539,7 +2539,7 @@ impl AtomicCatalog {
         &self,
         db: DatabaseId,
         name: &str,
-        commands: &[ChangeCommand],
+        commands: &[AlterCommand],
         prepare: impl FnOnce(&TableDef, &ColumnCommandsPlan) -> Result<()>,
     ) -> Result<TableDef> {
         let _guard = self
@@ -3343,10 +3343,10 @@ impl AtomicCatalog {
     }
 
     /** Modify a persistent sequence definition and synchronize its live counter store. */
-    pub fn change_sequence(
+    pub fn alter_sequence(
         &self,
         db: DatabaseId,
-        change: &ChangeSequence,
+        alter: &AlterSequence,
     ) -> Result<Option<(SequenceDef, Option<i128>)>> {
         let _guard = self
             .shared
@@ -3356,18 +3356,18 @@ impl AtomicCatalog {
         self.prepare()?;
         let snapshot = self.plain_snapshot();
         let database = Self::database_name(&snapshot, db)?;
-        let key = (db, change.name.name.to_ascii_lowercase());
+        let key = (db, alter.name.name.to_ascii_lowercase());
         let Some(existing) = snapshot.state.sequences.get(&key).cloned() else {
-            return if change.if_exists {
+            return if alter.if_exists {
                 Ok(None)
             } else {
                 Err(Error::new(
                     ErrorCode::UnknownTable,
-                    format!("Unknown sequence {database}.{}", change.name.name),
+                    format!("Unknown sequence {database}.{}", alter.name.name),
                 ))
             };
         };
-        let (updated, restart) = existing.apply_change(change)?;
+        let (updated, restart) = existing.apply_change(alter)?;
         let canonical = updated.to_create_ast(None, false, true);
         let sql = format_create_sequence(&canonical, Layout::MultiLine);
         let sync_error =
@@ -4606,22 +4606,22 @@ impl TemporaryCatalog {
     }
 
     /** Modify a session-local temporary sequence definition. */
-    pub fn change_sequence(
+    pub fn alter_sequence(
         &mut self,
-        change: &ChangeSequence,
+        alter: &AlterSequence,
     ) -> Result<Option<(SequenceDef, Option<i128>)>> {
-        let key = change.name.name.to_ascii_lowercase();
+        let key = alter.name.name.to_ascii_lowercase();
         let Some(existing) = self.sequences.get(&key).cloned() else {
-            return if change.if_exists {
+            return if alter.if_exists {
                 Ok(None)
             } else {
                 Err(Error::new(
                     ErrorCode::UnknownTable,
-                    format!("Unknown temporary sequence {}", change.name.name),
+                    format!("Unknown temporary sequence {}", alter.name.name),
                 ))
             };
         };
-        let (updated, restart) = existing.apply_change(change)?;
+        let (updated, restart) = existing.apply_change(alter)?;
         Arc::make_mut(&mut self.sequences).insert(key, Arc::new(updated.clone()));
         Ok(Some((updated, restart)))
     }
@@ -4662,7 +4662,7 @@ impl TemporaryCatalog {
         &self,
         catalog: &AtomicCatalog,
         name: &str,
-        commands: &[ChangeCommand],
+        commands: &[AlterCommand],
     ) -> Result<ColumnCommandsPlan> {
         let entry = self
             .tables
@@ -4809,7 +4809,7 @@ impl TemporaryCatalog {
         &mut self,
         catalog: &AtomicCatalog,
         name: &str,
-        commands: &[ChangeCommand],
+        commands: &[AlterCommand],
         prepare: impl FnOnce(&TableDef, &ColumnCommandsPlan) -> Result<()>,
     ) -> Result<TableDef> {
         let key = name.to_ascii_lowercase();
@@ -5218,7 +5218,7 @@ pub(crate) fn embed_identity_metadata_in_create(create: &mut CreateTable, def: &
 }
 
 /**
- * Reconcile owned sequences across a `CHANGE TABLE` column alter:
+ * Reconcile owned sequences across an `ALTER TABLE` column alter:
  * - creates new owned sequences for newly added identity/serial columns,
  * - updates `owned_by_column` when an identity column is renamed,
  * - returns dropped owned sequences for dropped columns or removed identity clauses.

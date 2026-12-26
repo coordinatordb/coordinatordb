@@ -77,7 +77,7 @@ pub struct QuerySettings {
      */
     pub merge_min_rows_per_task: u64,
     /**
-     * Whether `CHANGE TABLE ... DELETE|UPDATE` waits for its mutation: `0` returns at once,
+     * Whether `ALTER TABLE ... DELETE|UPDATE` waits for its mutation: `0` returns at once,
      * and any other value waits until every part has reached it.
      */
     pub wait_for_mutations: u64,
@@ -87,7 +87,7 @@ pub struct QuerySettings {
      */
     pub wait_for_deletes: u64,
     /**
-     * Whether an `CHANGE TABLE` of columns waits for its mutation: `0` returns at once, and any
+     * Whether an `ALTER TABLE` of columns waits for its mutation: `0` returns at once, and any
      * other value waits. The default is `1`.
      */
     pub wait_for_alter: u64,

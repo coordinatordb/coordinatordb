@@ -290,7 +290,7 @@ fn cast_of_column_value_uses_runtime_path() {
         "SELECT CAST(x AS INTEGER) FROM t",
         ErrorCode::CannotConvertType,
     );
-    exec(&mut db, "CHANGE TABLE t DELETE WHERE x IS NULL");
+    exec(&mut db, "ALTER TABLE t DELETE WHERE x IS NULL");
     exec(&mut db, "INSERT INTO t VALUES ('3.5')");
     assert_rows_unordered(
         &mut db,

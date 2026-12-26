@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use coordinator_catalog::{IndexDef, TableDef};
 use coordinator_files::FileStore;
-use coordinator_sql::{ChangeCommand, TtlAction, format_change_command, format_expr};
+use coordinator_sql::{AlterCommand, TtlAction, format_alter_command, format_expr};
 use coordinator_storage::{
     ColumnSizes, EngineState, MaintenanceBudget, MaintenanceTask, MutationBody, MutationInfo,
     NewMutation, OnReadCounts, OnReadKind, OwnedVectorScan, PartInfo, PartSizes, PendingMutation,
@@ -55,7 +55,7 @@ pub struct MergeColumnsTable {
     shape: Arc<TableShape>,
     /**
      * The table's settings: those of its storage clause when it was opened, and then
-     * those `CHANGE TABLE ... MODIFY SETTING`, or a rollback of it, gave it while the
+     * those `ALTER TABLE ... MODIFY SETTING`, or a rollback of it, gave it while the
      * handle takes part in the statement ([`StorageTable::schema_changed`]).
      */
     settings: RefCell<Settings>,
@@ -229,7 +229,7 @@ impl MergeColumnsTable {
 
     /**
      * The commands of `view.pending` this statement reads through. A statement that planned over
-     * the table as it is now sees them all. One that planned before an `CHANGE TABLE` went through
+     * the table as it is now sees them all. One that planned before an `ALTER TABLE` went through
      * sees the columns it knows: the commands from the mutation that changed those columns on
      * count for later statements, so a `DROP COLUMN` under way does not make its column read as a
      * default for the statement that asks for it.
@@ -888,7 +888,7 @@ impl MergeColumnsTable {
     /**
      * Merge the adjacent parts `inputs` into one part, written under a temporary name without
      * any lock and published when they are still active ([`merge_parts`],
-     * [`PartSet::publish_merge`]). It writes the table as it is now, which an `CHANGE TABLE` since
+     * [`PartSet::publish_merge`]). It writes the table as it is now, which an `ALTER TABLE` since
      * this statement planned may have changed.
      *
      * # Returns
@@ -1031,7 +1031,7 @@ fn lifecycle_info(def: &TableDef, part: &PartEntry) -> TtlPartInfo {
         return info;
     };
     for rule in &clause.ttl {
-        let id = format_change_command(&ChangeCommand::ModifyTtl(vec![rule.clone()]));
+        let id = format_alter_command(&AlterCommand::ModifyTtl(vec![rule.clone()]));
         let range = part.ttl.rules.iter().find(|range| range.id == id);
         let range = TtlRangeInfo {
             expression: format_expr(&rule.expr),
@@ -1199,7 +1199,7 @@ impl StorageTable for MergeColumnsTable {
     }
 
     /**
-     * `CHANGE TABLE` changed the table while the handle takes part in the statement, or a rollback
+     * `ALTER TABLE` changed the table while the handle takes part in the statement, or a rollback
      * took such a change back: what is still to come writes and merges by the settings `table`
      * has, and the work done apart from statements follows it. A handle already open reads the
      * columns it was opened with.

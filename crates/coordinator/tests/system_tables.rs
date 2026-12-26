@@ -201,7 +201,7 @@ fn step(db: &mut Connection, model: &mut Model, rng: &mut Rng, next: &mut usize)
             run(
                 db,
                 &[&format!(
-                    "CHANGE TABLE {} ADD COLUMN {column} Int64 NULL",
+                    "ALTER TABLE {} ADD COLUMN {column} Int64 NULL",
                     sql_name(&key.0, &key.1)
                 )],
             );
@@ -503,7 +503,7 @@ fn uncompressed_sizes_and_on_read_counts_come_from_parts() {
     );
     run(
         &mut db,
-        &["CHANGE TABLE mt UPDATE v = v + 10 WHERE k = 0 SETTINGS wait_for_mutations = 0"],
+        &["ALTER TABLE mt UPDATE v = v + 10 WHERE k = 0 SETTINGS wait_for_mutations = 0"],
     );
     assert_eq!(
         rows(
@@ -516,7 +516,7 @@ fn uncompressed_sizes_and_on_read_counts_come_from_parts() {
         &mut db,
         &[
             "SYSTEM START MERGES mt",
-            "CHANGE TABLE mt UPDATE v = v WHERE 0 SETTINGS wait_for_mutations = 2",
+            "ALTER TABLE mt UPDATE v = v WHERE 0 SETTINGS wait_for_mutations = 2",
         ],
     );
     assert_eq!(
@@ -868,9 +868,9 @@ fn builtin_system_tables_refuse_writes() {
         "INSERT INTO system.storage_targets(disk_name) VALUES ('x')",
         "INSERT INTO system.errors(error_name) VALUES ('x')",
         "INSERT INTO system.backups(id) VALUES ('x')",
-        "CHANGE TABLE system.data_parts UPDATE row_count = 0 WHERE 1",
-        "CHANGE TABLE system.column_catalog DELETE WHERE 1",
-        "CHANGE TABLE system.database_catalog ADD COLUMN q UInt8",
+        "ALTER TABLE system.data_parts UPDATE row_count = 0 WHERE 1",
+        "ALTER TABLE system.column_catalog DELETE WHERE 1",
+        "ALTER TABLE system.database_catalog ADD COLUMN q UInt8",
         "OPTIMIZE TABLE system.data_parts",
         "DROP TABLE system.table_catalog",
     ] {
@@ -1135,7 +1135,7 @@ fn client_history_is_a_mergecolumns_log_table_with_ttl_and_flush() {
     );
 
     // Because `system.client_history` is a real MergeColumns table, standard maintenance works.
-    db.execute("CHANGE TABLE system.client_history MODIFY TTL recorded_at + INTERVAL 7 DAY DELETE")
+    db.execute("ALTER TABLE system.client_history MODIFY TTL recorded_at + INTERVAL 7 DAY DELETE")
         .expect("modify ttl");
     assert!(
         rows(&mut db, "SHOW CREATE TABLE system.client_history")[0]

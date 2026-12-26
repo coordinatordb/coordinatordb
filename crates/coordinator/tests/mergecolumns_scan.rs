@@ -335,7 +335,7 @@ fn skipping_indexes_combine_disjunctions_and_preserve_unindexed_rows() {
     );
     run(&mut db, &["UPDATE events SET status = 'paid' WHERE id = 1"]);
     assert_eq!(rows(&mut db, query), ["1", "3", "4", "5", "7", "8"]);
-    run(&mut db, &["CHANGE TABLE events CLEAR INDEX by_region"]);
+    run(&mut db, &["ALTER TABLE events CLEAR INDEX by_region"]);
     watch.reset();
     assert_eq!(rows(&mut db, query), ["1", "3", "4", "5", "7", "8"]);
     assert_eq!(watch.granules(), 8);
@@ -817,7 +817,7 @@ fn mutation_batches_union_their_ranges_and_keep_later_changed_column_predicates(
         run(
             &mut db,
             &[&format!(
-                "CHANGE TABLE t {commands} SETTINGS wait_for_mutations = 2"
+                "ALTER TABLE t {commands} SETTINGS wait_for_mutations = 2"
             )],
         );
         assert_eq!(watch.mutation_granules.load(Ordering::Relaxed), granules);
@@ -830,7 +830,7 @@ fn mutation_batches_union_their_ranges_and_keep_later_changed_column_predicates(
     run(
         &mut db,
         &[
-            "CHANGE TABLE t UPDATE v = 0 WHERE k = 3, DELETE WHERE v = 0 SETTINGS wait_for_mutations = 2",
+            "ALTER TABLE t UPDATE v = 0 WHERE k = 3, DELETE WHERE v = 0 SETTINGS wait_for_mutations = 2",
         ],
     );
     assert_eq!(
@@ -874,7 +874,7 @@ impl Drop for Dir {
 fn a_mutation_reads_only_the_columns_its_commands_name() {
     let delete_by_value = "DELETE FROM t WHERE v = 10";
     let delete_by_key = "DELETE FROM t WHERE k = 7";
-    let update = "CHANGE TABLE t UPDATE v = 0 WHERE k = 9 SETTINGS wait_for_mutations = 2";
+    let update = "ALTER TABLE t UPDATE v = 0 WHERE k = 9 SETTINGS wait_for_mutations = 2";
     let cases = [
         (delete_by_value, &["k", "s"][..]),
         (delete_by_key, &["s", "v"][..]),
@@ -1206,10 +1206,10 @@ fn minmax_ranked_scan_handles_computed_default_leading_column() {
             "CREATE TABLE default_ranked(k UInt64, payload String) \
              ENGINE = MergeColumns ORDER BY k SETTINGS index_step = 2",
             "INSERT INTO default_ranked VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')",
-            "CHANGE TABLE default_ranked ADD COLUMN score Int64 DEFAULT k * 10 \
+            "ALTER TABLE default_ranked ADD COLUMN score Int64 DEFAULT k * 10 \
              SETTINGS wait_for_mutations = 2",
             "CREATE INDEX score_mm ON default_ranked(score) TYPE minmax GRANULARITY 1",
-            "CHANGE TABLE default_ranked REALIZE INDEX score_mm SETTINGS wait_for_mutations = 2",
+            "ALTER TABLE default_ranked REALIZE INDEX score_mm SETTINGS wait_for_mutations = 2",
         ],
     );
     assert_eq!(

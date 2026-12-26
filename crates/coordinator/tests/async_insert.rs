@@ -815,28 +815,28 @@ fn async_insert_ddl_dml_flush_barriers_and_shutdown() {
         )
         .unwrap();
 
-        // CHANGE TABLE ADD / MODIFY / DROP COLUMN and UPDATE / DELETE barriers observe buffered rows.
+        // ALTER TABLE ADD / MODIFY / DROP COLUMN and UPDATE / DELETE barriers observe buffered rows.
         db.execute(
             "CREATE TABLE t_change (id UInt64, val Int32, extra String DEFAULT 'x') ENGINE = MergeColumns ORDER BY id",
         )
         .unwrap();
         db.execute("INSERT INTO t_change VALUES (1, 10, 'a'), (2, 20, 'b')")
             .unwrap();
-        db.execute("CHANGE TABLE t_change ADD COLUMN tag String DEFAULT 'ok'")
+        db.execute("ALTER TABLE t_change ADD COLUMN tag String DEFAULT 'ok'")
             .unwrap();
         db.execute("INSERT INTO t_change VALUES (3, 30, 'c', 'new')")
             .unwrap();
-        db.execute("CHANGE TABLE t_change MODIFY COLUMN val Int64")
+        db.execute("ALTER TABLE t_change MODIFY COLUMN val Int64")
             .unwrap();
         db.execute("INSERT INTO t_change VALUES (4, 40, 'd', 'mod')")
             .unwrap();
-        db.execute("CHANGE TABLE t_change DROP COLUMN extra")
+        db.execute("ALTER TABLE t_change DROP COLUMN extra")
             .unwrap();
         db.execute("INSERT INTO t_change VALUES (5, 50, 'mut')")
             .unwrap();
-        db.execute("CHANGE TABLE t_change UPDATE val = 500 WHERE id = 5")
+        db.execute("ALTER TABLE t_change UPDATE val = 500 WHERE id = 5")
             .unwrap();
-        db.execute("CHANGE TABLE t_change DELETE WHERE id = 2")
+        db.execute("ALTER TABLE t_change DELETE WHERE id = 2")
             .unwrap();
         assert_eq!(
             db.query("SELECT id, val, tag FROM t_change ORDER BY id")

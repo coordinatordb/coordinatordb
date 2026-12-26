@@ -32,6 +32,9 @@ use crate::key::Key;
 use crate::patch::{Patch, PatchColumn, read_patch};
 use crate::tx::PartOverlay;
 
+/** Callback evaluating a leading-key `RankSelection` filter against a compact probe column. */
+pub(crate) type EncodedRankFilter<'a> = &'a dyn Fn(&Column) -> Result<RowSelection>;
+
 /** File handles and boundary blocks shared by the parallel readers of one query. */
 pub struct SharedFiles {
     pub(crate) spans: Box<[SharedSpan]>,
@@ -905,7 +908,7 @@ impl ColumnReader<'_> {
         {
             let rows = self.meta.layout().rows(granule);
             let kept = selection.len(rows);
-            if kept > 0 && kept <= rows / 64 {
+            if kept > 0 && kept <= rows / 8 {
                 let start = self.marks.at(granule, 0)?;
                 let end = if granule + 1 < self.meta.granules {
                     self.marks.at(granule + 1, 0)?
@@ -927,20 +930,24 @@ impl ColumnReader<'_> {
                 {
                     let bytes = stream.parameters(start.block);
                     let mut selected = Vec::with_capacity(kept * width);
-                    for i in 0..kept {
-                        let pos = range.start + selection.source_row(i) * width;
-                        if !coordinator_blocks::read_progression(
-                            bytes,
-                            &header,
-                            pos..pos + width,
-                            &mut selected,
-                        )
-                        .map_err(|e| e.with_context(format_args!("part file {}", stream.path)))?
-                        {
-                            break;
+                    let owned_indices: Vec<u32>;
+                    let indices: &[u32] = match selection {
+                        coordinator_columns::RowSelection::Indices(rows_idx) => rows_idx,
+                        _ => {
+                            owned_indices =
+                                (0..kept).map(|i| selection.source_row(i) as u32).collect();
+                            &owned_indices
                         }
-                    }
-                    if selected.len() == kept * width {
+                    };
+                    let decoded = coordinator_blocks::read_progression_indices(
+                        bytes,
+                        &header,
+                        range.start,
+                        indices,
+                        &mut selected,
+                    )
+                    .map_err(|e| e.with_context(format_args!("part file {}", stream.path)))?;
+                    if decoded && selected.len() == kept * width {
                         out.read_streams(kept, &mut [selected.as_slice()])?;
                         stream.note_progression_decoded(
                             start.block,
@@ -1750,26 +1757,46 @@ impl ColumnReader<'_> {
         &mut self,
         granule: u64,
         col_pos: usize,
-        expr: &EvalExpr,
+        expr: Option<&EvalExpr>,
+        rank_filter: Option<EncodedRankFilter<'_>>,
         selection: &RowSelection,
         block_schema: &Arc<ColumnBlockSchema>,
     ) -> Result<Option<RowSelection>> {
         if self.patch.is_some()
-            || self.streams.is_empty()
             || granule >= self.meta.granules
-            || self.streams.iter().any(|s| s.cached.is_some())
+            || (expr.is_none() && rank_filter.is_none())
         {
             return Ok(None);
         }
-        // Only handle predicates that reference exclusively `col_pos`.
-        let refs = coordinator_expr::column_refs(expr);
-        if refs.is_empty() || refs.iter().any(|&r| r != col_pos) {
-            return Ok(None);
+        if let Some(expr) = expr {
+            // Only handle predicates that reference exclusively `col_pos`.
+            let refs = coordinator_expr::column_refs(expr);
+            if refs.is_empty() || refs.iter().any(|&r| r != col_pos) {
+                return Ok(None);
+            }
         }
         let rows = self.meta.layout().rows(granule);
         let total = selection.len(rows);
         if total == 0 {
             return Ok(Some(RowSelection::indices(Vec::new())));
+        }
+
+        // Fast path 0: Part-verified repeating string cycles evaluate filters once per phase
+        // without materializing the granule's full string buffer.
+        if self.ty == DataType::String && !self.meta.columns[self.column].string_cycle.is_empty() {
+            return self.try_eval_string_cycle_prewhere(
+                granule,
+                rows,
+                col_pos,
+                expr,
+                rank_filter,
+                selection,
+                block_schema,
+            );
+        }
+
+        if self.streams.is_empty() || self.streams.iter().any(|s| s.cached.is_some()) {
+            return Ok(None);
         }
 
         let nullable = matches!(self.ty, DataType::Nullable(_));
@@ -1785,7 +1812,8 @@ impl ColumnReader<'_> {
                 NullStreamState::AllNull => {
                     let mut tiny = ColumnBuffer::new(&self.ty);
                     tiny.push(Value::Null)?;
-                    let matched = eval_tiny_column(expr, col_pos, block_schema, tiny)?;
+                    let matched =
+                        eval_tiny_filters(expr, rank_filter, col_pos, block_schema, tiny)?;
                     return Ok(Some(if matched.len(1) == 1 {
                         RowSelection::All
                     } else {
@@ -1793,7 +1821,10 @@ impl ColumnReader<'_> {
                     }));
                 }
                 NullStreamState::AllNonNull => {
-                    if let Some(is_null_match) = match_is_null_expr(expr, col_pos) {
+                    if rank_filter.is_none()
+                        && let Some(expr) = expr
+                        && let Some(is_null_match) = match_is_null_expr(expr, col_pos)
+                    {
                         return Ok(Some(if is_null_match {
                             RowSelection::indices(Vec::new())
                         } else {
@@ -1804,7 +1835,9 @@ impl ColumnReader<'_> {
                 }
                 NullStreamState::Mixed => {
                     // Direct RLE run-level evaluation for `IS NULL` / `IS NOT NULL` without touching value stream.
-                    if let Some(want_null) = match_is_null_expr(expr, col_pos)
+                    if rank_filter.is_none()
+                        && let Some(expr) = expr
+                        && let Some(want_null) = match_is_null_expr(expr, col_pos)
                         && let Some(sel) =
                             self.try_eval_rle_null_check(granule, rows, selection, want_null)?
                     {
@@ -1831,6 +1864,7 @@ impl ColumnReader<'_> {
                 nullable,
                 col_pos,
                 expr,
+                rank_filter,
                 selection,
                 block_schema,
             )?
@@ -1848,12 +1882,127 @@ impl ColumnReader<'_> {
                 null_state,
                 col_pos,
                 expr,
+                rank_filter,
                 selection,
                 block_schema,
             );
         }
 
         Ok(None)
+    }
+
+    /** Evaluate `PREWHERE` and/or `RankSelection` once per phase over a verified `string_cycle`. */
+    #[allow(clippy::too_many_arguments)]
+    fn try_eval_string_cycle_prewhere(
+        &self,
+        granule: u64,
+        rows: usize,
+        col_pos: usize,
+        expr: Option<&EvalExpr>,
+        rank_filter: Option<EncodedRankFilter<'_>>,
+        selection: &RowSelection,
+        block_schema: &Arc<ColumnBlockSchema>,
+    ) -> Result<Option<RowSelection>> {
+        let cycle = &self.meta.columns[self.column].string_cycle;
+        let period = cycle.len();
+        let total = selection.len(rows);
+        let first = (self.meta.layout().first(granule) % period as u64) as usize;
+        let all_phases_live = total >= period && !matches!(selection, RowSelection::Indices(_));
+
+        let mut phase_ok = vec![false; period];
+        let good_count: usize;
+        if all_phases_live {
+            let mut tiny = ColumnBuffer::new(&self.ty);
+            tiny.reserve(period);
+            for entry in cycle {
+                tiny.push_bytes(entry)?;
+            }
+            let matched = eval_tiny_filters(expr, rank_filter, col_pos, block_schema, tiny)?;
+            good_count = matched.len(period);
+            if good_count == 0 {
+                return Ok(Some(RowSelection::indices(Vec::new())));
+            }
+            if good_count == period {
+                return Ok(Some(RowSelection::All));
+            }
+            for i in 0..good_count {
+                phase_ok[matched.source_row(i)] = true;
+            }
+        } else {
+            let mut seen = vec![false; period];
+            for pos in 0..total {
+                let phase = (first + selection.source_row(pos)) % period;
+                seen[phase] = true;
+            }
+            let mut live_phases = Vec::new();
+            for (phase, &used) in seen.iter().enumerate() {
+                if used {
+                    live_phases.push(phase);
+                }
+            }
+            let probe_rows = live_phases.len();
+            if probe_rows == 0 {
+                return Ok(Some(RowSelection::indices(Vec::new())));
+            }
+            let mut tiny = ColumnBuffer::new(&self.ty);
+            tiny.reserve(probe_rows);
+            for &phase in &live_phases {
+                tiny.push_bytes(&cycle[phase])?;
+            }
+            let matched = eval_tiny_filters(expr, rank_filter, col_pos, block_schema, tiny)?;
+            good_count = matched.len(probe_rows);
+            if good_count == 0 {
+                return Ok(Some(RowSelection::indices(Vec::new())));
+            }
+            if good_count == probe_rows {
+                return Ok(Some(RowSelection::All));
+            }
+            for i in 0..good_count {
+                phase_ok[live_phases[matched.source_row(i)]] = true;
+            }
+        }
+
+        let out = match selection {
+            RowSelection::All | RowSelection::Range { .. } => {
+                let start = match selection {
+                    RowSelection::Range { start, .. } => *start as usize,
+                    _ => 0,
+                };
+                let base_phase = (first + start) % period;
+                let mut good_offsets = Vec::with_capacity(good_count);
+                for off in 0..period {
+                    if phase_ok[(base_phase + off) % period] {
+                        good_offsets.push(off);
+                    }
+                }
+                let mut out = Vec::with_capacity((total / period + 1) * good_offsets.len());
+                let mut base = 0usize;
+                while base < total {
+                    for &off in &good_offsets {
+                        let pos = base + off;
+                        if pos < total {
+                            out.push(pos as u32);
+                        }
+                    }
+                    base += period;
+                }
+                out
+            }
+            RowSelection::Indices(indices) => {
+                let mut out = Vec::new();
+                for (pos, &g_row) in indices.iter().enumerate() {
+                    if phase_ok[(first + g_row as usize) % period] {
+                        out.push(pos as u32);
+                    }
+                }
+                out
+            }
+        };
+        Ok(Some(if out.len() == total {
+            RowSelection::All
+        } else {
+            RowSelection::indices(out)
+        }))
     }
 
     /** Evaluate `IS NULL` / `IS NOT NULL` directly over RLE runs of the `.null` stream. */
@@ -1942,7 +2091,8 @@ impl ColumnReader<'_> {
         width: usize,
         nullable: bool,
         col_pos: usize,
-        expr: &EvalExpr,
+        expr: Option<&EvalExpr>,
+        rank_filter: Option<EncodedRankFilter<'_>>,
         selection: &RowSelection,
         block_schema: &Arc<ColumnBlockSchema>,
     ) -> Result<Option<RowSelection>> {
@@ -2021,7 +2171,7 @@ impl ColumnReader<'_> {
         } else {
             tiny.read_streams(run_count, &mut [live_bytes.as_slice()])?;
         }
-        let run_matches = eval_tiny_column(expr, col_pos, block_schema, tiny)?;
+        let run_matches = eval_tiny_filters(expr, rank_filter, col_pos, block_schema, tiny)?;
         self.streams[stream_idx].note_progression_decoded(
             block_offset,
             header.block_len() as u64,
@@ -2058,7 +2208,8 @@ impl ColumnReader<'_> {
         nullable: bool,
         null_state: NullStreamState,
         col_pos: usize,
-        expr: &EvalExpr,
+        expr: Option<&EvalExpr>,
+        rank_filter: Option<EncodedRankFilter<'_>>,
         selection: &RowSelection,
         block_schema: &Arc<ColumnBlockSchema>,
     ) -> Result<Option<RowSelection>> {
@@ -2105,25 +2256,50 @@ impl ColumnReader<'_> {
                     };
 
                 let dict_count = decoded.offsets.len() - 1;
-                let mut live_seen = vec![false; dict_count];
                 let mut has_live_null = false;
-                for pos in 0..total {
-                    let g_row = selection.source_row(pos);
-                    if null_flags.as_ref().is_some_and(|flags| flags[g_row] != 0) {
-                        has_live_null = true;
-                        continue;
-                    }
-                    let code = match &decoded.codes {
-                        DictCodes::U8(cs) => cs[row_range.start + g_row] as usize,
-                        DictCodes::U16(cs) => cs[row_range.start + g_row] as usize,
-                    };
-                    live_seen[code] = true;
-                }
-
                 let mut live_ids = Vec::new();
-                for (id, &used) in live_seen.iter().enumerate() {
-                    if used {
-                        live_ids.push(id);
+                if null_flags.is_none()
+                    && dict_count <= 256
+                    && let DictCodes::U8(cs) = &decoded.codes
+                {
+                    let mut live_seen = [false; 256];
+                    match selection.contiguous(&cs[row_range.clone()]) {
+                        Some(slice) => {
+                            for &code in slice {
+                                live_seen[code as usize] = true;
+                            }
+                        }
+                        None => {
+                            for pos in 0..total {
+                                live_seen
+                                    [cs[row_range.start + selection.source_row(pos)] as usize] =
+                                    true;
+                            }
+                        }
+                    }
+                    for (id, &used) in live_seen[..dict_count].iter().enumerate() {
+                        if used {
+                            live_ids.push(id);
+                        }
+                    }
+                } else {
+                    let mut live_seen = vec![false; dict_count];
+                    for pos in 0..total {
+                        let g_row = selection.source_row(pos);
+                        if null_flags.as_ref().is_some_and(|flags| flags[g_row] != 0) {
+                            has_live_null = true;
+                            continue;
+                        }
+                        let code = match &decoded.codes {
+                            DictCodes::U8(cs) => cs[row_range.start + g_row] as usize,
+                            DictCodes::U16(cs) => cs[row_range.start + g_row] as usize,
+                        };
+                        live_seen[code] = true;
+                    }
+                    for (id, &used) in live_seen.iter().enumerate() {
+                        if used {
+                            live_ids.push(id);
+                        }
                     }
                 }
                 let probe_rows = live_ids.len() + usize::from(has_live_null);
@@ -2144,7 +2320,8 @@ impl ColumnReader<'_> {
                 if has_live_null {
                     tiny.push(Value::Null)?;
                 }
-                let probe_matches = eval_tiny_column(expr, col_pos, block_schema, tiny)?;
+                let probe_matches =
+                    eval_tiny_filters(expr, rank_filter, col_pos, block_schema, tiny)?;
                 self.streams[stream_idx].note_progression_decoded(
                     block_offset,
                     header.block_len() as u64,
@@ -2170,19 +2347,30 @@ impl ColumnReader<'_> {
                 }
 
                 let mut out = Vec::new();
-                for pos in 0..total {
-                    let g_row = selection.source_row(pos);
-                    let hit = if null_flags.as_ref().is_some_and(|flags| flags[g_row] != 0) {
-                        null_matches
-                    } else {
-                        let code = match &decoded.codes {
-                            DictCodes::U8(cs) => cs[row_range.start + g_row] as usize,
-                            DictCodes::U16(cs) => cs[row_range.start + g_row] as usize,
+                if null_flags.is_none()
+                    && let DictCodes::U8(cs) = &decoded.codes
+                    && let Some(slice) = selection.contiguous(&cs[row_range.clone()])
+                {
+                    for (pos, &code) in slice.iter().enumerate() {
+                        if dict_match[code as usize] {
+                            out.push(pos as u32);
+                        }
+                    }
+                } else {
+                    for pos in 0..total {
+                        let g_row = selection.source_row(pos);
+                        let hit = if null_flags.as_ref().is_some_and(|flags| flags[g_row] != 0) {
+                            null_matches
+                        } else {
+                            let code = match &decoded.codes {
+                                DictCodes::U8(cs) => cs[row_range.start + g_row] as usize,
+                                DictCodes::U16(cs) => cs[row_range.start + g_row] as usize,
+                            };
+                            dict_match[code]
                         };
-                        dict_match[code]
-                    };
-                    if hit {
-                        out.push(pos as u32);
+                        if hit {
+                            out.push(pos as u32);
+                        }
                     }
                 }
                 Ok(Some(if out.len() == total {
@@ -2192,6 +2380,12 @@ impl ColumnReader<'_> {
                 }))
             }
             StringSubMode::Fsst | StringSubMode::Split => {
+                if rank_filter.is_some() {
+                    return Ok(None);
+                }
+                let Some(expr) = expr else {
+                    return Ok(None);
+                };
                 let Some(filter) = extract_binary_string_length_filter(expr, col_pos) else {
                     return Ok(None);
                 };
@@ -3314,11 +3508,39 @@ fn eval_tiny_column(
     block_schema: &Arc<ColumnBlockSchema>,
     tiny: ColumnBuffer,
 ) -> Result<RowSelection> {
+    eval_tiny_filters(Some(expr), None, col_pos, block_schema, tiny)
+}
+
+/**
+ * Evaluate an optional `RankSelection` leading-key filter followed by an optional single-column
+ * `PREWHERE` predicate on a compact `ColumnBuffer` of unique/live probe values.
+ */
+fn eval_tiny_filters(
+    expr: Option<&EvalExpr>,
+    rank_filter: Option<EncodedRankFilter<'_>>,
+    col_pos: usize,
+    block_schema: &Arc<ColumnBlockSchema>,
+    tiny: ColumnBuffer,
+) -> Result<RowSelection> {
     let rows = tiny.len();
-    let mut columns = vec![None; block_schema.len()];
-    columns[col_pos] = Some(Column::new(Arc::new(tiny)));
-    let block = ColumnBlock::new(Arc::clone(block_schema), columns, rows)?;
-    coordinator_expr::eval_block_prewhere_selection(expr, &block)
+    let tiny_arc = Arc::new(tiny);
+    let mut selection = RowSelection::All;
+    if let Some(rf) = rank_filter {
+        let col = Column::new(Arc::clone(&tiny_arc));
+        selection = rf(&col)?;
+        if selection.len(rows) == 0 {
+            return Ok(selection);
+        }
+    }
+    if let Some(expr) = expr {
+        let sel_rows = selection.len(rows);
+        let mut columns = vec![None; block_schema.len()];
+        columns[col_pos] = Some(Column::new(tiny_arc).selected(selection.clone()));
+        let block = ColumnBlock::new(Arc::clone(block_schema), columns, sel_rows)?;
+        let matching = coordinator_expr::eval_block_prewhere_selection(expr, &block)?;
+        selection = selection.select(&matching, rows);
+    }
+    Ok(selection)
 }
 
 /** Match `col IS NULL` (`Some(true)`) or `col IS NOT NULL` (`Some(false)`). */

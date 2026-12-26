@@ -6,7 +6,7 @@
  * - `RIGHT SEMI JOIN` and `RIGHT ANTI JOIN` (equijoin, composite keys, NULLs, residual ON, empty sides)
  * - Window `EXCLUDE {CURRENT ROW | GROUP | TIES | NO OTHERS}`, `IGNORE NULLS` / `RESPECT NULLS`, negative `lag`/`lead` offsets
  * - Bitwise operators `&`, `|`, `^`, `~`, `<<`, `>>` (precedence, NULLs, wide integers, coexistence with JSON `.^`)
- * - Column-level `COLLATE 'locale'` (`CREATE TABLE`, `SHOW CREATE TABLE`, `CHANGE TABLE MODIFY COLUMN`, `system.column_catalog`, inheritance in `=`, `<`, `BETWEEN`, `IN`, `CASE`, `ORDER BY`, `GROUP BY`, `DISTINCT`, `DISTINCT ON`, `LIMIT BY`, `JOIN`, `UNION DISTINCT`, conflict/type/locale errors, persistence across reopen)
+ * - Column-level `COLLATE 'locale'` (`CREATE TABLE`, `SHOW CREATE TABLE`, `ALTER TABLE MODIFY COLUMN`, `system.column_catalog`, inheritance in `=`, `<`, `BETWEEN`, `IN`, `CASE`, `ORDER BY`, `GROUP BY`, `DISTINCT`, `DISTINCT ON`, `LIMIT BY`, `JOIN`, `UNION DISTINCT`, conflict/type/locale errors, persistence across reopen)
  * - `WITH RECURSIVE ... UNION DISTINCT` (cycles, diamond DAG, seed deduplication, multi-column keys)
  */
 
@@ -882,8 +882,8 @@ fn column_level_collate_inheritance_catalog_alter_and_persistence() {
             ErrorCode::UnsupportedCollationLocale,
         );
 
-        // CHANGE TABLE MODIFY COLUMN updates the column's collation.
-        db.execute("CHANGE TABLE de_words MODIFY COLUMN w COLLATE 'en-u-ks-level1'")
+        // ALTER TABLE MODIFY COLUMN updates the column's collation.
+        db.execute("ALTER TABLE de_words MODIFY COLUMN w COLLATE 'en-u-ks-level1'")
             .unwrap();
         assert_eq!(
             query_rows(

@@ -1734,7 +1734,7 @@ fn distributed_format_options(
             Statement::Select(select) => &select.settings,
             _ => &[],
         },
-        Statement::ChangeTable(alter) => &alter.settings,
+        Statement::AlterTable(alter) => &alter.settings,
         Statement::Update(update) => &update.settings,
         Statement::Delete(delete) => &delete.settings,
         Statement::Merge(merge) => &merge.settings,

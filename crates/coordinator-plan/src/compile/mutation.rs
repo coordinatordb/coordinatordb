@@ -16,7 +16,7 @@ use coordinator_catalog::ColumnDef;
 use coordinator_catalog::TableDef;
 use coordinator_expr::EvalExpr;
 use coordinator_functions::FunctionRegistry;
-use coordinator_sql::{ChangeCommand, Expr, Literal, NumberValue, format_expr};
+use coordinator_sql::{AlterCommand, Expr, Literal, NumberValue, format_expr};
 use coordinator_types::{DatabaseId, Error, ErrorCode, Result};
 
 use crate::access::{KeyTerm, SeqScan};
@@ -122,21 +122,21 @@ pub(crate) fn compile_mutation_commands(
     ctx: &mut PlanCtx,
     db: DatabaseId,
     def: &TableDef,
-    commands: &[ChangeCommand],
+    commands: &[AlterCommand],
 ) -> Result<Vec<MutationCommandPlan>> {
     let sources = [Source::base_table(def.name.clone(), def, db, 0)];
     let scope = Scope::new(&sources);
     let mut out = Vec::with_capacity(commands.len());
     for command in commands {
         out.push(match command {
-            ChangeCommand::Delete { selection } => {
+            AlterCommand::Delete { selection } => {
                 let predicate = bind_predicate(&scope, ctx, db, def, selection)?;
                 MutationCommandPlan::Delete {
                     predicate,
                     lightweight: false,
                 }
             }
-            ChangeCommand::Update {
+            AlterCommand::Update {
                 assignments,
                 selection,
                 lightweight,

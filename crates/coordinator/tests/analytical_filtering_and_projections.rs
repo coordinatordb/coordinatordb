@@ -685,7 +685,7 @@ fn sample_by_catalog_granule_pruning_offsets_and_persistence() {
             "expected SAMPLE BY id in SHOW CREATE TABLE:\n{ddl}"
         );
 
-        // CHANGE TABLE DROP COLUMN refuses dropping a column referenced only by SAMPLE BY,
+        // ALTER TABLE DROP COLUMN refuses dropping a column referenced only by SAMPLE BY,
         // while RENAME COLUMN rewrites the SAMPLE BY expression cleanly.
         db.execute(
             "CREATE TABLE sample_only_dep (k UInt64, s UInt32) \
@@ -693,10 +693,10 @@ fn sample_by_catalog_granule_pruning_offsets_and_persistence() {
         )
         .unwrap();
         let drop_err = db
-            .execute("CHANGE TABLE sample_only_dep DROP COLUMN s")
+            .execute("ALTER TABLE sample_only_dep DROP COLUMN s")
             .unwrap_err();
         assert_eq!(drop_err.error_code(), ErrorCode::DependentObjectsExist);
-        db.execute("CHANGE TABLE sample_only_dep RENAME COLUMN s TO s_renamed")
+        db.execute("ALTER TABLE sample_only_dep RENAME COLUMN s TO s_renamed")
             .unwrap();
         let renamed_sample = query_rows(
             &mut db,

@@ -79,7 +79,7 @@ fn create_index_and_realize_cover_existing_rows() {
             "CREATE TABLE existing(id UInt64, content String) ENGINE = MergeColumns ORDER BY id SETTINGS index_step = 1",
             "INSERT INTO existing VALUES (1, 'first document'), (2, 'second document')",
             "CREATE INDEX existing_content ON existing(content) TYPE full_text('simple') GRANULARITY 1",
-            "CHANGE TABLE existing REALIZE INDEX existing_content",
+            "ALTER TABLE existing REALIZE INDEX existing_content",
         ],
     );
     assert_eq!(
@@ -96,7 +96,7 @@ fn deleted_parts_fall_back_without_returning_deleted_matches() {
     let mut db = database();
     run(
         &mut db,
-        &["CHANGE TABLE documents DELETE WHERE id = 1 SETTINGS wait_for_mutations = 1"],
+        &["ALTER TABLE documents DELETE WHERE id = 1 SETTINGS wait_for_mutations = 1"],
     );
     assert_eq!(
         ids(
@@ -159,7 +159,7 @@ fn realize_full_text_index_after_lightweight_delete_keeps_physical_rows() {
             "INSERT INTO docs VALUES (1, 'deleted alpha'), (2, 'kept beta'), (3, 'kept rust database')",
             "DELETE FROM docs WHERE id = 1",
             "CREATE INDEX docs_content ON docs(content) TYPE full_text('simple') GRANULARITY 1",
-            "CHANGE TABLE docs REALIZE INDEX docs_content SETTINGS wait_for_mutations = 2",
+            "ALTER TABLE docs REALIZE INDEX docs_content SETTINGS wait_for_mutations = 2",
         ],
     );
     assert_eq!(

@@ -96,8 +96,8 @@ fn temporary_table_mutations_are_synchronous() {
         &mut db,
         "CREATE TEMPORARY TABLE t(a Int64, b String); INSERT INTO t VALUES (1, 'a'), (2, 'b')",
     );
-    exec(&mut db, "CHANGE TABLE t UPDATE b = 'changed' WHERE a = 1");
-    exec(&mut db, "CHANGE TABLE t DELETE WHERE a = 2");
+    exec(&mut db, "ALTER TABLE t UPDATE b = 'changed' WHERE a = 1");
+    exec(&mut db, "ALTER TABLE t DELETE WHERE a = 2");
     assert_rows(&mut db, "SELECT * FROM t", &[vec![int(1), text("changed")]]);
 }
 

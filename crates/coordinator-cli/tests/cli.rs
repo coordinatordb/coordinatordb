@@ -2065,7 +2065,7 @@ fn clients_share_and_restore_the_rows_of_a_memory_table() {
     assert_eq!(
         query(
             &mut second,
-            "CHANGE TABLE m DELETE WHERE x = 1; CHANGE TABLE m UPDATE x = 20 WHERE 1"
+            "ALTER TABLE m DELETE WHERE x = 1; ALTER TABLE m UPDATE x = 20 WHERE 1"
         )
         .0,
         0
@@ -2092,16 +2092,16 @@ fn client_mutations_and_column_alters_survive_a_server_restart() {
     let output = server.client(
         "CREATE TABLE t(k Int64, v String) ENGINE = MergeColumns ORDER BY k;\n\
          INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c');\n\
-         CHANGE TABLE t ADD COLUMN n Int64 DEFAULT k * 10;\n\
-         CHANGE TABLE t UPDATE v = 'u' WHERE k = 2 SETTINGS wait_for_mutations = 2;\n\
+         ALTER TABLE t ADD COLUMN n Int64 DEFAULT k * 10;\n\
+         ALTER TABLE t UPDATE v = 'u' WHERE k = 2 SETTINGS wait_for_mutations = 2;\n\
          DELETE FROM t WHERE k = 1;\n\
-         CHANGE TABLE t RENAME COLUMN v TO label, MODIFY COLUMN n String;\n\
+         ALTER TABLE t RENAME COLUMN v TO label, MODIFY COLUMN n String;\n\
          SELECT k, label, n FROM t ORDER BY k;\n\
          SELECT count() AS pending FROM system.table_changes WHERE table_name = 't' AND is_complete = 0;\n\
          CREATE TABLE m(k Int64, v String) ENGINE = Memory;\n\
          INSERT INTO m VALUES (1, 'a'), (2, 'b');\n\
-         CHANGE TABLE m UPDATE v = 'u' WHERE k = 2;\n\
-         CHANGE TABLE m DELETE WHERE k = 1;\n\
+         ALTER TABLE m UPDATE v = 'u' WHERE k = 2;\n\
+         ALTER TABLE m DELETE WHERE k = 1;\n\
          SELECT k, v FROM m;\n",
     );
     assert!(output.status.success(), "{output:?}");
@@ -7722,7 +7722,7 @@ fn server_introspection_functions_work_over_http_and_native_tcp() {
     assert_eq!(first_cols[3], "1");
     assert_eq!(first_cols[0], lines[1]);
 
-    // UPDATE and CHANGE TABLE ... UPDATE preserve authenticated current_user() and connection_id().
+    // UPDATE and ALTER TABLE ... UPDATE preserve authenticated current_user() and connection_id().
     assert_eq!(
         http_with_body(
             &server.http_address,
@@ -7751,7 +7751,7 @@ fn server_introspection_functions_work_over_http_and_native_tcp() {
             "POST",
             "/",
             alice,
-            b"CHANGE TABLE audit_introspection UPDATE u = current_user(), cid = connection_id() WHERE id = 1",
+            b"ALTER TABLE audit_introspection UPDATE u = current_user(), cid = connection_id() WHERE id = 1",
         )
         .status,
         200

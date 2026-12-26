@@ -106,9 +106,9 @@ fn memory_full_scan_count_matches_across_sizes() {
 
 fn assert_deletes_leave_350(mut db: Connection) {
     fill(&mut db, 500, &wide_pad());
-    db.execute("CHANGE TABLE t DELETE WHERE id BETWEEN 100 AND 199")
+    db.execute("ALTER TABLE t DELETE WHERE id BETWEEN 100 AND 199")
         .unwrap();
-    db.execute("CHANGE TABLE t DELETE WHERE id > 450").unwrap();
+    db.execute("ALTER TABLE t DELETE WHERE id > 450").unwrap();
     let survivors = 500 - 100 - 50;
     let fast = count_of(&mut db, "SELECT count(*) FROM t");
     let materialized = rowcount(&mut db, "SELECT id FROM t");

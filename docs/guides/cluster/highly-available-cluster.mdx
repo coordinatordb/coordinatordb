@@ -171,7 +171,7 @@ SELECT gtx_id, state, mode, participants, dirty_participants
 FROM system.distributed_transactions;
 ```
 
-Permanent schema changes (`CREATE`, `CHANGE`, `DROP`) cannot run inside `BEGIN ... COMMIT` on a cluster; execute DDL as standalone statements.
+Permanent schema changes (`CREATE`, `ALTER`, `DROP`) cannot run inside `BEGIN ... COMMIT` on a cluster; execute DDL as standalone statements.
 
 ## 6. Grow the Cluster and Perform Planned Failover
 

@@ -209,7 +209,7 @@ impl StorageEngine for MergeColumnsEngine {
     }
 
     /**
-     * Check the settings `CHANGE TABLE ... MODIFY SETTING` gives the table, as
+     * Check the settings `ALTER TABLE ... MODIFY SETTING` gives the table, as
      * `MergeTreeData::checkAlterIsPossible` of the engine does: every setting may change
      * but `index_step`, which fixes the granules of the parts already written. It
      * may be given only with the value the clause already names; giving it to a table
@@ -284,7 +284,7 @@ impl StorageEngine for MergeColumnsEngine {
      * detaches the parts it damaged ([`parts`]). A table whose directory makes no sense, or
      * with more broken parts than its settings allow, is left as it is: that damage is not a
      * crash's to repair, and every statement that loads the table reports it while the rest of
-     * the database stays usable, `CHANGE TABLE ... MODIFY SETTING` of that table included.
+     * the database stays usable, `ALTER TABLE ... MODIFY SETTING` of that table included.
      *
      * # Errors
      *

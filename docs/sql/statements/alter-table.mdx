@@ -1,14 +1,12 @@
 ---
-title: "CHANGE TABLE Statement"
+title: "ALTER TABLE Statement"
 description: "Add, rename, modify, or drop columns, indexes, TTL rules, and settings on an existing table."
 language: en
 navigation:
-  label: "CHANGE TABLE"
+  label: "ALTER TABLE"
 ---
 
-# CHANGE TABLE Statement
-
-> CoordinatorDB uses `CHANGE TABLE` instead of `ALTER TABLE`.
+# ALTER TABLE Statement
 
 ## Examples
 
@@ -23,7 +21,7 @@ CREATE TABLE items (
 Add and rename columns in one statement:
 
 ```sql
-CHANGE TABLE items
+ALTER TABLE items
     ADD COLUMN IF NOT EXISTS in_stock Bool DEFAULT true,
     RENAME COLUMN name TO title;
 ```
@@ -31,64 +29,64 @@ CHANGE TABLE items
 Change a column's type or default:
 
 ```sql
-CHANGE TABLE items
+ALTER TABLE items
     MODIFY COLUMN title String DEFAULT '';
 ```
 
 Drop a column:
 
 ```sql
-CHANGE TABLE items
+ALTER TABLE items
     DROP COLUMN IF EXISTS in_stock;
 ```
 
 Add, build, clear, or drop an index on a `MergeColumns` table:
 
 ```sql
-CHANGE TABLE items ADD INDEX IF NOT EXISTS idx_price price TYPE minmax;
-CHANGE TABLE items REALIZE INDEX idx_price SETTINGS wait_for_mutations = 2;
-CHANGE TABLE items CLEAR INDEX IF EXISTS idx_price;
-CHANGE TABLE items DROP INDEX IF EXISTS idx_price;
+ALTER TABLE items ADD INDEX IF NOT EXISTS idx_price price TYPE minmax;
+ALTER TABLE items REALIZE INDEX idx_price SETTINGS wait_for_mutations = 2;
+ALTER TABLE items CLEAR INDEX IF EXISTS idx_price;
+ALTER TABLE items DROP INDEX IF EXISTS idx_price;
 ```
 
 Add, backfill, or drop a projection on a `MergeColumns` table:
 
 ```sql
-CHANGE TABLE items ADD PROJECTION IF NOT EXISTS by_price (SELECT * ORDER BY price, id);
-CHANGE TABLE items REALIZE PROJECTION by_price SETTINGS wait_for_mutations = 2;
-CHANGE TABLE items DROP PROJECTION IF EXISTS by_price;
+ALTER TABLE items ADD PROJECTION IF NOT EXISTS by_price (SELECT * ORDER BY price, id);
+ALTER TABLE items REALIZE PROJECTION by_price SETTINGS wait_for_mutations = 2;
+ALTER TABLE items DROP PROJECTION IF EXISTS by_price;
 ```
 
 Manage table and column TTL rules:
 
 ```sql
-CHANGE TABLE items MODIFY TTL created_at + INTERVAL 90 DAY DELETE;
-CHANGE TABLE items REALIZE TTL SETTINGS wait_for_mutations = 2;
-CHANGE TABLE items REMOVE TTL;
-CHANGE TABLE items MODIFY COLUMN IF EXISTS notes REMOVE TTL;
+ALTER TABLE items MODIFY TTL created_at + INTERVAL 90 DAY DELETE;
+ALTER TABLE items REALIZE TTL SETTINGS wait_for_mutations = 2;
+ALTER TABLE items REMOVE TTL;
+ALTER TABLE items MODIFY COLUMN IF EXISTS notes REMOVE TTL;
 ```
 
 Manage partitions on a partitioned `MergeColumns` table (see [Partitioning](../partitioning.mdx)):
 
 ```sql
-CHANGE TABLE events DROP PARTITION 202601;
-CHANGE TABLE events DETACH PARTITION 202602;
-CHANGE TABLE events ATTACH PARTITION 202602;
-CHANGE TABLE events ATTACH PART '202602_1_1_0';
-CHANGE TABLE events MOVE PARTITION 202603 TO DISK 'cold';
+ALTER TABLE events DROP PARTITION 202601;
+ALTER TABLE events DETACH PARTITION 202602;
+ALTER TABLE events ATTACH PARTITION 202602;
+ALTER TABLE events ATTACH PART '202602_1_1_0';
+ALTER TABLE events MOVE PARTITION 202603 TO DISK 'cold';
 ```
 
 Run a lightweight patch update (`LIGHTWEIGHT UPDATE`) or update a table setting:
 
 ```sql
-CHANGE TABLE items LIGHTWEIGHT UPDATE price = price + 10 WHERE id = 1;
-CHANGE TABLE items MODIFY SETTING old_parts_retention = 120;
+ALTER TABLE items LIGHTWEIGHT UPDATE price = price + 10 WHERE id = 1;
+ALTER TABLE items MODIFY SETTING old_parts_retention = 120;
 ```
 
 ## Syntax
 
 ```sql
-CHANGE TABLE [database.]table_name
+ALTER TABLE [database.]table_name
     command [, command ...]
 [SETTINGS setting_name = value [, ...]];
 ```

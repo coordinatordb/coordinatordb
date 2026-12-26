@@ -94,7 +94,7 @@ LIMIT 4;
 | Table | Purpose |
 | --- | --- |
 | `system.data_parts` | Active and inactive `MergeColumns` disk parts, row counts, byte sizes, and marks. |
-| `system.table_changes` | Pending, running, finished, and failed `CHANGE TABLE` mutations. |
+| `system.table_changes` | Pending, running, finished, and failed `ALTER TABLE` mutations. |
 | `system.storage_cache` | Local block cache and remote S3 / Cloudflare R2 I/O counters (`hits`, `misses`, `evictions`, `remote_get_*`, `remote_put_*`). |
 | `system.storage_connections` | Named external S3 / R2 connections from `<connections>` in `config.xml` (secrets are never exposed). |
 | `system.storage_targets` | Configured local and remote object-storage (`S3`, `R2`) disks, paths/URIs, cache directories, and capacity. |
@@ -120,6 +120,6 @@ LIMIT 4;
 ## Notes
 
 - Both `system` and every `system.*` table name are **lowercase and case-sensitive** (`system.table_catalog`, not `SYSTEM.TABLE_CATALOG`).
-- All virtual system tables are read-only; `system.client_history` and `system.query_log` are persistent `MergeColumns` log tables that support `TRUNCATE`, `DROP`, `OPTIMIZE`, `CHANGE TABLE ... MODIFY TTL`, and `SYSTEM FLUSH LOGS`.
+- All virtual system tables are read-only; `system.client_history` and `system.query_log` are persistent `MergeColumns` log tables that support `TRUNCATE`, `DROP`, `OPTIMIZE`, `ALTER TABLE ... MODIFY TTL`, and `SYSTEM FLUSH LOGS`.
 - Filter by `database_name` and `table_name` (or `object_name`) when querying catalog or part tables so CoordinatorDB only inspects matching tables.
 - For quick schema checks, you can also use [`SHOW`](../statements/show.mdx) and [`DESCRIBE`](../statements/describe.mdx).

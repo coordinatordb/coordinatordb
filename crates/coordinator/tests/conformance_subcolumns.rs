@@ -301,14 +301,14 @@ fn subcolumns_work_in_dml_and_ddl() {
     table(&mut db);
     exec(
         &mut db,
-        "CHANGE TABLE sc UPDATE s = 'upd' WHERE t.y.null = 1",
+        "ALTER TABLE sc UPDATE s = 'upd' WHERE t.y.null = 1",
     );
     assert_rows(
         &mut db,
         "SELECT id, s FROM sc ORDER BY id",
         &[vec![int(1), text("abc")], vec![int(2), text("upd")]],
     );
-    exec(&mut db, "CHANGE TABLE sc DELETE WHERE v.UInt8 = 9");
+    exec(&mut db, "ALTER TABLE sc DELETE WHERE v.UInt8 = 9");
     assert_rows(&mut db, "SELECT count() FROM sc", &[vec![int(1)]]);
 
     exec(

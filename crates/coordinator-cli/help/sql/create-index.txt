@@ -1,6 +1,6 @@
 name: CREATE INDEX
 summary: declare a data skipping index on MergeColumns blocks
-see-also: CREATE TABLE, CHANGE TABLE, DROP
+see-also: CREATE TABLE, ALTER TABLE, DROP
 
 SYNOPSIS
        CREATE INDEX [IF NOT EXISTS] name ON [database.]table (expression)
@@ -53,7 +53,7 @@ DESCRIPTION
 
 EXAMPLES
        CREATE INDEX events_message ON events(lower(message)) TYPE bloom_filter;
-       CHANGE TABLE events REALIZE INDEX events_message;
+       ALTER TABLE events REALIZE INDEX events_message;
        CREATE INDEX documents_content ON documents(content)
            TYPE full_text('simple');
        SELECT id FROM documents

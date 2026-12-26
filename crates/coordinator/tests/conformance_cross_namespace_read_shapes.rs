@@ -14,7 +14,7 @@ fn delete_other_database_where_in_subquery_reads_main() {
 
     exec(
         &mut db,
-        "CHANGE TABLE aux.u DELETE WHERE x IN (SELECT a FROM default.t)",
+        "ALTER TABLE aux.u DELETE WHERE x IN (SELECT a FROM default.t)",
     );
 
     assert_rows(&mut db, "SELECT x FROM aux.u", &[vec![int(4)]]);
@@ -37,7 +37,7 @@ fn delete_main_where_in_subquery_reads_other_database() {
 
     exec(
         &mut db,
-        "CHANGE TABLE default.t DELETE WHERE a IN (SELECT x FROM aux.u)",
+        "ALTER TABLE default.t DELETE WHERE a IN (SELECT x FROM aux.u)",
     );
 
     assert_rows(&mut db, "SELECT a FROM default.t", &[vec![int(1)]]);
@@ -62,7 +62,7 @@ fn delete_qualified_main_source_not_shadowed_by_temp() {
 
     exec(
         &mut db,
-        "CHANGE TABLE aux.u DELETE WHERE x IN (SELECT a FROM default.t)",
+        "ALTER TABLE aux.u DELETE WHERE x IN (SELECT a FROM default.t)",
     );
 
     assert_rows(&mut db, "SELECT x FROM aux.u", &[vec![int(4)]]);

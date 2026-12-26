@@ -128,7 +128,7 @@ fn race(
         let alter = scope.spawn(|| {
             let mut db = open(path, registry);
             run(&mut db, "USE first_db");
-            run(&mut db, "CHANGE TABLE target RENAME COLUMN v TO w");
+            run(&mut db, "ALTER TABLE target RENAME COLUMN v TO w");
         });
         prepared
             .recv_timeout(WAIT)
@@ -153,7 +153,7 @@ fn a_reprepared_column_change_keeps_the_concurrent_definition_and_other_database
     race(&dir.0, &registry, &gate, |other| {
         run(
             other,
-            "CHANGE TABLE first_db.target ADD COLUMN extra UInt64 DEFAULT 7",
+            "ALTER TABLE first_db.target ADD COLUMN extra UInt64 DEFAULT 7",
         );
     });
     assert_eq!(uuid(&mut db, "first_db", "target"), first);

@@ -294,14 +294,14 @@ fn modify_setting_changes_every_setting_but_the_granularity() {
     run(
         &mut db,
         &[
-            "CHANGE TABLE t MODIFY SETTING part_limit = 3",
+            "ALTER TABLE t MODIFY SETTING part_limit = 3",
             "INSERT INTO t VALUES (2)",
         ],
     );
 
-    run(&mut db, &["CHANGE TABLE t MODIFY SETTING index_step = 2"]);
+    run(&mut db, &["ALTER TABLE t MODIFY SETTING index_step = 2"]);
     let err = db
-        .execute("CHANGE TABLE t MODIFY SETTING index_step = 3")
+        .execute("ALTER TABLE t MODIFY SETTING index_step = 3")
         .expect_err("readonly");
     assert_eq!(err.error_code(), ErrorCode::ReadonlySetting);
     assert_eq!(
@@ -309,7 +309,7 @@ fn modify_setting_changes_every_setting_but_the_granularity() {
         "setting index_step of table engine MergeColumns is readonly: t"
     );
     let err = db
-        .execute("CHANGE TABLE t MODIFY SETTING part_limit = 5, index_step = 4")
+        .execute("ALTER TABLE t MODIFY SETTING part_limit = 5, index_step = 4")
         .expect_err("readonly");
     assert_eq!(err.error_code(), ErrorCode::ReadonlySetting);
 
@@ -318,11 +318,11 @@ fn modify_setting_changes_every_setting_but_the_granularity() {
         &["CREATE TABLE u(a Int64) ENGINE = MergeColumns ORDER BY a"],
     );
     let err = db
-        .execute("CHANGE TABLE u MODIFY SETTING index_step = 4096")
+        .execute("ALTER TABLE u MODIFY SETTING index_step = 4096")
         .expect_err("readonly");
     assert_eq!(err.error_code(), ErrorCode::ReadonlySetting);
     let err = db
-        .execute("CHANGE TABLE u MODIFY SETTING max_merge_parts = 1")
+        .execute("ALTER TABLE u MODIFY SETTING max_merge_parts = 1")
         .expect_err("invalid");
     assert_eq!(err.error_code(), ErrorCode::InvalidSettingValue);
     let kept = "MergeColumns ORDER BY a \
@@ -382,10 +382,7 @@ fn a_failed_modify_setting_leaves_the_table_its_settings() {
     for statement in two_parts("kept") {
         run(&mut db, &[&statement]);
     }
-    run(
-        &mut db,
-        &["CHANGE TABLE kept MODIFY SETTING part_limit = 2"],
-    );
+    run(&mut db, &["ALTER TABLE kept MODIFY SETTING part_limit = 2"]);
     let err = db
         .execute("INSERT INTO kept VALUES (3)")
         .expect_err("two parts at most");
@@ -396,7 +393,7 @@ fn a_failed_modify_setting_leaves_the_table_its_settings() {
         run(&mut db, &[&statement]);
     }
     let err = db
-        .execute("CHANGE TABLE undone MODIFY SETTING part_limit = 2, max_merge_parts = 1")
+        .execute("ALTER TABLE undone MODIFY SETTING part_limit = 2, max_merge_parts = 1")
         .expect_err("invalid");
     assert_eq!(err.error_code(), ErrorCode::InvalidSettingValue);
     run(&mut db, &["INSERT INTO undone VALUES (3)"]);
@@ -425,9 +422,9 @@ fn skipping_index_preserves_results_through_update_clear_and_rebuild() {
 
     run(&mut db, &["UPDATE events SET status = 'paid' WHERE id = 1"]);
     assert_eq!(rows(&mut db, query), ["1", "3", "4"]);
-    run(&mut db, &["CHANGE TABLE events CLEAR INDEX by_status"]);
+    run(&mut db, &["ALTER TABLE events CLEAR INDEX by_status"]);
     assert_eq!(rows(&mut db, query), ["1", "3", "4"]);
-    run(&mut db, &["CHANGE TABLE events REALIZE INDEX by_status"]);
+    run(&mut db, &["ALTER TABLE events REALIZE INDEX by_status"]);
     assert_eq!(rows(&mut db, query), ["1", "3", "4"]);
     assert!(
         rows(&mut db, &explain)
@@ -447,7 +444,7 @@ fn added_index_builds_on_existing_parts_and_survives_restart() {
             "CREATE TABLE t(id UInt64, amount UInt64) ENGINE = MergeColumns ORDER BY id SETTINGS index_step = 1",
             "INSERT INTO t VALUES (1, 2), (2, 3), (3, 100), (4, 101)",
             "CREATE INDEX amount_range ON t (amount) TYPE minmax GRANULARITY 2",
-            "CHANGE TABLE t REALIZE INDEX amount_range",
+            "ALTER TABLE t REALIZE INDEX amount_range",
         ],
     );
     drop(db);
@@ -500,7 +497,7 @@ fn index_ddl_persists_generations_and_tracks_column_changes() {
         &[
             "CREATE TABLE t(id UInt64, v Int32, tag String, INDEX v v TYPE minmax) ORDER BY id",
             "CREATE INDEX tags ON t(lower(t.tag)) TYPE bloom_filter(0.01) GRANULARITY 2",
-            "CHANGE TABLE t ADD INDEX exact_tag tag TYPE set(8)",
+            "ALTER TABLE t ADD INDEX exact_tag tag TYPE set(8)",
         ],
     );
     let initial = index_generations(&dir);
@@ -515,10 +512,10 @@ fn index_ddl_persists_generations_and_tracks_column_changes() {
     let public = rows(&mut db, "SHOW CREATE TABLE t");
     assert!(public[0].contains("GRANULARITY 2"));
     assert!(!public[0].contains(" UUID "));
-    let error = db.execute("CHANGE TABLE t DROP COLUMN tag").unwrap_err();
+    let error = db.execute("ALTER TABLE t DROP COLUMN tag").unwrap_err();
     assert_eq!(error.error_code(), ErrorCode::DependentObjectsExist);
     let error = db
-        .execute("CHANGE TABLE t MODIFY COLUMN tag UInt32")
+        .execute("ALTER TABLE t MODIFY COLUMN tag UInt32")
         .unwrap_err();
     assert!(error.message().contains("tags"));
     assert_eq!(index_generations(&dir), initial);
@@ -526,12 +523,12 @@ fn index_ddl_persists_generations_and_tracks_column_changes() {
     run(
         &mut db,
         &[
-            "CHANGE TABLE t RENAME COLUMN v TO value",
+            "ALTER TABLE t RENAME COLUMN v TO value",
             "CREATE INDEX IF NOT EXISTS tags ON t(lower(tag)) TYPE bloom_filter",
         ],
     );
     assert_eq!(index_generations(&dir), initial);
-    run(&mut db, &["CHANGE TABLE t MODIFY COLUMN value Int64"]);
+    run(&mut db, &["ALTER TABLE t MODIFY COLUMN value Int64"]);
     let changed = index_generations(&dir);
     assert_ne!(changed["v"], initial["v"]);
     assert_eq!(changed["tags"], initial["tags"]);
@@ -551,7 +548,7 @@ fn index_ddl_persists_generations_and_tracks_column_changes() {
     assert_ne!(index_generations(&dir)["tags"], initial["tags"]);
     run(
         &mut db,
-        &["CHANGE TABLE t DROP INDEX exact_tag, DROP INDEX tags, DROP COLUMN tag"],
+        &["ALTER TABLE t DROP INDEX exact_tag, DROP INDEX tags, DROP COLUMN tag"],
     );
     assert_eq!(index_generations(&dir).len(), 1);
 }
@@ -581,7 +578,7 @@ fn index_ddl_validates_expressions_and_kind_arguments() {
             ErrorCode::InvalidDefinition,
         ),
         (
-            "CHANGE TABLE t ADD INDEX i now() TYPE minmax",
+            "ALTER TABLE t ADD INDEX i now() TYPE minmax",
             ErrorCode::InvalidDefinition,
         ),
         (
@@ -603,9 +600,9 @@ fn a_materialized_index_tracks_defaults_synthesized_for_old_rows() {
             "SET wait_for_mutations = 2",
             "CREATE TABLE t(id UInt64, b UInt64) ENGINE = MergeColumns ORDER BY id SETTINGS index_step = 1",
             "INSERT INTO t VALUES (1, 10), (2, 20)",
-            "CHANGE TABLE t ADD COLUMN c UInt64 DEFAULT b + 1",
-            "CHANGE TABLE t ADD INDEX by_c c TYPE set(10)",
-            "CHANGE TABLE t REALIZE INDEX by_c",
+            "ALTER TABLE t ADD COLUMN c UInt64 DEFAULT b + 1",
+            "ALTER TABLE t ADD INDEX by_c c TYPE set(10)",
+            "ALTER TABLE t REALIZE INDEX by_c",
         ],
     );
     assert!(
@@ -619,7 +616,7 @@ fn a_materialized_index_tracks_defaults_synthesized_for_old_rows() {
 
     run(
         &mut db,
-        &["CHANGE TABLE t MODIFY COLUMN c UInt64 DEFAULT b + 2"],
+        &["ALTER TABLE t MODIFY COLUMN c UInt64 DEFAULT b + 2"],
     );
     assert_eq!(rows(&mut db, "SELECT id FROM t WHERE c = 22"), ["2"]);
 }

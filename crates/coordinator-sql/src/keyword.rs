@@ -20,6 +20,8 @@ pub enum Keyword {
     After,
     /** `ALL` */
     All,
+    /** `ALTER` */
+    Alter,
     /** `ALWAYS` */
     Always,
     /** `ANALYZE` */
@@ -52,8 +54,6 @@ pub enum Keyword {
     Case,
     /** `CAST` */
     Cast,
-    /** `CHANGE` */
-    Change,
     /** `CHECK` */
     Check,
     /** `COLLATE` */
@@ -374,6 +374,7 @@ impl Keyword {
             Add,
             After,
             All,
+            Alter,
             Always,
             Analyze,
             And,
@@ -390,7 +391,6 @@ impl Keyword {
             Cascade,
             Case,
             Cast,
-            Change,
             Check,
             Collate,
             Column,
@@ -551,6 +551,7 @@ impl Keyword {
             Add => "ADD",
             After => "AFTER",
             All => "ALL",
+            Alter => "ALTER",
             Always => "ALWAYS",
             Analyze => "ANALYZE",
             And => "AND",
@@ -567,7 +568,6 @@ impl Keyword {
             Cascade => "CASCADE",
             Case => "CASE",
             Cast => "CAST",
-            Change => "CHANGE",
             Check => "CHECK",
             Collate => "COLLATE",
             Column => "COLUMN",
@@ -766,6 +766,7 @@ impl Keyword {
             "ADD" => Add,
             "AFTER" => After,
             "ALL" => All,
+            "ALTER" => Alter,
             "ALWAYS" => Always,
             "ANALYZE" => Analyze,
             "AND" => And,
@@ -782,7 +783,6 @@ impl Keyword {
             "CASCADE" => Cascade,
             "CASE" => Case,
             "CAST" => Cast,
-            "CHANGE" => Change,
             "CHECK" => Check,
             "COLLATE" => Collate,
             "COLUMN" => Column,
@@ -964,7 +964,7 @@ impl Keyword {
      *
      * `TABLE` is not here either: a user column may be named `table`
      * (`SELECT table FROM inventory`), and the word only ever follows a
-     * statement keyword (`CREATE`, `DROP`, `CHANGE`, `OPTIMIZE`), which the parser reads
+     * statement keyword (`CREATE`, `DROP`, `ALTER`, `OPTIMIZE`), which the parser reads
      * as a keyword token before any name.
      */
     pub fn is_reserved(self) -> bool {
@@ -972,12 +972,12 @@ impl Keyword {
         matches!(
             self,
             Add | All
+                | Alter
                 | And
                 | As
                 | Autoincrement
                 | Between
                 | Case
-                | Change
                 | Check
                 | Collate
                 | Commit
@@ -1083,6 +1083,10 @@ mod tests {
     fn reserved_vs_identifier() {
         assert!(Keyword::Select.is_reserved());
         assert!(Keyword::From.is_reserved());
+        assert!(Keyword::Alter.is_reserved());
+        assert!(!Keyword::Alter.can_be_identifier());
+        assert_eq!(Keyword::lookup("alter"), Some(Keyword::Alter));
+        assert_eq!(Keyword::lookup("change"), None);
         assert!(!Keyword::Key.is_reserved());
         assert!(Keyword::Key.can_be_identifier());
         assert!(!Keyword::Where.can_be_identifier());

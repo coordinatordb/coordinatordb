@@ -500,7 +500,7 @@ fn a_part_whose_every_row_is_removed_stays_until_optimize_final() {
     // An update of every row changes the rows where they are, and leaves the masks; the parts stay.
     run(
         &mut db,
-        &["CHANGE TABLE t UPDATE v = upper(v) WHERE 1 SETTINGS wait_for_mutations = 2"],
+        &["ALTER TABLE t UPDATE v = upper(v) WHERE 1 SETTINGS wait_for_mutations = 2"],
     );
     assert_eq!(
         rows(
@@ -546,7 +546,7 @@ fn a_merge_after_a_row_got_a_new_key_gives_the_rows_in_key_order() {
     let mut db = memory();
     table_for_mutations(&mut db, NO_BACKGROUND_MERGES, FIVE_INSERTS);
     let err = db
-        .execute("CHANGE TABLE t UPDATE k = 100 - k WHERE k % 2 = 0")
+        .execute("ALTER TABLE t UPDATE k = 100 - k WHERE k % 2 = 0")
         .expect_err("an update of the key");
     assert_eq!(err.error_code(), ErrorCode::CannotUpdateColumn, "{err}");
     run(

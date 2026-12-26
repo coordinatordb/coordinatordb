@@ -322,7 +322,7 @@ fn too_many_broken_parts_refuse_the_table_until_a_setting_lets_it_load() {
     let dir = Dir::new();
     let (mut db, part) = one_part(&dir);
     for sql in [
-        "CHANGE TABLE t MODIFY SETTING max_broken_parts = 1",
+        "ALTER TABLE t MODIFY SETTING max_broken_parts = 1",
         "SYSTEM STOP MERGES t",
         "INSERT INTO t VALUES (10, 'x', [])",
         "CREATE TABLE other(k Int64) ENGINE = MergeColumns ORDER BY k",
@@ -355,7 +355,7 @@ fn too_many_broken_parts_refuse_the_table_until_a_setting_lets_it_load() {
         db.query("SELECT k FROM other").expect("other").rows,
         [[Value::Int64(1)]]
     );
-    db.execute("CHANGE TABLE t MODIFY SETTING max_broken_parts = 2")
+    db.execute("ALTER TABLE t MODIFY SETTING max_broken_parts = 2")
         .expect("raise the limit");
     assert_eq!(
         db.query("SELECT count() FROM t").expect("count").rows,
@@ -395,7 +395,7 @@ fn write_mask_data(file: &test_paths::StorePath, data: &[u8]) {
 
 /**
  * A `DELETE FROM` writes a new version of each part it touches: hard links to the old part's
- * files, and its own `mask` and `meta`. An `CHANGE TABLE ... UPDATE` writes the files of the
+ * files, and its own `mask` and `meta`. An `ALTER TABLE ... UPDATE` writes the files of the
  * column it changes as well, and a mask of the same rows. The old part stays as it was, until
  * cleanup removes it, and each mutation leaves its file in the table's directory.
  */
@@ -441,7 +441,7 @@ fn a_delete_writes_a_new_version_of_the_part_with_its_mask() {
     // An UPDATE takes the next number of the counter. It writes the column it changes, every
     // row of it, and removes no row: its mask holds what the version before removed.
     db.execute(
-        "CHANGE TABLE t UPDATE s = 'x' WHERE k BETWEEN 2 AND 4 SETTINGS wait_for_mutations = 2",
+        "ALTER TABLE t UPDATE s = 'x' WHERE k BETWEEN 2 AND 4 SETTINGS wait_for_mutations = 2",
     )
     .expect("update");
     let updated = part.with_file_name("all_1_1_0_3");

@@ -1,7 +1,7 @@
 /*! Native DDL parsing for tables, indexes, views, databases, and column changes. */
 
 use crate::ast_ddl::{
-    ChangeCommand, ChangeSequence, ChangeTable, CodecSpec, ColumnConstraint, ColumnConstraintKind,
+    AlterCommand, AlterSequence, AlterTable, CodecSpec, ColumnConstraint, ColumnConstraintKind,
     ColumnDef, ColumnPosition, CreateFunction, CreateFunctionBody, CreateIndex,
     CreateMaterializedView, CreateSequence, CreateTable, CreateTableBody, CreateTrigger,
     CreateView, DefaultValue, DropKind, EngineSpec, FunctionParam, IdentityKind, IdentitySpec,
@@ -791,7 +791,7 @@ impl<'a> Parser<'a> {
      * Returns a parse error for a missing name, a malformed type or constraint, a
      * second `NULL` / `NOT NULL` modifier, or a column with neither a type, a `DEFAULT`
      * nor `AS (expr)`: `SYNTAX_ERROR` at its name, or `INCOMPLETE_INPUT` when the
-     * statement ends after it (`CREATE TABLE t(a`, `CHANGE TABLE t ADD COLUMN c`), so
+     * statement ends after it (`CREATE TABLE t(a`, `ALTER TABLE t ADD COLUMN c`), so
      * that a client reads on.
      *
      * # Examples
@@ -1820,7 +1820,7 @@ impl<'a> Parser<'a> {
     pub(crate) fn parse_drop(&mut self) -> Result<Statement> {
         self.expect_kw(Keyword::Drop)?;
         if self.eat_kw(Keyword::Database) {
-            let if_exists = self.parse_change_if_exists()?;
+            let if_exists = self.parse_alter_if_exists()?;
             let name = self.parse_ident()?;
             let sync = if self.at_ident_eq("sync") {
                 self.bump();
@@ -1914,35 +1914,24 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    // --- CHANGE TABLE ----------------------------------------------------------
+    // --- ALTER TABLE -----------------------------------------------------------
 
     /**
-     * `CHANGE TABLE name command [, command ...] [SETTINGS name = value [, ...]]`. `MODIFY`,
-     * `SETTING` and `SETTINGS` are words, not keywords, as `SETTINGS` of `CREATE TABLE` is.
+     * Dispatch `ALTER TABLE ...` or `ALTER SEQUENCE ...`.
      *
      * # Errors
      *
-     * Returns a parse error for any other command or a malformed operand. `MODIFY SETTING`
-     * reads its list to the end, so a command after it is one as well.
+     * Returns a parse error when neither `TABLE` nor `SEQUENCE` follows `ALTER`.
      */
-    /**
-     * Dispatch `CHANGE TABLE ...` or `CHANGE SEQUENCE ...`.
-     *
-     * Strictly uses `CHANGE SEQUENCE` (no `ALTER SEQUENCE` alias), matching `CHANGE TABLE`.
-     *
-     * # Errors
-     *
-     * Returns a parse error when neither `TABLE` nor `SEQUENCE` follows `CHANGE`.
-     */
-    pub(crate) fn parse_change(&mut self) -> Result<Statement> {
-        self.expect_kw(Keyword::Change)?;
+    pub(crate) fn parse_alter(&mut self) -> Result<Statement> {
+        self.expect_kw(Keyword::Alter)?;
         if self.check_kw(Keyword::Table) {
-            return self.parse_change_table_after_change();
+            return self.parse_alter_table_after_alter();
         }
         if self.at_ident_eq("sequence") {
-            return self.parse_change_sequence();
+            return self.parse_alter_sequence();
         }
-        self.error("expected TABLE or SEQUENCE after CHANGE")
+        self.error("expected TABLE or SEQUENCE after ALTER")
     }
 
     /**
@@ -1968,18 +1957,18 @@ impl<'a> Parser<'a> {
     }
 
     /**
-     * Parse `CHANGE SEQUENCE [IF EXISTS] name <options...>`, after `CHANGE`.
+     * Parse `ALTER SEQUENCE [IF EXISTS] name <options...>`, after `ALTER`.
      */
-    fn parse_change_sequence(&mut self) -> Result<Statement> {
+    fn parse_alter_sequence(&mut self) -> Result<Statement> {
         self.mark_keyword(self.pos);
         self.bump(); // SEQUENCE
-        let if_exists = self.parse_change_if_exists()?;
+        let if_exists = self.parse_alter_if_exists()?;
         let name = self.parse_qualified_name()?;
         let options = self.parse_sequence_options(true)?;
         if options.is_empty() {
-            return self.error("expected at least one sequence option in CHANGE SEQUENCE");
+            return self.error("expected at least one sequence option in ALTER SEQUENCE");
         }
-        Ok(Statement::ChangeSequence(Box::new(ChangeSequence {
+        Ok(Statement::AlterSequence(Box::new(AlterSequence {
             if_exists,
             name,
             options,
@@ -2116,7 +2105,7 @@ impl<'a> Parser<'a> {
                 opts.start = Some(self.parse_sequence_i128("START")?);
             } else if allow_restart && self.at_ident_eq("restart") {
                 if opts.restart.is_some() {
-                    return self.error("duplicate RESTART option in CHANGE SEQUENCE");
+                    return self.error("duplicate RESTART option in ALTER SEQUENCE");
                 }
                 self.mark_keyword(self.pos);
                 self.bump();
@@ -2233,15 +2222,24 @@ impl<'a> Parser<'a> {
         Ok(value)
     }
 
-    fn parse_change_table_after_change(&mut self) -> Result<Statement> {
+    /**
+     * `ALTER TABLE name command [, command ...] [SETTINGS name = value [, ...]]`. `MODIFY`,
+     * `SETTING` and `SETTINGS` are words, not keywords, as `SETTINGS` of `CREATE TABLE` is.
+     *
+     * # Errors
+     *
+     * Returns a parse error for any other command or a malformed operand. `MODIFY SETTING`
+     * reads its list to the end, so a command after it is one as well.
+     */
+    fn parse_alter_table_after_alter(&mut self) -> Result<Statement> {
         self.expect_kw(Keyword::Table)?;
         let name = self.parse_qualified_name()?;
-        let mut commands = vec![self.parse_change_command()?];
+        let mut commands = vec![self.parse_alter_command()?];
         while self.eat(&TokenKind::Comma) {
-            commands.push(self.parse_change_command()?);
+            commands.push(self.parse_alter_command()?);
         }
         let settings = self.parse_query_settings()?;
-        Ok(Statement::ChangeTable(Box::new(ChangeTable {
+        Ok(Statement::AlterTable(Box::new(AlterTable {
             name,
             commands,
             settings,
@@ -2249,23 +2247,23 @@ impl<'a> Parser<'a> {
     }
 
     /**
-     * One command of `CHANGE TABLE`.
+     * One command of `ALTER TABLE`.
      *
      * # Errors
      *
      * Returns a parse error for an unknown command or a malformed operand.
      */
-    fn parse_change_command(&mut self) -> Result<ChangeCommand> {
+    fn parse_alter_command(&mut self) -> Result<AlterCommand> {
         if self.eat_kw(Keyword::Rename) {
             if self.eat_kw(Keyword::To) {
                 return self.error("Use RENAME TABLE to rename a table");
             }
             let keyword = self.eat_kw(Keyword::Column);
-            let if_exists = self.parse_change_if_exists()?;
+            let if_exists = self.parse_alter_if_exists()?;
             let from = self.parse_ident()?;
             self.expect_kw(Keyword::To)?;
             let to = self.parse_ident()?;
-            return Ok(ChangeCommand::RenameColumn {
+            return Ok(AlterCommand::RenameColumn {
                 from,
                 to,
                 if_exists,
@@ -2276,14 +2274,14 @@ impl<'a> Parser<'a> {
             if self.at_ident_eq("projection") {
                 self.bump();
                 let if_not_exists = self.parse_if_not_exists()?;
-                return Ok(ChangeCommand::AddProjection {
+                return Ok(AlterCommand::AddProjection {
                     projection: self.parse_projection_declaration()?,
                     if_not_exists,
                 });
             }
             if self.eat_kw(Keyword::Index) {
                 let if_not_exists = self.parse_if_not_exists()?;
-                return Ok(ChangeCommand::AddIndex {
+                return Ok(AlterCommand::AddIndex {
                     index: self.parse_index_declaration()?,
                     if_not_exists,
                 });
@@ -2305,11 +2303,11 @@ impl<'a> Parser<'a> {
             {
                 return Err(Error::new(
                     ErrorCode::InvalidArgument,
-                    "Cannot specify PRIMARY KEY in CHANGE TABLE ... ADD COLUMN. The primary key can only be defined when the table is created.",
+                    "Cannot specify PRIMARY KEY in ALTER TABLE ... ADD COLUMN. The primary key can only be defined when the table is created.",
                 ));
             }
             let position = self.parse_column_position()?;
-            return Ok(ChangeCommand::AddColumn {
+            return Ok(AlterCommand::AddColumn {
                 def,
                 if_not_exists,
                 position,
@@ -2318,29 +2316,29 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kw(Keyword::Drop) {
             if self.eat_kw(Keyword::Partition) {
-                return Ok(ChangeCommand::DropPartition {
+                return Ok(AlterCommand::DropPartition {
                     partition: self.parse_partition_target()?,
                 });
             }
             if self.at_ident_eq("projection") {
                 self.bump();
-                let if_exists = self.parse_change_if_exists()?;
-                return Ok(ChangeCommand::DropProjection {
+                let if_exists = self.parse_alter_if_exists()?;
+                return Ok(AlterCommand::DropProjection {
                     name: self.parse_ident()?,
                     if_exists,
                 });
             }
             if self.eat_kw(Keyword::Index) {
-                let if_exists = self.parse_change_if_exists()?;
-                return Ok(ChangeCommand::DropIndex {
+                let if_exists = self.parse_alter_if_exists()?;
+                return Ok(AlterCommand::DropIndex {
                     name: self.parse_ident()?,
                     if_exists,
                 });
             }
             let keyword = self.eat_kw(Keyword::Column);
-            let if_exists = self.parse_change_if_exists()?;
+            let if_exists = self.parse_alter_if_exists()?;
             let name = self.parse_ident()?;
-            return Ok(ChangeCommand::DropColumn {
+            return Ok(AlterCommand::DropColumn {
                 name,
                 if_exists,
                 keyword,
@@ -2348,15 +2346,15 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kw(Keyword::Delete) {
             self.expect_kw(Keyword::Where)?;
-            return Ok(ChangeCommand::Delete {
+            return Ok(AlterCommand::Delete {
                 selection: self.parse_expr()?,
             });
         }
         if self.at_ident_eq("clear") {
             self.bump();
             self.expect_kw(Keyword::Index)?;
-            let if_exists = self.parse_change_if_exists()?;
-            return Ok(ChangeCommand::ClearIndex {
+            let if_exists = self.parse_alter_if_exists()?;
+            return Ok(AlterCommand::ClearIndex {
                 name: self.parse_ident()?,
                 if_exists,
             });
@@ -2365,15 +2363,15 @@ impl<'a> Parser<'a> {
             self.bump();
             if self.at_ident_eq("projection") {
                 self.bump();
-                let if_exists = self.parse_change_if_exists()?;
-                return Ok(ChangeCommand::RealizeProjection {
+                let if_exists = self.parse_alter_if_exists()?;
+                return Ok(AlterCommand::RealizeProjection {
                     name: self.parse_ident()?,
                     if_exists,
                 });
             }
             if self.eat_kw(Keyword::Index) {
-                let if_exists = self.parse_change_if_exists()?;
-                return Ok(ChangeCommand::RealizeIndex {
+                let if_exists = self.parse_alter_if_exists()?;
+                return Ok(AlterCommand::RealizeIndex {
                     name: self.parse_ident()?,
                     if_exists,
                 });
@@ -2382,7 +2380,7 @@ impl<'a> Parser<'a> {
                 return self.error("expected INDEX, PROJECTION or TTL after REALIZE");
             }
             self.bump();
-            return Ok(ChangeCommand::RealizeTtl);
+            return Ok(AlterCommand::RealizeTtl);
         }
         if self.at_ident_eq("remove") {
             self.bump();
@@ -2390,7 +2388,7 @@ impl<'a> Parser<'a> {
                 return self.error("expected TTL after REMOVE");
             }
             self.bump();
-            return Ok(ChangeCommand::RemoveTtl);
+            return Ok(AlterCommand::RemoveTtl);
         }
         let lightweight = self.at_ident_eq("lightweight");
         if lightweight {
@@ -2407,7 +2405,7 @@ impl<'a> Parser<'a> {
                 }
             }
             self.expect_kw(Keyword::Where)?;
-            return Ok(ChangeCommand::Update {
+            return Ok(AlterCommand::Update {
                 assignments,
                 selection: self.parse_expr()?,
                 lightweight,
@@ -2419,7 +2417,7 @@ impl<'a> Parser<'a> {
         if self.at_ident_eq("modify") {
             self.bump();
             if self.eat_kw(Keyword::Column) {
-                let if_exists = self.parse_change_if_exists()?;
+                let if_exists = self.parse_alter_if_exists()?;
                 let removes_ttl = self.at_ident()
                     && self
                         .tokens
@@ -2435,7 +2433,7 @@ impl<'a> Parser<'a> {
                     self.mark_keyword(self.pos + 1);
                     self.bump();
                     self.bump();
-                    return Ok(ChangeCommand::RemoveColumnTtl { name, if_exists });
+                    return Ok(AlterCommand::RemoveColumnTtl { name, if_exists });
                 }
                 let def = self.parse_modify_column_def()?;
                 if def
@@ -2445,11 +2443,11 @@ impl<'a> Parser<'a> {
                 {
                     return Err(Error::new(
                         ErrorCode::InvalidArgument,
-                        "Cannot specify PRIMARY KEY in CHANGE TABLE ... MODIFY COLUMN. The primary key can only be defined when the table is created.",
+                        "Cannot specify PRIMARY KEY in ALTER TABLE ... MODIFY COLUMN. The primary key can only be defined when the table is created.",
                     ));
                 }
                 let position = self.parse_column_position()?;
-                return Ok(ChangeCommand::ModifyColumn {
+                return Ok(AlterCommand::ModifyColumn {
                     def,
                     if_exists,
                     position,
@@ -2457,13 +2455,13 @@ impl<'a> Parser<'a> {
             }
             if self.at_ident_eq("ttl") {
                 self.bump();
-                return Ok(ChangeCommand::ModifyTtl(self.parse_ttl_rules()?));
+                return Ok(AlterCommand::ModifyTtl(self.parse_ttl_rules()?));
             }
             if !self.at_ident_eq("setting") {
                 return self.error("expected COLUMN, TTL or SETTING after MODIFY");
             }
             self.bump();
-            return Ok(ChangeCommand::ModifySetting(self.parse_setting_list()?));
+            return Ok(AlterCommand::ModifySetting(self.parse_setting_list()?));
         }
         if self.at_ident_eq("enable") {
             self.mark_keyword(self.pos);
@@ -2474,13 +2472,13 @@ impl<'a> Parser<'a> {
             } else {
                 Some(self.parse_ident()?)
             };
-            return Ok(ChangeCommand::EnableTrigger { name });
+            return Ok(AlterCommand::EnableTrigger { name });
         }
         if self.at_ident_eq("detach") {
             self.mark_keyword(self.pos);
             self.bump();
             self.expect_kw(Keyword::Partition)?;
-            return Ok(ChangeCommand::DetachPartition {
+            return Ok(AlterCommand::DetachPartition {
                 partition: self.parse_partition_target()?,
             });
         }
@@ -2488,7 +2486,7 @@ impl<'a> Parser<'a> {
             self.mark_keyword(self.pos);
             self.bump();
             if self.eat_kw(Keyword::Partition) {
-                return Ok(ChangeCommand::AttachPartition {
+                return Ok(AlterCommand::AttachPartition {
                     partition: self.parse_partition_target()?,
                 });
             }
@@ -2500,7 +2498,7 @@ impl<'a> Parser<'a> {
                 };
                 let name = name.clone();
                 self.bump();
-                return Ok(ChangeCommand::AttachPart { name });
+                return Ok(AlterCommand::AttachPart { name });
             }
             return self.error("expected PARTITION or PART after ATTACH");
         }
@@ -2531,7 +2529,7 @@ impl<'a> Parser<'a> {
             } else {
                 return self.error("expected DISK or VOLUME after TO in MOVE PARTITION");
             };
-            return Ok(ChangeCommand::MovePartition {
+            return Ok(AlterCommand::MovePartition {
                 partition,
                 destination,
             });
@@ -2545,10 +2543,10 @@ impl<'a> Parser<'a> {
             } else {
                 Some(self.parse_ident()?)
             };
-            return Ok(ChangeCommand::DisableTrigger { name });
+            return Ok(AlterCommand::DisableTrigger { name });
         }
         self.error(
-            "expected ADD, ATTACH, CLEAR, DELETE, DETACH, DISABLE, DROP, ENABLE, LIGHTWEIGHT UPDATE, MODIFY, MOVE, REALIZE, REMOVE, RENAME or UPDATE in CHANGE TABLE",
+            "expected ADD, ATTACH, CLEAR, DELETE, DETACH, DISABLE, DROP, ENABLE, LIGHTWEIGHT UPDATE, MODIFY, MOVE, REALIZE, REMOVE, RENAME or UPDATE in ALTER TABLE",
         )
     }
 
@@ -2869,8 +2867,8 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /** An optional `IF EXISTS` of a command of `CHANGE TABLE`. */
-    fn parse_change_if_exists(&mut self) -> Result<bool> {
+    /** An optional `IF EXISTS` of a command of `ALTER TABLE`. */
+    fn parse_alter_if_exists(&mut self) -> Result<bool> {
         if !self.eat_kw(Keyword::If) {
             return Ok(false);
         }

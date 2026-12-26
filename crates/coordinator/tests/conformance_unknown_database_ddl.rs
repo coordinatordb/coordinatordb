@@ -33,12 +33,12 @@ fn ddl_in_an_unknown_database_reports_the_database() {
         "CREATE TABLE IF NOT EXISTS missing.t(a Int64)",
         "CREATE INDEX i ON missing.t(a) TYPE Text",
         "CREATE VIEW IF NOT EXISTS missing.v AS SELECT 1",
-        "CHANGE TABLE missing.t ADD COLUMN b Int64",
+        "ALTER TABLE missing.t ADD COLUMN b Int64",
         "RENAME TABLE missing.t TO u",
         "SELECT * FROM missing.t",
         "INSERT INTO missing.t VALUES (1)",
-        "CHANGE TABLE missing.t DELETE WHERE a = 1",
-        "CHANGE TABLE missing.t UPDATE a = 1 WHERE 1",
+        "ALTER TABLE missing.t DELETE WHERE a = 1",
+        "ALTER TABLE missing.t UPDATE a = 1 WHERE 1",
     ] {
         let error = assert_exec_error(&mut db, sql, ErrorCode::UnknownDatabase);
         assert!(error.message().contains("missing"), "{sql}: {error}");
@@ -50,11 +50,11 @@ fn alter_of_a_missing_table_reports_its_name() {
     let mut db = mem();
     exec(&mut db, "CREATE DATABASE other");
     for sql in [
-        "CHANGE TABLE default.absent ADD COLUMN x Int64",
-        "CHANGE TABLE absent ADD COLUMN x Int64",
+        "ALTER TABLE default.absent ADD COLUMN x Int64",
+        "ALTER TABLE absent ADD COLUMN x Int64",
         "RENAME TABLE default.absent TO renamed",
-        "CHANGE TABLE other.absent RENAME COLUMN a TO b",
-        "CHANGE TABLE other.absent DROP COLUMN a",
+        "ALTER TABLE other.absent RENAME COLUMN a TO b",
+        "ALTER TABLE other.absent DROP COLUMN a",
     ] {
         let error = assert_exec_error(&mut db, sql, ErrorCode::UnknownTable);
         assert!(error.message().contains("absent"), "{sql}: {error}");

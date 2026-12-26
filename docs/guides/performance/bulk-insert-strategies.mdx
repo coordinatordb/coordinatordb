@@ -103,13 +103,13 @@ Skipping indexes (`bloom_filter`, `minmax`, `set`), `full_text` BM25 indexes, `v
 
 ```sql
 CREATE INDEX idx_trace ON logs (trace_id) TYPE bloom_filter GRANULARITY 1;
-CHANGE TABLE logs REALIZE INDEX idx_trace SETTINGS wait_for_mutations = 2;
+ALTER TABLE logs REALIZE INDEX idx_trace SETTINGS wait_for_mutations = 2;
 
-CHANGE TABLE logs
+ALTER TABLE logs
 ADD PROJECTION by_service (
     SELECT service, count() GROUP BY service
 );
-CHANGE TABLE logs REALIZE PROJECTION by_service SETTINGS wait_for_mutations = 2;
+ALTER TABLE logs REALIZE PROJECTION by_service SETTINGS wait_for_mutations = 2;
 ```
 
 ## See Also

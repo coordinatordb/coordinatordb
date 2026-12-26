@@ -49,7 +49,7 @@ const COLUMNS: &[SystemColumn] = &[
     SystemColumn::new(
         "enabled",
         "UInt8",
-        "1 if the trigger is enabled, 0 if disabled via CHANGE TABLE ... DISABLE TRIGGER.",
+        "1 if the trigger is enabled, 0 if disabled via ALTER TABLE ... DISABLE TRIGGER.",
     ),
     SystemColumn::new(
         "is_session_scoped",

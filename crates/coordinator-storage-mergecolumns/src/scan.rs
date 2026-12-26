@@ -1473,7 +1473,9 @@ impl<'a> PartsCursor<'a> {
             && stages[0].positions.contains(&leading)
         {
             stages[0].positions.retain(|&position| position != leading);
-            stages.insert(0, ReadStage::payload(vec![leading], 0));
+            let mut stage0 = ReadStage::payload(vec![leading], 0);
+            stage0.can_defer = true;
+            stages.insert(0, stage0);
         }
         let independent_predicates =
             self.runtime_filters.is_empty() && stages.len() > 2 && stages[0].bytes_per_row > 0.0;
@@ -1759,38 +1761,59 @@ fn prepare_granule(
         } else {
             scan.granules.read_window(granule)
         };
-        // Encoded PREWHERE pushdown (RLE / StringPacked Dict & FSST) with deferred materialization:
-        // evaluate the predicate directly against encoded blocks without decoding the column;
-        // surviving rows are materialized sparsely only after all filter stages complete.
+        // Encoded PREWHERE / RankSelection pushdown (string cycles, RLE, StringPacked Dict & FSST)
+        // with deferred materialization: evaluate filters directly against encoded blocks without
+        // decoding the column; surviving rows are materialized sparsely after all filter stages.
+        let stage_expr = scan.stages[stage].predicate.as_ref();
+        let stage_rank = (stage == 0)
+            .then_some(rank.as_ref())
+            .flatten()
+            .filter(|r| range.len() == 1 && scan.columns.stored[range.start].position == r.leading);
         if scan.stages[stage].can_defer
-            && (rank.is_none() || stage != 0)
             && range.len() == 1
             && schema.pending.is_empty()
             && scan.columns.stored[range.start].cast.is_none()
-            && let Some(expr) = scan.stages[stage].predicate.as_ref()
+            && (stage_expr.is_some() || stage_rank.is_some())
+            && (stage != 0 || rank.is_none() || stage_rank.is_some())
         {
             let col_idx = range.start;
             let col_pos = scan.columns.stored[col_idx].position;
             scan.columns.stored[col_idx].reader.read_through(through);
+            let rank_cb = |col: &Column| {
+                let r = stage_rank.expect("rank present");
+                r.visitor.leading_rows(col, r.threshold)
+            };
+            let rank_filter: Option<crate::part::reader::EncodedRankFilter<'_>> =
+                stage_rank.map(|_| &rank_cb as crate::part::reader::EncodedRankFilter<'_>);
             if let Some(matching) = scan.columns.stored[col_idx]
                 .reader
-                .try_eval_encoded_prewhere(granule, col_pos, expr, &selection, block_schema)?
+                .try_eval_encoded_prewhere(
+                    granule,
+                    col_pos,
+                    stage_expr,
+                    rank_filter,
+                    &selection,
+                    block_schema,
+                )?
             {
                 if let Some(observer) = observer {
                     observer.granule_columns_read(&schema.shape.def.name, &[col_pos]);
                 }
                 let before_pw = selection.len(physical);
                 selection = selection.select(&matching, physical);
-                if before_pw > 0 && selection.len(physical) == 0 {
+                if stage_expr.is_some() && before_pw > 0 && selection.len(physical) == 0 {
                     pruned_by_prewhere = true;
                 }
-                if stage == 0 {
+                if stage == 0 && stage_expr.is_some() {
                     scan.prewhere_checked = scan.prewhere_checked.saturating_add(1);
                     if selection.len(physical) > 0 {
                         scan.prewhere_hit = scan.prewhere_hit.saturating_add(1);
                     }
                 }
-                if sampling && let Some(sample) = &scan.stage_sample {
+                if sampling
+                    && stage_expr.is_some()
+                    && let Some(sample) = &scan.stage_sample
+                {
                     let rejected = u64::from(selection.len(physical) == 0);
                     sample.counts[scan.stages[stage].sample_index]
                         .fetch_add((1 << 32) + rejected, AtomicOrder::Relaxed);

@@ -117,7 +117,7 @@ pub enum ReplicationEntry {
         frames: Vec<(u128, u64, Vec<u8>)>,
     },
 
-    /** Durable sequence advance (`nextval` cache block, `setval`, or `CHANGE SEQUENCE ... RESTART`). */
+    /** Durable sequence advance (`nextval` cache block, `setval`, or `ALTER SEQUENCE ... RESTART`). */
     SequenceAdvance {
         db: String,
         sequence_id: u128,

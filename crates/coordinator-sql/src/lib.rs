@@ -38,8 +38,8 @@ pub use ast_proc::*;
 pub use ast_select::*;
 pub use ast_stmt::*;
 pub use format::{
-    Layout, TypedColumn, back_quote, can_format_proc_embedded_sql, format_backup,
-    format_backup_destination, format_call, format_change_command, format_change_sequence,
+    Layout, TypedColumn, back_quote, can_format_proc_embedded_sql, format_alter_command,
+    format_alter_sequence, format_backup, format_backup_destination, format_call,
     format_column_def, format_create_dictionary, format_create_function,
     format_create_materialized_view, format_create_procedure, format_create_sequence,
     format_create_table, format_create_trigger, format_create_view, format_do, format_expr,

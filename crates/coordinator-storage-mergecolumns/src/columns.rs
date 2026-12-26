@@ -11,7 +11,7 @@
  *
  * [`PartColumns`] is that answer for the columns one reader asks of one part: it opens only what
  * the part must supply (a missing column's expression may need others), and a part written since
- * the last `CHANGE TABLE` costs nothing here: every column is found at its first look, and nothing
+ * the last `ALTER TABLE` costs nothing here: every column is found at its first look, and nothing
  * is cast or computed.
  */
 
@@ -201,7 +201,7 @@ impl<'f> PartColumns<'f> {
      * # Errors
      *
      * * `CANNOT_CONVERT_TYPE`, `ILLEGAL_TYPE_OF_ARGUMENT` - the part's type does not convert to
-     *   the table's ([`Caster::new`]), which `CHANGE TABLE` refused already for a type it changed.
+     *   the table's ([`Caster::new`]), which `ALTER TABLE` refused already for a type it changed.
      * * The errors of compiling the computed columns and of opening the part's files.
      */
     pub fn open(

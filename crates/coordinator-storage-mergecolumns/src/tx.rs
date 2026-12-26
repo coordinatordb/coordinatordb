@@ -1,7 +1,7 @@
 /*!
  * Per-connection MVCC transaction overlay for `MergeColumns`: Snapshot Isolation,
  * immediate read-your-own-writes (including staged parts, delete masks, sparse patches,
- * `TRUNCATE`, and `CHANGE TABLE`), O(touched) `SAVEPOINT`s, `merge_pins`, row-level
+ * `TRUNCATE`, and `ALTER TABLE`), O(touched) `SAVEPOINT`s, `merge_pins`, row-level
  * First-Committer-Wins conflict detection, and crash-safe two-phase commit.
  */
 
@@ -28,7 +28,7 @@ use crate::patch::Patch;
 use crate::tx_intent::{self, TxCommitPart};
 use crate::write::{TableWrite, TableWriter};
 
-/** Virtual mutation base used for uncommitted `CHANGE TABLE` column commands during reads. */
+/** Virtual mutation base used for uncommitted `ALTER TABLE` column commands during reads. */
 const VIRTUAL_ALTER_BASE: u64 = u64::MAX / 2;
 
 /**
@@ -1479,7 +1479,7 @@ impl PreparedEngineTx for PreparedMergeColumnsTx {
             for tmp in &plan.staged_cleanup {
                 let _ = files.remove_dir(&part_dir(plan.table_id, tmp));
             }
-            // Enqueue background column mutations for any staged CHANGE TABLE on pre-existing parts.
+            // Enqueue background column mutations for any staged ALTER TABLE on pre-existing parts.
             for alter in plan.pending_alters {
                 if alter.commands.is_empty() {
                     continue;

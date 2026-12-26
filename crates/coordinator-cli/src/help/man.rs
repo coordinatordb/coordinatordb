@@ -139,7 +139,7 @@ pub fn page_text(page: &Page, style: Style) -> String {
  *        ...
  *
  * SQL statements
- *        CHANGE TABLE     rename a table, change its columns or its settings
+ *        ALTER TABLE      rename a table, change its columns or its settings
  *        ...
  *
  * Type help NAME to read a page, for example: help SELECT

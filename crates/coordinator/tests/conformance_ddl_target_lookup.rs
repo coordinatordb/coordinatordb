@@ -44,11 +44,11 @@ fn column_changes_of_a_view_report_the_engine_refusal() {
         "CREATE TABLE t(a Int64); INSERT INTO t VALUES (1); CREATE VIEW v AS SELECT a FROM t",
     );
     for sql in [
-        "CHANGE TABLE v ADD COLUMN b Int64",
-        "CHANGE TABLE v RENAME COLUMN a TO b",
-        "CHANGE TABLE v DROP COLUMN a",
-        "CHANGE TABLE v UPDATE a = 2 WHERE 1",
-        "CHANGE TABLE v DELETE WHERE 1",
+        "ALTER TABLE v ADD COLUMN b Int64",
+        "ALTER TABLE v RENAME COLUMN a TO b",
+        "ALTER TABLE v DROP COLUMN a",
+        "ALTER TABLE v UPDATE a = 2 WHERE 1",
+        "ALTER TABLE v DELETE WHERE 1",
     ] {
         let error = assert_exec_error(&mut db, sql, ErrorCode::UnsupportedFeature);
         assert!(error.message().contains("View"), "{sql}: {error}");

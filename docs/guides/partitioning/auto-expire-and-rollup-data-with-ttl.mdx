@@ -65,17 +65,17 @@ After 30 days, merges collapse each `(host, day)` group into a single rolled-up 
 
 ```sql
 -- Replace table-level TTL rules
-CHANGE TABLE app_logs
+ALTER TABLE app_logs
 MODIFY TTL
     ts + INTERVAL 7 DAY DELETE WHERE level = 'debug',
     ts + INTERVAL 90 DAY DELETE;
 
 -- Remove a column-level TTL rule
-CHANGE TABLE app_logs
+ALTER TABLE app_logs
 MODIFY COLUMN IF EXISTS debug_payload REMOVE TTL;
 
 -- Remove all table-level TTL rules
-CHANGE TABLE app_logs REMOVE TTL;
+ALTER TABLE app_logs REMOVE TTL;
 ```
 
 ## Run TTL Immediately with `REALIZE TTL`
@@ -83,7 +83,7 @@ CHANGE TABLE app_logs REMOVE TTL;
 Background TTL runs lazily during merges, throttled by `merge_ttl_delay` and `merge_recompress_delay` (both `14400` seconds / 4 hours by default). Force immediate execution with `REALIZE TTL`:
 
 ```sql
-CHANGE TABLE app_logs REALIZE TTL SETTINGS wait_for_mutations = 2;
+ALTER TABLE app_logs REALIZE TTL SETTINGS wait_for_mutations = 2;
 ```
 
 `wait_for_mutations = 2` blocks until the mutation finishes. Track active or completed TTL mutations in `system.table_changes`:
@@ -125,4 +125,4 @@ For tiered storage moves (`TTL ... TO DISK`) to AWS S3 or Cloudflare R2, see [Sc
 
 - [Drop, Detach, and Attach Partitions](./drop-detach-and-attach-partitions.mdx)
 - [Table Engines, TTL, Projections, and Codecs](../../sql/table-engines.mdx)
-- [CHANGE TABLE](../../sql/statements/change-table.mdx)
+- [ALTER TABLE](../../sql/statements/alter-table.mdx)

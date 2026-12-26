@@ -121,8 +121,8 @@ impl StorageEngine for MemoryEngine {
     /**
      * Check the storage clause: no engine arguments, valid row/byte caps of the `settings`
      * module, and supported TTL definitions (`DELETE` and column expiration, never combined
-     * with `UNIQUE` or `FOREIGN KEY` constraints). Also checks `CHANGE TABLE ... MODIFY
-     * SETTING` and `CHANGE TABLE ... MODIFY TTL`.
+     * with `UNIQUE` or `FOREIGN KEY` constraints). Also checks `ALTER TABLE ... MODIFY
+     * SETTING` and `ALTER TABLE ... MODIFY TTL`.
      *
      * # Errors
      *

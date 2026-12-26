@@ -28,7 +28,7 @@ pub struct Key {
     /** The positions of the key's columns in the table's rows, in key order. */
     pub columns: Vec<usize>,
     /**
-     * The names of those columns, as a part records them: `CHANGE TABLE ... ADD COLUMN ...
+     * The names of those columns, as a part records them: `ALTER TABLE ... ADD COLUMN ...
      * FIRST` moves a column's position and leaves its name.
      */
     pub names: Vec<String>,

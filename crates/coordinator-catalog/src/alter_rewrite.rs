@@ -155,7 +155,7 @@ pub fn flatten_nested_columns(create_sql: &str) -> Result<Option<String>> {
 
 /**
  * The column definitions the column definition `column_def` (the text after `ADD
- * [COLUMN]` of an `CHANGE TABLE`) flattens into, as [`flatten_nested_columns`] flattens a
+ * [COLUMN]` of an `ALTER TABLE`) flattens into, as [`flatten_nested_columns`] flattens a
  * column of a `CREATE TABLE`, or `None` when its type is not `Nested`.
  *
  * # Errors
@@ -173,7 +173,7 @@ pub fn flatten_nested_columns(create_sql: &str) -> Result<Option<String>> {
 pub(crate) fn flatten_nested_column_def(column_def: &str) -> Result<Option<Vec<String>>> {
     let toks = tokenize(column_def).map_err(|e| {
         Error::internal(format!(
-            "CHANGE TABLE cannot re-tokenize its own column: {}",
+            "ALTER TABLE cannot re-tokenize its own column: {}",
             e.message()
         ))
     })?;
@@ -383,7 +383,7 @@ pub(crate) fn replace_column_in_create(
 
 /**
  * Set the settings `changes` in the storage clause of the stored `CREATE TABLE` text
- * `create_sql`, for `CHANGE TABLE ... MODIFY SETTING`: a setting the `SETTINGS` list
+ * `create_sql`, for `ALTER TABLE ... MODIFY SETTING`: a setting the `SETTINGS` list
  * already gives takes the new value in place (every time the list gives it), any other is
  * appended to the list, and a text without `SETTINGS` gets one at its end. A setting
  * `changes` gives twice takes its last value, as the list is read. Everything else is
@@ -992,13 +992,13 @@ mod tests {
 
     // --- modify_settings_in_create ---------------------------------------------
 
-    /** The settings of `CHANGE TABLE t MODIFY SETTING <list>`. */
+    /** The settings of `ALTER TABLE t MODIFY SETTING <list>`. */
     fn changes(list: &str) -> Vec<Setting> {
-        let ast = parse(&format!("CHANGE TABLE t MODIFY SETTING {list}")).unwrap();
-        let Statement::ChangeTable(at) = &ast.statements[0] else {
+        let ast = parse(&format!("ALTER TABLE t MODIFY SETTING {list}")).unwrap();
+        let Statement::AlterTable(at) = &ast.statements[0] else {
             unreachable!()
         };
-        let coordinator_sql::ChangeCommand::ModifySetting(settings) = &at.commands[0] else {
+        let coordinator_sql::AlterCommand::ModifySetting(settings) = &at.commands[0] else {
             unreachable!()
         };
         settings.clone()

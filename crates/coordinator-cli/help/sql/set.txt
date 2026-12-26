@@ -181,7 +181,7 @@ DESCRIPTION
 NOTES
        The settings belong to the connection: every other session has its
        own. The settings of a table are set with
-       CREATE TABLE ... SETTINGS and CHANGE TABLE ... MODIFY SETTING.
+       CREATE TABLE ... SETTINGS and ALTER TABLE ... MODIFY SETTING.
 
 EXAMPLES
        -- Four threads and at most 10 GB per statement, for the session.

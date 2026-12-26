@@ -75,7 +75,7 @@ fn insert(keys: impl Iterator<Item = i64>) -> String {
 
 fn delete(engine: &str, condition: &str) -> String {
     match engine {
-        "Memory" => format!("CHANGE TABLE t DELETE WHERE {condition}"),
+        "Memory" => format!("ALTER TABLE t DELETE WHERE {condition}"),
         _ => format!("DELETE FROM t WHERE {condition}"),
     }
 }

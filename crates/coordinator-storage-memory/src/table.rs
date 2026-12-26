@@ -65,7 +65,7 @@ pub struct MemoryTable {
     names: Vec<String>,
     /** Their types. */
     types: Vec<DataType>,
-    /** The table's caps; `CHANGE TABLE ... MODIFY SETTING` updates them. */
+    /** The table's caps; `ALTER TABLE ... MODIFY SETTING` updates them. */
     settings: Cell<Settings>,
     table: Arc<MemTable>,
     constraints: Arc<crate::constraints::ConstraintManager>,
@@ -501,7 +501,7 @@ impl MemoryTable {
                             columns[phys] = Arc::new(buf);
                             types[phys] = target_ty.clone();
                         } else {
-                            // Column was added by `CHANGE TABLE ADD COLUMN` after this block was written.
+                            // Column was added by `ALTER TABLE ADD COLUMN` after this block was written.
                             let source =
                                 ColumnSource::of(&old.block.schema, &col_def.name, target_ty)?;
                             for r in 0..old.block.rows {
@@ -997,7 +997,7 @@ impl StorageTable for MemoryTable {
     }
 
     /**
-     * The definition changed while the handle takes part in the statement (`CHANGE TABLE ...
+     * The definition changed while the handle takes part in the statement (`ALTER TABLE ...
      * MODIFY SETTING`), or a rollback took such a change back: what is still to come applies
      * the caps of `table`.
      *

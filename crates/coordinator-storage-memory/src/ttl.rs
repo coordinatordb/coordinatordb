@@ -36,7 +36,7 @@ pub fn has_ttl(table: &TableDef, clause: Option<&StorageClause>) -> bool {
 }
 
 /**
- * Validate `Memory` TTL restrictions for `CREATE TABLE` and `CHANGE TABLE`.
+ * Validate `Memory` TTL restrictions for `CREATE TABLE` and `ALTER TABLE`.
  *
  * # Errors
  *

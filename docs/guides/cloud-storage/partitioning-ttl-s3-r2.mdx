@@ -108,16 +108,16 @@ Use coarse partitions such as months (`to_yyyymm(ts)`); high-cardinality partiti
 
 ```sql
 -- Move a partition to object storage immediately
-CHANGE TABLE service_logs MOVE PARTITION 202604 TO DISK 'r2_cold';
+ALTER TABLE service_logs MOVE PARTITION 202604 TO DISK 'r2_cold';
 
 -- Detach a partition into detached/ without deleting files
-CHANGE TABLE service_logs DETACH PARTITION 202603;
+ALTER TABLE service_logs DETACH PARTITION 202603;
 
 -- Re-attach a detached partition
-CHANGE TABLE service_logs ATTACH PARTITION 202603;
+ALTER TABLE service_logs ATTACH PARTITION 202603;
 
 -- Drop an expired partition
-CHANGE TABLE service_logs DROP PARTITION 202501;
+ALTER TABLE service_logs DROP PARTITION 202501;
 
 -- Compact one partition
 OPTIMIZE TABLE service_logs PARTITION 202606 FINAL;

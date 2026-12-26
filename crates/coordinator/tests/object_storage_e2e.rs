@@ -178,7 +178,7 @@ fn mergecolumns_on_r2_object_disk_supports_dml_move_partition_cache_and_system_t
         vec!["2|beta|999", "3|gamma|300"]
     );
 
-    // 5. Hybrid hot NVMe -> cold R2 via `CHANGE TABLE ... MOVE PARTITION ... TO DISK 'r2_cold'`.
+    // 5. Hybrid hot NVMe -> cold R2 via `ALTER TABLE ... MOVE PARTITION ... TO DISK 'r2_cold'`.
     db.execute(
         "CREATE TABLE tiered (p UInt32, id UInt64, v String) \
          ENGINE = MergeColumns PARTITION BY p ORDER BY id SETTINGS storage_policy = 'tiered_r2'",
@@ -186,7 +186,7 @@ fn mergecolumns_on_r2_object_disk_supports_dml_move_partition_cache_and_system_t
     .unwrap();
     db.execute("INSERT INTO tiered VALUES (202601, 1, 'old'), (202612, 2, 'hot')")
         .unwrap();
-    db.execute("CHANGE TABLE tiered MOVE PARTITION 202601 TO DISK 'r2_cold'")
+    db.execute("ALTER TABLE tiered MOVE PARTITION 202601 TO DISK 'r2_cold'")
         .unwrap();
     assert_eq!(
         query_strings(db.as_mut(), "SELECT p, id, v FROM tiered ORDER BY p, id"),

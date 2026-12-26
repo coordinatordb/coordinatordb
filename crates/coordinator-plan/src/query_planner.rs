@@ -210,7 +210,7 @@ impl QueryPlanner {
         catalog: &dyn Catalog,
         db: DatabaseId,
         def: &TableDef,
-        commands: &[coordinator_sql::ChangeCommand],
+        commands: &[coordinator_sql::AlterCommand],
     ) -> Result<crate::compile::mutation::MutationPlan> {
         self.mutation_with_access(
             catalog,
@@ -230,7 +230,7 @@ impl QueryPlanner {
         catalog: &dyn Catalog,
         db: DatabaseId,
         def: &TableDef,
-        commands: &[coordinator_sql::ChangeCommand],
+        commands: &[coordinator_sql::AlterCommand],
         access: crate::StatementAccess<'_>,
     ) -> Result<crate::compile::mutation::MutationPlan> {
         self.mutation_with_access_and_params(
@@ -252,7 +252,7 @@ impl QueryPlanner {
         catalog: &dyn Catalog,
         db: DatabaseId,
         def: &TableDef,
-        commands: &[coordinator_sql::ChangeCommand],
+        commands: &[coordinator_sql::AlterCommand],
         access: crate::StatementAccess<'_>,
         params: &QueryParams,
     ) -> Result<crate::compile::mutation::MutationPlan> {
@@ -909,14 +909,14 @@ fn stmt_kind(s: &Statement) -> &'static str {
         Statement::CreateDictionary(_) => "CREATE DICTIONARY",
         Statement::CreateFunction(_) => "CREATE FUNCTION",
         Statement::CreateSequence(_) => "CREATE SEQUENCE",
-        Statement::ChangeSequence(_) => "CHANGE SEQUENCE",
+        Statement::AlterSequence(_) => "ALTER SEQUENCE",
         Statement::CreateTrigger(_) => "CREATE TRIGGER",
         Statement::CreateProcedure(_) => "CREATE PROCEDURE",
         Statement::Call(_) => "CALL",
         Statement::Do(_) => "DO",
 
         Statement::Drop(_) => "DROP",
-        Statement::ChangeTable(_) => "CHANGE TABLE",
+        Statement::AlterTable(_) => "ALTER TABLE",
         Statement::KillMutation { .. } => "KILL MUTATION",
         Statement::Begin { .. } => "BEGIN",
         Statement::Commit => "COMMIT",

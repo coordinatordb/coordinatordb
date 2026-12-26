@@ -58,7 +58,7 @@ FROM system.metastore;
 | shard-1 | 1 | leader | shard-1 | 4 | 18 | 18 | 6 | 3 | 1 | 1 |
 :::
 
-A synchronized node reports `quorum_healthy = 1` and `applied_catalog_version = committed_catalog_version`. Every `CREATE`, `CHANGE`, `DROP`, and `RENAME` advances `committed_catalog_version` atomically; offline nodes catch up on reconnect.
+A synchronized node reports `quorum_healthy = 1` and `applied_catalog_version = committed_catalog_version`. Every `CREATE`, `ALTER`, `DROP`, and `RENAME` advances `committed_catalog_version` atomically; offline nodes catch up on reconnect.
 
 ## 3. Add and Remove Nodes Online
 

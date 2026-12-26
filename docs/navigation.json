@@ -389,8 +389,8 @@
           "group": "Statements",
           "page": "sql/statements/overview",
           "pages": [
+            "sql/statements/alter-table",
             "sql/statements/backup-restore",
-            "sql/statements/change-table",
             "sql/statements/create-database",
             "sql/statements/create-dictionary",
             "sql/statements/create-function",
@@ -797,7 +797,7 @@
         {
           "group": "Tables & schema",
           "pages": [
-            "resources/support-center/tables-schema/change-table-vs-alter-table",
+            "resources/support-center/tables-schema/evolve-table-schema-with-alter-table",
             "resources/support-center/tables-schema/use-expressions-in-order-by-with-realized-columns"
           ]
         },

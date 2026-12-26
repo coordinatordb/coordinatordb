@@ -12,7 +12,7 @@ use crate::object_cluster::{
     ObjectClusterCall, detect_insert_object_cluster, detect_select_object_cluster,
 };
 use coordinator_sql::{
-    BackupStatement, BackupTarget, ChangeCommand, ColumnConstraintKind, CompoundOp, CreateTable,
+    AlterCommand, BackupStatement, BackupTarget, ColumnConstraintKind, CompoundOp, CreateTable,
     CreateTableBody, DropKind, ExplainOptions, Expr, FunctionArgs, InRhs, InsertSource,
     InsertTarget, JoinTree, Layout, QualifiedName, RestoreStatement, RestoreTarget, ResultColumn,
     Select, SelectBody, SelectCore, Statement, TableFunctionArg, TableOrSubquery, With,
@@ -472,7 +472,7 @@ fn classify_statement_inner(
                 ))
             }
         }
-        Statement::ChangeSequence(cs) => {
+        Statement::AlterSequence(cs) => {
             if is_local_object(&cs.name, current_db, &is_temp) {
                 Ok(RoutePlan::LocalOnly)
             } else {
@@ -550,11 +550,11 @@ fn classify_statement_inner(
                 created_table: None,
             })
         }
-        Statement::ChangeTable(ct) => {
+        Statement::AlterTable(ct) => {
             if is_local_object(&ct.name, current_db, &is_temp) {
                 Ok(RoutePlan::LocalOnly)
             } else if ct.commands.iter().any(|cmd| match cmd {
-                ChangeCommand::AddColumn { def, .. } | ChangeCommand::ModifyColumn { def, .. } => {
+                AlterCommand::AddColumn { def, .. } | AlterCommand::ModifyColumn { def, .. } => {
                     column_has_identity(def)
                 }
                 _ => false,
@@ -572,7 +572,7 @@ fn classify_statement_inner(
             } else if ct.commands.iter().any(|c| c.is_partition_command()) {
                 Err(Error::new(
                     ErrorCode::UnsupportedFeature,
-                    "cannot mix schema DDL and shard-local partition commands in one cluster CHANGE TABLE statement",
+                    "cannot mix schema DDL and shard-local partition commands in one cluster ALTER TABLE statement",
                 ))
             } else {
                 let (db, table) = resolve_table(&ct.name, current_db);
@@ -2346,10 +2346,10 @@ mod tests {
             RoutePlan::LocalOnly
         ));
 
-        let change_tmp = parse("CHANGE SEQUENCE tmp_s RESTART WITH 10").unwrap();
+        let alter_tmp = parse("ALTER SEQUENCE tmp_s RESTART WITH 10").unwrap();
         assert!(matches!(
             classify_statement(
-                &change_tmp.statements[0],
+                &alter_tmp.statements[0],
                 "default",
                 |n| n == "tmp_s",
                 |_, _| false
@@ -2367,7 +2367,7 @@ mod tests {
 
         for sql in [
             "CREATE SEQUENCE prod_s",
-            "CHANGE SEQUENCE prod_s INCREMENT BY 2",
+            "ALTER SEQUENCE prod_s INCREMENT BY 2",
             "DROP SEQUENCE prod_s",
         ] {
             let stmt = parse(sql).unwrap();

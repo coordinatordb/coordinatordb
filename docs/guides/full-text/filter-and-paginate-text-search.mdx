@@ -100,7 +100,7 @@ Full-text index products.idx_desc: candidates 4, rescored 4, rows after post-fil
 
 If `Full-text index ...` does not appear in `EXPLAIN`, check:
 
-1. **Unbackfilled parts:** If the index was added after inserts, run `CHANGE TABLE products REALIZE INDEX idx_desc SETTINGS wait_for_mutations = 2;`.
+1. **Unbackfilled parts:** If the index was added after inserts, run `ALTER TABLE products REALIZE INDEX idx_desc SETTINGS wait_for_mutations = 2;`.
 2. **`ORDER BY` shape:** Index pushdown requires a single `ORDER BY bm25(col, 'query') DESC LIMIT N` without `NULLS FIRST`, `WITH TIES`, or `LIMIT 0`.
 3. **Non-constant query:** The second argument to `bm25()` must be a constant string literal or bound query parameter, not a column expression.
 

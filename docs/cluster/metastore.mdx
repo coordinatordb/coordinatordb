@@ -12,7 +12,7 @@ CoordinatorDB embeds a Raft metastore inside `coordinatordb` with no external Zo
 
 ## Capabilities
 
-- **Linearizable catalog DDL**: `CREATE`, `CHANGE`, `DROP`, and `RENAME` statements commit through Raft in a single total order with matching table UUIDs. Offline nodes replay missed entries or install a snapshot upon reconnect.
+- **Linearizable catalog DDL**: `CREATE`, `ALTER`, `DROP`, and `RENAME` statements commit through Raft in a single total order with matching table UUIDs. Offline nodes replay missed entries or install a snapshot upon reconnect.
 - **Online membership changes**: add or remove primary shards and replicas via SQL without restarting existing nodes.
 - **Bounded voting quorum**: at most `<max_voters>` nodes (default `5`) vote in Raft; additional nodes join as non-voting learners.
 - **Automatic failover**: when `<auto_failover>true</auto_failover>` is enabled and a shard primary stops heartbeating for `<failover_timeout_ms>`, the Raft leader promotes the most up-to-date eligible replica.

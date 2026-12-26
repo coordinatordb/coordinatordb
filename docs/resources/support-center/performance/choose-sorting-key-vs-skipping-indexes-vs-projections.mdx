@@ -16,8 +16,8 @@ Both skipping indexes and projections live inside each immutable `MergeColumns` 
 Skipping indexes (`minmax`, `set(N)`, `bloom_filter`) store small per-granule summaries so CoordinatorDB can skip granules that cannot match your `WHERE` predicate. They add minimal storage overhead and work best when matching values are clustered or rare:
 
 ```sql
-CHANGE TABLE orders ADD INDEX IF NOT EXISTS idx_customer customer_id TYPE bloom_filter;
-CHANGE TABLE orders REALIZE INDEX idx_customer SETTINGS wait_for_mutations = 2;
+ALTER TABLE orders ADD INDEX IF NOT EXISTS idx_customer customer_id TYPE bloom_filter;
+ALTER TABLE orders REALIZE INDEX idx_customer SETTINGS wait_for_mutations = 2;
 ```
 
 ## Use a projection when you need a second sort order or pre-aggregation
@@ -28,10 +28,10 @@ A projection stores an extra physical copy of selected columns (sorted by a diff
 - Dashboard queries repeatedly compute the same `GROUP BY` aggregate over billions of rows.
 
 ```sql
-CHANGE TABLE orders ADD PROJECTION IF NOT EXISTS by_customer (
+ALTER TABLE orders ADD PROJECTION IF NOT EXISTS by_customer (
     SELECT * ORDER BY customer_id, created_at
 );
-CHANGE TABLE orders REALIZE PROJECTION by_customer SETTINGS wait_for_mutations = 2;
+ALTER TABLE orders REALIZE PROJECTION by_customer SETTINGS wait_for_mutations = 2;
 ```
 
 Inspect `EXPLAIN` output to verify whether the planner selected your skipping index or projection.

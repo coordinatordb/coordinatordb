@@ -5,7 +5,7 @@
  *   utility statements (transactions, database selection, settings, and maintenance).
  * - `expr.rs` — the Pratt expression parser.
  * - `select.rs` — SELECT / compound / FROM / WITH.
- * - `ddl.rs` — CREATE {DATABASE,TABLE,INDEX,VIEW}, DROP, CHANGE TABLE.
+ * - `ddl.rs` — CREATE {DATABASE,TABLE,INDEX,VIEW}, DROP, ALTER TABLE.
  * - `dml.rs` — INSERT and DELETE.
  * - `show.rs` — SHOW, DESCRIBE / DESC, EXISTS.
  *
@@ -860,7 +860,7 @@ impl<'a> Parser<'a> {
             }
             Keyword::Create => self.parse_create(),
             Keyword::Drop => self.parse_drop(),
-            Keyword::Change => self.parse_change(),
+            Keyword::Alter => self.parse_alter(),
             Keyword::Begin => self.parse_begin(),
             Keyword::Commit => self.parse_commit(),
             Keyword::Rollback => self.parse_rollback(),

@@ -333,7 +333,7 @@ fn json_columns_store_and_read_back() {
     assert_types(&mut db, "SELECT j FROM jt", &["JSON(a UInt8, SKIP s)"]);
     exec(
         &mut db,
-        "CHANGE TABLE jt UPDATE j = '{\"a\":7}' WHERE id = 2",
+        "ALTER TABLE jt UPDATE j = '{\"a\":7}' WHERE id = 2",
     );
     assert_scalar(
         &mut db,

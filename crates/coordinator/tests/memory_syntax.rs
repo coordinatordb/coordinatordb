@@ -50,7 +50,7 @@ fn settings_are_canonical_and_alter_is_visible_in_the_catalog() {
     );
     run(
         &mut db,
-        &["CHANGE TABLE t MODIFY SETTING max_rows = 30, min_bytes = 5"],
+        &["ALTER TABLE t MODIFY SETTING max_rows = 30, min_bytes = 5"],
     );
     assert_eq!(
         rows(
@@ -63,7 +63,7 @@ fn settings_are_canonical_and_alter_is_visible_in_the_catalog() {
         &mut db,
         &[
             "CREATE TABLE u(a Int64) ENGINE = Memory",
-            "CHANGE TABLE u MODIFY SETTING max_rows = 3",
+            "ALTER TABLE u MODIFY SETTING max_rows = 3",
         ],
     );
     assert_eq!(
@@ -144,19 +144,19 @@ fn every_wrong_clause_fails_with_its_code() {
             ErrorCode::SortingKeyNotSupportedByEngine,
         ),
         (
-            "CHANGE TABLE m MODIFY SETTING min_rows = 5",
+            "ALTER TABLE m MODIFY SETTING min_rows = 5",
             ErrorCode::SettingConstraintViolation,
         ),
         (
-            "CHANGE TABLE m MODIFY SETTING compress = 1",
+            "ALTER TABLE m MODIFY SETTING compress = 1",
             ErrorCode::UnknownSetting,
         ),
         (
-            "CHANGE TABLE m MODIFY SETTING max_rows = -1",
+            "ALTER TABLE m MODIFY SETTING max_rows = -1",
             ErrorCode::InvalidSettingValue,
         ),
         (
-            "CHANGE TABLE p MODIFY SETTING max_rows = 1",
+            "ALTER TABLE p MODIFY SETTING max_rows = 1",
             ErrorCode::UnknownSetting,
         ),
     ];
@@ -197,7 +197,7 @@ fn every_wrong_clause_fails_with_its_code() {
         "setting min_rows of table engine Memory cannot be higher than max_rows (5 > 0): x"
     );
     let err = db
-        .execute("CHANGE TABLE p MODIFY SETTING max_rows = 1")
+        .execute("ALTER TABLE p MODIFY SETTING max_rows = 1")
         .expect_err("unknown setting");
     assert_eq!(err.error_code(), ErrorCode::UnknownSetting);
 }

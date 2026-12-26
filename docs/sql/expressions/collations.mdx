@@ -82,7 +82,7 @@ ORDER BY code COLLATE 'en-u-kn';
 
 ### Column-Level Collation
 
-Attach `COLLATE` to a column in `CREATE TABLE` (or `CHANGE TABLE ... MODIFY COLUMN`) so comparisons, `GROUP BY`, `DISTINCT`, `JOIN`, and `ORDER BY` use that locale automatically:
+Attach `COLLATE` to a column in `CREATE TABLE` (or `ALTER TABLE ... MODIFY COLUMN`) so comparisons, `GROUP BY`, `DISTINCT`, `JOIN`, and `ORDER BY` use that locale automatically:
 
 ```sql
 CREATE TABLE users (

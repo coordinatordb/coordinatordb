@@ -1,9 +1,9 @@
-name: CHANGE TABLE
+name: ALTER TABLE
 summary: change columns, settings or stored rows
 see-also: CREATE TABLE, RENAME TABLE, DELETE, KILL MUTATION
 
 SYNOPSIS
-       CHANGE TABLE [database.]name command [, ...] [SETTINGS name = value]
+       ALTER TABLE [database.]name command [, ...] [SETTINGS name = value]
        command:
            ADD COLUMN [IF NOT EXISTS] name type [DEFAULT expr] [FIRST | AFTER c]
            DROP COLUMN [IF EXISTS] name
@@ -28,8 +28,8 @@ DESCRIPTION
        reports the progress of these mutations.
 
 EXAMPLES
-       CHANGE TABLE users ADD COLUMN active Bool DEFAULT true;
-       CHANGE TABLE users RENAME COLUMN name TO full_name;
-       CHANGE TABLE hits UPDATE visits = visits + 1
+       ALTER TABLE users ADD COLUMN active Bool DEFAULT true;
+       ALTER TABLE users RENAME COLUMN name TO full_name;
+       ALTER TABLE hits UPDATE visits = visits + 1
            WHERE page = 'home' SETTINGS wait_for_mutations = 2;
-       CHANGE TABLE hits DELETE WHERE day < '2026-01-01';
+       ALTER TABLE hits DELETE WHERE day < '2026-01-01';

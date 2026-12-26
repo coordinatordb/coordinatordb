@@ -35,7 +35,7 @@ const COLUMNS: &[SystemColumn] = &[
     SystemColumn::new(
         "change_command",
         "String",
-        "The mutation command string (the part of the query after CHANGE TABLE [db.]table).",
+        "The mutation command string (the part of the query after ALTER TABLE [db.]table).",
     ),
     SystemColumn::new(
         "created_at",

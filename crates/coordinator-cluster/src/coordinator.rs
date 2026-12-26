@@ -40,8 +40,8 @@ use coordinator_fileformat::options::FormatOptions;
 use coordinator_output::{FnBatchSource, Format, OwnedBatch, Style, render, schema};
 use coordinator_replication::ReadPreference;
 use coordinator_sql::{
-    ChangeCommand, CreateTable, ExplainOptions, Layout, Select, Setting, Statement,
-    TransactionMode, format_create_table, format_select, parse,
+    AlterCommand, CreateTable, ExplainOptions, Layout, Select, Setting, Statement, TransactionMode,
+    format_create_table, format_select, parse,
 };
 use coordinator_storage::DistributedTableProvider;
 use coordinator_system::{NodeSource, SystemNode};
@@ -1953,9 +1953,9 @@ impl NodeCoordinator {
         }
         let snap = self.topology.snapshot();
         // Atomic autocommit multi-shard DML: wrap transactional row-modifying statements
-        // (`UPDATE`/`DELETE`/`TRUNCATE`/`CHANGE TABLE ... UPDATE|DELETE`) in an implicit
+        // (`UPDATE`/`DELETE`/`TRUNCATE`/`ALTER TABLE ... UPDATE|DELETE`) in an implicit
         // distributed 2PC transaction when strict consistency (`on_node_error = fail`) is active.
-        // Maintenance commands (`OPTIMIZE`, partition `CHANGE TABLE`) stay non-transactional.
+        // Maintenance commands (`OPTIMIZE`, partition `ALTER TABLE`) stay non-transactional.
         if !is_forbidden_in_dtx(stmt)
             && self.config.on_node_error == OnNodeError::Fail
             && !snap.remote_shards.is_empty()
@@ -4648,14 +4648,14 @@ fn is_forbidden_in_dtx(stmt: &Statement) -> bool {
         | Statement::Backup(_)
         | Statement::Restore(_)
         | Statement::KillBackup { .. } => true,
-        Statement::ChangeTable(alter) => alter.commands.iter().any(|cmd| {
+        Statement::AlterTable(alter) => alter.commands.iter().any(|cmd| {
             cmd.is_partition_command()
                 || matches!(
                     cmd,
-                    ChangeCommand::RealizeIndex { .. }
-                        | ChangeCommand::ClearIndex { .. }
-                        | ChangeCommand::RealizeProjection { .. }
-                        | ChangeCommand::RealizeTtl
+                    AlterCommand::RealizeIndex { .. }
+                        | AlterCommand::ClearIndex { .. }
+                        | AlterCommand::RealizeProjection { .. }
+                        | AlterCommand::RealizeTtl
                 )
         }),
         _ => false,
@@ -4677,7 +4677,7 @@ fn statement_writes_dtx_state(stmt: &Statement) -> bool {
             | Statement::Delete(_)
             | Statement::Merge(_)
             | Statement::Truncate { .. }
-            | Statement::ChangeTable(_)
+            | Statement::AlterTable(_)
             | Statement::CreateDatabase(_)
             | Statement::DropDatabase(_)
             | Statement::CreateTable(_)
@@ -4687,7 +4687,7 @@ fn statement_writes_dtx_state(stmt: &Statement) -> bool {
             | Statement::CreateDictionary(_)
             | Statement::CreateFunction(_)
             | Statement::CreateSequence(_)
-            | Statement::ChangeSequence(_)
+            | Statement::AlterSequence(_)
             | Statement::CreateTrigger(_)
             | Statement::CreateProcedure(_)
             | Statement::CreateIndex(_)

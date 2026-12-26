@@ -126,9 +126,9 @@ With `<credentials_from_env>true</credentials_from_env>`, R2 reads `R2_ACCESS_KE
   When `hot_nvme` exceeds `max_disk_usage_percent` (`85%`), new inserts route to `cold_r2` and background maintenance moves the oldest active parts from `default` to `r2_cold`.
 - **Manual partition migration:**
   ```sql
-  CHANGE TABLE logs MOVE PARTITION 202601 TO DISK 'r2_cold';
-  CHANGE TABLE logs MOVE PARTITION 202601 TO VOLUME 'cold_r2';
-  CHANGE TABLE logs MODIFY SETTING storage_policy = 'r2_only';
+  ALTER TABLE logs MOVE PARTITION 202601 TO DISK 'r2_cold';
+  ALTER TABLE logs MOVE PARTITION 202601 TO VOLUME 'cold_r2';
+  ALTER TABLE logs MODIFY SETTING storage_policy = 'r2_only';
   ```
 
 Moves copy the part to the destination disk, record a move intent in `.disk_moves`, publish the destination copy, and then remove the original. Lightweight `UPDATE` and `DELETE` on object-storage parts write sparse `patch` or `mask` blobs and share unchanged column blobs via `hard_link`.

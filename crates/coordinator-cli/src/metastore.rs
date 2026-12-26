@@ -791,7 +791,7 @@ impl CatalogApplier {
                     );
                 }
             }
-            // Replay post-CREATE schema-evolution DDLs (such as `CHANGE TABLE`) that were
+            // Replay post-CREATE schema-evolution DDLs (such as `ALTER TABLE`) that were
             // pruned from `ddl_history` or preceded a `RENAME TABLE` (whose original name no
             // longer exists in `ddl_history` replay).
             for (ver, _alter_db, alter_sql) in &obj.alter_sqls {
@@ -975,13 +975,13 @@ struct PreparedDdl {
 
 fn rewrite_alter_target_if_renamed(alter_sql: &str, db: &str, name: &str) -> String {
     if let Ok(parsed) = parse(alter_sql)
-        && let Some(Statement::ChangeTable(mut ct)) = parsed.statements.into_iter().next()
+        && let Some(Statement::AlterTable(mut ct)) = parsed.statements.into_iter().next()
     {
         ct.name = QualifiedName {
             schema: Some(db.to_owned()),
             name: name.to_owned(),
         };
-        if let Some(formatted) = format_statement(&Statement::ChangeTable(ct), Layout::OneLine) {
+        if let Some(formatted) = format_statement(&Statement::AlterTable(ct), Layout::OneLine) {
             return formatted;
         }
     }
@@ -1275,7 +1275,7 @@ fn prepare_ddl_for_metastore(
                 rename_to: Some((new_db, new_name)),
             })
         }
-        Statement::ChangeTable(ct) => {
+        Statement::AlterTable(ct) => {
             let (db, name) = resolve_qualified(&ct.name, current_db);
             Ok(PreparedDdl {
                 db,

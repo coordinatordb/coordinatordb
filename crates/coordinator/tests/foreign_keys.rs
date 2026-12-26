@@ -58,14 +58,14 @@ fn cascades_update_and_delete_a_whole_chain() {
          INSERT INTO p VALUES (1);
          INSERT INTO c VALUES (10, 1);
          INSERT INTO g VALUES (10);
-         CHANGE TABLE p UPDATE id = 2 WHERE id = 1",
+         ALTER TABLE p UPDATE id = 2 WHERE id = 1",
     );
     assert_eq!(
         rows(&mut db, "SELECT id, pid FROM c"),
         [[Value::UInt64(10), Value::UInt64(2)]]
     );
     assert_eq!(rows(&mut db, "SELECT cid FROM g"), [[Value::UInt64(10)]]);
-    run(&mut db, "CHANGE TABLE p DELETE WHERE id = 2");
+    run(&mut db, "ALTER TABLE p DELETE WHERE id = 2");
     assert_eq!(rows(&mut db, "SELECT count() FROM c"), [[Value::UInt64(0)]]);
     assert_eq!(rows(&mut db, "SELECT count() FROM g"), [[Value::UInt64(0)]]);
 }
@@ -82,13 +82,13 @@ fn set_null_and_set_default_use_the_declared_child_values() {
          ) ENGINE = Memory;
          INSERT INTO p VALUES (1), (7);
          INSERT INTO c VALUES (1);
-         CHANGE TABLE p UPDATE id = 2 WHERE id = 1",
+         ALTER TABLE p UPDATE id = 2 WHERE id = 1",
     );
     assert_eq!(rows(&mut db, "SELECT pid FROM c"), [[Value::Null]]);
     run(
         &mut db,
-        "CHANGE TABLE c UPDATE pid = 2 WHERE 1;
-         CHANGE TABLE p DELETE WHERE id = 2",
+        "ALTER TABLE c UPDATE pid = 2 WHERE 1;
+         ALTER TABLE p DELETE WHERE id = 2",
     );
     assert_eq!(rows(&mut db, "SELECT pid FROM c"), [[Value::UInt64(7)]]);
 }
@@ -134,7 +134,7 @@ fn constraints_and_group_commits_survive_reopening() {
     let create_sql = std::str::from_utf8(create.as_bytes().unwrap()).unwrap();
     assert!(create_sql.contains("FOREIGN KEY"), "{create_sql}");
     let error = db
-        .execute("CHANGE TABLE p UPDATE id = 3 WHERE id = 1")
+        .execute("ALTER TABLE p UPDATE id = 3 WHERE id = 1")
         .unwrap_err();
     assert_eq!(error.error_code(), ErrorCode::ForeignKeyViolation);
     let error = db.query("INSERT INTO c VALUES (3)").unwrap_err();
@@ -173,7 +173,7 @@ fn unqualified_foreign_key_resolves_parent_in_child_database() {
 }
 
 #[test]
-fn change_table_revalidates_constraints_and_preserves_renamed_parent() {
+fn alter_table_revalidates_constraints_and_preserves_renamed_parent() {
     let mut db = Connection::open_in_memory().unwrap();
     run(
         &mut db,
@@ -188,25 +188,25 @@ fn change_table_revalidates_constraints_and_preserves_renamed_parent() {
     );
 
     let error = db
-        .execute("CHANGE TABLE c ADD COLUMN g UInt64 ALIAS x + 1")
+        .execute("ALTER TABLE c ADD COLUMN g UInt64 ALIAS x + 1")
         .unwrap_err();
     assert_eq!(error.error_code(), ErrorCode::UnsupportedFeature);
 
     let error = db
-        .execute("CHANGE TABLE c MODIFY COLUMN pid UInt64 DEFAULT x + 1")
+        .execute("ALTER TABLE c MODIFY COLUMN pid UInt64 DEFAULT x + 1")
         .unwrap_err();
     assert_eq!(error.error_code(), ErrorCode::InvalidDefinition);
 
     let error = db
-        .execute("CHANGE TABLE u MODIFY COLUMN k UInt64 ALIAS x + 1")
+        .execute("ALTER TABLE u MODIFY COLUMN k UInt64 ALIAS x + 1")
         .unwrap_err();
     assert_eq!(error.error_code(), ErrorCode::InvalidDefinition);
 
     run(
         &mut db,
         "RENAME TABLE p TO p2;
-         CHANGE TABLE c ADD COLUMN note String;
-         CHANGE TABLE c RENAME COLUMN id TO child_id",
+         ALTER TABLE c ADD COLUMN note String;
+         ALTER TABLE c RENAME COLUMN id TO child_id",
     );
     let create = rows(&mut db, "SHOW CREATE TABLE c").remove(0).remove(0);
     let create_sql = std::str::from_utf8(create.as_bytes().unwrap()).unwrap();
@@ -229,7 +229,7 @@ fn multi_row_on_update_cascade_and_optimize_keep_child_references_consistent() {
          ) ENGINE = Memory;
          INSERT INTO p VALUES (1), (2);
          INSERT INTO c VALUES ('first', 1), ('second', 2);
-         CHANGE TABLE p UPDATE id = id + 1 WHERE 1 = 1",
+         ALTER TABLE p UPDATE id = id + 1 WHERE 1 = 1",
     );
     assert_eq!(
         rows(&mut db, "SELECT label, pid FROM c ORDER BY label"),
@@ -242,7 +242,7 @@ fn multi_row_on_update_cascade_and_optimize_keep_child_references_consistent() {
     // Swap keys simultaneously: 2 <-> 3.
     run(
         &mut db,
-        "CHANGE TABLE p UPDATE id = CASE WHEN id = 2 THEN 3 ELSE 2 END WHERE 1 = 1",
+        "ALTER TABLE p UPDATE id = CASE WHEN id = 2 THEN 3 ELSE 2 END WHERE 1 = 1",
     );
     assert_eq!(
         rows(&mut db, "SELECT label, pid FROM c ORDER BY label"),
@@ -257,9 +257,9 @@ fn multi_row_on_update_cascade_and_optimize_keep_child_references_consistent() {
     // the child instead of mistaking the shifted RowId for a deletion.
     run(
         &mut db,
-        "CHANGE TABLE p DELETE WHERE id = 2;
+        "ALTER TABLE p DELETE WHERE id = 2;
          OPTIMIZE TABLE p;
-         CHANGE TABLE p UPDATE id = 30 WHERE id = 3",
+         ALTER TABLE p UPDATE id = 30 WHERE id = 3",
     );
     assert_eq!(
         rows(&mut db, "SELECT label, pid FROM c ORDER BY label"),
@@ -290,9 +290,9 @@ fn durable_constrained_tables_survive_optimize_interleaved_compaction_and_reopen
         // then follow with group commits (cascading UPDATE + INSERT) before reopening.
         run(
             &mut db,
-            "CHANGE TABLE p DELETE WHERE id IN (2, 4);
+            "ALTER TABLE p DELETE WHERE id IN (2, 4);
              OPTIMIZE TABLE p;
-             CHANGE TABLE p UPDATE id = 30 WHERE id = 3;
+             ALTER TABLE p UPDATE id = 30 WHERE id = 3;
              INSERT INTO p VALUES (5);
              INSERT INTO c VALUES ('five', 5)",
         );
@@ -319,7 +319,7 @@ fn durable_constrained_tables_survive_optimize_interleaved_compaction_and_reopen
     // Another OPTIMIZE + reopen after recovery must continue working cleanly.
     run(
         &mut db,
-        "CHANGE TABLE p UPDATE id = 10 WHERE id = 1;
+        "ALTER TABLE p UPDATE id = 10 WHERE id = 1;
          OPTIMIZE TABLE p;
          OPTIMIZE TABLE c",
     );

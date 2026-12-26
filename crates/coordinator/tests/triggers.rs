@@ -5,7 +5,7 @@
  * - `OLD`/`NEW` access, `SET NEW.<col> = expr`, `RETURN NULL` row skip, `RETURN` early exit
  * - Integration with `INSERT`, `UPDATE`, `DELETE`, `ON CONFLICT`, `REPLACE INTO`, `MERGE INTO`,
  *   `RETURNING`, `CHECK`, generated (`REALIZED`/`ALIAS`) columns, and incremental MVs
- * - `DROP TRIGGER [IF EXISTS] name ON table`, `CHANGE TABLE ... ENABLE|DISABLE TRIGGER name|ALL`
+ * - `DROP TRIGGER [IF EXISTS] name ON table`, `ALTER TABLE ... ENABLE|DISABLE TRIGGER name|ALL`
  * - `SHOW CREATE TRIGGER`, `EXISTS TRIGGER`, `system.triggers`, `RENAME TABLE`, `DROP TABLE`,
  *   `DROP COLUMN` dependency checks, disk persistence, temporary-table triggers
  * - Recursion depth guard (`MAX_TRIGGER_DEPTH = 16`, `ErrorCode::TriggerRecursionLimit = 1121`)
@@ -600,22 +600,22 @@ fn enable_disable_drop_show_exists_system_triggers_persistence_and_lifecycle() {
 
         // DROP COLUMN referenced by UPDATE OF must fail with DependentObjectsExist.
         let drop_col = db
-            .execute("CHANGE TABLE orders DROP COLUMN amount")
+            .execute("ALTER TABLE orders DROP COLUMN amount")
             .unwrap_err();
         assert_eq!(drop_col.error_code(), ErrorCode::DependentObjectsExist);
 
         // DISABLE TRIGGER t1 suppresses execution and updates system.triggers.enabled = 0.
-        exec(&mut db, "CHANGE TABLE orders DISABLE TRIGGER t1");
+        exec(&mut db, "ALTER TABLE orders DISABLE TRIGGER t1");
         exec(&mut db, "INSERT INTO orders VALUES (1, 10)");
         assert_eq!(i64s(&query(&mut db, "SELECT count() FROM log")), vec![0]);
 
         // ENABLE TRIGGER ALL re-enables triggers.
-        exec(&mut db, "CHANGE TABLE orders ENABLE TRIGGER ALL");
+        exec(&mut db, "ALTER TABLE orders ENABLE TRIGGER ALL");
         exec(&mut db, "INSERT INTO orders VALUES (2, 20)");
         assert_eq!(strings(&query(&mut db, "SELECT tag FROM log")), vec!["t1"]);
 
         // Disable t2 before reopen to verify DISABLED persists on disk.
-        exec(&mut db, "CHANGE TABLE orders DISABLE TRIGGER t2");
+        exec(&mut db, "ALTER TABLE orders DISABLE TRIGGER t2");
     }
 
     // Reopen from disk and verify persistence, RENAME TABLE, DROP TRIGGER, and DROP TABLE cascade.
@@ -682,7 +682,7 @@ fn transactional_ddl_savepoint_temp_table_and_bootstrap_export() {
         exec(&mut db, "INSERT INTO base VALUES (1)");
         assert_eq!(i64s(&query(&mut db, "SELECT id FROM log")), vec![1]);
         exec(&mut db, "SAVEPOINT sp1");
-        exec(&mut db, "CHANGE TABLE base DISABLE TRIGGER tx_trig");
+        exec(&mut db, "ALTER TABLE base DISABLE TRIGGER tx_trig");
         exec(&mut db, "INSERT INTO base VALUES (2)");
         // While disabled after sp1, row 2 was NOT logged.
         assert_eq!(i64s(&query(&mut db, "SELECT id FROM log")), vec![1]);

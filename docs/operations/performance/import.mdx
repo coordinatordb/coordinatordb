@@ -46,4 +46,4 @@ Piping Parquet over CLI stdin or HTTP POST spools the stream to a temporary file
 Every skipping index, `full_text` index, `vector_similarity` HNSW graph, and `PROJECTION` adds work to every `INSERT`. For a large backfill:
 
 1. Load the raw data first.
-2. Add indexes or projections afterward, then build them once with `CHANGE TABLE t REALIZE INDEX idx SETTINGS wait_for_mutations = 1;` (or `REALIZE PROJECTION proj`).
+2. Add indexes or projections afterward, then build them once with `ALTER TABLE t REALIZE INDEX idx SETTINGS wait_for_mutations = 1;` (or `REALIZE PROJECTION proj`).

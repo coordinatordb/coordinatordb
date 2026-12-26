@@ -207,22 +207,22 @@ fn partition_by_validation_and_alter_column_guards() {
     );
 
     // Dropping or changing the type of a PARTITION BY column is forbidden,
-    // and in-part CHANGE TABLE ... UPDATE cannot mutate a PARTITION BY column.
+    // and in-part ALTER TABLE ... UPDATE cannot mutate a PARTITION BY column.
     assert_eq!(
-        failure(&mut db, "CHANGE TABLE p DROP COLUMN ym"),
+        failure(&mut db, "ALTER TABLE p DROP COLUMN ym"),
         ErrorCode::DependentObjectsExist
     );
     assert_eq!(
-        failure(&mut db, "CHANGE TABLE p MODIFY COLUMN ym String"),
+        failure(&mut db, "ALTER TABLE p MODIFY COLUMN ym String"),
         ErrorCode::AlterOfColumnIsForbidden
     );
     assert_eq!(
-        failure(&mut db, "CHANGE TABLE p UPDATE ym = 202502 WHERE 1"),
+        failure(&mut db, "ALTER TABLE p UPDATE ym = 202502 WHERE 1"),
         ErrorCode::CannotUpdateColumn
     );
 
     // Renaming a PARTITION BY column rewrites the expression in catalog metadata.
-    run(&mut db, "CHANGE TABLE p RENAME COLUMN ym TO year_month");
+    run(&mut db, "ALTER TABLE p RENAME COLUMN ym TO year_month");
     assert_eq!(
         text(
             &mut db,
@@ -280,7 +280,7 @@ fn multi_partition_insert_limits_and_per_partition_part_limit() {
     // Setting max_partitions_per_insert_block = 0 removes the per-insert partition cap.
     run(
         &mut db,
-        "CHANGE TABLE logs MODIFY SETTING max_partitions_per_insert_block = 0",
+        "ALTER TABLE logs MODIFY SETTING max_partitions_per_insert_block = 0",
     );
     run(
         &mut db,
@@ -421,21 +421,21 @@ fn partition_ddl_drop_detach_attach_and_optimize_partition() {
         );
 
         // DETACH PARTITION 202502 hides its rows without deleting its files.
-        run(&mut db, "CHANGE TABLE t DETACH PARTITION 202502");
+        run(&mut db, "ALTER TABLE t DETACH PARTITION 202502");
         assert_eq!(uint(&mut db, "SELECT count() FROM t"), 3);
         assert_eq!(uint(&mut db, "SELECT count() FROM t WHERE p = 202502"), 0);
 
         // DETACH on a non-existent partition is an idempotent no-op.
-        run(&mut db, "CHANGE TABLE t DETACH PARTITION 209912");
+        run(&mut db, "ALTER TABLE t DETACH PARTITION 209912");
 
         // ATTACH PARTITION 202502 restores the rows as a newly published active part.
-        run(&mut db, "CHANGE TABLE t ATTACH PARTITION 202502");
+        run(&mut db, "ALTER TABLE t ATTACH PARTITION 202502");
         assert_eq!(uint(&mut db, "SELECT count() FROM t"), 5);
         assert_eq!(uint(&mut db, "SELECT count() FROM t WHERE p = 202502"), 2);
 
         // Re-attaching when nothing is detached fails with UnknownPartition.
         assert_eq!(
-            failure(&mut db, "CHANGE TABLE t ATTACH PARTITION 202502"),
+            failure(&mut db, "ALTER TABLE t ATTACH PARTITION 202502"),
             ErrorCode::UnknownPartition
         );
 
@@ -445,17 +445,17 @@ fn partition_ddl_drop_detach_attach_and_optimize_partition() {
             "SELECT data_part_name FROM system.data_parts \
              WHERE table_name = 't' AND is_active = 1 AND partition_id = '202503'",
         );
-        run(&mut db, "CHANGE TABLE t DETACH PARTITION ID '202503'");
+        run(&mut db, "ALTER TABLE t DETACH PARTITION ID '202503'");
         assert_eq!(uint(&mut db, "SELECT count() FROM t WHERE p = 202503"), 0);
         run(
             &mut db,
-            &format!("CHANGE TABLE t ATTACH PART '{part_202503}'"),
+            &format!("ALTER TABLE t ATTACH PART '{part_202503}'"),
         );
         assert_eq!(uint(&mut db, "SELECT count() FROM t WHERE p = 202503"), 1);
 
         // DROP PARTITION permanently removes partition 202501 (and missing partition is a no-op).
-        run(&mut db, "CHANGE TABLE t DROP PARTITION 202501");
-        run(&mut db, "CHANGE TABLE t DROP PARTITION ID '209901'");
+        run(&mut db, "ALTER TABLE t DROP PARTITION 202501");
+        run(&mut db, "ALTER TABLE t DROP PARTITION ID '209901'");
         assert_eq!(uint(&mut db, "SELECT count() FROM t"), 3);
         assert_eq!(uint(&mut db, "SELECT count() FROM t WHERE p = 202501"), 0);
     }
@@ -516,7 +516,7 @@ fn move_partition_between_configured_disks() {
 
     run(
         &mut db,
-        "CHANGE TABLE tiered MOVE PARTITION 202401 TO DISK 'cold'",
+        "ALTER TABLE tiered MOVE PARTITION 202401 TO DISK 'cold'",
     );
     let disks = rows(
         &mut db,
@@ -576,7 +576,7 @@ fn update_across_partitions_transactions_and_non_ascii_partition_ids() {
     run(&mut db, "BEGIN");
     run(&mut db, "INSERT INTO items VALUES ('ap', 4, 40)");
     assert_eq!(
-        failure(&mut db, "CHANGE TABLE items DROP PARTITION 'eu'"),
+        failure(&mut db, "ALTER TABLE items DROP PARTITION 'eu'"),
         ErrorCode::InvalidTransactionState
     );
     // Transaction is now aborted after the error; ROLLBACK cleanly discards staged rows.

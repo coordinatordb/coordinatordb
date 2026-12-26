@@ -57,7 +57,7 @@ mod query;
 
 pub use backup::{format_backup, format_backup_destination, format_restore};
 pub use ddl::{
-    TypedColumn, format_change_sequence, format_create_dictionary, format_create_function,
+    TypedColumn, format_alter_sequence, format_create_dictionary, format_create_function,
     format_create_materialized_view, format_create_sequence, format_create_table,
     format_create_trigger, format_create_view, format_refresh_materialized_view,
     format_storage_clause,
@@ -66,7 +66,7 @@ pub use proc::{can_format_proc_embedded_sql, format_call, format_create_procedur
 
 use coordinator_types::{DataType, TextStyle, Value, write_quoted, write_text};
 
-use crate::ast_ddl::{ChangeCommand, ColumnDef};
+use crate::ast_ddl::{AlterCommand, ColumnDef};
 use crate::ast_dml::{
     ConflictAction, Delete, Insert, InsertOverriding, InsertSource, InsertTarget, Merge,
     MergeAction, MergeMatchKind, Update,
@@ -110,7 +110,7 @@ pub fn format_statement(stmt: &Statement, layout: Layout) -> Option<String> {
         Statement::Update(update) => w.update_stmt(update),
         Statement::Delete(delete) => w.delete_stmt(delete),
         Statement::Merge(merge) => w.merge_stmt(merge),
-        Statement::ChangeTable(alter) => w.change_table_stmt(alter),
+        Statement::AlterTable(alter) => w.alter_table_stmt(alter),
         Statement::Optimize {
             table,
             partition,
@@ -154,8 +154,8 @@ pub fn format_statement(stmt: &Statement, layout: Layout) -> Option<String> {
         Statement::CreateSequence(create) => {
             return Some(format_create_sequence(create, layout));
         }
-        Statement::ChangeSequence(change) => {
-            return Some(format_change_sequence(change, layout));
+        Statement::AlterSequence(alter) => {
+            return Some(format_alter_sequence(alter, layout));
         }
         Statement::CreateTrigger(create) => {
             return Some(format_create_trigger(create, layout));
@@ -232,22 +232,22 @@ pub fn format_expr(expr: &Expr) -> String {
 }
 
 /**
- * The text of one command of `CHANGE TABLE`, as `system.table_changes` and a mutation's file show it.
+ * The text of one command of `ALTER TABLE`, as `system.table_changes` and a mutation's file show it.
  *
  * # Examples
  *
  * ```
- * use coordinator_sql::{format_change_command, parse, Statement};
+ * use coordinator_sql::{format_alter_command, parse, Statement};
  *
- * let ast = parse("change table t update b='k' where a=2, modify column b UInt8").unwrap();
- * let Statement::ChangeTable(alter) = &ast.statements[0] else { unreachable!() };
- * assert_eq!(format_change_command(&alter.commands[0]), "UPDATE b = 'k' WHERE a = 2");
- * assert_eq!(format_change_command(&alter.commands[1]), "MODIFY COLUMN `b` UInt8");
+ * let ast = parse("alter table t update b='k' where a=2, modify column b UInt8").unwrap();
+ * let Statement::AlterTable(alter) = &ast.statements[0] else { unreachable!() };
+ * assert_eq!(format_alter_command(&alter.commands[0]), "UPDATE b = 'k' WHERE a = 2");
+ * assert_eq!(format_alter_command(&alter.commands[1]), "MODIFY COLUMN `b` UInt8");
  * ```
  */
-pub fn format_change_command(command: &ChangeCommand) -> String {
+pub fn format_alter_command(command: &AlterCommand) -> String {
     let mut w = Writer::new(Layout::OneLine);
-    w.change_command(command);
+    w.alter_command(command);
     w.finish()
 }
 
@@ -855,15 +855,15 @@ impl Writer {
         }
     }
 
-    fn change_table_stmt(&mut self, alter: &crate::ast_ddl::ChangeTable) {
-        self.push("CHANGE TABLE ");
+    fn alter_table_stmt(&mut self, alter: &crate::ast_ddl::AlterTable) {
+        self.push("ALTER TABLE ");
         self.qualified(alter.name.schema.as_deref(), &alter.name.name);
         self.push(" ");
         for (i, cmd) in alter.commands.iter().enumerate() {
             if i > 0 {
                 self.push(", ");
             }
-            self.change_command(cmd);
+            self.alter_command(cmd);
         }
         if !alter.settings.is_empty() {
             self.clause_break();

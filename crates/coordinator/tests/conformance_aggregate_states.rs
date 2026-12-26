@@ -482,12 +482,12 @@ fn a_malformed_state_fails_the_statement_that_makes_it() {
     );
     assert_exec_error(
         &mut db,
-        "CHANGE TABLE t UPDATE s = hex_decode('01') WHERE 1",
+        "ALTER TABLE t UPDATE s = hex_decode('01') WHERE 1",
         ErrorCode::FormatError,
     );
     assert_exec_error(
         &mut db,
-        "CHANGE TABLE t UPDATE s = (SELECT b FROM raw) WHERE 1",
+        "ALTER TABLE t UPDATE s = (SELECT b FROM raw) WHERE 1",
         ErrorCode::FormatError,
     );
     assert_scalar(&mut db, "SELECT finalize_aggregation(s) FROM t", int(7));

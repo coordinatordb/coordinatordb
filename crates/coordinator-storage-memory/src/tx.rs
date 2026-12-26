@@ -44,7 +44,7 @@ pub(crate) struct StagedMemoryTable {
     pub(crate) base_schema_gen: u64,
     /** Current uncommitted version seen by all subsequent statements in this tx. */
     pub(crate) working: Arc<Version>,
-    /** Effective settings after any staged `CHANGE TABLE ... MODIFY SETTING`. */
+    /** Effective settings after any staged `ALTER TABLE ... MODIFY SETTING`. */
     pub(crate) settings: Settings,
     /** Cached constraint index built from `working`. */
     pub(crate) working_index: Option<Arc<TableIndex>>,
@@ -69,7 +69,7 @@ struct ActiveMemoryTx {
     snapshot_indexes: BTreeMap<u128, Arc<TableIndex>>,
     /** Tables modified by completed statements in this transaction (including cascades). */
     dirty: BTreeMap<u128, StagedMemoryTable>,
-    /** Definitions overridden by `CREATE TABLE` or `CHANGE TABLE` in this transaction. */
+    /** Definitions overridden by `CREATE TABLE` or `ALTER TABLE` in this transaction. */
     staged_defs: BTreeMap<u128, TableDef>,
     /** Private `MemTable` instances for tables created inside this transaction. */
     created: BTreeMap<u128, (TableDef, Arc<MemTable>)>,
@@ -220,7 +220,7 @@ impl MemoryTxState {
         }
     }
 
-    /** Record a `CHANGE TABLE` schema or setting change privately inside the active transaction. */
+    /** Record an `ALTER TABLE` schema or setting change privately inside the active transaction. */
     pub(crate) fn tx_altered_table(
         &self,
         files: &dyn FileStore,

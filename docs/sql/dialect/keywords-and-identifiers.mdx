@@ -52,7 +52,7 @@ SELECT `select`, "full name", `a.b` FROM "user events";
 
 Only structural SQL keywords must be quoted when used as identifiers:
 
-`ADD`, `ALL`, `AND`, `AS`, `AUTOINCREMENT`, `BETWEEN`, `CASE`, `CHANGE`, `CHECK`, `COLLATE`, `COMMIT`, `CONSTRAINT`, `CREATE`, `DEFERRABLE`, `DELETE`, `DISTINCT`, `DROP`, `ELSE`, `ESCAPE`, `EXCEPT`, `EXISTS`, `FOREIGN`, `FROM`, `GROUP`, `HAVING`, `IN`, `INDEX`, `INSERT`, `INTERSECT`, `INTO`, `IS`, `JOIN`, `LIMIT`, `NOT`, `NULL`, `ON`, `OR`, `PRIMARY`, `REFERENCES`, `RETURNING`, `SELECT`, `SET`, `THEN`, `TO`, `TRANSACTION`, `UNION`, `UNIQUE`, `UPDATE`, `USING`, `VALUES`, `WHEN`, `WHERE`, `WITH`.
+`ADD`, `ALL`, `ALTER`, `AND`, `AS`, `AUTOINCREMENT`, `BETWEEN`, `CASE`, `CHECK`, `COLLATE`, `COMMIT`, `CONSTRAINT`, `CREATE`, `DEFERRABLE`, `DELETE`, `DISTINCT`, `DROP`, `ELSE`, `ESCAPE`, `EXCEPT`, `EXISTS`, `FOREIGN`, `FROM`, `GROUP`, `HAVING`, `IN`, `INDEX`, `INSERT`, `INTERSECT`, `INTO`, `IS`, `JOIN`, `LIMIT`, `NOT`, `NULL`, `ON`, `OR`, `PRIMARY`, `REFERENCES`, `RETURNING`, `SELECT`, `SET`, `THEN`, `TO`, `TRANSACTION`, `UNION`, `UNIQUE`, `UPDATE`, `USING`, `VALUES`, `WHEN`, `WHERE`, `WITH`.
 
 Non-reserved keywords (such as `TABLE`, `KEY`, `ORDER`, `OVER`, `FILTER`, `WINDOW`, `FIRST`, `LAST`) can be used directly without quotes. Join keywords (`LEFT`, `RIGHT`, `INNER`, `OUTER`, `CROSS`, `FULL`, `NATURAL`, `SEMI`, `ANTI`, `ASOF`) require `AS` when used as a table alias (`FROM users AS left`).
 

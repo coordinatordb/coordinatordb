@@ -405,10 +405,7 @@ fn join_keywords_are_unquoted_column_names() {
         "SELECT full FROM node WHERE left = 2",
         text("root"),
     );
-    exec(
-        &mut db,
-        "CHANGE TABLE node UPDATE left = 20 WHERE right = 3",
-    );
+    exec(&mut db, "ALTER TABLE node UPDATE left = 20 WHERE right = 3");
     assert_scalar(&mut db, "SELECT left FROM node", int(20));
 }
 

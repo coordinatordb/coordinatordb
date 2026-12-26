@@ -6,7 +6,7 @@ use coordinator_catalog::{
     select_leftmost_source, select_table_references, table_create_with_metadata,
 };
 use coordinator_sql::{
-    ChangeSequence, CreateFunction, CreateIndex, CreateMaterializedView, CreateSequence,
+    AlterSequence, CreateFunction, CreateIndex, CreateMaterializedView, CreateSequence,
     CreateTable, CreateTableBody, CreateView, Drop, DropKind, Insert, InsertSource, Layout,
     QualifiedName, RefreshMaterializedView, RefreshMode, Statement, TransactionMode,
 };
@@ -178,16 +178,16 @@ impl SqlEngine {
     }
 
     /**
-     * Modify a persistent or temporary sequence (`CHANGE SEQUENCE`).
+     * Modify a persistent or temporary sequence (`ALTER SEQUENCE`).
      */
-    pub(crate) fn change_sequence(&mut self, change: &ChangeSequence) -> Result<()> {
-        if change.name.schema.is_none()
+    pub(crate) fn alter_sequence(&mut self, alter: &AlterSequence) -> Result<()> {
+        if alter.name.schema.is_none()
             && self
                 .snapshot
-                .sequence_in(DatabaseId::TEMPORARY, &change.name.name)?
+                .sequence_in(DatabaseId::TEMPORARY, &alter.name.name)?
                 .is_some()
         {
-            if let Some((updated, restart)) = self.temporary.change_sequence(change)? {
+            if let Some((updated, restart)) = self.temporary.alter_sequence(alter)? {
                 self.rt
                     .temp_sequence_store()
                     .apply_change(None, None, &updated, restart)?;
@@ -195,10 +195,10 @@ impl SqlEngine {
             self.refresh_snapshot();
             return Ok(());
         }
-        let db = match &change.name.schema {
+        let db = match &alter.name.schema {
             Some(schema) => match self.db_of_schema(schema) {
                 Some(db) => db,
-                None if change.if_exists => return Ok(()),
+                None if alter.if_exists => return Ok(()),
                 None => {
                     return Err(Error::new(
                         ErrorCode::UnknownDatabase,
@@ -214,17 +214,17 @@ impl SqlEngine {
             .map(|d| d.name.clone())
             .unwrap_or_else(|| self.current_name.to_string());
         let updated = if let Some(overlay) = self.tx.overlay_mut() {
-            self.catalog.stage_change_sequence(overlay, db, change)?
+            self.catalog.stage_alter_sequence(overlay, db, alter)?
         } else {
-            self.catalog.change_sequence(db, change)?
+            self.catalog.alter_sequence(db, alter)?
         };
         self.refresh_snapshot();
         self.sync_tx_registry();
         if updated.is_some() {
-            let mut canonical = change.clone();
+            let mut canonical = alter.clone();
             canonical.if_exists = true;
             canonical.name.schema = Some(db_name.clone());
-            let sql = coordinator_sql::format_change_sequence(
+            let sql = coordinator_sql::format_alter_sequence(
                 &canonical,
                 coordinator_sql::Layout::OneLine,
             );
@@ -1277,9 +1277,9 @@ impl SqlEngine {
         } else {
             coordinator_sql::Expr::Parenthesized(expressions)
         };
-        let alter = coordinator_sql::ChangeTable {
+        let alter = coordinator_sql::AlterTable {
             name: target,
-            commands: vec![coordinator_sql::ChangeCommand::AddIndex {
+            commands: vec![coordinator_sql::AlterCommand::AddIndex {
                 if_not_exists: create.if_not_exists,
                 index: coordinator_sql::IndexDeclaration {
                     name: create.name.name.clone(),
@@ -1291,7 +1291,7 @@ impl SqlEngine {
             }],
             settings: Vec::new(),
         };
-        self.exec_change(db, &alter)?;
+        self.exec_alter(db, &alter)?;
         if db != DatabaseId::TEMPORARY {
             let db_name = self
                 .snapshot
@@ -1301,7 +1301,7 @@ impl SqlEngine {
             let mut canonical = alter;
             canonical.name.schema = Some(db_name.clone());
             if let Some(sql) = coordinator_sql::format_statement(
-                &coordinator_sql::Statement::ChangeTable(Box::new(canonical)),
+                &coordinator_sql::Statement::AlterTable(Box::new(canonical)),
                 coordinator_sql::Layout::OneLine,
             ) {
                 self.emit_or_stage_ddl(&db_name, &sql)?;
@@ -1783,9 +1783,9 @@ impl SqlEngine {
             if db != DatabaseId::TEMPORARY {
                 self.flush_async_insert_table_barrier(table_id)?;
             }
-            let alter = coordinator_sql::ChangeTable {
+            let alter = coordinator_sql::AlterTable {
                 name: name.clone(),
-                commands: vec![coordinator_sql::ChangeCommand::DropIndex {
+                commands: vec![coordinator_sql::AlterCommand::DropIndex {
                     name: drop.name.name.clone(),
                     if_exists: drop.if_exists,
                 }],
@@ -1806,7 +1806,7 @@ impl SqlEngine {
                 let mut canonical = alter;
                 canonical.name.schema = Some(db_name.clone());
                 if let Some(sql) = coordinator_sql::format_statement(
-                    &coordinator_sql::Statement::ChangeTable(Box::new(canonical)),
+                    &coordinator_sql::Statement::AlterTable(Box::new(canonical)),
                     coordinator_sql::Layout::OneLine,
                 ) {
                     self.emit_or_stage_ddl(&db_name, &sql)?;

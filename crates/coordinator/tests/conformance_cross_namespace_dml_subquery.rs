@@ -14,7 +14,7 @@ fn update_set_noncorrelated_subquery_reads_other_database() {
 
     exec(
         &mut db,
-        "CHANGE TABLE t UPDATE a = (SELECT max(x) FROM aux.u) WHERE a = 1",
+        "ALTER TABLE t UPDATE a = (SELECT max(x) FROM aux.u) WHERE a = 1",
     );
 
     assert_rows(&mut db, "SELECT a, b FROM t", &[vec![int(100), text("x")]]);
@@ -34,7 +34,7 @@ fn a_correlated_mutation_assignment_is_rejected_without_changing_either_database
 
     assert_exec_error(
         &mut db,
-        "CHANGE TABLE t UPDATE v = (SELECT val FROM aux.u WHERE aux.u.k = t.k) WHERE 1",
+        "ALTER TABLE t UPDATE v = (SELECT val FROM aux.u WHERE aux.u.k = t.k) WHERE 1",
         coordinator::ErrorCode::UnsupportedFeature,
     );
 
@@ -61,7 +61,7 @@ fn update_set_subquery_reads_temp_database() {
 
     exec(
         &mut db,
-        "CHANGE TABLE t UPDATE a = (SELECT max(x) FROM u) WHERE a = 1",
+        "ALTER TABLE t UPDATE a = (SELECT max(x) FROM u) WHERE a = 1",
     );
 
     assert_rows(&mut db, "SELECT a FROM t", &[vec![int(100)]]);
@@ -80,7 +80,7 @@ fn update_set_subquery_reads_temp_under_shadow() {
 
     exec(
         &mut db,
-        "CHANGE TABLE default.t UPDATE a = (SELECT max(x) FROM other) WHERE a = 1",
+        "ALTER TABLE default.t UPDATE a = (SELECT max(x) FROM other) WHERE a = 1",
     );
 
     assert_rows(&mut db, "SELECT a FROM default.t", &[vec![int(55)]]);
@@ -99,7 +99,7 @@ fn update_set_self_reference_plus_other_database_subquery() {
 
     exec(
         &mut db,
-        "CHANGE TABLE t UPDATE a = a + (SELECT max(x) FROM aux.u) WHERE 1",
+        "ALTER TABLE t UPDATE a = a + (SELECT max(x) FROM aux.u) WHERE 1",
     );
 
     assert_rows(&mut db, "SELECT a FROM t", &[vec![int(15)]]);
@@ -115,7 +115,7 @@ fn update_set_same_db_subquery_control() {
 
     exec(
         &mut db,
-        "CHANGE TABLE t UPDATE a = (SELECT max(x) FROM u) WHERE a = 1",
+        "ALTER TABLE t UPDATE a = (SELECT max(x) FROM u) WHERE a = 1",
     );
 
     assert_rows(&mut db, "SELECT a FROM t", &[vec![int(42)]]);
@@ -129,7 +129,7 @@ fn update_plain_no_subquery_control() {
     exec(&mut db, "CREATE TABLE t(a Int64 NULL,   b String NULL)");
     exec(&mut db, "INSERT INTO t VALUES (1, 'x'), (2, 'y')");
 
-    exec(&mut db, "CHANGE TABLE t UPDATE a = 5, b = 'z' WHERE a = 1");
+    exec(&mut db, "ALTER TABLE t UPDATE a = 5, b = 'z' WHERE a = 1");
 
     assert_rows_unordered(
         &mut db,
@@ -144,7 +144,7 @@ fn update_set_preupdate_read_semantics_control() {
     exec(&mut db, "CREATE TABLE t(a Int64 NULL,   b Int64 NULL)");
     exec(&mut db, "INSERT INTO t VALUES (1, 0)");
 
-    exec(&mut db, "CHANGE TABLE t UPDATE a = a + 1, b = a WHERE 1");
+    exec(&mut db, "ALTER TABLE t UPDATE a = a + 1, b = a WHERE 1");
 
     assert_rows(&mut db, "SELECT a, b FROM t", &[vec![int(2), int(1)]]);
 }
@@ -159,7 +159,7 @@ fn update_set_cross_db_subquery_empty_source_is_null() {
 
     exec(
         &mut db,
-        "CHANGE TABLE t UPDATE a = (SELECT max(x) FROM aux.u) WHERE 1",
+        "ALTER TABLE t UPDATE a = (SELECT max(x) FROM aux.u) WHERE 1",
     );
 
     assert_rows(&mut db, "SELECT a FROM t", &[vec![null()]]);

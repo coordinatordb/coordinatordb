@@ -21,7 +21,7 @@
 use std::sync::Arc;
 
 use coordinator_files::FileStore;
-use coordinator_sql::{ChangeCommand, Statement, parse};
+use coordinator_sql::{AlterCommand, Statement, parse};
 use coordinator_storage::{ColumnCommand, DataProgram, MutationBody, TtlProgram};
 use coordinator_types::time::CivilDate;
 use coordinator_types::{DataType, Error, Result};
@@ -527,10 +527,10 @@ pub fn read_file(
 fn body_of_texts(texts: &[String]) -> Body {
     let mut columns = Vec::new();
     for text in texts {
-        let sql = format!("CHANGE TABLE t {text}");
+        let sql = format!("ALTER TABLE t {text}");
         let commands = match parse(&sql) {
             Ok(script) => match script.statements.into_iter().next() {
-                Some(Statement::ChangeTable(alter)) => alter.commands,
+                Some(Statement::AlterTable(alter)) => alter.commands,
                 _ => {
                     return Body::Invalid(Error::format(format!(
                         "mutation command {text} is not one"
@@ -541,15 +541,15 @@ fn body_of_texts(texts: &[String]) -> Body {
         };
         for command in commands {
             match command {
-                ChangeCommand::DropIndex { .. }
-                | ChangeCommand::AddIndex { .. }
-                | ChangeCommand::DropProjection { .. }
-                | ChangeCommand::AddProjection { .. } => {}
-                ChangeCommand::DropColumn { name, .. } => columns.push(ColumnCommand::Drop(name)),
-                ChangeCommand::RenameColumn { from, to, .. } => {
+                AlterCommand::DropIndex { .. }
+                | AlterCommand::AddIndex { .. }
+                | AlterCommand::DropProjection { .. }
+                | AlterCommand::AddProjection { .. } => {}
+                AlterCommand::DropColumn { name, .. } => columns.push(ColumnCommand::Drop(name)),
+                AlterCommand::RenameColumn { from, to, .. } => {
                     columns.push(ColumnCommand::Rename { from, to })
                 }
-                ChangeCommand::ModifyColumn { def, .. } => {
+                AlterCommand::ModifyColumn { def, .. } => {
                     let Some(ty) = def
                         .type_name
                         .as_deref()

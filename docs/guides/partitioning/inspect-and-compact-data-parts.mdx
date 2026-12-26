@@ -70,7 +70,7 @@ Single-row `INSERT`s write one level-0 part per statement. Once a partition reac
 
 ## Background Merge Settings
 
-Background merges run on the `<background><threads>` pool (default `16` in `config.xml`). Adjust per-table merge limits with `CHANGE TABLE ... MODIFY SETTING`:
+Background merges run on the `<background><threads>` pool (default `16` in `config.xml`). Adjust per-table merge limits with `ALTER TABLE ... MODIFY SETTING`:
 
 | Setting | Default | Description |
 | --- | --- | --- |

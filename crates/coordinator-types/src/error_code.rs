@@ -374,12 +374,12 @@ error_codes! {
      */
     TooManyParts = 1091, "TOO_MANY_PARTS";
     /**
-     * `CHANGE TABLE ... MODIFY SETTING` on a table whose engine cannot change its settings
+     * `ALTER TABLE ... MODIFY SETTING` on a table whose engine cannot change its settings
      * once the table exists.
      */
     AlterSettingsNotSupportedByEngine = 1092, "ALTER_SETTINGS_NOT_SUPPORTED_BY_ENGINE";
     /**
-     * `CHANGE TABLE ... MODIFY SETTING` changes a setting the table's engine fixes when the
+     * `ALTER TABLE ... MODIFY SETTING` changes a setting the table's engine fixes when the
      * table is created (`index_step` of `MergeColumns`).
      */
     ReadonlySetting = 1093, "READONLY_SETTING";
@@ -394,13 +394,13 @@ error_codes! {
      */
     MergesStopped = 1095, "MERGES_STOPPED";
     /**
-     * `CHANGE TABLE` changes a column the table's sorting key needs: a `DROP COLUMN` or a
+     * `ALTER TABLE` changes a column the table's sorting key needs: a `DROP COLUMN` or a
      * `RENAME COLUMN` of a key column, or a `MODIFY COLUMN` to a type that would change how
      * the key is stored.
      */
     AlterOfColumnIsForbidden = 1096, "ALTER_OF_COLUMN_IS_FORBIDDEN";
     /**
-     * `CHANGE TABLE ... UPDATE` assigns a key column, a `REALIZED` column, or a
+     * `ALTER TABLE ... UPDATE` assigns a key column, a `REALIZED` column, or a
      * column that a materialized key depends on.
      */
     CannotUpdateColumn = 1097, "CANNOT_UPDATE_COLUMN";
@@ -409,10 +409,10 @@ error_codes! {
      * mutation that failed stays in `system.table_changes`, retrying.
      */
     Unfinished = 1098, "UNFINISHED";
-    /** `CHANGE TABLE ... UPDATE` assigns one column twice. */
+    /** `ALTER TABLE ... UPDATE` assigns one column twice. */
     MultipleAssignmentsToColumn = 1099, "MULTIPLE_ASSIGNMENTS_TO_COLUMN";
     /**
-     * `CHANGE TABLE ... DROP/RENAME/MODIFY COLUMN` names a column the table lacks, or a
+     * `ALTER TABLE ... DROP/RENAME/MODIFY COLUMN` names a column the table lacks, or a
      * mutation of a `Memory` table assigns a column a block does not hold.
      */
     NotFoundColumnInBlock = 1100, "NOT_FOUND_COLUMN_IN_BLOCK";

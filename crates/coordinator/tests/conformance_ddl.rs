@@ -90,7 +90,7 @@ fn not_null_update_to_null_is_cannot_convert_type() {
     exec(&mut db, "INSERT INTO t VALUES (1)");
     assert_exec_error(
         &mut db,
-        "CHANGE TABLE t UPDATE a = NULL WHERE 1",
+        "ALTER TABLE t UPDATE a = NULL WHERE 1",
         ErrorCode::CannotConvertType,
     );
     assert_scalar(&mut db, "SELECT a FROM t", int(1));

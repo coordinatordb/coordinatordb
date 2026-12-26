@@ -53,7 +53,7 @@ impl Family {
         let Family { rows, changes, .. } = self;
         match changes {
             Changes::ByMutation => format!("DELETE FROM {rows} WHERE seq = {seq}"),
-            Changes::ByAlter => format!("CHANGE TABLE {rows} DELETE WHERE seq = {seq}"),
+            Changes::ByAlter => format!("ALTER TABLE {rows} DELETE WHERE seq = {seq}"),
         }
     }
 
@@ -67,10 +67,10 @@ impl Family {
         let which = format!("id IN ({from}, {to})");
         match changes {
             Changes::ByMutation => format!(
-                "CHANGE TABLE {accounts} UPDATE balance = {balance} WHERE {which} SETTINGS wait_for_mutations = 2"
+                "ALTER TABLE {accounts} UPDATE balance = {balance} WHERE {which} SETTINGS wait_for_mutations = 2"
             ),
             Changes::ByAlter => {
-                format!("CHANGE TABLE {accounts} UPDATE balance = {balance} WHERE {which}")
+                format!("ALTER TABLE {accounts} UPDATE balance = {balance} WHERE {which}")
             }
         }
     }

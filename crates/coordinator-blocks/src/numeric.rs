@@ -346,6 +346,131 @@ pub fn read_progression<T: bytemuck::Pod>(
     Ok(true)
 }
 
+/**
+ * Decode selected element offsets from a packed progression (`layout == 0` or `MODULAR`) in one
+ * verified pass, appending raw little-endian element bytes to `out`.
+ *
+ * `base_byte_offset` is the byte offset of element `0` within the uncompressed block, and each
+ * index in `indices` selects element `base_byte_offset / word + index`. Returns `Ok(false)` when
+ * the block is not a seekable progression or any index falls outside the block.
+ *
+ * # Errors
+ *
+ * Returns a decompression error if the block checksum or modular parameters are invalid.
+ */
+pub fn read_progression_indices(
+    bytes: &[u8],
+    header: &super::BlockHeader,
+    base_byte_offset: usize,
+    indices: &[u32],
+    out: &mut Vec<u8>,
+) -> Result<bool> {
+    if header.method != Method::Packed as u8 || !matches!(header.compressed, 18 | 34) {
+        return Ok(false);
+    }
+    let data = super::checked_payload(bytes, header)?;
+    let exp = data[0];
+    let layout = usize::from(data[1]);
+    if !matches!((layout, data.len()), (0, 18) | (MODULAR, 34))
+        || (exp != INTEGER && exp != INTEGER32 && exp as usize >= POWERS.len())
+    {
+        return Ok(false);
+    }
+    let word = if exp == INTEGER32 { 4 } else { 8 };
+    let size = header.decompressed as usize;
+    if base_byte_offset > size
+        || !size.is_multiple_of(word)
+        || !base_byte_offset.is_multiple_of(word)
+    {
+        return Ok(false);
+    }
+    let total_words = size / word;
+    let base_word = base_byte_offset / word;
+    if indices
+        .iter()
+        .any(|&idx| base_word.saturating_add(idx as usize) >= total_words)
+    {
+        return Ok(false);
+    }
+    let base = i64::from_le_bytes(data[2..10].try_into().unwrap());
+    out.reserve(indices.len() * word);
+
+    macro_rules! emit_words {
+        ($emit:expr) => {{
+            let mut emit = $emit;
+            if layout == 0 {
+                let step = i64::from_le_bytes(data[10..18].try_into().unwrap());
+                for &idx in indices {
+                    let pos = (base_word + idx as usize) as i64;
+                    emit(base.wrapping_add(step.wrapping_mul(pos)));
+                }
+            } else {
+                let first = u64::from_le_bytes(data[10..18].try_into().unwrap());
+                let step = u64::from_le_bytes(data[18..26].try_into().unwrap());
+                let modulus = u64::from_le_bytes(data[26..34].try_into().unwrap());
+                if modulus == 0 || modulus > i64::MAX as u64 || first >= modulus || step >= modulus
+                {
+                    return Err(cannot_decompress("invalid packed numeric block"));
+                }
+                let mut prev_pos: Option<u64> = None;
+                let mut prev_offset = 0u64;
+                let mut cached_delta = 0u64;
+                let mut cached_step = 0u64;
+                for &idx in indices {
+                    let pos = (base_word + idx as usize) as u64;
+                    let offset = match prev_pos {
+                        Some(prev) if pos >= prev => {
+                            let delta = pos - prev;
+                            if delta == 0 {
+                                prev_offset
+                            } else if delta == cached_delta {
+                                advance(prev_offset, cached_step, modulus)
+                            } else {
+                                let stride = if delta == 1 {
+                                    step
+                                } else {
+                                    ((u128::from(step) * u128::from(delta)) % u128::from(modulus))
+                                        as u64
+                                };
+                                cached_delta = delta;
+                                cached_step = stride;
+                                advance(prev_offset, stride, modulus)
+                            }
+                        }
+                        _ => {
+                            ((u128::from(first) + u128::from(step) * u128::from(pos))
+                                % u128::from(modulus)) as u64
+                        }
+                    };
+                    prev_pos = Some(pos);
+                    prev_offset = offset;
+                    emit(base.wrapping_add(offset as i64));
+                }
+            }
+        }};
+    }
+
+    if exp == INTEGER {
+        emit_words!(|word: i64| out.extend_from_slice(&word.to_le_bytes()));
+    } else if exp == INTEGER32 {
+        emit_words!(|word: i64| out.extend_from_slice(&(word as u32).to_le_bytes()));
+    } else {
+        let scale = POWERS[exp as usize];
+        #[cfg(any(target_arch = "aarch64", target_feature = "fma"))]
+        {
+            let high = 1.0 / scale;
+            let low = (-scale).mul_add(high, 1.0) / scale;
+            emit_words!(|word: i64| {
+                let value = word as f64;
+                out.extend_from_slice(&value.mul_add(high, value * low).to_le_bytes());
+            });
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_feature = "fma")))]
+        emit_words!(|word: i64| out.extend_from_slice(&(word as f64 / scale).to_le_bytes()));
+    }
+    Ok(true)
+}
+
 pub(super) fn unpack<T: bytemuck::Pod>(data: &[u8], size: usize, out: &mut Vec<T>) -> Result<()> {
     let bad = || cannot_decompress("invalid packed numeric block");
     if data.len() < 10 {

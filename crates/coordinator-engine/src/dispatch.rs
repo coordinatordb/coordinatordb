@@ -277,8 +277,8 @@ impl SqlEngine {
                 self.create_sequence(create)?;
                 Ok(None)
             }
-            Statement::ChangeSequence(change) => {
-                self.change_sequence(change)?;
+            Statement::AlterSequence(alter) => {
+                self.alter_sequence(alter)?;
                 Ok(None)
             }
             Statement::CreateTrigger(create) => {
@@ -323,7 +323,7 @@ impl SqlEngine {
                 self.exec_drop(drop)?;
                 Ok(None)
             }
-            Statement::ChangeTable(alter) => {
+            Statement::AlterTable(alter) => {
                 let db = self.alter_target_db(&alter.name)?;
                 let db_name = self
                     .snapshot
@@ -331,7 +331,7 @@ impl SqlEngine {
                     .map(|d| d.name.clone())
                     .unwrap_or_else(|| self.current_name.to_string());
                 self.refuse_view_alter(db, alter)?;
-                self.exec_change_with_params(db, alter, params)?;
+                self.exec_alter_with_params(db, alter, params)?;
                 let schema_cmds: Vec<_> = alter
                     .commands
                     .iter()
@@ -343,7 +343,7 @@ impl SqlEngine {
                     canonical.name.schema = Some(db_name.clone());
                     canonical.commands = schema_cmds;
                     if let Some(sql) = coordinator_sql::format_statement(
-                        &Statement::ChangeTable(Box::new(canonical)),
+                        &Statement::AlterTable(Box::new(canonical)),
                         coordinator_sql::Layout::OneLine,
                     ) {
                         self.emit_or_stage_ddl(&db_name, &sql)?;
@@ -603,11 +603,11 @@ impl SqlEngine {
             Statement::Truncate { table, .. } | Statement::Optimize { table, .. } => {
                 is_temp_or_system(table)
             }
-            Statement::ChangeTable(at) => is_temp_or_system(&at.name),
+            Statement::AlterTable(at) => is_temp_or_system(&at.name),
             Statement::CreateIndex(ci) => is_temp_or_system(&ci.table),
             Statement::CreateDictionary(cd) => is_temp_or_system(&cd.name),
             Statement::CreateSequence(cs) => cs.temp || is_temp_or_system(&cs.name),
-            Statement::ChangeSequence(cs) => is_temp_or_system(&cs.name),
+            Statement::AlterSequence(cs) => is_temp_or_system(&cs.name),
             Statement::RenameTable { from, to } => is_temp_or_system(from) && is_temp_or_system(to),
             Statement::CreateFunction(cf) => cf.temp,
             Statement::CreateTrigger(ct) => {
@@ -722,11 +722,10 @@ impl SqlEngine {
                     check(Privilege::Create, &create.name)?;
                 }
             }
-            Statement::ChangeSequence(change) => {
-                if change.name.schema.is_some()
-                    || !self.temporary.contains_object(&change.name.name)
+            Statement::AlterSequence(alter) => {
+                if alter.name.schema.is_some() || !self.temporary.contains_object(&alter.name.name)
                 {
-                    check(Privilege::Change, &change.name)?;
+                    check(Privilege::Change, &alter.name)?;
                 }
             }
             Statement::CreateTrigger(create) => {
@@ -778,7 +777,7 @@ impl SqlEngine {
                 check(Privilege::Change, from)?;
                 check(Privilege::Create, to)?;
             }
-            Statement::ChangeTable(change) => check(Privilege::Change, &change.name)?,
+            Statement::AlterTable(alter) => check(Privilege::Change, &alter.name)?,
             Statement::Optimize { table, .. } => check(Privilege::Optimize, table)?,
             Statement::System { action, table } => match action {
                 coordinator_sql::SystemAction::FlushAsyncInsertQueue => {

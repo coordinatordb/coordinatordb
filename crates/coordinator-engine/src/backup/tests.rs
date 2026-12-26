@@ -204,7 +204,7 @@ fn database_backup_and_restore_as_preserves_sequences_views_mvs_triggers_and_pro
          CREATE TABLE app.audit(val Int64) ENGINE = MergeColumns ORDER BY val;
          CREATE TRIGGER trg_audit AFTER INSERT ON app.orders FOR EACH ROW
              BEGIN INSERT INTO app.audit VALUES (NEW.amount); END;
-         CHANGE TABLE app.orders DISABLE TRIGGER trg_audit;
+         ALTER TABLE app.orders DISABLE TRIGGER trg_audit;
          CREATE PROCEDURE app.sp_noop() AS BEGIN SELECT 1; END;",
     )
     .unwrap();

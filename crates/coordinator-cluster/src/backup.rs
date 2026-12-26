@@ -1925,7 +1925,7 @@ fn plan_cluster_restore_ddl(
                         ));
                         if !trig.enabled {
                             post.push(ClusterDdlStep::no_rollback(format!(
-                                "CHANGE TABLE {}.{} DISABLE TRIGGER {}",
+                                "ALTER TABLE {}.{} DISABLE TRIGGER {}",
                                 quote_identifier(dst_db),
                                 quote_identifier(dst_tbl),
                                 quote_identifier(&trig.name)
@@ -2509,7 +2509,7 @@ fn append_views_mvs_and_dependents_for_cluster(
             ));
             if !trig.enabled {
                 post.push(ClusterDdlStep::no_rollback(format!(
-                    "CHANGE TABLE {}.{} DISABLE TRIGGER {}",
+                    "ALTER TABLE {}.{} DISABLE TRIGGER {}",
                     quote_identifier(dst_db),
                     quote_identifier(&trig.table),
                     quote_identifier(&trig.name)

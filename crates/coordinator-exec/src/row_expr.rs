@@ -451,8 +451,8 @@ impl TtlCompiler for PlannedTtls {
                     .iter()
                     .zip(planned.rules)
                     .map(|(source, planned)| {
-                        let id = coordinator_sql::format_change_command(
-                            &coordinator_sql::ChangeCommand::ModifyTtl(vec![source.clone()]),
+                        let id = coordinator_sql::format_alter_command(
+                            &coordinator_sql::AlterCommand::ModifyTtl(vec![source.clone()]),
                         );
                         let action = match planned.action {
                             PlannedTtlAction::Delete { predicate } => TtlActionProgram::Delete {

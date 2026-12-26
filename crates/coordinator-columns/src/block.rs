@@ -436,11 +436,11 @@ impl Column {
         let view = buffer.view();
         if view.nulls.is_none()
             && let crate::ColumnView::Dictionary {
-                keys,
+                ref keys,
                 codes,
                 nullable: false,
             } = view.values
-            && let crate::ColumnView::Strings { ends, bytes } = *keys
+            && let crate::ColumnView::Strings { ends, bytes } = **keys
         {
             let dict_len = match ends {
                 crate::OffsetsView::U32(v) => v.len(),
@@ -568,6 +568,122 @@ impl Column {
             }
         }
         Ok(Some(result))
+    }
+
+    /**
+     * Collect row indices (`0..self.len()`) matching `pred` over verified repeating string cycles
+     * or compact binary string dictionaries without allocating an intermediate `Vec<bool>`.
+     *
+     * Returns `Ok(None)` when the column does not carry a compact repeating/dictionary string layout.
+     */
+    pub fn filter_string_cycles(
+        &self,
+        mut pred: impl FnMut(&[u8]) -> Result<bool>,
+    ) -> Result<Option<Vec<u32>>> {
+        let Some((buffer, selection)) = self.buffer() else {
+            return Ok(None);
+        };
+        let view = buffer.view();
+        if view.nulls.is_none()
+            && let crate::ColumnView::Dictionary {
+                ref keys,
+                codes,
+                nullable: false,
+            } = view.values
+            && let crate::ColumnView::Strings { ends, bytes } = **keys
+        {
+            let dict_len = match ends {
+                crate::OffsetsView::U32(v) => v.len(),
+                crate::OffsetsView::U64(v) => v.len(),
+            };
+            let len = selection.len(buffer.len());
+            if dict_len <= len / 4 || dict_len <= 256 {
+                let mut memo: Vec<u8> = vec![0; dict_len]; // 0 = unseen, 1 = false, 2 = true
+                let mut out = Vec::new();
+                for row in 0..len {
+                    let src = selection.source_row(row);
+                    let code = codes.get(src);
+                    let state = memo[code];
+                    let hit = if state != 0 {
+                        state == 2
+                    } else {
+                        let lo = if code == 0 { 0 } else { ends.end(code - 1) };
+                        let ok = pred(&bytes[lo..ends.end(code)])?;
+                        memo[code] = if ok { 2 } else { 1 };
+                        ok
+                    };
+                    if hit {
+                        out.push(row as u32);
+                    }
+                }
+                return Ok(Some(out));
+            }
+        }
+        let Some(cycles) = buffer.string_cycles() else {
+            return Ok(None);
+        };
+        match selection {
+            RowSelection::All | RowSelection::Range { .. } => {
+                let range = match selection {
+                    RowSelection::All => 0..buffer.len(),
+                    RowSelection::Range { start, end } => *start as usize..*end as usize,
+                    RowSelection::Indices(_) => unreachable!(),
+                };
+                let mut out = Vec::new();
+                let mut good_offsets = Vec::new();
+                for cycle in cycles {
+                    let start = cycle.start.max(range.start);
+                    let end = cycle.end.min(range.end);
+                    if start >= end {
+                        continue;
+                    }
+                    let len = end - start;
+                    let period = cycle.period;
+                    let check = len.min(period);
+                    good_offsets.clear();
+                    for off in 0..check {
+                        let bytes = view
+                            .values
+                            .as_bytes(start + off)
+                            .expect("verified string cycle");
+                        if pred(bytes)? {
+                            good_offsets.push(off);
+                        }
+                    }
+                    if good_offsets.is_empty() {
+                        continue;
+                    }
+                    let base_out = start - range.start;
+                    if good_offsets.len() == check {
+                        out.reserve(len);
+                        for off in 0..len {
+                            out.push((base_out + off) as u32);
+                        }
+                    } else {
+                        out.reserve((len / period + 1) * good_offsets.len());
+                        let mut pos = 0usize;
+                        while pos < len {
+                            for &off in &good_offsets {
+                                let idx = pos + off;
+                                if idx < len {
+                                    out.push((base_out + idx) as u32);
+                                }
+                            }
+                            pos += period;
+                        }
+                    }
+                }
+                Ok(Some(out))
+            }
+            RowSelection::Indices(_) => {
+                Ok(self.map_string_cycles(|_, bytes| pred(bytes))?.map(|mask| {
+                    mask.into_iter()
+                        .enumerate()
+                        .filter_map(|(row, keep)| keep.then_some(row as u32))
+                        .collect()
+                }))
+            }
+        }
     }
 
     /** Whether the selected row is NULL. */

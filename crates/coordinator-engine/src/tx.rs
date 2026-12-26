@@ -13,7 +13,7 @@ use coordinator_catalog::{
 };
 use coordinator_exec::QuerySettings;
 use coordinator_files::{FileStore, SnapshotLsnGuard, TxCommitLog};
-use coordinator_sql::{ChangeCommand, Statement, TransactionMode};
+use coordinator_sql::{AlterCommand, Statement, TransactionMode};
 use coordinator_storage::{ActiveTxRecord, DataProgram, TxRegistry};
 use coordinator_system::{SystemTransaction, TransactionSource};
 use coordinator_types::{DatabaseId, Error, ErrorCode, Result};
@@ -194,7 +194,7 @@ fn statement_writes_state(statement: &Statement) -> bool {
             | Statement::Delete(_)
             | Statement::Merge(_)
             | Statement::Truncate { .. }
-            | Statement::ChangeTable(_)
+            | Statement::AlterTable(_)
             | Statement::CreateDatabase(_)
             | Statement::DropDatabase(_)
             | Statement::CreateTable(_)
@@ -204,7 +204,7 @@ fn statement_writes_state(statement: &Statement) -> bool {
             | Statement::CreateDictionary(_)
             | Statement::CreateFunction(_)
             | Statement::CreateSequence(_)
-            | Statement::ChangeSequence(_)
+            | Statement::AlterSequence(_)
             | Statement::CreateTrigger(_)
             | Statement::CreateProcedure(_)
             | Statement::CreateIndex(_)
@@ -223,14 +223,14 @@ fn is_forbidden_in_tx(statement: &Statement) -> bool {
         | Statement::Backup(_)
         | Statement::Restore(_)
         | Statement::KillBackup { .. } => true,
-        Statement::ChangeTable(alter) => alter.commands.iter().any(|cmd| {
+        Statement::AlterTable(alter) => alter.commands.iter().any(|cmd| {
             cmd.is_partition_command()
                 || matches!(
                     cmd,
-                    ChangeCommand::RealizeIndex { .. }
-                        | ChangeCommand::ClearIndex { .. }
-                        | ChangeCommand::RealizeProjection { .. }
-                        | ChangeCommand::RealizeTtl
+                    AlterCommand::RealizeIndex { .. }
+                        | AlterCommand::ClearIndex { .. }
+                        | AlterCommand::RealizeProjection { .. }
+                        | AlterCommand::RealizeTtl
                 )
         }),
         _ => false,

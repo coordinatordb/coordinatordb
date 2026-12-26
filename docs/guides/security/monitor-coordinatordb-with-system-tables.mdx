@@ -124,7 +124,7 @@ Tune buffering, retention, filtering, and memory protection under `<query_log>` 
 Operational notes:
 
 - **Immediate visibility and flushing:** reading `system.query_log` automatically flushes buffered rows first, and clean server shutdown flushes remaining rows to disk. You can also flush explicitly with `SYSTEM FLUSH LOGS system.query_log;` (or `SYSTEM FLUSH LOGS;`).
-- **Retention and cleanup:** `system.query_log` is a regular `MergeColumns` table and supports `CHANGE TABLE system.query_log MODIFY TTL ...`, `OPTIMIZE TABLE system.query_log`, `TRUNCATE TABLE system.query_log`, and `DROP TABLE system.query_log` (buffer contents are cleared safely on `TRUNCATE` and `DROP`).
+- **Retention and cleanup:** `system.query_log` is a regular `MergeColumns` table and supports `ALTER TABLE system.query_log MODIFY TTL ...`, `OPTIMIZE TABLE system.query_log`, `TRUNCATE TABLE system.query_log`, and `DROP TABLE system.query_log` (buffer contents are cleared safely on `TRUNCATE` and `DROP`).
 - **RBAC:** grant read-only monitoring roles `<select><table>system.query_log</table></select>` or `<system>true</system>` in `users.xml`.
 
 ## 2. Error Counters Since Startup
@@ -163,7 +163,7 @@ ORDER BY active_parts DESC
 LIMIT 10;
 ```
 
-Check for stuck or long-running `CHANGE TABLE` mutations (`REALIZE INDEX`, `REALIZE TTL`, `REALIZE PROJECTION`):
+Check for stuck or long-running `ALTER TABLE` mutations (`REALIZE INDEX`, `REALIZE TTL`, `REALIZE PROJECTION`):
 
 ```sql
 SELECT

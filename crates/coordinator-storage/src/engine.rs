@@ -84,7 +84,7 @@ pub trait StorageEngine: Send + Sync + 'static {
     }
 
     /**
-     * Check the storage clause `after` that `CHANGE TABLE ... MODIFY SETTING` gives the
+     * Check the storage clause `after` that `ALTER TABLE ... MODIFY SETTING` gives the
      * table, whose clause was `before`. Called only for an engine with
      * [`Capability::AlterSettings`], before the catalog records the change, so a refusal
      * changes nothing. The default checks `after` as a new table's ([`validate`]); an
@@ -232,7 +232,7 @@ pub trait StorageEngine: Send + Sync + 'static {
     /** Record a `DROP TABLE` privately inside the active transaction on `state`. */
     fn tx_dropped_table(&self, _state: &EngineState, _table_id: u128) {}
 
-    /** Record a `CHANGE TABLE` schema/setting change privately inside the active transaction. */
+    /** Record an `ALTER TABLE` schema/setting change privately inside the active transaction. */
     fn tx_altered_table(
         &self,
         _state: &EngineState,

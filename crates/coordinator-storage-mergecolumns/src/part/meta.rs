@@ -36,9 +36,9 @@
  * ```
  *
  * A part names its columns: it holds the columns the table had when it was written, under
- * the names and types they had, whatever `CHANGE TABLE` did since, and a reader finds each
+ * the names and types they had, whatever `ALTER TABLE` did since, and a reader finds each
  * column it asks for by name (see the `columns` module). A reader checks the part against the
- * table it opens it for (the key, which no `CHANGE TABLE` changes) and never reads past a
+ * table it opens it for (the key, which no `ALTER TABLE` changes) and never reads past a
  * recorded file length.
  */
 
@@ -352,7 +352,7 @@ impl PartMeta {
     /**
      * The index among the part's columns of the column named `name`; `hint` is where it
      * probably is (the column's place among the table's stored columns, which a part written
-     * since the last `CHANGE TABLE` keeps), so asking for every column of a wide part takes
+     * since the last `ALTER TABLE` keeps), so asking for every column of a wide part takes
      * one comparison per column.
      */
     pub fn find_column(&self, name: &str, hint: usize) -> Option<usize> {
@@ -380,7 +380,7 @@ impl PartMeta {
 
     /**
      * Fail unless the part fits `table`, whose sorting key is `key`: sorted by the same key,
-     * whose columns the part holds with the key's types. No `CHANGE TABLE` changes a key
+     * whose columns the part holds with the key's types. No `ALTER TABLE` changes a key
      * column's name or type. The part's other columns are whatever the table's were when it
      * was written.
      *

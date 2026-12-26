@@ -56,7 +56,7 @@ Query live error counts since server start with `SELECT * FROM system.errors;` (
 | `1031` | `CIRCULAR_REFERENCE` | Definition references itself (view, generated column, or window chain). |
 | `1032` | `SQL_LIMIT_EXCEEDED` | Statement exceeded an engine or configured input-spool limit. |
 | `1033` | `INVALID_DEFINITION` | Table, index, view, CTE, or window definition breaks a rule. |
-| `1035` | `DEPENDENT_OBJECTS_EXIST` | `DROP` or `CHANGE` refused because other objects depend on the target. |
+| `1035` | `DEPENDENT_OBJECTS_EXIST` | `DROP` or `ALTER` refused because other objects depend on the target. |
 | `1036` | `DUPLICATE_COLUMN` | Same column name declared twice where names must be unique. |
 | `1037` | `UNKNOWN_TYPE` | Unknown type name or wrong case for a case-sensitive native type. |
 | `1038` | `INVALID_TYPE_DEFINITION` | Invalid type parameters or nesting (e.g. `FixedString(0)`, `Nullable(Array(T))`, `Variant` in `Variant`). |
@@ -105,15 +105,15 @@ Query live error counts since server start with `SELECT * FROM system.errors;` (
 | `1089` | `DUPLICATE_SORTING_KEY_COLUMN` | Same column repeated in `ORDER BY` or `PRIMARY KEY`. |
 | `1090` | `PRIMARY_KEY_NOT_PREFIX_OF_SORTING_KEY` | `PRIMARY KEY` is not a leading prefix of `ORDER BY`. |
 | `1091` | `TOO_MANY_PARTS` | Table/partition active part count reached `part_limit`. |
-| `1092` | `ALTER_SETTINGS_NOT_SUPPORTED_BY_ENGINE` | Engine does not support `CHANGE TABLE ... MODIFY SETTING`. |
+| `1092` | `ALTER_SETTINGS_NOT_SUPPORTED_BY_ENGINE` | Engine does not support `ALTER TABLE ... MODIFY SETTING`. |
 | `1093` | `READONLY_SETTING` | Attempted to change a creation-time-only setting (such as `index_step`). |
 | `1094` | `SETTING_CONSTRAINT_VIOLATION` | Contradictory settings (such as `min_rows > max_rows`). |
 | `1095` | `MERGES_STOPPED` | `OPTIMIZE TABLE` rejected because merges are stopped (`SYSTEM STOP MERGES`). |
 | `1096` | `ALTER_OF_COLUMN_IS_FORBIDDEN` | Forbidden drop, rename, or incompatible type change of a key column. |
-| `1097` | `CANNOT_UPDATE_COLUMN` | `CHANGE TABLE ... UPDATE` assigned a key or `REALIZED` column. |
+| `1097` | `CANNOT_UPDATE_COLUMN` | `ALTER TABLE ... UPDATE` assigned a key or `REALIZED` column. |
 | `1098` | `UNFINISHED` | Wait for mutation aborted because the mutation failed or was killed. |
 | `1099` | `MULTIPLE_ASSIGNMENTS_TO_COLUMN` | Same column assigned twice in one `UPDATE`. |
-| `1100` | `NOT_FOUND_COLUMN_IN_BLOCK` | Column not found in table/block during `CHANGE TABLE` or mutation. |
+| `1100` | `NOT_FOUND_COLUMN_IN_BLOCK` | Column not found in table/block during `ALTER TABLE` or mutation. |
 | `1101` | `NOT_AN_AGGREGATE` | Aggregate query references a non-grouped, non-aggregated column. |
 | `1102` | `FUNCTION_THROW_IF_VALUE_IS_NON_ZERO` | `throw_if()` condition evaluated to nonzero. |
 | `1103` | `TOO_LARGE_ARRAY_SIZE` | Array or aggregate array state exceeded the native size limit. |

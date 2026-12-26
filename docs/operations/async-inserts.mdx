@@ -113,7 +113,7 @@ Even when `async_insert = 1`, CoordinatorDB automatically executes synchronously
 ## Flush Barriers and Read Visibility
 
 - **Normal `SELECT` queries do not auto-flush** the async insert queue (auto-flushing would defeat coalescing under mixed read/write workloads). Use `wait_for_async_insert = 1` when callers need immediate read-your-writes visibility, or run `SYSTEM FLUSH ASYNC INSERT QUEUE [[db.]table]` before reading fire-and-forget writes.
-- **Automatic synchronous flush barriers** drain matching pending buckets before executing `CHANGE TABLE`, `DROP TABLE`, `DROP MATERIALIZED VIEW`, `TRUNCATE TABLE`, `RENAME TABLE`, `DROP DATABASE`, `OPTIMIZE TABLE`, `CREATE TRIGGER`, `UPDATE`, `DELETE`, `MERGE`, `REFRESH MATERIALIZED VIEW`, and graceful server shutdown (`SIGTERM` / `SIGINT` or `Connection` close).
+- **Automatic synchronous flush barriers** drain matching pending buckets before executing `ALTER TABLE`, `DROP TABLE`, `DROP MATERIALIZED VIEW`, `TRUNCATE TABLE`, `RENAME TABLE`, `DROP DATABASE`, `OPTIMIZE TABLE`, `CREATE TRIGGER`, `UPDATE`, `DELETE`, `MERGE`, `REFRESH MATERIALIZED VIEW`, and graceful server shutdown (`SIGTERM` / `SIGINT` or `Connection` close).
 - **Partition safety**: if a coalesced `MergeColumns` flush exceeds `max_partitions_per_insert_block` (`TOO_MANY_PARTITIONS`), the flush worker automatically retries each queued entry individually so unrelated callers do not fail each other.
 
 ## Cluster Behavior

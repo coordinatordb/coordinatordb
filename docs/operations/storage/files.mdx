@@ -40,7 +40,7 @@ When extra local `<storage><disks>` are configured in `config.xml`, each disk st
 
 ## Container Contents
 
-- **`MergeColumns` tables:** immutable sorted parts (`<partition_id>_<min>_<max>_<level>[_<mutation>]`; `all` for unpartitioned tables) containing column `.bin` streams, granule mark files (`.mrk`), `primary.idx`, optional delete masks, sparse update patches, projections, and skipping indexes. Detached parts (`CHANGE TABLE ... DETACH PARTITION`) and startup-quarantined parts live in `store/<3hex>/<table-uuid>/detached/`. Staging folders (`tmp_insert_*`, `tmp_merge_*`, `tmp_mutate_*`, `tmp_delete_*`) are removed on error or restart.
+- **`MergeColumns` tables:** immutable sorted parts (`<partition_id>_<min>_<max>_<level>[_<mutation>]`; `all` for unpartitioned tables) containing column `.bin` streams, granule mark files (`.mrk`), `primary.idx`, optional delete masks, sparse update patches, projections, and skipping indexes. Detached parts (`ALTER TABLE ... DETACH PARTITION`) and startup-quarantined parts live in `store/<3hex>/<table-uuid>/detached/`. Staging folders (`tmp_insert_*`, `tmp_merge_*`, `tmp_mutate_*`, `tmp_delete_*`) are removed on error or restart.
 - **Persistent `Memory` tables:** `memory.bin` (base snapshot plus append-only delta journal), compacted automatically or via `OPTIMIZE TABLE`. `TEMPORARY` tables live in session RAM only.
 
 ## Lifecycle Notes

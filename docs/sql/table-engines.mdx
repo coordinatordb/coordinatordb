@@ -30,7 +30,7 @@ CoordinatorDB provides three table engines:
 
 ## Expiring or Moving Old Data (`TTL`)
 
-`MergeColumns` tables can delete, aggregate, recompress, or move expired data during background merges (or immediately via `CHANGE TABLE ... REALIZE TTL`):
+`MergeColumns` tables can delete, aggregate, recompress, or move expired data during background merges (or immediately via `ALTER TABLE ... REALIZE TTL`):
 
 <CodeCallout title="ttl-lifecycle.sql">
 ```sql
@@ -86,7 +86,7 @@ CREATE TABLE orders (
 - **Sort projection**: `PROJECTION name (SELECT * ORDER BY ...)`
 - **Aggregate projection**: `PROJECTION name (SELECT keys..., count(), sum(x), min(x), max(x) GROUP BY keys...)`
 
-You can add, backfill, or remove projections later with `CHANGE TABLE ... ADD PROJECTION`, `REALIZE PROJECTION`, and `DROP PROJECTION`.
+You can add, backfill, or remove projections later with `ALTER TABLE ... ADD PROJECTION`, `REALIZE PROJECTION`, and `DROP PROJECTION`.
 
 ## Column Compression Codecs (`CODEC(...)`)
 
@@ -212,7 +212,7 @@ You can inspect active part codecs and per-column compression ratios at any time
 
 ## `MergeColumns` Table Settings
 
-Set these in `CREATE TABLE ... SETTINGS k = v` or update them with `CHANGE TABLE ... MODIFY SETTING k = v` (all except `index_step` take effect immediately):
+Set these in `CREATE TABLE ... SETTINGS k = v` or update them with `ALTER TABLE ... MODIFY SETTING k = v` (all except `index_step` take effect immediately):
 
 | Setting | Range / Type | Default | What It Controls |
 | --- | --- | --- | --- |
@@ -283,6 +283,6 @@ SETTINGS quantization = 'sq8', auto_payload_index = 1;
 ## See Also
 
 - [CREATE TABLE](./statements/create-table.mdx)
-- [CHANGE TABLE](./statements/change-table.mdx)
+- [ALTER TABLE](./statements/alter-table.mdx)
 - [Partitioning](./partitioning.mdx)
 - [Disks and Storage Policies](../operations/storage/disks-and-policies.mdx)

@@ -19,13 +19,13 @@ pub enum SystemWrite {
     /** `DELETE`. */
     Delete,
     /**
-     * `CHANGE TABLE` of the indicated kind (`ADD_COLUMN`, `DROP_COLUMN`,
+     * `ALTER TABLE` of the indicated kind (`ADD_COLUMN`, `DROP_COLUMN`,
      * `RENAME_COLUMN`, `MODIFY_COLUMN`, `MODIFY_SETTING`), or `CREATE INDEX` (`ADD_INDEX`).
      */
     Alter(&'static str),
-    /** `CHANGE TABLE ... DELETE|UPDATE`. */
+    /** `ALTER TABLE ... DELETE|UPDATE`. */
     Mutation,
-    /** `CHANGE TABLE ... RENAME TO`. */
+    /** `ALTER TABLE ... RENAME TO`. */
     Rename,
     /** `OPTIMIZE TABLE`. */
     Optimize,
@@ -43,7 +43,7 @@ pub enum SystemWrite {
  *   storage SystemTables` (`INSERT`), `Lightweight updates are not supported. Table with
  *   engine SystemTables doesn't support lightweight updates.` (`UPDATE`), `DELETE query
  *   is not supported for table system.table_catalog` (`DELETE`), `Alter of type 'ADD_COLUMN' is
- *   not supported by storage SystemTables` (`CHANGE TABLE`, `CREATE INDEX`), `Method rename is
+ *   not supported by storage SystemTables` (`ALTER TABLE`, `CREATE INDEX`), `Method rename is
  *   not supported by storage SystemTables`, `Method optimize is not supported by storage
  *   SystemTables`; and `Database system is read-only`
  *   (`CREATE TRIGGER`).

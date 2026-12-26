@@ -25,6 +25,8 @@ related:
 
 **ALIAS column**: Virtual generated column (`col Type ALIAS expr`) evaluated on read without taking disk space. [More info](./sql/statements/create-table.mdx)
 
+**ALTER TABLE**: DDL statement for modifying existing tables — adding, renaming, modifying, or dropping columns, constraints, indexes, projections, TTL rules, triggers, partitions, and table settings. [More info](./sql/statements/alter-table.mdx)
+
 **Anonymous block (`DO`)**: One-off procedural SQL block (`DO $$ BEGIN ... END $$`) executed immediately without storing a named procedure in the catalog. [More info](./sql/statements/create-procedure.mdx)
 
 **Anonymous mode**: Default server authentication mode when `users.xml` is absent or empty, allowing the `default` user with an empty password full access. [More info](./operations/security/overview.mdx)
@@ -48,8 +50,6 @@ related:
 **BM25**: Full-text relevance ranking function (`bm25(column, query)`) backed by a `full_text` index on a `MergeColumns` `String` column, with tunable `k1` (default `1.2`) and `b` (default `0.75`) parameters. [More info](./sql/functions/search-and-vector.mdx)
 
 ## C
-
-**CHANGE TABLE**: CoordinatorDB's DDL statement for modifying existing tables — adding, renaming, modifying, or dropping columns, constraints, indexes, projections, TTL rules, triggers, partitions, and table settings. [More info](./sql/statements/change-table.mdx)
 
 **CHECK constraint**: Row-level boolean expression constraint (`CHECK (expr)`) enforced on `INSERT`, `UPDATE`, `ON CONFLICT`, `REPLACE INTO`, and `MERGE INTO`. [More info](./sql/constraints.mdx)
 
@@ -81,7 +81,7 @@ related:
 
 **Delete mask**: Compact per-part bitmap marking deleted rows in a `MergeColumns` part until the next background merge or `OPTIMIZE TABLE` physically rewrites the part. [More info](./sql/statements/delete.mdx)
 
-**Detached partition / part**: Partition or data part removed from active query visibility via `CHANGE TABLE ... DETACH PARTITION` (or quarantined on startup) and kept in the table's virtual `detached/` folder until reattached with `ATTACH PARTITION` or `ATTACH PART`. [More info](./sql/partitioning.mdx)
+**Detached partition / part**: Partition or data part removed from active query visibility via `ALTER TABLE ... DETACH PARTITION` (or quarantined on startup) and kept in the table's virtual `detached/` folder until reattached with `ATTACH PARTITION` or `ATTACH PART`. [More info](./sql/partitioning.mdx)
 
 **Dictionary**: Named in-memory key-value lookup object (`CREATE DICTIONARY`) backed by a persistent `Memory` table with `UNIQUE` keys and queried via the `dictionary('name')` table function. [More info](./sql/statements/create-dictionary.mdx)
 

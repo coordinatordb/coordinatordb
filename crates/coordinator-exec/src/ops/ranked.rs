@@ -1365,9 +1365,13 @@ impl Best {
     }
 
     /**
-     * Scan a contiguous non-null leading numeric column without materializing an encoded
-     * key vector. Returns `Ok(None)` when a secondary key cannot be packed so the caller
-     * can restore the general heap.
+     * Scan a non-null leading numeric or short binary string column without materializing
+     * encoded key vectors, supporting both contiguous and `RowSelection::Indices` inputs.
+     *
+     * Checks `k0` and `k1` against both the local `cutoff` and cross-lane `tuple_limit` before
+     * reading `k2`, avoiding secondary key work on non-competitive rows. Returns `Ok(None)` only
+     * if a short-string precondition fails before modifying state, and `Ok(Some(false))` when
+     * the column layout should use the general encoded path.
      */
     #[allow(clippy::too_many_arguments)]
     fn block_numeric_native(
@@ -1378,21 +1382,187 @@ impl Best {
         visible: &RowSelection,
         kept: &RowSelection,
     ) -> Result<Option<bool>> {
-        let Some((buffer, selection)) = columns[0].buffer() else {
-            return Ok(Some(false));
-        };
-        let view = buffer.view();
-        if view.nulls.is_some() {
+        // Only handle secondary keys that cannot fail packing mid-block (i.e. non-String).
+        if columns
+            .iter()
+            .skip(1)
+            .zip(self.order.iter().skip(1))
+            .any(|(_, k)| k.ty.remove_nullable() == &DataType::String)
+        {
             return Ok(Some(false));
         }
+
+        enum FastKey<'a> {
+            Zero,
+            UInt64 {
+                values: &'a [u64],
+                selection: &'a RowSelection,
+                desc: u64,
+            },
+            Int64 {
+                values: &'a [i64],
+                selection: &'a RowSelection,
+                desc: u64,
+            },
+            DateTime {
+                values: &'a [u32],
+                selection: &'a RowSelection,
+                desc: u64,
+            },
+            Float64 {
+                values: &'a [f64],
+                selection: &'a RowSelection,
+                key: &'a SortKey,
+            },
+            Generic {
+                col: &'a Column,
+                key: &'a SortKey,
+            },
+        }
+
+        impl<'a> FastKey<'a> {
+            fn of(col: Option<&'a Column>, key: Option<&'a SortKey>) -> Self {
+                let (Some(col), Some(key)) = (col, key) else {
+                    return Self::Zero;
+                };
+                if let Some((buf, selection)) = col.buffer() {
+                    let view = buf.view();
+                    if view.nulls.is_none() {
+                        let desc = if key.desc { u64::MAX } else { 0 };
+                        return match (key.ty.remove_nullable(), view.values) {
+                            (DataType::UInt64, coordinator_columns::ColumnView::UInt64(values)) => {
+                                Self::UInt64 {
+                                    values,
+                                    selection,
+                                    desc,
+                                }
+                            }
+                            (DataType::Int64, coordinator_columns::ColumnView::Int64(values)) => {
+                                Self::Int64 {
+                                    values,
+                                    selection,
+                                    desc,
+                                }
+                            }
+                            (
+                                DataType::DateTime(_),
+                                coordinator_columns::ColumnView::UInt32(values),
+                            ) => Self::DateTime {
+                                values,
+                                selection,
+                                desc,
+                            },
+                            (
+                                DataType::Float64,
+                                coordinator_columns::ColumnView::Float64(values),
+                            ) => Self::Float64 {
+                                values,
+                                selection,
+                                key,
+                            },
+                            _ => Self::Generic { col, key },
+                        };
+                    }
+                }
+                Self::Generic { col, key }
+            }
+
+            #[inline]
+            fn encode(&self, row: usize) -> u64 {
+                const SIGN: u64 = 1 << 63;
+                match self {
+                    Self::Zero => 0,
+                    Self::UInt64 {
+                        values,
+                        selection,
+                        desc,
+                    } => values[selection.source_row(row)] ^ *desc,
+                    Self::Int64 {
+                        values,
+                        selection,
+                        desc,
+                    } => ((values[selection.source_row(row)] as u64) ^ SIGN) ^ *desc,
+                    Self::DateTime {
+                        values,
+                        selection,
+                        desc,
+                    } => u64::from(values[selection.source_row(row)]) ^ *desc,
+                    Self::Float64 {
+                        values,
+                        selection,
+                        key,
+                    } => encode_f64_key(key, values[selection.source_row(row)]),
+                    Self::Generic { col, key } => {
+                        encode_single_key(key, col, row).expect("numeric secondary sort key")
+                    }
+                }
+            }
+        }
+
         let key0 = &self.order[0];
+        let rows = columns[0].len();
+        let key1 = FastKey::of(columns.get(1), self.order.get(1));
+        let key2 = FastKey::of(columns.get(2), self.order.get(2));
+        let has_k1 = !matches!(key1, FastKey::Zero);
+        let has_k2 = !matches!(key2, FastKey::Zero);
+
+        // Pre-validate short binary strings before mutating `best.items` so any >8B string
+        // falls back cleanly without duplicating rows in `restore_heap`.
+        let mut string_const_key: Option<u64> = None;
+        if key0.ty == DataType::String {
+            let desc = if key0.desc { u64::MAX } else { 0 };
+            if let Some(val) = columns[0].constant_value() {
+                let Some(bits) = val.as_bytes().and_then(short_text) else {
+                    return Ok(None);
+                };
+                string_const_key = Some(bits ^ desc);
+            } else if let Some((buf, sel)) = columns[0].buffer() {
+                let view = buf.view();
+                if view.nulls.is_some() {
+                    return Ok(Some(false));
+                }
+                match view.values {
+                    coordinator_columns::ColumnView::Strings { ends, bytes } => {
+                        let ok = match sel {
+                            RowSelection::All => (0..rows).all(|r| {
+                                let lo = if r == 0 { 0 } else { ends.end(r - 1) };
+                                short_text(&bytes[lo..ends.end(r)]).is_some()
+                            }),
+                            RowSelection::Range { start, end } => (*start as usize..*end as usize)
+                                .all(|r| {
+                                    let lo = if r == 0 { 0 } else { ends.end(r - 1) };
+                                    short_text(&bytes[lo..ends.end(r)]).is_some()
+                                }),
+                            RowSelection::Indices(idx) => idx.iter().all(|&r| {
+                                let r = r as usize;
+                                let lo = if r == 0 { 0 } else { ends.end(r - 1) };
+                                short_text(&bytes[lo..ends.end(r)]).is_some()
+                            }),
+                        };
+                        if !ok {
+                            return Ok(None);
+                        }
+                    }
+                    _ => return Ok(Some(false)),
+                }
+            } else {
+                return Ok(Some(false));
+            }
+        } else {
+            let Some((buffer, _)) = columns[0].buffer() else {
+                return Ok(Some(false));
+            };
+            if buffer.view().nulls.is_some() {
+                return Ok(Some(false));
+            }
+        }
+
         let contiguous_addr = match (visible, kept) {
             (RowSelection::Indices(_), _) | (_, RowSelection::Indices(_)) => None,
             _ => Some(first + visible.source_row(kept.source_row(0)) as u64),
         };
         let trim_at = self.retain.saturating_add(self.retain.min(8192)).max(256);
         let retain = self.retain;
-        let rows = columns[0].len();
         let best = self.numeric.as_mut().expect("packed rank state");
         let target_capacity = trim_at.min(best.items.len() + rows);
         if target_capacity > best.items.capacity() {
@@ -1406,9 +1576,13 @@ impl Best {
         if let Some(st) = &self.shared_tuple {
             st.refresh(&mut self.local_tuple_ver, &mut self.local_tuple_limit);
         }
-        let tuple_limit = self.local_tuple_limit;
-        let leading_cur = shared_leading.and_then(|sl| sl.current());
         let mut cutoff = best.cutoff;
+        let mut tuple_limit = match (self.local_tuple_limit, cutoff.map(|c| c.0)) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        let leading_cur = shared_leading.and_then(|sl| sl.current());
         let mut limit = cutoff
             .map_or(u64::MAX, |v| v.0[0])
             .min(shared.map_or(u64::MAX, |a| a.load(AtomicOrder::Relaxed)))
@@ -1416,19 +1590,22 @@ impl Best {
             .min(tuple_limit.map_or(u64::MAX, |tl| tl[0]));
         let track_leading = shared_leading.is_some();
         let mut leading_overflow = false;
+        let mut leading_touched = false;
         let mut saw_better_leading = leading_cur.is_none();
-        if track_leading {
-            self.leading_counts.clear();
-        }
 
         macro_rules! push_candidate {
             ($row:expr, $leading:expr) => {{
-                if track_leading && !leading_overflow {
-                    if let Some(cut) = leading_cur
-                        && $leading < cut
-                    {
-                        saw_better_leading = true;
+                // Only record leading counts when no global cutoff exists yet or a row beats it;
+                // rows equal to an established cutoff can never tighten `SharedLeadingCutoff`.
+                if track_leading
+                    && !leading_overflow
+                    && leading_cur.is_none_or(|cut| $leading < cut)
+                {
+                    if !leading_touched {
+                        self.leading_counts.clear();
+                        leading_touched = true;
                     }
+                    saw_better_leading = true;
                     if let Some(cnt) = self.leading_counts.get_mut(&$leading) {
                         *cnt += 1;
                     } else if self.leading_counts.len() < MAX_LEADING_BLOCK_KEYS {
@@ -1437,22 +1614,13 @@ impl Best {
                         leading_overflow = true;
                     }
                 }
-                let k1 = if let Some(col) = columns.get(1) {
-                    let Some(bits) = encode_single_key(&self.order[1], col, $row) else {
-                        return Ok(None);
-                    };
-                    bits
-                } else {
-                    0
-                };
-                let k2 = if let Some(col) = columns.get(2) {
-                    let Some(bits) = encode_single_key(&self.order[2], col, $row) else {
-                        return Ok(None);
-                    };
-                    bits
-                } else {
-                    0
-                };
+                let k1 = if has_k1 { key1.encode($row) } else { 0 };
+                if let Some(tl) = tuple_limit
+                    && ($leading > tl[0] || ($leading == tl[0] && k1 > tl[1]))
+                {
+                    continue;
+                }
+                let k2 = if has_k2 { key2.encode($row) } else { 0 };
                 let keys = [$leading, k1, k2];
                 if let Some(tl) = tuple_limit
                     && keys > tl
@@ -1477,88 +1645,187 @@ impl Best {
                                 shared.fetch_min(c.0[0], AtomicOrder::Relaxed);
                             }
                             limit = limit.min(c.0[0]);
+                            tuple_limit = Some(tuple_limit.map_or(c.0, |tl| tl.min(c.0)));
                         }
                     }
                 }
             }};
         }
 
-        match (key0.ty.remove_nullable(), view.values) {
-            (DataType::Float64, coordinator_columns::ColumnView::Float64(values))
-                if let Some(values) = selection.contiguous(values) =>
-            {
-                let desc = key0.desc;
-                let least = key0.order().null_order() == coordinator_types::NullOrder::Least;
-                let mut bound = finite_f64_bound(key0, limit);
-                for (row, &v) in values.iter().enumerate() {
-                    if let Some(b) = bound {
-                        // Negated comparisons intentionally define NaN placement under NullOrder.
-                        #[allow(clippy::neg_cmp_op_on_partial_ord)]
-                        let skip = if desc {
-                            if least { !(v >= b) } else { v < b }
-                        } else if least {
-                            v > b
-                        } else {
-                            !(v <= b)
-                        };
-                        if skip {
-                            continue;
+        if let Some(leading) = string_const_key {
+            if leading <= limit {
+                for row in 0..rows {
+                    if leading > limit {
+                        break;
+                    }
+                    push_candidate!(row, leading);
+                }
+            }
+        } else {
+            let (buffer, selection) = columns[0].buffer().expect("non-constant buffer");
+            let view = buffer.view();
+            match (key0.ty.remove_nullable(), view.values) {
+                (DataType::String, coordinator_columns::ColumnView::Strings { ends, bytes }) => {
+                    let desc = if key0.desc { u64::MAX } else { 0 };
+                    match selection {
+                        RowSelection::All => {
+                            let mut prev = 0usize;
+                            for row in 0..rows {
+                                let end = ends.end(row);
+                                let leading = short_text(&bytes[prev..end]).unwrap() ^ desc;
+                                prev = end;
+                                if leading > limit {
+                                    continue;
+                                }
+                                push_candidate!(row, leading);
+                            }
+                        }
+                        RowSelection::Range { start, end } => {
+                            let s = *start as usize;
+                            let e = *end as usize;
+                            let mut prev = if s == 0 { 0 } else { ends.end(s - 1) };
+                            for (row, src) in (s..e).enumerate() {
+                                let end_pos = ends.end(src);
+                                let leading = short_text(&bytes[prev..end_pos]).unwrap() ^ desc;
+                                prev = end_pos;
+                                if leading > limit {
+                                    continue;
+                                }
+                                push_candidate!(row, leading);
+                            }
+                        }
+                        RowSelection::Indices(indices) => {
+                            for (row, &src) in indices.iter().enumerate() {
+                                let src = src as usize;
+                                let lo = if src == 0 { 0 } else { ends.end(src - 1) };
+                                let leading = short_text(&bytes[lo..ends.end(src)]).unwrap() ^ desc;
+                                if leading > limit {
+                                    continue;
+                                }
+                                push_candidate!(row, leading);
+                            }
                         }
                     }
-                    let leading = encode_f64_key(key0, v);
-                    if leading > limit {
-                        continue;
+                }
+                (DataType::Float64, coordinator_columns::ColumnView::Float64(values)) => {
+                    let desc = key0.desc;
+                    let least = key0.order().null_order() == coordinator_types::NullOrder::Least;
+                    let mut bound = finite_f64_bound(key0, limit);
+                    macro_rules! scan_f64 {
+                        ($row:expr, $v:expr) => {{
+                            let v = $v;
+                            if let Some(b) = bound {
+                                // Negated comparisons intentionally define NaN placement under NullOrder.
+                                #[allow(clippy::neg_cmp_op_on_partial_ord)]
+                                let skip = if desc {
+                                    if least { !(v >= b) } else { v < b }
+                                } else if least {
+                                    v > b
+                                } else {
+                                    !(v <= b)
+                                };
+                                if skip {
+                                    continue;
+                                }
+                            }
+                            let leading = encode_f64_key(key0, v);
+                            if leading > limit {
+                                continue;
+                            }
+                            let before = limit;
+                            push_candidate!($row, leading);
+                            if limit < before {
+                                bound = finite_f64_bound(key0, limit);
+                            }
+                        }};
                     }
-                    let before = limit;
-                    push_candidate!(row, leading);
-                    if limit < before {
-                        bound = finite_f64_bound(key0, limit);
+                    if let Some(slice) = selection.contiguous(values) {
+                        for (row, &v) in slice.iter().enumerate() {
+                            scan_f64!(row, v);
+                        }
+                    } else if let RowSelection::Indices(indices) = selection {
+                        for (row, &src) in indices.iter().enumerate() {
+                            scan_f64!(row, values[src as usize]);
+                        }
+                    } else {
+                        return Ok(Some(false));
                     }
                 }
-            }
-            (DataType::UInt64, coordinator_columns::ColumnView::UInt64(values))
-                if let Some(values) = selection.contiguous(values) =>
-            {
-                let desc = if key0.desc { u64::MAX } else { 0 };
-                for (row, &v) in values.iter().enumerate() {
-                    let leading = v ^ desc;
-                    if leading > limit {
-                        continue;
+                (DataType::UInt64, coordinator_columns::ColumnView::UInt64(values)) => {
+                    let desc = if key0.desc { u64::MAX } else { 0 };
+                    if let Some(slice) = selection.contiguous(values) {
+                        for (row, &v) in slice.iter().enumerate() {
+                            let leading = v ^ desc;
+                            if leading > limit {
+                                continue;
+                            }
+                            push_candidate!(row, leading);
+                        }
+                    } else if let RowSelection::Indices(indices) = selection {
+                        for (row, &src) in indices.iter().enumerate() {
+                            let leading = values[src as usize] ^ desc;
+                            if leading > limit {
+                                continue;
+                            }
+                            push_candidate!(row, leading);
+                        }
+                    } else {
+                        return Ok(Some(false));
                     }
-                    push_candidate!(row, leading);
                 }
-            }
-            (DataType::Int64, coordinator_columns::ColumnView::Int64(values))
-                if let Some(values) = selection.contiguous(values) =>
-            {
-                const SIGN: u64 = 1 << 63;
-                let desc = if key0.desc { u64::MAX } else { 0 };
-                for (row, &v) in values.iter().enumerate() {
-                    let leading = (v as u64 ^ SIGN) ^ desc;
-                    if leading > limit {
-                        continue;
+                (DataType::Int64, coordinator_columns::ColumnView::Int64(values)) => {
+                    const SIGN: u64 = 1 << 63;
+                    let desc = if key0.desc { u64::MAX } else { 0 };
+                    if let Some(slice) = selection.contiguous(values) {
+                        for (row, &v) in slice.iter().enumerate() {
+                            let leading = (v as u64 ^ SIGN) ^ desc;
+                            if leading > limit {
+                                continue;
+                            }
+                            push_candidate!(row, leading);
+                        }
+                    } else if let RowSelection::Indices(indices) = selection {
+                        for (row, &src) in indices.iter().enumerate() {
+                            let leading = (values[src as usize] as u64 ^ SIGN) ^ desc;
+                            if leading > limit {
+                                continue;
+                            }
+                            push_candidate!(row, leading);
+                        }
+                    } else {
+                        return Ok(Some(false));
                     }
-                    push_candidate!(row, leading);
                 }
-            }
-            (DataType::DateTime(_), coordinator_columns::ColumnView::UInt32(values))
-                if let Some(values) = selection.contiguous(values) =>
-            {
-                let desc = if key0.desc { u64::MAX } else { 0 };
-                for (row, &v) in values.iter().enumerate() {
-                    let leading = u64::from(v) ^ desc;
-                    if leading > limit {
-                        continue;
+                (DataType::DateTime(_), coordinator_columns::ColumnView::UInt32(values)) => {
+                    let desc = if key0.desc { u64::MAX } else { 0 };
+                    if let Some(slice) = selection.contiguous(values) {
+                        for (row, &v) in slice.iter().enumerate() {
+                            let leading = u64::from(v) ^ desc;
+                            if leading > limit {
+                                continue;
+                            }
+                            push_candidate!(row, leading);
+                        }
+                    } else if let RowSelection::Indices(indices) = selection {
+                        for (row, &src) in indices.iter().enumerate() {
+                            let leading = u64::from(values[src as usize]) ^ desc;
+                            if leading > limit {
+                                continue;
+                            }
+                            push_candidate!(row, leading);
+                        }
+                    } else {
+                        return Ok(Some(false));
                     }
-                    push_candidate!(row, leading);
                 }
+                _ => return Ok(Some(false)),
             }
-            _ => return Ok(Some(false)),
         }
         if best.cutoff.is_none() || best.items.len() > trim_at {
             best.trim(retain, &mut self.held);
         }
         if let Some(sl) = &self.shared_leading
+            && leading_touched
             && !leading_overflow
             && saw_better_leading
             && !self.leading_counts.is_empty()
@@ -1752,19 +2019,18 @@ impl RankVisitor for Best {
                             best.items.reserve_exact(target_capacity - best.items.len());
                         }
                         if let Some(sl) = shared_leading {
-                            self.leading_counts.clear();
                             let mut overflow = false;
+                            let mut touched = false;
                             let mut saw_better = leading_cur.is_none();
-                            let pre_limit = leading_cur.unwrap_or(u64::MAX);
                             for &leading in encoded[0].iter() {
-                                if leading > pre_limit {
+                                if !leading_cur.is_none_or(|cut| leading < cut) {
                                     continue;
                                 }
-                                if let Some(cut) = leading_cur
-                                    && leading < cut
-                                {
-                                    saw_better = true;
+                                if !touched {
+                                    self.leading_counts.clear();
+                                    touched = true;
                                 }
+                                saw_better = true;
                                 if let Some(cnt) = self.leading_counts.get_mut(&leading) {
                                     *cnt += 1;
                                 } else if self.leading_counts.len() < MAX_LEADING_BLOCK_KEYS {
@@ -1774,7 +2040,8 @@ impl RankVisitor for Best {
                                     break;
                                 }
                             }
-                            if !overflow && saw_better && !self.leading_counts.is_empty() {
+                            if touched && !overflow && saw_better && !self.leading_counts.is_empty()
+                            {
                                 leading_cur = sl.record_block(&self.leading_counts);
                             }
                         }
@@ -1976,21 +2243,14 @@ fn repeated_string_candidates(
     if key.collation != coordinator_types::Collation::Binary {
         return Ok(None);
     }
-    Ok(column
-        .map_string_cycles(|_, bytes| {
-            let order = bytes.cmp(bound);
-            Ok(if key.desc {
-                !order.is_lt()
-            } else {
-                !order.is_gt()
-            })
-        })?
-        .map(|mask| {
-            mask.into_iter()
-                .enumerate()
-                .filter_map(|(row, keep)| keep.then_some(row as u32))
-                .collect()
-        }))
+    column.filter_string_cycles(|bytes| {
+        let order = bytes.cmp(bound);
+        Ok(if key.desc {
+            !order.is_lt()
+        } else {
+            !order.is_gt()
+        })
+    })
 }
 
 impl<'a> RankedLimit<'a> {

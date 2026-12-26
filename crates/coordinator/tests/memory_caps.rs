@@ -1,7 +1,7 @@
 /*!
  * The caps of a `Memory` table (Phase 4): `min/max_rows` and `min/max_bytes`
  * drop the oldest blocks while respecting the minimum retained size.
- * `CHANGE TABLE ... MODIFY SETTING` trims at once; refused settings change neither
+ * `ALTER TABLE ... MODIFY SETTING` trims at once; refused settings change neither
  * the rows nor the caps. An `INSERT` is capped once, when it ends, and never drops
  * its own block, while a statement that inserts no row drops nothing.
  */
@@ -154,15 +154,15 @@ fn modify_setting_trims_as_reference() {
     }
     assert_eq!(sizes.last("m"), (600, 1024 + 1024 + 2048));
     // A cap that was off trims at once, oldest block first.
-    run(&mut db, &["CHANGE TABLE m MODIFY SETTING max_rows = 500"]);
+    run(&mut db, &["ALTER TABLE m MODIFY SETTING max_rows = 500"]);
     assert_eq!(sizes.last("m"), (500, 3072));
     assert_eq!(rows(&mut db, "SELECT min(i) FROM m"), ["100"]);
     // A raised cap trims nothing; a lower bound stops the trim.
-    run(&mut db, &["CHANGE TABLE m MODIFY SETTING max_rows = 1000"]);
+    run(&mut db, &["ALTER TABLE m MODIFY SETTING max_rows = 1000"]);
     assert_eq!(rows(&mut db, "SELECT count() FROM m"), ["500"]);
     run(
         &mut db,
-        &["CHANGE TABLE m MODIFY SETTING max_rows = 100, min_rows = 50"],
+        &["ALTER TABLE m MODIFY SETTING max_rows = 100, min_rows = 50"],
     );
     assert_eq!(
         rows(&mut db, "SELECT count() FROM m"),
@@ -170,14 +170,14 @@ fn modify_setting_trims_as_reference() {
         "dropping the last block would leave 0 < 50 rows"
     );
     // The newest block goes too when nothing holds it back.
-    run(&mut db, &["CHANGE TABLE m MODIFY SETTING min_rows = 0"]);
+    run(&mut db, &["ALTER TABLE m MODIFY SETTING min_rows = 0"]);
     assert_eq!(rows(&mut db, "SELECT count() FROM m"), ["0"]);
     assert_eq!(sizes.last("m"), (0, 0));
     // An ALTER whose settings are refused keeps the rows and the old caps: the cap it names
     // first trims nothing.
     run(&mut db, &[&numbers("m", 0, 50)]);
     let err = db
-        .execute("CHANGE TABLE m MODIFY SETTING max_rows = 10, min_rows = 20")
+        .execute("ALTER TABLE m MODIFY SETTING max_rows = 10, min_rows = 20")
         .expect_err("min above max");
     assert_eq!(err.error_code(), ErrorCode::SettingConstraintViolation);
     assert_eq!(rows(&mut db, "SELECT count() FROM m"), ["50"]);
@@ -208,8 +208,8 @@ fn a_statement_that_writes_no_row_publishes_nothing() {
     run(
         &mut db,
         &[
-            "CHANGE TABLE m DELETE WHERE i > 100",
-            "CHANGE TABLE m UPDATE i = 0 WHERE i > 100",
+            "ALTER TABLE m DELETE WHERE i > 100",
+            "ALTER TABLE m UPDATE i = 0 WHERE i > 100",
         ],
     );
     assert_eq!(sizes.0.lock().unwrap().len(), published);
@@ -234,7 +234,7 @@ fn an_insert_is_capped_once_and_keeps_its_own_block() {
     // table stays past the cap.
     run(
         &mut db,
-        &["CHANGE TABLE m UPDATE i = i + 1000 WHERE i >= 290"],
+        &["ALTER TABLE m UPDATE i = i + 1000 WHERE i >= 290"],
     );
     assert_eq!(sizes.last("m").0, 200);
     assert_eq!(rows(&mut db, "SELECT count(), max(i) FROM m"), ["200|1299"]);

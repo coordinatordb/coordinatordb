@@ -234,16 +234,16 @@ fn round(seed: u64, threads: &Arc<Threads>) -> (usize, usize) {
                     let divisor = 3 + r.below(5);
                     (
                         format!("DELETE FROM {mc} WHERE k % {divisor} = 0"),
-                        format!("CHANGE TABLE {mem} DELETE WHERE k % {divisor} = 0"),
+                        format!("ALTER TABLE {mem} DELETE WHERE k % {divisor} = 0"),
                     )
                 }
                 _ => {
                     let g = r.below(6);
                     (
                         format!(
-                            "CHANGE TABLE {mc} UPDATE s = 'u' WHERE g = {g} SETTINGS wait_for_mutations = 2"
+                            "ALTER TABLE {mc} UPDATE s = 'u' WHERE g = {g} SETTINGS wait_for_mutations = 2"
                         ),
-                        format!("CHANGE TABLE {mem} UPDATE s = 'u' WHERE g = {g}"),
+                        format!("ALTER TABLE {mem} UPDATE s = 'u' WHERE g = {g}"),
                     )
                 }
             };

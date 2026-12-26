@@ -92,7 +92,7 @@ INSERT INTO ledger VALUES (10, 9001, 250);
 COMMIT;
 ```
 
-> Permanent DDL (`CREATE`, `CHANGE`, `DROP`, `RENAME`) cannot run inside `BEGIN ... COMMIT` on a cluster; run schema changes as standalone statements.
+> Permanent DDL (`CREATE`, `ALTER`, `DROP`, `RENAME`) cannot run inside `BEGIN ... COMMIT` on a cluster; run schema changes as standalone statements.
 
 Inspect active distributed transactions in `system.distributed_transactions`:
 

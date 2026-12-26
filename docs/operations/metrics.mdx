@@ -269,7 +269,7 @@ Engine cache metrics are emitted once a cache is initialized (`cache="part_cache
 
 | Metric | Type | Labels | Description |
 | --- | --- | --- | --- |
-| `coordinatordb_mutations_active` | Gauge | — | Unfinished `CHANGE TABLE` mutations across all user tables. |
+| `coordinatordb_mutations_active` | Gauge | — | Unfinished `ALTER TABLE` mutations across all user tables. |
 | `coordinatordb_mutations_pending_parts` | Gauge | — | Total data parts still pending across active mutations. |
 | `coordinatordb_mutations_failed` | Gauge | — | Unfinished mutations that have recorded at least one failure. |
 | `coordinatordb_mv_refreshes_by_status` | Gauge | `status` | Refreshable materialized views grouped by status (`scheduled`, `running`, `paused`, `failed`, `idle`). |

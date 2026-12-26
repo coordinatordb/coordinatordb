@@ -335,7 +335,7 @@ pub trait PartitionCompiler: Send + Sync {
     fn compile_partition(&self, def: &TableDef) -> Result<Option<Arc<PartitionProgram>>>;
 
     /**
-     * Evaluate a constant `PARTITION <expr>` clause (from `CHANGE TABLE` or `OPTIMIZE TABLE`)
+     * Evaluate a constant `PARTITION <expr>` clause (from `ALTER TABLE` or `OPTIMIZE TABLE`)
      * into values cast to `def`'s partition key types.
      */
     fn eval_partition_target(
@@ -487,7 +487,7 @@ pub enum ColumnCommand {
 #[derive(Clone)]
 pub enum DataCommand {
     /**
-     * Remove the rows `predicate` holds for: `CHANGE TABLE ... DELETE WHERE`, or `DELETE FROM`,
+     * Remove the rows `predicate` holds for: `ALTER TABLE ... DELETE WHERE`, or `DELETE FROM`,
      * which only marks them removed (`lightweight`).
      */
     Delete {
@@ -497,7 +497,7 @@ pub enum DataCommand {
         lightweight: bool,
     },
     /**
-     * `CHANGE TABLE ... UPDATE`: give the columns of the rows `predicate` holds for new values,
+     * `ALTER TABLE ... UPDATE`: give the columns of the rows `predicate` holds for new values,
      * which see the row as it was before this command.
      */
     Update {
@@ -513,7 +513,7 @@ pub enum DataCommand {
         /** Store sparse changed values instead of rewriting the part's changed columns. */
         lightweight: bool,
     },
-    /** `CHANGE TABLE ... UPDATE _row_exists = 1`: nothing, as a removed row is never read again. */
+    /** `ALTER TABLE ... UPDATE _row_exists = 1`: nothing, as a removed row is never read again. */
     Nothing,
 }
 
@@ -539,7 +539,7 @@ pub struct UncompiledMutation {
 impl DataProgram {
     /**
      * The positions of the columns the commands read or change, ascending: those a part must
-     * supply to run the program, and those an `CHANGE TABLE ... DROP COLUMN` must wait for.
+     * supply to run the program, and those an `ALTER TABLE ... DROP COLUMN` must wait for.
      */
     pub fn touched(&self) -> Vec<usize> {
         let mut touched: Vec<usize> = Vec::new();

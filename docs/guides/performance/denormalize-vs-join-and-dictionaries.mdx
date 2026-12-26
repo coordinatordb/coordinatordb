@@ -100,12 +100,12 @@ ORDER BY revenue DESC;
 Add a `PROJECTION` instead of maintaining a second table when queries access the same rows by a different key (e.g., `WHERE order_id = 1002`):
 
 ```sql
-CHANGE TABLE order_events
+ALTER TABLE order_events
 ADD PROJECTION by_order_id (
     SELECT * ORDER BY order_id
 );
 
-CHANGE TABLE order_events
+ALTER TABLE order_events
 REALIZE PROJECTION by_order_id
 SETTINGS wait_for_mutations = 2;
 ```

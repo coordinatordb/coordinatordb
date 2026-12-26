@@ -164,12 +164,12 @@ fn translate_settings(sql: &str) -> String {
         coordinator_sql::Statement::Set(_) => set = true,
         coordinator_sql::Statement::Select(select) => trailing = !select.settings.is_empty(),
         coordinator_sql::Statement::Delete(delete) => trailing = !delete.settings.is_empty(),
-        coordinator_sql::Statement::ChangeTable(alter) => {
+        coordinator_sql::Statement::AlterTable(alter) => {
             trailing = !alter.settings.is_empty();
             modify = alter
                 .commands
                 .iter()
-                .any(|command| matches!(command, coordinator_sql::ChangeCommand::ModifySetting(_)));
+                .any(|command| matches!(command, coordinator_sql::AlterCommand::ModifySetting(_)));
         }
         coordinator_sql::Statement::CreateTable(create) => {
             trailing = create
@@ -564,8 +564,8 @@ fn setting_translation_only_changes_setting_positions() {
                     SETTINGS max_workers = 1, index_step = 8192";
     assert_eq!(engine_sql(sql), expected);
     assert_eq!(
-        engine_sql("CHANGE TABLE t MODIFY SETTING max_rows_to_keep = 3"),
-        "CHANGE TABLE t MODIFY SETTING max_rows = 3"
+        engine_sql("ALTER TABLE t MODIFY SETTING max_rows_to_keep = 3"),
+        "ALTER TABLE t MODIFY SETTING max_rows = 3"
     );
     for unchanged in [
         "SELECT 1 /* SETTINGS max_threads = 1 */",

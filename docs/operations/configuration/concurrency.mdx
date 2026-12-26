@@ -20,14 +20,14 @@ Only **one** OS process can open a data directory at a time. When CoordinatorDB 
 ## Snapshot Isolation and Transactions
 
 - **Autocommit statements**: each statement pins a point-in-time <Tooltip headline="Snapshot" tip="An immutable point-in-time view of the catalog and active table parts pinned when a statement or transaction starts.">snapshot</Tooltip> of the catalog and active table parts, runs against that snapshot, and publishes changes atomically.
-- **Multi-statement transactions**: `BEGIN ... COMMIT` pins a consistent <Tooltip headline="MVCC Snapshot Isolation" tip="Multi-Version Concurrency Control: readers see a consistent point-in-time snapshot without blocking writers, and writers never block readers.">MVCC</Tooltip> snapshot across `MergeColumns` tables, `Memory` tables, and <Tooltip headline="DDL (Data Definition Language)" tip="Schema-changing SQL statements such as CREATE, CHANGE TABLE, RENAME TABLE, and DROP.">DDL</Tooltip>. Your own writes are visible inside the transaction and hidden from others until `COMMIT`. Concurrent writes to the same row use First-Committer-Wins (`TRANSACTION_CONFLICT`). See [Transactions](../../sql/statements/transactions.mdx).
+- **Multi-statement transactions**: `BEGIN ... COMMIT` pins a consistent <Tooltip headline="MVCC Snapshot Isolation" tip="Multi-Version Concurrency Control: readers see a consistent point-in-time snapshot without blocking writers, and writers never block readers.">MVCC</Tooltip> snapshot across `MergeColumns` tables, `Memory` tables, and <Tooltip headline="DDL (Data Definition Language)" tip="Schema-changing SQL statements such as CREATE, ALTER TABLE, RENAME TABLE, and DROP.">DDL</Tooltip>. Your own writes are visible inside the transaction and hidden from others until `COMMIT`. Concurrent writes to the same row use First-Committer-Wins (`TRANSACTION_CONFLICT`). See [Transactions](../../sql/statements/transactions.mdx).
 - **Safe self-inserts**: `INSERT INTO t SELECT ... FROM t` reads the snapshot taken before the insert begins, so newly inserted rows are never re-read.
 
 ## Concurrent Writes and Background Merges
 
 - Writes synchronize **per table**, so inserts into different tables run in parallel.
 - In `MergeColumns`, each `INSERT` writes new immutable parts and swaps them in atomically. Background merges and mutations run asynchronously without blocking reads or new inserts.
-- If a table's schema changes (`CHANGE TABLE`) while another session is inserting into it, the insert fails safely with `CONCURRENT_DDL` (`1108`) so you can retry.
+- If a table's schema changes (`ALTER TABLE`) while another session is inserting into it, the insert fails safely with `CONCURRENT_DDL` (`1108`) so you can retry.
 
 ## Monitoring Live Activity
 

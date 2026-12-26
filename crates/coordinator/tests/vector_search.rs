@@ -86,7 +86,7 @@ fn hnsw_and_qbit_select_candidates_and_skip_deleted_rows() {
 
     run(
         &mut db,
-        &["CHANGE TABLE vectors DELETE WHERE id = 1 SETTINGS wait_for_mutations = 1"],
+        &["ALTER TABLE vectors DELETE WHERE id = 1 SETTINGS wait_for_mutations = 1"],
     );
     watch.tasks.store(0, Ordering::Relaxed);
     assert_eq!(
@@ -423,7 +423,7 @@ fn realize_vector_index_after_lightweight_delete_keeps_physical_rows() {
             "INSERT INTO v VALUES (1, [10, 0]), (2, [0, 1]), (3, [20, 0]), (4, [0, 0])",
             "DELETE FROM v WHERE id IN (1, 3)",
             "CREATE INDEX ann ON v(vec) TYPE vector_similarity('hnsw', 'l2_distance', 2) GRANULARITY 1",
-            "CHANGE TABLE v REALIZE INDEX ann SETTINGS wait_for_mutations = 2",
+            "ALTER TABLE v REALIZE INDEX ann SETTINGS wait_for_mutations = 2",
         ],
     );
     let actual = db

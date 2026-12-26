@@ -50,19 +50,19 @@ fn ttl_definition_round_trips_through_catalog_and_show_create() {
 
     run(
         &mut db,
-        "CHANGE TABLE events MODIFY TTL ts + INTERVAL 7 DAY DELETE WHERE v = 0",
+        "ALTER TABLE events MODIFY TTL ts + INTERVAL 7 DAY DELETE WHERE v = 0",
     );
     let create = text(&mut db, "SHOW CREATE TABLE events");
     assert!(
         create.contains("TTL ts + to_interval_day(7) DELETE WHERE v = 0"),
         "{create}"
     );
-    run(&mut db, "CHANGE TABLE events MODIFY COLUMN v REMOVE TTL");
+    run(&mut db, "ALTER TABLE events MODIFY COLUMN v REMOVE TTL");
     assert!(
         !text(&mut db, "SHOW CREATE TABLE events").contains("v` Int64 TTL"),
         "column TTL was not removed"
     );
-    run(&mut db, "CHANGE TABLE events REMOVE TTL");
+    run(&mut db, "ALTER TABLE events REMOVE TTL");
     assert!(
         !text(&mut db, "SHOW CREATE TABLE events").contains("\nTTL "),
         "table TTL was not removed"
@@ -180,7 +180,7 @@ fn expired_rows_are_deleted_by_a_merge_with_predicates() {
     );
     run(
         &mut db,
-        "CHANGE TABLE events MODIFY TTL \
+        "ALTER TABLE events MODIFY TTL \
          ts + INTERVAL 7 DAY DELETE WHERE kind = 'debug', \
          ts + INTERVAL 30 DAY DELETE WHERE kind != 'debug'",
     );
@@ -338,7 +338,7 @@ fn materialize_ttl_runs_as_a_waitable_mutation() {
     );
     run(
         &mut db,
-        "CHANGE TABLE events REALIZE TTL SETTINGS wait_for_mutations = 1",
+        "ALTER TABLE events REALIZE TTL SETTINGS wait_for_mutations = 1",
     );
     assert_eq!(rows(&mut db, "SELECT count() FROM events"), ["0"]);
     let mutation = rows(

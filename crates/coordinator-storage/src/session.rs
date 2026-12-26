@@ -82,7 +82,7 @@ impl StorageSession {
             engine.tx_dropped_table(&self.state, table_id);
         }
     }
-    /** Record a `CHANGE TABLE` schema/setting change privately in its engine's overlay. */
+    /** Record an `ALTER TABLE` schema/setting change privately in its engine's overlay. */
     pub fn tx_altered_table(&self, before: &TableDef, plan: &ColumnCommandsPlan) -> Result<()> {
         let engine = self.registry.engine_of(&before.storage)?;
         engine.tx_altered_table(&self.state, before, plan)

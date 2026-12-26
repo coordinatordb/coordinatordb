@@ -614,7 +614,7 @@ fn run_restore_inner(
             }
             if !trig.enabled {
                 internal.run_program(&format!(
-                    "CHANGE TABLE {}.{} DISABLE TRIGGER {}",
+                    "ALTER TABLE {}.{} DISABLE TRIGGER {}",
                     quote_identifier(&trig.database),
                     quote_identifier(&trig.table),
                     quote_identifier(&trig.name)

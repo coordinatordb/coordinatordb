@@ -105,7 +105,7 @@ fn statement_format_options(base: &FormatOptions, sql: &str) -> CliResult<(Forma
     };
     let settings: &[coordinator_sql::Setting] = match statement {
         coordinator_sql::Statement::Select(select) => &select.settings,
-        coordinator_sql::Statement::ChangeTable(alter) => &alter.settings,
+        coordinator_sql::Statement::AlterTable(alter) => &alter.settings,
         coordinator_sql::Statement::Update(update) => &update.settings,
         coordinator_sql::Statement::Delete(delete) => &delete.settings,
         coordinator_sql::Statement::Merge(merge) => &merge.settings,

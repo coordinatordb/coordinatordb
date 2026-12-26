@@ -28,7 +28,7 @@ fn update_set_null_into_a_not_nullable_column_fails() {
     exec(&mut db, "INSERT INTO t VALUES(5)");
     assert_exec_error(
         &mut db,
-        "CHANGE TABLE t UPDATE a=NULL WHERE 1",
+        "ALTER TABLE t UPDATE a=NULL WHERE 1",
         ErrorCode::CannotConvertType,
     );
     assert_rows(&mut db, "SELECT a FROM t", &[vec![int(5)]]);
@@ -39,7 +39,7 @@ fn not_null_update_to_valid_value_succeeds() {
     let mut db = mem();
     exec(&mut db, "CREATE TABLE t(a Int64 NOT NULL)");
     exec(&mut db, "INSERT INTO t VALUES(5)");
-    exec(&mut db, "CHANGE TABLE t UPDATE a=9 WHERE 1");
+    exec(&mut db, "ALTER TABLE t UPDATE a=9 WHERE 1");
     assert_rows(&mut db, "SELECT a FROM t", &[vec![int(9)]]);
 }
 
@@ -193,7 +193,7 @@ fn check_update_to_valid_value_succeeds() {
         "CREATE TABLE t(x Int64 NULL,  CONSTRAINT check_0 CHECK (x>0))",
     );
     exec(&mut db, "INSERT INTO t VALUES(5)");
-    exec(&mut db, "CHANGE TABLE t UPDATE x=10 WHERE 1");
+    exec(&mut db, "ALTER TABLE t UPDATE x=10 WHERE 1");
     assert_rows(&mut db, "SELECT x FROM t", &[vec![int(10)]]);
 }
 

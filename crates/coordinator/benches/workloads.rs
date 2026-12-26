@@ -303,7 +303,7 @@ fn measure_built(build: TableBuilder, query: &str, n: usize) -> Option<(f64, usi
 const MC_WRITES: &[(&str, &str)] = &[
     (
         "mc_update_10pct",
-        "CHANGE TABLE mc UPDATE v = 'u' WHERE g = 3 SETTINGS wait_for_mutations = 2",
+        "ALTER TABLE mc UPDATE v = 'u' WHERE g = 3 SETTINGS wait_for_mutations = 2",
     ),
     ("mc_delete_10pct", "DELETE FROM mc WHERE g = 5"),
     (
@@ -322,10 +322,10 @@ const MC_WRITES: &[(&str, &str)] = &[
 const MEM_WRITES: &[(&str, &str)] = &[
     (
         "mem_update_10pct",
-        "CHANGE TABLE mem UPDATE v = 'u' WHERE g = 3",
+        "ALTER TABLE mem UPDATE v = 'u' WHERE g = 3",
     ),
-    ("mem_delete_10pct", "CHANGE TABLE mem DELETE WHERE g = 5"),
-    ("mem_delete_half", "CHANGE TABLE mem DELETE WHERE g < 5"),
+    ("mem_delete_10pct", "ALTER TABLE mem DELETE WHERE g = 5"),
+    ("mem_delete_half", "ALTER TABLE mem DELETE WHERE g < 5"),
 ];
 
 /** Measure one write statement over the `n`-row table `build` makes, excluding the setup. */

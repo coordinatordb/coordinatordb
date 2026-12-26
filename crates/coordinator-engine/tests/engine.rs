@@ -303,17 +303,17 @@ fn drop_table_removes_it() {
 }
 
 #[test]
-fn change_table_is_wired_to_the_catalog() {
+fn alter_table_is_wired_to_the_catalog() {
     let mut db = mem();
     assert!(
-        db.execute("CHANGE TABLE missing ADD COLUMN c Int64 NULL")
+        db.execute("ALTER TABLE missing ADD COLUMN c Int64 NULL")
             .is_err(),
-        "CHANGE TABLE on a non-existent table must error"
+        "ALTER TABLE on a non-existent table must error"
     );
     db.execute("CREATE TABLE t(a Int64 NULL, b String NULL)")
         .unwrap();
 
-    db.execute("CHANGE TABLE t ADD COLUMN c Int64 NULL DEFAULT 7")
+    db.execute("ALTER TABLE t ADD COLUMN c Int64 NULL DEFAULT 7")
         .unwrap();
     let r = db.query("SELECT a, b, c FROM t").unwrap();
     assert_eq!(
@@ -321,7 +321,7 @@ fn change_table_is_wired_to_the_catalog() {
         vec!["a".to_string(), "b".to_string(), "c".to_string()]
     );
 
-    db.execute("CHANGE TABLE t RENAME COLUMN b TO renamed")
+    db.execute("ALTER TABLE t RENAME COLUMN b TO renamed")
         .unwrap();
     assert!(
         db.query("SELECT b FROM t").is_err(),
@@ -329,7 +329,7 @@ fn change_table_is_wired_to_the_catalog() {
     );
     db.query("SELECT renamed FROM t").unwrap();
 
-    db.execute("CHANGE TABLE t DROP COLUMN c").unwrap();
+    db.execute("ALTER TABLE t DROP COLUMN c").unwrap();
     assert!(
         db.query("SELECT c FROM t").is_err(),
         "the dropped column must no longer resolve"
@@ -386,7 +386,7 @@ fn system_builtins_stay_read_only_after_use_and_temporary_names_shadow_them() {
         ),
         ("RENAME TABLE table_catalog TO copy", ErrorCode::ReadOnly),
         (
-            "CHANGE TABLE table_catalog ADD COLUMN k Int64",
+            "ALTER TABLE table_catalog ADD COLUMN k Int64",
             ErrorCode::ReadOnly,
         ),
         ("DROP TABLE table_catalog", ErrorCode::ReadOnly),
@@ -426,7 +426,7 @@ fn a_restarted_mutation_keeps_the_submitting_sessions_database() {
              CREATE TABLE context_db.ids(k UInt8); INSERT INTO context_db.ids VALUES (7);
              CREATE TABLE target_db.t(k UInt8, label String); INSERT INTO target_db.t VALUES (7, 'old'),(8, 'old');
              SYSTEM STOP MERGES target_db.t; USE context_db;
-             CHANGE TABLE target_db.t UPDATE label = current_database()
+             ALTER TABLE target_db.t UPDATE label = current_database()
                  WHERE k IN (SELECT k FROM ids) SETTINGS wait_for_mutations = 0;",
         ).unwrap();
     }
@@ -458,10 +458,10 @@ fn database_defaults_use_the_insert_session_but_missing_columns_use_the_storage_
          CREATE TABLE default.inserted(k Int64, x String DEFAULT current_database());
          CREATE TABLE default.old(k Int64); INSERT INTO default.old VALUES (1);
          USE other; INSERT INTO default.inserted(k) VALUES (1);
-         CHANGE TABLE default.old ADD COLUMN x String DEFAULT current_database();
+         ALTER TABLE default.old ADD COLUMN x String DEFAULT current_database();
          CREATE TEMPORARY TABLE session_old(k Int64) ENGINE = MergeColumns;
          INSERT INTO session_old VALUES (1);
-         USE default; CHANGE TABLE session_old ADD COLUMN x String DEFAULT current_database();",
+         USE default; ALTER TABLE session_old ADD COLUMN x String DEFAULT current_database();",
     )
     .unwrap();
     for current in ["default", "other"] {

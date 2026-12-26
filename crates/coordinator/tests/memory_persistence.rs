@@ -170,15 +170,15 @@ fn caps_mutations_optimization_and_next_block_restore_exactly() {
             "INSERT INTO m VALUES (1, 'a'), (2, 'b')",
             "INSERT INTO m VALUES (3, 'c'), (4, 'd')",
             "INSERT INTO m VALUES (5, 'e')",
-            "CHANGE TABLE m DELETE WHERE k = 4",
-            "CHANGE TABLE m UPDATE v = 'u' WHERE k IN (3, 5)",
-            "CHANGE TABLE m DELETE WHERE 0",
-            "CHANGE TABLE m MODIFY SETTING max_rows = 3",
+            "ALTER TABLE m DELETE WHERE k = 4",
+            "ALTER TABLE m UPDATE v = 'u' WHERE k IN (3, 5)",
+            "ALTER TABLE m DELETE WHERE 0",
+            "ALTER TABLE m MODIFY SETTING max_rows = 3",
         ],
     );
     for sql in [
         "INSERT INTO m VALUES (6, 1 % 0)",
-        "CHANGE TABLE m UPDATE k = 1 % (k - 3) WHERE 1",
+        "ALTER TABLE m UPDATE k = 1 % (k - 3) WHERE 1",
     ] {
         assert_eq!(
             db.execute(sql).unwrap_err().error_code(),
@@ -241,10 +241,10 @@ fn old_block_schemas_and_generated_columns_survive_column_alter() {
             "CREATE TABLE t(id Int64, k Int64, d Int64 DEFAULT id * 10, \
              m Int64 REALIZED id + 1, a Int64 ALIAS id + 2) ENGINE = Memory",
             "INSERT INTO t(id, k) VALUES (1, 10)",
-            "CHANGE TABLE t RENAME COLUMN k TO v, ADD COLUMN n String DEFAULT 'declared'",
-            "CHANGE TABLE t MODIFY COLUMN v String",
+            "ALTER TABLE t RENAME COLUMN k TO v, ADD COLUMN n String DEFAULT 'declared'",
+            "ALTER TABLE t MODIFY COLUMN v String",
             "INSERT INTO t(id, v) VALUES (2, '20')",
-            "CHANGE TABLE t DROP COLUMN m",
+            "ALTER TABLE t DROP COLUMN m",
             "OPTIMIZE TABLE t FINAL",
         ],
     );
@@ -374,7 +374,7 @@ fn readers_continue_while_insert_mutation_and_compaction_share_commit_order() {
         &[
             "CREATE TABLE m(k Int64) ENGINE = Memory",
             "INSERT INTO m VALUES (1), (2), (3), (4)",
-            "CHANGE TABLE m DELETE WHERE k = 4",
+            "ALTER TABLE m DELETE WHERE k = 4",
         ],
     );
     let (reached_tx, reached) = mpsc::channel();
@@ -399,7 +399,7 @@ fn readers_continue_while_insert_mutation_and_compaction_share_commit_order() {
     let updater = std::thread::spawn(move || {
         let mut db =
             coordinator_engine::open_with(&updater_path, updater_registry).expect("updater");
-        db.execute("CHANGE TABLE m UPDATE k = 30 WHERE k = 3")
+        db.execute("ALTER TABLE m UPDATE k = 30 WHERE k = 3")
             .expect("update");
     });
     let optimizer_path = dir.0.clone();
@@ -446,7 +446,7 @@ fn background_sparse_rewrite_is_in_the_next_journal() {
         &[
             "CREATE TABLE m(k Int64) ENGINE = Memory",
             "INSERT INTO m VALUES (1), (2), (3), (4)",
-            "CHANGE TABLE m DELETE WHERE k <= 2",
+            "ALTER TABLE m DELETE WHERE k <= 2",
         ],
     );
     let deadline = std::time::Instant::now() + WAIT;
@@ -479,7 +479,7 @@ fn byte_cap_settings_trim_is_one_recoverable_delta() {
             "INSERT INTO m VALUES (2)",
             "INSERT INTO m VALUES (3)",
             "INSERT INTO m VALUES (4)",
-            "CHANGE TABLE m MODIFY SETTING max_bytes = 512",
+            "ALTER TABLE m MODIFY SETTING max_bytes = 512",
         ],
     );
     assert_eq!(values(&mut db, "SELECT k FROM m"), ints(&[3, 4]));
@@ -566,8 +566,8 @@ fn writes_scans_and_sparse_rewrite_continue_during_snapshot_serialization() {
         &mut db,
         &[
             "INSERT INTO m VALUES (5)",
-            "CHANGE TABLE m UPDATE k = 30 WHERE k = 3",
-            "CHANGE TABLE m DELETE WHERE k = 2",
+            "ALTER TABLE m UPDATE k = 30 WHERE k = 3",
+            "ALTER TABLE m DELETE WHERE k = 2",
         ],
     );
     assert_eq!(

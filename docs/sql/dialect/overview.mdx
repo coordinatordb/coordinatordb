@@ -1,6 +1,6 @@
 ---
 title: "SQL Dialect Overview"
-description: "Key conventions in CoordinatorDB SQL: CHANGE TABLE, non-nullable defaults, strict UNION, and generated columns."
+description: "Key conventions in CoordinatorDB SQL: non-nullable defaults, strict UNION, generated columns, and system tables."
 language: en
 navigation:
   label: "SQL Dialect"
@@ -14,7 +14,6 @@ CoordinatorDB uses a strongly typed analytical SQL dialect. See also [Keywords a
 
 | Topic | CoordinatorDB Behavior |
 | --- | --- |
-| Modifying tables | Uses [`CHANGE TABLE`](../statements/change-table.mdx) (and `CHANGE SEQUENCE`) instead of `ALTER TABLE`. |
 | Nullable columns | Columns are **non-nullable by default**. Declare `NULL` or `Nullable(T)` to allow `NULL` values. |
 | Default engine | Persistent tables use `MergeColumns`; `CREATE TEMPORARY TABLE` defaults to `Memory`. |
 | Temporary tables | Requires the full keyword `TEMPORARY` (`CREATE TEMP TABLE` is not supported). |
@@ -25,14 +24,6 @@ CoordinatorDB uses a strongly typed analytical SQL dialect. See also [Keywords a
 | Metadata | Uses [`system.*` tables](../meta/overview.mdx) (`system.table_catalog`, `system.column_catalog`) instead of `information_schema`. |
 
 ## Examples
-
-Modify a table with `CHANGE TABLE`:
-
-```sql
-CREATE TABLE events (id UInt64) ORDER BY id;
-
-CHANGE TABLE events ADD COLUMN region String DEFAULT 'US';
-```
 
 Use `UNION ALL` or `UNION DISTINCT` explicitly, and wrap the union to sort the combined result:
 

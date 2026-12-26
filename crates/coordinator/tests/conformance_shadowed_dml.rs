@@ -52,7 +52,7 @@ fn generated_stored_update_uses_target_namespace_program_under_temp_shadow() {
     );
     exec(&mut db, "INSERT INTO t(a) VALUES(3)");
 
-    exec(&mut db, "CHANGE TABLE default.t UPDATE a = 4 WHERE a = 3");
+    exec(&mut db, "ALTER TABLE default.t UPDATE a = 4 WHERE a = 3");
 
     assert_rows(
         &mut db,

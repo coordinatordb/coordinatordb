@@ -9,7 +9,7 @@
 
 use coordinator_plan::Plan;
 use coordinator_sql::{
-    ChangeCommand, Distinct, Expr, FrameBound, FunctionArgs, InRhs, InsertSource, JoinConstraint,
+    AlterCommand, Distinct, Expr, FrameBound, FunctionArgs, InRhs, InsertSource, JoinConstraint,
     JoinTree, Layout, Literal, NumberLiteral, NumberValue, OverClause, QueryParam, ResultColumn,
     Select, SelectBody, SelectCore, Statement, TableFunctionArg, TableOrSubquery, WindowFrame,
     WindowSpec, format_statement, parse,
@@ -984,10 +984,10 @@ fn scan_statement(stmt: &Statement, out: &mut ParamScan) -> Result<()> {
             }
             Ok(())
         }
-        Statement::ChangeTable(alter) => {
+        Statement::AlterTable(alter) => {
             for cmd in &alter.commands {
                 match cmd {
-                    ChangeCommand::Update {
+                    AlterCommand::Update {
                         assignments,
                         selection,
                         ..
@@ -997,17 +997,17 @@ fn scan_statement(stmt: &Statement, out: &mut ParamScan) -> Result<()> {
                         }
                         scan_expr(selection, out)?;
                     }
-                    ChangeCommand::Delete { selection } => scan_expr(selection, out)?,
-                    ChangeCommand::DropPartition {
+                    AlterCommand::Delete { selection } => scan_expr(selection, out)?,
+                    AlterCommand::DropPartition {
                         partition: coordinator_sql::PartitionTarget::Expr(expr),
                     }
-                    | ChangeCommand::DetachPartition {
+                    | AlterCommand::DetachPartition {
                         partition: coordinator_sql::PartitionTarget::Expr(expr),
                     }
-                    | ChangeCommand::AttachPartition {
+                    | AlterCommand::AttachPartition {
                         partition: coordinator_sql::PartitionTarget::Expr(expr),
                     }
-                    | ChangeCommand::MovePartition {
+                    | AlterCommand::MovePartition {
                         partition: coordinator_sql::PartitionTarget::Expr(expr),
                         ..
                     } => scan_expr(expr, out)?,
@@ -1565,10 +1565,10 @@ fn substitute_statement(stmt: &mut Statement, params: &QueryParams) -> Result<()
             }
             Ok(())
         }
-        Statement::ChangeTable(alter) => {
+        Statement::AlterTable(alter) => {
             for cmd in &mut alter.commands {
                 match cmd {
-                    ChangeCommand::Update {
+                    AlterCommand::Update {
                         assignments,
                         selection,
                         ..
@@ -1578,17 +1578,17 @@ fn substitute_statement(stmt: &mut Statement, params: &QueryParams) -> Result<()
                         }
                         substitute_expr(selection, params)?;
                     }
-                    ChangeCommand::Delete { selection } => substitute_expr(selection, params)?,
-                    ChangeCommand::DropPartition {
+                    AlterCommand::Delete { selection } => substitute_expr(selection, params)?,
+                    AlterCommand::DropPartition {
                         partition: coordinator_sql::PartitionTarget::Expr(expr),
                     }
-                    | ChangeCommand::DetachPartition {
+                    | AlterCommand::DetachPartition {
                         partition: coordinator_sql::PartitionTarget::Expr(expr),
                     }
-                    | ChangeCommand::AttachPartition {
+                    | AlterCommand::AttachPartition {
                         partition: coordinator_sql::PartitionTarget::Expr(expr),
                     }
-                    | ChangeCommand::MovePartition {
+                    | AlterCommand::MovePartition {
                         partition: coordinator_sql::PartitionTarget::Expr(expr),
                         ..
                     } => substitute_expr(expr, params)?,

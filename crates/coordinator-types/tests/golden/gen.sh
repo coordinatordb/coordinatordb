@@ -48,15 +48,10 @@ BASE_URL="$(reference_url "$REFERENCE_URL" print_pretty_type_names=0 default_for
 URL="$BASE_URL&session_id=$SESSION"
 export BASE_URL
 
-# Translate native statement spellings to reference spellings for the reference server.
-reference_sql() {
-    printf '%s' "$1" | sed -e 's/^CHANGE TABLE /ALTER TABLE /' -e 's/^change table /alter table /'
-}
-
 # Run one query in the shared session and print its result as one line (see
 # `print_result`).
 query() {
-    print_result "$(curl -sS "$URL" --data-binary "$(reference_sql "$1")" || true)"
+    print_result "$(curl -sS "$URL" --data-binary "$1" || true)"
 }
 
 # Like `query`, with the `{t:String}` parameter of the query `$1` bound to `$2`, a
@@ -67,7 +62,7 @@ query_text() {
     # Thousands of parallel requests can run out of local ports for a moment; a request
     # that never reached the server is sent again.
     for attempt in 1 2 3 4 5; do
-        if body="$(REFERENCE_RETRYING=1 curl -sS --connect-timeout 5 -G "$BASE_URL" --data-urlencode "param_t=$2" --data-urlencode "query=$(reference_sql "$1")")"; then
+        if body="$(REFERENCE_RETRYING=1 curl -sS --connect-timeout 5 -G "$BASE_URL" --data-urlencode "param_t=$2" --data-urlencode "query=$1")"; then
             success=1
             break
         fi
@@ -222,7 +217,7 @@ conversion() {
         "$(query_text "SELECT accurateCastOrNull($value, '$target_name')" "$text")" \
         "$(query_text "SELECT accurateCastOrDefault($value, '$target_name')" "$text")"
 }
-export -f source_value conversion query_text print_result sql_string reference_sql
+export -f source_value conversion query_text print_result sql_string
 
 # The `conversions` file: every `from` line crossed with every `to` line, run in
 # parallel and written back in the order of the cross product.
@@ -285,7 +280,7 @@ operator_case_line() {
 type_inference() {
     local sql="$1"
     if [[ "$sql" == setup$'\t'* ]]; then sql="${sql#setup$'\t'}"; fi
-    print_result "$(curl -sS "$URL&join_use_nulls=1&default_table_engine=Memory" --data-binary "$(reference_sql "$sql")" || true)"
+    print_result "$(curl -sS "$URL&join_use_nulls=1&default_table_engine=Memory" --data-binary "$sql" || true)"
 }
 
 # One `families` case. The line `system.data_type_families` prints the name of every
@@ -306,7 +301,7 @@ family() {
     local url="$URL&allow_experimental_qbit_type=1&enable_time_time64_type=1"
     curl -sS "$url" --data-binary "DROP TABLE IF EXISTS golden_f" >/dev/null
     for sql in "CREATE TABLE golden_f (c $type) ENGINE = Memory" "INSERT INTO golden_f $insert"; do
-        out="$(curl -sS "$url" --data-binary "$(reference_sql "$sql")" || true)"
+        out="$(curl -sS "$url" --data-binary "$sql" || true)"
         if [[ "$out" == Code:* ]]; then print_result "$out"; return; fi
     done
     print_result "$(curl -sS "$url" --data-binary "SELECT toTypeName(c), $read FROM golden_f" || true)"
@@ -336,13 +331,13 @@ sql_case() {
     local sql="$1" sorted=0 body
     case "$sql" in
         setup$'\t'*)
-            print_result "$(curl -sS "$SQL_URL" --data-binary "$(reference_sql "${sql#setup$'\t'}")" || true)"
+            print_result "$(curl -sS "$SQL_URL" --data-binary "${sql#setup$'\t'}" || true)"
             return
             ;;
         unordered$'\t'*) sql="${sql#unordered$'\t'}" sorted=1 ;;
     esac
     # The sentinel preserves trailing empty TSV rows through command substitution.
-    body="$(curl -sS "$SQL_URL&default_format=TSVWithNamesAndTypes" --data-binary "$(reference_sql "$sql")" || true; printf .)"
+    body="$(curl -sS "$SQL_URL&default_format=TSVWithNamesAndTypes" --data-binary "$sql" || true; printf .)"
     body="${body%.}"
     if [[ "$body" == Code:* ]]; then print_result "$body"; return; fi
     # Adapt the named catalog metadata cells and keep ordinary reference values intact.

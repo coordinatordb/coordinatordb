@@ -543,15 +543,15 @@ fn the_first_open_of_a_process_recovers_each_engines_committed_files() {
 }
 
 #[test]
-fn change_table_brings_the_rows_in_line_through_the_engine() {
+fn alter_table_brings_the_rows_in_line_through_the_engine() {
     let dir = TempDir::new();
     let log = Arc::new(Log::default());
     let mut db = open(&dir.0, &log);
     run(&mut db, &["CREATE TABLE f(a Int64) ENGINE = Files"]);
     log.take();
-    run(&mut db, &["CHANGE TABLE f ADD COLUMN b Int64 NULL"]);
+    run(&mut db, &["ALTER TABLE f ADD COLUMN b Int64 NULL"]);
     assert_eq!(log.take(), ["schema_changed f 2"]);
-    run(&mut db, &["CHANGE TABLE f RENAME COLUMN b TO c"]);
+    run(&mut db, &["ALTER TABLE f RENAME COLUMN b TO c"]);
     assert_eq!(
         log.take(),
         [
@@ -559,7 +559,7 @@ fn change_table_brings_the_rows_in_line_through_the_engine() {
             "schema_changed f 2"
         ]
     );
-    run(&mut db, &["CHANGE TABLE f DROP COLUMN c"]);
+    run(&mut db, &["ALTER TABLE f DROP COLUMN c"]);
     assert_eq!(
         log.take(),
         [
@@ -592,7 +592,7 @@ fn a_table_learns_its_new_definition() {
         ],
     );
     log.take();
-    run(&mut db, &["CHANGE TABLE f ADD COLUMN b Int64 NULL"]);
+    run(&mut db, &["ALTER TABLE f ADD COLUMN b Int64 NULL"]);
     assert_eq!(log.take(), ["schema_changed f 2"]);
     run(&mut db, &["RENAME TABLE f TO g"]);
     assert_eq!(log.take(), Vec::<String>::new());

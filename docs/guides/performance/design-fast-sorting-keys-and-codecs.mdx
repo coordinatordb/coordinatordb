@@ -105,7 +105,7 @@ ORDER BY compressed_bytes DESC;
 On tables with large text, `JSON`, or array columns, cap uncompressed granule size with `max_granule_bytes` (default `0`, row-limit only) so point lookups read less data:
 
 ```sql
-CHANGE TABLE api_requests MODIFY SETTING max_granule_bytes = 10485760;
+ALTER TABLE api_requests MODIFY SETTING max_granule_bytes = 10485760;
 ```
 
 ## See Also

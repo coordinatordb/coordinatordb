@@ -39,7 +39,7 @@ To change `k1` or `b` on an existing index, drop it, recreate it, and backfill e
 ```sql
 DROP INDEX idx_details ON tickets;
 CREATE INDEX idx_details ON tickets (details) TYPE full_text('simple', 1.5, 0.25);
-CHANGE TABLE tickets REALIZE INDEX idx_details SETTINGS wait_for_mutations = 2;
+ALTER TABLE tickets REALIZE INDEX idx_details SETTINGS wait_for_mutations = 2;
 ```
 
 ## 3. Combine `bm25()` with Regex Filtering

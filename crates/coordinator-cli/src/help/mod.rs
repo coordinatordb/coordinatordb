@@ -70,7 +70,7 @@ pub fn pages() -> &'static [Page] {
  *
  * Matching ignores ASCII case and repeated spaces. A topic that names a page or an
  * alias opens that page. Otherwise the topic may be the first words of page names
- * or aliases: one matching page opens directly (`change` -> `CHANGE TABLE`), several
+ * or aliases: one matching page opens directly (`alter` -> `ALTER TABLE`), several
  * are listed (`create`). Partial words do not match.
  *
  * # Examples
@@ -170,8 +170,8 @@ mod tests {
         assert_eq!(opens("HELP"), "help");
         // Aliases, and a prefix that names one page only.
         assert_eq!(opens("drop table"), "DROP");
-        assert_eq!(opens("change"), "CHANGE TABLE");
-        assert!(matches!(lookup("alter"), Lookup::Missing));
+        assert_eq!(opens("alter"), "ALTER TABLE");
+        assert!(matches!(lookup("change"), Lookup::Missing));
         assert!(matches!(lookup("sel"), Lookup::Missing));
         assert!(matches!(lookup("no such topic"), Lookup::Missing));
     }

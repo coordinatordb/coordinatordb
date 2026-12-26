@@ -143,7 +143,7 @@ WHERE database_name = 'default'
 | 202606 | 202606_1_1_0 | 2 | r2_main |
 :::
 
-Move future writes of an existing table to R2 with `CHANGE TABLE web_events MODIFY SETTING storage_policy = 'r2_only';`.
+Move future writes of an existing table to R2 with `ALTER TABLE web_events MODIFY SETTING storage_policy = 'r2_only';`.
 
 ## See Also
 

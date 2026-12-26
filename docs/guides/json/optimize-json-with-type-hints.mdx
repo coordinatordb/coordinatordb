@@ -120,10 +120,10 @@ ORDER BY id;
 | 3 | 101 | 19 |
 :::
 
-Add a `REALIZED` column to an existing table with `CHANGE TABLE`:
+Add a `REALIZED` column to an existing table with `ALTER TABLE`:
 
 ```sql
-CHANGE TABLE events
+ALTER TABLE events
     ADD COLUMN IF NOT EXISTS user_id UInt64 REALIZED data.user.id;
 ```
 
@@ -132,4 +132,4 @@ CHANGE TABLE events
 - [Store Semi-Structured Data in Native JSON Columns](./store-native-json-columns.mdx)
 - [JSON Type Reference](../../sql/data-types/json.mdx)
 - [CREATE TABLE Statement](../../sql/statements/create-table.mdx)
-- [CHANGE TABLE Statement](../../sql/statements/change-table.mdx)
+- [ALTER TABLE Statement](../../sql/statements/alter-table.mdx)

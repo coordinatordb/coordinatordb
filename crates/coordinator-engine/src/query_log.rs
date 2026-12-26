@@ -628,7 +628,7 @@ fn statement_own_settings(stmt: &Statement) -> &[Setting] {
             Statement::Merge(merge) => &merge.settings[..],
             _ => &[],
         },
-        Statement::ChangeTable(alter) => &alter.settings[..],
+        Statement::AlterTable(alter) => &alter.settings[..],
         Statement::Update(update) => &update.settings[..],
         Statement::Delete(delete) => &delete.settings[..],
         Statement::Merge(merge) => &merge.settings[..],
@@ -678,7 +678,7 @@ pub(crate) fn collect_statement_tables(
             }
             _ => {}
         },
-        Statement::ChangeTable(a) => {
+        Statement::AlterTable(a) => {
             out.insert(qualify_object(current_db, &a.name, false));
         }
         Statement::Truncate { table, .. } | Statement::Optimize { table, .. } => {
@@ -836,7 +836,7 @@ impl SqlEngine {
             }
             Statement::Truncate { table, .. } => self.targets_query_log(table),
             Statement::CreateTable(create) if !create.temp => self.targets_query_log(&create.name),
-            Statement::ChangeTable(alter) => self.targets_query_log(&alter.name),
+            Statement::AlterTable(alter) => self.targets_query_log(&alter.name),
             Statement::Optimize { table, .. } => self.targets_query_log(table),
             Statement::RenameTable { from, to } => {
                 self.targets_query_log(from) || self.targets_query_log(to)

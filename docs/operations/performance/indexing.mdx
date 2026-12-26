@@ -34,7 +34,7 @@ INSERT INTO events VALUES
     (2, 'tr-102', 'err');
 
 CREATE INDEX idx_trace ON events (trace_id) TYPE bloom_filter(0.01) GRANULARITY 4;
-CHANGE TABLE events REALIZE INDEX idx_trace SETTINGS wait_for_mutations = 1;
+ALTER TABLE events REALIZE INDEX idx_trace SETTINGS wait_for_mutations = 1;
 ```
 
 - Lower `GRANULARITY` (e.g., `1`–`4`) prunes more tightly at a slightly larger index size.

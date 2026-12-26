@@ -153,11 +153,11 @@ fn cross_database_joins_inserts_and_mutation_subqueries() {
     );
     exec(
         &mut db,
-        "CHANGE TABLE default.t UPDATE v = (SELECT max(v) FROM other.t) WHERE k = 1",
+        "ALTER TABLE default.t UPDATE v = (SELECT max(v) FROM other.t) WHERE k = 1",
     );
     exec(
         &mut db,
-        "CHANGE TABLE other.t DELETE WHERE k IN (SELECT k FROM default.t WHERE v < 100)",
+        "ALTER TABLE other.t DELETE WHERE k IN (SELECT k FROM default.t WHERE v < 100)",
     );
     assert_rows(
         &mut db,

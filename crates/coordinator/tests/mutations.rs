@@ -162,8 +162,8 @@ fn a_statement_that_does_not_wait_leaves_the_mutation_to_the_pool() {
     let mut db = dir.open();
     stopped_table(&mut db);
     for sql in [
-        "CHANGE TABLE t DELETE WHERE k = 1",
-        "CHANGE TABLE t DELETE WHERE k = 2 SETTINGS wait_for_mutations = 0",
+        "ALTER TABLE t DELETE WHERE k = 1",
+        "ALTER TABLE t DELETE WHERE k = 2 SETTINGS wait_for_mutations = 0",
         "DELETE FROM t WHERE k = 3 SETTINGS wait_for_deletes = 0",
     ] {
         run(&mut db, &[sql]);
@@ -194,18 +194,18 @@ fn every_sync_setting_waits_as_it_says() {
     // Each statement on a connection of its own, as a statement that waits holds its own.
     for (sql, waits) in [
         (
-            "CHANGE TABLE t UPDATE v = 'u' WHERE k = 1 SETTINGS wait_for_mutations = 0",
+            "ALTER TABLE t UPDATE v = 'u' WHERE k = 1 SETTINGS wait_for_mutations = 0",
             false,
         ),
         (
-            "CHANGE TABLE t UPDATE v = 'u' WHERE k = 1 SETTINGS wait_for_mutations = 1",
+            "ALTER TABLE t UPDATE v = 'u' WHERE k = 1 SETTINGS wait_for_mutations = 1",
             true,
         ),
         (
-            "CHANGE TABLE t UPDATE v = 'u' WHERE k = 1 SETTINGS wait_for_mutations = 2",
+            "ALTER TABLE t UPDATE v = 'u' WHERE k = 1 SETTINGS wait_for_mutations = 2",
             true,
         ),
-        ("CHANGE TABLE t UPDATE v = 'u' WHERE k = 1", false),
+        ("ALTER TABLE t UPDATE v = 'u' WHERE k = 1", false),
         (
             "DELETE FROM t WHERE k = 1 SETTINGS wait_for_deletes = 0",
             false,
@@ -220,19 +220,19 @@ fn every_sync_setting_waits_as_it_says() {
         ),
         ("DELETE FROM t WHERE k = 1", true),
         (
-            "CHANGE TABLE t MODIFY COLUMN x String SETTINGS wait_for_alter = 0",
+            "ALTER TABLE t MODIFY COLUMN x String SETTINGS wait_for_alter = 0",
             false,
         ),
         (
-            "CHANGE TABLE t MODIFY COLUMN x String SETTINGS wait_for_alter = 1",
+            "ALTER TABLE t MODIFY COLUMN x String SETTINGS wait_for_alter = 1",
             true,
         ),
         (
-            "CHANGE TABLE t MODIFY COLUMN x String SETTINGS wait_for_alter = 2",
+            "ALTER TABLE t MODIFY COLUMN x String SETTINGS wait_for_alter = 2",
             true,
         ),
-        ("CHANGE TABLE t DROP COLUMN x", true),
-        ("CHANGE TABLE t RENAME COLUMN x TO y", true),
+        ("ALTER TABLE t DROP COLUMN x", true),
+        ("ALTER TABLE t RENAME COLUMN x TO y", true),
     ] {
         let dir = Dir::new();
         let mut db = dir.open();
@@ -297,7 +297,7 @@ fn a_row_written_after_a_mutation_is_not_touched_by_it() {
     run(
         &mut db,
         &[
-            "CHANGE TABLE t DELETE WHERE 1",
+            "ALTER TABLE t DELETE WHERE 1",
             "INSERT INTO t VALUES (9, 'new')",
             "SYSTEM START MERGES t",
         ],
@@ -313,7 +313,7 @@ fn kill_mutation_ends_a_wait_on_another_connection() {
     stopped_table(&mut db);
     let waiter = on_another_connection(
         &dir,
-        "CHANGE TABLE t DELETE WHERE k = 1 SETTINGS wait_for_mutations = 2",
+        "ALTER TABLE t DELETE WHERE k = 1 SETTINGS wait_for_mutations = 2",
     );
     let pending =
         "SELECT mutation_id FROM system.table_changes WHERE table_name = 't' AND is_complete = 0";
@@ -368,7 +368,7 @@ fn drop_table_ends_a_wait_on_another_connection() {
     stopped_table(&mut db);
     let waiter = on_another_connection(
         &dir,
-        "CHANGE TABLE t DELETE WHERE k = 1 SETTINGS wait_for_mutations = 2",
+        "ALTER TABLE t DELETE WHERE k = 1 SETTINGS wait_for_mutations = 2",
     );
     let pending =
         "SELECT mutation_id FROM system.table_changes WHERE table_name = 't' AND is_complete = 0";
@@ -397,7 +397,7 @@ fn a_failed_mutation_holds_the_later_ones_until_it_is_killed() {
     );
     let (code, message) = failure(
         &mut db,
-        "CHANGE TABLE t DELETE WHERE CAST(v AS UInt8) > 1 SETTINGS wait_for_mutations = 2",
+        "ALTER TABLE t DELETE WHERE CAST(v AS UInt8) > 1 SETTINGS wait_for_mutations = 2",
     );
     assert_eq!(code, ErrorCode::Unfinished);
     assert!(message.starts_with("Exception happened during execution of mutation 'mutation_2.txt' with part 'all_1_1_0' reason: '"), "{message}");
@@ -411,7 +411,7 @@ fn a_failed_mutation_holds_the_later_ones_until_it_is_killed() {
     // The later one waits behind it, and says so.
     let (code, message) = failure(
         &mut db,
-        "CHANGE TABLE t UPDATE v = 'z' WHERE k = 1 SETTINGS wait_for_mutations = 2",
+        "ALTER TABLE t UPDATE v = 'z' WHERE k = 1 SETTINGS wait_for_mutations = 2",
     );
     assert_eq!(code, ErrorCode::Unfinished);
     assert!(
@@ -457,11 +457,11 @@ fn a_rename_waits_for_the_mutations_before_it() {
     run(
         &mut db,
         &[
-            "CHANGE TABLE t ADD COLUMN x Int64 DEFAULT 1",
-            "CHANGE TABLE t UPDATE v = 'u' WHERE k = 1",
+            "ALTER TABLE t ADD COLUMN x Int64 DEFAULT 1",
+            "ALTER TABLE t UPDATE v = 'u' WHERE k = 1",
         ],
     );
-    let waiter = on_another_connection(&dir, "CHANGE TABLE t RENAME COLUMN x TO y");
+    let waiter = on_another_connection(&dir, "ALTER TABLE t RENAME COLUMN x TO y");
     std::thread::sleep(A_WHILE);
     assert!(
         !waiter.is_finished(),
@@ -498,13 +498,13 @@ fn a_rename_behind_a_failed_mutation_changes_nothing() {
     assert_eq!(
         failure(
             &mut db,
-            "CHANGE TABLE t DELETE WHERE CAST(v AS UInt8) > 1 SETTINGS wait_for_mutations = 2"
+            "ALTER TABLE t DELETE WHERE CAST(v AS UInt8) > 1 SETTINGS wait_for_mutations = 2"
         )
         .0,
         ErrorCode::Unfinished
     );
     assert_eq!(
-        failure(&mut db, "CHANGE TABLE t RENAME COLUMN x TO y").0,
+        failure(&mut db, "ALTER TABLE t RENAME COLUMN x TO y").0,
         ErrorCode::Unfinished
     );
     assert_eq!(
@@ -518,7 +518,7 @@ fn a_rename_behind_a_failed_mutation_changes_nothing() {
         &mut db,
         &[
             "KILL MUTATION WHERE table_name = 't'",
-            "CHANGE TABLE t RENAME COLUMN x TO y",
+            "ALTER TABLE t RENAME COLUMN x TO y",
         ],
     );
     assert_eq!(rows(&mut db, "SELECT k, y FROM t"), ["1|2"]);
@@ -532,15 +532,15 @@ fn a_column_a_mutation_still_needs_stays() {
     run(
         &mut db,
         &[
-            "CHANGE TABLE t ADD COLUMN x Int64 DEFAULT 1",
-            "CHANGE TABLE t UPDATE v = 'u' WHERE x = 1",
+            "ALTER TABLE t ADD COLUMN x Int64 DEFAULT 1",
+            "ALTER TABLE t UPDATE v = 'u' WHERE x = 1",
         ],
     );
     for sql in [
-        "CHANGE TABLE t DROP COLUMN x",
-        "CHANGE TABLE t DROP COLUMN v",
-        "CHANGE TABLE t DROP COLUMN X",
-        "CHANGE TABLE t DROP COLUMN V",
+        "ALTER TABLE t DROP COLUMN x",
+        "ALTER TABLE t DROP COLUMN v",
+        "ALTER TABLE t DROP COLUMN X",
+        "ALTER TABLE t DROP COLUMN V",
     ] {
         assert_eq!(
             failure(&mut db, sql).0,
@@ -550,7 +550,7 @@ fn a_column_a_mutation_still_needs_stays() {
     }
     run(&mut db, &["SYSTEM START MERGES t"]);
     wait_for_mutations(&mut db, "t");
-    run(&mut db, &["CHANGE TABLE t DROP COLUMN x"]);
+    run(&mut db, &["ALTER TABLE t DROP COLUMN x"]);
     assert_eq!(
         rows(&mut db, "SELECT * FROM t ORDER BY k"),
         ["1|u", "2|u", "3|u"]
@@ -567,7 +567,7 @@ fn column_commands_keep_the_stored_spelling_of_resolved_names() {
             "CREATE TABLE t(k Int64, v UInt8, dropped Int64) ENGINE = MergeColumns ORDER BY k",
             "SYSTEM STOP MERGES t",
             "INSERT INTO t VALUES (1, 7, 9)",
-            "CHANGE TABLE t MODIFY COLUMN V UInt16, DROP COLUMN DROPPED, ADD COLUMN dropped Int64 DEFAULT 4 SETTINGS wait_for_alter = 0",
+            "ALTER TABLE t MODIFY COLUMN V UInt16, DROP COLUMN DROPPED, ADD COLUMN dropped Int64 DEFAULT 4 SETTINGS wait_for_alter = 0",
         ],
     );
     // Before a part is changed, the dropped column must already read as the newly added one.
@@ -581,7 +581,7 @@ fn column_commands_keep_the_stored_spelling_of_resolved_names() {
     );
     run(&mut db, &["SYSTEM START MERGES t"]);
     wait_for_mutations(&mut db, "t");
-    run(&mut db, &["CHANGE TABLE t RENAME COLUMN V TO renamed"]);
+    run(&mut db, &["ALTER TABLE t RENAME COLUMN V TO renamed"]);
     assert_eq!(
         rows(&mut db, "SELECT k, renamed, dropped FROM t"),
         ["1|7|4"]
@@ -606,7 +606,7 @@ fn a_rename_to_the_same_name_keeps_the_column() {
                 "INSERT INTO t VALUES (1, 7)",
             ],
         );
-        let (code, message) = failure(&mut db, "CHANGE TABLE t RENAME COLUMN v TO v");
+        let (code, message) = failure(&mut db, "ALTER TABLE t RENAME COLUMN v TO v");
         assert_eq!(code, ErrorCode::DuplicateColumn, "{engine}: {message}");
         assert_eq!(
             message,
@@ -625,12 +625,12 @@ fn a_restart_finishes_what_mutations_left() {
         run(
             &mut db,
             &[
-                "CHANGE TABLE t ADD COLUMN d Int64 DEFAULT k * 10",
-                "CHANGE TABLE t UPDATE v = 'u' WHERE d = 20",
-                "CHANGE TABLE t DELETE WHERE k = 1",
+                "ALTER TABLE t ADD COLUMN d Int64 DEFAULT k * 10",
+                "ALTER TABLE t UPDATE v = 'u' WHERE d = 20",
+                "ALTER TABLE t DELETE WHERE k = 1",
                 "DELETE FROM t WHERE k = 3 SETTINGS wait_for_deletes = 0",
-                "CHANGE TABLE t ADD COLUMN x Int64",
-                "CHANGE TABLE t DROP COLUMN x SETTINGS wait_for_alter = 0",
+                "ALTER TABLE t ADD COLUMN x Int64",
+                "ALTER TABLE t DROP COLUMN x SETTINGS wait_for_alter = 0",
             ],
         );
         assert_eq!(
@@ -694,7 +694,7 @@ fn a_mutation_file_keeps_escaped_commands_and_the_session_database() {
             "USE tasks",
             "CREATE TABLE t(k Int64, v String) ENGINE = MergeColumns ORDER BY k",
             "INSERT INTO t VALUES (1, 'a')",
-            "CHANGE TABLE t UPDATE v = 'it''s' WHERE k = 1, DELETE WHERE v = 'q' SETTINGS wait_for_mutations = 2",
+            "ALTER TABLE t UPDATE v = 'it''s' WHERE k = 1, DELETE WHERE v = 'q' SETTINGS wait_for_mutations = 2",
             "DELETE FROM t WHERE k = 2",
         ],
     );
@@ -730,7 +730,7 @@ fn only_so_many_finished_mutations_are_kept() {
         run(
             &mut db,
             &[&format!(
-                "CHANGE TABLE t UPDATE v = '{n}' WHERE 1 SETTINGS wait_for_mutations = 2"
+                "ALTER TABLE t UPDATE v = '{n}' WHERE 1 SETTINGS wait_for_mutations = 2"
             )],
         );
     }
@@ -756,7 +756,7 @@ fn a_generated_column_follows_what_it_reads() {
         &[
             "CREATE TABLE d(k Int64, a Int64, f Int64 REALIZED (a * 2), g Int64 DEFAULT a + 1, l Int64 ALIAS (a + 1)) ENGINE = MergeColumns ORDER BY k",
             "INSERT INTO d (k, a) VALUES (1, 10), (2, 11)",
-            "CHANGE TABLE d UPDATE a = 20 WHERE k = 1 SETTINGS wait_for_mutations = 2",
+            "ALTER TABLE d UPDATE a = 20 WHERE k = 1 SETTINGS wait_for_mutations = 2",
         ],
     );
     assert_eq!(
@@ -765,17 +765,17 @@ fn a_generated_column_follows_what_it_reads() {
     );
     for (sql, code, message) in [
         (
-            "CHANGE TABLE d UPDATE k = 5 WHERE 1",
+            "ALTER TABLE d UPDATE k = 5 WHERE 1",
             ErrorCode::CannotUpdateColumn,
             "Cannot UPDATE key column `k`",
         ),
         (
-            "CHANGE TABLE d UPDATE f = 5 WHERE 1",
+            "ALTER TABLE d UPDATE f = 5 WHERE 1",
             ErrorCode::CannotUpdateColumn,
             "Cannot UPDATE materialized column `f`",
         ),
         (
-            "CHANGE TABLE d UPDATE l = 5 WHERE 1",
+            "ALTER TABLE d UPDATE l = 5 WHERE 1",
             ErrorCode::UnknownColumn,
             "There is no column `l` in table",
         ),
@@ -813,7 +813,7 @@ fn a_mutation_cannot_change_a_materialized_sorting_keys_dependencies() {
                 &format!("INSERT INTO {table}(a, n) VALUES (1, 7), (2, 9)"),
             ],
         );
-        let sql = format!("CHANGE TABLE {table} UPDATE a = 10 WHERE 1");
+        let sql = format!("ALTER TABLE {table} UPDATE a = 10 WHERE 1");
         let (code, message) = failure(&mut db, &sql);
         assert_eq!(code, ErrorCode::CannotUpdateColumn, "{sql}: {message}");
         assert!(
@@ -836,7 +836,7 @@ fn a_mutation_cannot_change_a_materialized_sorting_keys_dependencies() {
             &mut db,
             &[
                 &format!(
-                    "CHANGE TABLE {table} UPDATE n = n + 1 WHERE k = {key} SETTINGS wait_for_mutations = 2"
+                    "ALTER TABLE {table} UPDATE n = n + 1 WHERE k = {key} SETTINGS wait_for_mutations = 2"
                 ),
                 &format!("OPTIMIZE TABLE {table} FINAL"),
             ],
@@ -859,9 +859,9 @@ fn show_create_table_gives_the_definition_after_every_change() {
         &mut db,
         &[
             "CREATE TABLE t(k Int64, v String, w Int64) ENGINE = MergeColumns ORDER BY k",
-            "CHANGE TABLE t ADD COLUMN a Int64 DEFAULT k + 1 AFTER k, ADD COLUMN b String FIRST",
-            "CHANGE TABLE t RENAME COLUMN w TO w2, MODIFY COLUMN v Int64 DEFAULT 3",
-            "CHANGE TABLE t DROP COLUMN b",
+            "ALTER TABLE t ADD COLUMN a Int64 DEFAULT k + 1 AFTER k, ADD COLUMN b String FIRST",
+            "ALTER TABLE t RENAME COLUMN w TO w2, MODIFY COLUMN v Int64 DEFAULT 3",
+            "ALTER TABLE t DROP COLUMN b",
         ],
     );
     let shown = rows(&mut db, "SHOW CREATE TABLE t").join("");
@@ -951,8 +951,8 @@ fn lightweight_update_survives_heavy_and_column_mutations() {
             "CREATE TABLE t(k Int64, v String) ENGINE = MergeColumns ORDER BY k",
             "INSERT INTO t VALUES (1, 'a'), (2, 'b')",
             "UPDATE t SET v = 'patch' WHERE k = 1",
-            "CHANGE TABLE t UPDATE v = 'heavy' WHERE k = 2 SETTINGS wait_for_mutations = 2",
-            "CHANGE TABLE t RENAME COLUMN v TO value SETTINGS wait_for_mutations = 2",
+            "ALTER TABLE t UPDATE v = 'heavy' WHERE k = 2 SETTINGS wait_for_mutations = 2",
+            "ALTER TABLE t RENAME COLUMN v TO value SETTINGS wait_for_mutations = 2",
         ],
     );
     assert_eq!(
@@ -961,7 +961,7 @@ fn lightweight_update_survives_heavy_and_column_mutations() {
     );
     run(
         &mut db,
-        &["CHANGE TABLE t MODIFY COLUMN value FixedString(5) SETTINGS wait_for_mutations = 2"],
+        &["ALTER TABLE t MODIFY COLUMN value FixedString(5) SETTINGS wait_for_mutations = 2"],
     );
     assert_eq!(
         rows(&mut db, "SELECT k, value FROM t ORDER BY k"),
@@ -970,9 +970,9 @@ fn lightweight_update_survives_heavy_and_column_mutations() {
     run(
         &mut db,
         &[
-            "CHANGE TABLE t ADD COLUMN n Int64 DEFAULT 7 SETTINGS wait_for_mutations = 2",
+            "ALTER TABLE t ADD COLUMN n Int64 DEFAULT 7 SETTINGS wait_for_mutations = 2",
             "UPDATE t SET n = 9 WHERE k = 1",
-            "CHANGE TABLE t DROP COLUMN value SETTINGS wait_for_mutations = 2",
+            "ALTER TABLE t DROP COLUMN value SETTINGS wait_for_mutations = 2",
         ],
     );
     assert_eq!(
@@ -994,7 +994,7 @@ fn lightweight_update_materializes_a_column_missing_from_an_old_part() {
     );
     run(
         &mut db,
-        &["CHANGE TABLE t ADD COLUMN v Int64 DEFAULT 5 SETTINGS wait_for_mutations = 2"],
+        &["ALTER TABLE t ADD COLUMN v Int64 DEFAULT 5 SETTINGS wait_for_mutations = 2"],
     );
     run(&mut db, &["UPDATE t SET v = 8 WHERE k = 1"]);
     assert_eq!(
@@ -1013,7 +1013,7 @@ fn lightweight_update_rewrites_column_after_killed_modify_mutation() {
             "CREATE TABLE t(k Int64, v Int32) ENGINE = MergeColumns ORDER BY k",
             "INSERT INTO t VALUES (1, 10), (2, 20)",
             "SYSTEM STOP MERGES t",
-            "CHANGE TABLE t MODIFY COLUMN v Int64 SETTINGS wait_for_alter = 0",
+            "ALTER TABLE t MODIFY COLUMN v Int64 SETTINGS wait_for_alter = 0",
             "KILL MUTATION WHERE table_name = 't'",
             "SYSTEM START MERGES t",
             "UPDATE t SET v = 5000000000 WHERE k = 1",
@@ -1036,8 +1036,8 @@ fn modify_column_type_on_ttl_expired_column_succeeds() {
              ENGINE = MergeColumns ORDER BY k",
             "INSERT INTO t VALUES (1, '2020-01-01 00:00:00', 'abc'), \
              (2, '2020-01-01 00:00:00', 'def')",
-            "CHANGE TABLE t REALIZE TTL SETTINGS wait_for_mutations = 2",
-            "CHANGE TABLE t MODIFY COLUMN s Int64 SETTINGS wait_for_mutations = 2",
+            "ALTER TABLE t REALIZE TTL SETTINGS wait_for_mutations = 2",
+            "ALTER TABLE t MODIFY COLUMN s Int64 SETTINGS wait_for_mutations = 2",
         ],
     );
     assert_eq!(

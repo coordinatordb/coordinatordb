@@ -63,15 +63,15 @@ GROUP BY country_code;
 
 ## Add, Backfill, and Drop Projections
 
-Add a projection to an existing table with `CHANGE TABLE`, then backfill existing parts with `REALIZE PROJECTION`:
+Add a projection to an existing table with `ALTER TABLE`, then backfill existing parts with `REALIZE PROJECTION`:
 
 ```sql
-CHANGE TABLE orders
+ALTER TABLE orders
 ADD PROJECTION IF NOT EXISTS by_country_time (
     SELECT * ORDER BY country_code, created_at
 );
 
-CHANGE TABLE orders
+ALTER TABLE orders
 REALIZE PROJECTION by_country_time
 SETTINGS wait_for_mutations = 2;
 ```
@@ -79,7 +79,7 @@ SETTINGS wait_for_mutations = 2;
 Without `REALIZE PROJECTION`, existing parts only populate the projection when they merge. Drop unused projections with:
 
 ```sql
-CHANGE TABLE orders DROP PROJECTION IF EXISTS by_country_time;
+ALTER TABLE orders DROP PROJECTION IF EXISTS by_country_time;
 ```
 
 ## Create an In-Memory Dictionary

@@ -105,7 +105,7 @@ Each `INSERT` is capped at **`100` distinct partitions** by default (`max_partit
 - **Override**: raise the per-table cap (or set `0` for unlimited) temporarily:
 
 ```sql
-CHANGE TABLE events MODIFY SETTING max_partitions_per_insert_block = 500;
+ALTER TABLE events MODIFY SETTING max_partitions_per_insert_block = 500;
 ```
 
 Updating a row's partition column (`ts`) moves the row to its new partition automatically.

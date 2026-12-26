@@ -98,16 +98,16 @@ fn changing_an_inline_keys_default_preserves_its_key_after_reopening() {
     {
         let mut db = Connection::open(&path).unwrap();
         db.execute("CREATE TABLE t(k Int64 PRIMARY KEY, v String); INSERT INTO t VALUES (2, 'b'), (1, 'a')").unwrap();
-        db.execute("CHANGE TABLE t MODIFY COLUMN k Int64 DEFAULT 3")
+        db.execute("ALTER TABLE t MODIFY COLUMN k Int64 DEFAULT 3")
             .unwrap();
         assert_eq!(
-            db.execute("CHANGE TABLE t ADD COLUMN extra Int64 PRIMARY KEY")
+            db.execute("ALTER TABLE t ADD COLUMN extra Int64 PRIMARY KEY")
                 .unwrap_err()
                 .error_code(),
             ErrorCode::InvalidArgument
         );
         assert_eq!(
-            db.execute("CHANGE TABLE t MODIFY COLUMN k Int64 PRIMARY KEY")
+            db.execute("ALTER TABLE t MODIFY COLUMN k Int64 PRIMARY KEY")
                 .unwrap_err()
                 .error_code(),
             ErrorCode::InvalidArgument

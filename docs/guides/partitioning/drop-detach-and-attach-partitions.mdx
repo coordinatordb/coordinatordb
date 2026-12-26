@@ -8,7 +8,7 @@ navigation:
 
 # Drop, Detach, and Attach Partitions
 
-On partitioned `MergeColumns` tables, `CHANGE TABLE` partition commands operate on whole partitions at once without rewriting row delete masks, while active queries continue reading their pinned snapshot.
+On partitioned `MergeColumns` tables, `ALTER TABLE` partition commands operate on whole partitions at once without rewriting row delete masks, while active queries continue reading their pinned snapshot.
 
 ## Inspect Partition IDs
 
@@ -49,7 +49,7 @@ Partition commands accept either:
 `DETACH PARTITION` hides the partition from queries and moves its parts into the table's `detached/` directory without deleting the files:
 
 ```sql
-CHANGE TABLE events DETACH PARTITION 202602;
+ALTER TABLE events DETACH PARTITION 202602;
 ```
 
 ## Re-Attach a Partition or Single Part
@@ -57,10 +57,10 @@ CHANGE TABLE events DETACH PARTITION 202602;
 Restore an entire detached partition or one named part from `detached/`:
 
 ```sql
-CHANGE TABLE events ATTACH PARTITION 202602;
+ALTER TABLE events ATTACH PARTITION 202602;
 
 -- Or attach one part by name
-CHANGE TABLE events ATTACH PART '202602_5_8_1';
+ALTER TABLE events ATTACH PART '202602_5_8_1';
 ```
 
 Verify active partitions:
@@ -88,10 +88,10 @@ ORDER BY partition_id;
 Permanently remove a partition:
 
 ```sql
-CHANGE TABLE events DROP PARTITION 202601;
+ALTER TABLE events DROP PARTITION 202601;
 
 -- Equivalent using exact partition ID
-CHANGE TABLE events DROP PARTITION ID '202601';
+ALTER TABLE events DROP PARTITION ID '202601';
 ```
 
 `DROP PARTITION` marks all parts in `202601` inactive immediately. In-flight queries finish on their snapshot, and disk space is reclaimed once readers release those parts.
@@ -113,5 +113,5 @@ OPTIMIZE TABLE events PARTITION ID '202603' FINAL;
 
 - [Partition Tables by Month](./partition-tables-by-month.mdx)
 - [Auto-Expire, Roll Up, and Recompress Data with TTL](./auto-expire-and-rollup-data-with-ttl.mdx)
-- [CHANGE TABLE](../../sql/statements/change-table.mdx)
+- [ALTER TABLE](../../sql/statements/alter-table.mdx)
 - [OPTIMIZE TABLE](../../sql/statements/optimize.mdx)
