@@ -846,8 +846,12 @@ mod tests {
 
     #[test]
     fn rejects_invalid_rbac_syntax_and_qualified_entity_names() {
+        assert_eq!(
+            parse("ALTER USER alice").unwrap_err().error_code(),
+            ErrorCode::IncompleteInput
+        );
         for bad_sql in [
-            "ALTER USER alice",
+            "ALTER USER alice;",
             "CREATE USER default.alice WITH PASSWORD 'pw'",
             "CREATE ROLE default.analyst",
             "DROP USER default.alice",
