@@ -179,7 +179,7 @@ fn roles_hierarchy_set_role_current_roles_and_privileges() {
     let mut db = Connection::open_in_memory().unwrap();
     db.execute(
         "CREATE DATABASE analytics;
-         CREATE TABLE analytics.events (id Int64, name String) ENGINE = Memory;
+         CREATE TABLE analytics.events (id Int64 UNIQUE, name String) ENGINE = Memory;
          INSERT INTO analytics.events VALUES (1, 'one'), (2, 'two');
          CREATE TABLE analytics.secret (id Int64) ENGINE = Memory;
          CREATE DICTIONARY analytics.d_events SOURCE analytics.events KEY (id);

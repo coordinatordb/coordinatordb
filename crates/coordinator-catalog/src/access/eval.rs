@@ -230,6 +230,7 @@ impl AccessSnapshot {
         for key in self.role_grants.keys() {
             if key.grantee_kind == GranteeKind::User
                 && key.grantee_name == username
+                && self.roles.contains_key(&key.role_name)
                 && visited.insert(key.role_name.clone())
             {
                 queue.push_back(key.role_name.clone());
@@ -272,6 +273,7 @@ impl AccessSnapshot {
             for key in self.role_grants.keys() {
                 if key.grantee_kind == GranteeKind::Role
                     && key.grantee_name == role
+                    && self.roles.contains_key(&key.role_name)
                     && visited.insert(key.role_name.clone())
                 {
                     queue.push_back(key.role_name.clone());
