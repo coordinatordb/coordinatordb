@@ -182,8 +182,7 @@ fn roles_hierarchy_set_role_current_roles_and_privileges() {
          CREATE TABLE analytics.events (id Int64, name String) ENGINE = Memory;
          INSERT INTO analytics.events VALUES (1, 'one'), (2, 'two');
          CREATE TABLE analytics.secret (id Int64) ENGINE = Memory;
-         CREATE DICTIONARY analytics.d_events (id Int64, name String)
-           SOURCE(TABLE(analytics.events)) PRIMARY KEY id;
+         CREATE DICTIONARY analytics.d_events SOURCE analytics.events KEY (id);
          CREATE PROCEDURE analytics.p_ping() AS BEGIN SELECT 1; END;
          CREATE USER admin WITH PASSWORD 'pw' ADMIN;",
     )
@@ -580,9 +579,13 @@ fn static_overlay_and_persistence_across_reopen_and_query_log_redaction() {
             .unwrap(),
             0,
         );
+        let password_texts: Vec<&String> = texts
+            .iter()
+            .filter(|t| t.contains("WITH PASSWORD"))
+            .collect();
         assert!(
-            texts.len() >= 2,
-            "expected CREATE USER and ALTER USER entries in system.query_log, got {texts:?}"
+            password_texts.len() >= 2,
+            "expected CREATE USER and ALTER USER password entries in system.query_log, got {texts:?}"
         );
         for text in &texts {
             assert!(
@@ -593,6 +596,8 @@ fn static_overlay_and_persistence_across_reopen_and_query_log_redaction() {
                 !text.contains("rotated-secret-password-888"),
                 "ALTER USER plaintext password leaked into system.query_log: {text}"
             );
+        }
+        for text in &password_texts {
             assert!(text.contains("***"), "expected redacted marker in {text}");
         }
     }
