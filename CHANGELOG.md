@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.1.38] - 2026-12-26
+## [0.1.39] - 2026-12-27
 
 ### Added
 
@@ -41,11 +41,22 @@
 
 ### Changed
 
+- **Unified RBAC `ALTER` privilege naming (`coordinator-types`, `coordinator-plan`, `coordinator-engine`, `coordinator-cli`):**
+  - Renamed RBAC privilege `Privilege::Change` to `Privilege::Alter` and replaced the `users.xml` `<change>` tag with `<alter>`
+
+### Fixed
+
+- **Lossy SQL tokenization telemetry isolation (`coordinator-sql`):**
+  - Prevented `tokenize_lossy` (used by secret redaction and editor highlighting) from recording spurious `SYNTAX_ERROR` entries in `system.errors` when scanning non-SQL log lines or partial input
+
+## [0.1.38] - 2026-12-26
+
+### Changed
+
 - **Standard SQL `ALTER TABLE` and `ALTER SEQUENCE` syntax (`coordinator-sql`, `coordinator-plan`, `coordinator-catalog`, `coordinator-engine`, `coordinator-cluster`, `coordinator-cli`, `coordinator-metastore`, `coordinator-storage*`, `coordinator-system`):**
   - Replaced `CHANGE TABLE` and `CHANGE SEQUENCE` with standard SQL DDL syntax and removed the legacy keywords without keeping aliases:
     - `ALTER TABLE` for all table schema, column, index, projection, constraint, partition, TTL, setting, trigger, and mutation statements
     - `ALTER SEQUENCE` for sequence increment, bounds, and restart updates
-  - Renamed RBAC privilege `Privilege::Change` to `Privilege::Alter` and updated the `users.xml` tag from `<change>` to `<alter>`
   - Reserved `ALTER` as a SQL keyword and removed `CHANGE` from the keyword table so `change` can now be used as an unquoted identifier
   - Updated canonical query classification (`query_kind` in `system.query_log`, `system.processes`, and metrics) to report `"Alter"` instead of `"Change"`
   - Updated CLI help (`\help alter table`) and documentation to use `ALTER TABLE` and `ALTER SEQUENCE`
@@ -1516,6 +1527,7 @@
 
 - **Documentation intro:** Fixed introductory documentation copy.
 
+[0.1.39]: https://github.com/coordinatordb/coordinatordb/compare/0.1.38...0.1.39
 [0.1.38]: https://github.com/coordinatordb/coordinatordb/compare/0.1.37...0.1.38
 [0.1.37]: https://github.com/coordinatordb/coordinatordb/compare/0.1.36...0.1.37
 [0.1.36]: https://github.com/coordinatordb/coordinatordb/compare/0.1.35...0.1.36

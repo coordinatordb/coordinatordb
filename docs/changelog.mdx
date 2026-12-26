@@ -2,7 +2,7 @@
 title: "Changelog"
 description: "Release history for CoordinatorDB covering new SQL features, storage improvements, replication, and bug fixes."
 language: en
-updatedAt: "2026-12-26T00:00:00Z"
+updatedAt: "2026-12-27T00:00:00Z"
 editable: false
 rss: true
 updatesPerPage: 5
@@ -15,8 +15,8 @@ navigation:
 
 All notable changes to CoordinatorDB are documented on this page. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). See [Installation](./get-started/installation.mdx) to download or update `coordinatordb`.
 
-<Update label="December 26, 2026" description="v0.1.38" tags={["SQL", "Security", "Cluster", "Storage", "Performance", "Operations"]}>
-  ## Dynamic SQL RBAC, Standard SQL ALTER Syntax, and Faster Ranked Scans
+<Update label="December 27, 2026" description="v0.1.39" tags={["SQL", "Security", "Cluster", "Operations"]}>
+  ## Dynamic SQL Role-Based Access Control (SQL RBAC)
 
   ### Added
 
@@ -46,11 +46,24 @@ All notable changes to CoordinatorDB are documented on this page. The format is 
 
   ### Changed
 
+  - **Unified `ALTER` privilege naming in `users.xml`:**
+    - Renamed the `users.xml` privilege tag from `<change>` to `<alter>`
+
+  ### Fixed
+
+  - **Lossy SQL tokenization telemetry isolation:**
+    - Prevented lossy tokenization used by secret redaction and editor highlighting from recording spurious `SYNTAX_ERROR` entries in `system.errors` when scanning non-SQL log lines or partial input
+</Update>
+
+<Update label="December 26, 2026" description="v0.1.38" tags={["SQL", "Storage", "Performance", "Operations"]}>
+  ## Standard SQL ALTER Syntax and Faster Ranked Scans
+
+  ### Changed
+
   - **Standard SQL `ALTER TABLE` and `ALTER SEQUENCE` syntax:**
     - Replaced `CHANGE TABLE` and `CHANGE SEQUENCE` with standard SQL syntax (legacy `CHANGE TABLE` and `CHANGE SEQUENCE` syntax is no longer accepted):
       - `ALTER TABLE` for schema changes, columns, indexes, projections, constraints, partitions, TTLs, table settings, triggers, and mutations (see [ALTER TABLE](./sql/statements/alter-table.mdx))
       - `ALTER SEQUENCE` for sequence updates and restarts (see [CREATE SEQUENCE](./sql/statements/create-sequence.mdx))
-    - Renamed the `users.xml` privilege tag from `<change>` to `<alter>`
     - Reserved `ALTER` as a keyword and freed `change` to be used as an unquoted identifier
     - Updated `query_kind` reporting in `system.query_log`, `system.processes`, and metrics from `"Change"` to `"Alter"`
   - **Faster top-N window and ranked scans:**

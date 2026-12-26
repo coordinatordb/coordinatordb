@@ -68,7 +68,7 @@ pub static DOC_CURRENT_ROLES: FunctionDocumentation = FunctionDocumentation {
     examples: r#"```sql
 SELECT current_roles();
 ```"#,
-    introduced_in: r#"0.1.38"#,
+    introduced_in: r#"0.1.39"#,
     categories: r#"Other"#,
     deterministic: Some(false),
     higher_order: Some(false),
