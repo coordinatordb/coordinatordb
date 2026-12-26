@@ -6,7 +6,6 @@ use coordinator_types::{ArgType, DataType, Error, ErrorCode, FunctionDefaults, R
 use std::ffi::{c_char, c_int};
 
 const MAX_FIELD: usize = 1_000_000_000;
-const MAX_PRINTF_FIELD: usize = 16 * 1024 * 1024;
 unsafe extern "C" {
     fn snprintf(buffer: *mut c_char, size: usize, format: *const c_char, ...) -> c_int;
 }
@@ -260,7 +259,7 @@ fn decimal(text: &[u8]) -> Result<usize> {
             .and_then(|v| v.checked_add((digit - b'0') as usize))
             .ok_or_else(too_long)?;
     }
-    if value >= MAX_PRINTF_FIELD {
+    if value >= MAX_FIELD {
         return Err(too_long());
     }
     Ok(value)
@@ -302,7 +301,7 @@ impl Field {
                 ));
             }
         };
-        if value.unsigned_abs() >= MAX_PRINTF_FIELD as u64 {
+        if value.unsigned_abs() >= MAX_FIELD as u64 {
             return Err(too_long());
         }
         Ok(value)

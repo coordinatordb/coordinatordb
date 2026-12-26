@@ -4559,7 +4559,27 @@ fn http_supports_every_output_family_and_results_beyond_the_native_frame_limit()
             None,
         );
         assert_eq!(response.status, 200, "{}", info.name);
-        assert_eq!(response.body, expected, "{}", info.name);
+        if info.name == "xlsx" {
+            // `rust_xlsxwriter` embeds the current UTC second in `docProps/core.xml`, so a
+            // second boundary between rendering `expected` and serving HTTP makes raw bytes
+            // differ even when the workbook content is identical. Verify the decoded rows.
+            assert!(response.body.starts_with(b"PK\x03\x04"), "xlsx zip header");
+            let input_schema = vec![coordinator_fileformat::input::InputColumn::new(
+                "id",
+                coordinator::DataType::UInt64,
+            )];
+            let mut decoder = coordinator_fileformat::input::InputDecoder::new(
+                coordinator_fileformat::format::InputFormat::resolve("xlsx").unwrap(),
+                input_schema,
+                coordinator_fileformat::input::InputConfig::default(),
+            )
+            .unwrap();
+            let mut decoded = decoder.push(&response.body).unwrap();
+            decoded.extend(decoder.finish().unwrap());
+            assert_eq!(decoded, rows, "{}", info.name);
+        } else {
+            assert_eq!(response.body, expected, "{}", info.name);
+        }
         assert_eq!(
             response.headers.get("content-type").map(String::as_str),
             Some(info.content_type),
