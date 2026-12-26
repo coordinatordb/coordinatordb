@@ -1699,13 +1699,15 @@ impl NodeCoordinator {
                         else {
                             continue;
                         };
-                        if let Err(err) = self.ensure_schema_on_member(
-                            local,
-                            &pinned,
-                            &target_db,
-                            &table,
-                            &mut create_sql_cache,
-                        ) {
+                        if !self.has_metastore()
+                            && let Err(err) = self.ensure_schema_on_member(
+                                local,
+                                &pinned,
+                                &target_db,
+                                &table,
+                                &mut create_sql_cache,
+                            )
+                        {
                             if is_transport_error(&err) {
                                 self.log(
                                     ClusterLogLevel::Warning,
@@ -2074,13 +2076,15 @@ impl NodeCoordinator {
                         else {
                             continue;
                         };
-                        if let Err(err) = self.ensure_schema_on_member(
-                            local,
-                            &pinned,
-                            target_db,
-                            table,
-                            &mut create_sql_cache,
-                        ) {
+                        if !self.has_metastore()
+                            && let Err(err) = self.ensure_schema_on_member(
+                                local,
+                                &pinned,
+                                target_db,
+                                table,
+                                &mut create_sql_cache,
+                            )
+                        {
                             if is_transport_error(&err) {
                                 self.log(
                                     ClusterLogLevel::Warning,
