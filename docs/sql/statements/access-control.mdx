@@ -10,7 +10,7 @@ navigation:
 
 CoordinatorDB provides dynamic Role-Based Access Control (RBAC) through standard SQL statements. You can create users and roles, grant and revoke object or administrative privileges, organize roles into hierarchies, switch active roles per session, and inspect effective grants — all live without restarting the server.
 
-SQL-managed accounts store salted `Argon2id` password hashes in a crash-safe, checksummed local store (`access/access.bin`) and replicate linearizably across cluster nodes through the embedded Raft metastore. Static accounts in `users.xml` remain supported as a read-only startup overlay (`source = 'config'`).
+SQL-managed accounts store salted `Argon2id` password hashes in a crash-safe, checksummed local store (`access/access.bin`) and replicate linearizably across cluster nodes through the embedded Raft metastore. For automated first-boot provisioning, set `COORDINATORDB_ADMIN_USER` and `COORDINATORDB_ADMIN_PASSWORD` (or `COORDINATORDB_ADMIN_PASSWORD_FILE`) before starting `coordinatordb serve` — see [Security Overview](../../operations/security/overview.mdx#first-boot-administrator-bootstrap).
 
 ## Examples
 
@@ -66,6 +66,11 @@ SHOW GRANTS FOR alice;
 SHOW CREATE USER alice;
 SHOW CREATE ROLE analyst;
 ```
+
+## Syntax Diagram
+
+::: syntax-diagram access-control
+:::
 
 ## Managing Users
 
@@ -221,8 +226,8 @@ SHOW CREATE ROLE name;
 
 | Statement | Output Columns | Required Privilege |
 | --- | --- | --- |
-| `SHOW USERS` | `user_name`, `source`, `is_admin`, `is_enabled`, `valid_until`, `auth_type` | `ACCESS` or `SYSTEM` |
-| `SHOW ROLES` | `role_name`, `source` | `ACCESS` or `SYSTEM` |
+| `SHOW USERS` | `user_name`, `is_admin`, `is_enabled`, `valid_until`, `auth_type` | `ACCESS` or `SYSTEM` |
+| `SHOW ROLES` | `role_name` | `ACCESS` or `SYSTEM` |
 | `SHOW GRANTS [FOR ...]` | `grant` (canonical `GRANT ...` strings) | Own account always allowed; other users/roles require `ACCESS` or `SYSTEM` |
 | `SHOW CREATE USER name` | `statement` (never includes password or hash) | Own account always allowed; other users require `ACCESS` or `SYSTEM` |
 | `SHOW CREATE ROLE name` | `statement` | Granted role always allowed; other roles require `ACCESS` or `SYSTEM` |
@@ -245,18 +250,16 @@ Four read-only virtual tables expose live RBAC metadata (passwords and hashes ar
 | Column | Type | Description |
 | --- | --- | --- |
 | `user_name` | `String` | User account name. |
-| `source` | `LowCardinality(String)` | Origin: `'sql'` or `'config'` (`users.xml`). |
 | `is_admin` | `Bool` | Whether the user holds unrestricted `ADMIN` status. |
 | `is_enabled` | `Bool` | Whether the account is currently enabled. |
 | `valid_until` | `Nullable(DateTime64(3))` | UTC expiration timestamp, or `NULL` if none. |
-| `auth_type` | `LowCardinality(String)` | Credential verifier type: `'argon2id'`, `'sha256'`, or `'none'`. |
+| `auth_type` | `LowCardinality(String)` | Credential verifier type: `'argon2id'` or `'none'`. |
 
 #### `system.roles`
 
 | Column | Type | Description |
 | --- | --- | --- |
 | `role_name` | `String` | Role name. |
-| `source` | `LowCardinality(String)` | Origin: `'sql'` or `'config'`. |
 
 #### `system.role_grants`
 
@@ -266,7 +269,6 @@ Four read-only virtual tables expose live RBAC metadata (passwords and hashes ar
 | `grantee_kind` | `LowCardinality(String)` | `'user'` or `'role'`. |
 | `role_name` | `String` | Granted role name. |
 | `with_admin_option` | `Bool` | Whether the grantee can delegate or revoke this role. |
-| `source` | `LowCardinality(String)` | Origin: `'sql'` or `'config'`. |
 
 #### `system.grants`
 
@@ -279,7 +281,6 @@ Four read-only virtual tables expose live RBAC metadata (passwords and hashes ar
 | `database_name` | `String` | Target database name, or `'*'` for global grants. |
 | `object_name` | `String` | Target object name, or `'*'` for database-wide or global grants. |
 | `with_grant_option` | `Bool` | Whether the grantee can re-grant or revoke this privilege. |
-| `source` | `LowCardinality(String)` | Origin: `'sql'` or `'config'`. |
 
 **Row-level visibility**: Users with `ADMIN`, `ACCESS`, or `SYSTEM` see all rows across all four tables. Other users see only their own row in `system.users`, their granted roles (direct and transitive) in `system.roles`, and the role/privilege grants belonging to themselves or their granted roles.
 
@@ -287,7 +288,6 @@ Four read-only virtual tables expose live RBAC metadata (passwords and hashes ar
 
 - **No plaintext secrets anywhere**: `WITH PASSWORD '...'` and `WITH PASSWORD HASH '...'` literals are automatically redacted to `'***'` in `system.query_log`, `system.running_queries`, `system.client_history`, audit logs, and error logs. `SHOW CREATE USER` never prints credentials.
 - **Anti-lockout guard**: Any statement that would leave the server with one or more users but zero active administrators (an active user with `ADMIN` or global `ACCESS`) is rejected with `INVALID_ACCESS_OPERATION` (`1142`).
-- **Read-only `users.xml` overlay**: Users and roles loaded from `users.xml` have `source = 'config'` and cannot be altered, renamed, dropped, or modified via `GRANT`/`REVOKE` (`READ_ONLY_ACCESS_ENTITY` `1141`). You may still grant a `config` role to a `sql` user (for example, `GRANT config_reader TO sql_alice`).
 - **Reserved identity**: The name `__node__` is reserved for internal cluster authentication and cannot be used for a user or role (`INVALID_ACCESS_OPERATION`).
 - **Transactions and replicas**: Mutating RBAC statements (`CREATE`/`ALTER`/`DROP USER`, `CREATE`/`ALTER`/`DROP ROLE`, `GRANT`, `REVOKE`) cannot run inside an open `BEGIN ... COMMIT` transaction (`INVALID_TRANSACTION_STATE` `1014`) or on a read-only replica (`READ_ONLY` `1017`).
 - **Cluster replication**: In a cluster with the embedded Raft metastore, the coordinator hashes plaintext passwords with `Argon2id` before proposing the mutation to Raft. Committed changes apply atomically across all nodes and snapshots with zero plaintext passwords on the wire or in Raft WAL.

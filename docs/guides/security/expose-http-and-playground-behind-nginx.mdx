@@ -12,7 +12,7 @@ CoordinatorDB's HTTP server (`:24702`) binds only to loopback addresses (`127.0.
 
 ## 1. Enable Authentication Before Exposing HTTP
 
-Without `users.xml`, loopback requests run as the anonymous `default` admin user. Configure `<security><users_file>` and `<http>` in `config.xml` before proxying:
+Before any SQL user is created (anonymous mode), loopback requests run as the anonymous `default` admin user. Bootstrap an initial administrator via `COORDINATORDB_ADMIN_USER` and `COORDINATORDB_ADMIN_PASSWORD_FILE` (or `CREATE USER ... ADMIN`) and configure `<http>` and `<security><audit_log>` in `config.xml` before proxying:
 
 ```xml
 <coordinator>
@@ -27,13 +27,12 @@ Without `users.xml`, loopback requests run as the anonymous `default` admin user
   </http>
 
   <security>
-    <users_file>/etc/coordinatordb/users.xml</users_file>
     <audit_log>/var/log/coordinatordb/audit.jsonl</audit_log>
   </security>
 </coordinator>
 ```
 
-If you have not created `users.xml` yet, follow [Secure Your Server](./secure-your-server.mdx) first and restart `coordinatordb serve`.
+If you have not bootstrapped your SQL RBAC administrator and roles yet, follow [Secure Your Server](./secure-your-server.mdx) first.
 
 ## 2. Configure HTTPS nginx with Streaming and WebSockets
 
@@ -107,7 +106,7 @@ curl -s -u app:your-password -X POST \
   'https://db.example.com/?database=analytics&query=INSERT+INTO+orders+FORMAT+json_lines'
 ```
 
-To open the interactive web console, visit `https://db.example.com/play` in your browser and sign in with your `users.xml` credentials.
+To open the interactive web console, visit `https://db.example.com/play` in your browser and sign in with your SQL RBAC credentials.
 
 ## 4. Production Hardening
 

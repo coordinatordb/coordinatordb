@@ -1,6 +1,6 @@
 /*!
- * `coordinatordb init`: write the embedded starter `config.xml` and
- * `users.xml.example` files into the working directory or `--path DIRECTORY`.
+ * `coordinatordb init`: write the embedded starter `config.xml` file into the
+ * working directory or `--path DIRECTORY`.
  */
 
 use crate::CliResult;
@@ -12,35 +12,25 @@ use std::path::{Path, PathBuf};
 /** Default server configuration file name. */
 pub(crate) const CONFIG_FILE: &str = "config.xml";
 
-/** Example users and RBAC configuration file name. */
-pub(crate) const USERS_EXAMPLE_FILE: &str = "users.xml.example";
-
 /** Starter `config.xml` embedded from `templates/config.xml`. */
 pub(crate) const SAMPLE_CONFIG: &str = include_str!("../templates/config.xml");
 
-/** Starter `users.xml.example` embedded from `templates/users.xml.example`. */
-pub(crate) const SAMPLE_USERS_EXAMPLE: &str = include_str!("../templates/users.xml.example");
-
 /** Embedded configuration templates written by `coordinatordb init`. */
-const TEMPLATES: &[(&str, &str)] = &[
-    (CONFIG_FILE, SAMPLE_CONFIG),
-    (USERS_EXAMPLE_FILE, SAMPLE_USERS_EXAMPLE),
-];
+const TEMPLATES: &[(&str, &str)] = &[(CONFIG_FILE, SAMPLE_CONFIG)];
 
 /**
- * Write the embedded `config.xml` and `users.xml.example` templates and report
- * each written path to stdout.
+ * Write the embedded `config.xml` template and report the written path to stdout.
  *
  * # Parameters
  *
  * * `directory` - target directory; `None` writes into the current directory.
  *   Missing directories are created recursively.
- * * `force` - when `true`, existing files are overwritten; when `false`, any
+ * * `force` - when `true`, an existing file is overwritten; when `false`, an
  *   existing target fails before any file is written.
  *
  * # Returns
  *
- * `Ok(true)` once both files are written.
+ * `Ok(true)` once the file is written.
  *
  * # Errors
  *
@@ -53,11 +43,9 @@ const TEMPLATES: &[(&str, &str)] = &[
  * ```text
  * $ coordinatordb init
  * Wrote config.xml
- * Wrote users.xml.example
  *
  * $ coordinatordb init --path /etc/coordinatordb --force
  * Wrote /etc/coordinatordb/config.xml
- * Wrote /etc/coordinatordb/users.xml.example
  * ```
  */
 pub(crate) fn init(directory: Option<&Path>, force: bool) -> CliResult<bool> {
@@ -160,7 +148,6 @@ fn already_exists(path: &Path) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::SecurityConfig;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     fn temp_dir(label: &str) -> PathBuf {
@@ -182,17 +169,10 @@ mod tests {
         let target = root.join("nested").join("cfg");
 
         let written = write_templates(Some(&target), false).unwrap();
-        assert_eq!(
-            written,
-            vec![target.join(CONFIG_FILE), target.join(USERS_EXAMPLE_FILE)]
-        );
+        assert_eq!(written, vec![target.join(CONFIG_FILE)]);
         assert_eq!(
             fs::read_to_string(target.join(CONFIG_FILE)).unwrap(),
             SAMPLE_CONFIG
-        );
-        assert_eq!(
-            fs::read_to_string(target.join(USERS_EXAMPLE_FILE)).unwrap(),
-            SAMPLE_USERS_EXAMPLE
         );
 
         let _ = fs::remove_dir_all(&root);
@@ -201,18 +181,14 @@ mod tests {
     #[test]
     fn refuses_to_overwrite_existing_files_without_force_and_leaves_no_partial_write() {
         let dir = temp_dir("no-overwrite");
-        let users_path = dir.join(USERS_EXAMPLE_FILE);
-        fs::write(&users_path, "custom users").unwrap();
+        let config_path = dir.join(CONFIG_FILE);
+        fs::write(&config_path, "custom config").unwrap();
 
         let error = write_templates(Some(&dir), false).unwrap_err();
         assert_eq!(error.error_code(), ErrorCode::InvalidArgument);
-        assert!(error.message().contains(USERS_EXAMPLE_FILE), "{error}");
+        assert!(error.message().contains(CONFIG_FILE), "{error}");
         assert!(error.message().contains("--force"), "{error}");
-        assert!(
-            !dir.join(CONFIG_FILE).exists(),
-            "config.xml must not be created when users.xml.example already exists"
-        );
-        assert_eq!(fs::read_to_string(&users_path).unwrap(), "custom users");
+        assert_eq!(fs::read_to_string(&config_path).unwrap(), "custom config");
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -221,39 +197,12 @@ mod tests {
     fn force_overwrites_existing_files() {
         let dir = temp_dir("force");
         fs::write(dir.join(CONFIG_FILE), "old config").unwrap();
-        fs::write(dir.join(USERS_EXAMPLE_FILE), "old users").unwrap();
 
         write_templates(Some(&dir), true).unwrap();
         assert_eq!(
             fs::read_to_string(dir.join(CONFIG_FILE)).unwrap(),
             SAMPLE_CONFIG
         );
-        assert_eq!(
-            fs::read_to_string(dir.join(USERS_EXAMPLE_FILE)).unwrap(),
-            SAMPLE_USERS_EXAMPLE
-        );
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn embedded_users_example_is_valid_xml_and_parses_with_real_hash() {
-        roxmltree::Document::parse(SAMPLE_USERS_EXAMPLE).unwrap();
-        let dir = temp_dir("users-example");
-        let users_path = dir.join("users.xml");
-        let real_hash = "0".repeat(64);
-        let replaced =
-            SAMPLE_USERS_EXAMPLE.replace("replace_with_64_lowercase_hex_characters", &real_hash);
-        assert_ne!(replaced, SAMPLE_USERS_EXAMPLE);
-        fs::write(&users_path, replaced).unwrap();
-
-        let security = SecurityConfig {
-            users_file: Some(users_path),
-            users_file_explicit: true,
-            ..SecurityConfig::default()
-        };
-        let users = crate::users::load(&security).unwrap();
-        assert!(!users.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

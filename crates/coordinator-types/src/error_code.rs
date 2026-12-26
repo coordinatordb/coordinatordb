@@ -496,8 +496,6 @@ error_codes! {
     UnknownRole = 1139, "UNKNOWN_ROLE";
     /** `GRANT <role> TO <role>` would introduce a self-reference or cycle in the role inheritance graph. */
     RoleCycle = 1140, "ROLE_CYCLE";
-    /** A SQL RBAC statement tried to modify, drop, rename, or change grants on a static `users.xml` (`source = 'config'`) user or role. */
-    ReadOnlyAccessEntity = 1141, "READ_ONLY_ACCESS_ENTITY";
     /** An RBAC operation violated a semantic or safety invariant (empty password, invalid Argon2id hash, invalid `VALID UNTIL`, user/role name collision, reserved name, invalid privilege/target pair, self-drop/rename, or anti-lockout violation). */
     InvalidAccessOperation = 1142, "INVALID_ACCESS_OPERATION";
 
@@ -835,7 +833,6 @@ mod tests {
         (1138, "ROLE_ALREADY_EXISTS"),
         (1139, "UNKNOWN_ROLE"),
         (1140, "ROLE_CYCLE"),
-        (1141, "READ_ONLY_ACCESS_ENTITY"),
         (1142, "INVALID_ACCESS_OPERATION"),
         (5013, "ACCOUNT_DISABLED"),
     ];

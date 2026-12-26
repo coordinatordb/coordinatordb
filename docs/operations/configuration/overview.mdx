@@ -15,7 +15,7 @@ Settings are organized into four layers. All setting names are case-sensitive an
 | Layer | Where It Lives | Scope | Takes Effect |
 | --- | --- | --- | --- |
 | Server config | `config.xml` + `coordinatordb serve` flags | Whole server process | At server startup |
-| Users & roles | `users.xml` | Auth and RBAC | At server startup |
+| Users & roles | SQL RBAC (`CREATE USER`/`ROLE`, `GRANT`/`REVOKE`) + `COORDINATORDB_ADMIN_*` first-boot env | Auth and RBAC | Live without restart |
 | Query settings | `config.xml` defaults, CLI flags, `SET`, `SETTINGS` | Current session or single query | Immediately |
 | Table settings | `CREATE TABLE ... SETTINGS` / `ALTER TABLE ... MODIFY SETTING` | One table | Immediately (except `index_step`) |
 
@@ -154,7 +154,7 @@ All server-wide settings live under `<coordinator>` in `config.xml` (unknown tag
 | `<connections>` | Named `<connection>` entries (`<type>s3\|r2</type>`, `<endpoint>`, `<bucket>`, `<region>`, credentials) for `s3()` / `r2()` | [Data Sources](../../sql/formats/data-sources.mdx) |
 | `<native>` | `<host>` (`127.0.0.1`), `<port>` (`24700`), `<max_message_size>` (`16M`), `<tls><enabled>/<certificate>/<private_key>` | [Server Setup](../../server/setup.mdx), [Security](../security/overview.mdx) |
 | `<http>` | `<enabled>` (`true`), `<host>` (`127.0.0.1`, loopback-only), `<port>` (`24702`), `<playground><enabled>/<max_upload_size>` (`1G`), `<sessions><default_timeout>/<max_timeout>/<max_sessions>` (`60`/`3600`/`1024`) | [HTTP API](../../server/http-api.mdx), [Playground](../../server/playground.mdx) |
-| `<security>` | `<users_file>`, `<audit_log>` | [Security](../security/overview.mdx), [Logging](../logging.mdx) |
+| `<security>` | `<audit_log>` | [Security](../security/overview.mdx), [Logging](../logging.mdx) |
 | `<limits>` | `<max_server_memory>`, `<max_clients>`, `<max_running_queries>`, `<max_query_time_sec>`, `<max_sort_memory>`, `<max_group_by_memory>`, `<io_threads>`, `<query_workers>` | [Limits](../limits.mdx), [Server Setup](../../server/setup.mdx) |
 | `<cache>` | `<part_cache_size>` (`64M`), `<uncompressed_cache_size>` (`0`) | [Out-of-Memory](../performance/out-of-memory.mdx) |
 | `<background>` | `<threads>` (`16`), `<tasks_per_thread>` (`2`) | [Server Setup](../../server/setup.mdx) |

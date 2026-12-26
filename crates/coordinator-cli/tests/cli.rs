@@ -304,17 +304,29 @@ fn copy_binary(dest: &Path) {
 }
 
 fn spawn_server(binary: &Path, args: &[&OsStr], cwd: &Path) -> Spawned {
+    spawn_server_with_env(binary, args, cwd, &[])
+}
+
+fn spawn_server_with_env(
+    binary: &Path,
+    args: &[&OsStr],
+    cwd: &Path,
+    env: &[(&str, &str)],
+) -> Spawned {
     let mut child = {
         let mut attempts = 0;
         loop {
-            match Command::new(binary)
+            let mut command = Command::new(binary);
+            command
                 .arg("serve")
                 .args(args)
                 .current_dir(cwd)
                 .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .spawn()
-            {
+                .stderr(Stdio::piped());
+            for (key, value) in env {
+                command.env(key, value);
+            }
+            match command.spawn() {
                 Ok(child) => break child,
                 Err(error)
                     if error.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 20 =>
@@ -509,6 +521,8 @@ struct Server {
     http_address: String,
     /** `<dir>/config.xml` when the server was started with a configuration file. */
     config: Option<PathBuf>,
+    /** Extra environment variables passed to `coordinatordb serve`. */
+    env: Vec<(String, String)>,
     /** The startup records captured before `Ready for connections.`. */
     startup: Vec<Record>,
     /** The stderr lines of the running server process after its startup. */
@@ -549,12 +563,25 @@ impl Server {
 
     /** Start a server in `directory` with the given configuration file. */
     fn start_in(directory: PathBuf, config: Option<PathBuf>) -> Self {
+        Self::start_in_with_env(directory, config, &[])
+    }
+
+    /** Start a server in `directory` with the given configuration file and environment variables. */
+    fn start_in_with_env(
+        directory: PathBuf,
+        config: Option<PathBuf>,
+        env: &[(&str, &str)],
+    ) -> Self {
         let mut server = Self {
             child: None,
             directory,
             address: String::new(),
             http_address: String::new(),
             config,
+            env: env
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
             startup: Vec::new(),
             lines: None,
         };
@@ -581,7 +608,12 @@ impl Server {
         if let Some(config) = &self.config {
             args.extend(["--config".as_ref(), config.as_os_str()]);
         }
-        let spawned = spawn_server(BINARY.as_ref(), &args, &self.directory);
+        let env_refs: Vec<(&str, &str)> = self
+            .env
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let spawned = spawn_server_with_env(BINARY.as_ref(), &args, &self.directory, &env_refs);
         self.child = Some(spawned.child);
         self.address = spawned.address;
         self.http_address = spawned.http_address.unwrap_or_default();
@@ -1645,10 +1677,6 @@ fn server_logs_its_startup_and_every_client_session() {
         take_level(&mut records, all, "Information"),
         format!("Opening database {}", database.display())
     );
-    assert_eq!(
-        take_level(&mut records, all, "Warning"),
-        "Authentication: disabled (no users configured); connections run as 'default' without a password."
-    );
     let loaded_line = take_level(&mut records, all, "Information");
     let elapsed = loaded_line
         .strip_prefix("Loaded 1 database(s), 0 table(s) in ")
@@ -1679,6 +1707,10 @@ fn server_logs_its_startup_and_every_client_session() {
     assert!(
         runtime_line.starts_with("Async I/O runtime ready: "),
         "unexpected runtime log line: {runtime_line}"
+    );
+    assert_eq!(
+        take_level(&mut records, all, "Warning"),
+        "Authentication: disabled (no users configured); connections run as 'default' without a password."
     );
     assert_eq!(
         take_level(&mut records, all, "Information"),
@@ -4020,14 +4052,14 @@ fn http_routes_require_basic_credentials_when_users_exist() {
         "<coordinator><http><port>0</port><playground><enabled>true</enabled></playground></http></coordinator>",
     )
     .unwrap();
-    std::fs::write(
-        directory.join("users.xml"),
-        "<coordinator><users><user><name>alice</name><password_sha256>\
-         2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b\
-         </password_sha256><admin>true</admin></user></users></coordinator>",
-    )
-    .unwrap();
-    let server = Server::start_in(directory, Some(config));
+    let server = Server::start_in_with_env(
+        directory,
+        Some(config),
+        &[
+            ("COORDINATORDB_ADMIN_USER", "alice"),
+            ("COORDINATORDB_ADMIN_PASSWORD", "secret"),
+        ],
+    );
 
     let preflight = http_preflight(&server.http_address);
     assert_eq!(preflight.status, 204, "{preflight:?}");
@@ -4133,17 +4165,24 @@ fn playground_files_are_private_in_http_and_sql() {
         "<coordinator><http><port>0</port><playground><enabled>true</enabled></playground></http></coordinator>",
     )
     .unwrap();
-    std::fs::write(
-        directory.join("users.xml"),
-        "<coordinator><users>\
-         <user><name>alice</name><password_sha256>2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b</password_sha256><admin>true</admin></user>\
-         <user><name>bob</name><password_sha256>2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b</password_sha256><admin>true</admin></user>\
-         </users></coordinator>",
-    )
-    .unwrap();
-    let server = Server::start_in(directory, Some(config));
+    let server = Server::start_in_with_env(
+        directory,
+        Some(config),
+        &[
+            ("COORDINATORDB_ADMIN_USER", "alice"),
+            ("COORDINATORDB_ADMIN_PASSWORD", "secret"),
+        ],
+    );
     let alice = Some("Basic YWxpY2U6c2VjcmV0");
     let bob = Some("Basic Ym9iOnNlY3JldA==");
+    let create_bob = http_with_body(
+        &server.http_address,
+        "POST",
+        "/",
+        alice,
+        b"CREATE USER bob WITH PASSWORD 'secret' ADMIN",
+    );
+    assert_eq!(create_bob.status, 200, "{create_bob:?}");
     let upload = http_with_body(
         &server.http_address,
         "POST",
@@ -4206,25 +4245,31 @@ fn native_and_http_share_authenticated_identities_and_select_grants() {
          CREATE TABLE secret(id UInt64) ENGINE = Memory;\
          CREATE VIEW public_view AS SELECT * FROM public;\
          CREATE VIEW private_view AS SELECT * FROM secret;\
-         INSERT INTO public VALUES (1); INSERT INTO secret VALUES (2)",
+         INSERT INTO public VALUES (1); INSERT INTO secret VALUES (2);\
+         CREATE USER root_admin WITH PASSWORD 'root-secret' ADMIN",
     );
     assert!(setup.status.success(), "{setup:?}");
+    let rbac = run(
+        BINARY.as_ref(),
+        &[
+            "client",
+            "--tcp",
+            &native_credentials(&server.address, "root_admin", "root-secret", "default"),
+        ],
+        "CREATE ROLE reader;\
+         GRANT SELECT ON default.public TO reader;\
+         GRANT SELECT ON default.public_view TO reader;\
+         GRANT SELECT ON DICTIONARY default.public_dictionary TO reader;\
+         CREATE USER alice WITH PASSWORD 'secret';\
+         GRANT reader TO alice",
+    );
+    assert!(rbac.status.success(), "{rbac:?}");
     server.stop();
 
     let config = server.directory.join("config.xml");
     std::fs::write(
         &config,
         "<coordinator><http><enabled>false</enabled></http></coordinator>",
-    )
-    .unwrap();
-    std::fs::write(
-        server.directory.join("users.xml"),
-        "<coordinator><roles><role><name>reader</name><select>\
-         <table>default.public</table><table>default.public_view</table>\
-         <dictionary>default.public_dictionary</dictionary>\
-         </select></role></roles><users><user><name>alice</name><password_sha256>\
-         2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b\
-         </password_sha256><roles><role>reader</role></roles></user></users></coordinator>",
     )
     .unwrap();
     server.config = Some(config);
@@ -4277,7 +4322,7 @@ fn native_and_http_share_authenticated_identities_and_select_grants() {
     }
     drop(native);
 
-    // Re-enable HTTP with the same users file to compare the public SQL policy.
+    // Re-enable HTTP against the same SQL RBAC catalog to compare the public SQL policy.
     server.stop();
     std::fs::write(
         server.config.as_ref().unwrap(),
@@ -4318,14 +4363,14 @@ fn ask_password_reads_a_hidden_tty_password_for_native_authentication() {
         "<coordinator><http><enabled>false</enabled></http></coordinator>",
     )
     .unwrap();
-    std::fs::write(
-        directory.join("users.xml"),
-        "<coordinator><users><user><name>alice</name><password_sha256>\
-         2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b\
-         </password_sha256><admin>true</admin></user></users></coordinator>",
-    )
-    .unwrap();
-    let server = Server::start_in(directory, Some(config));
+    let server = Server::start_in_with_env(
+        directory,
+        Some(config),
+        &[
+            ("COORDINATORDB_ADMIN_USER", "alice"),
+            ("COORDINATORDB_ADMIN_PASSWORD", "secret"),
+        ],
+    );
     let home = temp_directory();
     let connection = native_credentials(&server.address, "alice", "", "default");
     let mut terminal = Terminal::start_with_connection(&connection, &home, &["--ask-password"]);
@@ -4821,11 +4866,16 @@ fn http_rejects_non_loopback_and_missing_explicit_users_before_readiness() {
         "{fatal:?}"
     );
     assert!(fatal[0].contains("CONFIGURATION_ERROR"), "{fatal:?}");
-    let (_, fatal, _) =
-        run("<http><port>0</port></http><security><users_file>absent.xml</users_file></security>");
-    assert_eq!(fatal.len(), 1);
-    assert!(fatal[0].contains("cannot read"), "{fatal:?}");
-    assert!(fatal[0].contains("IO_ERROR"), "{fatal:?}");
+    let (code, fatal, other) =
+        run("<http><port>0</port></http><security><unknown>1</unknown></security>");
+    assert_eq!(code, Some(1));
+    assert!(fatal.is_empty(), "{fatal:?}");
+    assert_eq!(other.len(), 1, "{other:?}");
+    assert!(
+        other[0].contains("unknown setting <unknown> in <security>"),
+        "{other:?}"
+    );
+    assert!(other[0].contains("CONFIGURATION_ERROR"), "{other:?}");
 }
 
 #[test]
@@ -6705,7 +6755,6 @@ fn init_writes_embedded_templates_and_respects_force_and_path() {
         directories: vec![directory.clone()],
     };
     let expected_config = include_str!("../templates/config.xml");
-    let expected_users = include_str!("../templates/users.xml.example");
 
     let output = Command::new(BINARY)
         .arg("init")
@@ -6716,15 +6765,11 @@ fn init_writes_embedded_templates_and_respects_force_and_path() {
     assert!(output.stderr.is_empty(), "{output:?}");
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
-        "Wrote config.xml\nWrote users.xml.example\n"
+        "Wrote config.xml\n"
     );
     assert_eq!(
         std::fs::read_to_string(directory.join("config.xml")).unwrap(),
         expected_config
-    );
-    assert_eq!(
-        std::fs::read_to_string(directory.join("users.xml.example")).unwrap(),
-        expected_users
     );
 
     // Re-running without --force fails with INVALID_ARGUMENT and keeps custom edits intact.
@@ -6758,7 +6803,7 @@ fn init_writes_embedded_templates_and_respects_force_and_path() {
         expected_config
     );
 
-    // --path creates missing directories and writes both files there.
+    // --path creates missing directories and writes config.xml there.
     let nested = directory.join("deploy").join("etc");
     let targeted = Command::new(BINARY)
         .args(["init", "--path"])
@@ -6767,19 +6812,11 @@ fn init_writes_embedded_templates_and_respects_force_and_path() {
         .output()
         .unwrap();
     assert!(targeted.status.success(), "{targeted:?}");
-    let expected_stdout = format!(
-        "Wrote {}\nWrote {}\n",
-        nested.join("config.xml").display(),
-        nested.join("users.xml.example").display()
-    );
+    let expected_stdout = format!("Wrote {}\n", nested.join("config.xml").display());
     assert_eq!(String::from_utf8(targeted.stdout).unwrap(), expected_stdout);
     assert_eq!(
         std::fs::read_to_string(nested.join("config.xml")).unwrap(),
         expected_config
-    );
-    assert_eq!(
-        std::fs::read_to_string(nested.join("users.xml.example")).unwrap(),
-        expected_users
     );
 }
 
@@ -6803,7 +6840,7 @@ fn serve_without_config_logs_init_hint_and_omits_it_once_config_exists() {
         "--path".as_ref(),
         database.as_os_str(),
     ];
-    let expected_hint = "No config.xml found; using built-in defaults. Run 'coordinatordb init' to generate config.xml and users.xml.example.";
+    let expected_hint = "No config.xml found; using built-in defaults. Run 'coordinatordb init' to generate config.xml.";
     if let Ok(probe) = TcpListener::bind("127.0.0.1:24702") {
         drop(probe);
         let spawned = spawn_server(&binary, &args, &working_directory);
@@ -7587,17 +7624,24 @@ fn server_introspection_functions_work_over_http_and_native_tcp() {
         "<coordinator><http><port>0</port></http></coordinator>",
     )
     .unwrap();
-    std::fs::write(
-        directory.join("users.xml"),
-        "<coordinator><users>\
-         <user><name>alice</name><password_sha256>2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b</password_sha256><admin>true</admin></user>\
-         <user><name>bob</name><password_sha256>2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b</password_sha256><admin>true</admin></user>\
-         </users></coordinator>",
-    )
-    .unwrap();
-    let server = Server::start_in(directory, Some(config));
+    let server = Server::start_in_with_env(
+        directory,
+        Some(config),
+        &[
+            ("COORDINATORDB_ADMIN_USER", "alice"),
+            ("COORDINATORDB_ADMIN_PASSWORD", "secret"),
+        ],
+    );
     let alice = Some("Basic YWxpY2U6c2VjcmV0");
     let bob = Some("Basic Ym9iOnNlY3JldA==");
+    let create_bob = http_with_body(
+        &server.http_address,
+        "POST",
+        "/",
+        alice,
+        b"CREATE USER bob WITH PASSWORD 'secret' ADMIN",
+    );
+    assert_eq!(create_bob.status, 200, "{create_bob:?}");
 
     let response = http_with_body(
         &server.http_address,
@@ -8018,17 +8062,24 @@ fn http_session_close_expiry_ownership_and_state_persistence() {
         "<coordinator><http><port>0</port><sessions><default_timeout>10</default_timeout><max_timeout>60</max_timeout><max_sessions>16</max_sessions></sessions></http></coordinator>",
     )
     .unwrap();
-    std::fs::write(
-        directory.join("users.xml"),
-        "<coordinator><users>\
-         <user><name>alice</name><password_sha256>2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b</password_sha256><admin>true</admin></user>\
-         <user><name>bob</name><password_sha256>2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b</password_sha256><admin>true</admin></user>\
-         </users></coordinator>",
-    )
-    .unwrap();
-    let server = Server::start_in(directory, Some(config));
+    let server = Server::start_in_with_env(
+        directory,
+        Some(config),
+        &[
+            ("COORDINATORDB_ADMIN_USER", "alice"),
+            ("COORDINATORDB_ADMIN_PASSWORD", "secret"),
+        ],
+    );
     let alice = Some("Basic YWxpY2U6c2VjcmV0");
     let bob = Some("Basic Ym9iOnNlY3JldA==");
+    let create_bob = http_with_body(
+        &server.http_address,
+        "POST",
+        "/",
+        alice,
+        b"CREATE USER bob WITH PASSWORD 'secret' ADMIN",
+    );
+    assert_eq!(create_bob.status, 200, "{create_bob:?}");
 
     assert_eq!(
         http_with_body(
@@ -8673,7 +8724,6 @@ fn chart_cli_supports_all_new_chart_kinds_in_svg_and_text() {
 #[test]
 fn live_http_and_native_tcp_rbac_without_restart() {
     use base64::Engine as _;
-    use sha2::{Digest, Sha256};
 
     let basic = |user: &str, pass: &str| -> String {
         format!(
@@ -8681,7 +8731,6 @@ fn live_http_and_native_tcp_rbac_without_restart() {
             base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"))
         )
     };
-    let sha256_hex = |pw: &str| -> String { format!("{:x}", Sha256::digest(pw.as_bytes())) };
 
     let directory = temp_directory();
     let config = directory.join("config.xml");
@@ -8690,37 +8739,27 @@ fn live_http_and_native_tcp_rbac_without_restart() {
         "<coordinator><http><port>0</port></http></coordinator>",
     )
     .unwrap();
-    let admin_hash = sha256_hex("admin-xml-pw");
-    let ops_hash = sha256_hex("ops-xml-pw");
-    std::fs::write(
-        directory.join("users.xml"),
-        format!(
-            "<coordinator>\
-               <roles>\
-                 <role>\
-                   <name>ops_role</name>\
-                   <select><table>default.*</table></select>\
-                   <alter><table>default.*</table></alter>\
-                   <access>true</access>\
-                 </role>\
-               </roles>\
-               <users>\
-                 <user><name>cfg_admin</name><password_sha256>{admin_hash}</password_sha256><admin>true</admin></user>\
-                 <user><name>cfg_ops</name><password_sha256>{ops_hash}</password_sha256><roles><role>ops_role</role></roles></user>\
-               </users>\
-             </coordinator>"
-        ),
-    )
-    .unwrap();
 
-    let server = Server::start_in(directory, Some(config));
-    let admin_auth = basic("cfg_admin", "admin-xml-pw");
-    let ops_auth = basic("cfg_ops", "ops-xml-pw");
+    let server = Server::start_in_with_env(
+        directory,
+        Some(config),
+        &[
+            ("COORDINATORDB_ADMIN_USER", "root_admin"),
+            ("COORDINATORDB_ADMIN_PASSWORD", "admin-boot-pw"),
+        ],
+    );
+    let admin_auth = basic("root_admin", "admin-boot-pw");
+    let ops_auth = basic("ops_user", "ops-sql-pw");
 
-    // Seed table via HTTP as config admin (HTTP `/` executes one statement per request).
+    // Seed table and delegated ops role/user via HTTP as bootstrapped admin.
     for sql in [
         "CREATE TABLE items (id Int64, name String) ENGINE = Memory",
         "INSERT INTO items VALUES (1, 'a'), (2, 'b')",
+        "CREATE ROLE ops_role",
+        "GRANT SELECT, ALTER ON default.* TO ops_role",
+        "GRANT ACCESS ON *.* TO ops_role",
+        "CREATE USER ops_user WITH PASSWORD 'ops-sql-pw'",
+        "GRANT ops_role TO ops_user",
     ] {
         let setup = http_with_body(
             &server.http_address,
@@ -8732,8 +8771,7 @@ fn live_http_and_native_tcp_rbac_without_restart() {
         assert_eq!(setup.status, 200, "setup failed for `{sql}`: {setup:?}");
     }
 
-    // Config user with <alter> and <access> can ALTER TABLE and manage SQL roles/users live,
-    // while config-defined users/roles remain read-only (READ_ONLY_ACCESS_ENTITY).
+    // Delegated user with ALTER and ACCESS can ALTER TABLE and manage SQL roles/users live.
     let ops_alter = http_with_body(
         &server.http_address,
         "POST",
@@ -8741,7 +8779,7 @@ fn live_http_and_native_tcp_rbac_without_restart() {
         Some(&ops_auth),
         b"ALTER TABLE items ADD COLUMN note String DEFAULT ''",
     );
-    assert_eq!(ops_alter.status, 200, "ops <alter> failed: {ops_alter:?}");
+    assert_eq!(ops_alter.status, 200, "ops ALTER failed: {ops_alter:?}");
 
     for sql in [
         "CREATE ROLE reader",
@@ -8758,23 +8796,9 @@ fn live_http_and_native_tcp_rbac_without_restart() {
         );
         assert_eq!(
             ops_rbac.status, 200,
-            "ops <access> failed for `{sql}`: {ops_rbac:?}"
+            "ops ACCESS failed for `{sql}`: {ops_rbac:?}"
         );
     }
-
-    let ro_drop = http_with_body(
-        &server.http_address,
-        "POST",
-        "/",
-        Some(&admin_auth),
-        b"DROP USER cfg_ops",
-    );
-    assert_eq!(ro_drop.status, 400, "{ro_drop:?}");
-    assert!(
-        ro_drop.text().contains("READ_ONLY_ACCESS_ENTITY"),
-        "{}",
-        ro_drop.text()
-    );
 
     // 1. Immediately authenticate as SQL-created `alice` over BOTH HTTP and Native TCP without restart.
     let alice_initial = basic("alice", "initial-pw");
@@ -8963,4 +8987,151 @@ fn live_http_and_native_tcp_rbac_without_restart() {
         String::from_utf8_lossy(&dropped_tcp.stderr).contains("AUTHENTICATION_FAILED"),
         "{dropped_tcp:?}"
     );
+}
+
+#[test]
+fn admin_bootstrap_from_password_file_runs_once_and_is_ignored_on_restart() {
+    use base64::Engine as _;
+
+    let basic = |user: &str, pass: &str| -> String {
+        format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"))
+        )
+    };
+
+    let directory = temp_directory();
+    let config = directory.join("config.xml");
+    std::fs::write(
+        &config,
+        "<coordinator><http><port>0</port></http></coordinator>",
+    )
+    .unwrap();
+    let secret = "file-bootstrap-secret-991";
+    let secret_file = directory.join("admin.password");
+    std::fs::write(&secret_file, format!("{secret}\r\n")).unwrap();
+    let secret_file_str = secret_file.to_str().unwrap().to_owned();
+
+    // 1. Conflicting password env vars fail startup with CONFIGURATION_ERROR and never leak secrets.
+    let conflict = Command::new(BINARY)
+        .args([
+            "serve",
+            "--addr",
+            "127.0.0.1:0",
+            "--path",
+            directory.join("data").to_str().unwrap(),
+            "--config",
+            config.to_str().unwrap(),
+        ])
+        .env("COORDINATORDB_ADMIN_PASSWORD", "inline-secret-000")
+        .env("COORDINATORDB_ADMIN_PASSWORD_FILE", &secret_file_str)
+        .output()
+        .unwrap();
+    assert!(!conflict.status.success());
+    let conflict_stderr = String::from_utf8_lossy(&conflict.stderr);
+    assert!(
+        conflict_stderr.contains("CONFIGURATION_ERROR"),
+        "{conflict_stderr}"
+    );
+    assert!(
+        !conflict_stderr.contains("inline-secret-000"),
+        "password leaked in stderr: {conflict_stderr}"
+    );
+    assert!(
+        !conflict_stderr.contains(secret),
+        "file password leaked in stderr: {conflict_stderr}"
+    );
+
+    // 2. First boot with COORDINATORDB_ADMIN_PASSWORD_FILE bootstraps the initial SQL admin.
+    let mut server = Server::start_in_with_env(
+        directory,
+        Some(config),
+        &[
+            ("COORDINATORDB_ADMIN_USER", "boot_admin"),
+            ("COORDINATORDB_ADMIN_PASSWORD_FILE", &secret_file_str),
+        ],
+    );
+    assert!(
+        server.startup.iter().any(|r| {
+            r.message
+                == "Authentication: bootstrapped initial SQL admin 'boot_admin' from environment"
+        }),
+        "missing bootstrap log in {:#?}",
+        server.startup
+    );
+    assert!(
+        server
+            .startup
+            .iter()
+            .any(|r| r.message == "Authentication: 1 SQL user(s) loaded"),
+        "missing user count log in {:#?}",
+        server.startup
+    );
+    for record in &server.startup {
+        assert!(
+            !record.message.contains(secret),
+            "password leaked in startup log: {record:?}"
+        );
+    }
+
+    let boot_auth = basic("boot_admin", secret);
+    let http_ok = http_with_body(
+        &server.http_address,
+        "POST",
+        "/",
+        Some(&boot_auth),
+        b"SELECT current_user()",
+    );
+    assert_eq!((http_ok.status, http_ok.text()), (200, "boot_admin\n"));
+
+    let tcp_boot = native_credentials(&server.address, "boot_admin", secret, "default");
+    let tcp_ok = run(
+        BINARY.as_ref(),
+        &["client", "--tcp", &tcp_boot],
+        "SELECT current_user()\n",
+    );
+    assert!(tcp_ok.status.success(), "{tcp_ok:?}");
+    assert_eq!(String::from_utf8_lossy(&tcp_ok.stdout).trim(), "boot_admin");
+
+    // 3. Restart on the same data directory with different bootstrap env vars: ignored safely.
+    server.stop();
+    server.env = vec![
+        (
+            "COORDINATORDB_ADMIN_USER".to_owned(),
+            "other_admin".to_owned(),
+        ),
+        (
+            "COORDINATORDB_ADMIN_PASSWORD".to_owned(),
+            "other-secret".to_owned(),
+        ),
+    ];
+    server.start();
+    assert!(
+        server.startup.iter().any(|r| {
+            r.message
+                == "Authentication: ignoring COORDINATORDB_ADMIN_* bootstrap variables because users already exist"
+        }),
+        "missing ignore log on restart in {:#?}",
+        server.startup
+    );
+
+    let still_ok = http_with_body(
+        &server.http_address,
+        "POST",
+        "/",
+        Some(&boot_auth),
+        b"SELECT current_user()",
+    );
+    assert_eq!((still_ok.status, still_ok.text()), (200, "boot_admin\n"));
+
+    let other_auth = basic("other_admin", "other-secret");
+    let other_denied = http_with_body(
+        &server.http_address,
+        "POST",
+        "/",
+        Some(&other_auth),
+        b"SELECT 1",
+    );
+    assert_eq!(other_denied.status, 401, "{other_denied:?}");
+    assert!(other_denied.text().contains("AUTHENTICATION_FAILED"));
 }

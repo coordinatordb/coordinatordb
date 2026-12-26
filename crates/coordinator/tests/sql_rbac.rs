@@ -9,13 +9,11 @@
  * - `SHOW USERS`, `SHOW ROLES`, `SHOW GRANTS`, `SHOW CREATE USER`, `SHOW CREATE ROLE`;
  * - `system.{users, roles, role_grants, grants}` with strict row-level visibility scoping;
  * - Anti-lockout guard, self-password change via `ALTER USER CURRENT_USER`, and transaction rejection;
- * - Static `users.xml` overlay (`StaticAccessLayer`) & `READ_ONLY_ACCESS_ENTITY`;
  * - Secret redaction in `system.query_log`;
  * - Durable persistence across database reopen.
  */
 
-use coordinator::{ActiveRoleSet, AuthMode, Connection, ErrorCode, StaticAccessLayer, Value};
-use sha2::{Digest, Sha256};
+use coordinator::{ActiveRoleSet, AuthMode, Connection, ErrorCode, Value};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -397,14 +395,21 @@ fn show_statements_and_system_rbac_tables_visibility() {
     .unwrap();
 
     // Admin sees all users, roles, grants, and SHOW CREATE never leaks passwords/hashes.
+    let show_users = db.query("SHOW USERS").unwrap();
     assert_eq!(
-        col_strings(&db.query("SHOW USERS").unwrap(), 0),
-        vec!["admin", "alice", "bob"]
+        show_users.columns,
+        [
+            "user_name",
+            "is_admin",
+            "is_enabled",
+            "valid_until",
+            "auth_type"
+        ]
     );
-    assert_eq!(
-        col_strings(&db.query("SHOW ROLES").unwrap(), 0),
-        vec!["r_alice", "r_bob"]
-    );
+    assert_eq!(col_strings(&show_users, 0), vec!["admin", "alice", "bob"]);
+    let show_roles = db.query("SHOW ROLES").unwrap();
+    assert_eq!(show_roles.columns, ["role_name"]);
+    assert_eq!(col_strings(&show_roles, 0), vec!["r_alice", "r_bob"]);
     let create_alice = col_strings(&db.query("SHOW CREATE USER alice").unwrap(), 0);
     assert_eq!(create_alice.len(), 1);
     assert!(!create_alice[0].contains("alice-secret"));
@@ -427,6 +432,47 @@ fn show_statements_and_system_rbac_tables_visibility() {
     let users_res = db
         .query("SELECT * FROM system.users ORDER BY user_name")
         .unwrap();
+    assert_eq!(
+        users_res.columns,
+        [
+            "user_name",
+            "is_admin",
+            "is_enabled",
+            "valid_until",
+            "auth_type"
+        ]
+    );
+    let roles_res = db
+        .query("SELECT * FROM system.roles ORDER BY role_name")
+        .unwrap();
+    assert_eq!(roles_res.columns, ["role_name"]);
+    let role_grants_res = db
+        .query("SELECT * FROM system.role_grants ORDER BY grantee_name")
+        .unwrap();
+    assert_eq!(
+        role_grants_res.columns,
+        [
+            "grantee_name",
+            "grantee_kind",
+            "role_name",
+            "with_admin_option"
+        ]
+    );
+    let grants_res = db
+        .query("SELECT * FROM system.grants ORDER BY grantee_name")
+        .unwrap();
+    assert_eq!(
+        grants_res.columns,
+        [
+            "grantee_name",
+            "grantee_kind",
+            "privilege",
+            "object_kind",
+            "database_name",
+            "object_name",
+            "with_grant_option",
+        ]
+    );
     for col in &users_res.columns {
         assert!(
             !col.to_ascii_lowercase().contains("password")
@@ -519,7 +565,7 @@ fn rbac_ddl_rejected_inside_explicit_transaction() {
 }
 
 #[test]
-fn static_overlay_and_persistence_across_reopen_and_query_log_redaction() {
+fn persistence_across_reopen_and_query_log_redaction() {
     let tmp = TempDb::new("persist");
     let cfg = coordinator::EngineConfig {
         query_log: coordinator::QueryLogConfig::default(),
@@ -528,14 +574,9 @@ fn static_overlay_and_persistence_across_reopen_and_query_log_redaction() {
 
     {
         let mut db = Connection::open_with_config(&tmp.path, cfg.clone()).unwrap();
-        let store = db.access_store().unwrap();
-        let mut overlay = StaticAccessLayer::default();
-        let digest: [u8; 32] = Sha256::digest(b"xml-admin-pw").into();
-        overlay.insert_sha256_user("xml_admin", digest, true);
-        overlay.insert_role("xml_reader");
-        store.install_static_layer(overlay);
-
-        db.set_user("xml_admin");
+        db.execute("CREATE USER root_admin WITH PASSWORD 'root-admin-pw' ADMIN")
+            .unwrap();
+        db.set_user("root_admin");
         db.execute(
             "CREATE TABLE items (id Int64) ENGINE = Memory;
              INSERT INTO items VALUES (10), (20);
@@ -543,32 +584,9 @@ fn static_overlay_and_persistence_across_reopen_and_query_log_redaction() {
              GRANT SELECT ON default.items TO sql_reader;
              CREATE USER sql_user WITH PASSWORD 'top-secret-password-999';
              ALTER USER sql_user WITH PASSWORD 'rotated-secret-password-888';
-             GRANT xml_reader, sql_reader TO sql_user;",
+             GRANT sql_reader TO sql_user;",
         )
         .unwrap();
-        // Cannot mutate static config entity from SQL (ALTER/DROP/GRANT/REVOKE).
-        assert_eq!(
-            db.execute("ALTER USER xml_admin DISABLE")
-                .unwrap_err()
-                .error_code(),
-            ErrorCode::ReadOnlyAccessEntity
-        );
-        assert_eq!(
-            db.execute("DROP ROLE xml_reader").unwrap_err().error_code(),
-            ErrorCode::ReadOnlyAccessEntity
-        );
-        assert_eq!(
-            db.execute("GRANT SELECT ON default.items TO xml_reader")
-                .unwrap_err()
-                .error_code(),
-            ErrorCode::ReadOnlyAccessEntity
-        );
-        assert_eq!(
-            db.execute("REVOKE SELECT ON default.items FROM xml_reader")
-                .unwrap_err()
-                .error_code(),
-            ErrorCode::ReadOnlyAccessEntity
-        );
         // Verify query_log redacted plaintext passwords for BOTH CREATE USER and ALTER USER.
         db.execute("SYSTEM FLUSH LOGS query_log").unwrap();
         let texts = col_strings(

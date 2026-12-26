@@ -17,7 +17,7 @@ use coordinator_types::time::{TimeZone, parse_date_time64, write_date_time64};
 use coordinator_types::{ActiveRoleSet, Error, ErrorCode, GrantObjectKind, Privilege, Result};
 
 use crate::access::eval::{AccessSnapshot, apply_mutation_to_state, now_utc_ms};
-use crate::access::model::{AccessMutation, AuthMode, SqlAccessState, StaticAccessLayer};
+use crate::access::model::{AccessMutation, AuthMode, SqlAccessState};
 
 const ACCESS_DIR: &str = "access";
 const ACCESS_FILE: &str = "access/access.bin";
@@ -32,11 +32,6 @@ struct AccessStoreSlot {
     weak: Mutex<Weak<AccessStore>>,
 }
 
-struct MutableAccessState {
-    sql_state: SqlAccessState,
-    static_layer: StaticAccessLayer,
-}
-
 /**
  * Thread-safe, durable RBAC store for one database directory (or in-memory database).
  *
@@ -48,7 +43,7 @@ struct MutableAccessState {
  */
 pub struct AccessStore {
     files: Option<Arc<dyn FileStore>>,
-    write_lock: Mutex<MutableAccessState>,
+    write_lock: Mutex<SqlAccessState>,
     published: RwLock<Arc<AccessSnapshot>>,
 }
 
@@ -72,14 +67,10 @@ impl AccessStore {
             return Ok(existing);
         }
         let sql_state = read_access_file(files.as_ref())?;
-        let static_layer = StaticAccessLayer::default();
-        let snapshot = Arc::new(AccessSnapshot::merge(&static_layer, &sql_state));
+        let snapshot = Arc::new(AccessSnapshot::from_state(&sql_state));
         let store = Arc::new(Self {
             files: Some(files),
-            write_lock: Mutex::new(MutableAccessState {
-                sql_state,
-                static_layer,
-            }),
+            write_lock: Mutex::new(sql_state),
             published: RwLock::new(snapshot),
         });
         *guard = Arc::downgrade(&store);
@@ -89,19 +80,15 @@ impl AccessStore {
     /** Create an isolated in-memory [`AccessStore`] without a backing [`FileStore`]. */
     pub fn new_in_memory() -> Arc<Self> {
         let sql_state = SqlAccessState::default();
-        let static_layer = StaticAccessLayer::default();
-        let snapshot = Arc::new(AccessSnapshot::merge(&static_layer, &sql_state));
+        let snapshot = Arc::new(AccessSnapshot::from_state(&sql_state));
         Arc::new(Self {
             files: None,
-            write_lock: Mutex::new(MutableAccessState {
-                sql_state,
-                static_layer,
-            }),
+            write_lock: Mutex::new(sql_state),
             published: RwLock::new(snapshot),
         })
     }
 
-    /** Clone the current immutable merged [`AccessSnapshot`]. */
+    /** Clone the current immutable [`AccessSnapshot`]. */
     pub fn snapshot(&self) -> Arc<AccessSnapshot> {
         Arc::clone(
             &self
@@ -111,12 +98,11 @@ impl AccessStore {
         )
     }
 
-    /** Clone the current durable [`SqlAccessState`] (without static `users.xml` overlay). */
+    /** Clone the current durable [`SqlAccessState`]. */
     pub fn sql_state(&self) -> SqlAccessState {
         self.write_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .sql_state
             .clone()
     }
 
@@ -125,53 +111,14 @@ impl AccessStore {
         self.snapshot().sql_version
     }
 
-    /** Whether the startup `users.xml` overlay contains at least one active administrator. */
-    pub fn has_static_admin(&self) -> bool {
-        let state = self
-            .write_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let static_only = AccessSnapshot::merge(&state.static_layer, &SqlAccessState::default());
-        static_only.has_active_access_admin(now_utc_ms())
-    }
-
-    /** Sorted role names loaded from the startup `users.xml` overlay (non-secret metadata). */
-    pub fn static_role_names(&self) -> Vec<String> {
-        self.write_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .static_layer
-            .roles
-            .keys()
-            .cloned()
-            .collect()
-    }
-
     /** Current explicit authentication mode (`Anonymous` vs `Enforced`). */
     pub fn auth_mode(&self) -> AuthMode {
         self.snapshot().auth_mode()
     }
 
-    /** Whether zero users exist in both `users.xml` and SQL store. */
+    /** Whether zero users exist in the SQL store. */
     pub fn is_anonymous_mode(&self) -> bool {
         self.snapshot().is_anonymous_mode()
-    }
-
-    /**
-     * Install or replace the startup read-only [`StaticAccessLayer`] (`users.xml` overlay)
-     * and atomically publish a freshly merged [`AccessSnapshot`].
-     */
-    pub fn install_static_layer(&self, layer: StaticAccessLayer) {
-        let mut state = self
-            .write_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        state.static_layer = layer;
-        let next = Arc::new(AccessSnapshot::merge(&state.static_layer, &state.sql_state));
-        *self
-            .published
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = next;
     }
 
     /** Authenticate `(username, password)` against the live snapshot at current UTC time. */
@@ -358,12 +305,7 @@ impl AccessStore {
             .write_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let _ = apply_mutation_to_state(
-            &state.sql_state,
-            &state.static_layer,
-            mutation,
-            now_utc_ms(),
-        )?;
+        let _ = apply_mutation_to_state(&state, mutation, now_utc_ms())?;
         Ok(())
     }
 
@@ -385,17 +327,16 @@ impl AccessStore {
             .write_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let (next_sql, changed) =
-            apply_mutation_to_state(&state.sql_state, &state.static_layer, mutation, now_ms)?;
+        let (next_sql, changed) = apply_mutation_to_state(&state, mutation, now_ms)?;
         if !changed {
-            return Ok(state.sql_state.version);
+            return Ok(state.version);
         }
         if let Some(files) = &self.files {
             write_access_file(files.as_ref(), &next_sql)?;
         }
         let version = next_sql.version;
-        state.sql_state = next_sql;
-        let next_snapshot = Arc::new(AccessSnapshot::merge(&state.static_layer, &state.sql_state));
+        *state = next_sql;
+        let next_snapshot = Arc::new(AccessSnapshot::from_state(&state));
         *self
             .published
             .write()
@@ -412,14 +353,14 @@ impl AccessStore {
             .write_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if state.sql_state == new_state {
+        if *state == new_state {
             return Ok(());
         }
         if let Some(files) = &self.files {
             write_access_file(files.as_ref(), &new_state)?;
         }
-        state.sql_state = new_state;
-        let next_snapshot = Arc::new(AccessSnapshot::merge(&state.static_layer, &state.sql_state));
+        *state = new_state;
+        let next_snapshot = Arc::new(AccessSnapshot::from_state(&state));
         *self
             .published
             .write()
@@ -542,10 +483,9 @@ mod tests {
     use crate::access::model::{GrantTarget, GranteeKind};
     use crate::access::password::hash_password;
     use coordinator_files::MemFiles;
-    use sha2::{Digest, Sha256};
 
     #[test]
-    fn argon2id_and_sha256_auth_expiration_and_disabled() {
+    fn argon2id_auth_expiration_and_disabled() {
         let store = AccessStore::new_in_memory();
         assert_eq!(store.auth_mode(), AuthMode::Anonymous);
         assert!(store.authenticate("default", "").is_ok());
@@ -646,24 +586,6 @@ mod tests {
                 .unwrap_err()
                 .error_code(),
             ErrorCode::AccountDisabled
-        );
-
-        // Static SHA-256 user overlay.
-        let mut overlay = StaticAccessLayer::default();
-        let digest: [u8; 32] = Sha256::digest(b"cfg-secret").into();
-        overlay.insert_sha256_user("cfg_admin", digest, true);
-        store.install_static_layer(overlay);
-        assert!(store.authenticate("cfg_admin", "cfg-secret").is_ok());
-        assert_eq!(
-            store
-                .apply_mutation(&AccessMutation::DropUser {
-                    name: "cfg_admin".into(),
-                    if_exists: false,
-                    acting_user: Some("admin".into()),
-                })
-                .unwrap_err()
-                .error_code(),
-            ErrorCode::ReadOnlyAccessEntity
         );
     }
 

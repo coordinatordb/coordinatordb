@@ -1772,6 +1772,144 @@ impl MetastoreHost {
         self.sync_access_from_state(&state)
     }
 
+    /**
+     * Bootstrap the initial SQL administrator through Raft metastore consensus when
+     * `COORDINATORDB_ADMIN_*` environment variables are set and zero users exist.
+     *
+     * If users already exist locally or in the persisted Raft state, the environment
+     * variables are ignored safely. When this node is already the Raft leader, the
+     * pre-hashed `CreateUser` mutation is proposed synchronously; otherwise an async
+     * background task waits until either this node becomes leader (and proposes through
+     * Raft) or another leader commits an admin (which this node receives via Raft).
+     *
+     * # Errors
+     *
+     * Propagates `Argon2id` hashing errors or local `AccessStore` sync failures.
+     */
+    pub(crate) fn apply_or_schedule_admin_bootstrap(
+        self: &Arc<Self>,
+        bootstrap: crate::bootstrap::AdminBootstrap,
+    ) -> Result<(), Error> {
+        self.sync_access_now()?;
+        let state = self.service.state();
+        if !self.context.access_store().is_anonymous_mode()
+            || state.access_version > 0
+            || !state.access_state.users.is_empty()
+        {
+            META_LOG.information(format_args!(
+                "Authentication: ignoring COORDINATORDB_ADMIN_* bootstrap variables because users already exist"
+            ));
+            return Ok(());
+        }
+
+        let (username, mutation) = bootstrap.into_create_admin_mutation()?;
+
+        // Fast path: if this node is already the elected Raft leader (e.g. single-node
+        // metastore), propose synchronously so the admin is ready before listeners accept.
+        if self.runtime_handle.block_on(self.service.current_leader())
+            == Some(self.service.raft_id())
+        {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+            if let Ok(target_ver) = self
+                .runtime_handle
+                .block_on(self.service.propose_access_change(mutation.clone(), now_ms))
+            {
+                let timeout =
+                    Duration::from_millis(self.service.config().rpc_timeout_ms.max(5_000));
+                let _ = self
+                    .runtime_handle
+                    .block_on(self.service.wait_access_version(target_ver, timeout));
+                let latest = self.service.state();
+                self.sync_access_from_state(&latest)?;
+                META_LOG.information(format_args!(
+                    "Authentication: bootstrapped initial SQL admin '{username}' from environment"
+                ));
+                return Ok(());
+            }
+        }
+
+        // Multi-node cluster startup path: wait asynchronously until Raft elects a leader
+        // (after TCP listeners are accepting peer RPCs) so only the leader proposes and
+        // followers receive the admin cleanly through Raft without diverging locally.
+        let host = Arc::clone(self);
+        self.runtime_handle.spawn(async move {
+            host.run_admin_bootstrap_loop(username, mutation).await;
+        });
+        Ok(())
+    }
+
+    async fn run_admin_bootstrap_loop(
+        self: Arc<Self>,
+        username: String,
+        mutation: coordinator::AccessMutation,
+    ) {
+        let mut rx = self.service.subscribe_state();
+        while !self.shutdown.load(Ordering::Acquire) {
+            let state = Arc::clone(&rx.borrow_and_update());
+            if state.access_version > 0
+                || !state.access_state.users.is_empty()
+                || !self.context.access_store().is_anonymous_mode()
+            {
+                if state.access_version > 0 {
+                    let host = Arc::clone(&self);
+                    let st = Arc::clone(&state);
+                    let _ =
+                        tokio::task::spawn_blocking(move || host.sync_access_from_state(&st)).await;
+                }
+                META_LOG.information(format_args!(
+                    "Authentication: ignoring COORDINATORDB_ADMIN_* bootstrap variables because users already exist"
+                ));
+                return;
+            }
+
+            if self.service.current_leader().await == Some(self.service.raft_id()) {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+                match self
+                    .service
+                    .propose_access_change(mutation.clone(), now_ms)
+                    .await
+                {
+                    Ok(target_ver) => {
+                        let timeout =
+                            Duration::from_millis(self.service.config().rpc_timeout_ms.max(5_000));
+                        let _ = self.service.wait_access_version(target_ver, timeout).await;
+                        let latest = self.service.state();
+                        let host = Arc::clone(&self);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            host.sync_access_from_state(&latest)
+                        })
+                        .await;
+                        META_LOG.information(format_args!(
+                            "Authentication: bootstrapped initial SQL admin '{username}' from environment"
+                        ));
+                        return;
+                    }
+                    Err(err) => {
+                        if self.shutdown.load(Ordering::Acquire) {
+                            return;
+                        }
+                        META_LOG.warning(format_args!(
+                            "Authentication: retrying cluster admin bootstrap after Raft error: {err}"
+                        ));
+                    }
+                }
+            }
+
+            tokio::select! {
+                res = rx.changed() => {
+                    if res.is_err() {
+                        return;
+                    }
+                }
+                () = tokio::time::sleep(Duration::from_millis(200)) => {}
+            }
+        }
+    }
+
     /** Look up a committed 2PC distributed transaction decision in local replicated Raft state. */
     pub(crate) fn lookup_dtx_decision(
         &self,
@@ -1825,21 +1963,13 @@ impl MetastoreBridge for MetastoreHost {
         &self,
         mutation: coordinator::AccessMutation,
     ) -> Result<u64, Error> {
-        let store = self.context.access_store();
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
-        let has_static_admin = store.has_static_admin();
-        let static_roles = store.static_role_names();
         let timeout = Duration::from_millis(self.service.config().rpc_timeout_ms.max(5_000));
         let target_ver = self
             .runtime_handle
-            .block_on(self.service.propose_access_change(
-                mutation,
-                now_ms,
-                has_static_admin,
-                static_roles,
-            ))?;
+            .block_on(self.service.propose_access_change(mutation, now_ms))?;
         self.runtime_handle
             .block_on(self.service.wait_access_version(target_ver, timeout))?;
         let state = self.service.state();

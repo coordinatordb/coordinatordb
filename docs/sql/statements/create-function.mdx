@@ -104,6 +104,11 @@ AGGREGATE (
 );
 ```
 
+## Syntax Diagram
+
+::: syntax-diagram create-function
+:::
+
 ## Notes
 
 - **Temporary functions**: `CREATE TEMPORARY FUNCTION` stores the definition in the session's temporary catalog. It shadows any persistent function with the same name for that session, participates in `BEGIN` / `ROLLBACK` / `SAVEPOINT`, and is automatically cleared when the session resets or disconnects.

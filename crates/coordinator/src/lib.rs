@@ -26,7 +26,7 @@
  */
 
 pub use coordinator_engine::{
-    AccessMutation, AccessSourceKind, AccessStore, AccountStatus, ActiveRoleSet, AsyncInsertConfig,
+    AccessMutation, AccessStore, AccountStatus, ActiveRoleSet, AsyncInsertConfig,
     AsyncInsertFlushStats, AsyncInsertMetricsSnapshot, AuthMode, BACKUP_MANIFEST_FILE,
     BACKUP_MANIFEST_VERSION, BackupCatalogManifest, BackupCompression, BackupDatabaseEntry,
     BackupDestination, BackupDestinationLock, BackupDictionaryEntry, BackupFileEntry,
@@ -57,13 +57,12 @@ pub use coordinator_engine::{
     RestoreConflictMode, RestorePhase, RestoreSettings, RestoreStatement, RunningQueriesSnapshot,
     ScheduledHandle, SelectAccess, ServerContext, ShardBackupOptions, ShardBackupReport,
     ShardRestoreOptions, ShardRestoreReport, SpillBytesSnapshot, SqlAccessState, StageInput,
-    StageOutput, StagePlacement, StatementPrefix, StaticAccessLayer, StorageMetricsSnapshot,
-    StreamBatch, StreamBlock, StreamMetadata, SystemConnection, SystemDistributedTransaction,
-    SystemLogBufferSnapshot, SystemLogMetricsSnapshot, SystemMetastore, SystemNode,
-    SystemReplicationStatus, TableDef, TableStatsSnapshot, TableStorageMetric,
-    TransactionMetricsSnapshot, format_distributed_dag, format_options_with_settings, hostname,
-    is_query_setting, open_file_limit, parse_query_setting, parse_query_setting_http,
-    process_metrics, schedule_periodic, thread_id,
+    StageOutput, StagePlacement, StatementPrefix, StorageMetricsSnapshot, StreamBatch, StreamBlock,
+    StreamMetadata, SystemConnection, SystemDistributedTransaction, SystemLogBufferSnapshot,
+    SystemLogMetricsSnapshot, SystemMetastore, SystemNode, SystemReplicationStatus, TableDef,
+    TableStatsSnapshot, TableStorageMetric, TransactionMetricsSnapshot, format_distributed_dag,
+    format_options_with_settings, hash_password, hostname, is_query_setting, open_file_limit,
+    parse_query_setting, parse_query_setting_http, process_metrics, schedule_periodic, thread_id,
 };
 pub use coordinator_fileformat::options::{
     ArrowCompression, FormatOptions, MessagePackUuidFormat, ParquetCompression, RegexpValueFormat,

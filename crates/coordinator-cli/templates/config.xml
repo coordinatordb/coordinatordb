@@ -64,13 +64,15 @@
     </playground>
   </http>
 
-  <!-- Shared authentication (native TCP, HTTP, and Playground) and security audit log.
-       Users are read once at startup from users.xml beside this file by default.
-       Without configured users, loopback access is anonymous; configured users require
-       authentication everywhere except /ping. An explicit <users_file> must exist.
-       See users.xml.example. -->
+  <!-- Shared security and audit log settings.
+       Users, roles, and privileges are managed dynamically via SQL RBAC
+       (CREATE USER, CREATE ROLE, GRANT, REVOKE). To bootstrap the initial
+       administrator account on first startup, set COORDINATORDB_ADMIN_USER
+       (optional, defaults to "admin") together with COORDINATORDB_ADMIN_PASSWORD
+       or COORDINATORDB_ADMIN_PASSWORD_FILE. Without configured users, loopback
+       access is anonymous; once any user exists, authentication is required
+       everywhere except /ping. -->
   <security>
-    <!-- <users_file>users.xml</users_file> -->
     <!-- Optional structured JSON Lines audit of authentication and statement outcomes.
          SQL text and credentials are not written to this file. -->
     <!-- <audit_log>logs/coordinator-audit.jsonl</audit_log> -->

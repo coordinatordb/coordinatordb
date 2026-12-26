@@ -6,7 +6,6 @@
 # Expected build context layout:
 #   dist/linux/amd64/coordinatordb
 #   dist/linux/arm64/coordinatordb
-#   crates/coordinator-cli/templates/users.xml.example
 #
 # For building from source locally, use `Dockerfile` instead.
 
@@ -18,7 +17,6 @@ RUN mkdir -p \
         /tmp/rootfs/var/lib/coordinatordb/data \
         /tmp/rootfs/etc/coordinatordb \
         /tmp/rootfs/run/coordinatordb
-COPY --chmod=0644 crates/coordinator-cli/templates/users.xml.example /tmp/rootfs/etc/coordinatordb/users.xml.example
 
 # Default container configuration:
 # - Stores database files in /var/lib/coordinatordb/data (mounted volume)

@@ -52,6 +52,11 @@ UNPIVOT [INCLUDE NULLS | EXCLUDE NULLS] (
 ) [[AS] table_alias];
 ```
 
+## Syntax Diagram
+
+::: syntax-diagram unpivot-statement
+:::
+
 ## Notes
 
 - By default (`EXCLUDE NULLS`), rows where all unpivoted value columns are `NULL` are skipped. Add `INCLUDE NULLS` to keep them.

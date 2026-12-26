@@ -1,6 +1,6 @@
 ---
 title: "Run CoordinatorDB with Docker Compose"
-description: "Launch CoordinatorDB locally or in production with Docker Compose, persistent storage volumes, custom config.xml and users.xml, health checks, and an HTTPS nginx sidecar."
+description: "Launch CoordinatorDB locally or in production with Docker Compose, persistent storage volumes, custom config.xml, first-boot admin bootstrap, health checks, and an HTTPS nginx sidecar."
 language: en
 navigation:
   label: "Run with Docker Compose"
@@ -49,9 +49,9 @@ docker compose exec coordinatordb coordinatordb client
 docker compose exec -T coordinatordb coordinatordb --query "SELECT version()"
 ```
 
-## 2. Mount Custom `config.xml` and `users.xml`
+## 2. Mount Custom `config.xml` and Bootstrap an Admin User
 
-Generate starter configuration files:
+Generate a starter configuration file:
 
 ```bash
 mkdir -p ./config
@@ -59,20 +59,23 @@ docker run --rm -v "$(pwd)/config:/out" ghcr.io/coordinatordb/coordinatordb:late
   init --path /out
 ```
 
-Add hashed credentials to `./config/users.xml` (see [Secure Your Server](../security/secure-your-server.mdx)), pin an explicit version tag (`:0.1.39`), and mount config and TLS certificates read-only:
+Create a secret file containing the initial administrator password (used once on first boot to seed the SQL RBAC admin account, then ignored safely on restarts — see [Secure Your Server](../security/secure-your-server.mdx)), pin an explicit version tag (`:0.1.40`), and mount config and TLS certificates read-only:
 
 ```yaml
 services:
   coordinatordb:
-    image: ghcr.io/coordinatordb/coordinatordb:0.1.39
+    image: ghcr.io/coordinatordb/coordinatordb:0.1.40
     container_name: coordinatordb
     restart: unless-stopped
     ports:
       - "127.0.0.1:24700:24700"
+    environment:
+      COORDINATORDB_ADMIN_USER: admin
+      COORDINATORDB_ADMIN_PASSWORD_FILE: /run/secrets/admin_password
     volumes:
       - coordinatordb-data:/var/lib/coordinatordb
       - ./config/config.xml:/etc/coordinatordb/config.xml:ro
-      - ./config/users.xml:/etc/coordinatordb/users.xml:ro
+      - ./secrets/admin_password:/run/secrets/admin_password:ro
       - ./certs:/etc/coordinatordb/certs:ro
     healthcheck:
       test: ["CMD", "/usr/local/bin/coordinatordb", "ping", "--config", "/etc/coordinatordb/config.xml", "--timeout", "3"]
@@ -94,15 +97,18 @@ HTTP (`:24702`) binds to loopback (`127.0.0.1`) only, so a plain Docker port pub
 ```yaml
 services:
   coordinatordb:
-    image: ghcr.io/coordinatordb/coordinatordb:0.1.39
+    image: ghcr.io/coordinatordb/coordinatordb:0.1.40
     restart: unless-stopped
     ports:
       - "127.0.0.1:24700:24700"
       - "443:443"
+    environment:
+      COORDINATORDB_ADMIN_USER: admin
+      COORDINATORDB_ADMIN_PASSWORD_FILE: /run/secrets/admin_password
     volumes:
       - coordinatordb-data:/var/lib/coordinatordb
       - ./config/config.xml:/etc/coordinatordb/config.xml:ro
-      - ./config/users.xml:/etc/coordinatordb/users.xml:ro
+      - ./secrets/admin_password:/run/secrets/admin_password:ro
     healthcheck:
       test: ["CMD", "/usr/local/bin/coordinatordb", "ping", "--config", "/etc/coordinatordb/config.xml", "--timeout", "3"]
       interval: 15s

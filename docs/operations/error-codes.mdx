@@ -154,7 +154,6 @@ Query live error counts since server start with `SELECT * FROM system.errors;` (
 | `1138` | `ROLE_ALREADY_EXISTS` | `CREATE ROLE` (without `IF NOT EXISTS`) or `ALTER ROLE ... RENAME TO` targets an existing role name. |
 | `1139` | `UNKNOWN_ROLE` | `ALTER ROLE`, `DROP ROLE`, `SHOW CREATE ROLE`, `GRANT`/`REVOKE` role, or `SET ROLE` references a nonexistent role. |
 | `1140` | `ROLE_CYCLE` | `GRANT <role> TO <role>` would introduce a self-reference or cycle in the role hierarchy. |
-| `1141` | `READ_ONLY_ACCESS_ENTITY` | Attempted SQL mutation on a static user or role defined in `users.xml` (`source = 'config'`). |
 | `1142` | `INVALID_ACCESS_OPERATION` | Invalid RBAC operation (empty password, malformed Argon2id hash, invalid `VALID UNTIL`, user/role name collision, reserved `__node__` name, incompatible privilege/target, self-drop/rename, or anti-lockout violation). |
 
 ## Format and Storage Corruption Errors (`2000`–`2999`)
@@ -192,12 +191,12 @@ Query live error counts since server start with `SELECT * FROM system.errors;` (
 | ---: | --- | --- |
 | `5000` | `UNKNOWN_ERROR` | External fallback error with unknown cause. |
 | `5001` | `PROTOCOL_ERROR` | Client or peer broke the native TCP wire protocol framing. |
-| `5002` | `CONFIGURATION_ERROR` | Invalid CLI flag, `config.xml`, or `users.xml`. |
+| `5002` | `CONFIGURATION_ERROR` | Invalid CLI flag, `config.xml`, or `COORDINATORDB_ADMIN_*` bootstrap environment configuration. |
 | `5003` | `RESPONSE_TOO_LARGE` | Response exceeded the negotiated protocol frame size limit. |
 | `5004` | `INTERNAL_ERROR` | Internal engine invariant violation (bug). |
 | `5006` | `REQUEST_TOO_LARGE` | Request exceeded the negotiated protocol frame size limit. |
 | `5007` | `AUTHENTICATION_REQUIRED` | Endpoint requires credentials, but none were provided. |
-| `5008` | `AUTHENTICATION_FAILED` | Credentials are malformed, unknown, set to `auth_type = 'none'`, dropped mid-session, or do not match SQL RBAC / `users.xml` / node secret. |
+| `5008` | `AUTHENTICATION_FAILED` | Credentials are malformed, unknown, set to `auth_type = 'none'`, dropped mid-session, or do not match SQL RBAC / node secret. |
 | `5009` | `NO_METASTORE_QUORUM` | Embedded Raft metastore lost quorum or could not elect a leader in time. |
 | `5010` | `NOT_METASTORE_LEADER` | Metastore write reached a node that is not the current Raft leader. |
 | `5011` | `SHARD_FAILOVER_IN_PROGRESS` | Shard failover already in progress or no eligible replica available. |

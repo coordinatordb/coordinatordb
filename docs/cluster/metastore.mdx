@@ -20,7 +20,7 @@ CoordinatorDB embeds a Raft metastore inside `coordinatordb` with no external Zo
 
 ## Managing Nodes and Failover
 
-All [`SYSTEM`](../sql/statements/system.mdx) commands below require `<system>true</system>` or `<admin>true</admin>` in `users.xml`:
+All [`SYSTEM`](../sql/statements/system.mdx) commands below require `SYSTEM` or `ADMIN` privilege:
 
 ```sql
 -- Add a new primary shard online

@@ -105,7 +105,7 @@ REFRESH MATERIALIZED VIEW CONCURRENTLY mv_revenue_by_plan;
 REFRESH MATERIALIZED VIEW mv_revenue_by_plan WITH NO DATA;
 ```
 
-Pause and resume scheduled refreshes (`SYSTEM` commands require `<system>true</system>` or `<admin>true</admin>` in `users.xml`):
+Pause and resume scheduled refreshes (`SYSTEM` commands require `SYSTEM` or `ADMIN` privilege):
 
 ```sql
 SYSTEM PAUSE REFRESH mv_revenue_by_plan;

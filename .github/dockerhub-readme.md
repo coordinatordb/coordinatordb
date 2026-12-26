@@ -71,7 +71,11 @@ services:
     volumes:
       - coordinatordb-data:/var/lib/coordinatordb
       # - ./config.xml:/etc/coordinatordb/config.xml:ro
-      # - ./users.xml:/etc/coordinatordb/users.xml:ro
+    # Optional: bootstrap the initial SQL RBAC administrator on first startup:
+    # environment:
+    #   COORDINATORDB_ADMIN_USER: admin
+    #   COORDINATORDB_ADMIN_PASSWORD: change-me-in-production
+    #   # Or use COORDINATORDB_ADMIN_PASSWORD_FILE=/run/secrets/admin_password
     healthcheck:
       test: ["CMD", "/usr/local/bin/coordinatordb", "ping", "--config", "/etc/coordinatordb/config.xml", "--timeout", "3"]
       interval: 15s
@@ -93,9 +97,8 @@ volumes:
 | `24702` (`127.0.0.1`) | Loopback-only HTTP SQL API and Playground (`/play`); put an HTTPS reverse proxy sidecar in front or use `network_mode: host` on Linux |
 | `/var/lib/coordinatordb` | Persistent data volume (`.cdb` columnar containers and Raft metastore) |
 | `/etc/coordinatordb/config.xml` | Server configuration (mount read-only to override) |
-| `/etc/coordinatordb/users.xml` | Fail-closed RBAC users file (example at `/etc/coordinatordb/users.xml.example`) |
 
-Before exposing port `24700` beyond `127.0.0.1`, mount a `users.xml` with RBAC roles and enable native TLS in `config.xml`. See the [Security Guide](https://coordinatordb.com/docs/operations/security/overview) and [Reverse Proxy Guide](https://coordinatordb.com/docs/server/reverse-proxy).
+Before exposing port `24700` beyond `127.0.0.1`, bootstrap an SQL RBAC administrator (`COORDINATORDB_ADMIN_USER` with `COORDINATORDB_ADMIN_PASSWORD` or `COORDINATORDB_ADMIN_PASSWORD_FILE`) and enable native TLS in `config.xml`. See the [Security Guide](https://coordinatordb.com/docs/operations/security/overview) and [Reverse Proxy Guide](https://coordinatordb.com/docs/server/reverse-proxy).
 
 ---
 

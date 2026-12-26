@@ -144,7 +144,7 @@ ORDER BY shard_id, node_id;
 
 ## 5. Control Replication Streams with `SYSTEM`
 
-Replication commands require a role with `<system>true</system>` (or `<admin>true</admin>` on the user) in `users.xml`:
+Replication commands require `SYSTEM` or `ADMIN` privilege:
 
 ```sql
 -- Block until connected replicas catch up to the primary's latest write

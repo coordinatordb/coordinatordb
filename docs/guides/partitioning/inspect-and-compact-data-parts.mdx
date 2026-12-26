@@ -80,7 +80,7 @@ Background merges run on the `<background><threads>` pool (default `16` in `conf
 | `max_merge_bytes_when_busy` | `1 MiB` | Reduced merge input cap when the background pool is busy. |
 | `old_parts_retention` | `480` s | Delay after readers finish before replaced (`is_active = 0`) parts are removed from disk. |
 
-Pause and resume background merges with SQL (requires `<system>true</system>` or `<admin>true</admin>`):
+Pause and resume background merges with SQL (requires `SYSTEM` or `ADMIN` privilege):
 
 ```sql
 -- Pause merges on one table (omit the table name to pause globally)

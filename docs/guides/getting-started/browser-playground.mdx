@@ -44,7 +44,7 @@ Playground is enabled whenever HTTP is enabled. Adjust the upload limit or disab
 
 ## Security
 
-- When `users.xml` defines users, `/play` prompts for HTTP Basic Auth and enforces that user's roles.
+- When SQL RBAC authentication is enabled (at least one user exists), `/play` prompts for HTTP Basic Auth and enforces that user's roles.
 - HTTP binds to loopback (`127.0.0.1`) only. To expose `/play` over a network, place it behind an HTTPS [Reverse Proxy](../../server/reverse-proxy.mdx).
 
 ## See Also

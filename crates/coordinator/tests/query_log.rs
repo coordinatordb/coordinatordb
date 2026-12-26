@@ -661,7 +661,7 @@ fn query_log_rbac_access_control() {
     let count = rows_pipe(&mut db, "SELECT count() FROM system.query_log");
     assert!(count[0].parse::<u64>().unwrap() >= 1);
 
-    // <system>true</system> also allows reading and SYSTEM FLUSH LOGS.
+    // Global `SYSTEM` privilege also allows reading and SYSTEM FLUSH LOGS.
     db.set_select_access(Arc::new(Policy {
         allow_query_log: false,
         allow_system: true,

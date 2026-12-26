@@ -295,8 +295,8 @@ async fn handle_request(
  * Enforce Basic authentication and admin / `SYSTEM` privilege authorization when
  * `<require_auth>true</require_auth>` is configured.
  *
- * When zero users exist (both `users.xml` and SQL store), loopback scrapes use anonymous
- * `default` access (matching HTTP), while non-loopback scrapes fail closed with `401 Unauthorized`.
+ * When zero SQL users exist, loopback scrapes use anonymous `default` access (matching
+ * HTTP), while non-loopback scrapes fail closed with `401 Unauthorized`.
  */
 async fn authorize_scrape(
     state: &PrometheusState,

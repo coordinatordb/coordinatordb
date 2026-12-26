@@ -1,6 +1,6 @@
 ---
 title: "Secure Your Server (Users, RBAC, and TLS)"
-description: "Lock down CoordinatorDB with hashed passwords, least-privilege roles in users.xml, encrypted native TCP TLS, and audit logging."
+description: "Lock down CoordinatorDB with first-boot administrator bootstrap, live SQL RBAC with Argon2id password hashing, encrypted native TCP TLS, and audit logging."
 language: en
 navigation:
   label: "Secure Your Server"
@@ -8,67 +8,7 @@ navigation:
 
 # Secure Your Server (Users, RBAC, and TLS)
 
-## 1. Hash Passwords
-
-`users.xml` accepts only 64-character lowercase SHA-256 hex digests:
-
-```bash
-printf '%s' 'replace-with-a-strong-password' | shasum -a 256
-```
-
-## 2. Create Roles and Users (`users.xml`)
-
-Place `users.xml` beside `config.xml` (or set `<security><users_file>`). Users are **fail-closed**: without `<admin>true</admin>` or an assigned role, a user has no table access.
-
-Example configuration with an admin, a read-only analyst, and an app writer:
-
-```xml
-<coordinator>
-  <roles>
-    <role>
-      <name>analyst_role</name>
-      <select>
-        <table>analytics.*</table>
-      </select>
-    </role>
-
-    <role>
-      <name>app_writer_role</name>
-      <select><table>analytics.*</table></select>
-      <insert><table>analytics.events</table></insert>
-      <execute><procedure>analytics.*</procedure></execute>
-    </role>
-  </roles>
-
-  <users>
-    <user>
-      <name>admin</name>
-      <password_sha256>PUT_ADMIN_SHA256_HERE</password_sha256>
-      <admin>true</admin>
-    </user>
-
-    <user>
-      <name>analyst</name>
-      <password_sha256>PUT_ANALYST_SHA256_HERE</password_sha256>
-      <roles>
-        <role>analyst_role</role>
-      </roles>
-    </user>
-
-    <user>
-      <name>app</name>
-      <password_sha256>PUT_APP_SHA256_HERE</password_sha256>
-      <roles>
-        <role>app_writer_role</role>
-      </roles>
-    </user>
-  </users>
-</coordinator>
-```
-
-Once at least one user is listed in `users.xml`, both native TCP and HTTP (including Playground at `/play`) require a valid login.
-
-## 3. Enable Native TCP TLS and Audit Logging (`config.xml`)
+## 1. Enable Native TCP TLS and Audit Logging (`config.xml`)
 
 Configure PEM TLS certificates for native TCP and JSON Lines audit logging (records authentication and statement outcomes without passwords or SQL text):
 
@@ -91,13 +31,50 @@ Configure PEM TLS certificates for native TCP and JSON Lines audit logging (reco
   </http>
 
   <security>
-    <users_file>/etc/coordinatordb/users.xml</users_file>
     <audit_log>/var/log/coordinatordb/audit.jsonl</audit_log>
   </security>
 </coordinator>
 ```
 
-Restart `coordinatordb serve` to load the new security settings.
+## 2. Bootstrap the Initial Administrator
+
+On first boot (when zero SQL users exist), pass the initial administrator credentials through environment variables so authentication is enforced before the first client connects:
+
+```bash
+COORDINATORDB_ADMIN_USER=admin \
+COORDINATORDB_ADMIN_PASSWORD_FILE=/etc/coordinatordb/admin.password \
+coordinatordb serve --config /etc/coordinatordb/config.xml
+```
+
+CoordinatorDB hashes the password with salted `Argon2id` and persists it atomically to `access/access.bin` (and replicates it across the Raft metastore in cluster mode). On subsequent restarts, the bootstrap environment variables are ignored safely because at least one SQL user already exists.
+
+Alternatively, on a local loopback-only instance running in anonymous mode, create the first administrator interactively:
+
+```sql
+CREATE USER admin WITH PASSWORD 'replace-with-a-strong-admin-password' ADMIN;
+```
+
+## 3. Create Least-Privilege Roles and Users in SQL
+
+Users are **fail-closed by default**: without `ADMIN` or granted privileges/roles, a user has zero table access. Connect as `admin` and define roles and application accounts live — **no restart required**:
+
+```sql
+CREATE ROLE analyst_role;
+GRANT SELECT ON analytics.* TO analyst_role;
+
+CREATE ROLE app_writer_role;
+GRANT SELECT ON analytics.* TO app_writer_role;
+GRANT INSERT ON analytics.events TO app_writer_role;
+GRANT EXECUTE ON PROCEDURE analytics.* TO app_writer_role;
+
+CREATE USER analyst WITH PASSWORD 'replace-with-a-strong-analyst-password';
+GRANT analyst_role TO analyst;
+
+CREATE USER app WITH PASSWORD 'replace-with-a-strong-app-password';
+GRANT app_writer_role TO app;
+```
+
+Once at least one user exists, native TCP, HTTP, Playground (`/play`), and authenticated Prometheus scrapes require a valid login immediately.
 
 ## 4. Connect Over TLS
 
@@ -115,6 +92,7 @@ For remote access to the HTTP API or Browser Playground, keep `<http><host>127.0
 
 ## See Also
 
+- [Access Control Statements (SQL RBAC)](../../sql/statements/access-control.mdx)
 - [Security Overview](../../operations/security/overview.mdx)
 - [Logging](../../operations/logging.mdx)
 - [Server Setup](../../server/setup.mdx)

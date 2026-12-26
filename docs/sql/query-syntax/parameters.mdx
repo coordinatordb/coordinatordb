@@ -19,6 +19,11 @@ Bind parameters separate SQL structure from runtime values. Bound values are typ
 | `:name`, `@name` | Named | Refers to a parameter by name. |
 | `{name:Type}` | Typed named | Refers to a parameter by name and converts it to `Type` (for example `{id:Int64}`). |
 
+## Syntax Diagram
+
+::: syntax-diagram bind-parameters
+:::
+
 ## Using Parameters with `PREPARE` and `EXECUTE`
 
 Use [`PREPARE` and `EXECUTE`](../statements/prepare.mdx) in a SQL session to define a parameterized query once and run it with different values:

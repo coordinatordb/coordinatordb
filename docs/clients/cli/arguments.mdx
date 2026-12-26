@@ -42,7 +42,7 @@ coordinatordb [--tcp] [CONNECTION_STRING] [--query SQL | --queries-file PATH | S
 | `--no-watchdog` | `start` | `false` | Disable the auto-restarting watchdog supervisor and run detached `serve` directly. Cannot combine with `--watchdog-interval` or `--watchdog-failures`. |
 | `--watchdog-interval SECONDS` | `start` | `5` | Watchdog heartbeat interval in seconds (`1`–`3600`). |
 | `--watchdog-failures COUNT` | `start` | `3` | Consecutive missed watchdog intervals (`1`–`100`) before terminating and restarting a hung server. |
-| `--force` | `init`, `stop` | `false` | In `init`, overwrite existing `config.xml` and `users.xml.example`. In `stop`, send `SIGKILL` immediately, or escalate to `SIGKILL` after `--timeout` seconds when `--timeout` is also supplied. |
+| `--force` | `init`, `stop` | `false` | In `init`, overwrite an existing `config.xml`. In `stop`, send `SIGKILL` immediately, or escalate to `SIGKILL` after `--timeout` seconds when `--timeout` is also supplied. |
 | `--to DIRECTORY` | `backup` | *(required)* | New destination directory for an offline backup image. |
 | `--from DIRECTORY` | `restore` | *(required)* | Existing backup directory to restore from. |
 | `--remote-prefix PREFIX` | `backup`, `restore` | — | In `backup`, copy live S3/R2 object blobs into `<PREFIX>/<disk>/blobs/...` using server-side `CopyObject` instead of downloading locally. In `restore`, override each restored S3/R2 disk's target prefix to `<PREFIX>/<disk>`. |

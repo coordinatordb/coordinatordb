@@ -46,35 +46,19 @@ Open an interactive CLI inside pod `0`:
 kubectl exec -it -n coordinatordb coordinatordb-0 -c coordinatordb -- coordinatordb client
 ```
 
-## 2. RBAC (`users.xml`), TLS, and Memory Limits
+## 2. SQL RBAC Admin Bootstrap, TLS, and Memory Limits
 
 Set `maxServerMemory` to ~70–80% of the container memory limit so large sorts and aggregations spill to disk before hitting container OOM.
 
-Create a `Secret` containing `users.xml`:
+Create a `Secret` containing the initial administrator credentials for first-boot SQL RBAC bootstrap (`COORDINATORDB_ADMIN_PASSWORD_FILE` runs once when zero SQL users exist and is safely ignored on pod restarts):
 
 ```bash
-HASH="$(printf '%s' 'strong-random-password' | shasum -a 256 | awk '{print $1}')"
-
-cat <<EOF | kubectl -n coordinatordb create secret generic coordinatordb-users --from-file=users.xml=/dev/stdin
-<coordinator>
-  <roles>
-    <role>
-      <name>reader</name>
-      <select><table>*.*</table></select>
-    </role>
-  </roles>
-  <users>
-    <user>
-      <name>admin</name>
-      <password_sha256>${HASH}</password_sha256>
-      <admin>true</admin>
-    </user>
-  </users>
-</coordinator>
-EOF
+kubectl -n coordinatordb create secret generic coordinatordb-admin \
+  --from-literal=username=admin \
+  --from-literal=password='strong-random-password'
 ```
 
-Reference `coordinatordb-users` and a `kubernetes.io/tls` Secret for native TCP TLS in `values.yaml`:
+Reference `coordinatordb-admin` and a `kubernetes.io/tls` Secret for native TCP TLS in `values.yaml`:
 
 ```yaml
 persistence:
@@ -96,12 +80,14 @@ config:
 
 auth:
   enabled: true
-  existingSecret: coordinatordb-users
+  existingSecret: coordinatordb-admin
 
 tls:
   enabled: true
   existingSecret: coordinatordb-native-tls
 ```
+
+Once the server is up, create application roles and users live with SQL (`CREATE ROLE`, `CREATE USER`, `GRANT`) — see [Access Control Statements (SQL RBAC)](../../sql/statements/access-control.mdx).
 
 Apply:
 
@@ -118,7 +104,7 @@ Because HTTP (`:24702`) binds strictly to loopback (`127.0.0.1`), a Kubernetes `
 ```yaml
 auth:
   enabled: true
-  existingSecret: coordinatordb-users
+  existingSecret: coordinatordb-admin
 
 config:
   http:

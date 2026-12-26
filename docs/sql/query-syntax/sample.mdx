@@ -21,6 +21,11 @@ FROM table_name SAMPLE k [OFFSET m]
 - `SAMPLE n` with `n >= 1` reads roughly `n` rows.
 - `OFFSET m` (with `0 <= m < 1`) shifts the start of the slice so you can read non-overlapping samples.
 
+## Syntax Diagram
+
+::: syntax-diagram sample-clause
+:::
+
 ## Examples
 
 Create a table with a uniformly distributed `SAMPLE BY` key (`cityhash64(id)`) and load 10,000 rows:

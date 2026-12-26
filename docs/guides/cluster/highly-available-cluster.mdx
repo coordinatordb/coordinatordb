@@ -175,7 +175,7 @@ Permanent schema changes (`CREATE`, `ALTER`, `DROP`) cannot run inside `BEGIN ..
 
 ## 6. Grow the Cluster and Perform Planned Failover
 
-Cluster admin commands run over SQL and require a role with `<system>true</system>` (or `<admin>true</admin>` on the user) in `users.xml`:
+Cluster admin commands run over SQL and require `SYSTEM` or `ADMIN` privilege:
 
 ```sql
 -- Add a third primary shard online without restarting existing nodes

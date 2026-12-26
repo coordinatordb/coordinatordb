@@ -12,7 +12,7 @@ Checklist for deploying CoordinatorDB on a Linux host after configuring users/TL
 
 ## 1. Bootstrap Config Files with `coordinatordb init`
 
-Generate starter `config.xml` and `users.xml.example` in `/etc/coordinatordb`:
+Generate a starter `config.xml` in `/etc/coordinatordb`:
 
 ```bash
 sudo mkdir -p /etc/coordinatordb /var/lib/coordinatordb/data /var/log/coordinatordb
@@ -52,7 +52,6 @@ Configure explicit memory, query, connection, and worker limits:
   </http>
 
   <security>
-    <users_file>/etc/coordinatordb/users.xml</users_file>
     <audit_log>/var/log/coordinatordb/audit.jsonl</audit_log>
   </security>
 
@@ -104,7 +103,7 @@ Key settings:
 
 ## 3. Run Under `systemd` and Wire Health Checks
 
-Create a `coordinatordb` service account, restrict `/etc/coordinatordb/users.xml` and private keys (`chmod 600`), and install `/etc/systemd/system/coordinatordb.service`:
+Create a `coordinatordb` service account, restrict your TLS private keys and optional first-boot password file (`chmod 600`), and install `/etc/systemd/system/coordinatordb.service` (set `COORDINATORDB_ADMIN_USER` and `COORDINATORDB_ADMIN_PASSWORD_FILE` on first boot; they are safely ignored on subsequent restarts once SQL users exist):
 
 ```ini
 [Unit]

@@ -1,6 +1,6 @@
 /*!
  * Salted `Argon2id` password hashing, PHC hash validation, and constant-time credential
- * verification (`Argon2id` for SQL users, `SHA-256` for static `users.xml` overlay users).
+ * verification for SQL RBAC user accounts.
  */
 
 use std::sync::OnceLock;
@@ -9,13 +9,8 @@ use argon2::password_hash::rand_core::OsRng;
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::{Argon2, Params};
 use coordinator_types::{Error, ErrorCode, Result};
-use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
 
 use crate::access::model::PasswordCredential;
-
-/** Dummy 32-byte digest used for constant-time SHA-256 fallback verification. */
-const DUMMY_SHA256: [u8; 32] = [0u8; 32];
 
 /** Lazily initialized dummy Argon2id PHC hash to eliminate user-enumeration timing oracles. */
 static DUMMY_ARGON2ID_PHC: OnceLock<String> = OnceLock::new();
@@ -107,46 +102,33 @@ pub fn validate_argon2id_hash(phc: &str) -> Result<()> {
 /**
  * Verify `plaintext` against `credential` in constant time.
  *
- * For [`PasswordCredential::None`], performs a dummy verification matching the active
- * verifier cost (`use_argon2_dummy`) and always returns `false`.
+ * For [`PasswordCredential::None`], performs a dummy `Argon2id` verification and always
+ * returns `false`.
  */
-pub fn verify_password(
-    credential: &PasswordCredential,
-    plaintext: &str,
-    use_argon2_dummy: bool,
-) -> bool {
+pub fn verify_password(credential: &PasswordCredential, plaintext: &str) -> bool {
     match credential {
         PasswordCredential::Argon2id(phc) => match PasswordHash::new(phc) {
             Ok(parsed) => Argon2::default()
                 .verify_password(plaintext.as_bytes(), &parsed)
                 .is_ok(),
             Err(_) => {
-                dummy_verify(plaintext, true);
+                dummy_verify(plaintext);
                 false
             }
         },
-        PasswordCredential::Sha256(expected) => {
-            let actual = Sha256::digest(plaintext.as_bytes());
-            bool::from(expected.as_slice().ct_eq(actual.as_slice()))
-        }
         PasswordCredential::None => {
-            dummy_verify(plaintext, use_argon2_dummy);
+            dummy_verify(plaintext);
             false
         }
     }
 }
 
 /**
- * Execute a dummy password check with the same cost profile as a real account so unknown
- * usernames do not return significantly faster than wrong passwords.
+ * Execute a dummy `Argon2id` password check with the same cost profile as a real account so
+ * unknown usernames do not return significantly faster than wrong passwords.
  */
-pub(crate) fn dummy_verify(plaintext: &str, use_argon2: bool) {
-    if use_argon2 {
-        if let Ok(parsed) = PasswordHash::new(dummy_argon2id_phc()) {
-            let _ = Argon2::default().verify_password(plaintext.as_bytes(), &parsed);
-        }
-    } else {
-        let actual = Sha256::digest(plaintext.as_bytes());
-        let _ = DUMMY_SHA256.as_slice().ct_eq(actual.as_slice());
+pub(crate) fn dummy_verify(plaintext: &str) {
+    if let Ok(parsed) = PasswordHash::new(dummy_argon2id_phc()) {
+        let _ = Argon2::default().verify_password(plaintext.as_bytes(), &parsed);
     }
 }

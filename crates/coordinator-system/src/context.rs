@@ -654,15 +654,13 @@ pub trait ConnectionSource: Send + Sync {
 pub struct SystemUser {
     /** User account name. */
     pub user_name: String,
-    /** Origin of the user entry: `"sql"` or `"config"`. */
-    pub source: String,
     /** Whether the user holds unrestricted `ADMIN` status. */
     pub is_admin: bool,
     /** Whether the user account is enabled. */
     pub is_enabled: bool,
     /** Optional UTC expiration timestamp in milliseconds since Unix epoch. */
     pub valid_until_ms: Option<i64>,
-    /** Verifier type: `"argon2id"`, `"sha256"`, or `"none"`. */
+    /** Verifier type: `"argon2id"` or `"none"`. */
     pub auth_type: String,
 }
 
@@ -671,8 +669,6 @@ pub struct SystemUser {
 pub struct SystemRole {
     /** Role name. */
     pub role_name: String,
-    /** Origin of the role entry: `"sql"` or `"config"`. */
-    pub source: String,
 }
 
 /** One role assignment row exposed by `system.role_grants`. */
@@ -686,8 +682,6 @@ pub struct SystemRoleGrant {
     pub role_name: String,
     /** Whether the grantee holds `WITH ADMIN OPTION`. */
     pub with_admin_option: bool,
-    /** Origin of the grant entry: `"sql"` or `"config"`. */
-    pub source: String,
 }
 
 /** One privilege grant row exposed by `system.grants`. */
@@ -707,8 +701,6 @@ pub struct SystemGrant {
     pub object_name: String,
     /** Whether the grantee holds `WITH GRANT OPTION`. */
     pub with_grant_option: bool,
-    /** Origin of the grant entry: `"sql"` or `"config"`. */
-    pub source: String,
 }
 
 /**

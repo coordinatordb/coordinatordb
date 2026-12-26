@@ -38,7 +38,6 @@ RUN mkdir -p \
         /rootfs/var/lib/coordinatordb/data \
         /rootfs/etc/coordinatordb \
         /rootfs/run/coordinatordb
-COPY --chmod=0644 crates/coordinator-cli/templates/users.xml.example /rootfs/etc/coordinatordb/users.xml.example
 RUN cat <<'EOF' > /rootfs/etc/coordinatordb/config.xml
 <coordinator>
   <storage>

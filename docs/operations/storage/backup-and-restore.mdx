@@ -34,7 +34,7 @@ Local `File(...)` and `Disk(...)` destinations are disabled by default until you
 </coordinator>
 ```
 
-For RBAC when `users.xml` is enabled, grant `<backup>` and `<restore>` on the relevant databases or tables (see [Security Overview](../security/overview.mdx)).
+When authentication is enabled, grant `BACKUP` and `RESTORE` on the relevant databases or tables (for example, `GRANT BACKUP, RESTORE ON app.* TO backup_role;`; see [Security Overview](../security/overview.mdx)).
 
 ### 2. Run Full, Incremental, or Partition Backups
 

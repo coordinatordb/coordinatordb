@@ -234,7 +234,6 @@ impl<'c> CountingContext<'c> {
             }],
             users: vec![crate::SystemUser {
                 user_name: "alice".into(),
-                source: "sql".into(),
                 is_admin: false,
                 is_enabled: true,
                 valid_until_ms: Some(1_893_456_000_000),
@@ -242,14 +241,12 @@ impl<'c> CountingContext<'c> {
             }],
             roles: vec![crate::SystemRole {
                 role_name: "analyst".into(),
-                source: "sql".into(),
             }],
             role_grants: vec![crate::SystemRoleGrant {
                 grantee_name: "alice".into(),
                 grantee_kind: "user".into(),
                 role_name: "analyst".into(),
                 with_admin_option: false,
-                source: "sql".into(),
             }],
             grants: vec![crate::SystemGrant {
                 grantee_name: "analyst".into(),
@@ -259,7 +256,6 @@ impl<'c> CountingContext<'c> {
                 database_name: "default".into(),
                 object_name: "events".into(),
                 with_grant_option: true,
-                source: "sql".into(),
             }],
             disks: vec![crate::SystemDisk {
                 name: "default".into(),
@@ -541,8 +537,8 @@ fn schemas_parse_and_aliases_resolve() {
     assert_eq!(
         widths,
         [
-            15, 19, 14, 26, 17, 70, 9, 9, 11, 8, 14, 13, 22, 3, 6, 14, 5, 2, 48, 16, 3, 16, 14, 14,
-            15, 44, 18, 10, 11, 6
+            15, 19, 14, 26, 17, 70, 9, 9, 11, 7, 14, 13, 22, 3, 6, 14, 4, 1, 48, 16, 3, 16, 14, 14,
+            15, 44, 18, 10, 11, 5
         ]
     );
     for t in all() {
@@ -1249,7 +1245,6 @@ fn rbac_system_tables_expose_columns_and_key_filters() {
         users,
         [vec![
             Value::string("alice"),
-            Value::string("sql"),
             Value::UInt64(0),
             Value::UInt64(1),
             Value::Int64(1_893_456_000_000),
@@ -1267,10 +1262,7 @@ fn rbac_system_tables_expose_columns_and_key_filters() {
     );
 
     let roles = scan(&ctx, "roles", &SystemFilter::all(), None);
-    assert_eq!(
-        roles,
-        [vec![Value::string("analyst"), Value::string("sql")]]
-    );
+    assert_eq!(roles, [vec![Value::string("analyst")]]);
 
     let role_grants = scan(&ctx, "role_grants", &SystemFilter::all(), None);
     assert_eq!(
@@ -1280,7 +1272,6 @@ fn rbac_system_tables_expose_columns_and_key_filters() {
             Value::string("user"),
             Value::string("analyst"),
             Value::UInt64(0),
-            Value::string("sql"),
         ]]
     );
 
@@ -1295,7 +1286,6 @@ fn rbac_system_tables_expose_columns_and_key_filters() {
             Value::string("default"),
             Value::string("events"),
             Value::UInt64(1),
-            Value::string("sql"),
         ]]
     );
     assert_eq!(

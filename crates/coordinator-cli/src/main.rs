@@ -3,8 +3,7 @@
  * and HTTP listeners, and an interactive SQL client that talks to it over native TCP.
  *
  * - `coordinatordb init [--path DIRECTORY] [--force]` writes the embedded starter
- *   `config.xml` and `users.xml.example` files into the working directory or
- *   `DIRECTORY` (see [`init`]).
+ *   `config.xml` file into the working directory or `DIRECTORY` (see [`init`]).
  * - `coordinatordb serve [--addr HOST:PORT] [--path PATH] [--config PATH]` opens one
  *   server data directory and serves every client on its own connection (see
  *   [`server`]).
@@ -85,6 +84,7 @@
 mod args;
 mod audit;
 mod backup;
+mod bootstrap;
 mod client;
 mod cluster_transport;
 mod complete;
@@ -116,7 +116,6 @@ mod summary;
 mod supervisor;
 mod system;
 mod tls;
-mod users;
 
 use args::Command;
 use coordinator::Error;

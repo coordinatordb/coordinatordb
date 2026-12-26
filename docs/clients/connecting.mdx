@@ -61,5 +61,5 @@ curl -s -u analyst "http://127.0.0.1:24702/?database=analytics&query=SELECT+1"
 
 - **Passwords**: use `--ask-password` (reads from `/dev/tty` without echoing) instead of putting passwords in `coordinatordb://` URIs.
 - **Percent-encoding**: encode special characters in usernames, passwords, and database names (`%40` for `@`, `%20` for space). `+` stays literal.
-- **Authentication**: without `users.xml`, only `default` with an empty password is accepted. See [Security](../operations/security/overview.mdx).
+- **Authentication**: before any SQL user is created (anonymous mode), only `default` with an empty password is accepted. See [Security](../operations/security/overview.mdx).
 - **Protocol details**: see [HTTP SQL API](../server/http-api.mdx) and [Native Wire Protocol](../server/protocol.mdx).

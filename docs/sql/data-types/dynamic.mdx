@@ -36,6 +36,11 @@ Dynamic(max_types = N)
 
 `max_types` (default `32`, range `0`–`254`) limits how many distinct native types get their own typed subcolumn before additional types fall back to shared storage.
 
+## Syntax Diagram
+
+::: syntax-diagram dynamic-type
+:::
+
 ## Notes
 
 - The default value of `Dynamic` is `NULL`. Because `Dynamic` already holds `NULL`, `Nullable(Dynamic)` is not allowed.

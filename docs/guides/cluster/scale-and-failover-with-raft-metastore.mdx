@@ -62,7 +62,7 @@ A synchronized node reports `quorum_healthy = 1` and `applied_catalog_version = 
 
 ## 3. Add and Remove Nodes Online
 
-Cluster topology commands run over SQL and require a role with `<system>true</system>` (or `<admin>true</admin>` on the user) in `users.xml`:
+Cluster topology commands run over SQL and require `SYSTEM` or `ADMIN` privilege:
 
 ```sql
 -- Add a new primary shard online

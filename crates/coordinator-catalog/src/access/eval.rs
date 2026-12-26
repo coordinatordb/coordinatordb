@@ -1,5 +1,5 @@
 /*!
- * Immutable merged RBAC snapshot, role-graph evaluation, cycle detection, anti-lockout
+ * Immutable RBAC snapshot, role-graph evaluation, cycle detection, anti-lockout
  * enforcement, deterministic mutation application, and canonical `SHOW CREATE` / `SHOW GRANTS`
  * rendering.
  */
@@ -14,9 +14,8 @@ use coordinator_sql::{
 use coordinator_types::{ActiveRoleSet, Error, ErrorCode, GrantObjectKind, Privilege, Result};
 
 use crate::access::model::{
-    AccessMutation, AccessSourceKind, AccountStatus, AuthMode, GrantKey, GrantTarget, GranteeKind,
-    PasswordCredential, RESERVED_NODE_USER, RoleGrantKey, RoleRecord, SqlAccessState,
-    StaticAccessLayer, UserRecord,
+    AccessMutation, AccountStatus, AuthMode, GrantKey, GrantTarget, GranteeKind,
+    PasswordCredential, RESERVED_NODE_USER, RoleGrantKey, RoleRecord, SqlAccessState, UserRecord,
 };
 use crate::access::password::{dummy_verify, validate_argon2id_hash, verify_password};
 use crate::access::store::format_valid_until;
@@ -30,8 +29,7 @@ pub fn now_utc_ms() -> i64 {
 }
 
 /**
- * Immutable merged point-in-time RBAC snapshot combining the read-only `users.xml` overlay
- * ([`StaticAccessLayer`]) and durable SQL-managed state ([`SqlAccessState`]).
+ * Immutable point-in-time RBAC snapshot built directly from [`SqlAccessState`].
  *
  * Shared via `Arc<AccessSnapshot>` so hot-path authorization and authentication perform
  * zero write locking and never block on disk persistence.
@@ -40,70 +38,29 @@ pub fn now_utc_ms() -> i64 {
 pub struct AccessSnapshot {
     /** Monotonic version of the underlying [`SqlAccessState`]. */
     pub sql_version: u64,
-    /** Merged users keyed by username (`Config` + `Sql`). */
+    /** Users keyed by username. */
     pub users: BTreeMap<String, UserRecord>,
-    /** Merged roles keyed by role name (`Config` + `Sql`). */
+    /** Roles keyed by role name. */
     pub roles: BTreeMap<String, RoleRecord>,
-    /** Merged privilege grants keyed by [`GrantKey`], storing `(with_grant_option, source)`. */
-    pub grants: BTreeMap<GrantKey, (bool, AccessSourceKind)>,
-    /** Merged role memberships keyed by [`RoleGrantKey`], storing `(with_admin_option, source)`. */
-    pub role_grants: BTreeMap<RoleGrantKey, (bool, AccessSourceKind)>,
-    /** Whether at least one user holds an `Argon2id` credential (controls dummy verify cost). */
-    pub has_argon2_users: bool,
+    /** Privilege grants keyed by [`GrantKey`], storing `with_grant_option`. */
+    pub grants: BTreeMap<GrantKey, bool>,
+    /** Role memberships keyed by [`RoleGrantKey`], storing `with_admin_option`. */
+    pub role_grants: BTreeMap<RoleGrantKey, bool>,
 }
 
 impl AccessSnapshot {
-    /** Build a merged immutable snapshot from `static_layer` (`Config`) and `sql_state` (`Sql`). */
-    pub fn merge(static_layer: &StaticAccessLayer, sql_state: &SqlAccessState) -> Self {
-        let mut users = BTreeMap::new();
-        let mut roles = BTreeMap::new();
-        let mut grants = BTreeMap::new();
-        let mut role_grants = BTreeMap::new();
-
-        for (name, rec) in &sql_state.users {
-            users.insert(name.clone(), rec.clone());
-        }
-        for (name, rec) in &static_layer.users {
-            // Static `users.xml` overlay takes precedence on startup if a name collides.
-            users.insert(name.clone(), rec.clone());
-        }
-
-        for (name, rec) in &sql_state.roles {
-            roles.insert(name.clone(), rec.clone());
-        }
-        for (name, rec) in &static_layer.roles {
-            roles.insert(name.clone(), rec.clone());
-        }
-
-        for (key, &with_grant_option) in &sql_state.grants {
-            grants.insert(key.clone(), (with_grant_option, AccessSourceKind::Sql));
-        }
-        for (key, &with_grant_option) in &static_layer.grants {
-            grants.insert(key.clone(), (with_grant_option, AccessSourceKind::Config));
-        }
-
-        for (key, &with_admin_option) in &sql_state.role_grants {
-            role_grants.insert(key.clone(), (with_admin_option, AccessSourceKind::Sql));
-        }
-        for (key, &with_admin_option) in &static_layer.role_grants {
-            role_grants.insert(key.clone(), (with_admin_option, AccessSourceKind::Config));
-        }
-
-        let has_argon2_users = users
-            .values()
-            .any(|u| matches!(u.credential, PasswordCredential::Argon2id(_)));
-
+    /** Build an immutable snapshot directly from `sql_state`. */
+    pub fn from_state(sql_state: &SqlAccessState) -> Self {
         Self {
             sql_version: sql_state.version,
-            users,
-            roles,
-            grants,
-            role_grants,
-            has_argon2_users,
+            users: sql_state.users.clone(),
+            roles: sql_state.roles.clone(),
+            grants: sql_state.grants.clone(),
+            role_grants: sql_state.role_grants.clone(),
         }
     }
 
-    /** Current authentication mode derived from the merged user count. */
+    /** Current authentication mode derived from the user count. */
     pub fn auth_mode(&self) -> AuthMode {
         if self.users.is_empty() {
             AuthMode::Anonymous
@@ -146,13 +103,13 @@ impl AccessSnapshot {
             ));
         }
         let Some(user) = self.users.get(username) else {
-            dummy_verify(password, self.has_argon2_users);
+            dummy_verify(password);
             return Err(Error::new(
                 ErrorCode::AuthenticationFailed,
                 "Authentication failed",
             ));
         };
-        if !verify_password(&user.credential, password, self.has_argon2_users) {
+        if !verify_password(&user.credential, password) {
             return Err(Error::new(
                 ErrorCode::AuthenticationFailed,
                 "Authentication failed",
@@ -423,7 +380,7 @@ impl AccessSnapshot {
             return true;
         }
         let active_roles = self.expand_active_roles(username, active);
-        for (key, &(with_grant_option, _)) in &self.grants {
+        for (key, &with_grant_option) in &self.grants {
             if !with_grant_option || key.privilege != privilege {
                 continue;
             }
@@ -473,7 +430,7 @@ impl AccessSnapshot {
             return true;
         }
         let active_roles = self.expand_active_roles(username, active);
-        for (key, &(with_admin_option, _)) in &self.role_grants {
+        for (key, &with_admin_option) in &self.role_grants {
             if !with_admin_option || key.role_name != role_name {
                 continue;
             }
@@ -489,7 +446,7 @@ impl AccessSnapshot {
     }
 
     /**
-     * Return whether at least one user account in the merged snapshot is active at `now_ms`
+     * Return whether at least one user account in the snapshot is active at `now_ms`
      * and can administer access control (`is_admin == true` or holds global `ACCESS`).
      *
      * Used by the anti-lockout guard on every mutating RBAC statement.
@@ -624,7 +581,7 @@ impl AccessSnapshot {
     }
 
     fn append_explicit_grants(&self, kind: GranteeKind, grantee: &str, out: &mut Vec<String>) {
-        for (key, &(with_admin_option, _)) in &self.role_grants {
+        for (key, &with_admin_option) in &self.role_grants {
             if key.grantee_kind == kind && key.grantee_name == grantee {
                 let stmt = GrantStmt::Roles {
                     roles: vec![key.role_name.clone()],
@@ -634,7 +591,7 @@ impl AccessSnapshot {
                 out.push(format_grant(&stmt, Layout::OneLine));
             }
         }
-        for (key, &(with_grant_option, _)) in &self.grants {
+        for (key, &with_grant_option) in &self.grants {
             if key.grantee_kind == kind && key.grantee_name == grantee {
                 let stmt = GrantStmt::Privileges {
                     privileges: GrantPrivilegeSpec::List(vec![key.privilege]),
@@ -668,17 +625,9 @@ fn validate_entity_name(name: &str, label: &str) -> Result<()> {
     Ok(())
 }
 
-fn check_anti_lockout(
-    static_layer: &StaticAccessLayer,
-    next_sql: &SqlAccessState,
-    now_ms: i64,
-    external_static_admin: bool,
-) -> Result<()> {
-    if external_static_admin {
-        return Ok(());
-    }
-    let next_merged = AccessSnapshot::merge(static_layer, next_sql);
-    if !next_merged.users.is_empty() && !next_merged.has_active_access_admin(now_ms) {
+fn check_anti_lockout(next_sql: &SqlAccessState, now_ms: i64) -> Result<()> {
+    let next_snapshot = AccessSnapshot::from_state(next_sql);
+    if !next_snapshot.users.is_empty() && !next_snapshot.has_active_access_admin(now_ms) {
         return Err(Error::new(
             ErrorCode::InvalidAccessOperation,
             "Operation would leave the server with zero active administrator accounts",
@@ -687,17 +636,7 @@ fn check_anti_lockout(
     Ok(())
 }
 
-fn resolve_mutable_grantee(
-    static_layer: &StaticAccessLayer,
-    sql_state: &SqlAccessState,
-    name: &str,
-) -> Result<GranteeKind> {
-    if static_layer.users.contains_key(name) || static_layer.roles.contains_key(name) {
-        return Err(Error::new(
-            ErrorCode::ReadOnlyAccessEntity,
-            format!("Cannot modify read-only config-defined access entity '{name}'"),
-        ));
-    }
+fn resolve_grantee(sql_state: &SqlAccessState, name: &str) -> Result<GranteeKind> {
     if sql_state.users.contains_key(name) {
         Ok(GranteeKind::User)
     } else if sql_state.roles.contains_key(name) {
@@ -711,8 +650,7 @@ fn resolve_mutable_grantee(
 }
 
 /**
- * Validate and deterministically apply `mutation` to a clone of `sql_state` against
- * `static_layer` at `now_ms`.
+ * Validate and deterministically apply `mutation` to a clone of `sql_state` at `now_ms`.
  *
  * # Returns
  *
@@ -725,27 +663,14 @@ fn resolve_mutable_grantee(
  * - `USER_ALREADY_EXISTS` (`1136`) / `UNKNOWN_USER` (`1137`)
  * - `ROLE_ALREADY_EXISTS` (`1138`) / `UNKNOWN_ROLE` (`1139`)
  * - `ROLE_CYCLE` (`1140`)
- * - `READ_ONLY_ACCESS_ENTITY` (`1141`)
  * - `INVALID_ACCESS_OPERATION` (`1142`)
  */
 pub fn apply_mutation_to_state(
     sql_state: &SqlAccessState,
-    static_layer: &StaticAccessLayer,
     mutation: &AccessMutation,
     now_ms: i64,
-) -> Result<(SqlAccessState, bool)> {
-    apply_mutation_to_state_with_options(sql_state, static_layer, mutation, now_ms, false)
-}
-
-fn apply_mutation_to_state_with_options(
-    sql_state: &SqlAccessState,
-    static_layer: &StaticAccessLayer,
-    mutation: &AccessMutation,
-    now_ms: i64,
-    external_static_admin: bool,
 ) -> Result<(SqlAccessState, bool)> {
     let mut next = sql_state.clone();
-    let merged = AccessSnapshot::merge(static_layer, sql_state);
 
     match mutation {
         AccessMutation::CreateUser {
@@ -760,7 +685,7 @@ fn apply_mutation_to_state_with_options(
             if let Some(hash) = password_hash {
                 validate_argon2id_hash(hash)?;
             }
-            if merged.users.contains_key(name) {
+            if next.users.contains_key(name) {
                 if *if_not_exists {
                     return Ok((next, false));
                 }
@@ -769,7 +694,7 @@ fn apply_mutation_to_state_with_options(
                     format!("User '{name}' already exists"),
                 ));
             }
-            if merged.roles.contains_key(name) {
+            if next.roles.contains_key(name) {
                 return Err(Error::new(
                     ErrorCode::InvalidAccessOperation,
                     format!(
@@ -789,10 +714,9 @@ fn apply_mutation_to_state_with_options(
                     is_admin: *is_admin,
                     is_enabled: *is_enabled,
                     valid_until_ms: *valid_until_ms,
-                    source: AccessSourceKind::Sql,
                 },
             );
-            check_anti_lockout(static_layer, &next, now_ms, external_static_admin)?;
+            check_anti_lockout(&next, now_ms)?;
         }
 
         AccessMutation::AlterUser {
@@ -804,12 +728,6 @@ fn apply_mutation_to_state_with_options(
             rename_to,
             acting_user,
         } => {
-            if static_layer.users.contains_key(name) {
-                return Err(Error::new(
-                    ErrorCode::ReadOnlyAccessEntity,
-                    format!("Cannot alter read-only config-defined user '{name}'"),
-                ));
-            }
             if !next.users.contains_key(name) {
                 return Err(Error::new(
                     ErrorCode::UnknownUser,
@@ -828,13 +746,13 @@ fn apply_mutation_to_state_with_options(
                     ));
                 }
                 if new_name != name {
-                    if merged.users.contains_key(new_name) {
+                    if next.users.contains_key(new_name) {
                         return Err(Error::new(
                             ErrorCode::UserAlreadyExists,
                             format!("User '{new_name}' already exists"),
                         ));
                     }
-                    if merged.roles.contains_key(new_name) {
+                    if next.roles.contains_key(new_name) {
                         return Err(Error::new(
                             ErrorCode::InvalidAccessOperation,
                             format!(
@@ -883,7 +801,7 @@ fn apply_mutation_to_state_with_options(
                 _ => name.clone(),
             };
             next.users.insert(final_name, record);
-            check_anti_lockout(static_layer, &next, now_ms, external_static_admin)?;
+            check_anti_lockout(&next, now_ms)?;
         }
 
         AccessMutation::DropUser {
@@ -891,12 +809,6 @@ fn apply_mutation_to_state_with_options(
             if_exists,
             acting_user,
         } => {
-            if static_layer.users.contains_key(name) {
-                return Err(Error::new(
-                    ErrorCode::ReadOnlyAccessEntity,
-                    format!("Cannot drop read-only config-defined user '{name}'"),
-                ));
-            }
             if !next.users.contains_key(name) {
                 if *if_exists {
                     return Ok((next, false));
@@ -917,7 +829,7 @@ fn apply_mutation_to_state_with_options(
                 .retain(|k, _| !(k.grantee_kind == GranteeKind::User && k.grantee_name == *name));
             next.role_grants
                 .retain(|k, _| !(k.grantee_kind == GranteeKind::User && k.grantee_name == *name));
-            check_anti_lockout(static_layer, &next, now_ms, external_static_admin)?;
+            check_anti_lockout(&next, now_ms)?;
         }
 
         AccessMutation::CreateRole {
@@ -925,7 +837,7 @@ fn apply_mutation_to_state_with_options(
             if_not_exists,
         } => {
             validate_entity_name(name, "Role")?;
-            if merged.roles.contains_key(name) {
+            if next.roles.contains_key(name) {
                 if *if_not_exists {
                     return Ok((next, false));
                 }
@@ -934,7 +846,7 @@ fn apply_mutation_to_state_with_options(
                     format!("Role '{name}' already exists"),
                 ));
             }
-            if merged.users.contains_key(name) {
+            if next.users.contains_key(name) {
                 return Err(Error::new(
                     ErrorCode::InvalidAccessOperation,
                     format!(
@@ -942,22 +854,11 @@ fn apply_mutation_to_state_with_options(
                     ),
                 ));
             }
-            next.roles.insert(
-                name.clone(),
-                RoleRecord {
-                    name: name.clone(),
-                    source: AccessSourceKind::Sql,
-                },
-            );
+            next.roles
+                .insert(name.clone(), RoleRecord { name: name.clone() });
         }
 
         AccessMutation::AlterRole { name, rename_to } => {
-            if static_layer.roles.contains_key(name) {
-                return Err(Error::new(
-                    ErrorCode::ReadOnlyAccessEntity,
-                    format!("Cannot alter read-only config-defined role '{name}'"),
-                ));
-            }
             if !next.roles.contains_key(name) {
                 return Err(Error::new(
                     ErrorCode::UnknownRole,
@@ -966,13 +867,13 @@ fn apply_mutation_to_state_with_options(
             }
             validate_entity_name(rename_to, "Role")?;
             if rename_to != name {
-                if merged.roles.contains_key(rename_to) {
+                if next.roles.contains_key(rename_to) {
                     return Err(Error::new(
                         ErrorCode::RoleAlreadyExists,
                         format!("Role '{rename_to}' already exists"),
                     ));
                 }
-                if merged.users.contains_key(rename_to) {
+                if next.users.contains_key(rename_to) {
                     return Err(Error::new(
                         ErrorCode::InvalidAccessOperation,
                         format!(
@@ -1008,12 +909,6 @@ fn apply_mutation_to_state_with_options(
         }
 
         AccessMutation::DropRole { name, if_exists } => {
-            if static_layer.roles.contains_key(name) {
-                return Err(Error::new(
-                    ErrorCode::ReadOnlyAccessEntity,
-                    format!("Cannot drop read-only config-defined role '{name}'"),
-                ));
-            }
             if !next.roles.contains_key(name) {
                 if *if_exists {
                     return Ok((next, false));
@@ -1030,7 +925,7 @@ fn apply_mutation_to_state_with_options(
                 !(k.grantee_kind == GranteeKind::Role && k.grantee_name == *name)
                     && k.role_name != *name
             });
-            check_anti_lockout(static_layer, &next, now_ms, external_static_admin)?;
+            check_anti_lockout(&next, now_ms)?;
         }
 
         AccessMutation::GrantPrivileges {
@@ -1055,7 +950,7 @@ fn apply_mutation_to_state_with_options(
             }
             let mut resolved_grantees = Vec::with_capacity(grantees.len());
             for grantee in grantees {
-                let kind = resolve_mutable_grantee(static_layer, &next, grantee)?;
+                let kind = resolve_grantee(&next, grantee)?;
                 resolved_grantees.push((kind, grantee.as_str()));
             }
             for (kind, grantee) in resolved_grantees {
@@ -1094,7 +989,7 @@ fn apply_mutation_to_state_with_options(
             }
             let mut resolved_grantees = Vec::with_capacity(grantees.len());
             for grantee in grantees {
-                let kind = resolve_mutable_grantee(static_layer, &next, grantee)?;
+                let kind = resolve_grantee(&next, grantee)?;
                 resolved_grantees.push((kind, grantee.as_str()));
             }
             for (kind, grantee) in resolved_grantees {
@@ -1114,7 +1009,7 @@ fn apply_mutation_to_state_with_options(
                     }
                 }
             }
-            check_anti_lockout(static_layer, &next, now_ms, external_static_admin)?;
+            check_anti_lockout(&next, now_ms)?;
         }
 
         AccessMutation::GrantRoles {
@@ -1123,7 +1018,7 @@ fn apply_mutation_to_state_with_options(
             with_admin_option,
         } => {
             for role in roles {
-                if !merged.roles.contains_key(role) {
+                if !next.roles.contains_key(role) {
                     return Err(Error::new(
                         ErrorCode::UnknownRole,
                         format!("Unknown role '{role}'"),
@@ -1132,14 +1027,14 @@ fn apply_mutation_to_state_with_options(
             }
             let mut resolved_grantees = Vec::with_capacity(grantees.len());
             for grantee in grantees {
-                let kind = resolve_mutable_grantee(static_layer, &next, grantee)?;
+                let kind = resolve_grantee(&next, grantee)?;
                 resolved_grantees.push((kind, grantee.clone()));
             }
             for (kind, grantee) in resolved_grantees {
                 for role in roles {
                     if kind == GranteeKind::Role {
-                        let current_merged = AccessSnapshot::merge(static_layer, &next);
-                        if current_merged.would_create_role_cycle(role, &grantee) {
+                        let current_snapshot = AccessSnapshot::from_state(&next);
+                        if current_snapshot.would_create_role_cycle(role, &grantee) {
                             return Err(Error::new(
                                 ErrorCode::RoleCycle,
                                 format!(
@@ -1165,7 +1060,7 @@ fn apply_mutation_to_state_with_options(
             admin_option_only,
         } => {
             for role in roles {
-                if !merged.roles.contains_key(role) {
+                if !next.roles.contains_key(role) {
                     return Err(Error::new(
                         ErrorCode::UnknownRole,
                         format!("Unknown role '{role}'"),
@@ -1174,7 +1069,7 @@ fn apply_mutation_to_state_with_options(
             }
             let mut resolved_grantees = Vec::with_capacity(grantees.len());
             for grantee in grantees {
-                let kind = resolve_mutable_grantee(static_layer, &next, grantee)?;
+                let kind = resolve_grantee(&next, grantee)?;
                 resolved_grantees.push((kind, grantee.as_str()));
             }
             for (kind, grantee) in resolved_grantees {
@@ -1193,7 +1088,7 @@ fn apply_mutation_to_state_with_options(
                     }
                 }
             }
-            check_anti_lockout(static_layer, &next, now_ms, external_static_admin)?;
+            check_anti_lockout(&next, now_ms)?;
         }
     }
 
@@ -1204,21 +1099,19 @@ fn apply_mutation_to_state_with_options(
 impl SqlAccessState {
     /**
      * Deterministically apply a pre-hashed [`AccessMutation`] inside the Raft metastore
-     * state machine (no static config overlay).
+     * state machine.
      *
      * # Errors
      *
      * Returns the exact RBAC [`ErrorCode`] without modifying `self` if validation fails.
      */
     pub fn apply_mutation_cluster(&mut self, mutation: &AccessMutation) -> Result<bool> {
-        self.apply_mutation_cluster_at(mutation, now_utc_ms(), false, &[])
+        self.apply_mutation_cluster_at(mutation, now_utc_ms())
     }
 
     /**
      * Deterministically apply a pre-hashed [`AccessMutation`] inside the Raft metastore
-     * state machine at an explicit proposer timestamp `now_ms`, honoring whether the
-     * cluster carries an active static `users.xml` admin (`has_static_admin`) and
-     * config-defined role names (`static_roles`).
+     * state machine at an explicit proposer timestamp `now_ms`.
      *
      * # Errors
      *
@@ -1228,20 +1121,8 @@ impl SqlAccessState {
         &mut self,
         mutation: &AccessMutation,
         now_ms: i64,
-        has_static_admin: bool,
-        static_roles: &[String],
     ) -> Result<bool> {
-        let mut static_layer = StaticAccessLayer::default();
-        for role in static_roles {
-            static_layer.insert_role(role.clone());
-        }
-        let (next, changed) = apply_mutation_to_state_with_options(
-            self,
-            &static_layer,
-            mutation,
-            now_ms,
-            has_static_admin,
-        )?;
+        let (next, changed) = apply_mutation_to_state(self, mutation, now_ms)?;
         if changed {
             *self = next;
         }

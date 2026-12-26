@@ -588,8 +588,6 @@ async fn metastore_access_mutation_replication_snapshot_and_no_plaintext() {
                 valid_until_ms: None,
             },
             1_700_000_000_000,
-            false,
-            Vec::new(),
         )
         .await
         .expect("propose admin via follower");
@@ -615,8 +613,6 @@ async fn metastore_access_mutation_replication_snapshot_and_no_plaintext() {
                 valid_until_ms: None,
             },
             1_700_000_000_001,
-            false,
-            Vec::new(),
         )
         .await
         .expect("create alice while follower isolated");
@@ -632,8 +628,6 @@ async fn metastore_access_mutation_replication_snapshot_and_no_plaintext() {
                     if_not_exists: false,
                 },
                 1_700_000_000_010 + i as i64,
-                false,
-                Vec::new(),
             )
             .await
             .expect("create role");
@@ -653,8 +647,6 @@ async fn metastore_access_mutation_replication_snapshot_and_no_plaintext() {
                 with_grant_option: false,
             },
             1_700_000_000_100,
-            false,
-            Vec::new(),
         )
         .await
         .expect("grant privilege to role");
@@ -667,8 +659,6 @@ async fn metastore_access_mutation_replication_snapshot_and_no_plaintext() {
                 with_admin_option: false,
             },
             1_700_000_000_101,
-            false,
-            Vec::new(),
         )
         .await
         .expect("grant role to alice");

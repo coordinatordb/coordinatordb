@@ -10,7 +10,7 @@ use crate::metrics::{
     TableStorageMetric, TransactionMetricsSnapshot,
 };
 use crate::system_logs::SystemLogService;
-use coordinator_catalog::access::{AccessStore, StaticAccessLayer};
+use coordinator_catalog::access::AccessStore;
 use coordinator_catalog::{
     AtomicCatalog, Catalog, SequenceStateStore, TableDef, encode_filename,
     table_create_with_metadata, view_create_query,
@@ -346,11 +346,6 @@ impl ServerContext {
     /** Shared durable [`AccessStore`] managing SQL RBAC, users, roles, and authentication. */
     pub fn access_store(&self) -> Arc<AccessStore> {
         Arc::clone(&self.shared.access_store)
-    }
-
-    /** Install or replace the startup read-only [`StaticAccessLayer`] (`users.xml` overlay). */
-    pub fn set_static_access_layer(&self, layer: StaticAccessLayer) {
-        self.shared.access_store.install_static_layer(layer);
     }
 
     /** Shared server-level `<backups>` configuration. */

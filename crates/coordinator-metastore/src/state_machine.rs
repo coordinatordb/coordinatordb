@@ -520,23 +520,17 @@ impl StateMachineInner {
                 MetaResponse::ok(self.state.catalog_version, self.state.topology_version, 0)
             }
 
-            MetaCommand::ApplyAccessChange {
-                mutation,
-                now_ms,
-                has_static_admin,
-                static_roles,
-            } => {
+            MetaCommand::ApplyAccessChange { mutation, now_ms } => {
                 let effective_now_ms = if now_ms == 0 {
                     coordinator_catalog::access::now_utc_ms()
                 } else {
                     now_ms
                 };
-                match self.state.access_state.apply_mutation_cluster_at(
-                    &mutation,
-                    effective_now_ms,
-                    has_static_admin,
-                    &static_roles,
-                ) {
+                match self
+                    .state
+                    .access_state
+                    .apply_mutation_cluster_at(&mutation, effective_now_ms)
+                {
                     Ok(_) => {
                         self.state.access_version = self.state.access_state.version;
                         MetaResponse::ok_with_access(
@@ -963,8 +957,6 @@ mod dtx_tests {
                 valid_until_ms: None,
             },
             now_ms: 1_700_000_000_000,
-            has_static_admin: false,
-            static_roles: Vec::new(),
         };
         // Serialized Raft command entry must NEVER contain the plaintext password.
         let cmd_json = serde_json::to_string(&create_admin).unwrap();
@@ -1001,8 +993,6 @@ mod dtx_tests {
                 if_not_exists: false,
             },
             now_ms: 1_700_000_000_001,
-            has_static_admin: false,
-            static_roles: Vec::new(),
         };
         assert_eq!(
             inner
@@ -1024,8 +1014,6 @@ mod dtx_tests {
                 with_grant_option: false,
             },
             now_ms: 1_700_000_000_002,
-            has_static_admin: false,
-            static_roles: Vec::new(),
         };
         assert_eq!(
             inner

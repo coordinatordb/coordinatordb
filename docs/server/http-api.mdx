@@ -50,7 +50,7 @@ curl -s -u writer:secret -X POST \
 
 ## Endpoints
 
-| Request | Auth (`users.xml`) | Behavior |
+| Request | Auth (SQL RBAC) | Behavior |
 | --- | --- | --- |
 | `GET /ping` | Never | Health check — returns `200 OK` with `Ok.\n`. |
 | `OPTIONS /` | Never | CORS preflight — returns `204 No Content`. |
@@ -86,7 +86,7 @@ Unknown or repeated query-string keys return `400 Bad Request`:
   - Idle sessions expire after `session_timeout` seconds and roll back any uncommitted local or distributed transaction.
 - **Streaming**: responses stream in 64 KiB chunks. Headers are sent once the first chunk or clean empty result is ready; mid-stream errors abort the response body.
 - **CORS**: `/` sends `Access-Control-Allow-Origin: *`, `Access-Control-Allow-Methods: GET, POST, OPTIONS`, `Access-Control-Allow-Headers: Authorization, Content-Type`, and `Access-Control-Expose-Headers: X-CoordinatorDB-In-Transaction`.
-- **Authentication**: when [`users.xml`](../operations/security/overview.mdx) defines users, missing or invalid credentials return `401 Unauthorized` with `WWW-Authenticate: Basic realm="CoordinatorDB"`.
+- **Authentication**: when [SQL RBAC](../operations/security/overview.mdx) has at least one user, missing or invalid credentials return `401 Unauthorized` with `WWW-Authenticate: Basic realm="CoordinatorDB"`.
 
 ## HTTP Status Codes
 

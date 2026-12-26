@@ -89,7 +89,7 @@ coordinatordb+https://...
 | --- | --- | --- | --- |
 | `addr` / `addrs` | `host[:port][,host2[:port2]]` | `127.0.0.1:24702` | Single endpoint or comma-separated cluster failover endpoints. |
 | `database` | `/database`, `database`, `db` | `default` | Target database. |
-| `auth` (`Auth`) | `user`, `username`, `password` | *(none)* | HTTP Basic Auth credentials (`users.xml`). |
+| `auth` (`Auth`) | `user`, `username`, `password` | *(none)* | HTTP Basic Auth credentials (SQL RBAC). |
 | `tls` (`TlsOptions`) | `ssl`, `tls`, `ssl_ca`, `ssl_cert`, `ssl_key`, `ssl_verify`, `insecure_skip_verify` | `None` (`True` for `https://`) | HTTPS, custom CA bundle (`ca_file`/`ca_pem`), mTLS (`client_cert_file`/`client_key_file` or PEM), or verification toggle. |
 | `connect_timeout_ms` | `connect_timeout`, `connect_timeout_ms` | `10000` (`10s`) | TCP dial and TLS handshake timeout (ms or duration such as `1.5s`). |
 | `query_timeout_ms` | `query_timeout`, `query_timeout_ms`, `socket_timeout` | `0` *(unlimited)* | Default per-query timeout (ms or duration such as `1m30s`). |

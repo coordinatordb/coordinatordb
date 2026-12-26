@@ -93,8 +93,8 @@ pub use system_logs::{
 // `open_in_memory` wires concrete implementations of these behind the `Engine`
 // trait without changing the public surface.
 pub use coordinator_catalog::access::{
-    AccessMutation, AccessSourceKind, AccessStore, AccountStatus, AuthMode, GrantTarget,
-    GranteeKind, PasswordCredential, RESERVED_NODE_USER, SqlAccessState, StaticAccessLayer,
+    AccessMutation, AccessStore, AccountStatus, AuthMode, GrantTarget, GranteeKind,
+    PasswordCredential, RESERVED_NODE_USER, SqlAccessState, hash_password,
 };
 pub use coordinator_catalog::{Catalog, TableDef};
 pub use coordinator_exec::{Executor, RowCursor};

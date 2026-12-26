@@ -51,7 +51,7 @@ All options live under `<coordinator><metrics><prometheus>` and are strictly val
 | `<host>` | `127.0.0.1` | Bind host or IP address (loopback or non-loopback; cannot collide with `<native>` or `<http>` on the same port). |
 | `<port>` | `24703` | TCP listen port (`0`–`65535`; `0` asks the OS for an ephemeral port). |
 | `<path>` | `/metrics` | Exact HTTP route path serving metrics. Must start with `/` and cannot contain whitespace, `?`, or `#`. |
-| `<require_auth>` | `false` | Require HTTP Basic Auth with `<admin>true</admin>` or `<system>true</system>` privilege from `users.xml`. |
+| `<require_auth>` | `false` | Require HTTP Basic Auth with `ADMIN` or `SYSTEM` privilege (SQL RBAC). |
 | `<include_tables>` | `false` | Emit per-table storage gauges (`coordinatordb_table_parts_active`, `coordinatordb_table_rows`, `coordinatordb_table_bytes`). Keep `false` on servers with thousands of tables to avoid high series cardinality. |
 
 ### HTTP Endpoint Behavior
@@ -80,26 +80,14 @@ scrape_configs:
 
 ### Authenticated Remote Scrape
 
-Create a dedicated least-privilege monitoring role in `users.xml` with `<system>true</system>` (no write grants required):
+Create a dedicated least-privilege monitoring role and user in SQL RBAC with global `SYSTEM` privilege (no write grants required):
 
-```xml
-<coordinator>
-  <roles>
-    <role>
-      <name>metrics_reader</name>
-      <system>true</system>
-    </role>
-  </roles>
-  <users>
-    <user>
-      <name>prometheus</name>
-      <password_sha256>replace-with-sha256-hex</password_sha256>
-      <roles>
-        <role>metrics_reader</role>
-      </roles>
-    </user>
-  </users>
-</coordinator>
+```sql
+CREATE ROLE metrics_reader;
+GRANT SYSTEM ON *.* TO metrics_reader;
+
+CREATE USER prometheus WITH PASSWORD 'replace-with-strong-password';
+GRANT metrics_reader TO prometheus;
 ```
 
 Enable `<require_auth>true</require_auth>` in `config.xml` and configure `basic_auth` in `prometheus.yml` (terminate TLS in a reverse proxy or scrape over an encrypted private network):
@@ -122,10 +110,10 @@ scrape_configs:
 - **Loopback by default**: `<host>` defaults to `127.0.0.1`, keeping metrics private to the host until you explicitly bind another interface.
 - **Startup warnings**:
   - Binding `<host>` to a non-loopback address with `<require_auth>false</require_auth>` logs a warning at startup.
-  - Enabling `<require_auth>true</require_auth>` without any configured users in `users.xml` logs a warning at startup.
+  - Enabling `<require_auth>true</require_auth>` when zero SQL users exist logs a warning at startup.
 - **Fail-closed authorization when `<require_auth>true</require_auth>`**:
-  - When `users.xml` defines users, missing or invalid Basic Auth credentials return `401 Unauthorized` (`WWW-Authenticate: Basic realm="CoordinatorDB"`), and authenticated users without `<admin>true</admin>` or `<system>true</system>` return `403 Forbidden` (`ACCESS_DENIED`).
-  - When `users.xml` is empty, loopback scrapes use anonymous `default` access (matching the HTTP SQL API), while non-loopback scrapes fail closed with `401 Unauthorized` (`AUTHENTICATION_REQUIRED`).
+  - When at least one SQL user exists, missing or invalid Basic Auth credentials return `401 Unauthorized` (`WWW-Authenticate: Basic realm="CoordinatorDB"`), and authenticated users without `ADMIN` or `SYSTEM` privilege return `403 Forbidden` (`ACCESS_DENIED`).
+  - When zero SQL users exist (anonymous mode), loopback scrapes use anonymous `default` access (matching the HTTP SQL API), while non-loopback scrapes fail closed with `401 Unauthorized` (`AUTHENTICATION_REQUIRED`).
 - **Audit logging and counters**: authentication checks on `/metrics` are written to `<security><audit_log>` with `"interface":"prometheus"`, and failed attempts increment `coordinatordb_auth_failures_total{interface="prometheus"}`.
 - **TLS**: the Prometheus listener speaks plain HTTP. For remote scraping across untrusted networks, bind `<host>127.0.0.1</host>` and terminate TLS/mTLS in a [Reverse Proxy](../server/reverse-proxy.mdx) or private service mesh.
 

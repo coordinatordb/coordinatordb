@@ -10,7 +10,7 @@ navigation:
 
 ## Prerequisites
 
-1. **Enable authentication**: configure `<security><users_file>` in `config.xml` (see [Security](../operations/security/overview.mdx)). Without `users.xml`, loopback requests run as anonymous `default` with full privileges.
+1. **Enable authentication**: bootstrap an administrator via `COORDINATORDB_ADMIN_USER` / `COORDINATORDB_ADMIN_PASSWORD_FILE` (or `CREATE USER ... ADMIN`; see [Security](../operations/security/overview.mdx)). Before any SQL user is created, loopback requests run as anonymous `default` with full privileges.
 2. **Disable proxy buffering**: turn off request and response buffering so streaming `SELECT` responses and large `INSERT` bodies do not stall or buffer to disk.
 3. **Proxy WebSockets (for Playground)**: forward `Upgrade` and `Connection` headers on `/play/session/<id>/terminal`.
 
@@ -68,7 +68,7 @@ To expose only `/` and `/ping` without `/play`:
     </playground>
   </http>
   <security>
-    <users_file>users.xml</users_file>
+    <audit_log>/var/log/coordinatordb/audit.jsonl</audit_log>
   </security>
 </coordinator>
 ```

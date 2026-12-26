@@ -30,11 +30,6 @@ const COLUMNS: &[SystemColumn] = &[
         "Bool",
         "Whether the grantee can grant or revoke this role for others.",
     ),
-    SystemColumn::new(
-        "source",
-        "LowCardinality(String)",
-        "Origin of the role grant entry: 'sql' or 'config'.",
-    ),
 ];
 
 /** `system.role_grants`. */
@@ -97,7 +92,6 @@ fn row(info: &SystemRoleGrant, need: &Need) -> Row {
     row.put(|| string(&info.grantee_name))
         .put(|| string(&info.grantee_kind))
         .put(|| string(&info.role_name))
-        .put(|| flag(info.with_admin_option))
-        .put(|| string(&info.source));
+        .put(|| flag(info.with_admin_option));
     row.finish()
 }

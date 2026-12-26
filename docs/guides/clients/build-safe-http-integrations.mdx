@@ -22,7 +22,7 @@ curl -s http://127.0.0.1:24702/ping
 - **`GET /?query=...`** is read-only. Writes (`INSERT`, `UPDATE`, `DELETE`, DDL) fail with `403 Forbidden` (`READ_ONLY`), and non-empty request bodies fail with `400 Bad Request` (`INVALID_ARGUMENT`).
 - **`POST /`** allows reads, writes, DDL, and bulk uploads.
 
-When `users.xml` defines users, pass HTTP Basic Auth (`-u user:password`) on every request except `/ping` and `OPTIONS /`:
+When SQL RBAC authentication is enabled, pass HTTP Basic Auth (`-u user:password`) on every request except `/ping` and `OPTIONS /`:
 
 ```bash
 curl -s -u analyst:secret --get "http://127.0.0.1:24702/" \

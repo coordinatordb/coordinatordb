@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.1.40] - 2026-12-27
+
+### Added
+
+- **Declarative first-boot administrator bootstrap (`coordinator-cli/src/bootstrap.rs`):**
+  - Added environment-variable administrator bootstrap for standalone servers and embedded Raft metastore clusters (runs once when zero SQL users exist, ignores variables safely once any user is created, trims trailing `\r`/`\n` from secret files, and never logs passwords):
+    - `COORDINATORDB_ADMIN_USER` (optional, defaults to `admin`)
+    - `COORDINATORDB_ADMIN_PASSWORD`
+    - `COORDINATORDB_ADMIN_PASSWORD_FILE` (mutually exclusive with `COORDINATORDB_ADMIN_PASSWORD`)
+
+### Removed
+
+- **Static `users.xml` authentication and configuration layer (`coordinator-types`, `coordinator-catalog`, `coordinator-engine`, `coordinator-system`, `coordinator-metastore`, `coordinator-cli`):**
+  - Removed static XML RBAC configuration completely in favor of live SQL RBAC and environment-variable first-boot admin bootstrap:
+    - `users.xml` file loading, `StaticAccessLayer`, and SHA-256 static credential verification
+    - `<security><users_file>` configuration element in `config.xml`
+    - `users.xml.example` template generation in `coordinatordb init`
+    - `READ_ONLY_ACCESS_ENTITY` (`1141`) error code
+    - Redundant `source` column from `system.users`, `system.roles`, `system.role_grants`, and `system.grants`
+
 ## [0.1.39] - 2026-12-27
 
 ### Added
@@ -22,27 +42,26 @@
     - `SHOW GRANTS [FOR name | CURRENT_USER]`
     - `SHOW CREATE USER name`
     - `SHOW CREATE ROLE name`
-  - Added `AccessStore` (`coordinator-catalog/src/access/`) with crash-safe atomic `access/access.bin` persistence (`CDBACCESS1` + CRC32C), salted `Argon2id` password hashing (`v=19`, `m=19456 KiB`, `t=2`, `p=1`), constant-time verification without user-enumeration timing leaks, acyclic role inheritance, self-service password rotation (`ALTER USER CURRENT_USER WITH PASSWORD`), anti-lockout protection, and a read-only `users.xml` startup overlay (`source = 'config'`)
+  - Added `AccessStore` (`coordinator-catalog/src/access/`) with crash-safe atomic `access/access.bin` persistence (`CDBACCESS1` + CRC32C), salted `Argon2id` password hashing (`v=19`, `m=19456 KiB`, `t=2`, `p=1`), constant-time verification without user-enumeration timing leaks, acyclic role inheritance, self-service password rotation (`ALTER USER CURRENT_USER WITH PASSWORD`), and anti-lockout protection
   - Added live authentication across native TCP, HTTP, Playground, and Prometheus `/metrics` without restarting `coordinatordb serve`, plus linearizable Raft metastore replication (`MetaCommand::ApplyAccessChange`, `MetastoreState::{access_state, access_version}`) using pre-hashed `Argon2id` mutations (zero plaintext passwords on the wire, in Raft WAL, or in snapshots) and automatic one-shot metastore catch-up on cross-node login
-  - Added `Privilege::Access` (`<access>` in `users.xml`), the `current_roles()` scalar function, and four virtual system tables with per-user row visibility filtering:
+  - Added `Privilege::Access`, the `current_roles()` scalar function, and four virtual system tables with per-user row visibility filtering:
     - `system.users`
     - `system.roles`
     - `system.role_grants`
     - `system.grants`
-  - Added 8 new error codes:
+  - Added 7 new error codes:
     - `USER_ALREADY_EXISTS` (`1136`)
     - `UNKNOWN_USER` (`1137`)
     - `ROLE_ALREADY_EXISTS` (`1138`)
     - `UNKNOWN_ROLE` (`1139`)
     - `ROLE_CYCLE` (`1140`)
-    - `READ_ONLY_ACCESS_ENTITY` (`1141`)
     - `INVALID_ACCESS_OPERATION` (`1142`)
     - `ACCOUNT_DISABLED` (`5013`)
 
 ### Changed
 
-- **Unified RBAC `ALTER` privilege naming (`coordinator-types`, `coordinator-plan`, `coordinator-engine`, `coordinator-cli`):**
-  - Renamed RBAC privilege `Privilege::Change` to `Privilege::Alter` and replaced the `users.xml` `<change>` tag with `<alter>`
+- **Unified RBAC `ALTER` privilege naming (`coordinator-types`, `coordinator-plan`, `coordinator-engine`):**
+  - Renamed RBAC privilege `Privilege::Change` to `Privilege::Alter`
 
 ### Fixed
 
@@ -1527,6 +1546,7 @@
 
 - **Documentation intro:** Fixed introductory documentation copy.
 
+[0.1.40]: https://github.com/coordinatordb/coordinatordb/compare/0.1.39...0.1.40
 [0.1.39]: https://github.com/coordinatordb/coordinatordb/compare/0.1.38...0.1.39
 [0.1.38]: https://github.com/coordinatordb/coordinatordb/compare/0.1.37...0.1.38
 [0.1.37]: https://github.com/coordinatordb/coordinatordb/compare/0.1.36...0.1.37

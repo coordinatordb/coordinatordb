@@ -17,6 +17,11 @@ navigation:
 
 > `PRIMARY KEY` on a `MergeColumns` table only sets the sorting order for index pruning — it does **not** enforce uniqueness. Use `UNIQUE` on a `Memory` table to prevent duplicate rows.
 
+## Syntax Diagram
+
+::: syntax-diagram constraints-syntax
+:::
+
 ## Check Constraint
 
 A `CHECK` constraint tests a boolean condition on every inserted row. It must be given a name (`CONSTRAINT name CHECK expr`):

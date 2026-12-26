@@ -41,6 +41,11 @@ QBit(element_type, dimension, stride)
 - **`dimension`**: fixed positive number of values in every vector.
 - **`stride`** *(optional)*: bit-group stride used for subcolumn layout (defaults to `dimension`; must be a positive divisor of `dimension`, a multiple of `8` when smaller than `dimension`, and produce at most `1024` stride groups).
 
+## Syntax Diagram
+
+::: syntax-diagram qbit-type
+:::
+
 ## Notes
 
 - Access individual bit planes as subcolumns (`vec.1` .. `vec.N`, where `N` is the element bit width: `8`, `16`, `32`, or `64`).

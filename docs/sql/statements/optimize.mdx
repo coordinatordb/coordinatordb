@@ -30,6 +30,11 @@ OPTIMIZE TABLE [database.]table_name
     [FINAL];
 ```
 
+## Syntax Diagram
+
+::: syntax-diagram optimize-statement
+:::
+
 ## Notes
 
 - Without `FINAL`, merges stay within the table's `max_merge_bytes` and `max_merge_parts` settings. With `FINAL`, all active parts in the target scope merge into one part per partition.

@@ -14,7 +14,7 @@ Include as much of the following as you can so we can reproduce and fix the issu
 
 - The affected `coordinatordb --version` and OS/architecture.
 - A clear description of the vulnerability and its security impact (for example: authentication or RBAC bypass, privilege escalation, denial of service, memory corruption, or unauthorized file/network access).
-- Minimal reproduction steps, SQL statements, or configuration (`config.xml` / `users.xml`, with any real secrets removed).
+- Minimal reproduction steps, SQL statements, or configuration (`config.xml`, with any real secrets removed).
 - Any suggested fix or mitigation, if you have one.
 
 ## Response Process
@@ -25,6 +25,6 @@ Include as much of the following as you can so we can reproduce and fix the issu
 
 ## Security Best Practices for Deployments
 
-- Enable RBAC authentication via `<security><users_file>` in `config.xml` before exposing the native TCP listener beyond loopback.
+- Bootstrap an administrator via `COORDINATORDB_ADMIN_USER` / `COORDINATORDB_ADMIN_PASSWORD` (or `COORDINATORDB_ADMIN_PASSWORD_FILE`) or `CREATE USER ... ADMIN` before exposing the native TCP listener beyond loopback.
 - Enable TLS on the native TCP listener (`<native><tls>`) for non-loopback traffic.
 - Keep the HTTP listener (`:24702`) on loopback (enforced by default) and terminate HTTPS through a reverse proxy when remote HTTP or Playground access is needed. See the [Security Overview](https://coordinatordb.com/docs/operations/security/overview) and [Reverse Proxy Guide](https://coordinatordb.com/docs/server/reverse-proxy).

@@ -1118,12 +1118,8 @@ const NOT_REACHABLE_FROM_SQL: &[(ErrorCode, &str)] = &[
         "`backup_error_codes_cancellation_and_concurrency_limit` below: requires <backups><max_concurrent_jobs> saturation",
     ),
     (
-        ErrorCode::ReadOnlyAccessEntity,
-        "`rbac_error_codes_readonly_and_disabled` below: requires a static users.xml overlay",
-    ),
-    (
         ErrorCode::AccountDisabled,
-        "`rbac_error_codes_readonly_and_disabled` below: requires authenticating or querying as a disabled/expired user",
+        "`rbac_error_codes_disabled` below: requires authenticating or querying as a disabled/expired user",
     ),
 ];
 
@@ -1580,30 +1576,12 @@ fn backup_error_codes_cancellation_and_concurrency_limit() {
 }
 
 #[test]
-fn rbac_error_codes_readonly_and_disabled() {
-    use sha2::{Digest, Sha256};
-
+fn rbac_error_codes_disabled() {
     let mut db = Connection::open_in_memory().expect("open in-memory db");
     let store = db.access_store().expect("access store");
-    let mut overlay = coordinator::StaticAccessLayer::default();
-    let digest: [u8; 32] = Sha256::digest(b"static-pass").into();
-    overlay.insert_sha256_user("cfg_admin", digest, true);
-    overlay.insert_role("cfg_role");
-    store.install_static_layer(overlay);
-
-    db.set_user("cfg_admin");
-    let err = db.execute("DROP USER cfg_admin").unwrap_err();
-    assert_eq!(err.error_code(), ErrorCode::ReadOnlyAccessEntity, "{err}");
-
-    let err = db.execute("ALTER USER cfg_admin DISABLE").unwrap_err();
-    assert_eq!(err.error_code(), ErrorCode::ReadOnlyAccessEntity, "{err}");
-
-    let err = db.execute("DROP ROLE cfg_role").unwrap_err();
-    assert_eq!(err.error_code(), ErrorCode::ReadOnlyAccessEntity, "{err}");
-
-    let err = db.execute("GRANT SELECT ON *.* TO cfg_role").unwrap_err();
-    assert_eq!(err.error_code(), ErrorCode::ReadOnlyAccessEntity, "{err}");
-
+    db.execute("CREATE USER admin WITH PASSWORD 'admin-pass' ADMIN")
+        .expect("create initial admin");
+    db.set_user("admin");
     db.execute(
         "CREATE USER locked WITH PASSWORD 'secret' DISABLE;
          CREATE USER expired WITH PASSWORD 'exp-secret' VALID UNTIL '2000-01-01 00:00:00';",

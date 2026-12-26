@@ -37,10 +37,15 @@ KILL MUTATION WHERE condition [SYNC | ASYNC | TEST];
 | `SYNC` | Cancels matching mutations and waits until running work stops. |
 | `TEST` | Dry run — lists matching mutations without cancelling anything. |
 
+## Syntax Diagram
+
+::: syntax-diagram kill-mutation
+:::
+
 ## Notes
 
 - `KILL MUTATION` cannot run inside an open `BEGIN ... COMMIT` transaction.
-- Requires `<system>true</system>` (or `<admin>true</admin>`) when `users.xml` is enabled.
+- Requires `SYSTEM` (or `ADMIN`) privilege when authentication is enabled.
 
 ## See Also
 

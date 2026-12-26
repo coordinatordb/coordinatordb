@@ -376,15 +376,8 @@ impl MetastoreService {
         &self,
         mutation: coordinator_catalog::access::AccessMutation,
         now_ms: i64,
-        has_static_admin: bool,
-        static_roles: Vec<String>,
     ) -> Result<u64> {
-        let cmd = MetaCommand::ApplyAccessChange {
-            mutation,
-            now_ms,
-            has_static_admin,
-            static_roles,
-        };
+        let cmd = MetaCommand::ApplyAccessChange { mutation, now_ms };
         let resp = self.write_command_response(cmd).await?;
         resp.into_access_version()
     }

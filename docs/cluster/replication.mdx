@@ -25,7 +25,7 @@ SELECT * FROM system.replication_status;
 SELECT shard_id, node_id, role, epoch, applied_lsn, lag_ms, replication_state FROM system.nodes;
 ```
 
-Control replication via [`SYSTEM`](../sql/statements/system.mdx) (requires `<system>true</system>` or `<admin>true</admin>`):
+Control replication via [`SYSTEM`](../sql/statements/system.mdx) (requires `SYSTEM` or `ADMIN` privilege):
 
 ```sql
 -- Block until connected replicas catch up to the primary head LSN

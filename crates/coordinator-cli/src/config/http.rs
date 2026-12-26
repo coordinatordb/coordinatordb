@@ -109,13 +109,9 @@ impl Default for HttpConfig {
     }
 }
 
-/** Shared authentication and security audit settings (`<security>`). */
+/** Shared security and audit settings (`<security>`). */
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SecurityConfig {
-    /** The shared user and role file; `None` is possible only without a main configuration file. */
-    pub users_file: Option<PathBuf>,
-    /** Whether `<users_file>` was explicit, making a missing file an error. */
-    pub users_file_explicit: bool,
     /** Optional structured security audit in JSON Lines format. */
     pub audit_log: Option<PathBuf>,
 }
@@ -348,7 +344,7 @@ impl<'a, 'input> File<'a, 'input> {
         Ok(config)
     }
 
-    /** Validate `<security>` and resolve `<users_file>` and `<audit_log>` relative to the config file. */
+    /** Validate `<security>` and resolve `<audit_log>` relative to the config file. */
     pub(super) fn security(&self, section: Node<'a, 'input>) -> CliResult<SecurityConfig> {
         self.no_attributes(section)?;
         let mut config = SecurityConfig::default();
@@ -360,10 +356,6 @@ impl<'a, 'input> File<'a, 'input> {
             }
             let value = self.value(option)?;
             match key {
-                "users_file" => {
-                    config.users_file = Some(self.file_path(option, value)?);
-                    config.users_file_explicit = true;
-                }
                 "audit_log" => {
                     config.audit_log = Some(self.file_path(option, value)?);
                 }

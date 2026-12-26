@@ -41,7 +41,7 @@ INSERT INTO rag_chunks VALUES
         '{"visibility":"public","section":"security"}',
         [0.6, 0.8, 0.0, 0.0]),
     (1, 101, 2, 'docs', '2026-06-15 09:00:00',
-        'Enable RBAC roles in users.xml to enforce least-privilege TLS access.',
+        'Enable SQL RBAC roles to enforce least-privilege TLS access.',
         '{"visibility":"public","section":"security"}',
         [0.8, 0.6, 0.0, 0.0]),
     (1, 102, 1, 'wiki', '2026-06-15 09:05:00',
@@ -111,7 +111,7 @@ LIMIT 3;
 | doc_id | chunk_id | source | hybrid_score | content |
 | ---: | ---: | --- | ---: | --- |
 | 101 | 1 | docs | 0.0328 | Configure TLS certificates in config.xml before opening port 24700. |
-| 101 | 2 | docs | 0.0323 | Enable RBAC roles in users.xml to enforce least-privilege TLS access. |
+| 101 | 2 | docs | 0.0323 | Enable SQL RBAC roles to enforce least-privilege TLS access. |
 :::
 
 With the default `vector_search_filter_strategy = 'auto'`, CoordinatorDB estimates predicate selectivity and expands HNSW candidates (or switches to exact prefiltering) to fill `LIMIT`.

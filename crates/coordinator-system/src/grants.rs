@@ -55,11 +55,6 @@ const COLUMNS: &[SystemColumn] = &[
         "Bool",
         "Whether the grantee may re-grant or revoke this privilege for others.",
     ),
-    SystemColumn::new(
-        "source",
-        "LowCardinality(String)",
-        "Origin of the privilege grant entry: 'sql' or 'config'.",
-    ),
 ];
 
 /** `system.grants`. */
@@ -126,7 +121,6 @@ fn row(info: &SystemGrant, need: &Need) -> Row {
         .put(|| string(&info.object_kind))
         .put(|| string(&info.database_name))
         .put(|| string(&info.object_name))
-        .put(|| flag(info.with_grant_option))
-        .put(|| string(&info.source));
+        .put(|| flag(info.with_grant_option));
     row.finish()
 }

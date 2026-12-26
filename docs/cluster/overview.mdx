@@ -131,7 +131,7 @@ ORDER BY node_id;
 | `<address>` | Yes | Peer `host:port` (port defaults to `24700`). |
 | `<secret>` | No | Peer's `<self><secret>`. Mutually exclusive with `<secret_file>` and `<user>`/`<password>`. |
 | `<secret_file>` | No | File containing the peer's trimmed shared secret (resolved relative to `config.xml`). Mutually exclusive with `<secret>` and `<user>`/`<password>`. |
-| `<user>` / `<password>` | No | `users.xml` credentials for connecting to this peer (`<password>` requires `<user>`). |
+| `<user>` / `<password>` | No | SQL RBAC credentials for connecting to this peer (`<password>` requires `<user>`). |
 | `<tls><enabled>` / `<ca>` | No | Encrypt peer traffic with TLS (`<ca>` requires `<enabled>true</enabled>`). |
 | `<weight>` | No (`1`) | Relative node weight (`>= 1`). |
 | `<max_disk_usage_percent>` | No | Overrides `<defaults><max_disk_usage_percent>` for this node. |

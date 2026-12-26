@@ -12,7 +12,7 @@ navigation:
 ## Recommended options for remote access
 
 1. **Expose HTTP SQL and `/play` behind an HTTPS reverse proxy**:
-   Place nginx or Caddy in front of `http://127.0.0.1:24702` with TLS termination, and configure `users.xml` so every SQL request requires HTTP Basic authentication.
+   Place nginx or Caddy in front of `http://127.0.0.1:24702` with TLS termination, and enable SQL RBAC (by bootstrapping an administrator via `COORDINATORDB_ADMIN_USER` / `COORDINATORDB_ADMIN_PASSWORD_FILE` or running `CREATE USER ... ADMIN`) so every SQL request requires HTTP Basic authentication.
 2. **Use native TCP with TLS on port `24700`**:
    For CLI, server-to-server, and high-throughput binary workloads, bind `<native><host>0.0.0.0</host></native>` and enable `<native><tls><enabled>true</enabled></tls></native>` in `config.xml`.
 

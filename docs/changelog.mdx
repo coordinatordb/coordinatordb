@@ -15,6 +15,28 @@ navigation:
 
 All notable changes to CoordinatorDB are documented on this page. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). See [Installation](./get-started/installation.mdx) to download or update `coordinatordb`.
 
+<Update label="December 27, 2026" description="v0.1.40" tags={["Security", "Cluster", "Operations"]}>
+  ## Environment-Variable Admin Bootstrap and Removal of `users.xml`
+
+  ### Added
+
+  - **Declarative first-boot administrator bootstrap (see [Security Overview](./operations/security/overview.mdx)):**
+    - Added environment variables to seed the initial SQL `ADMIN` user automatically when starting against an empty database (works on standalone nodes and embedded Raft metastore clusters, ignores the variables safely once any user exists, trims trailing `\r`/`\n` from secret files, and never writes passwords to logs):
+      - `COORDINATORDB_ADMIN_USER` (optional, defaults to `admin`)
+      - `COORDINATORDB_ADMIN_PASSWORD`
+      - `COORDINATORDB_ADMIN_PASSWORD_FILE` (mutually exclusive with `COORDINATORDB_ADMIN_PASSWORD`)
+
+  ### Removed
+
+  - **Static `users.xml` authentication and configuration layer:**
+    - Removed static XML RBAC configuration completely in favor of live SQL RBAC and environment-variable first-boot admin bootstrap:
+      - `users.xml` file loading and SHA-256 static credential verification
+      - `<security><users_file>` configuration element in `config.xml`
+      - `users.xml.example` template generation in `coordinatordb init`
+      - `READ_ONLY_ACCESS_ENTITY` (`1141`) error code
+      - Redundant `source` column from `system.users`, `system.roles`, `system.role_grants`, and `system.grants`
+</Update>
+
 <Update label="December 27, 2026" description="v0.1.39" tags={["SQL", "Security", "Cluster", "Operations"]}>
   ## Dynamic SQL Role-Based Access Control (SQL RBAC)
 
@@ -27,27 +49,26 @@ All notable changes to CoordinatorDB are documented on this page. The format is 
       - `GRANT` and `REVOKE` for privileges (`WITH GRANT OPTION` / `GRANT OPTION FOR`) across `TABLE`, `DICTIONARY`, and `PROCEDURE` targets, and for acyclic role hierarchies (`WITH ADMIN OPTION` / `ADMIN OPTION FOR`)
       - `SET ROLE ALL | DEFAULT | NONE | role1, ...`
       - `SHOW USERS`, `SHOW ROLES`, `SHOW GRANTS [FOR ...]`, `SHOW CREATE USER`, and `SHOW CREATE ROLE`
-    - Added crash-safe local storage (`access/access.bin` with CRC32C), constant-time credential checks without user-enumeration timing leaks, anti-lockout guards, automatic password/hash redaction across logs and `system.query_log`, and a read-only `users.xml` startup overlay (`source = 'config'`)
+    - Added crash-safe local storage (`access/access.bin` with CRC32C), constant-time `Argon2id` credential checks without user-enumeration timing leaks, anti-lockout guards, and automatic password/hash redaction across logs and `system.query_log`
     - Added live Raft metastore replication for pre-hashed `Argon2id` RBAC mutations across all cluster nodes and snapshots with automatic cross-node login catch-up and live authentication across native TCP, HTTP, Playground, and Prometheus `/metrics`
-    - Added the `ACCESS` privilege (`<access>` in `users.xml`), the `current_roles()` scalar function, and four row-filtered RBAC system tables:
+    - Added the `ACCESS` privilege, the `current_roles()` scalar function, and four row-filtered RBAC system tables:
       - `system.users`
       - `system.roles`
       - `system.role_grants`
       - `system.grants`
-    - Added 8 new error codes:
+    - Added 7 new error codes:
       - `USER_ALREADY_EXISTS` (`1136`)
       - `UNKNOWN_USER` (`1137`)
       - `ROLE_ALREADY_EXISTS` (`1138`)
       - `UNKNOWN_ROLE` (`1139`)
       - `ROLE_CYCLE` (`1140`)
-      - `READ_ONLY_ACCESS_ENTITY` (`1141`)
       - `INVALID_ACCESS_OPERATION` (`1142`)
       - `ACCOUNT_DISABLED` (`5013`)
 
   ### Changed
 
-  - **Unified `ALTER` privilege naming in `users.xml`:**
-    - Renamed the `users.xml` privilege tag from `<change>` to `<alter>`
+  - **Unified `ALTER` privilege naming:**
+    - Renamed the RBAC privilege from `CHANGE` to `ALTER`
 
   ### Fixed
 

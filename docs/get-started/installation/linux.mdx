@@ -62,7 +62,7 @@ navigation:
     coordinatordb --tcp 'coordinatordb://default@127.0.0.1:24700/default' --query "SELECT version()"
     ```
 
-    See [Install with Docker](./docker.mdx) for pinned tags, GHCR mirrors, `--network host`, and mounting `config.xml` / `users.xml`.
+    See [Install with Docker](./docker.mdx) for pinned tags, GHCR mirrors, `--network host`, mounting `config.xml`, and bootstrapping an admin account.
   </Tab>
 
   <Tab title="Homebrew">
@@ -93,4 +93,4 @@ navigation:
   </Tab>
 </Tabs>
 
-Continue with the [Quickstart](../quickstart.mdx) or [Server Setup](../../server/setup.mdx) for `config.xml`, `users.xml`, TLS, and `systemd`.
+Continue with the [Quickstart](../quickstart.mdx) or [Server Setup](../../server/setup.mdx) for `config.xml`, SQL RBAC, TLS, and `systemd`.

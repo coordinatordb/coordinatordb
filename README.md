@@ -216,7 +216,7 @@ Connect equal-peer nodes into a sharded, replicated cluster with `async` and `se
 - **Modern SQL** — CTEs, window functions, `QUALIFY`, `PIVOT` / `UNPIVOT`, `ASOF JOIN`, `LATERAL`, `GROUPING SETS`, `WITH FILL`, `MERGE INTO`, `ON CONFLICT`, Materialized Views, triggers, stored procedures, and SQL UDFs / UDTFs / UDAFs.
 - **ACID Transactions** — multi-statement MVCC Snapshot Isolation (`BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`) across `MergeColumns` and low-latency `Memory` tables.
 - **Rich Type System** — `Int8`–`Int256`, `UInt8`–`UInt256`, `Float16`, `BFloat16`, `Decimal`, `DateTime64`, `UUID`, `IPv4`/`IPv6`, `Geometry` & H3, 64-bit Roaring `Bitmap`, `Array` / `Map` / `Tuple` / `Nested`, `JSON` / `Variant` / `Dynamic`, `Nullable`, and `LowCardinality`.
-- **Security & Operations** — RBAC (`users.xml`), native TLS, audit logs, offline backup & PITR, and live `system.*` introspection tables.
+- **Security & Operations** — SQL RBAC (`CREATE USER`, `CREATE ROLE`, `GRANT`, `REVOKE`, salted `Argon2id` passwords, env-based first-boot admin bootstrap), native TLS, audit logs, offline & online SQL backup & PITR, and live `system.*` introspection tables.
 
 ## Storage & Formats
 

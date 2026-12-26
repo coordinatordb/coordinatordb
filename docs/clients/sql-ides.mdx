@@ -28,7 +28,7 @@ curl -fLO https://github.com/coordinatordb/coordinatordb-jdbc/releases/latest/do
     3. Under **Driver Files**, click **`+` → Custom JARs...** and select `coordinatordb-jdbc.jar`.
     4. Set **Class** to `com.coordinatordb.jdbc.CoordinatorDriver`.
     5. Under **URL templates**, add `jdbc:coordinatordb://{host::127.0.0.1}[:{port::24702}][/{database::default}]` and click **Apply**.
-    6. Open the **Data Sources** tab, click **`+` → CoordinatorDB**, enter the URL (`jdbc:coordinatordb://127.0.0.1:24702/default` or `jdbc:coordinatordb:https://db.example.com/analytics`), enter [`users.xml`](../operations/security/overview.mdx) credentials if configured, and click **Test Connection** → **OK**.
+    6. Open the **Data Sources** tab, click **`+` → CoordinatorDB**, enter the URL (`jdbc:coordinatordb://127.0.0.1:24702/default` or `jdbc:coordinatordb:https://db.example.com/analytics`), enter [SQL RBAC](../operations/security/overview.mdx) credentials if configured, and click **Test Connection** → **OK**.
   </Tab>
 
   <Tab title="DBeaver">

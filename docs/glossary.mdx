@@ -31,7 +31,7 @@ related:
 
 **Anonymous block (`DO`)**: One-off procedural SQL block (`DO $$ BEGIN ... END $$`) executed immediately without storing a named procedure in the catalog. [More info](./sql/statements/create-procedure.mdx)
 
-**Anonymous mode**: Default server authentication mode when zero users exist in both SQL RBAC (`access/access.bin`) and `users.xml`, allowing the `default` user with an empty password full access. Creating the first user switches the server to fail-closed enforced mode live without a restart. [More info](./operations/security/overview.mdx)
+**Anonymous mode**: Default server authentication mode when zero SQL users exist (`access/access.bin` is absent or empty), allowing the `default` user with an empty password full access. Creating the first user (or bootstrapping via `COORDINATORDB_ADMIN_*` environment variables) switches the server to fail-closed enforced mode live without a restart. [More info](./operations/security/overview.mdx)
 
 **Anti-lockout**: Built-in RBAC safety invariant preventing any SQL statement from leaving the server with one or more users but zero active administrators (`ADMIN` or global `ACCESS`), rejecting such operations with `INVALID_ACCESS_OPERATION` (`1142`). [More info](./sql/statements/access-control.mdx)
 
@@ -203,7 +203,7 @@ related:
 
 **ON CONFLICT (UPSERT)**: Atomic conflict resolution on `INSERT` (`ON CONFLICT [(cols)] DO NOTHING | DO UPDATE SET ...` with `excluded.*`) alongside `REPLACE INTO`. [More info](./sql/statements/insert.mdx)
 
-**Online SQL backup (`BACKUP` / `RESTORE` / `KILL BACKUP`)**: Consistent point-in-time live backup and restore executed directly via SQL across `MergeColumns`, `Memory`, and `VectorStore` tables and catalog objects (`VIEW`, `MATERIALIZED VIEW`, `DICTIONARY`, `FUNCTION`, `SEQUENCE`, `TRIGGER`, `PROCEDURE`) without stopping the server or blocking writes. Supports `File(...)`, `Disk(...)`, `S3(...)`, and `R2(...)` destinations, incremental `base_backup` chains, `PARTITION` scope, `max_bandwidth` throttling, `async = 1` execution, `system.backups`, CRC32C verification, secret redaction, `<backup>`/`<restore>` RBAC, and distributed cluster orchestration (`cluster_backup.json`). [More info](./sql/statements/backup-restore.mdx)
+**Online SQL backup (`BACKUP` / `RESTORE` / `KILL BACKUP`)**: Consistent point-in-time live backup and restore executed directly via SQL across `MergeColumns`, `Memory`, and `VectorStore` tables and catalog objects (`VIEW`, `MATERIALIZED VIEW`, `DICTIONARY`, `FUNCTION`, `SEQUENCE`, `TRIGGER`, `PROCEDURE`) without stopping the server or blocking writes. Supports `File(...)`, `Disk(...)`, `S3(...)`, and `R2(...)` destinations, incremental `base_backup` chains, `PARTITION` scope, `max_bandwidth` throttling, `async = 1` execution, `system.backups`, CRC32C verification, secret redaction, `BACKUP`/`RESTORE` RBAC privileges, and distributed cluster orchestration (`cluster_backup.json`). [More info](./sql/statements/backup-restore.mdx)
 
 **OPTIMIZE TABLE**: SQL statement that merges `MergeColumns` data parts (with optional `FINAL` compaction and delete/TTL materialization) or compacts a persistent `Memory` table's journal. [More info](./sql/statements/optimize.mdx)
 
@@ -227,7 +227,7 @@ related:
 
 **Projection**: Extra physical layout stored inside each `MergeColumns` part — either sorted by another `ORDER BY` key or pre-aggregated for a `GROUP BY` — chosen automatically by the query planner. [More info](./sql/table-engines.mdx)
 
-**Prometheus exporter (`/metrics`)**: Optional dedicated HTTP listener (default `http://127.0.0.1:24703/metrics`, disabled by default under `<metrics><prometheus>`) serving live server, query, cache, storage, transaction, and cluster telemetry in Prometheus Text Exposition Format 0.0.4 with zero overhead when disabled and optional Basic Auth (`<admin>true</admin>` or `<system>true</system>`). [More info](./operations/metrics.mdx)
+**Prometheus exporter (`/metrics`)**: Optional dedicated HTTP listener (default `http://127.0.0.1:24703/metrics`, disabled by default under `<metrics><prometheus>`) serving live server, query, cache, storage, transaction, and cluster telemetry in Prometheus Text Exposition Format 0.0.4 with zero overhead when disabled and optional Basic Auth (`ADMIN` or `SYSTEM` privilege). [More info](./operations/metrics.mdx)
 
 ## Q
 
@@ -239,7 +239,7 @@ related:
 
 ## R
 
-**RBAC (Role-Based Access Control)**: Fail-closed privilege system supporting live SQL management (`CREATE`/`ALTER`/`DROP USER`, `CREATE`/`ALTER`/`DROP ROLE`, `GRANT`, `REVOKE`, `SET ROLE`, `SHOW USERS`/`ROLES`/`GRANTS`, `Argon2id` password hashing, acyclic role hierarchies, and Raft metastore cluster replication) alongside an optional read-only `users.xml` startup overlay. [More info](./sql/statements/access-control.mdx)
+**RBAC (Role-Based Access Control)**: Fail-closed privilege system managed live in SQL (`CREATE`/`ALTER`/`DROP USER`, `CREATE`/`ALTER`/`DROP ROLE`, `GRANT`, `REVOKE`, `SET ROLE`, `SHOW USERS`/`ROLES`/`GRANTS`, `Argon2id` password hashing, acyclic role hierarchies, and Raft metastore cluster replication) with first-boot administrator bootstrap via `COORDINATORDB_ADMIN_USER` and `COORDINATORDB_ADMIN_PASSWORD` / `COORDINATORDB_ADMIN_PASSWORD_FILE`. [More info](./sql/statements/access-control.mdx)
 
 **Read preference**: Replication routing setting (`<read_preference>`: `primary_first`, `prefer_replica`, or `round_robin`) controlling whether read queries go to a shard primary or fresh replicas. [More info](./cluster/replication.mdx)
 

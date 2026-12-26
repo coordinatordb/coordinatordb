@@ -81,7 +81,7 @@ coordinatordb+https://...
 | --- | --- | --- | --- |
 | `Addr` / `Addrs` | `host[:port][,host2[:port2]]` | `127.0.0.1:24702` | Single endpoint or comma-separated cluster failover endpoints. |
 | `Database` | `/database`, `database`, `db` | `default` | Target database. |
-| `Auth.Username` | `user`, `username` | *(empty)* | HTTP Basic Auth username (`users.xml`). |
+| `Auth.Username` | `user`, `username` | *(empty)* | HTTP Basic Auth username (SQL RBAC). |
 | `Auth.Password` | `password` | *(empty)* | HTTP Basic Auth password. |
 | `TLS.Enabled` | `ssl`, `tls` | `false` (`true` for `https://`) | Enable HTTPS (defaults to port `443`). |
 | `TLS.CAFile` / `TLS.CAPEM` | `ssl_ca`, `sslCa`, `tls_ca` | *(system roots)* | Custom PEM CA bundle. |

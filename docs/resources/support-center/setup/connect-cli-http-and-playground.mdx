@@ -18,7 +18,7 @@ A single `coordinatordb serve` binary exposes two listeners by default:
 
 ## Quick verification commands
 
-Check server liveness (returns HTTP `200 OK` with `Ok.` even when `users.xml` authentication is enabled):
+Check server liveness (returns HTTP `200 OK` with `Ok.` even when SQL RBAC authentication is enabled):
 
 ```bash
 curl -s http://127.0.0.1:24702/ping

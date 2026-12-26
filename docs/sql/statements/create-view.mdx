@@ -53,6 +53,11 @@ CREATE [OR REPLACE] [TEMPORARY] VIEW [IF NOT EXISTS] [database.]view_name [(col1
 AS SELECT ...;
 ```
 
+## Syntax Diagram
+
+::: syntax-diagram create-view
+:::
+
 ## Notes
 
 - `OR REPLACE` updates an existing view's definition in place (circular references are rejected before metadata is updated). `OR REPLACE` and `IF NOT EXISTS` cannot be combined.

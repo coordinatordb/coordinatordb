@@ -1,10 +1,9 @@
 /*!
- * Canonical Wave 1 SQL RBAC data model and serializable pre-hashed mutations.
+ * Canonical SQL RBAC data model and serializable pre-hashed mutations.
  *
  * Plaintext passwords never appear in any type here: [`PasswordCredential`] stores only
- * salted `Argon2id` PHC hashes or static `SHA-256` digests, and [`AccessMutation`] carries
- * only pre-hashed credentials so both local persistence and Raft metastore replication are
- * deterministic and secret-safe.
+ * salted `Argon2id` PHC hashes, and [`AccessMutation`] carries only pre-hashed credentials
+ * so both local persistence and Raft metastore replication are deterministic and secret-safe.
  */
 
 use std::collections::BTreeMap;
@@ -15,25 +14,6 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /** Reserved internal inter-node authentication username that cannot be created via SQL. */
 pub const RESERVED_NODE_USER: &str = "__node__";
-
-/** Origin of a user, role, or grant entry. */
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub enum AccessSourceKind {
-    /** Mutated dynamically via SQL and persisted in `access/access.bin` / Raft metastore. */
-    Sql,
-    /** Loaded once at startup from `users.xml`; immutable from SQL. */
-    Config,
-}
-
-impl AccessSourceKind {
-    /** Canonical lowercase label exposed in `system.{users, roles, role_grants, grants}`. */
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Sql => "sql",
-            Self::Config => "config",
-        }
-    }
-}
 
 /** Whether a grantee name resolves to a user or a role. */
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -62,8 +42,6 @@ impl GranteeKind {
 pub enum PasswordCredential {
     /** Salted Argon2id PHC string (`$argon2id$...`) for SQL-managed users. */
     Argon2id(String),
-    /** 32-byte SHA-256 digest for static `users.xml` overlay users. */
-    Sha256([u8; 32]),
     /** Account created without credentials; cannot authenticate until a password is set. */
     None,
 }
@@ -73,7 +51,6 @@ impl PasswordCredential {
     pub const fn auth_type(&self) -> &'static str {
         match self {
             Self::Argon2id(_) => "argon2id",
-            Self::Sha256(_) => "sha256",
             Self::None => "none",
         }
     }
@@ -83,7 +60,6 @@ impl fmt::Debug for PasswordCredential {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Argon2id(_) => f.debug_tuple("Argon2id").field(&"***").finish(),
-            Self::Sha256(_) => f.debug_tuple("Sha256").field(&"***").finish(),
             Self::None => f.write_str("None"),
         }
     }
@@ -100,16 +76,16 @@ pub enum AccountStatus {
     Expired { valid_until_ms: i64 },
 }
 
-/** Explicit server authentication mode derived from the merged user table. */
+/** Explicit server authentication mode derived from the user table. */
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthMode {
-    /** Zero users exist in both `users.xml` and SQL store: anonymous `default` with empty password. */
+    /** Zero users exist in the SQL store: anonymous `default` with empty password. */
     Anonymous,
     /** At least one user exists: fail-closed authentication and RBAC enforcement. */
     Enforced,
 }
 
-/** One user account record stored in [`SqlAccessState`] or [`StaticAccessLayer`]. */
+/** One user account record stored in [`SqlAccessState`]. */
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserRecord {
     pub name: String,
@@ -117,7 +93,6 @@ pub struct UserRecord {
     pub is_admin: bool,
     pub is_enabled: bool,
     pub valid_until_ms: Option<i64>,
-    pub source: AccessSourceKind,
 }
 
 impl UserRecord {
@@ -135,11 +110,10 @@ impl UserRecord {
     }
 }
 
-/** One role record stored in [`SqlAccessState`] or [`StaticAccessLayer`]. */
+/** One role record stored in [`SqlAccessState`]. */
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoleRecord {
     pub name: String,
-    pub source: AccessSourceKind,
 }
 
 /** Object scope targeted by a privilege grant (`*.*`, `db.*`, or `db.object`). */
@@ -291,103 +265,6 @@ pub struct SqlAccessState {
     /** Value is `with_admin_option`. */
     #[serde(with = "serde_btree_pairs")]
     pub role_grants: BTreeMap<RoleGrantKey, bool>,
-}
-
-/**
- * Read-only startup overlay populated from `users.xml`.
- *
- * Entities in this layer carry [`AccessSourceKind::Config`] and cannot be modified,
- * renamed, dropped, or granted/revoked directly via SQL (`ErrorCode::ReadOnlyAccessEntity`).
- * Static admin accounts can administer SQL-managed users/roles, and static roles can be
- * granted to SQL-managed users/roles.
- */
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct StaticAccessLayer {
-    pub users: BTreeMap<String, UserRecord>,
-    pub roles: BTreeMap<String, RoleRecord>,
-    /** Value is `with_grant_option`. */
-    pub grants: BTreeMap<GrantKey, bool>,
-    /** Value is `with_admin_option`. */
-    pub role_grants: BTreeMap<RoleGrantKey, bool>,
-}
-
-impl StaticAccessLayer {
-    /** Whether this static overlay defines zero users and zero roles. */
-    pub fn is_empty(&self) -> bool {
-        self.users.is_empty()
-            && self.roles.is_empty()
-            && self.grants.is_empty()
-            && self.role_grants.is_empty()
-    }
-
-    /** Insert a config-sourced SHA-256 user account. */
-    pub fn insert_sha256_user(
-        &mut self,
-        name: impl Into<String>,
-        sha256: [u8; 32],
-        is_admin: bool,
-    ) {
-        let name = name.into();
-        self.users.insert(
-            name.clone(),
-            UserRecord {
-                name,
-                credential: PasswordCredential::Sha256(sha256),
-                is_admin,
-                is_enabled: true,
-                valid_until_ms: None,
-                source: AccessSourceKind::Config,
-            },
-        );
-    }
-
-    /** Insert a config-sourced role. */
-    pub fn insert_role(&mut self, name: impl Into<String>) {
-        let name = name.into();
-        self.roles.insert(
-            name.clone(),
-            RoleRecord {
-                name,
-                source: AccessSourceKind::Config,
-            },
-        );
-    }
-
-    /** Insert a config-sourced privilege grant. */
-    pub fn insert_grant(
-        &mut self,
-        grantee_kind: GranteeKind,
-        grantee_name: impl Into<String>,
-        privilege: Privilege,
-        target: GrantTarget,
-        with_grant_option: bool,
-    ) {
-        let key = GrantKey {
-            grantee_kind,
-            grantee_name: grantee_name.into(),
-            privilege,
-            target,
-        };
-        let slot = self.grants.entry(key).or_insert(false);
-        *slot = *slot || with_grant_option;
-    }
-
-    /** Insert a config-sourced role assignment. */
-    pub fn insert_role_grant(
-        &mut self,
-        grantee_kind: GranteeKind,
-        grantee_name: impl Into<String>,
-        role_name: impl Into<String>,
-        with_admin_option: bool,
-    ) {
-        let key = RoleGrantKey {
-            grantee_kind,
-            grantee_name: grantee_name.into(),
-            role_name: role_name.into(),
-        };
-        let slot = self.role_grants.entry(key).or_insert(false);
-        *slot = *slot || with_admin_option;
-    }
 }
 
 /**

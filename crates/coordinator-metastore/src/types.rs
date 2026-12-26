@@ -340,12 +340,6 @@ pub enum MetaCommand {
         /** Proposer UTC timestamp (ms) so `VALID UNTIL` checks replay deterministically. */
         #[serde(default)]
         now_ms: i64,
-        /** Whether the proposing cluster has an active static `users.xml` admin overlay. */
-        #[serde(default)]
-        has_static_admin: bool,
-        /** Non-secret role names defined in static `users.xml` overlay. */
-        #[serde(default)]
-        static_roles: Vec<String>,
     },
     /** Idempotent wrapper carrying a client-generated `request_id` so retries cannot double-apply. */
     Deduplicated {

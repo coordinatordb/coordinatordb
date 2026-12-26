@@ -37,7 +37,7 @@ coordinatordb --query "SELECT 1 + 1"
 | Session state (`USE`, `SET`, temp tables) | Stateful per connection | Stateless by default (or stateful via `session_id`) | Stateful per browser tab | Stateless (`GET` / `HEAD` only) |
 | Bind address | Loopback or any interface | Loopback only (`127.0.0.1`, `::1`, `localhost`) | Served on the HTTP listener | Loopback by default (`127.0.0.1`); configurable |
 | Encryption | Built-in TLS (`<native><tls>`) | [HTTPS Reverse Proxy](./reverse-proxy.mdx) | [HTTPS Reverse Proxy](./reverse-proxy.mdx) | [HTTPS Reverse Proxy](./reverse-proxy.mdx) or private network |
-| Authentication | Native credentials ([`users.xml`](../operations/security/overview.mdx)) | HTTP Basic Auth | HTTP Basic + session cookie | Optional HTTP Basic Auth (`<require_auth>true</require_auth>`, admin or `<system>true</system>`) |
+| Authentication | Native credentials ([SQL RBAC](../operations/security/overview.mdx)) | HTTP Basic Auth | HTTP Basic + session cookie | Optional HTTP Basic Auth (`<require_auth>true</require_auth>`, `ADMIN` or `SYSTEM`) |
 | Streaming | Binary frames | 64 KiB chunked streaming | WebSocket terminal | Text Exposition Format 0.0.4 (bypasses SQL worker pool) |
 | Enable / disable in `config.xml` | Always active | `<http><enabled>false</enabled></http>` | `<http><playground><enabled>false</enabled></playground></http>` | Disabled by default (`<metrics><prometheus><enabled>true</enabled></prometheus></metrics>`) |
 

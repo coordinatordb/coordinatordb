@@ -10,6 +10,11 @@ navigation:
 
 A `MergeColumns` table stores rows in sorted blocks of 8,192 rows called <Tooltip headline="Granule" tip="The smallest block of consecutive rows in a MergeColumns part (default 8,192 rows, set by index_step) that a query can skip as a unit.">**granules**</Tooltip>. Indexes store a per-granule (or multi-granule) summary so scans read only candidate blocks.
 
+## Syntax Diagram
+
+::: syntax-diagram indexes-syntax
+:::
+
 ## Index Types
 
 ### Primary Key Index

@@ -27,11 +27,11 @@ Another `coordinatordb serve` (or offline `backup`/`restore`) holds the exclusiv
 
 ### `CONFIGURATION_ERROR` (`5002`)
 
-`config.xml` and `users.xml` are validated strictly: XML attributes, unknown tags, duplicate users/roles, or invalid SHA-256 hashes fail startup.
+`config.xml` and `COORDINATORDB_ADMIN_*` bootstrap environment variables are validated strictly: XML attributes, unknown tags, mutually exclusive password env vars, empty/unreadable password files, or reserved usernames fail startup.
 
-- Remove XML attributes and unknown elements.
-- Ensure every `<password_sha256>` is a 64-character lowercase hex digest (`printf '%s' 'pw' | shasum -a 256`).
-- Restart `coordinatordb serve` after editing either file.
+- Remove XML attributes and unknown elements from `config.xml`.
+- Set either `COORDINATORDB_ADMIN_PASSWORD` or `COORDINATORDB_ADMIN_PASSWORD_FILE` (not both) and ensure the password is non-empty.
+- Restart `coordinatordb serve` after editing `config.xml`.
 
 ## Connectivity
 

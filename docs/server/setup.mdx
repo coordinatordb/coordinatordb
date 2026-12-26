@@ -8,7 +8,7 @@ navigation:
 
 # Server Setup
 
-Generate starter `config.xml` and `users.xml.example` files with `coordinatordb init`:
+Generate a starter `config.xml` file with `coordinatordb init`:
 
 ```bash
 coordinatordb init --path /etc/coordinatordb
@@ -88,7 +88,6 @@ Enable TLS before binding `<native>` to `0.0.0.0`, disable Playground in product
   </http>
 
   <security>
-    <users_file>/etc/coordinatordb/users.xml</users_file>
     <audit_log>/var/log/coordinatordb/audit.jsonl</audit_log>
   </security>
 
@@ -123,7 +122,7 @@ coordinatordb serve --config /etc/coordinatordb/config.xml
 | `<metrics><prometheus><enabled>` | `false` | Enable the dedicated [Prometheus `/metrics` exporter](../operations/metrics.mdx) (independent of `<http>`). |
 | `<metrics><prometheus><host>` / `<port>` | `127.0.0.1` / `24703` | Listen address and port for the Prometheus exporter (`0` selects a free port). |
 | `<metrics><prometheus><path>` | `/metrics` | Exact HTTP route path serving Prometheus exposition text. |
-| `<metrics><prometheus><require_auth>` | `false` | Require Basic Auth with `<admin>true</admin>` or `<system>true</system>` on `/metrics`. |
+| `<metrics><prometheus><require_auth>` | `false` | Require Basic Auth with `ADMIN` or `SYSTEM` privilege on `/metrics`. |
 | `<metrics><prometheus><include_tables>` | `false` | Emit per-table storage gauges (`coordinatordb_table_*`). |
 
 See [Cluster Overview](../cluster/overview.mdx) for `<cluster>`, [Disks and Storage Policies](../operations/storage/disks-and-policies.mdx) for multi-disk layouts, and [Backup and Restore](../operations/storage/backup-and-restore.mdx) for PITR journals.

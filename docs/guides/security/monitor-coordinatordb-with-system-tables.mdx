@@ -8,7 +8,7 @@ navigation:
 
 # Monitor CoordinatorDB with System Tables
 
-> `system` and all `system.*` table names are lowercase and case-sensitive. Assign monitoring accounts a role with `<system>true</system>` (or `<admin>true</admin>` on the user) in `users.xml` so `system.running_queries` and `system.client_connections` show all users instead of only the caller's own sessions, and so `system.query_log` and `system.client_history` are readable. For least-privilege query telemetry access without full `<system>` privileges, grant `<select><table>system.query_log</table></select>` explicitly.
+> `system` and all `system.*` table names are lowercase and case-sensitive. Grant monitoring accounts global `SYSTEM` (or `ADMIN`) privilege so `system.running_queries` and `system.client_connections` show all users instead of only the caller's own sessions, and so `system.query_log` and `system.client_history` are readable. For least-privilege query telemetry access without full `SYSTEM` privileges, run `GRANT SELECT ON system.query_log TO monitoring_role;`.
 
 ## 1. Live Queries and Memory Usage
 
@@ -125,7 +125,7 @@ Operational notes:
 
 - **Immediate visibility and flushing:** reading `system.query_log` automatically flushes buffered rows first, and clean server shutdown flushes remaining rows to disk. You can also flush explicitly with `SYSTEM FLUSH LOGS system.query_log;` (or `SYSTEM FLUSH LOGS;`).
 - **Retention and cleanup:** `system.query_log` is a regular `MergeColumns` table and supports `ALTER TABLE system.query_log MODIFY TTL ...`, `OPTIMIZE TABLE system.query_log`, `TRUNCATE TABLE system.query_log`, and `DROP TABLE system.query_log` (buffer contents are cleared safely on `TRUNCATE` and `DROP`).
-- **RBAC:** grant read-only monitoring roles `<select><table>system.query_log</table></select>` or `<system>true</system>` in `users.xml`.
+- **RBAC:** grant read-only monitoring roles `SELECT ON system.query_log` or global `SYSTEM` privilege (`GRANT SELECT ON system.query_log TO monitoring_role;`).
 
 ## 2. Error Counters Since Startup
 

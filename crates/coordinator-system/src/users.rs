@@ -1,5 +1,5 @@
 /*!
- * `system.users`: configured SQL and `users.xml` user accounts (password hashes are never exposed).
+ * `system.users`: configured SQL RBAC user accounts (password hashes are never exposed).
  */
 
 use coordinator_types::{Result, Row, Value};
@@ -18,11 +18,6 @@ const USER_NAME: usize = 0;
 const COLUMNS: &[SystemColumn] = &[
     SystemColumn::new("user_name", "String", "User account name."),
     SystemColumn::new(
-        "source",
-        "LowCardinality(String)",
-        "Origin of the user entry: 'sql' or 'config'.",
-    ),
-    SystemColumn::new(
         "is_admin",
         "Bool",
         "Whether the user holds unrestricted ADMIN status.",
@@ -40,7 +35,7 @@ const COLUMNS: &[SystemColumn] = &[
     SystemColumn::new(
         "auth_type",
         "LowCardinality(String)",
-        "Configured credential verifier type: 'argon2id', 'sha256', or 'none'.",
+        "Configured credential verifier type: 'argon2id' or 'none'.",
     ),
 ];
 
@@ -57,7 +52,7 @@ impl SystemTable for Users {
     }
 
     fn comment(&self) -> &'static str {
-        "Contains SQL-managed and static configuration user accounts without password material."
+        "Contains SQL-managed user accounts without password material."
     }
 
     fn columns(&self) -> &'static [SystemColumn] {
@@ -99,7 +94,6 @@ impl SystemTable for Users {
 fn row(info: &SystemUser, need: &Need) -> Row {
     let mut row = Cells::new(need);
     row.put(|| string(&info.user_name))
-        .put(|| string(&info.source))
         .put(|| flag(info.is_admin))
         .put(|| flag(info.is_enabled))
         .put(|| info.valid_until_ms.map_or(Value::Null, Value::Int64))

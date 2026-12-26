@@ -88,6 +88,11 @@ RESTORE ALL
 KILL BACKUP 'job_id';
 ```
 
+## Syntax Diagram
+
+::: syntax-diagram backup-restore
+:::
+
 ## Destinations
 
 | Destination | Description |
@@ -137,7 +142,7 @@ Both `BACKUP` and `RESTORE` return a single summary row:
 
 - **Snapshot consistency:** Before pinning the snapshot, `BACKUP` flushes pending `async_insert` buffers for the target scope, captures one consistent `snapshot_lsn`, and holds per-table snapshot pins that release immediately as each table finishes copying (`system.backups.pinned_bytes` drops toward `0`).
 - **Transaction & scope rules:** `BACKUP` and `RESTORE` cannot run inside an open `BEGIN ... COMMIT` transaction (`INVALID_TRANSACTION_STATE`). `system.*` tables cannot be backed up (`READ_ONLY`), and `TEMPORARY` tables are excluded (`UNSUPPORTED_FEATURE`).
-- **Access control:** Requires `<backup>` for `BACKUP` and `<restore>` for `RESTORE` in `users.xml` (or `<admin>true</admin>`). Without `<system>true</system>`, `system.backups` shows only jobs initiated by the current user.
+- **Access control:** Requires `BACKUP` for `BACKUP` and `RESTORE` for `RESTORE` (or `ADMIN`). Without `SYSTEM` or `ADMIN`, `system.backups` shows only jobs initiated by the current user.
 - **Distributed clusters:** On a multi-shard cluster, `BACKUP` aligns catalog versions across shards, writes every shard directly in parallel to `<destination>/shards/<shard_id>/`, and atomically publishes `cluster_backup.json` last. `RESTORE` reapplies canonical DDL and restores shard payloads onto matching or different cluster topologies (or even onto a single node).
 
 ## See Also

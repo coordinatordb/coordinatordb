@@ -105,11 +105,11 @@ LIMIT 4;
 | Table | Purpose |
 | --- | --- |
 | `system.async_inserts` | Active `Collecting`/`Flushing` async insert buckets and recent `Completed`/`Failed` flush history. |
-| `system.backups` | Live online SQL `BACKUP` and `RESTORE` jobs (progress, `files_copied`/`files_reused`, `pinned_bytes`, status) and recent completion history (scoped to current user without `<system>` privilege). |
+| `system.backups` | Live online SQL `BACKUP` and `RESTORE` jobs (progress, `files_copied`/`files_reused`, `pinned_bytes`, status) and recent completion history (scoped to current user without `SYSTEM` or `ADMIN` privilege). |
 | `system.running_queries` | Currently executing queries, elapsed time, memory use, and progress. |
 | `system.transactions` | Open local explicit transactions, access modes, and savepoints. |
 | `system.distributed_transactions` | Active cluster-wide 2PC transactions, coordinators, participants, states, and savepoints. |
-| `system.client_connections` | Active native TCP and HTTP connections (scoped to current user without `<system>` privilege). |
+| `system.client_connections` | Active native TCP and HTTP connections (scoped to current user without `SYSTEM` or `ADMIN` privilege). |
 | `system.client_history` | Persistent interactive CLI command history (writable `MergeColumns` table). |
 | `system.query_log` | Persistent completed-query telemetry (`status`, duration, errors, I/O counters, peak memory/threads, `used_tables`, `query_settings`) stored as a `MergeColumns` table with `TTL`. |
 | `system.errors` | Error counters and last messages since server start (`system_events_show_zero_values = 1` includes zeros). |
@@ -121,10 +121,10 @@ LIMIT 4;
 
 | Table | Purpose |
 | --- | --- |
-| `system.users` | SQL-managed and `users.xml` user accounts (`user_name`, `source`, `is_admin`, `is_enabled`, `valid_until`, `auth_type`; never exposes password hashes). |
-| `system.roles` | SQL-managed and `users.xml` roles (`role_name`, `source`). |
-| `system.role_grants` | Role memberships granted to users and other roles (`grantee_name`, `grantee_kind`, `role_name`, `with_admin_option`, `source`). |
-| `system.grants` | Explicit object and server privileges granted to users and roles (`grantee_name`, `grantee_kind`, `privilege`, `object_kind`, `database_name`, `object_name`, `with_grant_option`, `source`). |
+| `system.users` | SQL RBAC user accounts (`user_name`, `is_admin`, `is_enabled`, `valid_until`, `auth_type`; never exposes password hashes). |
+| `system.roles` | SQL RBAC roles (`role_name`). |
+| `system.role_grants` | Role memberships granted to users and other roles (`grantee_name`, `grantee_kind`, `role_name`, `with_admin_option`). |
+| `system.grants` | Explicit object and server privileges granted to users and roles (`grantee_name`, `grantee_kind`, `privilege`, `object_kind`, `database_name`, `object_name`, `with_grant_option`). |
 
 Without `ADMIN`, `ACCESS`, or `SYSTEM` privilege, the four RBAC tables above automatically filter rows to the current user and their granted roles. See [Access Control](../statements/access-control.mdx).
 

@@ -25,7 +25,6 @@
  *     </playground>
  *   </http>
  *   <security>
- *     <users_file>users.xml</users_file>
  *     <audit_log>logs/coordinator-audit.jsonl</audit_log>
  *   </security>
  *   <limits>
@@ -206,7 +205,7 @@ pub struct PrometheusConfig {
     pub port: u16,
     /** Exact HTTP route path serving Prometheus exposition text (must start with `/`). */
     pub path: String,
-    /** Require HTTP Basic authentication with admin or `<system>true</system>` privilege. */
+    /** Require HTTP Basic authentication with `ADMIN` or `SYSTEM` privilege. */
     pub require_auth: bool,
     /** Emit per-table storage gauges (`coordinatordb_table_*`). */
     pub include_tables: bool,
@@ -455,10 +454,6 @@ pub(super) fn parse_with_env(
     }
     if let Some(connections) = parsed_connections {
         config.storage.layout.connections = connections;
-    }
-    if config.security.users_file.is_none() {
-        config.security.users_file =
-            Some(path.parent().unwrap_or(Path::new("/")).join("users.xml"));
     }
     config
         .storage
@@ -1261,11 +1256,7 @@ pub(super) mod tests {
                     },
                     sessions: HttpSessionsConfig::default(),
                 },
-                security: SecurityConfig {
-                    users_file: Some("/etc/coordinator/users.xml".into()),
-                    users_file_explicit: false,
-                    audit_log: None,
-                },
+                security: SecurityConfig { audit_log: None },
                 limits: LimitsConfig {
                     max_server_memory: 0,
                     max_clients: 4096,
@@ -1306,9 +1297,7 @@ pub(super) mod tests {
 
     #[test]
     fn missing_elements_keep_their_defaults() {
-        let mut expected = Config::default();
-        expected.security.users_file = Some("/etc/coordinator/users.xml".into());
-        assert_eq!(parse_text("<coordinator/>").unwrap(), expected);
+        assert_eq!(parse_text("<coordinator/>").unwrap(), Config::default());
         assert!(Config::default().metrics.collect_connections);
         assert_eq!(logger("").unwrap(), LoggerConfig::default());
         let defaults = LoggerConfig::default();
@@ -1334,7 +1323,6 @@ pub(super) mod tests {
                </limits>\
                <metrics><collect_connections>false</collect_connections></metrics>\
                <security>\
-                 <users_file>credentials/users.xml</users_file>\
                  <audit_log>logs/audit.jsonl</audit_log>\
                </security>\
              </coordinator>",
@@ -1357,8 +1345,6 @@ pub(super) mod tests {
         assert_eq!(
             config.security,
             SecurityConfig {
-                users_file: Some("/etc/coordinator/credentials/users.xml".into()),
-                users_file_explicit: true,
                 audit_log: Some("/etc/coordinator/logs/audit.jsonl".into()),
             }
         );
@@ -1520,8 +1506,8 @@ pub(super) mod tests {
                 "unknown setting <unknown> in <http>",
             ),
             (
-                "<users_file>users.xml</users_file>",
-                "unknown setting <users_file> in <http>",
+                "<audit_log>audit.jsonl</audit_log>",
+                "unknown setting <audit_log> in <http>",
             ),
         ] {
             let error = parse_text(&format!(

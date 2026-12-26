@@ -2,7 +2,7 @@
  * `coordinatordb serve`: one database directory, many TCP and HTTP clients.
  *
  * The native and HTTP listeners bind independently and become ready together. Both
- * authenticate against one users file loaded even when HTTP is disabled. Native HELLO
+ * authenticate against the live SQL RBAC store even when HTTP is disabled. Native HELLO
  * keeps a stateful SQL session; HTTP requests use fresh lightweight sessions over shared
  * server state and a persistent pool of bounded streaming workers. `/play` connects each
  * browser tab to a real native client on its own pseudo-terminal.
@@ -62,7 +62,7 @@ use crate::connections::{ConnectionGuard, Connections, client_info, unix_seconds
 use crate::dtx_participant::{ParticipantTxHub, reconcile_in_doubt_on_startup};
 use crate::error_line::{KeepLines, OneLine};
 use crate::http::HttpServer;
-use crate::init::{CONFIG_FILE, USERS_EXAMPLE_FILE};
+use crate::init::CONFIG_FILE;
 use crate::log::{Level, Logger, QueryId};
 use crate::metastore::MetastoreHost;
 use crate::playground::PlaygroundManager;
@@ -81,7 +81,7 @@ use crate::replication::{ReplicationService, ReplicationSessionState};
 use crate::runtime::{QueryWorkerPool, ServerRuntime};
 use crate::summary::summary;
 use crate::tls::AsyncServerStream;
-use crate::{CliResult, PRODUCT, VERSION, config, log, system, users};
+use crate::{CliResult, PRODUCT, VERSION, bootstrap, config, log, system};
 use coordinator::{
     ClientInfo, Connection, DistributedTransactionSource, EngineConfig, Error, ErrorCode,
     ErrorQueryContext, NodeSource, QueryCancellation, QueryResult, ServerContext,
@@ -679,7 +679,7 @@ fn listen(
         APPLICATION.information(format_args!("Config file: {}", path.display()));
     } else {
         APPLICATION.information(format_args!(
-            "No {CONFIG_FILE} found; using built-in defaults. Run '{PRODUCT} init' to generate {CONFIG_FILE} and {USERS_EXAMPLE_FILE}."
+            "No {CONFIG_FILE} found; using built-in defaults. Run '{PRODUCT} init' to generate {CONFIG_FILE}."
         ));
     }
     let database = match database {
@@ -698,8 +698,7 @@ fn listen(
     let prometheus_listener = bind_prometheus(prometheus, http_address, native_address)?;
     let prometheus_address = prometheus_listener.as_ref().map(|(_, bound)| *bound);
     let auth_counters = Arc::new(ServerAuthCounters::default());
-    let static_users = users::load(security)?;
-    let static_user_count = static_users.len();
+    let admin_bootstrap = bootstrap::AdminBootstrap::from_env()?;
     let cannot_open =
         |error: Error| error.with_context(format!("cannot open {}", database.display()));
     // The path as given, made absolute but with its symbolic links kept, so the
@@ -733,19 +732,7 @@ fn listen(
     .map_err(cannot_open)?;
     _owner.ensure_system_logs().map_err(cannot_open)?;
     let context = Arc::new(_owner.server_context().map_err(cannot_open)?);
-    context.set_static_access_layer(static_users.into_static_access_layer());
     let access = context.access_store();
-    if access.is_anonymous_mode() {
-        APPLICATION.warning(format_args!(
-            "Authentication: disabled (no users configured); connections run as 'default' without a password."
-        ));
-    } else {
-        let total_users = access.snapshot().users.len();
-        let sql_users = total_users.saturating_sub(static_user_count);
-        APPLICATION.information(format_args!(
-            "Authentication: {total_users} user(s) loaded ({static_user_count} static, {sql_users} SQL-managed)"
-        ));
-    }
     if prometheus_listener.is_some() {
         context.enable_metrics();
     }
@@ -871,6 +858,34 @@ fn listen(
         None
     };
     dtx_hub.set_metastore(metastore.clone());
+    if let Some(admin_cfg) = admin_bootstrap {
+        if let Some(host) = &metastore {
+            host.apply_or_schedule_admin_bootstrap(admin_cfg)?;
+        } else {
+            match admin_cfg.apply_standalone(&access)? {
+                bootstrap::BootstrapOutcome::Bootstrapped(user) => {
+                    APPLICATION.information(format_args!(
+                        "Authentication: bootstrapped initial SQL admin '{user}' from environment"
+                    ));
+                }
+                bootstrap::BootstrapOutcome::IgnoredUsersExist => {
+                    APPLICATION.information(format_args!(
+                        "Authentication: ignoring COORDINATORDB_ADMIN_* bootstrap variables because users already exist"
+                    ));
+                }
+            }
+        }
+    }
+    if access.is_anonymous_mode() {
+        APPLICATION.warning(format_args!(
+            "Authentication: disabled (no users configured); connections run as 'default' without a password."
+        ));
+    } else {
+        let total_users = access.snapshot().users.len();
+        APPLICATION.information(format_args!(
+            "Authentication: {total_users} SQL user(s) loaded"
+        ));
+    }
     let deferred_in_doubt =
         reconcile_in_doubt_on_startup(&context, metastore.as_deref()).map_err(cannot_open)?;
     dtx_hub.add_deferred_startup_in_doubt(deferred_in_doubt);

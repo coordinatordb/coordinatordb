@@ -35,7 +35,7 @@ curl -s -X POST "http://127.0.0.1:24702/?database=default" \
   -d "BEGIN; INSERT INTO events VALUES (1, 'signup'); COMMIT;"
 ```
 
-If `users.xml` is configured, add `-u username:password` (HTTP Basic Auth) to every request except `/ping`.
+When SQL RBAC authentication is enabled, add `-u username:password` (HTTP Basic Auth) to every request except `/ping`.
 
 ## Run Batch Queries with the CLI
 

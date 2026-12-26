@@ -1,14 +1,13 @@
 /*!
  * End-to-end integration tests for the dedicated Prometheus `/metrics` HTTP exporter:
  * disabled-by-default behavior, independence from `<http>`, custom `<path>`, HTTP method
- * and 404/405 handling, Basic Auth with admin and `<system>true</system>` roles, live query
+ * and 404/405 handling, Basic Auth with `ADMIN` and `SYSTEM` privileges, live query
  * / error / histogram / transaction / cache / disk / async_insert / spill metrics (with
  * `query_log` disabled and enabled), and `<include_tables>` toggling.
  */
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -50,13 +49,10 @@ struct PromServerInstance {
 }
 
 impl PromServerInstance {
-    fn start(tag: &str, http_enabled: bool, extra_xml: &str, users_xml: Option<&str>) -> Self {
+    fn start(tag: &str, http_enabled: bool, extra_xml: &str, env: &[(&str, &str)]) -> Self {
         let dir = temp_directory(tag);
         let data_dir = dir.join("data");
         std::fs::create_dir_all(&data_dir).unwrap();
-        if let Some(users_content) = users_xml {
-            std::fs::write(dir.join("users.xml"), users_content).unwrap();
-        }
         let http_section = if http_enabled {
             "<http><enabled>true</enabled><host>127.0.0.1</host><port>0</port></http>"
         } else {
@@ -74,14 +70,17 @@ impl PromServerInstance {
         );
         std::fs::write(&config_path, config_xml).unwrap();
 
-        let mut child = Command::new(BINARY)
+        let mut command = Command::new(BINARY);
+        command
             .arg("serve")
             .arg("--config")
             .arg(&config_path)
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn coordinatordb serve");
+            .stderr(Stdio::piped());
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        let mut child = command.spawn().expect("spawn coordinatordb serve");
 
         let stderr = child.stderr.take().unwrap();
         let (tx, rx) = mpsc::channel::<String>();
@@ -168,6 +167,26 @@ impl PromServerInstance {
         assert!(
             out.status.success(),
             "TCP query failed: `{sql}`\nstderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    fn query_tcp_as_ok(&self, user: &str, password: &str, sql: &str) -> String {
+        let url = format!(
+            "coordinatordb://{user}:{password}@{}/default",
+            self.tcp_addr
+        );
+        let out = Command::new(BINARY)
+            .arg("--tcp")
+            .arg(url)
+            .arg("--query")
+            .arg(sql)
+            .output()
+            .expect("run coordinatordb --query");
+        assert!(
+            out.status.success(),
+            "TCP query as {user} failed: `{sql}`\nstderr: {}",
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
@@ -264,10 +283,6 @@ fn decode_chunked(mut input: &str) -> String {
     out
 }
 
-fn sha256_hex(password: &str) -> String {
-    format!("{:x}", Sha256::digest(password.as_bytes()))
-}
-
 fn parse_metric_samples(body: &str) -> HashMap<String, f64> {
     let mut out = HashMap::new();
     let mut seen_help = HashSet::new();
@@ -300,7 +315,7 @@ fn parse_metric_samples(body: &str) -> HashMap<String, f64> {
 
 #[test]
 fn prometheus_is_disabled_by_default() {
-    let srv = PromServerInstance::start("disabled", false, "", None);
+    let srv = PromServerInstance::start("disabled", false, "", &[]);
     assert!(srv.prom_addr.is_none());
     assert!(
         !srv.startup_logs
@@ -322,7 +337,7 @@ fn prometheus_runs_independently_of_http_and_enforces_path_and_methods() {
              <path>/custom/prom</path>\n\
            </prometheus>\n\
          </metrics>",
-        None,
+        &[],
     );
     assert!(srv.http_addr.is_none(), "HTTP should be disabled");
     let prom_addr = srv.prom_addr.expect("Prometheus listener should bind");
@@ -363,22 +378,6 @@ fn prometheus_runs_independently_of_http_and_enforces_path_and_methods() {
 
 #[test]
 fn prometheus_require_auth_enforces_basic_auth_and_system_or_admin_privilege() {
-    let admin_hash = sha256_hex("admin-pass");
-    let ops_hash = sha256_hex("ops-pass");
-    let reader_hash = sha256_hex("reader-pass");
-    let users_xml = format!(
-        "<coordinator>\n\
-           <roles>\n\
-             <role><name>sys_ops</name><system>true</system></role>\n\
-             <role><name>reader_role</name><select><table>default.*</table></select></role>\n\
-           </roles>\n\
-           <users>\n\
-             <user><name>admin</name><password_sha256>{admin_hash}</password_sha256><admin>true</admin></user>\n\
-             <user><name>ops</name><password_sha256>{ops_hash}</password_sha256><roles><role>sys_ops</role></roles></user>\n\
-             <user><name>reader</name><password_sha256>{reader_hash}</password_sha256><roles><role>reader_role</role></roles></user>\n\
-           </users>\n\
-         </coordinator>\n"
-    );
     let srv = PromServerInstance::start(
         "auth",
         false,
@@ -390,7 +389,22 @@ fn prometheus_require_auth_enforces_basic_auth_and_system_or_admin_privilege() {
              <require_auth>true</require_auth>\n\
            </prometheus>\n\
          </metrics>",
-        Some(&users_xml),
+        &[
+            ("COORDINATORDB_ADMIN_USER", "admin"),
+            ("COORDINATORDB_ADMIN_PASSWORD", "admin-pass"),
+        ],
+    );
+    srv.query_tcp_as_ok(
+        "admin",
+        "admin-pass",
+        "CREATE ROLE sys_ops; \
+         GRANT SYSTEM ON *.* TO sys_ops; \
+         CREATE USER ops WITH PASSWORD 'ops-pass'; \
+         GRANT sys_ops TO ops; \
+         CREATE ROLE reader_role; \
+         GRANT SELECT ON default.* TO reader_role; \
+         CREATE USER reader WITH PASSWORD 'reader-pass'; \
+         GRANT reader_role TO reader",
     );
     let prom_addr = srv.prom_addr.expect("Prometheus listener should bind");
 
@@ -406,7 +420,7 @@ fn prometheus_require_auth_enforces_basic_auth_and_system_or_admin_privilege() {
     let bad_pass = raw_http_request(prom_addr, "GET", "/metrics", Some(("admin", "wrong")), None);
     assert_eq!(bad_pass.status, 401);
 
-    // 3. Regular user without <system>true</system> -> 403.
+    // 3. Regular user without SYSTEM privilege -> 403.
     let forbidden = raw_http_request(
         prom_addr,
         "GET",
@@ -416,7 +430,7 @@ fn prometheus_require_auth_enforces_basic_auth_and_system_or_admin_privilege() {
     );
     assert_eq!(forbidden.status, 403);
 
-    // 4. User with <system>true</system> -> 200.
+    // 4. User with SYSTEM privilege -> 200.
     let ops_ok = raw_http_request(
         prom_addr,
         "GET",
@@ -464,7 +478,7 @@ fn prometheus_tracks_queries_errors_transactions_async_insert_spill_and_include_
                </prometheus>\n\
              </metrics>"
         );
-        let srv = PromServerInstance::start(tag, true, &extra, None);
+        let srv = PromServerInstance::start(tag, true, &extra, &[]);
         let prom_addr = srv.prom_addr.expect("Prometheus listener should bind");
         let http_addr = srv.http_addr.expect("HTTP listener should bind");
 

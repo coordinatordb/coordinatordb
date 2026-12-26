@@ -16,7 +16,7 @@ CoordinatorDB serves an embedded web SQL console at `http://127.0.0.1:24702/play
 - **Visual Plan Explorer**: inspect interactive execution trees from `EXPLAIN (ANALYZE, FORMAT JSON)` and `EXPLAIN (FORMAT JSON)` directly in the browser, with hotspot highlighting, row misestimate indicators, storage I/O details, and distributed stage skew breakdowns.
 - **File import**: upload CSV, TSV, JSON Lines, Parquet, Arrow, MessagePack, or NumPy files to infer schemas and create CoordinatorDB tables automatically.
 - **Session reconnect**: idle sessions persist for **30 minutes** and retain up to **4 MiB** of terminal output replay across page reloads.
-- **Authentication**: when `users.xml` defines users, `/play`, its static assets, `POST`/`DELETE /play/session`, and `/play/files*` require HTTP Basic Auth. The WebSocket endpoint (`GET /play/session/{id}/terminal`) authenticates via the `HttpOnly; SameSite=Strict` `coordinatordb_playground` session cookie issued on session creation.
+- **Authentication**: when authentication is enabled (at least one SQL user exists), `/play`, its static assets, `POST`/`DELETE /play/session`, and `/play/files*` require HTTP Basic Auth. The WebSocket endpoint (`GET /play/session/{id}/terminal`) authenticates via the `HttpOnly; SameSite=Strict` `coordinatordb_playground` session cookie issued on session creation.
 
 ## Visual Plan Explorer
 

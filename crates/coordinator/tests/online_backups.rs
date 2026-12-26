@@ -1463,7 +1463,7 @@ fn rbac_backup_restore_privileges_and_system_backups_user_isolation() {
     .unwrap_err();
     assert_eq!(err.error_code(), ErrorCode::AccessDenied);
 
-    // Scoped user `alice` has `<backup>` and `<restore>` on `app.*` ONLY.
+    // Scoped user `alice` has `BACKUP` and `RESTORE` privileges on `app.*` ONLY.
     let alice_bk = bk_root.join("alice_bk");
     run_as(
         &mut db,

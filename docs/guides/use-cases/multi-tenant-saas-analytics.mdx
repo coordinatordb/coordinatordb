@@ -137,7 +137,7 @@ curl -sS -u dashboard_ro:your-password \
   'http://127.0.0.1:24702/?param_tenant=10&query=SELECT+day%2C+sum(event_count)+AS+events%2C+uniqMerge(active_users)+AS+dau+FROM+tenant_daily_stats+WHERE+tenant_id+%3D+%7Btenant%3AUInt32%7D+GROUP+BY+day+ORDER+BY+day+FORMAT+json_lines'
 ```
 
-Use a dedicated read-only RBAC user (`dashboard_ro`) in `users.xml`, and enforce `<limits><max_query_time_sec>` in `config.xml` alongside per-query `SETTINGS max_query_memory = ...` so one heavy customer export cannot impact other tenants.
+Use a dedicated read-only SQL RBAC user (`dashboard_ro`), and enforce `<limits><max_query_time_sec>` in `config.xml` alongside per-query `SETTINGS max_query_memory = ...` so one heavy customer export cannot impact other tenants.
 
 ## See Also
 

@@ -1,5 +1,5 @@
 /*!
- * `system.roles`: configured SQL and `users.xml` roles.
+ * `system.roles`: configured SQL RBAC roles.
  */
 
 use coordinator_types::{Result, Row};
@@ -15,14 +15,7 @@ use crate::values::string;
 const ROLE_NAME: usize = 0;
 
 /** The columns of `system.roles`, in schema order. */
-const COLUMNS: &[SystemColumn] = &[
-    SystemColumn::new("role_name", "String", "Role name."),
-    SystemColumn::new(
-        "source",
-        "LowCardinality(String)",
-        "Origin of the role entry: 'sql' or 'config'.",
-    ),
-];
+const COLUMNS: &[SystemColumn] = &[SystemColumn::new("role_name", "String", "Role name.")];
 
 /** `system.roles`. */
 pub(crate) struct Roles;
@@ -37,7 +30,7 @@ impl SystemTable for Roles {
     }
 
     fn comment(&self) -> &'static str {
-        "Contains SQL-managed and static configuration roles."
+        "Contains SQL-managed roles."
     }
 
     fn columns(&self) -> &'static [SystemColumn] {
@@ -78,7 +71,6 @@ impl SystemTable for Roles {
 
 fn row(info: &SystemRole, need: &Need) -> Row {
     let mut row = Cells::new(need);
-    row.put(|| string(&info.role_name))
-        .put(|| string(&info.source));
+    row.put(|| string(&info.role_name));
     row.finish()
 }

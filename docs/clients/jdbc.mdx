@@ -45,7 +45,7 @@ jdbc:coordinatordb:https://host[:port][/database][?key=value&...]
 
 - `jdbc:coordinatordb://` and `jdbc:coordinatordb:http://` default to port `24702` and database `default`.
 - `jdbc:coordinatordb:https://` turns on HTTPS and defaults to port `443`.
-- When `users.xml` is enabled on the server, pass your username and password either as arguments to `DriverManager.getConnection(url, user, password)` or in a `Properties` object.
+- When authentication is enabled on the server (at least one SQL user exists), pass your username and password either as arguments to `DriverManager.getConnection(url, user, password)` or in a `Properties` object.
 
 ### Connection Properties
 
@@ -53,7 +53,7 @@ Pass options in the URL query string (for example `?readOnly=true&socketTimeout=
 
 | Property | Default | Description |
 | --- | --- | --- |
-| `user` | *(empty)* | Username for HTTP Basic authentication (`users.xml`). |
+| `user` | *(empty)* | Username for HTTP Basic authentication (SQL RBAC). |
 | `password` | *(empty)* | Password for HTTP Basic authentication. |
 | `database` | `default` | Target database (overrides the database in the URL path). |
 | `ssl` | `false` (`true` for `https://`) | Use HTTPS instead of HTTP. |

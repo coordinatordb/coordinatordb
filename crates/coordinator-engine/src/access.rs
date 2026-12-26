@@ -51,7 +51,6 @@ impl AccessSource for AccessStoreSystemSource {
                 .map(|u| {
                     vec![SystemUser {
                         user_name: u.name.clone(),
-                        source: u.source.as_str().to_owned(),
                         is_admin: u.is_admin,
                         is_enabled: u.is_enabled,
                         valid_until_ms: u.valid_until_ms,
@@ -64,7 +63,6 @@ impl AccessSource for AccessStoreSystemSource {
                 .values()
                 .map(|u| SystemUser {
                     user_name: u.name.clone(),
-                    source: u.source.as_str().to_owned(),
                     is_admin: u.is_admin,
                     is_enabled: u.is_enabled,
                     valid_until_ms: u.valid_until_ms,
@@ -84,7 +82,6 @@ impl AccessSource for AccessStoreSystemSource {
                     .filter(|r| visible.contains(&r.name))
                     .map(|r| SystemRole {
                         role_name: r.name.clone(),
-                        source: r.source.as_str().to_owned(),
                     })
                     .collect()
             }
@@ -93,7 +90,6 @@ impl AccessSource for AccessStoreSystemSource {
                 .values()
                 .map(|r| SystemRole {
                     role_name: r.name.clone(),
-                    source: r.source.as_str().to_owned(),
                 })
                 .collect(),
         }
@@ -111,12 +107,11 @@ impl AccessSource for AccessStoreSystemSource {
                 }
                 _ => true,
             })
-            .map(|(k, &(with_admin_option, source))| SystemRoleGrant {
+            .map(|(k, &with_admin_option)| SystemRoleGrant {
                 grantee_name: k.grantee_name.clone(),
                 grantee_kind: k.grantee_kind.as_str().to_owned(),
                 role_name: k.role_name.clone(),
                 with_admin_option,
-                source: source.as_str().to_owned(),
             })
             .collect()
     }
@@ -133,7 +128,7 @@ impl AccessSource for AccessStoreSystemSource {
                 }
                 _ => true,
             })
-            .map(|(k, &(with_grant_option, source))| SystemGrant {
+            .map(|(k, &with_grant_option)| SystemGrant {
                 grantee_name: k.grantee_name.clone(),
                 grantee_kind: k.grantee_kind.as_str().to_owned(),
                 privilege: k.privilege.as_str().to_owned(),
@@ -141,7 +136,6 @@ impl AccessSource for AccessStoreSystemSource {
                 database_name: k.target.database_str().to_owned(),
                 object_name: k.target.object_str().to_owned(),
                 with_grant_option,
-                source: source.as_str().to_owned(),
             })
             .collect()
     }
@@ -655,7 +649,6 @@ impl SqlEngine {
             .map(|u| {
                 vec![
                     Value::string(&u.name),
-                    Value::string(u.source.as_str()),
                     Value::UInt64(u64::from(u.is_admin)),
                     Value::UInt64(u64::from(u.is_enabled)),
                     match u.valid_until_ms {
@@ -669,14 +662,12 @@ impl SqlEngine {
         Ok(Some(QueryResult {
             columns: vec![
                 "user_name".to_owned(),
-                "source".to_owned(),
                 "is_admin".to_owned(),
                 "is_enabled".to_owned(),
                 "valid_until".to_owned(),
                 "auth_type".to_owned(),
             ],
             types: vec![
-                DataType::String,
                 DataType::String,
                 DataType::Bool,
                 DataType::Bool,
@@ -693,11 +684,11 @@ impl SqlEngine {
         let rows = snap
             .roles
             .values()
-            .map(|r| vec![Value::string(&r.name), Value::string(r.source.as_str())])
+            .map(|r| vec![Value::string(&r.name)])
             .collect();
         Ok(Some(QueryResult {
-            columns: vec!["role_name".to_owned(), "source".to_owned()],
-            types: vec![DataType::String, DataType::String],
+            columns: vec!["role_name".to_owned()],
+            types: vec![DataType::String],
             rows,
         }))
     }

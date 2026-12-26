@@ -81,7 +81,7 @@ In batch mode the first error stops execution and gives a nonzero exit status.
 Serve listens on native TCP at 127.0.0.1:24700 and HTTP at 127.0.0.1:24702 by default.
 --addr overrides only native TCP; <http> in the XML configures HTTP independently.
 HTTP SQL is at / and Playground is at /play. Run 'coordinatordb init' to generate
-config.xml and users.xml.example.";
+config.xml.";
 
 /** Options shared by batch and interactive query processing. */
 #[derive(Debug, Default)]

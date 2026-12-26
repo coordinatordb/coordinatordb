@@ -47,21 +47,23 @@ coordinatordb --tcp 'coordinatordb://default@127.0.0.1:24700/default' --query "S
 
 ## Custom Configuration
 
-Before exposing port `24700` beyond `127.0.0.1`, mount `config.xml` and `users.xml` read-only (see [Security](../../operations/security/overview.mdx)):
+Before exposing port `24700` beyond `127.0.0.1`, mount `config.xml` read-only and bootstrap an initial administrator via `COORDINATORDB_ADMIN_USER` and `COORDINATORDB_ADMIN_PASSWORD_FILE` (or `COORDINATORDB_ADMIN_PASSWORD`; see [Security](../../operations/security/overview.mdx)):
 
 ```bash
 docker run -d \
   --name coordinatordb \
   -p 24700:24700 \
+  -e COORDINATORDB_ADMIN_USER=admin \
+  -e COORDINATORDB_ADMIN_PASSWORD_FILE=/run/secrets/admin_password \
   -v coordinatordb-data:/var/lib/coordinatordb \
   -v "$(pwd)/config.xml:/etc/coordinatordb/config.xml:ro" \
-  -v "$(pwd)/users.xml:/etc/coordinatordb/users.xml:ro" \
+  -v "$(pwd)/admin_password:/run/secrets/admin_password:ro" \
   coordinatordb/coordinatordb:latest
 ```
 
 ## Image Details
 
-- **Tags**: `:latest` (newest stable), `:<major>.<minor>` (for example `:0.1`), or exact versions (for example `:0.1.39`).
+- **Tags**: `:latest` (newest stable), `:<major>.<minor>` (for example `:0.1`), or exact versions (for example `:0.1.40`).
 - **Runtime**: distroless Wolfi/glibc base (`cgr.dev/chainguard/glibc-dynamic`, non-root `10001:10001`) with CA certificates, a built-in `coordinatordb ping` health check, and no shell or `curl`. Run `docker exec -it coordinatordb coordinatordb client` or `docker exec coordinatordb coordinatordb ping` directly instead of `sh`.
 - **Data volume**: `.cdb` containers and metadata persist in `/var/lib/coordinatordb/data` inside the `/var/lib/coordinatordb` volume.
 - **Ports**: native TCP/TLS listens on `0.0.0.0:24700`. The HTTP SQL API and Playground (`:24702`) bind to loopback inside the container — place an HTTPS reverse proxy sidecar in front (see [Reverse Proxy](../../server/reverse-proxy.mdx)), or use `--network host` on Linux.

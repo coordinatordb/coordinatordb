@@ -24,7 +24,7 @@ pub enum NodeAuth {
     Anonymous,
     /** Authenticate using the target server's personal `<self><secret>` key. */
     Secret(String),
-    /** Authenticate using an explicit `users.xml` username and optional password. */
+    /** Authenticate using an explicit SQL RBAC username and optional password. */
     UserPassword {
         user: String,
         password: Option<String>,
