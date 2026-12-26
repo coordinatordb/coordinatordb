@@ -2,7 +2,7 @@
 
 # Stage 1: Build the embedded Playground frontend assets so the Rust binary
 # always bundles up-to-date UI files (mirroring ./scripts/build.sh).
-FROM node:22-slim AS frontend
+FROM node:24-slim AS frontend
 
 WORKDIR /src/crates/coordinator-playground/web
 
@@ -14,7 +14,7 @@ RUN npm run build
 
 # Stage 2: Compile the release coordinatordb binary and stage runtime directories.
 # Uses Debian Trixie (GCC 14) so ARM64 NEON intrinsics in numkong compile cleanly.
-FROM rust:1-trixie AS builder
+FROM rust:1.98.1-trixie AS builder
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends cmake pkg-config \

@@ -37,7 +37,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo deny check
 ```
 
-Workspace-wide Rust and Clippy lints are configured under `[workspace.lints]` in the root `Cargo.toml` and inherited by every crate. Editor formatting defaults live in `.editorconfig`. Pull requests and pushes to `main` automatically run formatting, Clippy, workspace tests, `cargo-deny`, and Playground builds via `.github/workflows/ci.yml`.
+Workspace-wide Rust and Clippy lints are configured under `[workspace.lints]` in the root `Cargo.toml` and inherited by every crate. Editor formatting defaults live in `.editorconfig`. Pull requests and pushes to `main` automatically run formatting, Clippy, Linux x86_64 and ARM64 workspace tests, `cargo-deny`, Playground `npm audit` and asset freshness checks, and Docker image build verification via `.github/workflows/ci.yml`.
 
 To install the repository pre-commit hooks:
 
