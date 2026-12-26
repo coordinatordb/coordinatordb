@@ -211,10 +211,18 @@ fn statement_writes_state(statement: &Statement) -> bool {
             | Statement::Drop(_)
             | Statement::RenameTable { .. }
             | Statement::Restore(_)
+            | Statement::CreateUser(_)
+            | Statement::AlterUser(_)
+            | Statement::DropUser(_)
+            | Statement::CreateRole(_)
+            | Statement::AlterRole(_)
+            | Statement::DropRole(_)
+            | Statement::Grant(_)
+            | Statement::Revoke(_)
     )
 }
 
-/** Whether `statement` is a maintenance command forbidden inside an explicit transaction. */
+/** Whether `statement` is a maintenance or cluster-wide RBAC command forbidden inside an explicit transaction. */
 fn is_forbidden_in_tx(statement: &Statement) -> bool {
     match statement {
         Statement::Optimize { .. }
@@ -222,7 +230,15 @@ fn is_forbidden_in_tx(statement: &Statement) -> bool {
         | Statement::KillMutation { .. }
         | Statement::Backup(_)
         | Statement::Restore(_)
-        | Statement::KillBackup { .. } => true,
+        | Statement::KillBackup { .. }
+        | Statement::CreateUser(_)
+        | Statement::AlterUser(_)
+        | Statement::DropUser(_)
+        | Statement::CreateRole(_)
+        | Statement::AlterRole(_)
+        | Statement::DropRole(_)
+        | Statement::Grant(_)
+        | Statement::Revoke(_) => true,
         Statement::AlterTable(alter) => alter.commands.iter().any(|cmd| {
             cmd.is_partition_command()
                 || matches!(

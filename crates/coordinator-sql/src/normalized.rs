@@ -111,18 +111,33 @@ pub fn query_kind(statement: &Statement) -> &'static str {
         | Statement::CreateFunction(_)
         | Statement::CreateSequence(_)
         | Statement::CreateTrigger(_)
-        | Statement::CreateProcedure(_) => "Create",
+        | Statement::CreateProcedure(_)
+        | Statement::CreateUser(_)
+        | Statement::CreateRole(_) => "Create",
         Statement::Call(_) => "Call",
         Statement::Do(_) => "Do",
         Statement::RefreshMaterializedView(_) => "Refresh",
-        Statement::DropDatabase(_) | Statement::Drop(_) => "Drop",
+        Statement::DropDatabase(_)
+        | Statement::Drop(_)
+        | Statement::DropUser(_)
+        | Statement::DropRole(_) => "Drop",
         Statement::RenameTable { .. } => "Rename",
-        Statement::AlterTable(_) | Statement::AlterSequence(_) => "Alter",
+        Statement::AlterTable(_)
+        | Statement::AlterSequence(_)
+        | Statement::AlterUser(_)
+        | Statement::AlterRole(_) => "Alter",
+        Statement::Grant(_) => "Grant",
+        Statement::Revoke(_) => "Revoke",
         Statement::Optimize { .. } => "Optimize",
         Statement::System { .. } => "System",
-        Statement::Set(_) => "Set",
+        Statement::Set(_) | Statement::SetRole(_) => "Set",
         Statement::UseDatabase(_) => "Use",
-        Statement::ShowTables(_) | Statement::ShowDatabases(_) | Statement::ShowCreate(_) => "Show",
+        Statement::ShowTables(_)
+        | Statement::ShowDatabases(_)
+        | Statement::ShowCreate(_)
+        | Statement::ShowUsers
+        | Statement::ShowRoles
+        | Statement::ShowGrants { .. } => "Show",
         Statement::Describe(_) => "Describe",
         Statement::Exists(_) => "Exists",
         Statement::Explain { .. } => "Explain",
@@ -236,6 +251,18 @@ mod tests {
             ("EXECUTE q(1)", "Execute"),
             ("DEALLOCATE q", "Deallocate"),
             ("DEALLOCATE ALL", "Deallocate"),
+            ("CREATE USER alice WITH PASSWORD 'pw'", "Create"),
+            ("ALTER USER alice ENABLE", "Alter"),
+            ("DROP USER alice", "Drop"),
+            ("CREATE ROLE analyst", "Create"),
+            ("ALTER ROLE analyst RENAME TO analyst2", "Alter"),
+            ("DROP ROLE analyst2", "Drop"),
+            ("GRANT SELECT ON *.* TO analyst", "Grant"),
+            ("REVOKE SELECT ON *.* FROM analyst", "Revoke"),
+            ("SET ROLE ALL", "Set"),
+            ("SHOW USERS", "Show"),
+            ("SHOW ROLES", "Show"),
+            ("SHOW GRANTS", "Show"),
         ] {
             let ast = crate::parse(sql).unwrap();
             assert_eq!(query_kind(&ast.statements[0]), kind, "{sql}");

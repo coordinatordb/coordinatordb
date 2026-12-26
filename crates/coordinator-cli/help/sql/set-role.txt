@@ -1,0 +1,20 @@
+name: SET ROLE
+summary: select active roles for the current session
+see-also: CREATE ROLE, GRANT, REVOKE, SHOW
+
+SYNOPSIS
+       SET ROLE ALL
+       SET ROLE DEFAULT
+       SET ROLE NONE
+       SET ROLE role [, ...]
+
+DESCRIPTION
+       Controls which granted roles are active in the current session.
+       ALL and DEFAULT activate all granted roles; NONE deactivates all
+       roles so only direct user grants apply. Use current_roles() to
+       inspect the active role list.
+
+EXAMPLES
+       CREATE ROLE reader;
+       SET ROLE ALL;
+       SET ROLE NONE;

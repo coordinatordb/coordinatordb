@@ -54,6 +54,7 @@ mod ddl;
 mod expr;
 mod proc;
 mod query;
+mod rbac;
 
 pub use backup::{format_backup, format_backup_destination, format_restore};
 pub use ddl::{
@@ -63,6 +64,10 @@ pub use ddl::{
     format_storage_clause,
 };
 pub use proc::{can_format_proc_embedded_sql, format_call, format_create_procedure, format_do};
+pub use rbac::{
+    format_alter_role, format_alter_user, format_create_role, format_create_user, format_drop_role,
+    format_drop_user, format_grant, format_revoke, format_set_role,
+};
 
 use coordinator_types::{DataType, TextStyle, Value, write_quoted, write_text};
 
@@ -185,6 +190,18 @@ pub fn format_statement(stmt: &Statement, layout: Layout) -> Option<String> {
         Statement::Backup(backup) => w.backup_stmt(backup),
         Statement::Restore(restore) => w.restore_stmt(restore),
         Statement::KillBackup { id } => w.kill_backup_stmt(id),
+        Statement::CreateUser(stmt) => w.create_user_stmt(stmt),
+        Statement::AlterUser(stmt) => w.alter_user_stmt(stmt),
+        Statement::DropUser(stmt) => w.drop_user_stmt(stmt),
+        Statement::CreateRole(stmt) => w.create_role_stmt(stmt),
+        Statement::AlterRole(stmt) => w.alter_role_stmt(stmt),
+        Statement::DropRole(stmt) => w.drop_role_stmt(stmt),
+        Statement::Grant(stmt) => w.grant_stmt(stmt),
+        Statement::Revoke(stmt) => w.revoke_stmt(stmt),
+        Statement::SetRole(stmt) => w.set_role_stmt(stmt),
+        Statement::ShowUsers => w.push("SHOW USERS"),
+        Statement::ShowRoles => w.push("SHOW ROLES"),
+        Statement::ShowGrants { target } => w.show_grants_stmt(target.as_ref()),
         _ => return None,
     }
     Some(w.finish())

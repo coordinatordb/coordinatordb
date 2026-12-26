@@ -1188,6 +1188,14 @@ pub const FUNCTION_NAMES: &[FunctionName] = &[
         allow_readonly: false,
     },
     FunctionName {
+        name: "current_roles",
+        kind: FunctionKind::Scalar,
+        case_insensitive: true,
+        alias_to: "",
+        documentation: &DOC_CURRENT_ROLES,
+        allow_readonly: false,
+    },
+    FunctionName {
         name: "current_schema",
         kind: FunctionKind::Scalar,
         case_insensitive: true,

@@ -1,0 +1,22 @@
+name: CREATE USER
+summary: create a SQL-managed user account
+see-also: CREATE ROLE, GRANT, REVOKE, SHOW
+
+SYNOPSIS
+       CREATE USER [IF NOT EXISTS] name
+              [WITH PASSWORD 'password' | WITH PASSWORD HASH 'argon2id']
+              [VALID UNTIL 'timestamp']
+              [ENABLE | DISABLE]
+              [ADMIN]
+
+DESCRIPTION
+       Creates a SQL-managed user stored with a salted Argon2id password
+       hash. Plaintext passwords are redacted from query logs and never
+       replicated in plaintext. Use ALTER USER to change passwords, status,
+       expiration, or rename, and DROP USER to remove an account.
+
+EXAMPLES
+       CREATE USER default WITH PASSWORD 'change_me' ADMIN;
+       CREATE USER alice WITH PASSWORD 'secret';
+       ALTER USER alice DISABLE;
+       DROP USER IF EXISTS alice;

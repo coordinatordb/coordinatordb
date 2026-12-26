@@ -198,6 +198,13 @@ impl LocalExecutor for ConnectionLocalExecutor<'_> {
         self.db.authorize_statement(statement)
     }
 
+    fn prepare_access_mutation(
+        &self,
+        statement: &coordinator_sql::Statement,
+    ) -> Result<coordinator::AccessMutation, Error> {
+        self.db.prepare_access_mutation(statement)
+    }
+
     fn query_local(&mut self, sql: &str, settings: &[Setting]) -> Result<QueryResult, Error> {
         self.db.query_with_settings(sql, settings)
     }
@@ -536,6 +543,17 @@ impl LocalExecutor for OwnedConnectionLocalExecutor {
 
     fn table_def(&self, db: &str, name: &str) -> Option<TableDef> {
         self.db.table_def(db, name)
+    }
+
+    fn authorize_statement(&self, statement: &coordinator_sql::Statement) -> Result<(), Error> {
+        self.db.authorize_statement(statement)
+    }
+
+    fn prepare_access_mutation(
+        &self,
+        statement: &coordinator_sql::Statement,
+    ) -> Result<coordinator::AccessMutation, Error> {
+        self.db.prepare_access_mutation(statement)
     }
 
     fn query_local(&mut self, sql: &str, settings: &[Setting]) -> Result<QueryResult, Error> {

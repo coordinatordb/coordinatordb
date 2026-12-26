@@ -43,6 +43,10 @@ impl FnContext for EvalCtx<'_> {
         self.rt.user()
     }
 
+    fn current_roles(&self) -> &[String] {
+        self.rt.current_roles()
+    }
+
     fn uptime_seconds(&self) -> u64 {
         self.rt.uptime_seconds()
     }

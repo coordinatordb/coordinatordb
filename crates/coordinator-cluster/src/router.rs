@@ -48,6 +48,12 @@ pub(crate) enum RoutePlan {
         /** Optional `(db, table)` created by this statement to warm peer schema caches. */
         created_table: Option<(String, String)>,
     },
+    /**
+     * Mutating SQL RBAC statement (`CREATE/ALTER/DROP USER|ROLE`, `GRANT`, `REVOKE`):
+     * authorize and pre-hash passwords locally, then replicate linearizably through Raft
+     * metastore (or broadcast pre-hashed SQL when metastore is absent).
+     */
+    AccessDdl,
     /** Run on the local node and all configured peers in parallel (skip offline/missing). */
     DmlBroadcast,
     /** Route a whole `INSERT ... VALUES` to one eligible node (`most_free` / `fill_local_first`). */
@@ -224,11 +230,24 @@ fn classify_statement_inner(
         | Statement::ShowTables(_)
         | Statement::ShowDatabases(_)
         | Statement::ShowCreate(_)
+        | Statement::ShowUsers
+        | Statement::ShowRoles
+        | Statement::ShowGrants { .. }
+        | Statement::SetRole(_)
         | Statement::Describe(_)
         | Statement::Exists(_)
         | Statement::KillMutation { .. }
         | Statement::Prepare { .. }
         | Statement::Deallocate { .. } => Ok(RoutePlan::LocalOnly),
+
+        Statement::CreateUser(_)
+        | Statement::AlterUser(_)
+        | Statement::DropUser(_)
+        | Statement::CreateRole(_)
+        | Statement::AlterRole(_)
+        | Statement::DropRole(_)
+        | Statement::Grant(_)
+        | Statement::Revoke(_) => Ok(RoutePlan::AccessDdl),
 
         Statement::KillBackup { id } => Ok(RoutePlan::KillBackup {
             id_expr: id.clone(),
@@ -2674,6 +2693,49 @@ mod tests {
                 |_, _| false,
             )
             .unwrap();
+            assert!(
+                matches!(route, RoutePlan::LocalOnly),
+                "expected LocalOnly for `{sql}`, got {route:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rbac_statements_route_correctly() {
+        for sql in [
+            "CREATE USER alice WITH PASSWORD 'pw'",
+            "ALTER USER alice DISABLE",
+            "DROP USER IF EXISTS alice",
+            "CREATE ROLE analyst",
+            "ALTER ROLE analyst RENAME TO reader",
+            "DROP ROLE IF EXISTS reader",
+            "GRANT SELECT ON default.* TO reader",
+            "REVOKE SELECT ON default.* FROM reader",
+            "GRANT reader TO alice",
+            "REVOKE reader FROM alice",
+        ] {
+            let stmt = parse(sql).unwrap();
+            let route = classify_statement(&stmt.statements[0], "default", |_| false, |_, _| false)
+                .unwrap();
+            assert!(
+                matches!(route, RoutePlan::AccessDdl),
+                "expected AccessDdl for `{sql}`, got {route:?}"
+            );
+        }
+        for sql in [
+            "SET ROLE ALL",
+            "SET ROLE NONE",
+            "SET ROLE reader",
+            "SHOW USERS",
+            "SHOW ROLES",
+            "SHOW GRANTS",
+            "SHOW GRANTS FOR alice",
+            "SHOW CREATE USER alice",
+            "SHOW CREATE ROLE reader",
+        ] {
+            let stmt = parse(sql).unwrap();
+            let route = classify_statement(&stmt.statements[0], "default", |_| false, |_, _| false)
+                .unwrap();
             assert!(
                 matches!(route, RoutePlan::LocalOnly),
                 "expected LocalOnly for `{sql}`, got {route:?}"

@@ -1,4 +1,5 @@
 /*! Atomic metadata catalog and typed table definitions. */
+pub mod access;
 mod alter_columns;
 mod alter_rewrite;
 mod atomic;

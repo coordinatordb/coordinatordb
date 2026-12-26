@@ -698,17 +698,8 @@ fn listen(
     let prometheus_listener = bind_prometheus(prometheus, http_address, native_address)?;
     let prometheus_address = prometheus_listener.as_ref().map(|(_, bound)| *bound);
     let auth_counters = Arc::new(ServerAuthCounters::default());
-    let users = Arc::new(users::load(security)?);
-    if users.is_empty() {
-        APPLICATION.warning(format_args!(
-            "Authentication: disabled (no users configured); connections run as 'default' without a password."
-        ));
-    } else {
-        APPLICATION.information(format_args!(
-            "Authentication: {} user(s) loaded",
-            users.len()
-        ));
-    }
+    let static_users = users::load(security)?;
+    let static_user_count = static_users.len();
     let cannot_open =
         |error: Error| error.with_context(format!("cannot open {}", database.display()));
     // The path as given, made absolute but with its symbolic links kept, so the
@@ -742,6 +733,19 @@ fn listen(
     .map_err(cannot_open)?;
     _owner.ensure_system_logs().map_err(cannot_open)?;
     let context = Arc::new(_owner.server_context().map_err(cannot_open)?);
+    context.set_static_access_layer(static_users.into_static_access_layer());
+    let access = context.access_store();
+    if access.is_anonymous_mode() {
+        APPLICATION.warning(format_args!(
+            "Authentication: disabled (no users configured); connections run as 'default' without a password."
+        ));
+    } else {
+        let total_users = access.snapshot().users.len();
+        let sql_users = total_users.saturating_sub(static_user_count);
+        APPLICATION.information(format_args!(
+            "Authentication: {total_users} user(s) loaded ({static_user_count} static, {sql_users} SQL-managed)"
+        ));
+    }
     if prometheus_listener.is_some() {
         context.enable_metrics();
     }
@@ -876,7 +880,7 @@ fn listen(
     let playground = PlaygroundManager::start(
         listener.local_addr()?,
         &database,
-        !users.is_empty(),
+        Arc::clone(&access),
         native_tls.as_ref().and_then(|_| tls.certificate.clone()),
         http.playground.max_upload_size,
     )?;
@@ -885,7 +889,8 @@ fn listen(
             &runtime.handle(),
             listener,
             Arc::clone(&context),
-            Arc::clone(&users),
+            Arc::clone(&access),
+            metastore.clone(),
             Arc::clone(&connections),
             admission.clone(),
             Arc::clone(&auth_counters),
@@ -903,7 +908,8 @@ fn listen(
             prom_listener,
             Arc::new(PrometheusState {
                 context: Arc::clone(&context),
-                users: Arc::clone(&users),
+                access: Arc::clone(&access),
+                metastore: metastore.clone(),
                 connections: Arc::clone(&connections),
                 admission: admission.clone(),
                 auth_counters: Arc::clone(&auth_counters),
@@ -977,9 +983,9 @@ fn listen(
                 prometheus.path
             ));
         }
-        if prometheus.require_auth && users.is_empty() {
+        if prometheus.require_auth && access.is_anonymous_mode() {
             APPLICATION.warning(format_args!(
-                "Prometheus <require_auth> is enabled, but no users.xml is configured; loopback scrapes use anonymous default access and non-loopback scrapes will be rejected."
+                "Prometheus <require_auth> is enabled, but no users are configured; loopback scrapes use anonymous default access and non-loopback scrapes will be rejected."
             ));
         }
     }
@@ -1045,7 +1051,7 @@ fn listen(
             let admission = admission.clone();
             let auth_counters = Arc::clone(&auth_counters);
             let connections = Arc::clone(&connections);
-            let users = Arc::clone(&users);
+            let access = Arc::clone(&access);
             let playground = Arc::clone(&playground);
             let native_tls = native_tls.clone();
             let nodes = nodes.clone();
@@ -1073,7 +1079,7 @@ fn listen(
                     connection_permit,
                     native_tls,
                     connections,
-                    users,
+                    access,
                     playground,
                     addresses,
                     connected_time,
@@ -1313,7 +1319,7 @@ async fn run_native_connection(
     mut connection_permit: Option<Permit>,
     tls: Option<Arc<rustls::ServerConfig>>,
     connections: Arc<Connections>,
-    users: Arc<users::Users>,
+    access: Arc<coordinator::AccessStore>,
     playground: Arc<PlaygroundManager>,
     addresses: Option<(SocketAddr, SocketAddr)>,
     connected_time: u64,
@@ -1391,7 +1397,7 @@ async fn run_native_connection(
                     &admission.connections,
                     &auth_counters,
                     Arc::clone(&connections),
-                    Arc::clone(&users),
+                    Arc::clone(&access),
                     Arc::clone(&playground),
                     addresses,
                     connected_time,
@@ -1565,6 +1571,33 @@ const _: fn() = || {
  * session's [`Connection`] off the I/O reactor (`spawn_blocking` so handshakes cannot
  * block behind a saturated SQL [`QueryWorkerPool`]).
  */
+/** Unrestricted access policy for authenticated inter-node cluster/replication sessions. */
+struct NodeAllowAllAccess;
+
+impl coordinator::SelectAccess for NodeAllowAllAccess {
+    fn table_allowed(&self, _user: &str, _database: &str, _object: &str) -> bool {
+        true
+    }
+
+    fn dictionary_allowed(&self, _user: &str, _database: &str, _object: &str) -> bool {
+        true
+    }
+
+    fn statement_allowed(
+        &self,
+        _user: &str,
+        _privilege: coordinator::Privilege,
+        _database: &str,
+        _object: &str,
+    ) -> bool {
+        true
+    }
+
+    fn is_unrestricted(&self) -> bool {
+        true
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn greet_async(
     stream: &mut AsyncServerStream,
@@ -1582,7 +1615,7 @@ async fn greet_async(
     connection_counter: &Counter,
     auth_counters: &ServerAuthCounters,
     connections: Arc<Connections>,
-    users: Arc<users::Users>,
+    access: Arc<coordinator::AccessStore>,
     playground: Arc<PlaygroundManager>,
     addresses: Option<(SocketAddr, SocketAddr)>,
     connected_time: u64,
@@ -1623,45 +1656,71 @@ async fn greet_async(
             let local_only = (flags & HELLO_FLAG_LOCAL_ONLY) != 0;
             let is_replication = (flags & HELLO_FLAG_REPLICATION) != 0;
             let is_metastore = (flags & HELLO_FLAG_METASTORE) != 0;
-            let (authentication, authenticated_as_node) =
-                if (local_only || is_replication || is_metastore)
-                    && let Some(expected_hash) = self_secret_hash
-                {
-                    let result = if verify_node_secret(&expected_hash, password) {
-                        Ok(())
-                    } else {
-                        auth_counters.record_node_failure();
-                        Err(Error::new(ErrorCode::AccessDenied, "Invalid node secret"))
-                    };
-                    crate::audit::authentication(
-                        "node",
-                        user,
-                        peer,
-                        result.is_ok(),
-                        result.as_ref().err().map(Error::error_code),
-                    );
-                    (result, true)
+            let (authentication, authenticated_as_node) = if (local_only
+                || is_replication
+                || is_metastore)
+                && let Some(expected_hash) = self_secret_hash
+            {
+                let result = if verify_node_secret(&expected_hash, password) {
+                    Ok(())
                 } else {
-                    let result = users.authenticate(user, password);
-                    if result.is_err() {
-                        auth_counters.record_native_failure();
-                    }
-                    crate::audit::authentication(
-                        "native",
-                        user,
-                        peer,
-                        result.is_ok(),
-                        result.as_ref().err().map(Error::error_code),
-                    );
-                    (result, false)
+                    auth_counters.record_node_failure();
+                    Err(Error::new(ErrorCode::AccessDenied, "Invalid node secret"))
                 };
+                crate::audit::authentication(
+                    "node",
+                    user,
+                    peer,
+                    result.is_ok(),
+                    result.as_ref().err().map(Error::error_code),
+                );
+                (result, true)
+            } else {
+                let access_for_auth = Arc::clone(&access);
+                let user_owned = user.to_owned();
+                let pass_owned = password.to_owned();
+                let mut result = tokio::task::spawn_blocking(move || {
+                    access_for_auth.authenticate(&user_owned, &pass_owned)
+                })
+                .await
+                .unwrap_or_else(|_| Err(Error::internal("authentication task failed")));
+                if let Err(ref err) = result
+                    && matches!(
+                        err.error_code(),
+                        ErrorCode::AuthenticationFailed | ErrorCode::AccountDisabled
+                    )
+                    && let Some(ref host) = metastore
+                {
+                    let host_clone = Arc::clone(host);
+                    let access_retry = Arc::clone(&access);
+                    let user_retry = user.to_owned();
+                    let pass_retry = password.to_owned();
+                    result = tokio::task::spawn_blocking(move || {
+                        let _ = host_clone.sync_access_now();
+                        access_retry.authenticate(&user_retry, &pass_retry)
+                    })
+                    .await
+                    .unwrap_or_else(|_| Err(Error::internal("authentication retry task failed")));
+                }
+                if result.is_err() {
+                    auth_counters.record_native_failure();
+                }
+                crate::audit::authentication(
+                    "native",
+                    user,
+                    peer,
+                    result.is_ok(),
+                    result.as_ref().err().map(Error::error_code),
+                );
+                (result, false)
+            };
             match authentication {
                 Err(error) => error,
                 Ok(()) => {
                     if (local_only || is_metastore || is_replication)
                         && !authenticated_as_node
-                        && !users.is_empty()
-                        && !users.is_admin(user)
+                        && !access.is_anonymous_mode()
+                        && !access.is_admin(user)
                     {
                         auth_counters.record_native_failure();
                         Error::new(
@@ -1710,9 +1769,10 @@ async fn greet_async(
                             current.to_owned()
                         };
                         let open_ctx = Arc::clone(&context);
-                        let open_users = Arc::clone(&users);
+                        let open_access = Arc::clone(&access);
                         let open_db_path = Arc::clone(&database);
                         let current_for_open = current.clone();
+                        let auth_user = user.to_owned();
                         let opened =
                             tokio::task::spawn_blocking(move || -> Result<Connection, Error> {
                                 let mut db =
@@ -1722,13 +1782,14 @@ async fn greet_async(
                                             open_db_path.display()
                                         ))
                                     })?;
-                                let access: Arc<dyn coordinator::SelectAccess> =
+                                let policy: Arc<dyn coordinator::SelectAccess> =
                                     if authenticated_as_node {
-                                        Arc::new(crate::users::Users::default())
+                                        Arc::new(NodeAllowAllAccess)
                                     } else {
-                                        open_users
+                                        open_access
                                     };
-                                db.reset_for_request(Some(&current_for_open), access)?;
+                                db.reset_for_request(Some(&current_for_open), policy)?;
+                                db.set_user(&auth_user);
                                 Ok(db)
                             })
                             .await

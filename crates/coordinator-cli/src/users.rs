@@ -6,16 +6,22 @@
 
 use crate::CliResult;
 use crate::config::SecurityConfig;
-use coordinator::{Error, ErrorCode, Privilege};
+use coordinator::{
+    Error, ErrorCode, GrantObjectKind, GrantTarget, GranteeKind, Privilege, RESERVED_NODE_USER,
+    StaticAccessLayer,
+};
 use roxmltree::{Document, Node};
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::ErrorKind;
 use std::path::Path;
+#[cfg(test)]
 use subtle::ConstantTimeEq;
 
 /** The dummy hash used to verify an unknown user's password without an early exit. */
+#[cfg(test)]
 const UNKNOWN_USER_HASH: [u8; 32] = [0; 32];
 
 /** Shared usernames, parsed SHA-256 hashes, admin flags, and RBAC role assignments. */
@@ -38,9 +44,12 @@ struct Grants {
     table_databases: BTreeSet<String>,
     dictionaries: BTreeSet<(String, String)>,
     dictionary_databases: BTreeSet<String>,
+    procedures: BTreeSet<(String, String)>,
+    procedure_databases: BTreeSet<String>,
     all: bool,
 }
 
+#[cfg(test)]
 impl Grants {
     fn allows(&self, database: &str, object: &str, dictionary: bool) -> bool {
         if self.all {
@@ -56,19 +65,136 @@ impl Grants {
                 || self
                     .tables
                     .contains(&(database.to_string(), object.to_string()))
+                || self.procedure_databases.contains(database)
+                || self
+                    .procedures
+                    .contains(&(database.to_string(), object.to_string()))
         }
     }
 }
 
 impl Users {
-    /** Whether the configured user set is empty and anonymous access is allowed. */
-    pub(crate) fn is_empty(&self) -> bool {
-        self.hashes.is_empty()
-    }
-
     /** Number of configured user accounts loaded from `users.xml`. */
     pub(crate) fn len(&self) -> usize {
         self.hashes.len()
+    }
+
+    /**
+     * Convert parsed `users.xml` definitions into the read-only startup [`StaticAccessLayer`]
+     * installed on [`coordinator::AccessStore`].
+     */
+    pub(crate) fn into_static_access_layer(self) -> StaticAccessLayer {
+        let mut layer = StaticAccessLayer::default();
+        for (name, hash) in self.hashes {
+            let is_admin = self.admins.contains(&name);
+            layer.insert_sha256_user(name, hash, is_admin);
+        }
+        for (role_name, role) in self.roles {
+            layer.insert_role(role_name.clone());
+            for (privilege, grants) in role.privileges {
+                if grants.all {
+                    layer.insert_grant(
+                        GranteeKind::Role,
+                        role_name.clone(),
+                        privilege,
+                        GrantTarget::global(),
+                        false,
+                    );
+                }
+                for db in grants.table_databases {
+                    layer.insert_grant(
+                        GranteeKind::Role,
+                        role_name.clone(),
+                        privilege,
+                        GrantTarget {
+                            object_kind: GrantObjectKind::Table,
+                            database: Some(db),
+                            object: None,
+                        },
+                        false,
+                    );
+                }
+                for (db, tbl) in grants.tables {
+                    layer.insert_grant(
+                        GranteeKind::Role,
+                        role_name.clone(),
+                        privilege,
+                        GrantTarget {
+                            object_kind: GrantObjectKind::Table,
+                            database: Some(db),
+                            object: Some(tbl),
+                        },
+                        false,
+                    );
+                }
+                for db in grants.dictionary_databases {
+                    layer.insert_grant(
+                        GranteeKind::Role,
+                        role_name.clone(),
+                        privilege,
+                        GrantTarget {
+                            object_kind: GrantObjectKind::Dictionary,
+                            database: Some(db),
+                            object: None,
+                        },
+                        false,
+                    );
+                }
+                for (db, dict) in grants.dictionaries {
+                    layer.insert_grant(
+                        GranteeKind::Role,
+                        role_name.clone(),
+                        privilege,
+                        GrantTarget {
+                            object_kind: GrantObjectKind::Dictionary,
+                            database: Some(db),
+                            object: Some(dict),
+                        },
+                        false,
+                    );
+                }
+                for db in grants.procedure_databases {
+                    layer.insert_grant(
+                        GranteeKind::Role,
+                        role_name.clone(),
+                        privilege,
+                        GrantTarget {
+                            object_kind: GrantObjectKind::Procedure,
+                            database: Some(db),
+                            object: None,
+                        },
+                        false,
+                    );
+                }
+                for (db, proc_name) in grants.procedures {
+                    layer.insert_grant(
+                        GranteeKind::Role,
+                        role_name.clone(),
+                        privilege,
+                        GrantTarget {
+                            object_kind: GrantObjectKind::Procedure,
+                            database: Some(db),
+                            object: Some(proc_name),
+                        },
+                        false,
+                    );
+                }
+            }
+        }
+        for (username, assigned_roles) in self.user_roles {
+            for role_name in assigned_roles {
+                layer.insert_role_grant(GranteeKind::User, username.clone(), role_name, false);
+            }
+        }
+        layer
+    }
+}
+
+#[cfg(test)]
+impl Users {
+    /** Whether the configured user set is empty and anonymous access is allowed. */
+    pub(crate) fn is_empty(&self) -> bool {
+        self.hashes.is_empty()
     }
 
     /**
@@ -107,11 +233,6 @@ impl Users {
                     .is_some_and(|grants| grants.allows(database, object, dictionary))
             })
         })
-    }
-
-    /** Return whether `user` is an explicit administrator (`<admin>true</admin>`). */
-    pub(crate) fn is_admin(&self, user: &str) -> bool {
-        self.admins.contains(user)
     }
 
     /** Return whether `user` is an administrator or holds the `<system>true</system>` privilege. */
@@ -155,10 +276,12 @@ impl Users {
  * Persistent system tables that store cross-user data without row-level user filtering.
  * (`running_queries` and `client_connections` enforce row-level user scoping in `StorageSystem`.)
  */
+#[cfg(test)]
 fn is_private_system_table(object: &str) -> bool {
     matches!(object, "client_history" | "query_log")
 }
 
+#[cfg(test)]
 impl coordinator::SelectAccess for Users {
     fn table_allowed(&self, user: &str, database: &str, object: &str) -> bool {
         if database == "system" {
@@ -329,6 +452,18 @@ fn parse(text: &str, path: &Path) -> CliResult<Users> {
 
         let username =
             username.ok_or_else(|| file.invalid(user, format_args!("<user> requires <name>")))?;
+        if username == RESERVED_NODE_USER {
+            return Err(file.invalid(
+                user,
+                format_args!("user name {RESERVED_NODE_USER} is reserved for cluster auth"),
+            ));
+        }
+        if roles.contains_key(&username) {
+            return Err(file.invalid(
+                user,
+                format_args!("user {username} collides with a role of the same name"),
+            ));
+        }
         if hashes.contains_key(&username) {
             return Err(file.invalid(user, format_args!("user {username} is repeated")));
         }
@@ -439,9 +574,10 @@ fn parse_roles(file: &File<'_, '_>, roles: Node<'_, '_>) -> CliResult<BTreeMap<S
                 "delete" => Privilege::Delete,
                 "create" => Privilege::Create,
                 "drop" => Privilege::Drop,
-                "change" => Privilege::Change,
+                "alter" => Privilege::Alter,
                 "optimize" => Privilege::Optimize,
                 "system" => Privilege::System,
+                "access" => Privilege::Access,
                 "execute" => Privilege::Execute,
                 "backup" => Privilege::Backup,
                 "restore" => Privilege::Restore,
@@ -462,6 +598,12 @@ fn parse_roles(file: &File<'_, '_>, roles: Node<'_, '_>) -> CliResult<BTreeMap<S
 
         let name =
             name.ok_or_else(|| file.invalid(role, format_args!("<role> requires <name>")))?;
+        if name == RESERVED_NODE_USER {
+            return Err(file.invalid(
+                role,
+                format_args!("role name {RESERVED_NODE_USER} is reserved for cluster auth"),
+            ));
+        }
         if result.contains_key(&name) {
             return Err(file.invalid(role, format_args!("role {name} is repeated")));
         }
@@ -476,14 +618,14 @@ fn parse_roles(file: &File<'_, '_>, roles: Node<'_, '_>) -> CliResult<BTreeMap<S
     Ok(result)
 }
 
-/** Read one privilege's grants (`<system>true|false</system>` or table/dictionary targets). */
+/** Read one privilege's grants (`<system>true|false</system>`, `<access>true|false</access>`, or object targets). */
 fn parse_role_grants(
     file: &File<'_, '_>,
     grant: Node<'_, '_>,
     privilege: Privilege,
     role: &str,
 ) -> CliResult<Grants> {
-    if privilege == Privilege::System {
+    if matches!(privilege, Privilege::System | Privilege::Access) {
         let value = file.value(grant)?;
         let allowed = parse_bool(file, grant, value)?;
         return Ok(Grants {
@@ -508,14 +650,20 @@ fn parse_role_grants(
         let mut grants = Grants::default();
         for object in file.elements(grant)? {
             let tag = object.tag_name().name();
-            if tag != "procedure" && tag != "table" {
-                return Err(file.invalid(
-                    object,
-                    format_args!("expected <procedure> or <table> in <execute> for role {role}"),
-                ));
-            }
+            let kind = match tag {
+                "procedure" => GrantObjectKind::Procedure,
+                "table" => GrantObjectKind::Table,
+                _ => {
+                    return Err(file.invalid(
+                        object,
+                        format_args!(
+                            "expected <procedure> or <table> in <execute> for role {role}"
+                        ),
+                    ));
+                }
+            };
             let (database, name) = parse_target(file, object, role)?;
-            insert_target(&mut grants, database, name, false);
+            insert_target(&mut grants, database, name, kind);
         }
         return Ok(grants);
     }
@@ -542,7 +690,7 @@ fn parse_role_grants(
                 ));
             }
             let (database, name) = parse_target(file, object, role)?;
-            insert_target(&mut grants, database, name, false);
+            insert_target(&mut grants, database, name, GrantObjectKind::Table);
         }
         return Ok(grants);
     }
@@ -553,7 +701,7 @@ fn parse_role_grants(
             return Err(file.invalid(object, format_args!("expected <table> in role {role}")));
         }
         let (database, name) = parse_target(file, object, role)?;
-        insert_target(&mut grants, database, name, false);
+        insert_target(&mut grants, database, name, GrantObjectKind::Table);
     }
     Ok(grants)
 }
@@ -585,23 +733,39 @@ fn parse_target<'a, 'input>(
     Ok((database, name))
 }
 
-fn insert_target(grants: &mut Grants, database: &str, name: &str, dictionary: bool) {
+fn insert_target(grants: &mut Grants, database: &str, name: &str, kind: GrantObjectKind) {
     if database == "*" && name == "*" {
         grants.all = true;
     } else if name == "*" {
-        if dictionary {
-            grants.dictionary_databases.insert(database.to_string());
-        } else {
-            grants.table_databases.insert(database.to_string());
+        match kind {
+            GrantObjectKind::Table => {
+                grants.table_databases.insert(database.to_string());
+            }
+            GrantObjectKind::Dictionary => {
+                grants.dictionary_databases.insert(database.to_string());
+            }
+            GrantObjectKind::Procedure => {
+                grants.procedure_databases.insert(database.to_string());
+            }
         }
-    } else if dictionary {
-        grants
-            .dictionaries
-            .insert((database.to_string(), name.to_string()));
     } else {
-        grants
-            .tables
-            .insert((database.to_string(), name.to_string()));
+        match kind {
+            GrantObjectKind::Table => {
+                grants
+                    .tables
+                    .insert((database.to_string(), name.to_string()));
+            }
+            GrantObjectKind::Dictionary => {
+                grants
+                    .dictionaries
+                    .insert((database.to_string(), name.to_string()));
+            }
+            GrantObjectKind::Procedure => {
+                grants
+                    .procedures
+                    .insert((database.to_string(), name.to_string()));
+            }
+        }
     }
 }
 
@@ -637,10 +801,9 @@ fn parse_select(file: &File<'_, '_>, select: Node<'_, '_>, role: &str) -> CliRes
     file.no_attributes(select)?;
     let mut grants = Grants::default();
     for object in file.elements(select)? {
-        let kind = object.tag_name().name();
-        let dictionary = match kind {
-            "table" => false,
-            "dictionary" => true,
+        let kind = match object.tag_name().name() {
+            "table" => GrantObjectKind::Table,
+            "dictionary" => GrantObjectKind::Dictionary,
             _ => {
                 return Err(file.invalid(
                     object,
@@ -649,7 +812,7 @@ fn parse_select(file: &File<'_, '_>, select: Node<'_, '_>, role: &str) -> CliRes
             }
         };
         let (database, name) = parse_target(file, object, role)?;
-        insert_target(&mut grants, database, name, dictionary);
+        insert_target(&mut grants, database, name, kind);
     }
     Ok(grants)
 }
@@ -1209,5 +1372,61 @@ mod tests {
 
         assert!(users.statement_allowed("global", Privilege::Backup, "*", "*"));
         assert!(!users.statement_allowed("global", Privilege::Restore, "default", "events"));
+    }
+
+    #[test]
+    fn alter_access_tags_and_static_access_layer_conversion() {
+        let hash = format!("{:x}", Sha256::digest(b"s3cret"));
+        let users = parse_text(&format!(
+            "<coordinator>\
+               <roles>\
+                 <role>\
+                   <name>maintainer</name>\
+                   <alter><table>analytics.*</table></alter>\
+                   <access>true</access>\
+                   <execute><procedure>analytics.sp_run</procedure></execute>\
+                 </role>\
+               </roles>\
+               <users>\
+                 <user><name>ops</name><password_sha256>{hash}</password_sha256><roles><role>maintainer</role></roles></user>\
+               </users>\
+             </coordinator>"
+        ))
+        .unwrap();
+
+        let store = coordinator::AccessStore::new_in_memory();
+        store.install_static_layer(users.into_static_access_layer());
+        assert!(!store.is_anonymous_mode());
+        assert!(store.authenticate("ops", "s3cret").is_ok());
+        assert!(coordinator::SelectAccess::statement_allowed(
+            store.as_ref(),
+            "ops",
+            Privilege::Alter,
+            "analytics",
+            "events"
+        ));
+        assert!(coordinator::SelectAccess::access_allowed(
+            store.as_ref(),
+            "ops",
+            &coordinator::ActiveRoleSet::All
+        ));
+        assert!(coordinator::SelectAccess::procedure_allowed_with_roles(
+            store.as_ref(),
+            "ops",
+            &coordinator::ActiveRoleSet::All,
+            Privilege::Execute,
+            "analytics",
+            "sp_run"
+        ));
+
+        // Legacy <change> tag is rejected in favor of <alter>.
+        let legacy = parse_text(&format!(
+            "<coordinator>\
+               <roles><role><name>r</name><change><table>*.*</table></change></role></roles>\
+               <users><user><name>u</name><password_sha256>{hash}</password_sha256></user></users>\
+             </coordinator>"
+        ))
+        .unwrap_err();
+        assert_eq!(legacy.error_code(), ErrorCode::ConfigurationError);
     }
 }

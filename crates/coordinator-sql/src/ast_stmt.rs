@@ -12,6 +12,10 @@ use crate::ast_ddl::{
 use crate::ast_dml::{Delete, Insert, Merge, Update};
 use crate::ast_expr::Expr;
 use crate::ast_proc::{CallStatement, CreateProcedure, DoStatement};
+use crate::ast_rbac::{
+    AlterRoleStmt, AlterUserStmt, CreateRoleStmt, CreateUserStmt, DropRoleStmt, DropUserStmt,
+    GrantStmt, RevokeStmt, SetRoleStmt, UserTarget,
+};
 use crate::ast_select::Select;
 
 /** Output rendering format requested for an `EXPLAIN` statement. */
@@ -315,6 +319,33 @@ pub enum Statement {
         /** Job ID expression (typically a string literal or bind parameter). */
         id: Expr,
     },
+    /** `CREATE USER [IF NOT EXISTS] <name> ...`. */
+    CreateUser(Box<CreateUserStmt>),
+    /** `ALTER USER <name | CURRENT_USER> ...`. */
+    AlterUser(Box<AlterUserStmt>),
+    /** `DROP USER [IF EXISTS] <name>`. */
+    DropUser(DropUserStmt),
+    /** `CREATE ROLE [IF NOT EXISTS] <name>`. */
+    CreateRole(CreateRoleStmt),
+    /** `ALTER ROLE <name> RENAME TO <new_name>`. */
+    AlterRole(AlterRoleStmt),
+    /** `DROP ROLE [IF EXISTS] <name>`. */
+    DropRole(DropRoleStmt),
+    /** `GRANT <privileges> ON <target> TO <grantees>` or `GRANT <roles> TO <grantees>`. */
+    Grant(Box<GrantStmt>),
+    /** `REVOKE ... FROM <grantees>`. */
+    Revoke(Box<RevokeStmt>),
+    /** `SET ROLE { ALL | DEFAULT | NONE | <role>, ... }`. */
+    SetRole(SetRoleStmt),
+    /** `SHOW USERS`. */
+    ShowUsers,
+    /** `SHOW ROLES`. */
+    ShowRoles,
+    /** `SHOW GRANTS [FOR <name | CURRENT_USER>]`. */
+    ShowGrants {
+        /** Explicit grantee or `CURRENT_USER`; `None` inspects the current session user. */
+        target: Option<UserTarget>,
+    },
 }
 
 /** `SHOW [TEMPORARY] TABLES ...`: see [`Statement::ShowTables`]. */
@@ -388,6 +419,10 @@ pub enum ObjectKind {
     Trigger,
     /** `PROCEDURE`: a stored procedure. */
     Procedure,
+    /** `USER`: a SQL RBAC user account. */
+    User,
+    /** `ROLE`: a SQL RBAC role. */
+    Role,
 }
 
 /** What a `SYSTEM` statement does. */

@@ -49,7 +49,7 @@ printf '%s' 'strong-random-password' | shasum -a 256
 
 - Do not combine `<admin>true</admin>` and `<roles>` on the same `<user>` — startup fails with `CONFIGURATION_ERROR` (`5002`).
 - Wildcards support `*.*` and `database.*`, while `*.table` is rejected.
-- Without `<insert>`, `<update>`, `<delete>`, `<create>`, `<drop>`, or `<change>`, all writes and DDL are denied automatically.
+- Without `<insert>`, `<update>`, `<delete>`, `<create>`, `<drop>`, or `<alter>`, all writes and DDL are denied automatically.
 - Restart `coordinatordb serve` after editing `users.xml`.
 
 ## Related

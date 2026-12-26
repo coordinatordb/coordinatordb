@@ -14,10 +14,12 @@ use crate::token::{Token, TokenKind, tokenize_lossy};
  * `system.running_queries`, `system.query_log`, `system.client_history`, or `system.backups`.
  *
  * Redacts:
- * 1. Named `secret_access_key = '...'` and `session_token = '...'` assignments anywhere in SQL.
- * 2. Positional 3rd (`secret_key`) and 4th (`session_token`) string arguments of `S3(...)` and
+ * 1. `PASSWORD '...'` and `PASSWORD HASH '...'` credentials in `CREATE USER` / `ALTER USER`
+ *    statements, including truncated/unterminated trailing string literals.
+ * 2. Named `secret_access_key = '...'` and `session_token = '...'` assignments anywhere in SQL.
+ * 3. Positional 3rd (`secret_key`) and 4th (`session_token`) string arguments of `S3(...)` and
  *    `R2(...)` destination specs inside `BACKUP` and `RESTORE` statements.
- * 3. Inline `S3(...)` / `R2(...)` credential strings nested inside `base_backup = '...'`.
+ * 4. Inline `S3(...)` / `R2(...)` credential strings nested inside `base_backup = '...'`.
  *
  * Uses the native SQL lexer so whitespace, comments, quotes, and identifier case are handled
  * accurately without false positives on ordinary queries or `s3(conn, path, format)` table
@@ -52,7 +54,8 @@ pub fn redact_sql_secrets(sql: &str) -> Cow<'_, str> {
     let has_backup_dest = sql.find(['2', '3']).is_some()
         && (contains_ascii_icase(sql, "s3") || contains_ascii_icase(sql, "r2"))
         && (contains_ascii_icase(sql, "backup") || contains_ascii_icase(sql, "restore"));
-    if !has_named_secret && !has_backup_dest {
+    let has_password = contains_ascii_icase(sql, "password");
+    if !has_named_secret && !has_backup_dest && !has_password {
         return Cow::Borrowed(sql);
     }
 
@@ -127,6 +130,31 @@ pub fn redact_sql_secrets(sql: &str) -> Cow<'_, str> {
             in_backup_or_restore = true;
         }
 
+        // 0. `PASSWORD '<pw>'` and `PASSWORD HASH '<phc>'` in CREATE USER / ALTER USER.
+        if is_unquoted_ident_eq_any(sql, &tokens[i], &["password"]) {
+            if i + 1 < tokens.len() && matches!(tokens[i + 1].kind, TokenKind::Str(_)) {
+                replacements.push((
+                    tokens[i + 1].start,
+                    tokens[i + 1].end,
+                    Cow::Borrowed("'***'"),
+                ));
+                i += 2;
+                continue;
+            }
+            if i + 2 < tokens.len()
+                && is_unquoted_ident_eq_any(sql, &tokens[i + 1], &["hash"])
+                && matches!(tokens[i + 2].kind, TokenKind::Str(_))
+            {
+                replacements.push((
+                    tokens[i + 2].start,
+                    tokens[i + 2].end,
+                    Cow::Borrowed("'***'"),
+                ));
+                i += 3;
+                continue;
+            }
+        }
+
         // 1. Named `secret_access_key = '...'` and `session_token = '...'` assignments.
         if i + 2 < tokens.len()
             && matches!(tokens[i + 1].kind, TokenKind::Eq)
@@ -194,6 +222,23 @@ pub fn redact_sql_secrets(sql: &str) -> Cow<'_, str> {
         }
 
         i += 1;
+    }
+
+    // If lexing stopped at an error (for example an unterminated string literal that triggers
+    // `INCOMPLETE_INPUT`) right after `PASSWORD` or `PASSWORD HASH`, redact the remaining tail
+    // starting at `err_start` so truncated user credentials never leak into logs or query_log.
+    if let Some(err_start) = lossy.error_start
+        && err_start < sql.len()
+    {
+        let trailing_password = tokens
+            .last()
+            .is_some_and(|tok| is_unquoted_ident_eq_any(sql, tok, &["password"]))
+            || (tokens.len() >= 2
+                && is_unquoted_ident_eq_any(sql, &tokens[tokens.len() - 2], &["password"])
+                && is_unquoted_ident_eq_any(sql, &tokens[tokens.len() - 1], &["hash"]));
+        if trailing_password {
+            replacements.push((err_start, sql.len(), Cow::Borrowed("'***'")));
+        }
     }
 
     if replacements.is_empty() {
@@ -488,6 +533,87 @@ mod tests {
         assert_eq!(
             redact_backup_destination("S3('s3://b/base', 'AK', 'SECRET', 'TOKEN')"),
             "S3('s3://b/base', 'AK', '***', '***')"
+        );
+    }
+
+    #[test]
+    fn redacts_user_password_and_password_hash() {
+        let create =
+            "CREATE USER alice WITH PASSWORD 'hunter2' VALID UNTIL '2030-01-01 00:00:00' ADMIN";
+        assert_eq!(
+            redact_sql_secrets(create),
+            "CREATE USER alice WITH PASSWORD '***' VALID UNTIL '2030-01-01 00:00:00' ADMIN"
+        );
+
+        let alter = "ALTER USER CURRENT_USER WITH password 's''ecret'";
+        assert_eq!(
+            redact_sql_secrets(alter),
+            "ALTER USER CURRENT_USER WITH password '***'"
+        );
+
+        let hashed =
+            "CREATE USER bob WITH PASSWORD HASH '$argon2id$v=19$m=19456,t=2,p=1$salt$hash'";
+        assert_eq!(
+            redact_sql_secrets(hashed),
+            "CREATE USER bob WITH PASSWORD HASH '***'"
+        );
+
+        let in_do = "DO $$ BEGIN CREATE USER temp WITH PASSWORD 'inline-secret'; END $$";
+        let redacted = redact_sql_secrets(in_do);
+        assert!(!redacted.contains("inline-secret"));
+        assert!(redacted.contains("PASSWORD '***'"));
+
+        // Column named `password` in a regular query must not be altered.
+        let benign = "SELECT password FROM users WHERE password = 'x'";
+        assert_eq!(redact_sql_secrets(benign), benign);
+
+        // Multi-statement batch with comments, newlines, mixed case, and escaped quotes.
+        let batch = "CREATE USER u1 WITH /* cmt */ PaSsWoRd 'p1''secret';\n\
+                     ALTER USER u1 WITH PASSWORD\n  'p2-secret';\n\
+                     ALTER USER CURRENT_USER WITH password hash '$argon2id$v=19$m=19456,t=2,p=1$s$h';";
+        let redacted_batch = redact_sql_secrets(batch);
+        assert!(!redacted_batch.contains("p1''secret"), "{redacted_batch}");
+        assert!(!redacted_batch.contains("p2-secret"), "{redacted_batch}");
+        assert!(!redacted_batch.contains("$argon2id$"), "{redacted_batch}");
+        assert_eq!(
+            redacted_batch.matches("'***'").count(),
+            3,
+            "{redacted_batch}"
+        );
+    }
+
+    #[test]
+    fn redacts_unterminated_password_and_password_hash_literals() {
+        let truncated_pw = "CREATE USER alice WITH PASSWORD 'super-secret";
+        assert_eq!(
+            redact_sql_secrets(truncated_pw),
+            "CREATE USER alice WITH PASSWORD '***'"
+        );
+
+        let truncated_with_comment = "ALTER USER alice WITH PASSWORD /* cmt */ 'super-secret";
+        assert_eq!(
+            redact_sql_secrets(truncated_with_comment),
+            "ALTER USER alice WITH PASSWORD /* cmt */ '***'"
+        );
+
+        let truncated_hash =
+            "CREATE USER bob WITH PASSWORD HASH '$argon2id$v=19$m=19456,t=2,p=1$salt$unterminated";
+        assert_eq!(
+            redact_sql_secrets(truncated_hash),
+            "CREATE USER bob WITH PASSWORD HASH '***'"
+        );
+
+        let mixed_batch = "CREATE USER alice WITH PASSWORD 'first-pw'; CREATE USER bob WITH PASSWORD 'second-unterminated";
+        let redacted_mixed = redact_sql_secrets(mixed_batch);
+        assert_eq!(
+            redacted_mixed,
+            "CREATE USER alice WITH PASSWORD '***'; CREATE USER bob WITH PASSWORD '***'"
+        );
+
+        let bare_quote = "CREATE USER alice WITH PASSWORD '";
+        assert_eq!(
+            redact_sql_secrets(bare_quote),
+            "CREATE USER alice WITH PASSWORD '***'"
         );
     }
 }

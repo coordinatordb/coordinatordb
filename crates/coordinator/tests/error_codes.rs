@@ -53,6 +53,11 @@ const FIXTURE: &str = "
     CREATE TABLE id_always(id Int64 GENERATED ALWAYS AS IDENTITY, v String) ENGINE = Memory;
     CREATE SEQUENCE seq_exhausted MINVALUE 1 MAXVALUE 1 START WITH 1 NO CYCLE;
     SELECT nextval('seq_exhausted');
+    CREATE USER default WITH PASSWORD 'defaultpass' ADMIN;
+    CREATE USER _rbac_u1 WITH PASSWORD 'u1pass';
+    CREATE ROLE _rbac_r1;
+    CREATE ROLE _rbac_r2;
+    GRANT _rbac_r1 TO _rbac_r2;
 ";
 
 const FIXTURE_ROWS: &[&str] = &[
@@ -698,6 +703,19 @@ fn cases() -> Vec<Case> {
             sql: "CREATE PROCEDURE _proc_tmr() AS BEGIN DECLARE v Int64 = 0; SELECT id INTO STRICT v FROM t; END; CALL _proc_tmr()".into(),
             cleanup: "DROP PROCEDURE IF EXISTS _proc_tmr",
         },
+        case(UserAlreadyExists, "CREATE USER _rbac_u1 WITH PASSWORD 'pw'"),
+        case(UserAlreadyExists, "ALTER USER _rbac_u1 RENAME TO default"),
+        case(UnknownUser, "DROP USER _rbac_missing"),
+        case(UnknownUser, "SHOW CREATE USER _rbac_missing"),
+        case(RoleAlreadyExists, "CREATE ROLE _rbac_r1"),
+        case(RoleAlreadyExists, "ALTER ROLE _rbac_r1 RENAME TO _rbac_r2"),
+        case(UnknownRole, "DROP ROLE _rbac_missing_role"),
+        case(UnknownRole, "SET ROLE _rbac_missing_role"),
+        case(RoleCycle, "GRANT _rbac_r1 TO _rbac_r1"),
+        case(RoleCycle, "GRANT _rbac_r2 TO _rbac_r1"),
+        case(InvalidAccessOperation, "CREATE USER _rbac_bad WITH PASSWORD ''"),
+        case(InvalidAccessOperation, "CREATE USER _rbac_bad WITH PASSWORD HASH 'not-a-valid-hash'"),
+        case(InvalidAccessOperation, "GRANT SYSTEM ON default.t TO _rbac_u1"),
     ]
 }
 
@@ -1098,6 +1116,14 @@ const NOT_REACHABLE_FROM_SQL: &[(ErrorCode, &str)] = &[
     (
         ErrorCode::TooManyBackups,
         "`backup_error_codes_cancellation_and_concurrency_limit` below: requires <backups><max_concurrent_jobs> saturation",
+    ),
+    (
+        ErrorCode::ReadOnlyAccessEntity,
+        "`rbac_error_codes_readonly_and_disabled` below: requires a static users.xml overlay",
+    ),
+    (
+        ErrorCode::AccountDisabled,
+        "`rbac_error_codes_readonly_and_disabled` below: requires authenticating or querying as a disabled/expired user",
     ),
 ];
 
@@ -1551,4 +1577,49 @@ fn backup_error_codes_cancellation_and_concurrency_limit() {
         observed_code,
         u64::from(ErrorCode::BackupWasCancelled.number())
     );
+}
+
+#[test]
+fn rbac_error_codes_readonly_and_disabled() {
+    use sha2::{Digest, Sha256};
+
+    let mut db = Connection::open_in_memory().expect("open in-memory db");
+    let store = db.access_store().expect("access store");
+    let mut overlay = coordinator::StaticAccessLayer::default();
+    let digest: [u8; 32] = Sha256::digest(b"static-pass").into();
+    overlay.insert_sha256_user("cfg_admin", digest, true);
+    overlay.insert_role("cfg_role");
+    store.install_static_layer(overlay);
+
+    db.set_user("cfg_admin");
+    let err = db.execute("DROP USER cfg_admin").unwrap_err();
+    assert_eq!(err.error_code(), ErrorCode::ReadOnlyAccessEntity, "{err}");
+
+    let err = db.execute("ALTER USER cfg_admin DISABLE").unwrap_err();
+    assert_eq!(err.error_code(), ErrorCode::ReadOnlyAccessEntity, "{err}");
+
+    let err = db.execute("DROP ROLE cfg_role").unwrap_err();
+    assert_eq!(err.error_code(), ErrorCode::ReadOnlyAccessEntity, "{err}");
+
+    let err = db.execute("GRANT SELECT ON *.* TO cfg_role").unwrap_err();
+    assert_eq!(err.error_code(), ErrorCode::ReadOnlyAccessEntity, "{err}");
+
+    db.execute(
+        "CREATE USER locked WITH PASSWORD 'secret' DISABLE;
+         CREATE USER expired WITH PASSWORD 'exp-secret' VALID UNTIL '2000-01-01 00:00:00';",
+    )
+    .expect("create disabled and expired users");
+    let err = store.authenticate("locked", "secret").unwrap_err();
+    assert_eq!(err.error_code(), ErrorCode::AccountDisabled, "{err}");
+
+    let err = store.authenticate("expired", "exp-secret").unwrap_err();
+    assert_eq!(err.error_code(), ErrorCode::AccountDisabled, "{err}");
+
+    db.set_user("locked");
+    let err = db.query("SELECT 1").unwrap_err();
+    assert_eq!(err.error_code(), ErrorCode::AccountDisabled, "{err}");
+
+    db.set_user("expired");
+    let err = db.query("SELECT 1").unwrap_err();
+    assert_eq!(err.error_code(), ErrorCode::AccountDisabled, "{err}");
 }

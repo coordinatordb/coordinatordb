@@ -207,6 +207,11 @@ impl FnContext for FoldContext {
         "default"
     }
 
+    fn current_roles(&self) -> &[String] {
+        self.impure.set(true);
+        &[]
+    }
+
     fn server_version(&self) -> &str {
         self.impure.set(true);
         ""

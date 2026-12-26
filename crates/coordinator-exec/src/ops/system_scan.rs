@@ -22,14 +22,15 @@ use coordinator_expr::eval;
 use coordinator_plan::SystemTableScan;
 use coordinator_storage::{StorageView, TtlPartInfo, TtlRangeInfo};
 use coordinator_system::{
-    AsyncInsertSource, BackupSource, ConnectionSource, DistributedTransactionSource,
+    AccessSource, AsyncInsertSource, BackupSource, ConnectionSource, DistributedTransactionSource,
     MetastoreSource, MvRefreshSource, NodeSource, PartSizes, ProcessList, ReplicationSource,
     Setting, StorageConnectionSource, SystemAsyncInsert, SystemBackup, SystemConnection,
-    SystemContext, SystemDisk, SystemDistributedTransaction, SystemFilter, SystemMetastore,
-    SystemMutation, SystemMvRefresh, SystemNode, SystemPart, SystemProcedure, SystemProcess,
-    SystemReplicationStatus, SystemScan, SystemSequence, SystemStorageCache,
-    SystemStorageConnection, SystemStoragePolicy, SystemTransaction, SystemTrigger,
-    SystemTtlPartInfo, SystemTtlRangeInfo, Totals, TransactionSource,
+    SystemContext, SystemDisk, SystemDistributedTransaction, SystemFilter, SystemGrant,
+    SystemMetastore, SystemMutation, SystemMvRefresh, SystemNode, SystemPart, SystemProcedure,
+    SystemProcess, SystemReplicationStatus, SystemRole, SystemRoleGrant, SystemScan,
+    SystemSequence, SystemStorageCache, SystemStorageConnection, SystemStoragePolicy,
+    SystemTransaction, SystemTrigger, SystemTtlPartInfo, SystemTtlRangeInfo, SystemUser, Totals,
+    TransactionSource,
 };
 use coordinator_types::{DataType, DatabaseId, Result, Row, SystemError, Value};
 
@@ -92,10 +93,12 @@ impl RowCursor for SystemScanCursor<'_> {
             .with_mv_refresh_source(rt.mv_refresh_source())
             .with_async_insert_source(rt.async_insert_source())
             .with_backup_source(rt.backup_source())
+            .with_access_source(rt.access_source())
             .with_temp_sequence_store(Some(rt.temp_sequence_store()))
             .with_zero_error_values(rt.query_settings().system_events_show_zero_values)
             .with_process_list(rt.process_list())
             .with_user_scope(rt.system_user_scope())
+            .with_access_user_scope(rt.access_user_scope())
             .with_table_function_resources(rt.table_function_resources());
         let scan = self.scan.as_mut().expect("opened above");
         loop {
@@ -154,10 +157,12 @@ impl SystemScanCursor<'_> {
             .with_mv_refresh_source(rt.mv_refresh_source())
             .with_async_insert_source(rt.async_insert_source())
             .with_backup_source(rt.backup_source())
+            .with_access_source(rt.access_source())
             .with_temp_sequence_store(Some(rt.temp_sequence_store()))
             .with_zero_error_values(rt.query_settings().system_events_show_zero_values)
             .with_process_list(rt.process_list())
             .with_user_scope(rt.system_user_scope())
+            .with_access_user_scope(rt.access_user_scope())
             .with_table_function_resources(rt.table_function_resources());
         self.scan = Some(SystemScan::open(
             self.node.table,
@@ -191,6 +196,8 @@ pub struct StorageSystem<'e, 'c> {
     async_inserts: Option<&'c dyn AsyncInsertSource>,
     /** Online backup/restore job snapshot source (`system.backups`), absent if unset. */
     backups: Option<&'c dyn BackupSource>,
+    /** RBAC state snapshot source (`system.{users, roles, role_grants, grants}`), absent if unset. */
+    access_source: Option<&'c dyn AccessSource>,
     /** External S3/R2 connections registry (`system.storage_connections`), absent if unset. */
     storage_connections: Option<&'c dyn StorageConnectionSource>,
     /** Session-scoped temporary sequence state store, absent if unset. */
@@ -203,6 +210,8 @@ pub struct StorageSystem<'e, 'c> {
     resources: std::sync::Arc<coordinator_functions::TableFunctionBindResources>,
     /** Optional authenticated-user filter applied to `client_connections` and `running_queries`. */
     user_scope: Option<&'c str>,
+    /** Optional authenticated-user filter applied to `system.{users, roles, role_grants, grants}`. */
+    access_user_scope: Option<&'c str>,
 }
 
 impl<'e> StorageSystem<'e, 'static> {
@@ -220,6 +229,7 @@ impl<'e> StorageSystem<'e, 'static> {
             mv_refreshes: None,
             async_inserts: None,
             backups: None,
+            access_source: None,
             storage_connections: None,
             temp_sequences: None,
             processes: None,
@@ -228,6 +238,7 @@ impl<'e> StorageSystem<'e, 'static> {
                 coordinator_functions::TableFunctionBindResources::default(),
             ),
             user_scope: None,
+            access_user_scope: None,
         }
     }
 }
@@ -258,7 +269,9 @@ impl<'e, 'c> StorageSystem<'e, 'c> {
             processes: self.processes,
             show_zero_errors: self.show_zero_errors,
             resources: self.resources,
+            access_source: self.access_source,
             user_scope: self.user_scope,
+            access_user_scope: self.access_user_scope,
         }
     }
 
@@ -287,7 +300,9 @@ impl<'e, 'c> StorageSystem<'e, 'c> {
             processes: self.processes,
             show_zero_errors: self.show_zero_errors,
             resources: self.resources,
+            access_source: self.access_source,
             user_scope: self.user_scope,
+            access_user_scope: self.access_user_scope,
         }
     }
 
@@ -313,7 +328,9 @@ impl<'e, 'c> StorageSystem<'e, 'c> {
             processes: self.processes,
             show_zero_errors: self.show_zero_errors,
             resources: self.resources,
+            access_source: self.access_source,
             user_scope: self.user_scope,
+            access_user_scope: self.access_user_scope,
         }
     }
 
@@ -342,7 +359,9 @@ impl<'e, 'c> StorageSystem<'e, 'c> {
             processes: self.processes,
             show_zero_errors: self.show_zero_errors,
             resources: self.resources,
+            access_source: self.access_source,
             user_scope: self.user_scope,
+            access_user_scope: self.access_user_scope,
         }
     }
 
@@ -371,7 +390,9 @@ impl<'e, 'c> StorageSystem<'e, 'c> {
             processes: self.processes,
             show_zero_errors: self.show_zero_errors,
             resources: self.resources,
+            access_source: self.access_source,
             user_scope: self.user_scope,
+            access_user_scope: self.access_user_scope,
         }
     }
 
@@ -400,7 +421,9 @@ impl<'e, 'c> StorageSystem<'e, 'c> {
             processes: self.processes,
             show_zero_errors: self.show_zero_errors,
             resources: self.resources,
+            access_source: self.access_source,
             user_scope: self.user_scope,
+            access_user_scope: self.access_user_scope,
         }
     }
 
@@ -429,7 +452,9 @@ impl<'e, 'c> StorageSystem<'e, 'c> {
             processes: self.processes,
             show_zero_errors: self.show_zero_errors,
             resources: self.resources,
+            access_source: self.access_source,
             user_scope: self.user_scope,
+            access_user_scope: self.access_user_scope,
         }
     }
 
@@ -458,7 +483,9 @@ impl<'e, 'c> StorageSystem<'e, 'c> {
             processes: self.processes,
             show_zero_errors: self.show_zero_errors,
             resources: self.resources,
+            access_source: self.access_source,
             user_scope: self.user_scope,
+            access_user_scope: self.access_user_scope,
         }
     }
 
@@ -487,7 +514,9 @@ impl<'e, 'c> StorageSystem<'e, 'c> {
             processes: self.processes,
             show_zero_errors: self.show_zero_errors,
             resources: self.resources,
+            access_source: self.access_source,
             user_scope: self.user_scope,
+            access_user_scope: self.access_user_scope,
         }
     }
 
@@ -516,7 +545,9 @@ impl<'e, 'c> StorageSystem<'e, 'c> {
             processes: self.processes,
             show_zero_errors: self.show_zero_errors,
             resources: self.resources,
+            access_source: self.access_source,
             user_scope: self.user_scope,
+            access_user_scope: self.access_user_scope,
         }
     }
 
@@ -545,7 +576,9 @@ impl<'e, 'c> StorageSystem<'e, 'c> {
             processes: self.processes,
             show_zero_errors: self.show_zero_errors,
             resources: self.resources,
+            access_source: self.access_source,
             user_scope: self.user_scope,
+            access_user_scope: self.access_user_scope,
         }
     }
 
@@ -570,9 +603,46 @@ impl<'e, 'c> StorageSystem<'e, 'c> {
         self
     }
 
+    /** Include the RBAC source in reads of `system.{users, roles, role_grants, grants}`. */
+    pub fn with_access_source<'s>(
+        self,
+        source: Option<&'s dyn AccessSource>,
+    ) -> StorageSystem<'e, 's>
+    where
+        'c: 's,
+    {
+        StorageSystem {
+            catalog: self.catalog,
+            storage: self.storage,
+            connections: self.connections,
+            nodes: self.nodes,
+            replication: self.replication,
+            metastore: self.metastore,
+            transactions: self.transactions,
+            distributed_transactions: self.distributed_transactions,
+            mv_refreshes: self.mv_refreshes,
+            async_inserts: self.async_inserts,
+            backups: self.backups,
+            access_source: source,
+            storage_connections: self.storage_connections,
+            temp_sequences: self.temp_sequences,
+            processes: self.processes,
+            show_zero_errors: self.show_zero_errors,
+            resources: self.resources,
+            user_scope: self.user_scope,
+            access_user_scope: self.access_user_scope,
+        }
+    }
+
     /** Restrict `system.client_connections` and `system.running_queries` to `user`. */
     pub fn with_user_scope(mut self, user: Option<&'c str>) -> Self {
         self.user_scope = user;
+        self
+    }
+
+    /** Restrict `system.{users, roles, role_grants, grants}` to `user`, or `None` for full visibility. */
+    pub fn with_access_user_scope(mut self, user: Option<&'c str>) -> Self {
+        self.access_user_scope = user;
         self
     }
 }
@@ -649,6 +719,30 @@ impl<'e, 'c> SystemContext<'e> for StorageSystem<'e, 'c> {
             list.retain(|job| job.user_name == user);
         }
         list
+    }
+
+    fn users(&self) -> Vec<SystemUser> {
+        self.access_source
+            .as_ref()
+            .map_or_else(Vec::new, |source| source.users(self.access_user_scope))
+    }
+
+    fn roles(&self) -> Vec<SystemRole> {
+        self.access_source
+            .as_ref()
+            .map_or_else(Vec::new, |source| source.roles(self.access_user_scope))
+    }
+
+    fn role_grants(&self) -> Vec<SystemRoleGrant> {
+        self.access_source.as_ref().map_or_else(Vec::new, |source| {
+            source.role_grants(self.access_user_scope)
+        })
+    }
+
+    fn grants(&self) -> Vec<SystemGrant> {
+        self.access_source
+            .as_ref()
+            .map_or_else(Vec::new, |source| source.grants(self.access_user_scope))
     }
 
     fn sequences(&self) -> Result<Vec<SystemSequence>> {

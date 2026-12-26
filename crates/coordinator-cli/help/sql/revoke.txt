@@ -1,0 +1,18 @@
+name: REVOKE
+summary: revoke privileges or roles from users and roles
+see-also: GRANT, CREATE USER, CREATE ROLE, SHOW
+
+SYNOPSIS
+       REVOKE [GRANT OPTION FOR] priv [, ...] | ALL [PRIVILEGES]
+              ON [TABLE | DICTIONARY | PROCEDURE] (*.* | db.* | db.obj)
+              FROM grantee [, ...]
+       REVOKE [ADMIN OPTION FOR] role [, ...] FROM grantee [, ...]
+
+DESCRIPTION
+       Revokes previously granted privileges, grant options, or role
+       memberships from one or more SQL-managed users or roles.
+
+EXAMPLES
+       CREATE ROLE reader;
+       GRANT SELECT ON default.* TO reader;
+       REVOKE SELECT ON default.* FROM reader;

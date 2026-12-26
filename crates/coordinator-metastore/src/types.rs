@@ -6,6 +6,7 @@
  * Raft log entries, state snapshots, and RPC payloads.
  */
 
+use coordinator_catalog::access::{AccessMutation, SqlAccessState};
 use coordinator_replication::NodeRoleKind;
 use coordinator_types::ErrorCode;
 use openraft::raft::{
@@ -328,6 +329,24 @@ pub enum MetaCommand {
     },
     /** Garbage-collect a settled 2PC decision once all participating shards have finalized. */
     PruneDistributedTxDecision { gtx_id: u128 },
+    /**
+     * Apply one pre-hashed linearizable SQL RBAC mutation across the cluster.
+     *
+     * Plaintext passwords are never placed in Raft logs: `mutation` carries only
+     * validated `$argon2id$...` hashes prepared by the coordinator.
+     */
+    ApplyAccessChange {
+        mutation: AccessMutation,
+        /** Proposer UTC timestamp (ms) so `VALID UNTIL` checks replay deterministically. */
+        #[serde(default)]
+        now_ms: i64,
+        /** Whether the proposing cluster has an active static `users.xml` admin overlay. */
+        #[serde(default)]
+        has_static_admin: bool,
+        /** Non-secret role names defined in static `users.xml` overlay. */
+        #[serde(default)]
+        static_roles: Vec<String>,
+    },
     /** Idempotent wrapper carrying a client-generated `request_id` so retries cannot double-apply. */
     Deduplicated {
         request_id: u128,
@@ -389,6 +408,9 @@ impl fmt::Display for MetaCommand {
             Self::PruneDistributedTxDecision { gtx_id } => {
                 write!(f, "PruneDistributedTxDecision(gtx={gtx_id:032x})")
             }
+            Self::ApplyAccessChange { mutation, .. } => {
+                write!(f, "ApplyAccessChange({})", mutation.summary())
+            }
             Self::Deduplicated {
                 request_id,
                 command,
@@ -404,6 +426,8 @@ pub enum MetaResponse {
         catalog_version: u64,
         topology_version: u64,
         shard_epoch: u64,
+        #[serde(default)]
+        access_version: u64,
     },
     Error {
         code: u16,
@@ -417,6 +441,21 @@ impl MetaResponse {
             catalog_version,
             topology_version,
             shard_epoch,
+            access_version: 0,
+        }
+    }
+
+    pub fn ok_with_access(
+        catalog_version: u64,
+        topology_version: u64,
+        shard_epoch: u64,
+        access_version: u64,
+    ) -> Self {
+        Self::Ok {
+            catalog_version,
+            topology_version,
+            shard_epoch,
+            access_version,
         }
     }
 
@@ -433,7 +472,19 @@ impl MetaResponse {
                 catalog_version,
                 topology_version,
                 shard_epoch,
+                ..
             } => Ok((catalog_version, topology_version, shard_epoch)),
+            Self::Error { code, message } => Err(coordinator_types::Error::new(
+                ErrorCode::from_number(code).unwrap_or(ErrorCode::InternalError),
+                message,
+            )),
+        }
+    }
+
+    /** Extract the committed `access_version` from an `ApplyAccessChange` response. */
+    pub fn into_access_version(self) -> coordinator_types::Result<u64> {
+        match self {
+            Self::Ok { access_version, .. } => Ok(access_version),
             Self::Error { code, message } => Err(coordinator_types::Error::new(
                 ErrorCode::from_number(code).unwrap_or(ErrorCode::InternalError),
                 message,
@@ -503,6 +554,12 @@ pub struct MetastoreState {
     /** FIFO eviction order bounding [`Self::dtx_decisions`] growth. */
     #[serde(default)]
     pub dtx_decision_order: VecDeque<u128>,
+    /** Monotonic SQL RBAC version incremented on every committed access mutation. */
+    #[serde(default)]
+    pub access_version: u64,
+    /** Authoritative cluster-wide SQL RBAC state replicated via Raft and LZ4 snapshots. */
+    #[serde(default)]
+    pub access_state: SqlAccessState,
 }
 
 impl MetastoreState {

@@ -15,8 +15,34 @@ navigation:
 
 All notable changes to CoordinatorDB are documented on this page. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). See [Installation](./get-started/installation.mdx) to download or update `coordinatordb`.
 
-<Update label="December 26, 2026" description="v0.1.38" tags={["SQL", "Storage", "Performance", "Operations"]}>
-  ## Standard SQL ALTER Syntax and Faster Ranked Scans
+<Update label="December 26, 2026" description="v0.1.38" tags={["SQL", "Security", "Cluster", "Storage", "Performance", "Operations"]}>
+  ## Dynamic SQL RBAC, Standard SQL ALTER Syntax, and Faster Ranked Scans
+
+  ### Added
+
+  - **Dynamic SQL Role-Based Access Control (SQL RBAC) for single nodes and Raft clusters (see [Access Control](./sql/statements/access-control.mdx) and [Security Overview](./operations/security/overview.mdx)):**
+    - Added live SQL statements for user, role, privilege, and session-role management without restarting `coordinatordb serve`:
+      - `CREATE USER`, `ALTER USER`, and `DROP USER` (with salted `Argon2id` hashing via `WITH PASSWORD`, pre-hashed `WITH PASSWORD HASH`, `VALID UNTIL`, `ENABLE`/`DISABLE`, `ADMIN`/`NOADMIN`, `RENAME TO`, and self-service `ALTER USER CURRENT_USER WITH PASSWORD`)
+      - `CREATE ROLE`, `ALTER ROLE ... RENAME TO`, and `DROP ROLE`
+      - `GRANT` and `REVOKE` for privileges (`WITH GRANT OPTION` / `GRANT OPTION FOR`) across `TABLE`, `DICTIONARY`, and `PROCEDURE` targets, and for acyclic role hierarchies (`WITH ADMIN OPTION` / `ADMIN OPTION FOR`)
+      - `SET ROLE ALL | DEFAULT | NONE | role1, ...`
+      - `SHOW USERS`, `SHOW ROLES`, `SHOW GRANTS [FOR ...]`, `SHOW CREATE USER`, and `SHOW CREATE ROLE`
+    - Added crash-safe local storage (`access/access.bin` with CRC32C), constant-time credential checks without user-enumeration timing leaks, anti-lockout guards, automatic password/hash redaction across logs and `system.query_log`, and a read-only `users.xml` startup overlay (`source = 'config'`)
+    - Added live Raft metastore replication for pre-hashed `Argon2id` RBAC mutations across all cluster nodes and snapshots with automatic cross-node login catch-up and live authentication across native TCP, HTTP, Playground, and Prometheus `/metrics`
+    - Added the `ACCESS` privilege (`<access>` in `users.xml`), the `current_roles()` scalar function, and four row-filtered RBAC system tables:
+      - `system.users`
+      - `system.roles`
+      - `system.role_grants`
+      - `system.grants`
+    - Added 8 new error codes:
+      - `USER_ALREADY_EXISTS` (`1136`)
+      - `UNKNOWN_USER` (`1137`)
+      - `ROLE_ALREADY_EXISTS` (`1138`)
+      - `UNKNOWN_ROLE` (`1139`)
+      - `ROLE_CYCLE` (`1140`)
+      - `READ_ONLY_ACCESS_ENTITY` (`1141`)
+      - `INVALID_ACCESS_OPERATION` (`1142`)
+      - `ACCOUNT_DISABLED` (`5013`)
 
   ### Changed
 
@@ -24,6 +50,7 @@ All notable changes to CoordinatorDB are documented on this page. The format is 
     - Replaced `CHANGE TABLE` and `CHANGE SEQUENCE` with standard SQL syntax (legacy `CHANGE TABLE` and `CHANGE SEQUENCE` syntax is no longer accepted):
       - `ALTER TABLE` for schema changes, columns, indexes, projections, constraints, partitions, TTLs, table settings, triggers, and mutations (see [ALTER TABLE](./sql/statements/alter-table.mdx))
       - `ALTER SEQUENCE` for sequence updates and restarts (see [CREATE SEQUENCE](./sql/statements/create-sequence.mdx))
+    - Renamed the `users.xml` privilege tag from `<change>` to `<alter>`
     - Reserved `ALTER` as a keyword and freed `change` to be used as an unquoted identifier
     - Updated `query_kind` reporting in `system.query_log`, `system.processes`, and metrics from `"Change"` to `"Alter"`
   - **Faster top-N window and ranked scans:**

@@ -5,6 +5,7 @@ use std::sync::Arc;
 // The concrete engine and its per-kind statement handling live in submodules so a
 // feature lands in its own file and this hub stays thin. `lib.rs` keeps only the
 // `Engine` seam trait and the two named constructors the facade routes through.
+mod access;
 mod alter;
 mod async_insert;
 mod background;
@@ -91,13 +92,17 @@ pub use system_logs::{
 // route is nameable from one place. A concrete engine constructed in `open` /
 // `open_in_memory` wires concrete implementations of these behind the `Engine`
 // trait without changing the public surface.
+pub use coordinator_catalog::access::{
+    AccessMutation, AccessSourceKind, AccessStore, AccountStatus, AuthMode, GrantTarget,
+    GranteeKind, PasswordCredential, RESERVED_NODE_USER, SqlAccessState, StaticAccessLayer,
+};
 pub use coordinator_catalog::{Catalog, TableDef};
 pub use coordinator_exec::{Executor, RowCursor};
 pub use coordinator_plan::{
-    ClusterStats, DEFAULT_DAG_BROADCAST_THRESHOLD_BYTES, DagGroupByMode, DagJoinMode,
-    DagPlanConfig, DagStage, DistributedDag, ExchangeRouting, GatherSortKey, OutputChannel,
-    PlannerSettings, Privilege, SelectAccess, StageInput, StageOutput, StagePlacement,
-    format_distributed_dag,
+    ActiveRoleSet, ClusterStats, DEFAULT_DAG_BROADCAST_THRESHOLD_BYTES, DagGroupByMode,
+    DagJoinMode, DagPlanConfig, DagStage, DistributedDag, ExchangeRouting, GatherSortKey,
+    GrantObjectKind, OutputChannel, PlannerSettings, Privilege, SelectAccess, StageInput,
+    StageOutput, StagePlacement, format_distributed_dag,
 };
 pub use coordinator_plan::{Plan, Planner};
 pub use coordinator_sql::{
@@ -835,6 +840,39 @@ pub trait Engine: Send {
     /** Whether this session user holds `Privilege::System` on `system.*`. */
     fn has_system_privilege(&self) -> bool {
         true
+    }
+
+    /** Return the shared [`AccessStore`] managing SQL RBAC and authentication for this engine. */
+    fn access_store(&self) -> Option<Arc<AccessStore>> {
+        None
+    }
+
+    /**
+     * Bind the session's authenticated username (primarily for embedded callers and tests)
+     * and reset active session roles to [`ActiveRoleSet::All`].
+     */
+    fn set_user(&mut self, _user: &str) {}
+
+    /** Replace the session's active role set (`SET ROLE` programmatic hook). */
+    fn set_active_roles(&mut self, _roles: ActiveRoleSet) {}
+
+    /** Return the session's current [`ActiveRoleSet`]. */
+    fn active_roles(&self) -> ActiveRoleSet {
+        ActiveRoleSet::All
+    }
+
+    /**
+     * Authorize, validate, and pre-hash a mutating SQL RBAC statement into a deterministic
+     * [`AccessMutation`] for cluster Raft metastore replication.
+     */
+    fn prepare_access_mutation(
+        &self,
+        _statement: &coordinator_sql::Statement,
+    ) -> Result<AccessMutation> {
+        Err(coordinator_types::Error::new(
+            coordinator_types::ErrorCode::UnsupportedFeature,
+            "SQL RBAC mutation preparation is not supported by this engine",
+        ))
     }
 }
 

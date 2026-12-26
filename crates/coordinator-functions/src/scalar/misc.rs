@@ -17,6 +17,11 @@ pub(crate) fn register(reg: &mut FunctionRegistry) {
         Arity::Exact(0),
         crate::builtin::scalar(CurrentUser),
     );
+    reg.add_scalar(
+        "current_roles",
+        Arity::Exact(0),
+        crate::builtin::scalar(CurrentRoles),
+    );
     reg.add_scalar("version", Arity::Exact(0), crate::builtin::scalar(Version));
     reg.add_scalar("uptime", Arity::Exact(0), crate::builtin::scalar(Uptime));
     reg.add_scalar(
@@ -656,6 +661,29 @@ impl crate::builtin::Builtin for CurrentUser {
         Ok((
             Box::new(|_, context| Ok(Value::string(context.current_user()))),
             DataType::String,
+        ))
+    }
+    fn deterministic(&self) -> bool {
+        false
+    }
+    fn statement_constant(&self) -> bool {
+        true
+    }
+}
+
+struct CurrentRoles;
+impl crate::builtin::Builtin for CurrentRoles {
+    fn build(&self, _: &Call, _: &[DataType]) -> Result<(Body, DataType)> {
+        Ok((
+            Box::new(|_, context| {
+                let roles = context
+                    .current_roles()
+                    .iter()
+                    .map(|role| Value::string(role.as_str()))
+                    .collect();
+                Ok(Value::Array(roles))
+            }),
+            DataType::Array(std::sync::Arc::new(DataType::String)),
         ))
     }
     fn deterministic(&self) -> bool {

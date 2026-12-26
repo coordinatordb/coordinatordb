@@ -2,12 +2,50 @@
 
 ## [0.1.38] - 2026-12-26
 
+### Added
+
+- **Dynamic SQL Role-Based Access Control (SQL RBAC) across single nodes and distributed clusters (`coordinator-types`, `coordinator-sql`, `coordinator-catalog`, `coordinator-plan`, `coordinator-system`, `coordinator-expr`, `coordinator-functions`, `coordinator-exec`, `coordinator-engine`, `coordinator`, `coordinator-metastore`, `coordinator-cluster`, `coordinator-cli`):**
+  - Added context-sensitive SQL RBAC statements with canonical formatting and automatic `WITH PASSWORD` / `WITH PASSWORD HASH` secret redaction in `system.query_log`, `system.running_queries`, `system.client_history`, audit logs, and error logs:
+    - `CREATE USER [IF NOT EXISTS] name [WITH PASSWORD '...' | WITH PASSWORD HASH '...'] [VALID UNTIL '...'] [ENABLE | DISABLE] [ADMIN]`
+    - `ALTER USER name | CURRENT_USER [WITH PASSWORD ... | WITH PASSWORD HASH ...] [VALID UNTIL '...' | NONE] [ENABLE | DISABLE] [ADMIN | NOADMIN] [RENAME TO new_name]`
+    - `DROP USER [IF EXISTS] name`
+    - `CREATE ROLE [IF NOT EXISTS] name`
+    - `ALTER ROLE name RENAME TO new_name`
+    - `DROP ROLE [IF EXISTS] name`
+    - `GRANT priv [, ...] | ALL [PRIVILEGES] ON [TABLE | DICTIONARY | PROCEDURE] (*.* | db.* | db.obj) TO grantee [, ...] [WITH GRANT OPTION]`
+    - `GRANT role [, ...] TO grantee [, ...] [WITH ADMIN OPTION]`
+    - `REVOKE [GRANT OPTION FOR] priv [, ...] | ALL [PRIVILEGES] ON [TABLE | DICTIONARY | PROCEDURE] (*.* | db.* | db.obj) FROM grantee [, ...]`
+    - `REVOKE [ADMIN OPTION FOR] role [, ...] FROM grantee [, ...]`
+    - `SET ROLE ALL | DEFAULT | NONE | role1 [, role2, ...]`
+    - `SHOW USERS`
+    - `SHOW ROLES`
+    - `SHOW GRANTS [FOR name | CURRENT_USER]`
+    - `SHOW CREATE USER name`
+    - `SHOW CREATE ROLE name`
+  - Added `AccessStore` (`coordinator-catalog/src/access/`) with crash-safe atomic `access/access.bin` persistence (`CDBACCESS1` + CRC32C), salted `Argon2id` password hashing (`v=19`, `m=19456 KiB`, `t=2`, `p=1`), constant-time verification without user-enumeration timing leaks, acyclic role inheritance, self-service password rotation (`ALTER USER CURRENT_USER WITH PASSWORD`), anti-lockout protection, and a read-only `users.xml` startup overlay (`source = 'config'`)
+  - Added live authentication across native TCP, HTTP, Playground, and Prometheus `/metrics` without restarting `coordinatordb serve`, plus linearizable Raft metastore replication (`MetaCommand::ApplyAccessChange`, `MetastoreState::{access_state, access_version}`) using pre-hashed `Argon2id` mutations (zero plaintext passwords on the wire, in Raft WAL, or in snapshots) and automatic one-shot metastore catch-up on cross-node login
+  - Added `Privilege::Access` (`<access>` in `users.xml`), the `current_roles()` scalar function, and four virtual system tables with per-user row visibility filtering:
+    - `system.users`
+    - `system.roles`
+    - `system.role_grants`
+    - `system.grants`
+  - Added 8 new error codes:
+    - `USER_ALREADY_EXISTS` (`1136`)
+    - `UNKNOWN_USER` (`1137`)
+    - `ROLE_ALREADY_EXISTS` (`1138`)
+    - `UNKNOWN_ROLE` (`1139`)
+    - `ROLE_CYCLE` (`1140`)
+    - `READ_ONLY_ACCESS_ENTITY` (`1141`)
+    - `INVALID_ACCESS_OPERATION` (`1142`)
+    - `ACCOUNT_DISABLED` (`5013`)
+
 ### Changed
 
 - **Standard SQL `ALTER TABLE` and `ALTER SEQUENCE` syntax (`coordinator-sql`, `coordinator-plan`, `coordinator-catalog`, `coordinator-engine`, `coordinator-cluster`, `coordinator-cli`, `coordinator-metastore`, `coordinator-storage*`, `coordinator-system`):**
   - Replaced `CHANGE TABLE` and `CHANGE SEQUENCE` with standard SQL DDL syntax and removed the legacy keywords without keeping aliases:
     - `ALTER TABLE` for all table schema, column, index, projection, constraint, partition, TTL, setting, trigger, and mutation statements
     - `ALTER SEQUENCE` for sequence increment, bounds, and restart updates
+  - Renamed RBAC privilege `Privilege::Change` to `Privilege::Alter` and updated the `users.xml` tag from `<change>` to `<alter>`
   - Reserved `ALTER` as a SQL keyword and removed `CHANGE` from the keyword table so `change` can now be used as an unquoted identifier
   - Updated canonical query classification (`query_kind` in `system.query_log`, `system.processes`, and metrics) to report `"Alter"` instead of `"Change"`
   - Updated CLI help (`\help alter table`) and documentation to use `ALTER TABLE` and `ALTER SEQUENCE`

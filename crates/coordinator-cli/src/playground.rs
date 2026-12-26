@@ -315,7 +315,7 @@ pub(crate) struct PlaygroundManager {
     native: SocketAddr,
     root: PathBuf,
     files_root: PathBuf,
-    ask_password: bool,
+    access: Arc<coordinator::AccessStore>,
     tls_ca: Option<PathBuf>,
     max_file_size: u64,
     sessions: Mutex<HashMap<String, Arc<ConsoleSession>>>,
@@ -328,7 +328,7 @@ impl PlaygroundManager {
     pub(crate) fn start(
         native: SocketAddr,
         database: &Path,
-        ask_password: bool,
+        access: Arc<coordinator::AccessStore>,
         tls_ca: Option<PathBuf>,
         max_file_size: u64,
     ) -> Result<Arc<Self>, Error> {
@@ -340,7 +340,7 @@ impl PlaygroundManager {
             native,
             root,
             files_root,
-            ask_password,
+            access,
             tls_ca,
             max_file_size,
             sessions: Mutex::new(HashMap::new()),
@@ -395,12 +395,13 @@ impl PlaygroundManager {
             }
         }
         let username = credentials.username.clone();
+        let ask_password = !self.access.is_anonymous_mode();
         let session = ConsoleSession::start(
             &self.executable,
             self.native,
             &self.root,
             credentials,
-            self.ask_password,
+            ask_password,
             self.tls_ca.as_deref(),
         )?;
         let id = format!("{:032x}", QueryId::random().bits());
@@ -932,7 +933,7 @@ mod tests {
         PlaygroundManager::start(
             SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
             base,
-            false,
+            coordinator::AccessStore::new_in_memory(),
             None,
             1024 * 1024,
         )

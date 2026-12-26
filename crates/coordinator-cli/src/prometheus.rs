@@ -10,18 +10,18 @@ use crate::CliResult;
 use crate::VERSION;
 use crate::connections::Connections;
 use crate::error_line::OneLine;
-use crate::http::authenticate_user;
+use crate::http::authenticate_user_live;
 use crate::http_session::HttpSessionStore;
 use crate::log::Logger;
+use crate::metastore::MetastoreHost;
 use crate::runtime::QueryWorkerPool;
 use crate::server::{Admission, ServerAuthCounters};
-use crate::users::Users;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::response::Response;
-use coordinator::{ConnectionSource, Error, ErrorCode, ServerContext};
+use coordinator::{AccessStore, ConnectionSource, Error, ErrorCode, ServerContext};
 use coordinator_files::DiskType;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -50,7 +50,8 @@ const DURATION_BUCKET_LABELS: [&str; 14] = [
 /** Immutable shared handles read on each Prometheus `/metrics` scrape. */
 pub(crate) struct PrometheusState {
     pub(crate) context: Arc<ServerContext>,
-    pub(crate) users: Arc<Users>,
+    pub(crate) access: Arc<AccessStore>,
+    pub(crate) metastore: Option<Arc<MetastoreHost>>,
     pub(crate) connections: Arc<Connections>,
     pub(crate) admission: Admission,
     pub(crate) auth_counters: Arc<ServerAuthCounters>,
@@ -253,7 +254,7 @@ async fn handle_request(
         }
     };
     if state.require_auth
-        && let Some(rejection) = authorize_scrape(state, request.headers(), peer)
+        && let Some(rejection) = authorize_scrape(state, request.headers(), peer).await
     {
         return rejection;
     }
@@ -291,19 +292,19 @@ async fn handle_request(
 }
 
 /**
- * Enforce Basic authentication and admin / `<system>true</system>` authorization when
+ * Enforce Basic authentication and admin / `SYSTEM` privilege authorization when
  * `<require_auth>true</require_auth>` is configured.
  *
- * When `users.xml` is empty, loopback scrapes use anonymous `default` access (matching HTTP),
- * while non-loopback scrapes fail closed with `401 Unauthorized`.
+ * When zero users exist (both `users.xml` and SQL store), loopback scrapes use anonymous
+ * `default` access (matching HTTP), while non-loopback scrapes fail closed with `401 Unauthorized`.
  */
-fn authorize_scrape(
+async fn authorize_scrape(
     state: &PrometheusState,
     headers: &axum::http::HeaderMap,
     peer: SocketAddr,
 ) -> Option<Response> {
     let peer_text = peer.to_string();
-    if state.users.is_empty() {
+    if state.access.is_anonymous_mode() {
         if peer.ip().is_loopback() {
             return None;
         }
@@ -323,16 +324,30 @@ fn authorize_scrape(
         return Some(unauthorized_response(&error));
     }
 
-    let credentials = match authenticate_user(&state.users, headers, &peer_text, "prometheus") {
+    let credentials = match authenticate_user_live(
+        &state.access,
+        state.metastore.as_ref(),
+        headers,
+        &peer_text,
+        "prometheus",
+    )
+    .await
+    {
         Ok(credentials) => credentials,
         Err(error) => {
             state.auth_counters.record_prometheus_failure();
             PROMETHEUS_SERVER.error(format_args!("{} (from {peer_text})", OneLine(&error)));
+            if error.error_code() == ErrorCode::AccountDisabled {
+                return Some(plain_response(
+                    StatusCode::FORBIDDEN,
+                    &format!("{}\n", OneLine(&error)),
+                ));
+            }
             return Some(unauthorized_response(&error));
         }
     };
 
-    if !state.users.has_admin_or_system(&credentials.username) {
+    if !state.access.has_admin_or_system(&credentials.username) {
         state.auth_counters.record_prometheus_failure();
         let error = Error::new(
             ErrorCode::AccessDenied,
@@ -2026,7 +2041,8 @@ mod tests {
         let workers = QueryWorkerPool::start(&context, 1).unwrap();
         let state = PrometheusState {
             context,
-            users: Arc::new(Users::default()),
+            access: AccessStore::new_in_memory(),
+            metastore: None,
             connections: Connections::new(true),
             admission: Admission {
                 connections: crate::server::Counter::new_connections(64),

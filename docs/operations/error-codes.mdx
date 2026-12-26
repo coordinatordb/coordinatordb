@@ -119,7 +119,7 @@ Query live error counts since server start with `SELECT * FROM system.errors;` (
 | `1103` | `TOO_LARGE_ARRAY_SIZE` | Array or aggregate array state exceeded the native size limit. |
 | `1104` | `CANNOT_EXTRACT_TABLE_STRUCTURE` | Schema-less source had no rows or files from which to infer columns. |
 | `1105` | `CLUSTER_DOESNT_EXIST` | Table function referenced an unconfigured cluster name. |
-| `1106` | `ACCESS_DENIED` | Authenticated user lacks required RBAC privilege on the object or action. |
+| `1106` | `ACCESS_DENIED` | Authenticated user lacks required RBAC privilege, `WITH GRANT OPTION`, `WITH ADMIN OPTION`, or role membership for the requested object or action. |
 | `1107` | `UNKNOWN_DICTIONARY` | Referenced dictionary does not exist. |
 | `1108` | `CONCURRENT_DDL` | Table schema changed concurrently during an `INSERT`. |
 | `1109` | `UNKNOWN_PROJECTION` | Referenced projection does not exist. |
@@ -149,6 +149,13 @@ Query live error counts since server start with `SELECT * FROM system.errors;` (
 | `1133` | `BACKUP_TABLE_NOT_EMPTY` | `RESTORE` with `mode = 'create'` encountered an existing non-empty table while `allow_non_empty_tables = 0`. |
 | `1134` | `BACKUP_DESTINATION_NOT_ALLOWED` | Backup `File(...)` path, `Disk(...)` name, or remote prefix violates configured allow-lists or overlaps a live object-storage namespace. |
 | `1135` | `BACKUP_SCHEMA_MISMATCH` | Existing table schema, engine, or partitioning is incompatible with the backup during restore, or cluster shard topology does not match under `strict_topology = 1`. |
+| `1136` | `USER_ALREADY_EXISTS` | `CREATE USER` (without `IF NOT EXISTS`) or `ALTER USER ... RENAME TO` targets an existing user name. |
+| `1137` | `UNKNOWN_USER` | `ALTER USER`, `DROP USER`, `SHOW CREATE USER`, `SHOW GRANTS`, or `GRANT`/`REVOKE` references a nonexistent user or grantee. |
+| `1138` | `ROLE_ALREADY_EXISTS` | `CREATE ROLE` (without `IF NOT EXISTS`) or `ALTER ROLE ... RENAME TO` targets an existing role name. |
+| `1139` | `UNKNOWN_ROLE` | `ALTER ROLE`, `DROP ROLE`, `SHOW CREATE ROLE`, `GRANT`/`REVOKE` role, or `SET ROLE` references a nonexistent role. |
+| `1140` | `ROLE_CYCLE` | `GRANT <role> TO <role>` would introduce a self-reference or cycle in the role hierarchy. |
+| `1141` | `READ_ONLY_ACCESS_ENTITY` | Attempted SQL mutation on a static user or role defined in `users.xml` (`source = 'config'`). |
+| `1142` | `INVALID_ACCESS_OPERATION` | Invalid RBAC operation (empty password, malformed Argon2id hash, invalid `VALID UNTIL`, user/role name collision, reserved `__node__` name, incompatible privilege/target, self-drop/rename, or anti-lockout violation). |
 
 ## Format and Storage Corruption Errors (`2000`–`2999`)
 
@@ -190,11 +197,12 @@ Query live error counts since server start with `SELECT * FROM system.errors;` (
 | `5004` | `INTERNAL_ERROR` | Internal engine invariant violation (bug). |
 | `5006` | `REQUEST_TOO_LARGE` | Request exceeded the negotiated protocol frame size limit. |
 | `5007` | `AUTHENTICATION_REQUIRED` | Endpoint requires credentials, but none were provided. |
-| `5008` | `AUTHENTICATION_FAILED` | Credentials are malformed, unknown, or do not match `users.xml` / node secret. |
+| `5008` | `AUTHENTICATION_FAILED` | Credentials are malformed, unknown, set to `auth_type = 'none'`, dropped mid-session, or do not match SQL RBAC / `users.xml` / node secret. |
 | `5009` | `NO_METASTORE_QUORUM` | Embedded Raft metastore lost quorum or could not elect a leader in time. |
 | `5010` | `NOT_METASTORE_LEADER` | Metastore write reached a node that is not the current Raft leader. |
 | `5011` | `SHARD_FAILOVER_IN_PROGRESS` | Shard failover already in progress or no eligible replica available. |
 | `5012` | `DISTRIBUTED_TX_OUTCOME_UNKNOWN` | Phase-2 2PC commit decision could not be confirmed due to metastore quorum loss or timeout. |
+| `5013` | `ACCOUNT_DISABLED` | User account is disabled (`DISABLE`) or expired (`VALID UNTIL`). |
 
 ## Resource Limit Errors (`6000`–`6999`)
 

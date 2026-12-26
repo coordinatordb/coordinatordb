@@ -14,6 +14,7 @@ use crate::runtime::WorkerSession;
 pub(crate) struct WorkerCtx<'a> {
     current_database: &'a str,
     current_user: &'a str,
+    current_roles: &'a [String],
     uptime_seconds: u64,
     connection_id: u128,
     /** The statement timestamp shared by query workers. */
@@ -37,10 +38,11 @@ pub(crate) struct WorkerCtx<'a> {
 }
 
 impl<'a> WorkerCtx<'a> {
-    /** Share the statement's session metadata (`current_database`, `current_user`, `uptime`, `connection_id`). */
+    /** Share the statement's session metadata (`current_database`, `current_user`, `current_roles`, `uptime`, `connection_id`). */
     pub(crate) fn with_session(mut self, session: &'a WorkerSession) -> Self {
         self.current_database = &session.database;
         self.current_user = &session.user;
+        self.current_roles = &session.current_roles;
         self.uptime_seconds = session.uptime_seconds;
         self.connection_id = session.connection_id;
         self
@@ -75,6 +77,7 @@ impl<'a> WorkerCtx<'a> {
         WorkerCtx {
             current_database: "default",
             current_user: "default",
+            current_roles: &[],
             uptime_seconds: 0,
             connection_id: 0,
             now_ns: crate::runtime::wall_now_ns(),
@@ -130,6 +133,10 @@ impl FnContext for WorkerCtx<'_> {
 
     fn current_user(&self) -> &str {
         self.current_user
+    }
+
+    fn current_roles(&self) -> &[String] {
+        self.current_roles
     }
 
     fn uptime_seconds(&self) -> u64 {

@@ -1,6 +1,6 @@
 name: SHOW
-summary: inspect databases and object definitions
-see-also: DESCRIBE, EXISTS, CREATE DATABASE, CREATE TABLE
+summary: inspect databases, objects, and access control
+see-also: DESCRIBE, EXISTS, CREATE DATABASE, CREATE TABLE, GRANT
 
 SYNOPSIS
        SHOW DATABASES
@@ -8,12 +8,21 @@ SYNOPSIS
        SHOW CREATE TABLE [database.]name
        SHOW CREATE VIEW [database.]name
        SHOW CREATE DATABASE name
+       SHOW CREATE USER name
+       SHOW CREATE ROLE name
+       SHOW USERS
+       SHOW ROLES
+       SHOW GRANTS [FOR name | CURRENT_USER]
 
 DESCRIPTION
-       Reads the shared catalog and system tables. SHOW TABLES without a
-       database uses the current database. Temporary tables are session-local.
+       Reads the shared catalog, access store, and system tables. SHOW
+       TABLES without a database uses the current database. Temporary
+       tables are session-local.
 
 EXAMPLES
        SHOW DATABASES;
        SHOW TABLES FROM default;
        SHOW CREATE TABLE users;
+       SHOW USERS;
+       SHOW ROLES;
+       SHOW GRANTS;

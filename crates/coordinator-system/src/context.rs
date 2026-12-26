@@ -649,6 +649,88 @@ pub trait ConnectionSource: Send + Sync {
     fn snapshot(&self) -> Vec<SystemConnection>;
 }
 
+/** One user account row exposed by `system.users` (never contains password hashes). */
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SystemUser {
+    /** User account name. */
+    pub user_name: String,
+    /** Origin of the user entry: `"sql"` or `"config"`. */
+    pub source: String,
+    /** Whether the user holds unrestricted `ADMIN` status. */
+    pub is_admin: bool,
+    /** Whether the user account is enabled. */
+    pub is_enabled: bool,
+    /** Optional UTC expiration timestamp in milliseconds since Unix epoch. */
+    pub valid_until_ms: Option<i64>,
+    /** Verifier type: `"argon2id"`, `"sha256"`, or `"none"`. */
+    pub auth_type: String,
+}
+
+/** One role row exposed by `system.roles`. */
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SystemRole {
+    /** Role name. */
+    pub role_name: String,
+    /** Origin of the role entry: `"sql"` or `"config"`. */
+    pub source: String,
+}
+
+/** One role assignment row exposed by `system.role_grants`. */
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SystemRoleGrant {
+    /** Receiving user or role name. */
+    pub grantee_name: String,
+    /** Receiving entity kind: `"user"` or `"role"`. */
+    pub grantee_kind: String,
+    /** Granted role name. */
+    pub role_name: String,
+    /** Whether the grantee holds `WITH ADMIN OPTION`. */
+    pub with_admin_option: bool,
+    /** Origin of the grant entry: `"sql"` or `"config"`. */
+    pub source: String,
+}
+
+/** One privilege grant row exposed by `system.grants`. */
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SystemGrant {
+    /** Receiving user or role name. */
+    pub grantee_name: String,
+    /** Receiving entity kind: `"user"` or `"role"`. */
+    pub grantee_kind: String,
+    /** Canonical uppercase privilege name (e.g. `"SELECT"`, `"ALTER"`, `"ACCESS"`). */
+    pub privilege: String,
+    /** Object namespace: `"TABLE"`, `"DICTIONARY"`, or `"PROCEDURE"`. */
+    pub object_kind: String,
+    /** Target database name, or `"*"` for a global wildcard grant. */
+    pub database_name: String,
+    /** Target object name, or `"*"` for a database-wide or global wildcard grant. */
+    pub object_name: String,
+    /** Whether the grantee holds `WITH GRANT OPTION`. */
+    pub with_grant_option: bool,
+    /** Origin of the grant entry: `"sql"` or `"config"`. */
+    pub source: String,
+}
+
+/**
+ * Engine-neutral RBAC data source backing `system.users`, `system.roles`,
+ * `system.role_grants`, and `system.grants`.
+ *
+ * When `scoped_user` is `Some(user)`, implementations MUST return only rows visible to
+ * that unprivileged user (their own user row, roles granted directly or transitively to
+ * them, role grants for them and their granted roles, and privilege grants held by them
+ * or their granted roles). When `scoped_user` is `None`, all rows are returned.
+ */
+pub trait AccessSource: Send + Sync {
+    /** Return visible user rows in deterministic order. */
+    fn users(&self, scoped_user: Option<&str>) -> Vec<SystemUser>;
+    /** Return visible role rows in deterministic order. */
+    fn roles(&self, scoped_user: Option<&str>) -> Vec<SystemRole>;
+    /** Return visible role membership rows in deterministic order. */
+    fn role_grants(&self, scoped_user: Option<&str>) -> Vec<SystemRoleGrant>;
+    /** Return visible object/server privilege grant rows in deterministic order. */
+    fn grants(&self, scoped_user: Option<&str>) -> Vec<SystemGrant>;
+}
+
 /**
  * What the system tables read of the connection: its schema and namespaces, what
  * the engines of its tables report, its disks, and the client connections of its server.
@@ -722,6 +804,26 @@ pub trait SystemContext<'c> {
 
     /** Active and recently finished online backup/restore jobs (`system.backups`). */
     fn backups(&self) -> Vec<SystemBackup> {
+        Vec::new()
+    }
+
+    /** User accounts visible to the current session (`system.users`). */
+    fn users(&self) -> Vec<SystemUser> {
+        Vec::new()
+    }
+
+    /** Roles visible to the current session (`system.roles`). */
+    fn roles(&self) -> Vec<SystemRole> {
+        Vec::new()
+    }
+
+    /** Role memberships visible to the current session (`system.role_grants`). */
+    fn role_grants(&self) -> Vec<SystemRoleGrant> {
+        Vec::new()
+    }
+
+    /** Object and server privilege grants visible to the current session (`system.grants`). */
+    fn grants(&self) -> Vec<SystemGrant> {
         Vec::new()
     }
 

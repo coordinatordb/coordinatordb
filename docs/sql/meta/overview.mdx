@@ -8,7 +8,7 @@ navigation:
 
 # System Tables and Metadata
 
-CoordinatorDB exposes live metadata and server state through 26 read-only virtual tables plus two persistent `MergeColumns` log tables (`system.client_history` and `system.query_log`) in the `system` database.
+CoordinatorDB exposes live metadata and server state through 30 read-only virtual tables plus two persistent `MergeColumns` log tables (`system.client_history` and `system.query_log`) in the `system` database.
 
 ## Examples
 
@@ -116,6 +116,17 @@ LIMIT 4;
 | `system.nodes` | Cluster nodes, shards, replicas, disk usage, epoch, metastore role, catalog version, and health. |
 | `system.metastore` | Embedded Raft metastore state: node/leader IDs, role, term, log/commit indexes, catalog/topology versions, and `quorum_healthy`. |
 | `system.replication_status` | Primary-to-replica replication streams, epoch/LSN progress, lag, and errors. |
+
+### Access Control (SQL RBAC)
+
+| Table | Purpose |
+| --- | --- |
+| `system.users` | SQL-managed and `users.xml` user accounts (`user_name`, `source`, `is_admin`, `is_enabled`, `valid_until`, `auth_type`; never exposes password hashes). |
+| `system.roles` | SQL-managed and `users.xml` roles (`role_name`, `source`). |
+| `system.role_grants` | Role memberships granted to users and other roles (`grantee_name`, `grantee_kind`, `role_name`, `with_admin_option`, `source`). |
+| `system.grants` | Explicit object and server privileges granted to users and roles (`grantee_name`, `grantee_kind`, `privilege`, `object_kind`, `database_name`, `object_name`, `with_grant_option`, `source`). |
+
+Without `ADMIN`, `ACCESS`, or `SYSTEM` privilege, the four RBAC tables above automatically filter rows to the current user and their granted roles. See [Access Control](../statements/access-control.mdx).
 
 ## Notes
 

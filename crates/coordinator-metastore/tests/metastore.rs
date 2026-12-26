@@ -556,3 +556,172 @@ async fn metastore_wal_recovers_from_torn_tail_and_persists_vote_and_committed()
     assert!(reopened.read_vote().await.unwrap().is_some());
     assert_eq!(std::fs::metadata(&wal_path).unwrap().len(), 0);
 }
+
+#[tokio::test]
+async fn metastore_access_mutation_replication_snapshot_and_no_plaintext() {
+    use coordinator_catalog::access::{AccessMutation, GrantTarget, hash_password};
+    use coordinator_types::{GrantObjectKind, Privilege};
+
+    let mut cfg = fast_config();
+    cfg.snapshot_threshold_logs = 8;
+    let (router, dirs, services) = start_three_node_cluster(cfg).await;
+
+    let leader_id = services[0].current_leader().await.unwrap();
+    let follower = services.iter().find(|s| s.raft_id() != leader_id).unwrap();
+    let follower_id = follower.raft_id();
+    let leader = services.iter().find(|s| s.raft_id() == leader_id).unwrap();
+
+    let admin_secret = "raft-admin-plaintext-secret-99";
+    let user_secret = "raft-alice-plaintext-secret-88";
+    let admin_hash = hash_password(admin_secret).unwrap();
+    let alice_hash = hash_password(user_secret).unwrap();
+
+    // Propose initial admin creation through a follower to verify transparent forwarding.
+    let v1 = follower
+        .propose_access_change(
+            AccessMutation::CreateUser {
+                name: "admin".into(),
+                if_not_exists: false,
+                password_hash: Some(admin_hash),
+                is_admin: true,
+                is_enabled: true,
+                valid_until_ms: None,
+            },
+            1_700_000_000_000,
+            false,
+            Vec::new(),
+        )
+        .await
+        .expect("propose admin via follower");
+    assert_eq!(v1, 1);
+
+    for s in &services {
+        s.wait_access_version(1, Duration::from_secs(5))
+            .await
+            .expect("all nodes apply access_version 1");
+        assert!(s.state().access_state.users.contains_key("admin"));
+    }
+
+    // Isolate one follower while committing enough RBAC mutations to trigger snapshot compaction.
+    router.isolate(follower_id);
+    let v2 = leader
+        .propose_access_change(
+            AccessMutation::CreateUser {
+                name: "alice".into(),
+                if_not_exists: false,
+                password_hash: Some(alice_hash),
+                is_admin: false,
+                is_enabled: true,
+                valid_until_ms: None,
+            },
+            1_700_000_000_001,
+            false,
+            Vec::new(),
+        )
+        .await
+        .expect("create alice while follower isolated");
+    assert_eq!(v2, 2);
+
+    let mut prev_ver = v2;
+    for i in 1..=14u64 {
+        let role = format!("snap_role_{i}");
+        let ver = leader
+            .propose_access_change(
+                AccessMutation::CreateRole {
+                    name: role,
+                    if_not_exists: false,
+                },
+                1_700_000_000_010 + i as i64,
+                false,
+                Vec::new(),
+            )
+            .await
+            .expect("create role");
+        assert_eq!(ver, prev_ver + 1);
+        prev_ver = ver;
+    }
+    let grant_priv_ver = leader
+        .propose_access_change(
+            AccessMutation::GrantPrivileges {
+                privileges: vec![Privilege::Select],
+                target: GrantTarget {
+                    object_kind: GrantObjectKind::Table,
+                    database: Some("analytics".into()),
+                    object: None,
+                },
+                grantees: vec!["snap_role_1".into()],
+                with_grant_option: false,
+            },
+            1_700_000_000_100,
+            false,
+            Vec::new(),
+        )
+        .await
+        .expect("grant privilege to role");
+    assert_eq!(grant_priv_ver, prev_ver + 1);
+    let latest_ver = leader
+        .propose_access_change(
+            AccessMutation::GrantRoles {
+                roles: vec!["snap_role_1".into()],
+                grantees: vec!["alice".into()],
+                with_admin_option: false,
+            },
+            1_700_000_000_101,
+            false,
+            Vec::new(),
+        )
+        .await
+        .expect("grant role to alice");
+    assert_eq!(latest_ver, grant_priv_ver + 1);
+
+    // Heal follower and confirm InstallSnapshot restores the entire RBAC state.
+    router.heal(follower_id);
+    follower
+        .wait_access_version(latest_ver, Duration::from_secs(10))
+        .await
+        .expect("lagging follower catches up RBAC state via snapshot");
+    let fstate = follower.state();
+    assert_eq!(fstate.access_version, latest_ver);
+    assert!(fstate.access_state.users.contains_key("admin"));
+    assert!(fstate.access_state.users.contains_key("alice"));
+    assert_eq!(fstate.access_state.roles.len(), 14);
+    assert_eq!(fstate.access_state.grants.len(), 1);
+    assert_eq!(fstate.access_state.role_grants.len(), 1);
+
+    // Scan every Raft WAL and snapshot file across all 3 node directories to verify
+    // zero plaintext passwords were ever persisted.
+    let mut inspected_files = 0usize;
+    for dir in &dirs {
+        let mut stack = vec![dir.path().to_path_buf()];
+        while let Some(path) = stack.pop() {
+            for entry in std::fs::read_dir(&path).unwrap().flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.is_file() {
+                    inspected_files += 1;
+                    let bytes = std::fs::read(&p).unwrap();
+                    let text = String::from_utf8_lossy(&bytes);
+                    assert!(
+                        !text.contains(admin_secret),
+                        "admin plaintext password leaked in Raft file {}",
+                        p.display()
+                    );
+                    assert!(
+                        !text.contains(user_secret),
+                        "user plaintext password leaked in Raft file {}",
+                        p.display()
+                    );
+                }
+            }
+        }
+    }
+    assert!(
+        inspected_files > 0,
+        "expected Raft WAL/snapshot files on disk"
+    );
+
+    for s in services {
+        s.shutdown().await;
+    }
+}

@@ -31,6 +31,11 @@ pub trait FnContext {
         "default"
     }
 
+    /** The active roles currently enabled for the session that evaluates this statement. */
+    fn current_roles(&self) -> &[String] {
+        &[]
+    }
+
     /** The running CoordinatorDB release version string. */
     fn server_version(&self) -> &str {
         env!("CARGO_PKG_VERSION")

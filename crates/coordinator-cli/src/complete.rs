@@ -123,6 +123,7 @@ pub fn complete(db: &mut Connection, text: &str, cursor: usize) -> Completion {
         Context::NewName => return none,
         Context::Any => {
             out.push_keywords();
+            out.push_rbac_keywords(before, text);
             out.push_tables(&mut catalog, false);
             for table in &refs() {
                 for column in catalog.columns(table.schema.as_deref(), &table.name) {
@@ -780,6 +781,90 @@ impl<'p> Candidates<'p> {
     }
 
     /**
+     * Add context-sensitive Wave 1 SQL RBAC keywords only where RBAC grammar applies so
+     * ordinary `SELECT` / DML column completion is never polluted by non-reserved words.
+     */
+    fn push_rbac_keywords(&mut self, before: &[Token], src: &str) {
+        if self.quote.is_some() {
+            return;
+        }
+        let lower = self.prefix.bytes().any(|byte| byte.is_ascii_lowercase())
+            && !self.prefix.bytes().any(|byte| byte.is_ascii_uppercase());
+        let first_is = |word: &str| {
+            before
+                .first()
+                .is_some_and(|t| t.text(src).eq_ignore_ascii_case(word))
+        };
+        let second_is = |word: &str| {
+            before
+                .get(1)
+                .is_some_and(|t| t.text(src).eq_ignore_ascii_case(word))
+        };
+        let words: &[&str] = if before.is_empty() {
+            &["GRANT", "REVOKE"]
+        } else if before.len() == 1
+            && (is_keyword(before, 0, Keyword::Create)
+                || is_keyword(before, 0, Keyword::Alter)
+                || is_keyword(before, 0, Keyword::Drop))
+        {
+            &["USER", "ROLE"]
+        } else if before.len() == 1 && first_is("show") {
+            &["USERS", "ROLES", "GRANTS"]
+        } else if before.len() == 2 && first_is("show") && is_keyword(before, 1, Keyword::Create) {
+            &["USER", "ROLE"]
+        } else if first_is("grant") || first_is("revoke") {
+            &[
+                "PRIVILEGES",
+                "OPTION",
+                "GRANT",
+                "ADMIN",
+                "DICTIONARY",
+                "PROCEDURE",
+                "ACCESS",
+                "SYSTEM",
+                "EXECUTE",
+                "BACKUP",
+                "RESTORE",
+                "OPTIMIZE",
+                "ALTER",
+            ]
+        } else if (is_keyword(before, 0, Keyword::Create)
+            || is_keyword(before, 0, Keyword::Alter)
+            || is_keyword(before, 0, Keyword::Drop))
+            && (second_is("user") || second_is("role"))
+        {
+            &[
+                "PASSWORD",
+                "HASH",
+                "VALID",
+                "UNTIL",
+                "ENABLE",
+                "DISABLE",
+                "ADMIN",
+                "NOADMIN",
+                "NONE",
+                "RENAME",
+                "CURRENT_USER",
+            ]
+        } else if is_keyword(before, 0, Keyword::Set) && second_is("role") {
+            &["ALL", "DEFAULT", "NONE"]
+        } else if first_is("show") && second_is("grants") {
+            &["FOR", "CURRENT_USER"]
+        } else {
+            &[]
+        };
+        for &spelling in words {
+            if self.matches(spelling) {
+                self.out.push(if lower {
+                    spelling.to_ascii_lowercase()
+                } else {
+                    spelling.to_owned()
+                });
+            }
+        }
+    }
+
+    /**
      * Add the tables and views an unqualified name finds; with `schemas`, also the
      * database names (where a table is expected, `aux.items` may follow).
      */
@@ -1236,5 +1321,21 @@ mod tests {
         assert_eq!(trailing_state("SELECT 1 /* c */ /*/"), Trailing::Comment);
         assert_eq!(trailing_state("SELECT 1 /*/ */"), Trailing::Code);
         assert_eq!(trailing_state("SELECT 1 - -2"), Trailing::Code);
+    }
+
+    #[test]
+    fn rbac_keywords_complete_in_rbac_contexts_only() {
+        let mut db = session();
+        assert!(candidates(&mut db, "GRA^").contains(&"GRANT".to_owned()));
+        assert!(candidates(&mut db, "REV^").contains(&"REVOKE".to_owned()));
+        assert!(candidates(&mut db, "CREATE US^").contains(&"USER".to_owned()));
+        assert!(candidates(&mut db, "CREATE RO^").contains(&"ROLE".to_owned()));
+        assert!(candidates(&mut db, "SHOW GR^").contains(&"GRANTS".to_owned()));
+        assert!(candidates(&mut db, "SHOW US^").contains(&"USERS".to_owned()));
+        assert!(candidates(&mut db, "SHOW RO^").contains(&"ROLES".to_owned()));
+        assert!(
+            candidates(&mut db, "CREATE USER alice WITH PASS^").contains(&"PASSWORD".to_owned())
+        );
+        assert!(candidates(&mut db, "SET ROLE NO^").contains(&"NONE".to_owned()));
     }
 }

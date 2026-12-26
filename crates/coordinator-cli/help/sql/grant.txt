@@ -1,0 +1,21 @@
+name: GRANT
+summary: grant privileges or roles to users and roles
+see-also: REVOKE, CREATE USER, CREATE ROLE, SET ROLE, SHOW
+
+SYNOPSIS
+       GRANT priv [, ...] | ALL [PRIVILEGES]
+             ON [TABLE | DICTIONARY | PROCEDURE] (*.* | db.* | db.obj)
+             TO grantee [, ...] [WITH GRANT OPTION]
+       GRANT role [, ...] TO grantee [, ...] [WITH ADMIN OPTION]
+
+DESCRIPTION
+       Grants object privileges or role memberships to one or more users or
+       roles. Requires ACCESS privilege, or WITH GRANT OPTION / WITH ADMIN
+       OPTION covering each granted item.
+
+EXAMPLES
+       CREATE ROLE reader;
+       GRANT SELECT ON default.* TO reader;
+       CREATE USER default WITH PASSWORD 'change_me' ADMIN;
+       CREATE USER alice WITH PASSWORD 'secret';
+       GRANT reader TO alice;

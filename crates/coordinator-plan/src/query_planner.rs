@@ -944,5 +944,17 @@ fn stmt_kind(s: &Statement) -> &'static str {
         Statement::Backup(_) => "BACKUP",
         Statement::Restore(_) => "RESTORE",
         Statement::KillBackup { .. } => "KILL BACKUP",
+        Statement::CreateUser(_) => "CREATE USER",
+        Statement::AlterUser(_) => "ALTER USER",
+        Statement::DropUser(_) => "DROP USER",
+        Statement::CreateRole(_) => "CREATE ROLE",
+        Statement::AlterRole(_) => "ALTER ROLE",
+        Statement::DropRole(_) => "DROP ROLE",
+        Statement::Grant(_) => "GRANT",
+        Statement::Revoke(_) => "REVOKE",
+        Statement::SetRole(_) => "SET ROLE",
+        Statement::ShowUsers => "SHOW USERS",
+        Statement::ShowRoles => "SHOW ROLES",
+        Statement::ShowGrants { .. } => "SHOW GRANTS",
     }
 }

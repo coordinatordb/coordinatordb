@@ -389,6 +389,7 @@
           "group": "Statements",
           "page": "sql/statements/overview",
           "pages": [
+            "sql/statements/access-control",
             "sql/statements/alter-table",
             "sql/statements/backup-restore",
             "sql/statements/create-database",

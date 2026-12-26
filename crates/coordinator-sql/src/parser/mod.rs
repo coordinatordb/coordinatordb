@@ -25,6 +25,7 @@ mod ddl;
 mod dml;
 mod expr;
 mod proc;
+mod rbac;
 mod select;
 mod show;
 #[cfg(test)]
@@ -828,6 +829,12 @@ impl<'a> Parser<'a> {
         if self.at_ident_eq("call") {
             return self.parse_call();
         }
+        if self.at_ident_eq("grant") {
+            return self.parse_grant();
+        }
+        if self.at_ident_eq("revoke") {
+            return self.parse_revoke();
+        }
         let Some(kw) = self.kw() else {
             return self.error("expected a statement");
         };
@@ -869,6 +876,8 @@ impl<'a> Parser<'a> {
                 if self.eat_kw(Keyword::Transaction) {
                     let mode = self.parse_transaction_mode()?;
                     Ok(Statement::SetTransaction { mode })
+                } else if self.at_ident_eq("role") && !matches!(self.kind_at(1), TokenKind::Eq) {
+                    self.parse_set_role()
                 } else {
                     Ok(Statement::Set(self.parse_setting_list()?))
                 }

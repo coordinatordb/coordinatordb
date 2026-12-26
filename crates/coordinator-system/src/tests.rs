@@ -176,6 +176,10 @@ struct CountingContext<'c> {
     connections: Vec<crate::SystemConnection>,
     async_inserts: Vec<crate::SystemAsyncInsert>,
     backups: Vec<crate::SystemBackup>,
+    users: Vec<crate::SystemUser>,
+    roles: Vec<crate::SystemRole>,
+    role_grants: Vec<crate::SystemRoleGrant>,
+    grants: Vec<crate::SystemGrant>,
     disks: Vec<crate::SystemDisk>,
     errors: Vec<coordinator_types::SystemError>,
     nodes: Vec<crate::SystemNode>,
@@ -227,6 +231,35 @@ impl<'c> CountingContext<'c> {
                 error_message: String::new(),
                 user_name: "default".into(),
                 is_cluster: false,
+            }],
+            users: vec![crate::SystemUser {
+                user_name: "alice".into(),
+                source: "sql".into(),
+                is_admin: false,
+                is_enabled: true,
+                valid_until_ms: Some(1_893_456_000_000),
+                auth_type: "argon2id".into(),
+            }],
+            roles: vec![crate::SystemRole {
+                role_name: "analyst".into(),
+                source: "sql".into(),
+            }],
+            role_grants: vec![crate::SystemRoleGrant {
+                grantee_name: "alice".into(),
+                grantee_kind: "user".into(),
+                role_name: "analyst".into(),
+                with_admin_option: false,
+                source: "sql".into(),
+            }],
+            grants: vec![crate::SystemGrant {
+                grantee_name: "analyst".into(),
+                grantee_kind: "role".into(),
+                privilege: "SELECT".into(),
+                object_kind: "TABLE".into(),
+                database_name: "default".into(),
+                object_name: "events".into(),
+                with_grant_option: true,
+                source: "sql".into(),
             }],
             disks: vec![crate::SystemDisk {
                 name: "default".into(),
@@ -309,6 +342,18 @@ impl<'c> SystemContext<'c> for CountingContext<'c> {
     }
     fn backups(&self) -> Vec<crate::SystemBackup> {
         self.backups.clone()
+    }
+    fn users(&self) -> Vec<crate::SystemUser> {
+        self.users.clone()
+    }
+    fn roles(&self) -> Vec<crate::SystemRole> {
+        self.roles.clone()
+    }
+    fn role_grants(&self) -> Vec<crate::SystemRoleGrant> {
+        self.role_grants.clone()
+    }
+    fn grants(&self) -> Vec<crate::SystemGrant> {
+        self.grants.clone()
     }
     fn nodes(&self) -> Vec<crate::SystemNode> {
         self.nodes.clone()
@@ -469,12 +514,15 @@ fn schemas_parse_and_aliases_resolve() {
             "database_catalog",
             "distributed_transactions",
             "errors",
+            "grants",
             "materialized_view_refreshes",
             "metastore",
             "nodes",
             "placement_policies",
             "procedures",
             "replication_status",
+            "role_grants",
+            "roles",
             "running_queries",
             "sequences",
             "source_functions",
@@ -486,14 +534,15 @@ fn schemas_parse_and_aliases_resolve() {
             "table_changes",
             "transactions",
             "triggers",
+            "users",
         ]
     );
     let widths: Vec<usize> = all().map(|t| t.table().columns().len()).collect();
     assert_eq!(
         widths,
         [
-            15, 19, 14, 26, 17, 70, 9, 9, 11, 14, 13, 22, 3, 6, 14, 48, 16, 3, 16, 14, 14, 15, 44,
-            18, 10, 11
+            15, 19, 14, 26, 17, 70, 9, 9, 11, 8, 14, 13, 22, 3, 6, 14, 5, 2, 48, 16, 3, 16, 14, 14,
+            15, 44, 18, 10, 11, 6
         ]
     );
     for t in all() {
@@ -683,12 +732,15 @@ fn objects_come_by_database_then_name() {
         ("system", "database_catalog"),
         ("system", "distributed_transactions"),
         ("system", "errors"),
+        ("system", "grants"),
         ("system", "materialized_view_refreshes"),
         ("system", "metastore"),
         ("system", "nodes"),
         ("system", "placement_policies"),
         ("system", "procedures"),
         ("system", "replication_status"),
+        ("system", "role_grants"),
+        ("system", "roles"),
         ("system", "running_queries"),
         ("system", "sequences"),
         ("system", "source_functions"),
@@ -700,6 +752,7 @@ fn objects_come_by_database_then_name() {
         ("system", "table_changes"),
         ("system", "transactions"),
         ("system", "triggers"),
+        ("system", "users"),
     ];
     assert_eq!(
         listed,
@@ -1184,4 +1237,83 @@ fn backups_expose_snapshot_columns_and_id_filter() {
         full
     );
     assert!(scan(&ctx, "backups", &filter(&[(id_col, &["missing"])]), None).is_empty());
+}
+
+#[test]
+fn rbac_system_tables_expose_columns_and_key_filters() {
+    let catalog = wide_catalog(0);
+    let ctx = CountingContext::new(&catalog);
+
+    let users = scan(&ctx, "users", &SystemFilter::all(), None);
+    assert_eq!(
+        users,
+        [vec![
+            Value::string("alice"),
+            Value::string("sql"),
+            Value::UInt64(0),
+            Value::UInt64(1),
+            Value::Int64(1_893_456_000_000),
+            Value::string("argon2id"),
+        ]]
+    );
+    assert!(
+        scan(
+            &ctx,
+            "users",
+            &filter(&[(position("users", "user_name"), &["bob"])]),
+            None
+        )
+        .is_empty()
+    );
+
+    let roles = scan(&ctx, "roles", &SystemFilter::all(), None);
+    assert_eq!(
+        roles,
+        [vec![Value::string("analyst"), Value::string("sql")]]
+    );
+
+    let role_grants = scan(&ctx, "role_grants", &SystemFilter::all(), None);
+    assert_eq!(
+        role_grants,
+        [vec![
+            Value::string("alice"),
+            Value::string("user"),
+            Value::string("analyst"),
+            Value::UInt64(0),
+            Value::string("sql"),
+        ]]
+    );
+
+    let grants = scan(&ctx, "grants", &SystemFilter::all(), None);
+    assert_eq!(
+        grants,
+        [vec![
+            Value::string("analyst"),
+            Value::string("role"),
+            Value::string("SELECT"),
+            Value::string("TABLE"),
+            Value::string("default"),
+            Value::string("events"),
+            Value::UInt64(1),
+            Value::string("sql"),
+        ]]
+    );
+    assert_eq!(
+        scan(
+            &ctx,
+            "grants",
+            &filter(&[(position("grants", "database_name"), &["default"])]),
+            None
+        ),
+        grants
+    );
+    assert!(
+        scan(
+            &ctx,
+            "grants",
+            &filter(&[(position("grants", "object_name"), &["other"])]),
+            None
+        )
+        .is_empty()
+    );
 }

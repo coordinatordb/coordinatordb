@@ -4,9 +4,9 @@
  *
  * Each HTTP session owns an isolated [`coordinator::Connection`] created from the
  * shared [`ServerContext`]. Sessions preserve explicit transactions (`BEGIN` / `COMMIT`
- * / `ROLLBACK` / `SAVEPOINT`), selected database, `SET` settings, temporary tables,
- * and server-side prepared statements across sequential HTTP requests carrying the
- * same `session_id`.
+ * / `ROLLBACK` / `SAVEPOINT`), selected database, `SET` settings, active roles (`SET ROLE`),
+ * temporary tables, and server-side prepared statements across sequential HTTP requests
+ * carrying the same `session_id`.
  */
 
 use crate::config::HttpSessionsConfig;
@@ -254,6 +254,7 @@ impl HttpSessionStore {
     pub(crate) fn activate(
         self: &Arc<Self>,
         reservation: SessionReservation,
+        owner: &str,
         database: Option<&str>,
         access: Arc<dyn SelectAccess>,
     ) -> Result<CheckedOutSession, Error> {
@@ -263,6 +264,8 @@ impl HttpSessionStore {
                 timeout,
                 mut conn,
             } => {
+                // Owner was bound at `ReservedNew` creation and verified by `reserve()`;
+                // do not call `conn.set_user(owner)` here because it resets `SET ROLE` state.
                 conn.set_select_access(access);
                 if let Some(target_db) = database
                     && conn.current_database() != target_db
@@ -291,6 +294,7 @@ impl HttpSessionStore {
             } => {
                 let opened = (|| -> Result<Connection, Error> {
                     let mut conn = Connection::open_with_context(&self.context)?;
+                    conn.set_user(owner);
                     conn.set_select_access(access);
                     if let Some(target_db) = database
                         && target_db != "default"
@@ -566,3 +570,95 @@ const _: fn() = || {
     assert_send::<SessionReservation>();
     assert_send::<CheckedOutSession>();
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use coordinator::Value;
+
+    #[test]
+    fn set_role_persists_across_existing_session_checkouts() {
+        let mut bootstrap = Connection::open_in_memory().unwrap();
+        bootstrap
+            .execute(
+                "CREATE TABLE default.t_wide (id Int64) ENGINE = Memory;
+                 CREATE TABLE default.t_narrow (id Int64) ENGINE = Memory;
+                 CREATE USER admin WITH PASSWORD 'admin-pw' ADMIN;",
+            )
+            .unwrap();
+        bootstrap.set_user("admin");
+        bootstrap
+            .execute(
+                "CREATE ROLE r_wide;
+                 CREATE ROLE r_narrow;
+                 GRANT SELECT ON default.t_wide TO r_wide;
+                 GRANT SELECT ON default.t_narrow TO r_narrow;
+                 CREATE USER alice WITH PASSWORD 'alice-pw';
+                 GRANT r_wide, r_narrow TO alice;",
+            )
+            .unwrap();
+
+        let context = Arc::new(bootstrap.server_context().unwrap());
+        let access: Arc<dyn SelectAccess> = context.access_store();
+        let store =
+            HttpSessionStore::new(Arc::clone(&context), None, HttpSessionsConfig::default());
+
+        // Request 1: new session starts with all roles active, then narrows to `r_narrow`.
+        let (res1, _) = store.reserve("s-role", "alice", None, false).unwrap();
+        let mut s1 = store
+            .activate(res1, "alice", None, Arc::clone(&access))
+            .unwrap();
+        assert_eq!(
+            s1.query("SELECT count() FROM default.t_wide").unwrap().rows[0][0],
+            Value::UInt64(0)
+        );
+        s1.execute("SET ROLE r_narrow").unwrap();
+        s1.checkin();
+
+        // Request 2: checking out the existing session must keep `r_narrow` active instead of
+        // resetting roles back to ALL.
+        let (res2, _) = store.reserve("s-role", "alice", None, true).unwrap();
+        let mut s2 = store
+            .activate(res2, "alice", None, Arc::clone(&access))
+            .unwrap();
+        assert_eq!(
+            s2.query("SELECT current_roles()").unwrap().rows[0][0],
+            Value::Array(vec![Value::string("r_narrow")].into())
+        );
+        assert_eq!(
+            s2.query("SELECT count() FROM default.t_narrow")
+                .unwrap()
+                .rows[0][0],
+            Value::UInt64(0)
+        );
+        assert_eq!(
+            s2.query("SELECT count() FROM default.t_wide")
+                .unwrap_err()
+                .error_code(),
+            ErrorCode::AccessDenied
+        );
+        s2.execute("SET ROLE NONE").unwrap();
+        s2.checkin();
+
+        // Request 3: `SET ROLE NONE` must likewise survive into the next request.
+        let (res3, _) = store.reserve("s-role", "alice", None, true).unwrap();
+        let mut s3 = store.activate(res3, "alice", None, access).unwrap();
+        assert_eq!(
+            s3.query("SELECT current_roles()").unwrap().rows[0][0],
+            Value::Array(Vec::new().into())
+        );
+        assert_eq!(
+            s3.query("SELECT count() FROM default.t_narrow")
+                .unwrap_err()
+                .error_code(),
+            ErrorCode::AccessDenied
+        );
+        assert_eq!(
+            s3.query("SELECT count() FROM default.t_wide")
+                .unwrap_err()
+                .error_code(),
+            ErrorCode::AccessDenied
+        );
+        s3.checkin();
+    }
+}

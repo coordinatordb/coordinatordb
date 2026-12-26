@@ -187,7 +187,9 @@ mod tests {
             [
                 "CREATE DATABASE",
                 "CREATE INDEX",
+                "CREATE ROLE",
                 "CREATE TABLE",
+                "CREATE USER",
                 "CREATE VIEW"
             ]
         );

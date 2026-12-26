@@ -21,7 +21,9 @@ pub use access::{
     AggregateProjection, KeyTerm, ProjectionInput, QBitProbe, RangeBound, SeqScan, SortingKeyScan,
     SystemKey, SystemTableScan, TableFunctionScan, TextProbe, VectorProbe,
 };
-pub use access_control::{AllowAll, Privilege, SelectAccess, StatementAccess};
+pub use access_control::{
+    ActiveRoleSet, AllowAll, GrantObjectKind, Privilege, SelectAccess, StatementAccess,
+};
 
 pub use distributed::{
     ClusterStats, DEFAULT_DAG_BROADCAST_THRESHOLD_BYTES, DagGroupByMode, DagJoinMode,

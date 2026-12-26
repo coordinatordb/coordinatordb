@@ -909,6 +909,7 @@ pub(crate) struct MaterializedBlocks {
 pub(crate) struct WorkerSession {
     pub database: Arc<str>,
     pub user: Arc<str>,
+    pub current_roles: Arc<[String]>,
     pub uptime_seconds: u64,
     pub connection_id: u128,
 }
@@ -1142,6 +1143,10 @@ pub struct Runtime {
     async_inserts: Option<Arc<dyn coordinator_system::AsyncInsertSource>>,
     /** The online backup/restore job registry exposed through `system.backups`, if any. */
     backups: Option<Arc<dyn coordinator_system::BackupSource>>,
+    /** The RBAC state source exposed through `system.{users, roles, role_grants, grants}`, if any. */
+    access_source: Option<Arc<dyn coordinator_system::AccessSource>>,
+    /** Sorted active roles cached for `current_roles()` evaluation on this session. */
+    current_roles: Vec<String>,
     /** The running-query registry exposed through `system.running_queries`. */
     processes: Arc<ProcessList>,
     /** The current statement's registration, kept across streaming batches when needed. */
@@ -1166,6 +1171,12 @@ pub struct Runtime {
      * to rows belonging to that authenticated user (preventing cross-user disclosure).
      */
     system_user_scope: Option<String>,
+    /**
+     * When `Some(user)`, restricts `system.{users, roles, role_grants, grants}` to rows
+     * visible to that unprivileged user. `None` grants full visibility (admin, `SYSTEM`,
+     * or `ACCESS` privilege).
+     */
+    access_user_scope: Option<String>,
     /** Backing FileStore for persistent sequence state (`store/<3hex>/<uuid>/state.bin`). */
     sequence_files: Option<Arc<dyn coordinator_files::FileStore>>,
     /** Shared server-wide persistent sequence counter store. */
@@ -1222,6 +1233,8 @@ impl Runtime {
             mv_refreshes: None,
             async_inserts: None,
             backups: None,
+            access_source: None,
+            current_roles: Vec::new(),
             processes: ProcessList::global(),
             process_guard: None,
             process: None,
@@ -1233,6 +1246,7 @@ impl Runtime {
             cancellation: QueryCancellation::default(),
             table_function_resources: None,
             system_user_scope: None,
+            access_user_scope: None,
             sequence_files: None,
             sequence_store: None,
             temp_sequence_store: coordinator_catalog::SequenceStateStore::new_in_memory(),
@@ -1443,6 +1457,26 @@ impl Runtime {
         self.backups.as_deref()
     }
 
+    /** Expose `source` through `system.{users, roles, role_grants, grants}`; `None` leaves them empty. */
+    pub fn set_access_source(&mut self, source: Option<Arc<dyn coordinator_system::AccessSource>>) {
+        self.access_source = source;
+    }
+
+    /** The RBAC system-table source, borrowed for one system-table context. */
+    pub(crate) fn access_source(&self) -> Option<&dyn coordinator_system::AccessSource> {
+        self.access_source.as_deref()
+    }
+
+    /** Set the active roles exposed to `current_roles()` in this session. */
+    pub fn set_current_roles(&mut self, roles: Vec<String>) {
+        self.current_roles = roles;
+    }
+
+    /** Active roles exposed to `current_roles()` in this session. */
+    pub fn current_roles(&self) -> &[String] {
+        &self.current_roles
+    }
+
     /** The active-transaction source, borrowed for one system-table context. */
     pub(crate) fn transaction_source(&self) -> Option<&dyn coordinator_system::TransactionSource> {
         self.transactions.as_deref()
@@ -1509,6 +1543,16 @@ impl Runtime {
     /** The user filter enforced on per-user system tables, if any. */
     pub(crate) fn system_user_scope(&self) -> Option<&str> {
         self.system_user_scope.as_deref()
+    }
+
+    /** Restrict `system.{users, roles, role_grants, grants}` to one user, or `None` for full visibility. */
+    pub fn set_access_user_scope(&mut self, user: Option<String>) {
+        self.access_user_scope = user;
+    }
+
+    /** The user filter enforced on RBAC system tables, if any. */
+    pub(crate) fn access_user_scope(&self) -> Option<&str> {
+        self.access_user_scope.as_deref()
     }
 
     /** Supply the server's client metadata, query id, and transport cancellation. */
@@ -1653,6 +1697,8 @@ impl Runtime {
         self.trigger_depth = 0;
         self.table_function_resources = None;
         self.system_user_scope = None;
+        self.access_user_scope = None;
+        self.current_roles.clear();
         self.profiler = None;
     }
 
@@ -1721,6 +1767,7 @@ impl Runtime {
         WorkerSession {
             database: Arc::from(self.current_database.as_str()),
             user: Arc::from(self.user()),
+            current_roles: Arc::from(self.current_roles.as_slice()),
             uptime_seconds: self.uptime_seconds(),
             connection_id: self.connection_id(),
         }

@@ -519,6 +519,36 @@ impl StateMachineInner {
                 }
                 MetaResponse::ok(self.state.catalog_version, self.state.topology_version, 0)
             }
+
+            MetaCommand::ApplyAccessChange {
+                mutation,
+                now_ms,
+                has_static_admin,
+                static_roles,
+            } => {
+                let effective_now_ms = if now_ms == 0 {
+                    coordinator_catalog::access::now_utc_ms()
+                } else {
+                    now_ms
+                };
+                match self.state.access_state.apply_mutation_cluster_at(
+                    &mutation,
+                    effective_now_ms,
+                    has_static_admin,
+                    &static_roles,
+                ) {
+                    Ok(_) => {
+                        self.state.access_version = self.state.access_state.version;
+                        MetaResponse::ok_with_access(
+                            self.state.catalog_version,
+                            self.state.topology_version,
+                            0,
+                            self.state.access_version,
+                        )
+                    }
+                    Err(err) => MetaResponse::err(err.error_code(), err.message().to_owned()),
+                }
+            }
         }
     }
 
@@ -906,5 +936,125 @@ mod dtx_tests {
         let r4 = inner.apply_command(MetaCommand::PruneDistributedTxDecision { gtx_id });
         assert!(r4.into_result().is_ok());
         assert!(!inner.state.dtx_decisions.contains_key(&gtx_id));
+    }
+
+    #[test]
+    fn access_change_replication_dedup_and_snapshot_roundtrip() {
+        use coordinator_catalog::access::{AccessMutation, hash_password};
+
+        let mut inner = StateMachineInner {
+            dir: PathBuf::new(),
+            last_applied_log: None,
+            last_membership: StoredMembershipOf::<MetaTypeConfig>::default(),
+            state: MetastoreState::default(),
+            snapshot_seq: 0,
+            current_snapshot: None,
+        };
+
+        let plaintext = "s3cret-metastore-pw";
+        let admin_hash = hash_password(plaintext).unwrap();
+        let create_admin = MetaCommand::ApplyAccessChange {
+            mutation: AccessMutation::CreateUser {
+                name: "admin".to_owned(),
+                if_not_exists: false,
+                password_hash: Some(admin_hash),
+                is_admin: true,
+                is_enabled: true,
+                valid_until_ms: None,
+            },
+            now_ms: 1_700_000_000_000,
+            has_static_admin: false,
+            static_roles: Vec::new(),
+        };
+        // Serialized Raft command entry must NEVER contain the plaintext password.
+        let cmd_json = serde_json::to_string(&create_admin).unwrap();
+        assert!(
+            !cmd_json.contains(plaintext),
+            "plaintext leaked into MetaCommand JSON"
+        );
+        assert!(cmd_json.contains("$argon2id$"));
+
+        let r1 = inner.apply_command(MetaCommand::Deduplicated {
+            request_id: 42,
+            command: Box::new(create_admin.clone()),
+        });
+        assert_eq!(r1.into_access_version().unwrap(), 1);
+        assert_eq!(inner.state.access_version, 1);
+        assert!(inner.state.access_state.users.contains_key("admin"));
+
+        // Retry with the same request_id is deduplicated cleanly.
+        let r1_dup = inner.apply_command(MetaCommand::Deduplicated {
+            request_id: 42,
+            command: Box::new(create_admin.clone()),
+        });
+        assert_eq!(r1_dup.into_access_version().unwrap(), 1);
+
+        // Fresh duplicate CREATE USER without IF NOT EXISTS fails with UserAlreadyExists.
+        let r_err = inner.apply_command(create_admin);
+        let err = r_err.into_access_version().unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::UserAlreadyExists);
+
+        // Apply role + privilege grant + role membership mutations.
+        let create_role = MetaCommand::ApplyAccessChange {
+            mutation: AccessMutation::CreateRole {
+                name: "analyst".to_owned(),
+                if_not_exists: false,
+            },
+            now_ms: 1_700_000_000_001,
+            has_static_admin: false,
+            static_roles: Vec::new(),
+        };
+        assert_eq!(
+            inner
+                .apply_command(create_role)
+                .into_access_version()
+                .unwrap(),
+            2
+        );
+
+        let grant_priv = MetaCommand::ApplyAccessChange {
+            mutation: AccessMutation::GrantPrivileges {
+                privileges: vec![coordinator_types::Privilege::Select],
+                target: coordinator_catalog::access::GrantTarget {
+                    object_kind: coordinator_types::GrantObjectKind::Table,
+                    database: Some("analytics".to_owned()),
+                    object: None,
+                },
+                grantees: vec!["analyst".to_owned()],
+                with_grant_option: false,
+            },
+            now_ms: 1_700_000_000_002,
+            has_static_admin: false,
+            static_roles: Vec::new(),
+        };
+        assert_eq!(
+            inner
+                .apply_command(grant_priv)
+                .into_access_version()
+                .unwrap(),
+            3
+        );
+
+        // Snapshot round-trip preserves access_version, users, roles, and grants without plaintext.
+        let snap = StoredSnapshot {
+            last_applied_log: None,
+            last_membership: StoredMembershipOf::<MetaTypeConfig>::default(),
+            state: inner.state.clone(),
+        };
+        let snap_json = serde_json::to_string(&snap).unwrap();
+        assert!(
+            !snap_json.contains(plaintext),
+            "plaintext leaked into StoredSnapshot JSON"
+        );
+        let encoded = encode_snapshot_bytes(&snap).unwrap();
+        assert!(
+            !String::from_utf8_lossy(&encoded).contains(plaintext),
+            "plaintext leaked into compressed snapshot bytes"
+        );
+        let decoded = decode_snapshot_bytes(&encoded).unwrap();
+        assert_eq!(decoded.state.access_version, 3);
+        assert!(decoded.state.access_state.users.contains_key("admin"));
+        assert!(decoded.state.access_state.roles.contains_key("analyst"));
+        assert_eq!(decoded.state.access_state.grants.len(), 1);
     }
 }

@@ -119,6 +119,10 @@ impl SqlEngine {
                 Object::Database(_)
                 | Object::AsyncInsert(_)
                 | Object::Backup(_)
+                | Object::User(_)
+                | Object::Role(_)
+                | Object::RoleGrant(_)
+                | Object::Grant(_)
                 | Object::Connection(_)
                 | Object::Disk(_)
                 | Object::StorageCache(_)
@@ -180,6 +184,12 @@ impl SqlEngine {
      */
     pub(crate) fn exec_show_create(&mut self, object: &ObjectRef) -> Result<Option<QueryResult>> {
         let catalog = self.snapshot.clone();
+        if object.kind == ObjectKind::User {
+            return self.exec_show_create_user(&object.name.name);
+        }
+        if object.kind == ObjectKind::Role {
+            return self.exec_show_create_role(&object.name.name);
+        }
         if object.kind == ObjectKind::Function {
             let definition = if object.temporary {
                 self.temporary.function(&object.name.name)
@@ -418,7 +428,9 @@ impl SqlEngine {
             | ObjectKind::Function
             | ObjectKind::Sequence
             | ObjectKind::Trigger
-            | ObjectKind::Procedure => {
+            | ObjectKind::Procedure
+            | ObjectKind::User
+            | ObjectKind::Role => {
                 unreachable!("handled above")
             }
             ObjectKind::Database => Object::Database(listed_database(&catalog, &object.name.name)?),
@@ -499,6 +511,16 @@ impl SqlEngine {
     pub(crate) fn exec_exists(&mut self, object: &ObjectRef) -> Result<Option<QueryResult>> {
         let catalog = self.snapshot.clone();
         let exists = match object.kind {
+            ObjectKind::User => self
+                .access_store
+                .snapshot()
+                .users
+                .contains_key(&object.name.name),
+            ObjectKind::Role => self
+                .access_store
+                .snapshot()
+                .roles
+                .contains_key(&object.name.name),
             ObjectKind::Function => {
                 if object.temporary {
                     self.temporary.function(&object.name.name).is_some()
@@ -660,7 +682,9 @@ impl SqlEngine {
                     | ObjectKind::Function
                     | ObjectKind::Sequence
                     | ObjectKind::Trigger
-                    | ObjectKind::Procedure => {
+                    | ObjectKind::Procedure
+                    | ObjectKind::User
+                    | ObjectKind::Role => {
                         unreachable!("handled above")
                     }
                     ObjectKind::View => matches!(found, Some(Object::View { .. })),

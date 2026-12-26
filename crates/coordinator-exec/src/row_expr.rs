@@ -54,6 +54,7 @@ impl CompiledRowExpr {
         let session = WorkerSession {
             database: Arc::from(current_database),
             user: Arc::from("default"),
+            current_roles: Arc::from([]),
             uptime_seconds: 0,
             connection_id: 0,
         };

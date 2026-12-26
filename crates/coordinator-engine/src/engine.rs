@@ -7,6 +7,7 @@ use crate::background::MaintenanceUser;
 use crate::context::ServerContext;
 use crate::system_logs::SystemLogService;
 use crate::{Engine, builtin_registry};
+use coordinator_catalog::access::AccessStore;
 use coordinator_catalog::{
     AtomicCatalog, Catalog, CatalogSnapshot, StorageBinder, TemporaryCatalog,
 };
@@ -16,7 +17,9 @@ use coordinator_exec::{
 };
 use coordinator_fileformat::input::InputRecord;
 use coordinator_files::{DatabaseDir, DiskKind, DiskRegistry, FileStore, MemFiles, RecoveryFiles};
-use coordinator_plan::{AllowAll, Plan, PlanNode, QueryPlanner, SelectAccess, StatementAccess};
+use coordinator_plan::{
+    ActiveRoleSet, AllowAll, Plan, PlanNode, QueryPlanner, SelectAccess, StatementAccess,
+};
 use coordinator_sql::{StatementPrefix, parse};
 use coordinator_storage::{
     EngineRegistry, FillCompilerSlot, StorageSession, StorageSet, TtlCompilerSlot,
@@ -32,6 +35,7 @@ use std::time::{Duration, Instant};
 /** Session state. Catalog snapshots cost one Arc clone; inserts take no catalog writer lock. */
 pub struct SqlEngine {
     pub(crate) catalog: Arc<AtomicCatalog>,
+    pub(crate) access_store: Arc<AccessStore>,
     pub(crate) snapshot: CatalogSnapshot,
     pub(crate) temporary: TemporaryCatalog,
     pub(crate) current: DatabaseId,
@@ -40,6 +44,7 @@ pub struct SqlEngine {
     pub(crate) registry: Arc<EngineRegistry>,
     pub(crate) planner: QueryPlanner,
     pub(crate) access: Arc<dyn SelectAccess>,
+    pub(crate) active_roles: ActiveRoleSet,
     pub(crate) executor: StreamingExecutor,
     pub(crate) rt: Runtime,
     pub(crate) request_defaults: coordinator_exec::QuerySettings,
@@ -308,6 +313,7 @@ impl SqlEngine {
             Arc::clone(&registry) as Arc<dyn StorageBinder>,
             planner.column_type_inference(),
         )?;
+        let access_store = AccessStore::open(Arc::clone(&files))?;
         let temporary = TemporaryCatalog::default();
         let snapshot = catalog.snapshot(DatabaseId::DEFAULT, &temporary);
         let current = snapshot
@@ -379,14 +385,19 @@ impl SqlEngine {
         rt.set_mv_refresh_source(Some(crate::mv_refresh::MvRefreshRegistry::of(&*files)));
         rt.set_async_insert_source(Some(async_inserts.queue_source()));
         rt.set_backup_source(Some(backup_registry));
+        rt.set_access_source(Some(crate::access::AccessStoreSystemSource::from_store(
+            Arc::clone(&access_store),
+        )));
         rt.set_storage_connection_source(Some(
             Arc::clone(&object_storage) as Arc<dyn coordinator_system::StorageConnectionSource>
         ));
         if let Some(spill_root) = &spill_root {
             rt.set_spill_root(spill_root);
         }
+        let access: Arc<dyn SelectAccess> = Arc::clone(&access_store) as Arc<dyn SelectAccess>;
         let mut engine = Self {
             catalog,
+            access_store,
             snapshot,
             temporary,
             current,
@@ -394,7 +405,8 @@ impl SqlEngine {
             session,
             registry,
             planner,
-            access: Arc::new(AllowAll),
+            access,
+            active_roles: ActiveRoleSet::All,
             executor: StreamingExecutor,
             rt,
             request_defaults,
@@ -424,6 +436,7 @@ impl SqlEngine {
             metrics: Arc::new(crate::metrics::QueryMetrics::new()),
         };
         engine.install_compilers();
+        engine.sync_system_user_scope();
         if root.is_none() {
             engine.join_maintenance();
         }
@@ -432,6 +445,7 @@ impl SqlEngine {
 
     pub(crate) fn from_context(context: &ServerContext) -> Result<Self> {
         let shared = context.shared.as_ref();
+        let access_store = Arc::clone(&shared.access_store);
         let temporary = TemporaryCatalog::default();
         let snapshot = shared.catalog.snapshot(DatabaseId::DEFAULT, &temporary);
         let current = snapshot
@@ -472,10 +486,15 @@ impl SqlEngine {
                 }),
         ));
         rt.set_backup_source(Some(crate::backup::BackupRegistry::of(&*shared.files)));
+        rt.set_access_source(Some(crate::access::AccessStoreSystemSource::from_store(
+            Arc::clone(&access_store),
+        )));
         rt.set_storage_connection_source(Some(Arc::clone(&shared.object_storage)
             as Arc<dyn coordinator_system::StorageConnectionSource>));
-        Ok(Self {
+        let access: Arc<dyn SelectAccess> = Arc::clone(&access_store) as Arc<dyn SelectAccess>;
+        let mut engine = Self {
             catalog: Arc::clone(&shared.catalog),
+            access_store,
             snapshot,
             temporary,
             current,
@@ -483,7 +502,8 @@ impl SqlEngine {
             session,
             registry: Arc::clone(&shared.registry),
             planner: shared.planner.clone(),
-            access: Arc::new(AllowAll),
+            access,
+            active_roles: ActiveRoleSet::All,
             executor: StreamingExecutor,
             rt,
             request_defaults: shared.settings.clone(),
@@ -520,7 +540,9 @@ impl SqlEngine {
             batch_log: crate::query_log::BatchLogState::Idle,
             suppress_query_log: false,
             metrics: Arc::clone(&shared.metrics),
-        })
+        };
+        engine.sync_system_user_scope();
+        Ok(engine)
     }
 
     /**
@@ -533,6 +555,7 @@ impl SqlEngine {
         registry: Arc<EngineRegistry>,
         planner: QueryPlanner,
     ) -> Result<Self> {
+        let access_store = AccessStore::open(Arc::clone(&files))?;
         let temporary = TemporaryCatalog::default();
         let snapshot = catalog.snapshot(DatabaseId::DEFAULT, &temporary);
         let current = snapshot
@@ -552,11 +575,15 @@ impl SqlEngine {
         rt.set_async_insert_source(Some(AsyncInsertQueue::of_or_default(&*files)
             as Arc<dyn coordinator_system::AsyncInsertSource>));
         rt.set_backup_source(Some(crate::backup::BackupRegistry::of(&*files)));
+        rt.set_access_source(Some(crate::access::AccessStoreSystemSource::from_store(
+            Arc::clone(&access_store),
+        )));
         rt.set_storage_connection_source(Some(
             Arc::clone(&object_storage) as Arc<dyn coordinator_system::StorageConnectionSource>
         ));
         let engine = Self {
             catalog,
+            access_store,
             snapshot,
             temporary,
             current,
@@ -565,6 +592,7 @@ impl SqlEngine {
             registry,
             planner,
             access: Arc::new(AllowAll),
+            active_roles: ActiveRoleSet::All,
             executor: StreamingExecutor,
             rt,
             request_defaults,
@@ -622,8 +650,9 @@ impl SqlEngine {
         let user = self.rt.user();
         if logs.has_pending_client_history()
             && contains_ascii_icase(source, crate::system_logs::CLIENT_HISTORY_TABLE)
-            && self.access.table_allowed(
+            && self.access.table_allowed_with_roles(
                 user,
+                &self.active_roles,
                 coordinator_system::DATABASE,
                 crate::system_logs::CLIENT_HISTORY_TABLE,
             )
@@ -638,8 +667,9 @@ impl SqlEngine {
         }
         if logs.has_pending_query_log()
             && contains_ascii_icase(source, crate::system_logs::QUERY_LOG_TABLE)
-            && self.access.table_allowed(
+            && self.access.table_allowed_with_roles(
                 user,
+                &self.active_roles,
                 coordinator_system::DATABASE,
                 crate::system_logs::QUERY_LOG_TABLE,
             )
@@ -928,23 +958,40 @@ impl SqlEngine {
     }
 
     pub(crate) fn statement_access(&self) -> StatementAccess<'_> {
-        StatementAccess {
-            user: self.rt.user(),
-            policy: self.access.as_ref(),
-        }
+        StatementAccess::with_roles(self.rt.user(), &self.active_roles, self.access.as_ref())
     }
 
-    /** Restrict per-user system tables to the authenticated user unless they hold `SYSTEM`. */
-    fn sync_system_user_scope(&mut self) {
-        let user = self.rt.user();
-        let can_view_all = self.access.statement_allowed(
-            user,
+    /** Restrict per-user and RBAC system tables and synchronize cached `current_roles()`. */
+    pub(crate) fn sync_system_user_scope(&mut self) {
+        let user = self.rt.user().to_owned();
+        let can_view_system = self.access.statement_allowed_with_roles(
+            &user,
+            &self.active_roles,
             coordinator_plan::Privilege::System,
             coordinator_system::DATABASE,
             "*",
         );
-        let scope = (!can_view_all).then(|| user.to_owned());
-        self.rt.set_system_user_scope(scope);
+        self.rt
+            .set_system_user_scope((!can_view_system).then(|| user.clone()));
+        let can_view_access = self.can_view_all_access();
+        self.rt
+            .set_access_user_scope((!can_view_access).then(|| user.clone()));
+        let roles = self
+            .access_store
+            .active_roles_for(&user, &self.active_roles);
+        self.rt.set_current_roles(roles);
+    }
+
+    /** Bind this session's authenticated username and reset active roles to `ALL`. */
+    pub(crate) fn set_user(&mut self, user: &str) {
+        let mut client = self.rt.client_info().clone();
+        client.user = user.to_owned();
+        self.rt.set_base_client_info(client);
+        self.active_roles = ActiveRoleSet::All;
+        for entry in self.prepared.values_mut() {
+            entry.cached_plan = None;
+        }
+        self.sync_system_user_scope();
     }
 
     /**
@@ -1560,6 +1607,9 @@ impl SqlEngine {
         let mut batch = self.input_batch.take();
         self.rt.defer_query_completion(!finish);
         let ran = self.run_with_statement_settings(statement, &source, settings, |engine| {
+            if !engine.access.is_unrestricted() {
+                engine.statement_access().check_account_active()?;
+            }
             engine.authorize_statement(statement)?;
             if batch.is_none() {
                 engine.refresh_snapshot();
@@ -2192,6 +2242,8 @@ impl SqlEngine {
             self.use_database(database)?;
         }
         self.access = access;
+        self.active_roles = ActiveRoleSet::All;
+        self.sync_system_user_scope();
         Ok(())
     }
 }
@@ -2233,6 +2285,7 @@ impl Engine for SqlEngine {
         sibling
             .rt
             .set_base_client_info(self.rt.client_info().clone());
+        sibling.active_roles = self.active_roles.clone();
         sibling.sync_system_user_scope();
         Ok(Box::new(sibling))
     }
@@ -2996,5 +3049,32 @@ impl Engine for SqlEngine {
                 "*",
             )
             .is_ok()
+    }
+
+    fn access_store(&self) -> Option<Arc<AccessStore>> {
+        Some(Arc::clone(&self.access_store))
+    }
+
+    fn set_user(&mut self, user: &str) {
+        SqlEngine::set_user(self, user);
+    }
+
+    fn set_active_roles(&mut self, roles: ActiveRoleSet) {
+        self.active_roles = roles;
+        for entry in self.prepared.values_mut() {
+            entry.cached_plan = None;
+        }
+        self.sync_system_user_scope();
+    }
+
+    fn active_roles(&self) -> ActiveRoleSet {
+        self.active_roles.clone()
+    }
+
+    fn prepare_access_mutation(
+        &self,
+        statement: &coordinator_sql::Statement,
+    ) -> Result<coordinator_catalog::access::AccessMutation> {
+        SqlEngine::prepare_access_mutation(self, statement)
     }
 }

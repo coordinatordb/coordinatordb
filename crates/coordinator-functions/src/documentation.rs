@@ -59,6 +59,21 @@ SELECT current_user();
     higher_order: Some(false),
 };
 
+pub static DOC_CURRENT_ROLES: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Returns the sorted list of role names currently active for the authenticated user in this session (reflecting `SET ROLE` and transitive role inheritance)."#,
+    syntax: r#"current_roles()"#,
+    arguments: r#""#,
+    parameters: r#""#,
+    returned_value: r#"Sorted array of active role names. [`Array(String)`](/reference/data-types/array)"#,
+    examples: r#"```sql
+SELECT current_roles();
+```"#,
+    introduced_in: r#"0.1.38"#,
+    categories: r#"Other"#,
+    deterministic: Some(false),
+    higher_order: Some(false),
+};
+
 pub static DOC_UPTIME: FunctionDocumentation = FunctionDocumentation {
     description: r#"Returns the number of whole seconds elapsed since the CoordinatorDB server or engine instance started, captured once per statement."#,
     syntax: r#"uptime()"#,

@@ -5,9 +5,10 @@
 
   <!-- Optional named roles. A role grants only the privileges listed in it.
        Table privileges accept qualified targets: database.table, database.*, or *.*.
+       Supported table privileges: <select>, <insert>, <update>, <delete>, <create>, <drop>, <alter>, <optimize>, <backup>, <restore>.
        <select> also accepts <dictionary>database.name</dictionary> and <dictionary>database.*</dictionary>.
        <execute> accepts <procedure>database.name</procedure>, <procedure>database.*</procedure>, <procedure>*.*</procedure>, or true/false.
-       <system> accepts true or false. -->
+       <system> and <access> accept true or false. -->
   <roles>
     <role>
       <name>reader</name>
@@ -29,10 +30,12 @@
     </role>
     <role>
       <name>operator</name>
+      <alter><table>*.*</table></alter>
       <optimize><table>*.*</table></optimize>
       <backup><table>*.*</table></backup>
       <restore><table>*.*</table></restore>
       <system>true</system>
+      <access>false</access>
     </role>
   </roles>
 

@@ -1,0 +1,300 @@
+---
+title: "Access Control Statements (SQL RBAC)"
+description: "Manage users, roles, privileges, active session roles, and RBAC inspection directly with SQL."
+language: en
+navigation:
+  label: "Access Control"
+---
+
+# Access Control Statements (SQL RBAC)
+
+CoordinatorDB provides dynamic Role-Based Access Control (RBAC) through standard SQL statements. You can create users and roles, grant and revoke object or administrative privileges, organize roles into hierarchies, switch active roles per session, and inspect effective grants — all live without restarting the server.
+
+SQL-managed accounts store salted `Argon2id` password hashes in a crash-safe, checksummed local store (`access/access.bin`) and replicate linearizably across cluster nodes through the embedded Raft metastore. Static accounts in `users.xml` remain supported as a read-only startup overlay (`source = 'config'`).
+
+## Examples
+
+Bootstrap the first administrator from anonymous mode, create a read-only role, and assign it to a new analyst:
+
+```sql
+CREATE USER admin WITH PASSWORD 'strong-admin-password' ADMIN;
+
+CREATE ROLE analyst;
+GRANT SELECT ON analytics.* TO analyst;
+GRANT SELECT ON DICTIONARY analytics.* TO analyst;
+
+CREATE USER alice WITH PASSWORD 'strong-alice-password' VALID UNTIL '2027-01-01 00:00:00';
+GRANT analyst TO alice;
+```
+
+Inspect active session identity and roles, or narrow permissions for the current session:
+
+```sql
+SELECT current_user(), current_roles();
+
+SET ROLE analyst;
+SET ROLE NONE;
+SET ROLE ALL;
+```
+
+Delegate privileges with `WITH GRANT OPTION` or role administration with `WITH ADMIN OPTION`, and revoke them later:
+
+```sql
+CREATE ROLE team_lead;
+GRANT SELECT, INSERT ON analytics.events TO team_lead WITH GRANT OPTION;
+GRANT analyst TO team_lead WITH ADMIN OPTION;
+
+REVOKE GRANT OPTION FOR INSERT ON analytics.events FROM team_lead;
+REVOKE ADMIN OPTION FOR analyst FROM team_lead;
+```
+
+Let any user rotate their own password without needing `ACCESS` privilege, or lock an account immediately:
+
+```sql
+ALTER USER CURRENT_USER WITH PASSWORD 'new-strong-password';
+
+ALTER USER alice DISABLE;
+ALTER USER alice VALID UNTIL NONE ENABLE;
+```
+
+Inspect users, roles, and grants:
+
+```sql
+SHOW USERS;
+SHOW ROLES;
+SHOW GRANTS FOR alice;
+SHOW CREATE USER alice;
+SHOW CREATE ROLE analyst;
+```
+
+## Managing Users
+
+### `CREATE USER`
+
+```sql
+CREATE USER [IF NOT EXISTS] name
+  [WITH PASSWORD 'plaintext' | WITH PASSWORD HASH '$argon2id$...']
+  [VALID UNTIL 'YYYY-MM-DD HH:MM:SS']
+  [ENABLE | DISABLE]
+  [ADMIN];
+```
+
+- **`WITH PASSWORD 'plaintext'`**: Hashes the password using salted `Argon2id` (`v=19`, `m=19456 KiB`, `t=2`, `p=1`, random 16-byte salt). Empty passwords are rejected (`INVALID_ACCESS_OPERATION`).
+- **`WITH PASSWORD HASH '$argon2id$...'`**: Stores a pre-computed `Argon2id` PHC string without transmitting a plaintext password. Non-`argon2id` or malformed hashes are rejected (`INVALID_ACCESS_OPERATION`).
+- **No password clause**: Creates an account with `auth_type = 'none'`. The account cannot authenticate until a password is set with `ALTER USER`.
+- **`VALID UNTIL 'timestamp'`**: Sets a UTC expiration timestamp (`DateTime64(3)`). After this instant, logins and active session queries fail with `ACCOUNT_DISABLED` (`5013`).
+- **`ENABLE | DISABLE`**: Controls whether the account can authenticate (default: `ENABLE`).
+- **`ADMIN`**: Grants unrestricted administrative privileges across all databases, objects, system commands, and access control.
+
+Clauses may appear in any order, each at most once. When creating the very first user on a server running in anonymous mode, that user must be an active administrator (`ADMIN`, enabled, and not expired) so the server can never lock itself out.
+
+### `ALTER USER`
+
+```sql
+ALTER USER { name | CURRENT_USER }
+  [WITH PASSWORD 'plaintext' | WITH PASSWORD HASH '$argon2id$...']
+  [VALID UNTIL 'YYYY-MM-DD HH:MM:SS' | VALID UNTIL NONE]
+  [ENABLE | DISABLE]
+  [ADMIN | NOADMIN]
+  [RENAME TO new_name];
+```
+
+- At least one action is required.
+- **`VALID UNTIL NONE`** removes an existing expiration timestamp.
+- **`RENAME TO new_name`** renames the user and updates all grants and role memberships referencing it. You cannot rename the currently authenticated user (`INVALID_ACCESS_OPERATION`).
+- **Self-service password rotation**: Executing `ALTER USER CURRENT_USER WITH PASSWORD '...'` (or naming your own username with only a password change and no other clauses) is allowed without `ACCESS` privilege. Every other `ALTER USER` action requires `ACCESS` or `ADMIN`.
+
+### `DROP USER`
+
+```sql
+DROP USER [IF EXISTS] name;
+```
+
+Removes a SQL-managed user along with all of its direct privilege grants and role memberships. Dropping the currently authenticated user or the last active administrator is rejected (`INVALID_ACCESS_OPERATION`).
+
+## Managing Roles
+
+### `CREATE ROLE`
+
+```sql
+CREATE ROLE [IF NOT EXISTS] name;
+```
+
+Creates a named role. Users and roles share one namespace, so a role cannot reuse an existing user's name (`INVALID_ACCESS_OPERATION`).
+
+### `ALTER ROLE`
+
+```sql
+ALTER ROLE name RENAME TO new_name;
+```
+
+Renames a SQL-managed role and updates all privilege grants and role memberships referencing it.
+
+### `DROP ROLE`
+
+```sql
+DROP ROLE [IF EXISTS] name;
+```
+
+Deletes a SQL-managed role and cascades removal of all privileges granted to it and all role memberships referencing it.
+
+## Granting and Revoking Privileges and Roles
+
+### `GRANT`
+
+Grant privileges on objects or global server capabilities:
+
+```sql
+GRANT { privilege [, ...] | ALL [PRIVILEGES] }
+  ON [TABLE | DICTIONARY | PROCEDURE] { *.* | db.* | db.object }
+  TO grantee [, ...]
+  [WITH GRANT OPTION];
+```
+
+Grant one or more roles to users or to other roles (forming an acyclic role hierarchy):
+
+```sql
+GRANT role [, ...]
+  TO grantee [, ...]
+  [WITH ADMIN OPTION];
+```
+
+### `REVOKE`
+
+Revoke privileges (or only the right to re-grant them):
+
+```sql
+REVOKE [GRANT OPTION FOR] { privilege [, ...] | ALL [PRIVILEGES] }
+  ON [TABLE | DICTIONARY | PROCEDURE] { *.* | db.* | db.object }
+  FROM grantee [, ...];
+```
+
+Revoke role memberships (or only the right to delegate them):
+
+```sql
+REVOKE [ADMIN OPTION FOR] role [, ...]
+  FROM grantee [, ...];
+```
+
+### Privileges and Target Compatibility
+
+| Target (`ON ...`) | Allowed Privileges | `ALL [PRIVILEGES]` Expands To |
+| --- | --- | --- |
+| `[TABLE] *.*` | `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `CREATE`, `DROP`, `ALTER`, `OPTIMIZE`, `EXECUTE`, `BACKUP`, `RESTORE`, `SYSTEM`, `ACCESS` | All 13 privileges |
+| `[TABLE] db.*` or `db.table` | `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `CREATE`, `DROP`, `ALTER`, `OPTIMIZE`, `EXECUTE`, `BACKUP`, `RESTORE` | All 11 object privileges |
+| `DICTIONARY (*.* \| db.* \| db.dict)` | `SELECT`, `CREATE`, `DROP` | `SELECT`, `CREATE`, `DROP` |
+| `PROCEDURE (*.* \| db.* \| db.proc)` | `EXECUTE`, `CREATE`, `DROP` | `EXECUTE`, `CREATE`, `DROP` |
+
+Key privilege rules:
+
+- **`SYSTEM` and `ACCESS` are global-only**: Granting them on `db.*` or `db.table` fails with `INVALID_ACCESS_OPERATION` (`1142`).
+- **Global wildcard coverage**: A global `[TABLE] *.*` grant covers all tables and views; for `SELECT`, `CREATE`, and `DROP` it also covers dictionaries, and for `EXECUTE`, `CREATE`, and `DROP` it also covers stored procedures. Narrower `DICTIONARY` and `PROCEDURE` grants apply strictly to their object kind.
+- **Delegation**: Running `GRANT` or `REVOKE` requires `ADMIN`, global `ACCESS`, `WITH GRANT OPTION` covering every requested privilege and target, or `WITH ADMIN OPTION` covering every requested role.
+- **Acyclic role graph**: `GRANT role_a TO role_b` fails with `ROLE_CYCLE` (`1140`) if it creates a self-reference or cycle.
+- **No column-level grants**: Column-scoped syntax such as `GRANT SELECT (col1, col2) ON db.t TO alice` is rejected with `UNSUPPORTED_FEATURE` (`1013`).
+
+## Switching Active Roles (`SET ROLE`)
+
+```sql
+SET ROLE ALL;
+SET ROLE DEFAULT;
+SET ROLE NONE;
+SET ROLE role1 [, role2, ...];
+```
+
+- Every new session starts with **`SET ROLE ALL`** (equivalent to `SET ROLE DEFAULT`), activating all roles granted directly or transitively to the user.
+- **`SET ROLE NONE`** deactivates all roles for the session so only direct user grants (or `ADMIN` status) apply.
+- **`SET ROLE role1, role2`** restricts the session to the listed roles plus any roles they inherit transitively. Every named role must exist (`UNKNOWN_ROLE`) and be granted to the current user (`ACCESS_DENIED`).
+- Active roles are session-local (stateless HTTP requests reset to `ALL` on every request). If a role is later revoked while a session holds it, authorization drops the revoked role immediately on the next statement.
+
+## Inspection Statements, Functions, and System Tables
+
+### `SHOW` Statements
+
+```sql
+SHOW USERS;
+SHOW ROLES;
+SHOW GRANTS [FOR { name | CURRENT_USER }];
+SHOW CREATE USER name;
+SHOW CREATE ROLE name;
+```
+
+| Statement | Output Columns | Required Privilege |
+| --- | --- | --- |
+| `SHOW USERS` | `user_name`, `source`, `is_admin`, `is_enabled`, `valid_until`, `auth_type` | `ACCESS` or `SYSTEM` |
+| `SHOW ROLES` | `role_name`, `source` | `ACCESS` or `SYSTEM` |
+| `SHOW GRANTS [FOR ...]` | `grant` (canonical `GRANT ...` strings) | Own account always allowed; other users/roles require `ACCESS` or `SYSTEM` |
+| `SHOW CREATE USER name` | `statement` (never includes password or hash) | Own account always allowed; other users require `ACCESS` or `SYSTEM` |
+| `SHOW CREATE ROLE name` | `statement` | Granted role always allowed; other roles require `ACCESS` or `SYSTEM` |
+
+### Session Functions
+
+- **`current_user()`** → `String`: Returns the authenticated user name for the current session (`'default'` in anonymous mode).
+- **`current_roles()`** → `Array(String)`: Returns the sorted list of role names currently active in the session, reflecting `SET ROLE` and transitive role inheritance.
+
+```sql
+SELECT current_user() AS user, current_roles() AS roles;
+```
+
+### System Tables
+
+Four read-only virtual tables expose live RBAC metadata (passwords and hashes are never stored or returned):
+
+#### `system.users`
+
+| Column | Type | Description |
+| --- | --- | --- |
+| `user_name` | `String` | User account name. |
+| `source` | `LowCardinality(String)` | Origin: `'sql'` or `'config'` (`users.xml`). |
+| `is_admin` | `Bool` | Whether the user holds unrestricted `ADMIN` status. |
+| `is_enabled` | `Bool` | Whether the account is currently enabled. |
+| `valid_until` | `Nullable(DateTime64(3))` | UTC expiration timestamp, or `NULL` if none. |
+| `auth_type` | `LowCardinality(String)` | Credential verifier type: `'argon2id'`, `'sha256'`, or `'none'`. |
+
+#### `system.roles`
+
+| Column | Type | Description |
+| --- | --- | --- |
+| `role_name` | `String` | Role name. |
+| `source` | `LowCardinality(String)` | Origin: `'sql'` or `'config'`. |
+
+#### `system.role_grants`
+
+| Column | Type | Description |
+| --- | --- | --- |
+| `grantee_name` | `String` | User or role receiving the role. |
+| `grantee_kind` | `LowCardinality(String)` | `'user'` or `'role'`. |
+| `role_name` | `String` | Granted role name. |
+| `with_admin_option` | `Bool` | Whether the grantee can delegate or revoke this role. |
+| `source` | `LowCardinality(String)` | Origin: `'sql'` or `'config'`. |
+
+#### `system.grants`
+
+| Column | Type | Description |
+| --- | --- | --- |
+| `grantee_name` | `String` | User or role receiving the privilege. |
+| `grantee_kind` | `LowCardinality(String)` | `'user'` or `'role'`. |
+| `privilege` | `LowCardinality(String)` | Privilege name (`SELECT`, `INSERT`, `ALTER`, `ACCESS`, `SYSTEM`, etc.). |
+| `object_kind` | `LowCardinality(String)` | Target namespace: `TABLE`, `DICTIONARY`, or `PROCEDURE`. |
+| `database_name` | `String` | Target database name, or `'*'` for global grants. |
+| `object_name` | `String` | Target object name, or `'*'` for database-wide or global grants. |
+| `with_grant_option` | `Bool` | Whether the grantee can re-grant or revoke this privilege. |
+| `source` | `LowCardinality(String)` | Origin: `'sql'` or `'config'`. |
+
+**Row-level visibility**: Users with `ADMIN`, `ACCESS`, or `SYSTEM` see all rows across all four tables. Other users see only their own row in `system.users`, their granted roles (direct and transitive) in `system.roles`, and the role/privilege grants belonging to themselves or their granted roles.
+
+## Safety, Transactions, and Cluster Behavior
+
+- **No plaintext secrets anywhere**: `WITH PASSWORD '...'` and `WITH PASSWORD HASH '...'` literals are automatically redacted to `'***'` in `system.query_log`, `system.running_queries`, `system.client_history`, audit logs, and error logs. `SHOW CREATE USER` never prints credentials.
+- **Anti-lockout guard**: Any statement that would leave the server with one or more users but zero active administrators (an active user with `ADMIN` or global `ACCESS`) is rejected with `INVALID_ACCESS_OPERATION` (`1142`).
+- **Read-only `users.xml` overlay**: Users and roles loaded from `users.xml` have `source = 'config'` and cannot be altered, renamed, dropped, or modified via `GRANT`/`REVOKE` (`READ_ONLY_ACCESS_ENTITY` `1141`). You may still grant a `config` role to a `sql` user (for example, `GRANT config_reader TO sql_alice`).
+- **Reserved identity**: The name `__node__` is reserved for internal cluster authentication and cannot be used for a user or role (`INVALID_ACCESS_OPERATION`).
+- **Transactions and replicas**: Mutating RBAC statements (`CREATE`/`ALTER`/`DROP USER`, `CREATE`/`ALTER`/`DROP ROLE`, `GRANT`, `REVOKE`) cannot run inside an open `BEGIN ... COMMIT` transaction (`INVALID_TRANSACTION_STATE` `1014`) or on a read-only replica (`READ_ONLY` `1017`).
+- **Cluster replication**: In a cluster with the embedded Raft metastore, the coordinator hashes plaintext passwords with `Argon2id` before proposing the mutation to Raft. Committed changes apply atomically across all nodes and snapshots with zero plaintext passwords on the wire or in Raft WAL.
+
+## See Also
+
+- [Security Overview](../../operations/security/overview.mdx)
+- [System Tables and Metadata](../meta/overview.mdx)
+- [Utility Functions](../functions/utility.mdx)
+- [Error Codes Reference](../../operations/error-codes.mdx)

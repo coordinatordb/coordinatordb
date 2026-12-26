@@ -440,8 +440,8 @@ impl SqlEngine {
             .unwrap_or_else(|| self.current_name.to_string());
         if nested {
             // Top-level CALL is already authorized by `authorize_statement`; nested CALL
-            // must also enforce `Privilege::Execute` on the callee.
-            self.statement_access().check_statement(
+            // must also enforce `Privilege::Execute` on the callee in the PROCEDURE namespace.
+            self.statement_access().check_procedure(
                 coordinator_plan::Privilege::Execute,
                 &db_name,
                 &call.name.name,

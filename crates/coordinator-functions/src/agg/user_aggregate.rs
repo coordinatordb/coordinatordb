@@ -207,6 +207,10 @@ impl FnContext for FnEvalAdapter<'_> {
         self.0.current_user()
     }
 
+    fn current_roles(&self) -> &[String] {
+        self.0.current_roles()
+    }
+
     fn server_version(&self) -> &str {
         self.0.server_version()
     }

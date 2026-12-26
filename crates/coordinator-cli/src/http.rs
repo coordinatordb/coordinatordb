@@ -20,6 +20,7 @@ use crate::connections::{
 use crate::error_line::{KeepLines, OneLine};
 use crate::http_session::{HttpSessionStore, SessionReservation, validate_session_id};
 use crate::log::{Level, Logger, QueryId};
+use crate::metastore::MetastoreHost;
 use crate::playground::{
     ConsoleConnection, ConsoleCredentials, PlaygroundManager, SESSION_COOKIE, session_token,
 };
@@ -29,7 +30,6 @@ use crate::server::{
     flush_insert_rows,
 };
 use crate::summary::summary;
-use crate::users::Users;
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -41,6 +41,7 @@ use axum::routing::{delete, get, post};
 use axum::serve::ListenerExt;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use coordinator::AccessStore;
 use coordinator::{
     ClientInfo, Connection, Error, ErrorCode, ErrorQueryContext, QueryCancellation, QueryParams,
     ServerContext, Value,
@@ -72,7 +73,8 @@ const HEADER_IN_TRANSACTION: HeaderName = HeaderName::from_static("x-coordinator
 /** Data shared by the handlers of one HTTP listener. */
 struct HttpState {
     context: Arc<ServerContext>,
-    users: Arc<Users>,
+    access: Arc<AccessStore>,
+    metastore: Option<Arc<MetastoreHost>>,
     connections: Arc<Connections>,
     admission: Admission,
     auth_counters: Arc<ServerAuthCounters>,
@@ -117,7 +119,8 @@ impl HttpServer {
         handle: &tokio::runtime::Handle,
         listener: TcpListener,
         context: Arc<ServerContext>,
-        users: Arc<Users>,
+        access: Arc<AccessStore>,
+        metastore: Option<Arc<MetastoreHost>>,
         connections: Arc<Connections>,
         admission: Admission,
         auth_counters: Arc<ServerAuthCounters>,
@@ -137,7 +140,8 @@ impl HttpServer {
         sessions.start_reaper(handle, reaper_stopped);
         let state = Arc::new(HttpState {
             context,
-            users,
+            access,
+            metastore,
             connections,
             admission,
             auth_counters,
@@ -1514,7 +1518,7 @@ fn run_stateless_worker(job: WorkerJob, db: &mut Connection) {
         format_args!("(from {peer})\n{}", KeepLines(&logged)),
     );
     let started = Instant::now();
-    let access: Arc<dyn coordinator::SelectAccess> = state.users.clone();
+    let access: Arc<dyn coordinator::SelectAccess> = state.access.clone();
     if let Err(error) = db.reset_for_request(database.as_deref(), access) {
         state.context.record_query_log_error(
             id,
@@ -1617,10 +1621,10 @@ fn run_stateful_worker(job: WorkerJob, reservation: SessionReservation) {
         format_args!("(from {peer})\n{}", KeepLines(&logged)),
     );
     let started = Instant::now();
-    let access: Arc<dyn coordinator::SelectAccess> = state.users.clone();
+    let access: Arc<dyn coordinator::SelectAccess> = state.access.clone();
     let mut session = match state
         .sessions
-        .activate(reservation, database.as_deref(), access)
+        .activate(reservation, &user, database.as_deref(), access)
     {
         Ok(session) => session,
         Err(error) => {
@@ -2547,17 +2551,27 @@ async fn authenticate(
     mut request: Request,
     next: Next,
 ) -> Response {
-    let credentials = if state.users.is_empty() {
+    let credentials = if state.access.is_anonymous_mode() {
         ConsoleCredentials {
             username: "default".to_owned(),
             password: String::new(),
         }
     } else {
-        match authenticate_user(&state.users, request.headers(), &peer.to_string(), "http") {
+        match authenticate_user_live(
+            &state.access,
+            state.metastore.as_ref(),
+            request.headers(),
+            &peer.to_string(),
+            "http",
+        )
+        .await
+        {
             Ok(credentials) => credentials,
             Err(error) => {
                 state.auth_counters.record_http_failure();
-                return error_response(&peer.to_string(), StatusCode::UNAUTHORIZED, error, true);
+                let status = error_status(&error);
+                let challenge = status == StatusCode::UNAUTHORIZED;
+                return error_response(&peer.to_string(), status, error, challenge);
             }
         }
     };
@@ -2616,13 +2630,59 @@ async fn authenticate(
     response
 }
 
-/** Verify one Authorization header; URL parameters are never a credential source. */
-pub(crate) fn authenticate_user(
-    users: &Users,
+/**
+ * Verify one Basic Authorization header against live [`AccessStore`], performing a one-shot
+ * Raft metastore catch-up retry on auth/disabled rejection for read-your-writes across nodes.
+ */
+pub(crate) async fn authenticate_user_live(
+    access: &Arc<AccessStore>,
+    metastore: Option<&Arc<MetastoreHost>>,
     headers: &HeaderMap,
     peer: &str,
     interface: &str,
 ) -> Result<ConsoleCredentials, Error> {
+    let (username, password) = decode_basic_header(headers)?;
+    let access_clone = Arc::clone(access);
+    let user_for_auth = username.clone();
+    let pass_for_auth = password.clone();
+    let mut authentication = tokio::task::spawn_blocking(move || {
+        access_clone.authenticate(&user_for_auth, &pass_for_auth)
+    })
+    .await
+    .unwrap_or_else(|_| Err(Error::internal("authentication task failed")));
+
+    if let Err(ref err) = authentication
+        && matches!(
+            err.error_code(),
+            ErrorCode::AuthenticationFailed | ErrorCode::AccountDisabled
+        )
+        && let Some(host) = metastore
+    {
+        let host_clone = Arc::clone(host);
+        let access_retry = Arc::clone(access);
+        let user_retry = username.clone();
+        let pass_retry = password.clone();
+        authentication = tokio::task::spawn_blocking(move || {
+            let _ = host_clone.sync_access_now();
+            access_retry.authenticate(&user_retry, &pass_retry)
+        })
+        .await
+        .unwrap_or_else(|_| Err(Error::internal("authentication retry task failed")));
+    }
+
+    crate::audit::authentication(
+        interface,
+        &username,
+        peer,
+        authentication.is_ok(),
+        authentication.as_ref().err().map(Error::error_code),
+    );
+    authentication?;
+    Ok(ConsoleCredentials { username, password })
+}
+
+/** Decode an `Authorization: Basic ...` header without performing password verification. */
+fn decode_basic_header(headers: &HeaderMap) -> Result<(String, String), Error> {
     let required = || {
         Error::new(
             ErrorCode::AuthenticationRequired,
@@ -2648,19 +2708,7 @@ pub(crate) fn authenticate_user(
     let decoded = BASE64.decode(encoded).map_err(|_| failed())?;
     let decoded = String::from_utf8(decoded).map_err(|_| failed())?;
     let (username, password) = decoded.split_once(':').ok_or_else(failed)?;
-    let authentication = users.authenticate(username, password);
-    crate::audit::authentication(
-        interface,
-        username,
-        peer,
-        authentication.is_ok(),
-        authentication.as_ref().err().map(Error::error_code),
-    );
-    authentication?;
-    Ok(ConsoleCredentials {
-        username: username.to_owned(),
-        password: password.to_owned(),
-    })
+    Ok((username.to_owned(), password.to_owned()))
 }
 
 /** Map a known error cause to its early HTTP status without inspecting message text. */
@@ -2669,7 +2717,9 @@ fn error_status(error: &Error) -> StatusCode {
         ErrorCode::AuthenticationRequired | ErrorCode::AuthenticationFailed => {
             StatusCode::UNAUTHORIZED
         }
-        ErrorCode::ReadOnly | ErrorCode::AccessDenied => StatusCode::FORBIDDEN,
+        ErrorCode::ReadOnly | ErrorCode::AccessDenied | ErrorCode::AccountDisabled => {
+            StatusCode::FORBIDDEN
+        }
         ErrorCode::RequestTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
         ErrorCode::TransactionConflict => StatusCode::CONFLICT,
         ErrorCode::TooManyConnections

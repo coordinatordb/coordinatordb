@@ -1616,6 +1616,26 @@ pub trait LocalExecutor {
         Ok(())
     }
 
+    /**
+     * Authorize, validate, and pre-hash a mutating Wave 1 SQL RBAC statement into a
+     * deterministic [`coordinator_catalog::access::AccessMutation`] without mutating local
+     * state, ensuring plaintext passwords never enter Raft logs or inter-node RPCs.
+     *
+     * # Errors
+     *
+     * Returns `INVALID_TRANSACTION_STATE`, `READ_ONLY`, `ACCESS_DENIED`, `ACCOUNT_DISABLED`,
+     * or the exact RBAC validation error (`1136..=1142`).
+     */
+    fn prepare_access_mutation(
+        &self,
+        _statement: &coordinator_sql::Statement,
+    ) -> Result<coordinator_catalog::access::AccessMutation, Error> {
+        Err(Error::new(
+            ErrorCode::UnsupportedFeature,
+            "SQL RBAC mutation preparation is not supported by this executor",
+        ))
+    }
+
     /** Execute `sql` strictly on the local node. */
     fn query_local(&mut self, sql: &str, settings: &[Setting]) -> Result<QueryResult, Error>;
 

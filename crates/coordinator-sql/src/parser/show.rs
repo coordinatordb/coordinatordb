@@ -77,9 +77,28 @@ impl Parser<'_> {
                 limit,
             })));
         }
+        if !temporary && self.at_ident_eq("users") {
+            self.bump();
+            return Ok(Statement::ShowUsers);
+        }
+        if !temporary && self.at_ident_eq("roles") {
+            self.bump();
+            return Ok(Statement::ShowRoles);
+        }
+        if !temporary && self.at_ident_eq("grants") {
+            self.bump();
+            let target = if self.eat_kw(Keyword::For) {
+                Some(self.parse_user_target()?)
+            } else {
+                None
+            };
+            return Ok(Statement::ShowGrants { target });
+        }
         match temporary {
             true => self.error("expected TABLES after SHOW TEMPORARY"),
-            false => self.error("expected TABLES, DATABASES or CREATE after SHOW"),
+            false => {
+                self.error("expected TABLES, DATABASES, USERS, ROLES, GRANTS or CREATE after SHOW")
+            }
         }
     }
 
@@ -169,16 +188,25 @@ impl Parser<'_> {
             self.mark_keyword(self.pos);
             self.bump();
             ObjectKind::Procedure
+        } else if !temporary && self.at_ident_eq("user") && self.name_follows() {
+            self.mark_keyword(self.pos);
+            self.bump();
+            ObjectKind::User
+        } else if !temporary && self.at_ident_eq("role") && self.name_follows() {
+            self.mark_keyword(self.pos);
+            self.bump();
+            ObjectKind::Role
         } else if !temporary && self.eat_object_word(Keyword::Database) {
             ObjectKind::Database
         } else {
             ObjectKind::Table
         };
         let name = match kind {
-            ObjectKind::Database | ObjectKind::Function => {
+            ObjectKind::Database | ObjectKind::Function | ObjectKind::User | ObjectKind::Role => {
                 let ident = self.parse_ident()?;
                 if self.check(&TokenKind::Dot) {
-                    return self.error("Function or database names cannot be qualified");
+                    return self
+                        .error("Database, function, user, or role names cannot be qualified");
                 }
                 QualifiedName::bare(ident)
             }

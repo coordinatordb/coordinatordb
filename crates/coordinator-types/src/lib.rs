@@ -54,6 +54,7 @@
  * ```
  */
 
+mod access;
 mod bitmap;
 mod collation;
 mod convert;
@@ -74,6 +75,7 @@ pub mod time;
 mod value;
 mod vector;
 
+pub use access::{ActiveRoleSet, GrantObjectKind, Privilege};
 pub use bitmap::{
     BitmapValue, MAX_BITMAP_BYTES, MAX_BITMAP_RANGE_LEN, MAX_BITMAP_TO_ARRAY, MAX_BITMAP_TO_STRING,
 };

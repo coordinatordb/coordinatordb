@@ -91,6 +91,10 @@ impl SqlEngine {
             ));
         };
         let session_settings = self.rt.query_settings().clone();
+        self.sync_system_user_scope();
+        if !self.access.is_unrestricted() {
+            self.statement_access().check_account_active()?;
+        }
         self.tx_check_allowed(statement)?;
         let request: Vec<_> = settings
             .iter()
@@ -252,6 +256,9 @@ impl SqlEngine {
                     | Statement::ShowTables(_)
                     | Statement::ShowDatabases(_)
                     | Statement::ShowCreate(_)
+                    | Statement::ShowUsers
+                    | Statement::ShowRoles
+                    | Statement::ShowGrants { .. }
                     | Statement::Describe(_)
                     | Statement::Exists(_)
             )
@@ -330,6 +337,21 @@ impl SqlEngine {
             .collect();
         let mut query_log =
             crate::query_log::PendingQueryLog::start_statement(self, statement, source, &request);
+        self.sync_system_user_scope();
+        if !self.access.is_unrestricted()
+            && let Err(error) = self.statement_access().check_account_active()
+        {
+            self.session.clear_distributed_provider();
+            if let Some(log) = query_log.take() {
+                log.finish(
+                    self.system_logs.as_ref(),
+                    &self.metrics,
+                    &self.rt,
+                    Err(&error),
+                );
+            }
+            return Err(error);
+        }
         if let Err(error) = self.tx_check_allowed(statement) {
             self.session.clear_distributed_provider();
             if let Some(log) = query_log.take() {

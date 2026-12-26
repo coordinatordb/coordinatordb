@@ -1,6 +1,6 @@
 ---
 title: "Security Overview"
-description: "Configure authentication with users.xml, RBAC roles, native TCP TLS, and security audit logging."
+description: "Configure live SQL RBAC with Argon2id and Raft replication, read-only users.xml bootstrap overlays, native TCP TLS, and security audit logging."
 language: en
 navigation:
   label: "Security"
@@ -8,19 +8,56 @@ navigation:
 
 # Security
 
-## Authentication (`users.xml`)
+CoordinatorDB secures every client interface — native TCP, HTTP, Playground, and the optional Prometheus `/metrics` listener — through one unified, fail-closed access-control engine (`AccessStore`) combining **live SQL RBAC** and an optional **read-only `users.xml` startup overlay**.
 
-Both native TCP and HTTP clients authenticate against one shared `users.xml` file (placed next to `config.xml` or configured via `<security><users_file>`).
+## Authentication Modes
 
-- Without `users.xml` (or with an empty `<users/>`), the server runs in **anonymous mode** (`default` user with empty password and full access).
-- Once `users.xml` defines at least one user, every connection and HTTP request (except `/ping` and `OPTIONS /`) requires valid credentials.
-- Passwords are stored only as 64-character lowercase SHA-256 hex digests:
+- **Anonymous mode**: When zero users exist in both SQL storage (`access/access.bin`) and `users.xml`, the server runs in anonymous mode and accepts only the `default` user with an empty password and full access.
+- **Enforced mode**: The moment at least one user exists (either defined in `users.xml` or created live via `CREATE USER`), every native TCP connection, HTTP request (except `/ping` and `OPTIONS /`), Playground session, and authenticated Prometheus scrape switches to fail-closed authentication immediately — **no server restart required**.
+- **Anti-lockout protection**: Creating the first user in anonymous mode requires an active administrator (`ADMIN`), and any later SQL statement that would leave the server with zero active administrators (an active user with `ADMIN` or global `ACCESS`) is rejected with `INVALID_ACCESS_OPERATION` (`1142`).
+
+## SQL RBAC (Live Access Control)
+
+Manage users, roles, hierarchical role memberships, and object privileges dynamically in SQL without restarting `coordinatordb serve`:
+
+```sql
+-- Bootstrap an admin, define a role, and create a regular user
+CREATE USER admin WITH PASSWORD 'strong-admin-password' ADMIN;
+CREATE ROLE analyst;
+GRANT SELECT ON analytics.* TO analyst;
+CREATE USER alice WITH PASSWORD 'strong-alice-password' VALID UNTIL '2027-01-01 00:00:00';
+GRANT analyst TO alice;
+
+-- Inspect active roles or narrow session permissions
+SELECT current_user(), current_roles();
+SET ROLE analyst;
+```
+
+Key security properties of SQL RBAC:
+
+- **Salted `Argon2id` password hashing**: Plaintext passwords supplied via `WITH PASSWORD '...'` are hashed with `Argon2id` (`v=19`, `m=19456 KiB`, `t=2`, `p=1`, random 16-byte salt) and stored as PHC strings (`$argon2id$...`). Pre-computed hashes can also be provisioned via `WITH PASSWORD HASH '$argon2id$...'`.
+- **No user-enumeration timing leaks**: Password verification always runs in constant time (`Argon2id` for SQL accounts, constant-time `SHA-256` for `users.xml` accounts), unknown usernames execute a matching dummy check, and account status (`DISABLE` / `VALID UNTIL` → `ACCOUNT_DISABLED`, HTTP `403 Forbidden`) is only checked **after** the password verifies.
+- **Zero plaintext secret leakage**: `WITH PASSWORD '...'` and `WITH PASSWORD HASH '...'` literals are redacted to `'***'` in `system.query_log`, `system.running_queries`, `system.client_history`, audit logs, and error logs. `SHOW CREATE USER` and `system.users` never expose password hashes.
+- **Crash-safe local storage**: SQL-managed users, roles, and grants are persisted atomically to `access/access.bin` (inside `system-head.cdb`) with a magic header (`CDBACCESS1`) and CRC32C checksum.
+- **Live cluster replication via Raft**: On a cluster with the embedded Raft metastore, the coordinator hashes plaintext passwords with `Argon2id` **before** proposing the change to Raft (`ApplyAccessChange`). Committed mutations replicate linearizably across all leaders, followers, learners, and LZ4 snapshots with zero plaintext passwords on the wire or in Raft WAL. If a client logs into another node immediately after a `CREATE USER` or password change, that node performs a single automatic metastore catch-up so new credentials work right away.
+- **Session controls & inspection**: Users can rotate their own passwords (`ALTER USER CURRENT_USER WITH PASSWORD '...'`) without `ACCESS` privilege, narrow active privileges with `SET ROLE`, and inspect permissions through `SHOW USERS`, `SHOW ROLES`, `SHOW GRANTS`, `SHOW CREATE USER/ROLE`, `current_roles()`, and the four virtual tables `system.users`, `system.roles`, `system.role_grants`, and `system.grants`.
+
+See [Access Control Statements (SQL RBAC)](../../sql/statements/access-control.mdx) for complete SQL syntax, privilege compatibility rules, and system table schemas.
+
+## Static Bootstrap Overlay (`users.xml`)
+
+You can optionally define static users and roles in `users.xml` (placed next to `config.xml` or configured via `<security><users_file>`).
+
+- `users.xml` is loaded once at startup as a **read-only configuration layer** (`source = 'config'`) merged with live SQL accounts (`source = 'sql'`).
+- It is ideal for break-glass bootstrap administrators or immutable infrastructure accounts managed by configuration management.
+- Attempting to alter, rename, drop, or `GRANT`/`REVOKE` directly on a `config`-sourced user or role fails with `READ_ONLY_ACCESS_ENTITY` (`1141`). Granting a `config` role to a `sql` user (`GRANT reader TO sql_alice`) is permitted.
+- Passwords in `users.xml` are stored only as 64-character lowercase SHA-256 hex digests:
 
 ```bash
 printf '%s' 'strong-random-password' | shasum -a 256
 ```
 
-## Roles and Privileges (RBAC)
+### Example `users.xml`
 
 Users are **fail-closed by default**: a user without `<admin>true</admin>` or assigned `<roles>` has no privileges.
 
@@ -38,6 +75,10 @@ Users are **fail-closed by default**: a user without `<admin>true</admin>` or as
       <name>writer</name>
       <select><table>*.*</table></select>
       <insert><table>default.events</table></insert>
+    </role>
+    <role>
+      <name>security_admin</name>
+      <access>true</access>
     </role>
   </roles>
 
@@ -58,6 +99,8 @@ Users are **fail-closed by default**: a user without `<admin>true</admin>` or as
 </coordinator>
 ```
 
+### Privilege Tags in `users.xml`
+
 | Privilege Tag | Allows |
 | --- | --- |
 | `<select>` | `SELECT` on tables, views, and `<dictionary>` objects |
@@ -66,19 +109,24 @@ Users are **fail-closed by default**: a user without `<admin>true</admin>` or as
 | `<delete>` | `DELETE FROM` and `TRUNCATE TABLE` |
 | `<create>` | `CREATE` DDL (and `RENAME TABLE` target) |
 | `<drop>` | `DROP` DDL |
-| `<change>` | `ALTER TABLE` (and `RENAME TABLE` source) |
+| `<alter>` | `ALTER TABLE`, `ALTER SEQUENCE`, and `RENAME TABLE` source |
 | `<optimize>` | `OPTIMIZE TABLE` |
-| `<backup>` | Online SQL `BACKUP TABLE`, `BACKUP DATABASE`, and `BACKUP ALL` on matching objects (`database.table`, `database.*`, `*.*`) |
-| `<restore>` | Online SQL `RESTORE TABLE`, `RESTORE DATABASE`, and `RESTORE ALL` on matching target objects (`database.table`, `database.*`, `*.*`) |
+| `<backup>` | Online SQL `BACKUP TABLE`, `BACKUP DATABASE`, and `BACKUP ALL` on matching objects (`database.table`, `database.*`, `*.*`, or `true`/`false`) |
+| `<restore>` | Online SQL `RESTORE TABLE`, `RESTORE DATABASE`, and `RESTORE ALL` on matching target objects (`database.table`, `database.*`, `*.*`, or `true`/`false`) |
 | `<execute>` | `CALL` stored procedures (`<procedure>db.name</procedure>`, `<procedure>db.*</procedure>`, `<procedure>*.*</procedure>`, `<table>...</table>`, or `true`/`false`) and anonymous `DO` blocks |
 | `<system>` | `true`/`false`: `SYSTEM` (including server-wide `SYSTEM FLUSH ASYNC INSERT QUEUE`), `KILL MUTATION`, `file()`, `url()`, `filesystem()`, `s3()`, `r2()`, `s3Cluster()`, `r2Cluster()`, and authenticated [Prometheus `/metrics`](../metrics.mdx) scrapes (`<require_auth>true</require_auth>`) |
+| `<access>` | `true`/`false`: SQL RBAC management (`CREATE`/`ALTER`/`DROP USER`, `CREATE`/`ALTER`/`DROP ROLE`, `GRANT`/`REVOKE`, and unrestricted `SHOW USERS`/`SHOW ROLES`/`SHOW GRANTS` & `system.{users, roles, role_grants, grants}` inspection) |
 
-### `users.xml` Validation and Visibility Rules
+### Validation and Visibility Rules
 
-- **Admin vs roles**: a `<user>` cannot set both `<admin>true</admin>` and `<roles>` (fails startup with `CONFIGURATION_ERROR`).
-- **Wildcards**: `*.*` and `database.*` are supported, while `*.table` is rejected.
-- **`system.*` visibility**: public `system.*` catalog tables remain readable to authenticated users even without explicit table grants; `system.running_queries`, `system.transactions`, `system.backups`, and `system.client_connections` filter rows to the current user unless `<system>true</system>` is granted; `system.client_history` and `system.query_log` require `<system>true</system>` or an explicit `<select><table>system.client_history</table></select>` / `<select><table>system.query_log</table></select>` grant.
-- **SSRF & sandbox limits**: in server mode, `url()` blocks loopback and private networks (link-local and cloud metadata addresses are always blocked), and `protobuf_schema_directory` is restricted to `<data_dir>/user_files/`.
+- **Admin vs roles**: In `users.xml`, a `<user>` cannot combine `<admin>true</admin>` with `<roles>`, and a user cannot share a name with a role or use the reserved name `__node__` (fails startup with `CONFIGURATION_ERROR`).
+- **Wildcards**: `*.*` and `database.*` are supported; `*.table` is rejected.
+- **`system.*` visibility**:
+  - Public `system.*` catalog tables remain readable to authenticated users even without explicit table grants.
+  - `system.running_queries`, `system.transactions`, `system.backups`, and `system.client_connections` filter rows to the current user unless `ADMIN` or `SYSTEM` is granted.
+  - `system.users`, `system.roles`, `system.role_grants`, and `system.grants` filter rows to the current user and their granted roles unless `ADMIN`, `ACCESS`, or `SYSTEM` is granted.
+  - `system.client_history` and `system.query_log` require `ADMIN`, `SYSTEM`, or an explicit `SELECT` grant on the respective table.
+- **SSRF & sandbox limits**: In server mode, `url()` blocks loopback and private networks (link-local and cloud metadata addresses are always blocked), and `protobuf_schema_directory` is restricted to `<data_dir>/user_files/`.
 
 Restart the server after editing `users.xml`. Invalid XML or unknown tags fail startup immediately with `CONFIGURATION_ERROR`.
 
@@ -112,8 +160,8 @@ coordinatordb client 'coordinatordb://alice@db.example.com:24700/default?tls=tru
 
 Inter-shard, replication, and Raft metastore connections authenticate independently of client logins:
 
-- Configure a unique `<cluster><self><secret>` (or `<secret_file>`) on each node and place that remote node's secret in peer `<node><secret>` / `<replica><secret>` (or `<secret_file>`) entries; secrets are verified in constant time under the internal `__node__` identity.
-- Alternatively, peers can authenticate with `<user>`/`<password>` from `users.xml` (cannot be combined with `<secret>` or `<secret_file>`). When `<self><secret>` is unset, incoming replication and Raft metastore connections require `<system>true</system>` privilege.
+- Configure a unique `<cluster><self><secret>` (or `<secret_file>`) on each node and place that remote node's secret in peer `<node><secret>` / `<replica><secret>` (or `<secret_file>`) entries; secrets are verified in constant time under the internal `__node__` identity. Node secrets and TLS key paths are never stored in the Raft metastore.
+- Alternatively, peers can authenticate with `<user>`/`<password>` from `users.xml` or SQL RBAC (cannot be combined with `<secret>` or `<secret_file>`). When `<self><secret>` is unset, incoming replication and Raft metastore connections require `ADMIN` or `SYSTEM` privilege.
 - Enable per-peer TLS via `<tls><enabled>true</enabled><ca>certs/ca.pem</ca></tls>` inside each `<node>` or `<replica>` entry.
 
 ### HTTP over HTTPS
@@ -122,7 +170,7 @@ The HTTP listener binds only to loopback (`127.0.0.1`, `::1`, `localhost`). To e
 
 ### Prometheus `/metrics` Listener
 
-The optional [Prometheus `/metrics` exporter](../metrics.mdx) runs on a separate HTTP listener (disabled by default; `127.0.0.1:24703`). Unlike `<http>`, `<metrics><prometheus><host>` may bind to a non-loopback interface; enable `<require_auth>true</require_auth>` (requiring `<admin>true</admin>` or `<system>true</system>`) and place it behind a TLS proxy or private network before exposing it beyond loopback. When `<require_auth>true</require_auth>` is set without any users in `users.xml`, non-loopback scrapes fail closed with `401 Unauthorized`.
+The optional [Prometheus `/metrics` exporter](../metrics.mdx) runs on a separate HTTP listener (disabled by default; `127.0.0.1:24703`). Unlike `<http>`, `<metrics><prometheus><host>` may bind to a non-loopback interface; enable `<require_auth>true</require_auth>` (requiring `ADMIN` or `SYSTEM`) and place it behind a TLS proxy or private network before exposing it beyond loopback. When `<require_auth>true</require_auth>` is set while the server is in anonymous mode (no users in SQL RBAC or `users.xml`), non-loopback scrapes fail closed with `401 Unauthorized`.
 
 ## Audit Logging
 

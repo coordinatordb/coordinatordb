@@ -8,6 +8,7 @@ homepage.workspace = true
 publish.workspace = true
 
 [dependencies]
+coordinator-catalog = { path = "../coordinator-catalog" }
 coordinator-types = { path = "../coordinator-types" }
 coordinator-replication = { path = "../coordinator-replication" }
 coordinator-system = { path = "../coordinator-system" }

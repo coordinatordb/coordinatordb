@@ -94,6 +94,20 @@ impl<'a> Parser<'a> {
             );
         }
 
+        if self.at_ident_eq("user") {
+            if temp {
+                return self.error("A user cannot be temporary");
+            }
+            return self.parse_create_user();
+        }
+
+        if self.at_ident_eq("role") {
+            if temp {
+                return self.error("A role cannot be temporary");
+            }
+            return self.parse_create_role();
+        }
+
         if self.eat_kw(Keyword::Database) {
             if temp {
                 return self.error("A database cannot be temporary");
@@ -1835,6 +1849,18 @@ impl<'a> Parser<'a> {
             }));
         }
         let temporary = self.eat_kw(Keyword::Temporary);
+        if self.at_ident_eq("user") {
+            if temporary {
+                return self.error("TEMPORARY is not valid with DROP USER");
+            }
+            return self.parse_drop_user();
+        }
+        if self.at_ident_eq("role") {
+            if temporary {
+                return self.error("TEMPORARY is not valid with DROP ROLE");
+            }
+            return self.parse_drop_role();
+        }
         let kind = if self.eat_kw(Keyword::Table) {
             DropKind::Table
         } else if self.at_ident_eq("dictionary") {
@@ -1931,7 +1957,13 @@ impl<'a> Parser<'a> {
         if self.at_ident_eq("sequence") {
             return self.parse_alter_sequence();
         }
-        self.error("expected TABLE or SEQUENCE after ALTER")
+        if self.at_ident_eq("user") {
+            return self.parse_alter_user();
+        }
+        if self.at_ident_eq("role") {
+            return self.parse_alter_role();
+        }
+        self.error("expected TABLE, SEQUENCE, USER or ROLE after ALTER")
     }
 
     /**
@@ -2867,8 +2899,8 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /** An optional `IF EXISTS` of a command of `ALTER TABLE`. */
-    fn parse_alter_if_exists(&mut self) -> Result<bool> {
+    /** An optional `IF EXISTS` of a command of `ALTER TABLE` or `DROP`. */
+    pub(crate) fn parse_alter_if_exists(&mut self) -> Result<bool> {
         if !self.eat_kw(Keyword::If) {
             return Ok(false);
         }

@@ -89,7 +89,8 @@ impl MetricQueryKind {
             "Select" => Self::Select,
             "Insert" => Self::Insert,
             "Update" | "Delete" | "Merge" | "Truncate" => Self::Dml,
-            "Create" | "Drop" | "Rename" | "Alter" | "Optimize" | "Refresh" => Self::Ddl,
+            "Create" | "Drop" | "Rename" | "Alter" | "Optimize" | "Refresh" | "Grant"
+            | "Revoke" => Self::Ddl,
             "Begin"
             | "Commit"
             | "Rollback"

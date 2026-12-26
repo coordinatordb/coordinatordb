@@ -311,6 +311,85 @@ impl MetastoreService {
     }
 
     /**
+     * Wait until this node's Raft state machine reaches at least `target_version` for SQL RBAC.
+     *
+     * # Errors
+     *
+     * Returns `TIMEOUT_EXCEEDED` if `target_version` is not observed before `timeout`.
+     */
+    pub async fn wait_access_version(&self, target_version: u64, timeout: Duration) -> Result<()> {
+        let mut rx = self.subscribe_state();
+        if rx.borrow().access_version >= target_version {
+            return Ok(());
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err(Error::new(
+                    ErrorCode::TimeoutExceeded,
+                    format!(
+                        "timed out waiting for metastore access_version {target_version} (current={})",
+                        rx.borrow().access_version
+                    ),
+                ));
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            match tokio::time::timeout(remaining, rx.changed()).await {
+                Ok(Ok(())) => {
+                    if rx.borrow().access_version >= target_version {
+                        return Ok(());
+                    }
+                }
+                Ok(Err(_)) => {
+                    return Err(Error::new(
+                        ErrorCode::NoMetastoreQuorum,
+                        "metastore state channel closed",
+                    ));
+                }
+                Err(_) => {
+                    return Err(Error::new(
+                        ErrorCode::TimeoutExceeded,
+                        format!("timed out waiting for metastore access_version {target_version}"),
+                    ));
+                }
+            }
+        }
+    }
+
+    /**
+     * Propose a pre-hashed linearizable SQL RBAC mutation through Raft consensus.
+     *
+     * Transparently forwards the write to the current Raft leader when called on a follower
+     * or learner.
+     *
+     * # Returns
+     *
+     * The resulting monotonic `access_version` once committed by a quorum.
+     *
+     * # Errors
+     *
+     * Returns `NO_METASTORE_QUORUM` if no leader can be reached within the RPC timeout, or
+     * the exact RBAC validation error (`1136..=1142`) if the state machine rejects it.
+     */
+    pub async fn propose_access_change(
+        &self,
+        mutation: coordinator_catalog::access::AccessMutation,
+        now_ms: i64,
+        has_static_admin: bool,
+        static_roles: Vec<String>,
+    ) -> Result<u64> {
+        let cmd = MetaCommand::ApplyAccessChange {
+            mutation,
+            now_ms,
+            has_static_admin,
+            static_roles,
+        };
+        let resp = self.write_command_response(cmd).await?;
+        resp.into_access_version()
+    }
+
+    /**
      * Propose a linearizable cluster-wide DDL command through Raft consensus.
      *
      * Transparently forwards the write to the current Raft leader when called on a follower
@@ -884,6 +963,10 @@ impl MetastoreService {
 
     /** Execute a [`MetaCommand`] via local leader or transparent forwarding with idempotent retries. */
     pub async fn write_command(&self, cmd: MetaCommand) -> Result<(u64, u64, u64)> {
+        self.write_command_response(cmd).await?.into_result()
+    }
+
+    async fn write_command_response(&self, cmd: MetaCommand) -> Result<crate::types::MetaResponse> {
         let cmd = match cmd {
             MetaCommand::InitCluster { .. } | MetaCommand::Deduplicated { .. } => cmd,
             other => MetaCommand::Deduplicated {
@@ -906,7 +989,7 @@ impl MetastoreService {
             // Attempt local write when we believe we are leader and no other leader hint is active.
             if hinted_leader.is_none() && self.raft.current_leader().await == Some(self.raft_id) {
                 match tokio::time::timeout(remaining, self.raft.client_write(cmd.clone())).await {
-                    Ok(Ok(resp)) => return resp.data.into_result(),
+                    Ok(Ok(resp)) => return Ok(resp.data),
                     Ok(Err(RaftError::APIError(ClientWriteError::ForwardToLeader(fwd)))) => {
                         if let (Some(lid), Some(lnode)) = (fwd.leader_id, fwd.leader_node) {
                             hinted_leader = Some((lid, lnode));
@@ -963,7 +1046,7 @@ impl MetastoreService {
                     )
                     .await
                 {
-                    Ok(MetastoreRpcResponse::ClientWrite(resp)) => return resp.into_result(),
+                    Ok(MetastoreRpcResponse::ClientWrite(resp)) => return Ok(resp),
                     Ok(MetastoreRpcResponse::NotLeader {
                         leader_id: Some(new_lid),
                         leader_node_id: Some(new_nid),

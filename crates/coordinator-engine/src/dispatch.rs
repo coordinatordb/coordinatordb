@@ -33,6 +33,10 @@ impl SqlEngine {
         source: &str,
         params: &QueryParams,
     ) -> Result<Option<QueryResult>> {
+        self.sync_system_user_scope();
+        if !self.access.is_unrestricted() {
+            self.statement_access().check_account_active()?;
+        }
         self.tx_check_allowed(statement)?;
         if let Some(outcome) = crate::system_db::system_ddl(statement, &self.snapshot) {
             return outcome.map(|()| None);
@@ -528,6 +532,18 @@ impl SqlEngine {
                 self.exec_set_transaction(*mode)?;
                 Ok(None)
             }
+            Statement::CreateUser(_)
+            | Statement::AlterUser(_)
+            | Statement::DropUser(_)
+            | Statement::CreateRole(_)
+            | Statement::AlterRole(_)
+            | Statement::DropRole(_)
+            | Statement::Grant(_)
+            | Statement::Revoke(_) => self.exec_access_mutation(statement),
+            Statement::SetRole(set_role) => self.exec_set_role(set_role),
+            Statement::ShowUsers => self.exec_show_users(),
+            Statement::ShowRoles => self.exec_show_roles(),
+            Statement::ShowGrants { target } => self.exec_show_grants(target.as_ref()),
         }
     }
     /** Reject user writes when this server is a read-only replica or a fenced primary. */
@@ -580,7 +596,11 @@ impl SqlEngine {
             | Statement::Call(_)
             | Statement::Do(_)
             | Statement::Backup(_)
-            | Statement::KillBackup { .. } => true,
+            | Statement::KillBackup { .. }
+            | Statement::SetRole(_)
+            | Statement::ShowUsers
+            | Statement::ShowRoles
+            | Statement::ShowGrants { .. } => true,
             Statement::CreateTable(ct) => ct.temp || is_temp_or_system(&ct.name),
             Statement::CreateView(cv) => cv.temp || is_temp_or_system(&cv.name),
             Statement::CreateMaterializedView(mv) => is_temp_or_system(&mv.name),
@@ -618,7 +638,15 @@ impl SqlEngine {
             Statement::CreateDatabase(_)
             | Statement::DropDatabase(_)
             | Statement::KillMutation { .. }
-            | Statement::Restore(_) => false,
+            | Statement::Restore(_)
+            | Statement::CreateUser(_)
+            | Statement::AlterUser(_)
+            | Statement::DropUser(_)
+            | Statement::CreateRole(_)
+            | Statement::AlterRole(_)
+            | Statement::DropRole(_)
+            | Statement::Grant(_)
+            | Statement::Revoke(_) => false,
         };
         if !allowed {
             return Err(Error::new(
@@ -705,7 +733,11 @@ impl SqlEngine {
                 check(Privilege::Insert, &refresh.name)?;
             }
             Statement::CreateDictionary(create) => {
-                check(Privilege::Create, &create.name)?;
+                self.statement_access().check_dictionary_privilege(
+                    Privilege::Create,
+                    target_database(&self.current_name, &create.name),
+                    &create.name.name,
+                )?;
                 check(Privilege::Select, &create.source)?;
             }
             Statement::CreateFunction(create) => {
@@ -725,7 +757,7 @@ impl SqlEngine {
             Statement::AlterSequence(alter) => {
                 if alter.name.schema.is_some() || !self.temporary.contains_object(&alter.name.name)
                 {
-                    check(Privilege::Change, &alter.name)?;
+                    check(Privilege::Alter, &alter.name)?;
                 }
             }
             Statement::CreateTrigger(create) => {
@@ -735,9 +767,17 @@ impl SqlEngine {
                     check(Privilege::Create, &create.table)?;
                 }
             }
-            Statement::CreateProcedure(create) => check(Privilege::Create, &create.name)?,
-            Statement::Call(call) => check(Privilege::Execute, &call.name)?,
-            Statement::Do(_) => self.statement_access().check_statement(
+            Statement::CreateProcedure(create) => self.statement_access().check_procedure(
+                Privilege::Create,
+                target_database(&self.current_name, &create.name),
+                &create.name.name,
+            )?,
+            Statement::Call(call) => self.statement_access().check_procedure(
+                Privilege::Execute,
+                target_database(&self.current_name, &call.name),
+                &call.name.name,
+            )?,
+            Statement::Do(_) => self.statement_access().check_procedure(
                 Privilege::Execute,
                 &self.current_name,
                 "*",
@@ -769,15 +809,27 @@ impl SqlEngine {
                     })
                 {
                     // Trigger on a session-local temporary table belongs exclusively to this session.
+                } else if drop.kind == coordinator_sql::DropKind::Dictionary {
+                    self.statement_access().check_dictionary_privilege(
+                        Privilege::Drop,
+                        target_database(&self.current_name, &drop.name),
+                        &drop.name.name,
+                    )?;
+                } else if drop.kind == coordinator_sql::DropKind::Procedure {
+                    self.statement_access().check_procedure(
+                        Privilege::Drop,
+                        target_database(&self.current_name, &drop.name),
+                        &drop.name.name,
+                    )?;
                 } else {
                     check(Privilege::Drop, drop.table.as_ref().unwrap_or(&drop.name))?;
                 }
             }
             Statement::RenameTable { from, to } => {
-                check(Privilege::Change, from)?;
+                check(Privilege::Alter, from)?;
                 check(Privilege::Create, to)?;
             }
-            Statement::AlterTable(alter) => check(Privilege::Change, &alter.name)?,
+            Statement::AlterTable(alter) => check(Privilege::Alter, &alter.name)?,
             Statement::Optimize { table, .. } => check(Privilege::Optimize, table)?,
             Statement::System { action, table } => match action {
                 coordinator_sql::SystemAction::FlushAsyncInsertQueue => {
@@ -886,6 +938,209 @@ impl SqlEngine {
                 // Users with `SYSTEM` on `system.*` can cancel any job; otherwise ownership is
                 // verified against the target job in `exec_kill_backup`.
             }
+            Statement::CreateUser(_)
+            | Statement::DropUser(_)
+            | Statement::CreateRole(_)
+            | Statement::AlterRole(_)
+            | Statement::DropRole(_) => {
+                if !self.access.is_unrestricted() {
+                    self.statement_access().check_access()?;
+                }
+            }
+            Statement::AlterUser(alter) => {
+                if !self.access.is_unrestricted() {
+                    let target_is_self = match &alter.target {
+                        coordinator_sql::UserTarget::CurrentUser => true,
+                        coordinator_sql::UserTarget::Named(name) => name == self.rt.user(),
+                    };
+                    let self_password_only = target_is_self
+                        && alter.password.is_some()
+                        && alter.valid_until.is_none()
+                        && alter.is_enabled.is_none()
+                        && alter.is_admin.is_none()
+                        && alter.rename_to.is_none();
+                    if !self_password_only {
+                        self.statement_access().check_access()?;
+                    }
+                }
+            }
+            Statement::Grant(grant) => {
+                if !self.access.is_unrestricted() {
+                    match grant.as_ref() {
+                        coordinator_sql::GrantStmt::Privileges {
+                            privileges, target, ..
+                        } => {
+                            let is_global = target.object_kind
+                                == coordinator_plan::GrantObjectKind::Table
+                                && target.database.is_none()
+                                && target.object.is_none();
+                            let expanded: &[Privilege] = match privileges {
+                                coordinator_sql::GrantPrivilegeSpec::All => {
+                                    target.object_kind.all_privileges(is_global)
+                                }
+                                coordinator_sql::GrantPrivilegeSpec::List(list) => list.as_slice(),
+                            };
+                            for &priv_ in expanded {
+                                if !self.access.grant_option_allowed(
+                                    self.rt.user(),
+                                    &self.active_roles,
+                                    priv_,
+                                    target.object_kind,
+                                    target.database.as_deref(),
+                                    target.object.as_deref(),
+                                ) {
+                                    return Err(Error::new(
+                                        ErrorCode::AccessDenied,
+                                        format!(
+                                            "User {} lacks GRANT OPTION for {} on {} {}.{}",
+                                            self.rt.user(),
+                                            priv_.as_str(),
+                                            target.object_kind.as_str(),
+                                            target.database.as_deref().unwrap_or("*"),
+                                            target.object.as_deref().unwrap_or("*")
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                        coordinator_sql::GrantStmt::Roles { roles, .. } => {
+                            for role in roles {
+                                if !self.access.role_admin_option_allowed(
+                                    self.rt.user(),
+                                    &self.active_roles,
+                                    role,
+                                ) {
+                                    return Err(Error::new(
+                                        ErrorCode::AccessDenied,
+                                        format!(
+                                            "User {} lacks ADMIN OPTION for role '{role}'",
+                                            self.rt.user()
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Statement::Revoke(revoke) => {
+                if !self.access.is_unrestricted() {
+                    match revoke.as_ref() {
+                        coordinator_sql::RevokeStmt::Privileges {
+                            privileges, target, ..
+                        } => {
+                            let is_global = target.object_kind
+                                == coordinator_plan::GrantObjectKind::Table
+                                && target.database.is_none()
+                                && target.object.is_none();
+                            let expanded: &[Privilege] = match privileges {
+                                coordinator_sql::GrantPrivilegeSpec::All => {
+                                    target.object_kind.all_privileges(is_global)
+                                }
+                                coordinator_sql::GrantPrivilegeSpec::List(list) => list.as_slice(),
+                            };
+                            for &priv_ in expanded {
+                                if !self.access.grant_option_allowed(
+                                    self.rt.user(),
+                                    &self.active_roles,
+                                    priv_,
+                                    target.object_kind,
+                                    target.database.as_deref(),
+                                    target.object.as_deref(),
+                                ) {
+                                    return Err(Error::new(
+                                        ErrorCode::AccessDenied,
+                                        format!(
+                                            "User {} lacks GRANT OPTION for {} on {} {}.{}",
+                                            self.rt.user(),
+                                            priv_.as_str(),
+                                            target.object_kind.as_str(),
+                                            target.database.as_deref().unwrap_or("*"),
+                                            target.object.as_deref().unwrap_or("*")
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                        coordinator_sql::RevokeStmt::Roles { roles, .. } => {
+                            for role in roles {
+                                if !self.access.role_admin_option_allowed(
+                                    self.rt.user(),
+                                    &self.active_roles,
+                                    role,
+                                ) {
+                                    return Err(Error::new(
+                                        ErrorCode::AccessDenied,
+                                        format!(
+                                            "User {} lacks ADMIN OPTION for role '{role}'",
+                                            self.rt.user()
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Statement::ShowUsers | Statement::ShowRoles => {
+                if !self.can_view_all_access() {
+                    return Err(Error::new(
+                        ErrorCode::AccessDenied,
+                        format!(
+                            "User {} has no ACCESS or SYSTEM right on object *.*",
+                            self.rt.user()
+                        ),
+                    ));
+                }
+            }
+            Statement::ShowGrants { target } => {
+                let is_self = match target {
+                    None | Some(coordinator_sql::UserTarget::CurrentUser) => true,
+                    Some(coordinator_sql::UserTarget::Named(name)) => name == self.rt.user(),
+                };
+                if !is_self && !self.can_view_all_access() {
+                    return Err(Error::new(
+                        ErrorCode::AccessDenied,
+                        format!(
+                            "User {} has no ACCESS or SYSTEM right to inspect grants for other users or roles",
+                            self.rt.user()
+                        ),
+                    ));
+                }
+            }
+            Statement::ShowCreate(obj) | Statement::Exists(obj)
+                if obj.kind == coordinator_sql::ObjectKind::User =>
+            {
+                if obj.name.name != self.rt.user() && !self.can_view_all_access() {
+                    return Err(Error::new(
+                        ErrorCode::AccessDenied,
+                        format!(
+                            "User {} has no ACCESS or SYSTEM right to inspect user '{}'",
+                            self.rt.user(),
+                            obj.name.name
+                        ),
+                    ));
+                }
+            }
+            Statement::ShowCreate(obj) | Statement::Exists(obj)
+                if obj.kind == coordinator_sql::ObjectKind::Role =>
+            {
+                let has_role = self
+                    .access_store
+                    .snapshot()
+                    .all_granted_roles(self.rt.user())
+                    .contains(&obj.name.name);
+                if !has_role && !self.can_view_all_access() {
+                    return Err(Error::new(
+                        ErrorCode::AccessDenied,
+                        format!(
+                            "User {} has no ACCESS or SYSTEM right to inspect role '{}'",
+                            self.rt.user(),
+                            obj.name.name
+                        ),
+                    ));
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -898,6 +1153,10 @@ impl SqlEngine {
         finish: bool,
     ) -> Result<Option<QueryResult>> {
         if matches!(statement, Statement::Insert(_)) {
+            self.sync_system_user_scope();
+            if !self.access.is_unrestricted() {
+                self.statement_access().check_account_active()?;
+            }
             self.authorize_statement(statement)?;
             self.plan_and_collect_with_finish(statement, finish, &QueryParams::empty())
         } else {

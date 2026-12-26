@@ -10,6 +10,7 @@ use crate::metrics::{
     TableStorageMetric, TransactionMetricsSnapshot,
 };
 use crate::system_logs::SystemLogService;
+use coordinator_catalog::access::{AccessStore, StaticAccessLayer};
 use coordinator_catalog::{
     AtomicCatalog, Catalog, SequenceStateStore, TableDef, encode_filename,
     table_create_with_metadata, view_create_query,
@@ -251,6 +252,7 @@ pub struct ServerContext {
 
 pub(crate) struct Shared {
     pub(crate) catalog: Arc<AtomicCatalog>,
+    pub(crate) access_store: Arc<AccessStore>,
     pub(crate) registry: Arc<EngineRegistry>,
     pub(crate) planner: QueryPlanner,
     pub(crate) files: Arc<dyn FileStore>,
@@ -293,6 +295,7 @@ impl ServerContext {
         Self {
             shared: Arc::new(Shared {
                 catalog: Arc::clone(&engine.catalog),
+                access_store: Arc::clone(&engine.access_store),
                 registry: Arc::clone(&engine.registry),
                 planner: engine.planner.clone(),
                 files: Arc::clone(engine.session.shared_files()),
@@ -338,6 +341,16 @@ impl ServerContext {
     /** Shared virtual [`FileStore`] backing this server's databases. */
     pub fn files(&self) -> Arc<dyn FileStore> {
         Arc::clone(&self.shared.files)
+    }
+
+    /** Shared durable [`AccessStore`] managing SQL RBAC, users, roles, and authentication. */
+    pub fn access_store(&self) -> Arc<AccessStore> {
+        Arc::clone(&self.shared.access_store)
+    }
+
+    /** Install or replace the startup read-only [`StaticAccessLayer`] (`users.xml` overlay). */
+    pub fn set_static_access_layer(&self, layer: StaticAccessLayer) {
+        self.shared.access_store.install_static_layer(layer);
     }
 
     /** Shared server-level `<backups>` configuration. */

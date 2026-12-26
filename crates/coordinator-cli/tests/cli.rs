@@ -8669,3 +8669,301 @@ fn chart_cli_supports_all_new_chart_kinds_in_svg_and_text() {
         );
     }
 }
+
+#[test]
+fn live_http_and_native_tcp_rbac_without_restart() {
+    use base64::Engine as _;
+    use sha2::{Digest, Sha256};
+
+    let basic = |user: &str, pass: &str| -> String {
+        format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"))
+        )
+    };
+    let sha256_hex = |pw: &str| -> String { format!("{:x}", Sha256::digest(pw.as_bytes())) };
+
+    let directory = temp_directory();
+    let config = directory.join("config.xml");
+    std::fs::write(
+        &config,
+        "<coordinator><http><port>0</port></http></coordinator>",
+    )
+    .unwrap();
+    let admin_hash = sha256_hex("admin-xml-pw");
+    let ops_hash = sha256_hex("ops-xml-pw");
+    std::fs::write(
+        directory.join("users.xml"),
+        format!(
+            "<coordinator>\
+               <roles>\
+                 <role>\
+                   <name>ops_role</name>\
+                   <select><table>default.*</table></select>\
+                   <alter><table>default.*</table></alter>\
+                   <access>true</access>\
+                 </role>\
+               </roles>\
+               <users>\
+                 <user><name>cfg_admin</name><password_sha256>{admin_hash}</password_sha256><admin>true</admin></user>\
+                 <user><name>cfg_ops</name><password_sha256>{ops_hash}</password_sha256><roles><role>ops_role</role></roles></user>\
+               </users>\
+             </coordinator>"
+        ),
+    )
+    .unwrap();
+
+    let server = Server::start_in(directory, Some(config));
+    let admin_auth = basic("cfg_admin", "admin-xml-pw");
+    let ops_auth = basic("cfg_ops", "ops-xml-pw");
+
+    // Seed table via HTTP as config admin.
+    let setup = http_with_body(
+        &server.http_address,
+        "POST",
+        "/",
+        Some(&admin_auth),
+        b"CREATE TABLE items (id Int64, name String) ENGINE = Memory; INSERT INTO items VALUES (1, 'a'), (2, 'b');",
+    );
+    assert_eq!(setup.status, 200, "setup failed: {setup:?}");
+
+    // Config user with <alter> and <access> can ALTER TABLE and manage SQL roles/users live,
+    // while config-defined users/roles remain read-only (READ_ONLY_ACCESS_ENTITY).
+    let ops_alter = http_with_body(
+        &server.http_address,
+        "POST",
+        "/",
+        Some(&ops_auth),
+        b"ALTER TABLE items ADD COLUMN note String DEFAULT ''",
+    );
+    assert_eq!(ops_alter.status, 200, "ops <alter> failed: {ops_alter:?}");
+
+    let ops_rbac = http_with_body(
+        &server.http_address,
+        "POST",
+        "/",
+        Some(&ops_auth),
+        b"CREATE ROLE reader; GRANT SELECT ON default.items TO reader; CREATE USER alice WITH PASSWORD 'initial-pw'; GRANT reader TO alice;",
+    );
+    assert_eq!(ops_rbac.status, 200, "ops <access> failed: {ops_rbac:?}");
+
+    let ro_drop = http_with_body(
+        &server.http_address,
+        "POST",
+        "/",
+        Some(&admin_auth),
+        b"DROP USER cfg_ops",
+    );
+    assert_eq!(ro_drop.status, 400, "{ro_drop:?}");
+    assert!(
+        ro_drop.text().contains("READ_ONLY_ACCESS_ENTITY"),
+        "{}",
+        ro_drop.text()
+    );
+
+    // 1. Immediately authenticate as SQL-created `alice` over BOTH HTTP and Native TCP without restart.
+    let alice_initial = basic("alice", "initial-pw");
+    let http_select = http_with_body(
+        &server.http_address,
+        "POST",
+        "/",
+        Some(&alice_initial),
+        b"SELECT count() FROM default.items",
+    );
+    assert_eq!((http_select.status, http_select.text()), (200, "2\n"));
+
+    let http_denied = http_with_body(
+        &server.http_address,
+        "POST",
+        "/",
+        Some(&alice_initial),
+        b"INSERT INTO default.items(id, name) VALUES (3, 'c')",
+    );
+    assert_eq!(http_denied.status, 403, "{http_denied:?}");
+    assert!(
+        http_denied.text().contains("ACCESS_DENIED"),
+        "{}",
+        http_denied.text()
+    );
+
+    let tcp_alice_initial = native_credentials(&server.address, "alice", "initial-pw", "default");
+    let tcp_ok = run(
+        BINARY.as_ref(),
+        &[
+            "client",
+            "--tcp",
+            &tcp_alice_initial,
+            "--query",
+            "SELECT count() FROM default.items",
+        ],
+        "",
+    );
+    assert!(
+        tcp_ok.status.success(),
+        "native tcp auth failed: {tcp_ok:?}"
+    );
+    assert_eq!(String::from_utf8_lossy(&tcp_ok.stdout).trim(), "2");
+
+    let tcp_denied = run(
+        BINARY.as_ref(),
+        &[
+            "client",
+            "--tcp",
+            &tcp_alice_initial,
+            "--query",
+            "INSERT INTO default.items(id, name) VALUES (3, 'c')",
+        ],
+        "",
+    );
+    assert!(!tcp_denied.status.success());
+    assert!(
+        String::from_utf8_lossy(&tcp_denied.stderr).contains("ACCESS_DENIED"),
+        "{tcp_denied:?}"
+    );
+
+    // 2. Live password rotation via ALTER USER takes effect immediately on HTTP and Native TCP.
+    let rotate = http_with_body(
+        &server.http_address,
+        "POST",
+        "/",
+        Some(&admin_auth),
+        b"ALTER USER alice WITH PASSWORD 'rotated-pw'",
+    );
+    assert_eq!(rotate.status, 200, "{rotate:?}");
+
+    let old_http = http_with_body(
+        &server.http_address,
+        "POST",
+        "/",
+        Some(&alice_initial),
+        b"SELECT 1",
+    );
+    assert_eq!(old_http.status, 401, "{old_http:?}");
+    assert!(old_http.text().contains("AUTHENTICATION_FAILED"));
+
+    let alice_rotated = basic("alice", "rotated-pw");
+    let new_http = http_with_body(
+        &server.http_address,
+        "POST",
+        "/",
+        Some(&alice_rotated),
+        b"SELECT current_user()",
+    );
+    assert_eq!((new_http.status, new_http.text()), (200, "alice\n"));
+
+    let old_tcp = run(
+        BINARY.as_ref(),
+        &["client", "--tcp", &tcp_alice_initial, "--query", "SELECT 1"],
+        "",
+    );
+    assert!(!old_tcp.status.success());
+    assert!(
+        String::from_utf8_lossy(&old_tcp.stderr).contains("AUTHENTICATION_FAILED"),
+        "{old_tcp:?}"
+    );
+
+    let tcp_alice_rotated = native_credentials(&server.address, "alice", "rotated-pw", "default");
+    let new_tcp = run(
+        BINARY.as_ref(),
+        &[
+            "client",
+            "--tcp",
+            &tcp_alice_rotated,
+            "--query",
+            "SELECT current_user()",
+        ],
+        "",
+    );
+    assert!(new_tcp.status.success(), "{new_tcp:?}");
+    assert_eq!(String::from_utf8_lossy(&new_tcp.stdout).trim(), "alice");
+
+    // 3. Live DISABLE blocks valid credentials with ACCOUNT_DISABLED while wrong passwords
+    //    still return AUTHENTICATION_FAILED (no enumeration oracle); ENABLE restores access.
+    let disable = http_with_body(
+        &server.http_address,
+        "POST",
+        "/",
+        Some(&admin_auth),
+        b"ALTER USER alice DISABLE",
+    );
+    assert_eq!(disable.status, 200, "{disable:?}");
+
+    let disabled_http = http_with_body(
+        &server.http_address,
+        "POST",
+        "/",
+        Some(&alice_rotated),
+        b"SELECT 1",
+    );
+    assert_eq!(disabled_http.status, 403, "{disabled_http:?}");
+    assert!(disabled_http.text().contains("ACCOUNT_DISABLED"));
+
+    let disabled_wrong_pw = http_with_body(
+        &server.http_address,
+        "POST",
+        "/",
+        Some(&alice_initial),
+        b"SELECT 1",
+    );
+    assert_eq!(disabled_wrong_pw.status, 401, "{disabled_wrong_pw:?}");
+    assert!(disabled_wrong_pw.text().contains("AUTHENTICATION_FAILED"));
+
+    let disabled_tcp = run(
+        BINARY.as_ref(),
+        &["client", "--tcp", &tcp_alice_rotated, "--query", "SELECT 1"],
+        "",
+    );
+    assert!(!disabled_tcp.status.success());
+    assert!(
+        String::from_utf8_lossy(&disabled_tcp.stderr).contains("ACCOUNT_DISABLED"),
+        "{disabled_tcp:?}"
+    );
+
+    let enable = http_with_body(
+        &server.http_address,
+        "POST",
+        "/",
+        Some(&admin_auth),
+        b"ALTER USER alice ENABLE",
+    );
+    assert_eq!(enable.status, 200, "{enable:?}");
+    let reenabled = http_with_body(
+        &server.http_address,
+        "POST",
+        "/",
+        Some(&alice_rotated),
+        b"SELECT 1",
+    );
+    assert_eq!((reenabled.status, reenabled.text()), (200, "1\n"));
+
+    // 4. Live DROP USER revokes authentication immediately on both HTTP and Native TCP.
+    let drop_u = http_with_body(
+        &server.http_address,
+        "POST",
+        "/",
+        Some(&admin_auth),
+        b"DROP USER alice",
+    );
+    assert_eq!(drop_u.status, 200, "{drop_u:?}");
+
+    let dropped_http = http_with_body(
+        &server.http_address,
+        "POST",
+        "/",
+        Some(&alice_rotated),
+        b"SELECT 1",
+    );
+    assert_eq!(dropped_http.status, 401, "{dropped_http:?}");
+    assert!(dropped_http.text().contains("AUTHENTICATION_FAILED"));
+
+    let dropped_tcp = run(
+        BINARY.as_ref(),
+        &["client", "--tcp", &tcp_alice_rotated, "--query", "SELECT 1"],
+        "",
+    );
+    assert!(!dropped_tcp.status.success());
+    assert!(
+        String::from_utf8_lossy(&dropped_tcp.stderr).contains("AUTHENTICATION_FAILED"),
+        "{dropped_tcp:?}"
+    );
+}

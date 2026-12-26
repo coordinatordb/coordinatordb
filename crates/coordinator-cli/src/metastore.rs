@@ -1463,6 +1463,7 @@ impl MetastoreHost {
     async fn run_state_watcher(self: Arc<Self>) {
         let mut rx = self.service.subscribe_state();
         let mut last_topo_ver = 0u64;
+        let mut last_access_ver = 0u64;
         loop {
             let state = Arc::clone(&rx.borrow_and_update());
             let mut needs_retry = false;
@@ -1471,6 +1472,33 @@ impl MetastoreHost {
                     last_topo_ver = state.topology_version;
                 } else {
                     needs_retry = true;
+                }
+            }
+            if state.access_version > 0
+                && (state.access_version != last_access_ver
+                    || state.access_version != self.context.access_store().sql_version())
+            {
+                let access_store = self.context.access_store();
+                let next_access = state.access_state.clone();
+                let target_access_ver = state.access_version;
+                match tokio::task::spawn_blocking(move || {
+                    access_store.replace_sql_state(next_access)
+                })
+                .await
+                {
+                    Ok(Ok(())) => {
+                        last_access_ver = target_access_ver;
+                    }
+                    Ok(Err(err)) => {
+                        needs_retry = true;
+                        META_LOG.error(format_args!(
+                            "AccessStore sync failed at committed access_version {target_access_ver}: {err}"
+                        ));
+                    }
+                    Err(err) => {
+                        needs_retry = true;
+                        META_LOG.error(format_args!("AccessStore sync task panicked: {err}"));
+                    }
                 }
             }
             if state.catalog_version > self.applier.applied_version() {
@@ -1723,6 +1751,27 @@ impl MetastoreHost {
             let _ = self.service.send_heartbeat(hb).await;
         }
     }
+    /**
+     * Synchronize the local shared [`coordinator::AccessStore`] with the latest committed
+     * Raft metastore RBAC state (`state.access_state`).
+     */
+    pub(crate) fn sync_access_from_state(&self, state: &MetastoreState) -> Result<(), Error> {
+        if state.access_version == 0 {
+            return Ok(());
+        }
+        let store = self.context.access_store();
+        if store.sql_version() == state.access_version {
+            return Ok(());
+        }
+        store.replace_sql_state(state.access_state.clone())
+    }
+
+    /** Catch up local `AccessStore` from the current committed Raft metastore snapshot. */
+    pub(crate) fn sync_access_now(&self) -> Result<(), Error> {
+        let state = self.service.state();
+        self.sync_access_from_state(&state)
+    }
+
     /** Look up a committed 2PC distributed transaction decision in local replicated Raft state. */
     pub(crate) fn lookup_dtx_decision(
         &self,
@@ -1772,8 +1821,35 @@ impl MetastoreBridge for MetastoreHost {
         Ok(())
     }
 
+    fn propose_and_apply_access(
+        &self,
+        mutation: coordinator::AccessMutation,
+    ) -> Result<u64, Error> {
+        let store = self.context.access_store();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+        let has_static_admin = store.has_static_admin();
+        let static_roles = store.static_role_names();
+        let timeout = Duration::from_millis(self.service.config().rpc_timeout_ms.max(5_000));
+        let target_ver = self
+            .runtime_handle
+            .block_on(self.service.propose_access_change(
+                mutation,
+                now_ms,
+                has_static_admin,
+                static_roles,
+            ))?;
+        self.runtime_handle
+            .block_on(self.service.wait_access_version(target_ver, timeout))?;
+        let state = self.service.state();
+        self.sync_access_from_state(&state)?;
+        Ok(target_ver)
+    }
+
     fn ensure_catalog_caught_up(&self) -> Result<(), Error> {
         let state = self.service.state();
+        self.sync_access_from_state(&state)?;
         let committed = state.catalog_version;
         if self.applier.applied_version() >= committed {
             return Ok(());

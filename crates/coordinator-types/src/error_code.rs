@@ -486,6 +486,20 @@ error_codes! {
     BackupDestinationNotAllowed = 1134, "BACKUP_DESTINATION_NOT_ALLOWED";
     /** An existing table's schema, engine, or partitioning is incompatible with the backup, or cluster shard topology does not match under `strict_topology = 1`. */
     BackupSchemaMismatch = 1135, "BACKUP_SCHEMA_MISMATCH";
+    /** `CREATE USER` (without `IF NOT EXISTS`) or `ALTER USER ... RENAME TO` targeted an existing user name. */
+    UserAlreadyExists = 1136, "USER_ALREADY_EXISTS";
+    /** An RBAC statement referenced a user or grantee that does not exist. */
+    UnknownUser = 1137, "UNKNOWN_USER";
+    /** `CREATE ROLE` (without `IF NOT EXISTS`) or `ALTER ROLE ... RENAME TO` targeted an existing role name. */
+    RoleAlreadyExists = 1138, "ROLE_ALREADY_EXISTS";
+    /** An RBAC statement or `SET ROLE` referenced a role that does not exist. */
+    UnknownRole = 1139, "UNKNOWN_ROLE";
+    /** `GRANT <role> TO <role>` would introduce a self-reference or cycle in the role inheritance graph. */
+    RoleCycle = 1140, "ROLE_CYCLE";
+    /** A SQL RBAC statement tried to modify, drop, rename, or change grants on a static `users.xml` (`source = 'config'`) user or role. */
+    ReadOnlyAccessEntity = 1141, "READ_ONLY_ACCESS_ENTITY";
+    /** An RBAC operation violated a semantic or safety invariant (empty password, invalid Argon2id hash, invalid `VALID UNTIL`, user/role name collision, reserved name, invalid privilege/target pair, self-drop/rename, or anti-lockout violation). */
+    InvalidAccessOperation = 1142, "INVALID_ACCESS_OPERATION";
 
     // 2000–2999: the database file or a table's data file is corrupt.
 
@@ -558,6 +572,8 @@ error_codes! {
     ShardFailoverInProgress = 5011, "SHARD_FAILOVER_IN_PROGRESS";
     /** A distributed 2PC commit decision could not be confirmed due to metastore quorum loss or timeout. */
     DistributedTxOutcomeUnknown = 5012, "DISTRIBUTED_TX_OUTCOME_UNKNOWN";
+    /** The authenticated user account is disabled (`DISABLE`) or expired (`VALID UNTIL`). */
+    AccountDisabled = 5013, "ACCOUNT_DISABLED";
 
     // 6000–6999: resource limits.
 
@@ -814,6 +830,14 @@ mod tests {
         (2004, "BACKUP_CORRUPTED"),
         (6010, "BACKUP_WAS_CANCELLED"),
         (6011, "TOO_MANY_BACKUPS"),
+        (1136, "USER_ALREADY_EXISTS"),
+        (1137, "UNKNOWN_USER"),
+        (1138, "ROLE_ALREADY_EXISTS"),
+        (1139, "UNKNOWN_ROLE"),
+        (1140, "ROLE_CYCLE"),
+        (1141, "READ_ONLY_ACCESS_ENTITY"),
+        (1142, "INVALID_ACCESS_OPERATION"),
+        (5013, "ACCOUNT_DISABLED"),
     ];
 
     #[test]

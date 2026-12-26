@@ -1,0 +1,17 @@
+name: CREATE ROLE
+summary: create a named role for privilege assignment
+see-also: CREATE USER, GRANT, REVOKE, SET ROLE, SHOW
+
+SYNOPSIS
+       CREATE ROLE [IF NOT EXISTS] name
+
+DESCRIPTION
+       Creates a named role that groups object and administrative
+       privileges. Roles may be granted to users or to other roles as an
+       acyclic hierarchy. Use ALTER ROLE ... RENAME TO and DROP ROLE to
+       manage existing SQL roles.
+
+EXAMPLES
+       CREATE ROLE analyst;
+       ALTER ROLE analyst RENAME TO reader;
+       DROP ROLE IF EXISTS reader;

@@ -188,6 +188,10 @@ Functions below are case-sensitive unless marked `case-insensitive`.
   Authenticated user name for the current session (`'default'` when authentication is not configured). Example: `current_user()` → `'default'`.
 </ParamField>
 
+<ParamField name="current_roles()" type="Array(String)" post={["case-insensitive"]}>
+  Sorted list of role names currently active for the authenticated user in this session (reflecting `SET ROLE` and transitive role inheritance). Example: `current_roles()` → `['analyst', 'viewer']`.
+</ParamField>
+
 <ParamField name="version()" type="String" post={["case-insensitive"]}>
   Running CoordinatorDB release version string. Example: `version()` → `'0.1.38'`.
 </ParamField>
