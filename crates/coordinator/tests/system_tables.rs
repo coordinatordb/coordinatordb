@@ -901,12 +901,15 @@ fn builtin_system_tables_refuse_writes() {
             "database_catalog",
             "distributed_transactions",
             "errors",
+            "grants",
             "materialized_view_refreshes",
             "metastore",
             "nodes",
             "placement_policies",
             "procedures",
             "replication_status",
+            "role_grants",
+            "roles",
             "running_queries",
             "sequences",
             "source_functions",
@@ -918,6 +921,7 @@ fn builtin_system_tables_refuse_writes() {
             "table_changes",
             "transactions",
             "triggers",
+            "users",
         ]
     );
 }
