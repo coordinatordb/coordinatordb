@@ -389,6 +389,7 @@ impl Writer {
                     },
                     InRhs::Select(select) => self.subquery_block(select),
                     InRhs::Table { name, args } => {
+                        self.push("(");
                         self.qualified(name.schema.as_deref(), &name.name);
                         if !args.is_empty() {
                             self.push("(");
@@ -396,6 +397,7 @@ impl Writer {
                             self.args(&refs);
                             self.push(")");
                         }
+                        self.push(")");
                     }
                 }
             }

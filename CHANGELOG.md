@@ -63,7 +63,7 @@
     - Deferred replication bootstrap part/snapshot publication until full SHA-256 verification and prevented repeated bootstrap loops when starting replication with existing tables at LSN 0
     - Validated cluster backup catalog DDL statements strictly before cluster replay
   - Hardened SQL parsing, codecs, Arrow/Parquet, and built-in functions:
-    - Bounded postfix expression depth in `coordinator-sql`, redacted secrets inside dollar-quoted bodies, fixed identifier/literal quoting and `IN table` formatting, and fixed `INSERT ... FORMAT` prefix scanning
+    - Bounded postfix expression depth in `coordinator-sql`, redacted secrets inside dollar-quoted bodies, fixed identifier/literal quoting, and fixed `INSERT ... FORMAT` prefix scanning
     - Blocked `Method::Chain` decompression expansion bombs in `coordinator-blocks`, fixed Arrow `Decimal`/`Time32`/dictionary-null validation, and rejected zero Parquet row-group limits
     - Fixed Protobuf import confinement, comment bounds, streaming message limits, and empty-node OOM amplification in `coordinator-fileformat`
     - Hardened `.playground` path confinement against `..` and symlink escapes, made `topK` allocation lazy, tracked memory in `random()`, and guarded `printf` buffer allocation and `t-digest`/`BoundedAcc` edge cases
