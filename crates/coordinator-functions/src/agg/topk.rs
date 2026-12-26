@@ -518,9 +518,21 @@ impl AggregateAccumulator for TopKAcc {
             write_var_uint(counter.count, out);
             write_var_uint(counter.error, out);
         }
-        write_var_uint(self.set.alpha.len() as u64, out);
-        for value in &self.set.alpha {
-            write_var_uint(*value, out);
+        if self.set.alpha.is_empty() {
+            let alpha_len = self.set.alpha_len();
+            write_var_uint(alpha_len as u64, out);
+            out.try_reserve(alpha_len).map_err(|_| {
+                Error::new(
+                    ErrorCode::QueryMemoryLimitExceeded,
+                    "topK state exceeds available memory",
+                )
+            })?;
+            out.resize(out.len() + alpha_len, 0);
+        } else {
+            write_var_uint(self.set.alpha.len() as u64, out);
+            for value in &self.set.alpha {
+                write_var_uint(*value, out);
+            }
         }
         Ok(())
     }
