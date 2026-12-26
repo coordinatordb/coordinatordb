@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.1.37] - 2026-12-26
+
+### Fixed
+
+- **End-to-end hardening across storage, cluster, object store, SQL, codecs, CLI, and Playground:**
+  - Hardened SSRF, network, and server resource protections:
+    - Added connect-time DNS IP validation and disabled automatic redirects for `url()` and inline `S3`/`R2` connectors, failing closed on DNS errors and blocking additional cloud metadata and IPv6 special ranges
+    - Bounded concurrent Prometheus `/metrics` scrapes and TCP connections, capped Playground terminal WebSocket message and frame sizes, moved Playground file operations off async worker threads, and eliminated upload/download race and stale reaper deletion bugs
+    - Sanitized Playground uploaded file names, added per-session OSC-8 link tokens, and fixed `EXPLAIN` formatting for queries ending with `--` comments
+    - Fixed daemon startup/stop PID handling, `/dev/stdout` append handling, host-only TLS connection URIs, and `MetastoreHost` shutdown cycles
+  - Hardened storage engines, catalog recovery, and object storage:
+    - Fixed `StorageSession` cache separation between distributed and local writable handles and enforced `RuntimeFilter` byte-key bounds and memory reservations
+    - Fixed `Memory` storage explicit-transaction persistence tracking, out-of-order MVCC LSN publication, ABA-safe search cache generations, and capped-table eviction cleanup
+    - Fixed `VectorStore` schema-rename mutation ordering, compaction schema rewrite retry, and binary decoder overflow/bounds checks
+    - Added directory `fsync`, atomic cross-device backup copy, in-flight GC attachment guards, and post-commit staging validation in `coordinator-object-store`
+    - Preserved `tx_catalog` pending recovery markers on disk publish failure and fixed foreign-key drop order during single-node and cluster restore cleanup
+  - Hardened cluster transactions, Raft metastore, replication, and cluster routing:
+    - Eliminated 2-node Raft split-brain bootstrap, stale snapshot overwrites, follower failover fallbacks, and unpruned committed 2PC decision eviction
+    - Preserved `CHANGE TABLE` schema evolution in metastore canonical snapshot reconciliation and prevented unrelated queries from surfacing stale proposer DDL errors
+    - Fixed distributed transaction `INSERT ... SELECT` deadlocks, Phase-2/Phase-3 local prepared-transaction detachment, and safe shard-parallel routing for `INSERT INTO FUNCTION s3Cluster`/`r2Cluster` and persistent `CREATE TABLE ... AS SELECT`
+    - Deferred replication bootstrap part/snapshot publication until full SHA-256 verification and prevented repeated bootstrap loops when starting replication with existing tables at LSN 0
+    - Validated cluster backup catalog DDL statements strictly before cluster replay
+  - Hardened SQL parsing, execution, codecs, Arrow/Parquet, and built-in functions:
+    - Fixed a panic on `ORDER BY ... LIMIT 0` in `ranked_limit` and guarded empty heaps in `Best`
+    - Bounded postfix expression depth in `coordinator-sql`, redacted secrets inside dollar-quoted bodies, fixed identifier/literal quoting, and fixed `INSERT ... FORMAT` prefix scanning
+    - Blocked `Method::Chain` decompression expansion bombs in `coordinator-blocks`, fixed Arrow `Decimal`/`Time32`/dictionary-null validation, and rejected zero Parquet row-group limits
+    - Fixed Protobuf import confinement, comment bounds, streaming message limits, and empty-node OOM amplification in `coordinator-fileformat`
+    - Hardened `.playground` path confinement against `..` and symlink escapes, made `topK` allocation lazy, tracked memory in `random()`, and guarded `printf` buffer allocation and `t-digest`/`BoundedAcc` edge cases
+
 ## [0.1.36] - 2026-12-25
 
 ### Fixed
@@ -43,30 +72,6 @@
   - Fixed set operations, ranked window limits, column sorting, parallel scans, DML, and runtime checks:
     - Fixed memory tracking and deadline/cancellation checks in `BlockSetOp`, `rank_low_cardinality_string_key`, `WindowCursor`, `ParallelRankFilterAggCursor`, and parallel partition/bucket workers
     - Prevented arm 0 runtime filters from leaking into other `UNION ALL` arms in shared scans and ensured `call.order_by` registers are preserved and remapped in `ranked_window_limit`
-    - Fixed a panic on `ORDER BY ... LIMIT 0` in `ranked_limit` and guarded empty heaps in `Best`
-- **Additional end-to-end audit hardening across storage, cluster, object store, SQL, codecs, CLI, and Playground:**
-  - Hardened SSRF, network, and server resource protections:
-    - Added connect-time DNS IP validation and disabled automatic redirects for `url()` and inline `S3`/`R2` connectors, failing closed on DNS errors and blocking additional cloud metadata and IPv6 special ranges
-    - Bounded concurrent Prometheus `/metrics` scrapes and TCP connections, capped Playground terminal WebSocket message and frame sizes, moved Playground file operations off async worker threads, and eliminated upload/download race and stale reaper deletion bugs
-    - Sanitized Playground uploaded file names, added per-session OSC-8 link tokens, and fixed `EXPLAIN` formatting for queries ending with `--` comments
-    - Fixed daemon startup/stop PID handling, `/dev/stdout` append handling, host-only TLS connection URIs, and `MetastoreHost` shutdown cycles
-  - Hardened storage engines, catalog recovery, and object storage:
-    - Fixed `StorageSession` cache separation between distributed and local writable handles and enforced `RuntimeFilter` byte-key bounds and memory reservations
-    - Fixed `Memory` storage explicit-transaction persistence tracking, out-of-order MVCC LSN publication, ABA-safe search cache generations, and capped-table eviction cleanup
-    - Fixed `VectorStore` schema-rename mutation ordering, compaction schema rewrite retry, and binary decoder overflow/bounds checks
-    - Added directory `fsync`, atomic cross-device backup copy, in-flight GC attachment guards, and post-commit staging validation in `coordinator-object-store`
-    - Preserved `tx_catalog` pending recovery markers on disk publish failure and fixed foreign-key drop order during single-node and cluster restore cleanup
-  - Hardened cluster transactions, Raft metastore, replication, and cluster routing:
-    - Eliminated 2-node Raft split-brain bootstrap, stale snapshot overwrites, follower failover fallbacks, and unpruned committed 2PC decision eviction
-    - Preserved `CHANGE TABLE` schema evolution in metastore canonical snapshot reconciliation and prevented unrelated queries from surfacing stale proposer DDL errors
-    - Fixed distributed transaction `INSERT ... SELECT` deadlocks, Phase-2/Phase-3 local prepared-transaction detachment, and safe shard-parallel routing for `INSERT INTO FUNCTION s3Cluster`/`r2Cluster` and persistent `CREATE TABLE ... AS SELECT`
-    - Deferred replication bootstrap part/snapshot publication until full SHA-256 verification and prevented repeated bootstrap loops when starting replication with existing tables at LSN 0
-    - Validated cluster backup catalog DDL statements strictly before cluster replay
-  - Hardened SQL parsing, codecs, Arrow/Parquet, and built-in functions:
-    - Bounded postfix expression depth in `coordinator-sql`, redacted secrets inside dollar-quoted bodies, fixed identifier/literal quoting, and fixed `INSERT ... FORMAT` prefix scanning
-    - Blocked `Method::Chain` decompression expansion bombs in `coordinator-blocks`, fixed Arrow `Decimal`/`Time32`/dictionary-null validation, and rejected zero Parquet row-group limits
-    - Fixed Protobuf import confinement, comment bounds, streaming message limits, and empty-node OOM amplification in `coordinator-fileformat`
-    - Hardened `.playground` path confinement against `..` and symlink escapes, made `topK` allocation lazy, tracked memory in `random()`, and guarded `printf` buffer allocation and `t-digest`/`BoundedAcc` edge cases
 
 ## [0.1.35] - 2026-12-25
 
@@ -1443,6 +1448,7 @@
 
 - **Documentation intro:** Fixed introductory documentation copy.
 
+[0.1.37]: https://github.com/coordinatordb/coordinatordb/compare/0.1.36...0.1.37
 [0.1.36]: https://github.com/coordinatordb/coordinatordb/compare/0.1.35...0.1.36
 [0.1.35]: https://github.com/coordinatordb/coordinatordb/compare/0.1.34...0.1.35
 [0.1.34]: https://github.com/coordinatordb/coordinatordb/compare/0.1.33...0.1.34
