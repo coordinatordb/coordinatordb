@@ -399,6 +399,10 @@ macro_rules! reader {
             ) -> Result<Self> {
                 let mut inner = $wrap(reader, None, &memory)?;
                 inner.get_mut().finish_read();
+                // The engine can emit arbitrary bytes in an Arrow `string` field. Delay typed
+                // access until sanitize_data has checked every buffer, offset, null, and child;
+                // only UTF-8 validity is relaxed by retyping those arrays as binary.
+                let inner = unsafe { inner.with_skip_validation(true) };
                 let binding = Binding::new(&inner.schema(), expected, projection.as_deref())?;
                 Ok(Self {
                     inner,
@@ -540,6 +544,8 @@ impl<R: ReadSeek> FileReader<R> {
             &memory,
         )?;
         inner.get_mut().finish_read();
+        // See the stream constructor: every array is fully validated before typed access.
+        let inner = unsafe { inner.with_skip_validation(true) };
         // When `expected` is absent, `open_projected_file` already pruned the Arrow schema to
         // the validated projected columns, so `Binding` must not re-index into the pruned schema.
         let binding_projection = expected.as_ref().and(target_projection.as_deref());

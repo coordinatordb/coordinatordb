@@ -48,7 +48,7 @@ All notable changes to CoordinatorDB are documented on this page. The format is 
     - Fixed `VectorStore` column-rename mutation capture, schema-rewrite compaction races, and binary index/graph size-overflow checks
     - Closed 2-node Raft split-brain bootstrap, preserved `CHANGE TABLE` schema evolution across metastore snapshots, fixed distributed transaction `INSERT ... SELECT` deadlocks, and gated shard-parallel `INSERT INTO FUNCTION s3Cluster`/`r2Cluster` exports to simple single-table scans
     - Deferred online replication bootstrap publication until full SHA-256 verification and avoided repeated re-bootstrap loops when starting replication with existing tables
-    - Blocked chained block-decompression expansion bombs, removed unchecked Arrow IPC validation skips, hardened Protobuf schema import confinement, and fixed SQL postfix depth limits and dollar-quoted secret redaction
+    - Blocked chained block-decompression expansion bombs, fixed Arrow `Decimal`/`Time32`/dictionary-null validation, hardened Protobuf schema import confinement, and fixed SQL postfix depth limits and dollar-quoted secret redaction
 </Update>
 
 <Update label="December 25, 2026" description="v0.1.35" tags={["SQL", "Storage", "Cluster", "Operations"]}>
