@@ -370,12 +370,12 @@ fn prometheus_require_auth_enforces_basic_auth_and_system_or_admin_privilege() {
         "<coordinator>\n\
            <roles>\n\
              <role><name>sys_ops</name><system>true</system></role>\n\
-             <role><name>reader</name><select><table>default.*</table></select></role>\n\
+             <role><name>reader_role</name><select><table>default.*</table></select></role>\n\
            </roles>\n\
            <users>\n\
              <user><name>admin</name><password_sha256>{admin_hash}</password_sha256><admin>true</admin></user>\n\
              <user><name>ops</name><password_sha256>{ops_hash}</password_sha256><roles><role>sys_ops</role></roles></user>\n\
-             <user><name>reader</name><password_sha256>{reader_hash}</password_sha256><roles><role>reader</role></roles></user>\n\
+             <user><name>reader</name><password_sha256>{reader_hash}</password_sha256><roles><role>reader_role</role></roles></user>\n\
            </users>\n\
          </coordinator>\n"
     );
