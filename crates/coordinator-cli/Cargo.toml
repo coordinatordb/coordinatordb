@@ -15,7 +15,7 @@ name = "coordinatordb"
 path = "src/main.rs"
 
 [dependencies]
-mimalloc = "0.1.52"
+mimalloc = "3.7.3"
 coordinator = { path = "../coordinator" }
 coordinator-cluster = { path = "../coordinator-cluster" }
 coordinator-metastore = { path = "../coordinator-metastore" }
