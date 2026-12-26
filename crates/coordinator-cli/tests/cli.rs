@@ -8804,14 +8804,8 @@ fn live_http_and_native_tcp_rbac_without_restart() {
     let tcp_alice_initial = native_credentials(&server.address, "alice", "initial-pw", "default");
     let tcp_ok = run(
         BINARY.as_ref(),
-        &[
-            "client",
-            "--tcp",
-            &tcp_alice_initial,
-            "--query",
-            "SELECT count() FROM default.items",
-        ],
-        "",
+        &["client", "--tcp", &tcp_alice_initial],
+        "SELECT count() FROM default.items\n",
     );
     assert!(
         tcp_ok.status.success(),
@@ -8821,14 +8815,8 @@ fn live_http_and_native_tcp_rbac_without_restart() {
 
     let tcp_denied = run(
         BINARY.as_ref(),
-        &[
-            "client",
-            "--tcp",
-            &tcp_alice_initial,
-            "--query",
-            "INSERT INTO default.items(id, name) VALUES (3, 'c')",
-        ],
-        "",
+        &["client", "--tcp", &tcp_alice_initial],
+        "INSERT INTO default.items(id, name) VALUES (3, 'c')\n",
     );
     assert!(!tcp_denied.status.success());
     assert!(
@@ -8868,8 +8856,8 @@ fn live_http_and_native_tcp_rbac_without_restart() {
 
     let old_tcp = run(
         BINARY.as_ref(),
-        &["client", "--tcp", &tcp_alice_initial, "--query", "SELECT 1"],
-        "",
+        &["client", "--tcp", &tcp_alice_initial],
+        "SELECT 1\n",
     );
     assert!(!old_tcp.status.success());
     assert!(
@@ -8880,14 +8868,8 @@ fn live_http_and_native_tcp_rbac_without_restart() {
     let tcp_alice_rotated = native_credentials(&server.address, "alice", "rotated-pw", "default");
     let new_tcp = run(
         BINARY.as_ref(),
-        &[
-            "client",
-            "--tcp",
-            &tcp_alice_rotated,
-            "--query",
-            "SELECT current_user()",
-        ],
-        "",
+        &["client", "--tcp", &tcp_alice_rotated],
+        "SELECT current_user()\n",
     );
     assert!(new_tcp.status.success(), "{new_tcp:?}");
     assert_eq!(String::from_utf8_lossy(&new_tcp.stdout).trim(), "alice");
@@ -8925,8 +8907,8 @@ fn live_http_and_native_tcp_rbac_without_restart() {
 
     let disabled_tcp = run(
         BINARY.as_ref(),
-        &["client", "--tcp", &tcp_alice_rotated, "--query", "SELECT 1"],
-        "",
+        &["client", "--tcp", &tcp_alice_rotated],
+        "SELECT 1\n",
     );
     assert!(!disabled_tcp.status.success());
     assert!(
@@ -8973,8 +8955,8 @@ fn live_http_and_native_tcp_rbac_without_restart() {
 
     let dropped_tcp = run(
         BINARY.as_ref(),
-        &["client", "--tcp", &tcp_alice_rotated, "--query", "SELECT 1"],
-        "",
+        &["client", "--tcp", &tcp_alice_rotated],
+        "SELECT 1\n",
     );
     assert!(!dropped_tcp.status.success());
     assert!(
