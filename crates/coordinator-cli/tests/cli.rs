@@ -4562,20 +4562,35 @@ fn http_supports_every_output_family_and_results_beyond_the_native_frame_limit()
         if info.name == "xlsx" {
             // `rust_xlsxwriter` embeds the current UTC second in `docProps/core.xml`, so a
             // second boundary between rendering `expected` and serving HTTP makes raw bytes
-            // differ even when the workbook content is identical. Verify the decoded rows.
+            // differ even when the workbook content is identical. Verify the decoded schema
+            // and rows through the dedicated XLSX reader instead.
             assert!(response.body.starts_with(b"PK\x03\x04"), "xlsx zip header");
+            let inferred = coordinator_fileformat::xlsx::infer_schema(
+                Box::new(std::io::Cursor::new(response.body.clone())),
+                coordinator_fileformat::input::InputConfig::default(),
+                &coordinator::FormatOptions::default(),
+                &coordinator_memory::MemoryTracker::unlimited(),
+            )
+            .unwrap();
+            assert_eq!(inferred.len(), 1, "{}", info.name);
+            assert_eq!(inferred[0].name, "id", "{}", info.name);
             let input_schema = vec![coordinator_fileformat::input::InputColumn::new(
                 "id",
                 coordinator::DataType::UInt64,
             )];
-            let mut decoder = coordinator_fileformat::input::InputDecoder::new(
-                coordinator_fileformat::format::InputFormat::resolve("xlsx").unwrap(),
+            let mut reader = coordinator_fileformat::xlsx::XlsxReader::new(
+                Box::new(std::io::Cursor::new(response.body.clone())),
                 input_schema,
-                coordinator_fileformat::input::InputConfig::default(),
+                None,
+                16,
+                coordinator::FormatOptions::default(),
+                coordinator_memory::MemoryTracker::unlimited(),
             )
             .unwrap();
-            let mut decoded = decoder.push(&response.body).unwrap();
-            decoded.extend(decoder.finish().unwrap());
+            let mut decoded = Vec::new();
+            while let Some(row) = reader.next_row().unwrap() {
+                decoded.push(row);
+            }
             assert_eq!(decoded, rows, "{}", info.name);
         } else {
             assert_eq!(response.body, expected, "{}", info.name);
