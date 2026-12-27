@@ -1365,6 +1365,7 @@ fn probes() -> Vec<Probe> {
             Capabilities::EMPTY,
             "ALTER TABLE t MODIFY SETTING x = 1",
         ),
+        probe(FinalRead, Capabilities::EMPTY, "SELECT a FROM t FINAL"),
     ]
 }
 
