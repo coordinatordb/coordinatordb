@@ -737,7 +737,7 @@ fn cases() -> Vec<Case> {
         case(UnknownQuota, "DROP QUOTA _rbac_q_missing"),
         case(UnknownQuota, "SHOW CREATE QUOTA _rbac_q_missing"),
         case(ReadRowsLimitExceeded, "SELECT id FROM t SETTINGS max_read_rows = 1"),
-        case(ReadRowsLimitExceeded, "SELECT count() FROM t SETTINGS max_read_rows = 1"),
+        case(ReadRowsLimitExceeded, "SELECT x FROM r SETTINGS max_read_rows = 1"),
         case(ResultRowsLimitExceeded, "SELECT id FROM t SETTINGS max_result_rows = 1"),
         case(ResultRowsLimitExceeded, "SELECT number FROM numbers(5) SETTINGS max_result_rows = 2"),
     ]
