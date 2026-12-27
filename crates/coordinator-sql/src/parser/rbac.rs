@@ -1854,7 +1854,7 @@ mod tests {
             "ALTER SETTINGS PROFILE p;",
             "ALTER QUOTA q;",
             "CREATE ROW POLICY db.p ON t USING (1 = 1)",
-            "CREATE SETTINGS PROFILE p SETTINGS max_workers",
+            "CREATE SETTINGS PROFILE p SETTINGS max_workers;",
             "CREATE SETTINGS PROFILE p TO NONE EXCEPT alice",
             "CREATE QUOTA q FOR INTERVAL 0 SECONDS MAX queries = 1",
             "CREATE QUOTA q FOR INTERVAL 1 HOUR MAX queries = -5",
@@ -1868,5 +1868,7 @@ mod tests {
                 "sql={bad_sql}: {err}"
             );
         }
+        let eof_err = parse("CREATE SETTINGS PROFILE p SETTINGS max_workers").unwrap_err();
+        assert_eq!(eof_err.error_code(), ErrorCode::IncompleteInput);
     }
 }
