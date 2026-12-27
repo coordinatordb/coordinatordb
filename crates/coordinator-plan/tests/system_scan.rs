@@ -137,7 +137,7 @@ fn conditions_that_do_not_name_values_are_no_terms() {
         "SELECT object_name FROM system.table_catalog WHERE database_name = 'main' OR object_name = 't'",
         "SELECT object_name FROM system.table_catalog WHERE database_name NOT IN ('main')",
         "SELECT object_name FROM system.table_catalog WHERE database_name LIKE 'm%'",
-        "SELECT object_name FROM system.table_catalog WHERE engine_name = 'Memory'",
+        "SELECT object_name FROM system.table_catalog WHERE engine_name = 'MemoryStore'",
         "SELECT object_name FROM system.table_catalog WHERE database_name = object_name",
         "SELECT object_name FROM system.table_catalog",
     ] {

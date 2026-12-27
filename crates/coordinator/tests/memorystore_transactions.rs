@@ -545,7 +545,7 @@ fn a_database_opened_again_restores_the_table() {
             &mut d,
             "SELECT engine_clause FROM system.table_catalog WHERE database_name = 'default' AND object_name = 'm'"
         ),
-        ["Memory SETTINGS max_rows = 5"]
+        ["MemoryStore SETTINGS max_rows = 5"]
     );
     run(&mut d, &["INSERT INTO m VALUES (3)"]);
     assert_eq!(rows(&mut d, "SELECT k FROM m"), ["1", "2", "3"]);

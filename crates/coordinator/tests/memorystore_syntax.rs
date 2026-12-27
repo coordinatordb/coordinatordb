@@ -46,7 +46,7 @@ fn settings_are_canonical_and_alter_is_visible_in_the_catalog() {
             &mut db,
             "SELECT engine_clause FROM system.table_catalog WHERE database_name = 'default' AND object_name = 't'"
         ),
-        ["Memory SETTINGS min_rows = 1, max_rows = 20, min_bytes = 0, max_bytes = 1000000"]
+        ["MemoryStore SETTINGS min_rows = 1, max_rows = 20, min_bytes = 0, max_bytes = 1000000"]
     );
     run(
         &mut db,
@@ -57,7 +57,7 @@ fn settings_are_canonical_and_alter_is_visible_in_the_catalog() {
             &mut db,
             "SELECT engine_clause FROM system.table_catalog WHERE database_name = 'default' AND object_name = 't'"
         ),
-        ["Memory SETTINGS min_rows = 1, max_rows = 30, min_bytes = 5, max_bytes = 1000000"]
+        ["MemoryStore SETTINGS min_rows = 1, max_rows = 30, min_bytes = 5, max_bytes = 1000000"]
     );
     run(
         &mut db,
@@ -71,7 +71,7 @@ fn settings_are_canonical_and_alter_is_visible_in_the_catalog() {
             &mut db,
             "SELECT engine_clause FROM system.table_catalog WHERE database_name = 'default' AND object_name = 'u'"
         ),
-        ["Memory SETTINGS max_rows = 3"]
+        ["MemoryStore SETTINGS max_rows = 3"]
     );
     assert_eq!(rows(&mut db, "SELECT a, b FROM t"), ["1|x", "2|y"]);
 }

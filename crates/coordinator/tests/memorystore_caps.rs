@@ -184,7 +184,7 @@ fn modify_setting_trims_as_reference() {
             &mut db,
             "SELECT engine_clause FROM system.table_catalog WHERE database_name = 'default' AND object_name = 'm'"
         ),
-        ["Memory SETTINGS max_rows = 100, min_rows = 0"]
+        ["MemoryStore SETTINGS max_rows = 100, min_rows = 0"]
     );
 }
 
