@@ -635,6 +635,7 @@ impl<'e> ParallelCursor<'e> {
                         env.storage.read(s.db)?,
                         &ScanRequest {
                             columns: s.columns.as_deref(),
+                            include_row_locator: s.include_row_locator,
                             runtime_filters: &runtime_filters,
                             metrics: scan_metrics.as_ref(),
                             ..ScanRequest::default()
@@ -653,13 +654,21 @@ impl<'e> ParallelCursor<'e> {
                 let table = env.storage.table(env.catalog, s.db, def)?;
                 let total_rows = table.total_rows(env.storage.read(s.db)?)?;
                 let runtime_filters = rt.resolve_runtime_filters(&s.runtime_filters);
+                let bm25_global_stats = rt.bm25_global_stats().cloned();
                 let prepared = {
                     let mut ctx = EvalCtx {
                         rt,
                         env,
                         outer: self.outer,
                     };
-                    prepare_scan(s, &mut ctx, self.outer, &settings)?
+                    prepare_scan(
+                        s,
+                        &mut ctx,
+                        self.outer,
+                        &settings,
+                        Some(def),
+                        bm25_global_stats.as_deref(),
+                    )?
                 };
                 let Some(prepared) = prepared else {
                     return Ok(None);
@@ -686,7 +695,7 @@ impl<'e> ParallelCursor<'e> {
                     null_maps: &s.null_maps,
                     lengths: &s.lengths,
                     probe_read_ahead: false,
-                    include_row_locator: false,
+                    include_row_locator: s.include_row_locator,
                     runtime_filters: &runtime_filters,
                     metrics: scan_metrics.as_ref(),
                 };

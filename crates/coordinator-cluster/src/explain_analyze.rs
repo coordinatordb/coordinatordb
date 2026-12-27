@@ -20,6 +20,8 @@ use coordinator_sql::{ExplainFormat, Setting};
 use coordinator_types::{DataType, Error, QueryResult, Value};
 
 use crate::distributed_table::ShardStreamOpener;
+use crate::search_plan::{DistributedSearchPlan, ResolvedSearchExecution, SearchPlanMode};
+use crate::search_rpc::EffectiveSearchSettings;
 use crate::topology::OnNodeError;
 use crate::transport::{LocalBlockStream, RemoteResultStream};
 
@@ -139,10 +141,42 @@ impl DistributedStageProfile {
     }
 }
 
+/** Per-phase wall-clock breakdown in milliseconds for distributed search `EXPLAIN ANALYZE`. */
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SearchStageTimingMs {
+    /** Step A: global BM25 corpus statistics collection latency (`0.0` when disabled). */
+    pub stats_ms: f64,
+    /** Step B / Phase 1: parallel top-K candidate scatter across shards. */
+    pub scatter_ms: f64,
+    /** Step C: coordinator-side global merge / global RRF fusion and slicing. */
+    pub merge_ms: f64,
+    /** Step D / Phase 2: batch payload fetch by `RowLocator` (`0.0` in 1-phase mode). */
+    pub fetch_ms: f64,
+}
+
+/** Search-specific runtime telemetry recorded exclusively during `EXPLAIN ANALYZE`. */
+#[derive(Debug, Clone, PartialEq)]
+pub struct DistributedSearchAnalyzeMetrics {
+    /** `"vector"`, `"bm25"`, `"hybrid_rrf"`, or `"hybrid_weighted"`. */
+    pub search_kind: &'static str,
+    /** Total candidate rows collected across all shards and branches before coordinator fusion. */
+    pub search_candidates: u64,
+    /** Per-phase wall-clock breakdown in milliseconds. */
+    pub search_stage_ms: SearchStageTimingMs,
+    /** Whether two-phase late payload fetch actually executed (`false` if skipped or fell back). */
+    pub two_phase_fetch: bool,
+    /** Whether a Phase-2 lease miss or transport failure triggered automatic 1-phase fallback. */
+    pub two_phase_fallback: bool,
+    /** Whether cluster-wide BM25 IDF (`bm25_global_idf = 1`) executed. */
+    pub bm25_global_idf: bool,
+    /** Effective oversample factor applied to per-shard candidate limits. */
+    pub oversample: u64,
+}
+
 /** Complete distributed `EXPLAIN ANALYZE` execution profile. */
 #[derive(Debug, Clone, PartialEq)]
 pub struct DistributedAnalyzeProfile {
-    /** Execution path taken: `"distributed_level1"`, `"distributed_dag"`, or `"distributed_coordinator"`. */
+    /** Execution path taken: `"distributed_level1"`, `"distributed_dag"`, `"distributed_search"`, or `"distributed_coordinator"`. */
     pub execution_mode: &'static str,
     /** Coordinator planning time in milliseconds. */
     pub planning_ms: f64,
@@ -156,6 +190,8 @@ pub struct DistributedAnalyzeProfile {
     pub plan_fingerprint: Option<u64>,
     /** Ordered stage / wave execution profiles. */
     pub stages: Vec<DistributedStageProfile>,
+    /** Optional distributed search telemetry (`distributed_search` only; `None` for all other modes). */
+    pub search_metrics: Option<DistributedSearchAnalyzeMetrics>,
 }
 
 impl DistributedAnalyzeProfile {
@@ -180,6 +216,27 @@ impl DistributedAnalyzeProfile {
             self.output_rows,
             format_bytes(self.total_exchange_bytes()),
         );
+        if let Some(ref sm) = self.search_metrics {
+            let fallback_tag = if sm.two_phase_fallback {
+                " | two_phase_fallback=true"
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                out,
+                "Search: kind={} | candidates={} | bm25_global_idf={} | two_phase_fetch={} | oversample={}{} | stages(ms): stats={:.2}, scatter={:.2}, merge={:.2}, fetch={:.2}",
+                sm.search_kind,
+                sm.search_candidates,
+                if sm.bm25_global_idf { "on" } else { "off" },
+                if sm.two_phase_fetch { "on" } else { "off" },
+                sm.oversample,
+                fallback_tag,
+                sm.search_stage_ms.stats_ms,
+                sm.search_stage_ms.scatter_ms,
+                sm.search_stage_ms.merge_ms,
+                sm.search_stage_ms.fetch_ms,
+            );
+        }
         let count = self.stages.len();
         for (idx, stage) in self.stages.iter().enumerate() {
             let is_last = idx + 1 == count;
@@ -243,6 +300,27 @@ impl DistributedAnalyzeProfile {
             self.output_rows,
             format_bytes(self.total_exchange_bytes()),
         );
+        if let Some(ref sm) = self.search_metrics {
+            let fallback_tag = if sm.two_phase_fallback {
+                " | two_phase_fallback=true"
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                out,
+                "Search: kind={} | candidates={} | bm25_global_idf={} | two_phase_fetch={} | oversample={}{} | stages(ms): stats={:.2}, scatter={:.2}, merge={:.2}, fetch={:.2}",
+                sm.search_kind,
+                sm.search_candidates,
+                if sm.bm25_global_idf { "on" } else { "off" },
+                if sm.two_phase_fetch { "on" } else { "off" },
+                sm.oversample,
+                fallback_tag,
+                sm.search_stage_ms.stats_ms,
+                sm.search_stage_ms.scatter_ms,
+                sm.search_stage_ms.merge_ms,
+                sm.search_stage_ms.fetch_ms,
+            );
+        }
         for stage in &self.stages {
             let _ = writeln!(
                 out,
@@ -357,7 +435,25 @@ impl DistributedAnalyzeProfile {
             }
             out.push_str("]}");
         }
-        out.push_str("]}");
+        out.push(']');
+        if let Some(ref sm) = self.search_metrics {
+            out.push_str(",\"search\":{\"kind\":");
+            json_escape_into(&mut out, sm.search_kind);
+            let _ = write!(
+                out,
+                ",\"search_candidates\":{},\"search_stage_ms\":{{\"stats_ms\":{:.3},\"scatter_ms\":{:.3},\"merge_ms\":{:.3},\"fetch_ms\":{:.3}}},\"two_phase_fetch\":{},\"two_phase_fallback\":{},\"bm25_global_idf\":{},\"oversample\":{}}}",
+                sm.search_candidates,
+                sm.search_stage_ms.stats_ms,
+                sm.search_stage_ms.scatter_ms,
+                sm.search_stage_ms.merge_ms,
+                sm.search_stage_ms.fetch_ms,
+                sm.two_phase_fetch,
+                sm.two_phase_fallback,
+                sm.bm25_global_idf,
+                sm.oversample,
+            );
+        }
+        out.push('}');
         out
     }
 
@@ -442,6 +538,229 @@ pub(crate) fn format_distributed_dag_json(dag: &DistributedDag) -> String {
         out.push('}');
     }
     out.push_str("]}");
+    out
+}
+
+/**
+ * Render a static `EXPLAIN [(FORMAT TREE | TEXT | JSON)]` plan for a distributed search query.
+ */
+pub(crate) fn format_distributed_search_explain(
+    plan: &DistributedSearchPlan,
+    eff: &EffectiveSearchSettings,
+    resolved: &ResolvedSearchExecution,
+    shard_count: usize,
+    format: Option<ExplainFormat>,
+) -> QueryResult {
+    let need_global_idf = eff.bm25_global_idf && !plan.bm25_probes.is_empty();
+    let rows = match format {
+        Some(ExplainFormat::Json) => {
+            let json = format_distributed_search_explain_json(
+                plan,
+                eff,
+                resolved,
+                shard_count,
+                need_global_idf,
+            );
+            vec![vec![Value::string(json)]]
+        }
+        Some(ExplainFormat::Text) => format_distributed_search_explain_lines(
+            plan,
+            eff,
+            resolved,
+            shard_count,
+            need_global_idf,
+            false,
+        )
+        .into_iter()
+        .map(|line| vec![Value::string(line)])
+        .collect(),
+        None | Some(ExplainFormat::Tree) => format_distributed_search_explain_lines(
+            plan,
+            eff,
+            resolved,
+            shard_count,
+            need_global_idf,
+            true,
+        )
+        .into_iter()
+        .map(|line| vec![Value::string(line)])
+        .collect(),
+    };
+    QueryResult {
+        columns: vec!["explain".to_owned()],
+        types: vec![DataType::String],
+        rows,
+    }
+}
+
+fn format_distributed_search_explain_lines(
+    plan: &DistributedSearchPlan,
+    eff: &EffectiveSearchSettings,
+    resolved: &ResolvedSearchExecution,
+    shard_count: usize,
+    need_global_idf: bool,
+    tree: bool,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mid = if tree { "├─ " } else { "  " };
+    let last = if tree { "└─ " } else { "  " };
+    let sub_mid = if tree { "│  ├─ " } else { "    - " };
+    let sub_last = if tree { "│  └─ " } else { "    - " };
+
+    lines.push(format!("Distributed Search Plan ({})", plan.kind.title()));
+    lines.push(format!(
+        "{mid}Table: {}.{} (shards: {shard_count})",
+        plan.db, plan.table
+    ));
+    let payload_suffix = if resolved.two_phase && !resolved.phase2_column_names.is_empty() {
+        format!(
+            " (payload cols: {})",
+            resolved.phase2_column_names.join(", ")
+        )
+    } else {
+        String::new()
+    };
+    lines.push(format!(
+        "{mid}Settings: bm25_global_idf={}, oversample={}, two_phase_fetch={}{payload_suffix}",
+        if need_global_idf { "on" } else { "off" },
+        eff.oversample,
+        if resolved.two_phase { "on" } else { "off" },
+    ));
+    if need_global_idf {
+        lines.push(format!(
+            "{mid}Step A: CollectBm25TermStats [AllShards -> Coordinator] (probes: {})",
+            plan.bm25_probes.len()
+        ));
+    }
+    lines.push(format!(
+        "{mid}Phase 1: ScatterTopK [AllShards -> Coordinator]"
+    ));
+    match &plan.mode {
+        SearchPlanMode::SingleBranch(sb) => {
+            let shard_lim = resolved.shard_limits.first().copied().unwrap_or(plan.limit);
+            lines.push(format!(
+                "{sub_last}Branch #0 ({}): {}, shard_limit={shard_lim}, global_limit={}",
+                sb.signal.label(),
+                sb.signal_description,
+                plan.limit.saturating_add(plan.offset),
+            ));
+        }
+        SearchPlanMode::HybridRrf(rrf) => {
+            let b_count = rrf.branches.len();
+            for (idx, b) in rrf.branches.iter().enumerate() {
+                let prefix = if idx + 1 == b_count {
+                    sub_last
+                } else {
+                    sub_mid
+                };
+                let shard_lim = resolved
+                    .shard_limits
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(b.branch_limit);
+                lines.push(format!(
+                    "{prefix}Branch #{} ({}): {}, shard_limit={shard_lim}, global_limit={}, rrf_k={}",
+                    b.branch_id,
+                    b.signal.label(),
+                    b.description,
+                    b.branch_limit,
+                    b.rrf_k,
+                ));
+            }
+        }
+    }
+    let merge_prefix = if resolved.two_phase { mid } else { last };
+    match &plan.mode {
+        SearchPlanMode::HybridRrf(rrf) => {
+            lines.push(format!(
+                "{merge_prefix}Coordinator: GlobalRrfMerge (branches={}, offset={}, limit={})",
+                rrf.branches.len(),
+                plan.offset,
+                plan.limit,
+            ));
+        }
+        SearchPlanMode::SingleBranch(_) => {
+            lines.push(format!(
+                "{merge_prefix}Coordinator: TopKMerge (offset={}, limit={})",
+                plan.offset, plan.limit,
+            ));
+        }
+    }
+    if resolved.two_phase {
+        lines.push(format!(
+            "{last}Phase 2: FetchByLocator [WinningShards -> Coordinator] (columns: {})",
+            resolved.phase2_column_names.join(", "),
+        ));
+    }
+    lines
+}
+
+fn format_distributed_search_explain_json(
+    plan: &DistributedSearchPlan,
+    eff: &EffectiveSearchSettings,
+    resolved: &ResolvedSearchExecution,
+    shard_count: usize,
+    need_global_idf: bool,
+) -> String {
+    let mut out = String::with_capacity(512);
+    out.push_str(
+        "{\"version\":1,\"mode\":\"explain_distributed\",\"execution_mode\":\"distributed_search\",\"search_kind\":",
+    );
+    json_escape_into(&mut out, plan.kind.as_str());
+    out.push_str(",\"table\":");
+    json_escape_into(&mut out, &format!("{}.{}", plan.db, plan.table));
+    let _ = write!(
+        out,
+        ",\"shards\":{shard_count},\"bm25_global_idf\":{need_global_idf},\"oversample\":{},\"two_phase_fetch\":{},\"payload_columns\":[",
+        eff.oversample, resolved.two_phase
+    );
+    for (idx, col) in resolved.phase2_column_names.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        json_escape_into(&mut out, col);
+    }
+    out.push_str("],\"branches\":[");
+    match &plan.mode {
+        SearchPlanMode::SingleBranch(sb) => {
+            let shard_lim = resolved.shard_limits.first().copied().unwrap_or(plan.limit);
+            out.push_str("{\"branch_id\":0,\"signal\":");
+            json_escape_into(&mut out, sb.signal.label());
+            out.push_str(",\"description\":");
+            json_escape_into(&mut out, &sb.signal_description);
+            let _ = write!(
+                out,
+                ",\"shard_limit\":{shard_lim},\"global_limit\":{}}}",
+                plan.limit.saturating_add(plan.offset)
+            );
+        }
+        SearchPlanMode::HybridRrf(rrf) => {
+            for (idx, b) in rrf.branches.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                let shard_lim = resolved
+                    .shard_limits
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(b.branch_limit);
+                let _ = write!(out, "{{\"branch_id\":{},\"signal\":", b.branch_id);
+                json_escape_into(&mut out, b.signal.label());
+                out.push_str(",\"description\":");
+                json_escape_into(&mut out, &b.description);
+                let _ = write!(
+                    out,
+                    ",\"shard_limit\":{shard_lim},\"global_limit\":{},\"rrf_k\":{},\"weight\":{}}}",
+                    b.branch_limit, b.rrf_k, b.weight
+                );
+            }
+        }
+    }
+    let _ = write!(
+        out,
+        "],\"limit\":{},\"offset\":{}}}",
+        plan.limit, plan.offset
+    );
     out
 }
 
@@ -1062,6 +1381,7 @@ mod tests {
             output_columns: vec!["region".to_owned(), "cnt".to_owned()],
             plan_fingerprint: Some(0x0123_4567_89ab_cdef),
             stages: vec![stage0, stage1],
+            search_metrics: None,
         };
 
         let tree = profile.format_tree();

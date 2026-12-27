@@ -45,6 +45,14 @@ SET async_insert = 1,
     async_insert_stale_timeout_ms = 0;
 ```
 
+Configure cluster-wide BM25 IDF, candidate oversampling, and two-phase payload fetching for distributed hybrid search:
+
+```sql
+SET bm25_global_idf = 1,
+    distributed_search_oversample = 3,
+    distributed_search_two_phase = 1;
+```
+
 ## Syntax
 
 ```sql

@@ -27,6 +27,7 @@ mod query_log;
 mod registry;
 mod resolve;
 mod scheduler;
+mod search;
 mod settings;
 mod show;
 mod stream;
@@ -55,12 +56,13 @@ pub use context::{
     BootstrapCatalogExport, BootstrapSequenceInfo, BootstrapTableInfo, MetastoreAdmin,
     ReplicationAdmin, ServerContext,
 };
+pub use coordinator_columns::Block;
 pub use coordinator_files::BackupsConfig;
 pub use coordinator_functions::ObjectStorageKind;
 pub use coordinator_object_store::ObjectConnectionRegistry;
 pub use coordinator_storage::{
-    DistributedTableProvider, EngineCacheStats, EngineRegistry, ExchangeSource,
-    ReplicationBootstrapMode, TableStatsSnapshot,
+    Bm25GlobalStats, Bm25TermStats, DistributedTableProvider, EngineCacheStats, EngineRegistry,
+    ExchangeSource, ReplicationBootstrapMode, RowLocator, TableStatsSnapshot,
 };
 pub use metrics::{
     AsyncInsertMetricsSnapshot, ClusterMetricsSnapshot, MaintenanceMetricsSnapshot,
@@ -72,6 +74,10 @@ pub use metrics::{
 pub use object_storage::EngineObjectStorage;
 pub use registry::{builtin_registry, builtin_registry_with_config};
 pub use scheduler::{ScheduledHandle, schedule_periodic};
+pub use search::{
+    MAX_SEARCH_SCATTER_BRANCHES, MAX_TWO_PHASE_FETCH_COLUMNS, MAX_TWO_PHASE_FETCH_ROWS,
+    SearchScatterBranchInput, SearchScatterBranchOutput, SearchScatterOutput,
+};
 pub use settings::{
     QUERY_SETTINGS, format_options_with_settings, is_query_setting, parse_query_setting,
     parse_query_setting_http,
@@ -468,6 +474,75 @@ pub trait Engine: Send {
         _name: &str,
     ) -> Result<Option<TableStatsSnapshot>> {
         Ok(None)
+    }
+
+    /**
+     * Collect local BM25 corpus statistics `(total_docs, total_field_tokens, df(term))` for
+     * `(column_name, query_text)` probes against `db.table` without scanning postings or payload
+     * columns. Missing databases, tables, or full-text indexes yield `None`.
+     */
+    fn collect_bm25_term_stats(
+        &mut self,
+        _db: &str,
+        _table: &str,
+        probes: &[(String, String)],
+    ) -> Result<Vec<Option<Bm25TermStats>>> {
+        Ok(vec![None; probes.len()])
+    }
+
+    /**
+     * Execute one SQL statement with cluster-wide [`Bm25GlobalStats`] injected into query
+     * execution for the duration of the call.
+     */
+    fn query_with_bm25_global_stats(
+        &mut self,
+        sql: &str,
+        settings: &[coordinator_sql::Setting],
+        _bm25_global_stats: Arc<Bm25GlobalStats>,
+    ) -> Result<QueryResult> {
+        self.query_with_settings(sql, settings)
+    }
+
+    /**
+     * Execute one or more Phase-1 distributed search branches against a single consistent local
+     * snapshot of `db.table`, optionally injecting global BM25 corpus statistics and pinning a
+     * server-side snapshot lease for subsequent Phase-2 locator fetches.
+     */
+    #[allow(clippy::too_many_arguments)]
+    fn execute_search_scatter(
+        &mut self,
+        _db: &str,
+        _table: &str,
+        _branches: &[SearchScatterBranchInput],
+        _settings: &[coordinator_sql::Setting],
+        _bm25_global_stats: Option<Arc<Bm25GlobalStats>>,
+        _pin_snapshot: bool,
+        _snapshot_ttl_ms: u64,
+    ) -> Result<SearchScatterOutput> {
+        Err(coordinator_types::Error::internal(
+            "execute_search_scatter not implemented",
+        ))
+    }
+
+    /**
+     * Materialize `columns` for `locators` in exact input order from the pinned server-side
+     * search snapshot identified by `snapshot_token`.
+     */
+    fn fetch_rows_by_locator(
+        &mut self,
+        _snapshot_token: u64,
+        _locators: &[RowLocator],
+        _columns: &[usize],
+        _release_snapshot: bool,
+    ) -> Result<coordinator_columns::Block> {
+        Err(coordinator_types::Error::internal(
+            "fetch_rows_by_locator not implemented",
+        ))
+    }
+
+    /** Idempotently release a pinned server-side search snapshot lease. */
+    fn release_search_snapshot(&self, _snapshot_token: u64) -> bool {
+        false
     }
 
     /** Active session-level cluster/shuffle `SET` overrides on this connection. */

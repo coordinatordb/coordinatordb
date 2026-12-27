@@ -7,16 +7,21 @@
  */
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use coordinator_catalog::{IndexDef, TableDef};
+use coordinator_catalog::{IndexDef, SkippingIndexKind, TableDef};
+use coordinator_columns::{Block, BlockSchema, Column, ColumnBuffer, RowSelection};
+use coordinator_files::FileStore;
+use coordinator_memory::{MemoryTracker, Reservation};
+use coordinator_snapshot::SnapshotPin;
 use coordinator_storage::{
-    ColumnCommand, ColumnSizes, DataCommand, DataProgram, EngineState, MaintenanceBudget,
-    MaintenanceTask, MutationBody, NewMutation, OwnedTextScan, OwnedVectorScan, PartInfo,
-    PartSizes, ReadCtx, RowLocator, RowUpdate, ScanCursor, ScanMorsels, ScanRequest, StatsRequest,
-    StorageTable, TableStats, TtlPartInfo, VectorScanMorsels, WriteCtx,
+    Bm25TermStats, ColumnCommand, ColumnSizes, DataCommand, DataProgram, EngineState,
+    MaintenanceBudget, MaintenanceTask, MutationBody, NewMutation, OwnedTextScan, OwnedVectorScan,
+    PartInfo, PartSizes, PinnedTableSnapshot, ReadCtx, RowLocator, RowUpdate, ScanCursor,
+    ScanMorsels, ScanRequest, StatsRequest, StorageTable, TableStats, TtlPartInfo,
+    VectorScanMorsels, WriteCtx,
 };
 use coordinator_types::{Error, ErrorCode, Result, Row};
 
@@ -383,6 +388,127 @@ impl VectorStoreTable {
     }
 }
 
+/**
+ * Read-only pinned `VectorStore` snapshot retained across Phase 1 and Phase 2 of distributed
+ * two-phase search.
+ *
+ * Holding `_snapshot_pin`, `_files`, and `_version` guarantees that every segment directory
+ * referenced by Phase-1 [`RowLocator`]s remains readable even under concurrent inserts,
+ * deletes, or background compaction.
+ */
+struct VectorStorePinnedSnapshot {
+    table_id: u128,
+    table_def: TableDef,
+    _snapshot_pin: SnapshotPin,
+    _files: Arc<dyn FileStore>,
+    _version: Arc<Version>,
+    seg_by_id: HashMap<u64, Arc<crate::segment::Segment>>,
+}
+
+impl PinnedTableSnapshot for VectorStorePinnedSnapshot {
+    fn table_id(&self) -> u128 {
+        self.table_id
+    }
+
+    fn table_def(&self) -> &TableDef {
+        &self.table_def
+    }
+
+    fn fetch_by_locators(
+        &self,
+        locators: &[RowLocator],
+        columns: &[usize],
+        memory: &MemoryTracker,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Block> {
+        let mut col_types = Vec::with_capacity(columns.len());
+        for &col_idx in columns {
+            let col_def = self.table_def.columns.get(col_idx).ok_or_else(|| {
+                Error::internal(format!(
+                    "column index {col_idx} out of bounds for table {}",
+                    self.table_def.name
+                ))
+            })?;
+            col_types.push(col_def.data_type.clone());
+        }
+        let schema = Arc::new(BlockSchema::new(col_types));
+        if locators.is_empty() {
+            let empty_cols = schema
+                .types()
+                .iter()
+                .map(|ty| Some(Column::new(Arc::new(ColumnBuffer::new(ty)))))
+                .collect();
+            return Block::new(schema, empty_cols, 0);
+        }
+        if columns.is_empty() {
+            return Block::new(schema, Vec::new(), locators.len());
+        }
+        check()?;
+
+        // Group locators by segment while validating segment existence and row bounds.
+        let mut by_seg: BTreeMap<u64, Vec<(u32, usize)>> = BTreeMap::new();
+        for (slot, loc) in locators.iter().enumerate() {
+            if slot & 1023 == 0 {
+                check()?;
+            }
+            let Some(seg) = self.seg_by_id.get(&loc.container) else {
+                return Err(Error::internal(format!(
+                    "row locator segment {} not found in pinned VectorStore snapshot",
+                    loc.container
+                )));
+            };
+            let doc = u32::try_from(loc.row)
+                .ok()
+                .filter(|&d| d < seg.meta.row_count)
+                .ok_or_else(|| {
+                    Error::internal(format!(
+                        "row locator ({}, {}) out of bounds in pinned VectorStore snapshot",
+                        loc.container, loc.row
+                    ))
+                })?;
+            if seg.tombstones.contains(doc) {
+                return Err(Error::internal(format!(
+                    "row locator ({}, {}) references a deleted row in pinned VectorStore snapshot",
+                    loc.container, loc.row
+                )));
+            }
+            by_seg.entry(loc.container).or_default().push((doc, slot));
+        }
+
+        let mut buffers: Vec<ColumnBuffer> = schema.types().iter().map(ColumnBuffer::new).collect();
+        let mut permutation = vec![0u32; locators.len()];
+        let mut held = Reservation::new(memory);
+        held.grow((locators.len() * std::mem::size_of::<u32>()) as u64)?;
+        let mut next_unique = 0usize;
+
+        for (seg_id, mut entries) in by_seg {
+            check()?;
+            entries.sort_unstable_by_key(|&(doc, _)| doc);
+            let mut unique_docs = Vec::with_capacity(entries.len());
+            for (doc, slot) in entries {
+                if unique_docs.last().copied() != Some(doc) {
+                    unique_docs.push(doc);
+                    next_unique += 1;
+                }
+                permutation[slot] = (next_unique - 1) as u32;
+            }
+            let seg = &self.seg_by_id[&seg_id];
+            seg.read_columns_into_buffers(&self.table_def, &unique_docs, columns, &mut buffers)?;
+            let buf_bytes: u64 = buffers.iter().map(ColumnBuffer::allocated_bytes).sum();
+            let total_bytes =
+                buf_bytes.saturating_add((locators.len() * std::mem::size_of::<u32>()) as u64);
+            held.grow(total_bytes.saturating_sub(held.bytes()))?;
+        }
+
+        let selection = RowSelection::indices(permutation);
+        let values = buffers
+            .into_iter()
+            .map(|buffer| Some(Column::new(Arc::new(buffer)).selected(selection.clone())))
+            .collect();
+        Ok(Block::new(schema, values, locators.len())?.with_reservation(held))
+    }
+}
+
 impl StorageTable for VectorStoreTable {
     fn def(&self) -> &TableDef {
         &self.initial_def
@@ -502,11 +628,7 @@ impl StorageTable for VectorStoreTable {
         let probe = if let Some(v) = req.vector {
             CandidateProbe::Vector(OwnedVectorScan::from_borrowed(v))
         } else if let Some(t) = req.text {
-            CandidateProbe::Text(OwnedTextScan {
-                index: t.index,
-                query: t.query.to_owned(),
-                candidates: t.candidates,
-            })
+            CandidateProbe::Text(OwnedTextScan::from_borrowed(t))
         } else {
             return Ok(None);
         };
@@ -520,6 +642,55 @@ impl StorageTable for VectorStoreTable {
             req.metrics.cloned(),
         )?;
         Ok(Some(Arc::new(morsels)))
+    }
+
+    fn bm25_term_stats(
+        &self,
+        _ctx: ReadCtx<'_>,
+        index: u128,
+        query: &str,
+    ) -> Result<Option<Bm25TermStats>> {
+        let has_index = self
+            .def
+            .borrow()
+            .skipping_indexes()
+            .iter()
+            .any(|idx| idx.id == index && matches!(idx.kind, SkippingIndexKind::FullText(_)));
+        if !has_index {
+            return Ok(None);
+        }
+        let version = self.pinned();
+        let mut stats = Bm25TermStats::default();
+        for seg in &version.segments {
+            if let Some(seg_stats) = seg.text_term_stats(index, query)? {
+                stats.merge_from(&seg_stats);
+            }
+        }
+        stats.clamp_invariants();
+        Ok(Some(stats))
+    }
+
+    fn pin_search_snapshot(
+        &self,
+        ctx: ReadCtx<'_>,
+    ) -> Result<Option<Arc<dyn PinnedTableSnapshot>>> {
+        let files = Arc::clone(ctx.shared_files());
+        let snapshot_pin = files.snapshots().pin();
+        let version = self.pinned();
+        let seg_by_id = version
+            .segments
+            .iter()
+            .map(|seg| (seg.meta.id, Arc::clone(seg)))
+            .collect();
+        let table_def = self.def.borrow().clone();
+        Ok(Some(Arc::new(VectorStorePinnedSnapshot {
+            table_id: table_def.storage.table_id,
+            table_def,
+            _snapshot_pin: snapshot_pin,
+            _files: files,
+            _version: version,
+            seg_by_id,
+        })))
     }
 
     fn append(&self, _ctx: ReadCtx<'_>, row: Row) -> Result<()> {
@@ -1275,6 +1446,7 @@ mod tests {
                 index: txt_idx_id,
                 query: "vector",
                 candidates: 5,
+                global_stats: None,
             }),
             metrics: Some(&bm25_metrics),
             ..ScanRequest::default()
@@ -1299,5 +1471,393 @@ mod tests {
         assert_eq!(bsnap.search_candidates, bm25_hits);
         assert_eq!(bsnap.search_rescored, bm25_hits);
         assert_eq!(bsnap.search_after_filter, bm25_hits);
+
+        // 7. Distributed search primitives: bm25_term_stats, global IDF override, and pinned snapshot fetch.
+        let term_stats = table
+            .bm25_term_stats(rctx, txt_idx_id, "vector")
+            .unwrap()
+            .expect("VectorStore returns bm25_term_stats");
+        assert_eq!(term_stats.total_docs, 40);
+        assert!(term_stats.total_field_tokens > 0);
+        assert_eq!(term_stats.term_doc_freqs.get("vector"), Some(&20));
+
+        // Global IDF override with extreme edge cases must never panic.
+        let zero_stats = coordinator_storage::Bm25TermStats {
+            total_docs: 0,
+            total_field_tokens: 0,
+            term_doc_freqs: std::collections::BTreeMap::from([("vector".to_owned(), 5)]),
+        };
+        let zero_morsels = table
+            .parallel_vector_scan(
+                rctx,
+                &ScanRequest {
+                    text: Some(TextScan {
+                        index: txt_idx_id,
+                        query: "vector",
+                        candidates: 5,
+                        global_stats: Some(&zero_stats),
+                    }),
+                    ..ScanRequest::default()
+                },
+                100,
+            )
+            .unwrap()
+            .unwrap();
+        for m in 0..zero_morsels.len() {
+            let mut cur = zero_morsels.open_candidates(m, &[], &memory).unwrap();
+            assert!(cur.next_candidate().unwrap().is_none());
+        }
+
+        // Global IDF with larger corpus increases IDF relative to local stats.
+        let global_stats = coordinator_storage::Bm25TermStats {
+            total_docs: 10_000,
+            total_field_tokens: 50_000,
+            term_doc_freqs: std::collections::BTreeMap::from([("vector".to_owned(), 20)]),
+        };
+        let mut local_best = 0.0f64;
+        for m in 0..tmorsels.len() {
+            let mut cur = tmorsels.open_candidates(m, &[], &memory).unwrap();
+            while let Some(c) = cur.next_candidate().unwrap() {
+                local_best = local_best.max(c.distance);
+            }
+        }
+        let global_morsels = table
+            .parallel_vector_scan(
+                rctx,
+                &ScanRequest {
+                    text: Some(TextScan {
+                        index: txt_idx_id,
+                        query: "vector",
+                        candidates: 5,
+                        global_stats: Some(&global_stats),
+                    }),
+                    ..ScanRequest::default()
+                },
+                100,
+            )
+            .unwrap()
+            .unwrap();
+        let mut global_best = 0.0f64;
+        let mut locators = Vec::new();
+        for m in 0..global_morsels.len() {
+            let mut cur = global_morsels.open_candidates(m, &[], &memory).unwrap();
+            while let Some(c) = cur.next_candidate().unwrap() {
+                global_best = global_best.max(c.distance);
+                if locators.len() < 4 {
+                    locators.push(
+                        global_morsels
+                            .row_locator(c.address)
+                            .expect("VectorStore morsel maps address to RowLocator"),
+                    );
+                }
+            }
+        }
+        assert!(global_best > local_best);
+        assert_eq!(locators.len(), 4);
+        // Include a duplicate locator to verify duplicate-preserving order.
+        locators.push(locators[1]);
+
+        let pinned = table
+            .pin_search_snapshot(rctx)
+            .unwrap()
+            .expect("VectorStore pins search snapshot");
+        let before_block = pinned
+            .fetch_by_locators(&locators, &[0, 2], &memory, &|| Ok(()))
+            .unwrap();
+        assert_eq!(before_block.rows(), locators.len());
+
+        // Concurrently insert a new segment and compact all segments via OPTIMIZE FINAL.
+        let writer = engine.open_table(&state, &def, &[]).unwrap();
+        writer
+            .append(
+                rctx,
+                vec![
+                    Value::UInt64(999),
+                    Value::UInt64(1),
+                    Value::string("new concurrent row"),
+                    Value::Array(vec![Value::Float64(0.0); 4].into()),
+                ],
+            )
+            .unwrap();
+        let mut wctx = WriteCtx::new(&files);
+        writer.prepare_statement(&mut wctx).unwrap();
+        writer.finish_statement(&mut wctx).unwrap();
+        writer.optimize(rctx, None, true).unwrap();
+
+        // Pinned snapshot still resolves the exact same rows in the exact same order.
+        let after_block = pinned
+            .fetch_by_locators(&locators, &[0, 2], &memory, &|| Ok(()))
+            .unwrap();
+        assert_eq!(after_block.rows(), before_block.rows());
+        for r in 0..before_block.rows() {
+            assert_eq!(after_block.row(r).unwrap(), before_block.row(r).unwrap());
+        }
+        assert_eq!(after_block.row(4).unwrap(), after_block.row(1).unwrap());
+    }
+
+    #[test]
+    fn bm25_term_stats_multi_segment_tombstones_global_idf_exact_match_and_stale_locator() {
+        use coordinator_storage::{RowLocator, StorageTable, TextScan};
+        use coordinator_types::{Error, ErrorCode};
+        use std::collections::HashMap;
+
+        let engine = VectorStoreEngine::new();
+        let memory = MemoryTracker::unlimited();
+
+        struct TestInference;
+        impl coordinator_catalog::ColumnTypeInference for TestInference {
+            fn expression_type(
+                &self,
+                table: &TableDef,
+                _untyped: &[usize],
+                expr: coordinator_catalog::ColumnExpression<'_>,
+            ) -> coordinator_types::Result<Option<DataType>> {
+                let inner = match expr {
+                    coordinator_catalog::ColumnExpression::Default(e)
+                    | coordinator_catalog::ColumnExpression::Generated(e)
+                    | coordinator_catalog::ColumnExpression::IndexKey(e) => e,
+                };
+                if let coordinator_sql::Expr::Column { name, .. } = inner {
+                    Ok(table
+                        .columns
+                        .iter()
+                        .find(|c| c.name == *name)
+                        .map(|c| c.data_type.clone()))
+                } else {
+                    Ok(None)
+                }
+            }
+            fn default_value(
+                &self,
+                _table: &TableDef,
+                _expr: &coordinator_sql::Expr,
+                _ty: &DataType,
+            ) -> coordinator_types::Result<Option<Value>> {
+                Ok(None)
+            }
+            fn check_aggregate_states(&self, _ty: &DataType) -> coordinator_types::Result<()> {
+                Ok(())
+            }
+        }
+
+        let make_def = |table_id: u128| {
+            let sql = "CREATE TABLE docs ( \
+                id UInt64, \
+                body String, \
+                INDEX idx_txt body TYPE full_text('simple') \
+            ) ENGINE = VectorStore";
+            let ast = coordinator_sql::parse(sql).unwrap();
+            let coordinator_sql::Statement::CreateTable(create) =
+                ast.statements.into_iter().next().unwrap()
+            else {
+                panic!("expected CreateTable");
+            };
+            let mut def =
+                coordinator_catalog::table_def_from_ast(&create, Some(&TestInference)).unwrap();
+            def.storage.table_id = table_id;
+            def.storage.clause = create.storage.clone();
+            def
+        };
+
+        let insert_seg = |files: &Arc<dyn FileStore>,
+                          state: &EngineState,
+                          def: &TableDef,
+                          rows: &[(u64, &str)]| {
+            let rctx = ReadCtx::new(files);
+            let t = engine.open_table(state, def, &[]).unwrap();
+            for &(id, body) in rows {
+                t.append(rctx, vec![Value::UInt64(id), Value::string(body)])
+                    .unwrap();
+            }
+            let mut wctx = WriteCtx::new(files);
+            t.prepare_statement(&mut wctx).unwrap();
+            t.finish_statement(&mut wctx).unwrap();
+        };
+
+        // Skewed two-shard corpus:
+        // Shard A (2 segments): "alpha" is frequent, "beta" is rare, row 100 will be tombstoned.
+        let shard_a_seg0: Vec<(u64, &str)> = vec![
+            (100, "alpha beta deleted document"),
+            (101, "beta rare signal target"),
+            (102, "alpha common filler one"),
+            (103, "alpha common filler two"),
+            (104, "alpha common filler three"),
+        ];
+        let shard_a_seg1: Vec<(u64, &str)> = vec![
+            (105, "alpha common filler four"),
+            (106, "alpha common filler five"),
+            (107, "beta second rare target"),
+            (108, "alpha beta combined match"),
+        ];
+        // Shard B (2 segments): "alpha" appears only once among neutral filler docs.
+        let shard_b_seg0: Vec<(u64, &str)> = vec![
+            (201, "alpha solitary shard match"),
+            (202, "neutral filler text a"),
+            (203, "neutral filler text b"),
+            (204, "neutral filler text c"),
+        ];
+        let shard_b_seg1: Vec<(u64, &str)> = vec![
+            (205, "neutral filler text d"),
+            (206, "neutral filler text e"),
+            (207, "neutral filler text f"),
+        ];
+
+        let files_a: Arc<dyn FileStore> = Arc::new(MemFiles::new());
+        let state_a = EngineState::new(Arc::clone(&files_a));
+        let def_a = make_def(201);
+        insert_seg(&files_a, &state_a, &def_a, &shard_a_seg0);
+        insert_seg(&files_a, &state_a, &def_a, &shard_a_seg1);
+
+        let files_b: Arc<dyn FileStore> = Arc::new(MemFiles::new());
+        let state_b = EngineState::new(Arc::clone(&files_b));
+        let def_b = make_def(202);
+        insert_seg(&files_b, &state_b, &def_b, &shard_b_seg0);
+        insert_seg(&files_b, &state_b, &def_b, &shard_b_seg1);
+
+        let files_all: Arc<dyn FileStore> = Arc::new(MemFiles::new());
+        let state_all = EngineState::new(Arc::clone(&files_all));
+        let def_all = make_def(203);
+        insert_seg(&files_all, &state_all, &def_all, &shard_a_seg0);
+        insert_seg(&files_all, &state_all, &def_all, &shard_a_seg1);
+        insert_seg(&files_all, &state_all, &def_all, &shard_b_seg0);
+        insert_seg(&files_all, &state_all, &def_all, &shard_b_seg1);
+
+        // Tombstone row 100 (first row of seg0, RowLocator(1, 0)) on both shard A and combined.
+        let tombstone_first = |files: &Arc<dyn FileStore>, state: &EngineState, def: &TableDef| {
+            let rctx = ReadCtx::new(files);
+            let t = engine.open_table(state, def, &[]).unwrap();
+            let loc = RowLocator::new(1, 0);
+            t.stage_row_deletes(rctx, &[loc]).unwrap();
+            let mut wctx = WriteCtx::new(files);
+            t.prepare_statement(&mut wctx).unwrap();
+            t.finish_statement(&mut wctx).unwrap();
+        };
+        tombstone_first(&files_a, &state_a, &def_a);
+        tombstone_first(&files_all, &state_all, &def_all);
+
+        let txt_a = def_a.skipping_indexes()[0].id;
+        let txt_b = def_b.skipping_indexes()[0].id;
+        let txt_all = def_all.skipping_indexes()[0].id;
+
+        let table_a = engine.open_table(&state_a, &def_a, &[]).unwrap();
+        let table_b = engine.open_table(&state_b, &def_b, &[]).unwrap();
+        let table_all = engine.open_table(&state_all, &def_all, &[]).unwrap();
+
+        let stats_a = table_a
+            .bm25_term_stats(ReadCtx::new(&files_a), txt_a, "alpha beta")
+            .unwrap()
+            .unwrap();
+        let stats_b = table_b
+            .bm25_term_stats(ReadCtx::new(&files_b), txt_b, "alpha beta")
+            .unwrap()
+            .unwrap();
+        let stats_all = table_all
+            .bm25_term_stats(ReadCtx::new(&files_all), txt_all, "alpha beta")
+            .unwrap()
+            .unwrap();
+
+        let mut combined = stats_a.clone();
+        combined.merge_from(&stats_b);
+        combined.clamp_invariants();
+        assert_eq!(combined, stats_all);
+        assert_eq!(combined.total_docs, 16);
+        assert_eq!(combined.term_doc_freqs.get("alpha"), Some(&8));
+        assert_eq!(combined.term_doc_freqs.get("beta"), Some(&4));
+
+        // Search helper returning id -> bm25 score.
+        let collect_scores = |table: &dyn StorageTable,
+                              files: &Arc<dyn FileStore>,
+                              idx_id: u128,
+                              global: Option<&coordinator_storage::Bm25TermStats>|
+         -> HashMap<u64, f64> {
+            let rctx = ReadCtx::new(files);
+            let morsels = table
+                .parallel_vector_scan(
+                    rctx,
+                    &ScanRequest {
+                        text: Some(TextScan {
+                            index: idx_id,
+                            query: "alpha beta",
+                            candidates: 50,
+                            global_stats: global,
+                        }),
+                        ..ScanRequest::default()
+                    },
+                    100,
+                )
+                .unwrap()
+                .unwrap();
+            let mut addrs = Vec::new();
+            let mut score_by_addr = HashMap::new();
+            for m in 0..morsels.len() {
+                let mut cur = morsels.open_candidates(m, &[], &memory).unwrap();
+                while let Some(c) = cur.next_candidate().unwrap() {
+                    addrs.push(c.address);
+                    score_by_addr.insert(c.address, c.distance);
+                }
+            }
+            let mut out = HashMap::new();
+            let mut mat = morsels.materialize(&addrs, &[0], &memory).unwrap();
+            while let Some((addr, row)) = mat.next_addressed_row().unwrap() {
+                let id = row[0].as_u64().unwrap();
+                out.insert(id, score_by_addr[&addr]);
+            }
+            out
+        };
+
+        let ref_scores = collect_scores(table_all.as_ref(), &files_all, txt_all, None);
+        assert!(
+            !ref_scores.contains_key(&100),
+            "tombstoned row 100 must be excluded"
+        );
+
+        let mut split_scores = collect_scores(table_a.as_ref(), &files_a, txt_a, Some(&combined));
+        split_scores.extend(collect_scores(
+            table_b.as_ref(),
+            &files_b,
+            txt_b,
+            Some(&combined),
+        ));
+        assert_eq!(split_scores.len(), ref_scores.len());
+        for (&id, &expected) in &ref_scores {
+            let actual = split_scores[&id];
+            assert!(
+                (actual - expected).abs() < 1e-5,
+                "VectorStore global IDF mismatch for doc {id}: got {actual}, expected {expected}"
+            );
+        }
+
+        // After OPTIMIZE FINAL compacts away tombstones, bm25_term_stats reflects live docs only.
+        table_a
+            .optimize(ReadCtx::new(&files_a), None, true)
+            .unwrap();
+        let table_a_after = engine.open_table(&state_a, &def_a, &[]).unwrap();
+        let stats_a_after = table_a_after
+            .bm25_term_stats(ReadCtx::new(&files_a), txt_a, "alpha beta")
+            .unwrap()
+            .unwrap();
+        assert_eq!(stats_a_after.total_docs, 8);
+        assert_eq!(stats_a_after.term_doc_freqs.get("alpha"), Some(&6));
+        assert_eq!(stats_a_after.term_doc_freqs.get("beta"), Some(&3));
+
+        // Stale/invalid locator and cancellation handling on PinnedTableSnapshot.
+        let pinned = table_a_after
+            .pin_search_snapshot(ReadCtx::new(&files_a))
+            .unwrap()
+            .unwrap();
+        let bad_seg = pinned
+            .fetch_by_locators(&[RowLocator::new(999_999, 0)], &[0], &memory, &|| Ok(()))
+            .unwrap_err();
+        assert_eq!(bad_seg.error_code(), ErrorCode::InternalError);
+        let bad_col = pinned
+            .fetch_by_locators(&[RowLocator::new(1, 0)], &[99], &memory, &|| Ok(()))
+            .unwrap_err();
+        assert_eq!(bad_col.error_code(), ErrorCode::InternalError);
+        let cancelled = pinned
+            .fetch_by_locators(&[RowLocator::new(1, 0)], &[0], &memory, &|| {
+                Err(Error::new(ErrorCode::QueryWasCancelled, "cancelled"))
+            })
+            .unwrap_err();
+        assert_eq!(cancelled.error_code(), ErrorCode::QueryWasCancelled);
     }
 }

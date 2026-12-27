@@ -7,7 +7,7 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use coordinator_expr::{EvalExpr, column_refs, eval};
 use coordinator_plan::{PlanNode, SortingKeyScan};
-use coordinator_storage::{ScanRequest, VectorAddress};
+use coordinator_storage::{RowLocator, ScanRequest, VectorAddress};
 use coordinator_types::{Error, NullOrder, Result, Row, SortOrder, Value, truth, value_bytes};
 
 use crate::context::EvalCtx;
@@ -118,6 +118,8 @@ pub(super) struct CandidatePlan {
     output_columns: Vec<usize>,
     score_output: Option<usize>,
     score_column: Option<usize>,
+    /** Hidden register index (`def.columns.len()`) receiving packed `RowLocator` when enabled. */
+    locator_slot: Option<usize>,
     retain: usize,
     order: SortOrder,
 }
@@ -163,8 +165,12 @@ impl CandidatePlan {
             filter_columns.extend(column_refs(predicate));
             predicates.push(predicate.clone());
         }
+        let locator_slot = scan.include_row_locator.then_some(scan.column_count);
         filter_columns.sort_unstable();
         filter_columns.dedup();
+        if let Some(slot) = locator_slot {
+            filter_columns.retain(|&col| col != slot);
+        }
         let score_output = (scan.text.is_some() || scan.vector.is_some()).then_some(*output);
         let mut output_columns = Vec::new();
         for (pos, expression) in project.iter().enumerate() {
@@ -175,6 +181,9 @@ impl CandidatePlan {
         }
         output_columns.sort_unstable();
         output_columns.dedup();
+        if let Some(slot) = locator_slot {
+            output_columns.retain(|&col| col != slot);
+        }
         let score_column = if scan.text.is_some() {
             match project.get(*output) {
                 Some(EvalExpr::Func { args, .. }) => match args.first() {
@@ -195,6 +204,7 @@ impl CandidatePlan {
                 output_columns,
                 score_output,
                 score_column,
+                locator_slot,
                 retain: *retain,
                 order: SortOrder {
                     descending: key.desc,
@@ -302,21 +312,29 @@ impl<'e> ParallelCursor<'e> {
             return Ok(None);
         };
         let env = self.env;
+        let def = resolve_base_table(env.catalog, scan.db, &scan.table)?;
         let settings = rt.query_settings().clone();
+        let bm25_global_stats = rt.bm25_global_stats().cloned();
         let prepared = {
             let mut ctx = EvalCtx {
                 rt,
                 env,
                 outer: self.outer,
             };
-            prepare_scan(scan, &mut ctx, self.outer, &settings)?
+            prepare_scan(
+                scan,
+                &mut ctx,
+                self.outer,
+                &settings,
+                Some(def),
+                bm25_global_stats.as_deref(),
+            )?
         };
         let Some(mut prepared) =
             prepared.filter(|prepared| prepared.vector.is_some() || prepared.text.is_some())
         else {
             return Ok(None);
         };
-        let def = resolve_base_table(env.catalog, scan.db, &scan.table)?;
         let table = env.storage.table(env.catalog, scan.db, def)?;
         let total_rows = table.total_rows(env.storage.read(scan.db)?)?;
         let predicate = candidate_filter(&plan);
@@ -385,7 +403,7 @@ impl<'e> ParallelCursor<'e> {
                 null_maps: &scan.null_maps,
                 lengths: &scan.lengths,
                 probe_read_ahead: false,
-                include_row_locator: false,
+                include_row_locator: scan.include_row_locator,
                 runtime_filters: &runtime_filters,
                 metrics: scan_metrics.as_ref(),
             };
@@ -540,15 +558,30 @@ impl<'e> ParallelCursor<'e> {
         let MorselSource::Vector(morsels) = &shared.morsels else {
             unreachable!("candidate source is vector")
         };
+        let locators = if plan.locator_slot.is_some() {
+            let mut locs = Vec::with_capacity(winners.len());
+            for winner in &winners {
+                let Some(locator) = morsels.row_locator(winner.address) else {
+                    return Ok(None);
+                };
+                locs.push(locator);
+            }
+            Some(locs)
+        } else {
+            None
+        };
         let addresses: Vec<_> = winners.iter().map(|winner| winner.address).collect();
         let address_count = addresses.len();
         stats.materialized_granules = morsels.materialization_granules(&addresses);
         let mut materialization =
             morsels.materialize(&addresses, &plan.output_columns, rt.memory())?;
         let mut final_held = Reservation::batched(rt.memory());
+        let locator_bytes = locators
+            .as_ref()
+            .map_or(0, |locs| locs.len() * size_of::<RowLocator>());
         final_held.grow(
-            (address_count * (size_of::<VectorAddress>() + size_of::<(VectorAddress, usize)>()))
-                as u64,
+            (address_count * (size_of::<VectorAddress>() + size_of::<(VectorAddress, usize)>())
+                + locator_bytes) as u64,
         )?;
         let mut positions = HashMap::with_capacity(address_count);
         for (position, address) in addresses.into_iter().enumerate() {
@@ -584,7 +617,10 @@ impl<'e> ParallelCursor<'e> {
             } else {
                 None
             };
-        let score_slot = rows.values().next().map_or(def.columns.len(), Vec::len);
+        let score_slot = match plan.locator_slot {
+            Some(loc_slot) => loc_slot + 1,
+            None => rows.values().next().map_or(def.columns.len(), Vec::len),
+        };
         let mut rewritten_project = plan.project.clone();
         if let Some((bm25_col, ref query_bytes)) = bm25_target {
             let mut probe_ctx = EvalCtx {
@@ -619,11 +655,26 @@ impl<'e> ParallelCursor<'e> {
                 .remove(&position)
                 .expect("every winner was materialized");
             final_held.shrink(row_bytes(&row) + size_of::<(usize, Row)>() as u64);
+            if let (Some(loc_slot), Some(locs)) = (plan.locator_slot, locators.as_ref()) {
+                if row.len() < loc_slot {
+                    row.resize(loc_slot, Value::Null);
+                }
+                let packed = Value::from_u128(locs[position].to_u128());
+                if row.len() == loc_slot {
+                    row.push(packed);
+                } else {
+                    row[loc_slot] = packed;
+                }
+            }
             if bm25_target.is_some() {
                 if row.len() < score_slot {
                     row.resize(score_slot, Value::Null);
                 }
-                row.push(Value::Float64(winner.distance));
+                if row.len() == score_slot {
+                    row.push(Value::Float64(winner.distance));
+                } else {
+                    row[score_slot] = Value::Float64(winner.distance);
+                }
             }
             let mut projected = Vec::with_capacity(rewritten_project.len());
             let mut ctx = EvalCtx {
@@ -640,6 +691,9 @@ impl<'e> ParallelCursor<'e> {
             }
             final_held.grow(row_bytes(&projected))?;
             output.push(projected);
+        }
+        if locator_bytes > 0 {
+            final_held.shrink(locator_bytes as u64);
         }
         final_held.settle();
         self.held.push(final_held);

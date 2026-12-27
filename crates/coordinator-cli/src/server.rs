@@ -74,8 +74,9 @@ use crate::protocol::{
     emit_stream_block_frames, error_response_with_limit, hello_response, history_append_response,
     history_response_with_limit, kill_backup_response, node_status_response, ok_empty_response,
     read_frame_with_limit_async, restore_shard_response, result_response_with_limit,
-    stream_end_response, stream_header_response, table_stats_response, tx_prepare_response,
-    write_frame_with_limit_async,
+    search_scatter_branch_header_response, search_scatter_open_response,
+    search_term_stats_response, stream_end_response, stream_header_response, table_stats_response,
+    tx_prepare_response, write_frame_with_limit_async,
 };
 use crate::replication::{ReplicationService, ReplicationSessionState};
 use crate::runtime::{QueryWorkerPool, ServerRuntime};
@@ -84,11 +85,12 @@ use crate::tls::AsyncServerStream;
 use crate::{CliResult, PRODUCT, VERSION, bootstrap, config, log, system};
 use coordinator::{
     ClientInfo, Connection, DistributedTransactionSource, EngineConfig, Error, ErrorCode,
-    ErrorQueryContext, NodeSource, QueryCancellation, QueryResult, ServerContext,
+    ErrorQueryContext, NodeSource, QueryCancellation, QueryResult, SearchScatterBranchInput,
+    ServerContext,
 };
 use coordinator_cluster::{
-    ClusterConfig, NodeCoordinator, StreamingInsertTarget, WireCompression,
-    effective_shuffle_settings, is_transport_error,
+    Bm25TermStatsDto, ClusterConfig, NodeCoordinator, SearchTermStatsResponse,
+    StreamingInsertTarget, WireCompression, effective_shuffle_settings, is_transport_error,
 };
 use coordinator_fileformat::format::{InputFormat, InputKind};
 use coordinator_fileformat::input::{InputConfig, InputRecord, RecordDecoder};
@@ -1957,6 +1959,8 @@ async fn dispatch_native_request(
             settings: Vec<coordinator_sql::Setting>,
         },
         StreamDagStage(Box<coordinator_cluster::DagStageStreamRequest>),
+        StreamSearchScatter(Box<coordinator_cluster::SearchScatterRequest>),
+        StreamFetchByLocator(Box<coordinator_cluster::FetchByLocatorRequest>),
         StreamInsert {
             prefix: String,
             format: String,
@@ -2144,6 +2148,22 @@ async fn dispatch_native_request(
             };
             RouteKind::FastResponse(payload)
         }
+        Ok(Request::SearchReleaseSnapshot { snapshot_token }) => {
+            let payload = if !client.local_only {
+                refuse(
+                    peer,
+                    &Error::new(
+                        ErrorCode::AccessDenied,
+                        "distributed search RPC requires an authenticated inter-node session",
+                    ),
+                    max_message_size,
+                )
+            } else {
+                let _ = client.db.release_search_snapshot(snapshot_token);
+                ok_empty_response()
+            };
+            RouteKind::FastResponse(payload)
+        }
         Ok(Request::MetastoreRpc { .. }) => RouteKind::FastResponse(refuse(
             peer,
             &Error::new(
@@ -2172,6 +2192,8 @@ async fn dispatch_native_request(
             settings,
         },
         Ok(Request::DagStageStream(req)) => RouteKind::StreamDagStage(Box::new(req)),
+        Ok(Request::SearchScatter(req)) => RouteKind::StreamSearchScatter(req),
+        Ok(Request::FetchByLocator(req)) => RouteKind::StreamFetchByLocator(req),
         Ok(Request::Insert {
             prefix,
             format,
@@ -2588,6 +2610,240 @@ async fn dispatch_native_request(
                 Err(_) => DispatchOutcome::Close {
                     client: None,
                     result: Err(Error::internal("shuffle stage worker stopped")),
+                },
+            }
+        }
+        RouteKind::StreamSearchScatter(req) => {
+            if !client.local_only {
+                let payload = refuse(
+                    peer,
+                    &Error::new(
+                        ErrorCode::AccessDenied,
+                        "distributed search RPC requires an authenticated inter-node session",
+                    ),
+                    max_message_size,
+                );
+                if let Err(err) =
+                    write_frame_with_limit_async(stream, &payload, max_message_size).await
+                {
+                    return DispatchOutcome::Close {
+                        client: Some(client),
+                        result: Err(err.into()),
+                    };
+                }
+                return DispatchOutcome::Continue(client);
+            }
+            let Some(permit) = admission.queries.acquire() else {
+                let payload = refuse(
+                    peer,
+                    &Error::new(
+                        ErrorCode::TooManyQueries,
+                        format!(
+                            "Too many simultaneous queries. Maximum: {}",
+                            admission.queries.limit
+                        ),
+                    ),
+                    max_message_size,
+                );
+                if let Err(err) =
+                    write_frame_with_limit_async(stream, &payload, max_message_size).await
+                {
+                    return DispatchOutcome::Close {
+                        client: Some(client),
+                        result: Err(err.into()),
+                    };
+                }
+                return DispatchOutcome::Continue(client);
+            };
+            let (out_tx, mut out_rx) = async_mpsc::channel::<Vec<u8>>(STREAM_OUT_FRAMES);
+            let (done_tx, done_rx) = oneshot::channel::<(Box<ClientSession>, io::Result<()>)>();
+            let cancellation = QueryCancellation::default();
+            let cancel_worker = cancellation.clone();
+            let peer_owned = peer.to_owned();
+            if let Err(err) = workers.spawn_internal_stateful(move || {
+                let res = run_search_scatter(
+                    &out_tx,
+                    &peer_owned,
+                    &mut client,
+                    &req,
+                    max_message_size,
+                    &permit,
+                    cancel_worker,
+                );
+                client.db.finish_query();
+                let _ = done_tx.send((client, res));
+            }) {
+                return DispatchOutcome::Close {
+                    client: None,
+                    result: Err(err),
+                };
+            }
+            let mut write_err: Option<io::Error> = None;
+            let mut disconnected = false;
+            loop {
+                tokio::select! {
+                    frame = out_rx.recv() => match frame {
+                        Some(frame) => {
+                            if let Err(err) =
+                                write_frame_with_limit_async(stream, &frame, max_message_size).await
+                            {
+                                cancellation.cancel();
+                                write_err = Some(err);
+                                break;
+                            }
+                        }
+                        None => break,
+                    },
+                    _ = stream.wait_disconnect() => {
+                        cancellation.cancel();
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+            drop(out_rx);
+            match done_rx.await {
+                Ok((client, worker_res)) => {
+                    if disconnected {
+                        return DispatchOutcome::Close {
+                            client: Some(client),
+                            result: Ok(()),
+                        };
+                    }
+                    if let Some(err) = write_err {
+                        return DispatchOutcome::Close {
+                            client: Some(client),
+                            result: Err(err.into()),
+                        };
+                    }
+                    if let Err(err) = worker_res {
+                        return DispatchOutcome::Close {
+                            client: Some(client),
+                            result: Err(err.into()),
+                        };
+                    }
+                    DispatchOutcome::Continue(client)
+                }
+                Err(_) => DispatchOutcome::Close {
+                    client: None,
+                    result: Err(Error::internal("search scatter worker stopped")),
+                },
+            }
+        }
+        RouteKind::StreamFetchByLocator(req) => {
+            if !client.local_only {
+                let payload = refuse(
+                    peer,
+                    &Error::new(
+                        ErrorCode::AccessDenied,
+                        "distributed search RPC requires an authenticated inter-node session",
+                    ),
+                    max_message_size,
+                );
+                if let Err(err) =
+                    write_frame_with_limit_async(stream, &payload, max_message_size).await
+                {
+                    return DispatchOutcome::Close {
+                        client: Some(client),
+                        result: Err(err.into()),
+                    };
+                }
+                return DispatchOutcome::Continue(client);
+            }
+            let Some(permit) = admission.queries.acquire() else {
+                let payload = refuse(
+                    peer,
+                    &Error::new(
+                        ErrorCode::TooManyQueries,
+                        format!(
+                            "Too many simultaneous queries. Maximum: {}",
+                            admission.queries.limit
+                        ),
+                    ),
+                    max_message_size,
+                );
+                if let Err(err) =
+                    write_frame_with_limit_async(stream, &payload, max_message_size).await
+                {
+                    return DispatchOutcome::Close {
+                        client: Some(client),
+                        result: Err(err.into()),
+                    };
+                }
+                return DispatchOutcome::Continue(client);
+            };
+            let (out_tx, mut out_rx) = async_mpsc::channel::<Vec<u8>>(STREAM_OUT_FRAMES);
+            let (done_tx, done_rx) = oneshot::channel::<(Box<ClientSession>, io::Result<()>)>();
+            let cancellation = QueryCancellation::default();
+            let cancel_worker = cancellation.clone();
+            let peer_owned = peer.to_owned();
+            if let Err(err) = workers.spawn_internal_stateful(move || {
+                let res = run_fetch_by_locator(
+                    &out_tx,
+                    &peer_owned,
+                    &mut client,
+                    &req,
+                    max_message_size,
+                    &permit,
+                    cancel_worker,
+                );
+                client.db.finish_query();
+                let _ = done_tx.send((client, res));
+            }) {
+                return DispatchOutcome::Close {
+                    client: None,
+                    result: Err(err),
+                };
+            }
+            let mut write_err: Option<io::Error> = None;
+            let mut disconnected = false;
+            loop {
+                tokio::select! {
+                    frame = out_rx.recv() => match frame {
+                        Some(frame) => {
+                            if let Err(err) =
+                                write_frame_with_limit_async(stream, &frame, max_message_size).await
+                            {
+                                cancellation.cancel();
+                                write_err = Some(err);
+                                break;
+                            }
+                        }
+                        None => break,
+                    },
+                    _ = stream.wait_disconnect() => {
+                        cancellation.cancel();
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+            drop(out_rx);
+            match done_rx.await {
+                Ok((client, worker_res)) => {
+                    if disconnected {
+                        return DispatchOutcome::Close {
+                            client: Some(client),
+                            result: Ok(()),
+                        };
+                    }
+                    if let Some(err) = write_err {
+                        return DispatchOutcome::Close {
+                            client: Some(client),
+                            result: Err(err.into()),
+                        };
+                    }
+                    if let Err(err) = worker_res {
+                        return DispatchOutcome::Close {
+                            client: Some(client),
+                            result: Err(err.into()),
+                        };
+                    }
+                    DispatchOutcome::Continue(client)
+                }
+                Err(_) => DispatchOutcome::Close {
+                    client: None,
+                    result: Err(Error::internal("fetch by locator worker stopped")),
                 },
             }
         }
@@ -3535,6 +3791,52 @@ fn execute_worker_request(
                     Ok(payload) => payload,
                     Err(err) => refuse(peer, &err, max_message_size),
                 },
+                Err(err) => refuse(peer, &err, max_message_size),
+            }
+        }
+        Ok(Request::SearchTermStats(req)) => {
+            if !client.local_only {
+                return refuse(
+                    peer,
+                    &Error::new(
+                        ErrorCode::AccessDenied,
+                        "distributed search RPC requires an authenticated inter-node session",
+                    ),
+                    max_message_size,
+                );
+            }
+            let id = QueryId::random();
+            let _error_query = ErrorQueryContext::enter(id.to_string());
+            client
+                .db
+                .begin_query(id, client.process_client.clone(), cancellation);
+            if req.catalog_version > 0
+                && let Some(nodes) = client.nodes.as_ref()
+                && let Err(err) = nodes.wait_for_catalog_version(req.catalog_version)
+            {
+                return refuse(peer, &err, max_message_size);
+            }
+            let probes: Vec<(String, String)> = req
+                .probes
+                .iter()
+                .map(|p| (p.column.clone(), p.query.clone()))
+                .collect();
+            match client
+                .db
+                .collect_bm25_term_stats(&req.database, &req.table, &probes)
+            {
+                Ok(stats) => {
+                    let resp = SearchTermStatsResponse {
+                        stats: stats
+                            .into_iter()
+                            .map(|opt| opt.map(Bm25TermStatsDto::from))
+                            .collect(),
+                    };
+                    match search_term_stats_response(&resp, max_message_size) {
+                        Ok(payload) => payload,
+                        Err(err) => refuse(peer, &err, max_message_size),
+                    }
+                }
                 Err(err) => refuse(peer, &err, max_message_size),
             }
         }
@@ -4754,6 +5056,318 @@ fn run_shuffle_stage(
                     Some(&id),
                     format_args!(
                         "{} (from {peer}) (in shuffle stage) (elapsed: {:.3} sec)",
+                        OneLine(line),
+                        elapsed.as_secs_f64()
+                    ),
+                );
+            });
+            let _ = out_tx.blocking_send(payload);
+            Ok(())
+        }
+    }
+}
+
+/** Maximum rows per streamed chunk emitted by [`run_fetch_by_locator`]. */
+const FETCH_BY_LOCATOR_CHUNK_ROWS: usize = 4_096;
+/** Maximum wire bytes per streamed block frame emitted by [`run_fetch_by_locator`] (8 MiB). */
+const FETCH_BY_LOCATOR_CHUNK_BYTES: usize = 8 * 1024 * 1024;
+
+/**
+ * Execute one Phase-1 distributed search scatter request (`REQUEST_SEARCH_SCATTER`) against
+ * a single consistent local snapshot and stream the opening frame followed by per-branch
+ * compressed columnar blocks back through `out_tx`.
+ *
+ * If streaming fails mid-flight or the coordinator disconnects after a snapshot lease was
+ * pinned, the lease is immediately released so server-side snapshot handles never leak.
+ */
+#[allow(clippy::too_many_arguments)]
+fn run_search_scatter(
+    out_tx: &async_mpsc::Sender<Vec<u8>>,
+    peer: &str,
+    client: &mut ClientSession,
+    req: &coordinator_cluster::SearchScatterRequest,
+    max_message_size: usize,
+    _permit: &Permit,
+    cancellation: QueryCancellation,
+) -> io::Result<()> {
+    let ClientSession {
+        db,
+        user,
+        process_client,
+        connection,
+        nodes,
+        ..
+    } = client;
+    let id = QueryId::random();
+    let _error_query = ErrorQueryContext::enter(id.to_string());
+    let _activity = connection
+        .as_ref()
+        .map(|connection| connection.start_query(id));
+    let cancel_check = cancellation.clone();
+    db.begin_query(id, process_client.clone(), cancellation);
+    let started = Instant::now();
+
+    let mut client_disconnected = false;
+    let mut send_frame = |frame: Vec<u8>| -> Result<(), Error> {
+        out_tx.blocking_send(frame).map_err(|_| {
+            client_disconnected = true;
+            Error::new(
+                ErrorCode::IoError,
+                "coordinator disconnected mid-search-scatter",
+            )
+        })
+    };
+
+    let mut total_rows = 0usize;
+    let mut pinned_token: u64 = 0;
+    let outcome: Result<(), Error> = (|| {
+        if req.catalog_version > 0
+            && let Some(nodes) = nodes.as_ref()
+        {
+            nodes.wait_for_catalog_version(req.catalog_version)?;
+        }
+        let branch_inputs: Vec<SearchScatterBranchInput> = req
+            .branches
+            .iter()
+            .map(|b| SearchScatterBranchInput {
+                branch_id: b.branch_id,
+                sql: b.sql.clone(),
+                include_row_locator: b.include_row_locator,
+            })
+            .collect();
+        let output = db.execute_search_scatter(
+            &req.database,
+            &req.table,
+            &branch_inputs,
+            &req.settings,
+            req.bm25_global_stats.clone(),
+            req.pin_snapshot,
+            req.snapshot_ttl_ms,
+        )?;
+        pinned_token = output.snapshot_token;
+        let branch_count = u16::try_from(output.branches.len())
+            .map_err(|_| Error::internal("search scatter branch count overflow"))?;
+        send_frame(search_scatter_open_response(
+            output.snapshot_token,
+            branch_count,
+        ))?;
+
+        for branch in &output.branches {
+            if cancel_check.is_cancelled() {
+                return Err(Error::new(
+                    ErrorCode::QueryWasCancelled,
+                    "Query was cancelled",
+                ));
+            }
+            let header = search_scatter_branch_header_response(
+                branch.branch_id,
+                branch.has_row_locator,
+                &branch.columns,
+                &branch.types,
+                max_message_size,
+            )?;
+            send_frame(header)?;
+            for block in &branch.blocks {
+                if cancel_check.is_cancelled() {
+                    return Err(Error::new(
+                        ErrorCode::QueryWasCancelled,
+                        "Query was cancelled",
+                    ));
+                }
+                total_rows = total_rows.saturating_add(block.rows());
+                emit_stream_block_frames(block, req.compression, max_message_size, |frame| {
+                    send_frame(frame.to_vec())
+                })?;
+            }
+            send_frame(stream_end_response())?;
+        }
+        Ok(())
+    })();
+
+    if outcome.is_err() && pinned_token != 0 {
+        let _ = db.release_search_snapshot(pinned_token);
+    }
+
+    let elapsed = started.elapsed();
+    let (success, error_code) = match &outcome {
+        Ok(()) => (true, None),
+        Err(error) => (false, Some(error.error_code())),
+    };
+    crate::audit::query(
+        "native",
+        user,
+        peer,
+        id,
+        "SearchScatter",
+        success,
+        error_code,
+        elapsed,
+    );
+    match outcome {
+        Ok(()) => {
+            EXECUTE_QUERY.write(
+                Level::Debug,
+                Some(&id),
+                format_args!(
+                    "Search scatter finished: {} (from {peer})",
+                    summary(total_rows, elapsed)
+                ),
+            );
+            Ok(())
+        }
+        Err(error) => {
+            if client_disconnected {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    error.message().to_owned(),
+                ));
+            }
+            let payload = reject(&error, max_message_size, |line| {
+                EXECUTE_QUERY.write(
+                    Level::Error,
+                    Some(&id),
+                    format_args!(
+                        "{} (from {peer}) (in search scatter) (elapsed: {:.3} sec)",
+                        OneLine(line),
+                        elapsed.as_secs_f64()
+                    ),
+                );
+            });
+            let _ = out_tx.blocking_send(payload);
+            Ok(())
+        }
+    }
+}
+
+/**
+ * Execute one Phase-2 deferred payload materialization request (`REQUEST_FETCH_BY_LOCATOR`)
+ * against a server-side pinned search snapshot lease and stream bounded compressed columnar
+ * blocks (`<= 4096` rows and `<= 8 MiB` per frame) back through `out_tx`.
+ */
+#[allow(clippy::too_many_arguments)]
+fn run_fetch_by_locator(
+    out_tx: &async_mpsc::Sender<Vec<u8>>,
+    peer: &str,
+    client: &mut ClientSession,
+    req: &coordinator_cluster::FetchByLocatorRequest,
+    max_message_size: usize,
+    _permit: &Permit,
+    cancellation: QueryCancellation,
+) -> io::Result<()> {
+    let ClientSession {
+        db,
+        user,
+        process_client,
+        connection,
+        ..
+    } = client;
+    let id = QueryId::random();
+    let _error_query = ErrorQueryContext::enter(id.to_string());
+    let _activity = connection
+        .as_ref()
+        .map(|connection| connection.start_query(id));
+    let cancel_check = cancellation.clone();
+    db.begin_query(id, process_client.clone(), cancellation);
+    let started = Instant::now();
+
+    let mut client_disconnected = false;
+    let mut send_frame = |frame: Vec<u8>| -> Result<(), Error> {
+        out_tx.blocking_send(frame).map_err(|_| {
+            client_disconnected = true;
+            Error::new(
+                ErrorCode::IoError,
+                "coordinator disconnected mid-locator-fetch",
+            )
+        })
+    };
+
+    let mut total_rows = 0usize;
+    let outcome: Result<(), Error> = (|| {
+        let columns: Vec<usize> = req
+            .columns
+            .iter()
+            .map(|&idx| {
+                usize::try_from(idx).map_err(|_| {
+                    Error::new(
+                        ErrorCode::InvalidArgument,
+                        format!("column index {idx} exceeds platform limit"),
+                    )
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let block = db.fetch_rows_by_locator(
+            req.snapshot_token,
+            &req.locators,
+            &columns,
+            req.release_snapshot,
+        )?;
+        let types = block.schema().types().to_vec();
+        let col_names: Vec<String> = (0..types.len()).map(|i| format!("c{i}")).collect();
+        let header = stream_header_response(&col_names, &types, max_message_size)?;
+        send_frame(header)?;
+
+        let frame_limit = max_message_size.min(FETCH_BY_LOCATOR_CHUNK_BYTES);
+        let mut offset = 0usize;
+        while offset < block.rows() {
+            if cancel_check.is_cancelled() {
+                return Err(Error::new(
+                    ErrorCode::QueryWasCancelled,
+                    "Query was cancelled",
+                ));
+            }
+            let end = (offset + FETCH_BY_LOCATOR_CHUNK_ROWS).min(block.rows());
+            let chunk = block.slice(offset..end)?;
+            total_rows = total_rows.saturating_add(chunk.rows());
+            emit_stream_block_frames(&chunk, req.compression, frame_limit, |frame| {
+                send_frame(frame.to_vec())
+            })?;
+            offset = end;
+        }
+        Ok(())
+    })();
+
+    let elapsed = started.elapsed();
+    let (success, error_code) = match &outcome {
+        Ok(()) => (true, None),
+        Err(error) => (false, Some(error.error_code())),
+    };
+    crate::audit::query(
+        "native",
+        user,
+        peer,
+        id,
+        "FetchByLocator",
+        success,
+        error_code,
+        elapsed,
+    );
+    match outcome {
+        Ok(()) => {
+            EXECUTE_QUERY.write(
+                Level::Debug,
+                Some(&id),
+                format_args!(
+                    "FetchByLocator finished: {} (from {peer})",
+                    summary(total_rows, elapsed)
+                ),
+            );
+            let _ = out_tx.blocking_send(stream_end_response());
+            Ok(())
+        }
+        Err(error) => {
+            if client_disconnected {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    error.message().to_owned(),
+                ));
+            }
+            let payload = reject(&error, max_message_size, |line| {
+                EXECUTE_QUERY.write(
+                    Level::Error,
+                    Some(&id),
+                    format_args!(
+                        "{} (from {peer}) (in fetch by locator) (elapsed: {:.3} sec)",
                         OneLine(line),
                         elapsed.as_secs_f64()
                     ),

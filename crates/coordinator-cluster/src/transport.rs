@@ -3,6 +3,11 @@
  * TCP/TLS sockets and the SQL engine crate.
  */
 
+use crate::search_rpc::{
+    FetchByLocatorRequest, FetchByLocatorResponse, SearchScatterBranch, SearchScatterBranchResult,
+    SearchScatterRequest, SearchScatterResponse, SearchTermStatsRequest, SearchTermStatsResponse,
+    ShardSearchScatterFallbackRequest, ShardTermStatsFallbackRequest,
+};
 use crate::topology::{NodeEndpoint, OnNodeError};
 use crate::worker_pool::ClusterWorkerPool;
 use coordinator_catalog::TableDef;
@@ -10,7 +15,10 @@ use coordinator_columns::{Block, BlockSchema, NullKeyPolicy, WireCompression};
 use coordinator_files::DiskSpace;
 use coordinator_plan::{ClusterStats, DagPlanConfig, DistributedDag};
 use coordinator_sql::{BackupDestination, Setting};
-use coordinator_storage::{DistributedTableProvider, ExchangeSource, TableStatsSnapshot};
+use coordinator_storage::{
+    Bm25GlobalStats, Bm25TermStats, DistributedTableProvider, ExchangeSource, RowLocator,
+    TableStatsSnapshot,
+};
 use coordinator_types::{Collation, DataType, Error, ErrorCode, QueryParams, QueryResult};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, mpsc};
@@ -688,6 +696,276 @@ pub trait NodeTransport: Send + Sync + 'static {
     /** Whether this transport implements distributed 2PC transaction RPCs (`REQUEST_TX_*`). */
     fn supports_distributed_tx(&self) -> bool {
         false
+    }
+
+    /**
+     * Whether this transport implements native distributed search RPCs
+     * (`REQUEST_SEARCH_TERM_STATS`, `REQUEST_SEARCH_SCATTER`, `REQUEST_FETCH_BY_LOCATOR`,
+     * `REQUEST_SEARCH_RELEASE_SNAPSHOT`).
+     */
+    fn supports_search_rpc(&self) -> bool {
+        false
+    }
+
+    /** Collect shard-local BM25 corpus statistics (`REQUEST_SEARCH_TERM_STATS`). */
+    fn search_term_stats(
+        &self,
+        _endpoint: &NodeEndpoint,
+        _req: &SearchTermStatsRequest,
+    ) -> Result<SearchTermStatsResponse, Error> {
+        Err(Error::new(
+            ErrorCode::UnsupportedFeature,
+            "distributed search term stats RPC is not supported by this transport",
+        ))
+    }
+
+    /**
+     * Execute one or more Phase-1 distributed search candidate branches against `endpoint`
+     * (`REQUEST_SEARCH_SCATTER`).
+     *
+     * The default implementation falls back to 1-phase `query_stream` execution per branch
+     * with `snapshot_token = 0` and `has_row_locator = false`, keeping legacy unit-test mock
+     * transports compatible out of the box.
+     */
+    fn search_scatter(
+        &self,
+        endpoint: &NodeEndpoint,
+        req: &SearchScatterRequest,
+    ) -> Result<SearchScatterResponse, Error> {
+        let mut branches = Vec::with_capacity(req.branches.len());
+        let mut wire_bytes = 0u64;
+        for branch in &req.branches {
+            let mut stream =
+                self.query_stream(endpoint, &req.database, &branch.sql, &req.settings)?;
+            let columns = stream.columns().to_vec();
+            let types = stream.types().to_vec();
+            let mut blocks = Vec::new();
+            let mut fallback_bytes = 0u64;
+            while let Some(block) = stream.next_block()? {
+                if block.rows() > 0 {
+                    fallback_bytes = fallback_bytes.saturating_add(block.estimated_bytes());
+                    blocks.push(block);
+                }
+            }
+            wire_bytes =
+                wire_bytes.saturating_add(stream.wire_bytes_read().unwrap_or(fallback_bytes));
+            branches.push(SearchScatterBranchResult {
+                branch_id: branch.branch_id,
+                columns,
+                types,
+                has_row_locator: false,
+                blocks,
+            });
+        }
+        Ok(SearchScatterResponse {
+            snapshot_token: 0,
+            branches,
+            wire_bytes,
+        })
+    }
+
+    /**
+     * Materialize deferred heavy payload columns by [`RowLocator`] from a pinned snapshot
+     * lease on `endpoint` (`REQUEST_FETCH_BY_LOCATOR`).
+     */
+    fn fetch_by_locator(
+        &self,
+        _endpoint: &NodeEndpoint,
+        _req: &FetchByLocatorRequest,
+    ) -> Result<FetchByLocatorResponse, Error> {
+        Err(Error::new(
+            ErrorCode::UnsupportedFeature,
+            "distributed search FetchByLocator RPC is not supported by this transport",
+        ))
+    }
+
+    /** Idempotently release a pinned search snapshot lease on `endpoint` (`REQUEST_SEARCH_RELEASE_SNAPSHOT`). */
+    fn release_search_snapshot(
+        &self,
+        _endpoint: &NodeEndpoint,
+        _snapshot_token: u64,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
+
+    /**
+     * Launch concurrent Step-A BM25 term-stats RPCs across shards with automatic replica
+     * failover, returning `(ShardFallbackOutcome, elapsed_ns)` per shard.
+     */
+    fn start_search_term_stats_many(
+        self: Arc<Self>,
+        requests: Vec<ShardTermStatsFallbackRequest>,
+    ) -> Box<dyn PendingBatch<(ShardFallbackOutcome<SearchTermStatsResponse>, u64)>> {
+        let transport = self;
+        ClusterWorkerPool::global().run_batch(requests, move |req| {
+            let t0 = std::time::Instant::now();
+            let mut failed = Vec::new();
+            for (idx, ep) in req.candidates.iter().enumerate() {
+                match transport.search_term_stats(ep, &req.request) {
+                    Ok(resp) => {
+                        let ns = t0.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+                        return (
+                            ShardFallbackOutcome {
+                                result: Ok(Some(resp)),
+                                failed,
+                                answered_index: Some(idx),
+                                answered_id: Some(ep.id.clone()),
+                            },
+                            ns,
+                        );
+                    }
+                    Err(err) if is_missing_object_error(&err) => {
+                        let ns = t0.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+                        return (
+                            ShardFallbackOutcome {
+                                result: Ok(None),
+                                failed,
+                                answered_index: Some(idx),
+                                answered_id: Some(ep.id.clone()),
+                            },
+                            ns,
+                        );
+                    }
+                    Err(err) => {
+                        if !is_transport_error(&err) {
+                            let ns = t0.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+                            return (
+                                ShardFallbackOutcome {
+                                    result: Err(err),
+                                    failed,
+                                    answered_index: Some(idx),
+                                    answered_id: Some(ep.id.clone()),
+                                },
+                                ns,
+                            );
+                        }
+                        transport.on_node_offline(&ep.id);
+                        failed.push((ep.id.clone(), err));
+                    }
+                }
+            }
+            let last_err = failed.last().map(|(_, e)| e.clone()).unwrap_or_else(|| {
+                Error::new(
+                    ErrorCode::IoError,
+                    format!("all members of shard '{}' are unavailable", req.shard_id),
+                )
+            });
+            let ns = t0.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+            (
+                ShardFallbackOutcome {
+                    result: Err(last_err),
+                    failed,
+                    answered_index: None,
+                    answered_id: None,
+                },
+                ns,
+            )
+        })
+    }
+
+    /**
+     * Launch concurrent Phase-1 `REQUEST_SEARCH_SCATTER` RPCs across shards with automatic
+     * replica failover, returning `(ShardFallbackOutcome, elapsed_ns)` per shard.
+     */
+    fn start_search_scatter_many(
+        self: Arc<Self>,
+        requests: Vec<ShardSearchScatterFallbackRequest>,
+    ) -> Box<dyn PendingBatch<(ShardFallbackOutcome<SearchScatterResponse>, u64)>> {
+        let transport = self;
+        ClusterWorkerPool::global().run_batch(requests, move |req| {
+            let t0 = std::time::Instant::now();
+            let mut failed = Vec::new();
+            for (idx, ep) in req.candidates.iter().enumerate() {
+                match transport.search_scatter(ep, &req.request) {
+                    Ok(resp) => {
+                        let ns = t0.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+                        return (
+                            ShardFallbackOutcome {
+                                result: Ok(Some(resp)),
+                                failed,
+                                answered_index: Some(idx),
+                                answered_id: Some(ep.id.clone()),
+                            },
+                            ns,
+                        );
+                    }
+                    Err(err) if is_missing_object_error(&err) => {
+                        let ns = t0.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+                        return (
+                            ShardFallbackOutcome {
+                                result: Ok(None),
+                                failed,
+                                answered_index: Some(idx),
+                                answered_id: Some(ep.id.clone()),
+                            },
+                            ns,
+                        );
+                    }
+                    Err(err) => {
+                        if !is_transport_error(&err) {
+                            let ns = t0.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+                            return (
+                                ShardFallbackOutcome {
+                                    result: Err(err),
+                                    failed,
+                                    answered_index: Some(idx),
+                                    answered_id: Some(ep.id.clone()),
+                                },
+                                ns,
+                            );
+                        }
+                        transport.on_node_offline(&ep.id);
+                        failed.push((ep.id.clone(), err));
+                    }
+                }
+            }
+            let last_err = failed.last().map(|(_, e)| e.clone()).unwrap_or_else(|| {
+                Error::new(
+                    ErrorCode::IoError,
+                    format!("all members of shard '{}' are unavailable", req.shard_id),
+                )
+            });
+            let ns = t0.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+            (
+                ShardFallbackOutcome {
+                    result: Err(last_err),
+                    failed,
+                    answered_index: None,
+                    answered_id: None,
+                },
+                ns,
+            )
+        })
+    }
+
+    /**
+     * Launch concurrent Phase-2 `REQUEST_FETCH_BY_LOCATOR` RPCs strictly targeting the exact
+     * endpoints that issued each `snapshot_token` in Phase 1.
+     */
+    fn start_fetch_by_locator_many(
+        self: Arc<Self>,
+        tasks: Vec<(NodeEndpoint, FetchByLocatorRequest)>,
+    ) -> Box<dyn PendingBatch<(Result<FetchByLocatorResponse, Error>, u64)>> {
+        let transport = self;
+        ClusterWorkerPool::global().run_batch(tasks, move |(ep, req)| {
+            let t0 = std::time::Instant::now();
+            let res = transport.fetch_by_locator(&ep, &req);
+            let ns = t0.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+            (res, ns)
+        })
+    }
+
+    /** Best-effort concurrent `REQUEST_SEARCH_RELEASE_SNAPSHOT` cleanup for unused leases. */
+    fn release_search_snapshot_many(self: Arc<Self>, targets: Vec<(NodeEndpoint, u64)>) {
+        if targets.is_empty() {
+            return;
+        }
+        let transport = self;
+        let _ = ClusterWorkerPool::global()
+            .run_batch(targets, move |(ep, token)| {
+                let _ = transport.release_search_snapshot(&ep, token);
+            })
+            .wait();
     }
 
     /** Prepare shuffle inboxes on `endpoint` (`REQUEST_SHUFFLE_PREPARE`). */
@@ -1592,6 +1870,85 @@ pub trait LocalExecutor {
     /** Read local metadata-only row and byte totals for `db.name` without scanning disk. */
     fn table_stats(&mut self, _db: &str, _name: &str) -> Result<Option<TableStatsSnapshot>, Error> {
         Ok(None)
+    }
+
+    /**
+     * Collect shard-local BM25 corpus statistics `(total_docs, total_field_tokens, df(term))`
+     * for `(column, query)` probes against `db.table`.
+     */
+    fn collect_bm25_term_stats(
+        &mut self,
+        _db: &str,
+        _table: &str,
+        probes: &[(String, String)],
+    ) -> Result<Vec<Option<Bm25TermStats>>, Error> {
+        Ok(vec![None; probes.len()])
+    }
+
+    /**
+     * Execute one or more Phase-1 distributed search candidate branches locally against `db.table`.
+     *
+     * Default implementation runs each branch SQL via `query_local_stream` with
+     * `snapshot_token = 0` and `has_row_locator = false` so existing unit-test mock executors
+     * work seamlessly in 1-phase mode.
+     */
+    #[allow(clippy::too_many_arguments)]
+    fn execute_search_scatter(
+        &mut self,
+        _db: &str,
+        _table: &str,
+        branches: &[SearchScatterBranch],
+        settings: &[Setting],
+        _bm25_global_stats: Option<Arc<Bm25GlobalStats>>,
+        _pin_snapshot: bool,
+        _snapshot_ttl_ms: u64,
+    ) -> Result<SearchScatterResponse, Error> {
+        let mut out_branches = Vec::with_capacity(branches.len());
+        for branch in branches {
+            let mut stream = self.query_local_stream(&branch.sql, settings)?;
+            let columns = stream.columns().to_vec();
+            let types = stream.types().to_vec();
+            let mut blocks = Vec::new();
+            while let Some(block) = stream.next_block()? {
+                if block.rows() > 0 {
+                    blocks.push(block);
+                }
+            }
+            out_branches.push(SearchScatterBranchResult {
+                branch_id: branch.branch_id,
+                columns,
+                types,
+                has_row_locator: false,
+                blocks,
+            });
+        }
+        Ok(SearchScatterResponse {
+            snapshot_token: 0,
+            branches: out_branches,
+            wire_bytes: 0,
+        })
+    }
+
+    /**
+     * Materialize `columns` for `locators` in exact input order from a locally pinned
+     * server-side search snapshot lease identified by `snapshot_token`.
+     */
+    fn fetch_rows_by_locator(
+        &mut self,
+        _snapshot_token: u64,
+        _locators: &[RowLocator],
+        _columns: &[usize],
+        _release_snapshot: bool,
+    ) -> Result<Block, Error> {
+        Err(Error::new(
+            ErrorCode::UnsupportedFeature,
+            "local fetch_rows_by_locator is not supported by this executor",
+        ))
+    }
+
+    /** Idempotently release a locally pinned search snapshot lease. */
+    fn release_search_snapshot(&self, _snapshot_token: u64) -> bool {
+        false
     }
 
     /** Active session-level cluster/shuffle `SET` overrides on this connection. */

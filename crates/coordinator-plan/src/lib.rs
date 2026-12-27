@@ -70,6 +70,7 @@ pub use compile::from::list_cluster_object_keys;
 pub use compile::insert::validate_materialized_view_cycle;
 pub use compile::parallel::{is_parallel_scan_chain, runs_anywhere};
 pub use compile::trigger::validate_trigger;
+pub use compile::vector::{ROW_LOCATOR_COLUMN, attach_row_locator_to_search_plan};
 pub use compile::view::{view_columns, view_columns_with_access, view_columns_with_resources};
 pub use compile::{
     Compiled, Relation, compile_delete, compile_merge, compile_result, compile_select,

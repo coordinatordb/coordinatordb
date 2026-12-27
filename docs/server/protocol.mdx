@@ -1,6 +1,6 @@
 ---
 title: "Native Wire Protocol"
-description: "How CoordinatorDB's binary TCP/TLS protocol (v20) frames messages, authenticates clients, streams results, and returns error codes."
+description: "How CoordinatorDB's binary TCP/TLS protocol (v22) frames messages, authenticates clients, streams results, and returns error codes."
 language: en
 navigation:
   label: "Wire Protocol"
@@ -8,7 +8,7 @@ navigation:
 
 # Native Wire Protocol
 
-`coordinatordb client` and cluster peers connect to `coordinatordb serve` over a binary TCP protocol (`PROTOCOL_VERSION = 20`, default port `24700`). When `<native><tls><enabled>true</enabled></tls></native>` is enabled, the TLS handshake completes before any protocol frames are exchanged.
+`coordinatordb client` and cluster peers connect to `coordinatordb serve` over a binary TCP protocol (`PROTOCOL_VERSION = 22`, default port `24700`). When `<native><tls><enabled>true</enabled></tls></native>` is enabled, the TLS handshake completes before any protocol frames are exchanged.
 
 ## Message Framing
 
@@ -25,7 +25,7 @@ Each message consists of a **4-byte big-endian length** followed by the payload 
 
 ## Handshake (`REQUEST_HELLO`)
 
-1. The client sends `REQUEST_HELLO` (`kind = 2`) with `PROTOCOL_VERSION` (`20`), a flags byte, client metadata (`client_version`, `client_name`, `os_user`, `client_hostname`, `client_agent`, `client_revision`), credentials (username/password, or internal `__node__` secret for cluster peers), and the target database name:
+1. The client sends `REQUEST_HELLO` (`kind = 2`) with `PROTOCOL_VERSION` (`22`), a flags byte, client metadata (`client_version`, `client_name`, `os_user`, `client_hostname`, `client_agent`, `client_revision`), credentials (username/password, or internal `__node__` secret for cluster peers), and the target database name:
    - `0x01` (`HELLO_FLAG_LOCAL_ONLY`): inter-shard query (prevents routing loops).
    - `0x02` (`HELLO_FLAG_REPLICATION`): shard replication stream.
    - `0x04` (`HELLO_FLAG_METASTORE`): Raft metastore RPC (handled on the async I/O runtime without blocking SQL workers).
@@ -35,11 +35,13 @@ Each message consists of a **4-byte big-endian length** followed by the payload 
 
 | Group | Request Kind IDs | Purpose |
 | --- | --- | --- |
-| Queries & Settings | `REQUEST_QUERY` (`0`), `REQUEST_QUERY_SETTINGS` (`3`), `REQUEST_QUERY_STREAM` (`18`), `REQUEST_QUERY_STREAM_SETTINGS` (`19`), `REQUEST_QUERY_PARAMS` (`20`) | Execute SQL (buffered or streamed, with optional settings or bind parameters). |
+| Queries & Settings | `REQUEST_QUERY` (`0`), `REQUEST_QUERY_SETTINGS` (`3`), `REQUEST_QUERY_STREAM` (`18`), `REQUEST_QUERY_STREAM_SETTINGS` (`19`), `REQUEST_QUERY_PARAMS` (`20`) | Execute SQL (buffered or streamed, with optional `UInt64`, `Float64`, or `Text` settings or bind parameters). |
 | Prepared Statements | `REQUEST_PREPARE` (`21`), `REQUEST_EXECUTE` (`22`), `REQUEST_DEALLOCATE` (`23`) | Create, execute, and deallocate session prepared statements. |
 | Streaming Inserts & Import | `REQUEST_INSERT` (`4`), `REQUEST_INSERT_DATA` (`5`), `REQUEST_INSERT_END` (`6`), `REQUEST_IMPORT` (`7`) | Stream formatted `INSERT` chunks and Playground file imports. |
 | Console UX | `REQUEST_COMPLETE` (`1`), `REQUEST_HISTORY_LOAD` (`8`), `REQUEST_HISTORY_APPEND` (`9`) | SQL Tab completion and `system.client_history` persistence. |
 | Cluster & Distributed Queries | `REQUEST_NODE_STATUS` (`10`), `REQUEST_TABLE_STATS` (`24`), `REQUEST_SHUFFLE_{PREPARE,PUSH,EOF,ABORT}` (`25,27,28,30`), `REQUEST_DAG_STAGE_{SCATTER,STREAM}` (`38,39`) | Health probes, table stats, columnar shuffle, and multi-stage distributed execution. |
+| Distributed Hybrid Search | `REQUEST_SEARCH_TERM_STATS` (`52`), `REQUEST_SEARCH_SCATTER` (`53`), `REQUEST_FETCH_BY_LOCATOR` (`54`), `REQUEST_SEARCH_RELEASE_SNAPSHOT` (`55`) | Cluster-wide BM25 IDF collection, Phase-1 multi-branch candidate scatter with snapshot lease pinning, Phase-2 batch locator payload fetch, and idempotent lease release (`HELLO_FLAG_LOCAL_ONLY`). |
+| Online Backup & Restore | `REQUEST_BACKUP_SHARD` (`49`), `REQUEST_RESTORE_SHARD` (`50`), `REQUEST_KILL_BACKUP` (`51`) | Shard-local cluster backup, restore, and cancellation (`HELLO_FLAG_LOCAL_ONLY`). |
 | Replication | `REQUEST_REPL_{HANDSHAKE,ENTRY,CHUNK,COMMIT,BOOTSTRAP_BEGIN,BOOTSTRAP_FILE,BOOTSTRAP_END}` (`11`–`17`), `REQUEST_REPL_BLOB_REF` (`48`) | Replication log streaming, snapshot bootstrap, and zero-copy shared-bucket blob references. |
 | Raft Metastore | `REQUEST_RAFT_{VOTE,PRE_VOTE,APPEND,SNAPSHOT,TRANSFER_LEADER,CLIENT_WRITE,HEARTBEAT}` (`31`–`37`) | Embedded Raft consensus RPCs. |
 | Distributed 2PC | `REQUEST_TX_{BEGIN,QUERY,QUERY_STREAM,INSERT,SAVEPOINT,PREPARE,COMMIT,ABORT}` (`40`–`47`) | Multi-shard ACID transaction coordination. |

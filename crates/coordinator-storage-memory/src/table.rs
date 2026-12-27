@@ -9,12 +9,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use coordinator_catalog::{IndexDef, TableDef};
-use coordinator_columns::ColumnBuffer;
+use coordinator_columns::{Block as ColumnBlock, BlockSchema, Column, ColumnBuffer};
+use coordinator_memory::{MemoryTracker, Reservation};
 use coordinator_storage::{
-    Cancel, EngineState, MaintenanceBudget, MaintenanceTask, MutationBody, NewMutation,
-    OwnedTextScan, OwnedVectorScan, ReadCtx, RowLocator, RowUpdate, ScanCursor, ScanMorsels,
-    ScanRequest, StatsRequest, StorageTable, TableStats, TtlCompilerSlot, VectorScanMorsels,
-    WriteCtx,
+    Bm25TermStats, Cancel, EngineState, MaintenanceBudget, MaintenanceTask, MutationBody,
+    NewMutation, OwnedTextScan, OwnedVectorScan, PinnedTableSnapshot, ReadCtx, RowLocator,
+    RowUpdate, ScanCursor, ScanMorsels, ScanRequest, StatsRequest, StorageTable, TableStats,
+    TtlCompilerSlot, VectorScanMorsels, WriteCtx,
 };
 use coordinator_types::{CastMode, Caster, DataType, Error, ErrorCode, Result, Row, Value};
 use roaring::RoaringTreemap;
@@ -570,6 +571,144 @@ impl MemoryTable {
     }
 }
 
+/**
+ * Read-only pinned `Memory` table snapshot retained across Phase 1 and Phase 2 of distributed
+ * two-phase search.
+ *
+ * Holds an immutable `Arc<Version>` directly without acquiring [`LocatorScanPin`], so
+ * background compaction is never blocked while every Phase-1 `(block_id, row)` [`RowLocator`]
+ * continues to resolve to the exact same physical row.
+ */
+struct MemoryPinnedSnapshot {
+    table_id: u128,
+    table_def: TableDef,
+    _version: Arc<Version>,
+    blocks_by_id: HashMap<u64, BlockRef>,
+}
+
+impl PinnedTableSnapshot for MemoryPinnedSnapshot {
+    fn table_id(&self) -> u128 {
+        self.table_id
+    }
+
+    fn table_def(&self) -> &TableDef {
+        &self.table_def
+    }
+
+    fn fetch_by_locators(
+        &self,
+        locators: &[RowLocator],
+        columns: &[usize],
+        memory: &MemoryTracker,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<ColumnBlock> {
+        let mut col_types = Vec::with_capacity(columns.len());
+        for &col_idx in columns {
+            let col_def = self.table_def.columns.get(col_idx).ok_or_else(|| {
+                Error::internal(format!(
+                    "column index {col_idx} out of bounds for table {}",
+                    self.table_def.name
+                ))
+            })?;
+            col_types.push(col_def.data_type.clone());
+        }
+        let schema = Arc::new(BlockSchema::new(col_types));
+        if locators.is_empty() {
+            let empty_cols = schema
+                .types()
+                .iter()
+                .map(|ty| Some(Column::new(Arc::new(ColumnBuffer::new(ty)))))
+                .collect();
+            return ColumnBlock::new(schema, empty_cols, 0);
+        }
+        if columns.is_empty() {
+            return ColumnBlock::new(schema, Vec::new(), locators.len());
+        }
+        check()?;
+
+        let mut buffers: Vec<ColumnBuffer> = schema.types().iter().map(ColumnBuffer::new).collect();
+        for buf in &mut buffers {
+            buf.reserve(locators.len());
+        }
+        let mut held = Reservation::new(memory);
+        let mut sources_by_block: HashMap<u64, Vec<Option<ColumnSource>>> = HashMap::new();
+
+        for (i, loc) in locators.iter().enumerate() {
+            if i & 255 == 0 {
+                check()?;
+                let bytes: u64 = buffers.iter().map(ColumnBuffer::allocated_bytes).sum();
+                held.grow(bytes.saturating_sub(held.bytes()))?;
+            }
+            let Some(block_ref) = self.blocks_by_id.get(&loc.container) else {
+                return Err(Error::internal(format!(
+                    "row locator block {} not found in pinned Memory snapshot",
+                    loc.container
+                )));
+            };
+            if loc.row >= block_ref.block.rows {
+                return Err(Error::internal(format!(
+                    "row locator ({}, {}) out of bounds in pinned Memory snapshot",
+                    loc.container, loc.row
+                )));
+            }
+            if block_ref
+                .removed
+                .as_deref()
+                .is_some_and(|mask| mask.contains(loc.row))
+            {
+                return Err(Error::internal(format!(
+                    "row locator ({}, {}) references a deleted row in pinned Memory snapshot",
+                    loc.container, loc.row
+                )));
+            }
+            let sources = match sources_by_block.entry(loc.container) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let mut mapped = Vec::with_capacity(columns.len());
+                    for &col_idx in columns {
+                        let col_def = &self.table_def.columns[col_idx];
+                        if col_def.is_virtual_generated() {
+                            mapped.push(None);
+                        } else {
+                            mapped.push(Some(ColumnSource::of(
+                                &block_ref.block.schema,
+                                &col_def.name,
+                                &col_def.data_type,
+                            )?));
+                        }
+                    }
+                    entry.insert(mapped)
+                }
+            };
+            let row_idx = loc.row as usize;
+            for ((out_col, source_opt), &table_col) in
+                sources.iter().enumerate().zip(columns.iter())
+            {
+                match source_opt {
+                    Some(ColumnSource::Stored { index, cast: None }) => {
+                        buffers[out_col].push_from(&block_ref.block.columns[*index], row_idx)?;
+                    }
+                    Some(other) => {
+                        buffers[out_col].push(other.value(&block_ref.block.columns, row_idx)?)?;
+                    }
+                    None => {
+                        buffers[out_col]
+                            .push(self.table_def.columns[table_col].data_type.default_value())?;
+                    }
+                }
+            }
+        }
+        let bytes: u64 = buffers.iter().map(ColumnBuffer::allocated_bytes).sum();
+        held.grow(bytes.saturating_sub(held.bytes()))?;
+
+        let values = buffers
+            .into_iter()
+            .map(|buf| Some(Column::new(Arc::new(buf))))
+            .collect();
+        Ok(ColumnBlock::new(schema, values, locators.len())?.with_reservation(held))
+    }
+}
+
 impl StorageTable for MemoryTable {
     fn def(&self) -> &TableDef {
         &self.def
@@ -676,16 +815,47 @@ impl StorageTable for MemoryTable {
                 self.table.search_cache(),
                 self.version(),
                 self.all_read_columns(),
-                OwnedTextScan {
-                    index: probe.index,
-                    query: probe.query.to_owned(),
-                    candidates: probe.candidates,
-                },
+                OwnedTextScan::from_borrowed(probe),
                 req.metrics.cloned(),
             )?;
             return Ok(morsels.map(|m| Arc::new(m) as Arc<dyn VectorScanMorsels>));
         }
         Ok(None)
+    }
+
+    fn bm25_term_stats(
+        &self,
+        ctx: ReadCtx<'_>,
+        index: u128,
+        query: &str,
+    ) -> Result<Option<Bm25TermStats>> {
+        let version = self.version();
+        crate::search::collect_bm25_term_stats(
+            ctx.files(),
+            &self.def,
+            self.table.search_cache(),
+            &version,
+            index,
+            query,
+        )
+    }
+
+    fn pin_search_snapshot(
+        &self,
+        _ctx: ReadCtx<'_>,
+    ) -> Result<Option<Arc<dyn PinnedTableSnapshot>>> {
+        let version = self.version();
+        let blocks_by_id = version
+            .blocks
+            .iter()
+            .map(|block_ref| (block_ref.id(), block_ref.clone()))
+            .collect();
+        Ok(Some(Arc::new(MemoryPinnedSnapshot {
+            table_id: self.def.storage.table_id,
+            table_def: self.def.clone(),
+            _version: version,
+            blocks_by_id,
+        })))
     }
 
     /**

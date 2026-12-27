@@ -12,13 +12,67 @@ In a multi-shard cluster, standard SQL statements against user tables execute ac
 
 ## Execution Strategies
 
-CoordinatorDB selects one of three execution modes per query:
+CoordinatorDB selects one of four execution modes per query:
 
-1. **Direct shard scatter**: filters, `bm25()` full-text search, `ORDER BY ... LIMIT`, `DISTINCT`, `UNION ALL`, and simple `GROUP BY` (`count`, `sum`, `min`, `max`, `avg`) execute directly on each shard and merge as a stream. Reaching `LIMIT` cancels remaining shard streams early.
-2. **Multi-stage distributed execution**: joins (including multi-table `JOIN` and `ASOF JOIN`), views, CTEs, subqueries (`IN`, `EXISTS`, scalar), `GROUP BY` with `ROLLUP`/`CUBE`/`WITH TOTALS`/`COUNT(DISTINCT)`, window functions with `QUALIFY`, `DISTINCT ON`, `LIMIT BY`, `INTERSECT`/`EXCEPT`, and `WITH FILL` execute as parallel stages across shards:
+1. **Distributed search**: single-table vector Top-K (`l2_distance`, `cosine_distance`, `dot_product`, QBit `*_transposed`), full-text `bm25()` Top-K, scalar weighted hybrid queries, and multi-branch CTE hybrid search with `rrf_score()` run through a specialized search pipeline with global RRF ranking, optional cluster-wide BM25 IDF (`bm25_global_idf`), and two-phase late payload fetching (`distributed_search_two_phase`).
+2. **Direct shard scatter**: filters, `ORDER BY ... LIMIT`, `DISTINCT`, `UNION ALL`, and simple `GROUP BY` (`count`, `sum`, `min`, `max`, `avg`) execute directly on each shard and merge as a stream. Reaching `LIMIT` cancels remaining shard streams early.
+3. **Multi-stage distributed execution**: joins (including multi-table `JOIN` and `ASOF JOIN`), views, CTEs, subqueries (`IN`, `EXISTS`, scalar), `GROUP BY` with `ROLLUP`/`CUBE`/`WITH TOTALS`/`COUNT(DISTINCT)`, window functions with `QUALIFY`, `DISTINCT ON`, `LIMIT BY`, `INTERSECT`/`EXCEPT`, and `WITH FILL` execute as parallel stages across shards:
    - Join inputs at or below `shuffle_broadcast_threshold_bytes` are **broadcast** so larger inputs stay local.
    - Larger inputs are **hash-partitioned** directly between shards as compressed columnar blocks, spilling to disk when an exchange inbox exceeds `<shuffle_buffer_bytes>`.
-3. **Coordinator fallback**: when `distributed_execution_mode = 'coordinator'` (or when a table exists only on a subset of nodes), the connected node streams matching rows from each shard directly.
+4. **Coordinator fallback**: when `distributed_execution_mode = 'coordinator'` (or when a table exists only on a subset of nodes), the connected node streams matching rows from each shard directly.
+
+## Distributed Vector, Full-Text, and Hybrid Search
+
+Distributed search works across `VectorStore`, `MergeColumns`, and `Memory` tables using standard SQL — you write the exact same `ORDER BY cosine_distance(...) LIMIT K`, `ORDER BY bm25(...) DESC LIMIT K`, or CTE `rrf_score(...)` query that you run on a single node.
+
+- **Exact global RRF ranking**: for multi-branch hybrid queries (for example, BM25 + dense vector, or multi-vector + BM25), shards return raw candidate scores rather than local `row_number()` ranks. The coordinator merges each branch globally across all shards, assigns true global 1-based ranks, and sums `rrf_score(rank, k)` so a weak top match on a small shard never outranks stronger matches on larger shards.
+- **Cluster-wide BM25 IDF (`bm25_global_idf`)**: by default (`0`), each shard scores `bm25()` using its local corpus statistics with zero extra network round trips. When terms are skewed across shards and you want scores identical to a single-node table, set `bm25_global_idf = 1`. CoordinatorDB first collects lightweight `(total_docs, total_field_tokens, df)` term counts across shards (with replica failover) and injects the merged global statistics into every shard before Phase 1 scoring.
+- **Candidate oversampling (`distributed_search_oversample`)**: multiplies each branch's per-shard candidate limit (default `2`, range `1`–`64`) before coordinator merging to protect recall on approximate HNSW indexes and skewed shards. Session search settings (`hnsw_candidate_list_size_for_search`, `vector_search_index_fetch_multiplier`, `max_limit_for_vector_search_queries`, `vector_search_filter_strategy`) are forwarded to every shard automatically.
+- **Two-phase late payload materialization (`distributed_search_two_phase`)**: enabled by default (`1`) when a multi-shard query selects heavy columns (`String`, `Array`, `JSON`, `Map`, `Tuple`, `Variant`, `Dynamic`, `QBit`, `Geo`, `FixedString` larger than 64 bytes, or 8+ non-key columns) with `LIMIT + OFFSET <= 10,000`:
+  1. **Phase 1** pins a bounded read-only snapshot lease on each shard (up to 256 active leases per node, TTL 1–30 seconds) and sends back only compact keys, scores, and row locators.
+  2. **Phase 2** batch-fetches the heavy payload columns strictly from the winning shards for the final `LIMIT` rows, then releases all snapshot leases immediately.
+  3. If a lease expires or is evicted under load (`SEARCH_SNAPSHOT_EXPIRED`, code `5014`) or a winning node fails before Phase 2 completes, CoordinatorDB transparently retries the query once in single-phase mode so the client still receives a complete result.
+
+```sql
+WITH
+    text_hits AS (
+        SELECT id, bm25(body, 'columnar vector') AS relevance
+        FROM docs
+        ORDER BY relevance DESC
+        LIMIT 50
+    ),
+    text_ranked AS (
+        SELECT id, row_number() OVER (ORDER BY relevance DESC, id ASC) AS rnk
+        FROM text_hits
+    ),
+    vec_hits AS (
+        SELECT id, cosine_distance(embedding, [0.5, 0.7, 0.0]) AS dist
+        FROM docs
+        ORDER BY dist ASC
+        LIMIT 50
+    ),
+    vec_ranked AS (
+        SELECT id, row_number() OVER (ORDER BY dist ASC, id ASC) AS rnk
+        FROM vec_hits
+    ),
+    ranked AS (
+        SELECT id, rnk FROM text_ranked
+        UNION ALL
+        SELECT id, rnk FROM vec_ranked
+    )
+SELECT d.id, d.title, d.body, sum(rrf_score(r.rnk, 60)) AS score
+FROM ranked AS r
+JOIN docs AS d ON d.id = r.id
+GROUP BY d.id, d.title, d.body
+ORDER BY score DESC, d.id ASC
+LIMIT 10
+SETTINGS
+    bm25_global_idf = 1,
+    distributed_search_oversample = 2,
+    distributed_search_two_phase = 1;
+```
+
+Queries outside the specialized search shapes (such as joins with another table, `DISTINCT`, or unbounded `LIMIT`) fall back safely to multi-stage distributed execution while still pushing local search Top-K scans down to shards.
 
 ## Inspecting Distributed Plans
 
@@ -51,3 +105,6 @@ Set per session with `SET` or per query with `SETTINGS` (see [Configuration](../
 | `distributed_group_by_mode` | enum | `'auto'` | Distributed `GROUP BY` strategy: `'auto'`, `'shuffle'` (hash-partitioned), `'scatter'` (partial shard aggregation), or `'coordinator'`. |
 | `cluster_compression` | enum | `'lz4'` | Overrides `<cluster><defaults><compression>` for inter-shard blocks: `'lz4'`, `'zstd'`, or `'none'`. |
 | `shuffle_broadcast_threshold_bytes` | integer (`>= 0`) | `16777216` (16 MiB) | Overrides `<cluster><defaults><shuffle_broadcast_threshold_bytes>`. Join inputs at or below this size are broadcast; `0` disables broadcast selection. |
+| `distributed_search_oversample` | integer (`1`–`64`) | `2` | Per-shard candidate limit multiplier for distributed ANN and hybrid RRF search. Higher values fetch more candidates per shard before global merging. |
+| `bm25_global_idf` | bool (`0` / `1`) | `0` | Collect cluster-wide BM25 `(total_docs, total_field_tokens, df)` statistics across shards before scoring (`0` scores locally with zero extra round trips). |
+| `distributed_search_two_phase` | bool (`0` / `1`) | `1` | Defer fetching heavy payload columns until Phase 2 for final `LIMIT` winners using pinned snapshot leases (`0` always fetches full rows in Phase 1). |

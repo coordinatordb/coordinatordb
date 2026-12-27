@@ -6,6 +6,7 @@ pub mod metrics;
 mod mutation;
 mod registry;
 pub mod runtime_filter;
+pub mod search;
 mod session;
 mod set;
 mod skipping;
@@ -38,6 +39,11 @@ pub use registry::EngineRegistry;
 pub use runtime_filter::{
     DEFAULT_RUNTIME_FILTER_MAX_BYTES, MinMaxEnvelope, RuntimeFilter, RuntimeFilterBuilder,
     RuntimeFilterData, RuntimeFilterState, SMALL_SET_MAX_KEYS, SmallKeySet, SplitBlockBloom,
+};
+pub use search::{
+    Bm25GlobalStats, Bm25TermStats, DEFAULT_SEARCH_SNAPSHOT_TTL, MAX_ACTIVE_SEARCH_SNAPSHOTS,
+    MAX_SEARCH_SNAPSHOT_TTL, MIN_SEARCH_SNAPSHOT_TTL, PinnedTableSnapshot,
+    SearchSnapshotLeaseRegistry, clamp_search_snapshot_ttl,
 };
 pub use session::StorageSession;
 pub use set::{StorageSet, StorageTarget, StorageView};

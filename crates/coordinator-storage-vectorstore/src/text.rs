@@ -8,7 +8,7 @@
  */
 
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::io::{self, Write};
 use std::ops::Range;
 use std::path::Path;
@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use coordinator_files::{FileStore, StoreFile};
+use coordinator_storage::Bm25TermStats;
 use coordinator_types::{Error, ErrorCode, Result, Row, TextIndexDef, Value};
 use roaring::RoaringBitmap;
 use tantivy::collector::{Collector, SegmentCollector, TopDocs};
@@ -23,7 +24,10 @@ use tantivy::directory::error::{DeleteError, OpenReadError, OpenWriteError};
 use tantivy::directory::{
     Directory, FileHandle, OwnedBytes, TerminatingWrite, WatchCallback, WatchHandle, WritePtr,
 };
-use tantivy::query::{Bm25Weight, BooleanQuery, EnableScoring, PhraseQuery, Query, QueryParser};
+use tantivy::query::{
+    Bm25StatisticsProvider, Bm25Weight, BooleanQuery, EnableScoring, PhraseQuery, Query,
+    QueryParser,
+};
 use tantivy::schema::{
     FAST, Field, IndexRecordOption, Schema, Term, TextFieldIndexing, TextOptions,
 };
@@ -349,6 +353,36 @@ impl Directory for FileStoreDirectory {
     }
 }
 
+/**
+ * Adapter injecting aggregated multi-segment or cluster-wide [`Bm25TermStats`] into Tantivy's
+ * native BM25 scorer and Block-Max WAND upper bounds.
+ *
+ * Clamps `total_num_tokens >= 1` and `doc_freq <= total_docs` so Tantivy's IDF arithmetic
+ * never panics or divides by zero.
+ */
+struct GlobalBm25StatsProvider<'a> {
+    stats: &'a Bm25TermStats,
+}
+
+impl Bm25StatisticsProvider for GlobalBm25StatsProvider<'_> {
+    fn total_num_tokens(&self, _field: Field) -> tantivy::Result<u64> {
+        Ok(self.stats.total_field_tokens.max(1))
+    }
+
+    fn total_num_docs(&self) -> tantivy::Result<u64> {
+        Ok(self.stats.total_docs)
+    }
+
+    fn doc_freq(&self, term: &Term) -> tantivy::Result<u64> {
+        let df = term
+            .value()
+            .as_str()
+            .and_then(|text| self.stats.term_doc_freqs.get(text).copied())
+            .unwrap_or(0);
+        Ok(df.min(self.stats.total_docs))
+    }
+}
+
 /** Opened disk-backed Tantivy BM25 index for one segment. */
 pub struct SegmentTextIndex {
     pub def: TextIndexDef,
@@ -496,9 +530,63 @@ impl SegmentTextIndex {
     }
 
     /**
+     * Extract lightweight corpus-level BM25 term statistics `(total_docs, total_field_tokens,
+     * df(term))` for `query_str` using only segment metadata and `.term` dictionary lookups
+     * (zero posting list scans).
+     *
+     * # Errors
+     *
+     * Returns [`ErrorCode::InvalidArgument`] if `query_str` cannot be parsed, or
+     * [`ErrorCode::IoError`] if segment metadata cannot be read.
+     */
+    pub fn term_stats(&self, query_str: &str) -> Result<Bm25TermStats> {
+        let parser = QueryParser::for_index(&self.index, vec![self.text_field]);
+        let query = parser.parse_query(query_str).map_err(|e| {
+            Error::new(
+                ErrorCode::InvalidArgument,
+                format!("invalid full_text query '{query_str}': {e}"),
+            )
+        })?;
+        let searcher = self.reader.searcher();
+        let total_docs = searcher
+            .total_num_docs()
+            .map_err(|e| Error::io(format!("full_text total_num_docs failed: {e}")))?;
+        let total_field_tokens = searcher
+            .total_num_tokens(self.text_field)
+            .map_err(|e| Error::io(format!("full_text total_num_tokens failed: {e}")))?;
+        let mut terms = Vec::new();
+        query.query_terms(&mut |term: &Term, _| {
+            if term.field() == self.text_field {
+                terms.push(term.clone());
+            }
+        });
+        let mut stats = Bm25TermStats {
+            total_docs,
+            total_field_tokens,
+            term_doc_freqs: BTreeMap::new(),
+        };
+        for term in terms {
+            if let Some(text) = term.value().as_str()
+                && !stats.term_doc_freqs.contains_key(text)
+            {
+                let df = searcher
+                    .doc_freq(&term)
+                    .map_err(|e| Error::io(format!("full_text doc_freq failed: {e}")))?;
+                stats
+                    .term_doc_freqs
+                    .insert(text.to_owned(), df.min(total_docs));
+            }
+        }
+        Ok(stats)
+    }
+
+    /**
      * Search top-`limit` documents matching `query_str` while filtering inline against
-     * `tombstones` and optional `allowed` RoaringBitmap. Returns `(doc_id, bm25_score)`
-     * sorted descending by score.
+     * `tombstones` and optional `allowed` RoaringBitmap.
+     *
+     * When `global_stats` is `Some`, scores every candidate using the supplied multi-segment or
+     * cluster-wide BM25 corpus statistics via Tantivy's [`Bm25StatisticsProvider`]. Returns
+     * `(doc_id, bm25_score)` sorted descending by score.
      */
     pub fn search(
         &self,
@@ -506,6 +594,7 @@ impl SegmentTextIndex {
         limit: usize,
         tombstones: &RoaringBitmap,
         allowed: Option<&RoaringBitmap>,
+        global_stats: Option<&Bm25TermStats>,
     ) -> Result<Vec<(u32, f64)>> {
         if limit == 0 || query_str.trim().is_empty() {
             return Ok(Vec::new());
@@ -513,6 +602,9 @@ impl SegmentTextIndex {
         if let Some(bm) = allowed
             && bm.is_empty()
         {
+            return Ok(Vec::new());
+        }
+        if global_stats.is_some_and(|stats| stats.total_docs == 0) {
             return Ok(Vec::new());
         }
         let parser = QueryParser::for_index(&self.index, vec![self.text_field]);
@@ -523,6 +615,19 @@ impl SegmentTextIndex {
             )
         })?;
         let searcher = self.reader.searcher();
+        if global_stats.is_none()
+            && searcher
+                .total_num_docs()
+                .map_err(|e| Error::io(format!("full_text total_num_docs failed: {e}")))?
+                == 0
+        {
+            return Ok(Vec::new());
+        }
+        let global_provider = global_stats.map(|stats| GlobalBm25StatsProvider { stats });
+        let stats_provider: &dyn Bm25StatisticsProvider = match &global_provider {
+            Some(provider) => provider,
+            None => &searcher,
+        };
         // Exact Block-Max WAND pruning for pure contiguous phrase queries (`"t1 t2 ..."`):
         // Because `phrase_tf(doc) <= tf(t_i, doc)` for every constituent term `t_i`, the
         // rarest term's 128-doc `BlockSegmentPostings::block_max_score` under the exact
@@ -532,6 +637,7 @@ impl SegmentTextIndex {
         if let Some(phrase_terms) = extract_pure_phrase_terms(query.as_ref(), query_str) {
             return self.search_phrase_wand(
                 &searcher,
+                stats_provider,
                 query.as_ref(),
                 &phrase_terms,
                 limit,
@@ -542,7 +648,11 @@ impl SegmentTextIndex {
         let mut hits: Vec<(u32, f64)> = if allowed.is_none() && tombstones.is_empty() {
             // Unfiltered fast path: use Tantivy's built-in TopDocs (Block-Max WAND early termination).
             let top_docs = searcher
-                .search(&query, &TopDocs::with_limit(limit).order_by_score())
+                .search_with_statistics_provider(
+                    query.as_ref(),
+                    &TopDocs::with_limit(limit).order_by_score(),
+                    stats_provider,
+                )
                 .map_err(|e| Error::io(format!("full_text search failed: {e}")))?;
             let mut out = Vec::with_capacity(top_docs.len());
             for (score, addr) in top_docs {
@@ -565,7 +675,14 @@ impl SegmentTextIndex {
         {
             // Selective filtered BM25 fast path: drive Tantivy skip-lists via `scorer.seek`
             // directly to allowed `doc_id`s instead of scanning all matching postings!
-            self.search_filtered_seek(&searcher, query.as_ref(), limit, tombstones, bm)?
+            self.search_filtered_seek(
+                &searcher,
+                stats_provider,
+                query.as_ref(),
+                limit,
+                tombstones,
+                bm,
+            )?
         } else {
             let collector = FilteredTopK {
                 limit,
@@ -574,7 +691,7 @@ impl SegmentTextIndex {
                 allowed: allowed.map(|bm| Arc::new(bm.clone())),
             };
             searcher
-                .search(&query, &collector)
+                .search_with_statistics_provider(query.as_ref(), &collector, stats_provider)
                 .map_err(|e| Error::io(format!("full_text search failed: {e}")))?
         };
         let _ = self.def;
@@ -607,6 +724,7 @@ impl SegmentTextIndex {
     fn search_filtered_seek(
         &self,
         searcher: &tantivy::Searcher,
+        stats_provider: &dyn Bm25StatisticsProvider,
         query: &dyn Query,
         limit: usize,
         tombstones: &RoaringBitmap,
@@ -620,7 +738,10 @@ impl SegmentTextIndex {
             return Ok(Vec::new());
         }
         let weight = query
-            .weight(EnableScoring::enabled_from_searcher(searcher))
+            .weight(EnableScoring::enabled_from_statistics_provider(
+                stats_provider,
+                searcher,
+            ))
             .map_err(|e| Error::io(format!("full_text weight failed: {e}")))?;
         let mut scorer = weight
             .scorer(seg, 1.0)
@@ -694,19 +815,24 @@ impl SegmentTextIndex {
     }
 
     /** Exact Block-Max WAND execution for pure `PhraseQuery` (`slop == 0`). */
+    #[allow(clippy::too_many_arguments)]
     fn search_phrase_wand(
         &self,
         searcher: &tantivy::Searcher,
+        stats_provider: &dyn Bm25StatisticsProvider,
         query: &dyn Query,
         phrase_terms: &[Term],
         limit: usize,
         tombstones: &RoaringBitmap,
         allowed: Option<&RoaringBitmap>,
     ) -> Result<Vec<(u32, f64)>> {
-        let bm25_weight = Bm25Weight::for_terms(searcher, phrase_terms)
+        let bm25_weight = Bm25Weight::for_terms(stats_provider, phrase_terms)
             .map_err(|e| Error::io(format!("full_text bm25 weight failed: {e}")))?;
         let weight = query
-            .weight(EnableScoring::enabled_from_searcher(searcher))
+            .weight(EnableScoring::enabled_from_statistics_provider(
+                stats_provider,
+                searcher,
+            ))
             .map_err(|e| Error::io(format!("full_text phrase weight failed: {e}")))?;
         let monotonic = searcher.segment_readers().len() == 1 && self.is_monotonic_rows(searcher);
         let mut heap: BinaryHeap<MinScoreHit> = BinaryHeap::with_capacity(limit + 1);

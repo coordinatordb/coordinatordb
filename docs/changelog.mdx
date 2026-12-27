@@ -15,11 +15,26 @@ navigation:
 
 All notable changes to CoordinatorDB are documented on this page. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). See [Installation](./get-started/installation.mdx) to download or update `coordinatordb`.
 
-<Update label="December 27, 2026" description="v0.1.41" tags={["CLI", "Operations"]}>
-  ## CLI `-h`/`-p` Host and Port Flags
+<Update label="December 27, 2026" description="v0.1.41" tags={["Search", "Cluster", "SQL", "CLI", "Operations"]}>
+  ## Distributed Hybrid Search and CLI `-h`/`-p` Host and Port Flags
 
   ### Added
 
+  - **Distributed hybrid search across shards (see [Distributed Queries](./cluster/distributed-queries.mdx) and [Hybrid Search Guide](./guides/vector-search/hybrid-search.mdx)):**
+    - Added dedicated multi-shard search execution across `VectorStore`, `MergeColumns`, and `Memory` tables with replica failover and memory-tracked coordinator fusion for:
+      - Single-table vector Top-K (`l2_distance`, `cosine_distance`, `dot_product`, and QBit `*_transposed`)
+      - Single-table full-text BM25 Top-K (`bm25(...)`)
+      - Multi-branch CTE hybrid search with exact global 1-based Reciprocal Rank Fusion (`rrf_score(...)`) computed on the coordinator
+      - Scalar weighted hybrid expressions combining `bm25(...)` and vector distance functions
+    - Added optional two-step cluster-wide BM25 IDF and average document length aggregation (`bm25_global_idf = 1`, zero overhead when off) so distributed BM25 scores match single-node scoring even across skewed shards
+    - Added two-phase late payload materialization (`distributed_search_two_phase = 1`) that transfers compact keys, scores, and row locators in Phase 1 while pinning bounded server-side snapshot leases and batch-fetches heavy columns only for final `LIMIT` winners in Phase 2, with automatic transparent single-phase fallback if a lease expires or a node fails
+    - Added three query settings and forwarded all session search settings (`hnsw_candidate_list_size_for_search`, `vector_search_index_fetch_multiplier`, `max_limit_for_vector_search_queries`, `vector_search_filter_strategy`) across shards:
+      - `distributed_search_oversample` (integer `1`–`64`, default `2`)
+      - `bm25_global_idf` (boolean `0`/`1`, default `0`)
+      - `distributed_search_two_phase` (boolean `0`/`1`, default `1`)
+    - Extended native wire protocol to `v22` with `Float64` wire settings and four inter-shard search RPCs (`REQUEST_SEARCH_TERM_STATS`, `REQUEST_SEARCH_SCATTER`, `REQUEST_FETCH_BY_LOCATOR`, `REQUEST_SEARCH_RELEASE_SNAPSHOT`)
+    - Extended distributed `EXPLAIN` and `EXPLAIN ANALYZE` (`TREE`, `TEXT`, and `JSON`) with distributed search plans and runtime telemetry (`search_candidates`, `search_stage_ms`, `two_phase_fetch`, `two_phase_fallback`, `bm25_global_idf`, `oversample`)
+    - Added error code `SEARCH_SNAPSHOT_EXPIRED` (`5014`)
   - **Host and port CLI flags (see [CLI Arguments](./clients/cli/arguments.mdx)):**
     - Added `-h` / `--host HOST` and `-p` / `--port PORT` across server, probe, and client commands:
       - `coordinatordb serve` and `coordinatordb start` (override `<native><host>` and/or `<native><port>` independently while preserving the other field from `config.xml`; port `0` selects an ephemeral port; mutually exclusive with `--addr`)
@@ -30,6 +45,12 @@ All notable changes to CoordinatorDB are documented on this page. The format is 
 
   - **CLI help flag:**
     - Moved the short help flag from `-h` to `-?` (`--help` and running `coordinatordb` with no arguments are unchanged) so `-h` is reserved for `--host`
+
+  ### Fixed
+
+  - **Multi-segment local BM25 consistency and fallback DAG search pushdown:**
+    - Aggregated local BM25 corpus statistics across all active segments of a `VectorStore` snapshot so single-node multi-segment scores stay consistent
+    - Preserved shard-local `Limit -> Sort -> SortingKeyScan` pushdown for non-root vector, full-text, and QBit subplans inside multi-stage distributed DAG queries
 </Update>
 
 <Update label="December 27, 2026" description="v0.1.40" tags={["Security", "Cluster", "Operations"]}>

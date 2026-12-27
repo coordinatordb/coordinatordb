@@ -105,6 +105,26 @@ DESCRIPTION
               keeps its fixed candidate limit and can return fewer rows.
               EXPLAIN reports the chosen strategy, estimate, and search rounds.
 
+       distributed_search_oversample (default 2)
+              Multiplier applied to per-shard candidate limits during
+              distributed ANN and hybrid RRF search (integer from 1 to 64).
+              Higher values fetch more candidates per shard before global
+              merging, trading extra work for higher recall on skewed shards.
+
+       bm25_global_idf (default 0)
+              Enable two-step cluster-wide BM25 IDF and average document length
+              collection across shards before scoring full-text queries. At the
+              default (0), shards score locally with zero extra round trips.
+              Boolean values take 0 or 1.
+
+       distributed_search_two_phase (default 1)
+              Enable two-phase late payload materialization for distributed
+              search queries that project heavy columns (such as String or
+              Array). Phase 1 transfers compact keys, scores, and row locators;
+              Phase 2 fetches payload columns only for final LIMIT winners,
+              falling back automatically to one-phase execution if a snapshot
+              lease expires. Boolean values take 0 or 1.
+
        system_events_show_zero_values (default 0)
               Include both local and remote rows of every registered code in
               system.errors, even when their counters are zero. At the default

@@ -27,8 +27,9 @@ pub use runner::StreamingExecutor;
 pub use runtime::{Runtime, RuntimeFilterRegistry};
 pub use settings::{
     DEFAULT_ASYNC_INSERT_BUSY_TIMEOUT_MS, DEFAULT_ASYNC_INSERT_MAX_DATA_SIZE,
-    DEFAULT_ASYNC_INSERT_STALE_TIMEOUT_MS, DEFAULT_MERGE_MIN_ROWS_PER_TASK,
-    DEFAULT_WAIT_FOR_ASYNC_INSERT_TIMEOUT, QuerySettings, VectorFilterStrategy,
+    DEFAULT_ASYNC_INSERT_STALE_TIMEOUT_MS, DEFAULT_DISTRIBUTED_SEARCH_OVERSAMPLE,
+    DEFAULT_MERGE_MIN_ROWS_PER_TASK, DEFAULT_WAIT_FOR_ASYNC_INSERT_TIMEOUT,
+    MAX_DISTRIBUTED_SEARCH_OVERSAMPLE, QuerySettings, VectorFilterStrategy,
 };
 pub use spill::{SpillBytesSnapshot, spill_bytes_snapshot};
 

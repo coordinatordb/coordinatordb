@@ -4,6 +4,36 @@
 
 ### Added
 
+- **Distributed hybrid search across shards (`coordinator-types`, `coordinator-storage`, `coordinator-storage-vectorstore`, `coordinator-storage-mergecolumns`, `coordinator-storage-memory`, `coordinator-plan`, `coordinator-exec`, `coordinator-engine`, `coordinator`, `coordinator-cluster`, `coordinator-cli`):**
+  - Added dedicated cluster search routing (`RoutePlan::SelectSearch` and `RoutePlan::ExplainSearchDistributed`) with explicit `DistributedSearchState` execution across `VectorStore`, `MergeColumns`, and `Memory` shards for:
+    - Single-table vector Top-K (`l2_distance`, `cosine_distance`, `dot_product`, and QBit `*_transposed` functions with `PREWHERE`/`WHERE`, `OFFSET`, and tie-breakers)
+    - Single-table full-text BM25 Top-K (`bm25(...)`)
+    - Multi-branch CTE hybrid search with mathematically exact global 1-based Reciprocal Rank Fusion (`rrf_score(...)`, custom `rank_constant`, optional branch weights, and 2+ signal branches) computed on the coordinator rather than using skewed per-shard local ranks
+    - Scalar weighted hybrid scoring expressions combining `bm25(...)` and vector distance functions
+    - Automatic safe fallback to standard scatter-merge or multi-stage distributed DAG execution for unsupported query shapes
+  - Added optional two-step cluster-wide BM25 IDF and average document length aggregation (`bm25_global_idf = 1`) with zero overhead at the default (`0`):
+    - Engine-neutral `Bm25TermStats` and `Bm25GlobalStats` contracts plus `StorageTable::bm25_term_stats` across `VectorStore` (`GlobalBm25StatsProvider` over Tantivy `Bm25StatisticsProvider`), `MergeColumns`, and `Memory`
+    - Automatic replica failover during statistics collection and empty-corpus short-circuiting
+  - Added two-phase late payload materialization (`distributed_search_two_phase = 1`) for search queries projecting heavy columns (`String`, `Array`, `JSON`, `Map`, `Tuple`, `Variant`, `Dynamic`, `QBit`, `Geo`, `FixedString` > 64 bytes, or wide projections):
+    - Phase 1 pins a read-only `PinnedTableSnapshot` in a bounded server-side `SearchSnapshotLeaseRegistry` (up to 256 active leases per node, TTL clamped to 1–30 seconds) and transfers compact keys, scores, and `_row_locator` (`UInt128`) values
+    - Phase 2 batch-fetches payload columns strictly for final `LIMIT` winners via `FetchByLocator`, releases unused leases via RAII `SearchLeaseGuard`, and transparently falls back once to single-phase execution if a snapshot lease expires or a shard fails
+  - Added three query settings (and forwarded them alongside `hnsw_candidate_list_size_for_search`, `vector_search_index_fetch_multiplier`, `max_limit_for_vector_search_queries`, and `vector_search_filter_strategy` to shards):
+    - `distributed_search_oversample` (integer `1`–`64`, default `2`)
+    - `bm25_global_idf` (boolean `0`/`1`, default `0`)
+    - `distributed_search_two_phase` (boolean `0`/`1`, default `1`)
+  - Extended native wire protocol to `PROTOCOL_VERSION = 22` with `Float64` wire settings encoding and four inter-shard search RPCs (`HELLO_FLAG_LOCAL_ONLY` required):
+    - `REQUEST_SEARCH_TERM_STATS` (`52`)
+    - `REQUEST_SEARCH_SCATTER` (`53`)
+    - `REQUEST_FETCH_BY_LOCATOR` (`54`)
+    - `REQUEST_SEARCH_RELEASE_SNAPSHOT` (`55`)
+  - Extended distributed `EXPLAIN` and `EXPLAIN ANALYZE` (`TREE`, `TEXT`, and `JSON`) with dedicated `distributed_search` plans and runtime search metrics:
+    - `search_candidates`
+    - `search_stage_ms` (`stats_ms`, `scatter_ms`, `merge_ms`, `fetch_ms`)
+    - `two_phase_fetch`
+    - `two_phase_fallback`
+    - `bm25_global_idf`
+    - `oversample`
+  - Added error code `SEARCH_SNAPSHOT_EXPIRED` (`5014`) for expired or evicted server-side search snapshot leases
 - **Host and port CLI flags (`coordinator-cli`):**
   - Added `-h` / `--host HOST` and `-p` / `--port PORT` across server, probe, and client commands:
     - `coordinatordb serve` and `coordinatordb start` (override `<native><host>` and/or `<native><port>` independently without replacing the other field from `config.xml`; port `0` selects an ephemeral port; mutually exclusive with `--addr`)
@@ -14,6 +44,12 @@
 
 - **CLI help flag (`coordinator-cli`):**
   - Moved the short usage help flag from `-h` to `-?` (`--help` and running `coordinatordb` with no arguments remain unchanged) so `-h` is dedicated to `--host`
+
+### Fixed
+
+- **Multi-segment local BM25 consistency and fallback DAG search pushdown (`coordinator-storage-vectorstore`, `coordinator-plan`):**
+  - Aggregated local BM25 corpus statistics across all active segments of a `VectorStore` snapshot so multi-segment single-node BM25 scores are consistent across segments
+  - Preserved shard-local `Limit -> Sort -> SortingKeyScan` pushdown for non-root vector, full-text, and QBit subplans inside multi-stage distributed DAG queries (such as hybrid CTEs joined with another table)
 
 ## [0.1.40] - 2026-12-27
 

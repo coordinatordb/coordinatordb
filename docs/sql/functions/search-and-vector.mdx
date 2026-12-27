@@ -59,14 +59,15 @@ Operate directly on [`QBit(element_type, dimension[, stride])`](../data-types/qb
 ## Full-Text Search and Hybrid Rank Fusion
 
 <ParamField name="bm25(column, query)" type="Float64">
-  BM25 relevance score over a `String` column with a `full_text` index. Recognized by the planner in `ORDER BY bm25(...) DESC LIMIT N`. Example: `bm25(body, 'vector search')` → `1.84`.
+  BM25 relevance score over a `String` column with a `full_text` index. Recognized by the planner in `ORDER BY bm25(...) DESC LIMIT N`. In a multi-shard cluster, set `bm25_global_idf = 1` to compute cluster-wide IDF and average document length across all shards. Example: `bm25(body, 'vector search')` → `1.84`.
 </ParamField>
 
 <ParamField name="rrf_score(rank[, rank_constant])" type="Float64" default={60}>
-  Reciprocal Rank Fusion contribution `1.0 / (rank_constant + rank)` (`rank_constant` defaults to `60`). Combine independent full-text and vector CTE branches via `UNION ALL` and `sum(rrf_score(...))`. Example: `rrf_score(1, 39)` → `0.025`.
+  Reciprocal Rank Fusion contribution `1.0 / (rank_constant + rank)` (`rank_constant` defaults to `60`). Combine independent full-text and vector CTE branches via `UNION ALL` and `sum(rrf_score(...))`. In a multi-shard cluster, CoordinatorDB merges raw branch scores globally on the coordinator before assigning 1-based ranks. Example: `rrf_score(1, 39)` → `0.025`.
 </ParamField>
 
 ## See Also
 
 - [Indexes (Full-Text, Vector, and Hybrid Search)](../indexes.mdx)
-- [Configuration Overview](../../operations/configuration/overview.mdx) (for HNSW search settings)
+- [Distributed Queries — Distributed Vector, Full-Text, and Hybrid Search](../../cluster/distributed-queries.mdx#distributed-vector-full-text-and-hybrid-search)
+- [Configuration Overview](../../operations/configuration/overview.mdx) (for HNSW and distributed search settings)

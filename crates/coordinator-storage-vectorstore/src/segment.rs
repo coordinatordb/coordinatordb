@@ -90,7 +90,7 @@ use coordinator_catalog::{SkippingIndex, SkippingIndexKind, TableDef};
 use coordinator_columns::{Block, BlockSchema, Column, ColumnBuffer};
 use coordinator_expr::EvalExpr;
 use coordinator_files::FileStore;
-use coordinator_storage::{RowLocator, ScanMetrics};
+use coordinator_storage::{Bm25TermStats, RowLocator, ScanMetrics};
 use coordinator_types::{
     CastMode, Caster, DataType, Error, Result, Row, TextIndexDef, Value, VectorIndexDef,
     vector_distance, vector_metric_uses_f32,
@@ -1233,18 +1233,33 @@ impl Segment {
         Ok(())
     }
 
-    /** Run disk-backed Tantivy BM25 search on this segment with optional inline filter bitmap. */
+    /** Collect lightweight BM25 corpus statistics for `index_id` and `query` on this segment. */
+    pub fn text_term_stats(&self, index_id: u128, query: &str) -> Result<Option<Bm25TermStats>> {
+        let Some(loaded) = self.load_text_index(index_id)? else {
+            return Ok(None);
+        };
+        loaded.term_stats(query).map(Some)
+    }
+
+    /** Run disk-backed Tantivy BM25 search on this segment with optional inline filter bitmap and global IDF stats. */
     pub fn search_text(
         &self,
         index_id: u128,
         query: &str,
         limit: usize,
         allowed: Option<&RoaringBitmap>,
+        global_stats: Option<&Bm25TermStats>,
     ) -> Result<Vec<(u32, f64)>> {
         let Some(loaded) = self.load_text_index(index_id)? else {
             return Ok(Vec::new());
         };
-        loaded.search(query, limit, self.tombstones.as_ref(), allowed)
+        loaded.search(
+            query,
+            limit,
+            self.tombstones.as_ref(),
+            allowed,
+            global_stats,
+        )
     }
 
     /** Read requested logical `columns` of `doc_id` aligned to current `table` schema. */
@@ -1399,6 +1414,56 @@ impl Segment {
             columns[table.columns.len()] = Some(Column::new(Arc::new(buf)));
         }
         Block::new(Arc::clone(schema), columns, docs.len())
+    }
+
+    /**
+     * Append a sorted ascending batch of `docs` for each logical column in `columns` directly
+     * into the corresponding `buffers` slot using coalesced bulk I/O.
+     *
+     * Used by two-phase locator fetches to read only the winning rows and requested payload
+     * columns without constructing intermediate full-width rows.
+     */
+    pub fn read_columns_into_buffers(
+        &self,
+        table: &TableDef,
+        docs: &[u32],
+        columns: &[usize],
+        buffers: &mut [ColumnBuffer],
+    ) -> Result<()> {
+        if docs.is_empty() || columns.is_empty() {
+            return Ok(());
+        }
+        for (&col_idx, buf) in columns.iter().zip(buffers.iter_mut()) {
+            let col_def = &table.columns[col_idx];
+            if col_def.is_virtual_generated() {
+                let default_val = col_def.data_type.default_value();
+                for _ in 0..docs.len() {
+                    buf.push(default_val.clone())?;
+                }
+                continue;
+            }
+            if let Some(seg_col) = self
+                .meta
+                .columns
+                .iter()
+                .position(|c| c.name == col_def.name)
+            {
+                let open = self.open_column(seg_col)?;
+                let seg_ty = &self.meta.columns[seg_col].data_type;
+                if seg_ty == &col_def.data_type {
+                    open.read_into_buffer(docs, buf)?;
+                } else {
+                    let caster = Caster::new(seg_ty, &col_def.data_type, CastMode::Cast)?;
+                    open.read_values_batch(docs, |val| buf.push(caster.cast(val)?))?;
+                }
+            } else {
+                let default_val = col_def.data_type.default_value();
+                for _ in 0..docs.len() {
+                    buf.push(default_val.clone())?;
+                }
+            }
+        }
+        Ok(())
     }
 }
 

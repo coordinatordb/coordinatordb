@@ -4,8 +4,8 @@ use coordinator_plan::{KeyTerm, QBitProbe, SeqScan, SortingKeyScan, key_ranges_w
 
 pub(crate) use coordinator_plan::{PrefixEnd, literal_key_ranges};
 use coordinator_storage::{
-    KeyPrefix, KeyRange, OwnedTextScan, OwnedVectorScan, QBitScan, ReadCtx, ScanCursor,
-    ScanRequest, StorageTable,
+    Bm25GlobalStats, KeyPrefix, KeyRange, OwnedTextScan, OwnedVectorScan, QBitScan, ReadCtx,
+    ScanCursor, ScanRequest, StorageTable,
 };
 use coordinator_types::{Error, Result, Row, Value, VectorMetric};
 
@@ -208,12 +208,14 @@ pub(crate) fn borrow_ranges(ends: &[(PrefixEnd, PrefixEnd)]) -> Vec<KeyRange<'_>
         .collect()
 }
 
-/** Evaluate all statement-constant vector and key inputs once for every execution path. */
+/** Evaluate all statement-constant vector, full-text, and key inputs once for every execution path. */
 pub(crate) fn prepare_scan(
     node: &SortingKeyScan,
     ctx: &mut dyn coordinator_expr::EvalContext,
     outer: &[Value],
     settings: &QuerySettings,
+    table_def: Option<&TableDef>,
+    bm25_global_stats: Option<&Bm25GlobalStats>,
 ) -> Result<Option<PreparedScan>> {
     let vector_limit = node
         .vector
@@ -272,10 +274,22 @@ pub(crate) fn prepare_scan(
                     "bm25 query must contain valid UTF-8",
                 )
             })?;
+            let global_stats = bm25_global_stats.and_then(|stats| {
+                let column_name = table_def.and_then(|def| {
+                    let index = def
+                        .skipping_indexes()
+                        .iter()
+                        .find(|idx| idx.id == probe.index)?;
+                    let &col_idx = index.dependencies.first()?;
+                    def.columns.get(col_idx).map(|col| col.name.as_str())
+                });
+                stats.lookup(probe.index, column_name, &query)
+            });
             Ok(OwnedTextScan {
                 index: probe.index,
                 query,
                 candidates: probe.candidates,
+                global_stats,
             })
         })
         .transpose()?;
@@ -466,12 +480,21 @@ impl SortingKeyScanCursor<'_> {
     fn open(&mut self, rt: &mut Runtime) -> Result<()> {
         self.phase = Phase::Done;
         let settings = rt.query_settings().clone();
+        let bm25_global_stats = rt.bm25_global_stats().cloned();
         let mut ctx = EvalCtx {
             rt,
             env: self.env,
             outer: self.outer,
         };
-        let Some(prepared) = prepare_scan(self.node, &mut ctx, self.outer, &settings)? else {
+        let Some(prepared) = prepare_scan(
+            self.node,
+            &mut ctx,
+            self.outer,
+            &settings,
+            Some(self.table.def()),
+            bm25_global_stats.as_deref(),
+        )?
+        else {
             return Ok(());
         };
         let ranges = prepared.ranges();

@@ -18,9 +18,9 @@ use coordinator_columns::ColumnBuffer;
 use coordinator_files::FileStore;
 use coordinator_memory::MemoryTracker;
 use coordinator_storage::{
-    AddressedRows, OwnedTextScan, OwnedVectorScan, RowAddress, ScanCursor, ScanMetrics,
-    ScanMorsels, VectorAddress, VectorCandidate, VectorCandidateCursor, VectorMaterialization,
-    VectorScanMorsels,
+    AddressedRows, Bm25TermStats, OwnedTextScan, OwnedVectorScan, RowAddress, RowLocator,
+    ScanCursor, ScanMetrics, ScanMorsels, VectorAddress, VectorCandidate, VectorCandidateCursor,
+    VectorMaterialization, VectorScanMorsels,
 };
 use coordinator_types::{
     DataType, Error, ErrorCode, Result, Row, TextIndexDef, Value, VectorIndexDef, VectorMetric,
@@ -906,6 +906,12 @@ impl VectorScanMorsels for MemoryVectorMorsels {
         }
     }
 
+    fn row_locator(&self, address: VectorAddress) -> Option<RowLocator> {
+        self.blocks
+            .get(address.part)
+            .map(|block_ref| RowLocator::new(block_ref.id(), address.row))
+    }
+
     fn next_candidate_limit(&self) -> Option<u64> {
         if self.probe.exact || self.probe.candidates >= self.max_block_rows {
             return None;
@@ -1009,7 +1015,8 @@ impl CorpusStats {
         if self.documents == 0 {
             0.0
         } else {
-            self.tokens as f64 / self.documents as f64
+            // Clamp total tokens to >= 1 so `dl / average` stays finite even when `tokens == 0`.
+            self.tokens.max(1) as f64 / self.documents as f64
         }
     }
 }
@@ -1148,13 +1155,18 @@ impl MemoryTextIndex {
         let query_terms: Vec<(Option<u32>, f64)> = term_set
             .into_iter()
             .map(|term| {
-                let df = stats.frequencies.get(&term).copied().unwrap_or(0) as f64;
+                let df = stats
+                    .frequencies
+                    .get(&term)
+                    .copied()
+                    .unwrap_or(0)
+                    .min(stats.documents) as f64;
                 let idf = (1.0 + (stats.documents as f64 - df + 0.5) / (df + 0.5)).ln();
                 (self.term_ids.get(&term).copied(), idf)
             })
             .collect();
 
-        let average = stats.average_length().max(f64::MIN_POSITIVE);
+        let average = stats.average_length();
         let k1 = self.def.k1;
         let b = self.def.b;
 
@@ -1629,6 +1641,57 @@ fn read_str<'a>(bytes: &'a [u8], pos: &mut usize) -> Result<&'a str> {
     std::str::from_utf8(slice).map_err(|_| Error::format("non-UTF-8 string in memory text index"))
 }
 
+/**
+ * Collect lightweight corpus-level BM25 term statistics across all blocks in `version`
+ * without scanning posting lists or payload columns.
+ *
+ * # Returns
+ *
+ * `Ok(Some(stats))` when `index_id` refers to a `full_text` index on `table`, or `Ok(None)`
+ * otherwise.
+ */
+pub fn collect_bm25_term_stats(
+    files: &dyn FileStore,
+    table: &TableDef,
+    cache: &SearchIndexCache,
+    version: &Version,
+    index_id: u128,
+    query: &str,
+) -> Result<Option<Bm25TermStats>> {
+    let Some(index) = table
+        .skipping_indexes()
+        .iter()
+        .find(|i| i.id == index_id && matches!(i.kind, SkippingIndexKind::FullText(_)))
+    else {
+        return Ok(None);
+    };
+    let Some(&col_pos) = index.dependencies.first() else {
+        return Ok(None);
+    };
+    let column_name = &table.columns[col_pos].name;
+    let mut stats = CorpusStats::default();
+    let mut terms: Option<Vec<String>> = None;
+    for block in version.blocks.iter() {
+        if block.block.rows == 0 {
+            continue;
+        }
+        let idx = cache.text_for(files, table.storage.table_id, block, index, column_name)?;
+        if terms.is_none() {
+            terms = Some(idx.terms(query)?);
+        }
+        if let Some(terms) = &terms {
+            idx.add_stats(terms, &mut stats);
+        }
+    }
+    let mut out = Bm25TermStats {
+        total_docs: stats.documents,
+        total_field_tokens: stats.tokens,
+        term_doc_freqs: stats.frequencies,
+    };
+    out.clamp_invariants();
+    Ok(Some(out))
+}
+
 /** Parallel BM25 full-text morsels over an immutable `Memory` [`Version`]. */
 pub struct MemoryTextMorsels {
     version: Arc<Version>,
@@ -1671,7 +1734,18 @@ impl MemoryTextMorsels {
         let column_name = &table.columns[col_pos].name;
         let blocks: Vec<BlockRef> = version.blocks.iter().cloned().collect();
         let mut indexes = Vec::with_capacity(blocks.len());
-        let mut stats = CorpusStats::default();
+        let has_global_stats = probe.global_stats.is_some();
+        let mut stats = if let Some(global) = &probe.global_stats {
+            let mut clamped = (**global).clone();
+            clamped.clamp_invariants();
+            CorpusStats {
+                documents: clamped.total_docs,
+                tokens: clamped.total_field_tokens,
+                frequencies: clamped.term_doc_freqs,
+            }
+        } else {
+            CorpusStats::default()
+        };
         let mut terms: Option<Vec<String>> = None;
         for block in &blocks {
             if block.block.rows == 0 {
@@ -1679,11 +1753,13 @@ impl MemoryTextMorsels {
                 continue;
             }
             let idx = cache.text_for(files, table.storage.table_id, block, index, column_name)?;
-            if terms.is_none() {
-                terms = Some(idx.terms(&probe.query)?);
-            }
-            if let Some(terms) = &terms {
-                idx.add_stats(terms, &mut stats);
+            if !has_global_stats {
+                if terms.is_none() {
+                    terms = Some(idx.terms(&probe.query)?);
+                }
+                if let Some(terms) = &terms {
+                    idx.add_stats(terms, &mut stats);
+                }
             }
             indexes.push(Some(idx));
         }
@@ -1828,6 +1904,12 @@ impl VectorScanMorsels for MemoryTextMorsels {
         if let Some(m) = &self.metrics {
             m.add_search_after_filter(rows);
         }
+    }
+
+    fn row_locator(&self, address: VectorAddress) -> Option<RowLocator> {
+        self.blocks
+            .get(address.part)
+            .map(|block_ref| RowLocator::new(block_ref.id(), address.row))
     }
 
     fn materialization_granules(&self, addresses: &[VectorAddress]) -> u64 {

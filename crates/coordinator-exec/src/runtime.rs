@@ -5,7 +5,9 @@ use std::time::{Duration, Instant};
 
 use coordinator_columns::{Block, Column, ColumnBuffer};
 use coordinator_plan::RuntimeFilterConsumer;
-use coordinator_storage::{RuntimeFilter, RuntimeFilterBinding, RuntimeFilterData};
+use coordinator_storage::{
+    Bm25GlobalStats, RuntimeFilter, RuntimeFilterBinding, RuntimeFilterData,
+};
 use coordinator_system::{
     ClientInfo, ConnectionSource, NodeSource, ProcessList, QueryCancellation, QueryGuard, QueryId,
     QueryInfo, QueryStatus, SystemProcess,
@@ -1191,6 +1193,11 @@ pub struct Runtime {
     sequence_writes_blocked: bool,
     /** Active execution profiler for `EXPLAIN ANALYZE`, or `None` for normal zero-overhead execution. */
     profiler: Option<Arc<QueryProfiler>>,
+    /**
+     * Optional cluster-wide BM25 corpus statistics injected for the current distributed search
+     * request when `bm25_global_idf = 1`; `None` incurs zero overhead on the hot path.
+     */
+    bm25_global_stats: Option<Arc<Bm25GlobalStats>>,
 }
 
 impl Runtime {
@@ -1254,7 +1261,28 @@ impl Runtime {
             session_last_sequence: None,
             sequence_writes_blocked: false,
             profiler: None,
+            bm25_global_stats: None,
         }
+    }
+
+    /**
+     * Install or clear cluster-wide BM25 corpus statistics for the current distributed search
+     * execution, returning the previous override if any.
+     */
+    pub fn set_bm25_global_stats(
+        &mut self,
+        stats: Option<Arc<Bm25GlobalStats>>,
+    ) -> Option<Arc<Bm25GlobalStats>> {
+        std::mem::replace(&mut self.bm25_global_stats, stats)
+    }
+
+    /**
+     * Active cluster-wide BM25 corpus statistics override for this statement, or `None` when
+     * local engine statistics should be used.
+     */
+    #[inline]
+    pub fn bm25_global_stats(&self) -> Option<&Arc<Bm25GlobalStats>> {
+        self.bm25_global_stats.as_ref()
     }
 
     /** Attach or replace the active execution profiler (`EXPLAIN ANALYZE`), returning the previous one. */
@@ -1700,6 +1728,7 @@ impl Runtime {
         self.access_user_scope = None;
         self.current_roles.clear();
         self.profiler = None;
+        self.bm25_global_stats = None;
     }
 
     /** Share the running statement's input cache and memory with system-table view expansion. */

@@ -8,13 +8,16 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use coordinator_catalog::{IndexDef, TableDef};
+use coordinator_columns::Block;
 use coordinator_files::FileStore;
+use coordinator_memory::MemoryTracker;
+use coordinator_snapshot::SnapshotPin;
 use coordinator_sql::{AlterCommand, TtlAction, format_alter_command, format_expr};
 use coordinator_storage::{
-    ColumnSizes, EngineState, MaintenanceBudget, MaintenanceTask, MutationBody, MutationInfo,
-    NewMutation, OnReadCounts, OnReadKind, OwnedVectorScan, PartInfo, PartSizes, PendingMutation,
-    ReadCtx, RowLocator, RowUpdate, ScanCursor, ScanMorsels, ScanRequest, StorageTable,
-    TtlPartInfo, TtlRangeInfo, WriteCtx,
+    Bm25TermStats, ColumnSizes, EngineState, MaintenanceBudget, MaintenanceTask, MutationBody,
+    MutationInfo, NewMutation, OnReadCounts, OnReadKind, OwnedTextScan, OwnedVectorScan, PartInfo,
+    PartSizes, PendingMutation, PinnedTableSnapshot, ReadCtx, RowLocator, RowUpdate, ScanCursor,
+    ScanMorsels, ScanRequest, StorageTable, TtlPartInfo, TtlRangeInfo, WriteCtx,
 };
 use coordinator_types::{DataType, Error, ErrorCode, Result, Row, Value};
 use roaring::RoaringTreemap;
@@ -76,6 +79,42 @@ pub struct MergeColumnsTable {
     row_updates: RefCell<Vec<RowUpdate>>,
     tx: Arc<MergeColumnsTxState>,
     observer: Option<Arc<dyn Observer>>,
+}
+
+/**
+ * Read-only pinned `MergeColumns` snapshot retained across Phase 1 and Phase 2 of distributed
+ * two-phase search.
+ *
+ * Holding `_snapshot_pin` and `_version` (`Arc<PartVersion>`) keeps every immutable part
+ * directory alive and freezes the `part_index -> PartEntry` mapping used by [`RowLocator`]s
+ * regardless of concurrent inserts, merges, or mutations.
+ */
+struct MergeColumnsPinnedSnapshot {
+    table_id: u128,
+    _snapshot_pin: SnapshotPin,
+    _version: Arc<PartVersion>,
+    source: crate::scan::AddressSnapshot,
+}
+
+impl PinnedTableSnapshot for MergeColumnsPinnedSnapshot {
+    fn table_id(&self) -> u128 {
+        self.table_id
+    }
+
+    fn table_def(&self) -> &TableDef {
+        &self.source.schema.shape.def
+    }
+
+    fn fetch_by_locators(
+        &self,
+        locators: &[RowLocator],
+        columns: &[usize],
+        memory: &MemoryTracker,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Block> {
+        self.source
+            .fetch_block_by_locators(locators, columns, memory, check)
+    }
 }
 
 /** A statement's view of the table: its parts, and how to read them. */
@@ -1580,6 +1619,7 @@ impl StorageTable for MergeColumnsTable {
                 read,
                 &ranges,
                 req.indexes,
+                &snapshot.parts,
                 &parts,
                 OwnedVectorScan::from_borrowed(vector),
                 req.prewhere,
@@ -1643,12 +1683,9 @@ impl StorageTable for MergeColumnsTable {
                 read,
                 &ranges,
                 req.indexes,
+                &snapshot.parts,
                 &parts,
-                coordinator_storage::OwnedTextScan {
-                    index: text.index,
-                    query: text.query.to_owned(),
-                    candidates: text.candidates,
-                },
+                OwnedTextScan::from_borrowed(text),
                 morsel_rows,
                 req.metrics.cloned(),
                 part_counts,
@@ -1667,6 +1704,7 @@ impl StorageTable for MergeColumnsTable {
             read,
             &ranges,
             req.indexes,
+            &snapshot.parts,
             &parts,
             OwnedVectorScan::from_borrowed(vector),
             req.prewhere,
@@ -1675,6 +1713,50 @@ impl StorageTable for MergeColumnsTable {
             part_counts,
         )?;
         Ok(morsels.map(|m| Arc::new(m) as Arc<dyn coordinator_storage::VectorScanMorsels>))
+    }
+
+    fn bm25_term_stats(
+        &self,
+        ctx: ReadCtx<'_>,
+        index: u128,
+        query: &str,
+    ) -> Result<Option<Bm25TermStats>> {
+        let snapshot = self.snapshot(ctx.files())?;
+        crate::scan::collect_bm25_term_stats(
+            ctx.files(),
+            self.id(),
+            snapshot.overlay,
+            &snapshot.schema,
+            &snapshot.parts,
+            index,
+            query,
+        )
+    }
+
+    fn pin_search_snapshot(
+        &self,
+        ctx: ReadCtx<'_>,
+    ) -> Result<Option<Arc<dyn PinnedTableSnapshot>>> {
+        let snapshot_pin = ctx.shared_files().snapshots().pin();
+        let snapshot = self.snapshot(ctx.files())?;
+        let parts = snapshot.parts.part_list();
+        let source = crate::scan::AddressSnapshot {
+            files: Arc::clone(ctx.shared_files()),
+            table_id: self.id(),
+            overlay: snapshot.overlay,
+            schema: snapshot.schema,
+            observer: self.observer.clone(),
+            indexes: Arc::from([]),
+            parts,
+            metrics: None,
+            part_tracker: None,
+        };
+        Ok(Some(Arc::new(MergeColumnsPinnedSnapshot {
+            table_id: self.id(),
+            _snapshot_pin: snapshot_pin,
+            _version: snapshot.parts,
+            source,
+        })))
     }
 
     /**

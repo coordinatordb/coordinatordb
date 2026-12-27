@@ -1130,6 +1130,7 @@ mod tests {
                         index: dst_def.skipping_indexes()[1].id,
                         query: "columnar",
                         candidates: 5,
+                        global_stats: None,
                     }),
                     ..ScanRequest::default()
                 },

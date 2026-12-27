@@ -11,6 +11,7 @@ use crate::merge::MergePlan;
 use crate::object_cluster::{
     ObjectClusterCall, detect_insert_object_cluster, detect_select_object_cluster,
 };
+use crate::search_plan::{DistributedSearchPlan, try_plan_distributed_search};
 use coordinator_sql::{
     AlterCommand, BackupStatement, BackupTarget, ColumnConstraintKind, CompoundOp, CreateTable,
     CreateTableBody, DropKind, ExplainOptions, Expr, FunctionArgs, InRhs, InsertSource,
@@ -80,6 +81,12 @@ pub(crate) enum RoutePlan {
     },
     /** Level-1 fast path: scatter a rewritten `SELECT` to local + all peers and merge partials. */
     SelectScatter(MergePlan),
+    /**
+     * Distributed Top-K search path: single-table Vector ANN, Full-Text BM25 (with optional
+     * global IDF), scalar weighted hybrid, or multi-branch CTE Hybrid RRF (with exact global
+     * rank fusion and optional Two-Phase Fetch late payload materialization).
+     */
+    SelectSearch(Box<DistributedSearchPlan>),
     /** Level-1 fast path: run each `UNION ALL` arm with pushdown and concatenate matching schemas. */
     SelectUnionAll(Vec<UnionAllBranch>),
     /**
@@ -101,6 +108,16 @@ pub(crate) enum RoutePlan {
     ExplainDistributed {
         options: ExplainOptions,
         select_sql: String,
+        select_settings: Vec<coordinator_sql::Setting>,
+    },
+    /**
+     * `EXPLAIN [(options...)] SELECT ...` for a distributed search query (`SelectSearch`):
+     * display the Vector / BM25 / Hybrid RRF execution plan (Step A, Phase 1 branches,
+     * coordinator merge, and Phase 2 FetchByLocator).
+     */
+    ExplainSearchDistributed {
+        options: ExplainOptions,
+        plan: Box<DistributedSearchPlan>,
         select_settings: Vec<coordinator_sql::Setting>,
     },
     /**
@@ -341,6 +358,18 @@ fn classify_statement_inner(
                 };
                 let uses_session_local = select_references_temp_table(select, current_db, &is_temp)
                     || select_calls_temp_function(select, &is_coord_fn);
+                if !uses_session_local
+                    && !select_references_view(select, current_db, &is_temp, &is_view)
+                    && select_references_user_table(select, current_db, &is_temp)
+                    && let Some(search_plan) =
+                        try_plan_distributed_search(select, current_db, is_temp, is_view)?
+                {
+                    return Ok(RoutePlan::ExplainSearchDistributed {
+                        options: *options,
+                        plan: Box::new(search_plan),
+                        select_settings: select.settings.clone(),
+                    });
+                }
                 if !uses_session_local
                     && (select_references_view(select, current_db, &is_temp, &is_view)
                         || select_references_user_table(select, current_db, &is_temp))
@@ -885,6 +914,11 @@ fn classify_statement_inner(
             }
             if let Some(branches) = try_plan_union_all(select, current_db, &is_temp)? {
                 return Ok(RoutePlan::SelectUnionAll(branches));
+            }
+            if let Some(search_plan) =
+                try_plan_distributed_search(select, current_db, is_temp, is_view)?
+            {
+                return Ok(RoutePlan::SelectSearch(Box::new(search_plan)));
             }
             match MergePlan::try_plan(select)? {
                 Some(plan) => Ok(RoutePlan::SelectScatter(plan)),

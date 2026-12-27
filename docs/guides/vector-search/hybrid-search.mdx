@@ -122,8 +122,61 @@ SETTINGS
     vector_search_index_fetch_multiplier = 2.0;
 ```
 
+## 6. Scale Hybrid Search Across a Cluster
+
+The exact same vector, BM25, and CTE `rrf_score()` queries run automatically across multi-shard clusters on `VectorStore`, `MergeColumns`, and `Memory` tables:
+
+- CoordinatorDB gathers raw candidate scores from every shard and computes **global 1-based RRF ranks** on the coordinator, so skewed shards never distort rankings.
+- Turn on `bm25_global_idf = 1` when you want exact cluster-wide BM25 IDF and average document length (at the default `0`, shards score locally with zero extra round trips).
+- Leave `distributed_search_two_phase = 1` (the default) when selecting large `body` or `embedding` columns: Phase 1 sends only compact keys, scores, and row locators, and Phase 2 fetches heavy payload columns strictly for the final `LIMIT` winners.
+- Raise `distributed_search_oversample` (default `2`, range `1`–`64`) if you want each shard to return a deeper candidate list before global fusion.
+
+```sql
+EXPLAIN ANALYZE
+WITH
+    text_hits AS (
+        SELECT id, bm25(body, 'embeddings search') AS relevance
+        FROM docs
+        ORDER BY relevance DESC
+        LIMIT 20
+    ),
+    text_ranked AS (
+        SELECT id, row_number() OVER (ORDER BY relevance DESC, id ASC) AS rnk
+        FROM text_hits
+    ),
+    vec_hits AS (
+        SELECT id, cosine_distance(embedding, [0.5, 0.7, 0.0]) AS dist
+        FROM docs
+        ORDER BY dist ASC
+        LIMIT 20
+    ),
+    vec_ranked AS (
+        SELECT id, row_number() OVER (ORDER BY dist ASC, id ASC) AS rnk
+        FROM vec_hits
+    ),
+    fused AS (
+        SELECT id, rrf_score(rnk) AS score FROM text_ranked
+        UNION ALL
+        SELECT id, rrf_score(rnk) AS score FROM vec_ranked
+    )
+SELECT d.id, d.title, d.body, round(sum(f.score), 4) AS hybrid_score
+FROM fused AS f
+JOIN docs AS d ON d.id = f.id
+GROUP BY d.id, d.title, d.body
+ORDER BY hybrid_score DESC, d.id ASC
+LIMIT 3
+SETTINGS
+    bm25_global_idf = 1,
+    distributed_search_oversample = 2,
+    distributed_search_two_phase = 1;
+```
+
+`EXPLAIN ANALYZE` reports total candidates scanned across shards, whether global IDF and two-phase fetch were used, and per-phase millisecond timings (`stats`, `scatter`, `merge`, `fetch`).
+
 ## See Also
 
+- [Distributed Queries — Distributed Vector, Full-Text, and Hybrid Search](../../cluster/distributed-queries.mdx#distributed-vector-full-text-and-hybrid-search)
+- [EXPLAIN and EXPLAIN ANALYZE](../../sql/statements/explain.mdx#distributed-cluster-profiling-and-stage-skew)
 - [Filter Vector Search and Tune HNSW Recall](./filtered-vector-search-and-recall-tuning.mdx)
 - [Indexes (Full-Text, Vector, and Hybrid)](../../sql/indexes.mdx)
 - [Search and Vector Functions](../../sql/functions/search-and-vector.mdx)

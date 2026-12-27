@@ -103,6 +103,21 @@ pub struct QuerySettings {
     pub max_limit_for_vector_search_queries: u64,
     /** Fixed ANN post-filter, exact pre-filter, or statistics-driven adaptive search. */
     pub vector_search_filter_strategy: VectorFilterStrategy,
+    /**
+     * Per-shard candidate oversampling multiplier (`1..=64`, default `2`) for distributed
+     * hybrid RRF and ANN search (`ceil(limit * oversample)`).
+     */
+    pub distributed_search_oversample: u64,
+    /**
+     * Enable two-step cluster-wide BM25 IDF and `avgdl` computation across shards
+     * (default `false`; zero overhead when disabled).
+     */
+    pub bm25_global_idf: bool,
+    /**
+     * Enable two-phase late payload materialization by [`RowLocator`](coordinator_storage::RowLocator)
+     * during distributed search when heavy payload columns are projected (default `true`).
+     */
+    pub distributed_search_two_phase: bool,
     /** Session override for distributed execution mode (`auto`, `dag`, `coordinator`). */
     pub distributed_execution_mode: Option<String>,
     /** Session override for distributed JOIN mode (`auto`, `shuffle`, `broadcast`, `coordinator`). */
@@ -147,6 +162,10 @@ pub const DEFAULT_ASYNC_INSERT_MAX_DATA_SIZE: u64 = 10 * 1024 * 1024;
 pub const DEFAULT_ASYNC_INSERT_BUSY_TIMEOUT_MS: u64 = 200;
 /** Default of [`QuerySettings::async_insert_stale_timeout_ms`] in milliseconds. */
 pub const DEFAULT_ASYNC_INSERT_STALE_TIMEOUT_MS: u64 = 0;
+/** Default of [`QuerySettings::distributed_search_oversample`]. */
+pub const DEFAULT_DISTRIBUTED_SEARCH_OVERSAMPLE: u64 = 2;
+/** Maximum allowed value of [`QuerySettings::distributed_search_oversample`]. */
+pub const MAX_DISTRIBUTED_SEARCH_OVERSAMPLE: u64 = 64;
 
 impl Default for QuerySettings {
     fn default() -> QuerySettings {
@@ -166,6 +185,9 @@ impl Default for QuerySettings {
             vector_search_index_fetch_multiplier: 1.0,
             max_limit_for_vector_search_queries: 100,
             vector_search_filter_strategy: VectorFilterStrategy::Auto,
+            distributed_search_oversample: DEFAULT_DISTRIBUTED_SEARCH_OVERSAMPLE,
+            bm25_global_idf: false,
+            distributed_search_two_phase: true,
             distributed_execution_mode: None,
             distributed_join_mode: None,
             distributed_group_by_mode: None,

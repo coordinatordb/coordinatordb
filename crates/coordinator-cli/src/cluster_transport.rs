@@ -13,37 +13,44 @@ use crate::protocol::{
     ClientMetadata, HELLO_FLAG_LOCAL_ONLY, PROTOCOL_VERSION, STATUS_ERROR, STATUS_OK,
     STATUS_STREAM_BATCH, STATUS_STREAM_BLOCK, STATUS_STREAM_END, STATUS_STREAM_HEADER,
     decode_backup_shard_response, decode_error, decode_hello, decode_kill_backup_response,
-    decode_node_status, decode_restore_shard_response, decode_result, decode_stream_batch,
-    decode_stream_block, decode_stream_header, decode_table_stats, decode_tx_prepare_response,
+    decode_node_status, decode_restore_shard_response, decode_result,
+    decode_search_scatter_branch_header, decode_search_scatter_open,
+    decode_search_term_stats_response, decode_stream_batch, decode_stream_block,
+    decode_stream_header, decode_table_stats, decode_tx_prepare_response,
     read_frame_with_limit_async, write_backup_shard_with_limit, write_dag_stage_scatter_with_limit,
-    write_dag_stage_stream_with_limit, write_hello_with_flags, write_insert_data, write_insert_end,
-    write_insert_with_limit, write_kill_backup_with_limit, write_node_status,
-    write_query_settings_with_limit, write_query_stream_settings_with_limit,
+    write_dag_stage_stream_with_limit, write_fetch_by_locator_with_limit, write_hello_with_flags,
+    write_insert_data, write_insert_end, write_insert_with_limit, write_kill_backup_with_limit,
+    write_node_status, write_query_settings_with_limit, write_query_stream_settings_with_limit,
     write_query_stream_with_limit, write_query_with_limit, write_restore_shard_with_limit,
-    write_shuffle_abort_with_limit, write_shuffle_eof_with_limit, write_shuffle_prepare_with_limit,
-    write_shuffle_push_with_limit, write_table_stats_with_limit, write_tx_abort_with_limit,
-    write_tx_begin_with_limit, write_tx_commit_with_limit, write_tx_insert_with_limit,
-    write_tx_prepare_with_limit, write_tx_query_stream_with_limit, write_tx_query_with_limit,
-    write_tx_savepoint_with_limit,
+    write_search_release_snapshot_with_limit, write_search_scatter_with_limit,
+    write_search_term_stats_with_limit, write_shuffle_abort_with_limit,
+    write_shuffle_eof_with_limit, write_shuffle_prepare_with_limit, write_shuffle_push_with_limit,
+    write_table_stats_with_limit, write_tx_abort_with_limit, write_tx_begin_with_limit,
+    write_tx_commit_with_limit, write_tx_insert_with_limit, write_tx_prepare_with_limit,
+    write_tx_query_stream_with_limit, write_tx_query_with_limit, write_tx_savepoint_with_limit,
 };
 use crate::server::{InsertDecoder, append_insert_rows, flush_insert_rows};
 use crate::tls::{self, AsyncClientStream, ClientStream, TlsClientCache};
 use coordinator::{
-    BackupJobRegistration, BackupOperation, ClusterBackupHandle, ClusterStats, Connection,
-    DagPlanConfig, DataType, DistributedDag, DistributedTableProvider, Error, ErrorCode,
-    ExchangeSource, QueryParams, QueryResult, QueryStream, ServerContext, ShardBackupOptions,
-    ShardBackupReport, ShardRestoreOptions, ShardRestoreReport, TableDef, TableStatsSnapshot,
+    BackupJobRegistration, BackupOperation, Bm25GlobalStats, Bm25TermStats, ClusterBackupHandle,
+    ClusterStats, Connection, DagPlanConfig, DataType, DistributedDag, DistributedTableProvider,
+    Error, ErrorCode, ExchangeSource, QueryParams, QueryResult, QueryStream, RowLocator,
+    SearchScatterBranchInput, ServerContext, ShardBackupOptions, ShardBackupReport,
+    ShardRestoreOptions, ShardRestoreReport, TableDef, TableStatsSnapshot,
 };
 use coordinator_cluster::transport::ChannelShardStream;
 use coordinator_cluster::{
     ClusterBackupJobSpec, ClusterBackupMonitor, ClusterLogHook, ClusterLogLevel,
-    DagStageScatterRequest, DagStageStreamRequest, LocalBlockStream, LocalDiskProbe, LocalExecutor,
-    MERGED_STREAM_CHANNEL_CAPACITY, MergedStreamItem, MultiShardStream, NodeAuth, NodeEndpoint,
-    NodeStatusInfo, NodeTransport, OnNodeError, PendingBatch, PendingShardStream,
-    RemoteInsertStream, RemoteResultStream, ShardBackupRequest, ShardBackupResult,
+    DagStageScatterRequest, DagStageStreamRequest, FetchByLocatorRequest, FetchByLocatorResponse,
+    LocalBlockStream, LocalDiskProbe, LocalExecutor, MERGED_STREAM_CHANNEL_CAPACITY,
+    MergedStreamItem, MultiShardStream, NodeAuth, NodeEndpoint, NodeStatusInfo, NodeTransport,
+    OnNodeError, PendingBatch, PendingShardStream, RemoteInsertStream, RemoteResultStream,
+    SearchScatterBranch, SearchScatterBranchResult, SearchScatterRequest, SearchScatterResponse,
+    SearchTermStatsRequest, SearchTermStatsResponse, ShardBackupRequest, ShardBackupResult,
     ShardFallbackOutcome, ShardFallbackRequest, ShardRestoreRequest, ShardRestoreResult,
-    ShardSequenceState, ShufflePrepareRequest, ShufflePushSink, StreamShardEvent,
-    TimedRemoteStream, TxSavepointOp, is_missing_object_error, is_transport_error,
+    ShardSearchScatterFallbackRequest, ShardSequenceState, ShardTermStatsFallbackRequest,
+    ShufflePrepareRequest, ShufflePushSink, StreamShardEvent, TimedRemoteStream, TxSavepointOp,
+    is_missing_object_error, is_transport_error,
 };
 use coordinator_columns::{Block, BlockSchema};
 use coordinator_files::DiskSpace;
@@ -184,6 +191,74 @@ impl LocalExecutor for ConnectionLocalExecutor<'_> {
 
     fn table_stats(&mut self, db: &str, name: &str) -> Result<Option<TableStatsSnapshot>, Error> {
         self.db.table_storage_stats(db, name)
+    }
+
+    fn collect_bm25_term_stats(
+        &mut self,
+        db: &str,
+        table: &str,
+        probes: &[(String, String)],
+    ) -> Result<Vec<Option<Bm25TermStats>>, Error> {
+        self.db.collect_bm25_term_stats(db, table, probes)
+    }
+
+    fn execute_search_scatter(
+        &mut self,
+        db: &str,
+        table: &str,
+        branches: &[SearchScatterBranch],
+        settings: &[Setting],
+        bm25_global_stats: Option<Arc<Bm25GlobalStats>>,
+        pin_snapshot: bool,
+        snapshot_ttl_ms: u64,
+    ) -> Result<SearchScatterResponse, Error> {
+        let inputs: Vec<SearchScatterBranchInput> = branches
+            .iter()
+            .map(|b| SearchScatterBranchInput {
+                branch_id: b.branch_id,
+                sql: b.sql.clone(),
+                include_row_locator: b.include_row_locator,
+            })
+            .collect();
+        let output = self.db.execute_search_scatter(
+            db,
+            table,
+            &inputs,
+            settings,
+            bm25_global_stats,
+            pin_snapshot,
+            snapshot_ttl_ms,
+        )?;
+        Ok(SearchScatterResponse {
+            snapshot_token: output.snapshot_token,
+            branches: output
+                .branches
+                .into_iter()
+                .map(|b| SearchScatterBranchResult {
+                    branch_id: b.branch_id,
+                    columns: b.columns,
+                    types: b.types,
+                    has_row_locator: b.has_row_locator,
+                    blocks: b.blocks,
+                })
+                .collect(),
+            wire_bytes: 0,
+        })
+    }
+
+    fn fetch_rows_by_locator(
+        &mut self,
+        snapshot_token: u64,
+        locators: &[RowLocator],
+        columns: &[usize],
+        release_snapshot: bool,
+    ) -> Result<Block, Error> {
+        self.db
+            .fetch_rows_by_locator(snapshot_token, locators, columns, release_snapshot)
+    }
+
+    fn release_search_snapshot(&self, snapshot_token: u64) -> bool {
+        self.db.release_search_snapshot(snapshot_token)
     }
 
     fn session_cluster_settings(&self) -> Vec<Setting> {
@@ -1576,6 +1651,122 @@ impl NativeNodeTransport {
         }
     }
 
+    async fn search_term_stats_async(
+        &self,
+        endpoint: &NodeEndpoint,
+        req: &SearchTermStatsRequest,
+    ) -> Result<SearchTermStatsResponse, Error> {
+        let (pool, mut conn, from_pool) = self.acquire_async(endpoint).await?;
+        match conn.search_term_stats_async(req, endpoint).await {
+            Ok(resp) => {
+                pool.checkin(conn);
+                Ok(resp)
+            }
+            Err(_) if from_pool && conn.last_stale_retryable => {
+                let mut fresh = NativeNodeConn::connect_async(endpoint, &self.tls_cache).await?;
+                let resp = fresh.search_term_stats_async(req, endpoint).await?;
+                pool.checkin(fresh);
+                Ok(resp)
+            }
+            Err(err) => {
+                if !conn.last_transport_broken {
+                    pool.checkin(conn);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn search_scatter_async(
+        &self,
+        endpoint: &NodeEndpoint,
+        req: &SearchScatterRequest,
+    ) -> Result<SearchScatterResponse, Error> {
+        let (pool, mut conn, from_pool) = self.acquire_async(endpoint).await?;
+        match conn.search_scatter_async(req, endpoint).await {
+            Ok(resp) => {
+                pool.checkin(conn);
+                Ok(resp)
+            }
+            Err(_) if from_pool && conn.last_stale_retryable => {
+                let mut fresh = NativeNodeConn::connect_async(endpoint, &self.tls_cache).await?;
+                let resp = fresh.search_scatter_async(req, endpoint).await?;
+                pool.checkin(fresh);
+                Ok(resp)
+            }
+            Err(err) => {
+                if !conn.last_transport_broken {
+                    pool.checkin(conn);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn fetch_by_locator_async(
+        &self,
+        endpoint: &NodeEndpoint,
+        req: &FetchByLocatorRequest,
+    ) -> Result<FetchByLocatorResponse, Error> {
+        let (pool, mut conn, from_pool) = self.acquire_async(endpoint).await?;
+        match conn.fetch_by_locator_async(req, endpoint).await {
+            Ok(resp) => {
+                pool.checkin(conn);
+                Ok(resp)
+            }
+            // Only retry a releasing Phase-2 fetch on a fresh socket if the stale socket
+            // failed before transmitting the request frame; never retry after the peer
+            // may have already consumed and removed the snapshot lease.
+            Err(_)
+                if from_pool
+                    && (conn.last_write_failed
+                        || (!req.release_snapshot && conn.last_stale_retryable)) =>
+            {
+                let mut fresh = NativeNodeConn::connect_async(endpoint, &self.tls_cache).await?;
+                let resp = fresh.fetch_by_locator_async(req, endpoint).await?;
+                pool.checkin(fresh);
+                Ok(resp)
+            }
+            Err(err) => {
+                if !conn.last_transport_broken {
+                    pool.checkin(conn);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn release_search_snapshot_async(
+        &self,
+        endpoint: &NodeEndpoint,
+        snapshot_token: u64,
+    ) -> Result<(), Error> {
+        let (pool, mut conn, from_pool) = self.acquire_async(endpoint).await?;
+        match conn
+            .release_search_snapshot_async(snapshot_token, endpoint)
+            .await
+        {
+            Ok(()) => {
+                pool.checkin(conn);
+                Ok(())
+            }
+            Err(_) if from_pool && conn.last_stale_retryable => {
+                let mut fresh = NativeNodeConn::connect_async(endpoint, &self.tls_cache).await?;
+                fresh
+                    .release_search_snapshot_async(snapshot_token, endpoint)
+                    .await?;
+                pool.checkin(fresh);
+                Ok(())
+            }
+            Err(err) => {
+                if !conn.last_transport_broken {
+                    pool.checkin(conn);
+                }
+                Err(err)
+            }
+        }
+    }
+
     async fn begin_insert_async(
         &self,
         endpoint: &NodeEndpoint,
@@ -1737,6 +1928,327 @@ impl NodeTransport for NativeNodeTransport {
 
     fn supports_distributed_tx(&self) -> bool {
         true
+    }
+
+    fn supports_search_rpc(&self) -> bool {
+        true
+    }
+
+    fn search_term_stats(
+        &self,
+        endpoint: &NodeEndpoint,
+        req: &SearchTermStatsRequest,
+    ) -> Result<SearchTermStatsResponse, Error> {
+        self.runtime
+            .block_on(self.search_term_stats_async(endpoint, req))
+    }
+
+    fn search_scatter(
+        &self,
+        endpoint: &NodeEndpoint,
+        req: &SearchScatterRequest,
+    ) -> Result<SearchScatterResponse, Error> {
+        self.runtime
+            .block_on(self.search_scatter_async(endpoint, req))
+    }
+
+    fn fetch_by_locator(
+        &self,
+        endpoint: &NodeEndpoint,
+        req: &FetchByLocatorRequest,
+    ) -> Result<FetchByLocatorResponse, Error> {
+        self.runtime
+            .block_on(self.fetch_by_locator_async(endpoint, req))
+    }
+
+    fn release_search_snapshot(
+        &self,
+        endpoint: &NodeEndpoint,
+        snapshot_token: u64,
+    ) -> Result<(), Error> {
+        self.runtime
+            .block_on(self.release_search_snapshot_async(endpoint, snapshot_token))
+    }
+
+    fn start_search_term_stats_many(
+        self: Arc<Self>,
+        requests: Vec<ShardTermStatsFallbackRequest>,
+    ) -> Box<dyn PendingBatch<(ShardFallbackOutcome<SearchTermStatsResponse>, u64)>> {
+        if requests.is_empty() {
+            return Box::new(TokioPendingBatch::ready(Vec::new()));
+        }
+        let count = requests.len();
+        let runtime = self.runtime.clone();
+        Box::new(TokioPendingBatch::spawn(
+            &runtime,
+            count,
+            |_| {
+                (
+                    ShardFallbackOutcome {
+                        result: Err(Error::internal("search term stats batch aborted")),
+                        failed: Vec::new(),
+                        answered_index: None,
+                        answered_id: None,
+                    },
+                    0,
+                )
+            },
+            run_ordered_join_set(
+                requests,
+                move |req| {
+                    let transport = Arc::clone(&self);
+                    async move {
+                        let t0 = Instant::now();
+                        let mut failed = Vec::new();
+                        for (idx, ep) in req.candidates.iter().enumerate() {
+                            match transport.search_term_stats_async(ep, &req.request).await {
+                                Ok(resp) => {
+                                    let ns =
+                                        t0.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+                                    return (
+                                        ShardFallbackOutcome {
+                                            result: Ok(Some(resp)),
+                                            failed,
+                                            answered_index: Some(idx),
+                                            answered_id: Some(ep.id.clone()),
+                                        },
+                                        ns,
+                                    );
+                                }
+                                Err(err) if is_missing_object_error(&err) => {
+                                    let ns =
+                                        t0.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+                                    return (
+                                        ShardFallbackOutcome {
+                                            result: Ok(None),
+                                            failed,
+                                            answered_index: Some(idx),
+                                            answered_id: Some(ep.id.clone()),
+                                        },
+                                        ns,
+                                    );
+                                }
+                                Err(err) => {
+                                    if !is_transport_error(&err) {
+                                        let ns = t0.elapsed().as_nanos().min(u128::from(u64::MAX))
+                                            as u64;
+                                        return (
+                                            ShardFallbackOutcome {
+                                                result: Err(err),
+                                                failed,
+                                                answered_index: Some(idx),
+                                                answered_id: Some(ep.id.clone()),
+                                            },
+                                            ns,
+                                        );
+                                    }
+                                    transport.on_node_offline(&ep.id);
+                                    failed.push((ep.id.clone(), err));
+                                }
+                            }
+                        }
+                        let last_err = failed.last().map(|(_, e)| e.clone()).unwrap_or_else(|| {
+                            Error::new(
+                                ErrorCode::IoError,
+                                format!("all members of shard '{}' are unavailable", req.shard_id),
+                            )
+                        });
+                        let ns = t0.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+                        (
+                            ShardFallbackOutcome {
+                                result: Err(last_err),
+                                failed,
+                                answered_index: None,
+                                answered_id: None,
+                            },
+                            ns,
+                        )
+                    }
+                },
+                |_, msg| {
+                    (
+                        ShardFallbackOutcome {
+                            result: Err(Error::internal(format!(
+                                "search term stats task failed: {msg}"
+                            ))),
+                            failed: Vec::new(),
+                            answered_index: None,
+                            answered_id: None,
+                        },
+                        0,
+                    )
+                },
+            ),
+        ))
+    }
+
+    fn start_search_scatter_many(
+        self: Arc<Self>,
+        requests: Vec<ShardSearchScatterFallbackRequest>,
+    ) -> Box<dyn PendingBatch<(ShardFallbackOutcome<SearchScatterResponse>, u64)>> {
+        if requests.is_empty() {
+            return Box::new(TokioPendingBatch::ready(Vec::new()));
+        }
+        let count = requests.len();
+        let runtime = self.runtime.clone();
+        Box::new(TokioPendingBatch::spawn(
+            &runtime,
+            count,
+            |_| {
+                (
+                    ShardFallbackOutcome {
+                        result: Err(Error::internal("search scatter batch aborted")),
+                        failed: Vec::new(),
+                        answered_index: None,
+                        answered_id: None,
+                    },
+                    0,
+                )
+            },
+            run_ordered_join_set(
+                requests,
+                move |req| {
+                    let transport = Arc::clone(&self);
+                    async move {
+                        let t0 = Instant::now();
+                        let mut failed = Vec::new();
+                        for (idx, ep) in req.candidates.iter().enumerate() {
+                            match transport.search_scatter_async(ep, &req.request).await {
+                                Ok(resp) => {
+                                    let ns =
+                                        t0.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+                                    return (
+                                        ShardFallbackOutcome {
+                                            result: Ok(Some(resp)),
+                                            failed,
+                                            answered_index: Some(idx),
+                                            answered_id: Some(ep.id.clone()),
+                                        },
+                                        ns,
+                                    );
+                                }
+                                Err(err) if is_missing_object_error(&err) => {
+                                    let ns =
+                                        t0.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+                                    return (
+                                        ShardFallbackOutcome {
+                                            result: Ok(None),
+                                            failed,
+                                            answered_index: Some(idx),
+                                            answered_id: Some(ep.id.clone()),
+                                        },
+                                        ns,
+                                    );
+                                }
+                                Err(err) => {
+                                    if !is_transport_error(&err) {
+                                        let ns = t0.elapsed().as_nanos().min(u128::from(u64::MAX))
+                                            as u64;
+                                        return (
+                                            ShardFallbackOutcome {
+                                                result: Err(err),
+                                                failed,
+                                                answered_index: Some(idx),
+                                                answered_id: Some(ep.id.clone()),
+                                            },
+                                            ns,
+                                        );
+                                    }
+                                    transport.on_node_offline(&ep.id);
+                                    failed.push((ep.id.clone(), err));
+                                }
+                            }
+                        }
+                        let last_err = failed.last().map(|(_, e)| e.clone()).unwrap_or_else(|| {
+                            Error::new(
+                                ErrorCode::IoError,
+                                format!("all members of shard '{}' are unavailable", req.shard_id),
+                            )
+                        });
+                        let ns = t0.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+                        (
+                            ShardFallbackOutcome {
+                                result: Err(last_err),
+                                failed,
+                                answered_index: None,
+                                answered_id: None,
+                            },
+                            ns,
+                        )
+                    }
+                },
+                |_, msg| {
+                    (
+                        ShardFallbackOutcome {
+                            result: Err(Error::internal(format!(
+                                "search scatter task failed: {msg}"
+                            ))),
+                            failed: Vec::new(),
+                            answered_index: None,
+                            answered_id: None,
+                        },
+                        0,
+                    )
+                },
+            ),
+        ))
+    }
+
+    fn start_fetch_by_locator_many(
+        self: Arc<Self>,
+        tasks: Vec<(NodeEndpoint, FetchByLocatorRequest)>,
+    ) -> Box<dyn PendingBatch<(Result<FetchByLocatorResponse, Error>, u64)>> {
+        if tasks.is_empty() {
+            return Box::new(TokioPendingBatch::ready(Vec::new()));
+        }
+        let count = tasks.len();
+        let runtime = self.runtime.clone();
+        Box::new(TokioPendingBatch::spawn(
+            &runtime,
+            count,
+            |_| (Err(Error::internal("fetch by locator batch aborted")), 0),
+            run_ordered_join_set(
+                tasks,
+                move |(ep, req)| {
+                    let transport = Arc::clone(&self);
+                    async move {
+                        let t0 = Instant::now();
+                        let res = transport.fetch_by_locator_async(&ep, &req).await;
+                        if let Err(ref err) = res
+                            && is_transport_error(err)
+                        {
+                            transport.on_node_offline(&ep.id);
+                        }
+                        let ns = t0.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+                        (res, ns)
+                    }
+                },
+                |_, msg| {
+                    (
+                        Err(Error::internal(format!(
+                            "fetch by locator task failed: {msg}"
+                        ))),
+                        0,
+                    )
+                },
+            ),
+        ))
+    }
+
+    fn release_search_snapshot_many(self: Arc<Self>, targets: Vec<(NodeEndpoint, u64)>) {
+        if targets.is_empty() {
+            return;
+        }
+        // Fire-and-forget on the async I/O runtime so Drop paths (SearchLeaseGuard on early
+        // exit, cancellation, or error) never block synchronously waiting on unresponsive peers.
+        for (ep, snapshot_token) in targets {
+            let transport = Arc::clone(&self);
+            self.runtime.spawn(async move {
+                let _ = transport
+                    .release_search_snapshot_async(&ep, snapshot_token)
+                    .await;
+            });
+        }
     }
 
     fn shuffle_prepare(
@@ -4497,6 +5009,314 @@ impl NativeNodeConn {
             .await?;
         let res = decode_kill_backup_response(&frame);
         self.guard_wire_decode(&frame, res)
+    }
+
+    async fn search_term_stats_async(
+        &mut self,
+        req: &SearchTermStatsRequest,
+        endpoint: &NodeEndpoint,
+    ) -> Result<SearchTermStatsResponse, Error> {
+        let timeout = endpoint_timeout(endpoint);
+        let label = format!("{} ({})", endpoint.id, endpoint.address);
+        let mut buf = Vec::with_capacity(128);
+        write_search_term_stats_with_limit(&mut buf, req, self.max_message_size)
+            .map_err(|e| map_io_error(e, &label, "encode search term stats"))?;
+        self.write_all_timed(&buf, timeout, &label, "send search term stats")
+            .await?;
+        let frame = self
+            .read_frame_timed(
+                self.max_message_size,
+                timeout,
+                &label,
+                "read search term stats response",
+                "closed connection during search term stats",
+            )
+            .await?;
+        let res = decode_search_term_stats_response(&frame);
+        self.guard_wire_decode(&frame, res)
+    }
+
+    async fn search_scatter_async(
+        &mut self,
+        req: &SearchScatterRequest,
+        endpoint: &NodeEndpoint,
+    ) -> Result<SearchScatterResponse, Error> {
+        let timeout = endpoint_timeout(endpoint);
+        let label = format!("{} ({})", endpoint.id, endpoint.address);
+        let mut buf = Vec::with_capacity(256);
+        write_search_scatter_with_limit(&mut buf, req, self.max_message_size)
+            .map_err(|e| map_io_error(e, &label, "encode search scatter"))?;
+        self.write_all_timed(&buf, timeout, &label, "send search scatter")
+            .await?;
+
+        let open_frame = self
+            .read_frame_timed(
+                self.max_message_size,
+                timeout,
+                &label,
+                "read search scatter open frame",
+                "closed connection during search scatter",
+            )
+            .await?;
+        let mut wire_bytes = 4u64.saturating_add(open_frame.len() as u64);
+        let open_res = decode_search_scatter_open(&open_frame);
+        let (snapshot_token, branch_count) = self.guard_wire_decode(&open_frame, open_res)?;
+
+        let mut branches = Vec::with_capacity(usize::from(branch_count));
+        for _ in 0..branch_count {
+            let hdr_frame = match self
+                .read_frame_timed(
+                    self.max_message_size,
+                    timeout,
+                    &label,
+                    "read search scatter branch header",
+                    "closed connection during search scatter branch header",
+                )
+                .await
+            {
+                Ok(frame) => frame,
+                Err(err) => {
+                    // Opening frame already arrived from the peer, so this is not an idle stale socket.
+                    self.last_stale_retryable = false;
+                    return Err(err);
+                }
+            };
+            wire_bytes = wire_bytes.saturating_add(4u64.saturating_add(hdr_frame.len() as u64));
+            let Some((&status, body)) = hdr_frame.split_first() else {
+                self.last_transport_broken = true;
+                return Err(Error::new(
+                    ErrorCode::ProtocolError,
+                    format!("node {label} sent empty search scatter branch header"),
+                ));
+            };
+            let (branch_id, has_row_locator, columns, types) = match status {
+                STATUS_STREAM_HEADER => match decode_search_scatter_branch_header(body) {
+                    Some(parsed) => parsed,
+                    None => {
+                        self.last_transport_broken = true;
+                        return Err(Error::new(
+                            ErrorCode::ProtocolError,
+                            format!("node {label} sent invalid search scatter branch header"),
+                        ));
+                    }
+                },
+                STATUS_ERROR => {
+                    self.last_transport_broken = true;
+                    return Err(decode_status_error(body, &label));
+                }
+                other => {
+                    self.last_transport_broken = true;
+                    return Err(Error::new(
+                        ErrorCode::ProtocolError,
+                        format!(
+                            "node {label} sent unexpected search scatter header status {other}"
+                        ),
+                    ));
+                }
+            };
+
+            let schema = Arc::new(BlockSchema::new(types.clone()));
+            let mut blocks = Vec::new();
+            loop {
+                let frame = match self
+                    .read_frame_timed(
+                        self.max_message_size,
+                        timeout,
+                        &label,
+                        "read search scatter branch block",
+                        "closed connection during search scatter branch stream",
+                    )
+                    .await
+                {
+                    Ok(frame) => frame,
+                    Err(err) => {
+                        self.last_stale_retryable = false;
+                        return Err(err);
+                    }
+                };
+                wire_bytes = wire_bytes.saturating_add(4u64.saturating_add(frame.len() as u64));
+                let Some((&status, body)) = frame.split_first() else {
+                    self.last_transport_broken = true;
+                    return Err(Error::new(
+                        ErrorCode::ProtocolError,
+                        format!("node {label} sent empty search scatter stream frame"),
+                    ));
+                };
+                match status {
+                    STATUS_STREAM_BLOCK => {
+                        let block = decode_stream_block(&schema, body, &MemoryTracker::unlimited())
+                            .inspect_err(|_| {
+                                self.last_transport_broken = true;
+                            })?;
+                        if block.rows() > 0 {
+                            blocks.push(block);
+                        }
+                    }
+                    STATUS_STREAM_END => break,
+                    STATUS_ERROR => {
+                        self.last_transport_broken = true;
+                        return Err(decode_status_error(body, &label));
+                    }
+                    other => {
+                        self.last_transport_broken = true;
+                        return Err(Error::new(
+                            ErrorCode::ProtocolError,
+                            format!(
+                                "node {label} sent unexpected search scatter block status {other}"
+                            ),
+                        ));
+                    }
+                }
+            }
+            branches.push(SearchScatterBranchResult {
+                branch_id,
+                columns,
+                types,
+                has_row_locator,
+                blocks,
+            });
+        }
+
+        Ok(SearchScatterResponse {
+            snapshot_token,
+            branches,
+            wire_bytes,
+        })
+    }
+
+    async fn fetch_by_locator_async(
+        &mut self,
+        req: &FetchByLocatorRequest,
+        endpoint: &NodeEndpoint,
+    ) -> Result<FetchByLocatorResponse, Error> {
+        let timeout = endpoint_timeout(endpoint);
+        let label = format!("{} ({})", endpoint.id, endpoint.address);
+        let mut buf = Vec::with_capacity(32 + req.columns.len() * 4 + req.locators.len() * 16);
+        write_fetch_by_locator_with_limit(&mut buf, req, self.max_message_size)
+            .map_err(|e| map_io_error(e, &label, "encode fetch by locator"))?;
+        self.write_all_timed(&buf, timeout, &label, "send fetch by locator")
+            .await?;
+
+        let hdr_frame = self
+            .read_frame_timed(
+                self.max_message_size,
+                timeout,
+                &label,
+                "read fetch by locator header",
+                "closed connection during fetch by locator",
+            )
+            .await?;
+        let mut wire_bytes = 4u64.saturating_add(hdr_frame.len() as u64);
+        let Some((&status, body)) = hdr_frame.split_first() else {
+            self.last_transport_broken = true;
+            return Err(Error::new(
+                ErrorCode::ProtocolError,
+                format!("node {label} sent empty fetch by locator header"),
+            ));
+        };
+        let types = match status {
+            STATUS_STREAM_HEADER => match decode_stream_header(body) {
+                Some((_, types)) => types,
+                None => {
+                    self.last_transport_broken = true;
+                    return Err(Error::new(
+                        ErrorCode::ProtocolError,
+                        format!("node {label} sent invalid fetch by locator header"),
+                    ));
+                }
+            },
+            // Clean single-frame error (e.g. SEARCH_SNAPSHOT_EXPIRED 5014): connection stays healthy.
+            STATUS_ERROR => return Err(decode_status_error(body, &label)),
+            other => {
+                self.last_transport_broken = true;
+                return Err(Error::new(
+                    ErrorCode::ProtocolError,
+                    format!("node {label} sent unexpected fetch by locator status {other}"),
+                ));
+            }
+        };
+
+        let schema = Arc::new(BlockSchema::new(types));
+        let mut blocks = Vec::new();
+        loop {
+            let frame = match self
+                .read_frame_timed(
+                    self.max_message_size,
+                    timeout,
+                    &label,
+                    "read fetch by locator block",
+                    "closed connection during fetch by locator stream",
+                )
+                .await
+            {
+                Ok(frame) => frame,
+                Err(err) => {
+                    // Header frame already arrived from the peer, so this is not an idle stale socket.
+                    self.last_stale_retryable = false;
+                    return Err(err);
+                }
+            };
+            wire_bytes = wire_bytes.saturating_add(4u64.saturating_add(frame.len() as u64));
+            let Some((&status, body)) = frame.split_first() else {
+                self.last_transport_broken = true;
+                return Err(Error::new(
+                    ErrorCode::ProtocolError,
+                    format!("node {label} sent empty fetch by locator stream frame"),
+                ));
+            };
+            match status {
+                STATUS_STREAM_BLOCK => {
+                    let block = decode_stream_block(&schema, body, &MemoryTracker::unlimited())
+                        .inspect_err(|_| {
+                            self.last_transport_broken = true;
+                        })?;
+                    if block.rows() > 0 {
+                        blocks.push(block);
+                    }
+                }
+                STATUS_STREAM_END => break,
+                STATUS_ERROR => {
+                    self.last_transport_broken = true;
+                    return Err(decode_status_error(body, &label));
+                }
+                other => {
+                    self.last_transport_broken = true;
+                    return Err(Error::new(
+                        ErrorCode::ProtocolError,
+                        format!(
+                            "node {label} sent unexpected fetch by locator block status {other}"
+                        ),
+                    ));
+                }
+            }
+        }
+
+        Ok(FetchByLocatorResponse { blocks, wire_bytes })
+    }
+
+    async fn release_search_snapshot_async(
+        &mut self,
+        snapshot_token: u64,
+        endpoint: &NodeEndpoint,
+    ) -> Result<(), Error> {
+        let timeout = endpoint_timeout(endpoint);
+        let label = format!("{} ({})", endpoint.id, endpoint.address);
+        let mut buf = Vec::with_capacity(16);
+        write_search_release_snapshot_with_limit(&mut buf, snapshot_token, self.max_message_size)
+            .map_err(|e| map_io_error(e, &label, "encode search release snapshot"))?;
+        self.write_all_timed(&buf, timeout, &label, "send search release snapshot")
+            .await?;
+        let frame = self
+            .read_frame_timed(
+                self.max_message_size,
+                timeout,
+                &label,
+                "read search release snapshot ack",
+                "closed connection during search release snapshot",
+            )
+            .await?;
+        let _ = self.unpack_status(&frame, &label)?;
+        Ok(())
     }
 }
 

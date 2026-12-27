@@ -1,12 +1,148 @@
 /*! Recognize the safe `ORDER BY distance(...) LIMIT N` shape for ANN candidate scans. */
 
-use coordinator_catalog::{SkippingIndexKind, TableDef};
+use coordinator_catalog::{Catalog, SkippingIndexKind, TableDef};
 use coordinator_expr::EvalExpr;
-use coordinator_types::{DataType, Value, VectorMetric};
+use coordinator_types::{DataType, Result, Value, VectorMetric};
 
 use crate::access::{QBitProbe, SortingKeyScan, TextProbe, VectorProbe};
-use crate::plan::PlanNode;
+use crate::plan::{Plan, PlanNode};
 use crate::plan_ctx::PlanCtx;
+
+/** Trailing column name appended when Phase-1 distributed search attaches row locators. */
+pub const ROW_LOCATOR_COLUMN: &str = "_row_locator";
+
+/**
+ * Rewrite a single-table search `plan` in place so its leaf table scan emits each row's
+ * physical [`RowLocator`](coordinator_storage::RowLocator) packed as a trailing `UInt128`
+ * column (`"_row_locator"`).
+ *
+ * Keeps [`PlanNode::Parallel`] intact when the wrapped subtree matches the parallel candidate
+ * search shape (`Sort(1 key, retain > 0) -> Project -> Filter* -> SortingKeyScan(vector|text)`)
+ * so index-backed ANN and BM25 scans continue to execute in parallel across morsels without
+ * reading payload columns. Unwraps non-candidate `Parallel` nodes to sequential scans where
+ * `ScanRequest::include_row_locator` is supported natively across all storage engines.
+ *
+ * # Returns
+ *
+ * `Ok(true)` if the plan is a single-table search spine and `"_row_locator"` was attached, or
+ * `Ok(false)` (leaving `plan` untouched) if the plan uses an unsupported operator such as a
+ * join, aggregate, window, or aggregate projection.
+ *
+ * # Errors
+ *
+ * Propagates catalog lookup errors when inspecting the scanned table definition.
+ */
+pub fn attach_row_locator_to_search_plan(plan: &mut Plan, catalog: &dyn Catalog) -> Result<bool> {
+    if !can_attach_row_locator(&plan.root, catalog)? {
+        return Ok(false);
+    }
+    let _ = attach_locator_node(&mut plan.root, catalog)?;
+    plan.result_columns.push(ROW_LOCATOR_COLUMN.to_owned());
+    plan.result_types.push(DataType::UInt128);
+    Ok(true)
+}
+
+fn can_attach_row_locator(node: &PlanNode, catalog: &dyn Catalog) -> Result<bool> {
+    match node {
+        PlanNode::Limit { input, .. }
+        | PlanNode::Parallel { input }
+        | PlanNode::Sort { input, .. }
+        | PlanNode::Project { input, .. }
+        | PlanNode::Filter { input, .. } => can_attach_row_locator(input, catalog),
+        PlanNode::SeqScan(scan) => {
+            if scan.include_row_locator {
+                return Ok(false);
+            }
+            Ok(catalog.table_in(scan.db, &scan.table)?.is_some())
+        }
+        PlanNode::SortingKeyScan(scan) => {
+            if scan.include_row_locator || scan.aggregate_projection.is_some() {
+                return Ok(false);
+            }
+            Ok(catalog.table_in(scan.db, &scan.table)?.is_some())
+        }
+        _ => Ok(false),
+    }
+}
+
+fn is_candidate_search_shape(node: &PlanNode) -> bool {
+    let PlanNode::Sort {
+        input,
+        keys,
+        limit: Some(limit),
+        ..
+    } = node
+    else {
+        return false;
+    };
+    let [key] = keys.as_slice() else {
+        return false;
+    };
+    if limit.retain == 0 || limit.with_ties || !matches!(key.expr, EvalExpr::Column(_)) {
+        return false;
+    }
+    let PlanNode::Project { input, .. } = input.as_ref() else {
+        return false;
+    };
+    let mut cur = input.as_ref();
+    while let PlanNode::Filter { input, .. } = cur {
+        cur = input.as_ref();
+    }
+    matches!(
+        cur,
+        PlanNode::SortingKeyScan(scan) if scan.vector.is_some() || scan.text.is_some()
+    )
+}
+
+fn attach_locator_node(node: &mut PlanNode, catalog: &dyn Catalog) -> Result<usize> {
+    match node {
+        PlanNode::Limit { input, .. } | PlanNode::Filter { input, .. } => {
+            attach_locator_node(input, catalog)
+        }
+        PlanNode::Parallel { input } => {
+            if is_candidate_search_shape(input) {
+                attach_locator_node(input, catalog)
+            } else {
+                let mut inner = std::mem::replace(input.as_mut(), PlanNode::SingleRow);
+                let loc_idx = attach_locator_node(&mut inner, catalog)?;
+                *node = inner;
+                Ok(loc_idx)
+            }
+        }
+        PlanNode::Sort {
+            input, input_types, ..
+        } => {
+            let loc_idx = attach_locator_node(input, catalog)?;
+            input_types.push(DataType::UInt128);
+            Ok(loc_idx)
+        }
+        PlanNode::Project {
+            input,
+            exprs,
+            types,
+        } => {
+            let loc_idx = attach_locator_node(input, catalog)?;
+            exprs.push(EvalExpr::Column(loc_idx));
+            types.push(DataType::UInt128);
+            Ok(exprs.len() - 1)
+        }
+        PlanNode::SeqScan(scan) => {
+            let def = catalog
+                .table_in(scan.db, &scan.table)?
+                .expect("validated table exists");
+            scan.include_row_locator = true;
+            Ok(def.columns.len())
+        }
+        PlanNode::SortingKeyScan(scan) => {
+            let def = catalog
+                .table_in(scan.db, &scan.table)?
+                .expect("validated table exists");
+            scan.include_row_locator = true;
+            Ok(def.columns.len())
+        }
+        _ => unreachable!("pre-checked by can_attach_row_locator"),
+    }
+}
 
 pub(crate) fn optimize(ctx: &PlanCtx, node: &mut PlanNode, projections: &[EvalExpr]) {
     let PlanNode::Limit {

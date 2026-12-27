@@ -849,6 +849,7 @@ impl NodeCoordinator {
                 output_columns,
                 plan_fingerprint: Some(dag.plan_fingerprint),
                 stages: vec![stage],
+                search_metrics: None,
             });
         }
 
@@ -1318,6 +1319,7 @@ impl NodeCoordinator {
             output_columns,
             plan_fingerprint: Some(dag.plan_fingerprint),
             stages: stage_profiles,
+            search_metrics: None,
         })
     }
 

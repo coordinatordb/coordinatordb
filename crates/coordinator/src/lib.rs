@@ -34,33 +34,36 @@ pub use coordinator_engine::{
     BackupJobRegistration, BackupManifest, BackupMaterializedViewEntry, BackupOperation,
     BackupProcedureEntry, BackupRegistry, BackupScopeManifest, BackupSequenceEntry, BackupSettings,
     BackupSnapshotFileEntry, BackupState, BackupStatement, BackupStatsManifest, BackupTableEntry,
-    BackupTriggerEntry, BackupUnitEntry, BackupViewEntry, BackupsConfig, BootstrapCatalogExport,
-    BootstrapSequenceInfo, BootstrapTableInfo, CLUSTER_BACKUP_FORMAT, CLUSTER_MANIFEST_FILE,
-    ClientHistoryConfig, ClientInfo, ClusterBackupHandle, ClusterBackupManifest,
-    ClusterMetricsSnapshot, ClusterShardManifestEntry, ClusterStats, ConnectionSource,
-    DEFAULT_ASYNC_INSERT_HISTORY_SIZE, DEFAULT_ASYNC_INSERT_MAX_CONCURRENT_FLUSHES,
-    DEFAULT_ASYNC_INSERT_MAX_QUEUE_MEMORY, DEFAULT_DAG_BROADCAST_THRESHOLD_BYTES,
-    DEFAULT_QUERY_LOG_FLUSH_BATCH_SIZE, DEFAULT_QUERY_LOG_FLUSH_INTERVAL_MS,
-    DEFAULT_QUERY_LOG_MAX_BUFFER_ROWS, DEFAULT_QUERY_LOG_MAX_QUERY_TEXT_BYTES,
-    DEFAULT_QUERY_LOG_MIN_DURATION_MS, DEFAULT_QUERY_LOG_TTL_DAYS, DagGroupByMode, DagJoinMode,
-    DagPlanConfig, DagStage, DistributedDag, DistributedTableProvider,
-    DistributedTransactionSource, EngineCacheStats, EngineConfig, ExchangeRouting, ExchangeSource,
-    GatherSortKey, GrantObjectKind, GrantTarget, GranteeKind, INTERFACE_HTTP, INTERFACE_TCP,
-    MAX_ASYNC_INSERT_CONCURRENT_FLUSHES, MAX_CLIENT_HISTORY_ENTRIES,
-    MIN_CLIENT_HISTORY_FLUSH_INTERVAL_MS, MIN_QUERY_LOG_FLUSH_INTERVAL_MS,
-    MaintenanceMetricsSnapshot, MemoryMetricsSnapshot, MetastoreAdmin, MetastoreSource,
-    MvRefreshMetricsSnapshot, NodeSource, ONLINE_BACKUP_FORMAT, ObjectConnectionRegistry,
-    ObjectStorageKind, OutputChannel, PasswordCredential, PlannerSettings, Privilege,
-    ProcessMetrics, QUERY_DURATION_BUCKETS_SEC, QUERY_LOG_TABLE, QUERY_SETTINGS, QueryCancellation,
-    QueryCountKey, QueryHistogramSnapshot, QueryId, QueryLogConfig, QueryMetricsSnapshot,
-    QueryStream, RESERVED_NODE_USER, ReplicationAdmin, ReplicationBootstrapMode, ReplicationSource,
-    RestoreConflictMode, RestorePhase, RestoreSettings, RestoreStatement, RunningQueriesSnapshot,
-    ScheduledHandle, SelectAccess, ServerContext, ShardBackupOptions, ShardBackupReport,
-    ShardRestoreOptions, ShardRestoreReport, SpillBytesSnapshot, SqlAccessState, StageInput,
-    StageOutput, StagePlacement, StatementPrefix, StorageMetricsSnapshot, StreamBatch, StreamBlock,
-    StreamMetadata, SystemConnection, SystemDistributedTransaction, SystemLogBufferSnapshot,
-    SystemLogMetricsSnapshot, SystemMetastore, SystemNode, SystemReplicationStatus, TableDef,
-    TableStatsSnapshot, TableStorageMetric, TransactionMetricsSnapshot, format_distributed_dag,
+    BackupTriggerEntry, BackupUnitEntry, BackupViewEntry, BackupsConfig, Block, Bm25GlobalStats,
+    Bm25TermStats, BootstrapCatalogExport, BootstrapSequenceInfo, BootstrapTableInfo,
+    CLUSTER_BACKUP_FORMAT, CLUSTER_MANIFEST_FILE, ClientHistoryConfig, ClientInfo,
+    ClusterBackupHandle, ClusterBackupManifest, ClusterMetricsSnapshot, ClusterShardManifestEntry,
+    ClusterStats, ConnectionSource, DEFAULT_ASYNC_INSERT_HISTORY_SIZE,
+    DEFAULT_ASYNC_INSERT_MAX_CONCURRENT_FLUSHES, DEFAULT_ASYNC_INSERT_MAX_QUEUE_MEMORY,
+    DEFAULT_DAG_BROADCAST_THRESHOLD_BYTES, DEFAULT_QUERY_LOG_FLUSH_BATCH_SIZE,
+    DEFAULT_QUERY_LOG_FLUSH_INTERVAL_MS, DEFAULT_QUERY_LOG_MAX_BUFFER_ROWS,
+    DEFAULT_QUERY_LOG_MAX_QUERY_TEXT_BYTES, DEFAULT_QUERY_LOG_MIN_DURATION_MS,
+    DEFAULT_QUERY_LOG_TTL_DAYS, DagGroupByMode, DagJoinMode, DagPlanConfig, DagStage,
+    DistributedDag, DistributedTableProvider, DistributedTransactionSource, EngineCacheStats,
+    EngineConfig, ExchangeRouting, ExchangeSource, GatherSortKey, GrantObjectKind, GrantTarget,
+    GranteeKind, INTERFACE_HTTP, INTERFACE_TCP, MAX_ASYNC_INSERT_CONCURRENT_FLUSHES,
+    MAX_CLIENT_HISTORY_ENTRIES, MAX_SEARCH_SCATTER_BRANCHES, MAX_TWO_PHASE_FETCH_COLUMNS,
+    MAX_TWO_PHASE_FETCH_ROWS, MIN_CLIENT_HISTORY_FLUSH_INTERVAL_MS,
+    MIN_QUERY_LOG_FLUSH_INTERVAL_MS, MaintenanceMetricsSnapshot, MemoryMetricsSnapshot,
+    MetastoreAdmin, MetastoreSource, MvRefreshMetricsSnapshot, NodeSource, ONLINE_BACKUP_FORMAT,
+    ObjectConnectionRegistry, ObjectStorageKind, OutputChannel, PasswordCredential,
+    PlannerSettings, Privilege, ProcessMetrics, QUERY_DURATION_BUCKETS_SEC, QUERY_LOG_TABLE,
+    QUERY_SETTINGS, QueryCancellation, QueryCountKey, QueryHistogramSnapshot, QueryId,
+    QueryLogConfig, QueryMetricsSnapshot, QueryStream, RESERVED_NODE_USER, ReplicationAdmin,
+    ReplicationBootstrapMode, ReplicationSource, RestoreConflictMode, RestorePhase,
+    RestoreSettings, RestoreStatement, RowLocator, RunningQueriesSnapshot, ScheduledHandle,
+    SearchScatterBranchInput, SearchScatterBranchOutput, SearchScatterOutput, SelectAccess,
+    ServerContext, ShardBackupOptions, ShardBackupReport, ShardRestoreOptions, ShardRestoreReport,
+    SpillBytesSnapshot, SqlAccessState, StageInput, StageOutput, StagePlacement, StatementPrefix,
+    StorageMetricsSnapshot, StreamBatch, StreamBlock, StreamMetadata, SystemConnection,
+    SystemDistributedTransaction, SystemLogBufferSnapshot, SystemLogMetricsSnapshot,
+    SystemMetastore, SystemNode, SystemReplicationStatus, TableDef, TableStatsSnapshot,
+    TableStorageMetric, TransactionMetricsSnapshot, format_distributed_dag,
     format_options_with_settings, hash_password, hostname, is_query_setting, open_file_limit,
     parse_query_setting, parse_query_setting_http, process_metrics, schedule_periodic, thread_id,
 };
@@ -623,6 +626,113 @@ impl Connection {
         name: &str,
     ) -> Result<Option<TableStatsSnapshot>> {
         self.engine.table_storage_stats(db, name)
+    }
+
+    /**
+     * Collect local BM25 corpus statistics `(total_docs, total_field_tokens, df(term))` for
+     * `(column_name, query_text)` probes against `db.table` without scanning postings or
+     * payload columns.
+     *
+     * # Returns
+     *
+     * One `Option<Bm25TermStats>` per probe in request order (`None` when the database, table,
+     * or full-text index is absent on this node).
+     *
+     * # Errors
+     *
+     * Returns `INVALID_ARGUMENT` or `CANNOT_PARSE_TEXT` for malformed full-text queries, or
+     * propagates deadline/cancellation and storage I/O errors.
+     */
+    pub fn collect_bm25_term_stats(
+        &mut self,
+        db: &str,
+        table: &str,
+        probes: &[(String, String)],
+    ) -> Result<Vec<Option<Bm25TermStats>>> {
+        self.engine.collect_bm25_term_stats(db, table, probes)
+    }
+
+    /**
+     * Execute one SQL statement with cluster-wide [`Bm25GlobalStats`] injected into the
+     * statement runtime for global BM25 IDF scoring.
+     *
+     * # Errors
+     *
+     * Propagates all parse, planning, settings, and execution errors of
+     * [`Self::query_with_settings`].
+     */
+    pub fn query_with_bm25_global_stats(
+        &mut self,
+        sql: &str,
+        settings: &[coordinator_engine::Setting],
+        bm25_global_stats: std::sync::Arc<Bm25GlobalStats>,
+    ) -> Result<QueryResult> {
+        self.engine
+            .query_with_bm25_global_stats(sql, settings, bm25_global_stats)
+    }
+
+    /**
+     * Execute one or more Phase-1 distributed search branches against a single consistent local
+     * snapshot of `db.table`, optionally injecting global BM25 corpus statistics and pinning a
+     * server-side snapshot lease for Phase-2 locator fetches.
+     *
+     * # Errors
+     *
+     * Returns `UNKNOWN_DATABASE` / `UNKNOWN_TABLE` if `db.table` is missing, or propagates
+     * parse, planning, authorization, memory-limit, deadline, and storage errors.
+     */
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_search_scatter(
+        &mut self,
+        db: &str,
+        table: &str,
+        branches: &[SearchScatterBranchInput],
+        settings: &[coordinator_engine::Setting],
+        bm25_global_stats: Option<std::sync::Arc<Bm25GlobalStats>>,
+        pin_snapshot: bool,
+        snapshot_ttl_ms: u64,
+    ) -> Result<SearchScatterOutput> {
+        self.engine.execute_search_scatter(
+            db,
+            table,
+            branches,
+            settings,
+            bm25_global_stats,
+            pin_snapshot,
+            snapshot_ttl_ms,
+        )
+    }
+
+    /**
+     * Materialize `columns` for `locators` in exact input order from a previously pinned
+     * server-side search snapshot identified by `snapshot_token`.
+     *
+     * # Errors
+     *
+     * Returns `SEARCH_SNAPSHOT_EXPIRED` (`5014`) when `snapshot_token` is unknown, expired, or
+     * evicted; `INVALID_ARGUMENT` for out-of-range column indices or batch sizes exceeding
+     * [`MAX_TWO_PHASE_FETCH_ROWS`]; or memory/cancellation/storage errors.
+     */
+    pub fn fetch_rows_by_locator(
+        &mut self,
+        snapshot_token: u64,
+        locators: &[RowLocator],
+        columns: &[usize],
+        release_snapshot: bool,
+    ) -> Result<Block> {
+        self.engine
+            .fetch_rows_by_locator(snapshot_token, locators, columns, release_snapshot)
+    }
+
+    /**
+     * Idempotently release a pinned server-side search snapshot lease.
+     *
+     * # Returns
+     *
+     * `true` if an active lease with `snapshot_token` was removed, `false` otherwise.
+     */
+    pub fn release_search_snapshot(&self, snapshot_token: u64) -> bool {
+        self.engine.release_search_snapshot(snapshot_token)
     }
 
     /** Active session-level cluster/shuffle `SET` overrides on this connection. */

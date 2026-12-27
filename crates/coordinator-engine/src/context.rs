@@ -543,6 +543,34 @@ impl ServerContext {
     }
 
     /**
+     * Idempotently release a pinned server-side search snapshot lease without opening a SQL
+     * session (safe for fast-path async RPC handlers).
+     *
+     * # Returns
+     *
+     * `true` if an active lease with `snapshot_token` was present and removed, `false` otherwise.
+     */
+    pub fn release_search_snapshot(&self, snapshot_token: u64) -> bool {
+        self.shared
+            .files
+            .caches()
+            .get::<coordinator_storage::SearchSnapshotLeaseRegistry>()
+            .release(snapshot_token)
+    }
+
+    /**
+     * Sweep all expired pinned search snapshot leases held by this node and return the count
+     * removed.
+     */
+    pub fn sweep_expired_search_snapshots(&self) -> usize {
+        self.shared
+            .files
+            .caches()
+            .get::<coordinator_storage::SearchSnapshotLeaseRegistry>()
+            .sweep_expired()
+    }
+
+    /**
      * Snapshot user database/table counts, active/inactive parts, total stored rows and bytes,
      * and unfinished mutation counts directly from the catalog and storage engines without SQL.
      *

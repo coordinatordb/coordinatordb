@@ -1091,6 +1091,7 @@ mod tests {
                 index: txt_idx_id,
                 query: "database",
                 candidates: 5,
+                global_stats: None,
             }),
             metrics: Some(&txt_metrics),
             ..ScanRequest::default()
@@ -1116,5 +1117,410 @@ mod tests {
         assert_eq!(tsnap.search_rescored, txt_hits);
         assert_eq!(tsnap.search_after_filter, txt_hits);
         assert!(tsnap.bytes_uncompressed > 0);
+
+        // Distributed search primitives: bm25_term_stats, global IDF override, and pinned snapshot fetch.
+        let stats = search_table
+            .bm25_term_stats(rctx, txt_idx_id, "database")
+            .unwrap()
+            .expect("Memory returns bm25_term_stats");
+        assert_eq!(stats.total_docs, 20);
+        assert!(stats.total_field_tokens > 0);
+        assert_eq!(stats.term_doc_freqs.get("database"), Some(&10));
+
+        let mut local_best = 0.0f64;
+        let mut locators = Vec::new();
+        for m in 0..tmorsels.len() {
+            let mut cur = tmorsels.open_candidates(m, &[], &memory).unwrap();
+            while let Some(c) = cur.next_candidate().unwrap() {
+                local_best = local_best.max(c.distance);
+                if locators.len() < 4 {
+                    locators.push(
+                        tmorsels
+                            .row_locator(c.address)
+                            .expect("Memory TextMorsels maps address to RowLocator"),
+                    );
+                }
+            }
+        }
+        assert_eq!(locators.len(), 4);
+        locators.push(locators[0]);
+
+        let global_stats = coordinator_storage::Bm25TermStats {
+            total_docs: 10_000,
+            total_field_tokens: 50_000,
+            term_doc_freqs: std::collections::BTreeMap::from([("database".to_owned(), 10)]),
+        };
+        let gmorsels = search_table
+            .parallel_vector_scan(
+                rctx,
+                &ScanRequest {
+                    text: Some(TextScan {
+                        index: txt_idx_id,
+                        query: "database",
+                        candidates: 5,
+                        global_stats: Some(&global_stats),
+                    }),
+                    ..ScanRequest::default()
+                },
+                100,
+            )
+            .unwrap()
+            .unwrap();
+        let mut global_best = 0.0f64;
+        for m in 0..gmorsels.len() {
+            let mut cur = gmorsels.open_candidates(m, &[], &memory).unwrap();
+            while let Some(c) = cur.next_candidate().unwrap() {
+                global_best = global_best.max(c.distance);
+            }
+        }
+        assert!(global_best > local_best);
+
+        let pinned = search_table
+            .pin_search_snapshot(rctx)
+            .unwrap()
+            .expect("Memory pins search snapshot");
+        let before_block = pinned
+            .fetch_by_locators(&locators, &[1, 0], &memory, &|| Ok(()))
+            .unwrap();
+        assert_eq!(before_block.rows(), locators.len());
+
+        // Concurrently rewrite/compact all blocks via OPTIMIZE FINAL.
+        let opt_table = engine.open_table(&state, &search_def, &[]).unwrap();
+        opt_table.optimize(rctx, None, true).unwrap();
+
+        let after_block = pinned
+            .fetch_by_locators(&locators, &[1, 0], &memory, &|| Ok(()))
+            .unwrap();
+        assert_eq!(after_block.rows(), before_block.rows());
+        for r in 0..before_block.rows() {
+            assert_eq!(after_block.row(r).unwrap(), before_block.row(r).unwrap());
+        }
+        assert_eq!(after_block.row(4).unwrap(), after_block.row(0).unwrap());
+    }
+
+    #[test]
+    fn bm25_term_stats_multi_block_deletes_global_idf_exact_match_and_locator_errors() {
+        use coordinator_storage::{StorageTable, TextScan};
+        use std::collections::HashMap;
+
+        let engine = MemoryEngine::new();
+        let memory = MemoryTracker::unlimited();
+
+        struct TestInference;
+        impl coordinator_catalog::ColumnTypeInference for TestInference {
+            fn expression_type(
+                &self,
+                table: &TableDef,
+                _untyped: &[usize],
+                expr: coordinator_catalog::ColumnExpression<'_>,
+            ) -> coordinator_types::Result<Option<DataType>> {
+                let inner = match expr {
+                    coordinator_catalog::ColumnExpression::Default(e)
+                    | coordinator_catalog::ColumnExpression::Generated(e)
+                    | coordinator_catalog::ColumnExpression::IndexKey(e) => e,
+                };
+                if let coordinator_sql::Expr::Column { name, .. } = inner {
+                    Ok(table
+                        .columns
+                        .iter()
+                        .find(|c| c.name == *name)
+                        .map(|c| c.data_type.clone()))
+                } else {
+                    Ok(None)
+                }
+            }
+            fn default_value(
+                &self,
+                _table: &TableDef,
+                _expr: &coordinator_sql::Expr,
+                _ty: &DataType,
+            ) -> coordinator_types::Result<Option<Value>> {
+                Ok(None)
+            }
+            fn check_aggregate_states(&self, _ty: &DataType) -> coordinator_types::Result<()> {
+                Ok(())
+            }
+        }
+
+        let make_def = |table_id: u128| {
+            let sql = "CREATE TABLE mem_docs ( \
+                id UInt64, \
+                body String, \
+                INDEX idx_txt body TYPE full_text('simple') \
+            ) ENGINE = Memory";
+            let ast = coordinator_sql::parse(sql).unwrap();
+            let coordinator_sql::Statement::CreateTable(create) =
+                ast.statements.into_iter().next().unwrap()
+            else {
+                panic!("expected CreateTable");
+            };
+            let mut def =
+                coordinator_catalog::table_def_from_ast(&create, Some(&TestInference)).unwrap();
+            def.storage.table_id = table_id;
+            def
+        };
+
+        let insert_block = |files: &Arc<dyn FileStore>,
+                            state: &EngineState,
+                            def: &TableDef,
+                            rows: &[(u64, &str)]| {
+            let rctx = ReadCtx::new(files);
+            let t = engine.open_table(state, def, &[]).unwrap();
+            for &(id, body) in rows {
+                t.append(rctx, vec![Value::UInt64(id), Value::string(body)])
+                    .unwrap();
+            }
+            let mut wctx = WriteCtx::new(files);
+            t.prepare_statement(&mut wctx).unwrap();
+            t.finish_statement(&mut wctx).unwrap();
+        };
+
+        let shard_a_b0: &[(u64, &str)] = &[
+            (100, "alpha beta deleted document"),
+            (101, "beta rare signal target"),
+            (102, "alpha common filler one"),
+            (103, "alpha common filler two"),
+        ];
+        let shard_a_b1: &[(u64, &str)] = &[
+            (104, "alpha common filler three"),
+            (105, "beta second rare target"),
+            (106, "alpha beta combined match"),
+        ];
+        let shard_b_b0: &[(u64, &str)] = &[
+            (201, "alpha solitary shard match"),
+            (202, "neutral filler text a"),
+            (203, "neutral filler text b"),
+        ];
+        let shard_b_b1: &[(u64, &str)] = &[
+            (204, "neutral filler text c"),
+            (205, "neutral filler text d"),
+        ];
+
+        let files_a: Arc<dyn FileStore> = Arc::new(MemFiles::new());
+        let state_a = EngineState::new(Arc::clone(&files_a));
+        let def_a = make_def(401);
+        insert_block(&files_a, &state_a, &def_a, shard_a_b0);
+        insert_block(&files_a, &state_a, &def_a, shard_a_b1);
+
+        let files_b: Arc<dyn FileStore> = Arc::new(MemFiles::new());
+        let state_b = EngineState::new(Arc::clone(&files_b));
+        let def_b = make_def(402);
+        insert_block(&files_b, &state_b, &def_b, shard_b_b0);
+        insert_block(&files_b, &state_b, &def_b, shard_b_b1);
+
+        let files_all: Arc<dyn FileStore> = Arc::new(MemFiles::new());
+        let state_all = EngineState::new(Arc::clone(&files_all));
+        let def_all = make_def(403);
+        insert_block(&files_all, &state_all, &def_all, shard_a_b0);
+        insert_block(&files_all, &state_all, &def_all, shard_a_b1);
+        insert_block(&files_all, &state_all, &def_all, shard_b_b0);
+        insert_block(&files_all, &state_all, &def_all, shard_b_b1);
+
+        // Delete row 100 (first row of first block, id = 100) via locator scan + stage_row_deletes.
+        let delete_first = |files: &Arc<dyn FileStore>, state: &EngineState, def: &TableDef| {
+            let rctx = ReadCtx::new(files);
+            let t = engine.open_table(state, def, &[]).unwrap();
+            let schema = Arc::new(BlockSchema::new(vec![
+                DataType::UInt64,
+                DataType::String,
+                DataType::UInt128,
+            ]));
+            let mut cur = t
+                .scan(
+                    rctx,
+                    &ScanRequest {
+                        include_row_locator: true,
+                        ..ScanRequest::default()
+                    },
+                )
+                .unwrap();
+            let mut target_loc = None;
+            while let Some(block) = cur.next_block(&schema).unwrap() {
+                for r in 0..block.rows() {
+                    if block.column(0).unwrap().value(r).unwrap() == Value::UInt64(100) {
+                        let Value::UInt128(words) = block.column(2).unwrap().value(r).unwrap()
+                        else {
+                            panic!("expected UInt128 row locator");
+                        };
+                        let raw = u128::from(words[0]) | (u128::from(words[1]) << 64);
+                        target_loc = Some(coordinator_storage::RowLocator::from_u128(raw));
+                    }
+                }
+            }
+            drop(cur);
+            t.stage_row_deletes(rctx, &[target_loc.expect("locator for row 100")])
+                .unwrap();
+            let mut wctx = WriteCtx::new(files);
+            t.prepare_statement(&mut wctx).unwrap();
+            t.finish_statement(&mut wctx).unwrap();
+        };
+        delete_first(&files_a, &state_a, &def_a);
+        delete_first(&files_all, &state_all, &def_all);
+
+        let txt_a = def_a.skipping_indexes()[0].id;
+        let txt_b = def_b.skipping_indexes()[0].id;
+        let txt_all = def_all.skipping_indexes()[0].id;
+
+        let table_a = engine.open_table(&state_a, &def_a, &[]).unwrap();
+        let table_b = engine.open_table(&state_b, &def_b, &[]).unwrap();
+        let table_all = engine.open_table(&state_all, &def_all, &[]).unwrap();
+
+        let stats_a = table_a
+            .bm25_term_stats(ReadCtx::new(&files_a), txt_a, "alpha beta")
+            .unwrap()
+            .unwrap();
+        let stats_b = table_b
+            .bm25_term_stats(ReadCtx::new(&files_b), txt_b, "alpha beta")
+            .unwrap()
+            .unwrap();
+        let stats_all = table_all
+            .bm25_term_stats(ReadCtx::new(&files_all), txt_all, "alpha beta")
+            .unwrap()
+            .unwrap();
+
+        let mut combined = stats_a.clone();
+        combined.merge_from(&stats_b);
+        combined.clamp_invariants();
+        assert_eq!(combined, stats_all);
+        // Before compaction, tombstone mask filters row 100 from hits while corpus stats match single-node MemoryTextMorsels.
+        assert_eq!(combined.total_docs, 12);
+        assert_eq!(combined.term_doc_freqs.get("alpha"), Some(&6));
+        assert_eq!(combined.term_doc_freqs.get("beta"), Some(&4));
+
+        let collect_scores = |table: &dyn StorageTable,
+                              files: &Arc<dyn FileStore>,
+                              idx_id: u128,
+                              global: Option<&coordinator_storage::Bm25TermStats>|
+         -> HashMap<u64, f64> {
+            let rctx = ReadCtx::new(files);
+            let morsels = table
+                .parallel_vector_scan(
+                    rctx,
+                    &ScanRequest {
+                        text: Some(TextScan {
+                            index: idx_id,
+                            query: "alpha beta",
+                            candidates: 50,
+                            global_stats: global,
+                        }),
+                        ..ScanRequest::default()
+                    },
+                    100,
+                )
+                .unwrap()
+                .unwrap();
+            let mut addrs = Vec::new();
+            let mut score_by_addr = HashMap::new();
+            for m in 0..morsels.len() {
+                let mut cur = morsels.open_candidates(m, &[], &memory).unwrap();
+                while let Some(c) = cur.next_candidate().unwrap() {
+                    addrs.push(c.address);
+                    score_by_addr.insert(c.address, c.distance);
+                }
+            }
+            let mut out = HashMap::new();
+            let mut mat = morsels.materialize(&addrs, &[0], &memory).unwrap();
+            while let Some((addr, row)) = mat.next_addressed_row().unwrap() {
+                let id = row[0].as_u64().unwrap();
+                out.insert(id, score_by_addr[&addr]);
+            }
+            out
+        };
+
+        let ref_scores = collect_scores(table_all.as_ref(), &files_all, txt_all, None);
+        assert!(!ref_scores.contains_key(&100));
+
+        let mut split_scores = collect_scores(table_a.as_ref(), &files_a, txt_a, Some(&combined));
+        split_scores.extend(collect_scores(
+            table_b.as_ref(),
+            &files_b,
+            txt_b,
+            Some(&combined),
+        ));
+        assert_eq!(split_scores.len(), ref_scores.len());
+        for (&id, &expected) in &ref_scores {
+            let actual = split_scores[&id];
+            assert!(
+                (actual - expected).abs() < 1e-12,
+                "Memory global IDF mismatch for doc {id}: got {actual}, expected {expected}"
+            );
+        }
+
+        // After OPTIMIZE FINAL compacts away tombstones, bm25_term_stats reflects live docs only.
+        table_a
+            .optimize(ReadCtx::new(&files_a), None, true)
+            .unwrap();
+        let table_a_after = engine.open_table(&state_a, &def_a, &[]).unwrap();
+        let stats_a_after = table_a_after
+            .bm25_term_stats(ReadCtx::new(&files_a), txt_a, "alpha beta")
+            .unwrap()
+            .unwrap();
+        assert_eq!(stats_a_after.total_docs, 6);
+        assert_eq!(stats_a_after.term_doc_freqs.get("alpha"), Some(&4));
+        assert_eq!(stats_a_after.term_doc_freqs.get("beta"), Some(&3));
+
+        // Grab a valid live locator from table_a_after for bad-column and cancellation checks.
+        let live_morsels = table_a_after
+            .parallel_vector_scan(
+                ReadCtx::new(&files_a),
+                &ScanRequest {
+                    text: Some(TextScan {
+                        index: txt_a,
+                        query: "beta",
+                        candidates: 5,
+                        global_stats: None,
+                    }),
+                    ..ScanRequest::default()
+                },
+                100,
+            )
+            .unwrap()
+            .unwrap();
+        let mut live_loc = None;
+        for m in 0..live_morsels.len() {
+            let mut cur = live_morsels.open_candidates(m, &[], &memory).unwrap();
+            if let Some(c) = cur.next_candidate().unwrap() {
+                live_loc = live_morsels.row_locator(c.address);
+                break;
+            }
+        }
+        let live_loc = live_loc.expect("live locator on table_a_after");
+
+        // Invalid block ID, invalid column index, and cancellation error handling.
+        let pinned = table_a_after
+            .pin_search_snapshot(ReadCtx::new(&files_a))
+            .unwrap()
+            .unwrap();
+        let bad_block = pinned
+            .fetch_by_locators(
+                &[coordinator_storage::RowLocator::new(999_999, 0)],
+                &[0],
+                &memory,
+                &|| Ok(()),
+            )
+            .unwrap_err();
+        assert_eq!(
+            bad_block.error_code(),
+            coordinator_types::ErrorCode::InternalError
+        );
+        let bad_col = pinned
+            .fetch_by_locators(&[live_loc], &[99], &memory, &|| Ok(()))
+            .unwrap_err();
+        assert_eq!(
+            bad_col.error_code(),
+            coordinator_types::ErrorCode::InternalError
+        );
+        let cancelled = pinned
+            .fetch_by_locators(&[live_loc], &[0], &memory, &|| {
+                Err(coordinator_types::Error::new(
+                    coordinator_types::ErrorCode::QueryWasCancelled,
+                    "cancelled",
+                ))
+            })
+            .unwrap_err();
+        assert_eq!(
+            cancelled.error_code(),
+            coordinator_types::ErrorCode::QueryWasCancelled
+        );
     }
 }

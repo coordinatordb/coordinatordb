@@ -2,7 +2,63 @@
 
 use super::*;
 use crate::text_index::{CorpusStats, LoadedTextIndex, TextBuilder};
-use coordinator_storage::OwnedTextScan;
+use coordinator_storage::{Bm25TermStats, OwnedTextScan};
+
+/**
+ * Collect lightweight corpus-level BM25 term statistics across all active parts in `parts`
+ * without scanning raw column data or posting lists.
+ */
+pub(crate) fn collect_bm25_term_stats(
+    files: &dyn FileStore,
+    table_id: u128,
+    overlay: Option<Arc<TxOverlay>>,
+    schema: &ReadSchema,
+    parts: &[Arc<PartEntry>],
+    index_id: u128,
+    query: &str,
+) -> Result<Option<Bm25TermStats>> {
+    let Some(index) = schema
+        .shape
+        .def
+        .skipping_indexes()
+        .iter()
+        .find(|idx| idx.id == index_id && matches!(idx.kind, SkippingIndexKind::FullText(_)))
+    else {
+        return Ok(None);
+    };
+    let source = PartSource::with_overlay(files, table_id, overlay);
+    let gran = (index.granularity as u64).max(1);
+    let mut terms: Option<Vec<String>> = None;
+    let mut stats = CorpusStats::default();
+    for part in parts {
+        let reader = source.open(part.name, &schema.shape.def, &schema.shape.key)?;
+        let block_count = part.marks.div_ceil(gran);
+        for ordinal in 0..block_count {
+            let Some(block) = crate::part::skipping::load_text(
+                &reader,
+                index,
+                ordinal,
+                schema.shape.def.storage.metadata_revision,
+            )?
+            else {
+                continue;
+            };
+            if terms.is_none() {
+                terms = Some(block.terms(query)?);
+            }
+            if let Some(terms) = &terms {
+                block.add_stats(terms, &mut stats);
+            }
+        }
+    }
+    let mut out = Bm25TermStats {
+        total_docs: stats.documents,
+        total_field_tokens: stats.tokens,
+        term_doc_freqs: stats.frequencies,
+    };
+    out.clamp_invariants();
+    Ok(Some(out))
+}
 
 #[derive(Debug, Clone)]
 enum TextTask {
@@ -13,6 +69,8 @@ enum TextTask {
 /** Independent inverted-index and exact-fallback tasks over one pinned snapshot. */
 pub(crate) struct TextMorsels {
     snapshot: AddressSnapshot,
+    /** Original index of each filtered part in the full statement snapshot `PartVersion`. */
+    snapshot_part_indices: Vec<u64>,
     read: Vec<usize>,
     index: coordinator_catalog::SkippingIndex,
     probe: OwnedTextScan,
@@ -39,6 +97,7 @@ impl TextMorsels {
         read: Vec<usize>,
         ranges: &[OwnedRange],
         indexes: &[IndexFilter],
+        snapshot_parts: &[Arc<PartEntry>],
         parts: &[Arc<PartEntry>],
         probe: OwnedTextScan,
         morsel_rows: u64,
@@ -60,16 +119,42 @@ impl TextMorsels {
                 "TextMorsels requires a full-text index",
             ));
         };
+        let index_by_name: HashMap<crate::part::PartName, u64> = snapshot_parts
+            .iter()
+            .enumerate()
+            .map(|(idx, part)| (part.name, idx as u64))
+            .collect();
         let parts: Vec<_> = parts
             .iter()
             .filter(|part| may_hold(&schema.shape.key, ranges, part))
             .cloned()
             .collect();
+        let snapshot_part_indices: Vec<u64> = parts
+            .iter()
+            .enumerate()
+            .map(|(fallback_idx, part)| {
+                index_by_name
+                    .get(&part.name)
+                    .copied()
+                    .unwrap_or(fallback_idx as u64)
+            })
+            .collect();
         let source = PartSource::with_overlay(&*files, table_id, overlay.clone())
             .with_metrics(metrics.clone());
         let mut tasks = Vec::new();
         let mut terms = None;
-        let mut stats = CorpusStats::default();
+        let has_global_stats = probe.global_stats.is_some();
+        let mut stats = if let Some(global) = &probe.global_stats {
+            let mut clamped = (**global).clone();
+            clamped.clamp_invariants();
+            CorpusStats {
+                documents: clamped.total_docs,
+                tokens: clamped.total_field_tokens,
+                frequencies: clamped.term_doc_freqs,
+            }
+        } else {
+            CorpusStats::default()
+        };
         let mut granules_total = 0u64;
         let mut granules_pruned_pk = 0u64;
         let gran = (index.granularity as u64).max(1);
@@ -105,11 +190,13 @@ impl TextMorsels {
                     schema.shape.def.storage.metadata_revision,
                 )?;
                 if let Some(block) = &block {
-                    if terms.is_none() {
-                        terms = Some(block.terms(&probe.query)?);
-                    }
-                    if let Some(terms) = &terms {
-                        block.add_stats(terms, &mut stats);
+                    if !has_global_stats {
+                        if terms.is_none() {
+                            terms = Some(block.terms(&probe.query)?);
+                        }
+                        if let Some(terms) = &terms {
+                            block.add_stats(terms, &mut stats);
+                        }
                     }
                     tasks.push(TextTask::Search {
                         part: part_index,
@@ -164,6 +251,7 @@ impl TextMorsels {
                 metrics,
                 part_tracker,
             },
+            snapshot_part_indices,
             read,
             index,
             probe,
@@ -212,7 +300,15 @@ impl TextMorsels {
         }
         let bytes = builder.finish()?;
         let index = LoadedTextIndex::load(def, &bytes)?;
-        let effective_stats = if self.stats.documents > 0 {
+        if self.probe.global_stats.is_some() && self.stats.documents == 0 {
+            let held = score_reservation(&[], memory)?;
+            return Ok(Box::new(AnnCandidates::Addresses {
+                candidates: Vec::new().into_iter(),
+                part,
+                _held: held,
+            }));
+        }
+        let effective_stats = if self.probe.global_stats.is_some() || self.stats.documents > 0 {
             self.stats.clone()
         } else {
             let mut local = CorpusStats::default();
@@ -272,6 +368,9 @@ impl TextMorsels {
         else {
             return Ok(None);
         };
+        if self.probe.global_stats.is_some() && self.stats.documents == 0 {
+            return Ok(Some(Vec::new()));
+        }
         let removed = source.mask(entry)?;
         let mut scores = block.search(&self.probe.query, &self.stats)?;
         if let Some(mask) = removed {
@@ -440,6 +539,12 @@ impl VectorScanMorsels for TextMorsels {
         if let Some(observer) = &self.observer {
             observer.ann_rows_after_filter(&self.schema.shape.def.name, rows);
         }
+    }
+
+    fn row_locator(&self, address: VectorAddress) -> Option<RowLocator> {
+        self.snapshot_part_indices
+            .get(address.part)
+            .map(|&part_idx| RowLocator::new(part_idx, address.row))
     }
 
     fn materialization_granules(&self, addresses: &[VectorAddress]) -> u64 {

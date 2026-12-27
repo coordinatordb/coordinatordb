@@ -572,6 +572,8 @@ error_codes! {
     DistributedTxOutcomeUnknown = 5012, "DISTRIBUTED_TX_OUTCOME_UNKNOWN";
     /** The authenticated user account is disabled (`DISABLE`) or expired (`VALID UNTIL`). */
     AccountDisabled = 5013, "ACCOUNT_DISABLED";
+    /** A server-side pinned search snapshot lease expired or was evicted before Phase-2 locator fetch. */
+    SearchSnapshotExpired = 5014, "SEARCH_SNAPSHOT_EXPIRED";
 
     // 6000–6999: resource limits.
 
@@ -835,6 +837,7 @@ mod tests {
         (1140, "ROLE_CYCLE"),
         (1142, "INVALID_ACCESS_OPERATION"),
         (5013, "ACCOUNT_DISABLED"),
+        (5014, "SEARCH_SNAPSHOT_EXPIRED"),
     ];
 
     #[test]

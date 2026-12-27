@@ -8,7 +8,9 @@
  * nothing, as a statement that fails leaves the session as it was.
  */
 
-use coordinator_exec::{QuerySettings, Runtime, VectorFilterStrategy};
+use coordinator_exec::{
+    MAX_DISTRIBUTED_SEARCH_OVERSAMPLE, QuerySettings, Runtime, VectorFilterStrategy,
+};
 use coordinator_fileformat::options::{
     ArrowCompression, ChartColor, ChartKind, ChartRender, FormatOptions, MessagePackUuidFormat,
     ParquetCompression, RegexpValueFormat,
@@ -243,6 +245,18 @@ pub const QUERY_SETTINGS: &[QuerySettingDescriptor] = &[
         kind: QuerySettingKind::Enum(&["auto", "prefilter", "postfilter"]),
     },
     QuerySettingDescriptor {
+        name: "distributed_search_oversample",
+        kind: POSITIVE,
+    },
+    QuerySettingDescriptor {
+        name: "bm25_global_idf",
+        kind: QuerySettingKind::Boolean,
+    },
+    QuerySettingDescriptor {
+        name: "distributed_search_two_phase",
+        kind: QuerySettingKind::Boolean,
+    },
+    QuerySettingDescriptor {
         name: "system_events_show_zero_values",
         kind: QuerySettingKind::Boolean,
     },
@@ -378,7 +392,9 @@ pub fn parse_query_setting(name: &str, text: &str) -> Result<Setting> {
             value: Literal::Text(text.to_owned()),
         },
     };
-    if matches!(descriptor.kind, QuerySettingKind::Enum(_)) {
+    if matches!(descriptor.kind, QuerySettingKind::Enum(_))
+        || name == "distributed_search_oversample"
+    {
         with_settings(QuerySettings::default(), std::slice::from_ref(&setting))?;
     }
     Ok(setting)
@@ -639,6 +655,9 @@ impl SqlEngine {
                 current.vector_search_filter_strategy.name().to_owned(),
             );
         }
+        changed!(distributed_search_oversample);
+        changed!(bm25_global_idf);
+        changed!(distributed_search_two_phase);
         changed!(system_events_show_zero_values);
         changed!(allow_unfiltered_mutations);
         changed!(enable_cbo);
@@ -879,6 +898,14 @@ pub(crate) fn with_settings(base: QuerySettings, settings: &[Setting]) -> Result
             out.wait_for_async_insert = boolean(setting)?;
             continue;
         }
+        if setting.name == "bm25_global_idf" {
+            out.bm25_global_idf = boolean(setting)?;
+            continue;
+        }
+        if setting.name == "distributed_search_two_phase" {
+            out.distributed_search_two_phase = boolean(setting)?;
+            continue;
+        }
         if setting.name == "vector_search_index_fetch_multiplier" {
             out.vector_search_index_fetch_multiplier = finite_float(setting, 1.0, 1000.0)?;
             continue;
@@ -948,6 +975,18 @@ pub(crate) fn with_settings(base: QuerySettings, settings: &[Setting]) -> Result
             }
             "max_limit_for_vector_search_queries" => {
                 out.max_limit_for_vector_search_queries = value
+            }
+            "distributed_search_oversample" => {
+                if value > MAX_DISTRIBUTED_SEARCH_OVERSAMPLE {
+                    return Err(Error::new(
+                        ErrorCode::InvalidSettingValue,
+                        format!(
+                            "setting distributed_search_oversample takes an integer from 1 to {MAX_DISTRIBUTED_SEARCH_OVERSAMPLE}, not {}",
+                            setting.value.sql()
+                        ),
+                    ));
+                }
+                out.distributed_search_oversample = value;
             }
             "runtime_filter_max_bytes" => out.runtime_filter_max_bytes = value,
             "wait_for_async_insert_timeout" => out.wait_for_async_insert_timeout = value,
@@ -1665,6 +1704,110 @@ mod tests {
                 parse_query_setting(name, bad).unwrap_err().error_code(),
                 ErrorCode::InvalidSettingValue,
                 "{name}={bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn distributed_search_settings_validate_defaults_bounds_and_cluster_forwarding() {
+        let defaults = QuerySettings::default();
+        assert_eq!(defaults.distributed_search_oversample, 2);
+        assert!(!defaults.bm25_global_idf);
+        assert!(defaults.distributed_search_two_phase);
+
+        let changed = set(
+            defaults,
+            "distributed_search_oversample = 8, bm25_global_idf = 1, distributed_search_two_phase = false",
+        )
+        .unwrap();
+        assert_eq!(changed.distributed_search_oversample, 8);
+        assert!(changed.bm25_global_idf);
+        assert!(!changed.distributed_search_two_phase);
+
+        for invalid in [
+            "distributed_search_oversample = 0",
+            "distributed_search_oversample = 65",
+            "distributed_search_oversample = -1",
+            "bm25_global_idf = 2",
+            "distributed_search_two_phase = 'yes'",
+        ] {
+            assert_eq!(
+                set(QuerySettings::default(), invalid)
+                    .unwrap_err()
+                    .error_code(),
+                ErrorCode::InvalidSettingValue,
+                "{invalid}"
+            );
+        }
+
+        for (name, value) in [
+            ("distributed_search_oversample", "4"),
+            ("bm25_global_idf", "1"),
+            ("distributed_search_two_phase", "0"),
+        ] {
+            assert!(is_query_setting(name), "{name}");
+            assert_eq!(parse_query_setting(name, value).unwrap().name, name);
+        }
+        assert_eq!(
+            parse_query_setting("distributed_search_oversample", "65")
+                .unwrap_err()
+                .error_code(),
+            ErrorCode::InvalidSettingValue
+        );
+        assert_eq!(
+            parse_query_setting_http("bm25_global_idf", "true")
+                .unwrap()
+                .name,
+            "bm25_global_idf"
+        );
+        assert_eq!(
+            parse_query_setting_http("distributed_search_two_phase", "FALSE")
+                .unwrap()
+                .name,
+            "distributed_search_two_phase"
+        );
+
+        let mut db = SqlEngine::open_in_memory().unwrap();
+        db.run_program(
+            "SET distributed_search_oversample = 6, bm25_global_idf = 1, \
+             distributed_search_two_phase = 0, hnsw_candidate_list_size_for_search = 512, \
+             vector_search_index_fetch_multiplier = 2.5, max_limit_for_vector_search_queries = 250, \
+             vector_search_filter_strategy = 'postfilter'",
+        )
+        .unwrap();
+        let changed_map = db.changed_process_settings(&[], &[]);
+        assert_eq!(
+            changed_map
+                .get("distributed_search_oversample")
+                .map(String::as_str),
+            Some("6")
+        );
+        assert_eq!(
+            changed_map.get("bm25_global_idf").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            changed_map
+                .get("distributed_search_two_phase")
+                .map(String::as_str),
+            Some("false")
+        );
+
+        let forwarded = crate::Engine::session_cluster_settings(&db);
+        let names: std::collections::BTreeSet<&str> =
+            forwarded.iter().map(|s| s.name.as_str()).collect();
+        for expected in [
+            "distributed_search_oversample",
+            "bm25_global_idf",
+            "distributed_search_two_phase",
+            "hnsw_candidate_list_size_for_search",
+            "vector_search_index_fetch_multiplier",
+            "max_limit_for_vector_search_queries",
+            "vector_search_filter_strategy",
+        ] {
+            assert!(
+                names.contains(expected),
+                "missing forwarded setting {expected}"
             );
         }
     }

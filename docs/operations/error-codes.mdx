@@ -202,6 +202,7 @@ Query live error counts since server start with `SELECT * FROM system.errors;` (
 | `5011` | `SHARD_FAILOVER_IN_PROGRESS` | Shard failover already in progress or no eligible replica available. |
 | `5012` | `DISTRIBUTED_TX_OUTCOME_UNKNOWN` | Phase-2 2PC commit decision could not be confirmed due to metastore quorum loss or timeout. |
 | `5013` | `ACCOUNT_DISABLED` | User account is disabled (`DISABLE`) or expired (`VALID UNTIL`). |
+| `5014` | `SEARCH_SNAPSHOT_EXPIRED` | Server-side pinned search snapshot lease expired or was evicted before Phase-2 locator fetch. |
 
 ## Resource Limit Errors (`6000`–`6999`)
 

@@ -111,7 +111,8 @@ impl CorpusStats {
         if self.documents == 0 {
             0.0
         } else {
-            self.tokens as f64 / self.documents as f64
+            // Clamp total tokens to >= 1 so `document.length / average` stays finite even if `tokens == 0`.
+            self.tokens.max(1) as f64 / self.documents as f64
         }
     }
 }
@@ -436,6 +437,9 @@ impl LoadedTextIndex {
     }
 
     pub fn search(&self, query: &str, stats: &CorpusStats) -> Result<Vec<(u64, f64)>> {
+        if stats.documents == 0 {
+            return Ok(Vec::new());
+        }
         let parsed = self.parse(query)?;
         let mut terms = BTreeSet::new();
         parsed.query_terms(&mut |term: &Term, _| {
@@ -448,7 +452,12 @@ impl LoadedTextIndex {
         let terms: Vec<_> = terms
             .into_iter()
             .map(|term| {
-                let documents = stats.frequencies.get(&term).copied().unwrap_or(0) as f64;
+                let documents = stats
+                    .frequencies
+                    .get(&term)
+                    .copied()
+                    .unwrap_or(0)
+                    .min(stats.documents) as f64;
                 let inverse =
                     (1.0 + (stats.documents as f64 - documents + 0.5) / (documents + 0.5)).ln();
                 QueryTerm {
@@ -524,7 +533,7 @@ fn score(
     if stats.documents == 0 {
         return 0.0;
     }
-    let average = stats.average_length().max(f64::MIN_POSITIVE);
+    let average = stats.average_length();
     let length_normalizer = 1.0 - def.b + def.b * document.length as f64 / average;
     terms
         .iter()

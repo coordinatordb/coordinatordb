@@ -1121,6 +1121,10 @@ const NOT_REACHABLE_FROM_SQL: &[(ErrorCode, &str)] = &[
         ErrorCode::AccountDisabled,
         "`rbac_error_codes_disabled` below: requires authenticating or querying as a disabled/expired user",
     ),
+    (
+        ErrorCode::SearchSnapshotExpired,
+        "`lease_registry_expires_and_evicts_snapshots` in `coordinator-storage`: server-side pinned search snapshot lease expired or evicted before Phase-2 locator fetch",
+    ),
 ];
 
 fn snapshot(db: &mut Connection) -> Vec<String> {

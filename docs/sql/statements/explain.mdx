@@ -280,7 +280,7 @@ Static `EXPLAIN (FORMAT JSON)` emits the same single-row structure with `"mode":
 
 ## Distributed Cluster Profiling and Stage Skew
 
-When run against distributed user tables in a cluster, `EXPLAIN ANALYZE` executes the real distributed path (`distributed_level1`, `distributed_dag`, or `distributed_coordinator`), discards the result rows, and reports per-stage wall time, exchange volume, and per-shard latency distribution:
+When run against distributed user tables in a cluster, `EXPLAIN ANALYZE` executes the real distributed path (`distributed_level1`, `distributed_dag`, `distributed_search`, or `distributed_coordinator`), discards the result rows, and reports per-stage wall time, exchange volume, and per-shard latency distribution:
 
 ```text
 Distributed Execution (distributed_dag) | Planning: 1.15 ms | Execution: 42.80 ms | Rows: 10 | Exchange: 1.24 MiB
@@ -298,7 +298,48 @@ Distributed Execution (distributed_dag) | Planning: 1.15 ms | Execution: 42.80 m
 
 - **`[SKEW WARNING]`** (and `"skew_warning": true` in `FORMAT JSON`) appears whenever a stage runs on 2 or more shards and the slowest shard takes more than **2× the median** (`max_ms > 2.0 * median_ms`) with `max_ms >= 5.0 ms`.
 - Queries that touch only local, `system.*`, or `TEMPORARY` tables stay strictly local and emit the local operator profile.
-- `EXPLAIN (FORMAT JSON)` over distributed tables prints the planned DAG stages, waves, routing, and `plan_fingerprint` without executing anything.
+- `EXPLAIN (FORMAT JSON)` over distributed tables prints the planned DAG stages, waves, routing, and `plan_fingerprint` (or the `distributed_search` branch plan) without executing anything.
+
+### Distributed Hybrid Search Metrics
+
+For clustered vector Top-K, full-text BM25, weighted hybrid, and CTE `rrf_score()` queries (`execution_mode = "distributed_search"`), static `EXPLAIN` shows the planned search pipeline (`Step A: CollectBm25TermStats`, `Phase 1: ScatterTopK` branches with per-shard limits, `Coordinator: GlobalRrfMerge` or `TopKMerge`, and `Phase 2: FetchByLocator` payload columns).
+
+`EXPLAIN ANALYZE` adds a `Search:` summary line in `TREE`/`TEXT` output and per-phase stages (`CollectBm25TermStats`, `ScatterTopK`, `CoordinatorMerge`, `FetchByLocator`):
+
+```text
+Distributed Execution (distributed_search) | Planning: 0.42 ms | Execution: 9.72 ms | Rows: 10 | Exchange: 184.50 KiB
+Search: kind=hybrid_rrf | candidates=180 | bm25_global_idf=on | two_phase_fetch=on | oversample=2 | stages(ms): stats=1.12, scatter=6.40, merge=0.35, fetch=1.85
+├─ Stage #0 [wave 0, AllShards -> Gather] (wall=1.12 ms, rows=3, exchange=512 B)
+│  │  Operators: CollectBm25TermStats
+...
+```
+
+In `FORMAT JSON`, `EXPLAIN ANALYZE` includes a `"search"` object alongside `"stages"`:
+
+```json
+{
+  "search": {
+    "kind": "hybrid_rrf",
+    "search_candidates": 180,
+    "search_stage_ms": {
+      "stats_ms": 1.120,
+      "scatter_ms": 6.400,
+      "merge_ms": 0.350,
+      "fetch_ms": 1.850
+    },
+    "two_phase_fetch": true,
+    "two_phase_fallback": false,
+    "bm25_global_idf": true,
+    "oversample": 2
+  }
+}
+```
+
+- **`kind`**: `"vector"`, `"bm25"`, `"hybrid_rrf"`, or `"hybrid_weighted"`.
+- **`search_candidates`**: total candidate rows returned across all shards and branches before coordinator merging.
+- **`search_stage_ms`**: wall-clock breakdown for Step A (`stats_ms`), Phase 1 (`scatter_ms`), coordinator fusion (`merge_ms`), and Phase 2 locator fetch (`fetch_ms`).
+- **`two_phase_fetch`** / **`two_phase_fallback`**: whether late payload fetch ran, and whether an expired snapshot lease or shard error triggered the automatic one-phase retry.
+- **`bm25_global_idf`** / **`oversample`**: effective cluster-wide BM25 IDF setting and candidate oversampling factor used for the query.
 
 ## Profiling DML Safely (`INSERT`, `UPDATE`, `DELETE`, `MERGE`)
 

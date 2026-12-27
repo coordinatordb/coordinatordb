@@ -51,7 +51,7 @@ SETTINGS max_query_time = 30;
 | signup | 1 |
 :::
 
-## Query Settings Reference (All 61 Settings)
+## Query Settings Reference (All 64 Settings)
 
 ### Execution, Memory, and Mutations
 
@@ -99,14 +99,17 @@ SETTINGS max_query_time = 30;
 | `cluster_compression` | enum | `'lz4'` | Inter-shard columnar block codec: `'lz4'`, `'zstd'`, or `'none'`. |
 | `shuffle_broadcast_threshold_bytes` | bytes (`>= 0`) | `16777216` (16 MiB) | Overrides `<cluster><defaults><shuffle_broadcast_threshold_bytes>`; inputs at or below threshold use Broadcast exchange. |
 
-### Vector Search (HNSW)
+### Search (Vector, Full-Text, and Distributed Hybrid)
 
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
 | `hnsw_candidate_list_size_for_search` | integer (`>= 1`) | `256` | HNSW search beam width (`efSearch`). Higher values improve recall at higher CPU cost. |
 | `vector_search_index_fetch_multiplier` | float (`1.0`..=`1000.0`) | `1.0` | Over-fetch multiplier applied to `LIMIT` when gathering HNSW candidates before post-filtering and rescoring. |
-| `max_limit_for_vector_search_queries` | integer (`>= 1`) | `100` | Maximum `LIMIT` accelerated by `vector_similarity` HNSW search. |
+| `max_limit_for_vector_search_queries` | integer (`>= 1`) | `100` | Maximum `LIMIT` accelerated by `vector_similarity` HNSW, `full_text`, or `QBit` search. |
 | `vector_search_filter_strategy` | enum | `'auto'` | Filtered vector search strategy: `'auto'`, `'prefilter'`, or `'postfilter'`. |
+| `distributed_search_oversample` | integer (`1`..=`64`) | `2` | Per-shard candidate limit multiplier for distributed ANN and hybrid RRF search before global merging on the coordinator. |
+| `bm25_global_idf` | bool (`0` / `1`) | `0` | Collect cluster-wide BM25 `(total_docs, total_field_tokens, df)` statistics across shards before scoring (`0` scores locally with zero extra round trips). |
+| `distributed_search_two_phase` | bool (`0` / `1`) | `1` | Enable two-phase late payload materialization for distributed search queries projecting heavy columns (falls back automatically to one-phase if a snapshot lease expires). |
 
 ### Input and Output Formats
 

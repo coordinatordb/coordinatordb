@@ -16,9 +16,9 @@ use coordinator_columns::{Block, BlockSchema, RowSelection};
 use coordinator_expr::EvalExpr;
 use coordinator_memory::MemoryTracker;
 use coordinator_storage::{
-    AddressedRows, OwnedTextScan, OwnedVectorScan, RowAddress, RowLocator, RuntimeFilterBinding,
-    ScanCursor, ScanMetrics, ScanMorsels, VectorAddress, VectorCandidate, VectorCandidateCursor,
-    VectorMaterialization, VectorScanMorsels,
+    AddressedRows, Bm25TermStats, OwnedTextScan, OwnedVectorScan, RowAddress, RowLocator,
+    RuntimeFilterBinding, ScanCursor, ScanMetrics, ScanMorsels, VectorAddress, VectorCandidate,
+    VectorCandidateCursor, VectorMaterialization, VectorScanMorsels,
 };
 use coordinator_types::{Result, Row, Value};
 
@@ -852,6 +852,8 @@ pub struct SearchMorsels {
     inline_applied: bool,
     /** Shared approximate cosine cutoff for deep multi-segment top-K (`limit >= 64`). */
     shared_cutoff: Option<SharedCosineCutoff>,
+    /** Aggregated multi-segment or cluster-wide BM25 statistics injected into Tantivy scoring. */
+    text_stats: Option<Arc<Bm25TermStats>>,
     rows_after: AtomicU64,
     metrics: Option<Arc<ScanMetrics>>,
     first_round: bool,
@@ -886,6 +888,31 @@ impl SearchMorsels {
             }
             _ => None,
         };
+        let text_stats = match &probe {
+            CandidateProbe::Text(t) => {
+                if let Some(global) = &t.global_stats {
+                    Some(Arc::clone(global))
+                } else if segments.len() > 1 {
+                    let mut agg = Bm25TermStats::default();
+                    let mut any = false;
+                    for seg in &segments {
+                        if let Some(seg_stats) = seg.text_term_stats(t.index, &t.query)? {
+                            agg.merge_from(&seg_stats);
+                            any = true;
+                        }
+                    }
+                    if any {
+                        agg.clamp_invariants();
+                        Some(Arc::new(agg))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            CandidateProbe::Vector(_) => None,
+        };
         let first_round = if let Some(m) = &metrics {
             let prev = m.search_rounds.fetch_add(1, Ordering::Relaxed);
             if prev == 0 {
@@ -907,6 +934,7 @@ impl SearchMorsels {
             inline_predicate,
             inline_applied,
             shared_cutoff,
+            text_stats,
             rows_after: AtomicU64::new(0),
             metrics,
             first_round,
@@ -938,6 +966,12 @@ impl ScanMorsels for SearchMorsels {
 impl VectorScanMorsels for SearchMorsels {
     fn inline_filter_applied(&self) -> bool {
         self.inline_applied
+    }
+
+    fn row_locator(&self, address: VectorAddress) -> Option<RowLocator> {
+        self.segments
+            .get(address.part)
+            .map(|seg| RowLocator::new(seg.meta.id, address.row))
     }
 
     fn open_candidates(
@@ -1004,7 +1038,13 @@ impl VectorScanMorsels for SearchMorsels {
                 )?
             }
             CandidateProbe::Text(t) => {
-                let hits = seg.search_text(t.index, &t.query, t.candidates as usize, allowed)?;
+                let hits = seg.search_text(
+                    t.index,
+                    &t.query,
+                    t.candidates as usize,
+                    allowed,
+                    self.text_stats.as_deref(),
+                )?;
                 if let Some(m) = &self.metrics {
                     let count = hits.len() as u64;
                     m.add_search_candidates(count);

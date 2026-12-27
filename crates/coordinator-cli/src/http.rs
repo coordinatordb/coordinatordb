@@ -2724,7 +2724,8 @@ fn error_status(error: &Error) -> StatusCode {
         ErrorCode::TransactionConflict => StatusCode::CONFLICT,
         ErrorCode::TooManyConnections
         | ErrorCode::TooManyQueries
-        | ErrorCode::AsyncInsertQueueFull => StatusCode::SERVICE_UNAVAILABLE,
+        | ErrorCode::AsyncInsertQueueFull
+        | ErrorCode::SearchSnapshotExpired => StatusCode::SERVICE_UNAVAILABLE,
         ErrorCode::TimeoutExceeded | ErrorCode::AsyncInsertTimeout => StatusCode::GATEWAY_TIMEOUT,
         ErrorCode::IoError | ErrorCode::InternalError => StatusCode::INTERNAL_SERVER_ERROR,
         _ => StatusCode::BAD_REQUEST,
@@ -2930,6 +2931,47 @@ mod tests {
         assert_eq!(
             error_status(&Error::new(ErrorCode::AsyncInsertTimeout, "timed out")),
             StatusCode::GATEWAY_TIMEOUT
+        );
+        assert_eq!(
+            error_status(&Error::new(
+                ErrorCode::SearchSnapshotExpired,
+                "snapshot lease expired"
+            )),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        // Distributed search and vector float query settings via HTTP query params.
+        let search_parsed = parameters(Some(
+            "query=SELECT+1&bm25_global_idf=1&distributed_search_two_phase=false&distributed_search_oversample=4&vector_search_index_fetch_multiplier=2.5",
+        ))
+        .unwrap();
+        assert_eq!(search_parsed.settings.len(), 4);
+        assert_eq!(search_parsed.settings[0].name, "bm25_global_idf");
+        assert_eq!(
+            search_parsed.settings[0].value,
+            coordinator_sql::Literal::True
+        );
+        assert_eq!(
+            search_parsed.settings[1].name,
+            "distributed_search_two_phase"
+        );
+        assert_eq!(
+            search_parsed.settings[1].value,
+            coordinator_sql::Literal::False
+        );
+        assert_eq!(
+            search_parsed.settings[2].name,
+            "distributed_search_oversample"
+        );
+        assert_eq!(
+            search_parsed.settings[3].name,
+            "vector_search_index_fetch_multiplier"
+        );
+        assert_eq!(
+            parameters(Some("distributed_search_oversample=99"))
+                .unwrap_err()
+                .error_code(),
+            ErrorCode::InvalidSettingValue
         );
     }
 }

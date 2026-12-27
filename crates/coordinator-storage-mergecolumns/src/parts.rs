@@ -266,6 +266,11 @@ impl PartVersion {
         }
     }
 
+    /** Clone the underlying shared [`PartList`] without copying the entry vector. */
+    pub(crate) fn part_list(&self) -> PartList {
+        Arc::clone(&self.entries)
+    }
+
     /** Locate overlapping ranges without changing scan order. Prefix maxima make
      * the lower-bound search valid even when an earlier part covers many later parts. */
     #[cfg(test)]

@@ -1,7 +1,7 @@
 /*! Engine-neutral scans, column parts, append streams, and mutations. */
 use crate::{
-    MaintenanceBudget, MaintenanceTask, MutationBody, MutationInfo, NewMutation, PendingMutation,
-    ReadCtx, RuntimeFilter, WriteCtx,
+    Bm25TermStats, MaintenanceBudget, MaintenanceTask, MutationBody, MutationInfo, NewMutation,
+    PendingMutation, PinnedTableSnapshot, ReadCtx, RuntimeFilter, WriteCtx,
 };
 use coordinator_catalog::{Capability, IndexDef, TableDef};
 use coordinator_columns::{Block, BlockSchema};
@@ -94,6 +94,8 @@ pub struct TextScan<'a> {
     pub index: u128,
     pub query: &'a str,
     pub candidates: u64,
+    /** Optional cluster-wide BM25 corpus statistics overriding local segment/shard IDF. */
+    pub global_stats: Option<&'a Bm25TermStats>,
 }
 
 /** Owned full-text probe shared by query workers after statement-constant evaluation. */
@@ -102,14 +104,27 @@ pub struct OwnedTextScan {
     pub index: u128,
     pub query: String,
     pub candidates: u64,
+    /** Optional cluster-wide BM25 corpus statistics overriding local segment/shard IDF. */
+    pub global_stats: Option<Arc<Bm25TermStats>>,
 }
 
 impl OwnedTextScan {
+    /** Clone a borrowed [`TextScan`] into an owned handle suitable for parallel workers. */
+    pub fn from_borrowed(scan: TextScan<'_>) -> Self {
+        Self {
+            index: scan.index,
+            query: scan.query.to_owned(),
+            candidates: scan.candidates,
+            global_stats: scan.global_stats.cloned().map(Arc::new),
+        }
+    }
+
     pub fn borrowed(&self) -> TextScan<'_> {
         TextScan {
             index: self.index,
             query: &self.query,
             candidates: self.candidates,
+            global_stats: self.global_stats.as_deref(),
         }
     }
 }
@@ -277,6 +292,18 @@ pub trait VectorScanMorsels: ScanMorsels {
     /** Whether this candidate source has already verified the query filter predicate inline. */
     fn inline_filter_applied(&self) -> bool {
         false
+    }
+
+    /**
+     * Map a snapshot-local [`VectorAddress`] emitted by `open_candidates` to its persistent
+     * [`RowLocator`] within the table's pinned snapshot.
+     *
+     * # Returns
+     *
+     * `Some(locator)` when the engine supports two-phase locator fetches, or `None` otherwise.
+     */
+    fn row_locator(&self, _address: VectorAddress) -> Option<RowLocator> {
+        None
     }
 
     fn materialization_granules(&self, addresses: &[VectorAddress]) -> u64;
@@ -790,6 +817,81 @@ pub trait StorageTable: Send {
      */
     fn supports_inline_candidate_filter(&self) -> bool {
         false
+    }
+
+    /**
+     * Collect lightweight corpus-level BM25 term statistics `(total_docs, total_field_tokens,
+     * df(term))` for full-text `index` and `query` without scanning postings or payload columns.
+     *
+     * # Returns
+     *
+     * `Ok(Some(stats))` when the engine owns the requested full-text index, or `Ok(None)` when
+     * the engine does not support full-text statistics extraction or does not own `index`.
+     *
+     * # Errors
+     *
+     * Returns [`ErrorCode::InvalidArgument`] or [`ErrorCode::CannotParseText`] if `query` cannot
+     * be parsed by the full-text analyzer, or storage I/O errors if index metadata cannot be read.
+     */
+    fn bm25_term_stats(
+        &self,
+        _ctx: ReadCtx<'_>,
+        _index: u128,
+        _query: &str,
+    ) -> Result<Option<Bm25TermStats>> {
+        Ok(None)
+    }
+
+    /**
+     * Pin a read-only table snapshot handle that stays valid across Phase 1 and Phase 2 of a
+     * distributed two-phase search.
+     *
+     * Holding the returned [`PinnedTableSnapshot`] guarantees that every [`RowLocator`] emitted
+     * during Phase 1 resolves to the exact same physical row during Phase 2 regardless of
+     * concurrent writes, merges, mutations, or background compaction.
+     *
+     * # Returns
+     *
+     * `Ok(Some(snapshot))` when the engine supports locator-based late materialization, or
+     * `Ok(None)` when callers should fall back to single-phase execution.
+     */
+    fn pin_search_snapshot(
+        &self,
+        _ctx: ReadCtx<'_>,
+    ) -> Result<Option<Arc<dyn PinnedTableSnapshot>>> {
+        Ok(None)
+    }
+
+    /**
+     * Materialize `columns` for `locators` in the exact input order against the statement's
+     * currently pinned snapshot.
+     *
+     * Delegates to [`Self::pin_search_snapshot`] and [`PinnedTableSnapshot::fetch_by_locators`]
+     * by default so every engine implementing pinned snapshots automatically supports
+     * statement-local batch locator fetches.
+     *
+     * # Returns
+     *
+     * `Ok(Some(block))` when the engine supports batch locator fetches, or `Ok(None)` otherwise.
+     *
+     * # Errors
+     *
+     * Propagates snapshot pinning, bounds, memory-limit, cancellation, and storage I/O errors.
+     */
+    fn fetch_rows_by_locator(
+        &self,
+        ctx: ReadCtx<'_>,
+        locators: &[RowLocator],
+        columns: &[usize],
+        memory: &coordinator_memory::MemoryTracker,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Option<Block>> {
+        let Some(snapshot) = self.pin_search_snapshot(ctx)? else {
+            return Ok(None);
+        };
+        snapshot
+            .fetch_by_locators(locators, columns, memory, check)
+            .map(Some)
     }
 
     /** Whether `SYSTEM STOP MERGES` prevents this table's explicit part merges. */

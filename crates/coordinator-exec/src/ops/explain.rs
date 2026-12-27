@@ -270,13 +270,23 @@ impl RowCursor for Explanation<'_> {
                 continue;
             }
             rt.check_deadline()?;
+            let def = resolve_base_table(self.env.catalog, scan.db, &scan.table)?;
             let settings = rt.query_settings().clone();
+            let bm25_global_stats = rt.bm25_global_stats().cloned();
             let mut ctx = EvalCtx {
                 rt,
                 env: self.env,
                 outer: self.outer,
             };
-            let Some(prepared) = prepare_scan(scan, &mut ctx, self.outer, &settings)? else {
+            let Some(prepared) = prepare_scan(
+                scan,
+                &mut ctx,
+                self.outer,
+                &settings,
+                Some(def),
+                bm25_global_stats.as_deref(),
+            )?
+            else {
                 continue;
             };
             let ranges = prepared.ranges();
@@ -299,7 +309,6 @@ impl RowCursor for Explanation<'_> {
                 runtime_filters: &[],
                 metrics: None,
             };
-            let def = resolve_base_table(self.env.catalog, scan.db, &scan.table)?;
             let table = self.env.storage.table(self.env.catalog, scan.db, def)?;
             let read = self.env.storage.read(scan.db)?;
             let mut layouts = Vec::new();

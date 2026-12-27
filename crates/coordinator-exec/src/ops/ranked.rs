@@ -120,7 +120,12 @@ fn ranked_limit<'a>(
     let PlanNode::SortingKeyScan(scan) = leaf else {
         return Ok(None);
     };
-    if scan.vector.is_some() || scan.text.is_some() || scan.qbit.is_some() || keys.is_empty() {
+    if scan.vector.is_some()
+        || scan.text.is_some()
+        || scan.qbit.is_some()
+        || scan.include_row_locator
+        || keys.is_empty()
+    {
         return Ok(None);
     }
     let def = resolve_base_table(env.catalog, scan.db, &scan.table)?;
@@ -273,7 +278,11 @@ fn ranked_window_limit<'a>(
     let PlanNode::SortingKeyScan(scan) = leaf else {
         return Ok(None);
     };
-    if scan.vector.is_some() || scan.text.is_some() || scan.qbit.is_some() {
+    if scan.vector.is_some()
+        || scan.text.is_some()
+        || scan.qbit.is_some()
+        || scan.include_row_locator
+    {
         return Ok(None);
     }
     let def = resolve_base_table(env.catalog, scan.db, &scan.table)?;
@@ -2498,6 +2507,8 @@ impl<'a> RankedLimit<'a> {
             },
             &[],
             &settings,
+            Some(def),
+            None,
         )?
         else {
             self.winners = Some(Vec::new().into_iter());

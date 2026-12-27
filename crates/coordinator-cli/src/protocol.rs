@@ -66,13 +66,17 @@
  */
 
 use coordinator::{
-    DataType, Error, ErrorCode, ParamValue, QueryParams, QueryResult, TableStatsSnapshot, Value,
+    DataType, Error, ErrorCode, ParamValue, QueryParams, QueryResult, RowLocator,
+    TableStatsSnapshot, Value,
 };
 use coordinator_cluster::{
-    ClusterStats, DagGroupByMode, DagJoinMode, DagPlanConfig, DagStageOutputTarget,
-    DagStageScatterRequest, DagStageStreamRequest, PlannerSettings, ShardBackupRequest,
-    ShardBackupResult, ShardRestoreRequest, ShardRestoreResult, ShuffleInputSpec, ShuffleMode,
-    ShufflePrepareRequest, TxSavepointOp,
+    Bm25GlobalStatsEntry, ClusterStats, DagGroupByMode, DagJoinMode, DagPlanConfig,
+    DagStageOutputTarget, DagStageScatterRequest, DagStageStreamRequest, FetchByLocatorRequest,
+    MAX_SEARCH_BRANCHES, MAX_TERM_STATS_TERMS, MAX_TWO_PHASE_FETCH_COLUMNS,
+    MAX_TWO_PHASE_FETCH_ROWS, PlannerSettings, SearchScatterBranch, SearchScatterRequest,
+    SearchTermStatsRequest, SearchTermStatsResponse, ShardBackupRequest, ShardBackupResult,
+    ShardRestoreRequest, ShardRestoreResult, ShuffleInputSpec, ShuffleMode, ShufflePrepareRequest,
+    TxSavepointOp, bm25_global_stats_from_entries, bm25_global_stats_to_entries,
 };
 use coordinator_columns::{
     Block, BlockSchema, NullKeyPolicy, WireCompression, decode_block_wire,
@@ -80,6 +84,7 @@ use coordinator_columns::{
 };
 use coordinator_fileformat::{leb128, value_codec};
 use coordinator_memory::MemoryTracker;
+use serde::{Deserialize, Serialize};
 use std::io::{self, IoSlice, Read, Write};
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -118,15 +123,19 @@ pub const MIN_FRAME: usize = 1024;
 /**
  * The protocol version this build speaks. It changes whenever a frame layout or the
  * meaning of a kind or status byte changes; client and server must speak the same
- * version. Version 21 adds distributed cluster backup/restore RPCs over
- * [`HELLO_FLAG_LOCAL_ONLY`] ([`REQUEST_BACKUP_SHARD`], [`REQUEST_RESTORE_SHARD`],
- * [`REQUEST_KILL_BACKUP`]).
+ * version. Version 22 adds distributed hybrid search inter-node RPCs over
+ * [`HELLO_FLAG_LOCAL_ONLY`] ([`REQUEST_SEARCH_TERM_STATS`], [`REQUEST_SEARCH_SCATTER`],
+ * [`REQUEST_FETCH_BY_LOCATOR`], [`REQUEST_SEARCH_RELEASE_SNAPSHOT`]) and `Float64`
+ * query setting wire encoding.
  *
  * Keep the error response layout (see [`error_response`]) in every later version:
  * a server refuses a hello of another version with an error response, and the
  * client can print that refusal only if it can still read it.
  */
-pub const PROTOCOL_VERSION: u32 = 21;
+pub const PROTOCOL_VERSION: u32 = 22;
+
+/** Maximum allowed byte length of one full-text query string in `REQUEST_SEARCH_TERM_STATS`. */
+pub const MAX_SEARCH_PROBE_QUERY_BYTES: usize = 64 * 1024;
 
 /** HELLO session flag: execute all statements locally only (never forward to `<cluster>`). */
 pub const HELLO_FLAG_LOCAL_ONLY: u8 = 0x01;
@@ -283,6 +292,14 @@ pub const REQUEST_BACKUP_SHARD: u8 = 49;
 pub const REQUEST_RESTORE_SHARD: u8 = 50;
 /** Request kind: cancel an active local backup or restore job by ID (`HELLO_FLAG_LOCAL_ONLY`). */
 pub const REQUEST_KILL_BACKUP: u8 = 51;
+/** Request kind: collect shard-local BM25 corpus term statistics (`HELLO_FLAG_LOCAL_ONLY`). */
+pub const REQUEST_SEARCH_TERM_STATS: u8 = 52;
+/** Request kind: run Phase-1 distributed search candidate branches (`HELLO_FLAG_LOCAL_ONLY`). */
+pub const REQUEST_SEARCH_SCATTER: u8 = 53;
+/** Request kind: run Phase-2 batch payload materialization by [`RowLocator`] (`HELLO_FLAG_LOCAL_ONLY`). */
+pub const REQUEST_FETCH_BY_LOCATOR: u8 = 54;
+/** Request kind: idempotently release a pinned server-side search snapshot lease (`HELLO_FLAG_LOCAL_ONLY`). */
+pub const REQUEST_SEARCH_RELEASE_SNAPSHOT: u8 = 55;
 
 /** Response status: the request succeeded; the rest is its result. */
 pub const STATUS_OK: u8 = 0;
@@ -525,6 +542,16 @@ pub enum Request<'a> {
     /** Cancel an active local backup/restore job by ID (`REQUEST_KILL_BACKUP`). */
     KillBackup {
         backup_id: &'a str,
+    },
+    /** Collect shard-local BM25 corpus statistics (`REQUEST_SEARCH_TERM_STATS`). */
+    SearchTermStats(Box<SearchTermStatsRequest>),
+    /** Execute Phase-1 distributed search candidate branches (`REQUEST_SEARCH_SCATTER`). */
+    SearchScatter(Box<SearchScatterRequest>),
+    /** Materialize deferred payload columns by [`RowLocator`] (`REQUEST_FETCH_BY_LOCATOR`). */
+    FetchByLocator(Box<FetchByLocatorRequest>),
+    /** Idempotently release a pinned server-side search snapshot lease (`REQUEST_SEARCH_RELEASE_SNAPSHOT`). */
+    SearchReleaseSnapshot {
+        snapshot_token: u64,
     },
     /**
      * Open the session: the client speaks protocol version `protocol`, `flags` carries
@@ -957,7 +984,7 @@ fn append_settings(payload: &mut Vec<u8>, settings: &[coordinator_sql::Setting])
         let name = setting.name.as_bytes();
         let length =
             u16::try_from(name.len()).map_err(|_| invalid("query setting name is too long"))?;
-        if length & 0x8000 != 0 {
+        if length & 0xC000 != 0 {
             return Err(invalid("query setting name is too long"));
         }
         match &setting.value {
@@ -966,6 +993,17 @@ fn append_settings(payload: &mut Vec<u8>, settings: &[coordinator_sql::Setting])
                 ..
             }) => {
                 payload.extend_from_slice(&length.to_be_bytes());
+                payload.extend_from_slice(name);
+                payload.extend_from_slice(&value.to_be_bytes());
+            }
+            coordinator_sql::Literal::Number(coordinator_sql::NumberLiteral {
+                value: coordinator_sql::NumberValue::Float64(value),
+                ..
+            }) => {
+                if !value.is_finite() {
+                    return Err(invalid("query setting float must be finite"));
+                }
+                payload.extend_from_slice(&(length | 0x4000).to_be_bytes());
                 payload.extend_from_slice(name);
                 payload.extend_from_slice(&value.to_be_bytes());
             }
@@ -983,7 +1021,11 @@ fn append_settings(payload: &mut Vec<u8>, settings: &[coordinator_sql::Setting])
                 payload.extend_from_slice(name);
                 payload.extend_from_slice(&value.to_be_bytes());
             }
-            _ => return Err(invalid("query setting must be an unsigned integer or text")),
+            _ => {
+                return Err(invalid(
+                    "query setting must be an unsigned integer, finite float, or text",
+                ));
+            }
         }
     }
     Ok(())
@@ -1977,6 +2019,455 @@ pub fn decode_kill_backup_response(payload: &[u8]) -> Result<bool, Error> {
             "invalid kill backup response",
         )),
     }
+}
+
+/** Encode a [`WireCompression`] discriminant for inter-node wire headers. */
+const fn wire_compression_code(compression: WireCompression) -> u8 {
+    match compression {
+        WireCompression::None => 0,
+        WireCompression::Lz4 => 1,
+        WireCompression::Zstd => 2,
+    }
+}
+
+/** Decode a [`WireCompression`] discriminant from an inter-node wire header. */
+const fn wire_compression_from_code(code: u8) -> Option<WireCompression> {
+    match code {
+        0 => Some(WireCompression::None),
+        1 => Some(WireCompression::Lz4),
+        2 => Some(WireCompression::Zstd),
+        _ => None,
+    }
+}
+
+/** Wire JSON header carried inside [`REQUEST_SEARCH_SCATTER`] before the typed settings tail. */
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WireSearchScatterHeader {
+    database: String,
+    table: String,
+    user: String,
+    catalog_version: u64,
+    branches: Vec<SearchScatterBranch>,
+    #[serde(default)]
+    bm25_global_stats: Option<Vec<Bm25GlobalStatsEntry>>,
+    pin_snapshot: bool,
+    snapshot_ttl_ms: u64,
+    compression: u8,
+}
+
+/**
+ * Validate [`SearchTermStatsRequest`] safety bounds against OOM DoS before allocating or
+ * transmitting a frame.
+ *
+ * # Errors
+ *
+ * Returns [`ErrorCode::InvalidArgument`] when `probes.len() > MAX_SEARCH_BRANCHES` or any
+ * query exceeds [`MAX_SEARCH_PROBE_QUERY_BYTES`].
+ */
+fn validate_search_term_stats_request(req: &SearchTermStatsRequest) -> Result<(), Error> {
+    if req.probes.len() > MAX_SEARCH_BRANCHES {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "search term stats probe count {} exceeds maximum {MAX_SEARCH_BRANCHES}",
+                req.probes.len()
+            ),
+        ));
+    }
+    for probe in &req.probes {
+        if probe.query.len() > MAX_SEARCH_PROBE_QUERY_BYTES {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "search term stats query length {} exceeds maximum {MAX_SEARCH_PROBE_QUERY_BYTES} bytes",
+                    probe.query.len()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/**
+ * Send a [`REQUEST_SEARCH_TERM_STATS`] frame requesting shard-local BM25 corpus statistics.
+ *
+ * # Errors
+ *
+ * Returns [`io::ErrorKind::InvalidInput`] wrapping [`ErrorCode::InvalidArgument`] when safety
+ * bounds are exceeded or [`ErrorCode::RequestTooLarge`] when the frame exceeds `max_message`.
+ */
+pub fn write_search_term_stats_with_limit(
+    writer: &mut impl Write,
+    req: &SearchTermStatsRequest,
+    max_message: usize,
+) -> io::Result<()> {
+    validate_search_term_stats_request(req)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+    let json = serde_json::to_vec(req)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
+    let kind = [REQUEST_SEARCH_TERM_STATS];
+    write_parts(
+        writer,
+        &[&kind, &json],
+        ErrorCode::RequestTooLarge,
+        max_message,
+    )
+}
+
+/**
+ * Encode a successful [`REQUEST_SEARCH_TERM_STATS`] JSON response payload (`[STATUS_OK][json]`).
+ *
+ * # Errors
+ *
+ * Returns [`ErrorCode::ResponseTooLarge`] when the payload exceeds `max_message`, or
+ * [`ErrorCode::InternalError`] when JSON serialization or response bounds fail.
+ */
+pub fn search_term_stats_response(
+    resp: &SearchTermStatsResponse,
+    max_message: usize,
+) -> Result<Vec<u8>, Error> {
+    if resp.stats.len() > MAX_SEARCH_BRANCHES {
+        return Err(Error::internal(format!(
+            "search term stats response count {} exceeds maximum {MAX_SEARCH_BRANCHES}",
+            resp.stats.len()
+        )));
+    }
+    let json = serde_json::to_vec(resp).map_err(|err| {
+        Error::internal(format!("failed encoding search term stats response: {err}"))
+    })?;
+    if 1 + json.len() > max_message {
+        return Err(Error::new(
+            ErrorCode::ResponseTooLarge,
+            result_too_large(max_message),
+        ));
+    }
+    let mut payload = Vec::with_capacity(1 + json.len());
+    payload.push(STATUS_OK);
+    payload.extend_from_slice(&json);
+    Ok(payload)
+}
+
+/**
+ * Decode a [`REQUEST_SEARCH_TERM_STATS`] response payload (`Ok(response)` or server error).
+ *
+ * Enforces [`MAX_SEARCH_BRANCHES`] and [`MAX_TERM_STATS_TERMS`] against malformed peer frames.
+ *
+ * # Errors
+ *
+ * Returns the server's error on [`STATUS_ERROR`], or [`ErrorCode::ProtocolError`] when the
+ * response payload is truncated, malformed, or exceeds protocol bounds.
+ */
+pub fn decode_search_term_stats_response(payload: &[u8]) -> Result<SearchTermStatsResponse, Error> {
+    match payload.first().copied() {
+        Some(STATUS_OK) => {
+            let resp: SearchTermStatsResponse =
+                serde_json::from_slice(&payload[1..]).map_err(|err| {
+                    Error::new(
+                        ErrorCode::ProtocolError,
+                        format!("invalid search term stats response payload: {err}"),
+                    )
+                })?;
+            if resp.stats.len() > MAX_SEARCH_BRANCHES {
+                return Err(Error::new(
+                    ErrorCode::ProtocolError,
+                    format!(
+                        "search term stats response count {} exceeds maximum {MAX_SEARCH_BRANCHES}",
+                        resp.stats.len()
+                    ),
+                ));
+            }
+            for dto in resp.stats.iter().flatten() {
+                if dto.term_doc_freqs.len() > MAX_TERM_STATS_TERMS {
+                    return Err(Error::new(
+                        ErrorCode::ProtocolError,
+                        format!(
+                            "search term stats term count {} exceeds maximum {MAX_TERM_STATS_TERMS}",
+                            dto.term_doc_freqs.len()
+                        ),
+                    ));
+                }
+            }
+            Ok(resp)
+        }
+        Some(STATUS_ERROR) => Err(decode_wire_error(&payload[1..], "search term stats")),
+        _ => Err(Error::new(
+            ErrorCode::ProtocolError,
+            "invalid search term stats response",
+        )),
+    }
+}
+
+/**
+ * Send a [`REQUEST_SEARCH_SCATTER`] frame (`[kind=53][u32 header_len][json(header)][settings]`).
+ *
+ * # Errors
+ *
+ * Returns [`io::ErrorKind::InvalidInput`] wrapping [`ErrorCode::InvalidArgument`] when branch
+ * or global BM25 term bounds are exceeded, or [`ErrorCode::RequestTooLarge`] when the frame
+ * exceeds `max_message`.
+ */
+pub fn write_search_scatter_with_limit(
+    writer: &mut impl Write,
+    req: &SearchScatterRequest,
+    max_message: usize,
+) -> io::Result<()> {
+    if req.branches.len() > MAX_SEARCH_BRANCHES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            Error::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "search scatter branch count {} exceeds maximum {MAX_SEARCH_BRANCHES}",
+                    req.branches.len()
+                ),
+            ),
+        ));
+    }
+    let bm25_entries = req
+        .bm25_global_stats
+        .as_deref()
+        .map(bm25_global_stats_to_entries);
+    if let Some(ref entries) = bm25_entries {
+        if entries.len() > MAX_SEARCH_BRANCHES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                Error::new(
+                    ErrorCode::InvalidArgument,
+                    format!(
+                        "bm25 global stats entry count {} exceeds maximum {MAX_SEARCH_BRANCHES}",
+                        entries.len()
+                    ),
+                ),
+            ));
+        }
+        for entry in entries {
+            if entry.stats.term_doc_freqs.len() > MAX_TERM_STATS_TERMS {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    Error::new(
+                        ErrorCode::InvalidArgument,
+                        format!(
+                            "bm25 global stats term count {} exceeds maximum {MAX_TERM_STATS_TERMS}",
+                            entry.stats.term_doc_freqs.len()
+                        ),
+                    ),
+                ));
+            }
+        }
+    }
+    let header = WireSearchScatterHeader {
+        database: req.database.clone(),
+        table: req.table.clone(),
+        user: req.user.clone(),
+        catalog_version: req.catalog_version,
+        branches: req.branches.clone(),
+        bm25_global_stats: bm25_entries,
+        pin_snapshot: req.pin_snapshot,
+        snapshot_ttl_ms: req.snapshot_ttl_ms,
+        compression: wire_compression_code(req.compression),
+    };
+    let header_json = serde_json::to_vec(&header)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
+    let header_len = u32::try_from(header_json.len()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "search scatter header too large",
+        )
+    })?;
+    let mut payload = Vec::with_capacity(1 + 4 + header_json.len() + 32);
+    payload.push(REQUEST_SEARCH_SCATTER);
+    payload.extend_from_slice(&header_len.to_be_bytes());
+    payload.extend_from_slice(&header_json);
+    append_settings(&mut payload, &req.settings)?;
+    write_parts(writer, &[&payload], ErrorCode::RequestTooLarge, max_message)
+}
+
+/** Build the opening frame of a [`REQUEST_SEARCH_SCATTER`] response: `[STATUS_OK][u64 token][u16 branches]`. */
+pub fn search_scatter_open_response(snapshot_token: u64, branch_count: u16) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(11);
+    payload.push(STATUS_OK);
+    payload.extend_from_slice(&snapshot_token.to_be_bytes());
+    payload.extend_from_slice(&branch_count.to_be_bytes());
+    payload
+}
+
+/**
+ * Decode the opening frame of a [`REQUEST_SEARCH_SCATTER`] response into
+ * `(snapshot_token, branch_count)`.
+ *
+ * # Errors
+ *
+ * Returns the peer's error on [`STATUS_ERROR`], or [`ErrorCode::ProtocolError`] when the
+ * opening frame is malformed or announces more than [`MAX_SEARCH_BRANCHES`] branches.
+ */
+pub fn decode_search_scatter_open(payload: &[u8]) -> Result<(u64, u16), Error> {
+    match payload.first().copied() {
+        Some(STATUS_OK) if payload.len() == 11 => {
+            let token = u64::from_be_bytes(payload[1..9].try_into().expect("8 bytes"));
+            let branch_count = u16::from_be_bytes(payload[9..11].try_into().expect("2 bytes"));
+            if usize::from(branch_count) > MAX_SEARCH_BRANCHES {
+                return Err(Error::new(
+                    ErrorCode::ProtocolError,
+                    format!(
+                        "search scatter response branch count {branch_count} exceeds maximum {MAX_SEARCH_BRANCHES}"
+                    ),
+                ));
+            }
+            Ok((token, branch_count))
+        }
+        Some(STATUS_ERROR) => Err(decode_wire_error(&payload[1..], "search scatter")),
+        _ => Err(Error::new(
+            ErrorCode::ProtocolError,
+            "invalid search scatter opening response",
+        )),
+    }
+}
+
+/**
+ * Build one per-branch header frame for [`REQUEST_SEARCH_SCATTER`]:
+ * `[STATUS_STREAM_HEADER][u16 branch_id][u8 has_row_locator][varint col_count][(name, type)...]`.
+ *
+ * # Errors
+ *
+ * Returns [`ErrorCode::ResponseTooLarge`] when the header exceeds `max_message`, or
+ * [`ErrorCode::InternalError`] when `columns.len() != types.len()`.
+ */
+pub fn search_scatter_branch_header_response(
+    branch_id: u16,
+    has_row_locator: bool,
+    columns: &[String],
+    types: &[DataType],
+    max_message: usize,
+) -> Result<Vec<u8>, Error> {
+    if types.len() != columns.len() {
+        return Err(Error::internal(format!(
+            "a search scatter branch header of {} columns has {} types",
+            columns.len(),
+            types.len()
+        )));
+    }
+    let names: Vec<String> = types.iter().map(DataType::to_string).collect();
+    let mut payload = Vec::with_capacity(64);
+    payload.push(STATUS_STREAM_HEADER);
+    payload.extend_from_slice(&branch_id.to_be_bytes());
+    payload.push(u8::from(has_row_locator));
+    write_varint(columns.len() as u64, &mut payload);
+    for (name, ty) in columns.iter().zip(&names) {
+        write_varint(name.len() as u64, &mut payload);
+        payload.extend_from_slice(name.as_bytes());
+        write_varint(ty.len() as u64, &mut payload);
+        payload.extend_from_slice(ty.as_bytes());
+    }
+    if payload.len() > max_message {
+        return Err(Error::new(
+            ErrorCode::ResponseTooLarge,
+            result_too_large(max_message),
+        ));
+    }
+    Ok(payload)
+}
+
+/**
+ * Decode the body after [`STATUS_STREAM_HEADER`] of one [`REQUEST_SEARCH_SCATTER`] branch
+ * header frame into `(branch_id, has_row_locator, columns, types)`.
+ */
+pub fn decode_search_scatter_branch_header(
+    body: &[u8],
+) -> Option<(u16, bool, Vec<String>, Vec<DataType>)> {
+    let (id_bytes, rest) = body.split_first_chunk::<2>()?;
+    let (&locator_flag, rest) = rest.split_first()?;
+    if locator_flag > 1 {
+        return None;
+    }
+    let (columns, types) = decode_stream_header(rest)?;
+    Some((
+        u16::from_be_bytes(*id_bytes),
+        locator_flag != 0,
+        columns,
+        types,
+    ))
+}
+
+/**
+ * Send a compact binary [`REQUEST_FETCH_BY_LOCATOR`] frame:
+ * `[kind=54][u64 snapshot_token][u8 release_snapshot][u8 compression][u16 col_count][u32 col * N][u32 locator_count][(u64 container, u64 row) * M]`.
+ *
+ * # Errors
+ *
+ * Returns [`io::ErrorKind::InvalidInput`] wrapping [`ErrorCode::InvalidArgument`] when
+ * `columns.len() > MAX_TWO_PHASE_FETCH_COLUMNS` or `locators.len() > MAX_TWO_PHASE_FETCH_ROWS`,
+ * or [`ErrorCode::RequestTooLarge`] when the encoded payload exceeds `max_message`.
+ */
+pub fn write_fetch_by_locator_with_limit(
+    writer: &mut impl Write,
+    req: &FetchByLocatorRequest,
+    max_message: usize,
+) -> io::Result<()> {
+    if req.columns.len() > MAX_TWO_PHASE_FETCH_COLUMNS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            Error::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "locator fetch column count {} exceeds maximum {MAX_TWO_PHASE_FETCH_COLUMNS}",
+                    req.columns.len()
+                ),
+            ),
+        ));
+    }
+    if req.locators.len() > MAX_TWO_PHASE_FETCH_ROWS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            Error::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "locator fetch row count {} exceeds maximum {MAX_TWO_PHASE_FETCH_ROWS}",
+                    req.locators.len()
+                ),
+            ),
+        ));
+    }
+    let col_count = u16::try_from(req.columns.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many fetch columns"))?;
+    let locator_count = u32::try_from(req.locators.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many fetch locators"))?;
+    let total_len = 1 + 8 + 1 + 1 + 2 + req.columns.len() * 4 + 4 + req.locators.len() * 16;
+    if total_len > max_message {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            Error::new(ErrorCode::RequestTooLarge, frame_too_large(max_message)),
+        ));
+    }
+    let mut payload = Vec::with_capacity(total_len);
+    payload.push(REQUEST_FETCH_BY_LOCATOR);
+    payload.extend_from_slice(&req.snapshot_token.to_be_bytes());
+    payload.push(u8::from(req.release_snapshot));
+    payload.push(wire_compression_code(req.compression));
+    payload.extend_from_slice(&col_count.to_be_bytes());
+    for &col in &req.columns {
+        payload.extend_from_slice(&col.to_be_bytes());
+    }
+    payload.extend_from_slice(&locator_count.to_be_bytes());
+    for locator in &req.locators {
+        payload.extend_from_slice(&locator.container.to_be_bytes());
+        payload.extend_from_slice(&locator.row.to_be_bytes());
+    }
+    write_parts(writer, &[&payload], ErrorCode::RequestTooLarge, max_message)
+}
+
+/**
+ * Send a [`REQUEST_SEARCH_RELEASE_SNAPSHOT`] frame (`[kind=55][u64 snapshot_token]`) to
+ * idempotently release an unused pinned search snapshot lease on a worker shard.
+ */
+pub fn write_search_release_snapshot_with_limit(
+    writer: &mut impl Write,
+    snapshot_token: u64,
+    max_message: usize,
+) -> io::Result<()> {
+    let mut payload = [0u8; 9];
+    payload[0] = REQUEST_SEARCH_RELEASE_SNAPSHOT;
+    payload[1..9].copy_from_slice(&snapshot_token.to_be_bytes());
+    write_parts(writer, &[&payload], ErrorCode::RequestTooLarge, max_message)
 }
 
 fn decode_wire_error(body: &[u8], context: &str) -> Error {
@@ -2981,6 +3472,150 @@ pub fn decode_request(payload: &[u8]) -> Result<Request<'_>, Error> {
             }
             Ok(Request::KillBackup { backup_id })
         }
+        REQUEST_SEARCH_TERM_STATS => {
+            let req: SearchTermStatsRequest = serde_json::from_slice(body)
+                .map_err(|_| invalid("invalid search term stats request"))?;
+            validate_search_term_stats_request(&req)?;
+            Ok(Request::SearchTermStats(Box::new(req)))
+        }
+        REQUEST_SEARCH_SCATTER => {
+            let mut r = body;
+            let header_len = take_be_u32(&mut r)
+                .ok_or_else(|| invalid("invalid search scatter request"))?
+                as usize;
+            let (header_bytes, rest) = r
+                .split_at_checked(header_len)
+                .ok_or_else(|| invalid("invalid search scatter request"))?;
+            let header: WireSearchScatterHeader = serde_json::from_slice(header_bytes)
+                .map_err(|_| invalid("invalid search scatter header"))?;
+            if header.branches.len() > MAX_SEARCH_BRANCHES {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    format!(
+                        "search scatter branch count {} exceeds maximum {MAX_SEARCH_BRANCHES}",
+                        header.branches.len()
+                    ),
+                ));
+            }
+            let compression = wire_compression_from_code(header.compression)
+                .ok_or_else(|| invalid("invalid search scatter compression"))?;
+            let bm25_global_stats = if let Some(ref entries) = header.bm25_global_stats {
+                if entries.len() > MAX_SEARCH_BRANCHES {
+                    return Err(Error::new(
+                        ErrorCode::InvalidArgument,
+                        format!(
+                            "bm25 global stats entry count {} exceeds maximum {MAX_SEARCH_BRANCHES}",
+                            entries.len()
+                        ),
+                    ));
+                }
+                for entry in entries {
+                    if entry.stats.term_doc_freqs.len() > MAX_TERM_STATS_TERMS {
+                        return Err(Error::new(
+                            ErrorCode::InvalidArgument,
+                            format!(
+                                "bm25 global stats term count {} exceeds maximum {MAX_TERM_STATS_TERMS}",
+                                entry.stats.term_doc_freqs.len()
+                            ),
+                        ));
+                    }
+                }
+                Some(Arc::new(bm25_global_stats_from_entries(entries)))
+            } else {
+                None
+            };
+            let (settings, tail) = decode_query_settings(rest)?;
+            if !tail.is_empty() {
+                return Err(invalid("invalid search scatter trailing bytes"));
+            }
+            Ok(Request::SearchScatter(Box::new(SearchScatterRequest {
+                database: header.database,
+                table: header.table,
+                user: header.user,
+                catalog_version: header.catalog_version,
+                branches: header.branches,
+                settings,
+                bm25_global_stats,
+                pin_snapshot: header.pin_snapshot,
+                snapshot_ttl_ms: header.snapshot_ttl_ms,
+                compression,
+            })))
+        }
+        REQUEST_FETCH_BY_LOCATOR => {
+            let mut r = body;
+            let snapshot_token =
+                take_be_u64(&mut r).ok_or_else(|| invalid("invalid fetch by locator request"))?;
+            let release_flag =
+                take_u8(&mut r).ok_or_else(|| invalid("invalid fetch by locator request"))?;
+            if release_flag > 1 {
+                return Err(invalid("invalid fetch by locator release flag"));
+            }
+            let comp_code =
+                take_u8(&mut r).ok_or_else(|| invalid("invalid fetch by locator request"))?;
+            let compression = wire_compression_from_code(comp_code)
+                .ok_or_else(|| invalid("invalid fetch by locator compression"))?;
+            let col_count = take_be_u16(&mut r)
+                .ok_or_else(|| invalid("invalid fetch by locator request"))?
+                as usize;
+            if col_count > MAX_TWO_PHASE_FETCH_COLUMNS {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    format!(
+                        "locator fetch column count {col_count} exceeds maximum {MAX_TWO_PHASE_FETCH_COLUMNS}"
+                    ),
+                ));
+            }
+            let cols_bytes_len = col_count
+                .checked_mul(4)
+                .ok_or_else(|| invalid("invalid fetch by locator request"))?;
+            let (cols_bytes, mut after_cols) = r
+                .split_at_checked(cols_bytes_len)
+                .ok_or_else(|| invalid("invalid fetch by locator request"))?;
+            let locator_count = take_be_u32(&mut after_cols)
+                .ok_or_else(|| invalid("invalid fetch by locator request"))?
+                as usize;
+            if locator_count > MAX_TWO_PHASE_FETCH_ROWS {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    format!(
+                        "locator fetch row count {locator_count} exceeds maximum {MAX_TWO_PHASE_FETCH_ROWS}"
+                    ),
+                ));
+            }
+            let expected_locator_bytes = locator_count
+                .checked_mul(16)
+                .ok_or_else(|| invalid("invalid fetch by locator request"))?;
+            if after_cols.len() != expected_locator_bytes {
+                return Err(invalid("invalid fetch by locator payload length"));
+            }
+            // All counts and exact byte lengths are verified before any heap allocation.
+            let mut columns = Vec::with_capacity(col_count);
+            for chunk in cols_bytes.as_chunks::<4>().0 {
+                columns.push(u32::from_be_bytes(*chunk));
+            }
+            let mut locators = Vec::with_capacity(locator_count);
+            for chunk in after_cols.as_chunks::<16>().0 {
+                let container = u64::from_be_bytes(chunk[0..8].try_into().expect("8 bytes"));
+                let row = u64::from_be_bytes(chunk[8..16].try_into().expect("8 bytes"));
+                locators.push(RowLocator::new(container, row));
+            }
+            Ok(Request::FetchByLocator(Box::new(FetchByLocatorRequest {
+                snapshot_token,
+                release_snapshot: release_flag != 0,
+                compression,
+                columns,
+                locators,
+            })))
+        }
+        REQUEST_SEARCH_RELEASE_SNAPSHOT => {
+            let mut r = body;
+            let snapshot_token = take_be_u64(&mut r)
+                .ok_or_else(|| invalid("invalid search release snapshot request"))?;
+            if !r.is_empty() {
+                return Err(invalid("invalid search release snapshot request"));
+            }
+            Ok(Request::SearchReleaseSnapshot { snapshot_token })
+        }
         REQUEST_HELLO => {
             let (protocol, body) = body
                 .split_first_chunk::<4>()
@@ -3085,33 +3720,51 @@ fn decode_query_settings(mut body: &[u8]) -> Result<(Vec<coordinator_sql::Settin
     for _ in 0..count {
         let (length, rest) = body.split_first_chunk::<2>().ok_or_else(invalid)?;
         let raw_length = u16::from_be_bytes(*length);
-        let is_text = raw_length & 0x8000 != 0;
-        let (name, rest) = rest
-            .split_at_checked((raw_length & 0x7fff) as usize)
-            .ok_or_else(invalid)?;
+        let tag = raw_length & 0xC000;
+        let name_len = (raw_length & 0x3FFF) as usize;
+        let (name, rest) = rest.split_at_checked(name_len).ok_or_else(invalid)?;
         let name = std::str::from_utf8(name).map_err(|_| invalid())?;
-        if is_text {
-            let (length, rest) = rest.split_first_chunk::<4>().ok_or_else(invalid)?;
-            let (text, rest) = rest
-                .split_at_checked(u32::from_be_bytes(*length) as usize)
-                .ok_or_else(invalid)?;
-            let text = std::str::from_utf8(text).map_err(|_| invalid())?;
-            settings.push(coordinator_sql::Setting {
-                name: name.to_owned(),
-                value: coordinator_sql::Literal::Text(text.to_owned()),
-            });
-            body = rest;
-        } else {
-            let (value, rest) = rest.split_first_chunk::<8>().ok_or_else(invalid)?;
-            let value = u64::from_be_bytes(*value);
-            settings.push(coordinator_sql::Setting {
-                name: name.to_owned(),
-                value: coordinator_sql::Literal::Number(coordinator_sql::NumberLiteral {
-                    text: value.to_string(),
-                    value: coordinator_sql::NumberValue::UInt64(value),
-                }),
-            });
-            body = rest;
+        match tag {
+            0x8000 => {
+                let (length, rest) = rest.split_first_chunk::<4>().ok_or_else(invalid)?;
+                let (text, rest) = rest
+                    .split_at_checked(u32::from_be_bytes(*length) as usize)
+                    .ok_or_else(invalid)?;
+                let text = std::str::from_utf8(text).map_err(|_| invalid())?;
+                settings.push(coordinator_sql::Setting {
+                    name: name.to_owned(),
+                    value: coordinator_sql::Literal::Text(text.to_owned()),
+                });
+                body = rest;
+            }
+            0x4000 => {
+                let (bytes, rest) = rest.split_first_chunk::<8>().ok_or_else(invalid)?;
+                let value = f64::from_be_bytes(*bytes);
+                if !value.is_finite() {
+                    return Err(invalid());
+                }
+                settings.push(coordinator_sql::Setting {
+                    name: name.to_owned(),
+                    value: coordinator_sql::Literal::Number(coordinator_sql::NumberLiteral {
+                        text: value.to_string(),
+                        value: coordinator_sql::NumberValue::Float64(value),
+                    }),
+                });
+                body = rest;
+            }
+            0x0000 => {
+                let (value, rest) = rest.split_first_chunk::<8>().ok_or_else(invalid)?;
+                let value = u64::from_be_bytes(*value);
+                settings.push(coordinator_sql::Setting {
+                    name: name.to_owned(),
+                    value: coordinator_sql::Literal::Number(coordinator_sql::NumberLiteral {
+                        text: value.to_string(),
+                        value: coordinator_sql::NumberValue::UInt64(value),
+                    }),
+                });
+                body = rest;
+            }
+            _ => return Err(invalid()),
         }
     }
     Ok((settings, body))
@@ -4047,7 +4700,7 @@ mod tests {
         });
         assert_eq!(
             payload,
-            b"\x02\x00\x00\x00\x15\x00\x00\x050.1.0\x00\x03cli\
+            b"\x02\x00\x00\x00\x16\x00\x00\x050.1.0\x00\x03cli\
               \x00\x02\x00\x04\x00\x05\x00\x00\x00\x00\x00\x00\x00\x2a\
               oshostagent\x00\x05alice\x00\x06secretdefault"
         );
@@ -4069,7 +4722,7 @@ mod tests {
         let response = hello_response("0.1.0", "data", MAX_FRAME as u32);
         assert_eq!(
             response,
-            b"\x00\x00\x00\x00\x15\x01\x00\x00\x00\x00\x050.1.0data"
+            b"\x00\x00\x00\x00\x16\x01\x00\x00\x00\x00\x050.1.0data"
         );
         let hello = ServerHello {
             protocol: PROTOCOL_VERSION,
@@ -4120,14 +4773,14 @@ mod tests {
                 "invalid completion request",
             ),
             (b"\x02\x00\x00", "invalid hello request"),
-            (b"\x02\x00\x00\x00\x15", "invalid hello request"),
-            (b"\x02\x00\x00\x00\x15\x00\xFF", "invalid hello request"),
+            (b"\x02\x00\x00\x00\x16", "invalid hello request"),
+            (b"\x02\x00\x00\x00\x16\x00\xFF", "invalid hello request"),
             (
-                b"\x02\x00\x00\x00\x15\x00\x00\x010",
+                b"\x02\x00\x00\x00\x16\x00\x00\x010",
                 "invalid hello request",
             ),
             (
-                b"\x02\x00\x00\x00\x15\x00\x00\x010\x00\x01\xFF",
+                b"\x02\x00\x00\x00\x16\x00\x00\x010\x00\x01\xFF",
                 "invalid hello request",
             ),
             (b"\x08\x00\x00", "invalid history request"),
@@ -5088,5 +5741,282 @@ mod tests {
         );
         assert!(decode_kill_backup_response(&kill_backup_response(true)).unwrap());
         assert!(!decode_kill_backup_response(&kill_backup_response(false)).unwrap());
+    }
+
+    #[test]
+    fn float64_query_settings_round_trip_and_reject_non_finite() {
+        let settings = vec![
+            coordinator::parse_query_setting("vector_search_index_fetch_multiplier", "2.5")
+                .unwrap(),
+            coordinator::parse_query_setting("bm25_global_idf", "1").unwrap(),
+            coordinator::parse_query_setting("distributed_search_oversample", "4").unwrap(),
+            coordinator::parse_query_setting("distributed_search_two_phase", "0").unwrap(),
+            coordinator::parse_query_setting("vector_search_filter_strategy", "postfilter")
+                .unwrap(),
+        ];
+        let payload =
+            sent(|wire| write_query_settings_with_limit(wire, "SELECT 1", &settings, MAX_FRAME));
+        let Request::QueryWithSettings {
+            sql,
+            settings: decoded,
+        } = decode_request(&payload).unwrap()
+        else {
+            panic!("expected QueryWithSettings");
+        };
+        assert_eq!(sql, "SELECT 1");
+        assert_eq!(decoded.len(), 5);
+        assert_eq!(decoded[0].name, "vector_search_index_fetch_multiplier");
+        assert_eq!(
+            decoded[0].value,
+            coordinator_sql::Literal::Number(coordinator_sql::NumberLiteral {
+                text: "2.5".to_owned(),
+                value: coordinator_sql::NumberValue::Float64(2.5),
+            })
+        );
+        assert_eq!(decoded[4].name, "vector_search_filter_strategy");
+        assert_eq!(
+            decoded[4].value,
+            coordinator_sql::Literal::Text("postfilter".to_owned())
+        );
+
+        // Non-finite float must be rejected on both encode and decode.
+        let bad_setting = vec![coordinator_sql::Setting {
+            name: "vector_search_index_fetch_multiplier".to_owned(),
+            value: coordinator_sql::Literal::Number(coordinator_sql::NumberLiteral {
+                text: "NaN".to_owned(),
+                value: coordinator_sql::NumberValue::Float64(f64::NAN),
+            }),
+        }];
+        let mut wire = Vec::new();
+        assert!(
+            write_query_settings_with_limit(&mut wire, "SELECT 1", &bad_setting, MAX_FRAME)
+                .is_err()
+        );
+
+        let mut crafted = vec![REQUEST_QUERY_SETTINGS, 0, 1];
+        crafted.extend_from_slice(&(0x4000u16 | 1u16).to_be_bytes());
+        crafted.push(b'x');
+        crafted.extend_from_slice(&f64::INFINITY.to_be_bytes());
+        assert_eq!(
+            decode_request(&crafted).unwrap_err().error_code(),
+            ErrorCode::ProtocolError
+        );
+
+        // Reserved tag 0xC000 must be rejected.
+        let mut bad_tag = vec![REQUEST_QUERY_SETTINGS, 0, 1];
+        bad_tag.extend_from_slice(&(0xC000u16 | 1u16).to_be_bytes());
+        bad_tag.push(b'x');
+        bad_tag.extend_from_slice(&0u64.to_be_bytes());
+        assert_eq!(
+            decode_request(&bad_tag).unwrap_err().error_code(),
+            ErrorCode::ProtocolError
+        );
+    }
+
+    #[test]
+    fn distributed_search_rpc_round_trips_and_enforces_bounds() {
+        use coordinator::{Bm25GlobalStats, Bm25TermStats};
+        use coordinator_cluster::{Bm25TermStatsDto, Bm25TermStatsProbe};
+        use std::collections::BTreeMap;
+
+        // 1. REQUEST_SEARCH_TERM_STATS round-trip + response + bounds.
+        let term_req = SearchTermStatsRequest {
+            database: "default".to_owned(),
+            table: "docs".to_owned(),
+            catalog_version: 17,
+            probes: vec![Bm25TermStatsProbe {
+                column: "body".to_owned(),
+                query: "rust columnar".to_owned(),
+            }],
+        };
+        let mut wire = Vec::new();
+        write_search_term_stats_with_limit(&mut wire, &term_req, MAX_FRAME).unwrap();
+        let frame = read_frame(&mut wire.as_slice()).unwrap().unwrap();
+        assert_eq!(
+            decode_request(&frame).unwrap(),
+            Request::SearchTermStats(Box::new(term_req))
+        );
+
+        let term_resp = SearchTermStatsResponse {
+            stats: vec![Some(Bm25TermStatsDto {
+                total_docs: 100,
+                total_field_tokens: 1200,
+                term_doc_freqs: BTreeMap::from([("rust".to_owned(), 12)]),
+            })],
+        };
+        let encoded_resp = search_term_stats_response(&term_resp, MAX_FRAME).unwrap();
+        assert_eq!(
+            decode_search_term_stats_response(&encoded_resp).unwrap(),
+            term_resp
+        );
+
+        // Over-limit probe count rejected before frame serialization.
+        let too_many_probes = SearchTermStatsRequest {
+            database: "default".to_owned(),
+            table: "docs".to_owned(),
+            catalog_version: 1,
+            probes: (0..=MAX_SEARCH_BRANCHES)
+                .map(|i| Bm25TermStatsProbe {
+                    column: "body".to_owned(),
+                    query: format!("q{i}"),
+                })
+                .collect(),
+        };
+        let mut bad_wire = Vec::new();
+        assert!(
+            write_search_term_stats_with_limit(&mut bad_wire, &too_many_probes, MAX_FRAME).is_err()
+        );
+        let mut crafted_term = vec![REQUEST_SEARCH_TERM_STATS];
+        crafted_term.extend_from_slice(&serde_json::to_vec(&too_many_probes).unwrap());
+        assert_eq!(
+            decode_request(&crafted_term).unwrap_err().error_code(),
+            ErrorCode::InvalidArgument
+        );
+
+        // 2. REQUEST_SEARCH_SCATTER round-trip + open/branch header frames.
+        let mut global = Bm25GlobalStats::default();
+        global.by_column.insert(
+            ("body".to_owned(), "rust".to_owned()),
+            Arc::new(Bm25TermStats {
+                total_docs: 100,
+                total_field_tokens: 1500,
+                term_doc_freqs: BTreeMap::from([("rust".to_owned(), 25)]),
+            }),
+        );
+        let scatter_req = SearchScatterRequest {
+            database: "default".to_owned(),
+            table: "docs".to_owned(),
+            user: "alice".to_owned(),
+            catalog_version: 18,
+            branches: vec![
+                SearchScatterBranch {
+                    branch_id: 0,
+                    sql: "SELECT id, bm25(body, 'rust') AS s FROM docs ORDER BY s DESC LIMIT 20"
+                        .to_owned(),
+                    include_row_locator: true,
+                },
+                SearchScatterBranch {
+                    branch_id: 1,
+                    sql: "SELECT id, cosine_distance(v, [1.0, 0.0]) AS d FROM docs ORDER BY d ASC LIMIT 20"
+                        .to_owned(),
+                    include_row_locator: true,
+                },
+            ],
+            settings: vec![
+                coordinator::parse_query_setting("vector_search_index_fetch_multiplier", "3.25")
+                    .unwrap(),
+                coordinator::parse_query_setting("bm25_global_idf", "1").unwrap(),
+            ],
+            bm25_global_stats: Some(Arc::new(global)),
+            pin_snapshot: true,
+            snapshot_ttl_ms: 15_000,
+            compression: WireCompression::Zstd,
+        };
+        wire.clear();
+        write_search_scatter_with_limit(&mut wire, &scatter_req, MAX_FRAME).unwrap();
+        let frame = read_frame(&mut wire.as_slice()).unwrap().unwrap();
+        let Request::SearchScatter(decoded_scatter) = decode_request(&frame).unwrap() else {
+            panic!("expected SearchScatter");
+        };
+        assert_eq!(decoded_scatter.database, scatter_req.database);
+        assert_eq!(decoded_scatter.table, scatter_req.table);
+        assert_eq!(decoded_scatter.user, scatter_req.user);
+        assert_eq!(decoded_scatter.catalog_version, scatter_req.catalog_version);
+        assert_eq!(decoded_scatter.branches, scatter_req.branches);
+        assert_eq!(
+            decoded_scatter.bm25_global_stats,
+            scatter_req.bm25_global_stats
+        );
+        assert!(decoded_scatter.pin_snapshot);
+        assert_eq!(decoded_scatter.snapshot_ttl_ms, 15_000);
+        assert_eq!(decoded_scatter.compression, WireCompression::Zstd);
+        assert_eq!(decoded_scatter.settings.len(), 2);
+
+        let open_frame = search_scatter_open_response(42, 2);
+        assert_eq!(decode_search_scatter_open(&open_frame).unwrap(), (42, 2));
+        let bad_open = search_scatter_open_response(42, (MAX_SEARCH_BRANCHES + 1) as u16);
+        assert_eq!(
+            decode_search_scatter_open(&bad_open)
+                .unwrap_err()
+                .error_code(),
+            ErrorCode::ProtocolError
+        );
+
+        let br_hdr = search_scatter_branch_header_response(
+            1,
+            true,
+            &["id".to_owned(), "_row_locator".to_owned()],
+            &[DataType::UInt64, DataType::UInt128],
+            MAX_FRAME,
+        )
+        .unwrap();
+        assert_eq!(br_hdr[0], STATUS_STREAM_HEADER);
+        assert_eq!(
+            decode_search_scatter_branch_header(&br_hdr[1..]).unwrap(),
+            (
+                1,
+                true,
+                vec!["id".to_owned(), "_row_locator".to_owned()],
+                vec![DataType::UInt64, DataType::UInt128]
+            )
+        );
+
+        // 3. REQUEST_FETCH_BY_LOCATOR round-trip + pre-allocation OOM DoS bounds.
+        let fetch_req = FetchByLocatorRequest {
+            snapshot_token: 99,
+            release_snapshot: true,
+            compression: WireCompression::Lz4,
+            columns: vec![0, 2, 5],
+            locators: vec![RowLocator::new(7, 11), RowLocator::new(8, 22)],
+        };
+        wire.clear();
+        write_fetch_by_locator_with_limit(&mut wire, &fetch_req, MAX_FRAME).unwrap();
+        let frame = read_frame(&mut wire.as_slice()).unwrap().unwrap();
+        assert_eq!(
+            decode_request(&frame).unwrap(),
+            Request::FetchByLocator(Box::new(fetch_req))
+        );
+
+        // Crafted hostile frame claiming > MAX_TWO_PHASE_FETCH_ROWS must fail before allocation.
+        let mut hostile_rows = Vec::new();
+        hostile_rows.push(REQUEST_FETCH_BY_LOCATOR);
+        hostile_rows.extend_from_slice(&1u64.to_be_bytes());
+        hostile_rows.push(1);
+        hostile_rows.push(1);
+        hostile_rows.extend_from_slice(&0u16.to_be_bytes());
+        hostile_rows.extend_from_slice(&((MAX_TWO_PHASE_FETCH_ROWS + 1) as u32).to_be_bytes());
+        assert_eq!(
+            decode_request(&hostile_rows).unwrap_err().error_code(),
+            ErrorCode::InvalidArgument
+        );
+
+        // Crafted hostile frame claiming > MAX_TWO_PHASE_FETCH_COLUMNS must fail before allocation.
+        let mut hostile_cols = Vec::new();
+        hostile_cols.push(REQUEST_FETCH_BY_LOCATOR);
+        hostile_cols.extend_from_slice(&1u64.to_be_bytes());
+        hostile_cols.push(1);
+        hostile_cols.push(1);
+        hostile_cols.extend_from_slice(&((MAX_TWO_PHASE_FETCH_COLUMNS + 1) as u16).to_be_bytes());
+        assert_eq!(
+            decode_request(&hostile_cols).unwrap_err().error_code(),
+            ErrorCode::InvalidArgument
+        );
+
+        // 4. REQUEST_SEARCH_RELEASE_SNAPSHOT round-trip.
+        wire.clear();
+        write_search_release_snapshot_with_limit(&mut wire, 12345, MAX_FRAME).unwrap();
+        let frame = read_frame(&mut wire.as_slice()).unwrap().unwrap();
+        assert_eq!(
+            decode_request(&frame).unwrap(),
+            Request::SearchReleaseSnapshot {
+                snapshot_token: 12345
+            }
+        );
+        assert_eq!(
+            decode_request(&[REQUEST_SEARCH_RELEASE_SNAPSHOT, 0, 1])
+                .unwrap_err()
+                .error_code(),
+            ErrorCode::ProtocolError
+        );
     }
 }

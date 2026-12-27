@@ -2619,8 +2619,74 @@ impl Engine for SqlEngine {
         stats.map(Some)
     }
 
+    fn collect_bm25_term_stats(
+        &mut self,
+        db: &str,
+        table: &str,
+        probes: &[(String, String)],
+    ) -> Result<Vec<Option<coordinator_storage::Bm25TermStats>>> {
+        SqlEngine::collect_bm25_term_stats(self, db, table, probes)
+    }
+
+    fn query_with_bm25_global_stats(
+        &mut self,
+        sql: &str,
+        settings: &[coordinator_sql::Setting],
+        bm25_global_stats: Arc<coordinator_storage::Bm25GlobalStats>,
+    ) -> Result<QueryResult> {
+        SqlEngine::query_with_bm25_global_stats(self, sql, settings, bm25_global_stats)
+    }
+
+    fn execute_search_scatter(
+        &mut self,
+        db: &str,
+        table: &str,
+        branches: &[crate::SearchScatterBranchInput],
+        settings: &[coordinator_sql::Setting],
+        bm25_global_stats: Option<Arc<coordinator_storage::Bm25GlobalStats>>,
+        pin_snapshot: bool,
+        snapshot_ttl_ms: u64,
+    ) -> Result<crate::SearchScatterOutput> {
+        SqlEngine::execute_search_scatter(
+            self,
+            db,
+            table,
+            branches,
+            settings,
+            bm25_global_stats,
+            pin_snapshot,
+            snapshot_ttl_ms,
+        )
+    }
+
+    fn fetch_rows_by_locator(
+        &mut self,
+        snapshot_token: u64,
+        locators: &[coordinator_storage::RowLocator],
+        columns: &[usize],
+        release_snapshot: bool,
+    ) -> Result<coordinator_columns::Block> {
+        SqlEngine::fetch_rows_by_locator(self, snapshot_token, locators, columns, release_snapshot)
+    }
+
+    fn release_search_snapshot(&self, snapshot_token: u64) -> bool {
+        SqlEngine::release_search_snapshot(self, snapshot_token)
+    }
+
     fn session_cluster_settings(&self) -> Vec<coordinator_sql::Setting> {
         let qs = self.rt.query_settings();
+        let is_overridden = |name: &str| {
+            self.overridden_settings
+                .iter()
+                .any(|overridden| overridden.eq_ignore_ascii_case(name))
+        };
+        let bool_lit = |value: bool| {
+            if value {
+                coordinator_sql::Literal::True
+            } else {
+                coordinator_sql::Literal::False
+            }
+        };
         let mut out = Vec::new();
         if let Some(ref v) = qs.distributed_execution_mode {
             out.push(coordinator_sql::Setting {
@@ -2650,6 +2716,55 @@ impl Engine for SqlEngine {
             out.push(coordinator_sql::Setting {
                 name: "shuffle_broadcast_threshold_bytes".to_owned(),
                 value: coordinator_sql::Literal::number(v),
+            });
+        }
+        if is_overridden("distributed_search_oversample") {
+            out.push(coordinator_sql::Setting {
+                name: "distributed_search_oversample".to_owned(),
+                value: coordinator_sql::Literal::number(qs.distributed_search_oversample),
+            });
+        }
+        if is_overridden("bm25_global_idf") {
+            out.push(coordinator_sql::Setting {
+                name: "bm25_global_idf".to_owned(),
+                value: bool_lit(qs.bm25_global_idf),
+            });
+        }
+        if is_overridden("distributed_search_two_phase") {
+            out.push(coordinator_sql::Setting {
+                name: "distributed_search_two_phase".to_owned(),
+                value: bool_lit(qs.distributed_search_two_phase),
+            });
+        }
+        if is_overridden("hnsw_candidate_list_size_for_search") {
+            out.push(coordinator_sql::Setting {
+                name: "hnsw_candidate_list_size_for_search".to_owned(),
+                value: coordinator_sql::Literal::number(qs.hnsw_candidate_list_size_for_search),
+            });
+        }
+        if is_overridden("vector_search_index_fetch_multiplier") {
+            out.push(coordinator_sql::Setting {
+                name: "vector_search_index_fetch_multiplier".to_owned(),
+                value: coordinator_sql::Literal::Number(coordinator_sql::NumberLiteral {
+                    text: qs.vector_search_index_fetch_multiplier.to_string(),
+                    value: coordinator_sql::NumberValue::Float64(
+                        qs.vector_search_index_fetch_multiplier,
+                    ),
+                }),
+            });
+        }
+        if is_overridden("max_limit_for_vector_search_queries") {
+            out.push(coordinator_sql::Setting {
+                name: "max_limit_for_vector_search_queries".to_owned(),
+                value: coordinator_sql::Literal::number(qs.max_limit_for_vector_search_queries),
+            });
+        }
+        if is_overridden("vector_search_filter_strategy") {
+            out.push(coordinator_sql::Setting {
+                name: "vector_search_filter_strategy".to_owned(),
+                value: coordinator_sql::Literal::Text(
+                    qs.vector_search_filter_strategy.name().to_owned(),
+                ),
             });
         }
         out

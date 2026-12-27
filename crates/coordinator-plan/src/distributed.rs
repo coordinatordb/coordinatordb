@@ -614,6 +614,69 @@ fn extract_root_gather(mut node: PlanNode, visible_columns: usize) -> (PlanNode,
     (node, gather)
 }
 
+/**
+ * Recognize a non-root search top-K chain
+ * `Limit(known head limit, optional head offset, no ties) -> [Project]? -> Sort(1 bare key,
+ * retain > 0, no ties) -> Project -> Filter* -> SortingKeyScan(vector|text|qbit)`.
+ *
+ * # Returns
+ *
+ * `Some(retain)` when the chain should keep a local bounded `Limit -> Sort` on `AllShards`
+ * before gathering and globally merging on `CoordinatorOnly`, or `None` otherwise.
+ */
+fn detect_search_topk_limit(
+    input: &PlanNode,
+    limit: &Option<RowBound>,
+    offset: &Option<RowBound>,
+    tie_keys: &[SortKey],
+) -> Option<u64> {
+    if !tie_keys.is_empty() {
+        return None;
+    }
+    let Some(RowBound::Known(RowCount::Head(lim))) = limit else {
+        return None;
+    };
+    let off = match offset {
+        None => 0,
+        Some(RowBound::Known(RowCount::Head(off))) => *off,
+        _ => return None,
+    };
+    let local_retain = lim.saturating_add(off);
+    if local_retain == 0 {
+        return None;
+    }
+    let maybe_sort = match input {
+        PlanNode::Project { input, .. } => input.as_ref(),
+        other => other,
+    };
+    let PlanNode::Sort {
+        input: sort_in,
+        keys,
+        limit: Some(sort_limit),
+        ..
+    } = maybe_sort
+    else {
+        return None;
+    };
+    let [key] = keys.as_slice() else {
+        return None;
+    };
+    if sort_limit.retain == 0 || sort_limit.with_ties || !matches!(key.expr, EvalExpr::Column(_)) {
+        return None;
+    }
+    let PlanNode::Project { input: proj_in, .. } = sort_in.as_ref() else {
+        return None;
+    };
+    let mut leaf = proj_in.as_ref();
+    while let PlanNode::Filter { input, .. } = leaf {
+        leaf = input.as_ref();
+    }
+    let PlanNode::SortingKeyScan(scan) = leaf else {
+        return None;
+    };
+    (scan.vector.is_some() || scan.text.is_some() || scan.qbit.is_some()).then_some(local_retain)
+}
+
 impl<'a> DagBuilder<'a> {
     fn alloc_stage_id(&mut self) -> u16 {
         let id = self.next_stage_id;
@@ -1461,6 +1524,11 @@ impl<'a> DagBuilder<'a> {
                 tie_keys,
             } => {
                 // Non-root Limit (inside derived table / CTE / subquery, or deferred/WITH TIES).
+                if let Some(local_retain) =
+                    detect_search_topk_limit(&input, &limit, &offset, &tie_keys)
+                {
+                    return self.plan_search_topk_limit(*input, limit, offset, local_retain);
+                }
                 let mut lim_subs = BTreeSet::new();
                 if let Some(RowBound::Deferred(ref expr)) = limit {
                     collect_expr_subqueries(expr, &mut lim_subs);
@@ -1600,6 +1668,146 @@ impl<'a> DagBuilder<'a> {
                 "unsupported PlanNode in distributed DAG planner: {other:?}"
             ))),
         }
+    }
+
+    /**
+     * Plan a non-root search top-K chain (`Limit -> [Project]? -> Sort(limit) -> Project ->
+     * Filter* -> SortingKeyScan(vector|text|qbit)`) by keeping the bounded `Limit -> Sort`
+     * local on `AllShards` so per-shard HNSW, QBit, and BM25 candidate scans remain intact
+     * before gathering and globally merging on `CoordinatorOnly`.
+     */
+    fn plan_search_topk_limit(
+        &mut self,
+        input: PlanNode,
+        limit: Option<RowBound>,
+        offset: Option<RowBound>,
+        local_retain: u64,
+    ) -> Result<PlannedSubtree> {
+        let (outer_proj, sort_node) = match input {
+            PlanNode::Project {
+                input,
+                exprs,
+                types,
+            } => (Some((exprs, types)), *input),
+            other => (None, other),
+        };
+        let PlanNode::Sort {
+            input: sort_in,
+            input_types,
+            keys,
+            limit: sort_limit,
+        } = sort_node
+        else {
+            unreachable!("pre-checked by detect_search_topk_limit")
+        };
+
+        let mut outer_subs = BTreeSet::new();
+        if let Some((ref exprs, _)) = outer_proj {
+            for expr in exprs {
+                collect_expr_subqueries(expr, &mut outer_subs);
+            }
+        }
+        self.require_no_correlated_user_subqueries(&outer_subs)?;
+
+        let inner = self.plan_node(*sort_in)?;
+        let shard_retain = sort_limit.as_ref().map_or(local_retain, |l| l.retain);
+
+        if !inner.dist.is_distributed() {
+            let mut node = PlanNode::Sort {
+                input: Box::new(inner.node),
+                input_types: input_types.clone(),
+                keys,
+                limit: sort_limit,
+            };
+            let out_types = if let Some((exprs, proj_types)) = outer_proj {
+                node = PlanNode::Project {
+                    input: Box::new(node),
+                    exprs,
+                    types: proj_types.clone(),
+                };
+                proj_types
+            } else {
+                input_types
+            };
+            let mut refs = inner.referenced_subqueries;
+            refs.extend(outer_subs);
+            return Ok(PlannedSubtree {
+                node: PlanNode::Limit {
+                    input: Box::new(node),
+                    limit,
+                    offset,
+                    tie_keys: Vec::new(),
+                },
+                types: out_types,
+                dist: Distribution::Single,
+                est_bytes: inner.est_bytes,
+                inputs: inner.inputs,
+                referenced_subqueries: refs,
+            });
+        }
+
+        // Keep local `Limit(retain) -> Sort(retain)` on `AllShards` (retaining the sort key
+        // column across the exchange) so `mark_parallel` and `CandidatePlan` execute locally
+        // on every shard.
+        let shard_sort = PlanNode::Sort {
+            input: Box::new(inner.node),
+            input_types: input_types.clone(),
+            keys: keys.clone(),
+            limit: Some(SortLimit {
+                retain: shard_retain,
+                with_ties: false,
+            }),
+        };
+        let shard_limit = PlanNode::Limit {
+            input: Box::new(shard_sort),
+            limit: Some(RowBound::Known(RowCount::Head(shard_retain))),
+            offset: None,
+            tie_keys: Vec::new(),
+        };
+        let shard_subtree = PlannedSubtree {
+            node: shard_limit,
+            types: input_types.clone(),
+            dist: inner.dist,
+            est_bytes: inner.est_bytes,
+            inputs: inner.inputs,
+            referenced_subqueries: inner.referenced_subqueries,
+        };
+
+        let mut gathered = self.ensure_single(shard_subtree)?;
+        gathered.referenced_subqueries.extend(outer_subs);
+
+        let mut coord_node = PlanNode::Sort {
+            input: Box::new(gathered.node),
+            input_types: input_types.clone(),
+            keys,
+            limit: Some(SortLimit {
+                retain: shard_retain,
+                with_ties: false,
+            }),
+        };
+        let out_types = if let Some((exprs, proj_types)) = outer_proj {
+            coord_node = PlanNode::Project {
+                input: Box::new(coord_node),
+                exprs,
+                types: proj_types.clone(),
+            };
+            proj_types
+        } else {
+            input_types
+        };
+        Ok(PlannedSubtree {
+            node: PlanNode::Limit {
+                input: Box::new(coord_node),
+                limit,
+                offset,
+                tie_keys: Vec::new(),
+            },
+            types: out_types,
+            dist: Distribution::Single,
+            est_bytes: gathered.est_bytes,
+            inputs: gathered.inputs,
+            referenced_subqueries: gathered.referenced_subqueries,
+        })
     }
 
     /** Plan a materialized or recursive `CteScan` reference. */
@@ -4826,5 +5034,64 @@ mod tests {
         let d2 = plan_dag(sql, &stats, cfg);
         assert_eq!(d1.plan_fingerprint, d2.plan_fingerprint);
         assert_ne!(d1.plan_fingerprint, 0);
+    }
+
+    #[test]
+    fn non_root_search_topk_pushes_local_sort_limit_to_all_shards() {
+        let mut docs = tdef(
+            "docs",
+            vec![col("id", "UInt64"), col("vec", "QBit(Float32, 4)")],
+        );
+        docs.storage.capabilities = coordinator_catalog::Capability::SortingKey
+            | coordinator_catalog::Capability::DataSkippingIndex
+            | coordinator_catalog::Capability::ParallelScan;
+        docs.storage.sorting_key = Some(coordinator_catalog::SortingKey {
+            columns: vec![0],
+            primary_len: 1,
+        });
+        let catalog = CatalogSnapshot::single(DatabaseId::DEFAULT, vec![docs]);
+        let planner = QueryPlanner::new();
+        let mut stats = ClusterStats::new();
+        stats.insert(
+            ("default".to_owned(), "docs".to_owned()),
+            TableStatsSnapshot {
+                rows: 100_000,
+                bytes: 64 * 1024 * 1024,
+            },
+        );
+        let cfg = DagPlanConfig {
+            shard_count: 3,
+            ..DagPlanConfig::default()
+        };
+        let sql = "WITH hits AS (
+            SELECT id, l2_distance_transposed(vec, [1.0, 0.0, 0.0, 0.0], 8) AS dist
+            FROM docs
+            ORDER BY dist ASC
+            LIMIT 10
+        )
+        SELECT id, dist FROM hits ORDER BY dist ASC LIMIT 5";
+        let ast = parse(sql).unwrap();
+        let dag = planner
+            .plan_distributed_dag(
+                &ast.statements[0],
+                &catalog,
+                Arc::new(coordinator_functions::TableFunctionBindResources::default()),
+                crate::StatementAccess::allow_all(),
+                &QueryParams::empty(),
+                &stats,
+                cfg,
+            )
+            .unwrap();
+
+        let shard_stage = dag
+            .stages
+            .iter()
+            .find(|s| s.placement == StagePlacement::AllShards)
+            .expect("expected an AllShards stage for QBit CTE");
+        assert!(
+            matches!(shard_stage.root, PlanNode::Limit { .. }),
+            "expected local Limit->Sort pushdown on AllShards stage, got {:?}",
+            shard_stage.root
+        );
     }
 }

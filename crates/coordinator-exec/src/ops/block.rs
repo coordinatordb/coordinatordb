@@ -1099,6 +1099,7 @@ impl NativeScan<'_> {
             return Ok(());
         }
         let settings = rt.query_settings().clone();
+        let bm25_global_stats = rt.bm25_global_stats().cloned();
         let runtime_filters = rt.resolve_runtime_filters(&node.runtime_filters);
         let scan_metrics = rt
             .profiler()
@@ -1108,7 +1109,15 @@ impl NativeScan<'_> {
             env: self.env,
             outer: &[],
         };
-        let Some(prepared) = prepare_scan(node, &mut ctx, &[], &settings)? else {
+        let Some(prepared) = prepare_scan(
+            node,
+            &mut ctx,
+            &[],
+            &settings,
+            Some(self.table.def()),
+            bm25_global_stats.as_deref(),
+        )?
+        else {
             self.state = ScanState::Done;
             return Ok(());
         };

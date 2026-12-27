@@ -165,7 +165,7 @@ pub struct NodeCoordinator {
     local_repl_probe: RwLock<Option<LocalReplicationProbe>>,
     epoch_fence_hook: RwLock<Option<EpochFenceHook>>,
     metastore: RwLock<Option<Arc<dyn MetastoreBridge>>>,
-    read_rr: Arc<AtomicUsize>,
+    pub(crate) read_rr: Arc<AtomicUsize>,
     stop: Arc<(Mutex<bool>, Condvar)>,
     poller: Mutex<Option<JoinHandle<()>>>,
 }
@@ -367,7 +367,7 @@ struct CoordinatorShardOpener {
     transport: Arc<dyn NodeTransport>,
     dtx_manager: Arc<DistributedTxManager>,
     log_hook: ClusterLogHook,
-    read_rr: Arc<AtomicUsize>,
+    pub(crate) read_rr: Arc<AtomicUsize>,
     /** Active distributed transaction ID, if executing inside `BEGIN ... COMMIT`. */
     gtx_id: Option<u128>,
 }
@@ -1253,6 +1253,9 @@ impl NodeCoordinator {
                         settings,
                     )
                     .and_then(collect_local_stream),
+                RoutePlan::SelectSearch(plan) => self
+                    .run_distributed_search_stream(local, &current_db, &plan, settings)
+                    .and_then(collect_local_stream),
                 RoutePlan::SelectUnionAll(branches) => {
                     self.run_select_union_all(local, &current_db, stmt_sql, &branches, settings)
                 }
@@ -1284,6 +1287,17 @@ impl NodeCoordinator {
                     local,
                     options,
                     &select_sql,
+                    settings,
+                    &select_settings,
+                ),
+                RoutePlan::ExplainSearchDistributed {
+                    options,
+                    plan,
+                    select_settings,
+                } => self.run_explain_search_distributed(
+                    local,
+                    options,
+                    &plan,
                     settings,
                     &select_settings,
                 ),
@@ -1455,6 +1469,9 @@ impl NodeCoordinator {
                 &plan,
                 settings,
             ),
+            RoutePlan::SelectSearch(plan) => {
+                self.run_distributed_search_stream(local, &current_db, &plan, settings)
+            }
             RoutePlan::SelectUnionAll(branches) => {
                 self.run_select_union_all_stream(local, &current_db, stmt_sql, &branches, settings)
             }
@@ -1483,6 +1500,13 @@ impl NodeCoordinator {
                 select_settings,
             } => self
                 .run_explain_distributed(local, options, &select_sql, settings, &select_settings)
+                .map(|res| Box::new(ChunkedResultStream::new(res)) as Box<dyn LocalBlockStream>),
+            RoutePlan::ExplainSearchDistributed {
+                options,
+                plan,
+                select_settings,
+            } => self
+                .run_explain_search_distributed(local, options, &plan, settings, &select_settings)
                 .map(|res| Box::new(ChunkedResultStream::new(res)) as Box<dyn LocalBlockStream>),
             RoutePlan::ExplainAnalyzeDistributed {
                 options,
@@ -2771,6 +2795,9 @@ impl NodeCoordinator {
         select_settings: &[Setting],
     ) -> Result<QueryResult, Error> {
         let profile = match inner_route {
+            RoutePlan::SelectSearch(plan) => {
+                self.run_explain_analyze_search(local, current_db, plan, settings, select_settings)?
+            }
             RoutePlan::SelectScatter(plan) => {
                 let eff = self.effective_settings(local, settings, select_settings);
                 let is_grouped_query = matches!(
@@ -2873,6 +2900,7 @@ impl NodeCoordinator {
                     output_columns,
                     plan_fingerprint: None,
                     stages: vec![stage],
+                    search_metrics: None,
                 }
             }
             RoutePlan::DmlBroadcast
@@ -2913,6 +2941,7 @@ impl NodeCoordinator {
                     output_columns: res.columns,
                     plan_fingerprint: None,
                     stages: vec![stage],
+                    search_metrics: None,
                 }
             }
             _ => self.run_explain_analyze_coordinator(local, current_db, inner_sql, settings)?,
@@ -3160,6 +3189,7 @@ impl NodeCoordinator {
             output_columns,
             plan_fingerprint: None,
             stages: vec![stage],
+            search_metrics: None,
         })
     }
 
@@ -3269,6 +3299,7 @@ impl NodeCoordinator {
             output_columns,
             plan_fingerprint: None,
             stages,
+            search_metrics: None,
         })
     }
 
@@ -5015,7 +5046,7 @@ fn is_member_known_offline(config: &ClusterConfig, member: &RemoteMember) -> boo
 }
 
 /** Order primary and fresh/fallback replicas of `shard` according to `read_preference`. */
-fn ordered_shard_candidates<'a>(
+pub(crate) fn ordered_shard_candidates<'a>(
     config: &ClusterConfig,
     read_rr: &AtomicUsize,
     shard: &'a RemoteShard,
@@ -5345,7 +5376,7 @@ impl Drop for NodeCoordinator {
     }
 }
 
-fn offline_error(member: &RemoteMember) -> Error {
+pub(crate) fn offline_error(member: &RemoteMember) -> Error {
     let last_error = member.health().last_error;
     if last_error.is_empty() {
         Error::new(
