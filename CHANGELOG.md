@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.1.42] - 2026-12-27
+## [0.1.43] - 2026-12-27
 
 ### Added
 
@@ -63,6 +63,8 @@
     - `TOO_MANY_CONCURRENT_QUERIES` (`6013`)
     - `READ_ROWS_LIMIT_EXCEEDED` (`6014`)
     - `RESULT_ROWS_LIMIT_EXCEEDED` (`6015`)
+
+## [0.1.42] - 2026-12-27
 
 ### Changed
 
